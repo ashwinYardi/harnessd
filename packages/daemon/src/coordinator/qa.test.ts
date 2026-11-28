@@ -22,6 +22,7 @@ import {
   type CommandResult,
   type CommandRunner,
   decideReview,
+  formatReviewBody,
   MAX_TEST_TAIL,
   type ParsedQaVerdict,
   type PrReview,
@@ -577,7 +578,10 @@ test("a failing Verify command requests changes with its line and test tail (D-0
   assert.equal(h.tasks.length, 0, "no QA agent run");
   const review = result.reviews[0];
   assert.equal(review?.decision, "request_changes");
-  assert.deepEqual(review?.failing, ["Verify: `pnpm check` exited with code 3"]);
+  assert.deepEqual(review?.failing, [
+    "Avatars are served: `pnpm check` exited with code 3",
+    "Verify: `pnpm check` exited with code 3",
+  ]);
   assert.equal(
     review?.testTail,
     `…${output.slice(-MAX_TEST_TAIL)}`,
@@ -621,8 +625,39 @@ test("a failing Verify command names only itself, after a passing one (D-053)", 
   const decision = decideReview(checklist, tests, verdict);
   assert.equal(decision.decision, "request_changes");
   assert.deepEqual(decision.failing, [
+    "Avatars are served: `echo second-check-failed; exit 3` exited with code 3",
     "Verify: `echo second-check-failed; exit 3` exited with code 3",
   ]);
+});
+
+test("a Verify command that exits 254 fails every item and leaves no Passing block (MET-271)", () => {
+  const checklist = ["Avatars are served", "Verify"];
+  const tests: TestRun = {
+    passed: true,
+    command: "pnpm test",
+    exitCode: 0,
+    timedOut: false,
+    output: "",
+  };
+  const runs = [
+    {
+      check: { run: "pnpm --filter @harnessd/daemon exec vitest run", expect: "avatars pass" },
+      result: { exitCode: 254, timedOut: false, output: "command not found: vitest" },
+    },
+  ];
+  const verdict: ParsedQaVerdict = {
+    ok: true,
+    verdict: verdictFromVerify(checklist, tests, runs),
+  };
+  const decision = decideReview(checklist, tests, verdict);
+  assert.equal(decision.decision, "request_changes");
+  assert.deepEqual(decision.passing, [], "no item passes on a failed command");
+  assert.deepEqual(decision.failing, [
+    "Avatars are served: `pnpm --filter @harnessd/daemon exec vitest run` exited with code 254",
+    "Verify: `pnpm --filter @harnessd/daemon exec vitest run` exited with code 254",
+  ]);
+  const body = formatReviewBody({ qa, parent, decision, tests, round: 1, maxRounds: 2 });
+  assert.doesNotMatch(body, /Passing:/, body);
 });
 
 test("a QA: agent part and a body with no QA line still run the QA agent (D-053)", async () => {
@@ -2127,6 +2162,7 @@ test("a Verify command reaches the runner with the spaces inside its quotes (MET
   );
   assert.equal(result.outcome, "changes_requested");
   assert.deepEqual(result.reviews[0]?.failing, [
+    'The spacing rule holds: `test "a b" = "a  b"` exited with code 1',
     'Verify: `test "a b" = "a  b"` exited with code 1',
   ]);
 });
