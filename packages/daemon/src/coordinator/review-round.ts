@@ -1,0 +1,1021 @@
+// The loop-side review round: dispatch a review of a shipped part before QA, start the run,
+// post its verdict, settle it, and retry what a failed write left behind (MET-224, MET-225,
+// MET-230, MET-243, D-058, D-060, D-062). review.ts runs the review and parses the verdict;
+// review-decision.ts runs the coordinator's decision. See docs/LOOP.md.
+
+import {
+  type AdapterRun,
+  type AgentRole,
+  emptyTokenUsage,
+  type HarnessAdapter,
+  type HarnessId,
+  type Issue,
+  type LinkedIssue,
+  type MergedConfig,
+  type ResolvedAgentConfig,
+  type RunResult,
+  type TokenUsage,
+} from "@harnessd/shared";
+import { resolveAgentConfig } from "../config/merge.ts";
+import type { GitHub, PullRequest } from "../github/client.ts";
+import type { TaskWorktrees } from "../worktrees/index.ts";
+import { agentForRole, budgetMs } from "./dispatch.ts";
+import type { HarnessSkipReason } from "./limits.ts";
+import { switchWhy } from "./limits.ts";
+import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
+import type { Notifier } from "./notifier.ts";
+import type { AgentMemory } from "./prompt.ts";
+import type { ReviewFinding, ReviewRunResult, ReviewSettleInput } from "./review.ts";
+import { runReview, settleReview } from "./review.ts";
+import { decideReview, type ReviewDecision } from "./review-decision.ts";
+import type {
+  HarnessSwitch,
+  InFlightRun,
+  LoopState,
+  PendingReview,
+  PendingReviewSettle,
+  ReviewerHead,
+} from "./state.ts";
+import { syncWorktree } from "./worktree-sync.ts";
+
+/** A parent in flight, with the split record time that orders the queue (D-050). */
+export interface InFlightParent {
+  id: string;
+  key: string;
+  at: string;
+  /** True while Linear shows it in Needs input: it holds its slot but nothing of it starts. */
+  needsInput: boolean;
+}
+
+/** A run this process started. */
+export interface LiveRun {
+  key: string;
+  entry: InFlightRun;
+  /** The agent run. A QA round has one only while its QA agent runs. */
+  run?: AdapterRun;
+  /** A QA round's stop switch: aborting it stops the tests, the agent and the reviews. */
+  abort?: AbortController;
+  /** Settles once the run has finished and been recorded. */
+  done: Promise<void>;
+  title: string;
+  budgetMs: number;
+  /** Input plus output tokens so far. */
+  tokens: number;
+  /** The harness this run really started on (D-048). */
+  harness: HarnessId;
+  /** Why it is not the agent's configured harness (D-048). */
+  switchReason?: string;
+  lastAction?: string;
+}
+
+/** The run fields the worktree guard needs, from an in-flight or interrupted run. */
+type ReviewKeptRun = Pick<
+  InFlightRun,
+  "issueId" | "issueKey" | "role" | "agent" | "branch" | "excludesFile"
+>;
+
+/** The loop helpers and shared state the review round uses, as one explicit object. */
+export interface ReviewRoundDeps {
+  config: MergedConfig;
+  linear: LoopLinear;
+  github: GitHub;
+  worktrees: TaskWorktrees;
+  adapters: Partial<Record<HarnessId, HarnessAdapter>>;
+  clock: LoopClock;
+  pid: number;
+  repoDir: string;
+  globalDir?: string;
+  memory?: AgentMemory;
+  log: (line: string) => void;
+  notifier: Notifier;
+  /** The loop's live runs, by sub-issue id. The same Map, not a copy. */
+  live: Map<string, LiveRun>;
+  /** The no-harness log line kept per issue id. The same Map, not a copy. */
+  noHarness: Map<string, string>;
+  /** The pause flag as the loop holds it now; never a copy of its value. */
+  isPaused(): boolean;
+  save(): Promise<void>;
+  saveRequired(): Promise<void>;
+  chooseForRun(
+    s: LoopState,
+    issueId: string,
+    main: ResolvedAgentConfig,
+  ): {
+    agent: ResolvedAgentConfig | undefined;
+    skipped: Array<{ harness: HarnessId; why: HarnessSkipReason }>;
+    record: HarnessSwitch | undefined;
+    why: string | undefined;
+  };
+  logNoHarness(
+    key: string,
+    issueId: string,
+    skipped: Array<{ harness: HarnessId; why: HarnessSkipReason }>,
+  ): void;
+  switchLine(
+    key: string,
+    main: ResolvedAgentConfig,
+    chosen: ResolvedAgentConfig,
+    record: HarnessSwitch | undefined,
+    why: string | undefined,
+  ): string | undefined;
+  recordUsage(
+    s: LoopState,
+    parentId: string | undefined,
+    key: string,
+    agent: string,
+    tokens: TokenUsage,
+    turns?: number,
+    usageUnknown?: boolean,
+  ): void;
+  recordSwitch(s: LoopState, issueId: string, from: HarnessId, reason: string): void;
+  clearSwitch(issueId: string): void;
+  overTokenBudget(s: LoopState, parent: Issue): Promise<boolean>;
+  inFlightParents(s: LoopState | undefined, ready?: Set<string>): Promise<InFlightParent[]>;
+  admittedParents(inFlight: InFlightParent[]): { ids: Set<string>; parents: InFlightParent[] };
+  tracked(adapter: HarnessAdapter): HarnessAdapter;
+  follow(l: LiveRun, run: AdapterRun): void;
+  syncWatch(): void;
+  deferWhileHeld(harness: HarnessId): AdapterRun | undefined;
+  noteRun(harness: HarnessId, result: RunResult): void;
+  escalate(
+    target: { id: string; key: string; url?: string },
+    reason: string,
+    summary: string,
+    comment: string,
+  ): Promise<void>;
+  maxTurnsFor(
+    role: AgentRole,
+    size: Issue["size"] | undefined,
+    limits: MergedConfig["limits"],
+  ): number;
+  removeWithGuard(
+    s: LoopState,
+    entry: ReviewKeptRun,
+    path: string,
+    options?: { force?: boolean; resumable?: boolean },
+  ): Promise<void>;
+  pauseRuns(): Promise<string[]>;
+}
+
+/** The loop-side review round. */
+export interface ReviewRound {
+  dispatchReviews(s: LoopState, report: TickReport): Promise<void>;
+  backfillReviews(
+    s: LoopState,
+    report: TickReport,
+    pending: readonly LinkedIssue[],
+    prs: ReadonlyMap<string, PullRequest>,
+  ): Promise<void>;
+  settlePendingReview(s: LoopState, partId: string, options?: { retry?: boolean }): Promise<void>;
+  retryPendingReviews(s: LoopState): Promise<void>;
+  retryReviewSettles(s: LoopState): Promise<void>;
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/** A pending review whose verdict is ready to settle (MET-230). */
+interface PreparedReview {
+  record: PendingReview;
+  verdict: "approved" | "changes_requested";
+  findings: ReviewFinding[];
+}
+
+export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
+  const {
+    config,
+    linear,
+    github,
+    worktrees,
+    adapters,
+    clock,
+    pid,
+    repoDir,
+    globalDir,
+    memory,
+    log,
+    notifier,
+    live,
+    noHarness,
+  } = deps;
+  const {
+    save,
+    saveRequired,
+    chooseForRun,
+    logNoHarness,
+    switchLine,
+    recordUsage,
+    recordSwitch,
+    clearSwitch,
+    overTokenBudget,
+    inFlightParents,
+    admittedParents,
+    tracked,
+    follow,
+    syncWatch,
+    deferWhileHeld,
+    noteRun,
+    maxTurnsFor,
+    removeWithGuard,
+    pauseRuns,
+  } = deps;
+
+  /** Posts a saved verdict, leaving failed writes for the next tick (D-058). */
+  async function postPendingReview(s: LoopState, partId: string): Promise<boolean> {
+    const records = s.pendingReview;
+    const record = records?.[partId];
+    if (records === undefined || record === undefined) return false;
+    if (record.posted === true) return true;
+    try {
+      const url = await github.postReview(record.prNumber, {
+        event: "COMMENT",
+        body: record.body,
+        commitId: record.head,
+      });
+      record.reviewUrl = url;
+      record.posted = true;
+      await save();
+      return true;
+    } catch (error) {
+      log(
+        `${record.partKey}: could not post the review on PR #${record.prNumber}: ${message(error)}`,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Validates a pending review before its comment goes out (MET-230). A legacy record with
+   * no verdict takes it from reviewerHeads when the head matches; otherwise it is dropped
+   * with one line, so a stale verdict is never posted and a bad record never blocks reviews.
+   */
+  async function preparePendingReview(
+    s: LoopState,
+    partId: string,
+  ): Promise<PreparedReview | undefined> {
+    const record = s.pendingReview?.[partId];
+    if (record === undefined) return undefined;
+    let verdict = record.verdict;
+    let findings = record.findings;
+    if (verdict === undefined || findings === undefined) {
+      const recorded = s.reviewerHeads?.[partId];
+      if (recorded === undefined || recorded.sha !== record.head) {
+        log(
+          `${record.partKey}: dropped the pending review at ${record.head.slice(0, 7)}: no verdict for that head`,
+        );
+        const records = s.pendingReview;
+        if (records !== undefined) {
+          delete records[partId];
+          if (Object.keys(records).length === 0) delete s.pendingReview;
+        }
+        await save();
+        return undefined;
+      }
+      verdict = recorded.verdict;
+      findings = recorded.findings;
+      record.verdict = verdict;
+      record.findings = findings;
+    }
+    if (verdict === undefined || findings === undefined) return undefined;
+    return { record, verdict, findings };
+  }
+
+  /**
+   * Settles a review whose PR comment is posted, then drops its pending record (MET-225).
+   * The settle moves to the pendingReviewSettle record, which holds the coordinator's
+   * decision so a restart replays it (MET-243, D-058). A failed post, a network error on a
+   * settle write or the Linear reads it needs keep the record, so a later tick finishes the
+   * settle without running the reviewer again for that verdict.
+   */
+  async function settlePendingReview(
+    s: LoopState,
+    partId: string,
+    options: { retry?: boolean } = {},
+  ): Promise<void> {
+    const record = s.pendingReview?.[partId];
+    if (record === undefined || record.posted !== true) return;
+    const prepared = await preparePendingReview(s, partId);
+    if (prepared === undefined) return;
+    const { verdict, findings } = prepared;
+    let part: Issue;
+    let parent: Issue;
+    try {
+      part = await linear.getIssue(record.partId);
+      parent = await linear.getIssue(record.parentId);
+    } catch (error) {
+      log(`${record.partKey}: could not read it for the review settle: ${message(error)}`);
+      return;
+    }
+    const pr: PullRequest = {
+      number: record.prNumber,
+      title: `${record.partKey}: review`,
+      url: record.prUrl,
+      headRefName: "",
+      headRefOid: record.head,
+      baseRefName: "",
+      isDraft: false,
+    };
+    const linked: LinkedIssue = {
+      ...part,
+      parentId: record.parentId,
+      parentKey: parent.key,
+      blockers: [],
+    };
+    await settleReviewPersisted(
+      s,
+      linked,
+      parent,
+      pr,
+      {
+        ...(verdict === undefined
+          ? {}
+          : {
+              verdict: {
+                decision: verdict === "approved" ? "approve" : "changes_requested",
+                findings: findings ?? [],
+              },
+            }),
+        ...(record.reviewUrl === undefined ? {} : { reviewUrl: record.reviewUrl }),
+      },
+      // A legacy record's done steps carry over, so a completed comment is never posted
+      // twice after the upgrade (MET-243).
+      { ...options, legacyDone: record.done ?? [] },
+    );
+    if (s.pendingReviewSettle?.[partId] !== undefined) {
+      // A network error stopped a write: keep the PR record and the settle record for the
+      // next tick, as QA does (D-058).
+      await save();
+      return;
+    }
+    const records = s.pendingReview;
+    if (records !== undefined) {
+      delete records[partId];
+      if (Object.keys(records).length === 0) delete s.pendingReview;
+    }
+    await save();
+  }
+
+  /**
+   * Asks the coordinator to decide one blocking review (MET-243). It picks the next coordinator
+   * harness by D-048, runs `decideReview` read-only in the owner's checkout, adds the run's
+   * usage to the parent's budget and records the switch. Undefined means no coordinator harness
+   * is available; the settle then waits without writing, so a fallback fix is never applied
+   * without being saved (MET-243).
+   */
+  async function decideReviewFor(
+    s: LoopState,
+    part: LinkedIssue,
+    parent: Issue,
+    record: PendingReviewSettle,
+  ): Promise<ReviewDecision | undefined> {
+    const findings = (record.findings ?? []).filter((finding) => finding.severity === "blocking");
+    if (findings.length === 0) return { decision: "fix", hints: [] };
+    const name = agentForRole(config, "coordinator");
+    if (name === undefined) {
+      log("no agent has role coordinator");
+      return undefined;
+    }
+    const main = resolveAgentConfig(config, name);
+    const choice = chooseForRun(s, part.id, main);
+    const agent = choice.agent;
+    const adapter = agent === undefined ? undefined : adapters[agent.harness];
+    if (agent === undefined || adapter === undefined) {
+      logNoHarness(part.key, part.id, choice.skipped);
+      return undefined;
+    }
+    noHarness.delete(part.id);
+    const switched = switchLine(part.key, main, agent, choice.record, choice.why);
+    if (switched !== undefined) log(switched);
+    const result = await decideReview(
+      {
+        part,
+        findings,
+        round: (s.reviewFailures[part.id] ?? 0) + 1,
+        maxRounds: config.limits.max_review_rounds,
+        ...(memory === undefined ? {} : { memory }),
+      },
+      { adapter: tracked(adapter), agent, cwd: repoDir, log },
+    );
+    recordUsage(
+      s,
+      parent.id,
+      part.key,
+      agent.name,
+      result.tokens ?? emptyTokenUsage(),
+      result.turns,
+      result.usageUnknown === true,
+    );
+    if (result.switchReason !== undefined) {
+      recordSwitch(s, part.id, agent.harness, result.switchReason);
+    } else if (result.error === undefined) {
+      // An ok coordinator run ends any switch for the part (D-048).
+      clearSwitch(part.id);
+    }
+    return result.decision;
+  }
+
+  /**
+   * True when a pending settle from before MET-243 had already escalated: the parent comment
+   * went out and no part send-back step did. A legacy fix send-back always posts the part
+   * comment first, so its done steps name the part.
+   */
+  function legacyEscalationStarted(
+    done: readonly string[],
+    part: LinkedIssue,
+    parent: Issue,
+  ): boolean {
+    if (!done.includes(`comment on ${parent.key}`)) return false;
+    return !done.includes(`comment on ${part.key}`) && !done.includes(`re-queue ${part.key}`);
+  }
+
+  /**
+   * Saves a direct review settlement before its writes and keeps it until every step is
+   * done (MET-230, D-058). Not-judged and failed-run settles have no PR comment record, so
+   * an escalation that times out needs its own record to retry.
+   *
+   * A changes_requested verdict takes the coordinator's decision here, once, before the first
+   * Linear write (MET-243). The saved decision is replayed after a restart with no second
+   * coordinator run; a save that fails writes nothing and returns pending. A retry needs a
+   * free run slot before a new coordinator run, and no coordinator harness leaves the round
+   * pending with no writes. A legacy settle that already escalated only finishes its writes.
+   */
+  async function settleReviewPersisted(
+    s: LoopState,
+    part: LinkedIssue,
+    parent: Issue,
+    pr: PullRequest,
+    input: Omit<ReviewSettleInput, "part" | "parent" | "pr">,
+    options: { retry?: boolean; legacyDone?: readonly string[] } = {},
+  ): Promise<void> {
+    s.pendingReviewSettle ??= {};
+    let record = s.pendingReviewSettle[part.id];
+    if (record === undefined) {
+      record = {
+        partId: part.id,
+        partKey: part.key,
+        parentId: parent.id,
+        prNumber: pr.number,
+        prUrl: pr.url,
+        head: pr.headRefOid,
+        ...(input.verdict === undefined
+          ? {}
+          : {
+              verdict: input.verdict.decision === "approve" ? "approved" : "changes_requested",
+              findings: input.verdict.findings,
+            }),
+        ...(input.notJudged === undefined ? {} : { notJudged: input.notJudged }),
+        ...(input.error === undefined ? {} : { error: input.error }),
+        ...(input.reviewUrl === undefined ? {} : { reviewUrl: input.reviewUrl }),
+        done: [...(options.legacyDone ?? [])],
+      };
+      s.pendingReviewSettle[part.id] = record;
+      await save();
+    }
+    // A settle from before MET-243 already decided to escalate (a design finding, a second
+    // failed round or a failed review with no verdict) and its writes stopped. The saved
+    // parent comment is the proof, with no verdict needed: finish the remaining writes instead
+    // of asking the coordinator again or re-queueing the run. A not-judged record keeps its
+    // own saved escalation.
+    const legacyEscalation =
+      record.decision === undefined &&
+      record.roundCap !== true &&
+      record.notJudged === undefined &&
+      record.escalation === undefined &&
+      legacyEscalationStarted(record.done, part, parent);
+    // A send-back from before MET-243 that has started was already a fix: its part comment
+    // promised the Ready move. Finish it as a fix with no coordinator run, so an escalate
+    // reply or a missing harness can never strand the move.
+    const legacySendBack =
+      record.decision === undefined &&
+      record.notJudged === undefined &&
+      record.escalation === undefined &&
+      record.verdict === "changes_requested" &&
+      (record.done.includes(`comment on ${part.key}`) ||
+        record.done.includes(`re-queue ${part.key}`));
+    if (
+      record.verdict === "changes_requested" &&
+      record.decision === undefined &&
+      record.roundCap !== true &&
+      !legacyEscalation
+    ) {
+      const nextRound = (s.reviewFailures[part.id] ?? 0) + 1;
+      // A legacy send-back keeps its promised Ready move. A new round at the cap saves the cap
+      // decision before the first write, so a retry sends the cap reason, not a legacy one
+      // (MET-244, D-062).
+      if (legacySendBack || nextRound < config.limits.max_review_rounds) {
+        let decision: ReviewDecision;
+        if (legacySendBack) {
+          decision = { decision: "fix", hints: [] };
+        } else {
+          if (options.retry === true && s.inFlight.length >= config.limits.max_concurrent) {
+            // A retry does not inherit the reviewer's slot. Keep the round pending until one is
+            // free, so the coordinator run never exceeds max_concurrent (MET-243).
+            log(`${part.key}: no run slot for the review decision, the settle waits`);
+            return;
+          }
+          const decided = await decideReviewFor(s, part, parent, record);
+          if (decided === undefined) {
+            // No coordinator harness can run. Wait instead of applying an unsaved fallback that
+            // a later replay could replace with an escalation (MET-243).
+            log(`${part.key}: no coordinator harness for the review decision, the settle waits`);
+            return;
+          }
+          decision = decided;
+        }
+        record.decision = decision;
+        try {
+          // The decision must be durable before the first Linear write, so a restart replays
+          // it instead of running the coordinator again (MET-243).
+          await saveRequired();
+        } catch (error) {
+          delete record.decision;
+          log(`${part.key}: could not save the review decision: ${message(error)}`);
+          return;
+        }
+      } else {
+        record.roundCap = true;
+        try {
+          // The cap must be durable before the first Linear write, so a retry replays the cap
+          // escalation instead of reading the started comment as a legacy escalation (D-062).
+          await saveRequired();
+        } catch (error) {
+          delete record.roundCap;
+          log(`${part.key}: could not save the review round cap: ${message(error)}`);
+          return;
+        }
+      }
+    }
+    const settled = await settleReview(
+      s,
+      {
+        part,
+        parent,
+        pr,
+        ...(record.verdict === undefined
+          ? {}
+          : {
+              verdict: {
+                decision: record.verdict === "approved" ? "approve" : "changes_requested",
+                findings: record.findings ?? [],
+              },
+            }),
+        ...(record.decision === undefined ? {} : { decision: record.decision }),
+        ...(record.roundCap === true ? { roundCap: true } : {}),
+        ...(record.notJudged === undefined ? {} : { notJudged: record.notJudged }),
+        ...(record.escalation === undefined ? {} : { escalation: record.escalation }),
+        ...(legacyEscalation ? { legacyEscalation: true } : {}),
+        ...(record.error === undefined ? {} : { error: record.error }),
+        ...(record.reviewUrl === undefined ? {} : { reviewUrl: record.reviewUrl }),
+      },
+      {
+        linear,
+        notifier,
+        maxFailures: config.limits.qa_max_failures,
+        maxReviewRounds: config.limits.max_review_rounds,
+        log,
+        steps: {
+          done: record.done,
+          async mark(step: string) {
+            record.done.push(step);
+            await save();
+          },
+          async decide(escalation) {
+            // Save the escalation before the first Linear write, so a restart replays it
+            // instead of counting the run again from an empty map (MET-232).
+            record.escalation = escalation;
+            try {
+              await saveRequired();
+            } catch (error) {
+              // The write failed, so the decision is not durable. Drop it from memory and
+              // let the retry decide again instead of treating it as saved (MET-232).
+              delete record.escalation;
+              throw error;
+            }
+          },
+        },
+      },
+    );
+    if (settled === "pending") {
+      // A network error stopped a write: keep the record and its done steps for next tick.
+      await save();
+      return;
+    }
+    const records = s.pendingReviewSettle;
+    if (records !== undefined) {
+      delete records[part.id];
+      if (Object.keys(records).length === 0) delete s.pendingReviewSettle;
+    }
+    // The posted-review record goes in the same save, so a crash cannot replay a finished
+    // settle from a fresh record (MET-243).
+    const posted = s.pendingReview;
+    if (posted !== undefined) {
+      delete posted[part.id];
+      if (Object.keys(posted).length === 0) delete s.pendingReview;
+    }
+    await save();
+  }
+
+  /** Retries review settlements a network error left unfinished (MET-230, D-058). */
+  async function retryReviewSettles(s: LoopState): Promise<void> {
+    for (const partId of Object.keys(s.pendingReviewSettle ?? {})) {
+      if (live.has(partId)) continue;
+      // A posted verdict's record was already retried by retryPendingReviews this tick; its
+      // owner deletes both records once the settle finishes (MET-243).
+      if (s.pendingReview?.[partId] !== undefined) continue;
+      const record = s.pendingReviewSettle?.[partId];
+      if (record === undefined) continue;
+      let part: Issue;
+      let parent: Issue;
+      try {
+        part = await linear.getIssue(record.partId);
+        parent = await linear.getIssue(record.parentId);
+      } catch (error) {
+        log(`${record.partKey}: could not read it for the review settle: ${message(error)}`);
+        continue;
+      }
+      const pr: PullRequest = {
+        number: record.prNumber,
+        title: `${record.partKey}: review`,
+        url: record.prUrl,
+        headRefName: "",
+        headRefOid: record.head,
+        baseRefName: "",
+        isDraft: false,
+      };
+      const linked: LinkedIssue = {
+        ...part,
+        parentId: record.parentId,
+        parentKey: parent.key,
+        blockers: [],
+      };
+      // The record already holds the inputs; the empty input is only a type placeholder.
+      await settleReviewPersisted(s, linked, parent, pr, {}, { retry: true });
+    }
+  }
+
+  async function retryPendingReviews(s: LoopState): Promise<void> {
+    for (const partId of Object.keys(s.pendingReview ?? {})) {
+      if (live.has(partId)) continue;
+      // Validate before the post: a legacy record with no matching head is dropped, never
+      // published, and leaves reviewer dispatch free (MET-230).
+      if ((await preparePendingReview(s, partId)) === undefined) continue;
+      if (!(await postPendingReview(s, partId))) continue;
+      await settlePendingReview(s, partId, { retry: true });
+    }
+  }
+  /**
+   * Starts one review for a shipped part of an admitted parent in In Review that has no
+   * reviewer verdict at its PR head (MET-224, D-060). It runs before QA and holds a
+   * `max_concurrent` slot. A parent without a split record keeps running as before (D-050).
+   */
+  async function dispatchReviews(s: LoopState, report: TickReport): Promise<void> {
+    const max = config.limits.max_concurrent;
+    const shipped = s.shipped;
+    if (deps.isPaused() || s.inFlight.length >= max || shipped === undefined) return;
+    const agentName = agentForRole(config, "reviewer");
+    if (agentName === undefined) {
+      log("no agent has role reviewer");
+      return;
+    }
+    const main = resolveAgentConfig(config, agentName);
+    const { ids: admitted, parents: holders } = admittedParents(await inFlightParents(s));
+    const needsInput = new Set(holders.filter((p) => p.needsInput).map((p) => p.id));
+    const parents = new Map<string, Issue>();
+    for (const [id, record] of Object.entries(shipped)) {
+      if (deps.isPaused() || s.inFlight.length >= max) break;
+      if (live.has(id) || s.inFlight.some((entry) => entry.issueId === id)) continue;
+      if (s.pendingReview?.[id] !== undefined || s.pendingReviewSettle?.[id] !== undefined) {
+        continue;
+      }
+      let part: Issue;
+      try {
+        part = await linear.getIssue(id);
+      } catch (error) {
+        log(`${record.key}: could not read it for the review: ${message(error)}`);
+        continue;
+      }
+      if (part.state.toLowerCase() !== "in review") continue;
+      // Only a part of a parent the loop split and admitted gets a review (D-050, D-057).
+      let parentId: string | undefined;
+      for (const [candidate, parentRecord] of Object.entries(s.splits ?? {})) {
+        if (parentRecord.parts.includes(part.id)) {
+          parentId = candidate;
+          break;
+        }
+      }
+      if (parentId === undefined) continue;
+      if (!admitted.has(parentId) || needsInput.has(parentId)) continue;
+      let pr: PullRequest | undefined;
+      try {
+        pr = await github.findPrByHead(record.branch);
+      } catch (error) {
+        log(`${record.key}: could not read its PR for the review: ${message(error)}`);
+        continue;
+      }
+      if (pr === undefined) continue;
+      if (s.reviewerHeads?.[id]?.sha === pr.headRefOid) continue;
+      let parent = parents.get(parentId);
+      if (parent === undefined) {
+        try {
+          parent = await linear.getIssue(parentId);
+          parents.set(parentId, parent);
+        } catch (error) {
+          log(`${record.key}: could not read the parent for the review: ${message(error)}`);
+          continue;
+        }
+      }
+      const linked: LinkedIssue = {
+        ...part,
+        parentId,
+        parentKey: parent.key,
+        blockers: [],
+      };
+      await reviewPart(s, report, linked, parent, pr, main);
+    }
+  }
+
+  /**
+   * Starts one review of a part at its PR head when its budget allows (MET-224, D-060).
+   * The caller has already checked the same-head gate and the dispatch guards. Returns true
+   * when the review started.
+   */
+  async function reviewPart(
+    s: LoopState,
+    report: TickReport,
+    part: LinkedIssue,
+    parent: Issue,
+    pr: PullRequest,
+    main: ResolvedAgentConfig,
+  ): Promise<boolean> {
+    const budget = budgetMs(part.size, config.limits);
+    if (budget === undefined) return false;
+    if (await overTokenBudget(s, parent)) return false;
+    const choice = chooseForRun(s, part.id, main);
+    const agent = choice.agent;
+    const adapter = agent && adapters[agent.harness];
+    if (agent === undefined || adapter === undefined) {
+      logNoHarness(part.key, part.id, choice.skipped);
+      return false;
+    }
+    noHarness.delete(part.id);
+    startReview(s, part, parent, pr, agent, adapter, budget, report);
+    return true;
+  }
+
+  /**
+   * The review a waiting QA round needs when the normal dispatch cannot see the part: a part
+   * the loop never shipped in this state, or one of a parent it never split (MET-226). The
+   * same-head gate holds, so a part with a verdict at this head is not reviewed again.
+   */
+  async function backfillReviews(
+    s: LoopState,
+    report: TickReport,
+    pending: readonly LinkedIssue[],
+    prs: ReadonlyMap<string, PullRequest>,
+  ): Promise<void> {
+    const max = config.limits.max_concurrent;
+    const parents = new Map<string, Issue>();
+    let main: ResolvedAgentConfig | undefined;
+    for (const part of pending) {
+      if (deps.isPaused() || s.inFlight.length >= max) return;
+      const pr = prs.get(part.id);
+      if (pr === undefined) continue;
+      if (s.reviewerHeads?.[part.id]?.sha === pr.headRefOid) continue;
+      if (s.inFlight.some((entry) => entry.issueId === part.id)) continue;
+      if (
+        s.pendingReview?.[part.id] !== undefined ||
+        s.pendingReviewSettle?.[part.id] !== undefined
+      ) {
+        continue;
+      }
+      const parentId = part.parentId;
+      if (parentId === undefined) continue;
+      let parent = parents.get(parentId);
+      if (parent === undefined) {
+        try {
+          parent = await linear.getIssue(parentId);
+          parents.set(parentId, parent);
+        } catch (error) {
+          log(`${part.key}: could not read its parent for the review: ${message(error)}`);
+          continue;
+        }
+      }
+      if (main === undefined) {
+        const name = agentForRole(config, "reviewer");
+        if (name === undefined) {
+          log("no agent has role reviewer");
+          return;
+        }
+        main = resolveAgentConfig(config, name);
+      }
+      await reviewPart(s, report, part, parent, pr, main);
+    }
+  }
+
+  /**
+   * One review run (MET-224, D-060). It stays in flight until it posts and records its
+   * verdict, so a tick cannot start a second review of the same part. The part stays In
+   * Review: a review creates no Linear state and no sub-issue.
+   */
+  function startReview(
+    s: LoopState,
+    part: LinkedIssue,
+    parent: Issue,
+    pr: PullRequest,
+    agent: ResolvedAgentConfig,
+    adapter: HarnessAdapter,
+    budget: number,
+    report: TickReport,
+  ): void {
+    const entry: InFlightRun = {
+      issueId: part.id,
+      issueKey: part.key,
+      issueUrl: part.url,
+      role: "reviewer",
+      agent: agent.name,
+      worktree: "",
+      branch: pr.headRefName,
+      startedAt: clock.now().toISOString(),
+      pid,
+    };
+    s.inFlight.push(entry);
+    const abort = new AbortController();
+    let agentResult: RunResult | undefined;
+    const l: LiveRun = {
+      key: part.key,
+      entry,
+      abort,
+      done: Promise.resolve(),
+      title: part.title,
+      budgetMs: budget,
+      tokens: 0,
+      harness: agent.harness,
+    };
+    // The reviewer's run is the live run while it lasts, so a pause cancels it.
+    const reviewAdapter: HarnessAdapter = {
+      id: adapter.id,
+      start(task, cwd) {
+        const deferred = deferWhileHeld(adapter.id);
+        if (deferred !== undefined) return deferred;
+        const run = adapter.start(task, cwd);
+        l.run = run;
+        follow(l, run);
+        void run.result.then(
+          (result) => {
+            agentResult = result;
+            noteRun(adapter.id, result);
+          },
+          () => undefined,
+        );
+        const clear = (): void => {
+          if (l.run === run) delete l.run;
+        };
+        void run.result.then(clear, clear);
+        if (abort.signal.aborted) void run.cancel();
+        return run;
+      },
+    };
+    live.set(part.id, l);
+    syncWatch();
+    report.dispatched.push(part.key);
+    l.done = (async () => {
+      let result: ReviewRunResult;
+      const recorded = s.reviewerHeads?.[part.id];
+      const savedBlocking = (recorded?.findings ?? []).filter(
+        (finding) => finding.severity === "blocking",
+      );
+      const rounds = s.reviewFailures[part.id] ?? 0;
+      // A re-review checks only the saved findings and the delta (MET-234, D-061).
+      const reReview =
+        recorded?.verdict === "changes_requested" &&
+        savedBlocking.length > 0 &&
+        recorded.sha !== pr.headRefOid &&
+        rounds > 0;
+      // An escalated review cleared its round count, so the next review after the head
+      // moves is a full first review, not a delta from the rejected head (D-061).
+      const useSince = recorded !== undefined && (recorded.verdict === "approved" || rounds > 0);
+      try {
+        result = await runReview(
+          {
+            part,
+            parent,
+            pr,
+            budgetMs: budget,
+            maxTurns: maxTurnsFor("reviewer", part.size, config.limits),
+            ...(useSince && recorded !== undefined
+              ? { since: { sha: recorded.sha, findings: recorded.findings } }
+              : {}),
+            ...(reReview ? { reReview: true } : {}),
+          },
+          {
+            github,
+            worktrees,
+            adapter: reviewAdapter,
+            agent,
+            signal: abort.signal,
+            onWorktree: (path) => {
+              entry.worktree = path;
+              void save();
+            },
+            ...(globalDir === undefined
+              ? {}
+              : {
+                  prepare: async (worktree, runId) =>
+                    (await syncWorktree({ repoDir, globalDir, worktree, runId, agent })).env,
+                }),
+            ...(memory ? { memory } : {}),
+            log,
+          },
+        );
+      } catch (error) {
+        result = { pr, tokens: emptyTokenUsage(), error: message(error) };
+      }
+      recordUsage(
+        s,
+        parent.id,
+        part.key,
+        agent.name,
+        result.tokens ?? emptyTokenUsage(),
+        result.turns,
+        result.usageUnknown === true,
+      );
+      if (agentResult !== undefined) {
+        if (agentResult.status === "ok") clearSwitch(part.id);
+        else {
+          const why = switchWhy(agentResult);
+          if (why !== undefined) recordSwitch(s, part.id, agent.harness, why);
+        }
+      }
+      if (entry.worktree !== "") {
+        // A review checkout is never kept, even when the run failed (D-041).
+        await removeWithGuard(s, entry, entry.worktree, { force: true });
+      }
+      if (result.cancelled === true) return;
+      if (result.limited === true) {
+        log(`${part.key}: review limited, retrying next tick`);
+        return;
+      }
+      if (result.verdict !== undefined && result.body !== undefined) {
+        const head: ReviewerHead = {
+          sha: pr.headRefOid,
+          verdict: result.verdict.decision === "approve" ? "approved" : "changes_requested",
+          findings: result.verdict.findings,
+          at: clock.now().toISOString(),
+        };
+        s.reviewerHeads ??= {};
+        s.reviewerHeads[part.id] = head;
+        s.pendingReview ??= {};
+        s.pendingReview[part.id] = {
+          partId: part.id,
+          partKey: part.key,
+          parentId: parent.id,
+          prNumber: pr.number,
+          prUrl: pr.url,
+          head: pr.headRefOid,
+          body: result.body,
+          verdict: head.verdict,
+          findings: head.findings,
+        };
+        await save();
+        if (await postPendingReview(s, part.id)) {
+          await settlePendingReview(s, part.id);
+          log(`${part.key}: review ${head.verdict}, PR #${pr.number}`);
+        }
+      } else if (result.notJudged !== undefined) {
+        // A turn cap, timeout, stall or invalid JSON is not judged: no review failure (D-052).
+        await settleReviewPersisted(s, part, parent, pr, {
+          notJudged: result.notJudged,
+          ...(result.error === undefined ? {} : { error: result.error }),
+        });
+      } else {
+        // A schema error or any other agent error counts a failed review (D-014, D-052).
+        await settleReviewPersisted(s, part, parent, pr, {
+          ...(result.error === undefined ? {} : { error: result.error }),
+        });
+        log(
+          `${part.key}: review failed (${oneLine(result.error ?? "no verdict")}), retrying next tick`,
+        );
+      }
+    })().finally(async () => {
+      s.inFlight = s.inFlight.filter((e) => e !== entry);
+      live.delete(part.id);
+      syncWatch();
+      await save();
+    });
+    // Paused while this review was starting: stop it like the others.
+    if (deps.isPaused()) void pauseRuns();
+  }
+
+  return {
+    dispatchReviews,
+    backfillReviews,
+    settlePendingReview,
+    retryPendingReviews,
+    retryReviewSettles,
+  };
+}
