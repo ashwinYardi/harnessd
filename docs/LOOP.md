@@ -253,7 +253,7 @@ harnessd resume                    # "Resumed."
 - **Restart.** Paused survives a restart. `harnessd run` while paused starts the API and the loop in the paused state and prints `harnessd run: paused since … Run "harnessd resume" to dispatch again.`
 
 ## Review
-The reviewer judges each part PR's code before QA (D-060). It runs read-only in a scratch checkout of the PR head, holds one `max_concurrent` slot, and uses the part's size budget and reviewer turn cap. Code: `packages/daemon/src/coordinator/review.ts`.
+The reviewer judges each part PR's code before QA (D-060). It runs read-only in a scratch checkout of the PR head, holds one `max_concurrent` slot, and uses the part's size budget and reviewer turn cap. Code: `packages/daemon/src/coordinator/review.ts` (the review run) and `packages/daemon/src/coordinator/review-round.ts` (dispatch, settle and retry).
 
 A review starts when a shipped part is In Review and `reviewerHeads` in `loop.json` has no verdict for the current PR head. Only an admitted parent's parts get a review, and a parent in Needs input keeps its slot with no new review (D-050, D-057). A head equal to an approved or sent-back sha gets no new review. A part this daemon never shipped in its state, or one of a parent it never split, still gets its review when a QA round is waiting on it: the wait starts the review, holds the QA sub-issue Ready and logs the same wait line (MET-226).
 
