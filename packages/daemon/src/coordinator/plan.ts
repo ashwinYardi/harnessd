@@ -84,7 +84,7 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   docs_only_part: "keep a docs-only ticket as one part",
   done_when_range: "use Done-when numbers from the parent list",
   uncovered_item: "cover every parent Done-when item in a part",
-  qa_mode: "set qa to agent, or give the part a Verify command",
+  qa_mode: "set qa to agent",
 };
 
 /** Paths of the frontend area: the UI app (MET-161). */

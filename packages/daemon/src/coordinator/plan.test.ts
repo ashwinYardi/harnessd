@@ -13,6 +13,7 @@ import {
   checkPlan,
   MAX_PART_FILES,
   MAX_PLAN_PARTS,
+  PLAN_RULE_FIXES,
   type PlanPart,
   parsePlanReply,
   planIssue,
@@ -343,6 +344,26 @@ test("checkPlan rejects qa tests on a frontend part or a part with no Verify com
   if (agent.ok) {
     const errors = text(checkPlan(agent.parts, issue()));
     assert.doesNotMatch(errors, /\.qa:/);
+  }
+});
+
+test("the qa_mode fix says to set qa to agent, even with a Verify command (MET-253, R1)", () => {
+  const frontend = parsePlanReply(
+    reply([
+      brief({
+        role: "frontend",
+        qa: "tests",
+        files: ["packages/ui/app/src/x.tsx"],
+        verify: [{ run: "pnpm test", expect: "passes" }],
+      }),
+    ]),
+  );
+  assert.equal(frontend.ok, true);
+  if (frontend.ok) {
+    const qa = checkPlan(frontend.parts, issue()).filter((error) => error.rule === "qa_mode");
+    assert.equal(qa.length, 1, text(qa));
+    assert.match(PLAN_RULE_FIXES.qa_mode, /set qa to agent/);
+    assert.doesNotMatch(PLAN_RULE_FIXES.qa_mode, /Verify command/);
   }
 });
 

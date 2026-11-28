@@ -405,7 +405,9 @@ function planRejectionComment(
   lines.push("", "The errors:", "", ...errors.map((error) => `- ${oneLine(error)}`));
   if (normalized !== undefined) {
     lines.push("", "**Normalized Done when the grill proposed:**");
-    for (const item of normalized.items ?? []) lines.push(`- [ ] ${item}`);
+    for (const item of normalized.items ?? []) {
+      lines.push(`- [ ] ${oneLine(item) || "(blank)"}`);
+    }
     lines.push(
       normalized.status === "saved"
         ? "Saved as a reversible ticket clarification (D-011, D-063); the plan read this list."
@@ -551,6 +553,8 @@ export interface NormalizedDoneWhenDecision {
   items?: string[];
   /** Why the loop ignores the proposed list and plans from the filed one. */
   ignored?: string;
+  /** The rejected proposal, kept so the escalation comment can show it (MET-253). */
+  proposed?: string[];
 }
 
 /**
@@ -564,17 +568,22 @@ export function checkNormalizedDoneWhen(
   escalated: boolean,
 ): NormalizedDoneWhenDecision {
   if (proposed === undefined) return {};
-  if (filed.length === 0) return { ignored: "no parsed Done when items" };
-  if (escalated) return { ignored: "the grill escalated" };
+  if (filed.length === 0) {
+    return { ignored: "no parsed Done when items", proposed: [...proposed] };
+  }
+  if (escalated) return { ignored: "the grill escalated", proposed: [...proposed] };
   if (proposed.length === 0 || proposed.length > MAX_NORMALIZED_DONE_WHEN) {
     return {
       ignored: `expected 1 to ${MAX_NORMALIZED_DONE_WHEN} items, got ${proposed.length}`,
+      proposed: [...proposed],
     };
   }
-  if (proposed.some((item) => item.trim() === "")) return { ignored: "a blank item" };
+  if (proposed.some((item) => item.trim() === "")) {
+    return { ignored: "a blank item", proposed: [...proposed] };
+  }
   const items = proposed.map((item) => item.trim());
   if (items.length === filed.length && items.every((item, i) => item === filed[i])) {
-    return { ignored: "it matches the filed list" };
+    return { ignored: "it matches the filed list", proposed: [...proposed] };
   }
   return { items };
 }
@@ -3044,7 +3053,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         return;
       }
       if (grill.normalizedDoneWhenError !== undefined) {
-        normalizedProposal = { status: "ignored", why: grill.normalizedDoneWhenError };
+        normalizedProposal = {
+          status: "ignored",
+          why: grill.normalizedDoneWhenError,
+          ...(grill.normalizedDoneWhenProposal === undefined
+            ? {}
+            : { items: [...grill.normalizedDoneWhenProposal] }),
+        };
         log(`${issue.key}: normalized Done when ignored (${grill.normalizedDoneWhenError})`);
       }
       if (grill.outcome === "needs_input") {
@@ -3069,12 +3084,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         false,
       );
       if (normalized.ignored !== undefined) {
+        const proposed = normalized.proposed ?? grill.normalizedDoneWhen;
         normalizedProposal = {
           status: "ignored",
           why: normalized.ignored,
-          ...(grill.normalizedDoneWhen === undefined
-            ? {}
-            : { items: [...grill.normalizedDoneWhen] }),
+          ...(proposed === undefined ? {} : { items: [...proposed] }),
         };
         log(`${issue.key}: normalized Done when ignored (${normalized.ignored})`);
       } else if (normalized.items !== undefined) {

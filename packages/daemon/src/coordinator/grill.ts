@@ -64,6 +64,8 @@ export type ParsedGrillReply =
       /** Present when the ticket's Done-when list cannot pass the plan check. */
       normalizedDoneWhen?: string[];
       normalizedDoneWhenError?: string;
+      /** The rejected proposal, kept so the escalation comment can show it (MET-253). */
+      normalizedDoneWhenProposal?: string[];
     }
   | { ok: false; error: string };
 
@@ -203,11 +205,21 @@ export function parseGrillReply(text: string): ParsedGrillReply {
     const normalized = parseNormalizedDoneWhen(value.normalizedDoneWhen);
     if (typeof normalized === "string") {
       parsed.normalizedDoneWhenError = normalized;
+      if (Array.isArray(value.normalizedDoneWhen)) {
+        parsed.normalizedDoneWhenProposal = displayableProposal(value.normalizedDoneWhen);
+      }
     } else {
       parsed.normalizedDoneWhen = normalized;
     }
   }
   return parsed;
+}
+
+/** The rejected proposal as displayable entries, so a comment can show what was proposed. */
+function displayableProposal(value: readonly unknown[]): string[] {
+  return value.map((item) =>
+    typeof item === "string" ? item : (JSON.stringify(item) ?? String(item)),
+  );
 }
 
 function parseNormalizedDoneWhen(value: unknown): string[] | string {
@@ -548,6 +560,9 @@ export async function grillIssue(issue: Issue, deps: GrillDeps): Promise<GrillRe
     ...(parsed.normalizedDoneWhenError === undefined
       ? {}
       : { normalizedDoneWhenError: parsed.normalizedDoneWhenError }),
+    ...(parsed.normalizedDoneWhenProposal === undefined
+      ? {}
+      : { normalizedDoneWhenProposal: parsed.normalizedDoneWhenProposal }),
     ...usage(),
   };
 }
