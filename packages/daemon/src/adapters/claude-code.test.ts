@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -62,12 +63,21 @@ function isAlive(pid: number): boolean {
   } catch {
     return false;
   }
-  // An unreaped zombie still answers signal 0; on Linux /proc tells them apart.
-  // The entry can vanish between checks once the process is reaped, which means dead.
-  const stat = `/proc/${pid}/stat`;
-  if (!existsSync("/proc/self/stat")) return true;
+  // An unreaped zombie still answers signal 0. /proc tells them apart on Linux; on macOS,
+  // where /proc is absent, `ps` does. A killed run reads as dead once it stops running.
+  if (existsSync("/proc/self/stat")) {
+    // The entry can vanish between checks once the process is reaped, which means dead.
+    try {
+      return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+    } catch {
+      return false;
+    }
+  }
   try {
-    return !/^\d+ \(.*\) Z/.test(readFileSync(stat, "utf8"));
+    const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], {
+      encoding: "utf8",
+    }).trim();
+    return state !== "" && !state.startsWith("Z");
   } catch {
     return false;
   }
