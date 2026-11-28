@@ -2002,12 +2002,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /**
-   * Moves an issue back to Ready with the intent saved first (MET-267, D-058). A failed move
-   * keeps the entry, so the retry step finishes it on a later tick; a successful move clears it.
-   * The finishing run owns the intent while the move is in flight, and a failed save keeps it
-   * in memory for the retry, which saves again before it writes Ready.
+   * Moves an issue back to Ready with its intent saved first (MET-267, D-058). On success the
+   * intent stays until the caller removes the run and this intent in one save, so a crash can
+   * never persist one without the other. A failed move keeps the intent for the tick retry; a
+   * failed save keeps it in memory for the retry, which saves again before it writes Ready.
+   * The caller holds `writingReady` for the issue across the move and that save.
    */
-  async function durableReady(
+  async function moveToReadyDurably(
     s: LoopState,
     id: string,
     key: string,
@@ -2015,30 +2016,24 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   ): Promise<boolean> {
     s.pendingRequeue ??= {};
     s.pendingRequeue[id] = { key, at: clock.now().toISOString() };
-    writingReady.add(id);
     try {
-      try {
-        await saveRequired();
-        unsavedReady.delete(id);
-      } catch (error) {
-        // The intent is not durable: keep it in memory but block every Ready write until a
-        // save succeeds, so the retry upholds save-before-write (MET-267).
-        unsavedReady.add(id);
-        log(`could not save the re-queue of ${key}: ${message(error)}`);
-        return false;
-      }
-      const moved = await safely(what, () => linear.moveTo(id, "Ready"));
-      if (!moved) return false;
-      // A tick may have dropped the last entry; never assume the map is still there.
-      if (s.pendingRequeue !== undefined) {
-        delete s.pendingRequeue[id];
-        if (Object.keys(s.pendingRequeue).length === 0) delete s.pendingRequeue;
-      }
-      await save();
-      return true;
-    } finally {
-      writingReady.delete(id);
+      await saveRequired();
+      unsavedReady.delete(id);
+    } catch (error) {
+      // The intent is not durable: keep it in memory but block every Ready write until a
+      // save succeeds, so the retry upholds save-before-write (MET-267).
+      unsavedReady.add(id);
+      log(`could not save the re-queue of ${key}: ${message(error)}`);
+      return false;
     }
+    return await safely(what, () => linear.moveTo(id, "Ready"));
+  }
+
+  /** Clears an issue's re-queue intent; the caller saves it with the run's removal (MET-267). */
+  function clearRequeue(s: LoopState, id: string): void {
+    if (s.pendingRequeue === undefined) return;
+    delete s.pendingRequeue[id];
+    if (Object.keys(s.pendingRequeue).length === 0) delete s.pendingRequeue;
   }
 
   /** Keep the run in flight until Linear confirms that it is Ready. */
@@ -2065,6 +2060,24 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // the ship step (MET-113, MET-109). The entry is dropped once, at the end.
     const id = entry.issueId;
     let drop = true;
+    /**
+     * Moves the issue back to Ready, then removes the run and clears or keeps its intent in
+     * one save. The issue stays marked as owned until that save, so the tick retry leaves
+     * the intent alone (MET-267).
+     */
+    async function requeueEntry(): Promise<boolean> {
+      writingReady.add(id);
+      try {
+        const moved = await moveToReadyDurably(s, id, entry.issueKey, `re-queue ${entry.issueKey}`);
+        s.inFlight = s.inFlight.filter((e) => e !== entry);
+        if (moved) clearRequeue(s, id);
+        drop = false;
+        await save();
+        return moved;
+      } finally {
+        writingReady.delete(id);
+      }
+    }
     try {
       // The switch reads the adapter result, not the shipped outcome (D-048): a ship failure
       // stays a task failure on the same harness, so an existing switch record stays.
@@ -2150,7 +2163,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // with the full brief. No attempt is counted (MET-156).
         if (s.sessions !== undefined) delete s.sessions[id];
         const why = outcome.error ? oneLine(outcome.error) : "no turns";
-        await durableReady(s, id, entry.issueKey, `re-queue ${entry.issueKey}`);
+        await requeueEntry();
         log(`${entry.issueKey}: resume failed (${why}), cold next`);
       } else if (outcome.status === "ok") {
         delete s.attempts[id];
@@ -2161,7 +2174,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${entry.issueKey}: done, In Review`);
       } else if (outcome.status === "cancelled" || outcome.status === "limited") {
         // A usage limit is no task failure: no attempt counted, no comment. noteRun held the harness (MET-70).
-        await durableReady(s, id, entry.issueKey, `re-queue ${entry.issueKey}`);
+        await requeueEntry();
         if (!deferred) log(`${entry.issueKey}: ${outcome.status}, re-queued`);
       } else {
         const failures = (s.attempts[id] ?? 0) + 1;
@@ -2183,7 +2196,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               `**harnessd**: the ${entry.agent} run failed (${why}). Back to Ready for one retry (D-014).`,
             ),
           );
-          await durableReady(s, id, entry.issueKey, `re-queue ${entry.issueKey}`);
+          await requeueEntry();
           log(`${entry.issueKey}: failed (${why}), retrying once`);
         }
       }
@@ -2548,9 +2561,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       s.inFlight = s.inFlight.filter((e) => e !== entry);
       if (result.limited === true) {
         // The QA agent's harness hit a usage limit: no review, no QA failure (MET-70).
-        await durableReady(s, issue.id, issue.key, `re-queue ${issue.key}`);
-        log(`${issue.key}: QA limited, re-queued`);
-        await save();
+        writingReady.add(issue.id);
+        try {
+          const moved = await moveToReadyDurably(s, issue.id, issue.key, `re-queue ${issue.key}`);
+          // The run was already dropped above, so this one save clears both records.
+          if (moved) clearRequeue(s, issue.id);
+          log(`${issue.key}: QA limited, re-queued`);
+          await save();
+        } finally {
+          writingReady.delete(issue.id);
+        }
         return;
       }
       // The head QA judged, per part: the same head is not reviewed twice (D-040).

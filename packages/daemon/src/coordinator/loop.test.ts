@@ -8927,6 +8927,41 @@ test("a failed re-queue move is retried on a later tick and the part goes back t
   );
 });
 
+test("a successful re-queue saves the run's removal and its intent in one state (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const inner = memoryStore();
+  const snapshots: LoopState[] = [];
+  const store: LoopStore = {
+    load: () => inner.load(),
+    async save(next) {
+      snapshots.push(structuredClone(next));
+      return inner.save(next);
+    },
+  };
+  const t = setup({ linear, store });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  await t.loop.idle();
+
+  assert.equal(part.state, "Ready");
+  assert.deepEqual(inner.state.inFlight, [], "the run entry is gone");
+  assert.equal(inner.state.pendingRequeue, undefined, "the intent is gone");
+
+  // A save that keeps the run after clearing its intent would let startup re-queue take the
+  // unconditional Ready path and overwrite a human move made before a restart.
+  let intentSeen = false;
+  for (const saved of snapshots) {
+    const hasIntent = saved.pendingRequeue?.[part.id] !== undefined;
+    if (hasIntent) intentSeen = true;
+    const hasRun = saved.inFlight.some((e) => e.issueId === part.id);
+    if (intentSeen && !hasIntent && hasRun) {
+      assert.fail("a save kept the run after clearing its re-queue intent");
+    }
+  }
+});
+
 test("a split part left In Progress with no run goes back to Ready on a normal tick (MET-267)", async () => {
   const linear = new FakeLinear();
   const { part, state } = orphanFixture(linear, { part: "In Review", qa: "In Review" });
