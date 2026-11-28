@@ -13,10 +13,16 @@ import {
   checkPlan,
   MAX_PART_FILES,
   MAX_PLAN_PARTS,
+  PLAN_RULE_FIXES,
   type PlanPart,
   parsePlanReply,
   planIssue,
 } from "./plan.ts";
+
+/** The error text of a plan check, for assertions that predate the rule ids (MET-253). */
+function text(errors: readonly { text: string }[]): string {
+  return errors.map((error) => error.text).join("\n");
+}
 
 function issue(fields: Partial<Issue> = {}): Issue {
   return {
@@ -296,7 +302,20 @@ test("checkPlan rejects an empty or blank brief field", () => {
     [{ outOfScope: "" }, /parts\[0\]\.outOfScope: expected what the part leaves out/],
   ];
   for (const [fields, error] of cases) {
-    assert.match(checkPlan([part(fields)], issue()).join("\n"), error);
+    assert.match(text(checkPlan([part(fields)], issue())), error);
+  }
+});
+
+test("the empty_field fix names the Done-when number a part must carry (MET-253, R2)", () => {
+  const parsed = parsePlanReply(reply([brief({ doneWhen: [] })]));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    const errors = checkPlan(parsed.parts, issue());
+    assert.ok(
+      errors.some((error) => error.rule === "empty_field" && /Done-when number/.test(error.text)),
+      text(errors),
+    );
+    assert.match(PLAN_RULE_FIXES.empty_field, /Done-when number/);
   }
 });
 
@@ -307,7 +326,7 @@ test("checkPlan rejects qa tests on a frontend part or a part with no Verify com
   assert.equal(frontend.ok, true);
   if (frontend.ok) {
     assert.match(
-      checkPlan(frontend.parts, issue()).join("\n"),
+      text(checkPlan(frontend.parts, issue())),
       /parts\[0\]\.qa: a frontend part needs agent QA/,
     );
   }
@@ -317,7 +336,7 @@ test("checkPlan rejects qa tests on a frontend part or a part with no Verify com
     assert.equal(noVerify.ok, true);
     if (noVerify.ok) {
       assert.match(
-        checkPlan(noVerify.parts, issue()).join("\n"),
+        text(checkPlan(noVerify.parts, issue())),
         /parts\[0\]\.qa: a part with no Verify command needs agent QA/,
       );
     }
@@ -336,8 +355,28 @@ test("checkPlan rejects qa tests on a frontend part or a part with no Verify com
   );
   assert.equal(agent.ok, true);
   if (agent.ok) {
-    const errors = checkPlan(agent.parts, issue()).join("\n");
+    const errors = text(checkPlan(agent.parts, issue()));
     assert.doesNotMatch(errors, /\.qa:/);
+  }
+});
+
+test("the qa_mode fix says to set qa to agent, even with a Verify command (MET-253, R1)", () => {
+  const frontend = parsePlanReply(
+    reply([
+      brief({
+        role: "frontend",
+        qa: "tests",
+        files: ["packages/ui/app/src/x.tsx"],
+        verify: [{ run: "pnpm test", expect: "passes" }],
+      }),
+    ]),
+  );
+  assert.equal(frontend.ok, true);
+  if (frontend.ok) {
+    const qa = checkPlan(frontend.parts, issue()).filter((error) => error.rule === "qa_mode");
+    assert.equal(qa.length, 1, text(qa));
+    assert.match(PLAN_RULE_FIXES.qa_mode, /set qa to agent/);
+    assert.doesNotMatch(PLAN_RULE_FIXES.qa_mode, /Verify command/);
   }
 });
 
@@ -354,17 +393,14 @@ test("checkPlan caps a part at 3 Done-when items and 8 files", () => {
   assert.equal(parsed.ok, true);
   if (parsed.ok) {
     const errors = checkPlan(parsed.parts, many);
-    assert.match(errors.join("\n"), /doneWhen: expected at most 3 items, got 4/);
-    assert.equal(errors.filter((e) => /in no part/.test(e)).length, 0);
+    assert.match(text(errors), /doneWhen: expected at most 3 items, got 4/);
+    assert.equal(errors.filter((e) => /in no part/.test(e.text)).length, 0);
   }
   const files = Array.from({ length: MAX_PART_FILES + 1 }, (_, i) => `src/f${i}.ts`);
   const eight = parsePlanReply(reply([brief({ files })]));
   assert.equal(eight.ok, true);
   if (eight.ok) {
-    assert.match(
-      checkPlan(eight.parts, issue()).join("\n"),
-      /files: expected at most 8 files, got 9/,
-    );
+    assert.match(text(checkPlan(eight.parts, issue())), /files: expected at most 8 files, got 9/);
   }
   const ok = parsePlanReply(reply([brief({ files: files.slice(0, MAX_PART_FILES) })]));
   if (ok.ok) assert.ok(MAX_PART_FILES === 8 && ok.parts[0]?.files.length === 8);
@@ -403,10 +439,12 @@ test("checkPlan rejects a part that lists a file in the wrong area (MET-161)", (
     outOfScope: "Other parts.",
     ...fields,
   });
-  const backend = checkPlan(
-    [part({ files: ["packages/daemon/src/a.ts", "packages/ui/app/src/x.tsx"] })],
-    issue(),
-  ).join("\n");
+  const backend = text(
+    checkPlan(
+      [part({ files: ["packages/daemon/src/a.ts", "packages/ui/app/src/x.tsx"] })],
+      issue(),
+    ),
+  );
   assert.match(
     backend,
     /parts\[0\]\.files\[1\]: a backend part lists the frontend file "packages\/ui\/app\/src\/x\.tsx"/,
@@ -421,8 +459,10 @@ test("checkPlan rejects a part that lists a file in the wrong area (MET-161)", (
       issue(),
     );
     assert.ok(
-      errors.some((error) => error.includes(`a frontend part lists the backend file "${file}"`)),
-      `${file}: ${errors.join("\n")}`,
+      errors.some((error) =>
+        error.text.includes(`a frontend part lists the backend file "${file}"`),
+      ),
+      `${file}: ${text(errors)}`,
     );
   }
   // Docs, DESIGN.md and the daemon-side UI serving sit in either area.
@@ -463,7 +503,7 @@ test("checkPlan rejects a frontend part that comes before a backend part (MET-16
   const reversed = parsePlanReply(reply([frontend, backend]));
   assert.equal(reversed.ok, true);
   if (reversed.ok) {
-    const errors = checkPlan(reversed.parts, issue()).join("\n");
+    const errors = text(checkPlan(reversed.parts, issue()));
     assert.match(errors, /parts\[1\]: a backend part comes after the frontend part at parts\[0\]/);
     assert.match(errors, /plan the backend part first/);
   }
@@ -479,9 +519,12 @@ test("checkPlan rejects a docs-only part in a multi-part plan (MET-161)", () => 
   assert.equal(two.ok, true);
   if (two.ok) {
     const errors = checkPlan(two.parts, issue());
-    assert.equal(errors.length, 1, errors.join("\n"));
-    assert.match(errors[0] ?? "", /parts\[0\]\.files: a part in a multi-part plan needs code/);
-    assert.match(errors[0] ?? "", /docs go in the part whose code they describe/);
+    assert.equal(errors.length, 1, text(errors));
+    assert.match(
+      errors[0]?.text ?? "",
+      /parts\[0\]\.files: a part in a multi-part plan needs code/,
+    );
+    assert.match(errors[0]?.text ?? "", /docs go in the part whose code they describe/);
   }
   // A one-part docs-only ticket is still a valid plan.
   const one = parsePlanReply(reply([brief({ files: ["docs/LOOP.md", "DESIGN.md"] })]));
@@ -494,7 +537,7 @@ test("checkPlan rejects a Done-when number outside the parent list", () => {
   assert.equal(parsed.ok, true);
   if (parsed.ok) {
     assert.match(
-      checkPlan(parsed.parts, issue()).join("\n"),
+      text(checkPlan(parsed.parts, issue())),
       /parts\[0\]\.doneWhen\[0\]: expected a number from 1 to 1, got 2/,
     );
   }
@@ -511,8 +554,8 @@ test("checkPlan rejects a plan that leaves a parent Done-when item in no part", 
   assert.equal(parsed.ok, true);
   if (parsed.ok) {
     const errors = checkPlan(parsed.parts, two);
-    assert.equal(errors.length, 1, errors.join("\n"));
-    assert.match(errors[0] ?? "", /Done when item 2 is in no part: "Board shows avatars"/);
+    assert.equal(errors.length, 1, text(errors));
+    assert.match(errors[0]?.text ?? "", /Done when item 2 is in no part: "Board shows avatars"/);
   }
   // Two parts that name the same item cover everything: one item may sit in two parts.
   const both = parsePlanReply(
@@ -531,7 +574,7 @@ test("checkPlan skips coverage when the parent has no parsed Done-when items", (
   if (parsed.ok) {
     assert.deepEqual(checkPlan(parsed.parts, issue({ doneWhen: [] })), []);
     assert.match(
-      checkPlan(parsed.parts, issue()).join("\n"),
+      text(checkPlan(parsed.parts, issue())),
       /doneWhen: expected at least one Done-when number/,
     );
   }
@@ -542,8 +585,80 @@ test("checkPlan returns every error, not only the first", () => {
   assert.equal(parsed.ok, true);
   if (parsed.ok) {
     const errors = checkPlan(parsed.parts, issue());
-    assert.equal(errors.length, 3, errors.join("\n"));
+    assert.equal(errors.length, 3, text(errors));
   }
+});
+
+test("checkPlan gives every error a plan rule id (MET-253)", () => {
+  const parts = (raw: unknown[]): PlanPart[] => {
+    const parsed = parsePlanReply(reply(raw));
+    assert.equal(parsed.ok, true);
+    return parsed.ok ? parsed.parts : [];
+  };
+  const rules = (errors: readonly { rule: string }[]) => errors.map((error) => error.rule);
+  const four = issue({
+    doneWhen: [
+      { text: "One", checked: false },
+      { text: "Two", checked: false },
+      { text: "Three", checked: false },
+      { text: "Four", checked: false },
+    ],
+  });
+  const two = issue({
+    doneWhen: [
+      { text: "One", checked: false },
+      { text: "Two", checked: false },
+    ],
+  });
+  const nine = Array.from({ length: MAX_PART_FILES + 1 }, (_, i) => `src/f${i}.ts`);
+  const front = "packages/ui/app/src/x.tsx";
+  const base: PlanPart = {
+    role: "backend",
+    title: "backend work",
+    size: "S",
+    goal: "Do the work.",
+    doneWhen: [1],
+    files: ["src/a.ts"],
+    steps: ["Do it."],
+    verify: [{ run: "pnpm test", expect: "passes" }],
+    outOfScope: "The rest.",
+    qa: "agent",
+  };
+
+  const cases: Array<[string, PlanPart[], Issue, string]> = [
+    ["empty field", [{ ...base, goal: " " }], issue(), "empty_field"],
+    ["too many Done-when items", parts([brief({ doneWhen: [1, 2, 3, 4] })]), four, "max_done_when"],
+    ["too many files", parts([brief({ files: nine })]), issue(), "max_files"],
+    ["wrong area", parts([brief({ files: [front] })]), issue(), "wrong_area"],
+    [
+      "part order",
+      parts([brief({ role: "frontend", files: [front] }), brief({ role: "backend" })]),
+      issue(),
+      "part_order",
+    ],
+    [
+      "docs-only part",
+      parts([brief({ files: ["docs/LOOP.md"] }), brief({ files: ["packages/daemon/src/a.ts"] })]),
+      issue(),
+      "docs_only_part",
+    ],
+    ["Done-when range", parts([brief({ doneWhen: [2] })]), issue(), "done_when_range"],
+    ["uncovered item", parts([brief({ doneWhen: [1] })]), two, "uncovered_item"],
+    [
+      "qa mode",
+      parts([brief({ role: "frontend", qa: "tests", files: [front] })]),
+      issue(),
+      "qa_mode",
+    ],
+  ];
+  for (const [name, plan, parent, rule] of cases) {
+    const errors = checkPlan(plan, parent);
+    assert.ok(rules(errors).includes(rule), `${name}: ${text(errors)}`);
+  }
+
+  const prose = parsePlanReply("I think two parts.");
+  assert.equal(prose.ok, false);
+  if (!prose.ok) assert.equal(prose.rule, "shape");
 });
 
 test("parsePlanReply keeps the decisions and drops an id with no record (D-044)", () => {

@@ -66,7 +66,16 @@ import {
 } from "./limits.ts";
 import { advanceMerges, pendingMerge } from "./merge.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
-import { MAX_PART_DONE_WHEN, MAX_PLAN_PARTS, planIssue, type SplitPlan } from "./plan.ts";
+import {
+  MAX_PART_DONE_WHEN,
+  MAX_PLAN_PARTS,
+  PLAN_RULE_DECISIONS,
+  PLAN_RULE_FIXES,
+  type PlanCheckError,
+  type PlanRule,
+  planIssue,
+  type SplitPlan,
+} from "./plan.ts";
 import { type AgentMemory, type GrillContext, loadGrillContext } from "./prompt.ts";
 import {
   type CommandRunner,
@@ -346,6 +355,69 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+/** What the grill proposed for the Done-when list, for a plan rejection (MET-253). */
+interface NormalizedProposal {
+  status: "saved" | "ignored";
+  items?: string[];
+  why?: string;
+}
+
+/** One failing plan rule, its decision and the coordinator's fixed fix. */
+function planRuleLine(rule: PlanRule): string {
+  return `- \`${rule}\` (${PLAN_RULE_DECISIONS[rule]}): ${PLAN_RULE_FIXES[rule]}`;
+}
+
+/** Each failing rule once, in the order its first error appeared. */
+function uniquePlanRules(checks: readonly PlanCheckError[]): PlanRule[] {
+  const seen = new Set<PlanRule>();
+  for (const check of checks) seen.add(check.rule);
+  return [...seen];
+}
+
+/** The one-line notice detail: the first failing rule, its decision and fix (MET-253). */
+function planRejectionDetail(checks: readonly PlanCheckError[], errors: readonly string[]): string {
+  const first = checks[0];
+  if (first !== undefined) {
+    return `${first.rule} (${PLAN_RULE_DECISIONS[first.rule]}): ${PLAN_RULE_FIXES[first.rule]}`;
+  }
+  return oneLine(errors[0] ?? "the plan was rejected twice");
+}
+
+/**
+ * The Needs-input comment of a twice-rejected plan: each failing rule once with its decision
+ * and fix, the errors, and what happened to a normalized Done-when list (MET-253).
+ */
+function planRejectionComment(
+  issue: Issue,
+  errors: readonly string[],
+  checks: readonly PlanCheckError[],
+  normalized: NormalizedProposal | undefined,
+): string {
+  const lines = [
+    `**Coordinator split**: needs input. The plan for ${issue.key} was rejected twice, ` +
+      "so no sub-issues were created.",
+  ];
+  const rules = uniquePlanRules(checks);
+  if (rules.length > 0) {
+    lines.push("", "Each failing plan rule, its decision and the fix:", "");
+    for (const rule of rules) lines.push(planRuleLine(rule));
+  }
+  lines.push("", "The errors:", "", ...errors.map((error) => `- ${oneLine(error)}`));
+  if (normalized !== undefined) {
+    lines.push("", "**Normalized Done when the grill proposed:**");
+    for (const item of normalized.items ?? []) {
+      lines.push(`- [ ] ${oneLine(item) || "(blank)"}`);
+    }
+    lines.push(
+      normalized.status === "saved"
+        ? "Saved as a reversible ticket clarification (D-011, D-063); the plan read this list."
+        : `Ignored (${normalized.why ?? "not usable"}); the plan read the filed list.`,
+    );
+  }
+  lines.push("", "Split it by hand, or move it back to Ready to plan again.");
+  return `${lines.join("\n")}\n`;
+}
+
 /** Why a send-back cannot resume the part's session; undefined when it can (MET-156). */
 function resumeColdReason(
   stored: PartSession | undefined,
@@ -481,6 +553,8 @@ export interface NormalizedDoneWhenDecision {
   items?: string[];
   /** Why the loop ignores the proposed list and plans from the filed one. */
   ignored?: string;
+  /** The rejected proposal, kept so the escalation comment can show it (MET-253). */
+  proposed?: string[];
 }
 
 /**
@@ -494,17 +568,22 @@ export function checkNormalizedDoneWhen(
   escalated: boolean,
 ): NormalizedDoneWhenDecision {
   if (proposed === undefined) return {};
-  if (filed.length === 0) return { ignored: "no parsed Done when items" };
-  if (escalated) return { ignored: "the grill escalated" };
+  if (filed.length === 0) {
+    return { ignored: "no parsed Done when items", proposed: [...proposed] };
+  }
+  if (escalated) return { ignored: "the grill escalated", proposed: [...proposed] };
   if (proposed.length === 0 || proposed.length > MAX_NORMALIZED_DONE_WHEN) {
     return {
       ignored: `expected 1 to ${MAX_NORMALIZED_DONE_WHEN} items, got ${proposed.length}`,
+      proposed: [...proposed],
     };
   }
-  if (proposed.some((item) => item.trim() === "")) return { ignored: "a blank item" };
+  if (proposed.some((item) => item.trim() === "")) {
+    return { ignored: "a blank item", proposed: [...proposed] };
+  }
   const items = proposed.map((item) => item.trim());
   if (items.length === filed.length && items.every((item, i) => item === filed[i])) {
-    return { ignored: "it matches the filed list" };
+    return { ignored: "it matches the filed list", proposed: [...proposed] };
   }
   return { items };
 }
@@ -2935,6 +3014,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     let plan: SplitPlan = { parts: [], source: "model" };
     /** The grill's calls, rendered into each new part body (D-044). */
     let grillCalls: Call[] = [];
+    /** What happened to the grill's proposed Done-when list, for a plan rejection (MET-253). */
+    let normalizedProposal: NormalizedProposal | undefined;
     // splitReady's grill flag, not the presence of marked children, decides the path. A parent
     // with a split record finishes its interrupted split without grilling again (MET-154).
     if (shouldGrill) {
@@ -2972,6 +3053,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         return;
       }
       if (grill.normalizedDoneWhenError !== undefined) {
+        normalizedProposal = {
+          status: "ignored",
+          why: grill.normalizedDoneWhenError,
+          ...(grill.normalizedDoneWhenProposal === undefined
+            ? {}
+            : { items: [...grill.normalizedDoneWhenProposal] }),
+        };
         log(`${issue.key}: normalized Done when ignored (${grill.normalizedDoneWhenError})`);
       }
       if (grill.outcome === "needs_input") {
@@ -2996,6 +3084,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         false,
       );
       if (normalized.ignored !== undefined) {
+        const proposed = normalized.proposed ?? grill.normalizedDoneWhen;
+        normalizedProposal = {
+          status: "ignored",
+          why: normalized.ignored,
+          ...(proposed === undefined ? {} : { items: [...proposed] }),
+        };
         log(`${issue.key}: normalized Done when ignored (${normalized.ignored})`);
       } else if (normalized.items !== undefined) {
         // The comment first, then the description, then plan from the re-parsed issue (D-063).
@@ -3028,6 +3122,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             replaceDoneWhen(current.description, normalized.items),
           );
           issue = await linear.getIssue(issue.id);
+          normalizedProposal = { status: "saved", items: [...normalized.items] };
         } catch (error) {
           log(
             `${issue.key}: normalized Done when not saved, the issue stays Ready: ${(error as Error).message}`,
@@ -3075,15 +3170,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       if (plan.source === "bad") {
         // Two unusable plans: one comment, one notice, no sub-issue, Needs input (MET-160).
+        // Each failing rule is named once with its decision and fix (MET-253).
         const errors = plan.errors ?? [plan.error ?? "unknown"];
+        const checks = plan.checks ?? [];
         await escalate(
           issue,
           "split",
-          "the plan was rejected twice",
-          `**Coordinator split**: needs input. The plan for ${issue.key} was rejected twice, ` +
-            `so no sub-issues were created. The errors:\n` +
-            errors.map((error) => `- ${oneLine(error)}`).join("\n") +
-            `\n\nSplit it by hand, or move it back to Ready to plan again.`,
+          planRejectionDetail(checks, errors),
+          planRejectionComment(issue, errors, checks, normalizedProposal),
         );
         report.escalated.push(issue.key);
         return;

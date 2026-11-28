@@ -76,6 +76,8 @@ export interface GrillResult {
   normalizedDoneWhen?: string[];
   /** Why the optional normalization was discarded while accepting the grill reply. */
   normalizedDoneWhenError?: string;
+  /** The rejected proposal, kept so the escalation comment can show it (MET-253). */
+  normalizedDoneWhenProposal?: string[];
   /** Short reason when the outcome is `error` or `limited`. */
   error?: string;
   /**
