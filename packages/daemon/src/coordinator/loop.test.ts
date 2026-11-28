@@ -656,15 +656,24 @@ function settle(): Promise<void> {
 
 /**
  * Waits until the fake adapter has started `count` runs. Under load, one `settle()` can be
- * too early; finishing a run that does not exist yet would leave `loop.idle()` pending.
+ * too early; finishing a run that does not exist yet would leave `loop.idle()` pending. A
+ * review starts after real git calls, so the wait uses a wall-clock deadline rather than a
+ * fixed number of event-loop turns (MET-252 QA).
  */
-async function nextRun(adapter: ReturnType<typeof fakeAdapter>, count = 1): Promise<PendingRun> {
-  for (let i = 0; i < 1000; i++) {
+async function nextRun(
+  adapter: ReturnType<typeof fakeAdapter>,
+  count = 1,
+  timeoutMs = 10_000,
+): Promise<PendingRun> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
     const run = adapter.pending[count - 1];
     if (run !== undefined) return run;
-    await settle();
+    if (Date.now() >= deadline) {
+      throw new Error(`the adapter did not start run ${count}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  throw new Error(`the adapter did not start run ${count}`);
 }
 
 function roleOf(issue: FakeIssue): string | undefined {
@@ -7131,6 +7140,28 @@ test("a head that moved after QA approved is never merged: the delta review then
   assert.deepEqual(t.gh.merges, [
     { number: 7, method: "squash", matchHeadCommit: "sha7-pushed-later" },
   ]);
+});
+
+test("the delta review starts after a slow checkout (MET-252 QA)", async () => {
+  const t = setup();
+  const { backend } = await approved(t, true);
+  const checkout = t.wt.worktrees.checkout.bind(t.wt.worktrees);
+  t.wt.worktrees.checkout = async (input) => {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return checkout(input);
+  };
+  t.gh.statuses[7] = { headRefOid: "sha7-pushed-later" };
+  const pr = t.gh.prs[backend.key];
+  assert.ok(pr);
+  pr.headRefOid = "sha7-pushed-later";
+
+  const report = await t.loop.tick();
+  assert.deepEqual(report.dispatched, [backend.key]);
+
+  const review = await nextRun(t.adapter, 2);
+  assert.equal(review.task.role, "reviewer", "the delta review run starts after the slow checkout");
+  review.finish("ok", undefined, JSON.stringify({ decision: "approve", findings: [] }));
+  await t.loop.idle();
 });
 
 test("a refused merge waits for a human; the merge method and label come from [merge]", async () => {
