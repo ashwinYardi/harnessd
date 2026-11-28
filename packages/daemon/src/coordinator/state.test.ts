@@ -293,6 +293,36 @@ test("pendingQa keeps a stale verdict across a reload and drops a non-boolean st
   assert.equal((await store.load()).pendingQa?.["qa-1"]?.reviews[0]?.stale, true);
 });
 
+test("pendingRequeue is optional, survives a reload, and drops a malformed entry (MET-267)", async () => {
+  assert.equal(parseLoopState('{"inFlight":[]}').pendingRequeue, undefined, "old files still load");
+  const good = { key: "MET-41", at: "2026-11-28T10:00:00.000Z" };
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      pendingRequeue: {
+        "id-1": good,
+        "id-2": { key: "", at: "2026-11-28T10:00:00.000Z" },
+        "id-3": { key: "MET-43" },
+        "id-4": "not a record",
+      },
+    }),
+  );
+  assert.deepEqual(parsed.pendingRequeue, { "id-1": good }, "the well-formed record stays");
+  assert.equal(
+    parseLoopState(JSON.stringify({ inFlight: [], pendingRequeue: {} })).pendingRequeue,
+    undefined,
+    "an empty record deletes the key",
+  );
+
+  const store = createFileLoopStore(await repo());
+  await store.save(emptyLoopState());
+  assert.equal((await store.load()).pendingRequeue, undefined, "a file without the key stays so");
+  const next = emptyLoopState();
+  next.pendingRequeue = parsed.pendingRequeue;
+  await store.save(next);
+  assert.deepEqual((await store.load()).pendingRequeue, { "id-1": good });
+});
+
 test("qaFeedback cases are optional, and a malformed case drops only the array (D-054)", async () => {
   const good = {
     id: "C1",

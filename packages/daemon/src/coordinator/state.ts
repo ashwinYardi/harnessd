@@ -321,6 +321,15 @@ export interface PendingQaReview {
 }
 
 /**
+ * A Ready move a network error blocked after a run ended, per issue id (MET-267, D-058). The
+ * loop retries it before dispatch on each tick, so a part never stays In Progress with no run.
+ */
+export interface PendingRequeue {
+  key: string;
+  at: string;
+}
+
+/**
  * A QA verdict a network error left unfinished, per QA sub-issue id (MET-213, D-058).
  * The loop posts each review not done, then runs the settle with its done steps skipped,
  * early in every tick until nothing is left.
@@ -392,6 +401,10 @@ export interface LoopState {
   harnessSwitch?: Record<string, HarnessSwitch>;
   /** QA verdicts a network error left to post and settle, per QA sub-issue id (MET-213). */
   pendingQa?: Record<string, PendingQa>;
+  /**
+   * Ready moves a network error blocked, per issue id (MET-267, D-058). Optional for old files.
+   */
+  pendingRequeue?: Record<string, PendingRequeue>;
   /**
    * When a split note first warned that the repo runs no live app (MET-180). Optional, so a
    * file from before it loads; the warning comes again only when the key is removed.
@@ -996,6 +1009,20 @@ function pendingQaRecords(value: unknown): Record<string, PendingQa> {
   return out;
 }
 
+/** A half-readable re-queue record is dropped: its move cannot be retried safely. */
+function pendingRequeues(value: unknown): Record<string, PendingRequeue> {
+  const out: Record<string, PendingRequeue> = {};
+  if (typeof value !== "object" || value === null) return out;
+  for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
+    const r = raw as Partial<PendingRequeue> | null;
+    if (typeof r !== "object" || r === null) continue;
+    if (typeof r.key !== "string" || r.key === "") continue;
+    if (typeof r.at !== "string" || r.at === "") continue;
+    out[id] = { key: r.key, at: r.at };
+  }
+  return out;
+}
+
 function partSessions(value: unknown): Record<string, PartSession> {
   const out: Record<string, PartSession> = {};
   if (typeof value !== "object" || value === null) return out;
@@ -1080,6 +1107,11 @@ export function parseLoopState(text: string): LoopState {
       legacyRounds[id] = 1;
     }
   }
+  const requeues =
+    raw.pendingRequeue === undefined ? undefined : pendingRequeues(raw.pendingRequeue);
+  // An empty record drops the key, so a finished retry leaves no trace in the file.
+  const pendingRequeue =
+    requeues !== undefined && Object.keys(requeues).length > 0 ? requeues : undefined;
   return {
     version: 1,
     lastPollAt: typeof raw.lastPollAt === "string" ? raw.lastPollAt : null,
@@ -1115,6 +1147,7 @@ export function parseLoopState(text: string): LoopState {
       ? {}
       : { harnessSwitch: harnessSwitches(raw.harnessSwitch) }),
     ...(raw.pendingQa === undefined ? {} : { pendingQa: pendingQaRecords(raw.pendingQa) }),
+    ...(pendingRequeue === undefined ? {} : { pendingRequeue }),
     ...(typeof raw.qaLiveWarned === "string" && raw.qaLiveWarned !== ""
       ? { qaLiveWarned: raw.qaLiveWarned }
       : {}),

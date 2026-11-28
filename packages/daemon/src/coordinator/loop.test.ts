@@ -1716,8 +1716,9 @@ test("a re-split keeps the record's first at and stays admitted ahead of a later
   const frontend = children.find((child) => roleOf(child) === "frontend");
   const qa = children.find((child) => roleOf(child) === "qa");
   assert.ok(backend && frontend && qa);
-  // The backend part is still live; only the frontend part was canceled.
-  backend.state = "In Progress";
+  // The backend part is still live; only the frontend part was canceled. In Review keeps it
+  // live for the re-split without looking like an orphan now that the sweep runs every tick.
+  backend.state = "In Review";
 
   // The owner cancels one part and escalates A. B is a later parent already in flight.
   frontend.state = "Canceled";
@@ -8680,7 +8681,7 @@ test("a shipped part a human moved to Ready drops its record and is not moved", 
   assert.ok(!t.logs.some((l) => l.includes("after its PR opened")));
 });
 
-// --- the startup orphan sweep (MET-214) ------------------------------------
+// --- the per-tick orphan sweep (MET-214, MET-267) --------------------------
 
 /** A split parent with its part and QA sub-issues, as a restart finds them in `loop.json`. */
 function orphanFixture(linear: FakeLinear, states: { part?: string; qa?: string } = {}) {
@@ -8714,7 +8715,7 @@ test("an orphaned QA ticket in In Progress goes back to Ready on the first tick 
   assert.equal(qa.state, "Ready");
   assert.equal(part.state, "In Review", "the part is not touched");
   assert.equal(parent.state, "In Progress", "a split parent is never moved");
-  const line = `${qa.key}: In Progress with no run after restart, back to Ready`;
+  const line = `${qa.key}: In Progress with no run, back to Ready`;
   assert.deepEqual(
     t.logs.filter((l) => l === line),
     [line],
@@ -8724,12 +8725,6 @@ test("an orphaned QA ticket in In Progress goes back to Ready on the first tick 
     t.linear.moves.filter((m) => m.key === qa.key),
     [{ key: qa.key, state: "Ready" }],
   );
-
-  // The sweep is a first-tick check: a ticket left In Progress later is not moved.
-  qa.state = "In Progress";
-  await t.loop.tick();
-  assert.equal(qa.state, "In Progress", "the sweep does not run again");
-  assert.equal(t.logs.filter((l) => l === line).length, 1);
 });
 
 test("an orphaned part ticket in In Progress goes back to Ready too (MET-214)", async () => {
@@ -8743,7 +8738,7 @@ test("an orphaned part ticket in In Progress goes back to Ready too (MET-214)", 
 
   assert.equal(part.state, "Ready");
   assert.equal(qa.state, "In Review", "the QA ticket is not touched");
-  const line = `${part.key}: In Progress with no run after restart, back to Ready`;
+  const line = `${part.key}: In Progress with no run, back to Ready`;
   assert.deepEqual(
     t.logs.filter((l) => l === line),
     [line],
@@ -8779,7 +8774,7 @@ test("a ticket with an in-flight entry or a pending QA verdict is not swept (MET
 
   assert.equal(qa.state, "In Progress", "the re-queue failed, and the sweep skips the run");
   assert.equal(moves, 1, "only the re-queue tried to move it");
-  assert.ok(!t.logs.some((l) => l.includes("no run after restart")));
+  assert.ok(!t.logs.some((l) => l.includes("In Progress with no run")));
 
   // A verdict waiting in `pendingQa` keeps its QA ticket in place until it settles (D-058).
   const verdict = new FakeLinear();
@@ -8825,7 +8820,7 @@ test("a ticket with an in-flight entry or a pending QA verdict is not swept (MET
 
   assert.equal(pending.qa.state, "In Progress", "the verdict is still waiting");
   assert.ok(waitingStore.state.pendingQa?.[pending.qa.id]);
-  assert.ok(!waiting.logs.some((l) => l.includes("no run after restart")));
+  assert.ok(!waiting.logs.some((l) => l.includes("In Progress with no run")));
 });
 
 test("a part with a shipped record is not swept while the state repair cannot read its PR (MET-214)", async () => {
@@ -8854,7 +8849,7 @@ test("a part with a shipped record is not swept while the state repair cannot re
   assert.equal(part.state, "In Progress", "the shipped record keeps it out of the sweep");
   assert.ok(store.state.shipped?.[part.id], "the record stays for the next state check");
   assert.equal(qa.state, "In Review");
-  assert.ok(!t.logs.some((l) => l.includes("no run after restart")));
+  assert.ok(!t.logs.some((l) => l.includes("In Progress with no run")));
 });
 
 test("a failed orphan move is logged and retried on the next tick until it succeeds (MET-214)", async () => {
@@ -8872,18 +8867,446 @@ test("a failed orphan move is logged and retried on the next tick until it succe
 
   assert.equal(qa.state, "In Progress");
   assert.ok(t.logs.includes(`could not move ${qa.key} to Ready: fetch failed`));
-  assert.ok(!t.logs.some((l) => l.includes("no run after restart")));
+  assert.ok(!t.logs.some((l) => l.includes("In Progress with no run")));
 
   down = false;
   await t.loop.tick();
 
   assert.equal(qa.state, "Ready");
-  const line = `${qa.key}: In Progress with no run after restart, back to Ready`;
+  const line = `${qa.key}: In Progress with no run, back to Ready`;
   assert.deepEqual(
     t.logs.filter((l) => l === line),
     [line],
     "logged once, when the move succeeds",
   );
+});
+
+test("a failed re-queue move is retried on a later tick and the part goes back to Ready (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const moveTo = linear.moveTo.bind(linear);
+  let down = true;
+  linear.moveTo = async (id, state) => {
+    if (down && id === part.id && state === "Ready") {
+      down = false;
+      throw new LinearError("network", "Linear request failed: fetch failed");
+    }
+    return moveTo(id, state);
+  };
+  const t = setup({ linear });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  await t.loop.idle();
+
+  assert.equal(part.state, "In Progress", "the failed Ready move left it In Progress");
+  assert.equal(
+    t.memory.state.pendingRequeue?.[part.id]?.key,
+    part.key,
+    "the re-queue intent is saved",
+  );
+  assert.ok(t.logs.includes(`could not re-queue ${part.key}: Linear request failed: fetch failed`));
+
+  // A blocker keeps dispatch off the part while the retry moves it, as a human would.
+  const blocker = linear.add({ title: "Other work", state: "In Progress" });
+  linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  await t.loop.tick();
+
+  assert.equal(part.state, "Ready", "the same loop instance retried the move");
+  assert.equal(t.memory.state.pendingRequeue, undefined, "the entry is cleared");
+  const line = `${part.key}: re-queue retried, back to Ready`;
+  assert.deepEqual(
+    t.logs.filter((l) => l === line),
+    [line],
+    "one line, once",
+  );
+  assert.equal(
+    t.linear.comments.filter((c) => c.key === part.key).length,
+    1,
+    "the retry posts no second comment",
+  );
+});
+
+test("a successful re-queue saves the run's removal and its intent in one state (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const inner = memoryStore();
+  const snapshots: LoopState[] = [];
+  const store: LoopStore = {
+    load: () => inner.load(),
+    async save(next) {
+      snapshots.push(structuredClone(next));
+      return inner.save(next);
+    },
+  };
+  const t = setup({ linear, store });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  await t.loop.idle();
+
+  assert.equal(part.state, "Ready");
+  assert.deepEqual(inner.state.inFlight, [], "the run entry is gone");
+  assert.equal(inner.state.pendingRequeue, undefined, "the intent is gone");
+
+  // A save that keeps the run after clearing its intent would let startup re-queue take the
+  // unconditional Ready path and overwrite a human move made before a restart.
+  let intentSeen = false;
+  for (const saved of snapshots) {
+    const hasIntent = saved.pendingRequeue?.[part.id] !== undefined;
+    if (hasIntent) intentSeen = true;
+    const hasRun = saved.inFlight.some((e) => e.issueId === part.id);
+    if (intentSeen && !hasIntent && hasRun) {
+      assert.fail("a save kept the run after clearing its re-queue intent");
+    }
+  }
+});
+
+test("a split part left In Progress with no run goes back to Ready on a normal tick (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const { part, state } = orphanFixture(linear, { part: "In Review", qa: "In Review" });
+  const t = setup({ linear, store: memoryStore(state) });
+
+  await t.loop.tick();
+  assert.equal(part.state, "In Review", "nothing is moved on the first tick");
+
+  // The part loses its run after the first tick, which used to leave it In Progress.
+  const blocker = linear.add({ title: "Other work", state: "In Progress" });
+  linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  part.state = "In Progress";
+  await t.loop.tick();
+
+  assert.equal(part.state, "Ready");
+  const line = `${part.key}: In Progress with no run, back to Ready`;
+  assert.deepEqual(
+    t.logs.filter((l) => l === line),
+    [line],
+    "one line, once",
+  );
+});
+
+test("a tick while a finish is blocked on the Ready write keeps the intent for a failed move (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const moveTo = linear.moveTo.bind(linear);
+  let release: () => void = () => {};
+  let entered: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const held = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let fail = true;
+  linear.moveTo = async (id, state) => {
+    if (id === part.id && state === "Ready") {
+      entered();
+      await gate;
+      if (fail) throw new LinearError("network", "Linear request failed: fetch failed");
+    }
+    return moveTo(id, state);
+  };
+  const t = setup({ linear });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  await held;
+
+  // A tick lands while the finishing run still owns the intent.
+  await t.loop.tick();
+  assert.equal(part.state, "In Progress");
+  assert.equal(t.memory.state.pendingRequeue?.[part.id]?.key, part.key, "the intent stays");
+
+  release();
+  await t.loop.idle();
+  assert.equal(part.state, "In Progress", "the failed write left it In Progress");
+  assert.equal(t.memory.state.pendingRequeue?.[part.id]?.key, part.key, "the intent still waits");
+
+  // A human keeps the part out of dispatch while the retry moves it.
+  const blocker = linear.add({ title: "Other work", state: "In Progress" });
+  linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  fail = false;
+  await t.loop.tick();
+
+  assert.equal(part.state, "Ready", "a later tick moves it back");
+  assert.equal(t.memory.state.pendingRequeue, undefined, "the entry is cleared");
+});
+
+test("a blocked Ready write that succeeds after a tick clears the entry without a throw (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const moveTo = linear.moveTo.bind(linear);
+  let release: () => void = () => {};
+  let entered: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const held = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  linear.moveTo = async (id, state) => {
+    if (id === part.id && state === "Ready") {
+      entered();
+      await gate;
+    }
+    return moveTo(id, state);
+  };
+  const t = setup({ linear });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  await held;
+
+  await t.loop.tick();
+  assert.equal(part.state, "In Progress", "the write is still blocked");
+
+  release();
+  await t.loop.idle();
+
+  assert.equal(part.state, "Ready");
+  assert.equal(t.memory.state.pendingRequeue, undefined, "the entry is cleared");
+});
+
+test("a startup re-queue with a saved intent reads Linear before writing Ready (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  // A human moved the part before the restart: the saved Ready intent must not undo that.
+  part.state = "Needs input";
+  const state = emptyLoopState();
+  state.inFlight.push({
+    issueId: part.id,
+    issueKey: part.key,
+    role: "backend",
+    agent: "backend",
+    worktree: "",
+    branch: "",
+    startedAt: "2026-11-28T00:00:00.000Z",
+    pid: 1,
+  });
+  state.pendingRequeue = {
+    [part.id]: { key: part.key, at: "2026-11-28T00:00:00.000Z" },
+  };
+  const store = memoryStore(state);
+  const t = setup({ linear, store });
+
+  await t.loop.tick();
+
+  assert.deepEqual(
+    t.linear.moves.filter((m) => m.key === part.key && m.state === "Ready"),
+    [],
+    "the human move is not undone",
+  );
+  assert.equal(part.state, "Needs input");
+  assert.deepEqual(store.state.inFlight, [], "the run is dropped");
+  assert.equal(store.state.pendingRequeue, undefined, "the guarded retry clears the intent");
+});
+
+test("a re-queue intent whose save failed is saved before the retry writes Ready (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const inner = memoryStore();
+  // The first two saves that carry the intent fail: the required save before the move and the
+  // finish save after it. The retry then saves it again before it may write Ready.
+  let intentSaves = 0;
+  const store: LoopStore = {
+    load: () => inner.load(),
+    async save(next) {
+      if (next.pendingRequeue !== undefined) {
+        intentSaves += 1;
+        if (intentSaves <= 2) throw new Error("disk full");
+      }
+      return inner.save(next);
+    },
+  };
+  const t = setup({ linear, store });
+  const moveTo = linear.moveTo.bind(linear);
+  let persistedBeforeMove: boolean | undefined;
+  linear.moveTo = async (id, state) => {
+    if (id === part.id && state === "Ready") {
+      // The intent must be durable before any Ready write (MET-267).
+      persistedBeforeMove = inner.state.pendingRequeue?.[part.id] !== undefined;
+    }
+    return moveTo(id, state);
+  };
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  // finish's own save fails too, which leaves the chained `saving` promise rejected, so wait for
+  // the two failed intent saves directly instead of calling idle().
+  const deadline = Date.now() + 5_000;
+  while ((t.loop.running().length > 0 || intentSaves < 2) && Date.now() < deadline) await settle();
+
+  assert.equal(intentSaves, 2, "both saves of the first attempt failed");
+  assert.equal(part.state, "In Progress", "no Ready write runs ahead of a save");
+  assert.deepEqual(
+    t.linear.moves.filter((m) => m.key === part.key && m.state === "Ready"),
+    [],
+  );
+  assert.equal(inner.state.pendingRequeue, undefined, "the failed save never persisted it");
+
+  // The first tick after a save succeeds persists the intent, then writes Ready.
+  const blocker = linear.add({ title: "Other work", state: "In Progress" });
+  linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  await t.loop.tick();
+
+  assert.equal(part.state, "Ready");
+  assert.equal(persistedBeforeMove, true, "the retry saved the intent before writing Ready");
+  assert.equal(inner.state.pendingRequeue, undefined);
+});
+
+test("a paused startup re-queue with a saved intent reads Linear before writing Ready (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  // A human moved the part before the restart: the saved Ready intent must not undo that.
+  part.state = "Needs input";
+  const state = emptyLoopState();
+  state.inFlight.push({
+    issueId: part.id,
+    issueKey: part.key,
+    role: "backend",
+    agent: "backend",
+    worktree: "/wt/met-paused",
+    branch: "met-paused",
+    startedAt: "2026-11-29T00:00:00.000Z",
+    pid: 1,
+    pausedAt: "2026-11-29T00:00:01.000Z",
+  });
+  state.pendingRequeue = {
+    [part.id]: { key: part.key, at: "2026-11-29T00:00:00.000Z" },
+  };
+  const store = memoryStore(state);
+  const t = setup({ linear, store });
+
+  await t.loop.tick();
+
+  assert.deepEqual(
+    t.linear.moves.filter((m) => m.key === part.key && m.state === "Ready"),
+    [],
+    "the paused path does not write Ready",
+  );
+  assert.equal(part.state, "Needs input");
+  assert.deepEqual(store.state.inFlight, [], "the paused run is dropped");
+  assert.equal(store.state.pendingRequeue, undefined, "the guarded retry clears the intent");
+  assert.equal(
+    store.state.interrupted?.[0]?.issueId,
+    part.id,
+    "the paused worktree is still kept for the next run",
+  );
+});
+
+test("a tick does not delete a replacement intent created while it awaited a save (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const moved = linear.add({ title: "Human-moved", state: "Needs input" });
+  const first = onePart(linear);
+  const second = onePart(linear);
+
+  // The loop loads this state object and mutates it; save only gates one write.
+  const live = emptyLoopState();
+  let gateRelease: () => void = () => {};
+  let saveEntered: () => void = () => {};
+  let block: { predicate: (next: LoopState) => boolean; gate: Promise<void> } | undefined;
+  const entered = new Promise<void>((resolve) => {
+    saveEntered = resolve;
+  });
+  const store: LoopStore = {
+    async load() {
+      return live;
+    },
+    async save(next) {
+      if (block?.predicate(next)) {
+        const held = block;
+        block = undefined;
+        saveEntered();
+        await held.gate;
+      }
+    },
+  };
+
+  const moveTo = linear.moveTo.bind(linear);
+  let releaseFirst: () => void = () => {};
+  let firstEntered: () => void = () => {};
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const firstHeld = new Promise<void>((resolve) => {
+    firstEntered = resolve;
+  });
+  let secondFails = true;
+  linear.moveTo = async (id, state) => {
+    if (id === first.id && state === "Ready") {
+      firstEntered();
+      await firstGate;
+    }
+    if (id === second.id && state === "Ready" && secondFails) {
+      throw new LinearError("network", "Linear request failed: fetch failed");
+    }
+    return moveTo(id, state);
+  };
+
+  const t = setup({ linear, store });
+  assert.deepEqual((await t.loop.tick()).dispatched.sort(), [first.key, second.key].sort());
+  // Keep both parts out of dispatch after their Ready moves.
+  for (const part of [first, second]) {
+    const blocker = linear.add({ title: `Blocker ${part.key}`, state: "In Progress" });
+    linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  }
+
+  // A leftover intent, older than the finishing run's, so the retry drops it first.
+  live.pendingRequeue = {
+    [moved.id]: { key: moved.key, at: "2026-11-29T00:00:00.000Z" },
+  };
+
+  const firstRun = t.adapter.pending.find((run) => run.task.id.startsWith(`${first.key}-`));
+  assert.ok(firstRun);
+  firstRun.finish("error", "the run stalled");
+  await firstHeld;
+
+  // Block the tick's save once it has deleted the leftover entry: only the finishing run's
+  // intent is left in the captured map.
+  block = {
+    predicate: (next) =>
+      next.pendingRequeue !== undefined &&
+      next.pendingRequeue[moved.id] === undefined &&
+      next.pendingRequeue[first.id] !== undefined,
+    gate: new Promise<void>((resolve) => {
+      gateRelease = resolve;
+    }),
+  };
+  const ticking = t.loop.tick();
+  await entered;
+
+  // The first finish lands its Ready move and clears the captured map.
+  releaseFirst();
+  const deadline = Date.now() + 5_000;
+  while (live.pendingRequeue !== undefined && Date.now() < deadline) await settle();
+  assert.equal(live.pendingRequeue, undefined, "the first map is cleared");
+
+  // A second finish creates a replacement map while the tick still waits on its save.
+  const secondRun = t.adapter.pending.find((run) => run.task.id.startsWith(`${second.key}-`));
+  assert.ok(secondRun);
+  secondRun.finish("error", "the run stalled");
+  const intentFor = (id: string) => live.pendingRequeue?.[id];
+  const secondDeadline = Date.now() + 5_000;
+  while (intentFor(second.id) === undefined && Date.now() < secondDeadline) {
+    await settle();
+  }
+  assert.equal(intentFor(second.id)?.key, second.key, "the replacement is created");
+
+  gateRelease();
+  await ticking;
+  await t.loop.idle();
+
+  assert.equal(
+    intentFor(second.id)?.key,
+    second.key,
+    "the tick keeps the replacement map it does not own",
+  );
+
+  // A later tick finishes the saved intent.
+  secondFails = false;
+  await t.loop.tick();
+  assert.equal(second.state, "Ready");
+  assert.equal(live.pendingRequeue, undefined);
 });
 
 test("a run with no changes fails as no changes and does not go to In Review", async () => {

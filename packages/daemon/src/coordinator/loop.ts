@@ -731,6 +731,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let saving: Promise<void> = Promise.resolve();
   /** Runs started by this process, by sub-issue id. */
   const live = new Map<string, LiveRun>();
+  /**
+   * Issue ids whose Ready move a finishing run is still writing (MET-267). The tick retry must
+   * not touch their intent: the finishing run owns it until its move settles.
+   */
+  const writingReady = new Set<string>();
+  /**
+   * Issue ids whose re-queue intent a failed save left in memory only (MET-267). The retry
+   * saves it again before it may write Ready, so a write never runs ahead of persistence.
+   */
+  const unsavedReady = new Set<string>();
   /** Grill and plan runs in flight; a pause cancels them too. */
   const coordinatorRuns = new Set<AdapterRun>();
   /** The last known pause flag. */
@@ -745,10 +755,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let pausedSeen = false;
   /** applyUpdate built the new version and the restart is under way: dispatch nothing. */
   let restarting = false;
-  /** True after the one first-tick orphan sweep (MET-214). */
-  let orphanSwept = false;
-  /** Orphans whose move failed, retried on later ticks until it succeeds (MET-214). */
-  let orphanRetry: Array<{ id: string; key: string }> = [];
 
   /** Follows a run's events: its latest action and token use, and the UI's log. */
   function follow(l: LiveRun, run: AdapterRun): void {
@@ -1003,6 +1009,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     for (const entry of [...s.inFlight]) {
       if (live.has(entry.issueId)) continue;
       if (entry.pausedAt !== undefined && entry.role !== "reviewer") {
+        if (s.pendingRequeue?.[entry.issueId] !== undefined) {
+          // A pause stamped a finishing run whose Ready intent was already saved. Keep the
+          // worktree, but leave the Ready move to the guarded retry, so a human move made
+          // before the restart is never undone (MET-267).
+          await keepInterrupted(s, entry);
+          s.inFlight = s.inFlight.filter((e) => e !== entry);
+          changed = true;
+          continue;
+        }
         if (await requeueStopped(s, entry)) report.requeued.push(entry.issueKey);
         continue;
       }
@@ -1019,6 +1034,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${entry.issueKey}: interrupted review dropped`);
         continue;
       }
+      if (s.pendingRequeue?.[entry.issueId] !== undefined) {
+        // A crash between saving the Ready intent and finishing the move left both records.
+        // Drop the run and let the guarded retry read Linear, so a human move made before the
+        // restart is never undone (MET-267).
+        s.inFlight = s.inFlight.filter((e) => e !== entry);
+        changed = true;
+        continue;
+      }
       const moved = await safely(`re-queue ${entry.issueKey}`, () =>
         linear.moveTo(entry.issueId, "Ready"),
       );
@@ -1032,6 +1055,67 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   // --- state repair -------------------------------------------------------
+
+  /**
+   * Retries the Ready moves a network error blocked (MET-267, D-058). It runs before dispatch
+   * on each tick. A move a finishing run is still writing is left to that run. An issue in
+   * flight again or in a state a human or automation set to anything but In Progress loses its
+   * entry without a move, so a human move is never fought. An intent whose first save failed is
+   * saved again before any write. A network error keeps the entry for the next tick; any other
+   * read error drops it, as the sweep does.
+   */
+  async function retryPendingRequeue(s: LoopState): Promise<void> {
+    const records = s.pendingRequeue;
+    if (records === undefined) return;
+    for (const [id, record] of Object.entries(records)) {
+      // The finishing run still owns this intent; it clears it or leaves it for the next tick.
+      if (writingReady.has(id)) continue;
+      if (s.inFlight.some((entry) => entry.issueId === id) || live.has(id)) {
+        delete records[id];
+        unsavedReady.delete(id);
+        await save();
+        continue;
+      }
+      if (unsavedReady.has(id)) {
+        try {
+          await saveRequired();
+        } catch (error) {
+          log(`${record.key}: could not save its re-queue intent: ${message(error)}`);
+          continue;
+        }
+        unsavedReady.delete(id);
+      }
+      let issue: Issue;
+      try {
+        issue = await linear.getIssue(id);
+      } catch (error) {
+        log(`${record.key}: could not read it for the re-queue retry: ${message(error)}`);
+        if (isNetworkError(error)) continue;
+        delete records[id];
+        unsavedReady.delete(id);
+        await save();
+        continue;
+      }
+      if (issue.state.toLowerCase() !== "in progress") {
+        delete records[id];
+        unsavedReady.delete(id);
+        await save();
+        continue;
+      }
+      const moved = await safely(`re-queue ${record.key}`, () => linear.moveTo(id, "Ready"));
+      if (!moved) continue;
+      delete records[id];
+      unsavedReady.delete(id);
+      log(`${record.key}: re-queue retried, back to Ready`);
+      await save();
+    }
+    // A finishing run may have cleared this captured map and a later one may have created a
+    // replacement while we awaited a save; only drop the map we still own (MET-267).
+    if (Object.keys(records).length === 0 && s.pendingRequeue === records) {
+      delete s.pendingRequeue;
+      await save();
+    }
+  }
 
   /**
    * Drops a split record once Linear shows the parent Done or Canceled (MET-154). The record
@@ -1114,51 +1198,39 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /**
-   * The first tick after the daemon starts moves a part or QA sub-issue a previous process
-   * left In Progress back to Ready (MET-214). Only tickets listed in a split record count:
-   * a split parent is In Progress by design and holds its slot (D-057). A ticket with a run
-   * in flight, a `pendingQa` verdict or a `shipped` record is not orphaned, because that
-   * work finishes on a later tick (D-039, D-058). A failed move is logged and retried on
-   * later ticks; the list lives in memory, so a restart seeds it from `splits` again. A read
-   * only a network error blocked waits too; any other read error drops the ticket.
+   * Moves a part or QA sub-issue left In Progress with no run back to Ready on each tick
+   * (MET-214, MET-267). Only tickets listed in a split record count: a split parent is In
+   * Progress by design and holds its slot (D-057). A ticket with a run in flight, a `shipped`
+   * record, a `pendingQa` verdict or a `pendingRequeue` entry is not orphaned, because that
+   * work finishes on a later tick (D-039, D-058). A read or move a network error blocked waits
+   * for the next tick; any other read error drops the ticket.
    */
   async function sweepOrphans(s: LoopState): Promise<void> {
-    if (!orphanSwept) {
-      orphanSwept = true;
-      const seen = new Set(orphanRetry.map((candidate) => candidate.id));
-      for (const record of Object.values(s.splits ?? {})) {
-        for (const id of [...record.parts, record.qa]) {
-          if (seen.has(id)) continue;
-          seen.add(id);
-          orphanRetry.push({ id, key: id });
-        }
-      }
+    // Every tick rebuilds the candidates from the split records, so a part that loses its run
+    // after the first tick is swept too.
+    const candidates = new Set<string>();
+    for (const record of Object.values(s.splits ?? {})) {
+      for (const id of [...record.parts, record.qa]) candidates.add(id);
     }
-    if (orphanRetry.length === 0) return;
-    const retry: Array<{ id: string; key: string }> = [];
-    for (const candidate of orphanRetry) {
-      if (s.inFlight.some((entry) => entry.issueId === candidate.id)) continue;
-      if (s.shipped?.[candidate.id] !== undefined) continue;
-      if (s.pendingQa?.[candidate.id] !== undefined) continue;
+    for (const id of candidates) {
+      if (s.inFlight.some((entry) => entry.issueId === id)) continue;
+      if (s.shipped?.[id] !== undefined) continue;
+      if (s.pendingQa?.[id] !== undefined) continue;
+      if (s.pendingRequeue?.[id] !== undefined) continue;
       let issue: Issue;
       try {
-        issue = await linear.getIssue(candidate.id);
+        issue = await linear.getIssue(id);
       } catch (error) {
-        log(`${candidate.key}: could not read it for the restart sweep: ${message(error)}`);
-        if (isNetworkError(error)) retry.push(candidate);
+        log(`${id}: could not read it for the orphan sweep: ${message(error)}`);
         continue;
       }
       if (issue.state.toLowerCase() !== "in progress") continue;
       const moved = await safely(`move ${issue.key} to Ready`, () =>
         linear.moveTo(issue.id, "Ready"),
       );
-      if (!moved) {
-        retry.push({ id: issue.id, key: issue.key });
-        continue;
-      }
-      log(`${issue.key}: In Progress with no run after restart, back to Ready`);
+      if (!moved) continue;
+      log(`${issue.key}: In Progress with no run, back to Ready`);
     }
-    orphanRetry = retry;
   }
 
   /**
@@ -1929,6 +2001,41 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
   }
 
+  /**
+   * Moves an issue back to Ready with its intent saved first (MET-267, D-058). On success the
+   * intent stays until the caller removes the run and this intent in one save, so a crash can
+   * never persist one without the other. A failed move keeps the intent for the tick retry; a
+   * failed save keeps it in memory for the retry, which saves again before it writes Ready.
+   * The caller holds `writingReady` for the issue across the move and that save.
+   */
+  async function moveToReadyDurably(
+    s: LoopState,
+    id: string,
+    key: string,
+    what: string,
+  ): Promise<boolean> {
+    s.pendingRequeue ??= {};
+    s.pendingRequeue[id] = { key, at: clock.now().toISOString() };
+    try {
+      await saveRequired();
+      unsavedReady.delete(id);
+    } catch (error) {
+      // The intent is not durable: keep it in memory but block every Ready write until a
+      // save succeeds, so the retry upholds save-before-write (MET-267).
+      unsavedReady.add(id);
+      log(`could not save the re-queue of ${key}: ${message(error)}`);
+      return false;
+    }
+    return await safely(what, () => linear.moveTo(id, "Ready"));
+  }
+
+  /** Clears an issue's re-queue intent; the caller saves it with the run's removal (MET-267). */
+  function clearRequeue(s: LoopState, id: string): void {
+    if (s.pendingRequeue === undefined) return;
+    delete s.pendingRequeue[id];
+    if (Object.keys(s.pendingRequeue).length === 0) delete s.pendingRequeue;
+  }
+
   /** Keep the run in flight until Linear confirms that it is Ready. */
   async function requeueStopped(s: LoopState, entry: InFlightRun): Promise<boolean> {
     const moved = await safely(`re-queue ${entry.issueKey}`, () =>
@@ -1953,6 +2060,24 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // the ship step (MET-113, MET-109). The entry is dropped once, at the end.
     const id = entry.issueId;
     let drop = true;
+    /**
+     * Moves the issue back to Ready, then removes the run and clears or keeps its intent in
+     * one save. The issue stays marked as owned until that save, so the tick retry leaves
+     * the intent alone (MET-267).
+     */
+    async function requeueEntry(): Promise<boolean> {
+      writingReady.add(id);
+      try {
+        const moved = await moveToReadyDurably(s, id, entry.issueKey, `re-queue ${entry.issueKey}`);
+        s.inFlight = s.inFlight.filter((e) => e !== entry);
+        if (moved) clearRequeue(s, id);
+        drop = false;
+        await save();
+        return moved;
+      } finally {
+        writingReady.delete(id);
+      }
+    }
     try {
       // The switch reads the adapter result, not the shipped outcome (D-048): a ship failure
       // stays a task failure on the same harness, so an existing switch record stays.
@@ -2038,7 +2163,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // with the full brief. No attempt is counted (MET-156).
         if (s.sessions !== undefined) delete s.sessions[id];
         const why = outcome.error ? oneLine(outcome.error) : "no turns";
-        await safely(`re-queue ${entry.issueKey}`, () => linear.moveTo(id, "Ready"));
+        await requeueEntry();
         log(`${entry.issueKey}: resume failed (${why}), cold next`);
       } else if (outcome.status === "ok") {
         delete s.attempts[id];
@@ -2049,7 +2174,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${entry.issueKey}: done, In Review`);
       } else if (outcome.status === "cancelled" || outcome.status === "limited") {
         // A usage limit is no task failure: no attempt counted, no comment. noteRun held the harness (MET-70).
-        await safely(`re-queue ${entry.issueKey}`, () => linear.moveTo(id, "Ready"));
+        await requeueEntry();
         if (!deferred) log(`${entry.issueKey}: ${outcome.status}, re-queued`);
       } else {
         const failures = (s.attempts[id] ?? 0) + 1;
@@ -2071,7 +2196,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               `**harnessd**: the ${entry.agent} run failed (${why}). Back to Ready for one retry (D-014).`,
             ),
           );
-          await safely(`re-queue ${entry.issueKey}`, () => linear.moveTo(id, "Ready"));
+          await requeueEntry();
           log(`${entry.issueKey}: failed (${why}), retrying once`);
         }
       }
@@ -2436,9 +2561,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       s.inFlight = s.inFlight.filter((e) => e !== entry);
       if (result.limited === true) {
         // The QA agent's harness hit a usage limit: no review, no QA failure (MET-70).
-        await safely(`re-queue ${issue.key}`, () => linear.moveTo(issue.id, "Ready"));
-        log(`${issue.key}: QA limited, re-queued`);
-        await save();
+        writingReady.add(issue.id);
+        try {
+          const moved = await moveToReadyDurably(s, issue.id, issue.key, `re-queue ${issue.key}`);
+          // The run was already dropped above, so this one save clears both records.
+          if (moved) clearRequeue(s, issue.id);
+          log(`${issue.key}: QA limited, re-queued`);
+          await save();
+        } finally {
+          writingReady.delete(issue.id);
+        }
         return;
       }
       // The head QA judged, per part: the same head is not reviewed twice (D-040).
@@ -3730,6 +3862,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       return report;
     }
     s.lastPollAt = clock.now().toISOString();
+    // A Ready move a network error blocked finishes before dispatch, so the part is Ready this
+    // tick and no human move is fought (MET-267, D-058).
+    await retryPendingRequeue(s);
     // Before dispatch, so the retried verdict can still merge or send back this tick (D-058).
     await retryPendingQa(s);
     // A review comment a failed post left behind goes out before any new run starts (MET-224).
