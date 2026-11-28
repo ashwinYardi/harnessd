@@ -116,6 +116,33 @@ function yamlScalar(raw: string): string {
   return value;
 }
 
+/** Splits an inline YAML list on commas that are outside quotes (MET-270). */
+function splitInlineList(text: string): string[] {
+  const values: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | undefined;
+  for (const ch of text) {
+    if (quote !== undefined) {
+      current += ch;
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ",") {
+      values.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  values.push(current);
+  return values.map((value) => yamlScalar(value)).filter((value) => value !== "");
+}
+
 /**
  * The `packages` list of a pnpm-workspace.yaml, block or inline. A file without the key
  * or a repo without the file yields no patterns, so the caller falls back to packages/*.
@@ -129,10 +156,7 @@ export function parseWorkspacePackages(text: string): string[] {
       inPackages = true;
       const rest = key[1]?.trim() ?? "";
       if (rest.startsWith("[") && rest.endsWith("]")) {
-        for (const entry of rest.slice(1, -1).split(",")) {
-          const value = yamlScalar(entry);
-          if (value !== "") patterns.push(value);
-        }
+        patterns.push(...splitInlineList(rest.slice(1, -1)));
       }
       continue;
     }
@@ -280,9 +304,17 @@ function shellTokens(text: string): ShellToken[] {
     }
     if (quote === '"') {
       if (ch === '"') quote = undefined;
-      else if (ch === "\\" && i + 1 < text.length) {
-        i += 1;
-        word += text[i] ?? "";
+      else if (ch === "\\") {
+        const next = text[i + 1];
+        // POSIX double quotes: only these characters are escaped (MET-270).
+        if (next === "$" || next === "`" || next === '"' || next === "\\") {
+          i += 1;
+          word += next;
+        } else if (next === "\n") {
+          i += 1;
+        } else {
+          word += ch;
+        }
       } else word += ch;
       end = i + 1;
       continue;
@@ -295,15 +327,22 @@ function shellTokens(text: string): ShellToken[] {
     }
     if (ch === "\\") {
       if (start < 0) start = i;
-      if (i + 1 < text.length) {
+      const next = text[i + 1];
+      if (next === "\n") i += 1;
+      else if (next !== undefined) {
         i += 1;
-        word += text[i] ?? "";
+        word += next;
       }
       end = i + 1;
       continue;
     }
     if (ch === " " || ch === "\t" || ch === "\r") {
       flush();
+      continue;
+    }
+    // An unquoted # at the start of a word starts a comment that runs to the newline.
+    if (ch === "#" && start < 0) {
+      while (i + 1 < text.length && text[i + 1] !== "\n") i += 1;
       continue;
     }
     if (ch === "\n" || ch === ";" || ch === "|" || ch === "&") {

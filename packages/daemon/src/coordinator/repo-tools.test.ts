@@ -10,6 +10,7 @@ import {
   shellSegments,
   testRunner,
   unknownRunner,
+  unknownRunners,
 } from "./repo-tools.ts";
 
 async function writeJson(path: string, value: unknown): Promise<void> {
@@ -114,6 +115,10 @@ test("parseWorkspacePackages reads a block or inline list (MET-270)", () => {
   assert.deepEqual(parseWorkspacePackages('packages: ["packages/*", apps/*]\n'), [
     "packages/*",
     "apps/*",
+  ]);
+  assert.deepEqual(parseWorkspacePackages('packages: ["packages/{api,cli}", "apps/[ab]"]\n'), [
+    "packages/{api,cli}",
+    "apps/[ab]",
   ]);
   assert.deepEqual(parseWorkspacePackages("catalog:\n  react: ^19\n"), []);
 });
@@ -246,13 +251,59 @@ test("inherited object keys are not scripts or dependencies (MET-270)", async ()
   }
 });
 
+test("double quotes escape only the POSIX characters (MET-270)", async () => {
+  const root = await fixture();
+  try {
+    const tools = await loadRepoTools(root);
+    // The backslash before s is literal, so this names the missing script te\st.
+    assert.equal(unknownRunner(tools, 'npm run "te\\st"')?.bin, "te\\st");
+    assert.deepEqual(shellSegments('npm run "te\\st"')[0]?.words, ["npm", "run", "te\\st"]);
+    assert.equal(unknownRunner(tools, 'npm run "test"'), undefined);
+    // Unquoted, the backslash escapes s: the word is test and the script exists.
+    assert.deepEqual(shellSegments("npm run te\\st")[0]?.words, ["npm", "run", "test"]);
+    assert.equal(unknownRunner(tools, "npm run te\\st"), undefined);
+    assert.deepEqual(shellSegments('npm run "te\\"st"')[0]?.words, ["npm", "run", 'te"st']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a shell comment ends the command before a pipe (MET-270)", async () => {
+  const root = await fixture();
+  try {
+    const tools = await loadRepoTools(root);
+    assert.deepEqual(
+      unknownRunners(tools, "npm run test # compare with the old runner | npx vitest"),
+      [],
+    );
+    assert.deepEqual(
+      unknownRunners(tools, "npm run test | npx vitest").map((error) => error.bin),
+      ["vitest"],
+    );
+    assert.deepEqual(
+      shellSegments('node --test "a|b.test.ts"').map((segment) => segment.words),
+      [["node", "--test", "a|b.test.ts"]],
+    );
+    assert.equal(unknownRunner(tools, 'node --test "a|b.test.ts"'), undefined);
+    // A # inside a word is not a comment.
+    assert.deepEqual(shellSegments("npm run test#not-a-comment")[0]?.words, [
+      "npm",
+      "run",
+      "test#not-a-comment",
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("workspace braces and classes resolve a package-local bin (MET-270)", async () => {
   const root = await mkdtemp(join(tmpdir(), "harnessd-repo-tools-glob-"));
   try {
     await writeJson(join(root, "package.json"), { name: "glob-monorepo" });
+    // The inline form also has to survive the comma inside the quoted braces.
     await writeFile(
       join(root, "pnpm-workspace.yaml"),
-      "packages:\n  - packages/{api,cli}\n  - apps/[ab]\n",
+      'packages: ["packages/{api,cli}", "apps/[ab]"]\n',
     );
     await writeJson(join(root, "packages", "api", "package.json"), { name: "@glob/api" });
     await writeJson(join(root, "packages", "cli", "package.json"), { name: "@glob/cli" });
@@ -272,6 +323,10 @@ test("workspace braces and classes resolve a package-local bin (MET-270)", async
     assert.equal(unknownRunner(tools, "pnpm --filter @glob/cli exec local-cli"), undefined);
     assert.equal(unknownRunner(tools, "pnpm --filter @glob/a exec local-a"), undefined);
     assert.equal(unknownRunner(tools, "pnpm --filter @glob/c exec local-c")?.bin, "local-c");
+    assert.equal(
+      unknownRunner(tools, "pnpm --filter @glob/cli exec missing-cli")?.bin,
+      "missing-cli",
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
