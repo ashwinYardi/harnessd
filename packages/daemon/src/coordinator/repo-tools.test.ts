@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import {
+  loadRepoTools,
+  parseWorkspacePackages,
+  providesBin,
+  testRunner,
+  unknownRunner,
+} from "./repo-tools.ts";
+
+async function writeJson(path: string, value: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, JSON.stringify(value));
+}
+
+/**
+ * A fixture monorepo: a root with a test script and only a declared turbo, and two
+ * packages. The daemon has a `node --test` script and an installed tsc. The legacy package
+ * is not installed and declares eslint only.
+ */
+async function fixture(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-repo-tools-"));
+  await writeJson(join(root, "package.json"), {
+    name: "fixture-monorepo",
+    scripts: { test: "turbo run test", build: "turbo run build" },
+    devDependencies: { turbo: "2.11.13" },
+  });
+  await writeFile(join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n");
+  await writeJson(join(root, "packages", "daemon", "package.json"), {
+    name: "@fixture/daemon",
+    scripts: { test: "node --test 'src/**/*.test.ts'", build: "tsc" },
+    dependencies: { "@fixture/shared": "workspace:*" },
+    devDependencies: { typescript: "^5" },
+  });
+  await mkdir(join(root, "packages", "daemon", "node_modules", ".bin"), { recursive: true });
+  await writeFile(join(root, "packages", "daemon", "node_modules", ".bin", "tsc"), "");
+  await writeJson(join(root, "packages", "legacy", "package.json"), {
+    name: "@fixture/legacy",
+    scripts: { test: "node --test" },
+    devDependencies: { eslint: "^9" },
+  });
+  await writeJson(join(root, "packages", "ui", "package.json"), {
+    name: "@fixture/ui",
+    scripts: { test: "vitest" },
+  });
+  await mkdir(join(root, "packages", "ui", "node_modules"), { recursive: true });
+  // A directory without a package.json is not a package.
+  await mkdir(join(root, "packages", "empty"), { recursive: true });
+  return root;
+}
+
+test("loadRepoTools reads the root and workspace scripts, deps and installed bins (MET-270)", async () => {
+  const root = await fixture();
+  try {
+    const tools = await loadRepoTools(root);
+    assert.equal(tools.root.name, "fixture-monorepo");
+    assert.deepEqual(tools.root.scripts, {
+      test: "turbo run test",
+      build: "turbo run build",
+    });
+    assert.deepEqual(tools.root.dependencies, {});
+    assert.deepEqual(tools.root.devDependencies, { turbo: "2.11.13" });
+    assert.equal(tools.root.installed, false);
+    assert.deepEqual(tools.root.bins, []);
+
+    assert.deepEqual(
+      tools.packages.map((pkg) => pkg.name),
+      ["@fixture/daemon", "@fixture/legacy", "@fixture/ui"],
+    );
+    const daemon = tools.packages.find((pkg) => pkg.name === "@fixture/daemon");
+    assert.deepEqual(daemon?.scripts, {
+      test: "node --test 'src/**/*.test.ts'",
+      build: "tsc",
+    });
+    assert.deepEqual(daemon?.dependencies, { "@fixture/shared": "workspace:*" });
+    assert.deepEqual(daemon?.devDependencies, { typescript: "^5" });
+    assert.equal(daemon?.installed, true);
+    assert.deepEqual(daemon?.bins, ["tsc"]);
+
+    const ui = tools.packages.find((pkg) => pkg.name === "@fixture/ui");
+    assert.equal(ui?.installed, true);
+    assert.deepEqual(ui?.bins, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadRepoTools falls back to packages/* and tolerates a bare repo (MET-270)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-repo-tools-bare-"));
+  try {
+    await writeJson(join(root, "package.json"), { name: "bare" });
+    await writeJson(join(root, "packages", "a", "package.json"), { name: "a" });
+    assert.deepEqual(
+      (await loadRepoTools(root)).packages.map((pkg) => pkg.name),
+      ["a"],
+    );
+    const missing = await loadRepoTools(join(root, "missing"));
+    assert.equal(missing.root.name.endsWith("missing"), true);
+    assert.deepEqual(missing.packages, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("parseWorkspacePackages reads a block or inline list (MET-270)", () => {
+  assert.deepEqual(parseWorkspacePackages('packages:\n  - "packages/*"\n  - apps/*\n'), [
+    "packages/*",
+    "apps/*",
+  ]);
+  assert.deepEqual(parseWorkspacePackages('packages: ["packages/*", apps/*]\n'), [
+    "packages/*",
+    "apps/*",
+  ]);
+  assert.deepEqual(parseWorkspacePackages("catalog:\n  react: ^19\n"), []);
+});
+
+test("testRunner takes the target package's test script, else the root's (MET-270)", async () => {
+  const root = await fixture();
+  try {
+    const tools = await loadRepoTools(root);
+    assert.deepEqual(testRunner(tools, "@fixture/daemon"), {
+      runner: "node --test",
+      package: "@fixture/daemon",
+    });
+    assert.deepEqual(testRunner(tools), { runner: "turbo", package: "fixture-monorepo" });
+    assert.deepEqual(testRunner(tools, "missing"), {
+      runner: "turbo",
+      package: "fixture-monorepo",
+    });
+    assert.equal(testRunner({ root: tools.root, packages: [] }, "missing")?.runner, "turbo");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("unknownRunner checks exec, filter, npx and npm run forms (MET-270)", async () => {
+  const root = await fixture();
+  try {
+    const tools = await loadRepoTools(root);
+    const rejects = [
+      "pnpm exec vitest run x",
+      "pnpm --filter @fixture/daemon exec vitest run x",
+      "pnpm -F @fixture/daemon exec vitest run x",
+      "npx --yes vitest run x",
+      "npx vitest",
+    ];
+    for (const command of rejects) {
+      assert.equal(unknownRunner(tools, command)?.bin, "vitest", command);
+    }
+    const filtered = unknownRunner(tools, "pnpm --filter @fixture/daemon exec vitest run x");
+    assert.deepEqual(filtered?.runner, { runner: "node --test", package: "@fixture/daemon" });
+
+    const passes = [
+      "node --test 'src/**/*.test.ts'",
+      "pnpm test",
+      "pnpm exec node --test x",
+      "pnpm exec turbo run test",
+      "pnpm --filter @fixture/daemon exec tsc --noEmit",
+      "npx --yes turbo run test",
+      "npm run test",
+      "npm run build",
+      "git status",
+    ];
+    for (const command of passes) {
+      assert.equal(unknownRunner(tools, command), undefined, command);
+    }
+    assert.equal(unknownRunner(tools, "npm run missing")?.bin, "missing");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("providesBin falls back to declared deps only when node_modules is missing (MET-270)", async () => {
+  const root = await fixture();
+  try {
+    const tools = await loadRepoTools(root);
+    const daemon = tools.packages.find((pkg) => pkg.name === "@fixture/daemon");
+    const legacy = tools.packages.find((pkg) => pkg.name === "@fixture/legacy");
+    assert.ok(daemon !== undefined && legacy !== undefined);
+    assert.equal(providesBin(daemon, "tsc"), true);
+    assert.equal(providesBin(daemon, "vitest"), false);
+    assert.equal(providesBin(daemon, "node"), true);
+    // eslint is declared but not installed: the fallback keeps it provided.
+    assert.equal(providesBin(legacy, "eslint"), true);
+    assert.equal(unknownRunner(tools, "pnpm --filter @fixture/legacy exec eslint ."), undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

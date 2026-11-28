@@ -12,6 +12,7 @@ import type {
 import { COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { coordinatorTask, extractJson, type RunReply, runForReply } from "./grill.ts";
 import type { GrillContext } from "./prompt.ts";
+import { loadRepoTools, type RepoTools, unknownRunner } from "./repo-tools.ts";
 
 /** Roles a planned part can have. QA is added by harnessd, never planned. */
 export const PART_ROLES = ["backend", "frontend"] as const;
@@ -48,6 +49,7 @@ export const PLAN_RULES = [
   "done_when_range",
   "uncovered_item",
   "qa_mode",
+  "unknown_runner",
 ] as const;
 export type PlanRule = (typeof PLAN_RULES)[number];
 
@@ -71,6 +73,7 @@ export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   done_when_range: "D-049",
   uncovered_item: "D-049",
   qa_mode: "D-053",
+  unknown_runner: "D-049",
 };
 
 /** The coordinator's fixed fix line per rule (MET-253). */
@@ -86,6 +89,8 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   done_when_range: "use Done-when numbers from the parent list",
   uncovered_item: "cover every parent Done-when item in a part",
   qa_mode: "set qa to agent",
+  unknown_runner:
+    "take each Verify command from the repo's package.json scripts, and use the test runner it names",
 };
 
 /** Paths of the frontend area: the UI app (MET-161). */
@@ -480,9 +485,15 @@ function parsePartCalls(
  * - no frontend part comes before a backend part;
  * - every Done-when number points into the parent's parsed list;
  * - every parent Done-when item is in at least one part. The check is skipped when the
- *   parent has no parsed items: the part body then says "as written", like QA does.
+ *   parent has no parsed items: the part body then says "as written", like QA does;
+ * - no Verify command names a test runner or binary the repo does not provide, when the
+ *   caller passes the repo tools (MET-270).
  */
-export function checkPlan(parts: readonly PlanPart[], parent: Issue): PlanCheckError[] {
+export function checkPlan(
+  parts: readonly PlanPart[],
+  parent: Issue,
+  repo?: RepoTools,
+): PlanCheckError[] {
   const errors: PlanCheckError[] = [];
   const fail = (rule: PlanRule, text: string): void => {
     errors.push({
@@ -546,6 +557,25 @@ export function checkPlan(parts: readonly PlanPart[], parent: Issue): PlanCheckE
     for (const [j, check] of part.verify.entries()) {
       if (check.run.trim() === "" || check.expect.trim() === "") {
         fail("empty_field", `${path}.verify[${j}]: expected run and expect`);
+      }
+    }
+    // A Verify command must name a tool the repo itself provides (MET-270).
+    if (repo !== undefined) {
+      for (const [j, check] of part.verify.entries()) {
+        for (const segment of check.run.split(/&&|;/)) {
+          const command = segment.trim();
+          if (command === "") continue;
+          const unknown = unknownRunner(repo, command);
+          if (unknown === undefined) continue;
+          const hint =
+            unknown.runner === undefined
+              ? ""
+              : `; the repo runs tests with \`${unknown.runner.runner}\` (${unknown.runner.package} package.json "test")`;
+          fail(
+            "unknown_runner",
+            `${path}.verify[${j}]: \`${command}\` runs ${unknown.bin}, which the repo does not provide${hint}`,
+          );
+        }
       }
     }
     // QA from tests needs a runnable proof and no UI or live-app check (D-053).
@@ -645,6 +675,7 @@ export function buildPlanPrompt({
       '- Each part lists the decision records it depends on in "decisions": [{ "id": "D-NNN", "line": "why it applies" }]. The builder reads only its brief and these records (D-044).',
       '- Each part lists the grill calls that apply to it in "calls": the call numbers below, or their question texts.',
       '- Each part carries its brief: "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (the repo-relative paths it changes), "steps" (one action each), "verify" (each command and what its output must show) and "outOfScope". A part covers at most 3 Done-when items and changes at most 8 files.',
+      "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
       '- Set "qa" to "tests" only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. In all other cases set "agent".',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',
       "You may read files in this repo; do not edit anything.",
@@ -725,6 +756,8 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
   const calls = deps.calls ?? [];
   const maxTurns = deps.maxTurns ?? COORDINATOR_MAX_TURNS;
   const budgetMs = deps.budgetMs ?? DEFAULT_PLAN_BUDGET_MS;
+  // The checkout the plan runs in supplies the repo's scripts and bins (MET-270).
+  const repo = await loadRepoTools(deps.cwd);
   let spent: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   let turns: number | undefined;
   let errors: string[] = [];
@@ -799,7 +832,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       checks = [{ rule: parsed.rule, text: parsed.error }];
       continue;
     }
-    const problems = checkPlan(parsed.parts, issue);
+    const problems = checkPlan(parsed.parts, issue, repo);
     if (problems.length === 0) {
       return {
         parts: parsed.parts,
