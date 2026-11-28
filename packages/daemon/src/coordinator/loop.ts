@@ -509,6 +509,17 @@ export function checkNormalizedDoneWhen(
   return { items };
 }
 
+/** True when two parsed Done-when checklists differ, text or checked state (D-063). */
+function doneWhenChanged(
+  before: readonly { text: string; checked: boolean }[],
+  after: readonly { text: string; checked: boolean }[],
+): boolean {
+  return (
+    before.length !== after.length ||
+    before.some((item, i) => item.text !== after[i]?.text || item.checked !== after[i]?.checked)
+  );
+}
+
 /** The parent comment that keeps the old and new Done-when lists side by side (D-063). */
 export function formatNormalizedDoneWhenComment(
   filed: readonly { text: string; checked: boolean }[],
@@ -2987,52 +2998,35 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (normalized.ignored !== undefined) {
         log(`${issue.key}: normalized Done when ignored (${normalized.ignored})`);
       } else if (normalized.items !== undefined) {
-        // The description first, then one comment, then plan from the saved list (D-063).
+        // The comment first, then the description, then plan from the re-parsed issue (D-063).
+        // A failed comment writes nothing, so the next tick retries instead of planning from a
+        // saved list whose old/new comment is missing.
         try {
           const fresh = await linear.getIssue(issue.id);
-          if (
-            fresh.doneWhen.length !== issue.doneWhen.length ||
-            fresh.doneWhen.some(
-              (item, i) =>
-                item.text !== issue.doneWhen[i]?.text ||
-                item.checked !== issue.doneWhen[i]?.checked,
-            )
-          ) {
+          if (doneWhenChanged(fresh.doneWhen, issue.doneWhen)) {
             log(
               `${issue.key}: normalized Done when ignored (the checklist changed during the grill)`,
             );
             return;
           }
+          await linear.comment(
+            issue.id,
+            formatNormalizedDoneWhenComment(fresh.doneWhen, normalized.items),
+          );
+          // A newer edit between the comment and the save wins: re-read the description and
+          // leave it in place when its checklist changed, rather than overwrite it.
+          const current = await linear.getIssue(issue.id);
+          if (doneWhenChanged(current.doneWhen, fresh.doneWhen)) {
+            log(
+              `${issue.key}: normalized Done when not saved, the checklist changed while ` +
+                "commenting; the issue stays Ready",
+            );
+            return;
+          }
           await linear.updateDescription(
             issue.id,
-            replaceDoneWhen(fresh.description, normalized.items),
+            replaceDoneWhen(current.description, normalized.items),
           );
-          try {
-            await linear.comment(
-              issue.id,
-              formatNormalizedDoneWhenComment(fresh.doneWhen, normalized.items),
-            );
-          } catch (commentError) {
-            try {
-              await linear.updateDescription(issue.id, fresh.description);
-            } catch (restoreError) {
-              const detail =
-                `old/new comment failed: ${(commentError as Error).message}. ` +
-                `Description restore failed: ${(restoreError as Error).message}`;
-              log(`${issue.key}: normalized Done when could not be restored: ${detail}`);
-              await escalate(
-                issue,
-                "Done when normalization",
-                detail,
-                "**Coordinator**: The normalized checklist was saved, but its old/new comment " +
-                  "and the attempt to restore the previous description failed. Restore the " +
-                  "previous checklist from Linear's description history before moving back to Ready.",
-              );
-              report.escalated.push(issue.key);
-              return;
-            }
-            throw commentError;
-          }
           issue = await linear.getIssue(issue.id);
         } catch (error) {
           log(

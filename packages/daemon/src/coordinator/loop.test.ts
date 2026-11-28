@@ -1074,79 +1074,156 @@ test("a failed description update leaves the parent Ready with one line and no p
   assert.match(lines[0] ?? "", /stays Ready: description down/);
 });
 
-for (const restoreFails of [false, true]) {
-  test(`an old/new comment failure stops planning (restore fails: ${restoreFails})`, async () => {
-    const adapter = fakeAdapter({
-      grillReply: JSON.stringify({
-        calls: [],
-        escalation: null,
-        normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+test("an old/new comment failure writes nothing and the next tick retries it", async () => {
+  const filed = ["One", "Two", "Three", "Four", "Five"];
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: null,
+      normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+    }),
+    plans: {
+      "MET-100": JSON.stringify({
+        parts: [briefPart("backend", "S", "API", [1, 2, 3])],
+        reason: "One part.",
       }),
-      plans: {
-        "MET-100": JSON.stringify({
-          parts: [briefPart("backend", "S", "API", [1, 2, 3])],
-          reason: "One part.",
-        }),
-      },
-    });
-    const t = setup({ adapter });
-    const parent = t.linear.add({
-      title: "Docs",
-      labels: ["coordinator"],
-      description: docsBody(["One", "Two", "Three", "Four", "Five"]),
-    });
-    const freshBody = `${parent.description}\n**Notes**\nEdited during the grill.\n`;
-    const update = t.linear.updateDescription.bind(t.linear);
-    t.linear.updateDescription = async (id, description) => {
-      if (restoreFails && t.linear.descriptions.length === 1) throw new Error("restore down");
-      return update(id, description);
-    };
-    const comment = t.linear.comment.bind(t.linear);
-    let calls = 0;
-    t.linear.comment = async (id: string, body: string) => {
-      calls += 1;
-      if (calls === 1) parent.description = freshBody;
-      if (calls === 2) throw new Error("comments down");
-      return comment(id, body);
-    };
-
-    const report = await t.loop.tick();
-
-    assert.equal(parent.state, restoreFails ? "Needs input" : "Ready");
-    assert.deepEqual(report.split, []);
-    assert.deepEqual(report.escalated, restoreFails ? [parent.key] : []);
-    assert.equal(
-      t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
-      0,
-      "no plan runs",
-    );
-    assert.equal(t.memory.state.splits?.[parent.id], undefined, "no split is recorded");
-    const lines = t.logs.filter((line) => line.includes("normalized Done when"));
-    assert.equal(lines.length, 1, t.logs.join("\n"));
-    if (restoreFails) {
-      assert.match(lines[0] ?? "", /comments down.*restore down/);
-      assert.deepEqual((await t.loop.tick()).split, []);
-      assert.equal(
-        t.adapter.tasks.some((task) => task.id.startsWith("plan-")),
-        false,
-      );
-      return;
-    }
-
-    assert.match(lines[0] ?? "", /stays Ready: comments down/);
-    assert.equal(t.linear.descriptions.length, 2, "save and restore");
-    assert.equal(parent.description, freshBody);
-    assert.deepEqual((await t.loop.tick()).split, [parent.key]);
-    assert.equal(t.linear.descriptions.length, 3, "the next tick retries the save");
-    const comments = t.linear.comments.filter(({ body }) =>
-      body.startsWith("**Coordinator**: normalized Done when"),
-    );
-    assert.equal(comments.length, 1);
-    assert.match(comments[0]?.body ?? "", /Old:\n(?:- \[ \] .+\n){5}New:\n- \[ \] One and two/);
-    const planRun = t.adapter.tasks.find((task) => task.id.startsWith("plan-"));
-    assert.match(planRun?.prompt ?? "", /- \[ \] Four and five/);
+    },
   });
-}
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(filed),
+  });
+  const comment = t.linear.comment.bind(t.linear);
+  let failed = false;
+  t.linear.comment = async (id: string, body: string) => {
+    if (!failed && body.startsWith("**Coordinator**: normalized Done when")) {
+      failed = true;
+      throw new Error("comments down");
+    }
+    return comment(id, body);
+  };
+
+  const report = await t.loop.tick();
+
+  assert.equal(parent.state, "Ready");
+  assert.deepEqual(report.split, []);
+  assert.deepEqual(report.escalated, []);
+  assert.equal(t.linear.descriptions.length, 0, "the filed checklist is untouched");
+  assert.equal(parent.description, docsBody(filed));
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs without the old/new comment",
+  );
+  assert.equal(t.memory.state.splits?.[parent.id], undefined, "no split is recorded");
+  const lines = t.logs.filter((line) => line.includes("normalized Done when"));
+  assert.equal(lines.length, 1, t.logs.join("\n"));
+  assert.match(lines[0] ?? "", /stays Ready: comments down/);
+
+  // The next tick grills again, saves the list and posts the one old/new comment.
+  const retry = await t.loop.tick();
+
+  assert.deepEqual(retry.split, [parent.key]);
+  assert.deepEqual(retry.escalated, []);
+  assert.equal(t.linear.descriptions.length, 1, "the retry saves once");
+  const comments = t.linear.comments.filter(({ body }) =>
+    body.startsWith("**Coordinator**: normalized Done when"),
+  );
+  assert.equal(comments.length, 1);
+  assert.match(comments[0]?.body ?? "", /Old:\n(?:- \[ \] .+\n){5}New:\n- \[ \] One and two/);
+  const planRun = t.adapter.tasks.find((task) => task.id.startsWith("plan-"));
+  assert.match(planRun?.prompt ?? "", /- \[ \] Four and five/);
+});
+
+test("a newer Done-when edit survives a failing old/new comment", async () => {
+  const filed = ["One", "Two", "Three", "Four", "Five"];
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: null,
+      normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+    }),
+    plans: { "MET-100": plan(["backend", "S", "API"]) },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(filed),
+  });
+  const edited = docsBody([...filed, "Six"]);
+  t.linear.comment = async (_id: string, body: string) => {
+    if (body.startsWith("**Coordinator**: normalized Done when")) {
+      parent.description = edited;
+      throw new Error("comments down");
+    }
+    return "comment-1";
+  };
+
+  const report = await t.loop.tick();
+
+  assert.equal(parent.description, edited, "the newer edit is not deleted");
+  assert.equal(t.linear.descriptions.length, 0, "the loop writes no description");
+  assert.equal(parent.state, "Ready");
+  assert.deepEqual(report.split, []);
+  assert.deepEqual(report.escalated, []);
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs",
+  );
+  const lines = t.logs.filter((line) => line.includes("normalized Done when"));
+  assert.equal(lines.length, 1, t.logs.join("\n"));
+  assert.match(lines[0] ?? "", /stays Ready: comments down/);
+});
+
+test("a newer Done-when edit made while commenting is preserved", async () => {
+  const filed = ["One", "Two", "Three", "Four", "Five"];
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: null,
+      normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+    }),
+    plans: {
+      "MET-100": JSON.stringify({
+        parts: [briefPart("backend", "S", "API", [1, 2, 3])],
+        reason: "One part.",
+      }),
+    },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(filed),
+  });
+  const edited = docsBody([...filed, "Six"]);
+  const comment = t.linear.comment.bind(t.linear);
+  t.linear.comment = async (id: string, body: string) => {
+    const saved = await comment(id, body);
+    if (body.startsWith("**Coordinator**: normalized Done when")) parent.description = edited;
+    return saved;
+  };
+
+  const report = await t.loop.tick();
+
+  assert.equal(parent.description, edited, "the newer checklist is preserved");
+  assert.equal(t.linear.descriptions.length, 0, "the loop does not overwrite the edit");
+  assert.equal(parent.state, "Ready");
+  assert.deepEqual(report.split, []);
+  assert.deepEqual(report.escalated, []);
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs",
+  );
+  const lines = t.logs.filter((line) => line.includes("normalized Done when"));
+  assert.equal(lines.length, 1, t.logs.join("\n"));
+  assert.match(lines[0] ?? "", /changed while commenting/);
+});
 
 test("grill and plan runs are read-only; part and QA runs are not (D-059)", async () => {
   const adapter = fakeAdapter({ plans: { "MET-100": plan(["backend", "S", "API"]) } });
