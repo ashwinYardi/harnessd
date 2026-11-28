@@ -74,6 +74,8 @@ export interface GrillResult {
    * The loop saves it on the parent before planning; it is not a D-011 trigger.
    */
   normalizedDoneWhen?: string[];
+  /** Why the optional normalization was discarded while accepting the grill reply. */
+  normalizedDoneWhenError?: string;
   /** Short reason when the outcome is `error` or `limited`. */
   error?: string;
   /**

@@ -831,9 +831,15 @@ test("a normalized list is ignored when the parent has no parsed Done when items
   assert.deepEqual(report.escalated, []);
 });
 
-test("a normalized list over 18 items or equal to the filed list is ignored", async () => {
+test("an invalid or unchanged normalized list is ignored and the filed list plans", async () => {
   const filed = ["Works", "Has tests"];
   const cases: Array<{ name: string; normalized: string[]; why: string }> = [
+    { name: "empty", normalized: [], why: "normalizedDoneWhen: expected a non-empty array" },
+    {
+      name: "blank",
+      normalized: ["Works", " "],
+      why: "normalizedDoneWhen[1]: expected a non-empty string",
+    },
     {
       name: "too many",
       normalized: Array.from({ length: 19 }, (_, i) => `Item ${i + 1}`),
@@ -908,6 +914,43 @@ test("an escalated grill ignores its normalized list and goes to Needs input", a
   assert.equal(t.pings.length, 1);
 });
 
+test("an escalation survives an invalid normalized list", async () => {
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: {
+        trigger: "irreversible",
+        question: "Which list should stand?",
+        why: "The old one cannot be restored.",
+      },
+      normalizedDoneWhen: [],
+    }),
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(["One", "Two", "Three", "Four", "Five"]),
+  });
+
+  await t.loop.tick();
+
+  assert.equal(t.linear.descriptions.length, 0, "nothing is written");
+  assert.ok(
+    t.logs.includes(
+      `${parent.key}: normalized Done when ignored (normalizedDoneWhen: expected a non-empty array)`,
+    ),
+    t.logs.join("\n"),
+  );
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs",
+  );
+  assert.equal(parent.state, "Needs input");
+  assert.equal(t.pings.length, 1);
+});
+
 test("checkNormalizedDoneWhen rejects an empty, blank or unchanged list", () => {
   assert.deepEqual(checkNormalizedDoneWhen(["Works"], undefined, false), {});
   assert.deepEqual(checkNormalizedDoneWhen([], ["One"], false), {
@@ -937,6 +980,64 @@ test("checkNormalizedDoneWhen rejects an empty, blank or unchanged list", () => 
     items: ["Works", "Has tests"],
   });
 });
+
+for (const checklistChanged of [false, true]) {
+  test(`normalization checks the current description (checklist changed: ${checklistChanged})`, async () => {
+    const filed = ["One", "Two", "Three", "Four", "Five"];
+    const adapter = fakeAdapter({
+      grillReply: JSON.stringify({
+        calls: [],
+        escalation: null,
+        normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+      }),
+      plans: {
+        "MET-100": JSON.stringify({
+          parts: [briefPart("backend", "S", "API", [1, 2, 3])],
+          reason: "One part.",
+        }),
+      },
+    });
+    const t = setup({ adapter });
+    const parent = t.linear.add({
+      title: "Docs",
+      labels: ["coordinator"],
+      description: docsBody(filed),
+    });
+    const freshBody = docsBody(checklistChanged ? [...filed, "Six"] : filed).concat(
+      "\n**Notes**\nEdited during the grill.\n",
+    );
+    const comment = t.linear.comment.bind(t.linear);
+    t.linear.comment = async (id, body) => {
+      if (t.linear.comments.length === 0) parent.description = freshBody;
+      return comment(id, body);
+    };
+
+    const report = await t.loop.tick();
+
+    if (checklistChanged) {
+      assert.equal(parent.description, freshBody);
+      assert.equal(parent.state, "Ready");
+      assert.deepEqual(t.linear.descriptions, []);
+      assert.equal(t.linear.comments.length, 1, "only the grill comment");
+      assert.equal(
+        t.adapter.tasks.some((task) => task.id.startsWith("plan-")),
+        false,
+      );
+      assert.deepEqual(report.split, []);
+      assert.ok(t.logs.some((line) => line.includes("checklist changed")));
+    } else {
+      assert.equal(t.linear.descriptions.length, 1);
+      assert.equal(
+        parent.description,
+        freshBody.replace(
+          "- [ ] One\n- [ ] Two\n- [ ] Three\n- [ ] Four\n- [ ] Five",
+          "- [ ] One and two\n- [ ] Three\n- [ ] Four and five",
+        ),
+      );
+      assert.deepEqual(report.split, [parent.key]);
+    }
+  });
+}
 
 test("a failed description update leaves the parent Ready with one line and no plan", async () => {
   const adapter = fakeAdapter({
@@ -973,45 +1074,79 @@ test("a failed description update leaves the parent Ready with one line and no p
   assert.match(lines[0] ?? "", /stays Ready: description down/);
 });
 
-test("a failed old/new comment leaves the parent Ready with one line and no plan", async () => {
-  const adapter = fakeAdapter({
-    grillReply: JSON.stringify({
-      calls: [],
-      escalation: null,
-      normalizedDoneWhen: ["One", "Two", "Three"],
-    }),
-    plans: { "MET-100": plan(["backend", "S", "API"]) },
-  });
-  const t = setup({ adapter });
-  const parent = t.linear.add({
-    title: "Docs",
-    labels: ["coordinator"],
-    description: docsBody(["One", "Two", "Three", "Four", "Five"]),
-  });
-  const comment = t.linear.comment.bind(t.linear);
-  let calls = 0;
-  t.linear.comment = async (id: string, body: string) => {
-    calls += 1;
-    if (calls === 2) throw new Error("comments down");
-    return comment(id, body);
-  };
+for (const restoreFails of [false, true]) {
+  test(`an old/new comment failure stops planning (restore fails: ${restoreFails})`, async () => {
+    const adapter = fakeAdapter({
+      grillReply: JSON.stringify({
+        calls: [],
+        escalation: null,
+        normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+      }),
+      plans: {
+        "MET-100": JSON.stringify({
+          parts: [briefPart("backend", "S", "API", [1, 2, 3])],
+          reason: "One part.",
+        }),
+      },
+    });
+    const t = setup({ adapter });
+    const parent = t.linear.add({
+      title: "Docs",
+      labels: ["coordinator"],
+      description: docsBody(["One", "Two", "Three", "Four", "Five"]),
+    });
+    const freshBody = `${parent.description}\n**Notes**\nEdited during the grill.\n`;
+    const update = t.linear.updateDescription.bind(t.linear);
+    t.linear.updateDescription = async (id, description) => {
+      if (restoreFails && t.linear.descriptions.length === 1) throw new Error("restore down");
+      return update(id, description);
+    };
+    const comment = t.linear.comment.bind(t.linear);
+    let calls = 0;
+    t.linear.comment = async (id: string, body: string) => {
+      calls += 1;
+      if (calls === 1) parent.description = freshBody;
+      if (calls === 2) throw new Error("comments down");
+      return comment(id, body);
+    };
 
-  const report = await t.loop.tick();
+    const report = await t.loop.tick();
 
-  assert.equal(t.linear.descriptions.length, 1, "the description was saved");
-  assert.equal(parent.state, "Ready");
-  assert.deepEqual(report.split, []);
-  assert.deepEqual(report.escalated, []);
-  assert.equal(
-    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
-    0,
-    "no plan runs",
-  );
-  assert.equal(t.memory.state.splits?.[parent.id], undefined, "no split is recorded");
-  const lines = t.logs.filter((line) => line.includes("normalized Done when"));
-  assert.equal(lines.length, 1, t.logs.join("\n"));
-  assert.match(lines[0] ?? "", /stays Ready: comments down/);
-});
+    assert.equal(parent.state, restoreFails ? "Needs input" : "Ready");
+    assert.deepEqual(report.split, []);
+    assert.deepEqual(report.escalated, restoreFails ? [parent.key] : []);
+    assert.equal(
+      t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+      0,
+      "no plan runs",
+    );
+    assert.equal(t.memory.state.splits?.[parent.id], undefined, "no split is recorded");
+    const lines = t.logs.filter((line) => line.includes("normalized Done when"));
+    assert.equal(lines.length, 1, t.logs.join("\n"));
+    if (restoreFails) {
+      assert.match(lines[0] ?? "", /comments down.*restore down/);
+      assert.deepEqual((await t.loop.tick()).split, []);
+      assert.equal(
+        t.adapter.tasks.some((task) => task.id.startsWith("plan-")),
+        false,
+      );
+      return;
+    }
+
+    assert.match(lines[0] ?? "", /stays Ready: comments down/);
+    assert.equal(t.linear.descriptions.length, 2, "save and restore");
+    assert.equal(parent.description, freshBody);
+    assert.deepEqual((await t.loop.tick()).split, [parent.key]);
+    assert.equal(t.linear.descriptions.length, 3, "the next tick retries the save");
+    const comments = t.linear.comments.filter(({ body }) =>
+      body.startsWith("**Coordinator**: normalized Done when"),
+    );
+    assert.equal(comments.length, 1);
+    assert.match(comments[0]?.body ?? "", /Old:\n(?:- \[ \] .+\n){5}New:\n- \[ \] One and two/);
+    const planRun = t.adapter.tasks.find((task) => task.id.startsWith("plan-"));
+    assert.match(planRun?.prompt ?? "", /- \[ \] Four and five/);
+  });
+}
 
 test("grill and plan runs are read-only; part and QA runs are not (D-059)", async () => {
   const adapter = fakeAdapter({ plans: { "MET-100": plan(["backend", "S", "API"]) } });

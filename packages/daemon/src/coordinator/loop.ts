@@ -2960,6 +2960,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${issue.key}: grill limited, the issue stays Ready`);
         return;
       }
+      if (grill.normalizedDoneWhenError !== undefined) {
+        log(`${issue.key}: normalized Done when ignored (${grill.normalizedDoneWhenError})`);
+      }
       if (grill.outcome === "needs_input") {
         if (grill.normalizedDoneWhen !== undefined) {
           log(`${issue.key}: normalized Done when ignored (the grill escalated)`);
@@ -2986,14 +2989,50 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       } else if (normalized.items !== undefined) {
         // The description first, then one comment, then plan from the saved list (D-063).
         try {
+          const fresh = await linear.getIssue(issue.id);
+          if (
+            fresh.doneWhen.length !== issue.doneWhen.length ||
+            fresh.doneWhen.some(
+              (item, i) =>
+                item.text !== issue.doneWhen[i]?.text ||
+                item.checked !== issue.doneWhen[i]?.checked,
+            )
+          ) {
+            log(
+              `${issue.key}: normalized Done when ignored (the checklist changed during the grill)`,
+            );
+            return;
+          }
           await linear.updateDescription(
             issue.id,
-            replaceDoneWhen(issue.description, normalized.items),
+            replaceDoneWhen(fresh.description, normalized.items),
           );
-          await linear.comment(
-            issue.id,
-            formatNormalizedDoneWhenComment(issue.doneWhen, normalized.items),
-          );
+          try {
+            await linear.comment(
+              issue.id,
+              formatNormalizedDoneWhenComment(fresh.doneWhen, normalized.items),
+            );
+          } catch (commentError) {
+            try {
+              await linear.updateDescription(issue.id, fresh.description);
+            } catch (restoreError) {
+              const detail =
+                `old/new comment failed: ${(commentError as Error).message}. ` +
+                `Description restore failed: ${(restoreError as Error).message}`;
+              log(`${issue.key}: normalized Done when could not be restored: ${detail}`);
+              await escalate(
+                issue,
+                "Done when normalization",
+                detail,
+                "**Coordinator**: The normalized checklist was saved, but its old/new comment " +
+                  "and the attempt to restore the previous description failed. Restore the " +
+                  "previous checklist from Linear's description history before moving back to Ready.",
+              );
+              report.escalated.push(issue.key);
+              return;
+            }
+            throw commentError;
+          }
           issue = await linear.getIssue(issue.id);
         } catch (error) {
           log(

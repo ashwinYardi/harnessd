@@ -502,8 +502,9 @@ test("parseGrillReply reads an optional normalizedDoneWhen list", () => {
 
   const bad = (text: string) => {
     const r = parseGrillReply(text);
-    assert.equal(r.ok, false, text);
-    return r.ok ? "" : r.error;
+    assert.ok(r.ok, text);
+    assert.equal(r.normalizedDoneWhen, undefined);
+    return r.normalizedDoneWhenError ?? "";
   };
   assert.match(
     bad('{"calls":[],"escalation":null,"normalizedDoneWhen":[]}'),
