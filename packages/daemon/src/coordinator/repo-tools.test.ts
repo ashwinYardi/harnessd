@@ -7,6 +7,7 @@ import {
   loadRepoTools,
   parseWorkspacePackages,
   providesBin,
+  shellSegments,
   testRunner,
   unknownRunner,
 } from "./repo-tools.ts";
@@ -186,6 +187,109 @@ test("providesBin falls back to declared deps only when node_modules is missing 
     // eslint is declared but not installed: the fallback keeps it provided.
     assert.equal(providesBin(legacy, "eslint"), true);
     assert.equal(unknownRunner(tools, "pnpm --filter @fixture/legacy exec eslint ."), undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("shell quoting keeps words and quoted separators whole (MET-270)", () => {
+  const segments = shellSegments("node --test 'a && b.test.ts' && npm run \"test\"");
+  assert.equal(segments.length, 2, JSON.stringify(segments));
+  assert.deepEqual(segments[0]?.words, ["node", "--test", "a && b.test.ts"]);
+  assert.deepEqual(segments[1]?.words, ["npm", "run", "test"]);
+  assert.equal(segments[1]?.text, 'npm run "test"');
+  assert.deepEqual(shellSegments('pnpm --filter="@fixture/daemon" exec tsc')[0]?.words, [
+    "pnpm",
+    "--filter=@fixture/daemon",
+    "exec",
+    "tsc",
+  ]);
+  // Backslash escapes and the other operators also separate outside quotes only.
+  assert.deepEqual(
+    shellSegments("a\\ b; c || d | e\nf").map((segment) => segment.words),
+    [["a b"], ["c"], ["d"], ["e"], ["f"]],
+  );
+});
+
+test("unknownRunner resolves quoted script names and quoted filters (MET-270)", async () => {
+  const root = await fixture();
+  try {
+    const tools = await loadRepoTools(root);
+    assert.equal(unknownRunner(tools, 'npm run "test"'), undefined);
+    assert.equal(unknownRunner(tools, 'pnpm --filter "@fixture/daemon" exec tsc'), undefined);
+    assert.equal(unknownRunner(tools, "pnpm --filter=@fixture/daemon exec tsc"), undefined);
+    assert.deepEqual(unknownRunner(tools, 'pnpm --filter "@fixture/daemon" exec vitest'), {
+      bin: "vitest",
+      runner: { runner: "node --test", package: "@fixture/daemon" },
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("inherited object keys are not scripts or dependencies (MET-270)", async () => {
+  const root = await fixture();
+  try {
+    const tools = await loadRepoTools(root);
+    for (const command of [
+      "npm run constructor",
+      "npm run toString",
+      "pnpm exec toString",
+      "pnpm exec hasOwnProperty",
+    ]) {
+      assert.equal(unknownRunner(tools, command)?.bin, command.split(" ").at(-1), command);
+    }
+    // A script that is declared still passes.
+    assert.equal(unknownRunner(tools, "npm run build"), undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("workspace braces and classes resolve a package-local bin (MET-270)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-repo-tools-glob-"));
+  try {
+    await writeJson(join(root, "package.json"), { name: "glob-monorepo" });
+    await writeFile(
+      join(root, "pnpm-workspace.yaml"),
+      "packages:\n  - packages/{api,cli}\n  - apps/[ab]\n",
+    );
+    await writeJson(join(root, "packages", "api", "package.json"), { name: "@glob/api" });
+    await writeJson(join(root, "packages", "cli", "package.json"), { name: "@glob/cli" });
+    await mkdir(join(root, "packages", "cli", "node_modules", ".bin"), { recursive: true });
+    await writeFile(join(root, "packages", "cli", "node_modules", ".bin", "local-cli"), "");
+    await writeJson(join(root, "apps", "a", "package.json"), { name: "@glob/a" });
+    await mkdir(join(root, "apps", "a", "node_modules", ".bin"), { recursive: true });
+    await writeFile(join(root, "apps", "a", "node_modules", ".bin", "local-a"), "");
+    await writeJson(join(root, "apps", "b", "package.json"), { name: "@glob/b" });
+    await writeJson(join(root, "apps", "c", "package.json"), { name: "@glob/c" });
+
+    const tools = await loadRepoTools(root);
+    assert.deepEqual(
+      tools.packages.map((pkg) => pkg.name),
+      ["@glob/a", "@glob/b", "@glob/api", "@glob/cli"],
+    );
+    assert.equal(unknownRunner(tools, "pnpm --filter @glob/cli exec local-cli"), undefined);
+    assert.equal(unknownRunner(tools, "pnpm --filter @glob/a exec local-a"), undefined);
+    assert.equal(unknownRunner(tools, "pnpm --filter @glob/c exec local-c")?.bin, "local-c");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("package.json workspaces supply the globs when pnpm-workspace.yaml is missing (MET-270)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-repo-tools-apps-"));
+  try {
+    await writeJson(join(root, "package.json"), { name: "apps-monorepo", workspaces: ["apps/*"] });
+    await writeJson(join(root, "apps", "worker", "package.json"), { name: "@apps/worker" });
+    await mkdir(join(root, "apps", "worker", "node_modules", ".bin"), { recursive: true });
+    await writeFile(join(root, "apps", "worker", "node_modules", ".bin", "worker-cli"), "");
+    const tools = await loadRepoTools(root);
+    assert.deepEqual(
+      tools.packages.map((pkg) => pkg.name),
+      ["@apps/worker"],
+    );
+    assert.equal(unknownRunner(tools, "pnpm --filter @apps/worker exec worker-cli"), undefined);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

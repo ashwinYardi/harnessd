@@ -977,6 +977,21 @@ test("checkPlan rejects a Verify command whose runner the repo does not provide 
       );
     }
 
+    // A separator inside quotes is not a command boundary, so the quoted vitest is
+    // part of the unchecked echo, not a checked exec (MET-270).
+    const quoted = parsePlanReply(
+      reply([
+        brief({
+          verify: [
+            { run: 'npm run test && echo "a && pnpm exec vitest"', expect: "passes" },
+            { run: "node --test 'a && b.test.ts'", expect: "passes" },
+          ],
+        }),
+      ]),
+    );
+    assert.equal(quoted.ok, true);
+    if (quoted.ok) assert.deepEqual(checkPlan(quoted.parts, issue(), repo), []);
+
     // A node test run, the root npm script and a provided bin pass unchanged.
     for (const run of [
       "node --test packages/daemon/src/coordinator/plan.test.ts",

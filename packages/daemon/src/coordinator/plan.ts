@@ -12,7 +12,7 @@ import type {
 import { COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { coordinatorTask, extractJson, type RunReply, runForReply } from "./grill.ts";
 import type { GrillContext } from "./prompt.ts";
-import { loadRepoTools, type RepoTools, unknownRunner } from "./repo-tools.ts";
+import { loadRepoTools, type RepoTools, unknownRunners } from "./repo-tools.ts";
 
 /** Roles a planned part can have. QA is added by harnessd, never planned. */
 export const PART_ROLES = ["backend", "frontend"] as const;
@@ -562,18 +562,14 @@ export function checkPlan(
     // A Verify command must name a tool the repo itself provides (MET-270).
     if (repo !== undefined) {
       for (const [j, check] of part.verify.entries()) {
-        for (const segment of check.run.split(/&&|;/)) {
-          const command = segment.trim();
-          if (command === "") continue;
-          const unknown = unknownRunner(repo, command);
-          if (unknown === undefined) continue;
+        for (const unknown of unknownRunners(repo, check.run)) {
           const hint =
             unknown.runner === undefined
               ? ""
               : `; the repo runs tests with \`${unknown.runner.runner}\` (${unknown.runner.package} package.json "test")`;
           fail(
             "unknown_runner",
-            `${path}.verify[${j}]: \`${command}\` runs ${unknown.bin}, which the repo does not provide${hint}`,
+            `${path}.verify[${j}]: \`${unknown.command}\` runs ${unknown.bin}, which the repo does not provide${hint}`,
           );
         }
       }

@@ -1,6 +1,7 @@
 // What a repo's own package.json files provide: scripts, declared tools and installed bins.
 // The plan check uses it to reject a Verify command whose tool the repo does not have
 // (MET-270, D-049).
+import { globSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
@@ -156,80 +157,57 @@ async function readWorkspacePackages(root: string): Promise<string[]> {
   }
 }
 
-/** The visible child directories of a repo-relative directory. */
-async function childDirs(root: string, base: string): Promise<string[]> {
+/** The `workspaces` list of a package.json: an array or `{ packages }`. */
+function packageWorkspaces(value: unknown): string[] {
+  const list = Array.isArray(value) ? value : isObj(value) ? value.packages : undefined;
+  if (!Array.isArray(list)) return [];
+  return list.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "");
+}
+
+/** The workspace globs: pnpm-workspace.yaml, else package.json workspaces, else packages/*. */
+async function workspacePatterns(root: string): Promise<string[]> {
+  const yaml = await readWorkspacePackages(root);
+  if (yaml.length > 0) return yaml;
+  const workspaces = packageWorkspaces((await readObject(join(root, "package.json"))).workspaces);
+  return workspaces.length > 0 ? workspaces : ["packages/*"];
+}
+
+/** A glob match that is a package directory: no hidden or node_modules segment, has package.json. */
+async function isWorkspaceDir(root: string, rel: string): Promise<boolean> {
+  const segments = rel.split("/");
+  if (segments.some((segment) => segment.startsWith(".") || segment === "node_modules")) {
+    return false;
+  }
+  return isFile(join(root, ...segments, "package.json"));
+}
+
+/** node's glob, with an invalid pattern treated as no match. */
+function expandGlob(root: string, pattern: string): string[] {
   try {
-    const entries = await readdir(join(root, base), { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
-      .filter((entry) => entry.name !== "node_modules")
-      .map((entry) => entry.name);
+    return globSync(pattern, { cwd: root });
   } catch {
     return [];
   }
 }
 
-function joinRel(base: string, name: string): string {
-  return base === "" ? name : `${base}/${name}`;
+function normaliseRel(match: string): string {
+  return match.split("\\").join("/").replace(/\/+$/, "");
 }
 
-function globRegex(segment: string): RegExp {
-  const source = segment
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*")
-    .replace(/\?/g, ".");
-  return new RegExp(`^${source}$`);
-}
-
-/** Every repo-relative directory a workspace glob matches. */
-async function matchDirs(root: string, pattern: string): Promise<string[]> {
-  const segments = pattern
-    .replace(/^\.\//, "")
-    .replace(/\/+$/, "")
-    .split("/")
-    .filter((segment) => segment !== "");
-  return walkDirs(root, "", segments);
-}
-
-async function walkDirs(
-  root: string,
-  base: string,
-  segments: readonly string[],
-): Promise<string[]> {
-  const [head, ...rest] = segments;
-  if (head === undefined) return [base];
-  if (head === "**") {
-    const matches = [...(await walkDirs(root, base, rest))];
-    for (const name of await childDirs(root, base)) {
-      matches.push(...(await walkDirs(root, joinRel(base, name), segments)));
-    }
-    return matches;
-  }
-  if (head.includes("*") || head.includes("?")) {
-    const matcher = globRegex(head);
-    const matches: string[] = [];
-    for (const name of await childDirs(root, base)) {
-      if (matcher.test(name)) matches.push(...(await walkDirs(root, joinRel(base, name), rest)));
-    }
-    return matches;
-  }
-  const next = joinRel(base, head);
-  if (!(await isDir(join(root, next)))) return [];
-  return walkDirs(root, next, rest);
-}
-
-/** The workspace package directories: the pnpm globs, else packages/*. */
+/** The workspace package directories, expanded with node's glob and its exclusions. */
 async function workspaceDirs(root: string): Promise<string[]> {
-  const declared = await readWorkspacePackages(root);
-  const patterns = declared.length === 0 ? ["packages/*"] : declared;
+  const patterns = await workspacePatterns(root);
   const included = patterns.filter((pattern) => !pattern.startsWith("!"));
   const excluded = patterns.filter((pattern) => pattern.startsWith("!")).map((p) => p.slice(1));
   const dirs = new Set<string>();
   for (const pattern of included) {
-    for (const dir of await matchDirs(root, pattern)) dirs.add(dir);
+    for (const match of expandGlob(root, pattern)) {
+      const rel = normaliseRel(match);
+      if (await isWorkspaceDir(root, rel)) dirs.add(rel);
+    }
   }
   for (const pattern of excluded) {
-    for (const dir of await matchDirs(root, pattern)) dirs.delete(dir);
+    for (const match of expandGlob(root, pattern)) dirs.delete(normaliseRel(match));
   }
   return [...dirs].sort();
 }
@@ -243,9 +221,7 @@ export async function loadRepoTools(root: string): Promise<RepoTools> {
   const rootPackage = await readPackage(root, basename(root));
   const packages: RepoPackage[] = [];
   for (const rel of await workspaceDirs(root)) {
-    const dir = join(root, ...rel.split("/"));
-    if (!(await isFile(join(dir, "package.json")))) continue;
-    packages.push(await readPackage(dir, rel));
+    packages.push(await readPackage(join(root, ...rel.split("/")), rel));
   }
   return { root: rootPackage, packages };
 }
@@ -263,11 +239,141 @@ export function findRepoPackage(tools: RepoTools, name: string): RepoPackage | u
   return tools.packages.find((pkg) => pkg.name === name);
 }
 
+/** One shell token: a word, or an operator that separates commands. */
+interface ShellToken {
+  kind: "word" | "separator";
+  value: string;
+  start: number;
+  end: number;
+}
+
+/**
+ * Splits a command line into words and separators. Single quotes, double quotes and
+ * backslashes group a word, and an operator inside quotes is a plain character (MET-270).
+ */
+function shellTokens(text: string): ShellToken[] {
+  const tokens: ShellToken[] = [];
+  let word = "";
+  let start = -1;
+  let end = -1;
+  let quote: "'" | '"' | undefined;
+
+  const flush = (): void => {
+    if (start < 0) return;
+    tokens.push({ kind: "word", value: word, start, end });
+    word = "";
+    start = -1;
+    end = -1;
+  };
+  const separator = (value: string, at: number): void => {
+    flush();
+    tokens.push({ kind: "separator", value, start: at, end: at + value.length });
+  };
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      else word += ch;
+      end = i + 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = undefined;
+      else if (ch === "\\" && i + 1 < text.length) {
+        i += 1;
+        word += text[i] ?? "";
+      } else word += ch;
+      end = i + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (start < 0) start = i;
+      quote = ch;
+      end = i + 1;
+      continue;
+    }
+    if (ch === "\\") {
+      if (start < 0) start = i;
+      if (i + 1 < text.length) {
+        i += 1;
+        word += text[i] ?? "";
+      }
+      end = i + 1;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      flush();
+      continue;
+    }
+    if (ch === "\n" || ch === ";" || ch === "|" || ch === "&") {
+      const next = text[i + 1];
+      if (ch === "&" && next !== "&") {
+        separator("&", i);
+        continue;
+      }
+      if ((ch === "&" || ch === "|") && next === ch) {
+        separator(`${ch}${ch}`, i);
+        i += 1;
+        continue;
+      }
+      separator(ch, i);
+      continue;
+    }
+    if (start < 0) start = i;
+    word += ch;
+    end = i + 1;
+  }
+  flush();
+  return tokens;
+}
+
+/** One command in a `verify[].run`: its text as written, and its words. */
+export interface ShellSegment {
+  /** The segment's text as written, without its separator. */
+  text: string;
+  /** Its words, with quotes and escapes resolved. */
+  words: string[];
+}
+
+/**
+ * Splits a `verify[].run` into commands on `&&`, `||`, `;`, `|` and newlines. A separator
+ * inside quotes stays part of the word, so `node --test 'a && b.test.ts'` is one command
+ * (MET-270).
+ */
+export function shellSegments(command: string): ShellSegment[] {
+  const segments: ShellSegment[] = [];
+  let words: ShellToken[] = [];
+  const push = (): void => {
+    if (words.length === 0) return;
+    const first = words[0];
+    const last = words[words.length - 1];
+    if (first !== undefined && last !== undefined) {
+      segments.push({
+        text: command.slice(first.start, last.end),
+        words: words.map((token) => token.value),
+      });
+    }
+    words = [];
+  };
+  for (const token of shellTokens(command)) {
+    if (token.kind === "separator") push();
+    else words.push(token);
+  }
+  push();
+  return segments;
+}
+
+/** True when the map has this key as its own string entry (MET-270). */
+function hasEntry(map: Record<string, string>, key: string): boolean {
+  return Object.hasOwn(map, key) && typeof map[key] === "string";
+}
+
 /** The first word of a package's `test` script, or `node --test` for a node test run. */
 function packageRunner(pkg: RepoPackage): string | undefined {
   const script = pkg.scripts.test?.trim() ?? "";
   if (script === "") return undefined;
-  const words = script.split(/\s+/);
+  const words = shellSegments(script)[0]?.words ?? [];
   const first = words[0];
   if (first === undefined) return undefined;
   if (first === "node" && words.includes("--test")) return "node --test";
@@ -290,7 +396,7 @@ export function testRunner(tools: RepoTools, packageName?: string): RepoRunner |
 export function providesBin(pkg: RepoPackage, bin: string): boolean {
   if (bin === "node") return true;
   if (pkg.bins.includes(bin)) return true;
-  if (!pkg.installed) return bin in pkg.dependencies || bin in pkg.devDependencies;
+  if (!pkg.installed) return hasEntry(pkg.dependencies, bin) || hasEntry(pkg.devDependencies, bin);
   return false;
 }
 
@@ -309,28 +415,50 @@ function npxBin(words: readonly string[]): string | undefined {
   return undefined;
 }
 
-/**
- * The tool a Verify command segment names when the repo does not provide it, or undefined
- * when the segment names no checked form or the repo provides the tool. A checked form is
- * `pnpm exec <bin>`, `pnpm --filter <pkg> exec <bin>` (or `-F`), `npx [flags] <bin>` and
- * `npm run <script>`; every other form is left alone (MET-270).
- */
-export function unknownRunner(tools: RepoTools, command: string): UnknownRunner | undefined {
-  const words = command
-    .trim()
-    .split(/\s+/)
-    .filter((word) => word !== "");
+/** The unknown tools in one command segment, from its shell words. */
+function unknownInWords(tools: RepoTools, words: readonly string[]): UnknownRunner | undefined {
   const [first, second] = words;
   if (first === "pnpm") {
     if (second === "exec") return checkBin(tools, words[2]);
     if (second === "--filter" || second === "-F") {
       return words[3] === "exec" ? checkBin(tools, words[4], words[2]) : undefined;
     }
+    const filter = second?.startsWith("--filter=") ? second.slice("--filter=".length) : undefined;
+    if (filter !== undefined)
+      return words[2] === "exec" ? checkBin(tools, words[3], filter) : undefined;
     return undefined;
   }
   if (first === "npx") return checkBin(tools, npxBin(words.slice(1)));
   if (first === "npm" && second === "run") return checkScript(tools, words[2]);
   return undefined;
+}
+
+/**
+ * The tool one Verify command segment names when the repo does not provide it, or undefined
+ * when the segment names no checked form or the repo provides the tool. A checked form is
+ * `pnpm exec <bin>`, `pnpm --filter <pkg> exec <bin>` (or `-F`), `npx [flags] <bin>` and
+ * `npm run <script>`; every other form is left alone. For a whole run, use
+ * {@link unknownRunners} (MET-270).
+ */
+export function unknownRunner(tools: RepoTools, command: string): UnknownRunner | undefined {
+  const segment = shellSegments(command)[0];
+  return segment === undefined ? undefined : unknownInWords(tools, segment.words);
+}
+
+/** A command segment that names a tool the repo does not provide, with its text. */
+export interface UnknownVerifyCommand extends UnknownRunner {
+  /** The segment as written, so the error can quote it. */
+  command: string;
+}
+
+/** The unknown tools in a whole `verify[].run`, one per quoted-separator-aware segment. */
+export function unknownRunners(tools: RepoTools, run: string): UnknownVerifyCommand[] {
+  const errors: UnknownVerifyCommand[] = [];
+  for (const segment of shellSegments(run)) {
+    const unknown = unknownInWords(tools, segment.words);
+    if (unknown !== undefined) errors.push({ command: segment.text, ...unknown });
+  }
+  return errors;
 }
 
 function checkBin(tools: RepoTools, bin?: string, filter?: string): UnknownRunner | undefined {
@@ -344,7 +472,7 @@ function checkBin(tools: RepoTools, bin?: string, filter?: string): UnknownRunne
 
 function checkScript(tools: RepoTools, script?: string): UnknownRunner | undefined {
   if (script === undefined) return undefined;
-  if (script in tools.root.scripts) return undefined;
+  if (hasEntry(tools.root.scripts, script)) return undefined;
   const runner = testRunner(tools);
   return runner === undefined ? { bin: script } : { bin: script, runner };
 }
