@@ -731,6 +731,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let saving: Promise<void> = Promise.resolve();
   /** Runs started by this process, by sub-issue id. */
   const live = new Map<string, LiveRun>();
+  /**
+   * Issue ids whose Ready move a finishing run is still writing (MET-267). The tick retry must
+   * not touch their intent: the finishing run owns it until its move settles.
+   */
+  const writingReady = new Set<string>();
+  /**
+   * Issue ids whose re-queue intent a failed save left in memory only (MET-267). The retry
+   * saves it again before it may write Ready, so a write never runs ahead of persistence.
+   */
+  const unsavedReady = new Set<string>();
   /** Grill and plan runs in flight; a pause cancels them too. */
   const coordinatorRuns = new Set<AdapterRun>();
   /** The last known pause flag. */
@@ -1015,6 +1025,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${entry.issueKey}: interrupted review dropped`);
         continue;
       }
+      if (s.pendingRequeue?.[entry.issueId] !== undefined) {
+        // A crash between saving the Ready intent and finishing the move left both records.
+        // Drop the run and let the guarded retry read Linear, so a human move made before the
+        // restart is never undone (MET-267).
+        s.inFlight = s.inFlight.filter((e) => e !== entry);
+        changed = true;
+        continue;
+      }
       const moved = await safely(`re-queue ${entry.issueKey}`, () =>
         linear.moveTo(entry.issueId, "Ready"),
       );
@@ -1031,18 +1049,32 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   /**
    * Retries the Ready moves a network error blocked (MET-267, D-058). It runs before dispatch
-   * on each tick. An issue in flight again or in a state a human or automation set to anything
-   * but In Progress loses its entry without a move, so a human move is never fought. A network
-   * error keeps the entry for the next tick; any other read error drops it, as the sweep does.
+   * on each tick. A move a finishing run is still writing is left to that run. An issue in
+   * flight again or in a state a human or automation set to anything but In Progress loses its
+   * entry without a move, so a human move is never fought. An intent whose first save failed is
+   * saved again before any write. A network error keeps the entry for the next tick; any other
+   * read error drops it, as the sweep does.
    */
   async function retryPendingRequeue(s: LoopState): Promise<void> {
     const records = s.pendingRequeue;
     if (records === undefined) return;
     for (const [id, record] of Object.entries(records)) {
+      // The finishing run still owns this intent; it clears it or leaves it for the next tick.
+      if (writingReady.has(id)) continue;
       if (s.inFlight.some((entry) => entry.issueId === id) || live.has(id)) {
         delete records[id];
+        unsavedReady.delete(id);
         await save();
         continue;
+      }
+      if (unsavedReady.has(id)) {
+        try {
+          await saveRequired();
+        } catch (error) {
+          log(`${record.key}: could not save its re-queue intent: ${message(error)}`);
+          continue;
+        }
+        unsavedReady.delete(id);
       }
       let issue: Issue;
       try {
@@ -1051,17 +1083,20 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${record.key}: could not read it for the re-queue retry: ${message(error)}`);
         if (isNetworkError(error)) continue;
         delete records[id];
+        unsavedReady.delete(id);
         await save();
         continue;
       }
       if (issue.state.toLowerCase() !== "in progress") {
         delete records[id];
+        unsavedReady.delete(id);
         await save();
         continue;
       }
       const moved = await safely(`re-queue ${record.key}`, () => linear.moveTo(id, "Ready"));
       if (!moved) continue;
       delete records[id];
+      unsavedReady.delete(id);
       log(`${record.key}: re-queue retried, back to Ready`);
       await save();
     }
@@ -1958,6 +1993,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /**
    * Moves an issue back to Ready with the intent saved first (MET-267, D-058). A failed move
    * keeps the entry, so the retry step finishes it on a later tick; a successful move clears it.
+   * The finishing run owns the intent while the move is in flight, and a failed save keeps it
+   * in memory for the retry, which saves again before it writes Ready.
    */
   async function durableReady(
     s: LoopState,
@@ -1967,18 +2004,30 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   ): Promise<boolean> {
     s.pendingRequeue ??= {};
     s.pendingRequeue[id] = { key, at: clock.now().toISOString() };
+    writingReady.add(id);
     try {
-      await saveRequired();
-    } catch (error) {
-      log(`could not save the re-queue of ${key}: ${message(error)}`);
-      return false;
+      try {
+        await saveRequired();
+        unsavedReady.delete(id);
+      } catch (error) {
+        // The intent is not durable: keep it in memory but block every Ready write until a
+        // save succeeds, so the retry upholds save-before-write (MET-267).
+        unsavedReady.add(id);
+        log(`could not save the re-queue of ${key}: ${message(error)}`);
+        return false;
+      }
+      const moved = await safely(what, () => linear.moveTo(id, "Ready"));
+      if (!moved) return false;
+      // A tick may have dropped the last entry; never assume the map is still there.
+      if (s.pendingRequeue !== undefined) {
+        delete s.pendingRequeue[id];
+        if (Object.keys(s.pendingRequeue).length === 0) delete s.pendingRequeue;
+      }
+      await save();
+      return true;
+    } finally {
+      writingReady.delete(id);
     }
-    const moved = await safely(what, () => linear.moveTo(id, "Ready"));
-    if (!moved) return false;
-    delete s.pendingRequeue[id];
-    if (Object.keys(s.pendingRequeue).length === 0) delete s.pendingRequeue;
-    await save();
-    return true;
   }
 
   /** Keep the run in flight until Linear confirms that it is Ready. */

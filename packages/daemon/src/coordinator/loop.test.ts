@@ -8950,6 +8950,175 @@ test("a split part left In Progress with no run goes back to Ready on a normal t
   );
 });
 
+test("a tick while a finish is blocked on the Ready write keeps the intent for a failed move (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const moveTo = linear.moveTo.bind(linear);
+  let release: () => void = () => {};
+  let entered: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const held = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let fail = true;
+  linear.moveTo = async (id, state) => {
+    if (id === part.id && state === "Ready") {
+      entered();
+      await gate;
+      if (fail) throw new LinearError("network", "Linear request failed: fetch failed");
+    }
+    return moveTo(id, state);
+  };
+  const t = setup({ linear });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  await held;
+
+  // A tick lands while the finishing run still owns the intent.
+  await t.loop.tick();
+  assert.equal(part.state, "In Progress");
+  assert.equal(t.memory.state.pendingRequeue?.[part.id]?.key, part.key, "the intent stays");
+
+  release();
+  await t.loop.idle();
+  assert.equal(part.state, "In Progress", "the failed write left it In Progress");
+  assert.equal(t.memory.state.pendingRequeue?.[part.id]?.key, part.key, "the intent still waits");
+
+  // A human keeps the part out of dispatch while the retry moves it.
+  const blocker = linear.add({ title: "Other work", state: "In Progress" });
+  linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  fail = false;
+  await t.loop.tick();
+
+  assert.equal(part.state, "Ready", "a later tick moves it back");
+  assert.equal(t.memory.state.pendingRequeue, undefined, "the entry is cleared");
+});
+
+test("a blocked Ready write that succeeds after a tick clears the entry without a throw (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const moveTo = linear.moveTo.bind(linear);
+  let release: () => void = () => {};
+  let entered: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const held = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  linear.moveTo = async (id, state) => {
+    if (id === part.id && state === "Ready") {
+      entered();
+      await gate;
+    }
+    return moveTo(id, state);
+  };
+  const t = setup({ linear });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  await held;
+
+  await t.loop.tick();
+  assert.equal(part.state, "In Progress", "the write is still blocked");
+
+  release();
+  await t.loop.idle();
+
+  assert.equal(part.state, "Ready");
+  assert.equal(t.memory.state.pendingRequeue, undefined, "the entry is cleared");
+});
+
+test("a startup re-queue with a saved intent reads Linear before writing Ready (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  // A human moved the part before the restart: the saved Ready intent must not undo that.
+  part.state = "Needs input";
+  const state = emptyLoopState();
+  state.inFlight.push({
+    issueId: part.id,
+    issueKey: part.key,
+    role: "backend",
+    agent: "backend",
+    worktree: "",
+    branch: "",
+    startedAt: "2026-11-28T00:00:00.000Z",
+    pid: 1,
+  });
+  state.pendingRequeue = {
+    [part.id]: { key: part.key, at: "2026-11-28T00:00:00.000Z" },
+  };
+  const store = memoryStore(state);
+  const t = setup({ linear, store });
+
+  await t.loop.tick();
+
+  assert.deepEqual(
+    t.linear.moves.filter((m) => m.key === part.key && m.state === "Ready"),
+    [],
+    "the human move is not undone",
+  );
+  assert.equal(part.state, "Needs input");
+  assert.deepEqual(store.state.inFlight, [], "the run is dropped");
+  assert.equal(store.state.pendingRequeue, undefined, "the guarded retry clears the intent");
+});
+
+test("a re-queue intent whose save failed is saved before the retry writes Ready (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const inner = memoryStore();
+  // The first two saves that carry the intent fail: the required save before the move and the
+  // finish save after it. The retry then saves it again before it may write Ready.
+  let intentSaves = 0;
+  const store: LoopStore = {
+    load: () => inner.load(),
+    async save(next) {
+      if (next.pendingRequeue !== undefined) {
+        intentSaves += 1;
+        if (intentSaves <= 2) throw new Error("disk full");
+      }
+      return inner.save(next);
+    },
+  };
+  const t = setup({ linear, store });
+  const moveTo = linear.moveTo.bind(linear);
+  let persistedBeforeMove: boolean | undefined;
+  linear.moveTo = async (id, state) => {
+    if (id === part.id && state === "Ready") {
+      // The intent must be durable before any Ready write (MET-267).
+      persistedBeforeMove = inner.state.pendingRequeue?.[part.id] !== undefined;
+    }
+    return moveTo(id, state);
+  };
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  // finish's own save fails too, which leaves the chained `saving` promise rejected, so wait for
+  // the two failed intent saves directly instead of calling idle().
+  const deadline = Date.now() + 5_000;
+  while ((t.loop.running().length > 0 || intentSaves < 2) && Date.now() < deadline) await settle();
+
+  assert.equal(intentSaves, 2, "both saves of the first attempt failed");
+  assert.equal(part.state, "In Progress", "no Ready write runs ahead of a save");
+  assert.deepEqual(
+    t.linear.moves.filter((m) => m.key === part.key && m.state === "Ready"),
+    [],
+  );
+  assert.equal(inner.state.pendingRequeue, undefined, "the failed save never persisted it");
+
+  // The first tick after a save succeeds persists the intent, then writes Ready.
+  const blocker = linear.add({ title: "Other work", state: "In Progress" });
+  linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  await t.loop.tick();
+
+  assert.equal(part.state, "Ready");
+  assert.equal(persistedBeforeMove, true, "the retry saved the intent before writing Ready");
+  assert.equal(inner.state.pendingRequeue, undefined);
+});
+
 test("a run with no changes fails as no changes and does not go to In Review", async () => {
   const r = await shipRepo();
   const linear = new FakeLinear();
