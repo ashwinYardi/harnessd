@@ -1716,8 +1716,9 @@ test("a re-split keeps the record's first at and stays admitted ahead of a later
   const frontend = children.find((child) => roleOf(child) === "frontend");
   const qa = children.find((child) => roleOf(child) === "qa");
   assert.ok(backend && frontend && qa);
-  // The backend part is still live; only the frontend part was canceled.
-  backend.state = "In Progress";
+  // The backend part is still live; only the frontend part was canceled. In Review keeps it
+  // live for the re-split without looking like an orphan now that the sweep runs every tick.
+  backend.state = "In Review";
 
   // The owner cancels one part and escalates A. B is a later parent already in flight.
   frontend.state = "Canceled";
@@ -8680,7 +8681,7 @@ test("a shipped part a human moved to Ready drops its record and is not moved", 
   assert.ok(!t.logs.some((l) => l.includes("after its PR opened")));
 });
 
-// --- the startup orphan sweep (MET-214) ------------------------------------
+// --- the per-tick orphan sweep (MET-214, MET-267) --------------------------
 
 /** A split parent with its part and QA sub-issues, as a restart finds them in `loop.json`. */
 function orphanFixture(linear: FakeLinear, states: { part?: string; qa?: string } = {}) {
@@ -8714,7 +8715,7 @@ test("an orphaned QA ticket in In Progress goes back to Ready on the first tick 
   assert.equal(qa.state, "Ready");
   assert.equal(part.state, "In Review", "the part is not touched");
   assert.equal(parent.state, "In Progress", "a split parent is never moved");
-  const line = `${qa.key}: In Progress with no run after restart, back to Ready`;
+  const line = `${qa.key}: In Progress with no run, back to Ready`;
   assert.deepEqual(
     t.logs.filter((l) => l === line),
     [line],
@@ -8724,12 +8725,6 @@ test("an orphaned QA ticket in In Progress goes back to Ready on the first tick 
     t.linear.moves.filter((m) => m.key === qa.key),
     [{ key: qa.key, state: "Ready" }],
   );
-
-  // The sweep is a first-tick check: a ticket left In Progress later is not moved.
-  qa.state = "In Progress";
-  await t.loop.tick();
-  assert.equal(qa.state, "In Progress", "the sweep does not run again");
-  assert.equal(t.logs.filter((l) => l === line).length, 1);
 });
 
 test("an orphaned part ticket in In Progress goes back to Ready too (MET-214)", async () => {
@@ -8743,7 +8738,7 @@ test("an orphaned part ticket in In Progress goes back to Ready too (MET-214)", 
 
   assert.equal(part.state, "Ready");
   assert.equal(qa.state, "In Review", "the QA ticket is not touched");
-  const line = `${part.key}: In Progress with no run after restart, back to Ready`;
+  const line = `${part.key}: In Progress with no run, back to Ready`;
   assert.deepEqual(
     t.logs.filter((l) => l === line),
     [line],
@@ -8779,7 +8774,7 @@ test("a ticket with an in-flight entry or a pending QA verdict is not swept (MET
 
   assert.equal(qa.state, "In Progress", "the re-queue failed, and the sweep skips the run");
   assert.equal(moves, 1, "only the re-queue tried to move it");
-  assert.ok(!t.logs.some((l) => l.includes("no run after restart")));
+  assert.ok(!t.logs.some((l) => l.includes("In Progress with no run")));
 
   // A verdict waiting in `pendingQa` keeps its QA ticket in place until it settles (D-058).
   const verdict = new FakeLinear();
@@ -8825,7 +8820,7 @@ test("a ticket with an in-flight entry or a pending QA verdict is not swept (MET
 
   assert.equal(pending.qa.state, "In Progress", "the verdict is still waiting");
   assert.ok(waitingStore.state.pendingQa?.[pending.qa.id]);
-  assert.ok(!waiting.logs.some((l) => l.includes("no run after restart")));
+  assert.ok(!waiting.logs.some((l) => l.includes("In Progress with no run")));
 });
 
 test("a part with a shipped record is not swept while the state repair cannot read its PR (MET-214)", async () => {
@@ -8854,7 +8849,7 @@ test("a part with a shipped record is not swept while the state repair cannot re
   assert.equal(part.state, "In Progress", "the shipped record keeps it out of the sweep");
   assert.ok(store.state.shipped?.[part.id], "the record stays for the next state check");
   assert.equal(qa.state, "In Review");
-  assert.ok(!t.logs.some((l) => l.includes("no run after restart")));
+  assert.ok(!t.logs.some((l) => l.includes("In Progress with no run")));
 });
 
 test("a failed orphan move is logged and retried on the next tick until it succeeds (MET-214)", async () => {
@@ -8872,17 +8867,86 @@ test("a failed orphan move is logged and retried on the next tick until it succe
 
   assert.equal(qa.state, "In Progress");
   assert.ok(t.logs.includes(`could not move ${qa.key} to Ready: fetch failed`));
-  assert.ok(!t.logs.some((l) => l.includes("no run after restart")));
+  assert.ok(!t.logs.some((l) => l.includes("In Progress with no run")));
 
   down = false;
   await t.loop.tick();
 
   assert.equal(qa.state, "Ready");
-  const line = `${qa.key}: In Progress with no run after restart, back to Ready`;
+  const line = `${qa.key}: In Progress with no run, back to Ready`;
   assert.deepEqual(
     t.logs.filter((l) => l === line),
     [line],
     "logged once, when the move succeeds",
+  );
+});
+
+test("a failed re-queue move is retried on a later tick and the part goes back to Ready (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const moveTo = linear.moveTo.bind(linear);
+  let down = true;
+  linear.moveTo = async (id, state) => {
+    if (down && id === part.id && state === "Ready") {
+      down = false;
+      throw new LinearError("network", "Linear request failed: fetch failed");
+    }
+    return moveTo(id, state);
+  };
+  const t = setup({ linear });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("error", "the run stalled");
+  await t.loop.idle();
+
+  assert.equal(part.state, "In Progress", "the failed Ready move left it In Progress");
+  assert.equal(
+    t.memory.state.pendingRequeue?.[part.id]?.key,
+    part.key,
+    "the re-queue intent is saved",
+  );
+  assert.ok(t.logs.includes(`could not re-queue ${part.key}: Linear request failed: fetch failed`));
+
+  // A blocker keeps dispatch off the part while the retry moves it, as a human would.
+  const blocker = linear.add({ title: "Other work", state: "In Progress" });
+  linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  await t.loop.tick();
+
+  assert.equal(part.state, "Ready", "the same loop instance retried the move");
+  assert.equal(t.memory.state.pendingRequeue, undefined, "the entry is cleared");
+  const line = `${part.key}: re-queue retried, back to Ready`;
+  assert.deepEqual(
+    t.logs.filter((l) => l === line),
+    [line],
+    "one line, once",
+  );
+  assert.equal(
+    t.linear.comments.filter((c) => c.key === part.key).length,
+    1,
+    "the retry posts no second comment",
+  );
+});
+
+test("a split part left In Progress with no run goes back to Ready on a normal tick (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const { part, state } = orphanFixture(linear, { part: "In Review", qa: "In Review" });
+  const t = setup({ linear, store: memoryStore(state) });
+
+  await t.loop.tick();
+  assert.equal(part.state, "In Review", "nothing is moved on the first tick");
+
+  // The part loses its run after the first tick, which used to leave it In Progress.
+  const blocker = linear.add({ title: "Other work", state: "In Progress" });
+  linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  part.state = "In Progress";
+  await t.loop.tick();
+
+  assert.equal(part.state, "Ready");
+  const line = `${part.key}: In Progress with no run, back to Ready`;
+  assert.deepEqual(
+    t.logs.filter((l) => l === line),
+    [line],
+    "one line, once",
   );
 });
 
