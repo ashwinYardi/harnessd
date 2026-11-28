@@ -47,6 +47,10 @@ importers:
       undici:
         specifier: ^7.30.2
         version: 7.30.2
+    devDependencies:
+      '@harnessd/vitest-compat':
+        specifier: workspace:*
+        version: link:../vitest-compat
 
   packages/shared: {}
 
@@ -94,6 +98,8 @@ importers:
       vite:
         specifier: ^8.3.8
         version: 8.3.8(@types/node@24.19.2)(jiti@2.7.0)
+
+  packages/vitest-compat: {}
 
 packages:
 
