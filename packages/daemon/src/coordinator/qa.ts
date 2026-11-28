@@ -1168,12 +1168,12 @@ function reQaSendBackCases(
 }
 
 /**
- * The verdict for a `QA: tests` part: every item carries the commands with their exit codes,
- * and the last item, `Verify`, also carries each expected result and passes only when a
- * command ran and every command exited 0 (D-053). A failing command leaves only its own line
- * as the `Verify` evidence, so the send-back names the command that failed and not the ones
- * before it (D-046). A repo test failure leaves Verify unrun, so both the test line and
- * Verify fail.
+ * The verdict for a `QA: tests` part (D-053): every Done-when item and the last item,
+ * `Verify`, passes only when at least one command ran and every command exited 0. A passing
+ * item carries the commands with their exit codes. A failing command fails every item with
+ * only its own line as evidence, so the send-back names the command that failed and not the
+ * ones before it (D-046, MET-271). A repo test failure leaves Verify unrun, so every item
+ * fails with `not run: the repo tests failed`.
  */
 export function verdictFromVerify(
   checklist: string[],
@@ -1186,10 +1186,10 @@ export function verdictFromVerify(
     runs.length === 0 ? "not run: the repo tests failed" : runs.map(verifyRunEvidence).join("; ");
   const verifyEvidence = failed === undefined ? evidence : verifyRunEvidence(failed);
   return {
-    items: checklist.map((text, i) => ({
+    items: checklist.map((text) => ({
       text,
-      pass: i === checklist.length - 1 ? verifyPass : true,
-      evidence: i === checklist.length - 1 ? verifyEvidence : evidence,
+      pass: verifyPass,
+      evidence: verifyEvidence,
     })),
     testsPassed: tests.passed,
     // The daemon builds its own T1 case from the failing command in runQa (D-054).
