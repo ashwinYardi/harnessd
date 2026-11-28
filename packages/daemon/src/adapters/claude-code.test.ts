@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -57,44 +57,88 @@ function readRecord(path: string): {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
+/** What `ps` printed and how it exited, for the liveness classifier. */
+interface PsProbe {
+  status: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+  error?: Error;
+}
+
+/** The signal-0 probe and, when it survived, the `ps` probe. */
+interface LivenessProbe {
+  killError?: unknown;
+  ps?: PsProbe;
+}
+
+/**
+ * True when the pid is alive, false when a probe proved it gone. A probe that failed for
+ * any other reason throws, so a cleanup assertion never passes over a process we could not
+ * inspect (MET-253).
+ */
+function classifyLiveness(pid: number, probe: LivenessProbe): boolean {
+  if (probe.killError !== undefined) {
+    // ESRCH is the only "gone" answer; EPERM means the process exists but is not ours.
+    if ((probe.killError as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw probe.killError;
+  }
+  const ps = probe.ps;
+  if (ps === undefined) throw new Error(`could not inspect process ${pid}: ps did not run`);
+  const stdout = ps.stdout.trim();
+  const stderr = ps.stderr.trim();
+  if (ps.error !== undefined || ps.signal !== null || ps.status === null) {
+    throw new Error(`could not inspect process ${pid}: ${describePsFailure(ps)}`);
+  }
+  // ps exits 1 with nothing on either stream when there is no such pid.
+  if (ps.status === 1 && stdout === "" && stderr === "") return false;
+  if (ps.status !== 0) {
+    throw new Error(`could not inspect process ${pid}: ${describePsFailure(ps)}`);
+  }
+  if (stdout === "") {
+    throw new Error(`could not inspect process ${pid}: ps ${describePsFailure(ps)}`);
+  }
+  return !stdout.startsWith("Z");
+}
+
+/** Names the exit status or signal and the stderr of a failed probe (MET-253). */
+function describePsFailure(ps: PsProbe): string {
+  const parts = [`status ${ps.status ?? "none"}`];
+  if (ps.signal !== null) parts.push(`signal ${ps.signal}`);
+  if (ps.stderr.trim() !== "") parts.push(`stderr: ${ps.stderr.trim()}`);
+  if (ps.error !== undefined) parts.push(`error: ${ps.error.message}`);
+  return parts.join(", ");
+}
+
 function isAlive(pid: number): boolean {
+  let killError: unknown;
   try {
     process.kill(pid, 0);
-  } catch {
-    return false;
+  } catch (error) {
+    killError = error;
   }
+  if (killError !== undefined) return classifyLiveness(pid, { killError });
   // An unreaped zombie still answers signal 0. /proc tells them apart on Linux; on macOS,
   // where /proc is absent, `ps` does. A killed run reads as dead once it stops running.
   if (existsSync("/proc/self/stat")) {
     // The entry can vanish between checks once the process is reaped, which means dead.
     try {
       return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
-    } catch {
-      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
     }
   }
-  let state: string;
-  try {
-    state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-  } catch (error) {
-    // ps exits 1 with no output when the pid is gone; any other failure means the check
-    // could not see the process, so surface it instead of passing a cleanup assertion.
-    const failure = error as {
-      status?: number | null;
-      stdout?: string | Buffer;
-      stderr?: string | Buffer;
-      message?: string;
-    };
-    const stdout = String(failure.stdout ?? "").trim();
-    if (failure.status === 1 && stdout === "") return false;
-    const detail = String(failure.stderr ?? "").trim() || failure.message || "ps failed";
-    throw new Error(`could not inspect process ${pid}: ${detail}`);
-  }
-  if (state === "") throw new Error(`could not inspect process ${pid}: ps returned no state`);
-  return !state.startsWith("Z");
+  const result = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+  return classifyLiveness(pid, {
+    ps: {
+      status: result.status,
+      signal: result.signal,
+      stdout: String(result.stdout ?? ""),
+      stderr: String(result.stderr ?? ""),
+      ...(result.error === undefined ? {} : { error: result.error }),
+    },
+  });
 }
 
 async function waitDead(pid: number, ms = 2_000): Promise<boolean> {
@@ -105,6 +149,47 @@ async function waitDead(pid: number, ms = 2_000): Promise<boolean> {
   }
   return !isAlive(pid);
 }
+
+test("classifyLiveness reads a gone pid, a zombie and a failure (MET-253, R1)", () => {
+  const ps = (fields: Partial<PsProbe> = {}): PsProbe => ({
+    status: 0,
+    signal: null,
+    stdout: "S+\n",
+    stderr: "",
+    ...fields,
+  });
+  // ps found no such pid.
+  assert.equal(classifyLiveness(12, { ps: ps({ status: 1, stdout: "" }) }), false);
+  // A zombie is dead; a running process is alive.
+  assert.equal(classifyLiveness(12, { ps: ps({ stdout: "Z+\n" }) }), false);
+  assert.equal(classifyLiveness(12, { ps: ps({ stdout: "S+\n" }) }), true);
+  // The only signal-0 "gone" answer is ESRCH; EPERM means the process exists.
+  assert.equal(
+    classifyLiveness(12, { killError: Object.assign(new Error("gone"), { code: "ESRCH" }) }),
+    false,
+  );
+  assert.throws(
+    () =>
+      classifyLiveness(12, { killError: Object.assign(new Error("denied"), { code: "EPERM" }) }),
+    /denied/,
+  );
+  // Any other ps failure fails loudly instead of passing a cleanup assertion.
+  assert.throws(
+    () => classifyLiveness(12, { ps: ps({ status: 1, stdout: "", stderr: "sandbox denied" }) }),
+    /process 12.*status 1.*sandbox denied/,
+  );
+  assert.throws(
+    () => classifyLiveness(12, { ps: ps({ status: 2, stdout: "", stderr: "bad usage" }) }),
+    /process 12.*status 2.*bad usage/,
+  );
+  assert.throws(
+    () =>
+      classifyLiveness(12, {
+        ps: ps({ status: null, error: new Error("spawn ps EACCES") }),
+      }),
+    /spawn ps EACCES/,
+  );
+});
 
 test("ok run streams events in order and reports totals", async () => {
   const { adapter, run: r } = run("ok");
