@@ -63,6 +63,7 @@ export type ParsedGrillReply =
       precedents?: Precedent[];
       /** Present when the ticket's Done-when list cannot pass the plan check. */
       normalizedDoneWhen?: string[];
+      normalizedDoneWhenError?: string;
     }
   | { ok: false; error: string };
 
@@ -199,25 +200,31 @@ export function parseGrillReply(text: string): ParsedGrillReply {
   }
 
   if ("normalizedDoneWhen" in value) {
-    if (!Array.isArray(value.normalizedDoneWhen)) {
-      return { ok: false, error: "normalizedDoneWhen: expected an array" };
+    const normalized = parseNormalizedDoneWhen(value.normalizedDoneWhen);
+    if (typeof normalized === "string") {
+      parsed.normalizedDoneWhenError = normalized;
+    } else {
+      parsed.normalizedDoneWhen = normalized;
     }
-    if (value.normalizedDoneWhen.length === 0) {
-      return { ok: false, error: "normalizedDoneWhen: expected a non-empty array" };
-    }
-    const normalizedDoneWhen: string[] = [];
-    for (const [i, item] of value.normalizedDoneWhen.entries()) {
-      if (typeof item !== "string" || item.trim() === "") {
-        return { ok: false, error: `normalizedDoneWhen[${i}]: expected a non-empty string` };
-      }
-      if (/[\r\n\u2028\u2029]/.test(item)) {
-        return { ok: false, error: `normalizedDoneWhen[${i}]: must be one line` };
-      }
-      normalizedDoneWhen.push(item.trim());
-    }
-    parsed.normalizedDoneWhen = normalizedDoneWhen;
   }
   return parsed;
+}
+
+function parseNormalizedDoneWhen(value: unknown): string[] | string {
+  if (!Array.isArray(value)) return "normalizedDoneWhen: expected an array";
+  if (value.length === 0) return "normalizedDoneWhen: expected a non-empty array";
+
+  const items: string[] = [];
+  for (const [i, item] of value.entries()) {
+    if (typeof item !== "string" || item.trim() === "") {
+      return `normalizedDoneWhen[${i}]: expected a non-empty string`;
+    }
+    if (/[\r\n\u2028\u2029]/.test(item)) {
+      return `normalizedDoneWhen[${i}]: must be one line`;
+    }
+    items.push(item.trim());
+  }
+  return items;
 }
 
 /** Collapses whitespace so each call stays one bullet. */
@@ -535,6 +542,12 @@ export async function grillIssue(issue: Issue, deps: GrillDeps): Promise<GrillRe
     outcome: escalation ? "needs_input" : "proceed",
     terms,
     precedents,
+    ...(parsed.normalizedDoneWhen === undefined
+      ? {}
+      : { normalizedDoneWhen: parsed.normalizedDoneWhen }),
+    ...(parsed.normalizedDoneWhenError === undefined
+      ? {}
+      : { normalizedDoneWhenError: parsed.normalizedDoneWhenError }),
     ...usage(),
   };
 }

@@ -39,6 +39,7 @@ import { createGitWorktrees, type TaskWorktrees, type Worktree } from "../worktr
 import type { HoldEvent } from "./limits.ts";
 import {
   type CoordinatorLoopOptions,
+  checkNormalizedDoneWhen,
   createCoordinatorLoop,
   type LoopLinear,
   type LoopSelfUpdate,
@@ -104,6 +105,7 @@ class FakeLinear implements LoopLinear {
   issues = new Map<string, FakeIssue>();
   relations: Array<{ blocker: string; blocked: string }> = [];
   comments: Array<{ key: string; body: string }> = [];
+  descriptions: Array<{ key: string; description: string }> = [];
   moves: Array<{ key: string; state: WorkflowStateName }> = [];
   created: string[] = [];
   #next = 100;
@@ -225,6 +227,12 @@ class FakeLinear implements LoopLinear {
   async comment(issueId: string, body: string) {
     this.comments.push({ key: this.#get(issueId).key, body });
     return `comment-${this.comments.length}`;
+  }
+
+  async updateDescription(issueId: string, description: string) {
+    const issue = this.#get(issueId);
+    issue.description = description;
+    this.descriptions.push({ key: issue.key, description });
   }
 
   async getIssue(keyOrId: string) {
@@ -547,6 +555,14 @@ function planWithoutReason(...parts: Array<[string, string, string]>): string {
 const BODY = (size: string) =>
   `**Why**\nThe loop needs it.\n\n**Done when**\n- [ ] Works\n- [ ] Has tests\n\n**Size**: ${size}`;
 
+/** A docs-only ticket with the given Done-when list (MET-252). */
+function docsBody(items: readonly string[], size = "S"): string {
+  return (
+    `**Why**\nRecords the run.\n\n**Done when**\n` +
+    `${items.map((item) => `- [ ] ${item}`).join("\n")}\n\n**Size**: ${size}`
+  );
+}
+
 function setup(
   options: {
     config?: MergedConfig;
@@ -640,15 +656,24 @@ function settle(): Promise<void> {
 
 /**
  * Waits until the fake adapter has started `count` runs. Under load, one `settle()` can be
- * too early; finishing a run that does not exist yet would leave `loop.idle()` pending.
+ * too early; finishing a run that does not exist yet would leave `loop.idle()` pending. A
+ * review starts after real git calls, so the wait uses a wall-clock deadline rather than a
+ * fixed number of event-loop turns (MET-252 QA).
  */
-async function nextRun(adapter: ReturnType<typeof fakeAdapter>, count = 1): Promise<PendingRun> {
-  for (let i = 0; i < 1000; i++) {
+async function nextRun(
+  adapter: ReturnType<typeof fakeAdapter>,
+  count = 1,
+  timeoutMs = 10_000,
+): Promise<PendingRun> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
     const run = adapter.pending[count - 1];
     if (run !== undefined) return run;
-    await settle();
+    if (Date.now() >= deadline) {
+      throw new Error(`the adapter did not start run ${count}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  throw new Error(`the adapter did not start run ${count}`);
 }
 
 function roleOf(issue: FakeIssue): string | undefined {
@@ -717,6 +742,496 @@ test("a Ready issue splits into backend and frontend parts plus a QA part they b
   assert.equal(qa.state, "Ready");
   assert.deepEqual(t.loop.running(), [backend.key]);
   assert.equal(t.memory.state.inFlight.length, 1);
+});
+
+test("a 5-item docs ticket is normalized, commented and planned from the new list (MET-252)", async () => {
+  const filed = [
+    "Records the self-hosting run",
+    "Names every break",
+    "Sets the next step",
+    "Lists the open questions",
+    "Links the PR",
+  ];
+  const normalized = [
+    "Records the self-hosting run and names every break",
+    "Sets the next step",
+    "Lists the open questions and links the PR",
+  ];
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({ calls: [], escalation: null, normalizedDoneWhen: normalized }),
+    plans: {
+      "MET-100": JSON.stringify({
+        parts: [
+          {
+            ...briefPart("backend", "S", "Record the run", [1, 2, 3]),
+            files: ["docs/dogfood.md"],
+          },
+        ],
+        reason: "One docs part.",
+      }),
+    },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Record the self-hosting run",
+    labels: ["coordinator", "p1"],
+    description: docsBody(filed),
+  });
+
+  const report = await t.loop.tick();
+
+  assert.equal(t.linear.descriptions.length, 1, "one description update");
+  assert.equal(t.linear.descriptions[0]?.key, parent.key);
+  const description = t.linear.descriptions[0]?.description ?? "";
+  assert.match(description, /- \[ \] Records the self-hosting run and names every break/);
+  assert.match(description, /- \[ \] Lists the open questions and links the PR/);
+  assert.doesNotMatch(description, /- \[ \] Links the PR/, "the old checklist is replaced");
+
+  const comment = t.linear.comments.find((c) =>
+    c.body.startsWith("**Coordinator**: normalized Done when"),
+  );
+  assert.ok(comment, "the old/new comment is posted");
+  assert.match(
+    comment.body,
+    /^\*\*Coordinator\*\*: normalized Done when \(reversible ticket clarification, D-011\)\. Old:\n/,
+  );
+  for (const item of filed) assert.ok(comment.body.includes(`- [ ] ${item}`), item);
+  assert.match(
+    comment.body,
+    /Old:\n(?:- \[ \] .+\n)+New:\n- \[ \] Records the self-hosting run and names every break/,
+  );
+  for (const item of normalized) assert.ok(comment.body.includes(`- [ ] ${item}`), item);
+
+  const planRun = t.adapter.tasks.find((task) => task.id.startsWith("plan-"));
+  assert.ok(planRun, "the plan ran");
+  assert.match(planRun.prompt, /- \[ \] Lists the open questions and links the PR/);
+  assert.doesNotMatch(planRun.prompt, /- \[ \] Links the PR/, "the plan reads the saved list");
+
+  assert.deepEqual(report.split, [parent.key]);
+  assert.deepEqual(report.escalated, [], "no human action");
+  assert.equal(parent.state, "In Progress");
+  assert.deepEqual(t.linear.children(parent).map(roleOf), ["backend", "qa"]);
+});
+
+test("a normalized list is ignored when the parent has no parsed Done when items", async () => {
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: null,
+      normalizedDoneWhen: ["One", "Two"],
+    }),
+    plans: { "MET-100": plan(["backend", "S", "API"]) },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Feature",
+    labels: ["coordinator"],
+    description: "**Why**\nNo list yet.\n\n**Size**: S",
+  });
+
+  const report = await t.loop.tick();
+
+  assert.equal(t.linear.descriptions.length, 0, "nothing is written");
+  assert.ok(
+    t.logs.includes(`${parent.key}: normalized Done when ignored (no parsed Done when items)`),
+    t.logs.join("\n"),
+  );
+  assert.deepEqual(report.split, [parent.key], "the filed list plans");
+  assert.deepEqual(report.escalated, []);
+});
+
+test("an invalid or unchanged normalized list is ignored and the filed list plans", async () => {
+  const filed = ["Works", "Has tests"];
+  const cases: Array<{ name: string; normalized: string[]; why: string }> = [
+    { name: "empty", normalized: [], why: "normalizedDoneWhen: expected a non-empty array" },
+    {
+      name: "blank",
+      normalized: ["Works", " "],
+      why: "normalizedDoneWhen[1]: expected a non-empty string",
+    },
+    {
+      name: "too many",
+      normalized: Array.from({ length: 19 }, (_, i) => `Item ${i + 1}`),
+      why: "expected 1 to 18 items, got 19",
+    },
+    {
+      name: "unchanged",
+      normalized: [...filed],
+      why: "it matches the filed list",
+    },
+  ];
+  for (const entry of cases) {
+    const adapter = fakeAdapter({
+      grillReply: JSON.stringify({
+        calls: [],
+        escalation: null,
+        normalizedDoneWhen: entry.normalized,
+      }),
+      plans: { "MET-100": plan(["backend", "S", "API"]) },
+    });
+    const t = setup({ adapter });
+    const parent = t.linear.add({
+      title: "Feature",
+      labels: ["coordinator"],
+      description: docsBody(filed),
+    });
+
+    const report = await t.loop.tick();
+
+    assert.equal(t.linear.descriptions.length, 0, entry.name);
+    assert.ok(
+      t.logs.includes(`${parent.key}: normalized Done when ignored (${entry.why})`),
+      `${entry.name}: ${t.logs.join("\n")}`,
+    );
+    assert.deepEqual(report.split, [parent.key], `${entry.name}: the filed list plans`);
+    assert.deepEqual(report.escalated, [], entry.name);
+  }
+});
+
+test("an escalated grill ignores its normalized list and goes to Needs input", async () => {
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: {
+        trigger: "irreversible",
+        question: "Which list should stand?",
+        why: "The old one cannot be restored.",
+      },
+      normalizedDoneWhen: ["One", "Two", "Three"],
+    }),
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(["One", "Two", "Three", "Four", "Five"]),
+  });
+
+  await t.loop.tick();
+
+  assert.equal(t.linear.descriptions.length, 0, "nothing is written");
+  assert.ok(
+    t.logs.includes(`${parent.key}: normalized Done when ignored (the grill escalated)`),
+    t.logs.join("\n"),
+  );
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs",
+  );
+  assert.equal(parent.state, "Needs input");
+  assert.equal(t.pings.length, 1);
+});
+
+test("an escalation survives an invalid normalized list", async () => {
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: {
+        trigger: "irreversible",
+        question: "Which list should stand?",
+        why: "The old one cannot be restored.",
+      },
+      normalizedDoneWhen: [],
+    }),
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(["One", "Two", "Three", "Four", "Five"]),
+  });
+
+  await t.loop.tick();
+
+  assert.equal(t.linear.descriptions.length, 0, "nothing is written");
+  assert.ok(
+    t.logs.includes(
+      `${parent.key}: normalized Done when ignored (normalizedDoneWhen: expected a non-empty array)`,
+    ),
+    t.logs.join("\n"),
+  );
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs",
+  );
+  assert.equal(parent.state, "Needs input");
+  assert.equal(t.pings.length, 1);
+});
+
+test("checkNormalizedDoneWhen rejects an empty, blank or unchanged list", () => {
+  assert.deepEqual(checkNormalizedDoneWhen(["Works"], undefined, false), {});
+  assert.deepEqual(checkNormalizedDoneWhen([], ["One"], false), {
+    ignored: "no parsed Done when items",
+  });
+  assert.deepEqual(checkNormalizedDoneWhen(["Works"], ["One"], true), {
+    ignored: "the grill escalated",
+  });
+  assert.deepEqual(checkNormalizedDoneWhen(["Works"], [], false), {
+    ignored: "expected 1 to 18 items, got 0",
+  });
+  assert.deepEqual(
+    checkNormalizedDoneWhen(
+      ["Works"],
+      Array.from({ length: 19 }, () => "Item"),
+      false,
+    ),
+    { ignored: "expected 1 to 18 items, got 19" },
+  );
+  assert.deepEqual(checkNormalizedDoneWhen(["Works"], ["Works", " "], false), {
+    ignored: "a blank item",
+  });
+  assert.deepEqual(checkNormalizedDoneWhen(["Works"], ["Works"], false), {
+    ignored: "it matches the filed list",
+  });
+  assert.deepEqual(checkNormalizedDoneWhen(["Works"], ["Works", "Has tests"], false), {
+    items: ["Works", "Has tests"],
+  });
+});
+
+for (const checklistChanged of [false, true]) {
+  test(`normalization checks the current description (checklist changed: ${checklistChanged})`, async () => {
+    const filed = ["One", "Two", "Three", "Four", "Five"];
+    const adapter = fakeAdapter({
+      grillReply: JSON.stringify({
+        calls: [],
+        escalation: null,
+        normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+      }),
+      plans: {
+        "MET-100": JSON.stringify({
+          parts: [briefPart("backend", "S", "API", [1, 2, 3])],
+          reason: "One part.",
+        }),
+      },
+    });
+    const t = setup({ adapter });
+    const parent = t.linear.add({
+      title: "Docs",
+      labels: ["coordinator"],
+      description: docsBody(filed),
+    });
+    const freshBody = docsBody(checklistChanged ? [...filed, "Six"] : filed).concat(
+      "\n**Notes**\nEdited during the grill.\n",
+    );
+    const comment = t.linear.comment.bind(t.linear);
+    t.linear.comment = async (id, body) => {
+      if (t.linear.comments.length === 0) parent.description = freshBody;
+      return comment(id, body);
+    };
+
+    const report = await t.loop.tick();
+
+    if (checklistChanged) {
+      assert.equal(parent.description, freshBody);
+      assert.equal(parent.state, "Ready");
+      assert.deepEqual(t.linear.descriptions, []);
+      assert.equal(t.linear.comments.length, 1, "only the grill comment");
+      assert.equal(
+        t.adapter.tasks.some((task) => task.id.startsWith("plan-")),
+        false,
+      );
+      assert.deepEqual(report.split, []);
+      assert.ok(t.logs.some((line) => line.includes("checklist changed")));
+    } else {
+      assert.equal(t.linear.descriptions.length, 1);
+      assert.equal(
+        parent.description,
+        freshBody.replace(
+          "- [ ] One\n- [ ] Two\n- [ ] Three\n- [ ] Four\n- [ ] Five",
+          "- [ ] One and two\n- [ ] Three\n- [ ] Four and five",
+        ),
+      );
+      assert.deepEqual(report.split, [parent.key]);
+    }
+  });
+}
+
+test("a failed description update leaves the parent Ready with one line and no plan", async () => {
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: null,
+      normalizedDoneWhen: ["One", "Two", "Three"],
+    }),
+    plans: { "MET-100": plan(["backend", "S", "API"]) },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(["One", "Two", "Three", "Four", "Five"]),
+  });
+  t.linear.updateDescription = async () => {
+    throw new Error("description down");
+  };
+
+  const report = await t.loop.tick();
+
+  assert.equal(parent.state, "Ready");
+  assert.deepEqual(report.split, []);
+  assert.deepEqual(report.escalated, []);
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs",
+  );
+  assert.equal(t.memory.state.splits?.[parent.id], undefined, "no split is recorded");
+  const lines = t.logs.filter((line) => line.includes("normalized Done when"));
+  assert.equal(lines.length, 1, t.logs.join("\n"));
+  assert.match(lines[0] ?? "", /stays Ready: description down/);
+});
+
+test("an old/new comment failure writes nothing and the next tick retries it", async () => {
+  const filed = ["One", "Two", "Three", "Four", "Five"];
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: null,
+      normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+    }),
+    plans: {
+      "MET-100": JSON.stringify({
+        parts: [briefPart("backend", "S", "API", [1, 2, 3])],
+        reason: "One part.",
+      }),
+    },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(filed),
+  });
+  const comment = t.linear.comment.bind(t.linear);
+  let failed = false;
+  t.linear.comment = async (id: string, body: string) => {
+    if (!failed && body.startsWith("**Coordinator**: normalized Done when")) {
+      failed = true;
+      throw new Error("comments down");
+    }
+    return comment(id, body);
+  };
+
+  const report = await t.loop.tick();
+
+  assert.equal(parent.state, "Ready");
+  assert.deepEqual(report.split, []);
+  assert.deepEqual(report.escalated, []);
+  assert.equal(t.linear.descriptions.length, 0, "the filed checklist is untouched");
+  assert.equal(parent.description, docsBody(filed));
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs without the old/new comment",
+  );
+  assert.equal(t.memory.state.splits?.[parent.id], undefined, "no split is recorded");
+  const lines = t.logs.filter((line) => line.includes("normalized Done when"));
+  assert.equal(lines.length, 1, t.logs.join("\n"));
+  assert.match(lines[0] ?? "", /stays Ready: comments down/);
+
+  // The next tick grills again, saves the list and posts the one old/new comment.
+  const retry = await t.loop.tick();
+
+  assert.deepEqual(retry.split, [parent.key]);
+  assert.deepEqual(retry.escalated, []);
+  assert.equal(t.linear.descriptions.length, 1, "the retry saves once");
+  const comments = t.linear.comments.filter(({ body }) =>
+    body.startsWith("**Coordinator**: normalized Done when"),
+  );
+  assert.equal(comments.length, 1);
+  assert.match(comments[0]?.body ?? "", /Old:\n(?:- \[ \] .+\n){5}New:\n- \[ \] One and two/);
+  const planRun = t.adapter.tasks.find((task) => task.id.startsWith("plan-"));
+  assert.match(planRun?.prompt ?? "", /- \[ \] Four and five/);
+});
+
+test("a newer Done-when edit survives a failing old/new comment", async () => {
+  const filed = ["One", "Two", "Three", "Four", "Five"];
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: null,
+      normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+    }),
+    plans: { "MET-100": plan(["backend", "S", "API"]) },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(filed),
+  });
+  const edited = docsBody([...filed, "Six"]);
+  t.linear.comment = async (_id: string, body: string) => {
+    if (body.startsWith("**Coordinator**: normalized Done when")) {
+      parent.description = edited;
+      throw new Error("comments down");
+    }
+    return "comment-1";
+  };
+
+  const report = await t.loop.tick();
+
+  assert.equal(parent.description, edited, "the newer edit is not deleted");
+  assert.equal(t.linear.descriptions.length, 0, "the loop writes no description");
+  assert.equal(parent.state, "Ready");
+  assert.deepEqual(report.split, []);
+  assert.deepEqual(report.escalated, []);
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs",
+  );
+  const lines = t.logs.filter((line) => line.includes("normalized Done when"));
+  assert.equal(lines.length, 1, t.logs.join("\n"));
+  assert.match(lines[0] ?? "", /stays Ready: comments down/);
+});
+
+test("a newer Done-when edit made while commenting is preserved", async () => {
+  const filed = ["One", "Two", "Three", "Four", "Five"];
+  const adapter = fakeAdapter({
+    grillReply: JSON.stringify({
+      calls: [],
+      escalation: null,
+      normalizedDoneWhen: ["One and two", "Three", "Four and five"],
+    }),
+    plans: {
+      "MET-100": JSON.stringify({
+        parts: [briefPart("backend", "S", "API", [1, 2, 3])],
+        reason: "One part.",
+      }),
+    },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    labels: ["coordinator"],
+    description: docsBody(filed),
+  });
+  const edited = docsBody([...filed, "Six"]);
+  const comment = t.linear.comment.bind(t.linear);
+  t.linear.comment = async (id: string, body: string) => {
+    const saved = await comment(id, body);
+    if (body.startsWith("**Coordinator**: normalized Done when")) parent.description = edited;
+    return saved;
+  };
+
+  const report = await t.loop.tick();
+
+  assert.equal(parent.description, edited, "the newer checklist is preserved");
+  assert.equal(t.linear.descriptions.length, 0, "the loop does not overwrite the edit");
+  assert.equal(parent.state, "Ready");
+  assert.deepEqual(report.split, []);
+  assert.deepEqual(report.escalated, []);
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.startsWith("plan-")).length,
+    0,
+    "no plan runs",
+  );
+  const lines = t.logs.filter((line) => line.includes("normalized Done when"));
+  assert.equal(lines.length, 1, t.logs.join("\n"));
+  assert.match(lines[0] ?? "", /changed while commenting/);
 });
 
 test("grill and plan runs are read-only; part and QA runs are not (D-059)", async () => {
@@ -6625,6 +7140,28 @@ test("a head that moved after QA approved is never merged: the delta review then
   assert.deepEqual(t.gh.merges, [
     { number: 7, method: "squash", matchHeadCommit: "sha7-pushed-later" },
   ]);
+});
+
+test("the delta review starts after a slow checkout (MET-252 QA)", async () => {
+  const t = setup();
+  const { backend } = await approved(t, true);
+  const checkout = t.wt.worktrees.checkout.bind(t.wt.worktrees);
+  t.wt.worktrees.checkout = async (input) => {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return checkout(input);
+  };
+  t.gh.statuses[7] = { headRefOid: "sha7-pushed-later" };
+  const pr = t.gh.prs[backend.key];
+  assert.ok(pr);
+  pr.headRefOid = "sha7-pushed-later";
+
+  const report = await t.loop.tick();
+  assert.deepEqual(report.dispatched, [backend.key]);
+
+  const review = await nextRun(t.adapter, 2);
+  assert.equal(review.task.role, "reviewer", "the delta review run starts after the slow checkout");
+  review.finish("ok", undefined, JSON.stringify({ decision: "approve", findings: [] }));
+  await t.loop.idle();
 });
 
 test("a refused merge waits for a human; the merge method and label come from [merge]", async () => {
