@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type {
   HarnessAdapter,
@@ -18,6 +21,7 @@ import {
   parsePlanReply,
   planIssue,
 } from "./plan.ts";
+import { loadRepoTools } from "./repo-tools.ts";
 
 /** The error text of a plan check, for assertions that predate the rule ids (MET-253). */
 function text(errors: readonly { text: string }[]): string {
@@ -112,6 +116,28 @@ function adapterReplying(...replies: Reply[]) {
 }
 
 const planDeps = { agent, context: { spec: "", decisions: [] }, cwd: "/repo" };
+
+/**
+ * A fixture repo whose daemon package runs tests with `node --test` and has no vitest
+ * installed or declared (MET-270).
+ */
+async function repoFixture(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-plan-repo-"));
+  await mkdir(join(root, "packages", "daemon"), { recursive: true });
+  await writeFile(
+    join(root, "package.json"),
+    JSON.stringify({ name: "fixture-monorepo", scripts: { test: "turbo run test" } }),
+  );
+  await writeFile(join(root, "pnpm-workspace.yaml"), "packages:\n  - packages/*\n");
+  await writeFile(
+    join(root, "packages", "daemon", "package.json"),
+    JSON.stringify({
+      name: "@harnessd/daemon",
+      scripts: { test: "node --test 'src/**/*.test.ts'" },
+    }),
+  );
+  return root;
+}
 
 test("parsePlanReply accepts a part with the fixed brief fields and a reason", () => {
   const parsed = parsePlanReply(
@@ -899,4 +925,136 @@ test("an adapter mismatch runs no plan and no retry", async () => {
   assert.equal(plan.source, "harness");
   assert.match(plan.error ?? "", /does not match/);
   assert.equal(tasks.length, 0);
+});
+
+test("checkPlan rejects a Verify command whose runner the repo does not provide (MET-270)", async () => {
+  const root = await repoFixture();
+  try {
+    const repo = await loadRepoTools(root);
+    const bad = parsePlanReply(
+      reply([
+        brief({
+          verify: [{ run: "pnpm --filter @harnessd/daemon exec vitest run x", expect: "passes" }],
+        }),
+      ]),
+    );
+    assert.equal(bad.ok, true);
+    if (!bad.ok) return;
+    const errors = checkPlan(bad.parts, issue(), repo);
+    const unknown = errors.filter((error) => error.rule === "unknown_runner");
+    assert.equal(unknown.length, 1, text(errors));
+    assert.match(
+      unknown[0]?.text ?? "",
+      /parts\[0\]\.verify\[0\]: `pnpm --filter @harnessd\/daemon exec vitest run x` runs vitest, which the repo does not provide/,
+    );
+    assert.match(
+      unknown[0]?.text ?? "",
+      /the repo runs tests with `node --test` \(@harnessd\/daemon package\.json "test"\)/,
+    );
+    // Without the repo tools the new rule is skipped, so older callers are unchanged.
+    assert.deepEqual(checkPlan(bad.parts, issue()), []);
+    assert.match(
+      PLAN_RULE_FIXES.unknown_runner,
+      /take each Verify command from the repo's package\.json scripts/,
+    );
+
+    // Joined segments are checked one at a time, and -F is the filter form.
+    const joined = parsePlanReply(
+      reply([
+        brief({
+          verify: [
+            { run: "npm run test && pnpm -F @harnessd/daemon exec vitest run x", expect: "passes" },
+          ],
+        }),
+      ]),
+    );
+    assert.equal(joined.ok, true);
+    if (joined.ok) {
+      assert.equal(
+        checkPlan(joined.parts, issue(), repo).filter((error) => error.rule === "unknown_runner")
+          .length,
+        1,
+      );
+    }
+
+    // A separator inside quotes is not a command boundary, so the quoted vitest is
+    // part of the unchecked echo, not a checked exec (MET-270).
+    const quoted = parsePlanReply(
+      reply([
+        brief({
+          verify: [
+            { run: 'npm run test && echo "a && pnpm exec vitest"', expect: "passes" },
+            { run: "node --test 'a && b.test.ts'", expect: "passes" },
+          ],
+        }),
+      ]),
+    );
+    assert.equal(quoted.ok, true);
+    if (quoted.ok) assert.deepEqual(checkPlan(quoted.parts, issue(), repo), []);
+
+    // A node test run, the root npm script and a provided bin pass unchanged.
+    for (const run of [
+      "node --test packages/daemon/src/coordinator/plan.test.ts",
+      "npm run test",
+      "pnpm --filter @harnessd/daemon exec node --test x",
+      "pnpm test",
+    ]) {
+      const ok = parsePlanReply(reply([brief({ verify: [{ run, expect: "passes" }] })]));
+      assert.equal(ok.ok, true, run);
+      if (ok.ok) assert.deepEqual(checkPlan(ok.parts, issue(), repo), [], run);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("checkPlan rejects a line-continued Verify command (MET-270)", async () => {
+  const root = await repoFixture();
+  try {
+    const repo = await loadRepoTools(root);
+    const run = "pnpm \\\n    --filter @harnessd/daemon exec vitest run x";
+    const parsed = parsePlanReply(reply([brief({ verify: [{ run, expect: "passes" }] })]));
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    const unknown = checkPlan(parsed.parts, issue(), repo).filter(
+      (error) => error.rule === "unknown_runner",
+    );
+    assert.equal(unknown.length, 1, text(unknown));
+    assert.match(unknown[0]?.text ?? "", /--filter @harnessd\/daemon exec vitest run x/);
+    assert.match(unknown[0]?.text ?? "", /runs vitest, which the repo does not provide/);
+    assert.match(unknown[0]?.text ?? "", /the repo runs tests with `node --test`/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the plan prompt takes Verify commands from the repo's own scripts (MET-270)", () => {
+  const prompt = buildPlanPrompt({ issue: issue(), context: { spec: "", decisions: [] } });
+  assert.match(
+    prompt,
+    /Take each Verify command from the repo's own package\.json scripts and existing test files\./,
+  );
+  assert.match(prompt, /Use the test runner they name; never name a tool the repo does not have\./);
+});
+
+test("the plan retry carries the repo's runner hint (MET-270)", async () => {
+  const root = await repoFixture();
+  try {
+    const bad = reply([
+      brief({
+        verify: [{ run: "pnpm --filter @harnessd/daemon exec vitest run x", expect: "passes" }],
+      }),
+    ]);
+    const { adapter, tasks } = adapterReplying(bad, reply([brief()]));
+    const plan = await planIssue(issue(), { ...planDeps, cwd: root, adapter });
+    assert.equal(plan.source, "model");
+    assert.equal(tasks.length, 2, "one retry");
+    assert.match(tasks[1]?.prompt ?? "", /runs vitest, which the repo does not provide/);
+    assert.match(
+      tasks[1]?.prompt ?? "",
+      /the repo runs tests with `node --test` \(@harnessd\/daemon package\.json "test"\)/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
