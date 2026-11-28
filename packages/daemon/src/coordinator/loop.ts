@@ -1009,6 +1009,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     for (const entry of [...s.inFlight]) {
       if (live.has(entry.issueId)) continue;
       if (entry.pausedAt !== undefined && entry.role !== "reviewer") {
+        if (s.pendingRequeue?.[entry.issueId] !== undefined) {
+          // A pause stamped a finishing run whose Ready intent was already saved. Keep the
+          // worktree, but leave the Ready move to the guarded retry, so a human move made
+          // before the restart is never undone (MET-267).
+          await keepInterrupted(s, entry);
+          s.inFlight = s.inFlight.filter((e) => e !== entry);
+          changed = true;
+          continue;
+        }
         if (await requeueStopped(s, entry)) report.requeued.push(entry.issueKey);
         continue;
       }
@@ -1100,7 +1109,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       log(`${record.key}: re-queue retried, back to Ready`);
       await save();
     }
-    if (Object.keys(records).length === 0) {
+    // A finishing run may have cleared this captured map and a later one may have created a
+    // replacement while we awaited a save; only drop the map we still own (MET-267).
+    if (Object.keys(records).length === 0 && s.pendingRequeue === records) {
       delete s.pendingRequeue;
       await save();
     }

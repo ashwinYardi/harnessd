@@ -9119,6 +9119,161 @@ test("a re-queue intent whose save failed is saved before the retry writes Ready
   assert.equal(inner.state.pendingRequeue, undefined);
 });
 
+test("a paused startup re-queue with a saved intent reads Linear before writing Ready (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  // A human moved the part before the restart: the saved Ready intent must not undo that.
+  part.state = "Needs input";
+  const state = emptyLoopState();
+  state.inFlight.push({
+    issueId: part.id,
+    issueKey: part.key,
+    role: "backend",
+    agent: "backend",
+    worktree: "/wt/met-paused",
+    branch: "met-paused",
+    startedAt: "2026-11-29T00:00:00.000Z",
+    pid: 1,
+    pausedAt: "2026-11-29T00:00:01.000Z",
+  });
+  state.pendingRequeue = {
+    [part.id]: { key: part.key, at: "2026-11-29T00:00:00.000Z" },
+  };
+  const store = memoryStore(state);
+  const t = setup({ linear, store });
+
+  await t.loop.tick();
+
+  assert.deepEqual(
+    t.linear.moves.filter((m) => m.key === part.key && m.state === "Ready"),
+    [],
+    "the paused path does not write Ready",
+  );
+  assert.equal(part.state, "Needs input");
+  assert.deepEqual(store.state.inFlight, [], "the paused run is dropped");
+  assert.equal(store.state.pendingRequeue, undefined, "the guarded retry clears the intent");
+  assert.equal(
+    store.state.interrupted?.[0]?.issueId,
+    part.id,
+    "the paused worktree is still kept for the next run",
+  );
+});
+
+test("a tick does not delete a replacement intent created while it awaited a save (MET-267)", async () => {
+  const linear = new FakeLinear();
+  const moved = linear.add({ title: "Human-moved", state: "Needs input" });
+  const first = onePart(linear);
+  const second = onePart(linear);
+
+  // The loop loads this state object and mutates it; save only gates one write.
+  const live = emptyLoopState();
+  let gateRelease: () => void = () => {};
+  let saveEntered: () => void = () => {};
+  let block: { predicate: (next: LoopState) => boolean; gate: Promise<void> } | undefined;
+  const entered = new Promise<void>((resolve) => {
+    saveEntered = resolve;
+  });
+  const store: LoopStore = {
+    async load() {
+      return live;
+    },
+    async save(next) {
+      if (block?.predicate(next)) {
+        const held = block;
+        block = undefined;
+        saveEntered();
+        await held.gate;
+      }
+    },
+  };
+
+  const moveTo = linear.moveTo.bind(linear);
+  let releaseFirst: () => void = () => {};
+  let firstEntered: () => void = () => {};
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const firstHeld = new Promise<void>((resolve) => {
+    firstEntered = resolve;
+  });
+  let secondFails = true;
+  linear.moveTo = async (id, state) => {
+    if (id === first.id && state === "Ready") {
+      firstEntered();
+      await firstGate;
+    }
+    if (id === second.id && state === "Ready" && secondFails) {
+      throw new LinearError("network", "Linear request failed: fetch failed");
+    }
+    return moveTo(id, state);
+  };
+
+  const t = setup({ linear, store });
+  assert.deepEqual((await t.loop.tick()).dispatched.sort(), [first.key, second.key].sort());
+  // Keep both parts out of dispatch after their Ready moves.
+  for (const part of [first, second]) {
+    const blocker = linear.add({ title: `Blocker ${part.key}`, state: "In Progress" });
+    linear.relations.push({ blocker: blocker.id, blocked: part.id });
+  }
+
+  // A leftover intent, older than the finishing run's, so the retry drops it first.
+  live.pendingRequeue = {
+    [moved.id]: { key: moved.key, at: "2026-11-29T00:00:00.000Z" },
+  };
+
+  const firstRun = t.adapter.pending.find((run) => run.task.id.startsWith(`${first.key}-`));
+  assert.ok(firstRun);
+  firstRun.finish("error", "the run stalled");
+  await firstHeld;
+
+  // Block the tick's save once it has deleted the leftover entry: only the finishing run's
+  // intent is left in the captured map.
+  block = {
+    predicate: (next) =>
+      next.pendingRequeue !== undefined &&
+      next.pendingRequeue[moved.id] === undefined &&
+      next.pendingRequeue[first.id] !== undefined,
+    gate: new Promise<void>((resolve) => {
+      gateRelease = resolve;
+    }),
+  };
+  const ticking = t.loop.tick();
+  await entered;
+
+  // The first finish lands its Ready move and clears the captured map.
+  releaseFirst();
+  const deadline = Date.now() + 5_000;
+  while (live.pendingRequeue !== undefined && Date.now() < deadline) await settle();
+  assert.equal(live.pendingRequeue, undefined, "the first map is cleared");
+
+  // A second finish creates a replacement map while the tick still waits on its save.
+  const secondRun = t.adapter.pending.find((run) => run.task.id.startsWith(`${second.key}-`));
+  assert.ok(secondRun);
+  secondRun.finish("error", "the run stalled");
+  const intentFor = (id: string) => live.pendingRequeue?.[id];
+  const secondDeadline = Date.now() + 5_000;
+  while (intentFor(second.id) === undefined && Date.now() < secondDeadline) {
+    await settle();
+  }
+  assert.equal(intentFor(second.id)?.key, second.key, "the replacement is created");
+
+  gateRelease();
+  await ticking;
+  await t.loop.idle();
+
+  assert.equal(
+    intentFor(second.id)?.key,
+    second.key,
+    "the tick keeps the replacement map it does not own",
+  );
+
+  // A later tick finishes the saved intent.
+  secondFails = false;
+  await t.loop.tick();
+  assert.equal(second.state, "Ready");
+  assert.equal(live.pendingRequeue, undefined);
+});
+
 test("a run with no changes fails as no changes and does not go to In Review", async () => {
   const r = await shipRepo();
   const linear = new FakeLinear();
