@@ -296,6 +296,31 @@ test("a shell comment ends the command before a pipe (MET-270)", async () => {
   }
 });
 
+test("a backslash-newline continues a command without an empty word (MET-270)", async () => {
+  const root = await fixture();
+  try {
+    const tools = await loadRepoTools(root);
+    const command = "pnpm \\\n    --filter @fixture/daemon exec vitest run x";
+    assert.deepEqual(shellSegments(command)[0]?.words, [
+      "pnpm",
+      "--filter",
+      "@fixture/daemon",
+      "exec",
+      "vitest",
+      "run",
+      "x",
+    ]);
+    assert.deepEqual(unknownRunner(tools, command), {
+      bin: "vitest",
+      runner: { runner: "node --test", package: "@fixture/daemon" },
+    });
+    // The continuation inside a word joins the two halves.
+    assert.deepEqual(shellSegments("pnpm\\\nexec tsc")[0]?.words, ["pnpmexec", "tsc"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("workspace braces and classes resolve a package-local bin (MET-270)", async () => {
   const root = await mkdtemp(join(tmpdir(), "harnessd-repo-tools-glob-"));
   try {

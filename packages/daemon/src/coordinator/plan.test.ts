@@ -1008,6 +1008,26 @@ test("checkPlan rejects a Verify command whose runner the repo does not provide 
   }
 });
 
+test("checkPlan rejects a line-continued Verify command (MET-270)", async () => {
+  const root = await repoFixture();
+  try {
+    const repo = await loadRepoTools(root);
+    const run = "pnpm \\\n    --filter @harnessd/daemon exec vitest run x";
+    const parsed = parsePlanReply(reply([brief({ verify: [{ run, expect: "passes" }] })]));
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    const unknown = checkPlan(parsed.parts, issue(), repo).filter(
+      (error) => error.rule === "unknown_runner",
+    );
+    assert.equal(unknown.length, 1, text(unknown));
+    assert.match(unknown[0]?.text ?? "", /--filter @harnessd\/daemon exec vitest run x/);
+    assert.match(unknown[0]?.text ?? "", /runs vitest, which the repo does not provide/);
+    assert.match(unknown[0]?.text ?? "", /the repo runs tests with `node --test`/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("the plan prompt takes Verify commands from the repo's own scripts (MET-270)", () => {
   const prompt = buildPlanPrompt({ issue: issue(), context: { spec: "", decisions: [] } });
   assert.match(

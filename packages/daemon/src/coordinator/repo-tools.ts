@@ -326,10 +326,21 @@ function shellTokens(text: string): ShellToken[] {
       continue;
     }
     if (ch === "\\") {
-      if (start < 0) start = i;
       const next = text[i + 1];
-      if (next === "\n") i += 1;
-      else if (next !== undefined) {
+      if (next === "\n") {
+        // A backslash-newline is a line continuation: drop it before a word starts,
+        // and treat the indentation after it as whitespace (MET-270).
+        i += 1;
+        let indented = false;
+        while (i + 1 < text.length && (text[i + 1] === " " || text[i + 1] === "\t")) {
+          i += 1;
+          indented = true;
+        }
+        if (indented) flush();
+        continue;
+      }
+      if (start < 0) start = i;
+      if (next !== undefined) {
         i += 1;
         word += next;
       }
