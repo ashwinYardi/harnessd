@@ -9098,6 +9098,126 @@ test("a plan with no reason is rejected twice and goes to Needs input", async ()
   assert.equal(t.pings.length, 1);
 });
 
+test("a twice-rejected plan names the failing rule, its decision and the fix (MET-253)", async () => {
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": JSON.stringify({
+        parts: [
+          {
+            ...briefPart("backend", "S", "Docs", [1, 2, 3, 4]),
+            files: ["docs/LOOP.md"],
+          },
+        ],
+        reason: "One docs part.",
+      }),
+    },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({
+    title: "Docs",
+    description: docsBody(["One", "Two", "Three", "Four"]),
+  });
+
+  await t.loop.tick();
+
+  const comment =
+    t.linear.comments.find((c) => c.key === parent.key && c.body.includes("rejected twice"))
+      ?.body ?? "";
+  assert.match(
+    comment,
+    /`max_done_when` \(D-049\): merge the parent Done-when items into at most 3 per part/,
+  );
+  assert.equal(comment.match(/max_done_when/g)?.length, 1, "the comment names the rule once");
+  assert.match(
+    t.pings[0] ?? "",
+    /max_done_when \(D-049\): merge the parent Done-when items into at most 3 per part/,
+  );
+  assert.equal(parent.state, "Needs input");
+  assert.equal(t.pings.length, 1);
+});
+
+test("a twice-rejected qa_mode plan cites D-053 (MET-253)", async () => {
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": JSON.stringify({
+        parts: [
+          {
+            ...briefPart("frontend", "S", "UI", [1]),
+            qa: "tests",
+            files: ["packages/ui/app/src/x.tsx"],
+          },
+        ],
+        reason: "One UI part.",
+      }),
+    },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({ title: "UI", description: BODY("S") });
+
+  await t.loop.tick();
+
+  const comment =
+    t.linear.comments.find((c) => c.key === parent.key && c.body.includes("rejected twice"))
+      ?.body ?? "";
+  assert.match(comment, /`qa_mode` \(D-053\): /);
+  assert.match(t.pings[0] ?? "", /qa_mode \(D-053\): /);
+  assert.equal(parent.state, "Needs input");
+});
+
+test("a twice-rejected plan shows a saved or ignored normalized list and why (MET-253)", async () => {
+  const filed = ["One", "Two", "Three", "Four", "Five"];
+  const normalized = ["One and two", "Three", "Four and five"];
+  const cases: Array<{
+    name: string;
+    proposed: string[];
+    saved: boolean;
+    why: RegExp;
+  }> = [
+    { name: "saved", proposed: normalized, saved: true, why: /Saved as a reversible/ },
+    {
+      name: "ignored",
+      proposed: filed,
+      saved: false,
+      why: /Ignored \(it matches the filed list\)/,
+    },
+  ];
+  for (const entry of cases) {
+    const adapter = fakeAdapter({
+      grillReply: JSON.stringify({
+        calls: [],
+        escalation: null,
+        normalizedDoneWhen: entry.proposed,
+      }),
+      plans: {
+        "MET-100": JSON.stringify({
+          parts: [
+            {
+              ...briefPart("backend", "S", "Docs", [1, 2, 3]),
+              files: ["docs/LOOP.md"],
+              steps: [],
+            },
+          ],
+          reason: "One docs part.",
+        }),
+      },
+    });
+    const t = setup({ adapter });
+    const parent = t.linear.add({ title: "Docs", description: docsBody(filed) });
+
+    await t.loop.tick();
+
+    assert.equal(t.linear.descriptions.length, entry.saved ? 1 : 0, entry.name);
+    const comment =
+      t.linear.comments.find((c) => c.key === parent.key && c.body.includes("rejected twice"))
+        ?.body ?? "";
+    for (const item of entry.proposed) {
+      assert.ok(comment.includes(`- [ ] ${item}`), `${entry.name}: ${item}`);
+    }
+    assert.match(comment, entry.why, entry.name);
+    assert.equal(parent.state, "Needs input", entry.name);
+  }
+});
+
 test("part 2 waits while part 1 is In Review, and starts after part 1 is merged", async () => {
   const t = setup();
   const parent = t.linear.add({ title: "P", state: "In Progress" });

@@ -36,6 +36,57 @@ export const MAX_PART_DONE_WHEN = 3;
 /** A part changes at most this many files (MET-160). */
 export const MAX_PART_FILES = 8;
 
+/** The plan rules a rejection names (MET-253). */
+export const PLAN_RULES = [
+  "shape",
+  "empty_field",
+  "max_done_when",
+  "max_files",
+  "wrong_area",
+  "part_order",
+  "docs_only_part",
+  "done_when_range",
+  "uncovered_item",
+  "qa_mode",
+] as const;
+export type PlanRule = (typeof PLAN_RULES)[number];
+
+/** One plan-check error: the rule it broke and the text the retry prompt shows. */
+export interface PlanCheckError {
+  rule: PlanRule;
+  text: string;
+  /** The text, so code that joins the errors reads as it did before the rule ids (MET-253). */
+  toString(): string;
+}
+
+/** The decision record each rule cites in an escalation (MET-253). */
+export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
+  shape: "D-049",
+  empty_field: "D-049",
+  max_done_when: "D-049",
+  max_files: "D-049",
+  wrong_area: "D-049",
+  part_order: "D-049",
+  docs_only_part: "D-049",
+  done_when_range: "D-049",
+  uncovered_item: "D-049",
+  qa_mode: "D-053",
+};
+
+/** The coordinator's fixed fix line per rule (MET-253). */
+export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
+  shape: "reply with strict JSON in the plan shape",
+  empty_field: "fill every brief field: goal, files, steps, verify and outOfScope",
+  max_done_when: "merge the parent Done-when items into at most 3 per part",
+  max_files: "split the part so it changes at most 8 files",
+  wrong_area: "move each file to a part of its own area",
+  part_order: "plan the backend part before the frontend part",
+  docs_only_part: "keep a docs-only ticket as one part",
+  done_when_range: "use Done-when numbers from the parent list",
+  uncovered_item: "cover every parent Done-when item in a part",
+  qa_mode: "set qa to agent, or give the part a Verify command",
+};
+
 /** Paths of the frontend area: the UI app (MET-161). */
 export const FRONTEND_AREA_PREFIX = "packages/ui/app/";
 
@@ -137,6 +188,8 @@ export interface SplitPlan {
   error?: string;
   /** Every error that rejected the second plan, one per entry (MET-160). */
   errors?: string[];
+  /** The same errors with the plan rule each broke (MET-253). */
+  checks?: PlanCheckError[];
   /** Why the next plan run must use the next harness (D-048). */
   switchReason?: string;
   /** Tokens the plan runs used (D-040, D-043). */
@@ -149,7 +202,12 @@ export interface SplitPlan {
 
 export type ParsedPlanReply =
   | { ok: true; parts: PlanPart[]; reason: string }
-  | { ok: false; error: string };
+  | { ok: false; error: string; rule: "shape" };
+
+/** A reply that is not a plan: the only rule a parse error breaks is the shape (MET-253). */
+function shapeError(error: string): { ok: false; error: string; rule: "shape" } {
+  return { ok: false, error, rule: "shape" };
+}
 
 /** The JSON shape the coordinator must reply with. */
 export const PLAN_REPLY_SHAPE = `{
@@ -216,69 +274,69 @@ export interface ParsePlanOptions {
 
 /**
  * Strictly validates a plan reply: known keys only, every brief field, 1 to 6 parts and a
- * reason. It checks the shape only; {@link checkPlan} checks the content and the caps.
+ * reason. It checks the shape only; {@link checkPlan} checks the content and the caps. A
+ * failure names the `shape` rule (MET-253).
  */
 export function parsePlanReply(text: string, options: ParsePlanOptions = {}): ParsedPlanReply {
   let value: unknown;
   try {
     value = JSON.parse(extractJson(text));
   } catch (error) {
-    return { ok: false, error: `not JSON: ${(error as Error).message}` };
+    return shapeError(`not JSON: ${(error as Error).message}`);
   }
-  if (!isObj(value)) return { ok: false, error: "expected a JSON object" };
+  if (!isObj(value)) return shapeError("expected a JSON object");
   for (const key of Object.keys(value)) {
-    if (key !== "parts" && key !== "reason") return { ok: false, error: `unknown key "${key}"` };
+    if (key !== "parts" && key !== "reason") return shapeError(`unknown key "${key}"`);
   }
-  if (!Array.isArray(value.parts)) return { ok: false, error: "parts: expected an array" };
-  if (value.parts.length === 0) return { ok: false, error: "parts: expected at least one part" };
+  if (!Array.isArray(value.parts)) return shapeError("parts: expected an array");
+  if (value.parts.length === 0) return shapeError("parts: expected at least one part");
   if (value.parts.length > MAX_PLAN_PARTS) {
-    return { ok: false, error: `parts: expected at most ${MAX_PLAN_PARTS} parts` };
+    return shapeError(`parts: expected at most ${MAX_PLAN_PARTS} parts`);
   }
   // Every plan says why the issue is one part or why it splits (MET-160).
   if (typeof value.reason !== "string" || value.reason.trim() === "") {
-    return {
-      ok: false,
-      error: "reason: expected a non-empty string that says why the issue is one part or splits",
-    };
+    return shapeError(
+      "reason: expected a non-empty string that says why the issue is one part or splits",
+    );
   }
   const reason = value.reason.trim();
   const parts: PlanPart[] = [];
   for (const [i, raw] of value.parts.entries()) {
     const path = `parts[${i}]`;
-    if (!isObj(raw)) return { ok: false, error: `${path}: expected an object` };
+    if (!isObj(raw)) return shapeError(`${path}: expected an object`);
     for (const key of Object.keys(raw)) {
       if (!(PART_KEYS as readonly string[]).includes(key)) {
-        return { ok: false, error: `${path}: unknown key "${key}"` };
+        return shapeError(`${path}: unknown key "${key}"`);
       }
     }
     for (const key of ["role", "title", "size", "goal", "outOfScope"] as const) {
       const v = raw[key];
       if (typeof v !== "string" || v.trim() === "") {
-        return { ok: false, error: `${path}.${key}: expected a non-empty string` };
+        return shapeError(`${path}.${key}: expected a non-empty string`);
       }
     }
     const role = (raw.role as string).trim();
     if (!isPartRole(role)) {
-      return { ok: false, error: `${path}.role: expected backend or frontend, got "${role}"` };
+      return shapeError(`${path}.role: expected backend or frontend, got "${role}"`);
     }
     const size = (raw.size as string).trim().toUpperCase();
     if (!(SIZES as readonly string[]).includes(size)) {
-      return { ok: false, error: `${path}.size: expected S or M, got "${raw.size as string}"` };
+      return shapeError(`${path}.size: expected S or M, got "${raw.size as string}"`);
     }
     const doneWhen = parseDoneWhen(raw.doneWhen, `${path}.doneWhen`);
-    if ("error" in doneWhen) return { ok: false, error: doneWhen.error };
+    if ("error" in doneWhen) return shapeError(doneWhen.error);
     const files = parseStringArray(raw.files, `${path}.files`);
-    if ("error" in files) return { ok: false, error: files.error };
+    if ("error" in files) return shapeError(files.error);
     const steps = parseStringArray(raw.steps, `${path}.steps`);
-    if ("error" in steps) return { ok: false, error: steps.error };
+    if ("error" in steps) return shapeError(steps.error);
     const verify = parseVerify(raw.verify, `${path}.verify`);
-    if ("error" in verify) return { ok: false, error: verify.error };
+    if ("error" in verify) return shapeError(verify.error);
     const qa = parsePartQa(raw.qa, `${path}.qa`);
-    if ("error" in qa) return { ok: false, error: qa.error };
+    if ("error" in qa) return shapeError(qa.error);
     const decisions = parseDecisions(raw.decisions, `${path}.decisions`, options);
-    if ("error" in decisions) return { ok: false, error: decisions.error };
+    if ("error" in decisions) return shapeError(decisions.error);
     const calls = parsePartCalls(raw.calls, `${path}.calls`);
-    if ("error" in calls) return { ok: false, error: calls.error };
+    if ("error" in calls) return shapeError(calls.error);
     const part: PlanPart = {
       role,
       title: (raw.title as string).trim(),
@@ -414,7 +472,7 @@ function parsePartCalls(
 
 /**
  * The content checks that follow a successful parse (MET-160, MET-161). Returns every
- * error, not only the first, so one retry can fix them all:
+ * error with the plan rule it broke, not only the first, so one retry can fix them all:
  * - every brief field is non-empty, and the arrays hold at least one entry;
  * - a part covers at most 3 Done-when items and changes at most 8 files;
  * - a part lists no file in the other area, and no docs-only part joins a multi-part plan;
@@ -423,72 +481,99 @@ function parsePartCalls(
  * - every parent Done-when item is in at least one part. The check is skipped when the
  *   parent has no parsed items: the part body then says "as written", like QA does.
  */
-export function checkPlan(parts: readonly PlanPart[], parent: Issue): string[] {
-  const errors: string[] = [];
+export function checkPlan(parts: readonly PlanPart[], parent: Issue): PlanCheckError[] {
+  const errors: PlanCheckError[] = [];
+  const fail = (rule: PlanRule, text: string): void => {
+    errors.push({
+      rule,
+      text,
+      toString() {
+        return text;
+      },
+    });
+  };
   const total = parent.doneWhen.length;
   const covered = new Set<number>();
   for (const [i, part] of parts.entries()) {
     const path = `parts[${i}]`;
-    if (part.goal.trim() === "") errors.push(`${path}.goal: expected a one-sentence goal`);
-    if (part.files.length === 0) errors.push(`${path}.files: expected at least one file`);
+    if (part.goal.trim() === "") {
+      fail("empty_field", `${path}.goal: expected a one-sentence goal`);
+    }
+    if (part.files.length === 0) {
+      fail("empty_field", `${path}.files: expected at least one file`);
+    }
     if (part.files.length > MAX_PART_FILES) {
-      errors.push(
+      fail(
+        "max_files",
         `${path}.files: expected at most ${MAX_PART_FILES} files, got ${part.files.length}`,
       );
     }
     const areas = part.files.map(fileArea);
     for (const [j, file] of part.files.entries()) {
-      if (file.trim() === "") errors.push(`${path}.files[${j}]: expected a repo-relative path`);
+      if (file.trim() === "") {
+        fail("empty_field", `${path}.files[${j}]: expected a repo-relative path`);
+      }
       if (part.role === "backend" && areas[j] === "frontend") {
-        errors.push(
+        fail(
+          "wrong_area",
           `${path}.files[${j}]: a backend part lists the frontend file "${file}"; move it to a frontend part (MET-161)`,
         );
       }
       if (part.role === "frontend" && isFrontendForbidden(file)) {
-        errors.push(
+        fail(
+          "wrong_area",
           `${path}.files[${j}]: a frontend part lists the backend file "${file}"; move it to a backend part (MET-161)`,
         );
       }
     }
     // Docs changes go in the part whose code they describe, never in a docs part.
     if (parts.length > 1 && part.files.length > 0 && areas.every((area) => area === "docs")) {
-      errors.push(
+      fail(
+        "docs_only_part",
         `${path}.files: a part in a multi-part plan needs code; docs go in the part whose code they describe (MET-161)`,
       );
     }
-    if (part.steps.length === 0) errors.push(`${path}.steps: expected at least one step`);
-    for (const [j, step] of part.steps.entries()) {
-      if (step.trim() === "") errors.push(`${path}.steps[${j}]: expected one action`);
+    if (part.steps.length === 0) {
+      fail("empty_field", `${path}.steps: expected at least one step`);
     }
-    if (part.verify.length === 0) errors.push(`${path}.verify: expected at least one check`);
+    for (const [j, step] of part.steps.entries()) {
+      if (step.trim() === "") fail("empty_field", `${path}.steps[${j}]: expected one action`);
+    }
+    if (part.verify.length === 0) {
+      fail("empty_field", `${path}.verify: expected at least one check`);
+    }
     for (const [j, check] of part.verify.entries()) {
       if (check.run.trim() === "" || check.expect.trim() === "") {
-        errors.push(`${path}.verify[${j}]: expected run and expect`);
+        fail("empty_field", `${path}.verify[${j}]: expected run and expect`);
       }
     }
     // QA from tests needs a runnable proof and no UI or live-app check (D-053).
     if (part.qa === "tests") {
       if (part.role === "frontend") {
-        errors.push(`${path}.qa: a frontend part needs agent QA`);
+        fail("qa_mode", `${path}.qa: a frontend part needs agent QA`);
       }
       if (!part.verify.some((check) => check.run.trim() !== "")) {
-        errors.push(`${path}.qa: a part with no Verify command needs agent QA`);
+        fail("qa_mode", `${path}.qa: a part with no Verify command needs agent QA`);
       }
     }
     if (part.outOfScope.trim() === "") {
-      errors.push(`${path}.outOfScope: expected what the part leaves out`);
+      fail("empty_field", `${path}.outOfScope: expected what the part leaves out`);
     }
     if (part.doneWhen.length > MAX_PART_DONE_WHEN) {
-      errors.push(
+      fail(
+        "max_done_when",
         `${path}.doneWhen: expected at most ${MAX_PART_DONE_WHEN} items, got ${part.doneWhen.length}`,
       );
     }
     if (total > 0 && part.doneWhen.length === 0) {
-      errors.push(`${path}.doneWhen: expected at least one Done-when number`);
+      fail("empty_field", `${path}.doneWhen: expected at least one Done-when number`);
     }
     for (const [j, n] of part.doneWhen.entries()) {
       if (total > 0 && (n < 1 || n > total)) {
-        errors.push(`${path}.doneWhen[${j}]: expected a number from 1 to ${total}, got ${n}`);
+        fail(
+          "done_when_range",
+          `${path}.doneWhen[${j}]: expected a number from 1 to ${total}, got ${n}`,
+        );
       }
       covered.add(n);
     }
@@ -498,7 +583,8 @@ export function checkPlan(parts: readonly PlanPart[], parent: Issue): string[] {
   for (const [i, part] of parts.entries()) {
     if (part.role === "frontend" && frontendAt === -1) frontendAt = i;
     if (part.role === "backend" && frontendAt !== -1) {
-      errors.push(
+      fail(
+        "part_order",
         `parts[${i}]: a backend part comes after the frontend part at parts[${frontendAt}]; plan the backend part first (MET-161)`,
       );
     }
@@ -507,7 +593,7 @@ export function checkPlan(parts: readonly PlanPart[], parent: Issue): string[] {
     for (let n = 1; n <= total; n++) {
       if (covered.has(n)) continue;
       const item = parent.doneWhen[n - 1];
-      errors.push(`Done when item ${n} is in no part: "${item?.text ?? ""}"`);
+      fail("uncovered_item", `Done when item ${n} is in no part: "${item?.text ?? ""}"`);
     }
   }
   return errors;
@@ -641,6 +727,8 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
   let spent: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   let turns: number | undefined;
   let errors: string[] = [];
+  /** The rule each error broke; a parse or unusable reply is the shape rule (MET-253). */
+  let checks: PlanCheckError[] = [];
   /** Replies that did and did not report usage; a sum of only unknown replies is unknown. */
   let knownReplies = 0;
   let unknownReplies = 0;
@@ -695,7 +783,9 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
         return { parts: [], source: "harness", error: reply.error, ...usage() };
       }
       // A turn cap and an empty or unusable reply are a bad plan: retry once (D-045, MET-160).
+      // A turn cap names no plan rule; an unusable reply is the shape rule (MET-253).
       errors = [cap ?? reply.error];
+      checks = cap === undefined ? [{ rule: "shape", text: errors[0] ?? reply.error }] : [];
       continue;
     }
 
@@ -705,6 +795,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
     });
     if (!parsed.ok) {
       errors = [parsed.error];
+      checks = [{ rule: parsed.rule, text: parsed.error }];
       continue;
     }
     const problems = checkPlan(parsed.parts, issue);
@@ -716,7 +807,8 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
         ...usage(),
       };
     }
-    errors = problems;
+    errors = problems.map((problem) => problem.text);
+    checks = problems;
   }
 
   return {
@@ -724,6 +816,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
     source: "bad",
     error: errors.join("; "),
     errors,
+    checks,
     ...usage(),
   };
 }
