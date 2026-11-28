@@ -76,7 +76,8 @@ export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
 /** The coordinator's fixed fix line per rule (MET-253). */
 export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   shape: "reply with strict JSON in the plan shape",
-  empty_field: "fill every brief field: goal, files, steps, verify and outOfScope",
+  empty_field:
+    "fill every brief field: goal, files, steps, verify and outOfScope, and give the part a parent Done-when number when the parent has items",
   max_done_when: "merge the parent Done-when items into at most 3 per part",
   max_files: "split the part so it changes at most 8 files",
   wrong_area: "move each file to a part of its own area",

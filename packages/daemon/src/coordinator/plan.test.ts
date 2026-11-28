@@ -306,6 +306,19 @@ test("checkPlan rejects an empty or blank brief field", () => {
   }
 });
 
+test("the empty_field fix names the Done-when number a part must carry (MET-253, R2)", () => {
+  const parsed = parsePlanReply(reply([brief({ doneWhen: [] })]));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    const errors = checkPlan(parsed.parts, issue());
+    assert.ok(
+      errors.some((error) => error.rule === "empty_field" && /Done-when number/.test(error.text)),
+      text(errors),
+    );
+    assert.match(PLAN_RULE_FIXES.empty_field, /Done-when number/);
+  }
+});
+
 test("checkPlan rejects qa tests on a frontend part or a part with no Verify command", () => {
   const frontend = parsePlanReply(
     reply([brief({ role: "frontend", qa: "tests", files: ["packages/ui/app/src/x.tsx"] })]),

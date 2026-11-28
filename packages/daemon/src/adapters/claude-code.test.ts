@@ -73,14 +73,28 @@ function isAlive(pid: number): boolean {
       return false;
     }
   }
+  let state: string;
   try {
-    const state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], {
+    state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], {
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
     }).trim();
-    return state !== "" && !state.startsWith("Z");
-  } catch {
-    return false;
+  } catch (error) {
+    // ps exits 1 with no output when the pid is gone; any other failure means the check
+    // could not see the process, so surface it instead of passing a cleanup assertion.
+    const failure = error as {
+      status?: number | null;
+      stdout?: string | Buffer;
+      stderr?: string | Buffer;
+      message?: string;
+    };
+    const stdout = String(failure.stdout ?? "").trim();
+    if (failure.status === 1 && stdout === "") return false;
+    const detail = String(failure.stderr ?? "").trim() || failure.message || "ps failed";
+    throw new Error(`could not inspect process ${pid}: ${detail}`);
   }
+  if (state === "") throw new Error(`could not inspect process ${pid}: ps returned no state`);
+  return !state.startsWith("Z");
 }
 
 async function waitDead(pid: number, ms = 2_000): Promise<boolean> {
