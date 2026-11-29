@@ -67,6 +67,18 @@ test("a nested row path opens that view, not the default", () => {
   assert.deepEqual(parseRoute("#/nope", nested), { view: "board" });
 });
 
+test("an exact table path wins over the settings sub-pages", () => {
+  const withAgents = [
+    { id: "board", path: "/board" },
+    { id: "agents", path: "/settings/agents" },
+    { id: "settings", path: "/settings" },
+  ] as const satisfies ReadonlyArray<Pick<RouteEntry, "id" | "path">>;
+  assert.equal(hrefFor({ view: "agents" }, withAgents), "#/settings/agents");
+  assert.deepEqual(parseRoute("#/settings/agents", withAgents), { view: "agents" });
+  assert.deepEqual(parseRoute("#/settings/team", withAgents), { view: "settings", page: "team" });
+  assert.deepEqual(parseRoute("#/settings", withAgents), { view: "settings", page: "harnesses" });
+});
+
 test("firstRoute opens Settings → Harnesses on first launch while a required check blocks", () => {
   assert.deepEqual(firstRoute("", { state: "setup", blocking: ["harness.claude-code.cli"] }), {
     view: "settings",

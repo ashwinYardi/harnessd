@@ -63,21 +63,29 @@ function hashPath(hash: string): string {
 
 /**
  * The views the hash can name: a row's whole path, or the settings row's path followed by
- * "/" and one of its pages (MET-28). The settings row is the one view with sub-pages; every
- * path comes from the table, and a hash no row names falls back to the table's first row.
+ * "/" and one of its pages (MET-28). An exact table path always wins, so a row like
+ * "/settings/agents" is its own view. A hash no row names falls back to the table's first
+ * row, the app's default view.
  */
 export function parseRoute(
   hash: string,
   routes: ReadonlyArray<Pick<RouteEntry, "id" | "path">>,
 ): Route {
   const path = hashPath(hash);
+  const exact = routes.find((r) => r.path === path);
+  if (exact) {
+    if (exact.id === "settings") {
+      return { view: "settings", page: DEFAULT_SETTINGS_PAGE };
+    }
+    return { view: exact.id as Exclude<View, "settings"> };
+  }
+  // The settings view owns sub-pages (MET-28): its row's path may be followed by "/" and a
+  // page. A missing or unknown page reads as the first page, as before.
   const settings = routes.find((r) => r.id === "settings");
   if (settings) {
-    let rest: string | undefined;
-    if (path === settings.path) rest = "";
-    else if (path.startsWith(`${settings.path}/`)) {
-      rest = path.slice(settings.path.length + 1).split("/")[0] ?? "";
-    }
+    const rest = path.startsWith(`${settings.path}/`)
+      ? (path.slice(settings.path.length + 1).split("/")[0] ?? "")
+      : undefined;
     if (rest !== undefined) {
       return {
         view: "settings",
@@ -85,7 +93,7 @@ export function parseRoute(
       };
     }
   }
-  const row = routes.find((r) => r.id !== "settings" && r.path === path) ?? routes[0];
+  const row = routes[0];
   if (row && row.id !== "settings") {
     return { view: row.id as Exclude<View, "settings"> };
   }
