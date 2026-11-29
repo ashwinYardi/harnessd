@@ -1,6 +1,6 @@
 // The daemon's app: every object and every route that `harnessd run` serves (MET-281). The
 // CLI passes its seams in, then starts the HTTP server with `routes`. See docs/ARCHITECTURE.md.
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   type AgentsSnapshot,
   ConfigError,
@@ -42,6 +42,7 @@ import { HttpError, type Route } from "./server/router.ts";
 import { staticRoutes } from "./server/static.ts";
 import { agentsView, type BoardReader, createBoardSource, createUiApi } from "./server/ui.ts";
 import { type SetupRunner, setupRoutes } from "./setup/routes.ts";
+import { execFile } from "./status/detect.ts";
 import { statusRoutes } from "./status/route.ts";
 import { type Check, isBlocking, type StatusOptions } from "./status/status.ts";
 import { createGitWorktrees } from "./worktrees/index.ts";
@@ -340,6 +341,15 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   let setupBlocking: string[] = [];
 
+  const origin = await execFile("git", ["config", "--get", "remote.origin.url"], {
+    cwd: deps.repoDir,
+    timeoutMs: 2_000,
+  });
+  const repoName =
+    /^(?:https?:\/\/(?:[^/@\s]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)[\w.-]+\/([\w.-]+)\/?$/i
+      .exec(origin.stdout.trim())?.[1]
+      ?.replace(/\.git$/i, "") || basename(deps.repoDir);
+
   const agentsSnapshot = (): AgentsSnapshot =>
     agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT);
 
@@ -351,11 +361,12 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       return {
         state: "running",
         blocking: [],
+        repo: repoName,
         limits,
         ...(selfUpdate ? { selfUpdate } : {}),
       };
     }
-    return { state: "setup", blocking: setupBlocking };
+    return { state: "setup", blocking: setupBlocking, repo: repoName };
   };
 
   const publishAgents = (): void => {
@@ -570,7 +581,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       // self-update, once there was one (docs/API.md).
       handler: async (): Promise<LoopView> => {
         const running = runningLoop();
-        if (!running) return { state: "setup", blocking: (await currentBlocking()).blocking };
+        if (!running) {
+          return { state: "setup", blocking: (await currentBlocking()).blocking, repo: repoName };
+        }
         return currentLoopView();
       },
     },

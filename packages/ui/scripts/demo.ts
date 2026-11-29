@@ -126,7 +126,7 @@ const SNAPSHOT: LoopSnapshot = {
       startedAt: ago(41),
       budgetMs: 120 * 60_000,
       tokens: 96_800,
-      lastAction: "Edit packages/ui/app/src/Agents.tsx",
+      lastAction: "Edit packages/ui/app/src/views/Team.tsx",
       stopping: false,
     },
     {
@@ -199,7 +199,7 @@ if (!empty) {
     logs.push(line);
   }
   logs.push("Read packages/daemon/src/linear/client.ts", { source: "backend", issueKey: "MET-41" });
-  logs.push("Edit packages/ui/app/src/Agents.tsx", { source: "frontend", issueKey: "MET-42" });
+  logs.push("Edit packages/ui/app/src/views/Team.tsx", { source: "frontend", issueKey: "MET-42" });
 }
 const ACTIONS: Array<[string, string, string]> = [
   ["backend", "MET-41", "Bash pnpm --filter @harnessd/daemon test"],
@@ -216,6 +216,7 @@ if (!empty && !staticMode) {
 }
 
 const config = mergeLayers([]);
+config.limits.max_concurrent = 3;
 const board = createBoardSource({
   async read() {
     if (slow) await sleep(60_000);
@@ -433,9 +434,11 @@ const limits: LoopView["limits"] = limited
       { harness: "codex", until: inMinutes(15), backoff: true },
     ]
   : undefined;
+// The demo's loop view. The repo name is neutral: the sidebar shows it (MET-303).
 const loopView = (): LoopView => ({
   state: started ? "running" : "setup",
   blocking: started ? [] : blocking(),
+  repo: "harnessd",
   ...(selfUpdate ? { selfUpdate } : {}),
   ...(limits ? { limits } : {}),
 });

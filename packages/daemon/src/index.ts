@@ -32,6 +32,7 @@ export * from "./coordinator/notifier.ts";
 export * from "./coordinator/plan.ts";
 export * from "./coordinator/prompt.ts";
 export * from "./coordinator/qa.ts";
+export { BROWSER_FIX, findBrowserExecutable } from "./coordinator/qa-app.ts";
 export * from "./coordinator/slack.ts";
 export * from "./coordinator/split.ts";
 export * from "./coordinator/state.ts";

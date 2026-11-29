@@ -8,8 +8,10 @@ import {
   budgetMs,
   buildPartPrompt,
   buildResumePrompt,
+  DOCS_RULE,
   maxTurns,
 } from "./dispatch.ts";
+import type { QaFeedback } from "./state.ts";
 
 const limits = mergeLayers([]).limits;
 
@@ -464,4 +466,45 @@ test("a review send-back that an evidence miss joined lists both, cold and resum
   const resume = buildResumePrompt({ issue: briefIssue, review });
   assert.ok(resume.includes("Findings to fix:\nR1 (src/api.ts:12) Fix it."));
   assert.ok(resume.includes("No evidence for these Done-when items:\n- 1. Avatars show"));
+});
+
+// --- the shared docs rule (MET-303) ------------------------------------------
+
+test("the cold part prompt and the resume prompt both carry the docs rule (MET-303, D-049, D-046)", () => {
+  const rule =
+    "A PR that changes the UI runs `pnpm screenshots` and commits the new images. " +
+    "A PR that changes user-facing behaviour updates the README and docs.";
+  assert.equal(DOCS_RULE, rule);
+  const cold = buildPartPrompt({ agent, issue: briefIssue, branch: "met-41-serve-avatars" });
+  assert.ok(cold.includes(rule), "shipSteps holds the rule verbatim");
+  // The brief's section order is unchanged (D-049): the rule sits after it, in the ship steps.
+  const order = ["**Goal**", "**Done when**", "## When you are done"].map((s) => cold.indexOf(s));
+  assert.ok(
+    order.every((n) => n >= 0),
+    cold,
+  );
+  assert.ok(
+    order.every((n, i) => i === 0 || n > (order[i - 1] ?? 0)),
+    cold,
+  );
+  for (const review of [
+    {
+      prUrl: "https://github.test/o/r/pull/7",
+      failing: ["Avatars show: not ok 3 - avatars"],
+      cases: [
+        {
+          id: "C1",
+          item: "Avatars show",
+          repro: "pnpm test -- avatars",
+          expected: "the avatar test passes",
+          actual: "not ok 3 - avatars",
+        },
+      ],
+    },
+    { source: "review" as const, failing: ["R1 (src/api.ts:12) Fix it."] },
+    { source: "evidence" as const, failing: ["1. Avatars show"] },
+  ] as QaFeedback[]) {
+    const resume = buildResumePrompt({ issue: briefIssue, review });
+    assert.ok(resume.includes(rule), JSON.stringify(review.source ?? "qa"));
+  }
 });

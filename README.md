@@ -21,9 +21,54 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/board-dark.png">
-    <img src="assets/readme/board-light.png" alt="The harnessd board with demo data: issues in Needs you, Backlog, Ready, In Progress, In Review and Done, with the pause control at the top right." width="880">
+    <img src="assets/readme/board-light.png" alt="The harnessd board with demo data: issues in Needs you, Backlog, Ready, In Progress, In Review and Done, the sidebar with the repo name and loop state, and the pause control in the footer." width="880">
   </picture>
   <br><sub>The board, with demo data.</sub>
+</p>
+
+<p align="center">
+  <sub>The rest of the control plane — each view in light and dark, from <code>pnpm screenshots</code>:</sub>
+</p>
+
+<p align="center">
+  <table>
+    <tr>
+      <th>Coordinator</th>
+      <th>Team</th>
+    </tr>
+    <tr>
+      <td>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/readme/coordinator-dark.png">
+          <img src="assets/readme/coordinator-light.png" alt="The Coordinator view with a message about the upcoming chat and links to the Board and Logs." width="430">
+        </picture>
+      </td>
+      <td>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/readme/team-dark.png">
+          <img src="assets/readme/team-light.png" alt="The team view: one table of agents with their current task, elapsed time, budget used and tokens." width="430">
+        </picture>
+      </td>
+    </tr>
+    <tr>
+      <th>Logs</th>
+      <th>Settings</th>
+    </tr>
+    <tr>
+      <td>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/readme/logs-dark.png">
+          <img src="assets/readme/logs-light.png" alt="The logs view: one card of monospace lines, each with its time and source, following the loop's tool calls." width="430">
+        </picture>
+      </td>
+      <td>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/readme/settings-dark.png">
+          <img src="assets/readme/settings-light.png" alt="The Settings view with Harnesses, Connections and Team tabs and a status card for each coding CLI." width="430">
+        </picture>
+      </td>
+    </tr>
+  </table>
 </p>
 
 > [!NOTE]
@@ -35,7 +80,7 @@
 - **Clean isolation.** Every task runs in its own git worktree and branch.
 - **Real QA, then a gate.** QA checks each PR against the issue's "Done when" list. Only approved, green PRs merge. See [Safety](#safety).
 - **One config.** `~/.harnessd` and `<repo>/.harnessd` generate each harness's native files with `harnessd sync`.
-- **A live board.** A local web UI shows issues, agents, budgets and logs, holds the pause button, and sets up harnesses, connections and the team in a few clicks.
+- **A live control plane.** A local web UI: the board, the team, the logs and settings in one shell with the repo name, the loop state and the pause control in the sidebar, plus an optional detail pane. Setup takes a few clicks: harnesses, connections and the team.
 - **Your subscriptions.** harnessd drives each harness through its CLI. You keep your own plan and sign-in. No vendor SDK and no model API key.
 - **Memory and skills.** Markdown vaults reach Claude Code and Codex over a built-in MCP server. `init` installs a skill pack for TDD, code review, design and more.
 - **Slack, quietly.** One line per merge or block, and one summary a day.

@@ -444,7 +444,13 @@ test("run on a blocking check serves the app in setup and dispatches nothing", a
     },
   });
   assert.equal(code, 0);
-  assert.deepEqual(loop, { state: "setup", blocking: ["harness.claude-code.cli"] });
+  // The repo name falls back to the workspace folder's name: this temp repo has no remote
+  // (MET-303), so GET /api/loop names it "repo" next to the setup state and its blocker.
+  assert.deepEqual(loop, {
+    state: "setup",
+    blocking: ["harness.claude-code.cli"],
+    repo: "repo",
+  });
   assert.match(s.err.join("\n"), /1 check failed; the loop waits/);
   assert.match(s.out.join("\n"), /Finish setup at http:\/\/127\.0\.0\.1:\d+\/#\/settings/);
 });
@@ -483,7 +489,7 @@ test("a startup check that times out once and then passes leaves the loop runnin
     { timeoutMs: 15_000, freshWorktreeWrite: false },
   ]);
   assert.match(s.out.join("\n"), /harness\.opencode\.auth timed out, retry 2\/3 with 15 s/);
-  assert.deepEqual(loop, { state: "running", blocking: [], limits: [] });
+  assert.deepEqual(loop, { state: "running", blocking: [], repo: "repo", limits: [] });
 });
 
 test("a startup check that keeps timing out runs 3 times and waits in setup", async () => {
@@ -698,7 +704,7 @@ test("POST /api/start checks again and starts when a blocker was a one-time time
   });
   assert.equal(code, 0);
   assert.equal(start?.status, 200);
-  assert.deepEqual(start?.body, { state: "running", blocking: [], limits: [] });
+  assert.deepEqual(start?.body, { state: "running", blocking: [], repo: "repo", limits: [] });
 });
 
 test("--once retries a timed-out check and still exits 1 when it keeps timing out", async () => {
@@ -753,8 +759,8 @@ test("POST /api/start refuses while a check blocks, then starts the loop once al
   assert.equal((answers[1] as { error: string }).error, "setup_incomplete");
   assert.match((answers[1] as { message: string }).message, /harness\.claude-code\.cli/);
   assert.equal(answers[2], 200);
-  assert.deepEqual(answers[3], { state: "running", blocking: [], limits: [] });
-  assert.deepEqual(answers[4], { state: "running", blocking: [], limits: [] });
+  assert.deepEqual(answers[3], { state: "running", blocking: [], repo: "repo", limits: [] });
+  assert.deepEqual(answers[4], { state: "running", blocking: [], repo: "repo", limits: [] });
 });
 
 test("GET /api/loop lists the harness holds in force and leaves an expired one out (MET-82)", async () => {
@@ -790,6 +796,7 @@ test("GET /api/loop lists the harness holds in force and leaves an expired one o
   assert.deepEqual(loop, {
     state: "running",
     blocking: [],
+    repo: "repo",
     limits: [{ harness: "claude-code", until: held.until, backoff: false }],
   });
 });
@@ -806,7 +813,7 @@ test("run without LINEAR_API_KEY serves setup and names the variable, never a va
     },
   });
   assert.equal(code, 0);
-  assert.deepEqual(loop, { state: "setup", blocking: ["linear.key"] });
+  assert.deepEqual(loop, { state: "setup", blocking: ["linear.key"], repo: "repo" });
   assert.match(s.err.join("\n"), /LINEAR_API_KEY is not set/);
 });
 
@@ -862,7 +869,7 @@ test("first launch: a key saved in Settings starts the loop with no restart, and
     },
   });
   assert.equal(code, 0);
-  assert.deepEqual(answers.before, { state: "setup", blocking: ["linear.key"] });
+  assert.deepEqual(answers.before, { state: "setup", blocking: ["linear.key"], repo: "repo" });
   assert.equal(answers.refused, 409);
   assert.deepEqual((answers.saved as { secret: unknown }).secret, {
     id: "linear.api_key",
@@ -877,7 +884,7 @@ test("first launch: a key saved in Settings starts the loop with no restart, and
       { id: "slack.webhook_url", set: true, source: "saved", stored: true },
     ],
   });
-  assert.deepEqual(answers.start, { state: "running", blocking: [], limits: [] });
+  assert.deepEqual(answers.start, { state: "running", blocking: [], repo: "repo", limits: [] });
   assert.match(s.out.join("\n"), /settings: saved linear\.api_key \(saved\)/);
   const everything = [...seen, ...s.out, ...s.err].join("\n");
   assert.doesNotMatch(everything, /FIRSTLAUNCH|FIRSTHOOK/);
@@ -910,10 +917,10 @@ test("GET /api/loop reads the current checks, so a saved key clears linear.key w
     },
   });
   assert.equal(code, 0);
-  assert.deepEqual(answers.before, { state: "setup", blocking: ["linear.key"] });
-  assert.deepEqual(answers.after, { state: "setup", blocking: [] });
-  assert.deepEqual(answers.start, { state: "running", blocking: [], limits: [] });
-  assert.deepEqual(answers.running, { state: "running", blocking: [], limits: [] });
+  assert.deepEqual(answers.before, { state: "setup", blocking: ["linear.key"], repo: "repo" });
+  assert.deepEqual(answers.after, { state: "setup", blocking: [], repo: "repo" });
+  assert.deepEqual(answers.start, { state: "running", blocking: [], repo: "repo", limits: [] });
+  assert.deepEqual(answers.running, { state: "running", blocking: [], repo: "repo", limits: [] });
 });
 
 test('[agents.backend] harness = "codex" dispatches to the codex adapter with the set bin', async () => {

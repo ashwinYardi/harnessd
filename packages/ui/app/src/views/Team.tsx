@@ -1,6 +1,8 @@
-// Each agent's run: task, latest action, elapsed time, budget used and tokens (MET-18).
-// Live changes apply in place; the row under the pointer or focus keeps its place (MET-61).
-import type { AgentView, HarnessLimit, RunView } from "@harnessd/shared";
+// The team: each agent's run — task, latest action, elapsed time, budget used and tokens
+// (MET-18, MET-303 renames the view). Live changes apply in place; the row under the pointer
+// or focus keeps its place (MET-61). The selected agent's runs open in the detail pane.
+import type { AgentView, HarnessId, HarnessLimit, RunView } from "@harnessd/shared";
+import { ChevronRightIcon } from "lucide-react";
 import { useMemo } from "react";
 import { HarnessName } from "../components/service-logo.tsx";
 import { Badge } from "../components/ui/badge.tsx";
@@ -12,6 +14,7 @@ import { cn } from "../lib/cn.ts";
 import { budgetText, budgetUsed, duration, tokens } from "../lib/format.ts";
 import { agentLimit, limitText } from "../lib/limits.ts";
 import type { ShellContext } from "../lib/route.ts";
+import { useDetailPane } from "../shell/DetailPane.tsx";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
 
 /** Past this share of its budget a run is marked, so a timeout is no surprise. */
@@ -58,6 +61,16 @@ const rowKey = (row: AgentRow) => row.key;
 /** The agents' rows stack in one table, so a change above a pinned row holds too. */
 const STACKED = { stacked: true };
 
+/** An agent's opener button, found in the live DOM by its stable agent id (review R3):
+ *  a live update can rebuild the row that held the button, so the pane looks the opener
+ *  up when it closes instead of holding a node that may already be disconnected. */
+function findOpener(name: string): HTMLElement | null {
+  for (const button of document.querySelectorAll<HTMLElement>("[data-agent-opener]")) {
+    if (button.getAttribute("data-agent-opener") === name) return button;
+  }
+  return null;
+}
+
 function toGroups(agents: readonly AgentView[]): AgentGroup[] {
   return agents.map((agent) => ({
     id: agent.name,
@@ -69,18 +82,43 @@ function toGroups(agents: readonly AgentView[]): AgentGroup[] {
   }));
 }
 
-function AgentName({ agent, rows }: { agent: AgentView; rows: number }) {
+function AgentName({
+  agent,
+  rows,
+  selected,
+  onSelect,
+}: {
+  agent: AgentView;
+  rows: number;
+  selected: boolean;
+  onSelect: () => void;
+}) {
   return (
     <th
       className="px-3 py-2.5 text-left align-top font-medium md:px-4"
       rowSpan={Math.max(1, rows)}
       scope="row"
     >
-      <span className="block text-sm">{agent.name}</span>
-      <span className="flex items-center gap-1 font-normal text-muted-foreground text-xs">
-        {agent.role === agent.name ? "" : `${agent.role}, `}
-        <HarnessName harness={agent.harness} />
-      </span>
+      <button
+        aria-label={`Show ${agent.name}'s runs`}
+        aria-expanded={selected}
+        className={cn(
+          "-mx-1 flex flex-col items-start gap-0.5 rounded-sm px-1 py-0.5 text-left outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+          selected && "bg-accent text-foreground",
+        )}
+        data-agent-opener={agent.name}
+        onClick={() => onSelect()}
+        type="button"
+      >
+        <span className="flex items-center gap-1 text-sm">
+          {agent.name}
+          <ChevronRightIcon aria-hidden="true" className="size-3 text-muted-foreground" />
+        </span>
+        <span className="flex items-center gap-1 font-normal text-muted-foreground text-xs">
+          {agent.role === agent.name ? "" : `${agent.role}, `}
+          <HarnessName harness={agent.harness} />
+        </span>
+      </button>
     </th>
   );
 }
@@ -91,6 +129,8 @@ function AgentRows({
   live,
   now,
   rowProps,
+  onSelect,
+  selected,
 }: {
   group: AgentGroup;
   /** Holds in force. */
@@ -99,6 +139,8 @@ function AgentRows({
   live: ReadonlySet<string>;
   now: Date;
   rowProps: RowProps;
+  selected: boolean;
+  onSelect: () => void;
 }) {
   const { agent } = group;
   // A pinned run that ended keeps its row; the agent is not also shown Idle below it. A pinned
@@ -109,14 +151,16 @@ function AgentRows({
   return (
     <>
       {rows.map(({ key, run }, i) => {
-        const name = i === 0 && <AgentName agent={agent} rows={rows.length} />;
+        const name = i === 0 && (
+          <AgentName agent={agent} onSelect={onSelect} rows={rows.length} selected={selected} />
+        );
         if (!run) {
           // A held harness says why the agent is idle (MET-70): a quiet state, not an error.
           const hold = agentLimit(agent, limits);
           return (
             <tr className="border-t" key={key} {...rowProps(key)}>
               {name}
-              <td className="truncate px-4 py-2.5 text-muted-foreground" colSpan={4}>
+              <td className="truncate px-3 py-2.5 text-muted-foreground md:px-4">
                 {hold ? limitText(hold) : "Idle"}
               </td>
             </tr>
@@ -130,7 +174,7 @@ function AgentRows({
             {...rowProps(key)}
           >
             {name}
-            <td className="max-w-0 px-4 py-2.5 align-top">
+            <td className="max-w-0 px-3 py-2.5 align-top md:px-4">
               <span className="flex items-baseline gap-2">
                 <span className="shrink-0 font-mono text-muted-foreground text-xs">
                   {run.issueKey}
@@ -159,7 +203,7 @@ function AgentRows({
                 </span>
               </span>
             </td>
-            <td className="px-4 py-2.5 text-right align-top tabular-nums">
+            <td className="hidden px-4 py-2.5 text-right align-top tabular-nums md:table-cell">
               {!ended && duration(now.getTime() - Date.parse(run.startedAt))}
             </td>
             <td className="hidden px-4 py-2.5 align-top text-xs lg:table-cell">
@@ -175,7 +219,83 @@ function AgentRows({
   );
 }
 
-export function Agents({ api, holds, now }: ShellContext) {
+/** One run of the selected agent, in the detail pane. */
+function RunDetail({
+  recent = false,
+  now,
+  run,
+  agentHarness,
+}: {
+  now: Date;
+  run: RunView;
+  agentHarness: HarnessId;
+  recent?: boolean;
+}) {
+  return (
+    <div className="flex flex-col gap-1 rounded-lg border p-3">
+      <p className="flex items-baseline gap-2">
+        <span className="shrink-0 font-mono text-muted-foreground text-xs">{run.issueKey}</span>
+        <span className="min-w-0 break-words">{run.title}</span>
+      </p>
+      <p className="flex min-w-0 items-center gap-1.5 font-mono text-muted-foreground text-xs">
+        <HarnessName harness={run.harness ?? agentHarness} className="shrink-0 font-sans" />
+        <span className="truncate tabular-nums">
+          {recent ? "" : `${duration(now.getTime() - Date.parse(run.startedAt))} · `}
+          {tokens(run.tokens)} tokens
+        </span>
+      </p>
+      {run.lastAction && (
+        <p className="break-words font-mono text-muted-foreground text-xs">{run.lastAction}</p>
+      )}
+    </div>
+  );
+}
+
+/** The detail pane's content for one agent: its current run, then its recent runs (MET-303). */
+function AgentDetail({ agentName, shell }: { agentName: string; shell: ShellContext }) {
+  const snapshot = shell.api.agents.status === "ready" ? shell.api.agents.data : undefined;
+  const agent = snapshot?.agents.find((a) => a.name === agentName);
+  const now = shell.now;
+  if (!agent) {
+    return <p className="text-muted-foreground text-xs">The agent is no longer configured.</p>;
+  }
+  const hold = agentLimit(agent, shell.holds);
+  const ended = shell.recentRuns.get(agentName) ?? [];
+  return (
+    <div className="flex flex-col gap-4">
+      <p className="flex items-center gap-1 text-muted-foreground text-xs">
+        {agent.role === agent.name ? "" : `${agent.role}, `}
+        <HarnessName harness={agent.harness} />
+      </p>
+      <section aria-label="Current run" className="flex flex-col gap-2">
+        <h3 className="font-medium text-muted-foreground text-xs">Current run</h3>
+        {agent.runs.length === 0 && (
+          <p className="text-muted-foreground text-xs">
+            {hold ? limitText(hold) : "Idle. Nothing is running."}
+          </p>
+        )}
+        {agent.runs.map((run) => (
+          <RunDetail agentHarness={agent.harness} key={run.issueKey} now={now} run={run} />
+        ))}
+      </section>
+      <section aria-label="Recent runs" className="flex flex-col gap-2">
+        <h3 className="font-medium text-muted-foreground text-xs">Recent runs</h3>
+        {ended.length === 0 && <p className="text-muted-foreground text-xs">No recent runs.</p>}
+        {ended.map((run) => (
+          <RunDetail
+            agentHarness={agent.harness}
+            key={`${run.issueKey}/${run.startedAt}`}
+            now={now}
+            recent
+            run={run}
+          />
+        ))}
+      </section>
+    </div>
+  );
+}
+
+export function Team({ api, holds, now }: ShellContext) {
   const agents = api.agents;
   const limits: readonly HarnessLimit[] = holds;
   const retry = api.retry.agents;
@@ -184,11 +304,22 @@ export function Agents({ api, holds, now }: ShellContext) {
   const { shown: rows, rowProps } = usePin(groups, rowKey, STACKED);
   const live = useMemo(() => new Set(groups?.flatMap((g) => g.rows.map(rowKey))), [groups]);
   const running = snapshot?.agents.reduce((n, a) => n + a.runs.length, 0) ?? 0;
+  const detail = useDetailPane();
+  const openAgent = (name: string) => {
+    detail.open({
+      id: name,
+      // Resolved at close time, by agent id (review R3): the opener button can be replaced
+      // by a live update while the pane is open, so the pane never holds the node.
+      trigger: () => findOpener(name),
+      render: (shell) => <AgentDetail agentName={name} shell={shell} />,
+      title: name,
+    });
+  };
 
   return (
     <section
       aria-busy={agents.status === "loading"}
-      aria-label="Agents"
+      aria-label="Team"
       className="flex min-h-0 flex-1 flex-col"
     >
       <ViewToolbar>
@@ -206,7 +337,7 @@ export function Agents({ api, holds, now }: ShellContext) {
         </div>
       )}
       {agents.status === "error" && !snapshot && (
-        <ErrorState onRetry={retry} text={`Could not load the agents. ${agents.error}`} />
+        <ErrorState onRetry={retry} text={`Could not load the team. ${agents.error}`} />
       )}
       {snapshot && snapshot.agents.length === 0 && (
         <EmptyState>
@@ -218,32 +349,28 @@ export function Agents({ api, holds, now }: ShellContext) {
           <div className="px-4 pb-4">
             <Card className="overflow-hidden">
               <table className="w-full table-fixed border-collapse text-sm">
-                <colgroup>
-                  <col className="w-28 md:w-44" />
-                  <col />
-                  <col className="w-20 md:w-24" />
-                  <col className="hidden lg:table-column lg:w-56" />
-                  <col className="hidden lg:table-column lg:w-20" />
-                </colgroup>
                 <thead className="bg-muted/72 text-muted-foreground text-xs">
                   <tr>
-                    <th className="px-4 py-2 text-left font-medium" scope="col">
+                    <th className="w-28 px-4 py-2 text-left font-medium md:w-44" scope="col">
                       Agent
                     </th>
                     <th className="px-4 py-2 text-left font-medium" scope="col">
                       Task
                     </th>
-                    <th className="px-4 py-2 text-right font-medium" scope="col">
+                    <th
+                      className="hidden w-24 px-4 py-2 text-right font-medium md:table-cell"
+                      scope="col"
+                    >
                       Elapsed
                     </th>
                     <th
-                      className="hidden px-4 py-2 text-left font-medium lg:table-cell"
+                      className="hidden w-56 px-4 py-2 text-left font-medium lg:table-cell"
                       scope="col"
                     >
                       Budget used
                     </th>
                     <th
-                      className="hidden px-4 py-2 text-right font-medium lg:table-cell"
+                      className="hidden w-20 px-4 py-2 text-right font-medium lg:table-cell"
                       scope="col"
                     >
                       Tokens
@@ -258,7 +385,9 @@ export function Agents({ api, holds, now }: ShellContext) {
                       limits={limits}
                       live={live}
                       now={now}
+                      onSelect={() => openAgent(group.agent.name)}
                       rowProps={rowProps}
+                      selected={detail.id === group.agent.name}
                     />
                   ))}
                 </tbody>

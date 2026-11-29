@@ -1,30 +1,64 @@
 // Renders the app shell into happy-dom with the daemon stubbed (MET-301): fixed JSON for the
-// read routes, and an event stream that sends no frames. The test checks that the Board view
-// shows, then clicks another view's sidebar link — taken from the routes table — and checks
-// the hash and the outlet. No network call, no daemon.
+// read routes, and an event stream that sends no frames. The tests check the shell's moving
+// parts (MET-303): the Board default, the routes-table sidebar links, the #/agents alias,
+// the Coordinator empty state, the loop-state block with its two separate stream facts, the
+// single pause control, and the detail pane that opens and closes on Esc and puts focus back
+// on the opener's current node (review R2, R3). No network, no daemon.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App.tsx";
+import { VIEWS } from "./lib/views.ts";
 import { ROUTES } from "./routes.tsx";
 
-/** What the daemon answers on its read routes while the test runs. */
+/** What the daemon answers on its read routes while the tests run. */
 const READS: Record<string, unknown> = {
-  "/api/agents": { agents: [], lastPollAt: null, maxConcurrent: 2 },
+  "/api/agents": {
+    agents: [
+      {
+        name: "ada",
+        role: "frontend",
+        harness: "claude-code",
+        runs: [
+          {
+            issueKey: "MET-41",
+            title: "Board API reads open issues from Linear",
+            startedAt: new Date(Date.now() - 60_000).toISOString(),
+            budgetMs: 1_800_000,
+            tokens: 1500,
+            harness: "claude-code",
+            lastAction: "Edit src/app.ts",
+            stopping: false,
+          },
+        ],
+      },
+    ],
+    lastPollAt: null,
+    maxConcurrent: 2,
+  },
   "/api/board": { fetchedAt: null, issues: [] },
+  "/api/harnesses": { harnesses: [] },
   "/api/logs": { lines: [] },
-  "/api/loop": { state: "running", blocking: [] },
+  "/api/loop": { state: "running", blocking: [], repo: "harnessd" },
   "/api/pause": { paused: false },
   "/api/status": { checks: [] },
 };
 
+let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+
 const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   if (url.includes("/api/events")) {
-    // A body that never enqueues: the stream sends no events, so the shell stays quiet.
-    return new Response(new ReadableStream({ start() {} }), {
-      headers: { "content-type": "text/event-stream" },
-    });
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream = controller;
+        },
+      }),
+      {
+        headers: { "content-type": "text/event-stream" },
+      },
+    );
   }
   return new Response(JSON.stringify(READS[url] ?? {}), {
     headers: { "content-type": "application/json" },
@@ -49,6 +83,7 @@ beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   vi.stubGlobal("EventSource", EventSourceStub);
   vi.stubGlobal("fetch", fetchStub);
+  location.hash = "";
 });
 
 afterEach(() => {
@@ -61,7 +96,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-test("the shell renders Board, and a sidebar link from the routes table switches the view", async () => {
+async function renderApp(): Promise<void> {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -69,22 +104,203 @@ test("the shell renders Board, and a sidebar link from the routes table switches
     root?.render(<App />);
   });
   await act(async () => {});
+}
 
-  // Board is the default view.
-  expect(document.querySelector('section[aria-label="Board"]')).not.toBeNull();
-
-  // Another view's sidebar link, taken from the routes table.
-  const target = ROUTES.find((r) => r.id === "agents");
+/** A sidebar link, taken from the routes table, switches the view. */
+async function go(view: string): Promise<void> {
+  const target = ROUTES.find((r) => r.id === view);
   expect(target).toBeDefined();
   const link = document.querySelector<HTMLAnchorElement>(`a[href="#${target?.path}"]`);
   expect(link).not.toBeNull();
-
   await act(async () => {
     link?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
+}
 
-  expect(location.hash).toBe(`#${target?.path}`);
-  expect(document.querySelector('section[aria-label="Agents"]')).not.toBeNull();
+test("the shell renders Board by default, and a sidebar link from the routes table switches the view", async () => {
+  await renderApp();
+
+  // Board is the default view, though the sidebar lists Coordinator first (MET-303).
+  expect(document.querySelector('section[aria-label="Board"]')).not.toBeNull();
+
+  await go("team");
+
+  expect(location.hash).toBe("#/team");
+  expect(document.querySelector('section[aria-label="Team"]')).not.toBeNull();
   expect(document.querySelector('section[aria-label="Board"]')).toBeNull();
+});
+
+test("the old #/agents hash still opens the team view (MET-303)", async () => {
+  await act(async () => {
+    location.hash = "#/agents";
+  });
+  await renderApp();
+  expect(document.querySelector('section[aria-label="Team"]')).not.toBeNull();
+});
+
+test("the Coordinator view is the plain coming-soon empty state (MET-303)", async () => {
+  await renderApp();
+  await go("coordinator");
+
+  const view = document.querySelector('section[aria-label="Coordinator"]');
+  expect(view).not.toBeNull();
+  expect(view?.textContent).toContain("The coordinator chat is not built yet.");
+  // Its links go to the two views that follow the loop today.
+  expect(view?.querySelector('a[href="#/board"]')).not.toBeNull();
+  expect(view?.querySelector('a[href="#/logs"]')).not.toBeNull();
+});
+
+test("the sidebar footer holds the loop state, the two stream facts and the one pause control", async () => {
+  await renderApp();
+
+  const sidebar = document.querySelector('aside[aria-label="Views"]');
+  expect(sidebar).not.toBeNull();
+  // The repo name from GET /api/loop, next to the brand mark.
+  expect(sidebar?.textContent).toContain("harnessd");
+  expect(sidebar?.textContent).toContain("Running");
+  // Two separate facts, never one "Live" dot (MET-303).
+  expect(sidebar?.textContent).toContain("Transport");
+  expect(sidebar?.textContent).toContain("Connected");
+  expect(sidebar?.textContent).toContain("Data");
+  expect(sidebar?.textContent).toContain("Fresh");
+  // Exactly one pause control shows, in the sidebar (MET-303).
+  expect(document.querySelectorAll("[data-pause-control]").length).toBe(1);
+  const header = document.querySelector("header");
+  expect(header?.querySelector("[data-pause-control]")).toBeNull();
+});
+
+test("screenshots cover each app route in sidebar order", () => {
+  expect(VIEWS.map((view) => view.id)).toEqual(ROUTES.map((route) => route.id));
+});
+
+test("the detail pane opens with the selected agent's runs, and Esc closes it", async () => {
+  await renderApp();
+  await go("team");
+
+  const button = document.querySelector<HTMLButtonElement>('button[aria-label="Show ada\'s runs"]');
+  expect(button).not.toBeNull();
+  await act(async () => {
+    button?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  const pane = document.querySelector('aside[aria-labelledby="detail-pane-title"]');
+  expect(pane).not.toBeNull();
+  expect(button?.getAttribute("aria-expanded")).toBe("true");
+  expect(pane?.contains(document.activeElement)).toBe(true);
+  expect(pane?.textContent).toContain("Current run");
+  expect(pane?.textContent).toContain("MET-41");
+
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+  expect(button?.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(button);
+});
+
+test("Team lists a run under Recent runs as soon as it ends", async () => {
+  await renderApp();
+  await go("team");
+  const button = document.querySelector<HTMLButtonElement>('button[aria-expanded="false"]');
+  expect(button).not.toBeNull();
+  await act(async () => button?.click());
+
+  await act(async () => {
+    const data = {
+      agents: [{ name: "ada", role: "frontend", harness: "claude-code", runs: [] }],
+      lastPollAt: null,
+      maxConcurrent: 2,
+    };
+    expect(stream).toBeDefined();
+    stream?.enqueue(new TextEncoder().encode(`event: agents\ndata: ${JSON.stringify(data)}\n\n`));
+  });
+  expect(document.querySelector('[aria-label="Current run"]')?.textContent).not.toContain("MET-41");
+  expect(document.querySelector('[aria-label="Recent runs"]')?.textContent).toContain("MET-41");
+});
+
+test("setup keeps its label and blocker count while the daemon is paused (review R2)", async () => {
+  READS["/api/loop"] = { state: "setup", blocking: ["linear"], repo: "harnessd" };
+  READS["/api/pause"] = { paused: true, reason: "before the rebase" };
+  try {
+    await renderApp();
+
+    const sidebar = document.querySelector('aside[aria-label="Views"]');
+    expect(sidebar).not.toBeNull();
+    // A persisted pause does not override the Setup state (review R2): the blockers stay.
+    expect(sidebar?.textContent).toContain("Setup");
+    expect(sidebar?.textContent).toContain("1 to fix");
+    expect(sidebar?.textContent).not.toContain("Paused");
+    // The one pause control shows Resume, since the daemon is paused.
+    const controls = document.querySelectorAll("[data-pause-control]");
+    expect(controls.length).toBe(1);
+    expect(controls[0]?.getAttribute("aria-label")).toBe("Resume all agents");
+  } finally {
+    READS["/api/loop"] = { state: "running", blocking: [], repo: "harnessd" };
+    READS["/api/pause"] = { paused: false };
+  }
+});
+
+test("Esc restores focus to the rebuilt opener after a live update replaces its row (review R3)", async () => {
+  await renderApp();
+  await go("team");
+
+  const button = document.querySelector<HTMLButtonElement>('button[aria-label="Show ada\'s runs"]');
+  expect(button).not.toBeNull();
+  await act(async () => {
+    button?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).not.toBeNull();
+
+  // A live update ends the run, so the row's key changes and React rebuilds the opener.
+  await act(async () => {
+    const data = {
+      agents: [{ name: "ada", role: "frontend", harness: "claude-code", runs: [] }],
+      lastPollAt: null,
+      maxConcurrent: 2,
+    };
+    stream?.enqueue(new TextEncoder().encode(`event: agents\ndata: ${JSON.stringify(data)}\n\n`));
+  });
+  const rebuilt = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Show ada\'s runs"]',
+  );
+  expect(rebuilt).not.toBeNull();
+  expect(rebuilt).not.toBe(button);
+  expect(rebuilt?.isConnected).toBe(true);
+
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+  // Focus lands on the current opener, not on the node the row replaced.
+  expect(document.activeElement).toBe(rebuilt);
+});
+
+test("Esc with the opener's agent gone moves focus to the main pane (review R3)", async () => {
+  await renderApp();
+  await go("team");
+  const button = document.querySelector<HTMLButtonElement>('button[aria-label="Show ada\'s runs"]');
+  expect(button).not.toBeNull();
+  await act(async () => {
+    button?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  // The agent leaves the snapshot, so its opener is gone from the DOM entirely.
+  await act(async () => {
+    const data = { agents: [], lastPollAt: null, maxConcurrent: 2 };
+    stream?.enqueue(new TextEncoder().encode(`event: agents\ndata: ${JSON.stringify(data)}\n\n`));
+  });
+  expect(document.querySelector('button[aria-label="Show ada\'s runs"]')).toBeNull();
+
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  // No opener to restore: focus takes the stable main pane instead.
+  expect(document.activeElement).toBe(document.getElementById("main"));
 });

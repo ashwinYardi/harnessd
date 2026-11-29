@@ -1,7 +1,7 @@
 // The app's views live in the hash, so the daemon serves one page and Back works.
 // One routes table (routes.tsx) names the views: this module types it, reads it, and keeps
 // the settings sub-pages, whose routing stays here (MET-301).
-import type { HarnessLimit, LoopView } from "@harnessd/shared";
+import type { HarnessLimit, LoopView, RunView } from "@harnessd/shared";
 import type { LucideIcon } from "lucide-react";
 import type { ComponentType } from "react";
 import type { useHarnessd } from "../api.ts";
@@ -9,9 +9,10 @@ import type { Loop } from "../hooks/useLoop.ts";
 import type { Status } from "../hooks/useStatus.ts";
 import type { PauseView } from "./pause.ts";
 
-export type { View } from "../routes.tsx";
+export type { View } from "./views.ts";
 
-import type { View } from "../routes.tsx";
+import type { View } from "./views.ts";
+import { ROUTE_ALIASES } from "./views.ts";
 
 export type SettingsPage = "harnesses" | "connections" | "team";
 export type Route = { view: Exclude<View, "settings"> } | { view: "settings"; page: SettingsPage };
@@ -20,6 +21,12 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = ["harnesses", "connection
 
 /** The page a settings link opens when it names none (MET-28). */
 const DEFAULT_SETTINGS_PAGE: SettingsPage = SETTINGS_PAGES[0] ?? "harnesses";
+
+/**
+ * The view an empty or unknown hash shows (MET-303). The sidebar lists Coordinator first,
+ * but the board is the live work, so it stays the default.
+ */
+const DEFAULT_VIEW: Exclude<View, "settings"> = "board";
 
 /**
  * What the outlet hands the active view (MET-301): the objects App builds once, and each
@@ -36,6 +43,8 @@ export interface ShellContext {
   route: Route;
   /** One clock for every elapsed time on the page. */
   now: Date;
+  /** Runs observed ending during this app session, keyed by agent name. */
+  recentRuns: ReadonlyMap<string, readonly RunView[]>;
   /** The kill switch's view (usePause). */
   pause: PauseView;
   /** Harness holds in force (MET-70). */
@@ -79,6 +88,11 @@ export function parseRoute(
     }
     return { view: exact.id as Exclude<View, "settings"> };
   }
+  // An old hash a renamed view left behind keeps working (MET-303).
+  const alias = ROUTE_ALIASES[path];
+  if (alias) {
+    return { view: alias as Exclude<View, "settings"> };
+  }
   // The settings view owns sub-pages (MET-28): its row's path may be followed by "/" and a
   // page. A missing or unknown page reads as the first page, as before.
   const settings = routes.find((r) => r.id === "settings");
@@ -93,13 +107,12 @@ export function parseRoute(
       };
     }
   }
-  const row = routes[0];
-  if (row && row.id !== "settings") {
+  const row = routes.find((r) => r.id === DEFAULT_VIEW);
+  if (row) {
     return { view: row.id as Exclude<View, "settings"> };
   }
-  return { view: "board" };
+  return { view: DEFAULT_VIEW };
 }
-
 export function hrefFor(
   route: Route | { view: View },
   routes: ReadonlyArray<Pick<RouteEntry, "id" | "path">>,
