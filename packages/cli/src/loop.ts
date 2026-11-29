@@ -5,9 +5,6 @@ import {
   checkForUpdate as checkSelfUpdate,
   createApp,
   createFileLoopStore,
-  createGhCli,
-  createLogBuffer,
-  createSecretStore,
   createSelfUpdater,
   type Daemon,
   type DaemonApp,
@@ -17,7 +14,6 @@ import {
   defaultGlobalDir,
   detectSelfUpdate,
   failedByTimeout,
-  findLoopBlocker,
   type GitHub,
   headCommit,
   isBlocking,
@@ -242,17 +238,9 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
   const env = io.env ?? process.env;
   const repoDir = resolve(io.cwd ?? process.cwd(), parsed.dir ?? ".");
   const globalDir = defaultGlobalDir(env);
-  const logs = createLogBuffer();
   const checks = io.checks ?? runStatus;
-  // One store for the loop, the checks and Settings, so they share the op cache.
-  const secrets = createSecretStore({ globalDir, env });
-  const options = { ...statusOptions(repoDir, env), secrets };
-  const log = (line: string) => {
-    io.out(`${new Date().toISOString()} ${line}`);
-    logs.push(line);
-  };
+  const log = (line: string) => io.out(`${new Date().toISOString()} ${line}`);
 
-  const github = io.github ?? createGhCli({ cwd: repoDir });
   // The port is read on its own, so a missing key or team still serves the app.
   let port: number;
   let fallback: MergedConfig;
@@ -273,6 +261,30 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
     port = fallback.daemon.port;
   }
 
+  // The app builds the log buffer, the one secret store, the GitHub client and every route.
+  let app: DaemonApp;
+  try {
+    app = await createApp({
+      repoDir,
+      globalDir,
+      env,
+      config: fallback,
+      status: statusOptions(repoDir, env),
+      checks,
+      log,
+      intervalMs: parsed.intervalMs,
+      permissionMode: parsed.permissionMode,
+      uiDir: io.uiDir ?? UI_DIR,
+      ...(io.github ? { github: io.github } : {}),
+      ...(io.linear ? { linear: io.linear } : {}),
+      ...(io.fetch ? { fetch: io.fetch } : {}),
+      ...(io.setupRunner ? { setupRunner: io.setupRunner } : {}),
+    });
+  } catch (e) {
+    io.err(`harnessd run: could not start the API: ${(e as Error).message}`);
+    return 1;
+  }
+
   // Find the install clone once, so the loop can update itself from the first tick (MET-137).
   let selfUpdateLine = "Self-update is off. Cannot read the daemon config.";
   let selfUpdater = io.selfUpdater;
@@ -291,23 +303,23 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
     if (detection.kind === "on") selfUpdateLine = "Self-update detected the install clone.";
     selfUpdater ??= await createSelfUpdate({
       detection,
-      github,
+      github: app.github,
       repoDir,
-      log,
+      log: app.log,
       ...(io.selfUpdateRunner ? { runner: io.selfUpdateRunner } : {}),
     });
   }
 
   // Read once before the checks, so `--once` stops on a missing key or team with no check run
-  // (D-026, D-042). createApp builds the loop from the same answer, and Start reads it again.
-  const readiness = await findLoopBlocker({ repoDir, globalDir, secrets });
+  // (D-026, D-042). createApp read it already, and Start reads it again.
+  const readiness = app.readiness;
   if (!readiness.ready && parsed.once) {
     io.err(`harnessd run: ${readiness.message}`);
     return 1;
   }
 
   // Every harness and connection, before anything is dispatched (MET-27, D-023).
-  const startChecks = await startChecksWithRetry(checks, options, log);
+  const startChecks = await startChecksWithRetry(checks, app.options, app.log);
   const startIds = startChecks.filter(isBlocking).map((check) => check.id);
   const blocking = readiness.ready ? startIds : [...new Set([readiness.check, ...startIds])];
   if (blocking.length > 0 && parsed.once) {
@@ -321,32 +333,12 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
   for (const check of startChecks.filter((c) => c.state === "warn")) {
     io.err(`harnessd run: warn ${check.id}: ${check.detail}`);
   }
+  // The loop starts here when nothing blocks it; Start can still build it later (D-026).
+  await app.begin(startChecks, selfUpdater);
 
   // The local API (docs/API.md), so `harnessd pause` and the UI reach this loop at once.
-  let app: DaemonApp;
   let daemon: Daemon;
   try {
-    app = await createApp({
-      repoDir,
-      globalDir,
-      env,
-      config: fallback,
-      readiness,
-      startChecks,
-      options,
-      secrets,
-      checks,
-      logs,
-      log,
-      github,
-      intervalMs: parsed.intervalMs,
-      permissionMode: parsed.permissionMode,
-      uiDir: io.uiDir ?? UI_DIR,
-      ...(io.linear ? { linear: io.linear } : {}),
-      ...(io.fetch ? { fetch: io.fetch } : {}),
-      ...(io.setupRunner ? { setupRunner: io.setupRunner } : {}),
-      ...(selfUpdater ? { selfUpdater } : {}),
-    });
     daemon = await startDaemon({ port, pause: app.pause, routes: app.routes });
   } catch (e) {
     const busy = (e as NodeJS.ErrnoException).code === "EADDRINUSE";
@@ -371,7 +363,7 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
     );
     const paused = await app.pause.status();
     if (paused.paused) io.out(pausedLine(paused.since, paused.reason));
-    log(selfUpdateLine);
+    app.log(selfUpdateLine);
     if (blocking.length === 0 && readiness.ready) {
       return await drive(app, parsed, io);
     }

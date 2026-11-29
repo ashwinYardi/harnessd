@@ -25,10 +25,11 @@ on `127.0.0.1` only. It has no auth, so the router refuses a Host that is not a 
 CLI: harnessd run                         Browser: the UI
   parse the args                            GET /api/board, /api/agents,
   read the port                                 /api/logs, /api/events, /api/status
-  detect the install clone                  GET /api/loop
-  run the start checks                      POST /api/start, /api/harnesses/…,
-  createApp                                     /api/team, /api/secrets/…,
-  startDaemon                                   /api/setup/opencode/…
+  createApp                                 GET /api/loop
+  detect the install clone                  POST /api/start, /api/harnesses/…,
+  run the start checks                          /api/team, /api/secrets/…,
+  begin (build the loop)                        /api/setup/opencode/…
+  startDaemon
         |                                          |
         +------------------+-----------------------+
                            |
@@ -66,8 +67,9 @@ start, and each file is one exact GET route (D-024).
 `createApp` builds every part: the Linear client, the harness adapters, the board source, the
 coordinator loop with its visibility, the UI API and the routes. It returns accessors. In
 setup the loop does not exist, so the accessors for the loop, the Linear client, the adapters
-and the board answer `undefined`. `POST /api/start` runs the checks again and then builds the
-loop (D-026).
+and the board answer `undefined`. The CLI calls `begin` with the start checks. `begin` builds
+the loop when nothing blocks it, before the server starts. `POST /api/start` runs the checks
+again and then builds the loop (D-026).
 
 ## Event flow
 

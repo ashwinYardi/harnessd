@@ -21,12 +21,12 @@ import {
 import type { SlackFetch } from "./coordinator/slack.ts";
 import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
-import type { GitHub } from "./github/client.ts";
+import { createGhCli, type GitHub } from "./github/client.ts";
 import { LinearClient, type ListReadyOptions } from "./linear/client.ts";
 import { secretRoutes } from "./secrets/routes.ts";
-import { SecretError, type SecretStore } from "./secrets/store.ts";
+import { createSecretStore, SecretError, type SecretStore } from "./secrets/store.ts";
 import type { SelfUpdater } from "./selfupdate/index.ts";
-import type { LogBuffer } from "./server/logs.ts";
+import { createLogBuffer, type LogBuffer } from "./server/logs.ts";
 import { HttpError, type Route } from "./server/router.ts";
 import { staticRoutes } from "./server/static.ts";
 import { agentsView, type BoardReader, createBoardSource, createUiApi } from "./server/ui.ts";
@@ -152,21 +152,14 @@ export interface AppDeps {
   env: NodeJS.ProcessEnv;
   /** The config the port read found; the agents view uses it while the loop is in setup. */
   config: MergedConfig;
-  /** What the readiness read found: the config and team, or why the loop cannot start. */
-  readiness: LoopReadiness;
-  /** The start checks, held for the loop's harness order and for Start (D-048). */
-  startChecks: readonly Check[];
-  /** The status options, with the shared secret store. */
-  options: StatusOptions;
-  /** The secret store, shared with the checks and Settings (D-030). */
-  secrets: SecretStore;
+  /** The status options without a secret store; createApp adds its one store (D-030). */
+  status: StatusOptions;
   /** Runs the status checks. */
   checks: RunChecks;
-  /** The live log. */
-  logs: LogBuffer;
+  /** Prints one log line. createApp keeps the same line for the UI (MET-18). */
   log: (line: string) => void;
-  /** The GitHub client (the `gh` CLI, D-002). */
-  github: GitHub;
+  /** The GitHub client. Default: the `gh` CLI in the workspace (D-002). */
+  github?: GitHub;
   intervalMs: number;
   /** `--permission-mode`; a Claude Code flag (D-032, D-036). */
   permissionMode: string;
@@ -204,6 +197,20 @@ export interface DaemonApp {
   started: Promise<void>;
   /** The Start route: checks, then builds the loop or answers 409 (D-026). */
   start: () => Promise<LoopView>;
+  /** Saves the start checks and builds the loop when nothing blocks it. */
+  begin: (startChecks: readonly Check[], selfUpdater?: SelfUpdater) => Promise<void>;
+  /** What the readiness read found at createApp time. */
+  readiness: LoopReadiness;
+  /** The one secret store, shared by the checks, the Linear client and Settings (D-030). */
+  secrets: SecretStore;
+  /** The status options with the one secret store. The start checks use these. */
+  options: StatusOptions;
+  /** The live log. */
+  logs: LogBuffer;
+  /** Prints one line and keeps it for the UI. */
+  log: (line: string) => void;
+  /** The GitHub client: the injected one, or the `gh` CLI in the workspace. */
+  github: GitHub;
   /** True when staticRoutes found a built page. */
   hasUi: boolean;
   /** Stops the UI polling. Open streams end when the daemon closes. */
@@ -228,35 +235,60 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const pauseStore = createFilePauseStore(deps.globalDir);
   const loops: CoordinatorLoop[] = [];
   const pause = createPauseController({ store: pauseStore, loops });
+  const logs = createLogBuffer();
+  // The CLI prints each line; the app pushes the same line to the buffer of the UI.
+  const log = (line: string) => {
+    deps.log(line);
+    logs.push(line);
+  };
+  // One store for the loop, the checks and Settings, so they share the op cache (D-030).
+  const secrets = createSecretStore({ globalDir: deps.globalDir, env: deps.env });
+  const options: StatusOptions = { ...deps.status, secrets };
+  const github = deps.github ?? createGhCli({ cwd: deps.repoDir });
   // Read on each request, so a key replaced in Settings is used on the next tick.
   const linear =
     deps.linear ??
     new LinearClient({
       apiKey: async () => {
-        const key = await deps.secrets.value("linear.api_key");
+        const key = await secrets.value("linear.api_key");
         if (key === undefined) throw new Error("No Linear key. Save one in Settings, Connections.");
         return key;
       },
     });
+  const readiness = await findLoopBlocker({
+    repoDir: deps.repoDir,
+    globalDir: deps.globalDir,
+    secrets,
+  });
   /** The latest status checks, held for the loop's harness order (D-048). */
-  let latestChecks: readonly Check[] | undefined = deps.startChecks;
+  let latestChecks: readonly Check[] | undefined;
+  let selfUpdater = deps.selfUpdater;
   let active: Built | undefined;
   let resolveStarted: () => void = () => undefined;
   const started = new Promise<void>((resolve) => {
     resolveStarted = resolve;
   });
 
+  // The accessors are the one way to the running state. They answer undefined in setup.
+  const runningLoop = () => active?.loop;
+  const runningLinear = () => active?.linear;
+  const runningAdapters = () => active?.adapters;
+  const runningTeam = () => active?.team;
+  const runningConfig = () => active?.config ?? deps.config;
+  const runningVisibility = () => active?.visibility;
+  const runningTeamId = () => active?.teamId;
+
   async function buildLoop(ready: LoopReadiness): Promise<Built | LoopBlocker> {
     if (!ready.ready) return ready;
     const { config, teamId, team } = ready;
     let loop: CoordinatorLoop | undefined;
     const visibility = createVisibility({
-      webhookUrl: () => deps.secrets.value("slack.webhook_url"),
+      webhookUrl: () => secrets.value("slack.webhook_url"),
       slack: config.slack,
       repoDir: deps.repoDir,
       inProgress: () => (loop?.running() ?? []).map((key) => ({ key })),
       releaseExpiredHolds: () => loop?.releaseExpiredHolds(),
-      log: deps.log,
+      log,
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
     });
     const adapters = harnessAdapters(config, deps.permissionMode);
@@ -268,7 +300,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         repoDir: deps.repoDir,
         root: join(deps.globalDir, "worktrees"),
       }),
-      github: deps.github,
+      github,
       store: createFileLoopStore(deps.repoDir),
       repoDir: deps.repoDir,
       skillsDir: join(deps.globalDir, "skills"),
@@ -277,10 +309,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       team,
       intervalMs: deps.intervalMs,
       paused: async () => (await pauseStore.read()).paused,
-      ...(deps.selfUpdater && config.daemon.self_update
+      ...(selfUpdater && config.daemon.self_update
         ? {
             selfUpdate: {
-              updater: deps.selfUpdater,
+              updater: selfUpdater,
               pause: (reason: string) => pauseStore.pause(reason),
             },
           }
@@ -290,11 +322,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       harnessChecks: () => latestChecks,
       // Each hold's start and end goes to the daily summary (MET-82).
       onHold: (event) => void visibility.hold(event),
-      log: deps.log,
+      log,
       // The coordinator forwards the first event of each tool call to the live log.
       onAgentEvent: (run, event) => {
         if (event.type === "tool") {
-          deps.logs.push(`${event.name} ${event.summary}`, {
+          logs.push(`${event.name} ${event.summary}`, {
             source: run.agent,
             issueKey: run.issueKey,
           });
@@ -304,11 +336,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     return { loop, linear, adapters, team, teamId, config, visibility };
   }
 
-  const initial = await buildLoop(deps.readiness);
-  if (!isBlocker(initial) && !deps.startChecks.some(isBlocking)) {
-    active = initial;
-    loops.push(initial.loop);
-  }
+  // The CLI saves its checks here, then starts the server. It does not check here again.
+  const begin = async (startChecks: readonly Check[], updater?: SelfUpdater): Promise<void> => {
+    latestChecks = startChecks;
+    if (updater) selfUpdater = updater;
+    const initial = await buildLoop(readiness);
+    if (!isBlocker(initial) && !startChecks.some(isBlocking)) {
+      active = initial;
+      loops.push(initial.loop);
+    }
+  };
 
   const runningView = (built: Built): LoopView => ({
     state: "running",
@@ -321,13 +358,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const currentBlocking = async (
     fresh = false,
   ): Promise<{ blocking: string[]; blocker?: LoopBlocker }> => {
-    const now = await deps.checks({
-      ...deps.options,
-      servingPort: true,
-      freshWorktreeWrite: fresh,
-    });
+    const now = await deps.checks({ ...options, servingPort: true, freshWorktreeWrite: fresh });
     latestChecks = now;
-    const ready = await findLoopBlocker(deps);
+    const ready = await findLoopBlocker({
+      repoDir: deps.repoDir,
+      globalDir: deps.globalDir,
+      secrets,
+    });
     const ids = now.filter(isBlocking).map((check) => check.id);
     if (ready.ready) return { blocking: ids };
     return { blocking: [...new Set([ready.check, ...ids])], blocker: ready };
@@ -343,7 +380,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         `Fix these first: ${now.blocking.join(", ")}.${now.blocker ? ` ${now.blocker.message}` : ""}`,
       );
     }
-    const next = await buildLoop(await findLoopBlocker(deps));
+    const next = await buildLoop(
+      await findLoopBlocker({ repoDir: deps.repoDir, globalDir: deps.globalDir, secrets }),
+    );
     if (isBlocker(next)) {
       throw new HttpError(
         409,
@@ -359,21 +398,22 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   };
 
   // The board reads Linear through its cache; in setup it names the reason it is empty.
-  const board = createBoardSource({
-    read: () =>
-      active
-        ? active.linear.listBoard(active.team)
-        : Promise.reject(new Error("The loop has not started. Finish setup in Settings.")),
-    loop: () => (active ? active.loop.snapshot() : EMPTY_SNAPSHOT),
+  const boardSource = createBoardSource({
+    read: () => {
+      const client = runningLinear();
+      const team = runningTeam();
+      if (!client || !team) {
+        return Promise.reject(new Error("The loop has not started. Finish setup in Settings."));
+      }
+      return client.listBoard(team);
+    },
+    loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
   });
 
   const ui = createUiApi({
-    board,
-    agents: () =>
-      active
-        ? agentsView(active.config, active.loop.snapshot())
-        : agentsView(deps.config, EMPTY_SNAPSHOT),
-    logs: deps.logs,
+    board: boardSource,
+    agents: () => agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT),
+    logs,
     pause,
   });
 
@@ -385,9 +425,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       // shows at once (D-026). It never starts the loop. `selfUpdate` is the last
       // self-update, once there was one (docs/API.md).
       handler: async (): Promise<LoopView> => {
-        if (!active) return { state: "setup", blocking: (await currentBlocking()).blocking };
-        const { selfUpdate } = active.loop.snapshot();
-        return { ...runningView(active), ...(selfUpdate ? { selfUpdate } : {}) };
+        const running = runningLoop();
+        if (!running) return { state: "setup", blocking: (await currentBlocking()).blocking };
+        const { limits, selfUpdate } = running.snapshot();
+        return { state: "running", blocking: [], limits, ...(selfUpdate ? { selfUpdate } : {}) };
       },
     },
     { method: "POST", path: "/api/start", handler: start },
@@ -396,32 +437,39 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const page = await staticRoutes(deps.uiDir);
   // GET /api/status polls often, so it reuses the worktree-write result for ten minutes.
   const status = statusRoutes(() =>
-    deps.checks({ ...deps.options, servingPort: true, freshWorktreeWrite: false }),
+    deps.checks({ ...options, servingPort: true, freshWorktreeWrite: false }),
   );
   const setup = setupRoutes({
     repoDir: deps.repoDir,
     globalDir: deps.globalDir,
     env: deps.env,
-    checks: (o) => deps.checks({ ...deps.options, ...o, servingPort: true }),
+    checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
     ...(deps.setupRunner ? { runner: deps.setupRunner } : {}),
   });
   const secretApi = secretRoutes({
-    store: deps.secrets,
-    checks: (o) => deps.checks({ ...deps.options, ...o, servingPort: true }),
-    log: deps.log,
+    store: secrets,
+    checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
+    log,
   });
 
   return {
     routes: [...ui.routes, ...status, ...loopRoutes, ...setup.routes, ...secretApi, ...page],
-    loop: () => active?.loop,
-    linear: () => active?.linear,
-    adapters: () => active?.adapters,
-    board: () => (active ? board : undefined),
-    visibility: () => active?.visibility,
-    teamId: () => active?.teamId,
+    loop: runningLoop,
+    linear: runningLinear,
+    adapters: runningAdapters,
+    board: () => (runningLoop() ? boardSource : undefined),
+    visibility: runningVisibility,
+    teamId: runningTeamId,
     pause,
     started,
     start,
+    begin,
+    readiness,
+    secrets,
+    options,
+    logs,
+    log,
+    github,
     hasUi: page.length > 0,
     close: () => ui.close(),
   };

@@ -3,20 +3,20 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createApp, findLoopBlocker } from "./app.ts";
+import { createApp } from "./app.ts";
 import { loadConfig } from "./config/load.ts";
 import type { GitHub } from "./github/client.ts";
-import { createSecretStore } from "./secrets/store.ts";
-import { createLogBuffer } from "./server/logs.ts";
+import { startDaemon } from "./server/daemon.ts";
+import type { Check } from "./status/status.ts";
 
 const roots: string[] = [];
 after(async () => {
   for (const root of roots) await rm(root, { recursive: true, force: true });
 });
 
-/** A GitHub client that fails if the app touches it before Start. */
+/** A GitHub client that fails if the app uses it. */
 function stubGitHub(): GitHub {
-  const unused = async (): Promise<never> => assert.fail("GitHub is not used in setup");
+  const unused = async (): Promise<never> => assert.fail("GitHub is not used in this test");
   return {
     defaultBranch: unused,
     findPrByHead: unused,
@@ -31,8 +31,10 @@ function stubGitHub(): GitHub {
   };
 }
 
-/** The app of one daemon in setup: no Linear key, so the loop cannot start. */
-async function setupApp() {
+/** One daemon app on a temp workspace. Without a key it is in setup. */
+async function makeApp(
+  options: { key?: string; team?: string; github?: GitHub; checks?: () => Promise<Check[]> } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-app-"));
   roots.push(root);
   const repo = join(root, "repo");
@@ -42,33 +44,35 @@ async function setupApp() {
   await mkdir(globalDir, { recursive: true });
   await mkdir(uiDir);
   await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
-  const env = { HARNESSD_HOME: globalDir };
-  const secrets = createSecretStore({ globalDir, env });
+  if (options.team !== undefined) {
+    await writeFile(
+      join(repo, ".harnessd", "config.toml"),
+      `[linear]\nteam_id = "${options.team}"\n\n[daemon]\nport = 0\n`,
+    );
+  }
+  const env = {
+    HARNESSD_HOME: globalDir,
+    ...(options.key === undefined ? {} : { LINEAR_API_KEY: options.key }),
+  };
   const config = await loadConfig({ globalDir, workspaceDir: join(repo, ".harnessd") });
-  const readiness = await findLoopBlocker({ repoDir: repo, globalDir, secrets });
-  assert.equal(readiness.ready, false, "the test needs the setup state");
   const app = await createApp({
     repoDir: repo,
     globalDir,
     env,
     config,
-    readiness,
-    startChecks: [],
-    options: { repoDir: repo, globalDir, env, secrets },
-    secrets,
-    checks: async () => [],
-    logs: createLogBuffer(),
+    status: { repoDir: repo, globalDir, env },
+    checks: options.checks ?? (async (): Promise<Check[]> => []),
     log: () => {},
-    github: stubGitHub(),
+    ...(options.github ? { github: options.github } : {}),
     intervalMs: 30_000,
     permissionMode: "auto",
     uiDir,
   });
-  return app;
+  return { app, repo, globalDir };
 }
 
 test("createApp holds every method and path of the routes runLoop served", async () => {
-  const app = await setupApp();
+  const { app } = await makeApp();
   try {
     assert.deepEqual(
       app.routes.map((route) => `${route.method} ${route.path}`),
@@ -112,15 +116,66 @@ test("createApp holds every method and path of the routes runLoop served", async
   }
 });
 
-test("createApp answers undefined accessors in setup", async () => {
-  const app = await setupApp();
+test("createApp answers undefined accessors in setup and keeps one log and secret store", async () => {
+  const { app } = await makeApp();
   try {
+    assert.equal(app.readiness.ready, false);
     assert.equal(app.loop(), undefined);
     assert.equal(app.linear(), undefined);
     assert.equal(app.adapters(), undefined);
     assert.equal(app.board(), undefined);
     assert.equal(app.visibility(), undefined);
     assert.equal(app.teamId(), undefined);
+    // The start checks and the Settings routes use the same store (D-030).
+    assert.equal(app.options.secrets, app.secrets);
+    app.log("one line");
+    assert.deepEqual(
+      app.logs.tail().map(({ text }) => text),
+      ["one line"],
+    );
+  } finally {
+    app.close();
+  }
+});
+
+test("createApp uses the injected GitHub client over the default", async () => {
+  const github = stubGitHub();
+  const { app } = await makeApp({ github });
+  try {
+    assert.equal(app.github, github);
+  } finally {
+    app.close();
+  }
+});
+
+test("createApp builds the loop at begin, and GET /api/loop keeps both states", async () => {
+  const setup = await makeApp();
+  const setupDaemon = await startDaemon({ routes: setup.app.routes });
+  try {
+    const body = await (await fetch(`${setupDaemon.url}/api/loop`)).json();
+    assert.deepEqual(body, { state: "setup", blocking: ["linear.key"] });
+  } finally {
+    setup.app.close();
+    await setupDaemon.close();
+  }
+
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET" });
+  try {
+    assert.equal(app.readiness.ready, true);
+    assert.equal(app.loop(), undefined, "the loop is not built before the CLI begins");
+    await app.begin([]);
+    assert.ok(app.loop());
+    assert.ok(app.linear());
+    assert.ok(app.adapters());
+    assert.ok(app.board());
+
+    const daemon = await startDaemon({ routes: app.routes });
+    try {
+      const body = await (await fetch(`${daemon.url}/api/loop`)).json();
+      assert.deepEqual(body, { state: "running", blocking: [], limits: [] });
+    } finally {
+      await daemon.close();
+    }
   } finally {
     app.close();
   }
