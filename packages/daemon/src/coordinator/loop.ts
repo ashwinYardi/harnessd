@@ -2183,8 +2183,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         title: `${issue.key}: ${issue.title}`,
         prompt,
         budgetMs: budget,
-        maxTurns: maxTurnsFor(role, issue.size, config.limits),
       };
+      const turnCap = maxTurnsFor(role, issue.size, config.limits);
+      if (turnCap !== undefined) task.maxTurns = turnCap;
       if (agent.model !== undefined) task.model = agent.model;
       if (env !== undefined) task.env = env;
       if (resumeSessionId !== undefined) {

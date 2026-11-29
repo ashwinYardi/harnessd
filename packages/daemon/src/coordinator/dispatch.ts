@@ -37,11 +37,26 @@ export const COORDINATOR_MAX_TURNS = 50;
 
 /**
  * Turn cap of a run by role and size (D-045, D-047). Builder part runs use
- * `limits.max_turns` for the part's size. QA uses its own cap for the parent's size.
+ * `limits.max_turns` for the part's size, and have no cap when the config sets none for
+ * that size (D-070). QA uses its own cap for the parent's size.
  * The reviewer uses its own cap for the part's size. A missing or unknown size counts as M.
  * Grill and plan use one fixed cap.
  */
-export function maxTurns(role: AgentRole, size: Size | undefined, limits: LimitsConfig): number {
+export function maxTurns(
+  role: "qa" | "reviewer" | "coordinator",
+  size: Size | undefined,
+  limits: LimitsConfig,
+): number;
+export function maxTurns(
+  role: AgentRole,
+  size: Size | undefined,
+  limits: LimitsConfig,
+): number | undefined;
+export function maxTurns(
+  role: AgentRole,
+  size: Size | undefined,
+  limits: LimitsConfig,
+): number | undefined {
   if (role === "qa") return size === "S" ? QA_MAX_TURNS.S : QA_MAX_TURNS.M;
   if (role === "reviewer") return size === "S" ? REVIEWER_MAX_TURNS.S : REVIEWER_MAX_TURNS.M;
   if (role === "coordinator") return COORDINATOR_MAX_TURNS;

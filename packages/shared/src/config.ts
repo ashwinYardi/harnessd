@@ -33,8 +33,11 @@ export interface LimitsConfig {
   token_budget: Record<BudgetSize, number>;
   /** Rate of a cached token against a new input token in the token budget, 0 to 1 (D-043). */
   cached_token_weight: number;
-  /** Model turns one builder part run may take, keyed by size (D-045). */
-  max_turns: Record<BudgetSize, number>;
+  /**
+   * Model turns one builder part run may take, keyed by size (D-045). No default: a size
+   * with no value has no turn cap (D-070).
+   */
+  max_turns: Partial<Record<BudgetSize, number>>;
   qa_max_failures: number;
   /**
    * Changes_requested reviews of one part before it escalates with no coordinator run
@@ -375,7 +378,7 @@ export const DEFAULT_SETTINGS: Settings = {
     budget_minutes: { S: 30, M: 120 },
     token_budget: { S: 3_000_000, M: 6_000_000 },
     cached_token_weight: 0.1,
-    max_turns: { S: 80, M: 160 },
+    max_turns: {},
     qa_max_failures: 2,
     max_review_rounds: 6,
   },

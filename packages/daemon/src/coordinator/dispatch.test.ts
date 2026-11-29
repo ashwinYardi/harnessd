@@ -81,11 +81,11 @@ test("budgets are S 30 minutes and M 2 hours; a missing size is M; L has none", 
 });
 
 test("turn caps are per size for builders, QA and the reviewer, and fixed for the coordinator", () => {
-  assert.equal(maxTurns("backend", "S", limits), 80);
-  assert.equal(maxTurns("frontend", "M", limits), 160);
-  // A missing or unknown size counts as M.
-  assert.equal(maxTurns("backend", undefined, limits), 160);
-  assert.equal(maxTurns("backend", "L", limits), 160);
+  // Builders have no cap unless the config sets one for the size (D-070).
+  assert.equal(maxTurns("backend", "S", limits), undefined);
+  assert.equal(maxTurns("frontend", "M", limits), undefined);
+  assert.equal(maxTurns("backend", undefined, limits), undefined);
+  assert.equal(maxTurns("backend", "L", limits), undefined);
   assert.equal(maxTurns("qa", "S", limits), 40);
   assert.equal(maxTurns("qa", "M", limits), 80);
   assert.equal(maxTurns("qa", undefined, limits), 80);
@@ -98,6 +98,13 @@ test("turn caps are per size for builders, QA and the reviewer, and fixed for th
   const lower = { ...limits, max_turns: { S: 20, M: 30 } };
   assert.equal(maxTurns("backend", "S", lower), 20);
   assert.equal(maxTurns("backend", "M", lower), 30);
+  // A missing or unknown size counts as M.
+  assert.equal(maxTurns("backend", undefined, lower), 30);
+  assert.equal(maxTurns("backend", "L", lower), 30);
+  // A size with no value stays uncapped.
+  const onlyS = { ...limits, max_turns: { S: 20 } };
+  assert.equal(maxTurns("backend", "S", onlyS), 20);
+  assert.equal(maxTurns("backend", "M", onlyS), undefined);
 });
 
 test("agentForRole prefers the agent named after the role", () => {

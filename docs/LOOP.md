@@ -122,7 +122,7 @@ A re-split keeps the record's first `at` and only updates its parts and QA ids; 
   - uses the adapter for its agent's harness;
   - gets a prompt made of the agent's layered instructions plus the sub-issue body;
   - runs within the budget for its size;
-  - stops at its turn cap (D-045): a builder part's `limits.max_turns` for its size, QA 40 for S and 80 for M (D-047), or coordinator grill and plan 50.
+  - stops at its turn cap (D-045): a builder part has no cap unless `limits.max_turns` sets one for its size (D-070), QA 40 for S and 80 for M (D-047), or coordinator grill and plan 50.
 - Before a part or QA run starts, and before a rework run, the loop checks the parent's weighted token sum against `limits.token_budget`. At or over it, nothing starts and the parent goes to Needs input (see Token budget).
 - The prompt tells the agent to edit and test in the worktree only. It does not commit, push or open the PR: the daemon ships the work after the run (D-039). A part that QA sent back gets the failing items and works on its open PR; when the harness and worktree allow it, the run resumes the part's own earlier session (see QA, D-046).
 - A QA sub-issue runs the QA round below instead of a single agent run.
@@ -474,7 +474,7 @@ The **token budget** is weighted (D-043): `limits.token_budget`, keyed by size l
 The raw sum at escalation is recorded as `usageBaseline` in `loop.json`, as the parent's cumulative sum (not the delta), so the next count subtracts it. When a human moves the parent back to Ready, the budget counts from that point, also after a second escalation. `usage` and `usageBaseline` stay raw, so an old `loop.json` loads and the board count is unchanged.
 
 ### Turn cap
-Every run has a turn cap (D-045). A builder part run uses `limits.max_turns` for its size (S 80, M 160; an unknown size counts as M). QA uses 40 for an S parent and 80 for an M parent (D-047), and coordinator grill and plan use 50. The caps come from the MET-131 measurements: 80 turns is about 1.8M weighted tokens, under the S budget of 3M, and 160 turns is about 3.6M, under the M budget of 6M.
+Every run except a builder part run has a turn cap (D-045). A builder part run has no cap by default (D-070); it uses `limits.max_turns` for its size only when the config sets it (an unknown size counts as M), and then `--max-turns` and the adapter kill below apply. For an uncapped builder, the time budget is the only mid-run stop; the stall check stops a silent run, and the token budget gates the next start only (D-070). QA uses 40 for an S parent and 80 for an M parent (D-047), and coordinator grill and plan use 50. If you set a cap, size it from the MET-131 measurements: 80 turns is about 1.8M weighted tokens, under the S budget of 3M, and 160 turns is about 3.6M, under the M budget of 6M.
 
 - **Claude Code** gets `--max-turns <n>`. A result with subtype `error_max_turns` ends the run `error` with `turn cap (<n> turns)` and no failure reason.
 - **Codex and OpenCode** count turns in the adapter: OpenCode at `step_start`, Codex at each completed tool item. At the cap the adapter kills the process group the way a cancel does and reports `error` with `turn cap (<n> turns)`, not `cancelled`.

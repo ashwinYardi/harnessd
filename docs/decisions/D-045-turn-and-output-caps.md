@@ -2,6 +2,8 @@
 
 Status: accepted 2026-11-22. Issue: MET-149 (parent MET-142). Amends D-043 and D-038. Extends D-031, D-032, D-036 and D-014.
 
+Amended by D-070 (2026-11-29): builder part runs have no default turn cap. `limits.max_turns` stays as an optional key with no default. The QA and coordinator caps stay.
+
 MET-142 says every run has a turn cap, a tool-output cap and context compaction per role and harness. D-043 decided to add no OpenCode option and to lower no cap; this record reverses that for caps and compaction. D-043 and D-038 stay as written.
 
 ## Turn cap

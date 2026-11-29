@@ -1970,7 +1970,7 @@ test("a turn-capped part counts one attempt and is not shipped", async () => {
   });
 
   await t.loop.tick();
-  assert.equal(t.adapter.runs()[0]?.maxTurns, 80);
+  assert.equal(t.adapter.runs()[0]?.maxTurns, undefined, "a builder has no default turn cap");
   t.adapter.pending[0]?.finish("error", "turn cap (80 turns)");
   await t.loop.idle();
   assert.equal(part.state, "Ready");
@@ -1978,6 +1978,41 @@ test("a turn-capped part counts one attempt and is not shipped", async () => {
   assert.match(t.linear.comments.at(-1)?.body ?? "", /turn cap \(80 turns\)/);
   assert.deepEqual(t.wt.removed, [`/wt/${part.key}`]);
   assert.equal(t.memory.state.shipped?.[part.id], undefined);
+});
+
+test("limits.max_turns reaches the task for a size that sets it, and no cap for one that does not (D-070)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "workspace",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_turns: { S: 20 } } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const t = setup({ config });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  t.linear.add({
+    title: "small",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  t.linear.add({
+    title: "medium",
+    parentId: parent.id,
+    description: `${partMarker("frontend")}\n**Size**: M`,
+  });
+
+  await t.loop.tick();
+  const runs = t.adapter.runs();
+  assert.equal(runs.length, 2);
+  const caps = runs.map((r) => r.maxTurns).sort();
+  assert.deepEqual(caps, [20, undefined]);
+  const small = runs.find((r) => /small/.test(r.title));
+  assert.equal(small?.maxTurns, 20);
 });
 
 test("a limited run goes back to Ready and uses no attempt (MET-70)", async () => {

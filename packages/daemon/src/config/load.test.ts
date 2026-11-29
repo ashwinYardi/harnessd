@@ -121,7 +121,7 @@ test("global and workspace folders load and merge", async () => {
     budget_minutes: { S: 20, M: 60 },
     token_budget: { S: 3_000_000, M: 6_000_000 },
     cached_token_weight: 0.1,
-    max_turns: { S: 80, M: 160 },
+    max_turns: {},
     qa_max_failures: 2,
     max_review_rounds: 6,
   });
