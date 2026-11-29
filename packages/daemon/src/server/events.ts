@@ -100,6 +100,8 @@ interface Subscriber {
   /** Live events that arrived during the replay or while the response was backed up. */
   live: Frame[];
   blocked: boolean;
+  /** True once the state and any replay are fully sent and `caught-up` went out. */
+  caughtUp: boolean;
   offDrain?: (() => void) | undefined;
 }
 
@@ -149,7 +151,7 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
     return ok;
   }
 
-  /** Sends what is ready in order: snapshots, then replay, then queued live events. */
+  /** Sends what is ready in order: snapshots, then replay, then caught-up, then live. */
   function pump(sub: Subscriber): void {
     if (closed || sub.blocked) return;
     while (sub.initial.length > 0) {
@@ -169,6 +171,14 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
         }
       }
       sub.replay = undefined;
+    }
+    if (!sub.caughtUp) {
+      // The state and any replay are fully delivered: say so in order, ahead of every
+      // live event. The client's fresh state waits for this frame, not for a heartbeat,
+      // which the response's 15 s tick skips while the response is backed up. It goes
+      // through write, so backpressure orders it like any other frame.
+      sub.caughtUp = true;
+      if (!write(sub, { event: { type: "caught-up", data: {} } })) return;
     }
     while (sub.live.length > 0) {
       const next = sub.live.shift();
@@ -200,7 +210,8 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
   function publish(event: ServerEvent): void {
     if (closed) return;
     if (!isDurable(event.type)) {
-      // snapshot-required is the bus's own control frame; publishing it would make it state.
+      // The bus's own control frames — snapshot-required and caught-up — are not state;
+      // publishing one would make it state, so only pump writes them.
       if (!isSnapshotEvent(event.type)) return;
       const json = JSON.stringify(event.data);
       if (snapshotJson.get(event.type) === json) return;
@@ -222,7 +233,7 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
     connectState?: Iterable<ServerEvent>,
   ): () => void {
     if (closed) return () => {};
-    const sub: Subscriber = { send, initial: [], live: [], blocked: false };
+    const sub: Subscriber = { send, initial: [], live: [], blocked: false, caughtUp: false };
     // The state first, in one order, before any replay or live event can overtake it.
     for (const type of SNAPSHOT_EVENT_TYPES) {
       const snapshot = snapshots.get(type);

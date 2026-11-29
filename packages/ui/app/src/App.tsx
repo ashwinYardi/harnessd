@@ -40,7 +40,8 @@ const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(naviga
 
 export function App() {
   const loop = useLoop();
-  const api = useHarnessd(loop.applyLive, loop.applySnapshot);
+  // The third callback refills the loop state when the stream asks for a snapshot (MET-293).
+  const api = useHarnessd(loop.applyLive, loop.applySnapshot, loop.refresh);
   const now = useNow();
   const { route, go } = useRoute();
   const { theme, setTheme } = useTheme();
@@ -264,6 +265,7 @@ export function App() {
         <AppHeader
           boardDown={boardDown}
           connection={api.connection}
+          fresh={api.fresh}
           lastPollAt={lastPollAt}
           limits={holds}
           needsYou={waiting}

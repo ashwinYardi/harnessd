@@ -341,7 +341,7 @@ test("a first connect queues job state after the snapshots and waits for drain",
     await drained;
     stop();
     assert.deepEqual(frames.slice(0, 5), ["pause", "drain", "agents", "board", "loop"]);
-    assert.equal(frames.at(-1), "job");
+    assert.deepEqual(frames.slice(5), ["job", "caught-up"], "the job state, then the marker");
   } finally {
     await s.close();
   }

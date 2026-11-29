@@ -21,6 +21,7 @@ import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import { toast } from "../../components/ui/toast.tsx";
 import { cn } from "../../lib/cn.ts";
+import { sharedEvents } from "../../lib/events.ts";
 import { jobKey, providerList, providerRow } from "../../lib/opencode.ts";
 import { hrefFor } from "../../lib/route.ts";
 import { harnessService } from "../../lib/services.ts";
@@ -30,11 +31,14 @@ import {
   type HarnessAction,
   type HarnessCard,
   type Job,
+  jobsFromHarnesses,
   type OpencodeProviders,
   readHarnesses,
   readOpencodeProviders,
+  registerHarnessRefill,
   runHarnessAction,
   setHarnessPath,
+  setupJob,
   signinOpencodeProvider,
 } from "../../setupApi.ts";
 import { ErrorState } from "../common.tsx";
@@ -613,10 +617,9 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
     try {
       const { harnesses } = await readHarnesses();
       setCards({ status: "ready", data: harnesses });
-      setJobs((j) => ({
-        ...Object.fromEntries(harnesses.flatMap((h) => (h.job ? [[jobKey(h.job), h.job]] : []))),
-        ...j,
-      }));
+      // The stream's job events stay fresher than the response's snapshot of them, so the
+      // local jobs win here (MET-41).
+      setJobs((j) => ({ ...jobsFromHarnesses(harnesses), ...j }));
       if (harnesses.some((h) => h.id === "opencode")) await loadProviders();
     } catch (e) {
       setCards((c) => (c.status === "ready" ? c : { status: "error", error: message(e) }));
@@ -625,6 +628,9 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
     }
   }, [loadProviders]);
 
+  const latestJobs = useRef(jobs);
+  latestJobs.current = jobs;
+
   const changed = useRef(onChecksChanged);
   changed.current = onChecksChanged;
   // The harness list runs the sign-in checks first; the status and loop state load after it.
@@ -632,8 +638,9 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
     void load().then(() => changed.current());
   }, [load]);
 
-  // One stream for the page. A job ends once, when it leaves "running": then the card and the
-  // checks load again, and the loop state after them (MET-41). Replayed jobs are not announced.
+  // One stream for the page, the same one client every view shares (D-024, MET-293). A job
+  // ends once, when it leaves "running": then the card and the checks load again, and the
+  // loop state after them (MET-41). Jobs replayed on connect are not announced.
   const stream = useRef<ReturnType<typeof jobStream>>(undefined);
   useEffect(() => {
     void load();
@@ -652,11 +659,23 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
       recheck,
     });
     stream.current = onJob;
-    const events = new EventSource("/api/setup/events");
-    events.addEventListener("job", (e) => {
-      onJob(JSON.parse((e as MessageEvent<string>).data) as Job);
+    const events = sharedEvents();
+    const offJob = events.subscribe("job", (event) => {
+      const job = setupJob(event);
+      if (job !== undefined) onJob(job);
     });
-    return () => events.close();
+    const offRefill = registerHarnessRefill(
+      events,
+      () => latestJobs.current,
+      (harnesses, reconcileJobs) => {
+        setCards({ status: "ready", data: harnesses });
+        setJobs(reconcileJobs);
+      },
+    );
+    return () => {
+      offJob();
+      offRefill();
+    };
   }, [load, recheck]);
 
   async function act(card: HarnessCard, action: HarnessAction) {

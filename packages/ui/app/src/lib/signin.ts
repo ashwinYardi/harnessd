@@ -52,8 +52,9 @@ export interface JobStream {
 }
 
 /**
- * Handles each `job` event of /api/setup/events. A job ends once, when it leaves "running";
- * then the card is checked again. Jobs replayed on connect are shown, not announced.
+ * Handles each `job` event of the one event stream, GET /api/events (D-024, MET-293). A job
+ * ends once, when it leaves "running"; then the card is checked again. Jobs replayed on
+ * connect are shown, not announced.
  */
 export function jobStream(on: {
   show: (job: Job) => void;
