@@ -66,6 +66,7 @@ function finding(fields: Partial<ReviewFinding> = {}): ReviewFinding {
     file: "packages/daemon/src/coordinator/review-decision.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The hint is missing.",
     ...fields,

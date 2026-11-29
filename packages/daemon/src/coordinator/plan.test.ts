@@ -1058,3 +1058,78 @@ test("the plan retry carries the repo's runner hint (MET-270)", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("checkPlan rejects a brief that points to a comment or another issue instead of copying it (MET-289)", () => {
+  const pointers = [
+    "See the comment above.",
+    "see the comment above",
+    "Read the comments below.",
+    "Per the comment on MET-123, keep the cap.",
+    "Apply the fix per the comment on MET-123.",
+    "As described in MET-123",
+    "Build the table as stated in MET-123.",
+    "Read the owner's comment",
+    "See the comment below for the API shape",
+    "Per the comment above, keep the cap",
+    "As described in MET-123, add the flag",
+    "Read the owner's comment for the field names.",
+    "See MET-123's comment for the cases.",
+    "See MET-123 for the list.",
+  ];
+  for (const pointer of pointers) {
+    for (const field of ["goal", "steps"] as const) {
+      const value = field === "goal" ? pointer : [pointer];
+      const parsed = parsePlanReply(reply([brief({ [field]: value })]));
+      assert.equal(parsed.ok, true, pointer);
+      if (!parsed.ok) continue;
+      const errors = checkPlan(parsed.parts, issue()).filter((e) => e.rule === "brief_pointer");
+      assert.equal(errors.length, 1, `${field}: ${pointer}`);
+      assert.match(errors[0]?.text ?? "", new RegExp(`parts\\[0\\]\\.${field}`));
+      assert.match(errors[0]?.text ?? "", /copy the text into the brief/);
+    }
+  }
+  assert.match(PLAN_RULE_FIXES.brief_pointer, /copy the required text into Goal and Steps/);
+  assert.doesNotMatch(PLAN_RULE_FIXES.brief_pointer, /Done when/);
+});
+
+test("checkPlan never checks the parent's Done-when text, which a human wrote (MET-289)", () => {
+  const parsed = parsePlanReply(reply([brief()]));
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  const parent = issue({ doneWhen: [{ text: "Admission stays per MET-200", checked: false }] });
+  assert.deepEqual(checkPlan(parsed.parts, parent), []);
+});
+
+test("checkPlan keeps a brief that names an issue, a decision or a code comment (MET-289)", () => {
+  for (const goal of [
+    "Add a comment above the helper that explains the cap.",
+    "Update the comment above the helper.",
+    "Port the MET-123 parser to the daemon.",
+    "Strip the marker from the comment body.",
+    "Keep the area split per D-049.",
+    "Write the times as described in D-049.",
+    "Format the time per ISO-8601.",
+    "Hash the body per SHA-256.",
+    "Read the file as UTF-8.",
+    "See ISO-8601 for the format.",
+    "Follow the doc comments in loop.ts.",
+    "Follow the JSDoc comment style.",
+    "Keep the inline comments short.",
+    "Read the TODO comments in plan.ts.",
+    "See OTHER-12 for the upstream bug.",
+    "Add a Linear comment when the run fails.",
+    "Post one Linear comment per split.",
+    "Update the comment above loadState.",
+    "Rewrite the comment above it.",
+    "Fix the comments below `parse`.",
+    "Port the comment thread view.",
+    "Reuse the isRecord helper from MET-283",
+    "Keep the format from the issue MET-210",
+    "Check MET-288 metrics totals still pass",
+    "Follow the reviewer's comment format in review.ts",
+  ]) {
+    const parsed = parsePlanReply(reply([brief({ goal, steps: [goal] })]));
+    assert.equal(parsed.ok, true, goal);
+    if (parsed.ok) assert.deepEqual(checkPlan(parsed.parts, issue()), [], goal);
+  }
+});

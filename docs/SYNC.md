@@ -19,7 +19,11 @@ Every repo gets the built-in memory server (docs/MEMORY.md) as `harnessd-memory`
 
 Agent-specific instructions are not written to AGENTS.md; adapters pass them per run.
 
-The loop runs the same sync into each worktree before an agent run (docs/LOOP.md "What an agent run sees").
+The loop runs the same sync into each worktree before an agent run (docs/LOOP.md "What an agent run sees"). A worktree sync differs in four ways (MET-286, D-064):
+- It never writes, deletes or flags a file the worktree tracks. It skips each such path, so the run reads the committed copy.
+- It writes the run's own harness config to the untracked `.harnessd-run/` folder: `claude-settings.json`, `mcp.json`, `codex.toml` and `opencode.json`. Each adapter reads its file there first, so a committed `.mcp.json`, `.codex/config.toml` or `opencode.json` cannot change the run (docs/LOOP.md "Run files").
+- It does not generate a skill the run's role withholds, and it keeps a committed folder of that skill. It turns the skill off in each harness instead: `skillOverrides`, `[[skills.config]]` with `enabled = false`, and `"deny"` under `permission.skill`.
+- It writes only untracked files, and a per-run exclude file keeps them out of the agent's commits.
 
 ## Skills
 Sync writes every merged skill that is not turned off (docs/CONFIG.md "Skills"). This includes the default skill pack that `harnessd init` installs in `~/.harnessd/skills/`.

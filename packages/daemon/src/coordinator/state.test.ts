@@ -577,6 +577,7 @@ test("reviewerHeads is optional, keeps a valid entry and drops a malformed one (
     file: "src/a.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -656,6 +657,7 @@ test("a pre-split file keeps the re-review trigger for a confirmed send-back (ME
               file: "api.ts",
               line: 1,
               severity: "blocking",
+              why: "correctness",
               kind: "code",
               text: "The cache grows without a limit.",
             },
@@ -689,6 +691,7 @@ test("a failed-run-only legacy count with a pending blocking head seeds no round
               file: "api.ts",
               line: 1,
               severity: "blocking",
+              why: "correctness",
               kind: "code",
               text: "The cache grows without a limit.",
             },
@@ -710,6 +713,7 @@ test("a failed-run-only legacy count with a pending blocking head seeds no round
               file: "api.ts",
               line: 1,
               severity: "blocking",
+              why: "correctness",
               kind: "code",
               text: "The cache grows without a limit.",
             },
@@ -756,6 +760,18 @@ test("qaFeedback keeps the review send-back source and drops an unknown one (MET
     a: { source: "review", failing: ["R1 (src/a.ts:1) Fix it."] },
     b: { source: "qa", failing: ["Works: no test"] },
     c: { failing: ["Works: no test"] },
+  });
+});
+
+test("qaFeedback keeps the evidence send-back source (D-066)", () => {
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      qaFeedback: { a: { source: "evidence", prUrl: "https://pr", failing: ["2. Has tests"] } },
+    }),
+  );
+  assert.deepEqual(parsed.qaFeedback, {
+    a: { source: "evidence", prUrl: "https://pr", failing: ["2. Has tests"] },
   });
 });
 
@@ -808,6 +824,7 @@ test("pendingReviewSettle is optional, keeps a valid entry and drops a malformed
     file: "src/a.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -947,6 +964,7 @@ test("pendingReviewSettle keeps a saved review decision and drops only a malform
         file: "src/a.ts",
         line: 12,
         severity: "blocking",
+        why: "correctness",
         kind: "design",
         text: "The seam sits in the wrong module.",
       },
@@ -1025,4 +1043,15 @@ test("pendingReviewSettle keeps a saved round cap and drops a malformed one (MET
     b: withoutRoundCap,
     c: withoutRoundCap,
   });
+});
+
+test("scopeNotes keeps each part's noted files and drops a malformed entry (MET-289)", () => {
+  assert.equal(parseLoopState('{"inFlight":[]}').scopeNotes, undefined, "old files still load");
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      scopeNotes: { a: ["biome.json", 3, "x.ts"], b: "biome.json", c: [] },
+    }),
+  );
+  assert.deepEqual(parsed.scopeNotes, { a: ["biome.json", "x.ts"], c: [] });
 });

@@ -172,5 +172,5 @@ test("memorySection names the memory tools, both vaults and how to commit a gene
   assert.ok(text.includes("/home/.harnessd/vault/ ($HARNESSD_HOME/vault/)"));
   assert.match(text, /not part of your change unless the issue asks/);
   assert.match(text, /git add -f/);
-  assert.match(text, /--no-skip-worktree/);
+  assert.doesNotMatch(text, /skip-worktree/);
 });

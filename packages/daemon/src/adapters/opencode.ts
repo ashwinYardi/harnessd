@@ -1,5 +1,5 @@
 // The OpenCode CLI adapter: `opencode run --format json` in the worktree (D-002, D-036).
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -15,6 +15,7 @@ import {
   type TokenUsage,
   type ToolCallStatus,
 } from "@harnessd/shared";
+import { RUN_FILES } from "../sync/generate.ts";
 import {
   count,
   isRecord,
@@ -81,6 +82,33 @@ export const OPENCODE_CAPABILITIES: HarnessCapabilities = {
   models: { kind: "cli", argv: OPENCODE_MODELS },
 };
 
+/**
+ * The inline config for a run. MET-286: a worktree run's own file (`RUN_FILES.opencode`) goes
+ * in inline, because OpenCode applies the inline document after a project `opencode.json` the
+ * repo may commit. MET-219: a readOnly run adds its denies last, so they still win.
+ */
+export function configContent(worktree: string, readOnly: boolean): Record<string, string> {
+  const file = join(worktree, RUN_FILES.opencode);
+  let run: Record<string, unknown> | undefined;
+  if (existsSync(file)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+      if (isRecord(parsed)) run = parsed;
+    } catch {
+      // A broken synced file must not stop the run; the project opencode.json still applies.
+    }
+  }
+  if (run === undefined)
+    return readOnly ? { OPENCODE_CONFIG_CONTENT: READ_ONLY_CONFIG_CONTENT } : {};
+  if (readOnly) {
+    const permission = isRecord(run.permission) ? run.permission : {};
+    const denies = (JSON.parse(READ_ONLY_CONFIG_CONTENT) as { permission: Record<string, unknown> })
+      .permission;
+    run = { ...run, permission: { ...permission, ...denies } };
+  }
+  return { OPENCODE_CONFIG_CONTENT: JSON.stringify(run) };
+}
+
 export function createOpenCodeAdapter(options: OpenCodeOptions = {}): HarnessAdapter {
   return {
     id: "opencode",
@@ -99,8 +127,7 @@ export function createOpenCodeAdapter(options: OpenCodeOptions = {}): HarnessAda
         ...(task.maxTurns === undefined ? {} : { maxTurns: task.maxTurns }),
         env: {
           ...options.env,
-          // MET-219: a readOnly run denies writes, leaving the worktree and input requests.
-          ...(task.readOnly === true ? { OPENCODE_CONFIG_CONTENT: READ_ONLY_CONFIG_CONTENT } : {}),
+          ...configContent(worktree, task.readOnly === true),
           OPENCODE_CONFIG_DIR: configDir,
           // OpenCode 1.x switch for ~/.claude files; 2.0.20 ignores it (D-036 gap).
           OPENCODE_DISABLE_CLAUDE_CODE: "1",

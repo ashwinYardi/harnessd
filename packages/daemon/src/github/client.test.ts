@@ -298,3 +298,11 @@ test("titleHasKey matches the key as a whole word", () => {
   assert.equal(titleHasKey("MET-410: other", "MET-41"), false);
   assert.equal(titleHasKey("XMET-41: other", "MET-41"), false);
 });
+
+test("commentPr posts the body on stdin (MET-289)", async () => {
+  const { gh, calls } = await client();
+  await gh.commentPr(7, "**Scope check**");
+  const [call] = await calls();
+  assert.deepEqual(call?.argv, ["pr", "comment", "7", "--body-file", "-"]);
+  assert.equal(call?.stdin, "**Scope check**");
+});

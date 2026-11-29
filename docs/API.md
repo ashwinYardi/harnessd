@@ -11,7 +11,7 @@
 
 | Status | Code |
 |---|---|
-| 400 | `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
+| 400 | `invalid_query` (a query value the route rejects), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
 | 403 | `forbidden_host` |
 | 404 | `not_found` |
 | 409 | `busy`, `setup_incomplete` |
@@ -64,6 +64,30 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
   data: {"seq":42,"at":"…","source":"backend","issueKey":"MET-41","level":"info","text":"Edit src/app.ts"}
   ```
 - **The UI's files** are read once at start from `packages/ui/dist/app`, the Vite build. Each file is its own exact route, so no other path is served. The HTML carries a strict `content-security-policy` (only its own scripts, styles and connections; no framing). One inline style is allowed by its hash: the fixed scrollbar rule that Base UI renders (D-025). Hashed assets are cached for a year. If the UI is not built, `harnessd run` says so and serves the API alone.
+
+## Metrics route (MET-288)
+The types are `MetricsView`, `TicketMetricsRow`, `MetricsTotals` and `MetricTotal` in `packages/shared/src/ui.ts`. The rows come from `<repo>/.harnessd/state/metrics.json` (docs/LOOP.md "Metrics"), so the route answers in setup too.
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/metrics` | `MetricsView`: `{ "at", "loaded", "tickets": TicketMetricsRow[], "totals": MetricsTotals }`. `loaded` is false while the metrics file has never loaded (MET-289). Optional `?limit=<1-9999>` keeps the newest rows; the totals still use every kept row. Another value is 400 `invalid_query` |
+
+- **TicketMetricsRow** is one parent issue, newest first: `{ parentId, key?, pickedAt?, doneAt?, canceledAt?, updatedAt?, runs: { coordinator, builder, reviewer, qa }, reviewRounds, qaRounds, prs: string[], needsInput, humanActions, stalls, stops: { "<class>": n }, tokens?, leadMinutes, zeroTouch }`. `leadMinutes` is null until both times are set. `zeroTouch` is true when `needsInput` and `humanActions` are 0.
+- **MetricsTotals** holds `tickets` (the rows with both times) and one `MetricTotal` per total: `{ value, target, goal, met }`. `goal` is `at_most` or `at_least`. With no ticket to count, `value` and `met` are null.
+
+| Total | Target | How |
+|---|---|---|
+| `leadMinutesMedian` | at most 30 | median of `leadMinutes` |
+| `leadMinutesP90` | at most 90 | nearest rank: the value at rank ceil(0.9 × n) |
+| `zeroTouchRate` | at least 0.9 | the fraction of the rows with `zeroTouch` |
+| `runsPerPr` | at most 3 | builder, reviewer and QA runs of the rows with a merged PR, divided by their merged PRs |
+| `reviewRoundsPerPr` | at most 2 | `reviewRounds` the same way |
+| `qaRoundsPerPr` | at most 1 | `qaRounds` the same way |
+| `ticketsPerDay` | at least 15 | rows with `doneAt` in the 7 days before `at`, divided by 7; a row with no `pickedAt` counts too |
+
+```json
+{ "at": "…", "tickets": [{ "parentId": "…", "key": "MET-40", "pickedAt": "…", "doneAt": "…", "runs": { "coordinator": 2, "builder": 1, "reviewer": 1, "qa": 1 }, "reviewRounds": 1, "qaRounds": 1, "prs": ["MET-41"], "needsInput": 0, "humanActions": 0, "stalls": 0, "stops": {}, "leadMinutes": 24, "zeroTouch": true }], "totals": { "tickets": 1, "leadMinutesMedian": { "value": 24, "target": 30, "goal": "at_most", "met": true }, "…": "…" } }
+```
 
 ## Settings routes (MET-28)
 The Settings pages use these routes (code: `packages/daemon/src/setup/routes.ts`, D-026). Every POST is loopback only, needs `content-type: application/json` and passes the Host check above, like every other route.

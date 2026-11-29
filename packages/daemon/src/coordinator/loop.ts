@@ -43,6 +43,7 @@ import type { TaskWorktrees, WorktreeKeepReason } from "../worktrees/index.ts";
 import { createFileDecisionSink, type DecisionSink, workspaceVaultDir } from "./decisions.ts";
 import {
   agentForRole,
+  briefDoneWhen,
   budgetMs,
   buildPartPrompt,
   buildResumePrompt,
@@ -65,6 +66,7 @@ import {
   switchWhy,
 } from "./limits.ts";
 import { advanceMerges, pendingMerge } from "./merge.ts";
+import { type MetricsRecorder, metricsRoleOf, withMetrics } from "./metrics.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
 import {
   MAX_PART_DONE_WHEN,
@@ -86,6 +88,7 @@ import {
   settleQa,
 } from "./qa.ts";
 import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
+import { briefFiles } from "./scope.ts";
 import { type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import {
   formatSplitComment,
@@ -110,6 +113,7 @@ import type {
   PartSession,
   PendingQa,
   PendingQaReview,
+  QaFeedback,
   ReviewedHead,
   SelfUpdateRecord,
   SelfUpdateTrigger,
@@ -228,6 +232,8 @@ export interface CoordinatorLoopOptions {
    * Default `shipPart`; tests pass a fake or the real one over a temp repo.
    */
   ship?: ShipRun;
+  /** Per-ticket metrics (MET-288). Each call returns at once and never throws. */
+  metrics?: MetricsRecorder;
 }
 
 /** The run fields the worktree guard needs, from an in-flight or interrupted run. */
@@ -609,6 +615,15 @@ function trackLinearErrors(target: LoopLinear, onError: () => void): LoopLinear 
   }) as LoopLinear;
 }
 
+/** The builder's Evidence section per shipped part, for the QA prompt (D-066, D-067). */
+function shippedEvidence(s: LoopState): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [id, part] of Object.entries(s.shipped ?? {})) {
+    if (part.evidence !== undefined) out[id] = part.evidence;
+  }
+  return out;
+}
+
 export function createCoordinatorLoop(options: CoordinatorLoopOptions): CoordinatorLoop {
   const { config, adapters, worktrees, github, store, repoDir, team } = options;
   const linearClient = options.linear;
@@ -620,7 +635,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     linearNetworkThisTick = true;
   });
   const clock = options.clock ?? systemClock;
-  const notifier = options.notifier ?? new NullNotifier();
+  const { metrics } = options;
+  // Every notice the loop or its modules send is also a metrics event (MET-288).
+  const notifier = withMetrics(options.notifier ?? new NullNotifier(), metrics);
   const decisions = options.decisions ?? createFileDecisionSink(workspaceVaultDir(repoDir));
   const loadContext =
     options.context ?? (() => loadGrillContext(repoDir, { skillsDir: options.skillsDir }));
@@ -634,6 +651,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runEnvs = new Map<string, Record<string, string>>();
   /** The sub-issue title, by id, for the commit and PR titles. */
   const runTitles = new Map<string, string>();
+  /** The part's Files list per run, for the scope check at ship time (MET-289). */
+  const runFiles = new Map<string, string[]>();
+  /** Each part run's Done-when items, for the ship step's evidence check (D-066). */
+  const runDoneWhen = new Map<string, string[]>();
+  /** Each part run's last shipped Evidence section, so the same one is not posted again. */
+  const runLastEvidence = new Map<string, string>();
   /** The parent issue id per sub-issue id, for the token sum (D-040). */
   const runParents = new Map<string, string>();
   /** The harness a part run started on, so its session is stored with the right one (MET-156). */
@@ -653,6 +676,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     turns?: number,
     usageUnknown?: boolean,
   ): void {
+    const role = metricsRoleOf(config.agents[agent]?.role);
+    if (role !== undefined) {
+      // runParents is in memory only: without it, the saved links resolve the run's key.
+      metrics?.record({
+        type: "run",
+        ...(parentId !== undefined ? { parentId } : { ref: key }),
+        role,
+        ...(usageUnknown === true ? {} : { tokens: tokenSumOf(tokens) }),
+      });
+    }
     if (usageUnknown === true) {
       // A killed Codex run sends no usage event: count nothing and say so (MET-188, D-043).
       const unknown = `${key}: ${agent} usage unknown`;
@@ -973,10 +1006,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     maxTurnsFor,
     removeWithGuard,
     pauseRuns,
+    ...(metrics === undefined ? {} : { metrics }),
   });
 
   /** Remembers why this issue's next run must use the next harness (D-048). */
   function recordSwitch(s: LoopState, issueId: string, from: HarnessId, reason: string): void {
+    metrics?.record({ type: "switch", ref: runParents.get(issueId) ?? issueId, reason });
     s.harnessSwitch ??= {};
     s.harnessSwitch[issueId] = { from, reason, at: clock.now().toISOString() };
     if (reason === "is not signed in") {
@@ -1151,6 +1186,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         delete s.splits[id];
         // Done ends any harness switch for the parent (D-048).
         clearSwitch(id);
+        metrics?.record(
+          issue.state.toLowerCase() === "done"
+            ? { type: "done", parentId: id, key: record.key }
+            : { type: "canceled", parentId: id },
+        );
         changed = true;
       }
     }
@@ -1178,6 +1218,30 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       }
       const current = issue.state.toLowerCase();
+      const fix = s.qaFeedback[id];
+      if (fix?.evidence !== undefined) {
+        // An evidence fix is due (D-066): Ready is right, and a Linear move is undone once.
+        if (current === "ready") continue;
+        if (current === "in review" || current === "in progress") {
+          if (fix.reasserted !== true) {
+            const moved = await safely(`move ${record.key} to Ready`, () =>
+              linear.moveTo(id, "Ready"),
+            );
+            if (moved) {
+              fix.reasserted = true;
+              changed = true;
+              log(
+                `${record.key}: Linear moved it to ${issue.state} before its evidence fix; back to Ready`,
+              );
+            }
+            continue;
+          }
+          // A second move is a choice: drop the fix, and the reviewer judges the gap.
+          delete s.qaFeedback[id];
+          changed = true;
+          log(`${record.key}: moved to ${issue.state} again before its evidence fix; on to review`);
+        }
+      }
       if (current === "in review") continue;
       if (current !== "in progress") {
         delete s.shipped[id];
@@ -1608,6 +1672,28 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   /** Keep the run in flight until Linear confirms that it is Ready. */
   async function requeueStopped(s: LoopState, entry: InFlightRun): Promise<boolean> {
+    // A human who canceled or finished the issue wins: the pause never moves it back to
+    // Ready (MET-289, MET-275). A read error keeps the entry for the next tick.
+    let state: string;
+    try {
+      state = (await linear.getIssue(entry.issueId)).state.toLowerCase();
+    } catch (error) {
+      log(`${entry.issueKey}: could not read it for the re-queue: ${message(error)}`);
+      return false;
+    }
+    if (state === "done" || isCanceledState(state)) {
+      // The guard still keeps a part worktree with unshipped work. A QA or review checkout is
+      // never kept, as in the crash re-queue.
+      if (entry.worktree !== "") {
+        await removeWithGuard(s, entry, entry.worktree, {
+          force: entry.role === "qa" || entry.role === "reviewer",
+        });
+      }
+      s.inFlight = s.inFlight.filter((e) => e !== entry);
+      await save();
+      log(`${entry.issueKey}: ${state}, not re-queued`);
+      return true;
+    }
     const moved = await safely(`re-queue ${entry.issueKey}`, () =>
       linear.moveTo(entry.issueId, "Ready"),
     );
@@ -1686,6 +1772,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // The daemon ships an ok part run: commit, push and open or update the PR (MET-109).
       // It runs before the worktree is removed and before the move to In Review.
       let outcome: RunResult = result;
+      /** Set when the PR body misses Done-when evidence and the builder gets one fix (D-066). */
+      let evidenceBack: QaFeedback | undefined;
       if (result.status === "ok" && entry.role !== "qa" && entry.worktree !== "") {
         const env = runEnvs.get(entry.issueId);
         const title = runTitles.get(entry.issueId) ?? entry.issueKey;
@@ -1699,28 +1787,74 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             ...(entry.issueUrl ? { issueUrl: entry.issueUrl } : {}),
             ...(result.finalText ? { finalText: result.finalText } : {}),
             ...(env ? { env } : {}),
+            allowedFiles: runFiles.get(entry.issueId) ?? [],
+            lastScopeNote: s.scopeNotes?.[entry.issueId] ?? [],
+            doneWhen: runDoneWhen.get(entry.issueId) ?? [],
+            ...(runLastEvidence.has(entry.issueId)
+              ? { lastEvidence: runLastEvidence.get(entry.issueId) as string }
+              : {}),
             github,
           });
         } catch (error) {
           shipped = { ok: false, error: `push failed: ${oneLine(message(error))}` };
         }
         if (shipped.ok) {
+          const missing = shipped.evidence?.missing ?? [];
+          const doneWhen = runDoneWhen.get(entry.issueId) ?? [];
+          const current = s.qaFeedback[id];
+          if (missing.length > 0 && current?.evidence === undefined) {
+            // One fix before review (D-066). It joins a pending send-back, never replaces it.
+            const lines = missing.map((item) => `${doneWhen.indexOf(item) + 1}. ${item}`);
+            evidenceBack =
+              current === undefined || current.source === "evidence"
+                ? { source: "evidence", prUrl: shipped.prUrl, failing: lines, evidence: lines }
+                : { ...current, evidence: lines };
+          } else if (missing.length > 0) {
+            log(
+              `${entry.issueKey}: evidence still misses ${missing.length} Done-when item(s) after one fix, on to review`,
+            );
+          }
           // The part is recorded as shipped before the move, so a Linear automation that moves
           // it back to In Progress is repaired on the next tick, and a failed move too (MET-128).
+          // An evidence send-back keeps the record too: the state check holds it at Ready.
           s.shipped ??= {};
           s.shipped[entry.issueId] = {
             key: entry.issueKey,
             branch: entry.branch,
             prUrl: shipped.prUrl,
             at: clock.now().toISOString(),
+            ...(shipped.evidence?.section === undefined
+              ? {}
+              : { evidence: shipped.evidence.section }),
           };
           log(`${entry.issueKey}: ${shipped.created ? "opened" : "updated"} PR ${shipped.prUrl}`);
+          const scope = shipped.outOfScope;
+          if (scope !== undefined && scope.unexplained.length > 0) {
+            // The PR body or a PR comment now names this set (MET-289).
+            s.scopeNotes ??= {};
+            s.scopeNotes[entry.issueId] = [...scope.unexplained];
+          } else if (s.scopeNotes !== undefined) {
+            // A round that flags no files clears the note, so a later flag is posted again.
+            delete s.scopeNotes[entry.issueId];
+          }
+          if (scope !== undefined) {
+            const why =
+              scope.unexplained.length === 0
+                ? "reasons in the report"
+                : `no reason for ${scope.unexplained.join(", ")}, flagged for review`;
+            log(
+              `${entry.issueKey}: edited outside its Files list: ${scope.files.join(", ")} (${why})`,
+            );
+          }
         } else {
           outcome = { ...result, status: "error", error: shipped.error };
         }
       }
       runEnvs.delete(entry.issueId);
       runTitles.delete(entry.issueId);
+      runFiles.delete(entry.issueId);
+      runDoneWhen.delete(entry.issueId);
+      runLastEvidence.delete(entry.issueId);
       runParents.delete(entry.issueId);
       runHarnesses.delete(entry.issueId);
       if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
@@ -1732,9 +1866,27 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // The harness no longer has the session: drop it and let the next run start cold,
         // with the full brief. No attempt is counted (MET-156).
         if (s.sessions !== undefined) delete s.sessions[id];
+        // The scope note goes with the session (MET-289).
+        if (s.scopeNotes !== undefined) delete s.scopeNotes[id];
         const why = outcome.error ? oneLine(outcome.error) : "no turns";
         await requeueEntry();
         log(`${entry.issueKey}: resume failed (${why}), cold next`);
+      } else if (outcome.status === "ok" && evidenceBack !== undefined) {
+        // The builder's run worked, so no attempt counts; its next run is a send-back (D-066).
+        delete s.attempts[id];
+        clearSwitch(id);
+        s.qaFeedback[id] = evidenceBack;
+        const items = evidenceBack.evidence ?? [];
+        await safely(`comment on ${entry.issueKey}`, () =>
+          linear.comment(
+            id,
+            `**harnessd**: the PR has no evidence for ${items.length} Done-when item(s), so it goes back for one fix before review (D-066):\n${items.map((item) => `- ${item}`).join("\n")}`,
+          ),
+        );
+        await requeueEntry();
+        log(
+          `${entry.issueKey}: PR has no evidence for ${items.length} Done-when item(s), back for one fix`,
+        );
       } else if (outcome.status === "ok") {
         delete s.attempts[id];
         delete s.qaFeedback[id];
@@ -1847,10 +1999,20 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       pid,
     };
     s.inFlight.push(entry);
+    const lastEvidence = s.shipped?.[issue.id]?.evidence;
+    if (lastEvidence !== undefined) runLastEvidence.set(issue.id, lastEvidence);
     // A part that runs again is no longer shipped: its state is not repaired (MET-128).
     if (s.shipped !== undefined) delete s.shipped[issue.id];
     runTitles.set(issue.id, issue.title);
+    runFiles.set(issue.id, briefFiles(issue.description));
+    runDoneWhen.set(issue.id, briefDoneWhen(issue.description));
     runParents.set(issue.id, qa?.parent.id ?? issue.parentId ?? issue.id);
+    metrics?.record({
+      type: "link",
+      issueId: issue.id,
+      issueKey: issue.key,
+      parentId: qa?.parent.id ?? issue.parentId ?? issue.id,
+    });
     const fail = (error: unknown): Promise<void> =>
       finish(s, entry, {
         status: "error",
@@ -2068,6 +2230,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             round: (s.qaFailures[qa.parent.id] ?? 0) + 1,
             maxRounds,
             ...(s.reviewedHeads === undefined ? {} : { reviewedHeads: s.reviewedHeads }),
+            evidence: shippedEvidence(s),
           },
           {
             github,
@@ -2157,6 +2320,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         s.reviewedHeads[r.part.id] = head;
       }
+      const judged = result.reviews.filter((r) => r.decision !== "error").length;
+      if (judged > 0) metrics?.record({ type: "qa", parentId: qa.parent.id, judged });
       const record: PendingQa = {
         parentId: qa.parent.id,
         qaKey: issue.key,
@@ -2208,11 +2373,40 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (pausedNow) void pauseRuns();
   }
 
+  /** Parents whose read failed and was logged, so a lasting error logs one line. */
+  const parentReadFailed = new Set<string>();
+
+  /**
+   * True when the parent is Ready, read once per tick (`seen` lives for one tick). A read error
+   * fails open: the part runs as before, and the error logs once until a read succeeds.
+   */
+  async function parentIsReady(
+    parentId: string,
+    parentKey: string | undefined,
+    seen: Map<string, boolean>,
+  ): Promise<boolean> {
+    const known = seen.get(parentId);
+    if (known !== undefined) return known;
+    let ready = false;
+    try {
+      ready = (await linear.getIssue(parentId)).state.toLowerCase() === "ready";
+      parentReadFailed.delete(parentId);
+    } catch (error) {
+      if (!parentReadFailed.has(parentId)) {
+        parentReadFailed.add(parentId);
+        log(`could not read the parent ${parentKey ?? parentId}: ${message(error)}`);
+      }
+    }
+    seen.set(parentId, ready);
+    return ready;
+  }
+
   /** Ready sub-issues in priority order; parts must be unblocked, QA needs every part reviewed. */
   async function dispatchEligible(
     s: LoopState,
     report: TickReport,
     waiting: Set<string>,
+    parentStates: Map<string, boolean>,
   ): Promise<void> {
     const max = config.limits.max_concurrent;
     if (pausedNow) return;
@@ -2246,6 +2440,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         parentRecord !== undefined &&
         !parentRecord.parts.includes(issue.id) &&
         parentRecord.qa !== issue.id
+      ) {
+        continue;
+      }
+      // A part of a Ready parent with no split record is left by a split that never finished:
+      // the next split does not reuse it, so it never runs (MET-289, MET-275).
+      if (
+        parentRecord === undefined &&
+        issue.parentId !== undefined &&
+        (await parentIsReady(issue.parentId, issue.parentKey, parentStates))
       ) {
         continue;
       }
@@ -2357,6 +2560,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const switched = switchLine(issue.key, main, agent, choice.record, choice.why);
     if (switched !== undefined) log(switched);
     const adapter = tracked(harness);
+    // The first grill is the pick-up from Ready; the recorder keeps the first time (MET-288).
+    if (shouldGrill) metrics?.record({ type: "picked", parentId: issue.id, key: issue.key });
 
     // The children before this tick's grill. A marked child that was already here is an old
     // part, even when its marker matches the new plan (MET-216).
@@ -3155,9 +3360,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const waiting = new Set<string>();
     // The review of an In Review part starts before QA sees the same head (MET-224).
     await reviewRound.dispatchReviews(s, report);
-    await dispatchEligible(s, report, waiting);
+    // One parent read per tick for the unfinished-split check (MET-289).
+    const parentStates = new Map<string, boolean>();
+    await dispatchEligible(s, report, waiting, parentStates);
     await splitReady(report, waiting);
-    await dispatchEligible(s, report, waiting);
+    await dispatchEligible(s, report, waiting, parentStates);
     clearWaits(waiting);
     await save();
     report.paused = pausedNow;

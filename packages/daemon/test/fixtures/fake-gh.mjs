@@ -105,6 +105,8 @@ if (cmd === "repo" && sub === "view") {
       ],
     }),
   );
+} else if (cmd === "pr" && sub === "comment") {
+  process.stdout.write(`https://github.test/o/r/pull/${argv[2]}#issuecomment-1\n`);
 } else if (cmd === "pr" && sub === "merge") {
   process.stdout.write(`Squashed and merged pull request #${argv[2]}\n`);
 } else if (cmd === "pr" && sub === "edit") {

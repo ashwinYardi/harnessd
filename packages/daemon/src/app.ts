@@ -7,6 +7,7 @@ import {
   type HarnessId,
   type LoopView,
   type MergedConfig,
+  type MetricsView,
 } from "@harnessd/shared";
 import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
 import { createCodexAdapter } from "./adapters/codex.ts";
@@ -18,6 +19,7 @@ import {
   createCoordinatorLoop,
   type LoopSnapshot,
 } from "./coordinator/loop.ts";
+import { createFileMetricsStore, createMetricsRecorder } from "./coordinator/metrics.ts";
 import type { SlackFetch } from "./coordinator/slack.ts";
 import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
@@ -254,6 +256,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const secrets = createSecretStore({ globalDir: deps.globalDir, env: deps.env });
   const options: StatusOptions = { ...deps.status, secrets };
   const github = deps.github ?? createGhCli({ cwd: deps.repoDir });
+  // Per-ticket metrics (MET-288): built in setup too, so GET /api/metrics reads the file.
+  const metrics = createMetricsRecorder({ store: createFileMetricsStore(deps.repoDir), log });
   // Read on each request, so a key replaced in Settings is used on the next tick. The client
   // is built here, in setup too; the public accessor hides it until the loop starts.
   const linear =
@@ -299,6 +303,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       repoDir: deps.repoDir,
       inProgress: () => (loop?.running() ?? []).map((key) => ({ key })),
       releaseExpiredHolds: () => loop?.releaseExpiredHolds(),
+      metrics: () => metrics.snapshot(),
       log,
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
     });
@@ -329,6 +334,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           }
         : {}),
       notifier: visibility.notifier,
+      metrics,
       // A harness whose start check failed is skipped in the role order (D-048).
       harnessChecks: () => latestChecks,
       // Each hold's start and end goes to the daily summary (MET-82).
@@ -461,6 +467,19 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       },
     },
     { method: "POST", path: "/api/start", handler: start },
+    // Per-ticket rows and the totals next to their targets (MET-288, docs/API.md).
+    {
+      method: "GET",
+      path: "/api/metrics",
+      handler: (request): Promise<MetricsView> => {
+        const raw = request.query?.get("limit");
+        if (raw === null || raw === undefined) return metrics.snapshot();
+        if (!/^[1-9]\d{0,3}$/.test(raw)) {
+          throw new HttpError(400, "invalid_query", "limit must be a whole number from 1 to 9999");
+        }
+        return metrics.snapshot({ limit: Number(raw) });
+      },
+    },
   ];
 
   // GET /api/status polls often, so it reuses the worktree-write result for ten minutes.

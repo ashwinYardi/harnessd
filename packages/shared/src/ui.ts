@@ -159,3 +159,96 @@ export interface JobView {
    */
   manual?: string;
 }
+/** The agent roles a ticket's runs are counted by (MET-288). Grill and plan runs are `coordinator`. */
+export type MetricsRole = "coordinator" | "builder" | "reviewer" | "qa";
+
+/** What the loop recorded for one parent issue (MET-288). Times are ISO strings. */
+export interface TicketMetrics {
+  parentId: string;
+  /** The parent's key, once the loop has seen it. */
+  key?: string;
+  /** When the loop first picked the parent up from Ready (its first grill). */
+  pickedAt?: string;
+  /** When the loop first saw the parent in Done. */
+  doneAt?: string;
+  /** When the loop first saw the parent canceled. */
+  canceledAt?: string;
+  /** The last event for the row; the file keeps rows for 90 days after it. */
+  updatedAt?: string;
+  /** Finished agent runs, by role. */
+  runs: Record<MetricsRole, number>;
+  /** Reviewer verdicts, one per judged PR head. */
+  reviewRounds: number;
+  /** QA verdicts, one per judged part in each QA round. */
+  qaRounds: number;
+  /** Keys of the parts whose PR merged. */
+  prs: string[];
+  /** Moves to Needs input. */
+  needsInput: number;
+  /** PRs that waited for a human at the merge gate. */
+  humanActions: number;
+  /** Runs that stalled. */
+  stalls: number;
+  /** Other run stops that moved the next run to another harness, by class. */
+  stops: Record<string, number>;
+  /** Tokens of the runs that reported usage (D-040). */
+  tokens?: TokenSum;
+}
+
+/** One ticket row of GET /api/metrics. */
+export interface TicketMetricsRow extends TicketMetrics {
+  /** Minutes from `pickedAt` to `doneAt`, or null while either is unset. */
+  leadMinutes: number | null;
+  /** True when no Needs input and no human action stopped it. */
+  zeroTouch: boolean;
+}
+
+/** One total next to its target. `value` and `met` are null when no ticket counts yet. */
+export interface MetricTotal {
+  value: number | null;
+  target: number;
+  /** `at_most`: the value must not exceed the target. `at_least`: it must reach it. */
+  goal: "at_most" | "at_least";
+  met: boolean | null;
+}
+
+export interface MetricsTotals {
+  /** Tickets with both a pick-up and a Done time: the set most totals use. */
+  tickets: number;
+  leadMinutesMedian: MetricTotal;
+  leadMinutesP90: MetricTotal;
+  /** A fraction from 0 to 1. */
+  zeroTouchRate: MetricTotal;
+  /** Builder, reviewer and QA runs per merged PR. */
+  runsPerPr: MetricTotal;
+  reviewRoundsPerPr: MetricTotal;
+  qaRoundsPerPr: MetricTotal;
+  /** Tickets that reached Done in the last 7 days, divided by 7. */
+  ticketsPerDay: MetricTotal;
+}
+
+/** GET /api/metrics (MET-288). */
+export interface MetricsView {
+  at: string;
+  /**
+   * False when the metrics file never loaded: the view shows only events held in memory, so
+   * the totals are not real (MET-289).
+   */
+  loaded: boolean;
+  tickets: TicketMetricsRow[];
+  totals: MetricsTotals;
+}
+
+/** The fast-loop targets each total is checked against (MET-288). */
+export const METRICS_TARGETS: Record<
+  Exclude<keyof MetricsTotals, "tickets">,
+  Pick<MetricTotal, "target" | "goal">
+> = {
+  leadMinutesMedian: { target: 30, goal: "at_most" },
+  leadMinutesP90: { target: 90, goal: "at_most" },
+  zeroTouchRate: { target: 0.9, goal: "at_least" },
+  runsPerPr: { target: 3, goal: "at_most" },
+  reviewRoundsPerPr: { target: 2, goal: "at_most" },
+  qaRoundsPerPr: { target: 1, goal: "at_most" },
+  ticketsPerDay: { target: 15, goal: "at_least" },
+};

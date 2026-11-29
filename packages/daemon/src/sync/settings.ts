@@ -15,6 +15,11 @@ export interface NativeSettings {
    * Each entry replaces the one of the same name; every other entry stays.
    */
   entries?: Record<string, Record<string, unknown>>;
+  /**
+   * Every existing entry in `entries`' objects that sync does not own gets `enabled: false`,
+   * so a worktree run sees only sync's entries (MET-286). The entry itself stays.
+   */
+  disableOtherEntries?: boolean;
 }
 
 type Json = Record<string, unknown>;
@@ -81,7 +86,13 @@ export function mergeSettings(
     if (current !== undefined && !isRecord(current)) {
       refuse(path, `has a "${key}" that is not an object`);
     }
-    out[key] = { ...(current ?? {}), ...entries };
+    const others: Json = { ...(current ?? {}) };
+    if (ours.disableOtherEntries === true) {
+      for (const [name, entry] of Object.entries(others)) {
+        if (!(name in entries) && isRecord(entry)) others[name] = { ...entry, enabled: false };
+      }
+    }
+    out[key] = { ...others, ...entries };
   }
   return jsonFile(out);
 }

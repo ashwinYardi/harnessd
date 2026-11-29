@@ -16,7 +16,7 @@ import {
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
-import type { GitHub, PullRequest } from "../github/client.ts";
+import type { GitHub, PullRequest, PullRequestCheck } from "../github/client.ts";
 import type { LinearClient } from "../linear/client.ts";
 import { isNetworkError } from "../net-error.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
@@ -24,14 +24,23 @@ import { agentPromptHeader, partBrief } from "./dispatch.ts";
 import { runForReply } from "./grill.ts";
 import type { Notifier } from "./notifier.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
-import { cutDiff, MAX_PROMPT_DIFF, parseStrictJson, partItems } from "./qa.ts";
+import { cutDiff, describeCi, MAX_PROMPT_DIFF, parseStrictJson, partItems } from "./qa.ts";
 import type { ReviewDecision, ReviewFixHint } from "./review-decision.ts";
+import { briefFiles, outOfScope } from "./scope.ts";
 import { extractSection } from "./split.ts";
 import type { LoopState, QaFeedback } from "./state.ts";
 
 const runGit = promisify(execFile);
 
 /** One finding of a review verdict. */
+/** The only reasons a first or delta review may block on (D-067). */
+export const REVIEW_BLOCK_REASONS = ["correctness", "security", "scope", "done_when"] as const;
+export type ReviewBlockReason = (typeof REVIEW_BLOCK_REASONS)[number];
+
+function blockReason(value: unknown): ReviewBlockReason | undefined {
+  return REVIEW_BLOCK_REASONS.find((reason) => reason === value);
+}
+
 export interface ReviewFinding {
   /** Path from the repo root. */
   file: string;
@@ -46,6 +55,8 @@ export interface ReviewFinding {
   item?: string;
   /** The new evidence that a carried saved finding is still not fixed (D-061). */
   evidence?: string;
+  /** Why a blocking finding blocks; one without it still blocks and is logged (D-067). */
+  why?: ReviewBlockReason;
 }
 
 /** One saved finding's result in a re-review verdict (D-061). */
@@ -81,7 +92,7 @@ export type ParsedReviewVerdict =
 export const REVIEW_VERDICT_SHAPE = `{
   "decision": "approve" | "changes_requested",
   "findings": [
-    { "file": "string", "line": 1, "severity": "blocking" | "nit", "kind": "code" | "design", "text": "string" }
+    { "file": "string", "line": 1, "severity": "blocking" | "nit", "kind": "code" | "design", "why": "correctness" | "security" | "scope" | "done_when", "text": "string" }
   ]
 }`;
 
@@ -180,7 +191,7 @@ function unquoteGitPath(value: string): string {
   return out.startsWith("b/") ? out.slice(2) : out;
 }
 
-const FINDING_KEYS = ["file", "line", "severity", "kind", "text"];
+const FINDING_KEYS = ["file", "line", "severity", "kind", "why", "text"];
 
 function nonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
@@ -191,8 +202,15 @@ function nonEmpty(value: unknown): value is string {
  * non-empty file and text, an integer line >= 1, and `blocking`/`nit` plus `code`/`design`.
  * An approve with a blocking finding, or changes_requested with no blocking finding, is a
  * schema error. Invalid JSON after the backslash repair stays `not_json` (D-052).
+ *
+ * Then the one-pass check (D-067): a blocking finding with no allowed `why` stays blocking
+ * and gets one log line. The parser never changes a severity or the decision: only the
+ * reviewer passes a PR.
  */
-export function parseReviewVerdict(text: string): ParsedReviewVerdict {
+export function parseReviewVerdict(
+  text: string,
+  options: { log?: (line: string) => void } = {},
+): ParsedReviewVerdict {
   const parsed = parseStrictJson(text);
   if ("error" in parsed) {
     return { ok: false, error: `not JSON: ${parsed.error.message}`, kind: "not_json" };
@@ -231,11 +249,13 @@ export function parseReviewVerdict(text: string): ParsedReviewVerdict {
     if (!nonEmpty(raw.text)) {
       return { ok: false, error: `${path}.text: expected a non-empty string` };
     }
+    const why = blockReason(raw.why);
     findings.push({
       file: raw.file.trim(),
       line: raw.line,
       severity: raw.severity,
       kind: raw.kind,
+      ...(why === undefined ? {} : { why }),
       text: raw.text.trim(),
     });
   }
@@ -250,7 +270,17 @@ export function parseReviewVerdict(text: string): ParsedReviewVerdict {
       error: "decision: changes_requested needs at least one blocking finding",
     };
   }
-  return { ok: true, verdict: { decision: value.decision, findings } };
+  // Fail closed (D-067): only the reviewer passes a PR, so no rule changes a severity or
+  // the decision. A rule breach is logged once per finding.
+  const log = options.log ?? (() => {});
+  for (const finding of blocking) {
+    const where = `${finding.file}:${finding.line}`;
+    if (finding.why === undefined) {
+      log(`blocking finding ${where} has no allowed why, kept blocking`);
+    }
+  }
+  const decision = value.decision;
+  return { ok: true, verdict: { decision, findings } };
 }
 
 export type ParsedReReviewVerdict =
@@ -392,6 +422,8 @@ export function parseReReviewVerdict(
       text,
     };
     if (item !== undefined) finding.item = item;
+    const why = blockReason(raw.why);
+    if (why !== undefined) finding.why = why;
     newFindings.push(finding);
   }
 
@@ -431,7 +463,27 @@ export interface ReviewPromptInput {
   earlierFindings?: readonly ReviewFinding[];
   /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
   memory?: AgentMemory;
+  /** The PR head's CI checks, when `gh pr view` answered (D-067). */
+  ci?: PullRequestCheck[];
+  /** The builder's Evidence section from the last ship (D-066, D-067). */
+  evidence?: string;
 }
+
+/** The CI and the builder's Evidence, the reviewer's proof of each Done-when item (D-067). */
+function proofSections(ci: PullRequestCheck[] | undefined, evidence: string | undefined): string[] {
+  const text = evidence?.trim() ?? "";
+  return [
+    `## CI\n${describeCi(ci)}`,
+    `## Builder evidence\n${text === "" ? "(the PR body has no Evidence section)" : text}`,
+  ];
+}
+
+/** What a review may block on; everything else is a nit (D-067). */
+const BLOCK_RULES = [
+  "- Block only on correctness, security, scope, or a Done-when item that the change misses or the Evidence does not prove.",
+  "- Set `why` on each blocking finding: `correctness`, `security`, `scope` or `done_when`. A blocking finding with no allowed `why` still blocks, and harnessd logs it.",
+  "- Everything else is a nit: style, naming, structure, the rubric's polish points. A nit never blocks. harnessd posts every nit in one comment.",
+];
 
 /** The part's fixed brief plus the Decisions and Grill calls sections (D-044, D-049). */
 function reviewBrief(part: LinkedIssue): string {
@@ -494,9 +546,28 @@ const RUBRIC = [
   ].join("\n"),
 ].join("\n\n");
 
+/**
+ * The scope check for the reviewer (MET-289): files the whole PR diff edits outside the part's
+ * Files list, also on a re-review. The flag never fails the run; the reviewer judges each edit.
+ */
+function scopeSection(part: LinkedIssue, diff: string | undefined): string[] {
+  if (diff === undefined) return [];
+  const files = outOfScope([...diffFiles(diff)], briefFiles(part.description));
+  if (files.length === 0) return [];
+  return [
+    [
+      "## Files outside the part's Files list (MET-289)",
+      ...files.map((file) => `- \`${file}\``),
+      "",
+      "The builder's report in the PR body may give a reason on a `Scope:` line. " +
+        "Judge whether each edit belongs to this part. An edit that hides a problem, such as a loosened lint or test setup, is a blocking finding.",
+    ].join("\n"),
+  ];
+}
+
 /** The reviewer's prompt for one PR. */
 export function buildReviewPrompt(input: ReviewPromptInput): string {
-  const { agent, part, parent, pr, diff, delta, earlierFindings, memory } = input;
+  const { agent, part, parent, pr, diff, delta, earlierFindings, memory, ci, evidence } = input;
   const out = agentPromptHeader(agent, part, "");
   const earlierBlocking = (earlierFindings ?? []).filter(
     (finding) => finding.severity === "blocking",
@@ -509,6 +580,8 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     `## Parent issue ${parent.key}: ${parent.title}\n${parent.url}\n\n` +
       `${parent.description.trim() || "(none)"}`,
     `## Part brief\n${reviewBrief(part)}`,
+    ...proofSections(ci, evidence),
+    ...scopeSection(part, diff ?? delta),
     ...(earlierBlocking.length > 0
       ? [
           `## Earlier blocking findings (${earlierBlocking.length})\n` +
@@ -524,6 +597,13 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       "- Judge the change, not the tests alone: a green test run does not excuse a design fault or a hot-path regression.",
       "- A finding names the file and the line closest to the fault. A design finding points at the line where the design breaks.",
       "- Mark a finding `blocking` only when it must be fixed before merge. A `nit` is polish that does not block.",
+      ...BLOCK_RULES,
+      ...(delta === undefined
+        ? []
+        : [
+            "- This is a delta review. Focus on the delta since the last reviewed head.",
+            "- Block on any defect the delta causes, wherever it shows, for example a broken caller in a file the delta does not touch.",
+          ]),
       "- Approve only when there is no blocking finding.",
     ].join("\n"),
     RUBRIC,
@@ -542,6 +622,8 @@ export interface ReReviewPromptInput {
   pr: PullRequest;
   /** The diff since the last review. */
   delta: string;
+  /** The whole PR diff, for the scope check (MET-289). The prompt shows only the delta. */
+  diff?: string;
   /** The blocking findings of the earlier review round, in `reviewFindingList` order. */
   savedFindings?: readonly ReviewFinding[];
   /** Alias for `savedFindings`, matching `ReviewPromptInput` (D-061). */
@@ -550,6 +632,10 @@ export interface ReReviewPromptInput {
   findings?: readonly ReviewFinding[];
   /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
   memory?: AgentMemory;
+  /** The PR head's CI checks (D-067). */
+  ci?: PullRequestCheck[];
+  /** The builder's Evidence section from the last ship (D-066, D-067). */
+  evidence?: string;
 }
 
 /** The part's Goal, Done when and Verify: the only brief a re-review judges against (D-061). */
@@ -569,7 +655,7 @@ function reReviewBrief(part: LinkedIssue): string {
  * turn into a full new review.
  */
 export function buildReReviewPrompt(input: ReReviewPromptInput): string {
-  const { agent, part, pr, delta, memory } = input;
+  const { agent, part, pr, delta, diff, memory, ci, evidence } = input;
   const savedFindings = (
     input.savedFindings ??
     input.earlierFindings ??
@@ -587,6 +673,8 @@ export function buildReReviewPrompt(input: ReReviewPromptInput): string {
         .map((line) => `- ${line}`)
         .join("\n")}`,
     `## Part brief\n${reReviewBrief(part)}`,
+    ...proofSections(ci, evidence),
+    ...scopeSection(part, diff ?? delta),
     [
       "## How to re-review",
       "- This is a re-review after a send-back. Judge only the saved findings above and the delta since the last review.",
@@ -742,10 +830,13 @@ export interface ReviewRunInput {
   since?: { sha: string; findings: readonly ReviewFinding[] };
   /** True when this run checks only the saved findings and the delta (MET-234, D-061). */
   reReview?: boolean;
+  /** The builder's Evidence section from the last ship (D-066, D-067). */
+  evidence?: string;
 }
 
 export interface ReviewRunDeps {
-  github: Pick<GitHub, "prDiff" | "findPrByHead">;
+  /** `prStatus` gives the reviewer the CI result; without it the prompt says so (D-067). */
+  github: Pick<GitHub, "prDiff" | "findPrByHead"> & Partial<Pick<GitHub, "prStatus">>;
   worktrees: Pick<TaskWorktrees, "checkout" | "remove">;
   adapter: HarnessAdapter;
   agent: ResolvedAgentConfig;
@@ -855,13 +946,27 @@ export async function runReview(
         deltaFiles = files;
       }
     }
+    let ci: PullRequestCheck[] | undefined;
+    if (deps.github.prStatus !== undefined) {
+      try {
+        ci = (await deps.github.prStatus(pr.number)).checks;
+      } catch (error) {
+        log(`${part.key}: could not read the CI for the review: ${message(error)}`);
+      }
+    }
+    const proof = {
+      ...(ci === undefined ? {} : { ci }),
+      ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
+    };
     const prompt = reReview
       ? buildReReviewPrompt({
           agent,
           part,
           pr,
           delta: delta as string,
+          diff,
           savedFindings: saved,
+          ...proof,
           ...(deps.memory === undefined ? {} : { memory: deps.memory }),
         })
       : buildReviewPrompt({
@@ -872,6 +977,7 @@ export async function runReview(
           diff,
           ...(delta === undefined ? {} : { delta }),
           ...(since === undefined ? {} : { earlierFindings: since.findings }),
+          ...proof,
           ...(deps.memory === undefined ? {} : { memory: deps.memory }),
         });
 
@@ -913,7 +1019,7 @@ export async function runReview(
       ? parseReReviewVerdict(reply.text, saved, part, deltaFiles, (line) =>
           log(`${part.key}: ${line}`),
         )
-      : parseReviewVerdict(reply.text);
+      : parseReviewVerdict(reply.text, { log: (line) => log(`${part.key}: ${line}`) });
     if (!parsed.ok) {
       return {
         pr,

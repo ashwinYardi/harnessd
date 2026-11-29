@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { totals } from "./metrics.ts";
 import type { Notice } from "./notifier.ts";
 import {
   createDailySummary,
@@ -316,4 +317,57 @@ test("an end recorded after a carried-over start closes it, even with an earlier
   assert.equal(await h.summary.check(), true);
   assert.doesNotMatch(h.posts[1] ?? "", /limited/, "the hold is closed, not counted all day");
   assert.deepEqual(h.box.state.holdEvents, []);
+});
+
+test("the summary adds one line with the loop metrics totals (MET-288)", async () => {
+  const h = harness(
+    "2026-11-20T15:35:00Z",
+    { lastSentAt: "2026-11-19T15:30:00.000Z" },
+    {
+      inProgress: () => [],
+      metrics: async () => ({
+        loaded: true,
+        totals: totals([], new Date("2026-11-20T15:35:00Z")),
+      }),
+    },
+  );
+  assert.equal(await h.summary.check(), true);
+  assert.deepEqual(h.posts[0]?.split("\n"), [
+    "*harnessd daily summary* since 19 Nov 21:00 (Asia/Kolkata)",
+    "*Merged*: none",
+    "*Blocked*: none",
+    "Loop metrics (0 tickets): lead median n/a (target ≤30m), p90 n/a (≤90m), zero-touch n/a (≥90%), runs/PR n/a (≤3), review rounds/PR n/a (≤2), QA rounds/PR n/a (≤1), tickets/day 0.0 (≥15)",
+    "*In progress*: none",
+  ]);
+});
+
+test("a failed metrics read leaves the line out and logs it", async () => {
+  const h = harness(
+    "2026-11-20T15:35:00Z",
+    { lastSentAt: "2026-11-19T15:30:00.000Z" },
+    {
+      metrics: async () => {
+        throw new Error("no file");
+      },
+    },
+  );
+  assert.equal(await h.summary.check(), true);
+  assert.doesNotMatch(h.posts[0] ?? "", /Loop metrics/);
+  assert.deepEqual(h.logs, ["summary: could not read the metrics: no file"]);
+});
+
+test("a metrics view that never loaded leaves the line out and logs it (MET-289)", async () => {
+  const h = harness(
+    "2026-11-20T15:35:00Z",
+    { lastSentAt: "2026-11-19T15:30:00.000Z" },
+    {
+      metrics: async () => ({
+        loaded: false,
+        totals: totals([], new Date("2026-11-20T15:35:00Z")),
+      }),
+    },
+  );
+  assert.equal(await h.summary.check(), true);
+  assert.doesNotMatch(h.posts[0] ?? "", /Loop metrics/);
+  assert.deepEqual(h.logs, ["summary: the metrics file has not loaded; line left out"]);
 });

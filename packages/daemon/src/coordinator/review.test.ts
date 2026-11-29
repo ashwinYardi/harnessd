@@ -148,6 +148,7 @@ test("a delta replaces the full diff and earlier blocking findings are listed (M
     file: "src/cache.ts",
     line: 42,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The cache grows without a limit.",
   };
@@ -172,6 +173,7 @@ const savedFindings: ReviewFinding[] = [
     file: "src/cache.ts",
     line: 42,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The cache grows without a limit.",
   },
@@ -179,6 +181,7 @@ const savedFindings: ReviewFinding[] = [
     file: "src/api.ts",
     line: 7,
     severity: "blocking",
+    why: "correctness",
     kind: "design",
     text: "The seam sits in the wrong module.",
   },
@@ -258,6 +261,7 @@ test("a re-review whose delta paths cannot be read falls back to the full review
     file: "src/api.ts",
     line: 1,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -320,6 +324,7 @@ test("parseReReviewVerdict carries open saved findings and drops out-of-delta bl
         file: "src/new.ts",
         line: 3,
         severity: "blocking",
+        why: "correctness",
         kind: "code",
         text: "It breaks the second item.",
         item: "A re-review checks only the saved findings",
@@ -328,6 +333,7 @@ test("parseReReviewVerdict carries open saved findings and drops out-of-delta bl
         file: "src/out.ts",
         line: 4,
         severity: "blocking",
+        why: "correctness",
         kind: "code",
         text: "Outside the delta.",
         item: "The review run works",
@@ -336,6 +342,7 @@ test("parseReReviewVerdict carries open saved findings and drops out-of-delta bl
         file: "src/new.ts",
         line: 5,
         severity: "blocking",
+        why: "correctness",
         kind: "design",
         text: "No Done-when item.",
       },
@@ -362,12 +369,14 @@ test("parseReReviewVerdict carries open saved findings and drops out-of-delta bl
     {
       ...savedFindings[1],
       severity: "blocking",
+      why: "correctness",
       evidence: "The seam still sits in the wrong module.",
     },
     {
       file: "src/new.ts",
       line: 3,
       severity: "blocking",
+      why: "correctness",
       kind: "code",
       text: "It breaks the second item.",
       item: "A re-review checks only the saved findings",
@@ -390,6 +399,7 @@ test("parseReReviewVerdict carries open saved findings and drops out-of-delta bl
           file: "src/out.ts",
           line: 4,
           severity: "blocking",
+          why: "correctness",
           kind: "code",
           text: "Outside the delta.",
           item: "The review run works",
@@ -419,6 +429,7 @@ test("parseReReviewVerdict is strict about saved ids and the decision (MET-234, 
     file: "src/new.ts",
     line: 1,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "It breaks an item.",
     item: "The review run works",
@@ -523,6 +534,7 @@ test("the delta file scan reads headers, not hunk content, and unquotes paths (M
           file: "untouched.ts",
           line: 1,
           severity: "blocking",
+          why: "correctness",
           kind: "code",
           text: "Hunk content tricked the scan.",
           item: "The review run works",
@@ -563,6 +575,7 @@ test("parseReReviewVerdict keeps exact changed file names with trailing whitespa
           file: exact,
           line: 1,
           severity: "blocking",
+          why: "correctness",
           kind: "code",
           text: "This file is in the delta.",
           item: "The review run works",
@@ -571,6 +584,7 @@ test("parseReReviewVerdict keeps exact changed file names with trailing whitespa
           file: "src/ends-with-space.ts",
           line: 2,
           severity: "blocking",
+          why: "correctness",
           kind: "code",
           text: "This name is not in the delta.",
           item: "The review run works",
@@ -597,6 +611,7 @@ test("a carried saved finding keeps its new evidence in the send-back and across
     file: "src/api.ts",
     line: 7,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The seam sits in the wrong module.",
     evidence,
@@ -674,6 +689,7 @@ test("a re-review settle sends back only the open blocking findings and counts o
     file: "src/api.ts",
     line: 7,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The seam sits in the wrong module.",
   };
@@ -731,6 +747,7 @@ test("parseReviewVerdict accepts an approve or a changes_requested verdict", () 
         file: "src/a.ts",
         line: 12,
         severity: "blocking",
+        why: "correctness",
         kind: "code",
         text: "The loop reads the file on every tick.",
       },
@@ -752,6 +769,7 @@ test("parseReviewVerdict accepts an approve or a changes_requested verdict", () 
         file: "src/a.ts",
         line: 12,
         severity: "blocking",
+        why: "correctness",
         kind: "code",
         text: "The loop reads the file on every tick.",
       },
@@ -771,6 +789,7 @@ test("parseReviewVerdict is strict", () => {
     file: "src/a.ts",
     line: 1,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "A fault.",
   };
@@ -857,6 +876,7 @@ test("the review comment lists every blocking finding and nit with file:line (ME
           file: "src/a.ts",
           line: 12,
           severity: "blocking",
+          why: "correctness",
           kind: "code",
           text: "The loop reads the file on every tick.",
         },
@@ -1071,6 +1091,7 @@ test("a design finding takes the coordinator's fix and keeps each hint with its 
     file: "src/shape.ts",
     line: 4,
     severity: "blocking",
+    why: "correctness",
     kind: "design",
     text: "This belongs in the review module, not the loop.",
   };
@@ -1078,6 +1099,7 @@ test("a design finding takes the coordinator's fix and keeps each hint with its 
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -1584,4 +1606,243 @@ test("a saved fix is honored when the round count is at or over a lowered cap (M
   assert.equal(state.reviewFailures?.[part.id], 6, "the replayed send-back counts its round");
   assert.deepEqual(state.qaFeedback[part.id]?.hints, [{ id: "R1", hint: "Fix it." }]);
   assert.deepEqual(notices, [], "a saved fix does not escalate at the lowered cap");
+});
+
+test("the review prompt flags files the diff edits outside the part's Files list (MET-289)", () => {
+  const diff = [
+    "diff --git a/packages/daemon/src/coordinator/review.ts b/packages/daemon/src/coordinator/review.ts",
+    "+export const reviewed = true;",
+    "diff --git a/biome.json b/biome.json",
+    '+{ "ignore": ["fixtures"] }',
+  ].join("\n");
+  const prompt = buildReviewPrompt({ agent, part, parent, pr: pr(), diff });
+  assert.match(prompt, /## Files outside the part's Files list \(MET-289\)\n- `biome\.json`\n/);
+  assert.match(prompt, /`Scope:` line/);
+  assert.match(prompt, /Judge whether each edit belongs to this part/);
+
+  const inScope = buildReviewPrompt({
+    agent,
+    part,
+    parent,
+    pr: pr(),
+    diff: "diff --git a/packages/daemon/src/coordinator/review.ts b/packages/daemon/src/coordinator/review.ts\n+x",
+  });
+  assert.doesNotMatch(inScope, /Files outside the part's Files list/);
+});
+
+test("a re-review and a delta review list unlisted files from the whole PR diff (MET-289)", () => {
+  const diff = [
+    "diff --git a/packages/daemon/src/coordinator/review.ts b/packages/daemon/src/coordinator/review.ts",
+    "+export const reviewed = true;",
+    "diff --git a/biome.json b/biome.json",
+    '+{ "ignore": ["fixtures"] }',
+  ].join("\n");
+  // The delta since the last review touches only a listed file.
+  const delta =
+    "diff --git a/packages/daemon/src/coordinator/review.ts b/packages/daemon/src/coordinator/review.ts\n+fixed";
+  const reReview = buildReReviewPrompt({ agent, part, pr: pr(), delta, diff });
+  assert.match(reReview, /## Files outside the part's Files list \(MET-289\)\n- `biome\.json`\n/);
+  const deltaReview = buildReviewPrompt({ agent, part, parent, pr: pr(), diff, delta });
+  assert.match(
+    deltaReview,
+    /## Files outside the part's Files list \(MET-289\)\n- `biome\.json`\n/,
+  );
+});
+
+// --- one-pass review (D-067) -------------------------------------------------
+
+function replyAdapter(reply: unknown, prompts: string[]): HarnessAdapter {
+  return {
+    id: "claude-code",
+    start(task) {
+      prompts.push(task.prompt);
+      const result: RunResult = {
+        status: "ok",
+        exitCode: 0,
+        durationMs: 1,
+        tokens: emptyTokenUsage(),
+        finalText: JSON.stringify(reply),
+      };
+      return {
+        events: (async function* () {
+          yield { type: "end" as const, result };
+        })(),
+        result: Promise.resolve(result),
+        cancel: async () => {},
+      };
+    },
+  };
+}
+
+const reviewWorktrees = {
+  async checkout() {
+    return { path: "/wt/review", branch: "b", resumed: false };
+  },
+  async remove() {
+    return { removed: true };
+  },
+};
+
+test("the review prompt gives the CI result, the builder's Evidence and the block rules (D-067)", () => {
+  const prompt = buildReviewPrompt({
+    agent,
+    part,
+    parent,
+    pr: pr(),
+    diff: "diff --git a/src/a.ts b/src/a.ts\n+x",
+    ci: [{ name: "test", state: "pass", detail: "SUCCESS" }],
+    evidence: "1. The review run works: `pnpm test` → 12 passed",
+  });
+  for (const text of [
+    "## CI\n- test: success",
+    "## Builder evidence\n1. The review run works: `pnpm test` → 12 passed",
+    "Block only on correctness, security, scope, or a Done-when item that the change misses or the Evidence does not prove.",
+    "Set `why` on each blocking finding: `correctness`, `security`, `scope` or `done_when`.",
+    "Everything else is a nit: style, naming, structure, the rubric's polish points. A nit never blocks.",
+    '"why": "correctness" | "security" | "scope" | "done_when"',
+  ]) {
+    assert.ok(prompt.includes(text), text);
+  }
+  const bare = buildReviewPrompt({ agent, part, parent, pr: pr(), diff: "+x" });
+  assert.ok(bare.includes("## Builder evidence\n(the PR body has no Evidence section)"));
+  assert.ok(bare.includes("## CI\n(could not read the checks"));
+});
+
+test("a blocking finding with no allowed why stays blocking and is logged once; a nit never blocks (D-067)", () => {
+  const logs: string[] = [];
+  const finding = { file: "src/a.ts", line: 3, kind: "code", text: "Rename it." };
+  const parsed = parseReviewVerdict(
+    JSON.stringify({
+      decision: "changes_requested",
+      findings: [
+        { ...finding, severity: "blocking" },
+        { ...finding, line: 4, severity: "blocking", why: "style" },
+        { ...finding, line: 5, severity: "nit" },
+      ],
+    }),
+    { log: (line) => logs.push(line) },
+  );
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.equal(parsed.verdict.decision, "changes_requested", "only the reviewer passes a PR");
+  assert.deepEqual(
+    parsed.verdict.findings.map((f) => [f.line, f.severity]),
+    [
+      [3, "blocking"],
+      [4, "blocking"],
+      [5, "nit"],
+    ],
+  );
+  assert.deepEqual(logs, [
+    "blocking finding src/a.ts:3 has no allowed why, kept blocking",
+    "blocking finding src/a.ts:4 has no allowed why, kept blocking",
+  ]);
+
+  const nits = parseReviewVerdict(
+    JSON.stringify({ decision: "approve", findings: [{ ...finding, severity: "nit" }] }),
+  );
+  assert.equal(nits.ok && nits.verdict.decision, "approve", "a nit never blocks");
+
+  for (const why of ["correctness", "security", "scope", "done_when"]) {
+    const kept = parseReviewVerdict(
+      JSON.stringify({
+        decision: "changes_requested",
+        findings: [{ ...finding, severity: "blocking", why }],
+      }),
+    );
+    assert.equal(kept.ok && kept.verdict.decision, "changes_requested", why);
+    assert.equal(kept.ok && kept.verdict.findings[0]?.why, why);
+  }
+});
+
+test("runReview reads CI, passes the Evidence, and a delta review keeps a blocking finding in any file the delta breaks (D-067)", async () => {
+  const prompts: string[] = [];
+  const logs: string[] = [];
+  const blocking = (file: string) => ({
+    file,
+    line: 1,
+    severity: "blocking",
+    kind: "code",
+    why: "correctness",
+    text: `A fault in ${file}.`,
+  });
+  const result = await runReview(
+    {
+      part,
+      parent,
+      pr: pr(),
+      budgetMs: 1_000,
+      since: { sha: "old", findings: [] },
+      evidence: "1. The review run works: ok",
+    },
+    {
+      github: {
+        async prDiff() {
+          return "FULL DIFF";
+        },
+        async findPrByHead() {
+          return pr();
+        },
+        async prStatus() {
+          return {
+            number: 223,
+            url: pr().url,
+            state: "OPEN",
+            headRefOid: "sha223",
+            mergeable: "MERGEABLE",
+            checks: [{ name: "ci", state: "fail", detail: "FAILURE" }],
+            files: [],
+            changedFiles: 0,
+          };
+        },
+      },
+      worktrees: reviewWorktrees,
+      adapter: replyAdapter(
+        {
+          decision: "changes_requested",
+          findings: [blocking("src/delta.ts"), blocking("src/old.ts")],
+        },
+        prompts,
+      ),
+      agent,
+      deltaDiff: async () => "DELTA",
+      deltaFiles: async () => new Set(["src/delta.ts"]),
+      log: (line) => logs.push(line),
+    },
+  );
+
+  const prompt = prompts[0] ?? "";
+  assert.match(prompt, /## CI\n- ci: failure/);
+  assert.match(prompt, /## Builder evidence\n1\. The review run works: ok/);
+  assert.equal(result.verdict?.decision, "changes_requested");
+  assert.deepEqual(
+    result.verdict?.findings.map((f) => [f.file, f.severity]),
+    [
+      ["src/delta.ts", "blocking"],
+      ["src/old.ts", "blocking"],
+    ],
+  );
+  assert.ok(!logs.some((line) => line.includes("outside the delta")), logs.join("\n"));
+  for (const text of [
+    "This is a delta review. Focus on the delta since the last reviewed head.",
+    "Block on any defect the delta causes, wherever it shows, for example a broken caller in a file the delta does not touch.",
+  ]) {
+    assert.ok(prompt.includes(text), text);
+  }
+  assert.ok(!prompt.includes("only in a file the delta changes"));
+});
+
+test("a re-review prompt also carries the CI and the builder's Evidence (D-067)", () => {
+  const prompt = buildReReviewPrompt({
+    agent,
+    part,
+    pr: pr(),
+    delta: reReviewDelta,
+    savedFindings,
+    ci: [{ name: "test", state: "fail", detail: "FAILURE" }],
+    evidence: "1. The review run works: ok",
+  });
+  assert.ok(prompt.includes("## CI\n- test: failure"));
+  assert.ok(prompt.includes("## Builder evidence\n1. The review run works: ok"));
+  assert.ok(!prompt.includes("## Senior-dev rubric"), "the re-review rules stay (D-061)");
 });
