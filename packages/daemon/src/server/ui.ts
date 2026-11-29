@@ -72,8 +72,13 @@ export function agentsView(config: MergedConfig, loop: LoopSnapshot): AgentsSnap
 export interface BoardReader {
   read(): Promise<BoardSnapshot>;
   /**
+   * Replaces or adds one issue from a write, without a Linear list read (MET-307). The next
+   * poll keeps this copy while Linear still returns an older `updatedAt`.
+   */
+  upsert(issue: BoardIssue): void;
+  /**
    * The last cached board with the loop's marks applied right now, without a Linear read.
-   * Undefined before the first read. The loop's own marks republish through this.
+   * Undefined before the first read or write. The loop's own marks republish through this.
    */
   cached?(): BoardSnapshot | undefined;
 }
@@ -98,11 +103,24 @@ export function createBoardSource(options: BoardSourceOptions): BoardReader {
   let readAt = Number.NEGATIVE_INFINITY;
   let error: string | undefined;
   let reading: Promise<void> | undefined;
+  /** Copies a write returned, kept until a Linear read catches up to them (MET-307). */
+  const written = new Map<string, BoardIssue>();
+
+  /** A read plus the written copies whose `updatedAt` it has not reached yet. */
+  function merge(read: BoardIssue[]): BoardIssue[] {
+    return read.map((item) => {
+      const copy = written.get(item.id);
+      if (copy === undefined) return item;
+      if (Date.parse(copy.updatedAt) > Date.parse(item.updatedAt)) return copy;
+      written.delete(item.id);
+      return item;
+    });
+  }
 
   async function refresh(): Promise<void> {
     const at = now();
     try {
-      issues = await options.read();
+      issues = merge(await options.read());
       fetchedAt = at.toISOString();
       error = undefined;
     } catch (e) {
@@ -127,8 +145,15 @@ export function createBoardSource(options: BoardSourceOptions): BoardReader {
       }
       return snapshot();
     },
+    upsert(issue: BoardIssue) {
+      // The write's own updatedAt is newer than the Linear copy an in-flight poll may hold.
+      written.set(issue.id, issue);
+      const at = issues.findIndex((item) => item.id === issue.id);
+      if (at === -1) issues.push(issue);
+      else issues[at] = issue;
+    },
     cached() {
-      return readAt === Number.NEGATIVE_INFINITY ? undefined : snapshot();
+      return readAt === Number.NEGATIVE_INFINITY && written.size === 0 ? undefined : snapshot();
     },
   };
 }

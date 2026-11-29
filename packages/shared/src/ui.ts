@@ -5,7 +5,7 @@
 import type { HarnessLimit } from "./api.ts";
 import type { AgentRole } from "./config.ts";
 import type { HarnessId } from "./index.ts";
-import type { Priority, Size } from "./linear.ts";
+import type { DoneWhenItem, Priority, Size } from "./linear.ts";
 
 /** Tokens one parent used: input, cached (read plus write) and output (D-040). */
 export interface TokenSum {
@@ -38,6 +38,21 @@ export interface BoardIssue {
   agent?: string;
   /** Tokens the issue spent across its runs, when it has any (D-040). */
   tokens?: TokenSum;
+  /** Linear's manual list position; a lower value sits higher in the column (D-073). */
+  sortOrder?: number;
+}
+
+/**
+ * One issue as GET /api/issues/:key returns it (MET-307): the board card, the markdown
+ * body, its Done-when checklist, its Linear children, and the PR the loop shipped.
+ */
+export interface IssueDetail {
+  issue: BoardIssue;
+  description: string;
+  doneWhen: DoneWhenItem[];
+  parts: BoardIssue[];
+  /** The shipped PR url, or the parent's part PRs, when the loop shipped one. */
+  pr?: string;
 }
 
 export interface BoardSnapshot {

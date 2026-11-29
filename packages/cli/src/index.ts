@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { defaultGlobalDir, findRepoRoot, serveMemory, syncRepo, vaultDirs } from "@harnessd/daemon";
 import { ConfigError, VERSION } from "@harnessd/shared";
+import { runCtl } from "./ctl.ts";
 import { type RunChecks, runDoctor } from "./doctor.ts";
 import { type InitSystem, runInit } from "./init.ts";
 import { type LoopIO, runLoop } from "./loop.ts";
@@ -42,6 +43,9 @@ Commands:
   pause [--reason <text>]
                Stop every agent in every workspace; worktrees are kept
   resume       Let the loop dispatch again
+  ctl <command>
+               Read or write the board through the running daemon: board, show,
+               move, create, comment, pause, resume and status (docs/CTL.md)
   mcp memory [--workspace <dir>]
                Serve the memory vaults over MCP on stdio (sync registers it)
   version      Print the version
@@ -110,6 +114,8 @@ export async function run(argv: readonly string[], io: CliIO): Promise<number> {
       return runPause(rest, io);
     case "resume":
       return runResume(rest, io);
+    case "ctl":
+      return runCtl(rest, io);
     case "version":
     case "--version":
     case "-v":

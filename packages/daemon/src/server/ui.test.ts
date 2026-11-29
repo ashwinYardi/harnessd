@@ -142,6 +142,47 @@ test("the board source caches Linear, keeps the last good read, and serves it wi
   assert.deepEqual(board.cached?.(), stale, "the cached board reports the error too");
 });
 
+test("a write upserts into the cache and survives a poll that is still older (MET-307)", async () => {
+  let now = 0;
+  const reads: BoardIssue[][] = [
+    [issue("MET-41", "In Progress")],
+    [issue("MET-41", "In Progress", { title: "Old title" })],
+    [issue("MET-41", "Ready", { title: "New title" })],
+  ];
+  const board = createBoardSource({
+    read: async () => reads.shift() ?? [],
+    loop: () => idle,
+    ttlMs: 15_000,
+    now: () => new Date(Date.UTC(2026, 10, 20, 10) + now),
+  });
+  await board.read();
+
+  const written = issue("MET-41", "Ready", {
+    title: "New title",
+    updatedAt: "2026-11-20T10:01:00.000Z",
+    sortOrder: 1,
+  });
+  board.upsert(written);
+  assert.deepEqual(board.cached?.()?.issues, [written], "the write shows at once");
+
+  now = 16_000;
+  const stale = await board.read();
+  assert.deepEqual(stale.issues, [written], "the older poll does not undo the write");
+
+  now = 32_000;
+  const fresh = await board.read();
+  assert.equal(fresh.issues[0]?.title, "New title", "Linear caught up");
+  assert.equal(fresh.issues[0]?.state, "Ready");
+});
+
+test("an upsert before the first read serves that issue as the cached board (MET-307)", () => {
+  const board = createBoardSource({ read: async () => [], loop: () => idle });
+  assert.equal(board.cached?.(), undefined);
+  const written = issue("MET-42", "Backlog");
+  board.upsert(written);
+  assert.deepEqual(board.cached?.(), { fetchedAt: null, issues: [written] });
+});
+
 async function api(
   options: {
     loop?: () => LoopSnapshot;
@@ -154,6 +195,7 @@ async function api(
   const loop = options.loop ?? (() => running);
   const boardSource = {
     read: options.board ?? (async (): Promise<BoardSnapshot> => ({ fetchedAt: null, issues: [] })),
+    upsert: (): void => {},
   };
   const ui = createUiApi({
     bus,

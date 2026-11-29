@@ -23,6 +23,8 @@ export interface RawIssue {
   state?: { name: string } | null;
   team?: { id: string; key: string } | null;
   labels?: { nodes: { name: string }[] } | null;
+  /** The owning project, selected for the issue write routes (MET-307). */
+  project?: { id: string; name: string } | null;
   projectMilestone?: { name: string } | null;
   parent?: { id: string; identifier: string } | null;
   inverseRelations?: {

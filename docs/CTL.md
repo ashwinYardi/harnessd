@@ -1,0 +1,131 @@
+# `harnessd ctl`
+
+`harnessd ctl` reads and changes the board through the running daemon's loopback API
+(MET-307, D-073). It is a thin client: every command calls one or two routes from
+[docs/API.md](API.md) and prints the route's answer.
+
+```sh
+harnessd ctl board
+```
+
+Every command prints **one compact JSON object on stdout**.
+
+- **Exit 0** — the route answered 2xx; stdout is the route body.
+- **Exit 1** — the daemon is not running, did not answer, or the route failed; stdout is
+  `{ "error", "message", "status"?, "fields"? }`.
+- **Exit 2** — a usage error; stdout is `{ "error": "usage", "message" }`.
+
+A write command takes an optional `--idempotency-key <key>`. Without one, ctl sends a new
+random UUID. Repeating a call with the same key is safe while the daemon keeps the key:
+the same body returns the saved answer, and a different body answers 409
+`idempotency_conflict`. See [docs/API.md](API.md#issue-routes-met-257) for the body rules.
+
+When no daemon is running, every command prints:
+
+```json
+{"error":"daemon_not_running","message":"No harnessd daemon is running. Start it with harnessd run."}
+```
+
+and exits 1. `ctl pause` and `ctl resume` only call the API; they do not write the pause
+flag file. `harnessd pause` stays the kill switch that works with no daemon (D-014).
+
+## `board`
+
+Arguments: none. Calls `GET /api/board`.
+
+```sh
+harnessd ctl board
+{"fetchedAt":"2026-11-30T10:00:00.000Z","issues":[{"id":"…","key":"MET-307","title":"Issue write routes","state":"Ready",…}]}
+```
+
+Exit 0 on a board; exit 1 if the daemon is not running or the route fails.
+
+## `show <key>`
+
+Arguments: one Linear key. Calls `GET /api/issues/<key>` and returns `IssueDetail`: the
+board card, the markdown description, the Done-when checklist, the Linear children, the
+shipped PR, and the state.
+
+```sh
+harnessd ctl show MET-307
+{"issue":{"key":"MET-307","state":"In Progress",…},"description":"…","doneWhen":[{"text":"…","checked":false}],"parts":[…],"pr":"https://github.com/…/pull/161"}
+```
+
+Exit 0 on an issue; exit 1 when the issue is not found or the daemon is not running.
+
+## `move <key> <state> [--after <key> | --top] [--idempotency-key <key>]`
+
+Arguments: the issue key and the target workflow state. `--after <key>` places the issue
+after that issue in the target column. `--top` places it at the top (`after: null`).
+Without either, only the state changes. Calls `POST /api/issues/<key>/move`.
+
+```sh
+harnessd ctl move MET-307 Ready --after MET-305 --idempotency-key move-met-307
+{"id":"…","key":"MET-307","state":"Ready","sortOrder":7,…}
+```
+
+Exit 0 on the updated issue; exit 1 when the issue is running (409 `busy`), is outside
+the configured team or project (404), or the write fails. Exit 2 when `--after` and
+`--top` are both given or an argument is missing.
+
+## `create --title <text> [--description <text> | --description-file <path>] [--milestone <name>] [--priority 0-4] [--state <name>] [--idempotency-key <key>]`
+
+Arguments: `--title` is required and 1 to 255 characters. Give the body as text or as a
+file, not both. The milestone is a project milestone name. Priority is 0 to 4. The state
+defaults to `Backlog`. Calls `POST /api/issues`.
+
+```sh
+harnessd ctl create --title "Record the pick" --description-file brief.md --state Backlog --idempotency-key create-met-308
+{"id":"…","key":"MET-308","title":"Record the pick","state":"Backlog",…}
+```
+
+Exit 0 on the new issue; exit 1 on a Linear failure, an unknown state or milestone, or no
+daemon. Exit 2 on a missing title, both description forms, or a priority outside 0 to 4.
+
+## `comment <key> (<text> | --file <path>) [--idempotency-key <key>]`
+
+Arguments: the issue key and one markdown text argument, or `--file <path>`. Calls
+`POST /api/issues/<key>/comment`.
+
+```sh
+harnessd ctl comment MET-307 "Please re-run QA at the new head." --idempotency-key comment-met-307
+{"id":"…","key":"MET-307","state":"In Progress",…}
+```
+
+Exit 0 on the updated issue; exit 1 when the issue is not found or the daemon is not
+running. Exit 2 when both text and `--file` are given, or the comment is empty.
+
+## `pause [--reason <text>]`
+
+Arguments: an optional reason. Calls `POST /api/pause`. This is the API pause, not the
+flag file: `harnessd pause` remains the kill switch that works with no daemon (D-014).
+
+```sh
+harnessd ctl pause --reason "deploy freeze"
+{"paused":true,"since":"2026-11-30T10:00:00.000Z","reason":"deploy freeze","cancelled":1}
+```
+
+Exit 0 on the new pause state; exit 1 if the daemon is not running or the route fails.
+
+## `resume`
+
+Arguments: none. Calls `POST /api/resume`.
+
+```sh
+harnessd ctl resume
+{"paused":false}
+```
+
+Exit 0 on the new pause state; exit 1 if the daemon is not running or the route fails.
+
+## `status`
+
+Arguments: none. Calls `GET /api/loop` and `GET /api/pause` and prints both. It does not
+call `GET /api/status`, which runs the checks and is slow.
+
+```sh
+harnessd ctl status
+{"loop":{"state":"running","blocking":[],"repo":"harnessd","limits":[]},"pause":{"paused":false}}
+```
+
+Exit 0 on both answers; exit 1 if the daemon is not running or either route fails.

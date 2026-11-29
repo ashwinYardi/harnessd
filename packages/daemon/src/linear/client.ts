@@ -79,6 +79,28 @@ export interface CreateSubIssueInput {
   labels?: string[];
 }
 
+/** A new top-level issue (MET-307). `state` is matched by name in the team. */
+export interface CreateIssueInput {
+  teamId: string;
+  projectId?: string;
+  title: string;
+  /** Markdown body. */
+  description?: string;
+  /** Project milestone id, from `findMilestone`. */
+  milestoneId?: string;
+  priority?: number;
+  state: string;
+}
+
+/** One issue read from Linear, with the scope that owns it (MET-307). */
+export interface IssueRecord {
+  issue: Issue;
+  /** The same issue as the board shows it. */
+  board: BoardIssue;
+  team: { id: string; key: string } | null;
+  project: { id: string; name: string } | null;
+}
+
 interface ParentMeta {
   teamId: string;
   projectId: string | undefined;
@@ -114,6 +136,7 @@ const ISSUE_FIELDS = `
   state { name }
   team { id key }
   labels { nodes { name } }
+  project { id name }
   projectMilestone { name }
   parent { id identifier }
   inverseRelations { nodes { type issue { identifier state { type name } id } } }
@@ -138,15 +161,23 @@ const BOARD_ISSUES_QUERY = `query BoardIssues($filter: IssueFilter!, $first: Int
 const READY_CONTAINING_QUERY = issuesQuery("ReadyIssuesContaining");
 
 const ISSUE_CHILDREN_QUERY = `query IssueChildren($id: String!) {
-  issue(id: $id) { id children(first: 100) { nodes { ${ISSUE_FIELDS} } } }
+  issue(id: $id) { id children(first: 100) { nodes { ${ISSUE_FIELDS} updatedAt } } }
 }`;
 
 const PARENT_META_QUERY = `query IssueParentMeta($id: String!) {
   issue(id: $id) { id team { id } project { id } labels { nodes { id name } } }
 }`;
 
+const PROJECTS_BY_NAME_QUERY = `query ProjectsByName($name: String!) {
+  projects(filter: { name: { eqIgnoreCase: $name } }, first: 10) { nodes { id name } }
+}`;
+
+const PROJECT_MILESTONES_QUERY = `query ProjectMilestones($projectId: String!) {
+  project(id: $projectId) { id projectMilestones(first: 100) { nodes { id name } } }
+}`;
+
 const ISSUE_CREATE_MUTATION = `mutation IssueCreate($input: IssueCreateInput!) {
-  issueCreate(input: $input) { success issue { ${ISSUE_FIELDS} } }
+  issueCreate(input: $input) { success issue { ${ISSUE_FIELDS} updatedAt } }
 }`;
 
 const RELATION_CREATE_MUTATION = `mutation IssueRelationCreate($input: IssueRelationCreateInput!) {
@@ -166,7 +197,7 @@ const TEAM_STATES_QUERY = `query TeamStates($teamId: String!) {
 }`;
 
 const ISSUE_UPDATE_MUTATION = `mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {
-  issueUpdate(id: $id, input: $input) { success issue { id state { name } } }
+  issueUpdate(id: $id, input: $input) { success issue { ${ISSUE_FIELDS} updatedAt } }
 }`;
 
 const COMMENT_CREATE_MUTATION = `mutation CommentCreate($input: CommentCreateInput!) {
@@ -244,20 +275,7 @@ export class LinearClient {
     return raws
       .map((raw) => {
         const issue = this.#remember(raw);
-        const item: BoardIssue = {
-          id: issue.id,
-          key: issue.key,
-          title: issue.title,
-          state: issue.state,
-          priority: issue.priority,
-          labels: issue.labels,
-          url: issue.url,
-          blockedBy: issue.blockedBy,
-          updatedAt: raw.updatedAt ?? raw.createdAt,
-        };
-        if (issue.size !== undefined) item.size = issue.size;
-        if (raw.parent?.identifier) item.parentKey = raw.parent.identifier;
-        return item;
+        return toBoardIssue(raw, issue);
       })
       .sort(compareBoard);
   }
@@ -339,9 +357,108 @@ export class LinearClient {
 
   /** Reads one issue by key ("MET-12") or UUID. */
   async getIssue(keyOrId: string): Promise<Issue> {
+    return (await this.readIssue(keyOrId)).issue;
+  }
+
+  /** Reads one issue with its board card and the team and project that own it. */
+  async readIssue(keyOrId: string): Promise<IssueRecord> {
     const data: { issue: RawIssue | null } = await this.request(ISSUE_QUERY, { id: keyOrId });
     if (!data.issue) throw new LinearError("not_found", `Linear issue ${keyOrId} not found.`);
-    return this.#remember(data.issue);
+    const issue = this.#remember(data.issue);
+    return {
+      issue,
+      board: toBoardIssue(data.issue, issue),
+      team: data.issue.team ?? null,
+      project: data.issue.project ?? null,
+    };
+  }
+
+  /** The board cards of an issue's Linear children, in creation order (MET-307). */
+  async listBoardChildren(parentId: string): Promise<BoardIssue[]> {
+    const data: { issue: { children: { nodes: RawIssue[] } | null } | null } = await this.request(
+      ISSUE_CHILDREN_QUERY,
+      { id: parentId },
+    );
+    if (!data.issue) throw new LinearError("not_found", `Linear issue ${parentId} not found.`);
+    return (data.issue.children?.nodes ?? [])
+      .slice()
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+      .map((raw) => toBoardIssue(raw, this.#remember(raw)));
+  }
+
+  /** A project by id, or by name (case-insensitive). */
+  async findProject(idOrName: string): Promise<{ id: string; name: string } | undefined> {
+    if (UUID.test(idOrName)) return { id: idOrName, name: idOrName };
+    const data: { projects: { nodes: { id: string; name: string }[] } | null } = await this.request(
+      PROJECTS_BY_NAME_QUERY,
+      { name: idOrName },
+    );
+    return data.projects?.nodes.find((p) => p.name.toLowerCase() === idOrName.toLowerCase());
+  }
+
+  /** A project milestone by name (case-insensitive). */
+  async findMilestone(
+    projectId: string,
+    name: string,
+  ): Promise<{ id: string; name: string } | undefined> {
+    const data: {
+      project: { projectMilestones: { nodes: { id: string; name: string }[] } } | null;
+    } = await this.request(PROJECT_MILESTONES_QUERY, { projectId });
+    if (!data.project) return undefined;
+    return data.project.projectMilestones.nodes.find(
+      (milestone) => milestone.name.toLowerCase() === name.toLowerCase(),
+    );
+  }
+
+  /** A workflow state id by name (case-insensitive), or undefined when the team has none. */
+  async findState(teamId: string, name: string): Promise<string | undefined> {
+    const states = await this.#statesOf(teamId);
+    return states.find((state) => state.name.toLowerCase() === name.toLowerCase())?.id;
+  }
+
+  /** Creates a top-level issue and returns its board card (MET-307). */
+  async createIssue(input: CreateIssueInput): Promise<BoardIssue> {
+    const stateId = await this.#stateId(input.teamId, input.state as WorkflowStateName);
+    const create: Record<string, unknown> = {
+      teamId: input.teamId,
+      title: input.title,
+      stateId,
+    };
+    if (input.description !== undefined) create.description = input.description;
+    if (input.projectId !== undefined) create.projectId = input.projectId;
+    if (input.milestoneId !== undefined) create.projectMilestoneId = input.milestoneId;
+    if (input.priority !== undefined) create.priority = input.priority;
+    const data: { issueCreate: { success: boolean; issue: RawIssue | null } } = await this.request(
+      ISSUE_CREATE_MUTATION,
+      { input: create },
+    );
+    if (!data.issueCreate?.success || !data.issueCreate.issue) {
+      throw new LinearError("graphql", `Linear did not create the issue "${input.title}".`);
+    }
+    return toBoardIssue(data.issueCreate.issue, this.#remember(data.issueCreate.issue));
+  }
+
+  /** Sets an issue's state and/or Linear manual position in one update (MET-307). */
+  async updateIssue(
+    id: string,
+    input: { state?: string; sortOrder?: number },
+  ): Promise<BoardIssue> {
+    const update: Record<string, unknown> = {};
+    if (input.state !== undefined) {
+      update.stateId = await this.#stateId(
+        await this.#teamOf(id),
+        input.state as WorkflowStateName,
+      );
+    }
+    if (input.sortOrder !== undefined) update.sortOrder = input.sortOrder;
+    const data: { issueUpdate: { success: boolean; issue: RawIssue | null } } = await this.request(
+      ISSUE_UPDATE_MUTATION,
+      { id, input: update },
+    );
+    if (!data.issueUpdate?.success || !data.issueUpdate.issue) {
+      throw new LinearError("graphql", `Linear did not update ${id}.`);
+    }
+    return toBoardIssue(data.issueUpdate.issue, this.#remember(data.issueUpdate.issue));
   }
 
   /** Moves an issue to a workflow state of its team, matched by name (case-insensitive). */
@@ -598,6 +715,25 @@ export function boardFilter(options: ListReadyOptions): Record<string, unknown> 
 function compareBoard(a: BoardIssue, b: BoardIssue): number {
   const rank = (p: number) => (p === 0 ? 5 : p);
   return rank(a.priority) - rank(b.priority) || keyNumber(a.key) - keyNumber(b.key);
+}
+
+/** One Linear node as the board shows it. */
+function toBoardIssue(raw: RawIssue, issue: Issue): BoardIssue {
+  const item: BoardIssue = {
+    id: issue.id,
+    key: issue.key,
+    title: issue.title,
+    state: issue.state,
+    priority: issue.priority,
+    labels: issue.labels,
+    url: issue.url,
+    blockedBy: issue.blockedBy,
+    updatedAt: raw.updatedAt ?? raw.createdAt,
+  };
+  if (issue.size !== undefined) item.size = issue.size;
+  if (raw.sortOrder !== undefined && raw.sortOrder !== null) item.sortOrder = raw.sortOrder;
+  if (raw.parent?.identifier) item.parentKey = raw.parent.identifier;
+  return item;
 }
 
 /** Retry-After as delta-seconds or an HTTP date, in ms. */
