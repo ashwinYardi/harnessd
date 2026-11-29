@@ -1585,3 +1585,44 @@ test("a saved fix is honored when the round count is at or over a lowered cap (M
   assert.deepEqual(state.qaFeedback[part.id]?.hints, [{ id: "R1", hint: "Fix it." }]);
   assert.deepEqual(notices, [], "a saved fix does not escalate at the lowered cap");
 });
+
+test("the review prompt flags files the diff edits outside the part's Files list (MET-289)", () => {
+  const diff = [
+    "diff --git a/packages/daemon/src/coordinator/review.ts b/packages/daemon/src/coordinator/review.ts",
+    "+export const reviewed = true;",
+    "diff --git a/biome.json b/biome.json",
+    '+{ "ignore": ["fixtures"] }',
+  ].join("\n");
+  const prompt = buildReviewPrompt({ agent, part, parent, pr: pr(), diff });
+  assert.match(prompt, /## Files outside the part's Files list \(MET-289\)\n- `biome\.json`\n/);
+  assert.match(prompt, /`Scope:` line/);
+  assert.match(prompt, /Judge whether each edit belongs to this part/);
+
+  const inScope = buildReviewPrompt({
+    agent,
+    part,
+    parent,
+    pr: pr(),
+    diff: "diff --git a/packages/daemon/src/coordinator/review.ts b/packages/daemon/src/coordinator/review.ts\n+x",
+  });
+  assert.doesNotMatch(inScope, /Files outside the part's Files list/);
+});
+
+test("a re-review and a delta review list unlisted files from the whole PR diff (MET-289)", () => {
+  const diff = [
+    "diff --git a/packages/daemon/src/coordinator/review.ts b/packages/daemon/src/coordinator/review.ts",
+    "+export const reviewed = true;",
+    "diff --git a/biome.json b/biome.json",
+    '+{ "ignore": ["fixtures"] }',
+  ].join("\n");
+  // The delta since the last review touches only a listed file.
+  const delta =
+    "diff --git a/packages/daemon/src/coordinator/review.ts b/packages/daemon/src/coordinator/review.ts\n+fixed";
+  const reReview = buildReReviewPrompt({ agent, part, pr: pr(), delta, diff });
+  assert.match(reReview, /## Files outside the part's Files list \(MET-289\)\n- `biome\.json`\n/);
+  const deltaReview = buildReviewPrompt({ agent, part, parent, pr: pr(), diff, delta });
+  assert.match(
+    deltaReview,
+    /## Files outside the part's Files list \(MET-289\)\n- `biome\.json`\n/,
+  );
+});

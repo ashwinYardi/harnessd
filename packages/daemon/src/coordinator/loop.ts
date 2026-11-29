@@ -87,6 +87,7 @@ import {
   settleQa,
 } from "./qa.ts";
 import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
+import { briefFiles } from "./scope.ts";
 import { type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import {
   formatSplitComment,
@@ -639,6 +640,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runEnvs = new Map<string, Record<string, string>>();
   /** The sub-issue title, by id, for the commit and PR titles. */
   const runTitles = new Map<string, string>();
+  /** The part's Files list per run, for the scope check at ship time (MET-289). */
+  const runFiles = new Map<string, string[]>();
   /** The parent issue id per sub-issue id, for the token sum (D-040). */
   const runParents = new Map<string, string>();
   /** The harness a part run started on, so its session is stored with the right one (MET-156). */
@@ -1630,6 +1633,28 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   /** Keep the run in flight until Linear confirms that it is Ready. */
   async function requeueStopped(s: LoopState, entry: InFlightRun): Promise<boolean> {
+    // A human who canceled or finished the issue wins: the pause never moves it back to
+    // Ready (MET-289, MET-275). A read error keeps the entry for the next tick.
+    let state: string;
+    try {
+      state = (await linear.getIssue(entry.issueId)).state.toLowerCase();
+    } catch (error) {
+      log(`${entry.issueKey}: could not read it for the re-queue: ${message(error)}`);
+      return false;
+    }
+    if (state === "done" || isCanceledState(state)) {
+      // The guard still keeps a part worktree with unshipped work. A QA or review checkout is
+      // never kept, as in the crash re-queue.
+      if (entry.worktree !== "") {
+        await removeWithGuard(s, entry, entry.worktree, {
+          force: entry.role === "qa" || entry.role === "reviewer",
+        });
+      }
+      s.inFlight = s.inFlight.filter((e) => e !== entry);
+      await save();
+      log(`${entry.issueKey}: ${state}, not re-queued`);
+      return true;
+    }
     const moved = await safely(`re-queue ${entry.issueKey}`, () =>
       linear.moveTo(entry.issueId, "Ready"),
     );
@@ -1721,6 +1746,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             ...(entry.issueUrl ? { issueUrl: entry.issueUrl } : {}),
             ...(result.finalText ? { finalText: result.finalText } : {}),
             ...(env ? { env } : {}),
+            allowedFiles: runFiles.get(entry.issueId) ?? [],
+            lastScopeNote: s.scopeNotes?.[entry.issueId] ?? [],
             github,
           });
         } catch (error) {
@@ -1737,12 +1764,31 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             at: clock.now().toISOString(),
           };
           log(`${entry.issueKey}: ${shipped.created ? "opened" : "updated"} PR ${shipped.prUrl}`);
+          const scope = shipped.outOfScope;
+          if (scope !== undefined && scope.unexplained.length > 0) {
+            // The PR body or a PR comment now names this set (MET-289).
+            s.scopeNotes ??= {};
+            s.scopeNotes[entry.issueId] = [...scope.unexplained];
+          } else if (s.scopeNotes !== undefined) {
+            // A round that flags no files clears the note, so a later flag is posted again.
+            delete s.scopeNotes[entry.issueId];
+          }
+          if (scope !== undefined) {
+            const why =
+              scope.unexplained.length === 0
+                ? "reasons in the report"
+                : `no reason for ${scope.unexplained.join(", ")}, flagged for review`;
+            log(
+              `${entry.issueKey}: edited outside its Files list: ${scope.files.join(", ")} (${why})`,
+            );
+          }
         } else {
           outcome = { ...result, status: "error", error: shipped.error };
         }
       }
       runEnvs.delete(entry.issueId);
       runTitles.delete(entry.issueId);
+      runFiles.delete(entry.issueId);
       runParents.delete(entry.issueId);
       runHarnesses.delete(entry.issueId);
       if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
@@ -1754,6 +1800,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // The harness no longer has the session: drop it and let the next run start cold,
         // with the full brief. No attempt is counted (MET-156).
         if (s.sessions !== undefined) delete s.sessions[id];
+        // The scope note goes with the session (MET-289).
+        if (s.scopeNotes !== undefined) delete s.scopeNotes[id];
         const why = outcome.error ? oneLine(outcome.error) : "no turns";
         await requeueEntry();
         log(`${entry.issueKey}: resume failed (${why}), cold next`);
@@ -1872,6 +1920,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // A part that runs again is no longer shipped: its state is not repaired (MET-128).
     if (s.shipped !== undefined) delete s.shipped[issue.id];
     runTitles.set(issue.id, issue.title);
+    runFiles.set(issue.id, briefFiles(issue.description));
     runParents.set(issue.id, qa?.parent.id ?? issue.parentId ?? issue.id);
     metrics?.record({
       type: "link",
@@ -2238,11 +2287,40 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (pausedNow) void pauseRuns();
   }
 
+  /** Parents whose read failed and was logged, so a lasting error logs one line. */
+  const parentReadFailed = new Set<string>();
+
+  /**
+   * True when the parent is Ready, read once per tick (`seen` lives for one tick). A read error
+   * fails open: the part runs as before, and the error logs once until a read succeeds.
+   */
+  async function parentIsReady(
+    parentId: string,
+    parentKey: string | undefined,
+    seen: Map<string, boolean>,
+  ): Promise<boolean> {
+    const known = seen.get(parentId);
+    if (known !== undefined) return known;
+    let ready = false;
+    try {
+      ready = (await linear.getIssue(parentId)).state.toLowerCase() === "ready";
+      parentReadFailed.delete(parentId);
+    } catch (error) {
+      if (!parentReadFailed.has(parentId)) {
+        parentReadFailed.add(parentId);
+        log(`could not read the parent ${parentKey ?? parentId}: ${message(error)}`);
+      }
+    }
+    seen.set(parentId, ready);
+    return ready;
+  }
+
   /** Ready sub-issues in priority order; parts must be unblocked, QA needs every part reviewed. */
   async function dispatchEligible(
     s: LoopState,
     report: TickReport,
     waiting: Set<string>,
+    parentStates: Map<string, boolean>,
   ): Promise<void> {
     const max = config.limits.max_concurrent;
     if (pausedNow) return;
@@ -2276,6 +2354,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         parentRecord !== undefined &&
         !parentRecord.parts.includes(issue.id) &&
         parentRecord.qa !== issue.id
+      ) {
+        continue;
+      }
+      // A part of a Ready parent with no split record is left by a split that never finished:
+      // the next split does not reuse it, so it never runs (MET-289, MET-275).
+      if (
+        parentRecord === undefined &&
+        issue.parentId !== undefined &&
+        (await parentIsReady(issue.parentId, issue.parentKey, parentStates))
       ) {
         continue;
       }
@@ -3187,9 +3274,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const waiting = new Set<string>();
     // The review of an In Review part starts before QA sees the same head (MET-224).
     await reviewRound.dispatchReviews(s, report);
-    await dispatchEligible(s, report, waiting);
+    // One parent read per tick for the unfinished-split check (MET-289).
+    const parentStates = new Map<string, boolean>();
+    await dispatchEligible(s, report, waiting, parentStates);
     await splitReady(report, waiting);
-    await dispatchEligible(s, report, waiting);
+    await dispatchEligible(s, report, waiting, parentStates);
     clearWaits(waiting);
     await save();
     report.paused = pausedNow;

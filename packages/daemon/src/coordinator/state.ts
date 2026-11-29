@@ -7,6 +7,7 @@ import {
   type HarnessId,
   isEscalationTrigger,
   isHarnessId,
+  isRecord,
   type SelfUpdateState,
   type SelfUpdateView,
   type TokenSum,
@@ -397,6 +398,8 @@ export interface LoopState {
   splits?: Record<string, SplitRecord>;
   /** The last session of each part run, per part id (MET-156). Optional for old files. */
   sessions?: Record<string, PartSession>;
+  /** The files the last scope note named, per part id, so a send-back notes a set once (MET-289). */
+  scopeNotes?: Record<string, string[]>;
   /** The next harness to try, per issue id (D-048). Optional for old files. */
   harnessSwitch?: Record<string, HarnessSwitch>;
   /** QA verdicts a network error left to post and settle, per QA sub-issue id (MET-213). */
@@ -636,6 +639,17 @@ function merges(value: unknown): PendingMerge[] {
       continue;
     }
     out.push(m as PendingMerge);
+  }
+  return out;
+}
+
+/** The noted file lists per part id; a non-list entry drops, and so does a non-string file. */
+function scopeNotes(value: unknown): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  if (!isRecord(value)) return out;
+  for (const [id, files] of Object.entries(value)) {
+    if (!Array.isArray(files)) continue;
+    out[id] = files.filter((file): file is string => typeof file === "string");
   }
   return out;
 }
@@ -1143,6 +1157,7 @@ export function parseLoopState(text: string): LoopState {
       : { usageBaseline: usageBaselines(raw.usageBaseline) }),
     ...(raw.splits === undefined ? {} : { splits: splitRecords(raw.splits) }),
     ...(raw.sessions === undefined ? {} : { sessions: partSessions(raw.sessions) }),
+    ...(raw.scopeNotes === undefined ? {} : { scopeNotes: scopeNotes(raw.scopeNotes) }),
     ...(raw.harnessSwitch === undefined
       ? {}
       : { harnessSwitch: harnessSwitches(raw.harnessSwitch) }),

@@ -51,6 +51,7 @@ export const PLAN_RULES = [
   "uncovered_item",
   "qa_mode",
   "unknown_runner",
+  "brief_pointer",
 ] as const;
 export type PlanRule = (typeof PLAN_RULES)[number];
 
@@ -75,6 +76,7 @@ export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   uncovered_item: "D-049",
   qa_mode: "D-053",
   unknown_runner: "D-049",
+  brief_pointer: "D-049",
 };
 
 /** The coordinator's fixed fix line per rule (MET-253). */
@@ -92,7 +94,59 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   qa_mode: "set qa to agent",
   unknown_runner:
     "take each Verify command from the repo's package.json scripts, and use the test runner it names",
+  brief_pointer: "copy the required text into Goal and Steps; put a link only in Spec links",
 };
+
+/**
+ * Verbs and phrases that send the reader somewhere else for the text. Case is ignored. Kept
+ * narrow on purpose: a missed pointer is cheap, a false positive sends a parent to Needs input.
+ */
+const POINTER_VERB = "(?:see|per|read|according to|(?:as\\s+)?(?:described|stated|noted)\\s+in)";
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Phrases that send the builder to a tracker comment or another issue for required text
+ * (MET-289). A builder reads only its brief, so the text must be copied in. Each pattern is a
+ * pointer verb, then a tracker reference:
+ * - "the comment above/below", "<TEAM-n>'s comment" or "the owner's comment", each at the end
+ *   of its clause, so "the reviewer's comment format" is no pointer;
+ * - "the comment on <TEAM-n>";
+ * - the issue "<TEAM-n>" itself.
+ * Only the parent's own team key counts, so D-049, ISO-8601 or UTF-8 is no pointer. A task
+ * about a comment ("add a Linear comment", "update the comment above loadState") is none.
+ */
+function briefPointers(teamKey: string): RegExp[] {
+  const key = `${escapeRegex(teamKey)}-\\d+\\b`;
+  // The key keeps its case; everything else ignores case.
+  const ci = (pattern: string): string =>
+    pattern.replace(/\\.|[a-z]/g, (c) => (c.length > 1 ? c : `[${c}${c.toUpperCase()}]`));
+  const verb = `\\b${ci(POINTER_VERB)}\\s+`;
+  const comment = ci("comments?");
+  const the = `(?:${ci("the")}\\s+)?`;
+  // The reference ends its clause: "see the comment above." or "... above for the shape".
+  const clauseEnd = `(?=\\s*(?:$|[.,;:!?)]|\\s${ci("for")}\\b))`;
+  return [
+    new RegExp(`${verb}${ci("the")}\\s+${comment}\\s+${ci("(?:above|below)")}${clauseEnd}`),
+    new RegExp(`${verb}${the}${comment}\\s+${ci("on")}\\s+${the}(?:${ci("issue")}\\s+)?${key}`),
+    new RegExp(`${verb}${key}'s\\s+${comment}${clauseEnd}`),
+    new RegExp(
+      `${verb}${ci("the")}\\s+${ci("(?:owner|coordinator|human|reviewer|parent)")}'s\\s+${comment}${clauseEnd}`,
+    ),
+    new RegExp(`${verb}${the}(?:${ci("issue")}\\s+|${ci("ticket")}\\s+)?${key}`),
+  ];
+}
+
+/** The first phrase in the text that points away from the brief, if any (MET-289). */
+export function briefPointer(text: string, teamKey: string): string | undefined {
+  for (const pattern of briefPointers(teamKey)) {
+    const match = pattern.exec(text);
+    if (match !== null) return match[0];
+  }
+  return undefined;
+}
 
 /** Paths of the frontend area: the UI app (MET-161). */
 export const FRONTEND_AREA_PREFIX = "packages/ui/app/";
@@ -501,6 +555,7 @@ export function checkPlan(
   };
   const total = parent.doneWhen.length;
   const covered = new Set<number>();
+  const teamKey = parent.key.replace(/-\d+$/, "");
   for (const [i, part] of parts.entries()) {
     const path = `parts[${i}]`;
     if (part.goal.trim() === "") {
@@ -568,6 +623,20 @@ export function checkPlan(
           );
         }
       }
+    }
+    // A builder reads only its brief: required text is copied in, not pointed to (MET-289).
+    // Only the text the coordinator writes is checked; the parent's Done when is the human's.
+    const pointed: Array<[string, string]> = [
+      [`${path}.goal`, part.goal],
+      ...part.steps.map((step, j): [string, string] => [`${path}.steps[${j}]`, step]),
+    ];
+    for (const [where, value] of pointed) {
+      const phrase = briefPointer(value, teamKey);
+      if (phrase === undefined) continue;
+      fail(
+        "brief_pointer",
+        `${where}: "${phrase}" points the builder elsewhere; copy the text into the brief (MET-289)`,
+      );
     }
     // QA from tests needs a runnable proof and no UI or live-app check (D-053).
     if (part.qa === "tests") {
@@ -669,6 +738,7 @@ export function buildPlanPrompt({
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
       '- Set "qa" to "tests" only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. In all other cases set "agent".',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',
+      'Copy every required text into the brief. Never tell the builder to read a comment or another issue ("see the comment above", "as described in MET-12"); the builder cannot read them (MET-289).',
       "You may read files in this repo; do not edit anything.",
     ].join("\n"),
     `Reply with strict JSON only, no prose and no code fence, in exactly this shape:\n${PLAN_REPLY_SHAPE}`,

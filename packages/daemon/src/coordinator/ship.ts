@@ -3,6 +3,7 @@
 // for every harness sandbox. See docs/LOOP.md.
 import { spawn } from "node:child_process";
 import type { GitHub } from "../github/client.ts";
+import { outOfScope, scopeNote, unexplained } from "./scope.ts";
 
 /** Every git and gh call in the ship step stops after this (D-002, MET-109). */
 export const SHIP_TIMEOUT_MS = 60_000;
@@ -26,8 +27,22 @@ export interface ShipInput {
    * file, so generated native files never enter the commit.
    */
   env?: Record<string, string>;
+  /**
+   * The part's Files list. When set, edits outside it are flagged: for each file no `Scope:`
+   * line of the report names, the commit and PR bodies carry the note (MET-289). A flag never
+   * fails the run.
+   */
+  allowedFiles?: readonly string[];
+  /** The files the part's last scope note named; a send-back with the same set posts none. */
+  lastScopeNote?: readonly string[];
   github: GitHub;
   timeoutMs?: number;
+}
+
+/** Files a run edited outside its Files list, and those its report gives no reason for. */
+export interface ScopeFlag {
+  files: string[];
+  unexplained: string[];
 }
 
 export interface Shipped {
@@ -37,6 +52,8 @@ export interface Shipped {
   prUrl: string;
   /** False when an open PR already uses the run branch: the push updated it. */
   created: boolean;
+  /** Set when the run edited files outside its Files list (MET-289). */
+  outOfScope?: ScopeFlag;
 }
 
 export interface ShipFailed {
@@ -192,6 +209,44 @@ export function shipTitle(issueKey: string, title: string): string {
   return rest === "" ? issueKey : `${issueKey}: ${rest}`;
 }
 
+/** True when both lists hold the same files, in any order. */
+function sameFiles(a: readonly string[], b: readonly string[]): boolean {
+  const left = [...new Set(a)].sort();
+  const right = [...new Set(b)].sort();
+  return left.length === right.length && left.every((file, i) => file === right[i]);
+}
+
+/**
+ * The staged tree's edits since the branch point that the Files list leaves out (MET-289). The index
+ * holds the agent's commits and its staged work, so one diff covers both. A git error skips
+ * the check: it only informs the reviewer.
+ */
+async function scopeFlag(
+  input: ShipInput,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<ScopeFlag | undefined> {
+  if (input.allowedFiles === undefined || input.allowedFiles.length === 0) return undefined;
+  let changed: string[];
+  try {
+    const base = await defaultBranch(input.worktree, env).catch(() => "main");
+    const ref = await baseRef(input.worktree, base, env);
+    // From the branch point, so commits main gained since then are not the run's edits.
+    const fork = (
+      await git(input.worktree, ["merge-base", "HEAD", ref], env, { timeoutMs })
+    ).trim();
+    const out = await git(input.worktree, ["diff", "--cached", "--name-only", "-z", fork], env, {
+      timeoutMs,
+    });
+    changed = out.split("\0").filter((file) => file !== "");
+  } catch {
+    return undefined;
+  }
+  const files = outOfScope(changed, input.allowedFiles);
+  if (files.length === 0) return undefined;
+  return { files, unexplained: unexplained(files, input.finalText) };
+}
+
 /**
  * Commits the worktree with the run's excludes, pushes the branch with no force, then
  * opens a PR when the issue has none. A run with nothing ahead of base fails as
@@ -208,15 +263,23 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
     oneLine(error instanceof Error ? error.message : String(error));
 
   let committed = false;
+  let flag: ScopeFlag | undefined;
+  let finalText = input.finalText;
   try {
     await git(input.worktree, ["add", "-A"], env, { timeoutMs });
     const staged = (
       await git(input.worktree, ["diff", "--cached", "--name-only"], env, { timeoutMs })
     ).trim();
+    flag = await scopeFlag(input, env, timeoutMs);
+    if (flag !== undefined && flag.unexplained.length > 0) {
+      const note = scopeNote(flag.unexplained);
+      const text = input.finalText?.trim() ?? "";
+      finalText = text === "" ? note : `${text}\n\n${note}`;
+    }
     if (staged !== "") {
       await git(input.worktree, ["commit", "-F", "-"], env, {
         timeoutMs,
-        input: commitMessage(input.issueKey, input.title, input.finalText),
+        input: commitMessage(input.issueKey, input.title, finalText),
       });
       committed = true;
     }
@@ -244,10 +307,21 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
     return { ok: false, error: `push failed: ${asError(error)}` };
   }
 
+  const scoped = flag === undefined ? {} : { outOfScope: flag };
+  /**
+   * An open PR keeps its body, so a send-back posts the scope note as a PR comment. A failed
+   * comment never fails the ship: the commit body and the review prompt still carry the flag.
+   */
+  const commentScope = async (number: number): Promise<void> => {
+    if (flag === undefined || flag.unexplained.length === 0) return;
+    if (sameFiles(flag.unexplained, input.lastScopeNote ?? [])) return;
+    await input.github.commentPr(number, scopeNote(flag.unexplained)).catch(() => undefined);
+  };
   try {
     const open = await input.github.findPrByHead(input.branch);
     if (open !== undefined) {
-      return { ok: true, committed, prUrl: open.url, created: false };
+      await commentScope(open.number);
+      return { ok: true, committed, prUrl: open.url, created: false, ...scoped };
     }
     const issuePr = await input.github.findPrForIssue(input.issueKey);
     if (issuePr !== undefined) {
@@ -259,7 +333,8 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
             error: `pr failed: the open PR for ${input.issueKey} is from a fork`,
           };
         }
-        return { ok: true, committed, prUrl: issuePr.url, created: false };
+        await commentScope(issuePr.number);
+        return { ok: true, committed, prUrl: issuePr.url, created: false, ...scoped };
       }
       return {
         ok: false,
@@ -270,9 +345,9 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
       base,
       head: input.branch,
       title: shipTitle(input.issueKey, input.title),
-      body: prBody(input.finalText, input.issueUrl),
+      body: prBody(finalText, input.issueUrl),
     });
-    return { ok: true, committed, prUrl, created: true };
+    return { ok: true, committed, prUrl, created: true, ...scoped };
   } catch (error) {
     return { ok: false, error: `pr failed: ${asError(error)}` };
   }

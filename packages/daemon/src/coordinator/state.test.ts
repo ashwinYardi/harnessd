@@ -1026,3 +1026,14 @@ test("pendingReviewSettle keeps a saved round cap and drops a malformed one (MET
     c: withoutRoundCap,
   });
 });
+
+test("scopeNotes keeps each part's noted files and drops a malformed entry (MET-289)", () => {
+  assert.equal(parseLoopState('{"inFlight":[]}').scopeNotes, undefined, "old files still load");
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      scopeNotes: { a: ["biome.json", 3, "x.ts"], b: "biome.json", c: [] },
+    }),
+  );
+  assert.deepEqual(parsed.scopeNotes, { a: ["biome.json", "x.ts"], c: [] });
+});

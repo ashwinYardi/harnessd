@@ -23,6 +23,7 @@ function remoteGit(remote: string, ...args: string[]): string {
 
 function fakeGithub(open?: PullRequest) {
   const created: CreatePrInput[] = [];
+  const comments: Array<{ number: number; body: string }> = [];
   const github: GitHub = {
     async defaultBranch() {
       return "main";
@@ -43,8 +44,11 @@ function fakeGithub(open?: PullRequest) {
     prStatus: () => Promise.reject(new Error("ship never reads the status")),
     mergePr: () => Promise.reject(new Error("ship never merges")),
     addLabel: () => Promise.reject(new Error("ship never labels")),
+    async commentPr(number, body) {
+      comments.push({ number, body });
+    },
   };
-  return { github, created };
+  return { github, created, comments };
 }
 
 /** A repo with a bare origin, the branch checked out in a worktree, and a git identity. */
@@ -285,4 +289,177 @@ test("prBody has the final text and one issue line", () => {
   );
   assert.equal(prBody("  ", undefined), "");
   assert.equal(MAX_COMMIT_BODY, 2_000);
+});
+
+test("an edit outside the Files list with no reason goes into the commit and the PR body (MET-289)", async () => {
+  const r = await repo();
+  const { github, created } = fakeGithub();
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+  await writeFile(join(r.worktree.path, "biome.json"), "{}\n");
+  // An agent commit counts too: the check compares the branch with base.
+  await mkdir(join(r.worktree.path, "packages"), { recursive: true });
+  await writeFile(join(r.worktree.path, "packages", "pack.test.ts"), "// hidden\n");
+  git(r.worktree.path, "add", "packages");
+  git(r.worktree.path, "commit", "-q", "-m", "agent commit");
+
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Add the ship step.",
+    allowedFiles: ["ship.ts"],
+    github,
+  });
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.outOfScope, {
+    files: ["biome.json", "packages/pack.test.ts"],
+    unexplained: ["biome.json", "packages/pack.test.ts"],
+  });
+  const body = created[0]?.body ?? "";
+  assert.match(body, /^Add the ship step\.\n\n\*\*Scope check\*\* \(MET-289\)/);
+  assert.match(body, /- `biome\.json`\n- `packages\/pack\.test\.ts`/);
+  assert.match(git(r.worktree.path, "log", "-1", "--format=%b"), /\*\*Scope check\*\*/);
+});
+
+test("an edit outside the Files list with a Scope reason is not flagged in the PR (MET-289)", async () => {
+  const r = await repo();
+  const { github, created } = fakeGithub();
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+  await writeFile(join(r.worktree.path, "biome.json"), "{}\n");
+
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Add the ship step.\n\nScope: biome.json: the new folder needs a lint ignore.",
+    allowedFiles: ["ship.ts"],
+    github,
+  });
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.outOfScope, { files: ["biome.json"], unexplained: [] });
+  assert.doesNotMatch(created[0]?.body ?? "", /Scope check/);
+});
+
+test("the scope check diffs from the branch point, so a later main commit is not flagged (MET-289)", async () => {
+  const r = await repo();
+  const { github, created } = fakeGithub();
+  // main moves on after the branch point.
+  await writeFile(join(r.dir, "later.ts"), "export const later = true;\n");
+  git(r.dir, "add", "later.ts");
+  git(r.dir, "commit", "-q", "-m", "later on main");
+  git(r.dir, "push", "-q", "origin", "main");
+  git(r.worktree.path, "fetch", "-q", "origin");
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Add the ship step.",
+    allowedFiles: ["ship.ts"],
+    github,
+  });
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.outOfScope, undefined, "the main commit is not the run's edit");
+  assert.doesNotMatch(created[0]?.body ?? "", /Scope check/);
+});
+
+test("a send-back to an open PR posts the scope note as a PR comment (MET-289)", async () => {
+  const r = await repo();
+  const { github, created, comments } = fakeGithub({
+    number: 7,
+    title: "MET-41: Ship it",
+    url: "https://github.test/o/r/pull/7",
+    headRefName: r.worktree.branch,
+    headRefOid: "sha7",
+    baseRefName: "main",
+    isDraft: false,
+  });
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+  await writeFile(join(r.worktree.path, "biome.json"), "{}\n");
+
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Fix the finding.",
+    allowedFiles: ["ship.ts"],
+    github,
+  });
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.created, false);
+  assert.deepEqual(created, [], "no second PR");
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0]?.number, 7);
+  assert.match(comments[0]?.body ?? "", /^\*\*Scope check\*\* \(MET-289\)/);
+  assert.match(comments[0]?.body ?? "", /- `biome\.json`/);
+
+  // A send-back with every file explained posts no comment.
+  const quiet = fakeGithub({
+    number: 7,
+    title: "MET-41: Ship it",
+    url: "https://github.test/o/r/pull/7",
+    headRefName: r.worktree.branch,
+    headRefOid: "sha7",
+    baseRefName: "main",
+    isDraft: false,
+  });
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = 2;\n");
+  await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Fix it.\n\nScope: biome.json: lint ignore.",
+    allowedFiles: ["ship.ts"],
+    github: quiet.github,
+  });
+  assert.deepEqual(quiet.comments, []);
+});
+
+test("a send-back posts the scope note only when the flagged files changed since the last note (MET-289)", async () => {
+  const r = await repo();
+  const pr: PullRequest = {
+    number: 7,
+    title: "MET-41: Ship it",
+    url: "https://github.test/o/r/pull/7",
+    headRefName: r.worktree.branch,
+    headRefOid: "sha7",
+    baseRefName: "main",
+    isDraft: false,
+  };
+  await writeFile(join(r.worktree.path, "biome.json"), "{}\n");
+  const ship = async (lastScopeNote: readonly string[]) => {
+    const fake = fakeGithub(pr);
+    await writeFile(join(r.worktree.path, "ship.ts"), `export const n = ${Math.random()};\n`);
+    const result = await shipPart({
+      worktree: r.worktree.path,
+      branch: r.worktree.branch,
+      issueKey: "MET-41",
+      title: "Ship it",
+      finalText: "Fix it.",
+      allowedFiles: ["ship.ts"],
+      lastScopeNote,
+      github: fake.github,
+    });
+    return { result, comments: fake.comments };
+  };
+
+  const same = await ship(["biome.json"]);
+  assert.equal(same.result.ok, true);
+  assert.deepEqual(same.comments, [], "the same set was already noted");
+  const changed = await ship(["other.json"]);
+  assert.equal(changed.comments.length, 1, "a changed set is noted again");
 });

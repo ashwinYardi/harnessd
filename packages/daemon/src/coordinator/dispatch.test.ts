@@ -363,3 +363,12 @@ test("with memory, the part prompt names the vaults and the generated files befo
   assert.ok(memory < prompt.indexOf("## When you are done"));
   assert.doesNotMatch(buildPartPrompt({ agent, issue, branch: "met-41" }), /## Memory/);
 });
+
+test("the part prompt asks for a Scope line for each edit outside the Files list (MET-289)", () => {
+  const prompt = buildPartPrompt({ agent, issue, branch: "met-41-serve-avatars" });
+  assert.ok(
+    prompt.includes(
+      "If you edit a file outside the brief's Files list, add one line per file to your last message: `Scope: <file>: <why>`.",
+    ),
+  );
+});

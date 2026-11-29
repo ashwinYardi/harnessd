@@ -323,7 +323,13 @@ test("the summary adds one line with the loop metrics totals (MET-288)", async (
   const h = harness(
     "2026-11-20T15:35:00Z",
     { lastSentAt: "2026-11-19T15:30:00.000Z" },
-    { inProgress: () => [], metrics: async () => totals([], new Date("2026-11-20T15:35:00Z")) },
+    {
+      inProgress: () => [],
+      metrics: async () => ({
+        loaded: true,
+        totals: totals([], new Date("2026-11-20T15:35:00Z")),
+      }),
+    },
   );
   assert.equal(await h.summary.check(), true);
   assert.deepEqual(h.posts[0]?.split("\n"), [
@@ -348,4 +354,20 @@ test("a failed metrics read leaves the line out and logs it", async () => {
   assert.equal(await h.summary.check(), true);
   assert.doesNotMatch(h.posts[0] ?? "", /Loop metrics/);
   assert.deepEqual(h.logs, ["summary: could not read the metrics: no file"]);
+});
+
+test("a metrics view that never loaded leaves the line out and logs it (MET-289)", async () => {
+  const h = harness(
+    "2026-11-20T15:35:00Z",
+    { lastSentAt: "2026-11-19T15:30:00.000Z" },
+    {
+      metrics: async () => ({
+        loaded: false,
+        totals: totals([], new Date("2026-11-20T15:35:00Z")),
+      }),
+    },
+  );
+  assert.equal(await h.summary.check(), true);
+  assert.doesNotMatch(h.posts[0] ?? "", /Loop metrics/);
+  assert.deepEqual(h.logs, ["summary: the metrics file has not loaded; line left out"]);
 });

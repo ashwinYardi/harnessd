@@ -97,6 +97,8 @@ export interface GitHub {
   mergePr(number: number, input: MergeInput): Promise<void>;
   /** Adds a label to the PR, creating the label in the repo when it does not exist yet. */
   addLabel(number: number, label: string): Promise<void>;
+  /** Posts one plain PR comment, such as the scope check note on a send-back (MET-289). */
+  commentPr(number: number, body: string): Promise<void>;
 }
 
 export class GitHubError extends Error {
@@ -431,6 +433,10 @@ export function createGhCli(options: GhCliOptions): GitHub {
         "--match-head-commit",
         input.matchHeadCommit,
       ]);
+    },
+
+    async commentPr(number, body) {
+      await gh(["pr", "comment", String(number), "--body-file", "-"], body);
     },
 
     async addLabel(number, label) {

@@ -26,6 +26,7 @@ import type { Notifier } from "./notifier.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { cutDiff, MAX_PROMPT_DIFF, parseStrictJson, partItems } from "./qa.ts";
 import type { ReviewDecision, ReviewFixHint } from "./review-decision.ts";
+import { briefFiles, outOfScope } from "./scope.ts";
 import { extractSection } from "./split.ts";
 import type { LoopState, QaFeedback } from "./state.ts";
 
@@ -494,6 +495,25 @@ const RUBRIC = [
   ].join("\n"),
 ].join("\n\n");
 
+/**
+ * The scope check for the reviewer (MET-289): files the whole PR diff edits outside the part's
+ * Files list, also on a re-review. The flag never fails the run; the reviewer judges each edit.
+ */
+function scopeSection(part: LinkedIssue, diff: string | undefined): string[] {
+  if (diff === undefined) return [];
+  const files = outOfScope([...diffFiles(diff)], briefFiles(part.description));
+  if (files.length === 0) return [];
+  return [
+    [
+      "## Files outside the part's Files list (MET-289)",
+      ...files.map((file) => `- \`${file}\``),
+      "",
+      "The builder's report in the PR body may give a reason on a `Scope:` line. " +
+        "Judge whether each edit belongs to this part. An edit that hides a problem, such as a loosened lint or test setup, is a blocking finding.",
+    ].join("\n"),
+  ];
+}
+
 /** The reviewer's prompt for one PR. */
 export function buildReviewPrompt(input: ReviewPromptInput): string {
   const { agent, part, parent, pr, diff, delta, earlierFindings, memory } = input;
@@ -509,6 +529,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     `## Parent issue ${parent.key}: ${parent.title}\n${parent.url}\n\n` +
       `${parent.description.trim() || "(none)"}`,
     `## Part brief\n${reviewBrief(part)}`,
+    ...scopeSection(part, diff ?? delta),
     ...(earlierBlocking.length > 0
       ? [
           `## Earlier blocking findings (${earlierBlocking.length})\n` +
@@ -542,6 +563,8 @@ export interface ReReviewPromptInput {
   pr: PullRequest;
   /** The diff since the last review. */
   delta: string;
+  /** The whole PR diff, for the scope check (MET-289). The prompt shows only the delta. */
+  diff?: string;
   /** The blocking findings of the earlier review round, in `reviewFindingList` order. */
   savedFindings?: readonly ReviewFinding[];
   /** Alias for `savedFindings`, matching `ReviewPromptInput` (D-061). */
@@ -569,7 +592,7 @@ function reReviewBrief(part: LinkedIssue): string {
  * turn into a full new review.
  */
 export function buildReReviewPrompt(input: ReReviewPromptInput): string {
-  const { agent, part, pr, delta, memory } = input;
+  const { agent, part, pr, delta, diff, memory } = input;
   const savedFindings = (
     input.savedFindings ??
     input.earlierFindings ??
@@ -587,6 +610,7 @@ export function buildReReviewPrompt(input: ReReviewPromptInput): string {
         .map((line) => `- ${line}`)
         .join("\n")}`,
     `## Part brief\n${reReviewBrief(part)}`,
+    ...scopeSection(part, diff ?? delta),
     [
       "## How to re-review",
       "- This is a re-review after a send-back. Judge only the saved findings above and the delta since the last review.",
@@ -861,6 +885,7 @@ export async function runReview(
           part,
           pr,
           delta: delta as string,
+          diff,
           savedFindings: saved,
           ...(deps.memory === undefined ? {} : { memory: deps.memory }),
         })

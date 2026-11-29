@@ -303,7 +303,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       repoDir: deps.repoDir,
       inProgress: () => (loop?.running() ?? []).map((key) => ({ key })),
       releaseExpiredHolds: () => loop?.releaseExpiredHolds(),
-      metrics: async () => (await metrics.snapshot()).totals,
+      metrics: () => metrics.snapshot(),
       log,
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
     });

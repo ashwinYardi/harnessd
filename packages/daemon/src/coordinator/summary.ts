@@ -5,7 +5,13 @@
 // goes out once at the next start.
 import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
-import { type HarnessId, harnessName, isHarnessId, type MetricsTotals } from "@harnessd/shared";
+import {
+  type HarnessId,
+  harnessName,
+  isHarnessId,
+  type MetricsTotals,
+  type MetricsView,
+} from "@harnessd/shared";
 import { writeJsonAtomic } from "../control/files.ts";
 import type { HoldEvent } from "./limits.ts";
 import { formatTotalsLine } from "./metrics.ts";
@@ -47,8 +53,11 @@ export interface DailySummaryOptions {
   post: (text: string) => void;
   /** Work running now. */
   inProgress: () => NoticeIssue[];
-  /** The loop metrics totals (MET-288). A failed read leaves the line out. */
-  metrics?: () => Promise<MetricsTotals>;
+  /**
+   * The loop metrics view (MET-288). A failed read, or a view whose file never loaded,
+   * leaves the line out (MET-289).
+   */
+  metrics?: () => Promise<Pick<MetricsView, "loaded" | "totals">>;
   log?: (line: string) => void;
 }
 
@@ -250,7 +259,9 @@ export function createDailySummary(options: DailySummaryOptions): DailySummary {
     const limited = limitedTime(s.holdEvents ?? [], s.lastSentAt, sentAt);
     let metrics: MetricsTotals | undefined;
     try {
-      metrics = await options.metrics?.();
+      const view = await options.metrics?.();
+      if (view?.loaded === false) log("summary: the metrics file has not loaded; line left out");
+      else metrics = view?.totals;
     } catch (error) {
       log(`summary: could not read the metrics: ${(error as Error).message}`);
     }
