@@ -35,6 +35,9 @@ export interface BabysitInput {
   canRerun: boolean;
 }
 
+/** Babysit fixes one PR head may get; then one notice, and the PR waits for a new head. */
+export const BABYSIT_MAX_FIXES = 3;
+
 export const CONFLICT_LINE =
   "The PR conflicts with its base branch: merge or rebase the base into the branch and push.";
 

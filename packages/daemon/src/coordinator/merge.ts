@@ -19,7 +19,7 @@ import type {
   ReviewThread,
 } from "../github/client.ts";
 import type { LinearClient } from "../linear/client.ts";
-import { babysitStep } from "./babysit.ts";
+import { BABYSIT_MAX_FIXES, babysitStep } from "./babysit.ts";
 import type { Notice, NoticeIssue, NoticePr, Notifier } from "./notifier.ts";
 import type { PrReview } from "./qa.ts";
 import { isCanceledState, isWorkPart } from "./split.ts";
@@ -196,6 +196,8 @@ function clearSavedCases(state: GateState, partId: string): void {
 interface GateFailure {
   pr: MergePr;
   failing: string[];
+  /** Which babysit fix this is at the PR head, 1 to BABYSIT_MAX_FIXES (D-069). */
+  fix: number;
 }
 
 /** The issue a merge notice links: the parent the owner follows. */
@@ -349,58 +351,26 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     }
   }
 
-  /** Failed CI or a conflict: the part goes back once, then the human is asked (D-014). */
+  /**
+   * A babysit fix (conflict, review thread or CI): the part goes back to its builder. It counts
+   * no D-014 gate failure and never moves the parent to Needs input; the cap per head bounds it
+   * (D-069).
+   */
   async function sendBack(entry: PendingMerge, failures: GateFailure[]): Promise<void> {
-    const count = (state.gateFailures[entry.parentId] ?? 0) + 1;
     const lines = failures.flatMap(({ pr, failing }) => [
       `- ${pr.partKey} [PR #${pr.number}](${pr.url}):`,
       ...failing.map((f) => `  - ${f}`),
     ]);
     drop(entry);
-    if (count >= deps.maxFailures) {
-      delete state.gateFailures[entry.parentId];
-      for (const { pr } of failures) {
-        delete state.qaFeedback[pr.partId];
-        clearSavedCases(state, pr.partId);
-        if (state.sessions !== undefined) delete state.sessions[pr.partId];
-      }
-      await deps.save();
-      const body = [
-        `**harnessd merge**: the merge gate failed ${times(count)} for ${entry.parentKey}, so this needs a human (D-014). ` +
-          `${entry.qaKey} and ${entry.parentKey} are in Needs input, and nothing is sent back again.`,
-        "",
-        ...lines,
-      ].join("\n");
-      await safely(`comment on ${entry.parentKey}`, () =>
-        deps.linear.comment(entry.parentId, `${body}\n`),
-      );
-      await safely(`move ${entry.qaKey} to Needs input`, () =>
-        deps.linear.moveTo(entry.qaId, "Needs input"),
-      );
-      await safely(`move ${entry.parentKey} to Needs input`, () =>
-        deps.linear.moveTo(entry.parentId, "Needs input"),
-      );
-      await safely("send the notice", () =>
-        deps.notifier.notify({
-          kind: "needs_input",
-          issue: parentIssue(entry),
-          prs: failures.map(({ pr }) => noticePr(pr)),
-          reason: `merge gate failed ${times(count)}`,
-        }),
-      );
-      log(`${entry.parentKey}: merge gate failed ${times(count)}, Needs input`);
-      return;
-    }
-    state.gateFailures[entry.parentId] = count;
     for (const { pr, failing } of failures) {
       state.qaFeedback[pr.partId] = { prUrl: pr.url, failing };
       clearSavedCases(state, pr.partId);
       report.sentBack.push(pr.partKey);
     }
     await deps.save();
-    for (const { pr, failing } of failures) {
+    for (const { pr, failing, fix } of failures) {
       const body = [
-        `**harnessd merge**: [PR #${pr.number}](${pr.url}) cannot merge (round ${count} of ${deps.maxFailures}, D-014). ` +
+        `**harnessd merge**: [PR #${pr.number}](${pr.url}) cannot merge (babysit fix ${fix} of ${BABYSIT_MAX_FIXES} at this head, D-069). ` +
           "Back to Ready so its agent fixes the PR; QA then checks it again.",
         "",
         ...failing.map((f) => `- ${f}`),
@@ -412,7 +382,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     await safely(`comment on ${entry.qaKey}`, () =>
       deps.linear.comment(
         entry.qaId,
-        `**harnessd merge**: round ${count} of ${deps.maxFailures} did not pass the merge gate. ` +
+        "**harnessd merge**: the merge gate sent a babysit fix; no gate failure counts (D-069). " +
           `${entry.qaKey} runs again once every part is back in review.\n\n${lines.join("\n")}\n`,
       ),
     );
@@ -565,12 +535,41 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         continue;
       }
       if (step.kind === "fix") {
+        // At most BABYSIT_MAX_FIXES per head; then one notice, and the PR waits for a new head.
+        state.triage ??= {};
+        const seen = state.triage.babysitFixes?.[pr.url];
+        const fixes = seen?.head === status.headRefOid ? seen : undefined;
+        if (fixes !== undefined && fixes.count >= BABYSIT_MAX_FIXES) {
+          if (fixes.noticed !== true) {
+            fixes.noticed = true;
+            await deps.save();
+            const head7 = status.headRefOid.slice(0, 7);
+            log(
+              `${pr.partKey}: PR #${pr.number} had ${fixes.count} babysit fixes at ${head7}, waits for a new head`,
+            );
+            await safely("send the notice", () =>
+              deps.notifier.notify({
+                kind: "notice",
+                issue: parentIssue(entry),
+                part: pr.partKey,
+                prs: [noticePr(pr)],
+                reason: `${fixes.count} babysit fixes at ${head7}`,
+                detail: step.failing.join("; "),
+              }),
+            );
+          }
+          continue;
+        }
+        state.triage.babysitFixes = {
+          ...state.triage.babysitFixes,
+          [pr.url]: { head: status.headRefOid, count: (fixes?.count ?? 0) + 1 },
+        };
         if (step.threads !== undefined) {
           state.triage ??= {};
           const sent = state.triage.threads?.[pr.url] ?? [];
           state.triage.threads = { ...state.triage.threads, [pr.url]: [...sent, ...step.threads] };
         }
-        failures.push({ pr, failing: step.failing });
+        failures.push({ pr, failing: step.failing, fix: (fixes?.count ?? 0) + 1 });
         continue;
       }
       const ci = ciVerdict(status.checks);

@@ -343,6 +343,13 @@ export interface CiRerun {
   checks: string[];
 }
 
+/** The babysit fixes one PR got at one head (D-069). `noticed` is set once the cap sent its notice. */
+export interface BabysitFixes {
+  head: string;
+  count: number;
+  noticed?: boolean;
+}
+
 /** What triage keeps across ticks (D-068). Every key is optional, for old files. */
 export interface TriageState {
   /** Check names that failed and then passed on a rerun, with when it was seen (D-069). */
@@ -351,6 +358,8 @@ export interface TriageState {
   ciReruns?: Record<string, CiRerun>;
   /** Review thread ids each PR already sent back, by PR url (D-069). */
   threads?: Record<string, string[]>;
+  /** Babysit fixes sent at one PR head, by PR url; at most 3 per head (D-069). */
+  babysitFixes?: Record<string, BabysitFixes>;
   flaky?: Record<string, FlakyRerun>;
   reruns?: Record<string, TriageRerun>;
   backoff?: Record<string, TriageBackoff>;
@@ -1232,6 +1241,19 @@ function triageState(value: unknown): TriageState | undefined {
     if (Array.isArray(ids) && ids.every((id) => typeof id === "string")) threads[url] = [...ids];
   }
   if (Object.keys(threads).length > 0) out.threads = threads;
+  const babysitFixes: Record<string, BabysitFixes> = {};
+  for (const [url, entry] of Object.entries((raw.babysitFixes as Record<string, unknown>) ?? {})) {
+    const f = entry as Partial<BabysitFixes> | null;
+    if (typeof f !== "object" || f === null || typeof f.head !== "string" || f.head === "")
+      continue;
+    if (typeof f.count !== "number" || !Number.isInteger(f.count) || f.count < 1) continue;
+    babysitFixes[url] = {
+      head: f.head,
+      count: f.count,
+      ...(f.noticed === true ? { noticed: true } : {}),
+    };
+  }
+  if (Object.keys(babysitFixes).length > 0) out.babysitFixes = babysitFixes;
   const pause = raw.intakePause as Partial<IntakePause> | null | undefined;
   if (
     typeof pause === "object" &&

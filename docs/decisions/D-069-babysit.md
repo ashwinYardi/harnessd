@@ -1,6 +1,6 @@
 # D-069 A babysit step takes approved PRs to merge-ready
 
-Status: accepted 2026-11-29. Fast loop step F3, part B. Amends D-013 and D-014 (the merge gate reads review threads, updates a branch that is behind, and reruns a known-flaky check once) and D-066 (the evidence fix never moves a part back, and it repeats no shipped case). Uses the triage classes of D-068. D-011, D-040 and D-060 do not change.
+Status: accepted 2026-11-29. Fast loop step F3, part B. Amends D-013 and D-014 (the merge gate reads review threads, updates a branch that is behind, reruns a known-flaky check once, and a gate send-back is a babysit fix that counts no gate failure) and D-066 (the evidence fix never moves a part back, and it repeats no shipped case). Uses the triage classes of D-068. D-011, D-040 and D-060 do not change.
 
 An approved PR could wait at the gate for reasons a builder run does not need to fix. A branch only behind its base waited for a human. A test that failed once and passed on a rerun sent the parts back to the builder. Open review threads did not reach the builder at all.
 
@@ -16,20 +16,20 @@ For each approved PR, after the head, protected-path and file-count checks, the 
 
 **Known-flaky.** The gh status rollup keeps every run of a check. A check name whose latest run passed after an earlier run failed was rerun green. The gate records it in `triage.flakyChecks` with the time it saw it. A later failure of that check gets one rerun per head, never a builder run.
 
-Every babysit fix uses the existing gate send-back, so it counts as a D-014 gate failure. The step never passes a PR: a rerun only gives CI a second run, and the merge still needs CI green and both approvals at the head.
+A babysit fix counts no D-014 gate failure and never moves the parent to Needs input. A cap bounds it instead: a PR head gets at most 3 babysit fixes (`triage.babysitFixes[pr url] = { head, count }`). After the third, the gate sends no more fixes at that head, logs `<key>: PR #<n> had 3 babysit fixes at <head7>, waits for a new head` and sends one `notice`, not an escalation. The approval stays; a new head resets the count. The step never passes a PR: a rerun only gives CI a second run, and the merge still needs CI green and both approvals at the head.
 
 ## F2 fixes
 
-- **No auto-move-back.** While an evidence fix is due, a Linear move of the part to In Review or In Progress drops the fix. The loop logs `<key>: moved to <State> before its evidence fix; on to review` and never moves the part back. This holds for a human move and an automation move alike, because the loop cannot tell them apart. The reviewer judges the evidence gap.
+- **No auto-move-back.** While an evidence fix is due, a Linear move of the part to In Review or In Progress drops the fix. The loop logs `<key>: moved to <State> before its evidence fix; on to review` and never moves the part back. This is the chosen rule for any Linear move, by a human or by an automation, because the loop cannot tell them apart. The reviewer judges the evidence gap.
 - **Evidence only.** An evidence send-back after a review or QA fix lists only the missing evidence items. The findings that run already fixed shipped, so they are not repeated.
 - **Commit verify-app.** `harnessd init` says to edit the verify-app skill and then commit it, so every checkout has it.
 
 ## Records
 
-`loop.json` `triage` gains the optional keys `flakyChecks`, `ciReruns` and `threads`. An old file loads unchanged. The gh status call reads `mergeStateStatus` too.
+`loop.json` `triage` gains the optional keys `flakyChecks`, `ciReruns`, `threads` and `babysitFixes`. The gate no longer adds to `gateFailures`. An old file loads unchanged. The gh status call reads `mergeStateStatus` too.
 
 ## Why
 
 The owner's rule: the loop never fights a human's Linear move, and every stop that needs no human is not an escalation. A branch update and a flaky rerun are deterministic and cost no builder run. The trade-off: one GraphQL call per approved PR per tick, and one rerun per flaky head.
 
-Known limits: a babysit fix counts as a gate failure, so two of them still send the parent to Needs input; a rerun that GitHub refuses is retried next tick; the evidence fix is dropped whenever any Linear automation moves the part.
+Known limits: a PR that needs more than 3 fixes at one head waits with a notice until its builder or a human pushes a new head; a rerun that GitHub refuses is retried next tick; the evidence fix is dropped whenever any Linear automation moves the part.

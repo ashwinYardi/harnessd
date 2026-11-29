@@ -221,7 +221,7 @@ test("a PR closed without merging is left to a human: one ping, the approval dro
   assert.deepEqual(state.merges, []);
 });
 
-test("a merge-gate send-back writes no cases; an escalation clears the saved cases (D-056)", async () => {
+test("a merge-gate send-back writes no cases and counts no gate failure (D-056, D-069)", async () => {
   const state = emptyLoopState();
   const saved = [
     {
@@ -249,10 +249,15 @@ test("a merge-gate send-back writes no cases; an escalation clears the saved cas
   });
   assert.equal(state.reviewedHeads.part?.cases, undefined, "the next QA is a full round");
 
+  // A babysit fix is not a D-014 gate failure: the second one is sent back too.
   const second = deps(failed, state);
-  assert.deepEqual((await advanceMerges(state, second.d)).sentBack, []);
-  assert.equal(second.moves.find(([id]) => id === "parent")?.[1], "Needs input");
-  assert.equal(state.qaFeedback.part, undefined);
+  assert.deepEqual((await advanceMerges(state, second.d)).sentBack, ["MET-2"]);
+  assert.equal(
+    second.moves.find(([id]) => id === "parent"),
+    undefined,
+    "the parent never goes to Needs input",
+  );
+  assert.deepEqual(state.gateFailures, {});
   assert.equal(state.reviewedHeads.part?.cases, undefined, "the saved cases are cleared");
 });
 
@@ -387,6 +392,7 @@ test("babysit: a known-flaky CI failure gets one rerun, not a builder run; a sec
     first.logs.join("\n"),
   );
 
+  state.merges = [];
   const second = babysit({ checks: [flakyFail] }, state);
   assert.deepEqual((await advanceMerges(state, second.d)).sentBack, ["MET-2"]);
   assert.deepEqual(second.calls, [], "only one rerun per head");
@@ -406,4 +412,46 @@ test("babysit: an unknown CI failure still goes to the builder (D-014)", async (
   const t = babysit({ checks: [flakyFail] }, state);
   assert.deepEqual((await advanceMerges(state, t.d)).sentBack, ["MET-2"]);
   assert.deepEqual(t.calls, []);
+});
+
+test("babysit: at most 3 fixes per PR head, then one notice and the PR waits for a new head", async () => {
+  const state = emptyLoopState();
+  const failed = { checks: [{ name: "t", state: "fail" as const, detail: "FAILURE" }] };
+  for (let n = 1; n <= 3; n++) {
+    const t = babysit(failed, state);
+    assert.deepEqual((await advanceMerges(state, t.d)).sentBack, ["MET-2"], `fix ${n}`);
+    assert.deepEqual(t.pings, []);
+    state.merges = [];
+  }
+  assert.deepEqual(state.triage?.babysitFixes?.["https://github.test/pull/7"], {
+    head: "sha7",
+    count: 3,
+  });
+
+  const fourth = babysit(failed, state);
+  assert.deepEqual((await advanceMerges(state, fourth.d)).sentBack, [], "no fourth fix");
+  assert.equal(state.merges.length, 1, "the PR waits for its next head");
+  assert.equal(fourth.moves.length, 0, "nothing moves to Needs input");
+  assert.equal(fourth.pings.length, 1);
+  assert.match(fourth.pings[0] ?? "", /stopped/);
+  assert.match(fourth.pings[0] ?? "", /3 babysit fixes at sha7/);
+  assert.ok(
+    fourth.logs.includes("MET-2: PR #7 had 3 babysit fixes at sha7, waits for a new head"),
+    fourth.logs.join("\n"),
+  );
+
+  state.merges = [];
+  const fifth = babysit(failed, state);
+  await advanceMerges(state, fifth.d);
+  assert.deepEqual(fifth.pings, [], "one notice per head");
+
+  // A count from an older head does not hold the PR head.
+  state.merges = [];
+  const fresh = babysit(failed, state);
+  state.triage = {
+    ...state.triage,
+    babysitFixes: { "https://github.test/pull/7": { head: "sha6", count: 3 } },
+  };
+  assert.deepEqual((await advanceMerges(state, fresh.d)).sentBack, ["MET-2"]);
+  assert.equal(state.triage?.babysitFixes?.["https://github.test/pull/7"]?.count, 1);
 });

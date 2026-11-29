@@ -1115,6 +1115,10 @@ test("the babysit record loads, and malformed entries drop (D-069)", () => {
           bad: { head: "", checks: [] },
         },
         threads: { "https://github.test/pull/7": ["t1"], bad: [1] },
+        babysitFixes: {
+          "https://github.test/pull/7": { head: "sha7", count: 3, noticed: true },
+          bad: { head: "sha7", count: 0 },
+        },
       },
     }),
   );
@@ -1122,5 +1126,6 @@ test("the babysit record loads, and malformed entries drop (D-069)", () => {
     flakyChecks: { "CI / test": "2026-11-29T10:00:00.000Z" },
     ciReruns: { "https://github.test/pull/7": { head: "sha7", checks: ["CI / test"] } },
     threads: { "https://github.test/pull/7": ["t1"] },
+    babysitFixes: { "https://github.test/pull/7": { head: "sha7", count: 3, noticed: true } },
   });
 });
