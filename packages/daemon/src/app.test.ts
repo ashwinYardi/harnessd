@@ -1,0 +1,303 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { createApp } from "./app.ts";
+import { loadConfig } from "./config/load.ts";
+import type { GitHub } from "./github/client.ts";
+import type { LinearClient } from "./linear/client.ts";
+import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
+import { startDaemon } from "./server/daemon.ts";
+import type { Check } from "./status/status.ts";
+
+const roots: string[] = [];
+after(async () => {
+  for (const root of roots) await rm(root, { recursive: true, force: true });
+});
+
+/** A GitHub client that fails if the app uses it. */
+function stubGitHub(): GitHub {
+  const unused = async (): Promise<never> => assert.fail("GitHub is not used in this test");
+  return {
+    defaultBranch: unused,
+    findPrByHead: unused,
+    findPrForIssue: unused,
+    createPr: unused,
+    prFiles: unused,
+    prDiff: unused,
+    postReview: unused,
+    prStatus: unused,
+    mergePr: unused,
+    addLabel: unused,
+  };
+}
+
+/** A Linear client that records the team of each board read. */
+function stubLinear(teams: string[]): LinearClient {
+  const unused = async (): Promise<never> => assert.fail("Linear is not used in this test");
+  return {
+    listReady: unused,
+    listReadyContaining: unused,
+    listBoard: async (options: { teamId: string }) => {
+      teams.push(options.teamId);
+      return [];
+    },
+    listChildren: unused,
+    getIssue: unused,
+    comment: unused,
+    moveTo: unused,
+  } as unknown as LinearClient;
+}
+
+/** One daemon app on a temp workspace. Without a key it is in setup. */
+async function makeApp(
+  options: {
+    key?: string;
+    team?: string;
+    github?: GitHub;
+    checks?: () => Promise<Check[]>;
+    selfUpdateRunner?: SelfUpdateRunner;
+    stopSignal?: () => Promise<string>;
+    linear?: LinearClient;
+  } = {},
+) {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-app-"));
+  roots.push(root);
+  const repo = join(root, "repo");
+  const globalDir = join(root, "global");
+  const uiDir = join(root, "ui");
+  await mkdir(join(repo, ".harnessd"), { recursive: true });
+  await mkdir(globalDir, { recursive: true });
+  await mkdir(uiDir);
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
+  if (options.team !== undefined) {
+    await writeFile(
+      join(repo, ".harnessd", "config.toml"),
+      `[linear]\nteam_id = "${options.team}"\n\n[daemon]\nport = 0\n`,
+    );
+  }
+  const env = {
+    HARNESSD_HOME: globalDir,
+    ...(options.key === undefined ? {} : { LINEAR_API_KEY: options.key }),
+  };
+  const config = await loadConfig({ globalDir, workspaceDir: join(repo, ".harnessd") });
+  const app = await createApp({
+    repoDir: repo,
+    globalDir,
+    env,
+    config,
+    status: { repoDir: repo, globalDir, env },
+    checks: options.checks ?? (async (): Promise<Check[]> => []),
+    log: () => {},
+    ...(options.github ? { github: options.github } : {}),
+    ...(options.selfUpdateRunner ? { selfUpdateRunner: options.selfUpdateRunner } : {}),
+    ...(options.stopSignal ? { stopSignal: options.stopSignal } : {}),
+    ...(options.linear ? { linear: options.linear } : {}),
+    intervalMs: 30_000,
+    permissionMode: "auto",
+    uiDir,
+  });
+  return { app, repo, globalDir };
+}
+
+test("createApp holds every method and path of the routes runLoop served", async () => {
+  const { app } = await makeApp();
+  try {
+    assert.equal(
+      app.routes.some((route) => route.path === "/"),
+      false,
+      "createApp reads no page before the --once refusals",
+    );
+    await app.begin([]);
+    assert.deepEqual(
+      app.routes.map((route) => `${route.method} ${route.path}`),
+      [
+        "GET /api/board",
+        "GET /api/agents",
+        "GET /api/logs",
+        "GET /api/events",
+        "GET /api/status",
+        "GET /api/loop",
+        "POST /api/start",
+        "GET /api/harnesses",
+        "GET /api/team",
+        "POST /api/team",
+        "GET /api/setup/events",
+        "POST /api/harnesses/claude-code/install",
+        "POST /api/harnesses/claude-code/update",
+        "POST /api/harnesses/claude-code/signin",
+        "POST /api/harnesses/claude-code/path",
+        "POST /api/harnesses/codex/install",
+        "POST /api/harnesses/codex/update",
+        "POST /api/harnesses/codex/signin",
+        "POST /api/harnesses/codex/path",
+        "POST /api/harnesses/opencode/install",
+        "POST /api/harnesses/opencode/update",
+        "POST /api/harnesses/opencode/path",
+        "GET /api/setup/opencode/models",
+        "GET /api/setup/opencode/providers",
+        "POST /api/setup/opencode/providers/:provider/signin",
+        "GET /api/secrets",
+        "POST /api/secrets/linear.api_key",
+        "POST /api/secrets/linear.api_key/remove",
+        "POST /api/secrets/slack.webhook_url",
+        "POST /api/secrets/slack.webhook_url/remove",
+        "GET /index.html",
+        "GET /",
+      ],
+    );
+  } finally {
+    app.close();
+  }
+});
+
+test("createApp answers undefined accessors in setup and keeps one log and secret store", async () => {
+  const { app } = await makeApp();
+  try {
+    const readiness = await app.prepare();
+    assert.equal(readiness.ready, false);
+    assert.equal(app.loop(), undefined);
+    assert.equal(app.linear(), undefined);
+    assert.equal(app.adapters(), undefined);
+    assert.equal(app.board(), undefined);
+    assert.equal(app.visibility(), undefined);
+    assert.equal(app.teamId(), undefined);
+    // The start checks and the Settings routes use the same store (D-030).
+    assert.equal(app.options.secrets, app.secrets);
+    app.log("one line");
+    assert.deepEqual(
+      app.logs.tail().map(({ text }) => text),
+      ["one line"],
+    );
+  } finally {
+    app.close();
+  }
+});
+
+test("createApp uses the injected GitHub client over the default", async () => {
+  const github = stubGitHub();
+  const { app } = await makeApp({ github });
+  try {
+    assert.equal(app.github, github);
+  } finally {
+    app.close();
+  }
+});
+
+test("createApp passes the self-update runner and the stop signal through", async () => {
+  const selfUpdateRunner: SelfUpdateRunner = {
+    async exec() {
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    async pathKind() {
+      return undefined;
+    },
+  };
+  const stopSignal = async () => "SIGTERM";
+  const { app } = await makeApp({ selfUpdateRunner, stopSignal });
+  try {
+    assert.equal(app.selfUpdateRunner, selfUpdateRunner);
+    assert.equal(app.stopSignal, stopSignal);
+  } finally {
+    app.close();
+  }
+});
+
+test("createApp uses the injected Linear client once the loop starts", async () => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    assert.equal(app.linear(), linear);
+  } finally {
+    app.close();
+  }
+});
+
+test("the Linear accessor is undefined before the loop starts", async () => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  try {
+    await app.prepare();
+    assert.equal(app.linear(), undefined);
+  } finally {
+    app.close();
+  }
+});
+
+test("createApp builds the loop at begin, and GET /api/loop keeps both states", async () => {
+  const setup = await makeApp();
+  await setup.app.prepare();
+  const setupDaemon = await startDaemon({ routes: setup.app.routes });
+  try {
+    const body = await (await fetch(`${setupDaemon.url}/api/loop`)).json();
+    assert.deepEqual(body, { state: "setup", blocking: ["linear.key"] });
+  } finally {
+    setup.app.close();
+    await setupDaemon.close();
+  }
+
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET" });
+  try {
+    const readiness = await app.prepare();
+    assert.equal(readiness.ready, true);
+    assert.equal(app.loop(), undefined, "the loop is not built before the CLI begins");
+    await app.begin([]);
+    assert.ok(app.loop());
+    assert.ok(app.linear());
+    assert.ok(app.adapters());
+    assert.ok(app.board());
+
+    const daemon = await startDaemon({ routes: app.routes });
+    try {
+      const body = await (await fetch(`${daemon.url}/api/loop`)).json();
+      assert.deepEqual(body, { state: "running", blocking: [], limits: [] });
+    } finally {
+      await daemon.close();
+    }
+  } finally {
+    app.close();
+  }
+});
+
+test("a team change after createApp is the one the loop and the board use", async () => {
+  const teams: string[] = [];
+  const { app, repo } = await makeApp({
+    key: "lin_api_test",
+    team: "OLD",
+    linear: stubLinear(teams),
+  });
+  try {
+    // This rewrite stands for a settings change while the self-update work runs.
+    await writeFile(
+      join(repo, ".harnessd", "config.toml"),
+      '[linear]\nteam_id = "NEW"\n\n[daemon]\nport = 0\n',
+    );
+    const readiness = await app.prepare();
+    if (!readiness.ready) assert.fail(readiness.message);
+    assert.equal(readiness.teamId, "NEW");
+    await app.begin([]);
+    assert.equal(app.teamId(), "NEW");
+    await app.board()?.read();
+    assert.deepEqual(teams, ["NEW"]);
+  } finally {
+    app.close();
+  }
+});
+
+test("a team removed after createApp is the blocker the app reports", async () => {
+  const { app, repo } = await makeApp({ key: "lin_api_test", team: "OLD" });
+  try {
+    // This rewrite stands for a settings change while the self-update work runs.
+    await writeFile(join(repo, ".harnessd", "config.toml"), "[daemon]\nport = 0\n");
+    const readiness = await app.prepare();
+    if (readiness.ready) assert.fail("the team was removed");
+    assert.equal(readiness.check, "linear.team");
+    await app.begin([]);
+    assert.equal(app.loop(), undefined);
+  } finally {
+    app.close();
+  }
+});

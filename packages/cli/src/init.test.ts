@@ -16,6 +16,7 @@ import {
   runInit,
 } from "./init.ts";
 import { buildPack } from "./pack.ts";
+import { PACK_OMITTED, VENDORED } from "./vendored.test-util.ts";
 
 const HOME = "/Users/ada";
 const PLIST = `${HOME}/Library/LaunchAgents/dev.harnessd.daemon.plist`;
@@ -469,11 +470,15 @@ after(async () => {
   for (const root of roots) await rm(root, { recursive: true, force: true });
 });
 
-test("end to end on disk: init installs the pack, re-run keeps it, sync gives it to every harness", async () => {
+test("end to end on disk: init installs the pack, re-run keeps it, sync gives it to every harness", async (t) => {
+  if (PACK_OMITTED) {
+    t.skip("this checkout omits the tracked skill folders");
+    return;
+  }
   const root = await mkdtemp(join(tmpdir(), "harnessd-cli-init-"));
   roots.push(root);
   const packDir = join(root, "pack");
-  await buildPack(join(import.meta.dirname, "../../../.claude/skills"), packDir);
+  await buildPack(VENDORED, packDir);
   const home = join(root, "home");
   const bin = join(root, "bin");
   await mkdir(bin);

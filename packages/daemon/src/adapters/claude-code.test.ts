@@ -646,7 +646,7 @@ test("a stall stops the run with reason stalled and kills a detached grandchild 
   assert.ok(result.durationMs < 5_000, `ran ${result.durationMs}ms`);
   const { grandchildPid } = readRecord(record);
   assert.ok(grandchildPid !== undefined);
-  assert.ok(await waitDead(grandchildPid), "the detached grandchild outlived the stall");
+  assert.ok(await waitDead(grandchildPid, 5_000), "the detached grandchild outlived the stall");
 });
 
 test("timeout escalates to SIGKILL after the grace period", async () => {

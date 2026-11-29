@@ -5,6 +5,7 @@ import {
   type Check,
   defaultGlobalDir,
   isBlocking,
+  type RunChecks,
   runStatus,
   type StatusOptions,
 } from "@harnessd/daemon";
@@ -13,7 +14,7 @@ import { PACK } from "./pack.ts";
 export const DOCTOR_USAGE = "Usage: harnessd doctor [dir] [--json]";
 
 /** Runs the checks. Tests replace it to fake the machine. */
-export type RunChecks = (options: StatusOptions) => Promise<Check[]>;
+export type { RunChecks };
 
 export interface DoctorIO {
   out: (line: string) => void;
