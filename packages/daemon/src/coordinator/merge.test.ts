@@ -465,3 +465,28 @@ test("babysit: a refused rerun is recorded once and falls through to a fix", asy
   await advanceMerges(state, again.d);
   assert.deepEqual(again.calls, [], "never the same run twice");
 });
+
+test("babysit: a refused branch update is recorded per head and becomes a fix within the cap", async () => {
+  const state = emptyLoopState();
+  const t = babysit({ mergeState: "BEHIND" }, state);
+  t.d.github.updateBranch = async (number) => {
+    t.calls.push(`update-branch ${number}`);
+    throw new Error("HTTP 422: merge conflict between base and head");
+  };
+  assert.deepEqual((await advanceMerges(state, t.d)).sentBack, ["MET-2"]);
+  assert.deepEqual(t.calls, ["update-branch 7"]);
+  assert.equal(state.triage?.branchUpdates?.["https://github.test/pull/7"], "sha7");
+  assert.equal(state.triage?.babysitFixes?.part, 1, "it counts toward the babysit cap");
+  assert.match(state.qaFeedback.part?.failing[0] ?? "", /behind its base.*merge the base/);
+  assert.ok(
+    t.logs.includes("MET-2: PR #7 branch update refused, sent to the builder"),
+    t.logs.join("\n"),
+  );
+
+  // The same head never tries the update again: the builder merges the base itself.
+  state.merges = [];
+  const again = babysit({ mergeState: "BEHIND" }, state);
+  assert.deepEqual((await advanceMerges(state, again.d)).sentBack, ["MET-2"]);
+  assert.deepEqual(again.calls, []);
+  assert.equal(state.triage?.babysitFixes?.part, 2);
+});

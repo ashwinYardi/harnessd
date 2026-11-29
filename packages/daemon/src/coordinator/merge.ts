@@ -19,7 +19,7 @@ import type {
   ReviewThread,
 } from "../github/client.ts";
 import type { LinearClient } from "../linear/client.ts";
-import { BABYSIT_MAX_FIXES, babysitStep, describeCheck } from "./babysit.ts";
+import { BABYSIT_MAX_FIXES, BEHIND_LINE, babysitStep, describeCheck } from "./babysit.ts";
 import type { Notice, NoticeIssue, NoticePr, Notifier } from "./notifier.ts";
 import type { PrReview } from "./qa.ts";
 import { isCanceledState, isWorkPart } from "./split.ts";
@@ -551,6 +551,9 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         flakyChecks: state.triage?.flakyChecks ?? {},
         ...(rerun === undefined ? {} : { rerun }),
         canUpdateBranch: deps.github.updateBranch !== undefined,
+        ...(state.triage?.branchUpdates?.[pr.url] === undefined
+          ? {}
+          : { updateRefusedAt: state.triage.branchUpdates[pr.url] }),
         canRerun: deps.github.rerunFailed !== undefined,
       });
       if (step.kind === "update_branch") {
@@ -560,8 +563,17 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
           (await safely(`update PR #${pr.number}`, () => update(pr.number)))
         ) {
           log(`${pr.partKey}: PR #${pr.number} is behind its base, branch updated`);
+          continue;
         }
-        continue;
+        // GitHub refused: record it for this head, so the update is never retried every tick,
+        // and the builder merges the base itself. The fix counts toward the cap (D-069).
+        state.triage ??= {};
+        state.triage.branchUpdates = {
+          ...state.triage.branchUpdates,
+          [pr.url]: status.headRefOid,
+        };
+        log(`${pr.partKey}: PR #${pr.number} branch update refused, sent to the builder`);
+        step = { kind: "fix", why: "behind", failing: [BEHIND_LINE] };
       }
       if (step.kind === "rerun") {
         // One rerun per Actions run. The attempt is recorded even when GitHub refuses it, so a

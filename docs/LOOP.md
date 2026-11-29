@@ -455,7 +455,7 @@ An unusable reply, a failed run or no coordinator harness makes every case `code
 Code: `packages/daemon/src/coordinator/babysit.ts`. The merge gate runs one babysit step for each approved PR, after the head and protected-path checks. The first matching rule decides:
 
 1. **Conflict.** A `CONFLICTING` PR goes to the builder: merge or rebase the base, then push.
-2. **Behind.** A `BEHIND` PR gets `gh pr update-branch <n>` and the log line `<key>: PR #<n> is behind its base, branch updated`. The new head gets the delta review and QA, as any new head does.
+2. **Behind.** A `BEHIND` PR gets `gh pr update-branch <n>` and the log line `<key>: PR #<n> is behind its base, branch updated`. The new head gets the delta review and QA, as any new head does. When GitHub refuses the update, the gate records the head in `triage.branchUpdates[pr url]`, logs `<key>: PR #<n> branch update refused, sent to the builder`, and sends a babysit fix: the builder merges the base itself. The fix counts toward the babysit cap, and that head never tries the update again.
 3. **Review threads.** Each open thread (not resolved, not outdated) becomes one fix line, `Review thread on <path>:<line>: <first comment>`. `triage.threads[pr url]` keeps the sent ids, so each thread goes to the builder once.
 4. **CI.** When every failing check is known-flaky, has an Actions run that was never rerun, and was not rerun at this head, the gate runs `gh run rerun <id> --failed`, records `triage.ciReruns[pr url] = { head, checks, runIds }` and logs `<key>: PR #<n> flaky CI (<checks>), one rerun`. The attempt is recorded even when GitHub refuses it: a refused rerun logs `<key>: PR #<n> CI rerun refused, sent to the builder` and falls through to a fix, so it never retries every tick. Each run id gets one rerun at most. Any other CI failure, and a flaky check that fails again at the same head, is `code`: the builder gets a fix.
 5. Otherwise the gate's own rules decide: wait, or merge.
@@ -544,7 +544,7 @@ The merge gate (D-013). Code: `packages/daemon/src/coordinator/merge.ts`. A PR m
 | a changed file matches `merge.protected_paths` | Needs a human (below). |
 | GitHub listed fewer files than `changedFiles` | Needs a human: the paths could not all be checked. |
 | the PR conflicts with its base | Sent back (below). Babysit step 1. |
-| the branch is only behind its base | `gh pr update-branch <n>`; nothing is sent back. Babysit step 2. |
+| the branch is only behind its base | `gh pr update-branch <n>`; nothing is sent back. A refused update is a babysit fix, once per head. Babysit step 2. |
 | an open review thread not sent before | Sent back with one line per thread. Babysit step 3. |
 | every failing check is known-flaky, not rerun at this head or run | `gh run rerun <id> --failed`, once per head and run; a refused rerun is a fix. Babysit step 4. |
 | any other check failed | Sent back (below). Babysit step 4. |

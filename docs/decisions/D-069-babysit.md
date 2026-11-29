@@ -9,7 +9,7 @@ An approved PR could wait at the gate for reasons a builder run does not need to
 For each approved PR, after the head, protected-path and file-count checks, the gate runs one babysit step (`packages/daemon/src/coordinator/babysit.ts`). The first matching rule decides:
 
 1. **Conflict.** `mergeable` is `CONFLICTING`: the builder gets a fix to merge or rebase the base and push.
-2. **Behind.** `mergeStateStatus` is `BEHIND` and the client can update branches: the gate runs `gh pr update-branch <n>` and logs `<key>: PR #<n> is behind its base, branch updated`. Nothing is sent back. The new head then gets the normal delta review and QA, because the approved sha no longer matches.
+2. **Behind.** `mergeStateStatus` is `BEHIND` and the client can update branches: the gate runs `gh pr update-branch <n>` and logs `<key>: PR #<n> is behind its base, branch updated`. Nothing is sent back. The new head then gets the normal delta review and QA, because the approved sha no longer matches. When GitHub refuses the update, the gate records the head in `triage.branchUpdates[pr url]`, logs `<key>: PR #<n> branch update refused, sent to the builder`, and sends a babysit fix: the builder merges the base itself. The fix counts toward the babysit cap, and that head never tries the update again.
 3. **Open review threads.** Each thread that is neither resolved nor outdated, and that this PR did not send before, becomes one fix line, `Review thread on <path>:<line>: <first comment>`. `triage.threads[pr url]` keeps the sent ids, so a thread goes to the builder once.
 4. **CI.** A failing check goes through triage. When every failing check is known-flaky, has an Actions run that was never rerun, and was not rerun at this head, the gate runs `gh run rerun <id> --failed`, records `triage.ciReruns[pr url] = { head, checks, runIds }` and logs `<key>: PR #<n> flaky CI (<checks>), one rerun`. The attempt is recorded even when GitHub refuses it: a refused rerun logs `<key>: PR #<n> CI rerun refused, sent to the builder` and falls through to a fix, so it never retries every tick. Each run id gets one rerun at most. Any other CI failure, and a flaky check that fails again at the same head, is `code`: the builder gets a fix.
 5. Otherwise the gate's own rules decide: wait for pending checks, or merge.
@@ -26,7 +26,7 @@ A babysit fix counts no D-014 gate failure. A hard bound holds instead: a part g
 
 ## Records
 
-`loop.json` `triage` gains the optional keys `flakyChecks`, `ciReruns`, `threads` and `babysitFixes`. The gate no longer adds to `gateFailures`. An old file loads unchanged. The gh status call reads `mergeStateStatus` too.
+`loop.json` `triage` gains the optional keys `flakyChecks`, `ciReruns`, `threads`, `branchUpdates` and `babysitFixes`. The gate no longer adds to `gateFailures`. An old file loads unchanged. The gh status call reads `mergeStateStatus` too.
 
 ## Why
 

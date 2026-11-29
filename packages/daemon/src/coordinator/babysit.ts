@@ -11,7 +11,12 @@ import type { CiRerun } from "./state.ts";
 /** What the gate does next for one approved PR. */
 export type BabysitAction =
   /** Send the builder a fix with these lines (a gate send-back, D-014). */
-  | { kind: "fix"; why: "conflict" | "threads" | "ci"; failing: string[]; threads?: string[] }
+  | {
+      kind: "fix";
+      why: "conflict" | "behind" | "threads" | "ci";
+      failing: string[];
+      threads?: string[];
+    }
   /** The branch is behind its base and GitHub can update it. */
   | { kind: "update_branch" }
   /** Every failing check is known-flaky: rerun its failed jobs once at this head. */
@@ -31,12 +36,17 @@ export interface BabysitInput {
   rerun?: CiRerun;
   /** True when the GitHub client can update a branch. */
   canUpdateBranch: boolean;
+  /** The head at which GitHub refused `gh pr update-branch`; that head goes to the builder. */
+  updateRefusedAt?: string;
   /** True when the GitHub client can rerun failed jobs. */
   canRerun: boolean;
 }
 
 /** Babysit fixes one part may get, across heads; then the parent goes to Needs input. */
 export const BABYSIT_MAX_FIXES = 3;
+
+export const BEHIND_LINE =
+  "The PR branch is behind its base and GitHub refused to update it: merge the base into the branch and push.";
 
 export const CONFLICT_LINE =
   "The PR conflicts with its base branch: merge or rebase the base into the branch and push.";
@@ -56,7 +66,8 @@ export function describeCheck(c: PullRequestCheck): string {
 
 /**
  * The one babysit action for an approved PR (D-069), in order:
- * 1. a conflict goes to the builder; a branch only behind its base is updated when GitHub can;
+ * 1. a conflict goes to the builder; a branch only behind its base is updated when GitHub can,
+ *    and once GitHub refused the update at this head, the builder merges the base itself;
  * 2. an open review thread not sent back before goes to the builder;
  * 3. a CI failure goes through triage: when every failing check is known-flaky, has an Actions
  *    run that was never rerun, and was not rerun at this head yet, it gets one rerun; any other
@@ -67,7 +78,12 @@ export function babysitStep(input: BabysitInput): BabysitAction {
   if (status.mergeable === "CONFLICTING") {
     return { kind: "fix", why: "conflict", failing: [CONFLICT_LINE] };
   }
-  if (status.mergeState === "BEHIND" && input.canUpdateBranch) return { kind: "update_branch" };
+  if (status.mergeState === "BEHIND") {
+    if (input.updateRefusedAt === status.headRefOid) {
+      return { kind: "fix", why: "behind", failing: [BEHIND_LINE] };
+    }
+    if (input.canUpdateBranch) return { kind: "update_branch" };
+  }
 
   const sent = new Set(input.sentThreads);
   const open = input.threads.filter((t) => !sent.has(t.id));

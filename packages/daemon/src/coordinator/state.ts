@@ -367,6 +367,8 @@ export interface TriageState {
   ciReruns?: Record<string, CiRerun>;
   /** Review thread ids each PR already sent back, by PR url (D-069). */
   threads?: Record<string, string[]>;
+  /** The head at which GitHub refused `gh pr update-branch`, by PR url (D-069). */
+  branchUpdates?: Record<string, string>;
   /** Babysit fixes sent to each part, by part id, across heads; at most 3 (D-069). */
   babysitFixes?: Record<string, number>;
   flaky?: Record<string, FlakyRerun>;
@@ -1276,6 +1278,11 @@ function triageState(value: unknown): TriageState | undefined {
     if (Array.isArray(ids) && ids.every((id) => typeof id === "string")) threads[url] = [...ids];
   }
   if (Object.keys(threads).length > 0) out.threads = threads;
+  const branchUpdates: Record<string, string> = {};
+  for (const [url, head] of Object.entries((raw.branchUpdates as Record<string, unknown>) ?? {})) {
+    if (typeof head === "string" && head !== "") branchUpdates[url] = head;
+  }
+  if (Object.keys(branchUpdates).length > 0) out.branchUpdates = branchUpdates;
   const babysitFixes: Record<string, number> = {};
   for (const [id, count] of Object.entries((raw.babysitFixes as Record<string, unknown>) ?? {})) {
     if (typeof count === "number" && Number.isInteger(count) && count > 0) babysitFixes[id] = count;

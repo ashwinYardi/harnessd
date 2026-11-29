@@ -60,6 +60,20 @@ test("babysit: a branch behind its base is updated when GitHub can, else it goes
     babysitStep({ ...base, canUpdateBranch: false, status: status({ mergeState: "BEHIND" }) }),
     { kind: "ready" },
   );
+  // GitHub refused the update at this head: the builder merges the base itself.
+  const refused = babysitStep({
+    ...base,
+    updateRefusedAt: "sha7",
+    status: status({ mergeState: "BEHIND" }),
+  });
+  assert.equal(refused.kind, "fix");
+  if (refused.kind === "fix") assert.equal(refused.why, "behind");
+  assert.equal(
+    babysitStep({ ...base, updateRefusedAt: "sha6", status: status({ mergeState: "BEHIND" }) })
+      .kind,
+    "update_branch",
+    "a new head tries the update again",
+  );
 });
 
 test("babysit: open review threads go to the builder once, after conflicts and before CI", () => {
