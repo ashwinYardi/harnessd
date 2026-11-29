@@ -141,6 +141,11 @@ function evidenceRule(items: readonly string[]): string {
   );
 }
 
+/** The shared docs rule every builder prompt carries (MET-303). */
+export const DOCS_RULE =
+  "A PR that changes the UI runs `pnpm screenshots` and commits the new images. " +
+  "A PR that changes user-facing behaviour updates the README and docs.";
+
 function shipSteps(
   branch: string,
   what: string,
@@ -156,6 +161,7 @@ function shipSteps(
     `1. Make sure ${what} and the repo's checks pass. Run focused tests, not the full suite unless the change is global, and read file ranges rather than whole large files.`,
     "2. Do not run `git commit`, `git push` or `gh pr create`. harnessd ships the work after your run.",
     ship,
+    DOCS_RULE,
     "If you edit a file outside the brief's Files list, add one line per file to your last message: `Scope: <file>: <why>`. " +
       "harnessd flags an edit with no reason for the reviewer (MET-289).",
     "End with a last message: a summary of the change, and one line on how you checked it. " +
@@ -314,6 +320,7 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
           ? "- Fix only these cases, add one test per case, then run the part's Verify commands."
           : "- Fix only these findings, run focused tests and the part's Verify commands.",
         "- Run focused tests.",
+        `- ${DOCS_RULE}`,
         ...evidenceStep(briefDoneWhen(issue.description)),
         "- Do not commit, push or open a PR: harnessd ships the work after your run (D-039).",
       ].join("\n"),
@@ -324,6 +331,7 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
         "## What to do",
         "- Fix only these items.",
         "- Run focused tests.",
+        `- ${DOCS_RULE}`,
         ...evidenceStep(briefDoneWhen(issue.description)),
         "- Do not commit, push or open a PR: harnessd ships the work after your run (D-039).",
       ].join("\n"),
@@ -341,6 +349,7 @@ function evidenceResumePrompt(issue: LinkedIssue, review: QaFeedback, where: str
     [
       "## What to do",
       "- Prove each item: run its check, or add the test or the fix it needs.",
+      `- ${DOCS_RULE}`,
       ...evidenceStep(items),
       "- Each entry is `<n>. <item>: <proof>`: a command and its result, a screenshot path for a UI item, or a short note.",
       "- Do not commit, push or open a PR: harnessd ships the work after your run (D-039).",

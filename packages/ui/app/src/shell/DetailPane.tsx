@@ -1,0 +1,168 @@
+// The shell's one detail pane (MET-303): a right-hand slot a view fills. Closed by default;
+// Esc or the close button closes it. The view outlet keeps its width — the pane overlays
+// it. At 1024 px and up it is a floating panel: not modal, no backdrop, anchored below the
+// header. Below that it is an overlay sheet: a Base UI dialog, like the palette and the
+// dialogs, so it fades in over its backdrop at the 150 ms token and keeps the focus it
+// takes until it leaves (then the focus goes back where it came from).
+import { Dialog as DetailDialogPrimitive } from "@base-ui/react/dialog";
+import { XIcon } from "lucide-react";
+import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
+import { Button } from "../components/ui/button.tsx";
+import { DIALOG_OVERLAY_CLASS } from "../components/ui/dialog.tsx";
+import { ScrollArea } from "../components/ui/scroll-area.tsx";
+import { cn } from "../lib/cn.ts";
+import type { ShellContext } from "../lib/route.ts";
+
+export interface Detail {
+  id: string;
+  title: string;
+  trigger: HTMLElement;
+  /** Builds the pane's content at render time, on the shell's fresh data. */
+  render: (shell: ShellContext) => ReactNode;
+}
+
+interface DetailPaneApi {
+  open: (detail: Detail) => void;
+  id: string | undefined;
+}
+
+const DetailPaneContext = createContext<DetailPaneApi | undefined>(undefined);
+
+export function DetailPaneProvider({
+  value,
+  children,
+}: {
+  value: DetailPaneApi;
+  children: ReactNode;
+}) {
+  return <DetailPaneContext.Provider value={value}>{children}</DetailPaneContext.Provider>;
+}
+
+/** A view calls this to fill the shell's detail pane. */
+export function useDetailPane(): DetailPaneApi {
+  const ctx = useContext(DetailPaneContext);
+  if (!ctx) throw new Error("useDetailPane outside the shell");
+  return ctx;
+}
+
+/** Tracks one media query, so the pane's shape follows the breakpoint while it is open. */
+function useMatches(query: string): boolean {
+  const [matches, setMatches] = useState(() => matchMedia(query).matches);
+  useEffect(() => {
+    const media = matchMedia(query);
+    const apply = () => setMatches(media.matches);
+    apply();
+    media.addEventListener("change", apply);
+    return () => media.removeEventListener("change", apply);
+  }, [query]);
+  return matches;
+}
+
+const SHEET_MOTION =
+  "transition-[translate,opacity] duration-150 ease-out data-ending-style:translate-x-2 data-ending-style:opacity-0 data-starting-style:translate-x-2 data-starting-style:opacity-0";
+
+export function DetailPane({
+  detail,
+  open,
+  onClose,
+  onClosed,
+  shell,
+}: {
+  detail: Detail | undefined;
+  open: boolean;
+  onClose: () => void;
+  onClosed: () => void;
+  shell: ShellContext;
+}) {
+  const titleId = "detail-pane-title";
+  // Below 1024 px the pane is a sheet (a modal dialog); at 1024 px and up, a panel.
+  const isSheet = useMatches("(max-width: 1023.5px)");
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (open && !isSheet && detail) panel.current?.focus({ preventScroll: true });
+  }, [detail, isSheet, open]);
+  const close = () => {
+    if (!isSheet) detail?.trigger.focus({ preventScroll: true });
+    onClose();
+    if (!isSheet) onClosed();
+  };
+
+  // The floating panel is not a dialog, so Esc closes it here — but never when an open
+  // dialog, menu or list is above it, or when another layer already handled the key.
+  useEffect(() => {
+    if (!open || isSheet) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (document.querySelector("[role=dialog], [role=menu], [role=listbox]")) return;
+      e.preventDefault();
+      detail?.trigger.focus({ preventScroll: true });
+      onClose();
+      onClosed();
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [detail, open, isSheet, onClose, onClosed]);
+
+  const pane = detail && (
+    <>
+      <header className="flex h-13 shrink-0 items-center gap-2 border-b px-4">
+        <h2 className="truncate font-semibold text-sm" id={titleId}>
+          {detail.title}
+        </h2>
+        <Button
+          aria-label="Close the details pane"
+          className="ml-auto"
+          onClick={close}
+          size="icon-sm"
+          variant="ghost"
+        >
+          <XIcon aria-hidden="true" />
+        </Button>
+      </header>
+      <ScrollArea className="min-h-0 flex-1">
+        <div className="px-4 py-3">{detail.render(shell)}</div>
+      </ScrollArea>
+    </>
+  );
+
+  if (isSheet) {
+    return (
+      <DetailDialogPrimitive.Root
+        onOpenChange={(o) => {
+          if (!o) onClose();
+        }}
+        onOpenChangeComplete={(isOpen) => {
+          if (isOpen) return;
+          onClosed();
+        }}
+        open={open}
+      >
+        <DetailDialogPrimitive.Portal>
+          <DetailDialogPrimitive.Backdrop className={DIALOG_OVERLAY_CLASS} />
+          <DetailDialogPrimitive.Popup
+            aria-labelledby={titleId}
+            className={cn(
+              "fixed inset-y-0 right-0 z-50 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 outline-none",
+              SHEET_MOTION,
+            )}
+            finalFocus={() => detail?.trigger ?? null}
+            tabIndex={-1}
+          >
+            {pane}
+          </DetailDialogPrimitive.Popup>
+        </DetailDialogPrimitive.Portal>
+      </DetailDialogPrimitive.Root>
+    );
+  }
+  if (!open) return null;
+  return (
+    <aside
+      aria-labelledby={titleId}
+      className="fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 lg:top-13 lg:z-10 lg:shadow-lg/10"
+      ref={panel}
+      tabIndex={-1}
+    >
+      {pane}
+    </aside>
+  );
+}

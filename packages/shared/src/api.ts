@@ -25,6 +25,11 @@ export interface LoopView {
   state: "setup" | "running";
   /** Check ids that block the start; empty once the loop runs. */
   blocking: string[];
+  /**
+   * The repo name the sidebar shows: the name part of the GitHub repo, without its owner,
+   * or else the workspace folder's name (MET-303). Optional, so an older daemon stays valid.
+   */
+  repo?: string;
   /** Harness holds in force, when the loop runs. An expired hold is left out. */
   limits?: HarnessLimit[];
   /** The last self-update, once there was one (GET /api/loop only, MET-63). */

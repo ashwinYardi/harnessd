@@ -1,48 +1,28 @@
 // The app's one routes table (MET-301): the sidebar, the command palette's go commands, the
-// g-chord and the outlet all read it, so adding a view is one entry here.
-import { BotIcon, KanbanIcon, ScrollTextIcon, SettingsIcon } from "lucide-react";
+// g-chord and the outlet all read it, so adding a view is one entry here. The plain columns
+// come from lib/views.ts; this table adds the icon and the component (MET-303).
+import { BotIcon, KanbanIcon, ScrollTextIcon, SettingsIcon, UsersIcon } from "lucide-react";
 import type { RouteEntry } from "./lib/route.ts";
-import { Agents } from "./views/Agents.tsx";
+import { VIEWS, type View } from "./lib/views.ts";
 import { Board } from "./views/Board.tsx";
+import { Coordinator } from "./views/Coordinator.tsx";
 import { Logs } from "./views/Logs.tsx";
 import { Settings } from "./views/settings/Settings.tsx";
+import { Team } from "./views/Team.tsx";
 
-export const ROUTES = [
-  {
-    id: "board",
-    label: "Board",
-    icon: KanbanIcon,
-    path: "/board",
-    go: "b",
-    component: Board,
-  },
-  {
-    id: "agents",
-    label: "Agents",
-    icon: BotIcon,
-    path: "/agents",
-    go: "a",
-    component: Agents,
-  },
-  {
-    id: "logs",
-    label: "Logs",
-    icon: ScrollTextIcon,
-    path: "/logs",
-    go: "l",
-    component: Logs,
-  },
-  {
-    id: "settings",
-    label: "Settings",
-    icon: SettingsIcon,
-    path: "/settings",
-    go: "s",
-    component: Settings,
-  },
-] as const satisfies readonly RouteEntry[];
+/** Each view's icon and component, keyed by its id in lib/views.ts. */
+const WIRING = {
+  coordinator: { icon: BotIcon, component: Coordinator },
+  board: { icon: KanbanIcon, component: Board },
+  team: { icon: UsersIcon, component: Team },
+  logs: { icon: ScrollTextIcon, component: Logs },
+  settings: { icon: SettingsIcon, component: Settings },
+} as const;
 
-export type View = (typeof ROUTES)[number]["id"];
+export const ROUTES: readonly (RouteEntry & { id: View })[] = VIEWS.map((view) => ({
+  ...view,
+  ...WIRING[view.id],
+}));
 
 /** The "G then X" chord, from the table's go keys. */
 export const GO_CHORD: Record<string, View> = Object.fromEntries(ROUTES.map((r) => [r.go, r.id]));

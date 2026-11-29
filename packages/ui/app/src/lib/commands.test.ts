@@ -10,8 +10,9 @@ const cmd = (id: string, title: string, keywords: string[] = []): Command => ({
 });
 
 const ALL = [
+  cmd("go-coordinator", "Go to Coordinator"),
   cmd("go-board", "Go to Board"),
-  cmd("go-agents", "Go to Agents"),
+  cmd("go-team", "Go to Team"),
   cmd("go-logs", "Go to Logs", ["log"]),
   cmd("pause", "Pause all agents", ["stop", "kill"]),
   cmd("theme-dark", "Use dark theme"),
@@ -26,8 +27,8 @@ test("matchCommands keeps every command, in order, for an empty query", () => {
 
 test("matchCommands finds words anywhere in the title or keywords, any case", () => {
   assert.deepEqual(
-    matchCommands(ALL, "AGENTS").map((c) => c.id),
-    ["go-agents", "pause"],
+    matchCommands(ALL, "TEAM").map((c) => c.id),
+    ["go-team"],
   );
   assert.deepEqual(
     matchCommands(ALL, "kill").map((c) => c.id),

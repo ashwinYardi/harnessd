@@ -1,5 +1,8 @@
-// The app shell: a left sidebar of views, a header with the kill switch, and the command
-// palette (Cmd+K) that runs every action.
+// The app shell: a left sidebar of views with the loop state and the one pause control, a
+// header with the live context, the optional detail pane, and the command palette (Cmd+K)
+// that runs every action.
+
+import type { AgentView, RunView } from "@harnessd/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHarnessd } from "./api.ts";
 import { CommandPalette } from "./components/ui/command.tsx";
@@ -18,6 +21,7 @@ import { goToView, isPaletteShortcut, isTypingTarget } from "./lib/shortcut.ts";
 import { GO_CHORD, ROUTES } from "./routes.tsx";
 import { AppHeader } from "./shell/AppHeader.tsx";
 import { AppSidebar } from "./shell/AppSidebar.tsx";
+import { type Detail, DetailPane, DetailPaneProvider } from "./shell/DetailPane.tsx";
 
 /** One clock for every elapsed time on the page, so they tick together. */
 function useNow(ms = 1000): Date {
@@ -110,7 +114,7 @@ export function App() {
       ) {
         return;
       }
-      // "G then B" within a second goes to Board; likewise A, L and S. The chord is the
+      // "G then B" within a second goes to Board; likewise C, T, L and S. The chord is the
       // routes table's go keys.
       const fresh = prev && Date.now() - prev.at < 1000 ? prev.key : undefined;
       const view = goToView(e, fresh, GO_CHORD);
@@ -204,8 +208,8 @@ export function App() {
       },
       {
         id: "reload-agents",
-        title: "Load the agents again",
-        group: "Agents",
+        title: "Load the team again",
+        group: "Team",
         keywords: ["refresh", "retry"],
         run: api.retry.agents,
       },
@@ -234,71 +238,137 @@ export function App() {
     api.retry,
   ]);
 
-  const shell: ShellContext = { api, holds, loop, now, pause: pause.view, route, status };
+  const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;
+  const previousAgents = useRef<AgentView[]>([]);
+  const [recentRuns, setRecentRuns] = useState<ReadonlyMap<string, readonly RunView[]>>(
+    () => new Map(),
+  );
+  useEffect(() => {
+    if (!agents) return;
+    const previous = previousAgents.current;
+    previousAgents.current = agents;
+    const completed = agents.flatMap((agent) => {
+      const runs = previous.find(({ name }) => name === agent.name)?.runs ?? [];
+      const ended = runs.filter(
+        (run) =>
+          !agent.runs.some(
+            (current) => current.issueKey === run.issueKey && current.startedAt === run.startedAt,
+          ),
+      );
+      return ended.length ? [{ name: agent.name, ended }] : [];
+    });
+    if (!completed.length) return;
+    setRecentRuns((history) => {
+      const next = new Map(history);
+      for (const { name, ended } of completed) {
+        next.set(name, [...ended, ...(history.get(name) ?? [])].slice(0, 5));
+      }
+      return next;
+    });
+  }, [agents]);
+
+  const shell: ShellContext = {
+    api,
+    holds,
+    loop,
+    now,
+    pause: pause.view,
+    recentRuns,
+    route,
+    status,
+  };
   const Active = ROUTES.find((r) => r.id === route.view)?.component;
+  const [detail, setDetail] = useState<Detail | undefined>(undefined);
+  const [closingDetail, setClosingDetail] = useState<Detail>();
+  const closeDetail = useCallback(() => {
+    if (detail) setClosingDetail(detail);
+    setDetail(undefined);
+  }, [detail]);
+  const finishClosing = useCallback(() => setClosingDetail(undefined), []);
+  const detailPane = { id: detail?.id, open: setDetail };
+  useEffect(() => {
+    if (route.view !== "team") {
+      setDetail(undefined);
+      setClosingDetail(undefined);
+    }
+  }, [route.view]);
 
   return (
-    <div className="flex h-full overflow-hidden">
-      <a
-        className="sr-only z-50 rounded-md bg-background px-3 py-2 text-sm focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:ring-2 focus:ring-ring"
-        href="#main"
-      >
-        Skip to content
-      </a>
-      <AppSidebar
-        failingChecks={failingChecks}
-        modKey={IS_MAC ? "⌘" : "Ctrl"}
-        needsYou={waiting}
-        onOpenPalette={() => setPaletteOpen(true)}
-        paused={pause.view.shown.paused}
-        running={running}
-        view={route.view}
-      />
-      <SidebarInset>
-        <AppHeader
-          boardDown={boardDown}
+    <DetailPaneProvider value={detailPane}>
+      <div className="flex h-full overflow-hidden">
+        <a
+          className="sr-only z-50 rounded-md bg-background px-3 py-2 text-sm focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:ring-2 focus:ring-ring"
+          href="#main"
+        >
+          Skip to content
+        </a>
+        <AppSidebar
+          blockers={loop.loop?.blocking.length ?? 0}
           connection={api.connection}
+          failingChecks={failingChecks}
           fresh={api.fresh}
-          lastPollAt={lastPollAt}
-          limits={holds}
+          loopState={loop.loop?.state ?? "running"}
+          modKey={IS_MAC ? "⌘" : "Ctrl"}
           needsYou={waiting}
-          now={now}
-          onShowNeedsYou={() => goTo("board")}
-          setup={
-            // On Settings the banner carries Start, so the header does not repeat it.
-            loop.loop?.state === "setup" && route.view !== "settings"
-              ? {
-                  ready: startState(
-                    status.status.status === "ready" ? status.status.data : undefined,
-                    loop.loop,
-                  ).ready,
-                  starting: loop.starting,
-                  onStart: () => void loop.start(),
-                  onFinish: () => go({ view: "settings", page: "harnesses" }),
-                }
-              : undefined
-          }
+          onOpenPalette={() => setPaletteOpen(true)}
           onTogglePause={pause.toggle}
           pause={pause.view}
-          pauseUnknown={pause.unknown}
-          title={title}
+          repo={loop.loop?.repo}
+          running={running}
+          view={route.view}
         />
-        <main
-          aria-label={title}
-          className="flex min-h-0 flex-1 flex-col outline-none"
-          id="main"
-          tabIndex={-1}
-        >
-          {Active ? <Active {...shell} /> : null}
-        </main>
-      </SidebarInset>
-      <CommandPalette
-        commands={commands}
-        onOpenChange={setPaletteOpen}
-        onRun={(c) => c.run()}
-        open={paletteOpen}
-        placeholder="Type a command or a view"
-      />
-    </div>
+        <SidebarInset>
+          <AppHeader
+            boardDown={boardDown}
+            lastPollAt={lastPollAt}
+            limits={holds}
+            needsYou={waiting}
+            now={now}
+            onShowNeedsYou={() => goTo("board")}
+            pause={pause.view}
+            pauseUnknown={pause.unknown}
+            setup={
+              // On Settings the banner carries Start, so the header does not repeat it.
+              loop.loop?.state === "setup" && route.view !== "settings"
+                ? {
+                    ready: startState(
+                      status.status.status === "ready" ? status.status.data : undefined,
+                      loop.loop,
+                    ).ready,
+                    starting: loop.starting,
+                    onStart: () => void loop.start(),
+                    onFinish: () => go({ view: "settings", page: "harnesses" }),
+                  }
+                : undefined
+            }
+            title={title}
+          />
+          <main
+            aria-label={title}
+            className="flex min-h-0 flex-1 flex-col outline-none"
+            id="main"
+            tabIndex={-1}
+          >
+            {Active ? <Active {...shell} /> : null}
+          </main>
+        </SidebarInset>
+        {route.view === "team" && (
+          <DetailPane
+            detail={detail ?? closingDetail}
+            open={detail !== undefined}
+            onClose={closeDetail}
+            onClosed={finishClosing}
+            shell={shell}
+          />
+        )}
+        <CommandPalette
+          commands={commands}
+          onOpenChange={setPaletteOpen}
+          onRun={(c) => c.run()}
+          open={paletteOpen}
+          placeholder="Type a command or a view"
+        />
+      </div>
+    </DetailPaneProvider>
   );
 }

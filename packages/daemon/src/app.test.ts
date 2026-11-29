@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { after, test } from "node:test";
-import type { JobView } from "@harnessd/shared";
+import type { JobView, LoopView } from "@harnessd/shared";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config/load.ts";
 import type { GitHub } from "./github/client.ts";
@@ -59,6 +60,7 @@ async function makeApp(
     key?: string;
     team?: string;
     github?: GitHub;
+    origin?: string;
     checks?: () => Promise<Check[]>;
     selfUpdateRunner?: SelfUpdateRunner;
     stopSignal?: () => Promise<string>;
@@ -72,6 +74,10 @@ async function makeApp(
   const globalDir = join(root, "global");
   const uiDir = join(root, "ui");
   await mkdir(join(repo, ".harnessd"), { recursive: true });
+  if (options.origin) {
+    execFileSync("git", ["init", "--quiet"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", options.origin], { cwd: repo });
+  }
   await mkdir(globalDir, { recursive: true });
   await mkdir(uiDir);
   await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
@@ -238,7 +244,7 @@ test("createApp builds the loop at begin, and GET /api/loop keeps both states", 
   const setupDaemon = await startDaemon({ routes: setup.app.routes });
   try {
     const body = await (await fetch(`${setupDaemon.url}/api/loop`)).json();
-    assert.deepEqual(body, { state: "setup", blocking: ["linear.key"] });
+    assert.deepEqual(body, { state: "setup", blocking: ["linear.key"], repo: "repo" });
   } finally {
     setup.app.close();
     await setupDaemon.close();
@@ -258,12 +264,38 @@ test("createApp builds the loop at begin, and GET /api/loop keeps both states", 
     const daemon = await startDaemon({ routes: app.routes });
     try {
       const body = await (await fetch(`${daemon.url}/api/loop`)).json();
-      assert.deepEqual(body, { state: "running", blocking: [], limits: [] });
+      assert.deepEqual(body, { state: "running", blocking: [], repo: "repo", limits: [] });
     } finally {
       await daemon.close();
     }
   } finally {
     app.close();
+  }
+});
+
+test("GET /api/loop names the repo: the workspace folder's name, never an owner (MET-303)", async () => {
+  const { app, repo } = await makeApp({ key: "lin_api_test", team: "MET" });
+  await app.begin([]);
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const body = (await (await fetch(`${daemon.url}/api/loop`)).json()) as LoopView;
+    assert.equal(body.repo, basename(repo));
+    assert.ok(!String(body.repo).includes("/"), "the name alone, no owner or path");
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("GET /api/loop prefers the GitHub repo name to the local folder", async () => {
+  const { app } = await makeApp({ origin: "git@github.com:example/RemoteRepo.git" });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const body = (await (await fetch(`${daemon.url}/api/loop`)).json()) as LoopView;
+    assert.equal(body.repo, "RemoteRepo");
+  } finally {
+    app.close();
+    await daemon.close();
   }
 });
 
@@ -286,7 +318,7 @@ test("POST /api/start publishes the running loop view on /api/events", async () 
     const loop = events.find(
       (e) => e.event === "loop" && (e.data as { state?: string }).state === "running",
     )?.data;
-    assert.deepEqual(loop, { state: "running", blocking: [], limits: [] });
+    assert.deepEqual(loop, { state: "running", blocking: [], repo: "repo", limits: [] });
   } finally {
     app.close();
     await daemon.close();

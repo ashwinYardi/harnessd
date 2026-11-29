@@ -60,7 +60,7 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
 
   A client that stops reading keeps at most 256 live frames. Past that the daemon drops the response, and its reconnect replays or asks for a snapshot. The board alone keeps a poll at 15 s (`BOARD_TTL_MS`), because Linear gives no change signal (D-024); every other event is published when it changes. A comment line goes out every 15 s, so idle connections stay open.
 
-  `loop` carries a `LoopView`: `{ "state": "setup" | "running", "blocking": string[], "limits"?: HarnessLimit[], "selfUpdate"?: SelfUpdateView }`. It is published when the loop leaves setup, when a run starts, ends or reports a `lastAction`, when a hold starts or ends, and when a self-update changes. The bus sends each state snapshot only when its payload changes. The `agents` snapshot also carries `limits`. `job` carries one `JobView` (the setup routes, MET-266): each change is durable, so it has an `id:` and replays after a reconnect. A first connect sends the current jobs after the snapshots, as state without an `id:`.
+  `loop` carries a `LoopView`: `{ "state": "setup" | "running", "blocking": string[], "repo"?: string, "limits"?: HarnessLimit[], "selfUpdate"?: SelfUpdateView }`. `repo` is the repo name the sidebar shows — the name part of the GitHub repo, without its owner (MET-303). It is published when the loop leaves setup, when a run starts, ends or reports a `lastAction`, when a hold starts or ends, and when a self-update changes. The bus sends each state snapshot only when its payload changes. The `agents` snapshot also carries `limits`. `job` carries one `JobView` (the setup routes, MET-266): each change is durable, so it has an `id:` and replays after a reconnect. A first connect sends the current jobs after the snapshots, as state without an `id:`.
 
   ```text
   id: 8f9b0c1d:42
@@ -107,7 +107,7 @@ The Settings pages use these routes (code: `packages/daemon/src/setup/routes.ts`
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/loop` | | `LoopView`: `{ "state": "setup" \| "running", "blocking": string[], "limits"? }`; in setup, each read runs the checks again, so `blocking` lists the ids that block now. An optional `selfUpdate` is `{ from, to, at, state, error? }` for the last self-update (MET-63), with `state` `pending`, `done`, `failed` or `blocked`; the Settings banner shows its commits |
+| GET | `/api/loop` | | `LoopView`: `{ "state": "setup" \| "running", "blocking": string[], "repo"?, "limits"? }`; in setup, each read runs the checks again, so `blocking` lists the ids that block now. An optional `repo` names the repo for the sidebar, without its owner (MET-303). An optional `selfUpdate` is `{ from, to, at, state, error? }` for the last self-update (MET-63), with `state` `pending`, `done`, `failed` or `blocked`; the Settings banner shows its commits |
 | POST | `/api/start` | `{}` | the same, once the loop runs; 409 `setup_incomplete` names the blockers. Start runs the checks again, and again once more when one blocks, and names the blockers of that last run. The setup retry (docs/INSTALL.md) calls the same Start and stops on a 409 whose blockers are not transient |
 | GET | `/api/harnesses` | | `{ "harnesses": HarnessCard[] }` for `claude-code`, `codex` and `opencode` |
 | POST | `/api/harnesses/<id>/install` | `{}` | `Job`; for `opencode`, nothing runs: a `failed` job whose `manual` holds the installer to copy |

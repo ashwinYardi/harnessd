@@ -1,0 +1,225 @@
+// `pnpm screenshots` (MET-303): builds the UI, starts the demo server, and writes a light and
+// a dark PNG of each main view to assets/readme/ and docs/screenshots/app/. It drives the
+// browser the same way QA does (packages/daemon/src/coordinator/qa-app.ts): an installed
+// Google Chrome first, then an installed Playwright Chromium. It downloads nothing.
+//
+// Usage: pnpm screenshots   (from the repo root)
+
+import { spawn } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { findBrowserExecutable } from "@harnessd/daemon";
+import {
+  browserLookup,
+  SCREENSHOT_FOLDERS,
+  SCREENSHOT_THEMES,
+  SCREENSHOT_VIEWS,
+  screenshotName,
+  screenshotPaths,
+} from "../app/src/lib/screenshots.ts";
+import { VIEWS } from "../app/src/lib/views.ts";
+
+/** How long the demo server may take to answer. */
+const DEMO_TIMEOUT_MS = 2 * 60_000;
+/** How often the demo url is polled. */
+const DEMO_POLL_MS = 500;
+/** The viewport of every shot (QA's desktop size), at device scale 2. */
+const WIDTH = 1280;
+const HEIGHT = 800;
+/** Time between SIGTERM and SIGKILL for the demo server's tree. */
+const KILL_GRACE_MS = 5_000;
+
+const fail = (step: string, why: unknown): void => {
+  console.error(`pnpm screenshots: ${step} failed: ${why}`);
+  process.exitCode = 1;
+};
+
+/** Listens on 127.0.0.1 port 0 and returns the port it got. */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address !== null ? address.port : 0;
+      server.close(() => (port > 0 ? resolve(port) : reject(new Error("no free port"))));
+    });
+  });
+}
+
+interface Demo {
+  url: string;
+  exited: () => boolean;
+  output: () => string;
+  stop: () => Promise<void>;
+  kill: (signal: NodeJS.Signals) => void;
+}
+
+/** Starts the demo server in its own process group, so every exit path can stop its tree. */
+function startDemo(root: string, port: number): Demo {
+  const child = spawn(process.execPath, ["packages/ui/scripts/demo.ts", "--port", String(port)], {
+    cwd: root,
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  let spawnFailed = false;
+  const append = (chunk: Buffer | string) => {
+    output = (output + String(chunk)).slice(-4000);
+  };
+  child.once("error", (error) => {
+    spawnFailed = true;
+    append(error.message);
+  });
+  child.stdout?.setEncoding("utf8").on("data", append);
+  child.stderr?.setEncoding("utf8").on("data", append);
+  const kill = (signal: NodeJS.Signals): void => {
+    if (child.pid !== undefined) {
+      try {
+        process.kill(-child.pid, signal);
+      } catch {
+        // Already gone.
+      }
+    }
+  };
+  const stop = async (): Promise<void> => {
+    kill("SIGTERM");
+    if (!spawnFailed && child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, KILL_GRACE_MS);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    kill("SIGKILL");
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  };
+  return {
+    url: `http://127.0.0.1:${port}`,
+    exited: () => spawnFailed || child.exitCode !== null || child.signalCode !== null,
+    output: () => output,
+    stop,
+    kill,
+  };
+}
+
+async function waitUntilAnswers(url: string, demo: Demo): Promise<void> {
+  const deadline = Date.now() + DEMO_TIMEOUT_MS;
+  for (;;) {
+    if (demo.exited()) {
+      throw new Error(`the demo server exited early: ${demo.output() || "no output"}`);
+    }
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(2_000) });
+      if (res.ok) return;
+    } catch {
+      // Not up yet: keep polling until the deadline.
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`the demo server did not answer at ${url} within ${DEMO_TIMEOUT_MS / 1000}s`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, DEMO_POLL_MS));
+  }
+}
+
+async function main(): Promise<void> {
+  const root = fileURLToPath(new URL("../../..", import.meta.url));
+  let step = "build";
+  try {
+    const build = spawn("pnpm", ["exec", "turbo", "run", "build", "--filter=@harnessd/ui..."], {
+      cwd: root,
+      stdio: "inherit",
+    });
+    await new Promise<void>((resolve, reject) => {
+      build.once("error", reject);
+      build.once("exit", (code, signal) => {
+        if (code === 0) resolve();
+        else reject(new Error(`turbo exited with ${signal ?? code}`));
+      });
+    });
+
+    step = "browser lookup";
+    const browserPath = browserLookup(await findBrowserExecutable());
+    if (!browserPath.ok) {
+      fail(step, browserPath.message);
+      process.exitCode = browserPath.exitCode;
+      return;
+    }
+
+    step = "demo server";
+    const demo = startDemo(root, await freePort());
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+    // Also cover an interrupted command while Playwright is in flight.
+    const interrupt = (signal: NodeJS.Signals) => {
+      demo.kill("SIGKILL");
+      fail(step, `interrupted by ${signal}`);
+      process.exit(1);
+    };
+    for (const signal of signals) process.once(signal, interrupt);
+
+    try {
+      await waitUntilAnswers(demo.url, demo);
+      step = "prepare output folders";
+      for (const folder of SCREENSHOT_FOLDERS) {
+        await mkdir(join(root, folder), { recursive: true });
+      }
+
+      step = "launch browser";
+      const { chromium } = await import("playwright-core");
+      const browser = await chromium.launch({
+        executablePath: browserPath.executable,
+        headless: true,
+      });
+      try {
+        for (const theme of SCREENSHOT_THEMES) {
+          const context = await browser.newContext({
+            deviceScaleFactor: 2,
+            reducedMotion: "reduce",
+            viewport: { width: WIDTH, height: HEIGHT },
+          });
+          try {
+            // Prevent any saved appearance from masking the emulated system preference.
+            await context.addInitScript(() => localStorage.clear());
+            for (const view of VIEWS) {
+              step = `capture ${screenshotName(view.id, theme)}`;
+              const page = await context.newPage();
+              await page.emulateMedia({ colorScheme: theme });
+              await page.goto(`${demo.url}/#${view.path}`, { waitUntil: "load" });
+              const main = page.getByRole("main", { name: view.label, exact: true });
+              await main.waitFor();
+              await page.getByText("Fresh", { exact: true }).waitFor();
+              await page.locator('main [aria-busy="true"]').first().waitFor({ state: "hidden" });
+              await page.evaluate("document.fonts.ready");
+              const png = await page.screenshot();
+              for (const path of screenshotPaths(view.id, theme)) {
+                await writeFile(join(root, path), png);
+              }
+              await page.close();
+            }
+          } finally {
+            await context.close();
+          }
+        }
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      await demo.stop();
+      for (const signal of signals) process.removeListener(signal, interrupt);
+    }
+
+    console.log(
+      `pnpm screenshots: wrote ${SCREENSHOT_VIEWS.length * SCREENSHOT_THEMES.length} PNGs to each folder`,
+    );
+    for (const folder of SCREENSHOT_FOLDERS) console.log(`  ${folder}/`);
+  } catch (error) {
+    fail(step, error instanceof Error ? error.message : String(error));
+  }
+}
+
+await main();
