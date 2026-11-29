@@ -1,6 +1,6 @@
 // The daemon's app: every object and every route that `harnessd run` serves (MET-281). The
 // CLI passes its seams in, then starts the HTTP server with `routes`. See docs/ARCHITECTURE.md.
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import {
   type AgentsSnapshot,
   ConfigError,
@@ -152,12 +152,6 @@ export function harnessAdapters(
   };
 }
 
-/** The folder of the running daemon's own CLI, so `harnessd ctl` reaches this daemon. */
-function defaultCliPath(): string | undefined {
-  const argv1 = process.argv[1];
-  return argv1 === undefined || argv1 === "" ? undefined : dirname(argv1);
-}
-
 /** The empty loop view a page reads in setup. */
 const EMPTY_SNAPSHOT: LoopSnapshot = {
   lastPollAt: null,
@@ -199,8 +193,8 @@ export interface AppDeps {
   selfUpdateRunner?: SelfUpdateRunner;
   /** Resolves when the loop should stop. Default: the CLI uses SIGINT or SIGTERM. */
   stopSignal?: () => Promise<string>;
-  /** The folder holding the running daemon's own `harnessd` CLI. Default: argv[1]'s folder. */
-  cliPath?: string;
+  /** The running daemon's own CLI bin.js. Default: `process.argv[1]` via realpath. */
+  cliBin?: string;
   /** Rebuilds and restarts harnessd after a merge into its own repo (MET-63). */
   selfUpdater?: SelfUpdater;
 }
@@ -586,7 +580,6 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   });
 
   // One long-lived coordinator chat thread per repo, resumed for each message (MET-309).
-  const chatCliPath = deps.cliPath ?? defaultCliPath();
   const coordinatorChat = createCoordinatorChat({
     repoDir: deps.repoDir,
     globalDir: deps.globalDir,
@@ -602,7 +595,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         (limit) => limit.harness === harness && Date.parse(limit.until) > Date.now(),
       ),
     env: deps.env,
-    ...(chatCliPath === undefined ? {} : { cliPath: chatCliPath }),
+    ...(deps.cliBin === undefined ? {} : { cliBin: deps.cliBin }),
   });
   chat = coordinatorChat;
   // A turn the previous daemon left open is settled before any message is accepted.

@@ -1,7 +1,7 @@
 // The coordinator chat's thread store (MET-309, D-074): append-only JSONL plus a small
 // atomic meta file under the harnessd home. See docs/COORDINATOR.md "Chat".
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, truncate } from "node:fs/promises";
 import { basename, join } from "node:path";
 import {
   COORDINATOR_THREAD_VERSION,
@@ -198,10 +198,20 @@ export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
       };
       const text = (await readIfPresent(threadPath)) ?? "";
       const lines = text.split("\n");
-      // A write that stopped between the line and its newline leaves a torn tail: drop it.
+      // A write that stopped between the line and its newline leaves a torn tail. Drop it
+      // in memory *and* repair the file, so the next append cannot join its bytes (R2).
       if (text !== "" && !text.endsWith("\n")) {
-        lines.pop();
-        options.log?.("coordinator chat: dropped a torn last thread line");
+        const lastNewline = text.lastIndexOf("\n");
+        const tailStart = lastNewline + 1;
+        const tail = text.slice(tailStart);
+        if (parseItem(tail) === undefined) {
+          await truncate(threadPath, Buffer.byteLength(text.slice(0, tailStart), "utf8"));
+          lines.pop();
+          options.log?.("coordinator chat: dropped a torn last thread line");
+        } else {
+          // A complete line that only lacks its newline: keep it and terminate it now.
+          await appendFile(threadPath, "\n");
+        }
       }
       const read: CoordinatorItem[] = [];
       for (const [index, line] of lines.entries()) {

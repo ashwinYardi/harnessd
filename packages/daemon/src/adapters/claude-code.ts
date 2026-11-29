@@ -62,7 +62,8 @@ export const READ_ONLY_DISALLOWED_TOOLS =
   "Edit,Write,NotebookEdit,Bash,mcp__harnessd-memory__write_note";
 /**
  * MET-309 (D-074): the coordinator chat is read-only plus a shell limited to `harnessd ctl`.
- * The allow rule admits no other Bash command, and the edit and vault-write tools stay denied.
+ * The session's PATH has a `harnessd` shim for this daemon, so the allow rule names the
+ * same command. The edit and vault-write tools stay denied.
  */
 export const CHAT_TOOLS = "Read,Grep,Glob,Bash";
 export const CHAT_DISALLOWED_TOOLS = "Edit,Write,NotebookEdit,mcp__harnessd-memory__write_note";

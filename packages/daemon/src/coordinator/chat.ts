@@ -1,7 +1,8 @@
 // The coordinator chat (MET-309, D-074): one long-lived harness session per repo, resumed
 // for each message, acting only through `harnessd ctl`. See docs/COORDINATOR.md "Chat".
 import { createHash, randomUUID } from "node:crypto";
-import { delimiter } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, delimiter, join } from "node:path";
 import type {
   AdapterEvent,
   AdapterRun,
@@ -27,7 +28,12 @@ import { type BodySpec, parseBody } from "../server/body.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, JsonResult, type Route } from "../server/router.ts";
 import { buildChatPrompt } from "./chat-prompt.ts";
-import { type NewCoordinatorItem, openThreadStore, type ThreadStore } from "./chat-store.ts";
+import {
+  coordinatorThreadDir,
+  type NewCoordinatorItem,
+  openThreadStore,
+  type ThreadStore,
+} from "./chat-store.ts";
 
 /** After a turn at or over this context size, the thread compacts (D-074). No config key. */
 export const CONTEXT_BUDGET = 150_000;
@@ -59,6 +65,18 @@ export function chatHarnessRejection(harness: HarnessId): string {
   return `${harness} cannot limit its shell to harnessd ctl.`;
 }
 
+/** The `harnessd` shim the chat's PATH uses, and the CLI it runs (R3). */
+export interface CtlCommand {
+  /** The node that runs the CLI. */
+  node: string;
+  /** The running daemon's absolute CLI bin.js. */
+  bin: string;
+  /** The executable `harnessd` shim. */
+  shim: string;
+  /** The folder put first on the chat session's PATH. */
+  path: string;
+}
+
 export interface CoordinatorChatOptions {
   repoDir: string;
   globalDir: string;
@@ -73,8 +91,10 @@ export interface CoordinatorChatOptions {
   ready: () => boolean;
   /** True while a hold is in force on a harness (D-035). */
   held?: (harness: HarnessId) => boolean;
-  /** The folder holding the daemon's own `harnessd` CLI, put first on PATH. */
-  cliPath?: string;
+  /** The running CLI's bin.js; default: `process.argv[1]` resolved with realpath. */
+  cliBin?: string;
+  /** The node that runs the CLI; default `process.execPath`. */
+  nodePath?: string;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
   /** Tests inject a store; the default opens the home's thread folder. */
@@ -88,6 +108,8 @@ export interface CoordinatorChat {
   history(after?: number): Promise<CoordinatorMessagesView>;
   /** Kills the turn's process tree and keeps the session id (D-048). */
   stop(input: CoordinatorStopRequest): Promise<{ turnId: string; stopped: true }>;
+  /** The ctl shim the chat uses, when the running CLI was resolved. */
+  ctlCommand(): CtlCommand | undefined;
   /** Settles a turn a previous daemon left open. Called before the first message. */
   recover(): Promise<void>;
   /** True while a turn or its compaction runs. A self-update waits for it (D-033). */
@@ -126,6 +148,14 @@ interface LiveTurn {
 interface SavedAnswer {
   hash: string;
   answer: CoordinatorMessageAccepted;
+}
+
+/** A POST that holds the per-repo turn while its user message is being made durable. */
+interface Admission {
+  key: string;
+  hash: string;
+  turnId: string;
+  answer: Promise<CoordinatorMessageAccepted>;
 }
 
 const MESSAGE_BODY: BodySpec = {
@@ -207,11 +237,85 @@ const SUMMARY_PROMPT = [
   "Write only the summary. Do not call a tool and do not edit anything.",
 ].join("\n");
 
+/**
+ * Resolves the running daemon's own CLI. A source install runs `dist/bin.js` through a
+ * wrapper, so its folder has no `harnessd`; the chat needs the file itself (R3).
+ */
+export function resolveCtlCommand(
+  options: { argv1?: string; bin?: string; node?: string } = {},
+): { node: string; bin: string } | undefined {
+  const explicit = options.bin;
+  const raw = explicit ?? options.argv1 ?? process.argv[1];
+  if (raw === undefined || raw === "") return undefined;
+  let bin: string;
+  try {
+    bin = realpathSync(raw);
+  } catch {
+    return undefined;
+  }
+  // Only the documented CLI is accepted from argv; an injected value is already vetted.
+  if (explicit === undefined && basename(bin) !== "bin.js") return undefined;
+  return { node: options.node ?? process.execPath, bin };
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/** Writes the per-repo `harnessd` shim that runs this daemon's own node and bin.js. */
+function ensureCtlShim(input: {
+  home: string;
+  repoDir: string;
+  repoName?: string;
+  node: string;
+  bin: string;
+}): CtlCommand {
+  const dir = join(
+    coordinatorThreadDir({
+      home: input.home,
+      repoDir: input.repoDir,
+      ...(input.repoName === undefined ? {} : { repoName: input.repoName }),
+    }),
+    "bin",
+  );
+  const shim = join(dir, "harnessd");
+  mkdirSync(dir, { recursive: true });
+  const content = `#!/bin/sh\nexec ${shellQuote(input.node)} ${shellQuote(input.bin)} "$@"\n`;
+  let current: string | undefined;
+  try {
+    current = readFileSync(shim, "utf8");
+  } catch {
+    // Missing: write it below.
+  }
+  if (current !== content) writeFileSync(shim, content, { mode: 0o755 });
+  chmodSync(shim, 0o755);
+  return { node: input.node, bin: input.bin, shim, path: dir };
+}
+
 export function createCoordinatorChat(options: CoordinatorChatOptions): CoordinatorChat {
   const now = options.now ?? (() => new Date());
   const env = options.env ?? process.env;
+  const resolved = resolveCtlCommand({
+    ...(options.cliBin === undefined ? {} : { bin: options.cliBin }),
+    ...(options.nodePath === undefined ? {} : { node: options.nodePath }),
+  });
+  let ctlCommand: CtlCommand | undefined;
+  if (resolved !== undefined) {
+    try {
+      ctlCommand = ensureCtlShim({
+        home: options.globalDir,
+        repoDir: options.repoDir,
+        ...(options.repoName === undefined ? {} : { repoName: options.repoName }),
+        ...resolved,
+      });
+    } catch (error) {
+      options.log(`coordinator chat: could not write the ctl shim: ${(error as Error).message}`);
+    }
+  }
   let store: ThreadStore | undefined;
   let current: LiveTurn | undefined;
+  /** Reservations made synchronously, before the first await of a POST (R1). */
+  let admission: Admission | undefined;
   const saved = new Map<string, SavedAnswer>();
 
   function thread(): ThreadStore {
@@ -302,9 +406,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     throw new HttpError(409, "no_harness", `No harness can run the coordinator chat. ${message}`);
   }
 
-  /** PATH first has the daemon's own CLI, so `harnessd ctl` reaches this daemon. */
+  /** PATH first has the per-repo `harnessd` shim, so `harnessd ctl` is this daemon. */
   function chatEnv(): Record<string, string> {
-    const path = [options.cliPath, env.PATH]
+    const path = [ctlCommand?.path, env.PATH]
       .filter((value): value is string => value !== undefined && value !== "")
       .join(delimiter);
     const home = env.HARNESSD_HOME ?? options.globalDir;
@@ -662,6 +766,26 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       }
       return previous.answer;
     }
+    // The reservation is taken in the same synchronous step as the checks, before any
+    // await, so two POSTs in one tick cannot both start a turn (R1).
+    const reserved = admission;
+    if (reserved !== undefined) {
+      if (reserved.key !== input.idempotencyKey) {
+        throw new HttpError(
+          409,
+          "busy",
+          "A coordinator chat turn is running. Send again when it ends.",
+        );
+      }
+      if (reserved.hash !== hash) {
+        throw new HttpError(
+          409,
+          "idempotency_conflict",
+          "This idempotency key was already used with a different message.",
+        );
+      }
+      return reserved.answer;
+    }
     if (current !== undefined) {
       throw new HttpError(
         409,
@@ -670,19 +794,42 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       );
     }
     const chosen = chooseHarness();
-    const t = await loaded();
     const turnId = randomUUID();
-    const user = (await append(t, {
-      type: "user",
+    let resolveAnswer: (answer: CoordinatorMessageAccepted) => void = () => {};
+    let rejectAnswer: (error: unknown) => void = () => {};
+    const answerPromise = new Promise<CoordinatorMessageAccepted>((resolve, reject) => {
+      resolveAnswer = resolve;
+      rejectAnswer = reject;
+    });
+    // A failed POST with no same-key waiter must not leave an unhandled rejection.
+    void answerPromise.catch(() => undefined);
+    const reservation: Admission = {
+      key: input.idempotencyKey,
+      hash,
       turnId,
-      text,
-    })) as CoordinatorUserItem;
-    const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
-    saved.set(input.idempotencyKey, { hash, answer });
-    const live = liveTurn(turnId, user.id, chosen);
-    current = live;
-    void runTurn(t, live, text);
-    return answer;
+      answer: answerPromise,
+    };
+    admission = reservation;
+    try {
+      const t = await loaded();
+      const user = (await append(t, {
+        type: "user",
+        turnId,
+        text,
+      })) as CoordinatorUserItem;
+      const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
+      saved.set(input.idempotencyKey, { hash, answer });
+      const live = liveTurn(turnId, user.id, chosen);
+      current = live;
+      resolveAnswer(answer);
+      void runTurn(t, live, text);
+      return answer;
+    } catch (error) {
+      rejectAnswer(error);
+      throw error;
+    } finally {
+      if (admission === reservation) admission = undefined;
+    }
   }
 
   async function history(after?: number): Promise<CoordinatorMessagesView> {
@@ -748,6 +895,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     post,
     history,
     stop,
+    ctlCommand: () => ctlCommand,
     recover,
     running: () => current !== undefined,
     turnId: () => current?.turnId,

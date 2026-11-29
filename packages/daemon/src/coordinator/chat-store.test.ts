@@ -111,6 +111,49 @@ test("a torn tail drops only the incomplete line", async () => {
   assert.deepEqual(logs, ["coordinator chat: dropped a torn last thread line"]);
 });
 
+test("a reload repairs a torn tail on disk so the next append keeps every message", async () => {
+  const home = await temp();
+  const first = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });
+  await first.load();
+  await first.append({ type: "user", turnId: "t1", text: "one" });
+  await appendFile(
+    first.threadPath,
+    `${JSON.stringify({
+      seq: 2,
+      v: 1,
+      type: "assistant",
+      id: "a2",
+      at: at().toISOString(),
+      turnId: "t1",
+      text: "two",
+    })}\n{"seq":3,"v":1,"type":"user"`,
+  );
+
+  const reloaded = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });
+  await reloaded.load();
+  assert.deepEqual(
+    reloaded.items.map((item) => item.seq),
+    [1, 2],
+  );
+  await reloaded.append({ type: "user", turnId: "t2", text: "héllo" });
+
+  const again = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });
+  await again.load();
+  assert.deepEqual(
+    again.items.map((item) => [item.seq, item.type]),
+    [
+      [1, "user"],
+      [2, "assistant"],
+      [3, "user"],
+    ],
+  );
+  assert.equal((again.items[2] as { text: string }).text, "héllo");
+  const raw = await readFile(again.threadPath, "utf8");
+  assert.equal(raw.endsWith("\n"), true);
+  assert.equal(raw.includes('"seq":3,"v":1'), true);
+  assert.equal(raw.includes('{"seq":3,"v":1,"type":"user"'), false);
+});
+
 test("the repo id is stable and uses the repo name plus a short path hash", () => {
   const id = coordinatorRepoId("/work/harnessd", "harnessd");
   assert.equal(id, coordinatorRepoId("/work/harnessd", "harnessd"));

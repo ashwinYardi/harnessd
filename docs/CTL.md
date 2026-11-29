@@ -5,6 +5,10 @@
 [docs/API.md](API.md) and prints the route's answer. It is also the coordinator chat's one
 tool (MET-309, D-074).
 
+Inside the chat, `harnessd` on `PATH` is a per-repo shim that runs the running daemon's own
+node and CLI `bin.js`. That keeps `harnessd ctl` on the same daemon and install even when
+the daemon was started through a wrapper such as `~/.local/bin/harnessd`.
+
 ```sh
 harnessd ctl board
 ```

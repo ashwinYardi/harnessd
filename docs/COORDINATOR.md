@@ -143,6 +143,9 @@ harness session per repo, on the coordinator agent's harness and model, resumed 
 message. It acts only through `harnessd ctl` (docs/CTL.md), so it can read the board and
 its issues, file, edit, move, reorder and comment on issues, and pause or resume the loop.
 It cannot edit repo files, write to git, or change the board or the loop any other way.
+The session env prepends a per-repo `harnessd` shim that runs the running daemon's own node
+and CLI `bin.js`, so `harnessd ctl` reaches this daemon even when the daemon was launched
+through an install wrapper. `HARNESSD_HOME` is passed through and no secret is added.
 Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts` and `chat-prompt.ts`.
 
 - **Session.** The cwd is the owner's checkout, the same one grill and plan runs use, and

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { JobView, LoopView } from "@harnessd/shared";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config/load.ts";
+import { resolveCtlCommand } from "./coordinator/chat.ts";
 import type { GitHub } from "./github/client.ts";
 import type { LinearClient } from "./linear/client.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
@@ -66,6 +68,7 @@ async function makeApp(
     stopSignal?: () => Promise<string>;
     linear?: LinearClient;
     setupRunner?: SetupRunner;
+    cliBin?: string;
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-app-"));
@@ -105,6 +108,7 @@ async function makeApp(
     ...(options.stopSignal ? { stopSignal: options.stopSignal } : {}),
     ...(options.linear ? { linear: options.linear } : {}),
     ...(options.setupRunner ? { setupRunner: options.setupRunner } : {}),
+    ...(options.cliBin ? { cliBin: options.cliBin } : {}),
     intervalMs: 30_000,
     permissionMode: "auto",
     uiDir,
@@ -200,6 +204,50 @@ test("the coordinator routes answer in setup: an empty thread, a 409 POST and a 
     assert.equal(((await stopped.json()) as { error: string }).error, "not_running");
   } finally {
     await daemon.close();
+    app.close();
+  }
+});
+
+test("the chat resolves the running CLI to a node+bin shim, not the bin folder", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-cli-"));
+  roots.push(root);
+  const cli = join(root, "clone", "packages", "cli", "dist", "bin.js");
+  await mkdir(dirname(cli), { recursive: true });
+  const out = join(root, "argv1.txt");
+  await writeFile(cli, `require("node:fs").writeFileSync(process.env.OUT, process.argv[1]);\n`);
+  const wrapper = join(root, "harnessd");
+  const quote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+  await writeFile(wrapper, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(cli)} "$@"\n`, {
+    mode: 0o755,
+  });
+
+  const launched = spawnSync(wrapper, ["--version"], {
+    env: { ...process.env, OUT: out },
+    encoding: "utf8",
+  });
+  assert.equal(launched.status, 0, launched.stderr);
+  const childArgv1 = readFileSync(out, "utf8").trim();
+  assert.equal(realpathSync(childArgv1), realpathSync(cli));
+
+  const { app } = await makeApp({ cliBin: cli });
+  try {
+    const command = app.chat.ctlCommand();
+    assert.ok(command);
+    assert.equal(realpathSync(command.node), realpathSync(process.execPath));
+    assert.equal(realpathSync(command.bin), realpathSync(cli));
+    assert.equal(command.bin, realpathSync(childArgv1));
+    assert.deepEqual(resolveCtlCommand({ argv1: childArgv1 }), {
+      node: command.node,
+      bin: command.bin,
+    });
+    assert.equal(command.path, dirname(command.shim));
+    assert.equal(command.path.split(delimiter)[0], command.path);
+    assert.equal(accessSync(command.shim, constants.X_OK), undefined);
+    const shim = readFileSync(command.shim, "utf8");
+    assert.equal(shim.startsWith("#!/bin/sh\n"), true);
+    assert.equal(shim.includes(command.node), true);
+    assert.equal(shim.includes(command.bin), true);
+  } finally {
     app.close();
   }
 });

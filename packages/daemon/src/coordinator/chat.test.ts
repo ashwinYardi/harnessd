@@ -337,6 +337,38 @@ test("a second POST while a turn runs answers 409 busy", async () => {
   await idle(h.chat);
 });
 
+test("two POSTs in one tick with the same key share one turn and one run", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const first = h.chat.post({ text: "Same message.", idempotencyKey: "key-race-same" });
+  const second = h.chat.post({ text: "Same message.", idempotencyKey: "key-race-same" });
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.turnId, b.turnId);
+  assert.deepEqual(a, b);
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.equal(h.fake.runs.length, 1, "exactly one harness spawn");
+  const items = (await h.chat.history()).items;
+  assert.equal(items.filter((item) => item.type === "user").length, 1);
+  run.finish({ text: "One reply." });
+  await idle(h.chat);
+});
+
+test("two POSTs in one tick with different keys give one 202 and one busy", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const first = h.chat.post({ text: "First.", idempotencyKey: "key-race-a" });
+  const second = h.chat.post({ text: "Second.", idempotencyKey: "key-race-b" });
+  const [a, b] = await Promise.allSettled([first, second]);
+  assert.equal(a.status, "fulfilled");
+  assert.equal(b.status, "rejected");
+  assert.ok(b.status === "rejected" && b.reason instanceof HttpError);
+  assert.equal(b.status === "rejected" ? (b.reason as HttpError).code : undefined, "busy");
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.equal(h.fake.runs.length, 1, "exactly one harness spawn");
+  run.finish({ text: "First reply." });
+  await idle(h.chat);
+});
+
 test("a message in setup answers 409 setup_incomplete", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo, ready: false });

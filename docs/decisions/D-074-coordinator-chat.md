@@ -37,9 +37,10 @@ still running settles as `interrupted` before the turn's end record.
 **Tool.** The chat has one way to act: `harnessd ctl` (D-073, MET-257). It reads the board
 and issues, files, edits, moves, reorders and comments on issues, and pauses or resumes
 the loop. It never edits repo files, writes to git or changes the board or the loop any
-other way. The session env puts the running daemon's own CLI first on `PATH`, so `harnessd
-ctl` reaches this daemon through `daemon.json`; `HARNESSD_HOME` is passed through and no
-secret is added.
+other way. The session env prepends a per-repo `harnessd` shim that runs the running
+daemon's own node and CLI `bin.js`, so `harnessd ctl` reaches this daemon through
+`daemon.json` even when the daemon was launched through an install wrapper. `HARNESSD_HOME`
+is passed through and no secret is added.
 
 **Permission.** Owner decision (2026-11-28): for this basic version, the coordinator chat
 has full permission over harnessd and the task source. It acts, then shows what it did.
