@@ -1,5 +1,6 @@
 // Settings, first step: the status engine's checks, read-only (D-023). MET-28 adds the
 // Harnesses, Connections and Team pages with their actions.
+import type { Check } from "@harnessd/shared";
 import {
   CircleAlertIcon,
   CircleCheckIcon,
@@ -16,7 +17,7 @@ import { ScrollArea } from "../components/ui/scroll-area.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
 import { Spinner } from "../components/ui/spinner.tsx";
 import { toast } from "../components/ui/toast.tsx";
-import { type Check, isBlocking, sortChecks } from "../lib/checks.ts";
+import { isBlocking, sortChecks } from "../lib/checks.ts";
 import { cn } from "../lib/cn.ts";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
 

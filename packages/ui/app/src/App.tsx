@@ -12,17 +12,12 @@ import { type Theme, useTheme } from "./hooks/useTheme.ts";
 import { needsYou } from "./lib/board.ts";
 import type { Command } from "./lib/commands.ts";
 import { activeLimits } from "./lib/limits.ts";
-import type { View } from "./lib/route.ts";
-import { firstRoute, type SettingsPage } from "./lib/route.ts";
+import { firstRoute, type SettingsPage, type ShellContext, type View } from "./lib/route.ts";
 import { blockingAreas, startState } from "./lib/setup.ts";
 import { goToView, isPaletteShortcut, isTypingTarget } from "./lib/shortcut.ts";
+import { GO_CHORD, ROUTES } from "./routes.tsx";
 import { AppHeader } from "./shell/AppHeader.tsx";
 import { AppSidebar } from "./shell/AppSidebar.tsx";
-import { NAV } from "./shell/nav.ts";
-import { Agents } from "./views/Agents.tsx";
-import { Board } from "./views/Board.tsx";
-import { Logs } from "./views/Logs.tsx";
-import { Settings } from "./views/settings/Settings.tsx";
 
 /** One clock for every elapsed time on the page, so they tick together. */
 function useNow(ms = 1000): Date {
@@ -83,7 +78,7 @@ export function App() {
   const failingChecks =
     status.status.status === "ready" ? blockingAreas(status.status.data).length : 0;
 
-  const title = NAV.find((n) => n.view === route.view)?.title ?? "Board";
+  const title = ROUTES.find((r) => r.id === route.view)?.label ?? "Board";
   useEffect(() => {
     document.title = `${waiting > 0 ? `(${waiting}) ` : ""}${title} · harnessd`;
   }, [waiting, title]);
@@ -115,9 +110,10 @@ export function App() {
       ) {
         return;
       }
-      // "G then B" within a second goes to Board; likewise A, L and S.
+      // "G then B" within a second goes to Board; likewise A, L and S. The chord is the
+      // routes table's go keys.
       const fresh = prev && Date.now() - prev.at < 1000 ? prev.key : undefined;
-      const view = goToView(e, fresh);
+      const view = goToView(e, fresh, GO_CHORD);
       prev = { key: e.key.toLowerCase(), at: Date.now() };
       if (view) {
         e.preventDefault();
@@ -138,21 +134,15 @@ export function App() {
       disabled: theme === t,
       run: () => setTheme(t),
     });
-    const GO_KEYS: Record<View, string> = {
-      board: "G B",
-      agents: "G A",
-      logs: "G L",
-      settings: "G S",
-    };
     return [
-      ...NAV.map(
-        ({ view, title }): AppCommand => ({
-          id: `go-${view}`,
-          title: `Go to ${title}`,
+      ...ROUTES.map(
+        ({ id, label, go }): AppCommand => ({
+          id: `go-${id}`,
+          title: `Go to ${label}`,
           group: "Go to",
-          shortcut: GO_KEYS[view],
-          disabled: route.view === view,
-          run: () => goTo(view),
+          shortcut: `G ${go.toUpperCase()}`,
+          disabled: route.view === id,
+          run: () => goTo(id),
         }),
       ),
       ...(["harnesses", "connections", "team"] as const).map(
@@ -244,6 +234,9 @@ export function App() {
     api.retry,
   ]);
 
+  const shell: ShellContext = { api, holds, loop, now, pause: pause.view, route, status };
+  const Active = ROUTES.find((r) => r.id === route.view)?.component;
+
   return (
     <div className="flex h-full overflow-hidden">
       <a
@@ -296,19 +289,7 @@ export function App() {
           id="main"
           tabIndex={-1}
         >
-          {route.view === "board" && (
-            <Board
-              board={api.board}
-              now={now}
-              paused={pause.view.shown.paused}
-              retry={api.retry.board}
-            />
-          )}
-          {route.view === "agents" && (
-            <Agents agents={api.agents} limits={holds} now={now} retry={api.retry.agents} />
-          )}
-          {route.view === "logs" && <Logs logs={api.logs} retry={api.retry.logs} />}
-          {route.view === "settings" && <Settings loop={loop} page={route.page} status={status} />}
+          {Active ? <Active {...shell} /> : null}
         </main>
       </SidebarInset>
       <CommandPalette

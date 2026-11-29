@@ -1,15 +1,10 @@
 // The kill switch (D-014). The click changes the shown state at once; the daemon's answer
 // confirms it, a failure rolls it back, and a toast reports each result.
+import type { PauseState } from "@harnessd/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type Load, pauseAll, resumeAll } from "../api.ts";
 import { toast } from "../components/ui/toast.tsx";
-import {
-  type PauseState,
-  pauseFailed,
-  pauseSettled,
-  pauseStarted,
-  pauseView,
-} from "../lib/pause.ts";
+import { pauseFailed, pauseSettled, pauseStarted, pauseView } from "../lib/pause.ts";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 

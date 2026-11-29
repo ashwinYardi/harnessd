@@ -6,7 +6,14 @@
 import { access, readFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
-import { ConfigError, DEFAULT_SETTINGS, type HarnessId, type MergedConfig } from "@harnessd/shared";
+import {
+  type Check,
+  type CheckState,
+  ConfigError,
+  DEFAULT_SETTINGS,
+  type HarnessId,
+  type MergedConfig,
+} from "@harnessd/shared";
 import { loadConfig } from "../config/load.ts";
 import { LinearClient, LinearError } from "../linear/client.ts";
 import {
@@ -42,22 +49,9 @@ import {
 } from "./opencode.ts";
 import { codexSandboxMode, worktreeWriteCheck } from "./worktree-write.ts";
 
-/**
- * ok: works. warn: works, but something is off; never blocks. fail: present but
- * broken. missing: required and absent (not installed, not set). fail and missing
- * both block `harnessd run` (D-023).
- */
-export type CheckState = "ok" | "warn" | "fail" | "missing";
-
-export interface Check {
-  /** Stable, dotted: "harness.claude-code.auth". */
-  id: string;
-  state: CheckState;
-  /** One line: what was found. */
-  detail: string;
-  /** One line: what to do. Empty when the state is ok. */
-  fix: string;
-}
+// The check shape lives in shared (MET-301); the daemon re-exports it, as control/pause.ts
+// does for PauseState.
+export type { Check, CheckState };
 
 export interface KnownBadVersion {
   harness: HarnessId;

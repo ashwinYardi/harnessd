@@ -1,16 +1,16 @@
 // Settings (MET-28): Harnesses, Connections and Team, under one sub-nav.
 // While the loop is in setup, a banner says what blocks it, or offers Start.
 // After a self-update (MET-63), one quiet line names the old and new commit.
+import type { Check } from "@harnessd/shared";
 import { CircleAlertIcon, PlayIcon } from "lucide-react";
 import { Button } from "../../components/ui/button.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import type { Loop } from "../../hooks/useLoop.ts";
-import type { Status } from "../../hooks/useStatus.ts";
-import type { Check } from "../../lib/checks.ts";
 import { cn } from "../../lib/cn.ts";
-import { hrefFor, type SettingsPage } from "../../lib/route.ts";
+import { hrefFor, type SettingsPage, type ShellContext } from "../../lib/route.ts";
 import { type SelfUpdate, selfUpdateLine } from "../../lib/selfUpdate.ts";
 import { startState, worst } from "../../lib/setup.ts";
+import { ROUTES } from "../../routes.tsx";
 import { Connections } from "./Connections.tsx";
 import { Harnesses } from "./Harnesses.tsx";
 import { Team } from "./Team.tsx";
@@ -91,15 +91,8 @@ function StartBanner({ loop, checks }: { loop: Loop; checks: readonly Check[] | 
   );
 }
 
-export function Settings({
-  page,
-  status,
-  loop,
-}: {
-  page: SettingsPage;
-  status: Status;
-  loop: Loop;
-}) {
+export function Settings({ loop, status, route }: ShellContext) {
+  const page: SettingsPage = route.view === "settings" ? route.page : "harnesses";
   const checks = status.status.status === "ready" ? status.status.data : [];
   const stateOf: Record<SettingsPage, ReturnType<typeof worst> | undefined> = {
     harnesses: checks.length ? worst(checks.filter((c) => c.id.startsWith("harness."))) : undefined,
@@ -122,7 +115,7 @@ export function Settings({
               <a
                 aria-current={p.page === page ? "page" : undefined}
                 className="flex h-8 items-center gap-2 rounded-[var(--control-radius)] px-2.5 font-medium text-muted-foreground text-sm outline-none transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-[current=page]:bg-accent aria-[current=page]:text-foreground"
-                href={hrefFor({ view: "settings", page: p.page })}
+                href={hrefFor({ view: "settings", page: p.page }, ROUTES)}
               >
                 {p.title}
                 {stateOf[p.page] && stateOf[p.page] !== "ok" && (
@@ -149,7 +142,7 @@ export function Settings({
               <a
                 aria-current={p.page === page ? "page" : undefined}
                 className="rounded-md px-2.5 py-1 font-medium text-muted-foreground text-sm aria-[current=page]:bg-accent aria-[current=page]:text-foreground"
-                href={hrefFor({ view: "settings", page: p.page })}
+                href={hrefFor({ view: "settings", page: p.page }, ROUTES)}
                 key={p.page}
               >
                 {p.title}

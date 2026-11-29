@@ -2,6 +2,7 @@
 // While paused, it becomes an amber band, so the state shows from across the room.
 // A harness held by its usage limit shows as quiet text next to the loop state (MET-70).
 
+import type { HarnessLimit } from "@harnessd/shared";
 import { PlayIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ServiceLogo } from "../components/service-logo.tsx";
@@ -12,7 +13,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/toolti
 import { cn } from "../lib/cn.ts";
 import type { Connection } from "../lib/events.ts";
 import { clockTime, sinceText } from "../lib/format.ts";
-import { type HarnessLimit, limitParts, limitText } from "../lib/limits.ts";
+import { limitParts, limitText } from "../lib/limits.ts";
 import type { PauseView } from "../lib/pause.ts";
 import { harnessService } from "../lib/services.ts";
 import { PauseButton } from "./PauseButton.tsx";

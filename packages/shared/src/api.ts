@@ -1,0 +1,145 @@
+// The wire types the daemon serves and the UI reads (MET-301). The JSON of every route and
+// event is pinned by D-024: only the declarations moved here, no payload changed. docs/API.md
+// "UI routes" and "Settings routes" name the routes each view feeds.
+import type { AgentRole } from "./config.ts";
+import type { HarnessId } from "./index.ts";
+
+/** Where a self-update stands (MET-63, docs/LOOP.md "Self-update"). */
+export type SelfUpdateState = "pending" | "applying" | "done" | "blocked" | "failed";
+
+/** The last self-update, as loop.json keeps it and GET /api/loop returns it. */
+export interface SelfUpdateView {
+  /** The commit the old build came from. */
+  from: string;
+  /** The default branch head it updates to. */
+  to: string;
+  /** ISO time of the last change of state. */
+  at: string;
+  state: SelfUpdateState;
+  /** Why it is blocked or failed. */
+  error?: string;
+}
+
+/** GET /api/loop and POST /api/start (D-026, MET-82). */
+export interface LoopView {
+  state: "setup" | "running";
+  /** Check ids that block the start; empty once the loop runs. */
+  blocking: string[];
+  /** Harness holds in force, when the loop runs. An expired hold is left out. */
+  limits?: HarnessLimit[];
+  /** The last self-update, once there was one (GET /api/loop only, MET-63). */
+  selfUpdate?: SelfUpdateView;
+}
+
+/** The global kill switch (D-014, MET-15), as GET /api/pause returns it and the stream sends it. */
+export interface PauseState {
+  paused: boolean;
+  /** ISO time the pause started. Set when paused. */
+  since?: string;
+  reason?: string;
+}
+
+/** A harness action the Settings page can run (MET-28). */
+export type HarnessAction = "install" | "update" | "signin";
+
+/** One setup job, as the Settings routes return it and the event stream sends it (MET-266). */
+export interface JobView {
+  id: string;
+  harness: HarnessId;
+  action: HarnessAction;
+  /** The command as a person would type it. */
+  command: string;
+  state: "running" | "ok" | "failed";
+  exitCode?: number;
+  lines: string[];
+  startedAt: string;
+  /** Sign-in only: the first https URL in the output, for the app to open on a click. */
+  url?: string;
+  /** Sign-in only: the first device code in the output, for the person to copy. */
+  code?: string;
+  /** OpenCode sign-in only: the provider, from the daemon's own allowed set. */
+  provider?: string;
+  /**
+   * The one command to run in a terminal, when the daemon does not or could not run it:
+   * the OpenCode installer, or a provider sign-in that waits for a typed key (D-037).
+   */
+  manual?: string;
+}
+
+/**
+ * A `job` event's view narrowed to the setup harnesses (MET-293). The setup routes run only
+ * these three (docs/API.md), so a job of any other harness has no card and is dropped.
+ */
+export interface Job {
+  id: string;
+  harness: SetupHarnessId;
+  action: HarnessAction;
+  command: string;
+  state: "running" | "ok" | "failed";
+  exitCode?: number;
+  lines: string[];
+  startedAt: string;
+  /** Sign-in only: the first https URL in the output, for the app to open on a click. */
+  url?: string;
+  /** Sign-in only: the first device code in the output, for the person to copy. */
+  code?: string;
+  /** OpenCode sign-in only: the provider, from the daemon's own allowed set. */
+  provider?: string;
+  /** The one command to run in a terminal: the OpenCode installer, or a key sign-in (D-037). */
+  manual?: string;
+}
+
+/** The harnesses the Settings page shows a card for (MET-28). */
+export const SETUP_HARNESSES = ["claude-code", "codex", "opencode"] as const;
+
+export type SetupHarnessId = (typeof SETUP_HARNESSES)[number];
+
+/**
+ * A harness hold in force, as GET /api/loop and the agents event show it (MET-82).
+ * `backoff` is true when the harness gave no reset time and `until` is a backoff guess.
+ */
+export interface HarnessLimit {
+  harness: HarnessId;
+  /** ISO time the hold ends. */
+  until: string;
+  backoff: boolean;
+}
+
+/**
+ * The status engine's check states (D-023). ok: works. warn: works, but something is off;
+ * never blocks. fail: present but broken. missing: required and absent (not installed, not
+ * set). fail and missing both block `harnessd run` (D-023).
+ */
+export type CheckState = "ok" | "warn" | "fail" | "missing";
+
+/** One line of `harnessd doctor` (D-023). */
+export interface Check {
+  /** Stable, dotted: "harness.claude-code.auth". */
+  id: string;
+  state: CheckState;
+  /** One line: what was found. */
+  detail: string;
+  /** One line: what to do. Empty when the state is ok. */
+  fix: string;
+}
+
+/** One team agent, as GET /api/team returns it (MET-28). */
+export interface TeamAgent {
+  name: string;
+  role: AgentRole;
+  harness: HarnessId;
+  model: string;
+  removable: boolean;
+}
+
+/** One harness card of GET /api/harnesses (MET-28): checks, commands and the running job. */
+export interface HarnessCard {
+  id: SetupHarnessId;
+  name: string;
+  /** An agent uses this harness, so its checks block the loop. */
+  required: boolean;
+  bin: string | null;
+  checks: Check[];
+  commands: Record<HarnessAction, string>;
+  job: JobView | null;
+}

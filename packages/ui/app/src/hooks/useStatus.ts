@@ -1,8 +1,9 @@
 // The status engine's checks (GET /api/status), shared by the sidebar count and Settings.
+import type { Check } from "@harnessd/shared";
 import { useCallback, useEffect, useState } from "react";
 import { type Load, readStatus } from "../api.ts";
 import { toast } from "../components/ui/toast.tsx";
-import { type Check, isBlocking } from "../lib/checks.ts";
+import { isBlocking } from "../lib/checks.ts";
 import { mergeChecks } from "../lib/secrets.ts";
 
 export function useStatus() {

@@ -1,8 +1,7 @@
 // Each agent's run: task, latest action, elapsed time, budget used and tokens (MET-18).
 // Live changes apply in place; the row under the pointer or focus keeps its place (MET-61).
-import type { AgentsSnapshot, AgentView, RunView } from "@harnessd/shared";
+import type { AgentView, HarnessLimit, RunView } from "@harnessd/shared";
 import { useMemo } from "react";
-import type { Load } from "../api.ts";
 import { HarnessName } from "../components/service-logo.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Card } from "../components/ui/card.tsx";
@@ -11,7 +10,8 @@ import { Skeleton } from "../components/ui/skeleton.tsx";
 import { type RowProps, usePin } from "../hooks/usePin.ts";
 import { cn } from "../lib/cn.ts";
 import { budgetText, budgetUsed, duration, tokens } from "../lib/format.ts";
-import { agentLimit, type HarnessLimit, limitText } from "../lib/limits.ts";
+import { agentLimit, limitText } from "../lib/limits.ts";
+import type { ShellContext } from "../lib/route.ts";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
 
 /** Past this share of its budget a run is marked, so a timeout is no surprise. */
@@ -175,18 +175,10 @@ function AgentRows({
   );
 }
 
-export function Agents({
-  agents,
-  limits,
-  retry,
-  now,
-}: {
-  agents: Load<AgentsSnapshot>;
-  /** Holds in force. */
-  limits: readonly HarnessLimit[];
-  retry: () => void;
-  now: Date;
-}) {
+export function Agents({ api, holds, now }: ShellContext) {
+  const agents = api.agents;
+  const limits: readonly HarnessLimit[] = holds;
+  const retry = api.retry.agents;
   const snapshot = agents.status === "ready" ? agents.data : undefined;
   const groups = useMemo(() => snapshot && toGroups(snapshot.agents), [snapshot]);
   const { shown: rows, rowProps } = usePin(groups, rowKey, STACKED);

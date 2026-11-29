@@ -1,7 +1,8 @@
 // What the OpenCode card and the Team model field show (MET-93, part of MET-71). OpenCode signs
 // in per provider (D-036 in MET-92): each provider row has its own state and sign-in job.
+import type { Job } from "@harnessd/shared";
 import type { Load } from "../api.ts";
-import type { Job, OpencodeModels, OpencodeProvider, OpencodeProviders } from "../setupApi.ts";
+import type { OpencodeModels, OpencodeProvider, OpencodeProviders } from "../setupApi.ts";
 import type { Check } from "./checks.ts";
 import { type LoginLink, loginLink } from "./signin.ts";
 

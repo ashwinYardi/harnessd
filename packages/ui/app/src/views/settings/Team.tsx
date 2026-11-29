@@ -1,6 +1,7 @@
 // Settings → Team (MET-28): one row per agent with its role, harness and model. Save writes
 // the workspace .harnessd/config.toml through the config validator, then runs harnessd sync.
 // An opencode row's model field suggests the ids `opencode models` lists (MET-93).
+import type { TeamAgent } from "@harnessd/shared";
 import { HARNESSES, validateTeam } from "@harnessd/shared";
 import { PlusIcon, Trash2Icon } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -21,13 +22,7 @@ import { Spinner } from "../../components/ui/spinner.tsx";
 import { toast } from "../../components/ui/toast.tsx";
 import { cn } from "../../lib/cn.ts";
 import { modelField } from "../../lib/opencode.ts";
-import {
-  type OpencodeModels,
-  readOpencodeModels,
-  readTeam,
-  saveTeam,
-  type TeamAgent,
-} from "../../setupApi.ts";
+import { type OpencodeModels, readOpencodeModels, readTeam, saveTeam } from "../../setupApi.ts";
 import { ErrorState } from "../common.tsx";
 import { byRoleOrder, ROLE_OPTIONS } from "./team.ts";
 
@@ -296,7 +291,7 @@ export function Team() {
                           describedBy={eid("role")}
                           invalid={!!err("role")}
                           label={`Role of ${row.name || "the new agent"}`}
-                          onChange={(v) => update(i, { role: v })}
+                          onChange={(v) => update(i, { role: v as TeamAgent["role"] })}
                           options={ROLE_OPTIONS}
                           value={row.role}
                         />
@@ -308,7 +303,7 @@ export function Team() {
                           describedBy={eid("harness")}
                           invalid={!!err("harness")}
                           label={`Harness of ${row.name || "the new agent"}`}
-                          onChange={(v) => update(i, { harness: v })}
+                          onChange={(v) => update(i, { harness: v as TeamAgent["harness"] })}
                           options={HARNESSES}
                           renderOption={(h) => <HarnessName harness={h} />}
                           value={row.harness}

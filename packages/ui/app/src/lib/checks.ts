@@ -1,12 +1,8 @@
 // The status engine's checks as the UI reads them (D-023, docs/API.md GET /api/status).
+// Check is the shared wire type (MET-301); only the UI's ordering and blocking rules live here.
+import type { Check } from "@harnessd/shared";
 
-/** One line of `harnessd doctor`. */
-export interface Check {
-  id: string;
-  state: "ok" | "warn" | "fail" | "missing";
-  detail: string;
-  fix: string;
-}
+export type { Check };
 
 /** fail and missing block the loop; warn never does (D-023). */
 export function isBlocking(check: Check): boolean {

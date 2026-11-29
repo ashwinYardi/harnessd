@@ -1,11 +1,7 @@
 // The kill switch is optimistic: the click shows the new state at once, the daemon confirms it,
 // and a failed call rolls back to the last confirmed state (DESIGN.md, UX checklist).
-
-export interface PauseState {
-  paused: boolean;
-  since?: string;
-  reason?: string;
-}
+// PauseState is the shared wire type (MET-301); only the optimistic logic lives here.
+import type { PauseState } from "@harnessd/shared";
 
 export type PauseBusy = "pausing" | "resuming" | null;
 

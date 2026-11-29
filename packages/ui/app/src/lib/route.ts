@@ -1,54 +1,124 @@
 // The app's views live in the hash, so the daemon serves one page and Back works.
-import type { HarnessId, SelfUpdateView } from "@harnessd/shared";
+// One routes table (routes.tsx) names the views: this module types it, reads it, and keeps
+// the settings sub-pages, whose routing stays here (MET-301).
+import type { HarnessLimit, LoopView } from "@harnessd/shared";
+import type { LucideIcon } from "lucide-react";
+import type { ComponentType } from "react";
+import type { useHarnessd } from "../api.ts";
+import type { Loop } from "../hooks/useLoop.ts";
+import type { Status } from "../hooks/useStatus.ts";
+import type { PauseView } from "./pause.ts";
 
-export type View = "board" | "agents" | "logs" | "settings";
+export type { View } from "../routes.tsx";
+
+import type { View } from "../routes.tsx";
+
 export type SettingsPage = "harnesses" | "connections" | "team";
 export type Route = { view: Exclude<View, "settings"> } | { view: "settings"; page: SettingsPage };
 
-export const VIEWS: readonly View[] = ["board", "agents", "logs", "settings"];
 export const SETTINGS_PAGES: readonly SettingsPage[] = ["harnesses", "connections", "team"];
 
-export function parseRoute(hash: string): Route {
-  const [name, sub] = hash.startsWith("#/")
-    ? (hash.slice(2).split(/[?]/)[0]?.split("/") ?? [])
-    : [];
-  if (name === "settings") {
-    return { view: "settings", page: SETTINGS_PAGES.find((p) => p === sub) ?? "harnesses" };
+/** The page a settings link opens when it names none (MET-28). */
+const DEFAULT_SETTINGS_PAGE: SettingsPage = SETTINGS_PAGES[0] ?? "harnesses";
+
+/**
+ * What the outlet hands the active view (MET-301): the objects App builds once, and each
+ * view reads only what it needs.
+ */
+export interface ShellContext {
+  /** The reads, their retries and the live state (useHarnessd). */
+  api: ReturnType<typeof useHarnessd>;
+  /** The loop state and Start (useLoop). */
+  loop: Loop;
+  /** The status checks (useStatus). */
+  status: Status;
+  /** The hash route. */
+  route: Route;
+  /** One clock for every elapsed time on the page. */
+  now: Date;
+  /** The kill switch's view (usePause). */
+  pause: PauseView;
+  /** Harness holds in force (MET-70). */
+  holds: readonly HarnessLimit[];
+}
+
+/** One row of the routes table (routes.tsx): adding a view is one entry. */
+export interface RouteEntry {
+  /** The view's id, such as "board". The table's own type narrows it to the View union. */
+  id: string;
+  label: string;
+  icon: LucideIcon;
+  /** The hash path, such as "/board". */
+  path: string;
+  /** The second key of the "G then X" chord. */
+  go: string;
+  component: ComponentType<ShellContext>;
+}
+
+/** The path a hash names: without the "#/", a query string and trailing slashes. */
+function hashPath(hash: string): string {
+  const raw = hash.startsWith("#/") ? (hash.slice(2).split("?")[0] ?? "") : "";
+  return `/${raw}`.replace(/\/+$/, "");
+}
+
+/**
+ * The views the hash can name: a row's whole path, or the settings row's path followed by
+ * "/" and one of its pages (MET-28). An exact table path always wins, so a row like
+ * "/settings/agents" is its own view. A hash no row names falls back to the table's first
+ * row, the app's default view.
+ */
+export function parseRoute(
+  hash: string,
+  routes: ReadonlyArray<Pick<RouteEntry, "id" | "path">>,
+): Route {
+  const path = hashPath(hash);
+  const exact = routes.find((r) => r.path === path);
+  if (exact) {
+    if (exact.id === "settings") {
+      return { view: "settings", page: DEFAULT_SETTINGS_PAGE };
+    }
+    return { view: exact.id as Exclude<View, "settings"> };
   }
-  if (name === "agents" || name === "logs") return { view: name };
+  // The settings view owns sub-pages (MET-28): its row's path may be followed by "/" and a
+  // page. A missing or unknown page reads as the first page, as before.
+  const settings = routes.find((r) => r.id === "settings");
+  if (settings) {
+    const rest = path.startsWith(`${settings.path}/`)
+      ? (path.slice(settings.path.length + 1).split("/")[0] ?? "")
+      : undefined;
+    if (rest !== undefined) {
+      return {
+        view: "settings",
+        page: SETTINGS_PAGES.find((p) => p === rest) ?? DEFAULT_SETTINGS_PAGE,
+      };
+    }
+  }
+  const row = routes[0];
+  if (row && row.id !== "settings") {
+    return { view: row.id as Exclude<View, "settings"> };
+  }
   return { view: "board" };
 }
 
-export function hrefFor(route: Route | { view: View }): string {
-  if (route.view === "settings") {
-    return `#/settings/${"page" in route ? route.page : "harnesses"}`;
+export function hrefFor(
+  route: Route | { view: View },
+  routes: ReadonlyArray<Pick<RouteEntry, "id" | "path">>,
+): string {
+  const row = routes.find((r) => r.id === route.view);
+  if (!row) return "#/";
+  // The settings view's link names its page after the row's path.
+  if (row.id === "settings") {
+    const page = "page" in route ? route.page : DEFAULT_SETTINGS_PAGE;
+    return `#${row.path}/${page}`;
   }
-  return `#/${route.view}`;
-}
-
-/** One held harness (MET-70). `backoff` is true when the harness gave no reset time. */
-export interface HarnessLimit {
-  harness: HarnessId;
-  /** ISO time the hold ends. */
-  until: string;
-  backoff: boolean;
-}
-
-/** The daemon's loop state (GET /api/loop). */
-export interface LoopState {
-  state: "setup" | "running";
-  blocking: string[];
-  /** The last self-update, once there was one (MET-63). */
-  selfUpdate?: SelfUpdateView;
-  /** Harnesses held by a usage limit (MET-70). Absent from a daemon before MET-70 part 4. */
-  limits?: HarnessLimit[];
+  return `#${row.path}`;
 }
 
 /**
  * On first launch, a blocking check opens Settings → Harnesses (MET-28). A view the owner
  * chose in the URL stays.
  */
-export function firstRoute(hash: string, loop: LoopState): Route | undefined {
+export function firstRoute(hash: string, loop: LoopView): Route | undefined {
   if (hash !== "" && hash !== "#" && hash !== "#/") return undefined;
   if (loop.state !== "setup" || loop.blocking.length === 0) return undefined;
   return { view: "settings", page: "harnesses" };

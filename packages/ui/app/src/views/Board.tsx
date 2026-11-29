@@ -1,10 +1,9 @@
 // The board (MET-18 behaviour, rebuilt on the primitives): Needs you first and loudest, then
 // each state in flow order. Live changes apply in place; the card under the pointer or focus
 // keeps its column and its place until both leave it (MET-61).
-import type { BoardIssue, BoardSnapshot } from "@harnessd/shared";
+import type { BoardIssue } from "@harnessd/shared";
 import { CircleAlertIcon, ExternalLinkIcon } from "lucide-react";
 import { useMemo } from "react";
-import type { Load } from "../api.ts";
 import { Badge } from "../components/ui/badge.tsx";
 import { ScrollArea } from "../components/ui/scroll-area.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
@@ -21,6 +20,7 @@ import {
 import { cn } from "../lib/cn.ts";
 import { sinceText } from "../lib/format.ts";
 import type { PinOptions } from "../lib/pin.ts";
+import type { ShellContext } from "../lib/route.ts";
 import { ErrorState, ViewToolbar } from "./common.tsx";
 
 const EMPTY: Record<ColumnId, string> = {
@@ -205,17 +205,8 @@ function BoardSkeleton() {
   );
 }
 
-export function Board({
-  board,
-  retry,
-  now,
-  paused,
-}: {
-  board: Load<BoardSnapshot>;
-  retry: () => void;
-  now: Date;
-  paused: boolean;
-}) {
+export function Board({ api, now, pause }: ShellContext) {
+  const board = api.board;
   const snapshot = board.status === "ready" ? board.data : undefined;
   const lanes = useMemo(
     () =>
@@ -226,6 +217,7 @@ export function Board({
   const { shown: columns, rowProps } = usePin(lanes, issueKey, PIN);
   // No good read of Linear yet: an empty board would claim nothing needs you.
   const neverRead = snapshot?.fetchedAt === null && snapshot.error !== undefined;
+  const paused = pause.shown.paused;
 
   return (
     <section
@@ -250,7 +242,7 @@ export function Board({
       {board.status === "loading" && !snapshot && <BoardSkeleton />}
       {((board.status === "error" && !snapshot) || neverRead) && (
         <ErrorState
-          onRetry={retry}
+          onRetry={api.retry.board}
           text={`Could not read the board from Linear. ${board.status === "error" ? board.error : (snapshot?.error ?? "")}`}
         />
       )}
