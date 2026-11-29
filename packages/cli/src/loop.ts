@@ -279,6 +279,8 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
       ...(io.linear ? { linear: io.linear } : {}),
       ...(io.fetch ? { fetch: io.fetch } : {}),
       ...(io.setupRunner ? { setupRunner: io.setupRunner } : {}),
+      ...(io.selfUpdateRunner ? { selfUpdateRunner: io.selfUpdateRunner } : {}),
+      ...(io.stopSignal ? { stopSignal: io.stopSignal } : {}),
     });
   } catch (e) {
     io.err(`harnessd run: could not start the API: ${(e as Error).message}`);
@@ -298,7 +300,7 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
           selfUpdateLine = line;
         },
       },
-      io.selfUpdateRunner,
+      app.selfUpdateRunner,
     );
     if (detection.kind === "on") selfUpdateLine = "Self-update detected the install clone.";
     selfUpdater ??= await createSelfUpdate({
@@ -306,7 +308,7 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
       github: app.github,
       repoDir,
       log: app.log,
-      ...(io.selfUpdateRunner ? { runner: io.selfUpdateRunner } : {}),
+      ...(app.selfUpdateRunner ? { runner: app.selfUpdateRunner } : {}),
     });
   }
 
@@ -369,7 +371,7 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
     }
     io.out(`harnessd run: Finish setup at ${daemon.url}/#/settings, then press Start.`);
     // Wait for Start or the stop signal, whichever comes first.
-    const stop = (io.stopSignal ?? untilSignal)();
+    const stop = (app.stopSignal ?? untilSignal)();
     const first = await Promise.race([
       stop.then((signal) => ({ stop: signal })),
       app.started.then(() => ({ stop: "" })),
@@ -430,7 +432,7 @@ async function drive(
     }
     io.out(`harnessd run: polling ${teamId} every ${parsed.intervalMs / 1000}s`);
     loop.start();
-    const signal = await (stopSignal ?? (io.stopSignal ?? untilSignal)());
+    const signal = await (stopSignal ?? (app.stopSignal ?? untilSignal)());
     loop.stop();
     const running = loop.running();
     io.out(

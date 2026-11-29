@@ -6,6 +6,7 @@ import { after, test } from "node:test";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config/load.ts";
 import type { GitHub } from "./github/client.ts";
+import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
 import { startDaemon } from "./server/daemon.ts";
 import type { Check } from "./status/status.ts";
 
@@ -33,7 +34,14 @@ function stubGitHub(): GitHub {
 
 /** One daemon app on a temp workspace. Without a key it is in setup. */
 async function makeApp(
-  options: { key?: string; team?: string; github?: GitHub; checks?: () => Promise<Check[]> } = {},
+  options: {
+    key?: string;
+    team?: string;
+    github?: GitHub;
+    checks?: () => Promise<Check[]>;
+    selfUpdateRunner?: SelfUpdateRunner;
+    stopSignal?: () => Promise<string>;
+  } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-app-"));
   roots.push(root);
@@ -64,6 +72,8 @@ async function makeApp(
     checks: options.checks ?? (async (): Promise<Check[]> => []),
     log: () => {},
     ...(options.github ? { github: options.github } : {}),
+    ...(options.selfUpdateRunner ? { selfUpdateRunner: options.selfUpdateRunner } : {}),
+    ...(options.stopSignal ? { stopSignal: options.stopSignal } : {}),
     intervalMs: 30_000,
     permissionMode: "auto",
     uiDir,
@@ -149,6 +159,25 @@ test("createApp uses the injected GitHub client over the default", async () => {
   const { app } = await makeApp({ github });
   try {
     assert.equal(app.github, github);
+  } finally {
+    app.close();
+  }
+});
+
+test("createApp passes the self-update runner and the stop signal through", async () => {
+  const selfUpdateRunner: SelfUpdateRunner = {
+    async exec() {
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    async pathKind() {
+      return undefined;
+    },
+  };
+  const stopSignal = async () => "SIGTERM";
+  const { app } = await makeApp({ selfUpdateRunner, stopSignal });
+  try {
+    assert.equal(app.selfUpdateRunner, selfUpdateRunner);
+    assert.equal(app.stopSignal, stopSignal);
   } finally {
     app.close();
   }

@@ -25,6 +25,7 @@ import { createGhCli, type GitHub } from "./github/client.ts";
 import { LinearClient, type ListReadyOptions } from "./linear/client.ts";
 import { secretRoutes } from "./secrets/routes.ts";
 import { createSecretStore, SecretError, type SecretStore } from "./secrets/store.ts";
+import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
 import type { SelfUpdater } from "./selfupdate/index.ts";
 import { createLogBuffer, type LogBuffer } from "./server/logs.ts";
 import { HttpError, type Route } from "./server/router.ts";
@@ -171,6 +172,10 @@ export interface AppDeps {
   fetch?: SlackFetch;
   /** Runs the fixed setup commands (install, update, sign in). Default: the real machine. */
   setupRunner?: SetupRunner;
+  /** Runs the startup self-update checks. Default: the real machine. */
+  selfUpdateRunner?: SelfUpdateRunner;
+  /** Resolves when the loop should stop. Default: the CLI uses SIGINT or SIGTERM. */
+  stopSignal?: () => Promise<string>;
   /** Rebuilds and restarts harnessd after a merge into its own repo (MET-63). */
   selfUpdater?: SelfUpdater;
 }
@@ -211,6 +216,10 @@ export interface DaemonApp {
   log: (line: string) => void;
   /** The GitHub client: the injected one, or the `gh` CLI in the workspace. */
   github: GitHub;
+  /** The startup self-update runner the CLI passed, if any. */
+  selfUpdateRunner: SelfUpdateRunner | undefined;
+  /** The stop signal the CLI passed, if any. */
+  stopSignal: (() => Promise<string>) | undefined;
   /** True when `begin` read at least one built page. */
   hasUi: boolean;
   /** Stops the UI polling. Open streams end when the daemon closes. */
@@ -482,6 +491,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     logs,
     log,
     github,
+    selfUpdateRunner: deps.selfUpdateRunner,
+    stopSignal: deps.stopSignal,
     get hasUi() {
       return (page?.length ?? 0) > 0;
     },
