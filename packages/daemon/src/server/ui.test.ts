@@ -298,6 +298,31 @@ test("an unchanged snapshot is not sent twice, and a log line carries its SSE id
   }
 });
 
+test("GET /api/events refreshes the board before the replayed frames", async () => {
+  const fresh: BoardSnapshot = {
+    fetchedAt: "2026-11-20T10:00:00.000Z",
+    issues: [issue("MET-41", "In Progress")],
+  };
+  const { daemon, logs, ui } = await api({ board: async () => fresh });
+  try {
+    logs.push("first");
+    logs.push("missed");
+    const res = await fetch(`${daemon.url}/api/events`, {
+      headers: { "Last-Event-ID": "test:1" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    const events = await readEvents(res, (events) => events.some((e) => e.id === "test:2"));
+    const boardAt = events.findIndex((e) => e.event === "board");
+    const replayAt = events.findIndex((e) => e.id === "test:2");
+    assert.notEqual(boardAt, -1, "the current board is in the snapshot");
+    assert.ok(boardAt < replayAt, "the current board precedes the replayed frames");
+    assert.deepEqual(events[boardAt]?.data, fresh, "not the startup empty board");
+  } finally {
+    ui.close();
+    await daemon.close();
+  }
+});
+
 test("closing the daemon ends open event streams", async () => {
   const { daemon, bus, ui } = await api();
   bus.publish({ type: "pause", data: { paused: false } });
@@ -381,11 +406,13 @@ test("GET /api/events replays durable frames after the current snapshots", async
     });
     const events = await readEvents(res, (events) => events.some((event) => event.id === "test:2"));
     assert.deepEqual(
-      events.slice(0, 2).map(({ event, id }) => [event, id]),
+      events.slice(0, 3).map(({ event, id }) => [event, id]),
       [
         ["pause", undefined],
+        ["board", undefined],
         ["log", "test:2"],
       ],
+      "the current snapshots, including the refreshed board, precede the replay",
     );
   } finally {
     ui.close();

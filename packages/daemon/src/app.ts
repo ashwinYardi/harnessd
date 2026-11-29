@@ -14,7 +14,13 @@ import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
 import { createCodexAdapter } from "./adapters/codex.ts";
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { loadConfig } from "./config/load.ts";
-import { createFilePauseStore, createPauseController, type PauseControl } from "./control/pause.ts";
+import {
+  createFilePauseStore,
+  createPauseController,
+  type PauseControl,
+  type PauseState,
+  type PauseStore,
+} from "./control/pause.ts";
 import {
   type CoordinatorLoop,
   createCoordinatorLoop,
@@ -248,11 +254,42 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   // One bus for every published event: pause, agents, loop, board and log (D-024, MET-264).
   const bus = createEventBus();
   const pauseStore = createFilePauseStore(deps.globalDir);
+  let publishedPause: string | undefined;
+  /**
+   * Publishes a pause state once. The routes, the self-update pause and every flag read
+   * share it, so a CLI write to paused.json reaches open clients on the next read (R1).
+   */
+  const publishPause = (state: PauseState): void => {
+    const json = JSON.stringify(state);
+    if (json === publishedPause) return;
+    publishedPause = json;
+    bus.publish({ type: "pause", data: state });
+  };
+  /** Reads the flag through the one publisher, so an external write shows up. */
+  const readPause = async (): Promise<PauseState> => {
+    const state = await pauseStore.read();
+    publishPause(state);
+    return state;
+  };
+  /** The store every reader goes through: routes, the loop's tick and the self-update. */
+  const watchedPauseStore: PauseStore = {
+    read: readPause,
+    pause: async (reason) => {
+      const state = await pauseStore.pause(reason);
+      publishPause(state);
+      return state;
+    },
+    resume: async () => {
+      const state = await pauseStore.resume();
+      publishPause(state);
+      return state;
+    },
+  };
   const loops: CoordinatorLoop[] = [];
   const pause = createPauseController({
-    store: pauseStore,
+    store: watchedPauseStore,
     loops,
-    onChange: (state) => bus.publish({ type: "pause", data: state }),
+    onChange: publishPause,
   });
   const logs = createLogBuffer();
   // The CLI prints each line; the app pushes the same line to the buffer of the UI.
@@ -369,15 +406,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       globalDir: deps.globalDir,
       team,
       intervalMs: deps.intervalMs,
-      paused: async () => (await pauseStore.read()).paused,
+      paused: async () => (await readPause()).paused,
       ...(selfUpdater && config.daemon.self_update
         ? {
             selfUpdate: {
               updater: selfUpdater,
               pause: async (reason: string) => {
-                const state = await pauseStore.pause(reason);
-                bus.publish({ type: "pause", data: state });
-                return state;
+                return watchedPauseStore.pause(reason);
               },
             },
           }
@@ -437,7 +472,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     }
     // The first frame set, so a client that connects before any change sees current state.
     try {
-      bus.publish({ type: "pause", data: await pause.status() });
+      // Reading through the watched store publishes the current flag, CLI writes included.
+      await pause.status();
     } catch {
       // The status route reports an unreadable pause flag.
     }

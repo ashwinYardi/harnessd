@@ -159,7 +159,7 @@ export function createUiApi(options: UiApiOptions): UiApi {
   const boardPollMs = options.boardPollMs ?? BOARD_TTL_MS;
   let clients = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
-  let reading = false;
+  let polling: Promise<void> | undefined;
 
   // The log buffer is the source; each line is durable on the bus and replays on reconnect.
   const offLog = options.logs.subscribe((line) => bus.publish({ type: "log", data: line }));
@@ -170,22 +170,27 @@ export function createUiApi(options: UiApiOptions): UiApi {
     return board;
   }
 
-  // A read that is still running is not started again, so an old value never wins.
-  async function pollBoard(): Promise<void> {
-    if (reading) return;
-    reading = true;
-    try {
-      await readBoard();
-    } catch {
-      // A failed read keeps the last board the cache holds; the next poll reports it.
-    } finally {
-      reading = false;
-    }
+  // One read at a time, so an old value never wins. A client that connects while a read
+  // is running waits for that read, so its snapshot carries the current board.
+  function pollBoard(): Promise<void> {
+    const running = polling;
+    if (running !== undefined) return running;
+    const next = (async () => {
+      try {
+        await readBoard();
+      } catch {
+        // A failed read keeps the last board the cache holds; the next poll reports it.
+      }
+    })().finally(() => {
+      if (polling === next) polling = undefined;
+    });
+    polling = next;
+    return next;
   }
 
   function start(): void {
     if (timer !== undefined) return;
-    void pollBoard();
+    // The event route refreshes the board before it opens the stream, so no read here.
     timer = setInterval(() => void pollBoard(), boardPollMs);
     timer.unref();
   }
@@ -219,7 +224,16 @@ export function createUiApi(options: UiApiOptions): UiApi {
       { method: "GET", path: "/api/board", handler: readBoard },
       { method: "GET", path: "/api/agents", handler: () => options.agents() },
       { method: "GET", path: "/api/logs", handler: () => ({ lines: options.logs.tail() }) },
-      { method: "GET", path: "/api/events", handler: events },
+      {
+        method: "GET",
+        path: "/api/events",
+        // Refresh through the TTL cache first: the snapshots that precede the replay must
+        // carry the current board, not the startup empty one or an expired cache (R2).
+        handler: async (): Promise<EventStream> => {
+          await pollBoard();
+          return events();
+        },
+      },
     ],
     close() {
       stop();

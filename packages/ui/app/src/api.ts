@@ -67,14 +67,20 @@ export const post = <T>(path: string, body: unknown) =>
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
- * `onLoop` gets each live change to the loop state: a `loop` event, or the `limits` an
- * `agents` event carries (MET-70).
+ * `onLoop` gets each partial live change to the loop state, such as the `limits` an `agents`
+ * event carries (MET-70). `onLoopSnapshot` gets each full `loop` event, which replaces the
+ * state so an omitted selfUpdate clears (MET-291).
  */
-export function useHarnessd(onLoop?: (next: Partial<LoopState>) => void) {
-  // A ref, so a new callback does not reopen the event stream.
+export function useHarnessd(
+  onLoop?: (next: Partial<LoopState>) => void,
+  onLoopSnapshot?: (next: LoopState) => void,
+) {
+  // Refs, so new callbacks do not reopen the event stream.
   const loopRef = useRef(onLoop);
+  const snapshotRef = useRef(onLoopSnapshot);
   useEffect(() => {
     loopRef.current = onLoop;
+    snapshotRef.current = onLoopSnapshot;
   });
   const [board, setBoard] = useState<Load<BoardSnapshot>>({ status: "loading" });
   const [agents, setAgents] = useState<Load<AgentsSnapshot>>({ status: "loading" });
@@ -129,7 +135,7 @@ export function useHarnessd(onLoop?: (next: Partial<LoopState>) => void) {
       setAgents({ status: "ready", data });
       if (limits) loopRef.current?.({ limits });
     });
-    on("loop", (data) => loopRef.current?.(data));
+    on("loop", (data) => snapshotRef.current?.(data));
     on("board", (data) => setBoard({ status: "ready", data }));
     on("log", (line) =>
       setLogs((l) => ({

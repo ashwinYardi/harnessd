@@ -6,6 +6,7 @@ import {
   agentLimit,
   applyLiveLoop,
   applyLoopRead,
+  applyLoopSnapshot,
   emptyLoop,
   type HarnessLimit,
   limitParts,
@@ -132,4 +133,28 @@ test("a newer live field wins only that field; the read keeps the rest", () => {
   s = applyLiveLoop(s, { limits: [claude] }, 2);
   const loop = applyLoopRead(s, { state: "running", blocking: [], limits: [] }, 1).loop;
   assert.deepEqual(loop, { state: "running", blocking: [], limits: [claude] });
+});
+
+const pendingUpdate = {
+  from: "aaaaaaaa",
+  to: "bbbbbbbb",
+  at: at(17, 0),
+  state: "pending" as const,
+};
+
+test("a full loop snapshot with a selfUpdate shows it", () => {
+  const s = applyLoopSnapshot(emptyLoop, { ...running, selfUpdate: pendingUpdate }, 1);
+  assert.deepEqual(s.loop, { ...running, selfUpdate: pendingUpdate });
+});
+
+test("a full loop snapshot without a selfUpdate clears the pending one", () => {
+  const withUpdate = applyLoopSnapshot(emptyLoop, { ...running, selfUpdate: pendingUpdate }, 1);
+  const cleared = applyLoopSnapshot(withUpdate, { state: "running", blocking: [], limits: [] }, 2);
+  assert.equal(cleared.loop?.selfUpdate, undefined, "Settings no longer shows the update");
+});
+
+test("a full loop snapshot replaces every field, not only the ones it changes", () => {
+  const s = applyLoopSnapshot(emptyLoop, running, 1);
+  const next = applyLoopSnapshot(s, { state: "setup", blocking: ["linear.key"], limits: [] }, 2);
+  assert.deepEqual(next.loop, { state: "setup", blocking: ["linear.key"], limits: [] });
 });

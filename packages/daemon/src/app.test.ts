@@ -290,6 +290,38 @@ test("POST /api/start publishes the running loop view on /api/events", async () 
   }
 });
 
+test("a pause flag written outside the routes publishes on the next read", async () => {
+  const { app, globalDir } = await makeApp();
+  await app.begin([]);
+  const daemon = await startDaemon({ pause: app.pause, routes: app.routes });
+  try {
+    const res = await fetch(`${daemon.url}/api/events`, { signal: AbortSignal.timeout(5_000) });
+    const seen = readEvents(res, (events) =>
+      events.some((e) => e.event === "pause" && (e.data as { paused?: boolean }).paused === true),
+    );
+    // The CLI writes the flag directly, with no daemon route (R1).
+    await mkdir(join(globalDir, "state"), { recursive: true });
+    await writeFile(
+      join(globalDir, "state", "paused.json"),
+      JSON.stringify({ paused: true, since: "2026-11-20T10:00:00.000Z", reason: "cli" }),
+    );
+    // A status read sees the CLI write, and the bus publishes the full state.
+    assert.deepEqual(await app.pause.status(), {
+      paused: true,
+      since: "2026-11-20T10:00:00.000Z",
+      reason: "cli",
+    });
+    const events = await seen;
+    assert.deepEqual(
+      events.find((e) => e.event === "pause" && (e.data as { paused?: boolean }).paused)?.data,
+      { paused: true, since: "2026-11-20T10:00:00.000Z", reason: "cli" },
+    );
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
 test("pause and resume routes publish the new pause flag", async () => {
   const { app } = await makeApp();
   await app.begin([]);
