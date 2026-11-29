@@ -1,4 +1,6 @@
 # D-025 UI stack: Tailwind v4, Base UI, CVA, lucide-react
+
+> Amended 2026-11-29 by D-072: the bar is now keyboard-first with craft and character, not dense and quiet. The stack does not change.
 Status: accepted 2026-11-20; the source of the primitives and the accent token are amended by D-029. Extends D-003 and D-024. Replaces the MET-18 visual world: hand-written CSS, authored icons, no shadows. No earlier record named a "no CSS framework" rule; it was the practice of MET-18 and the old DESIGN.md, which this record and the new DESIGN.md replace.
 
 - The UI uses Tailwind v4 (`@tailwindcss/vite`), Base UI (`@base-ui/react`), class-variance-authority and lucide-react. `tailwind-merge` resolves class conflicts in `cn()`.

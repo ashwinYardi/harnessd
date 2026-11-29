@@ -1,6 +1,6 @@
 ---
 name: harnessd
-description: Dense, quiet, keyboard-first operator UI for a local team of coding agents (D-025, D-029).
+description: Keyboard-first operator UI with craft and character for a local team of coding agents (D-025, D-029, D-072).
 colors:
   background: "zinc-25 oklch(99.2% 0 0)"
   foreground: "zinc-900"
@@ -72,6 +72,7 @@ motion:
   fast: "100ms (hover, tooltip, sidebar row)"
   base: "150ms (button, dialog, toast, select, tabs)"
   max: "200ms (switch, theme change)"
+  view: "250-350ms (view transition, shared-element move, card travel, merge settle; spring or ease-out, D-072)"
   ease: "ease-out; drawer cubic-bezier(0.32, 0.72, 0, 1)"
   reduced: "prefers-reduced-motion stops every transition and animation"
 components:
@@ -94,7 +95,7 @@ components:
 ---
 
 ## Overview
-harnessd's UI is an Operate surface (PRODUCT.md). It answers three questions fast: what runs, what is blocked, and what needs the owner. It is dense, quiet, keyboard-first and professional. It is built on Tailwind v4, Base UI, CVA and lucide-react (D-025). The primitives come from the shadcn/ui Base UI registry, with harnessd's changes (D-029). One signature: **Needs you** is the only loud thing on screen.
+harnessd's UI is an Operate surface (PRODUCT.md). It answers three questions fast: what runs, what is blocked, and what needs the owner. It is keyboard-first and fast to scan, and since D-072 it also has craft and character: teammates with identity, motion that explains change, depth, and moments of delight. It is built on Tailwind v4, Base UI, CVA and lucide-react (D-025). The primitives come from the shadcn/ui Base UI registry, with harnessd's changes (D-029). One signature: **Needs you** is the only loud thing on screen.
 
 ## Colors
 Restrained: zinc neutrals in light, true black and neutral in dark, one accent, and three state colors that each do one job.
@@ -167,7 +168,7 @@ Each item is met where it says. Check it again on every UI change.
 | Gestalt grouping | Board columns are bounded cards; agent rows share one table; palette items sit under group headings. |
 | Progressive disclosure | Issue rows show key, title and one status line; Linear holds the rest (opens on click). The external-link icon shows only on hover. |
 | All interaction states | Hover, active (scale 0.97 on buttons, row tint on nav), focus-visible (2 px ring), disabled (64 percent opacity), loading (skeletons and spinners), empty, error: in every primitive and view. |
-| Motion at 200 ms or less | Durations are 100, 150 and 200 ms (see motion tokens). `prefers-reduced-motion` stops them all (`index.css`). |
+| Motion at 200 ms or less, view moves at 350 ms or less (D-072) | Durations are 100, 150 and 200 ms (see motion tokens). `prefers-reduced-motion` stops them all (`index.css`). |
 | Optimistic pause with rollback | `lib/pause.ts` and `hooks/usePause.ts`; tested in `lib/pause.test.ts`. |
 | Toasts for async results | `components/ui/toast.tsx`; pause, resume and check again. |
 | Live updates apply in place | Board and Agents pin the row under the pointer or focus (`lib/pin.ts`); the log holds new lines only while scrolled up, with Jump to latest (`lib/log.ts`). |
@@ -177,7 +178,7 @@ Each item is met where it says. Check it again on every UI change.
 - Do keep red for Needs you, Blocked and failures. Do keep amber for budget, stopping, warn and paused.
 - Do use lucide icons at 16 px, next to a text label or with a tooltip. Inside 12 px meta lines (issue reasons, the external-link hint) they shrink to 12 px.
 - Do build every new control from `components/ui`. Add a variant with CVA before a one-off class list.
-- Don't add gradients, glass, backdrop blur, emoji, eyebrow labels or decorative illustration.
+- Don't add gradient text, glass, backdrop blur, emoji or eyebrow labels. Illustration must be original and have a job: identity, an empty state or a moment of delight (D-072).
 - Don't hold a whole view or count held updates. Live updates apply in place. The row under the pointer or focus keeps its place, and its contents update. Only the log holds new lines while scrolled up, and offers Jump to latest.
 - Don't add a modal or a confirmation to pause; it is the kill switch and must act at once.
 - Do put a service's logo next to its name, in one color.
