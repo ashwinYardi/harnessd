@@ -27,8 +27,9 @@ CLI: harnessd run                         Browser: the UI
   read the port                                 /api/logs, /api/events, /api/status
   createApp                                 GET /api/loop
   detect the install clone                  POST /api/start, /api/harnesses/…,
-  run the start checks                          /api/team, /api/secrets/…,
-  begin (read the pages, build the loop)        /api/setup/opencode/…
+  prepare (read the config, build the loop)     /api/team, /api/secrets/…,
+  run the start checks                          /api/setup/opencode/…
+  begin (read the pages, apply the checks)
   startDaemon
         |                                          |
         +------------------+-----------------------+
@@ -67,9 +68,11 @@ start, and each file is one exact GET route (D-024).
 `createApp` builds every part: the Linear client, the harness adapters, the board source, the
 coordinator loop with its visibility, the UI API and the routes. It returns accessors. In
 setup the loop does not exist, so the accessors for the loop, the Linear client, the adapters
-and the board answer `undefined`. The CLI calls `begin` with the start checks. `begin` reads
-the built UI and builds the loop when nothing blocks it, before the server starts.
-`POST /api/start` runs the checks again and then builds the loop (D-026).
+and the board answer `undefined`. After the self-update work, the CLI calls `prepare`.
+`prepare` reads the config once and builds the loop from that read. The CLI then runs the start
+checks and calls `begin`. `begin` reads the built UI and starts the loop when nothing blocks
+it, before the server starts. `POST /api/start` runs the checks again and then builds the loop
+(D-026).
 
 ## Event flow
 

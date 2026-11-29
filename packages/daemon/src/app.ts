@@ -202,10 +202,10 @@ export interface DaemonApp {
   started: Promise<void>;
   /** The Start route: checks, then builds the loop or answers 409 (D-026). */
   start: () => Promise<LoopView>;
-  /** Reads the built UI, saves the start checks and builds the loop when nothing blocks it. */
-  begin: (startChecks: readonly Check[], selfUpdater?: SelfUpdater) => Promise<void>;
-  /** What the readiness read found at createApp time. */
-  readiness: LoopReadiness;
+  /** Reads the readiness after the self-update work and builds the loop from that one read. */
+  prepare: (selfUpdater?: SelfUpdater) => Promise<LoopReadiness>;
+  /** Reads the built UI, saves the start checks and starts the loop when nothing blocks it. */
+  begin: (startChecks: readonly Check[]) => Promise<void>;
   /** The one secret store, shared by the checks, the Linear client and Settings (D-030). */
   secrets: SecretStore;
   /** The status options with the one secret store. The start checks use these. */
@@ -254,25 +254,30 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const secrets = createSecretStore({ globalDir: deps.globalDir, env: deps.env });
   const options: StatusOptions = { ...deps.status, secrets };
   const github = deps.github ?? createGhCli({ cwd: deps.repoDir });
-  // Read on each request, so a key replaced in Settings is used on the next tick.
-  const linear =
-    deps.linear ??
-    new LinearClient({
-      apiKey: async () => {
-        const key = await secrets.value("linear.api_key");
-        if (key === undefined) throw new Error("No Linear key. Save one in Settings, Connections.");
-        return key;
-      },
-    });
-  const readiness = await findLoopBlocker({
-    repoDir: deps.repoDir,
-    globalDir: deps.globalDir,
-    secrets,
-  });
+  // Read on each request, so a key replaced in Settings is used on the next tick. `prepare`
+  // builds it eagerly after the self-update work, with the loop.
+  let linear: LinearClient | undefined;
+  const ensureLinear = (): LinearClient => {
+    linear ??=
+      deps.linear ??
+      new LinearClient({
+        apiKey: async () => {
+          const key = await secrets.value("linear.api_key");
+          if (key === undefined)
+            throw new Error("No Linear key. Save one in Settings, Connections.");
+          return key;
+        },
+      });
+    return linear;
+  };
   /** The latest status checks, held for the loop's harness order (D-048). */
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
   let active: Built | undefined;
+  /** The loop of the last readiness read, or its blocker. Built before the start checks. */
+  let initial: Built | LoopBlocker | undefined;
+  /** The readiness read that `initial` and the board use. */
+  let readinessState: LoopReadiness | undefined;
   /** The built page routes. createApp reads no UI file before the `--once` refusals. */
   let page: Route[] | undefined;
   let resolveStarted: () => void = () => undefined;
@@ -292,6 +297,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   async function buildLoop(ready: LoopReadiness): Promise<Built | LoopBlocker> {
     if (!ready.ready) return ready;
     const { config, teamId, team } = ready;
+    const client = ensureLinear();
     let loop: CoordinatorLoop | undefined;
     const visibility = createVisibility({
       webhookUrl: () => secrets.value("slack.webhook_url"),
@@ -305,7 +311,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     const adapters = harnessAdapters(config, deps.permissionMode);
     loop = createCoordinatorLoop({
       config,
-      linear,
+      linear: client,
       adapters,
       worktrees: createGitWorktrees({
         repoDir: deps.repoDir,
@@ -344,17 +350,33 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         }
       },
     });
-    return { loop, linear, adapters, team, teamId, config, visibility };
+    return { loop, linear: client, adapters, team, teamId, config, visibility };
   }
 
+  /**
+   * Reads what blocks the loop and builds it eagerly from that one config read. The CLI calls
+   * it after the self-update work and before the start checks, so the loop, the board and the
+   * blocker all use the same scope.
+   */
+  const prepare = async (updater?: SelfUpdater): Promise<LoopReadiness> => {
+    if (updater) selfUpdater = updater;
+    if (readinessState !== undefined && initial !== undefined) return readinessState;
+    readinessState = await findLoopBlocker({
+      repoDir: deps.repoDir,
+      globalDir: deps.globalDir,
+      secrets,
+    });
+    initial = await buildLoop(readinessState);
+    return readinessState;
+  };
+
   // The CLI saves its checks here, then starts the server. It does not check here again.
-  const begin = async (startChecks: readonly Check[], updater?: SelfUpdater): Promise<void> => {
+  const begin = async (startChecks: readonly Check[]): Promise<void> => {
     // Read the built UI only after the `--once` refusals, so a UI error cannot hide one.
     page ??= await staticRoutes(deps.uiDir);
+    if (initial === undefined) await prepare();
     latestChecks = startChecks;
-    if (updater) selfUpdater = updater;
-    const initial = await buildLoop(readiness);
-    if (!isBlocker(initial) && !startChecks.some(isBlocking)) {
+    if (initial !== undefined && !isBlocker(initial) && !startChecks.some(isBlocking)) {
       active = initial;
       loops.push(initial.loop);
     }
@@ -484,8 +506,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     pause,
     started,
     start,
+    prepare,
     begin,
-    readiness,
     secrets,
     options,
     logs,

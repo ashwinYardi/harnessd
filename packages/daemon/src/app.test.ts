@@ -6,6 +6,7 @@ import { after, test } from "node:test";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config/load.ts";
 import type { GitHub } from "./github/client.ts";
+import type { LinearClient } from "./linear/client.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
 import { startDaemon } from "./server/daemon.ts";
 import type { Check } from "./status/status.ts";
@@ -32,6 +33,23 @@ function stubGitHub(): GitHub {
   };
 }
 
+/** A Linear client that records the team of each board read. */
+function stubLinear(teams: string[]): LinearClient {
+  const unused = async (): Promise<never> => assert.fail("Linear is not used in this test");
+  return {
+    listReady: unused,
+    listReadyContaining: unused,
+    listBoard: async (options: { teamId: string }) => {
+      teams.push(options.teamId);
+      return [];
+    },
+    listChildren: unused,
+    getIssue: unused,
+    comment: unused,
+    moveTo: unused,
+  } as unknown as LinearClient;
+}
+
 /** One daemon app on a temp workspace. Without a key it is in setup. */
 async function makeApp(
   options: {
@@ -41,6 +59,7 @@ async function makeApp(
     checks?: () => Promise<Check[]>;
     selfUpdateRunner?: SelfUpdateRunner;
     stopSignal?: () => Promise<string>;
+    linear?: LinearClient;
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-app-"));
@@ -74,6 +93,7 @@ async function makeApp(
     ...(options.github ? { github: options.github } : {}),
     ...(options.selfUpdateRunner ? { selfUpdateRunner: options.selfUpdateRunner } : {}),
     ...(options.stopSignal ? { stopSignal: options.stopSignal } : {}),
+    ...(options.linear ? { linear: options.linear } : {}),
     intervalMs: 30_000,
     permissionMode: "auto",
     uiDir,
@@ -135,7 +155,8 @@ test("createApp holds every method and path of the routes runLoop served", async
 test("createApp answers undefined accessors in setup and keeps one log and secret store", async () => {
   const { app } = await makeApp();
   try {
-    assert.equal(app.readiness.ready, false);
+    const readiness = await app.prepare();
+    assert.equal(readiness.ready, false);
     assert.equal(app.loop(), undefined);
     assert.equal(app.linear(), undefined);
     assert.equal(app.adapters(), undefined);
@@ -185,6 +206,7 @@ test("createApp passes the self-update runner and the stop signal through", asyn
 
 test("createApp builds the loop at begin, and GET /api/loop keeps both states", async () => {
   const setup = await makeApp();
+  await setup.app.prepare();
   const setupDaemon = await startDaemon({ routes: setup.app.routes });
   try {
     const body = await (await fetch(`${setupDaemon.url}/api/loop`)).json();
@@ -196,7 +218,8 @@ test("createApp builds the loop at begin, and GET /api/loop keeps both states", 
 
   const { app } = await makeApp({ key: "lin_api_test", team: "MET" });
   try {
-    assert.equal(app.readiness.ready, true);
+    const readiness = await app.prepare();
+    assert.equal(readiness.ready, true);
     assert.equal(app.loop(), undefined, "the loop is not built before the CLI begins");
     await app.begin([]);
     assert.ok(app.loop());
@@ -211,6 +234,46 @@ test("createApp builds the loop at begin, and GET /api/loop keeps both states", 
     } finally {
       await daemon.close();
     }
+  } finally {
+    app.close();
+  }
+});
+
+test("a team change after createApp is the one the loop and the board use", async () => {
+  const teams: string[] = [];
+  const { app, repo } = await makeApp({
+    key: "lin_api_test",
+    team: "OLD",
+    linear: stubLinear(teams),
+  });
+  try {
+    // This rewrite stands for a settings change while the self-update work runs.
+    await writeFile(
+      join(repo, ".harnessd", "config.toml"),
+      '[linear]\nteam_id = "NEW"\n\n[daemon]\nport = 0\n',
+    );
+    const readiness = await app.prepare();
+    if (!readiness.ready) assert.fail(readiness.message);
+    assert.equal(readiness.teamId, "NEW");
+    await app.begin([]);
+    assert.equal(app.teamId(), "NEW");
+    await app.board()?.read();
+    assert.deepEqual(teams, ["NEW"]);
+  } finally {
+    app.close();
+  }
+});
+
+test("a team removed after createApp is the blocker the app reports", async () => {
+  const { app, repo } = await makeApp({ key: "lin_api_test", team: "OLD" });
+  try {
+    // This rewrite stands for a settings change while the self-update work runs.
+    await writeFile(join(repo, ".harnessd", "config.toml"), "[daemon]\nport = 0\n");
+    const readiness = await app.prepare();
+    if (readiness.ready) assert.fail("the team was removed");
+    assert.equal(readiness.check, "linear.team");
+    await app.begin([]);
+    assert.equal(app.loop(), undefined);
   } finally {
     app.close();
   }

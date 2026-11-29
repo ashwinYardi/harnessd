@@ -312,9 +312,9 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
     });
   }
 
-  // Read once before the checks, so `--once` stops on a missing key or team with no check run
-  // (D-026, D-042). createApp read it already, and Start reads it again.
-  const readiness = app.readiness;
+  // Read the config once after the self-update work, then build the loop from it. `--once`
+  // stops on a missing key or team with no check run (D-026, D-042); Start reads it again.
+  const readiness = await app.prepare(selfUpdater);
   if (!readiness.ready && parsed.once) {
     io.err(`harnessd run: ${readiness.message}`);
     return 1;
@@ -340,7 +340,7 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
   try {
     // The loop starts here when nothing blocks it; Start can still build it later (D-026).
     // The pages load here too, so a UI error is the API startup error it always was.
-    await app.begin(startChecks, selfUpdater);
+    await app.begin(startChecks);
     daemon = await startDaemon({ port, pause: app.pause, routes: app.routes });
   } catch (e) {
     const busy = (e as NodeJS.ErrnoException).code === "EADDRINUSE";
