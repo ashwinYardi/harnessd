@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { emptyTokenUsage, type Task } from "@harnessd/shared";
+import { type AdapterEvent, emptyTokenUsage, type Task } from "@harnessd/shared";
 import { parseProcessTree, startProcessRun } from "./process.ts";
 
 // pid ppid pgid. 500 is the daemon (group 500). 600 is a run that leads group 600.
@@ -59,3 +59,68 @@ test("startProcessRun copies usageUnknown to the run result like the tokens", as
   assert.equal((await parsedRun(true).result).usageUnknown, true);
   assert.equal((await parsedRun(undefined).result).usageUnknown, undefined);
 });
+
+const openCall = {
+  type: "tool",
+  id: "open",
+  name: "Edit",
+  summary: "src/app.ts",
+  input: { path: "src/app.ts" },
+  status: "running",
+} as const;
+
+for (const path of ["crash", "cancel", "timeout"] as const) {
+  test(`startProcessRun interrupts only open tool calls before end on ${path}`, async () => {
+    const doneCall = { ...openCall, id: "done", status: "done", result: "saved" } as const;
+    const errorCall = { ...openCall, id: "error", status: "error", result: "failed" } as const;
+    const run = startProcessRun({
+      task: {
+        id: "MET-277",
+        title: "tool calls",
+        prompt: "p",
+        budgetMs: path === "timeout" ? 1_000 : 10_000,
+      },
+      worktree: process.cwd(),
+      bin: process.execPath,
+      argv: [
+        "-e",
+        path === "crash"
+          ? "console.log('tools'); process.exitCode = 1"
+          : "console.log('tools'); setInterval(() => {}, 1000)",
+      ],
+      parser: (emit) => ({
+        line: () => {
+          emit({ ...openCall, id: doneCall.id });
+          emit({ ...openCall, id: errorCall.id });
+          emit(doneCall);
+          emit(errorCall);
+          emit(openCall);
+        },
+        outcome: () => ({ ok: false, tokens: emptyTokenUsage() }),
+      }),
+    });
+
+    const events: AdapterEvent[] = [];
+    for await (const event of run.events) {
+      events.push(event);
+      if (path === "cancel" && event === openCall) await run.cancel();
+    }
+    assert.equal(
+      (await run.result).status,
+      { crash: "error", cancel: "cancelled", timeout: "timeout" }[path],
+    );
+    assert.deepEqual(
+      events.filter((event) => event.type === "tool"),
+      [
+        { ...openCall, id: doneCall.id },
+        { ...openCall, id: errorCall.id },
+        doneCall,
+        errorCall,
+        openCall,
+        { ...openCall, status: "interrupted" },
+      ],
+    );
+    assert.equal(events.at(-2)?.type, "tool");
+    assert.equal(events.at(-1)?.type, "end");
+  });
+}

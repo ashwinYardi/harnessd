@@ -4683,14 +4683,25 @@ test("pause stops a real claude run within 10 s; the paused flag and the worktre
 // --- snapshot (MET-18) -----------------------------------------------------
 
 /** Wraps an adapter so each run first reports a tool call and token use. */
-function chattyAdapter(inner: ReturnType<typeof fakeAdapter>) {
+function chattyAdapter(inner: ReturnType<typeof fakeAdapter>, repeatTool = false) {
   const adapter: HarnessAdapter = {
     id: inner.adapter.id,
     start(task, cwd) {
       const run = inner.adapter.start(task, cwd);
       const events: AsyncIterable<AdapterEvent> = {
         async *[Symbol.asyncIterator]() {
-          yield { type: "tool", name: "Edit", summary: "src/app.ts" };
+          const tool = {
+            type: "tool",
+            id: "edit-1",
+            name: "Edit",
+            summary: "src/app.ts",
+            input: { path: "src/app.ts" },
+          } as const;
+          yield { ...tool, status: "running" };
+          if (repeatTool) {
+            yield { ...tool, status: "running", summary: "updating" };
+            yield { ...tool, status: "done", summary: "saved", result: "ok" };
+          }
           yield {
             type: "usage",
             tokens: { input: 1200, output: 300, cacheRead: 5000, cacheWrite: 0 },
@@ -4747,6 +4758,28 @@ test("snapshot lists each run with its budget, tokens and latest action", async 
   t.adapter.pending[0]?.finish("ok");
   await t.loop.idle();
   assert.deepEqual(t.loop.snapshot().runs, []);
+});
+
+test("the live log receives one tool event per call id", async () => {
+  const logged: string[] = [];
+  const t = setup({
+    adapter: chattyAdapter(fakeAdapter(), true),
+    extra: {
+      onAgentEvent: (_run, event) => {
+        if (event.type === "tool") logged.push(event.summary);
+      },
+    },
+  });
+  const parent = t.linear.add({ title: "Board", state: "In Progress" });
+  t.linear.add({ title: "Board API", parentId: parent.id, description: partMarker("backend") });
+
+  await t.loop.tick();
+  await settle();
+  assert.deepEqual(logged, ["src/app.ts"]);
+  assert.equal(t.loop.snapshot().runs[0]?.lastAction, "Edit src/app.ts");
+
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
 });
 
 test("snapshot lists the PRs that wait for a human at the merge gate", async () => {

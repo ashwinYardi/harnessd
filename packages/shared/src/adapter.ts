@@ -70,11 +70,41 @@ export interface RunResult {
  */
 export type RunFailureReason = "usage_limit" | "auth" | "stalled" | "turn_cap";
 
+/** How one tool call stands now. The latest event for an id carries the true state. */
+export type ToolCallStatus = "running" | "done" | "error" | "interrupted";
+
+/** The longest `result` an adapter reports; the daemon cuts longer output (MET-277). */
+export const TOOL_RESULT_MAX = 4_000;
+
+/** Cuts a tool result to `TOOL_RESULT_MAX`, ending a cut result with '…'. */
+export function cutToolResult(text: string): string {
+  return text.length > TOOL_RESULT_MAX ? `${text.slice(0, TOOL_RESULT_MAX - 1)}…` : text;
+}
+
 /** Events streamed while a harness runs, in the order they happened. `end` is always last. */
 export type AdapterEvent =
   | { type: "start"; taskId: string; pid: number; argv: string[]; cwd: string }
+  /** A finished text block. A chat shows it as the turn's text. */
   | { type: "text"; text: string }
-  | { type: "tool"; name: string; summary: string }
+  /** Part of a text block still streaming; each finished block still emits `text`. */
+  | { type: "text_delta"; text: string }
+  /**
+   * One tool call. A call may emit several events with the same id; only the latest status
+   * counts. The daemon settles a call still `running` as `interrupted` before `end` (MET-277).
+   * `id`, `input` and `status` are optional in this part so the three parsers still compile;
+   * a later part makes them required.
+   */
+  | {
+      type: "tool";
+      id?: string;
+      name: string;
+      summary: string;
+      /** The harness's raw input object, not cut. */
+      input?: unknown;
+      status?: ToolCallStatus;
+      /** The tool output as text, cut with `cutToolResult`. An error's text when status is error. */
+      result?: string;
+    }
   /** Running token totals for the run so far. */
   | { type: "usage"; tokens: TokenUsage; costUsd?: number }
   /** A raw line the adapter did not turn into an event: stderr, or unparseable stdout. */
@@ -82,6 +112,23 @@ export type AdapterEvent =
   | { type: "end"; result: RunResult };
 
 export type AdapterEventType = AdapterEvent["type"];
+
+/**
+ * What a harness CLI can do, declared by its adapter (MET-265). The Team view turns its
+ * controls on from these flags only, never from a harness name.
+ */
+export interface HarnessCapabilities {
+  /** Honors `Task.resumeSessionId` (MET-156). */
+  resume: boolean;
+  /** Can stop a live run on request. */
+  interrupt: boolean;
+  /** Can run with read-only tools only (MET-219). */
+  readOnly: boolean;
+  /** Streams text as `text_delta` events, not only finished blocks. */
+  streamingDeltas: boolean;
+  /** How to list models: none, or the CLI's own argv. Never send a "Default" model id. */
+  models: { kind: "none" } | { kind: "cli"; argv: readonly string[] };
+}
 
 export interface AdapterRun {
   /** Every event of the run. Each iteration replays from the start and finishes after `end`. */
@@ -97,6 +144,8 @@ export interface HarnessAdapter {
   id: HarnessId;
   /** True when `Task.resumeSessionId` is honored (MET-156). Unset means a cold run. */
   canResume?: boolean;
+  /** What this harness can do. Unset means unknown; the loop still reads `canResume`. */
+  capabilities?: HarnessCapabilities;
   /** Starts the task with the worktree as working directory. */
   start(task: Task, worktree: string): AdapterRun;
 }
