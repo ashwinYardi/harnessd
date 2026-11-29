@@ -16,6 +16,7 @@ import {
   type JobView,
   OPENCODE_PROVIDER,
   parseConfigFile,
+  type ServerEvent,
   type TeamRow,
   validateTeam,
 } from "@harnessd/shared";
@@ -220,10 +221,20 @@ interface TeamAgentView {
 }
 
 /**
+ * One `job` frame as a snapshot. The live job keeps mutating in the map, so every frame
+ * must copy it: a queued or replayed frame stays what it was when it was sent, not what
+ * the job became after a later output line or exit.
+ */
+function jobFrame(job: JobView): ServerEvent {
+  return { type: "job", data: { ...job, lines: [...job.lines] } };
+}
+
+/**
  * The bus as the UI subscribes to it. A first connect gets every current setup job after
  * the snapshots, as state and without an id; the jobs join the bus's ordered initial queue,
- * so they wait behind a stalled snapshot and for drain like any other frame. A reconnect
- * replays missed durable job frames through the bus instead. Nothing else changes.
+ * so they wait behind a stalled snapshot and for drain like any other frame. The state is
+ * copied at connect time, so a job that changes during the stall sends older state first
+ * and then its durable frames. A reconnect replays missed durable job frames instead.
  */
 function withCurrentJobs(bus: EventBus, current: () => Iterable<JobView>): EventBus {
   return {
@@ -235,11 +246,7 @@ function withCurrentJobs(bus: EventBus, current: () => Iterable<JobView>): Event
     publish: (event) => bus.publish(event),
     subscribe: (lastEventId, send) =>
       lastEventId === undefined
-        ? bus.subscribe(
-            lastEventId,
-            send,
-            [...current()].map((job) => ({ type: "job", data: job }) as const),
-          )
+        ? bus.subscribe(lastEventId, send, [...current()].map(jobFrame))
         : bus.subscribe(lastEventId, send),
     close: () => bus.close(),
   };
@@ -259,12 +266,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   // The deprecated setup stream's clients; part 4 removes both it and this set.
   const listeners = new Set<SendEvent>();
   // Each change is durable on the one bus: it gets a seq, becomes the SSE id and replays.
-  // Publish a snapshot, so a later change to the live job cannot rewrite a frame in the ring.
   // The old setup stream gets the same snapshot until the UI moves over (part 4).
   const emit = (job: JobView): void => {
-    const snapshot: JobView = { ...job, lines: [...job.lines] };
-    options.bus.publish({ type: "job", data: snapshot });
-    for (const send of listeners) send("job", snapshot);
+    const event = jobFrame(job);
+    options.bus.publish(event);
+    for (const send of listeners) send("job", event.data);
   };
 
   const mergedConfig = () =>

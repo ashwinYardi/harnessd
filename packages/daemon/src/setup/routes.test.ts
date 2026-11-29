@@ -347,6 +347,85 @@ test("a first connect queues job state after the snapshots and waits for drain",
   }
 });
 
+test("a stalled first-connect job frame keeps its connect-time state as the job finishes", async () => {
+  const bus = createEventBus({ instanceId: "daemon" });
+  let sendLine: (line: string) => void = () => {};
+  let finish: (code: number) => void = () => {};
+  const s = await serve({
+    bus,
+    runner: (_cmd, _args, onLine) => {
+      onLine("started");
+      sendLine = onLine;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    },
+  });
+  try {
+    const started = nextFrame(bus, (event) => event.type === "job");
+    await s.post("/api/harnesses/codex/install", {});
+    await started;
+    bus.publish({ type: "pause", data: { paused: false } });
+
+    const jobs: Array<{ id?: string; state: JobView["state"]; lines: string[] }> = [];
+    let first = true;
+    let drain: (() => void) | undefined;
+    const send: SendServerEvent = Object.assign(
+      (event: ServerEvent, id?: string): boolean => {
+        if (event.type === "job") {
+          jobs.push({
+            ...(id === undefined ? {} : { id }),
+            state: event.data.state,
+            lines: [...event.data.lines],
+          });
+        }
+        if (first) {
+          first = false;
+          return false;
+        }
+        return true;
+      },
+      {
+        onDrain(listener: () => void): () => void {
+          drain = listener;
+          return () => {
+            drain = undefined;
+          };
+        },
+        close(): void {},
+      },
+    );
+    const stop = s.bus.subscribe(undefined, send);
+    // The stalled snapshot holds the connect state and every later frame.
+    assert.equal(jobs.length, 0);
+
+    const exited = nextFrame(
+      bus,
+      (event) => event.type === "job" && (event.data as JobView).state === "ok",
+    );
+    sendLine("more output");
+    finish(0);
+    await exited;
+    assert.ok(drain, "the stalled write arms a drain");
+    drain();
+    stop();
+
+    // Connect-time state first, then the durable line frame, then the durable exit frame.
+    // The queue must not hold the live job, which is already ok by the time drain runs.
+    assert.equal(jobs.length, 3);
+    assert.equal(jobs[0]?.id, undefined);
+    assert.equal(jobs[0]?.state, "running");
+    assert.deepEqual(jobs[0]?.lines, ["started"]);
+    assert.ok(jobs[1]?.id);
+    assert.equal(jobs[1]?.state, "running");
+    assert.deepEqual(jobs[1]?.lines, ["started", "more output"]);
+    assert.ok(jobs[2]?.id);
+    assert.equal(jobs[2]?.state, "ok");
+  } finally {
+    await s.close();
+  }
+});
+
 test("a client that stops reading job frames is dropped", async () => {
   const bus = createEventBus({ instanceId: "daemon", queueSize: 1 });
   const sink = stalledSink();
