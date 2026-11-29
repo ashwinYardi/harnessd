@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { emptyTokenUsage, type AdapterEvent, type Task } from "@harnessd/shared";
+import { type AdapterEvent, emptyTokenUsage, type Task } from "@harnessd/shared";
 import { parseProcessTree, startProcessRun } from "./process.ts";
 
 // pid ppid pgid. 500 is the daemon (group 500). 600 is a run that leads group 600.
