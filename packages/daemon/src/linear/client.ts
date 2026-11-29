@@ -185,7 +185,7 @@ const RELATION_CREATE_MUTATION = `mutation IssueRelationCreate($input: IssueRela
 }`;
 
 const ISSUE_QUERY = `query Issue($id: String!) {
-  issue(id: $id) { ${ISSUE_FIELDS} }
+  issue(id: $id) { ${ISSUE_FIELDS} updatedAt }
 }`;
 
 const ISSUE_TEAM_QUERY = `query IssueTeam($id: String!) {
@@ -441,15 +441,10 @@ export class LinearClient {
   /** Sets an issue's state and/or Linear manual position in one update (MET-307). */
   async updateIssue(
     id: string,
-    input: { state?: string; sortOrder?: number },
+    input: { stateId?: string; sortOrder?: number },
   ): Promise<BoardIssue> {
     const update: Record<string, unknown> = {};
-    if (input.state !== undefined) {
-      update.stateId = await this.#stateId(
-        await this.#teamOf(id),
-        input.state as WorkflowStateName,
-      );
-    }
+    if (input.stateId !== undefined) update.stateId = input.stateId;
     if (input.sortOrder !== undefined) update.sortOrder = input.sortOrder;
     const data: { issueUpdate: { success: boolean; issue: RawIssue | null } } = await this.request(
       ISSUE_UPDATE_MUTATION,

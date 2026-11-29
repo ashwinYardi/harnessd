@@ -391,24 +391,24 @@ test("createIssue creates in the team state with the milestone and priority", as
   assert.equal(board.updatedAt, "2026-11-30T10:00:00.000Z");
 });
 
-test("updateIssue sends the state and sortOrder in one mutation and returns the board card", async () => {
+test("updateIssue sends the state id and sortOrder in one mutation and returns the board card", async () => {
   const raw = rawChild(12, {
     state: { name: "Ready" },
     sortOrder: 7,
     updatedAt: "2026-11-30T10:00:00.000Z",
   });
   const { linear, sent } = client([
-    { fixture: "issue" },
-    { fixture: "team-states" },
     { body: { data: { issueUpdate: { success: true, issue: raw } } } },
   ]);
-  await linear.getIssue("MET-12");
-  const board = await linear.updateIssue(MET12_ID, { state: "Ready", sortOrder: 7 });
+  const board = await linear.updateIssue(MET12_ID, {
+    stateId: "0c7e1b2a-3d4f-4e5a-9b6c-000000000002",
+    sortOrder: 7,
+  });
   assert.match(
-    sent[2]?.query ?? "",
+    sent[0]?.query ?? "",
     /mutation IssueUpdate\(\$id: String!, \$input: IssueUpdateInput!\)/,
   );
-  assert.deepEqual(sent[2]?.variables, {
+  assert.deepEqual(sent[0]?.variables, {
     id: MET12_ID,
     input: { stateId: "0c7e1b2a-3d4f-4e5a-9b6c-000000000002", sortOrder: 7 },
   });

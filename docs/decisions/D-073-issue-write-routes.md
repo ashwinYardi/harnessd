@@ -22,9 +22,15 @@ Status: draft. Issue: MET-307, part of MET-257. Amends D-024.
 - The board source takes a write-through update: `upsert(issue)` replaces or adds
   the mutation's own returned fields without a full list read. A later poll keeps
   the written copy while Linear returns an older `updatedAt`, so a stale read never
-  undoes a write. The 15 s poll stays for changes made outside harnessd, and the
-  SSE transport stays as D-024 defines it. A write publishes one ephemeral `board`
-  event with the full `BoardSnapshot`.
+  undoes a write. A card absent from a poll that started before the write is kept;
+  a poll that starts after the write and omits it removes it, and unmatched pending
+  copies expire after three board polls. A comment never rolls back a newer cached
+  state or manual order. The 15 s poll stays for changes made outside harnessd, and
+  the SSE transport stays as D-024 defines it. A write publishes one ephemeral
+  `board` event with the full `BoardSnapshot`.
+- A move resolves every mutation input first and checks `loop.running()` for the
+  key synchronously, immediately before the Linear mutation; a run that starts
+  during those reads still answers 409 `busy`.
 - Linear's manual order is its `sortOrder`, ascending, top first (D-006, D-050).
   A move without `after` sets only the state. `after: null` puts the issue at the
   top of the target column (lowest sortOrder minus 1). `after: "<key>"` puts it

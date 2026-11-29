@@ -285,13 +285,27 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
       );
   }
 
-  function publish(issue: BoardIssue): void {
-    options.board.upsert(issue);
+  /**
+   * Merges one write into the cache using Linear's timestamps (MET-307). A cached card that
+   * is newer than the write wins, so a stale comment cannot undo a move; a comment that ties
+   * keeps the cached state and order.
+   */
+  function publish(issue: BoardIssue, onEqual: "incoming" | "cached" = "incoming"): BoardIssue {
+    const cached = options.board.cached?.()?.issues.find((item) => item.id === issue.id);
+    const cachedTime =
+      cached === undefined ? Number.NEGATIVE_INFINITY : Date.parse(cached.updatedAt);
+    const issueTime = Date.parse(issue.updatedAt);
+    const keepCached =
+      cached !== undefined &&
+      (cachedTime > issueTime || (onEqual === "cached" && cachedTime === issueTime));
+    const chosen = keepCached ? (cached as BoardIssue) : issue;
+    options.board.upsert(chosen);
     const snapshot = options.board.cached?.() ?? {
       fetchedAt: null,
-      issues: buildBoard([issue], options.loop()),
+      issues: buildBoard([chosen], options.loop()),
     };
     options.bus.publish({ type: "board", data: snapshot });
+    return chosen;
   }
 
   async function writeCreate(context: Context, input: CreateIssueBody): Promise<BoardIssue> {
@@ -321,8 +335,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
       state,
     });
     options.log(`board: created ${issue.key} (${oneLine(issue.title)})`);
-    publish(issue);
-    return issue;
+    return publish(issue);
   }
 
   async function writeMove(
@@ -330,8 +343,11 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
     key: string,
     input: MoveIssueBody,
   ): Promise<BoardIssue> {
+    // Resolve every mutation input first, so the live-run check is the last thing before
+    // the Linear mutation (MET-307 R1).
     const record = await readInScope(context, key);
-    if ((await context.linear.findState(context.team.teamId, input.state)) === undefined) {
+    const stateId = await context.linear.findState(context.team.teamId, input.state);
+    if (stateId === undefined) {
       throw invalidField("state", `Linear has no workflow state "${input.state}".`);
     }
 
@@ -360,13 +376,15 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
       }
     }
 
+    if (options.loop().runs.some((run) => run.issueKey === key)) {
+      throw new HttpError(409, "busy", `${key} is running. Pause or wait for the run to end.`);
+    }
     const issue = await context.linear.updateIssue(record.issue.id, {
-      state: input.state,
+      stateId,
       ...(sortOrder === undefined ? {} : { sortOrder }),
     });
     options.log(`board: moved ${key} to ${input.state}${afterText}`);
-    publish(issue);
-    return issue;
+    return publish(issue);
   }
 
   async function writeComment(
@@ -376,10 +394,8 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
   ): Promise<BoardIssue> {
     const record = await readInScope(context, key);
     await context.linear.comment(record.issue.id, input.body);
-    const issue: BoardIssue = { ...record.board, updatedAt: now().toISOString() };
     options.log(`board: commented ${key} (${oneLine(input.body).slice(0, 40)})`);
-    publish(issue);
-    return issue;
+    return publish(record.board, "cached");
   }
 
   return {
@@ -402,9 +418,6 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         const context = contextOrSetup();
         const previous = repeat(route, input.idempotencyKey, hash);
         if (previous !== undefined) return previous;
-        if (options.loop().runs.some((run) => run.issueKey === key)) {
-          throw new HttpError(409, "busy", `${key} is running. Pause or wait for the run to end.`);
-        }
         const answer = await writeMove(context, key, input);
         save(route, input.idempotencyKey, hash, answer);
         return answer;

@@ -52,6 +52,8 @@ function fakeLinear(
   }> = {},
 ) {
   const sent: Sent[] = [];
+  let version = 0;
+  const stamp = () => new Date(Date.UTC(2026, 10, 30, 10, 0, version++)).toISOString();
   const record = (key: string, state = "Ready"): Record<string, unknown> => {
     const card = issue(key, state, { sortOrder: 5 });
     return {
@@ -98,17 +100,18 @@ function fakeLinear(
       if (overrides.createIssue) return overrides.createIssue(input);
       return issue("MET-50", (input as { state: string }).state, {
         title: (input as { title: string }).title,
-        updatedAt: "2026-11-30T10:00:00.000Z",
+        updatedAt: stamp(),
       });
     },
     updateIssue: async (id: string, input: unknown) => {
       sent.push({ key: id, input });
       if (overrides.updateIssue) return overrides.updateIssue(id, input);
-      const state = (input as { state: string }).state;
+      const stateId = (input as { stateId?: string }).stateId;
+      const state = stateId === undefined ? "Ready" : stateId.replace(/^state-/, "");
       const order = (input as { sortOrder?: number }).sortOrder;
       return issue("MET-12", state, {
         ...(order === undefined ? {} : { sortOrder: order }),
-        updatedAt: "2026-11-30T10:00:00.000Z",
+        updatedAt: stamp(),
       });
     },
     comment: async (id: string, body: string) => {
@@ -121,19 +124,21 @@ function fakeLinear(
       return [];
     },
   };
-  return { client: client as unknown as LinearClient, sent };
+  return { client: client as unknown as LinearClient, sent, record };
 }
 
 function makeWriter(
   options: {
     linear?: LinearClient;
     team?: { teamId: string; projectName?: string; projectId?: string };
-    loop?: LoopSnapshot;
+    loop?: LoopSnapshot | (() => LoopSnapshot);
     board?: BoardReader;
     shipped?: Record<string, string>;
     log?: (line: string) => void;
   } = {},
 ) {
+  const loop = (): LoopSnapshot =>
+    typeof options.loop === "function" ? options.loop() : (options.loop ?? idle);
   const bus = createEventBus({ instanceId: "test" });
   const events: Array<{ type: string; data: unknown }> = [];
   bus.subscribe(
@@ -151,13 +156,13 @@ function makeWriter(
     options.board ??
     createBoardSource({
       read: async () => boardList,
-      loop: () => options.loop ?? idle,
+      loop,
     });
   const writer = createBoardWriter({
     linear: () => options.linear,
     team: () => options.team,
     board,
-    loop: () => options.loop ?? idle,
+    loop,
     shipped: () => options.shipped ?? {},
     bus,
     log: options.log ?? (() => {}),
@@ -231,7 +236,11 @@ test("POST /api/issues/:key/move sets the state and the manual order", async () 
     idempotencyKey: "move-key-top1",
   });
   assert.equal(nullRes.status, 200);
-  assert.deepEqual(sent.at(-1)?.input, { state: "Ready", sortOrder: 4 }, "top of the column");
+  assert.deepEqual(
+    sent.at(-1)?.input,
+    { stateId: "state-Ready", sortOrder: 4 },
+    "top of the column",
+  );
 
   const keyRes = await post(daemon.url, "/api/issues/MET-12/move", {
     state: "Ready",
@@ -239,7 +248,11 @@ test("POST /api/issues/:key/move sets the state and the manual order", async () 
     idempotencyKey: "move-key-after1",
   });
   assert.equal(keyRes.status, 200);
-  assert.deepEqual(sent.at(-1)?.input, { state: "Ready", sortOrder: 7 }, "midpoint to the next");
+  assert.deepEqual(
+    sent.at(-1)?.input,
+    { stateId: "state-Ready", sortOrder: 7 },
+    "midpoint to the next",
+  );
 
   const lastRes = await post(daemon.url, "/api/issues/MET-12/move", {
     state: "Ready",
@@ -247,14 +260,18 @@ test("POST /api/issues/:key/move sets the state and the manual order", async () 
     idempotencyKey: "move-key-last1",
   });
   assert.equal(lastRes.status, 200);
-  assert.deepEqual(sent.at(-1)?.input, { state: "Ready", sortOrder: 10 }, "last is plus one");
+  assert.deepEqual(
+    sent.at(-1)?.input,
+    { stateId: "state-Ready", sortOrder: 10 },
+    "last is plus one",
+  );
 
   const stateRes = await post(daemon.url, "/api/issues/MET-12/move", {
     state: "Done",
     idempotencyKey: "move-key-state1",
   });
   assert.equal(stateRes.status, 200);
-  assert.deepEqual(sent.at(-1)?.input, { state: "Done" }, "no after sets only the state");
+  assert.deepEqual(sent.at(-1)?.input, { stateId: "state-Done" }, "no after sets only the state");
   assert.equal(events.filter((event) => event.type === "board").length >= 4, true);
 });
 
@@ -441,6 +458,100 @@ test("a running issue answers 409 busy on move, but create and comment do not", 
     ).status,
     200,
   );
+});
+
+test("a move answers 409 busy when a run starts during the issue read (R1)", async () => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered: () => void = () => {};
+  const reading = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const { client, sent, record } = fakeLinear({
+    readIssue: async (key) => {
+      entered();
+      await gate;
+      return record(key);
+    },
+  });
+  let loop: LoopSnapshot = idle;
+  const { writer } = makeWriter({ linear: client, team: scope, loop: () => loop });
+  const daemon = await serve(writer);
+  const pending = post(daemon.url, "/api/issues/MET-12/move", {
+    state: "Ready",
+    idempotencyKey: "move-race-key1",
+  });
+  await reading;
+
+  loop = {
+    ...idle,
+    runs: [
+      {
+        issueId: "id-MET-12",
+        issueKey: "MET-12",
+        title: "x",
+        agent: "backend",
+        role: "backend",
+        startedAt: "2026-11-30T09:00:00.000Z",
+        budgetMs: 1,
+        tokens: 0,
+        harness: "claude-code",
+        stopping: false,
+      },
+    ],
+  };
+  release();
+
+  const res = await pending;
+  assert.equal(res.status, 409);
+  assert.equal(((await res.json()) as { error: string }).error, "busy");
+  assert.equal(sent.length, 0, "the Linear mutation never ran");
+});
+
+test("a comment after a move keeps the moved state and order (R3)", async () => {
+  const { client } = fakeLinear();
+  let now = 0;
+  let poll: BoardIssue[] = [];
+  const board = createBoardSource({
+    read: async () => poll,
+    loop: () => idle,
+    ttlMs: 15_000,
+    now: () => new Date(Date.UTC(2026, 10, 30, 10) + now),
+  });
+  await board.read();
+  const { writer } = makeWriter({ linear: client, team: scope, board });
+  const daemon = await serve(writer);
+
+  const moved = await post(daemon.url, "/api/issues/MET-12/move", {
+    state: "Done",
+    after: null,
+    idempotencyKey: "move-comment-key1",
+  });
+  assert.equal(moved.status, 200);
+  assert.equal(((await moved.json()) as BoardIssue).sortOrder, 0);
+
+  const commented = await post(daemon.url, "/api/issues/MET-12/comment", {
+    body: "note",
+    idempotencyKey: "comment-after-move1",
+  });
+  assert.equal(commented.status, 200);
+  const body = (await commented.json()) as BoardIssue;
+  assert.equal(body.state, "Done", "the stale read does not undo the move");
+  assert.equal(body.sortOrder, 0, "the manual order stays");
+  assert.deepEqual(board.cached?.()?.issues[0]?.state, "Done");
+
+  now = 16_000;
+  poll = [
+    issue("MET-12", "In Review", {
+      sortOrder: 5,
+      updatedAt: "2026-11-30T10:05:00.000Z",
+    }),
+  ];
+  const fresh = await board.read();
+  assert.equal(fresh.issues[0]?.state, "In Review", "Linear's newer state wins");
+  assert.equal(fresh.issues[0]?.sortOrder, 5);
 });
 
 test("an idempotent repeat makes no second Linear call, and a changed body is 409", async () => {

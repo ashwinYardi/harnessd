@@ -88,6 +88,8 @@ export interface BoardSourceOptions {
   read: () => Promise<BoardIssue[]>;
   loop: () => LoopSnapshot;
   ttlMs?: number;
+  /** How long a write stays pending when a poll never reaches it. Default three TTLs. */
+  pendingTtlMs?: number;
   now?: () => Date;
 }
 
@@ -97,30 +99,52 @@ export interface BoardSourceOptions {
  */
 export function createBoardSource(options: BoardSourceOptions): BoardReader {
   const ttl = options.ttlMs ?? BOARD_TTL_MS;
+  const pendingTtlMs = options.pendingTtlMs ?? ttl * 3;
   const now = options.now ?? (() => new Date());
   let issues: BoardIssue[] = [];
   let fetchedAt: string | null = null;
   let readAt = Number.NEGATIVE_INFINITY;
   let error: string | undefined;
   let reading: Promise<void> | undefined;
-  /** Copies a write returned, kept until a Linear read catches up to them (MET-307). */
-  const written = new Map<string, BoardIssue>();
+  /** Copies a write returned, with the time it was recorded (MET-307). */
+  const pending = new Map<string, { issue: BoardIssue; recordedAt: number }>();
 
-  /** A read plus the written copies whose `updatedAt` it has not reached yet. */
-  function merge(read: BoardIssue[]): BoardIssue[] {
-    return read.map((item) => {
-      const copy = written.get(item.id);
-      if (copy === undefined) return item;
-      if (Date.parse(copy.updatedAt) > Date.parse(item.updatedAt)) return copy;
-      written.delete(item.id);
-      return item;
+  function prunePending(at: number): void {
+    for (const [id, entry] of pending) {
+      if (at - entry.recordedAt > pendingTtlMs) pending.delete(id);
+    }
+  }
+
+  /**
+   * A read plus the pending writes it cannot have seen. A poll that started before a write
+   * keeps that card even when it omitted it; a poll that started after and omits it is a
+   * real removal. A polled copy at least as new as the write replaces it (MET-307 R2, R3).
+   */
+  function merge(read: BoardIssue[], at: number): BoardIssue[] {
+    prunePending(at);
+    const seen = new Set<string>();
+    const out = read.map((item) => {
+      seen.add(item.id);
+      const entry = pending.get(item.id);
+      if (entry === undefined) return item;
+      if (Date.parse(item.updatedAt) >= Date.parse(entry.issue.updatedAt)) {
+        pending.delete(item.id);
+        return item;
+      }
+      return entry.issue;
     });
+    for (const [id, entry] of pending) {
+      if (seen.has(id)) continue;
+      if (entry.recordedAt > at) out.push(entry.issue);
+      else pending.delete(id);
+    }
+    return out;
   }
 
   async function refresh(): Promise<void> {
     const at = now();
     try {
-      issues = merge(await options.read());
+      issues = merge(await options.read(), at.getTime());
       fetchedAt = at.toISOString();
       error = undefined;
     } catch (e) {
@@ -146,14 +170,14 @@ export function createBoardSource(options: BoardSourceOptions): BoardReader {
       return snapshot();
     },
     upsert(issue: BoardIssue) {
-      // The write's own updatedAt is newer than the Linear copy an in-flight poll may hold.
-      written.set(issue.id, issue);
+      // The write's own Linear updatedAt is what a poll compares against.
+      pending.set(issue.id, { issue, recordedAt: now().getTime() });
       const at = issues.findIndex((item) => item.id === issue.id);
       if (at === -1) issues.push(issue);
       else issues[at] = issue;
     },
     cached() {
-      return readAt === Number.NEGATIVE_INFINITY && written.size === 0 ? undefined : snapshot();
+      return readAt === Number.NEGATIVE_INFINITY && pending.size === 0 ? undefined : snapshot();
     },
   };
 }
