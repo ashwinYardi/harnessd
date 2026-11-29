@@ -38,6 +38,11 @@ function refused(): TypeError {
   return Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
 }
 
+/** A fetch that rejects with any value, including ones that are not Errors. */
+function rejecting(value: unknown): typeof fetch {
+  return () => Promise.reject(value);
+}
+
 test("get returns the JSON body from the daemon named in daemon.json", async () => {
   const home = await homeWithDaemon();
   const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
@@ -168,7 +173,7 @@ test("a missing daemon.json answers undefined and sends no request", async () =>
   assert.equal(called, false);
 });
 
-test("a refused connection answers undefined: no daemon is running", async () => {
+test("a nested ECONNREFUSED cause answers undefined: no daemon is running", async () => {
   const home = await homeWithDaemon();
   const client = createDaemonClient(home, {
     fetch: async () => {
@@ -178,6 +183,29 @@ test("a refused connection answers undefined: no daemon is running", async () =>
   assert.equal(await client.get("/api/status"), undefined);
   assert.equal(await client.post("/api/pause", {}), undefined);
 });
+
+test("a top-level ECONNREFUSED code answers undefined: no daemon is running", async () => {
+  const home = await homeWithDaemon();
+  const client = createDaemonClient(home, { fetch: rejecting({ code: "ECONNREFUSED" }) });
+  assert.equal(await client.get("/api/status"), undefined);
+  assert.equal(await client.post("/api/pause", {}), undefined);
+});
+
+for (const value of [null, undefined, "boom", { nope: true }]) {
+  test(`a rejection with ${String(value)} becomes an unreachable DaemonError`, async () => {
+    const home = await homeWithDaemon();
+    const client = createDaemonClient(home, { fetch: rejecting(value) });
+    await assert.rejects(client.get("/api/status"), (error: unknown) => {
+      assert.ok(error instanceof DaemonError);
+      assert.equal(error.url, URL_BASE);
+      assert.equal(error.status, undefined);
+      assert.equal(error.code, "unreachable");
+      assert.equal(error.message, `${URL_BASE} did not answer: ${String(value)}`);
+      assert.equal(error.cause, value);
+      return true;
+    });
+  });
+}
 
 test("a timeout is an unreachable DaemonError", async () => {
   const home = await homeWithDaemon();

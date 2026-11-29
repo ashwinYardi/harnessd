@@ -41,11 +41,16 @@ function runs(n: number): string {
  */
 function whyText(error: DaemonError): string {
   if (error.status === undefined) {
-    const message = (error.cause as { message?: unknown } | undefined)?.message;
-    const reason = typeof message === "string" ? message : error.message;
-    return `${error.url} did not answer: ${reason}`;
+    return `${error.url} did not answer: ${reasonOf(error.cause)}`;
   }
   return `${error.url} answered ${error.status}`;
+}
+
+/** The reason any rejection carries; a test double may throw a string or null. */
+function reasonOf(cause: unknown): string {
+  if (cause instanceof Error) return cause.message;
+  const message = (cause as { message?: unknown } | null | undefined)?.message;
+  return typeof message === "string" ? message : String(cause);
 }
 
 export async function runPause(args: readonly string[], io: PauseIO): Promise<number> {

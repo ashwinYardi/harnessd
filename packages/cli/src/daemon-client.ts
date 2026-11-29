@@ -71,13 +71,29 @@ function parseBody(text: string): unknown {
   return JSON.parse(text);
 }
 
+/** The reason a rejection carries, for logs: any value can be thrown, not only an Error. */
+function reasonOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * True when the rejection names a refused connection: undici puts the code in `cause`,
+ * a test double or another caller may put it on the rejection itself.
+ */
+function isRefused(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const direct = (error as { code?: unknown }).code;
+  const cause = (error as { cause?: unknown }).cause;
+  const nested =
+    typeof cause === "object" && cause !== null ? (cause as { code?: unknown }).code : undefined;
+  return direct === "ECONNREFUSED" || nested === "ECONNREFUSED";
+}
+
 function didNotAnswer(url: string, cause: unknown): DaemonError {
-  const message = (cause as { message?: unknown } | null | undefined)?.message;
-  const reason = typeof message === "string" ? message : String(cause);
   return new DaemonError({
     url,
     code: "unreachable",
-    message: `${url} did not answer: ${reason}`,
+    message: `${url} did not answer: ${reasonOf(cause)}`,
     cause,
   });
 }
@@ -121,9 +137,8 @@ export function createDaemonClient(
     try {
       res = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
     } catch (cause) {
-      const code = (cause as { cause?: { code?: string } }).cause?.code;
       // A refused connection is a daemon that stopped without cleaning up: none is running.
-      if (code === "ECONNREFUSED") return undefined;
+      if (isRefused(cause)) return undefined;
       throw didNotAnswer(info.url, cause);
     }
     if (!res.ok) throw await responseError(info.url, res);
