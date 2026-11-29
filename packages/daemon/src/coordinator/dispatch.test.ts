@@ -374,9 +374,9 @@ test("the part prompt asks for a Scope line for each edit outside the Files list
   );
 });
 
-// --- builder evidence (D-065) ------------------------------------------------
+// --- builder evidence (D-066) ------------------------------------------------
 
-test("the part prompt asks for a numbered Evidence section, one entry per Done-when item (D-065)", () => {
+test("the part prompt asks for a numbered Evidence section, one entry per Done-when item (D-066)", () => {
   const prompt = buildPartPrompt({ agent, issue: briefIssue, branch: "met-41-serve-avatars" });
   for (const text of [
     "Your last message becomes the PR body. End it with an `## Evidence` section",
@@ -391,7 +391,7 @@ test("the part prompt asks for a numbered Evidence section, one entry per Done-w
   assert.ok(!old.includes("## Evidence"), "a body with no Done-when items asks for none");
 });
 
-test("an evidence send-back lists the unproven items, cold and resumed (D-065)", () => {
+test("an evidence send-back lists the unproven items, cold and resumed (D-066)", () => {
   const review = {
     source: "evidence" as const,
     prUrl: "https://github.test/o/r/pull/7",
@@ -426,7 +426,7 @@ test("an evidence send-back lists the unproven items, cold and resumed (D-065)",
   assert.ok(!resume.includes("## QA send-back"));
 });
 
-test("a resumed QA or review send-back also asks for the whole Evidence section (D-065)", () => {
+test("a resumed QA or review send-back also asks for the whole Evidence section (D-066)", () => {
   for (const review of [
     { failing: ["Avatars show: no test"] },
     { source: "review" as const, failing: ["R1 (src/api.ts:12) Fix it."] },

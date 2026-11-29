@@ -33,7 +33,7 @@ import type { LoopState, QaFeedback } from "./state.ts";
 const runGit = promisify(execFile);
 
 /** One finding of a review verdict. */
-/** The only reasons a first or delta review may block on (D-066). */
+/** The only reasons a first or delta review may block on (D-067). */
 export const REVIEW_BLOCK_REASONS = ["correctness", "security", "scope", "done_when"] as const;
 export type ReviewBlockReason = (typeof REVIEW_BLOCK_REASONS)[number];
 
@@ -55,7 +55,7 @@ export interface ReviewFinding {
   item?: string;
   /** The new evidence that a carried saved finding is still not fixed (D-061). */
   evidence?: string;
-  /** Why a blocking finding blocks; a review blocking finding without one is a nit (D-066). */
+  /** Why a blocking finding blocks; a review blocking finding without one is a nit (D-067). */
   why?: ReviewBlockReason;
 }
 
@@ -203,7 +203,7 @@ function nonEmpty(value: unknown): value is string {
  * An approve with a blocking finding, or changes_requested with no blocking finding, is a
  * schema error. Invalid JSON after the backslash repair stays `not_json` (D-052).
  *
- * Then the one-pass rules (D-066): a blocking finding with no allowed `why`, or one outside
+ * Then the one-pass rules (D-067): a blocking finding with no allowed `why`, or one outside
  * `deltaFiles` on a delta review, is kept as a nit with one log line. A changes_requested
  * verdict with no blocking finding left approves.
  */
@@ -469,13 +469,13 @@ export interface ReviewPromptInput {
   earlierFindings?: readonly ReviewFinding[];
   /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
   memory?: AgentMemory;
-  /** The PR head's CI checks, when `gh pr view` answered (D-066). */
+  /** The PR head's CI checks, when `gh pr view` answered (D-067). */
   ci?: PullRequestCheck[];
-  /** The builder's Evidence section from the last ship (D-065, D-066). */
+  /** The builder's Evidence section from the last ship (D-066, D-067). */
   evidence?: string;
 }
 
-/** The CI and the builder's Evidence, the reviewer's proof of each Done-when item (D-066). */
+/** The CI and the builder's Evidence, the reviewer's proof of each Done-when item (D-067). */
 function proofSections(ci: PullRequestCheck[] | undefined, evidence: string | undefined): string[] {
   const text = evidence?.trim() ?? "";
   return [
@@ -484,7 +484,7 @@ function proofSections(ci: PullRequestCheck[] | undefined, evidence: string | un
   ];
 }
 
-/** What a review may block on; everything else is a nit (D-066). */
+/** What a review may block on; everything else is a nit (D-067). */
 const BLOCK_RULES = [
   "- Block only on correctness, security, scope, or a Done-when item that the change misses or the Evidence does not prove.",
   "- Set `why` on each blocking finding: `correctness`, `security`, `scope` or `done_when`. harnessd keeps a blocking finding with no allowed `why` as a nit.",
@@ -637,9 +637,9 @@ export interface ReReviewPromptInput {
   findings?: readonly ReviewFinding[];
   /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
   memory?: AgentMemory;
-  /** The PR head's CI checks (D-066). */
+  /** The PR head's CI checks (D-067). */
   ci?: PullRequestCheck[];
-  /** The builder's Evidence section from the last ship (D-065, D-066). */
+  /** The builder's Evidence section from the last ship (D-066, D-067). */
   evidence?: string;
 }
 
@@ -835,12 +835,12 @@ export interface ReviewRunInput {
   since?: { sha: string; findings: readonly ReviewFinding[] };
   /** True when this run checks only the saved findings and the delta (MET-234, D-061). */
   reReview?: boolean;
-  /** The builder's Evidence section from the last ship (D-065, D-066). */
+  /** The builder's Evidence section from the last ship (D-066, D-067). */
   evidence?: string;
 }
 
 export interface ReviewRunDeps {
-  /** `prStatus` gives the reviewer the CI result; without it the prompt says so (D-066). */
+  /** `prStatus` gives the reviewer the CI result; without it the prompt says so (D-067). */
   github: Pick<GitHub, "prDiff" | "findPrByHead"> & Partial<Pick<GitHub, "prStatus">>;
   worktrees: Pick<TaskWorktrees, "checkout" | "remove">;
   adapter: HarnessAdapter;
@@ -933,7 +933,7 @@ export async function runReview(
       log(`${part.key}: no review delta, full review`);
     }
     let deltaFiles: ReadonlySet<string> = new Set();
-    /** The delta's files on a delta review, so a blocking finding stays in the delta (D-066). */
+    /** The delta's files on a delta review, so a blocking finding stays in the delta (D-067). */
     let deltaReviewFiles: ReadonlySet<string> | undefined;
     if (since !== undefined && delta !== undefined) {
       const readFiles = deps.deltaFiles ?? gitDeltaFiles;

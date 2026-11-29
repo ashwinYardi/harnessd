@@ -828,7 +828,7 @@ export interface QaPromptInput {
   memory?: AgentMemory;
   /** The running app, when the repo declares one (MET-177, D-051). */
   app?: { kind: QaKind; url?: string; command?: string };
-  /** The builder's Evidence section from the last ship (D-065, D-066). */
+  /** The builder's Evidence section from the last ship (D-066, D-067). */
   evidence?: string;
 }
 
@@ -838,7 +838,7 @@ export function cutDiff(diff: string): { text: string; omitted: number } {
   return { text: diff.slice(0, MAX_PROMPT_DIFF), omitted: diff.length - MAX_PROMPT_DIFF };
 }
 
-/** The CI checks as one line each, for the QA and review prompts (D-066). */
+/** The CI checks as one line each, for the QA and review prompts (D-067). */
 export function describeCi(checks: PullRequestCheck[] | undefined): string {
   if (checks === undefined) return "(could not read the checks; run `gh pr checks`)";
   if (checks.length === 0) return "(no checks yet)";
@@ -1380,7 +1380,7 @@ export interface QaRunInput {
   round: number;
   /** `limits.qa_max_failures`. */
   maxRounds: number;
-  /** The builder's Evidence section per part id, from the last ship (D-065, D-066). */
+  /** The builder's Evidence section per part id, from the last ship (D-066, D-067). */
   evidence?: Readonly<Record<string, string>>;
 }
 

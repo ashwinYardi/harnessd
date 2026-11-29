@@ -94,7 +94,7 @@ export const PACK: readonly PackSkill[] = [
 export const PACK_TEMPLATES = "templates";
 
 /**
- * harnessd's first version of a repo's `verify-app` skill (D-065). `harnessd init` writes it
+ * harnessd's first version of a repo's `verify-app` skill (D-066). `harnessd init` writes it
  * into a workspace repo that has none. A builder uses it to prove each Done-when item.
  */
 export const VERIFY_APP_SKILL = `---

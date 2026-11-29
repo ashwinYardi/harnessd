@@ -38,7 +38,7 @@ Steps:
    It runs them only with `--yes` or after an interactive yes. With no terminal and no `--yes`, it installs nothing and says so. Login stays with each CLI: run `claude` and `codex` once yourself.
 2. **Config.** It writes `~/.harnessd/config.toml` (`$HARNESSD_HOME/config.toml` when set), a commented template, only if the file is absent. An existing file is never touched ("kept existing"). It also creates `~/.harnessd/logs/`.
 3. **Skills.** It installs the default skill pack into `~/.harnessd/skills/` and appends a `[skills.<name>]` pin for each new skill to config.toml. It keeps existing skills and pins. See docs/CONFIG.md "Skills".
-4. **verify-app.** In the workspace repo, it writes a first `verify-app` skill to `.harnessd/skills/verify-app/SKILL.md`, with the sections Launch, Doctor, Drive, Evidence and Cleanup (D-065). A repo that has a `verify-app` folder in `.harnessd/skills/` or `.claude/skills/` keeps it, and a folder that is not a git repo is skipped. Edit the file for your app.
+4. **verify-app.** In the workspace repo, it writes a first `verify-app` skill to `.harnessd/skills/verify-app/SKILL.md`, with the sections Launch, Doctor, Drive, Evidence and Cleanup (D-066). A repo that has a `verify-app` folder in `.harnessd/skills/` or `.claude/skills/` keeps it, and a folder that is not a git repo is skipped. Edit the file for your app.
 5. **Service (macOS only).** It writes `~/Library/LaunchAgents/dev.harnessd.daemon.plist`, then runs `launchctl bootstrap gui/$UID <plist>`.
    - If the plist is unchanged and already loaded, nothing happens.
    - If the plist changed and the service is loaded, it runs `launchctl bootout gui/$UID/dev.harnessd.daemon` first.

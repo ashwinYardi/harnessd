@@ -1,6 +1,6 @@
-# D-066 The reviewer blocks only on real defects, and a delta review blocks only in the delta
+# D-067 The reviewer blocks only on real defects, and a delta review blocks only in the delta
 
-Status: accepted 2026-11-29. Fast loop step F2, part B. Amends D-060 (the review prompt and verdict) and D-044 (the QA prompt reads the builder's Evidence). Builds on D-065. D-061 (the re-review), D-062 (the coordinator route) and D-054 to D-056 (QA cases and the re-QA) do not change.
+Status: accepted 2026-11-29. Fast loop step F2, part B. Amends D-060 (the review prompt and verdict) and D-044 (the QA prompt reads the builder's Evidence). Builds on D-066. D-061 (the re-review), D-062 (the coordinator route) and D-054 to D-056 (QA cases and the re-QA) do not change.
 
 The reviewer and QA stay (owner decision). Each takes one pass. A full review that blocks on style or structure costs one more builder run and one more review for no defect. A delta review that blocks on a file the delta did not touch reopens code that an earlier pass already accepted.
 
@@ -9,7 +9,7 @@ The reviewer and QA stay (owner decision). Each takes one pass. A full review th
 The first review and the delta review get two more sections next to the part brief:
 
 - `## CI`: the PR head's checks from `gh pr view`, one line each, or a line that says harnessd could not read them;
-- `## Builder evidence`: the Evidence section the ship step kept in `shipped[part].evidence` (D-065), or `(the PR body has no Evidence section)`.
+- `## Builder evidence`: the Evidence section the ship step kept in `shipped[part].evidence` (D-066), or `(the PR body has no Evidence section)`.
 
 The re-review prompt gets the same two sections. Its rules stay as D-061 sets them.
 

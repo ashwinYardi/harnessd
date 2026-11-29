@@ -450,7 +450,7 @@ async function installSkills({ io, sys }: Step): Promise<boolean> {
 }
 
 /**
- * Writes the first version of the workspace repo's `verify-app` skill (D-065) into
+ * Writes the first version of the workspace repo's `verify-app` skill (D-066) into
  * `<repo>/.harnessd/skills/verify-app/`. A repo that has the skill there or in
  * `.claude/skills/` keeps it; a folder with no git is skipped.
  */

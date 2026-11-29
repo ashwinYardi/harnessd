@@ -2700,9 +2700,9 @@ test("without a [qa] table no app starts, and the review says it did not run liv
   assert.doesNotMatch(prompt, /qa-browser|390x844|Call the api with curl/);
 });
 
-// --- one-pass QA (D-066) -----------------------------------------------------
+// --- one-pass QA (D-067) -----------------------------------------------------
 
-test("QA checks each Done-when item against the builder's Evidence in its clean worktree (D-066)", async () => {
+test("QA checks each Done-when item against the builder's Evidence in its clean worktree (D-067)", async () => {
   const h = harness({ replies: [verdict([true, true])] });
   const result = await runQa(
     { ...h.input, evidence: { [backend.id]: "1. Avatars show: `pnpm test -- avatars` → ok" } },

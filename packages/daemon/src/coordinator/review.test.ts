@@ -1649,7 +1649,7 @@ test("a re-review and a delta review list unlisted files from the whole PR diff 
   );
 });
 
-// --- one-pass review (D-066) -------------------------------------------------
+// --- one-pass review (D-067) -------------------------------------------------
 
 function replyAdapter(reply: unknown, prompts: string[]): HarnessAdapter {
   return {
@@ -1683,7 +1683,7 @@ const reviewWorktrees = {
   },
 };
 
-test("the review prompt gives the CI result, the builder's Evidence and the block rules (D-066)", () => {
+test("the review prompt gives the CI result, the builder's Evidence and the block rules (D-067)", () => {
   const prompt = buildReviewPrompt({
     agent,
     part,
@@ -1708,7 +1708,7 @@ test("the review prompt gives the CI result, the builder's Evidence and the bloc
   assert.ok(bare.includes("## CI\n(could not read the checks"));
 });
 
-test("a blocking finding with no allowed why becomes a nit, and a verdict with none left approves (D-066)", () => {
+test("a blocking finding with no allowed why becomes a nit, and a verdict with none left approves (D-067)", () => {
   const logs: string[] = [];
   const finding = { file: "src/a.ts", line: 3, kind: "code", text: "Rename it." };
   const parsed = parseReviewVerdict(
@@ -1751,7 +1751,7 @@ test("a blocking finding with no allowed why becomes a nit, and a verdict with n
   }
 });
 
-test("runReview reads CI, passes the Evidence, and a delta review keeps blocking findings in the delta only (D-066)", async () => {
+test("runReview reads CI, passes the Evidence, and a delta review keeps blocking findings in the delta only (D-067)", async () => {
   const prompts: string[] = [];
   const logs: string[] = [];
   const blocking = (file: string) => ({
@@ -1824,7 +1824,7 @@ test("runReview reads CI, passes the Evidence, and a delta review keeps blocking
   );
 });
 
-test("a re-review prompt also carries the CI and the builder's Evidence (D-066)", () => {
+test("a re-review prompt also carries the CI and the builder's Evidence (D-067)", () => {
   const prompt = buildReReviewPrompt({
     agent,
     part,

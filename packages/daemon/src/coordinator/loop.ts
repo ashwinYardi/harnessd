@@ -615,7 +615,7 @@ function trackLinearErrors(target: LoopLinear, onError: () => void): LoopLinear 
   }) as LoopLinear;
 }
 
-/** The builder's Evidence section per shipped part, for the QA prompt (D-065, D-066). */
+/** The builder's Evidence section per shipped part, for the QA prompt (D-066, D-067). */
 function shippedEvidence(s: LoopState): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [id, part] of Object.entries(s.shipped ?? {})) {
@@ -653,7 +653,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runTitles = new Map<string, string>();
   /** The part's Files list per run, for the scope check at ship time (MET-289). */
   const runFiles = new Map<string, string[]>();
-  /** Each part run's Done-when items, for the ship step's evidence check (D-065). */
+  /** Each part run's Done-when items, for the ship step's evidence check (D-066). */
   const runDoneWhen = new Map<string, string[]>();
   /** The parent issue id per sub-issue id, for the token sum (D-040). */
   const runParents = new Map<string, string>();
@@ -1746,7 +1746,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // The daemon ships an ok part run: commit, push and open or update the PR (MET-109).
       // It runs before the worktree is removed and before the move to In Review.
       let outcome: RunResult = result;
-      /** Set when the PR body misses Done-when evidence and the builder gets one fix (D-065). */
+      /** Set when the PR body misses Done-when evidence and the builder gets one fix (D-066). */
       let evidenceBack: QaFeedback | undefined;
       if (result.status === "ok" && entry.role !== "qa" && entry.worktree !== "") {
         const env = runEnvs.get(entry.issueId);
@@ -1773,7 +1773,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           const missing = shipped.evidence?.missing ?? [];
           const doneWhen = runDoneWhen.get(entry.issueId) ?? [];
           if (missing.length > 0 && s.qaFeedback[id]?.source !== "evidence") {
-            // One fix before review (D-065). No shipped record: the part is not In Review.
+            // One fix before review (D-066). No shipped record: the part is not In Review.
             evidenceBack = {
               source: "evidence",
               prUrl: shipped.prUrl,
@@ -1842,7 +1842,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         await requeueEntry();
         log(`${entry.issueKey}: resume failed (${why}), cold next`);
       } else if (outcome.status === "ok" && evidenceBack !== undefined) {
-        // The builder's run worked, so no attempt counts; its next run is a send-back (D-065).
+        // The builder's run worked, so no attempt counts; its next run is a send-back (D-066).
         delete s.attempts[id];
         clearSwitch(id);
         s.qaFeedback[id] = evidenceBack;
@@ -1850,7 +1850,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         await safely(`comment on ${entry.issueKey}`, () =>
           linear.comment(
             id,
-            `**harnessd**: the PR has no evidence for ${items.length} Done-when item(s), so it goes back for one fix before review (D-065):\n${items.map((item) => `- ${item}`).join("\n")}`,
+            `**harnessd**: the PR has no evidence for ${items.length} Done-when item(s), so it goes back for one fix before review (D-066):\n${items.map((item) => `- ${item}`).join("\n")}`,
           ),
         );
         await requeueEntry();

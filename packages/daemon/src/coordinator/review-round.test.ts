@@ -106,7 +106,7 @@ test("a shipped part in In Review gets one review before QA, at its PR head (MET
   await t.loop.idle();
 });
 
-test("the review prompt carries the shipped Evidence and the PR's CI (D-066)", async () => {
+test("the review prompt carries the shipped Evidence and the PR's CI (D-067)", async () => {
   const fx = reviewFixture();
   const shipped = fx.state.shipped?.[fx.part.id];
   assert.ok(shipped);

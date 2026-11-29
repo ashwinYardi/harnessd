@@ -471,17 +471,17 @@ test("a send-back posts the scope note only when the flagged files changed since
   assert.equal(changed.comments.length, 1, "a changed set is noted again");
 });
 
-// --- builder evidence (D-065) ------------------------------------------------
+// --- builder evidence (D-066) ------------------------------------------------
 
 const ITEMS = ["The queue caps at one", "It has tests"];
 
-test("missingEvidence names every Done-when item when the report has no Evidence section (D-065)", () => {
+test("missingEvidence names every Done-when item when the report has no Evidence section (D-066)", () => {
   assert.equal(evidenceSection("Capped it."), undefined);
   assert.deepEqual(missingEvidence("Capped it.", ITEMS), ITEMS);
   assert.deepEqual(missingEvidence(undefined, ITEMS), ITEMS);
 });
 
-test("missingEvidence names only the items with no numbered entry (D-065)", () => {
+test("missingEvidence names only the items with no numbered entry (D-066)", () => {
   const text = [
     "Capped it.",
     "",
@@ -499,7 +499,7 @@ test("missingEvidence names only the items with no numbered entry (D-065)", () =
   );
 });
 
-test("missingEvidence passes a full Evidence section, in bullets or a bold header (D-065)", () => {
+test("missingEvidence passes a full Evidence section, in bullets or a bold header (D-066)", () => {
   const heading = "## Evidence\n1. caps: `pnpm test` → ok\n2. tests: screenshot qa/run/home.png";
   assert.deepEqual(missingEvidence(heading, ITEMS), []);
   const bold =
@@ -508,7 +508,7 @@ test("missingEvidence passes a full Evidence section, in bullets or a bold heade
   assert.deepEqual(missingEvidence("no section", []), [], "no items, nothing to prove");
 });
 
-test("shipPart reports the missing evidence and still opens the PR (D-065)", async () => {
+test("shipPart reports the missing evidence and still opens the PR (D-066)", async () => {
   const r = await repo();
   const { github, created } = fakeGithub();
   await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
@@ -532,7 +532,7 @@ test("shipPart reports the missing evidence and still opens the PR (D-065)", asy
   assert.equal(created.length, 1, "the PR opens: the loop decides the send-back");
 });
 
-test("a send-back to an open PR posts its Evidence section as a PR comment (D-065)", async () => {
+test("a send-back to an open PR posts its Evidence section as a PR comment (D-066)", async () => {
   const r = await repo();
   const { github, comments } = fakeGithub({
     number: 7,
@@ -563,7 +563,7 @@ test("a send-back to an open PR posts its Evidence section as a PR comment (D-06
   ]);
 });
 
-test("shipPart with no Done-when items reports no evidence check (D-065)", async () => {
+test("shipPart with no Done-when items reports no evidence check (D-066)", async () => {
   const r = await repo();
   const { github } = fakeGithub();
   await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
