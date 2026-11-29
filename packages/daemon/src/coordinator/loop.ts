@@ -1262,26 +1262,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const current = issue.state.toLowerCase();
       const fix = s.qaFeedback[id];
       if (fix?.evidence !== undefined) {
-        // An evidence fix is due (D-066): Ready is right, and a Linear move is undone once.
+        // An evidence fix is due (D-066): Ready is right. Any other move, by a human or by
+        // Linear's GitHub automation, is never fought: the fix is dropped and the part goes on
+        // to review, where the reviewer judges each unproven item (D-069).
         if (current === "ready") continue;
         if (current === "in review" || current === "in progress") {
-          if (fix.reasserted !== true) {
-            const moved = await safely(`move ${record.key} to Ready`, () =>
-              linear.moveTo(id, "Ready"),
-            );
-            if (moved) {
-              fix.reasserted = true;
-              changed = true;
-              log(
-                `${record.key}: Linear moved it to ${issue.state} before its evidence fix; back to Ready`,
-              );
-            }
-            continue;
-          }
-          // A second move is a choice: drop the fix, and the reviewer judges the gap.
           delete s.qaFeedback[id];
           changed = true;
-          log(`${record.key}: moved to ${issue.state} again before its evidence fix; on to review`);
+          log(`${record.key}: moved to ${issue.state} before its evidence fix; on to review`);
         }
       }
       if (current === "in review") continue;
@@ -1845,12 +1833,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           const doneWhen = runDoneWhen.get(entry.issueId) ?? [];
           const current = s.qaFeedback[id];
           if (missing.length > 0 && current?.evidence === undefined) {
-            // One fix before review (D-066). It joins a pending send-back, never replaces it.
+            // One fix before review (D-066). The run that just ended already shipped any QA or
+            // review cases it was sent back with, so only the missing evidence is new work (D-069).
             const lines = missing.map((item) => `${doneWhen.indexOf(item) + 1}. ${item}`);
-            evidenceBack =
-              current === undefined || current.source === "evidence"
-                ? { source: "evidence", prUrl: shipped.prUrl, failing: lines, evidence: lines }
-                : { ...current, evidence: lines };
+            evidenceBack = {
+              source: "evidence",
+              prUrl: shipped.prUrl,
+              failing: lines,
+              evidence: lines,
+            };
           } else if (missing.length > 0) {
             log(
               `${entry.issueKey}: evidence still misses ${missing.length} Done-when item(s) after one fix, on to review`,

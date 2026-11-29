@@ -56,6 +56,19 @@ export interface PullRequestStatus {
   files: PullRequestFile[];
   /** How many files the PR changes; `files` may list fewer on a very large PR. */
   changedFiles: number;
+  /** GitHub's merge state: BEHIND, CLEAN, DIRTY, BLOCKED, … Unset when gh did not say. */
+  mergeState?: string;
+  /** Check names whose earlier run failed and whose latest run passed: flaky (D-069). */
+  flaky?: string[];
+}
+
+/** One open review thread on a PR: not resolved and not outdated (D-069). */
+export interface ReviewThread {
+  id: string;
+  path: string;
+  line?: number;
+  /** The first comment's text. */
+  body: string;
 }
 
 export interface MergeInput {
@@ -99,6 +112,12 @@ export interface GitHub {
   addLabel(number: number, label: string): Promise<void>;
   /** Posts one plain PR comment, such as the scope check note on a send-back (MET-289). */
   commentPr(number: number, body: string): Promise<void>;
+  /** Merges the base into a PR branch that is only behind it (`gh pr update-branch`, D-069). */
+  updateBranch?(number: number): Promise<void>;
+  /** Reruns the failed jobs of one Actions run (`gh run rerun --failed`, D-069). */
+  rerunFailed?(runId: string): Promise<void>;
+  /** The PR's review threads that are neither resolved nor outdated (D-069). */
+  openReviewThreads?(number: number): Promise<ReviewThread[]>;
 }
 
 export class GitHubError extends Error {
@@ -175,7 +194,7 @@ export function parsePullRequestFiles(text: string): PullRequestFile[] {
 }
 
 export const PR_STATUS_FIELDS =
-  "number,url,state,headRefOid,mergeable,statusCheckRollup,files,changedFiles";
+  "number,url,state,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,files,changedFiles";
 
 /** Check-run conclusions that count as passing; any other conclusion fails. */
 const PASSING_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
@@ -248,12 +267,18 @@ export function parsePullRequestStatus(text: string): PullRequestStatus {
     throw new GitHubError(`gh ${what}: statusCheckRollup: expected an array`);
   // A re-run leaves the earlier run in the rollup too: the latest one per name decides.
   const latest = new Map<string, PullRequestCheck & { key: string; at: string }>();
+  const failedOnce = new Set<string>();
   for (const raw of rollup) {
     if (!isRecord(raw)) continue;
     const check = parseCheck(raw);
+    if (check.state === "fail") failedOnce.add(check.key);
     const seen = latest.get(check.key);
     if (seen === undefined || check.at >= seen.at) latest.set(check.key, check);
   }
+  // A check whose latest run passed after an earlier one failed was rerun green: flaky (D-069).
+  const flaky = [...latest.values()]
+    .filter((c) => c.state === "pass" && failedOnce.has(c.key))
+    .map((c) => c.name);
   const checks = [...latest.values()].map(({ key: _key, at: _at, ...check }) => check);
   const files = parsePullRequestFiles(JSON.stringify({ files: value.files ?? [] }));
   const changed = value.changedFiles;
@@ -266,8 +291,41 @@ export function parsePullRequestStatus(text: string): PullRequestStatus {
     checks,
     files,
     changedFiles: typeof changed === "number" ? changed : files.length,
+    ...(typeof value.mergeStateStatus === "string" && value.mergeStateStatus !== ""
+      ? { mergeState: value.mergeStateStatus }
+      : {}),
+    ...(flaky.length > 0 ? { flaky } : {}),
   };
 }
+
+/** Parses the review threads of `gh api graphql` (D-069): only open, current ones. */
+export function parseReviewThreads(text: string): ReviewThread[] {
+  const value = parseJson(text, "api graphql");
+  const nodes = (value as { data?: { node?: { reviewThreads?: { nodes?: unknown } } } })?.data?.node
+    ?.reviewThreads?.nodes;
+  if (!Array.isArray(nodes)) {
+    throw new GitHubError("gh api graphql: reviewThreads.nodes: expected an array");
+  }
+  const out: ReviewThread[] = [];
+  for (const raw of nodes) {
+    if (!isRecord(raw) || raw.isResolved === true || raw.isOutdated === true) continue;
+    const id = str(raw, "id");
+    if (id === "") continue;
+    const first = (raw.comments as { nodes?: unknown[] } | undefined)?.nodes?.[0];
+    const body = isRecord(first) ? str(first, "body") : "";
+    const thread: ReviewThread = {
+      id,
+      path: str(raw, "path") || "(no file)",
+      body: body || "(no text)",
+    };
+    if (typeof raw.line === "number") thread.line = raw.line;
+    out.push(thread);
+  }
+  return out;
+}
+
+const REVIEW_THREADS_QUERY =
+  "query($id: ID!) { node(id: $id) { ... on PullRequest { reviewThreads(first: 100) { nodes { id isResolved isOutdated path line comments(first: 1) { nodes { body } } } } } } }";
 
 /** True when the title names the key as a whole word: "MET-4" is not in "MET-41: x". */
 export function titleHasKey(title: string, issueKey: string): boolean {
@@ -433,6 +491,30 @@ export function createGhCli(options: GhCliOptions): GitHub {
         "--match-head-commit",
         input.matchHeadCommit,
       ]);
+    },
+
+    async updateBranch(number) {
+      await gh(["pr", "update-branch", String(number)]);
+    },
+
+    async rerunFailed(runId) {
+      await gh(["run", "rerun", runId, "--failed"]);
+    },
+
+    async openReviewThreads(number) {
+      const { stdout } = await gh(["pr", "view", String(number), "--json", "id"]);
+      const view = parseJson(stdout, "pr view");
+      const id = isRecord(view) ? str(view, "id") : "";
+      if (id === "") throw new GitHubError("gh pr view: id: expected a string");
+      const result = await gh([
+        "api",
+        "graphql",
+        "-f",
+        `query=${REVIEW_THREADS_QUERY}`,
+        "-f",
+        `id=${id}`,
+      ]);
+      return parseReviewThreads(result.stdout);
     },
 
     async commentPr(number, body) {

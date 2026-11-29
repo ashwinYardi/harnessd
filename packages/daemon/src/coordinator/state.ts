@@ -344,6 +344,14 @@ export interface TriageRerun {
   count: number;
 }
 
+/** The CI rerun harnessd tried for a PR (D-069), recorded even when GitHub refused it. */
+export interface CiRerun {
+  head: string;
+  checks: string[];
+  /** Every Actions run id tried for this PR: each run gets one rerun at most. */
+  runIds?: string[];
+}
+
 /** Not-judged QA rounds of a part at one head, and why (D-052). */
 export interface NotJudgedCount {
   head: string;
@@ -353,6 +361,16 @@ export interface NotJudgedCount {
 
 /** What triage keeps across ticks (D-068). Every key is optional, for old files. */
 export interface TriageState {
+  /** Check names that failed and then passed on a rerun, with when it was seen (D-069). */
+  flakyChecks?: Record<string, string>;
+  /** The CI rerun of each approved PR, by PR url (D-069). */
+  ciReruns?: Record<string, CiRerun>;
+  /** Review thread ids each PR already sent back, by PR url (D-069). */
+  threads?: Record<string, string[]>;
+  /** The head at which GitHub refused `gh pr update-branch`, by PR url (D-069). */
+  branchUpdates?: Record<string, string>;
+  /** Babysit fixes sent to each part, by part id, across heads; at most 3 (D-069). */
+  babysitFixes?: Record<string, number>;
   flaky?: Record<string, FlakyRerun>;
   /** The cases of a part that already reran as setup, at one head (D-068). */
   setup?: Record<string, FlakyRerun>;
@@ -1234,6 +1252,42 @@ function triageState(value: unknown): TriageState | undefined {
     backoff[id] = { until: b.until, ms: b.ms };
   }
   if (Object.keys(backoff).length > 0) out.backoff = backoff;
+  const flakyChecks: Record<string, string> = {};
+  for (const [name, at] of Object.entries((raw.flakyChecks as Record<string, unknown>) ?? {})) {
+    if (name !== "" && isoString(at)) flakyChecks[name] = at;
+  }
+  if (Object.keys(flakyChecks).length > 0) out.flakyChecks = flakyChecks;
+  const ciReruns: Record<string, CiRerun> = {};
+  for (const [url, entry] of Object.entries((raw.ciReruns as Record<string, unknown>) ?? {})) {
+    const r = entry as Partial<CiRerun> | null;
+    if (typeof r !== "object" || r === null || typeof r.head !== "string" || r.head === "")
+      continue;
+    if (!Array.isArray(r.checks) || !r.checks.every((c) => typeof c === "string")) continue;
+    const runIds = Array.isArray(r.runIds)
+      ? r.runIds.filter((id): id is string => typeof id === "string" && id !== "")
+      : [];
+    ciReruns[url] = {
+      head: r.head,
+      checks: [...r.checks],
+      ...(runIds.length > 0 ? { runIds } : {}),
+    };
+  }
+  if (Object.keys(ciReruns).length > 0) out.ciReruns = ciReruns;
+  const threads: Record<string, string[]> = {};
+  for (const [url, ids] of Object.entries((raw.threads as Record<string, unknown>) ?? {})) {
+    if (Array.isArray(ids) && ids.every((id) => typeof id === "string")) threads[url] = [...ids];
+  }
+  if (Object.keys(threads).length > 0) out.threads = threads;
+  const branchUpdates: Record<string, string> = {};
+  for (const [url, head] of Object.entries((raw.branchUpdates as Record<string, unknown>) ?? {})) {
+    if (typeof head === "string" && head !== "") branchUpdates[url] = head;
+  }
+  if (Object.keys(branchUpdates).length > 0) out.branchUpdates = branchUpdates;
+  const babysitFixes: Record<string, number> = {};
+  for (const [id, count] of Object.entries((raw.babysitFixes as Record<string, unknown>) ?? {})) {
+    if (typeof count === "number" && Number.isInteger(count) && count > 0) babysitFixes[id] = count;
+  }
+  if (Object.keys(babysitFixes).length > 0) out.babysitFixes = babysitFixes;
   const pausedSignatures: Record<string, string> = {};
   for (const [sig, at] of Object.entries((raw.pausedSignatures as Record<string, unknown>) ?? {})) {
     if (sig !== "" && isoString(at)) pausedSignatures[sig] = at;

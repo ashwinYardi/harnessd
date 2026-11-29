@@ -60,6 +60,7 @@ if (cmd === "repo" && sub === "view") {
       state: "OPEN",
       headRefOid: `sha${argv[2]}`,
       mergeable: "MERGEABLE",
+      mergeStateStatus: "BEHIND",
       changedFiles: 2,
       files: [
         { path: "src/a.ts", additions: 10, deletions: 2 },
@@ -121,6 +122,47 @@ if (cmd === "repo" && sub === "view") {
   process.stdout.write(`https://github.test/o/r/pull/${argv[2]}\n`);
 } else if (cmd === "label" && sub === "create") {
   process.stdout.write("");
+} else if (cmd === "pr" && sub === "update-branch") {
+  process.stdout.write(`Updated pull request #${argv[2]}\n`);
+} else if (cmd === "run" && sub === "rerun") {
+  process.stdout.write("");
+} else if (cmd === "pr" && sub === "view" && argv.at(-1) === "id") {
+  process.stdout.write(JSON.stringify({ id: `PR_node${argv[2]}` }));
+} else if (cmd === "api" && sub === "graphql") {
+  process.stdout.write(
+    JSON.stringify({
+      data: {
+        node: {
+          reviewThreads: {
+            nodes: [
+              {
+                id: "t1",
+                isResolved: false,
+                isOutdated: false,
+                path: "src/a.ts",
+                line: 3,
+                comments: { nodes: [{ body: "Handle the empty list." }] },
+              },
+              {
+                id: "t2",
+                isResolved: true,
+                isOutdated: false,
+                path: "src/a.ts",
+                comments: { nodes: [] },
+              },
+              {
+                id: "t3",
+                isResolved: false,
+                isOutdated: true,
+                path: "src/b.ts",
+                comments: { nodes: [] },
+              },
+            ],
+          },
+        },
+      },
+    }),
+  );
 } else if (cmd === "pr" && sub === "view") {
   process.stdout.write(
     JSON.stringify({

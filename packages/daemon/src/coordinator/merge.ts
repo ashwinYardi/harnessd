@@ -12,8 +12,14 @@
 //   <approved sha>`, part to Done.
 // Once every part is merged, the QA sub-issue and the parent move to Done.
 import type { Issue, LinkedIssue, MergeConfig } from "@harnessd/shared";
-import type { GitHub, PullRequestCheck, PullRequestStatus } from "../github/client.ts";
+import type {
+  GitHub,
+  PullRequestCheck,
+  PullRequestStatus,
+  ReviewThread,
+} from "../github/client.ts";
 import type { LinearClient } from "../linear/client.ts";
+import { BABYSIT_MAX_FIXES, BEHIND_LINE, babysitStep, describeCheck } from "./babysit.ts";
 import type { Notice, NoticeIssue, NoticePr, Notifier } from "./notifier.ts";
 import type { PrReview } from "./qa.ts";
 import { isCanceledState, isWorkPart } from "./split.ts";
@@ -97,10 +103,6 @@ export function ciVerdict(checks: PullRequestCheck[]): CiVerdict {
   return { state, failing, pending };
 }
 
-function describeCheck(c: PullRequestCheck): string {
-  return `CI: \`${c.name}\` ${c.detail.toLowerCase()}${c.url ? ` (${c.url})` : ""}`;
-}
-
 // --- recording an approval ----------------------------------------------------------
 
 /** The merge record of an approved QA round: each approved PR pinned to the head QA saw. */
@@ -138,7 +140,10 @@ export function pendingMerge(
 export type MergeLinear = Pick<LinearClient, "comment" | "moveTo" | "listChildren">;
 
 export interface MergeDeps {
-  github: Pick<GitHub, "prStatus" | "mergePr" | "addLabel">;
+  github: Pick<
+    GitHub,
+    "prStatus" | "mergePr" | "addLabel" | "updateBranch" | "rerunFailed" | "openReviewThreads"
+  >;
   linear: MergeLinear;
   notifier: Notifier;
   config: MergeConfig;
@@ -176,6 +181,7 @@ type GateState = Pick<
   | "sessions"
   | "reviewedHeads"
   | "reviewerHeads"
+  | "triage"
 >;
 
 /** Drops a part's saved cases, so its next QA after the gate runs a full round (D-056). */
@@ -190,6 +196,8 @@ function clearSavedCases(state: GateState, partId: string): void {
 interface GateFailure {
   pr: MergePr;
   failing: string[];
+  /** Which babysit fix this is at the PR head, 1 to BABYSIT_MAX_FIXES (D-069). */
+  fix: number;
 }
 
 /** The issue a merge notice links: the parent the owner follows. */
@@ -301,6 +309,8 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     by: "harnessd" | "a human",
   ): Promise<void> {
     pr.mergedAt = now().toISOString();
+    // A merged part needs no more babysitting.
+    if (state.triage?.babysitFixes !== undefined) delete state.triage.babysitFixes[pr.partId];
     await deps.save();
     if (by === "harnessd") report.merged.push(pr.partKey);
     if (!report.landed.some((p) => p.id === entry.parentId)) {
@@ -343,58 +353,70 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     }
   }
 
-  /** Failed CI or a conflict: the part goes back once, then the human is asked (D-014). */
+  /**
+   * A part that already had BABYSIT_MAX_FIXES babysit fixes still cannot merge: the honest stop.
+   * QA and the parent move to Needs input with one comment and one notice, and the approval is
+   * dropped. The counts reset, so a human move starts again (D-069).
+   */
+  async function babysitCapped(
+    entry: PendingMerge,
+    capped: ReadonlyArray<{ pr: MergePr; count: number; failing: string[] }>,
+  ): Promise<void> {
+    drop(entry);
+    for (const { pr } of capped) {
+      if (state.triage?.babysitFixes !== undefined) delete state.triage.babysitFixes[pr.partId];
+    }
+    await deps.save();
+    const keys = capped.map(({ pr }) => pr.partKey).join(", ");
+    const count = Math.max(...capped.map((c) => c.count));
+    const reason = `babysit fixed ${keys} ${times(count)}`;
+    const lines = capped.flatMap(({ pr, failing }) => [
+      `- ${pr.partKey} [PR #${pr.number}](${pr.url}):`,
+      ...failing.map((f) => `  - ${f}`),
+    ]);
+    await safely(`comment on ${entry.parentKey}`, () =>
+      deps.linear.comment(
+        entry.parentId,
+        `**harnessd merge**: ${reason} and it still cannot merge (D-069). ${entry.qaKey} and ${entry.parentKey} are in Needs input, and nothing is sent back again.\n\n${lines.join("\n")}\n`,
+      ),
+    );
+    await safely(`move ${entry.qaKey} to Needs input`, () =>
+      deps.linear.moveTo(entry.qaId, "Needs input"),
+    );
+    await safely(`move ${entry.parentKey} to Needs input`, () =>
+      deps.linear.moveTo(entry.parentId, "Needs input"),
+    );
+    await safely("send the notice", () =>
+      deps.notifier.notify({
+        kind: "needs_input",
+        issue: parentIssue(entry),
+        prs: capped.map(({ pr }) => noticePr(pr)),
+        reason,
+      }),
+    );
+    log(`${entry.parentKey}: ${reason}, Needs input`);
+  }
+
+  /**
+   * A babysit fix (conflict, review thread or CI): the part goes back to its builder. It counts
+   * no D-014 gate failure and never moves the parent to Needs input; the cap per head bounds it
+   * (D-069).
+   */
   async function sendBack(entry: PendingMerge, failures: GateFailure[]): Promise<void> {
-    const count = (state.gateFailures[entry.parentId] ?? 0) + 1;
     const lines = failures.flatMap(({ pr, failing }) => [
       `- ${pr.partKey} [PR #${pr.number}](${pr.url}):`,
       ...failing.map((f) => `  - ${f}`),
     ]);
     drop(entry);
-    if (count >= deps.maxFailures) {
-      delete state.gateFailures[entry.parentId];
-      for (const { pr } of failures) {
-        delete state.qaFeedback[pr.partId];
-        clearSavedCases(state, pr.partId);
-        if (state.sessions !== undefined) delete state.sessions[pr.partId];
-      }
-      await deps.save();
-      const body = [
-        `**harnessd merge**: the merge gate failed ${times(count)} for ${entry.parentKey}, so this needs a human (D-014). ` +
-          `${entry.qaKey} and ${entry.parentKey} are in Needs input, and nothing is sent back again.`,
-        "",
-        ...lines,
-      ].join("\n");
-      await safely(`comment on ${entry.parentKey}`, () =>
-        deps.linear.comment(entry.parentId, `${body}\n`),
-      );
-      await safely(`move ${entry.qaKey} to Needs input`, () =>
-        deps.linear.moveTo(entry.qaId, "Needs input"),
-      );
-      await safely(`move ${entry.parentKey} to Needs input`, () =>
-        deps.linear.moveTo(entry.parentId, "Needs input"),
-      );
-      await safely("send the notice", () =>
-        deps.notifier.notify({
-          kind: "needs_input",
-          issue: parentIssue(entry),
-          prs: failures.map(({ pr }) => noticePr(pr)),
-          reason: `merge gate failed ${times(count)}`,
-        }),
-      );
-      log(`${entry.parentKey}: merge gate failed ${times(count)}, Needs input`);
-      return;
-    }
-    state.gateFailures[entry.parentId] = count;
     for (const { pr, failing } of failures) {
       state.qaFeedback[pr.partId] = { prUrl: pr.url, failing };
       clearSavedCases(state, pr.partId);
       report.sentBack.push(pr.partKey);
     }
     await deps.save();
-    for (const { pr, failing } of failures) {
+    for (const { pr, failing, fix } of failures) {
       const body = [
-        `**harnessd merge**: [PR #${pr.number}](${pr.url}) cannot merge (round ${count} of ${deps.maxFailures}, D-014). ` +
+        `**harnessd merge**: [PR #${pr.number}](${pr.url}) cannot merge (babysit fix ${fix} of ${BABYSIT_MAX_FIXES}, D-069). ` +
           "Back to Ready so its agent fixes the PR; QA then checks it again.",
         "",
         ...failing.map((f) => `- ${f}`),
@@ -406,7 +428,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     await safely(`comment on ${entry.qaKey}`, () =>
       deps.linear.comment(
         entry.qaId,
-        `**harnessd merge**: round ${count} of ${deps.maxFailures} did not pass the merge gate. ` +
+        "**harnessd merge**: the merge gate sent a babysit fix; no gate failure counts (D-069). " +
           `${entry.qaKey} runs again once every part is back in review.\n\n${lines.join("\n")}\n`,
       ),
     );
@@ -454,6 +476,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
   /** One recorded approval. Returns false when a pause stopped it. */
   async function advance(entry: PendingMerge): Promise<boolean> {
     const failures: GateFailure[] = [];
+    const capped: Array<{ pr: MergePr; count: number; failing: string[] }> = [];
     for (const pr of entry.prs) {
       if (pr.mergedAt !== undefined || pr.closedAt !== undefined) continue;
       if (await paused()) return false;
@@ -502,17 +525,103 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         );
         continue;
       }
-      const ci = ciVerdict(status.checks);
-      const failing = ci.failing.map(describeCheck);
-      if (status.mergeable === "CONFLICTING") {
-        failing.push(
-          "The PR conflicts with its base branch: merge or rebase the base into the branch and push.",
-        );
+      // Babysit (D-069): conflicts, then open review threads, then CI. A check rerun green
+      // before is known-flaky, and a failure of only such checks gets one rerun.
+      if (status.flaky !== undefined) {
+        state.triage ??= {};
+        for (const name of status.flaky) {
+          state.triage.flakyChecks = { ...state.triage.flakyChecks, [name]: now().toISOString() };
+        }
       }
-      if (failing.length > 0) {
-        failures.push({ pr, failing });
+      let threads: ReviewThread[] = [];
+      if (status.mergeable !== "CONFLICTING" && deps.github.openReviewThreads !== undefined) {
+        try {
+          threads = await deps.github.openReviewThreads(pr.number);
+        } catch (error) {
+          log(
+            `${pr.partKey}: could not read the review threads of PR #${pr.number}: ${message(error)}`,
+          );
+        }
+      }
+      const rerun = state.triage?.ciReruns?.[pr.url];
+      let step = babysitStep({
+        status,
+        threads,
+        sentThreads: state.triage?.threads?.[pr.url] ?? [],
+        flakyChecks: state.triage?.flakyChecks ?? {},
+        ...(rerun === undefined ? {} : { rerun }),
+        canUpdateBranch: deps.github.updateBranch !== undefined,
+        ...(state.triage?.branchUpdates?.[pr.url] === undefined
+          ? {}
+          : { updateRefusedAt: state.triage.branchUpdates[pr.url] }),
+        canRerun: deps.github.rerunFailed !== undefined,
+      });
+      if (step.kind === "update_branch") {
+        const update = deps.github.updateBranch;
+        if (
+          update !== undefined &&
+          (await safely(`update PR #${pr.number}`, () => update(pr.number)))
+        ) {
+          log(`${pr.partKey}: PR #${pr.number} is behind its base, branch updated`);
+          continue;
+        }
+        // GitHub refused: record it for this head, so the update is never retried every tick,
+        // and the builder merges the base itself. The fix counts toward the cap (D-069).
+        state.triage ??= {};
+        state.triage.branchUpdates = {
+          ...state.triage.branchUpdates,
+          [pr.url]: status.headRefOid,
+        };
+        log(`${pr.partKey}: PR #${pr.number} branch update refused, sent to the builder`);
+        step = { kind: "fix", why: "behind", failing: [BEHIND_LINE] };
+      }
+      if (step.kind === "rerun") {
+        // One rerun per Actions run. The attempt is recorded even when GitHub refuses it, so a
+        // refused rerun never retries every tick; it falls through to a fix (D-069).
+        const rerunFailed = deps.github.rerunFailed;
+        let ok = rerunFailed !== undefined;
+        for (const runId of step.runIds) {
+          if (rerunFailed === undefined) break;
+          ok = (await safely(`rerun run ${runId}`, () => rerunFailed(runId))) && ok;
+        }
+        state.triage ??= {};
+        state.triage.ciReruns = {
+          ...state.triage.ciReruns,
+          [pr.url]: {
+            head: status.headRefOid,
+            checks: step.checks,
+            runIds: [...new Set([...(rerun?.runIds ?? []), ...step.runIds])],
+          },
+        };
+        await deps.save();
+        if (ok) {
+          log(`${pr.partKey}: PR #${pr.number} flaky CI (${step.checks.join(", ")}), one rerun`);
+          continue;
+        }
+        log(`${pr.partKey}: PR #${pr.number} CI rerun refused, sent to the builder`);
+        step = {
+          kind: "fix",
+          why: "ci",
+          failing: status.checks.filter((c) => c.state === "fail").map(describeCheck),
+        };
+      }
+      if (step.kind === "fix") {
+        // At most BABYSIT_MAX_FIXES per part, across heads; then the parent goes to Needs input.
+        state.triage ??= {};
+        const count = state.triage.babysitFixes?.[pr.partId] ?? 0;
+        if (count >= BABYSIT_MAX_FIXES) {
+          capped.push({ pr, count, failing: step.failing });
+          continue;
+        }
+        state.triage.babysitFixes = { ...state.triage.babysitFixes, [pr.partId]: count + 1 };
+        if (step.threads !== undefined) {
+          const sent = state.triage.threads?.[pr.url] ?? [];
+          state.triage.threads = { ...state.triage.threads, [pr.url]: [...sent, ...step.threads] };
+        }
+        failures.push({ pr, failing: step.failing, fix: count + 1 });
         continue;
       }
+      const ci = ciVerdict(status.checks);
       if (ci.state === "pending" || status.mergeable !== "MERGEABLE") {
         const why =
           ci.state !== "pending"
@@ -540,6 +649,10 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         continue;
       }
       await merged(entry, pr, "harnessd");
+    }
+    if (capped.length > 0) {
+      await babysitCapped(entry, capped);
+      return true;
     }
     if (failures.length > 0) {
       await sendBack(entry, failures);
