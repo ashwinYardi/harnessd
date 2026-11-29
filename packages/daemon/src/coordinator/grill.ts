@@ -10,6 +10,7 @@ import {
   type HarnessAdapter,
   type Issue,
   isEscalationTrigger,
+  isRecord,
   type Precedent,
   type ResolvedAgentConfig,
   type RunResult,
@@ -101,10 +102,6 @@ function trailingObject(text: string): string | undefined {
 
 type Obj = Record<string, unknown>;
 
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function checkKeys(
   value: Obj,
   keys: readonly string[],
@@ -130,7 +127,7 @@ export function parseGrillReply(text: string): ParsedGrillReply {
   } catch (error) {
     return { ok: false, error: `not JSON: ${(error as Error).message}` };
   }
-  if (!isObj(value)) return { ok: false, error: "expected a JSON object" };
+  if (!isRecord(value)) return { ok: false, error: "expected a JSON object" };
   for (const key of Object.keys(value)) {
     if (!REPLY_KEYS.includes(key)) return { ok: false, error: `unknown key "${key}"` };
   }
@@ -139,7 +136,7 @@ export function parseGrillReply(text: string): ParsedGrillReply {
 
   const calls: Call[] = [];
   for (const [i, raw] of value.calls.entries()) {
-    if (!isObj(raw)) return { ok: false, error: `calls[${i}]: expected an object` };
+    if (!isRecord(raw)) return { ok: false, error: `calls[${i}]: expected an object` };
     const problem = checkKeys(raw, ["question", "answer", "basis"], `calls[${i}]`);
     if (problem) return { ok: false, error: problem };
     calls.push({
@@ -152,7 +149,7 @@ export function parseGrillReply(text: string): ParsedGrillReply {
   let escalation: ProposedEscalation | null = null;
   const raw = value.escalation;
   if (raw !== null) {
-    if (!isObj(raw)) return { ok: false, error: "escalation: expected null or an object" };
+    if (!isRecord(raw)) return { ok: false, error: "escalation: expected null or an object" };
     const problem = checkKeys(raw, ["trigger", "question", "why"], "escalation");
     if (problem) return { ok: false, error: problem };
     escalation = {
@@ -167,7 +164,7 @@ export function parseGrillReply(text: string): ParsedGrillReply {
     if (!Array.isArray(value.terms)) return { ok: false, error: "terms: expected an array" };
     const terms: GlossaryTerm[] = [];
     for (const [i, t] of value.terms.entries()) {
-      if (!isObj(t)) return { ok: false, error: `terms[${i}]: expected an object` };
+      if (!isRecord(t)) return { ok: false, error: `terms[${i}]: expected an object` };
       const problem = checkKeys(t, ["term", "definition"], `terms[${i}]`, ["avoid"]);
       if (problem) return { ok: false, error: problem };
       const avoid = t.avoid ?? [];
@@ -189,7 +186,7 @@ export function parseGrillReply(text: string): ParsedGrillReply {
     }
     const precedents: Precedent[] = [];
     for (const [i, p] of value.precedents.entries()) {
-      if (!isObj(p)) return { ok: false, error: `precedents[${i}]: expected an object` };
+      if (!isRecord(p)) return { ok: false, error: `precedents[${i}]: expected an object` };
       const problem = checkKeys(p, ["title", "decision", "why"], `precedents[${i}]`);
       if (problem) return { ok: false, error: problem };
       precedents.push({

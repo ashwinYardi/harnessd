@@ -21,6 +21,7 @@ import {
   type HarnessAdapter,
   type Issue,
   isLiveQa,
+  isRecord,
   type LinkedIssue,
   type QaConfig,
   type QaKind,
@@ -529,12 +530,6 @@ export const QA_VERDICT_SHAPE = `{
   "cases": [{ "id": "C1", "item": "string", "repro": "string", "expected": "string", "actual": "string" }]
 }`;
 
-type Obj = Record<string, unknown>;
-
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 const ITEM_KEYS = ["text", "pass", "evidence"];
 const CASE_KEYS = ["id", "item", "repro", "expected", "actual"];
 
@@ -554,7 +549,7 @@ export function parseQaVerdict(text: string, expectedItems: number): ParsedQaVer
     return { ok: false, error: `not JSON: ${parsed.error.message}`, kind: "not_json" };
   }
   const value = parsed.value;
-  if (!isObj(value)) return { ok: false, error: "expected a JSON object" };
+  if (!isRecord(value)) return { ok: false, error: "expected a JSON object" };
   for (const key of Object.keys(value)) {
     if (key !== "items" && key !== "testsPassed" && key !== "cases") {
       return { ok: false, error: `unknown key "${key}"` };
@@ -573,7 +568,7 @@ export function parseQaVerdict(text: string, expectedItems: number): ParsedQaVer
   const items: QaVerdictItem[] = [];
   for (const [i, raw] of value.items.entries()) {
     const path = `items[${i}]`;
-    if (!isObj(raw)) return { ok: false, error: `${path}: expected an object` };
+    if (!isRecord(raw)) return { ok: false, error: `${path}: expected an object` };
     for (const key of Object.keys(raw)) {
       if (!ITEM_KEYS.includes(key)) return { ok: false, error: `${path}: unknown key "${key}"` };
     }
@@ -596,7 +591,7 @@ export function parseQaVerdict(text: string, expectedItems: number): ParsedQaVer
   const cases: QaCase[] = [];
   for (const [i, raw] of value.cases.entries()) {
     const path = `cases[${i}]`;
-    if (!isObj(raw)) return { ok: false, error: `${path}: expected an object` };
+    if (!isRecord(raw)) return { ok: false, error: `${path}: expected an object` };
     for (const key of Object.keys(raw)) {
       if (!CASE_KEYS.includes(key)) return { ok: false, error: `${path}: unknown key "${key}"` };
     }
@@ -673,14 +668,14 @@ export function parseReQaVerdict(
     return { ok: false, error: `not JSON: ${parsed.error.message}`, kind: "not_json" };
   }
   const value = parsed.value;
-  if (!isObj(value)) return { ok: false, error: "expected a JSON object" };
+  if (!isRecord(value)) return { ok: false, error: "expected a JSON object" };
   for (const key of Object.keys(value)) {
     if (key !== "cases" && key !== "verify") {
       return { ok: false, error: `unknown key "${key}"` };
     }
   }
   if (!Array.isArray(value.cases)) return { ok: false, error: "cases: expected an array" };
-  if (!isObj(value.verify)) return { ok: false, error: "verify: expected an object" };
+  if (!isRecord(value.verify)) return { ok: false, error: "verify: expected an object" };
   for (const key of Object.keys(value.verify)) {
     if (!RE_QA_VERIFY_KEYS.includes(key)) {
       return { ok: false, error: `verify: unknown key "${key}"` };
@@ -699,7 +694,7 @@ export function parseReQaVerdict(
   const found: ReQaCaseVerdict[] = [];
   for (const [i, raw] of value.cases.entries()) {
     const path = `cases[${i}]`;
-    if (!isObj(raw)) return { ok: false, error: `${path}: expected an object` };
+    if (!isRecord(raw)) return { ok: false, error: `${path}: expected an object` };
     for (const key of Object.keys(raw)) {
       if (!RE_QA_CASE_KEYS.includes(key)) {
         return { ok: false, error: `${path}: unknown key "${key}"` };

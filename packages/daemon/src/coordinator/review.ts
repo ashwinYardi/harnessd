@@ -10,6 +10,7 @@ import {
   emptyTokenUsage,
   type HarnessAdapter,
   type Issue,
+  isRecord,
   type LinkedIssue,
   type ResolvedAgentConfig,
   type Task,
@@ -179,12 +180,6 @@ function unquoteGitPath(value: string): string {
   return out.startsWith("b/") ? out.slice(2) : out;
 }
 
-type Obj = Record<string, unknown>;
-
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 const FINDING_KEYS = ["file", "line", "severity", "kind", "text"];
 
 function nonEmpty(value: unknown): value is string {
@@ -203,7 +198,7 @@ export function parseReviewVerdict(text: string): ParsedReviewVerdict {
     return { ok: false, error: `not JSON: ${parsed.error.message}`, kind: "not_json" };
   }
   const value = parsed.value;
-  if (!isObj(value)) return { ok: false, error: "expected a JSON object" };
+  if (!isRecord(value)) return { ok: false, error: "expected a JSON object" };
   for (const key of Object.keys(value)) {
     if (key !== "decision" && key !== "findings") {
       return { ok: false, error: `unknown key "${key}"` };
@@ -217,7 +212,7 @@ export function parseReviewVerdict(text: string): ParsedReviewVerdict {
   const findings: ReviewFinding[] = [];
   for (const [i, raw] of value.findings.entries()) {
     const path = `findings[${i}]`;
-    if (!isObj(raw)) return { ok: false, error: `${path}: expected an object` };
+    if (!isRecord(raw)) return { ok: false, error: `${path}: expected an object` };
     for (const key of Object.keys(raw)) {
       if (!FINDING_KEYS.includes(key)) return { ok: false, error: `${path}: unknown key "${key}"` };
     }
@@ -293,7 +288,7 @@ export function parseReReviewVerdict(
     return { ok: false, error: `not JSON: ${parsed.error.message}`, kind: "not_json" };
   }
   const value = parsed.value;
-  if (!isObj(value)) return { ok: false, error: "expected a JSON object" };
+  if (!isRecord(value)) return { ok: false, error: "expected a JSON object" };
   for (const key of Object.keys(value)) {
     if (key !== "decision" && key !== "saved" && key !== "findings") {
       return { ok: false, error: `unknown key "${key}"` };
@@ -310,7 +305,7 @@ export function parseReReviewVerdict(
   const results: ReReviewSavedResult[] = [];
   for (const [i, raw] of value.saved.entries()) {
     const path = `saved[${i}]`;
-    if (!isObj(raw)) return { ok: false, error: `${path}: expected an object` };
+    if (!isRecord(raw)) return { ok: false, error: `${path}: expected an object` };
     for (const key of Object.keys(raw)) {
       if (!RE_REVIEW_SAVED_KEYS.includes(key)) {
         return { ok: false, error: `${path}: unknown key "${key}"` };
@@ -338,7 +333,7 @@ export function parseReReviewVerdict(
   const newFindings: ReviewFinding[] = [];
   for (const [i, raw] of value.findings.entries()) {
     const path = `findings[${i}]`;
-    if (!isObj(raw)) return { ok: false, error: `${path}: expected an object` };
+    if (!isRecord(raw)) return { ok: false, error: `${path}: expected an object` };
     for (const key of Object.keys(raw)) {
       if (!RE_REVIEW_FINDING_KEYS.includes(key)) {
         return { ok: false, error: `${path}: unknown key "${key}"` };

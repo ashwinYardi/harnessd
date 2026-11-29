@@ -1,13 +1,14 @@
 // The split plan: which backend and frontend parts an issue needs (SPEC "The team", D-014).
 // See docs/LOOP.md.
-import type {
-  Call,
-  HarnessAdapter,
-  Issue,
-  ResolvedAgentConfig,
-  Size,
-  Task,
-  TokenUsage,
+import {
+  type Call,
+  type HarnessAdapter,
+  type Issue,
+  isRecord,
+  type ResolvedAgentConfig,
+  type Size,
+  type Task,
+  type TokenUsage,
 } from "@harnessd/shared";
 import { COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { coordinatorTask, extractJson, type RunReply, runForReply } from "./grill.ts";
@@ -247,12 +248,6 @@ export function knownDecisionIds(context: GrillContext): Set<string> {
   return ids;
 }
 
-type Obj = Record<string, unknown>;
-
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 const PART_KEYS = [
   "role",
   "title",
@@ -290,7 +285,7 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
   } catch (error) {
     return shapeError(`not JSON: ${(error as Error).message}`);
   }
-  if (!isObj(value)) return shapeError("expected a JSON object");
+  if (!isRecord(value)) return shapeError("expected a JSON object");
   for (const key of Object.keys(value)) {
     if (key !== "parts" && key !== "reason") return shapeError(`unknown key "${key}"`);
   }
@@ -309,7 +304,7 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
   const parts: PlanPart[] = [];
   for (const [i, raw] of value.parts.entries()) {
     const path = `parts[${i}]`;
-    if (!isObj(raw)) return shapeError(`${path}: expected an object`);
+    if (!isRecord(raw)) return shapeError(`${path}: expected an object`);
     for (const key of Object.keys(raw)) {
       if (!(PART_KEYS as readonly string[]).includes(key)) {
         return shapeError(`${path}: unknown key "${key}"`);
@@ -392,7 +387,7 @@ function parseVerify(raw: unknown, path: string): { value: PlanVerify[] } | { er
   const value: PlanVerify[] = [];
   for (const [i, entry] of raw.entries()) {
     const at = `${path}[${i}]`;
-    if (!isObj(entry)) return { error: `${at}: expected an object` };
+    if (!isRecord(entry)) return { error: `${at}: expected an object` };
     for (const key of Object.keys(entry)) {
       if (key !== "run" && key !== "expect") return { error: `${at}: unknown key "${key}"` };
     }
@@ -428,7 +423,7 @@ function parseDecisions(
   if (!Array.isArray(raw)) return { error: `${path}: expected an array` };
   for (const [i, entry] of raw.entries()) {
     const at = `${path}[${i}]`;
-    if (!isObj(entry)) return { error: `${at}: expected an object` };
+    if (!isRecord(entry)) return { error: `${at}: expected an object` };
     for (const key of Object.keys(entry)) {
       if (key !== "id" && key !== "line") return { error: `${at}: unknown key "${key}"` };
     }
