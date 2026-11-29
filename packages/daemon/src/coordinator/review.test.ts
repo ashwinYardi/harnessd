@@ -1755,7 +1755,7 @@ test("a blocking finding with no allowed why stays blocking and is logged once; 
   }
 });
 
-test("runReview reads CI, passes the Evidence, and a delta review logs a blocking finding outside the delta and keeps it blocking (D-067)", async () => {
+test("runReview reads CI, passes the Evidence, and a delta review keeps a blocking finding in any file the delta breaks (D-067)", async () => {
   const prompts: string[] = [];
   const logs: string[] = [];
   const blocking = (file: string) => ({
@@ -1822,10 +1822,14 @@ test("runReview reads CI, passes the Evidence, and a delta review logs a blockin
       ["src/old.ts", "blocking"],
     ],
   );
-  assert.ok(
-    logs.includes(`${part.key}: blocking finding src/old.ts:1 is outside the delta, kept blocking`),
-    logs.join("\n"),
-  );
+  assert.ok(!logs.some((line) => line.includes("outside the delta")), logs.join("\n"));
+  for (const text of [
+    "This is a delta review. Focus on the delta since the last reviewed head.",
+    "Block on any defect the delta causes, wherever it shows, for example a broken caller in a file the delta does not touch.",
+  ]) {
+    assert.ok(prompt.includes(text), text);
+  }
+  assert.ok(!prompt.includes("only in a file the delta changes"));
 });
 
 test("a re-review prompt also carries the CI and the builder's Evidence (D-067)", () => {

@@ -2,7 +2,7 @@
 
 Status: accepted 2026-11-29. Fast loop step F2, part B. Amends D-060 (the review prompt and verdict) and D-044 (the QA prompt reads the builder's Evidence). Builds on D-066. D-061 (the re-review), D-062 (the coordinator route) and D-054 to D-056 (QA cases and the re-QA) do not change.
 
-The reviewer and QA stay (owner decision). Each takes one pass. A full review that blocks on style or structure costs one more builder run and one more review for no defect. A delta review that blocks on a file the delta did not touch reopens code that an earlier pass already accepted.
+The reviewer and QA stay (owner decision). Each takes one pass. A full review that blocks on style or structure costs one more builder run and one more review for no defect. A review of a new head that reads the whole PR again reopens code that an earlier pass already accepted.
 
 ## The review prompt
 
@@ -21,16 +21,22 @@ A finding gains one optional key, `why`: `correctness`, `security`, `scope` or `
 
 - a finding the reviewer marks `nit` never blocks;
 - a blocking finding with no `why`, or a `why` outside the four, stays blocking. The loop logs it once: `<key>: blocking finding <file>:<line> has no allowed why, kept blocking`;
-- on a delta review, a blocking finding in a file the delta does not change stays blocking. The loop logs it once: `<key>: blocking finding <file>:<line> is outside the delta, kept blocking`;
 - the code never changes a severity, and never turns a `changes_requested` verdict into an approve. Only the reviewer passes a PR.
 
-The D-061 re-review rules do not change.
+## A review of a new head
+
+A new head gets one of two narrow reviews:
+
+- **After an approval** (for example a QA send-back), the run is a delta review (D-060). The prompt shows the delta since the last reviewed head. It tells the reviewer to focus on the delta and to block on any defect the delta causes, wherever it shows, for example a broken caller in a file the delta does not touch. The parser does not check the file of a blocking finding.
+- **After changes_requested**, the run is a re-review (D-061). It judges the saved findings and the delta, with the D-061 rules, which do not change.
 
 An approve with a blocking finding, and a `changes_requested` verdict with no blocking finding, stay schema errors (D-060). `reviewerHeads` and the pending records keep `why` with each finding. An old `loop.json` loads unchanged.
 
 ## QA
 
-The QA prompt gets the same `## Builder evidence` section. It tells QA to check each Done-when item once, against the builder's Evidence for it: QA runs the Evidence command again in its clean PR-head checkout, or repeats the step against the running product, and quotes what it saw. An item whose Evidence does not reproduce, or that has no Evidence and no test that proves it, fails and gets one case (D-054). QA does not probe past the items. The verdict contract does not change.
+The QA prompt gets the same `## Builder evidence` section. It tells QA to check each Done-when item once, against the builder's Evidence for it: QA runs the Evidence command again in its clean PR-head checkout, or repeats the step against the running product, and quotes what it saw. When the Evidence does not reproduce, QA judges the item from its test or its own check and says so; it fails the item only when the behaviour is wrong, with one case (D-054). An item with no matching Evidence is judged the same way: missing Evidence alone never fails an item.
+
+QA numbers the items from the same list the builder used: `partItems` reads the part's Done-when list with the builder's `briefDoneWhen`, so Evidence entry n is item n. When the part has no Done-when list and QA falls back to the parent's list, QA matches each Evidence entry to an item by its text, not by its number. QA does not probe past the items. The verdict contract does not change.
 
 A re-QA already checks only the saved cases, the Verify commands and the repo tests (D-055, D-056). This record does not change it.
 

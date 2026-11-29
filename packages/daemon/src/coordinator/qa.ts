@@ -40,13 +40,13 @@ import type {
 import type { LinearClient } from "../linear/client.ts";
 import { isNetworkError } from "../net-error.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
-import { agentPromptHeader } from "./dispatch.ts";
+import { agentPromptHeader, briefDoneWhen } from "./dispatch.ts";
 import { extractJson, runForReply } from "./grill.ts";
 import type { Notifier } from "./notifier.ts";
 import type { PartQa } from "./plan.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { type QaApp, type QaAppInput, type QaAppStart, startQaApp } from "./qa-app.ts";
-import { extractSection, readPartMarker, sectionChecklist, sectionList } from "./split.ts";
+import { extractSection, readPartMarker, sectionList } from "./split.ts";
 import type { LoopState, QaCase, ReviewedHead } from "./state.ts";
 
 // The review parser reuses the QA parse steps (MET-223, D-041, D-052).
@@ -737,7 +737,8 @@ export function parseReQaVerdict(
 
 /** The part's own "Done when" items; empty for a body from before MET-162. */
 export function partItems(part: LinkedIssue): string[] {
-  return sectionChecklist(extractSection(part.description, "Done when")).map(oneLine);
+  // The same list the builder numbered its Evidence by (D-066, D-067).
+  return briefDoneWhen(part.description);
 }
 
 /**
@@ -930,7 +931,11 @@ export function buildQaPrompt(input: QaPromptInput): string {
     [
       "## How to verify",
       "- Check each Done-when item once, against the builder's Evidence for it: run the Evidence command again in this clean worktree, or repeat its step against the running product, and quote what you saw.",
-      "- An item whose Evidence does not reproduce, or that has no Evidence and no test that proves it, fails and gets one case.",
+      "- When the Evidence does not reproduce, judge the item from its test or your own check and say so in its evidence. Fail it only when the behaviour is wrong, and give it one case.",
+      "- An item with no matching Evidence is judged from its test or your own check. Missing Evidence alone never fails an item.",
+      ownItems
+        ? "- This list is the part's, the one the builder numbered: Evidence entry n is item n."
+        : "- This list is the parent's, not the builder's: match each Evidence entry to an item by its text, not by its number.",
       "- Do not probe past the items: an edge case that no item names is not a failing item.",
       ...(app === undefined
         ? [

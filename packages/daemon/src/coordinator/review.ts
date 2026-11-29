@@ -203,13 +203,13 @@ function nonEmpty(value: unknown): value is string {
  * An approve with a blocking finding, or changes_requested with no blocking finding, is a
  * schema error. Invalid JSON after the backslash repair stays `not_json` (D-052).
  *
- * Then the one-pass checks (D-067): a blocking finding with no allowed `why`, or one outside
- * `deltaFiles` on a delta review, stays blocking and gets one log line. The parser never
- * changes a severity or the decision: only the reviewer passes a PR.
+ * Then the one-pass check (D-067): a blocking finding with no allowed `why` stays blocking
+ * and gets one log line. The parser never changes a severity or the decision: only the
+ * reviewer passes a PR.
  */
 export function parseReviewVerdict(
   text: string,
-  options: { log?: (line: string) => void; deltaFiles?: ReadonlySet<string> } = {},
+  options: { log?: (line: string) => void } = {},
 ): ParsedReviewVerdict {
   const parsed = parseStrictJson(text);
   if ("error" in parsed) {
@@ -277,8 +277,6 @@ export function parseReviewVerdict(
     const where = `${finding.file}:${finding.line}`;
     if (finding.why === undefined) {
       log(`blocking finding ${where} has no allowed why, kept blocking`);
-    } else if (options.deltaFiles !== undefined && !options.deltaFiles.has(finding.file)) {
-      log(`blocking finding ${where} is outside the delta, kept blocking`);
     }
   }
   const decision = value.decision;
@@ -603,7 +601,8 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       ...(delta === undefined
         ? []
         : [
-            "- This is a delta review: raise a blocking finding only in a file the delta changes. harnessd logs any other blocking finding.",
+            "- This is a delta review. Focus on the delta since the last reviewed head.",
+            "- Block on any defect the delta causes, wherever it shows, for example a broken caller in a file the delta does not touch.",
           ]),
       "- Approve only when there is no blocking finding.",
     ].join("\n"),
@@ -929,9 +928,7 @@ export async function runReview(
       log(`${part.key}: no review delta, full review`);
     }
     let deltaFiles: ReadonlySet<string> = new Set();
-    /** The delta's files on a delta review, to log a blocking finding outside it (D-067). */
-    let deltaReviewFiles: ReadonlySet<string> | undefined;
-    if (since !== undefined && delta !== undefined) {
+    if (reReview && since !== undefined && delta !== undefined) {
       const readFiles = deps.deltaFiles ?? gitDeltaFiles;
       let files: Set<string> | undefined;
       try {
@@ -939,10 +936,7 @@ export async function runReview(
       } catch {
         files = undefined;
       }
-      if (!reReview) {
-        // A delta review with no file list keeps its findings as given.
-        deltaReviewFiles = files;
-      } else if (files === undefined) {
+      if (files === undefined) {
         // The change names are authoritative. Without them, a hunk-only fallback could let an
         // unchanged file's finding stay blocking, so the run reads the full review instead.
         reReview = false;
@@ -1025,12 +1019,7 @@ export async function runReview(
       ? parseReReviewVerdict(reply.text, saved, part, deltaFiles, (line) =>
           log(`${part.key}: ${line}`),
         )
-      : parseReviewVerdict(reply.text, {
-          log: (line) => log(`${part.key}: ${line}`),
-          ...(delta === undefined || deltaReviewFiles === undefined
-            ? {}
-            : { deltaFiles: deltaReviewFiles }),
-        });
+      : parseReviewVerdict(reply.text, { log: (line) => log(`${part.key}: ${line}`) });
     if (!parsed.ok) {
       return {
         pr,
