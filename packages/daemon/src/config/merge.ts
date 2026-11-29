@@ -47,7 +47,9 @@ interface AgentDraft extends Omit<Agent, "role"> {
  * Merges layers in order (global, then workspace) over the defaults.
  * Scalars override, tables deep-merge, rules, skills and MCP servers merge by
  * name with the later layer winning (a server is replaced whole, not deep-merged),
- * and instruction text accumulates in layer order.
+ * and instruction text accumulates in layer order. A layer that changes an agent's
+ * harness without a model drops the model the roster or a lower layer set for the
+ * old harness (review R2): a model id belongs to one harness.
  */
 export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
   let settings: Settings = structuredClone(DEFAULT_SETTINGS);
@@ -65,7 +67,13 @@ export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
         drafts.set(name, draft);
       }
       if (entry.role !== undefined) draft.role = entry.role;
-      if (entry.harness !== undefined) draft.harness = entry.harness;
+      if (entry.harness !== undefined) {
+        // A model id belongs to one harness (review R2): when a layer changes the
+        // harness without a model, the model the built-in roster or a lower layer set
+        // for the old harness must not reach the new one. 'Harness default' wins.
+        if (entry.harness !== draft.harness && entry.model === undefined) delete draft.model;
+        draft.harness = entry.harness;
+      }
       if (entry.model !== undefined) draft.model = entry.model;
       if (entry.fallback_harness !== undefined) draft.fallback_harness = entry.fallback_harness;
       if (entry.fallback_model !== undefined) draft.fallback_model = entry.fallback_model;

@@ -525,6 +525,146 @@ test("a failed models read disables the model menu, shows the reason and keeps t
   }
 });
 
+test("a picker save reads the team fresh, so a teammate added after load stays in the POST body", async () => {
+  await renderTeam();
+  await settle();
+  try {
+    // Settings added a teammate while this view was open. The rows cached at load time
+    // are stale: posting them would delete scout, so the save reads the server's list.
+    READS["/api/team"] = {
+      agents: [...TEAM.agents, { name: "scout", role: "backend", harness: "claude-code" }],
+    };
+    const backendCard = card("backend") as HTMLElement;
+    const modelTrigger = trigger(backendCard, "Model of backend");
+    await act(async () => {
+      modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const item = openItems().find((el) => el.textContent?.includes("deepseek"));
+    await act(async () => {
+      item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      item?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
+    expect(posts.length).toBe(1);
+    const sent = posts[0]?.body as { agents: Array<{ name: string }> };
+    expect(sent.agents).toHaveLength(6);
+    expect(sent.agents.map((a) => a.name)).toContain("scout");
+  } finally {
+    READS["/api/team"] = TEAM;
+  }
+});
+
+test("a picker save sends another member's row as the server returned it, not as loaded", async () => {
+  await renderTeam();
+  await settle();
+  try {
+    // Settings changed qa's model while this view was open: the save must not overwrite
+    // that edit with the row this view loaded.
+    READS["/api/team"] = {
+      agents: TEAM.agents.map((a) => (a.name === "qa" ? { ...a, model: "gpt-5.1" } : a)),
+    };
+    const backendCard = card("backend") as HTMLElement;
+    const modelTrigger = trigger(backendCard, "Model of backend");
+    await act(async () => {
+      modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const item = openItems().find((el) => el.textContent?.includes("deepseek"));
+    await act(async () => {
+      item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      item?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
+    expect(posts.length).toBe(1);
+    const sent = posts[0]?.body as { agents: Array<{ name: string; model: string }> };
+    expect(sent.agents.find((a) => a.name === "qa")?.model).toBe("gpt-5.1");
+    expect(sent.agents.find((a) => a.name === "backend")?.model).toBe("deepseek/deepseek-chat");
+  } finally {
+    READS["/api/team"] = TEAM;
+  }
+});
+
+test("a member gone from the fresh roster aborts the save with an error and posts nothing", async () => {
+  await renderTeam();
+  await settle();
+  try {
+    READS["/api/team"] = { agents: TEAM.agents.filter((a) => a.name !== "backend") };
+    const backendCard = card("backend") as HTMLElement;
+    const modelTrigger = trigger(backendCard, "Model of backend");
+    await act(async () => {
+      modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const item = openItems().find((el) => el.textContent?.includes("deepseek"));
+    await act(async () => {
+      item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      item?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
+    expect(posts.length).toBe(0);
+    // The card shows the error, and the menus roll back to the loaded values.
+    expect(backendCard.textContent).toContain("no longer in the team");
+    expect(trigger(backendCard, "Model of backend")?.textContent).toContain(
+      "opencode-go/glm-5.3-flash",
+    );
+  } finally {
+    READS["/api/team"] = TEAM;
+  }
+});
+
+test("a live roster change while a picker is open keeps the focused card in place and the menu open", async () => {
+  await renderTeam();
+  await settle();
+  const backendCard = card("backend") as HTMLElement;
+  const modelTrigger = trigger(backendCard, "Model of backend");
+  // Focus enters the card, then the picker opens: an open menu counts as focus (MET-61).
+  await act(async () => {
+    modelTrigger?.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await act(async () => {
+    modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(openItems().length).toBeGreaterThan(0);
+
+  // An agents event inserts a teammate before the focused card...
+  const scout = { name: "scout", role: "backend", harness: "claude-code", runs: [] };
+  const withScout = {
+    ...AGENTS,
+    agents: [AGENTS.agents[0], scout, ...AGENTS.agents.slice(1)],
+  };
+  await push("agents", withScout);
+  // ...and the focused card keeps its visual place, the menu still open.
+  expect(cards().map((c) => c.getAttribute("data-agent-name"))).toEqual([
+    "coordinator",
+    "backend",
+    "scout",
+    "frontend",
+    "qa",
+    "docs",
+  ]);
+  expect(
+    document.querySelector('[data-slot="select-trigger"][aria-expanded="true"]'),
+  ).not.toBeNull();
+  expect(openItems().length).toBeGreaterThan(0);
+
+  // The teammate leaves again: the grid returns to its order, still pinned.
+  await push("agents", AGENTS);
+  expect(cards().map((c) => c.getAttribute("data-agent-name"))).toEqual([
+    "coordinator",
+    "backend",
+    "frontend",
+    "qa",
+    "docs",
+  ]);
+  expect(openItems().length).toBeGreaterThan(0);
+});
+
 test("the card opener opens the member's activity: issue, tokens, log lines; a menu click does not open it", async () => {
   await renderTeam();
   await settle();

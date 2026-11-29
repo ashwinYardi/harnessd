@@ -581,6 +581,53 @@ test("a team save while the loop runs refreshes the running loop's agent table (
   }
 });
 
+test("a harness switch with the model unset drops the built-in reviewer's model at the next dispatch (review R2)", async (t) => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  const daemon = await startDaemon({ routes: app.routes });
+  const post = (path: string, body: unknown) =>
+    fetch(`${daemon.url}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  try {
+    const started = await post("/api/start", {});
+    assert.equal(started.status, 200);
+    const loop = app.loop();
+    assert.ok(loop);
+    const refresh = t.mock.method(loop, "refreshAgents");
+
+    const before = (await (await fetch(`${daemon.url}/api/team`)).json()) as {
+      agents: Array<{ name: string; role: string; harness: string; model: string }>;
+    };
+    const reviewer = before.agents.find((a) => a.name === "reviewer");
+    assert.equal(reviewer?.harness, "codex");
+    assert.equal(reviewer?.model, "gpt-6.2-sol");
+
+    // The card save: the reviewer switches harness with 'Harness default', which saves
+    // an empty model. The old Codex model id must not pass to the new harness.
+    const rows = before.agents.map((row) =>
+      row.name === "reviewer"
+        ? { name: row.name, role: row.role, harness: "claude-code", model: "" }
+        : { name: row.name, role: row.role, harness: row.harness, model: row.model },
+    );
+    const saved = await post("/api/team", { agents: rows });
+    assert.equal(saved.status, 200);
+
+    assert.equal(refresh.mock.callCount(), 1);
+    const refreshed = refresh.mock.calls[0]?.arguments[0].reviewer;
+    assert.equal(refreshed?.harness, "claude-code");
+    assert.equal(refreshed?.model, undefined);
+    // The team list also shows the effective model: empty, not the inherited id.
+    const after = (await (await fetch(`${daemon.url}/api/team`)).json()) as typeof before;
+    assert.equal(after.agents.find((a) => a.name === "reviewer")?.model, "");
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
 /** Reads server-sent events until `until` holds. */
 async function readEvents(
   res: Response,

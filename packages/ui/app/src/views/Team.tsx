@@ -1,9 +1,10 @@
 // The team as teammates (MET-305, D-072): one live card per agent, in the agents snapshot's
 // order — coordinator, builders, reviewer, QA. Each card carries a generated avatar with the
 // live state on it, the member's harness (with its logo) and model as menus, and opens the
-// member's activity in the detail pane. Live changes apply in place; the card under the
-// pointer or focus keeps its place (MET-61). The harness and model menus save through
-// POST /api/team: the whole team, with only that member changed.
+// member's activity in the detail pane. Live changes apply in place; one pin group holds the
+// grid's visual order for the card under the pointer or focus (MET-61). The harness and model
+// menus save through POST /api/team: the server's current roster, with only that member
+// changed (review R1).
 import type {
   AgentView,
   HarnessCard,
@@ -396,15 +397,18 @@ export function Team({ api, holds, loop, pause }: ShellContext) {
   }, [wantedKey, cards, askModels]);
 
   // The card grid keeps the pin rule: the card under the pointer or focus keeps its place
-  // until both leave (MET-61). An open menu counts as focus, so a save never moves a card.
-  const groups = useMemo(
-    () => snapshot?.agents.map((agent) => ({ id: agent.name, rows: [agent] })),
-    [snapshot],
-  );
+  // until both leave (MET-61). One group over the whole grid (review R3): the cards pin
+  // against the grid's visual order, so a live roster change never moves the pinned card,
+  // even when a teammate is inserted before it. An open menu counts as focus, so a save
+  // never moves a card.
+  const groups = useMemo(() => snapshot && [{ id: "team", rows: snapshot.agents }], [snapshot]);
   const { shown, rowProps } = usePin<AgentView, { id: string; rows: AgentView[] }>(
     groups,
     (agent) => agent.name,
+    // Cards change height, so the cards above a pinned card keep their contents (lib/pin.ts).
+    { holdSizes: true },
   );
+  const grid = shown?.[0]?.rows;
 
   const detail = useDetailPane();
   const openAgent = (name: string) => {
@@ -440,57 +444,69 @@ export function Team({ api, holds, loop, pause }: ShellContext) {
     [drafts, rowOf],
   );
 
-  const saveCard = useCallback(
-    async (agent: AgentView, next: Draft) => {
-      if (team.status !== "ready" || saving.current) return;
-      saving.current = true;
-      setSavePending(true);
-      setLatestSaveName(agent.name);
-      setDrafts((d) => ({ ...d, [agent.name]: next }));
-      setSaves((s) => ({ ...s, [agent.name]: { kind: "saving" } }));
-      // The whole team goes out, with only this member's harness and model changed (MET-305).
-      const rows = (team.agents ?? []).map((row) =>
+  const saveCard = useCallback(async (agent: AgentView, next: Draft) => {
+    if (saving.current) return;
+    saving.current = true;
+    setSavePending(true);
+    setLatestSaveName(agent.name);
+    setDrafts((d) => ({ ...d, [agent.name]: next }));
+    setSaves((s) => ({ ...s, [agent.name]: { kind: "saving" } }));
+    try {
+      // The roster is read fresh at save time (review R1): the rows cached at load or
+      // at the last save can be stale, and posting them would drop a teammate another
+      // surface just added or overwrite their edit.
+      let fresh: TeamAgent[];
+      try {
+        fresh = (await readTeam()).agents ?? [];
+      } catch (e) {
+        throw new Error(`Could not read the team before saving. ${message(e)}`);
+      }
+      // An abort leaves the view as it was: only a save that goes out adopts the read.
+      if (!fresh.some((row) => row.name === agent.name)) {
+        throw new Error(`${agent.name} is no longer in the team. Reload the view first.`);
+      }
+      setTeam({ status: "ready", agents: fresh });
+      // The whole fresh team goes out, with only this member's harness and model
+      // changed (MET-305).
+      const rows = fresh.map((row) =>
         row.name === agent.name
           ? { name: row.name, role: row.role, harness: next.harness, model: next.model }
           : { name: row.name, role: row.role, harness: row.harness, model: row.model },
       );
-      try {
-        const res = await saveTeam(rows);
-        setTeam({ status: "ready", agents: res.agents ?? [] });
+      const res = await saveTeam(rows);
+      setTeam({ status: "ready", agents: res.agents ?? [] });
 
+      setSaves((s) => ({
+        ...s,
+        [agent.name]: { kind: "saved", ...(res.syncError ? { syncError: res.syncError } : {}) },
+      }));
+      // The saved rows remain usable if the follow-up read fails.
+      await readTeam().then(
+        (fresh) => setTeam({ status: "ready", agents: fresh.agents }),
+        () => {},
+      );
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 400) {
+        // Roll the menus back to what the route had, and show the field error inline.
+        const field = Object.entries(e.fields).find(
+          ([key]) => key.endsWith(".harness") || key.endsWith(".model"),
+        );
         setSaves((s) => ({
           ...s,
-          [agent.name]: { kind: "saved", ...(res.syncError ? { syncError: res.syncError } : {}) },
+          [agent.name]: { kind: "error", text: field?.[1] ?? e.message },
         }));
-        // The saved rows remain usable if the follow-up read fails.
-        await readTeam().then(
-          (fresh) => setTeam({ status: "ready", agents: fresh.agents }),
-          () => {},
-        );
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 400) {
-          // Roll the menus back to what the route had, and show the field error inline.
-          const field = Object.entries(e.fields).find(
-            ([key]) => key.endsWith(".harness") || key.endsWith(".model"),
-          );
-          setSaves((s) => ({
-            ...s,
-            [agent.name]: { kind: "error", text: field?.[1] ?? e.message },
-          }));
-        } else {
-          setSaves((s) => ({ ...s, [agent.name]: { kind: "error", text: message(e) } }));
-        }
-      } finally {
-        setDrafts((d) => {
-          const { [agent.name]: _drop, ...rest } = d;
-          return rest;
-        });
-        saving.current = false;
-        setSavePending(false);
+      } else {
+        setSaves((s) => ({ ...s, [agent.name]: { kind: "error", text: message(e) } }));
       }
-    },
-    [team],
-  );
+    } finally {
+      setDrafts((d) => {
+        const { [agent.name]: _drop, ...rest } = d;
+        return rest;
+      });
+      saving.current = false;
+      setSavePending(false);
+    }
+  }, []);
 
   const running = snapshot?.agents.reduce((n, a) => n + a.runs.length, 0) ?? 0;
   // The save feedback reads in the toolbar's stable height, so a save never reflows the grid.
@@ -573,8 +589,7 @@ export function Team({ api, holds, loop, pause }: ShellContext) {
       {snapshot && snapshot.agents.length > 0 && (
         <ScrollArea className="min-h-0 flex-1">
           <div className="grid grid-cols-1 gap-3 px-4 pb-4 sm:grid-cols-2 xl:grid-cols-3">
-            {shown?.map((group) => {
-              const agent = group.rows[0];
+            {grid?.map((agent) => {
               if (agent === undefined) return null;
               const save = saves[agent.name];
               const pin = rowProps(agent.name);

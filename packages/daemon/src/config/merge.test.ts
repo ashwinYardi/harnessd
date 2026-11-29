@@ -170,6 +170,9 @@ test("agent fields override per layer and instructions accumulate", () => {
       agents: {
         backend: {
           harness: "codex",
+          // The workspace sets its own model: a harness change without one would drop
+          // the global layer's model (review R2).
+          model: "opus",
           instructions: { source: "w", text: "ws backend" },
           label: "w",
           keyPrefix: "",
@@ -211,6 +214,66 @@ test("a layer overrides the reviewer's harness, model and fallbacks (MET-222)", 
     fallback_model: "gpt-5",
     instructions: [],
   });
+});
+
+test("a harness change with no model drops the inherited model (review R2)", () => {
+  // A model id belongs to one harness: when a layer sets an agent's harness without a
+  // model, the model the built-in roster or a lower layer set for the old harness must
+  // not reach the new harness. 'Harness default' wins over the inherited model.
+  const roster = mergeLayers([
+    layer("workspace", {
+      agents: { reviewer: { harness: "claude-code", label: "w", keyPrefix: "" } },
+    }),
+  ]);
+  assert.equal(roster.agents.reviewer?.harness, "claude-code");
+  assert.equal(roster.agents.reviewer?.model, undefined);
+
+  const stacked = mergeLayers([
+    layer("global", {
+      agents: {
+        backend: {
+          harness: "opencode",
+          model: "opencode-go/glm-5.3-flash",
+          label: "g",
+          keyPrefix: "",
+        },
+      },
+    }),
+    layer("workspace", {
+      agents: { backend: { harness: "codex", label: "w", keyPrefix: "" } },
+    }),
+  ]);
+  assert.equal(stacked.agents.backend?.harness, "codex");
+  assert.equal(stacked.agents.backend?.model, undefined);
+
+  // The same harness keeps the model it was set with.
+  const kept = mergeLayers([
+    layer("global", {
+      agents: {
+        backend: {
+          harness: "opencode",
+          model: "opencode-go/glm-5.3-flash",
+          label: "g",
+          keyPrefix: "",
+        },
+      },
+    }),
+    layer("workspace", {
+      agents: { backend: { harness: "opencode", label: "w", keyPrefix: "" } },
+    }),
+  ]);
+  assert.equal(kept.agents.backend?.model, "opencode-go/glm-5.3-flash");
+
+  // A harness change that sets its own model keeps that model.
+  const fresh = mergeLayers([
+    layer("global", {
+      agents: { backend: { harness: "claude-code", model: "opus", label: "g", keyPrefix: "" } },
+    }),
+    layer("workspace", {
+      agents: { backend: { harness: "codex", model: "gpt-5", label: "w", keyPrefix: "" } },
+    }),
+  ]);
+  assert.equal(fresh.agents.backend?.model, "gpt-5");
 });
 
 test("custom agents need a role", () => {
