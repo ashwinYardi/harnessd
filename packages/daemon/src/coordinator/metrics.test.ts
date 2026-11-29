@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import type { TicketMetrics } from "@harnessd/shared";
+import type { MetricsView, TicketMetrics } from "@harnessd/shared";
 import { BODY, cleanupRoots, fakeAdapter, nextRun, plan, setup } from "./loop-fakes.test-util.ts";
 import {
   createFileMetricsStore,
   createMetricsRecorder,
   formatTotalsLine,
+  METRICS_KEEP_DAYS,
+  METRICS_MAX_TICKETS,
   type MetricsState,
   type MetricsStore,
   metricsStatePath,
@@ -267,6 +269,7 @@ test("each event adds to its parent's row", async () => {
       stalls: 1,
       stops: { timed_out: 1, failed: 1 },
       tokens: { input: 11, cached: 5, output: 3 },
+      updatedAt: at(60).toISOString(),
       leadMinutes: 42,
       zeroTouch: false,
     },
@@ -411,4 +414,207 @@ test("a part that fails twice counts one Needs input stop on its parent", async 
   assert.equal(row?.needsInput, 1);
   assert.equal(row?.stops.failed, 2);
   assert.equal(row?.zeroTouch, false);
+});
+
+// --- review fixes (PR #142) ---------------------------------------------------
+
+/** A load the test resolves by hand, to order two loads. */
+function deferred<T>() {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+test("a snapshot and a record share one load, so no event is lost", async () => {
+  const loads: Array<ReturnType<typeof deferred<MetricsState>>> = [];
+  let saved = undefined as MetricsState | undefined;
+  const store: MetricsStore = {
+    load() {
+      const d = deferred<MetricsState>();
+      loads.push(d);
+      return d.promise;
+    },
+    async save(next) {
+      saved = structuredClone(next);
+    },
+  };
+  const { metrics } = recorder(store);
+  const first = metrics.snapshot();
+  await new Promise((r) => setImmediate(r));
+  metrics.record({ type: "picked", parentId: "P1", key: "MET-1" });
+  await new Promise((r) => setImmediate(r));
+  // Resolve every load the recorder started, the later one first.
+  for (const d of [...loads].reverse()) d.resolve({ version: 1, tickets: {}, links: {} });
+  await first;
+  metrics.record({ type: "picked", parentId: "P2", key: "MET-2" });
+  const view = await metrics.snapshot();
+  assert.equal(loads.length, 1, "one load");
+  assert.deepEqual(view.tickets.map((t) => t.parentId).sort(), ["P1", "P2"]);
+  assert.deepEqual(Object.keys(saved?.tickets ?? {}).sort(), ["P1", "P2"]);
+});
+
+test("a file that fails to load is never written over; the load is retried", async () => {
+  let fail = true;
+  const saves: MetricsState[] = [];
+  const store: MetricsStore = {
+    async load() {
+      if (fail) throw Object.assign(new Error("EMFILE: too many open files"), { code: "EMFILE" });
+      return { version: 1, tickets: { old: ticket({ parentId: "old", key: "MET-9" }) }, links: {} };
+    },
+    async save(next) {
+      saves.push(structuredClone(next));
+    },
+  };
+  const r = recorder(store);
+  r.metrics.record({ type: "picked", parentId: "p1", key: "MET-1" });
+  const during = await r.metrics.snapshot();
+  assert.equal(saves.length, 0, "nothing is saved over the file");
+  assert.deepEqual(
+    during.tickets.map((t) => t.parentId),
+    ["p1"],
+    "the held event shows in memory",
+  );
+  assert.match(
+    r.logs[0] ?? "",
+    /^metrics: could not load the file, keeping events in memory: EMFILE/,
+  );
+
+  fail = false;
+  r.metrics.record({ type: "run", parentId: "p1", role: "builder" });
+  const after = await r.metrics.snapshot();
+  assert.deepEqual(after.tickets.map((t) => t.parentId).sort(), ["old", "p1"]);
+  assert.equal(after.tickets.find((t) => t.parentId === "p1")?.runs.builder, 1);
+  assert.deepEqual(Object.keys(saves.at(-1)?.tickets ?? {}).sort(), ["old", "p1"]);
+});
+
+test("a corrupt file that cannot be moved aside is not written over", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-metrics-"));
+  roots.push(root);
+  const store = createFileMetricsStore(root);
+  await store.save({ version: 1, tickets: {}, links: {} });
+  const file = metricsStatePath(root);
+  await writeFile(file, "{not json");
+  // The rename target is a folder, so the move aside fails.
+  const realNow = Date.now;
+  Date.now = () => 42;
+  await mkdir(`${file}.corrupt-42`);
+  const r = recorder(store);
+  try {
+    r.metrics.record({ type: "picked", parentId: "p1", key: "MET-1" });
+    await r.metrics.snapshot();
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(await readFile(file, "utf8"), "{not json");
+  assert.match(r.logs[0] ?? "", /could not load the file/);
+});
+
+test("a canceled parent drops its links and keeps its row with the time", async () => {
+  const r = recorder();
+  r.metrics.record({ type: "picked", parentId: "p1", key: "MET-1" });
+  r.metrics.record({ type: "link", issueId: "part1", issueKey: "MET-2", parentId: "p1" });
+  r.move(5);
+  r.metrics.record({ type: "canceled", parentId: "p1" });
+  r.metrics.record({ type: "notice", kind: "needs_input", ref: "MET-2" });
+  const [row] = (await r.metrics.snapshot()).tickets;
+  assert.equal(row?.canceledAt, at(5).toISOString());
+  assert.equal(row?.needsInput, 0, "the part no longer resolves");
+  const saved = (r.store as ReturnType<typeof memory>).saved.at(-1);
+  assert.deepEqual(saved?.links, {});
+});
+
+test("rows untouched for 90 days, and rows past the newest 500, drop with their links", async () => {
+  const r = recorder();
+  r.metrics.record({ type: "picked", parentId: "stale", key: "MET-0" });
+  r.metrics.record({ type: "link", issueId: "stalepart", issueKey: "MET-00", parentId: "stale" });
+  for (let i = 0; i < METRICS_MAX_TICKETS + 1; i++) {
+    r.move(METRICS_KEEP_DAYS * 24 * 60 + 1 + i);
+    r.metrics.record({ type: "picked", parentId: `p${i}`, key: `MET-${i + 1}` });
+  }
+  const view = await r.metrics.snapshot();
+  assert.equal(view.tickets.length, METRICS_MAX_TICKETS);
+  const ids = new Set(view.tickets.map((t) => t.parentId));
+  assert.equal(ids.has("stale"), false, "older than 90 days");
+  assert.equal(ids.has("p0"), false, "past the newest 500");
+  assert.equal(ids.has(`p${METRICS_MAX_TICKETS}`), true);
+  const saved = (r.store as ReturnType<typeof memory>).saved.at(-1);
+  assert.equal(saved?.links.stalepart, undefined);
+  assert.equal(saved?.links["MET-1"], undefined);
+});
+
+test("a snapshot limit keeps the newest rows; the totals still use every row", async () => {
+  const r = recorder();
+  for (let i = 0; i < 3; i++) {
+    r.move(i);
+    r.metrics.record({ type: "picked", parentId: `p${i}`, key: `MET-${i}` });
+    r.metrics.record({ type: "done", parentId: `p${i}`, key: `MET-${i}` });
+  }
+  const view = await r.metrics.snapshot({ limit: 2 });
+  assert.deepEqual(
+    view.tickets.map((t) => t.parentId),
+    ["p2", "p1"],
+  );
+  assert.equal(view.totals.tickets, 3);
+});
+
+test("a hung save does not block the snapshot: it serves the view in memory", async () => {
+  const store: MetricsStore = {
+    load: async () => ({ version: 1, tickets: {}, links: {} }),
+    save: () => new Promise<void>(() => {}),
+  };
+  const logs: string[] = [];
+  const metrics = createMetricsRecorder({
+    store,
+    now: () => at(0),
+    log: (l) => logs.push(l),
+    snapshotTimeoutMs: 20,
+  });
+  metrics.record({ type: "picked", parentId: "p1", key: "MET-1" });
+  const view: MetricsView = await metrics.snapshot();
+  assert.deepEqual(
+    view.tickets.map((t) => t.parentId),
+    ["p1"],
+  );
+  assert.deepEqual(logs, ["metrics: a write is slow, serving the view in memory"]);
+});
+
+test("a run with no parent id resolves through the saved links after a restart", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-metrics-"));
+  roots.push(root);
+  const first = recorder(createFileMetricsStore(root));
+  first.metrics.record({ type: "picked", parentId: "p1", key: "MET-1" });
+  first.metrics.record({ type: "link", issueId: "part1", issueKey: "MET-2", parentId: "p1" });
+  await first.metrics.snapshot();
+
+  const second = recorder(createFileMetricsStore(root));
+  second.metrics.record({
+    type: "run",
+    ref: "MET-2",
+    role: "builder",
+    tokens: { input: 1, cached: 0, output: 1 },
+  });
+  second.metrics.record({ type: "run", ref: "MET-404", role: "builder" });
+  const view = await second.metrics.snapshot();
+  assert.equal(view.tickets.length, 1, "an unknown ref is dropped");
+  assert.equal(view.tickets[0]?.runs.builder, 1);
+  assert.deepEqual(view.tickets[0]?.tokens, { input: 1, cached: 0, output: 1 });
+});
+
+test("the loop records a canceled parent", async () => {
+  const r = recorder();
+  const adapter = fakeAdapter({ plans: { "MET-100": plan(["backend", "S", "API for avatars"]) } });
+  const t = setup({ adapter, extra: { metrics: r.metrics } });
+  const parent = t.linear.add({ title: "Agents show avatars", labels: ["coordinator"] });
+  parent.description = BODY("S");
+  await t.loop.tick();
+  r.move(9);
+  parent.state = "Canceled";
+  await t.loop.tick();
+  const [row] = (await r.metrics.snapshot()).tickets;
+  assert.equal(row?.canceledAt, at(9).toISOString());
+  assert.equal(row?.doneAt, undefined);
+  for (const run of t.adapter.pending) run.finish("cancelled");
+  await t.loop.idle();
 });

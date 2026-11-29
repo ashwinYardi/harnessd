@@ -137,6 +137,10 @@ export interface TicketMetrics {
   pickedAt?: string;
   /** When the loop first saw the parent in Done. */
   doneAt?: string;
+  /** When the loop first saw the parent canceled. */
+  canceledAt?: string;
+  /** The last event for the row; the file keeps rows for 90 days after it. */
+  updatedAt?: string;
   /** Finished agent runs, by role. */
   runs: Record<MetricsRole, number>;
   /** Reviewer verdicts, one per judged PR head. */

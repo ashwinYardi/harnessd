@@ -532,7 +532,9 @@ The loop keeps one metrics row per parent issue in `<repo>/.harnessd/state/metri
 |---|---|
 | `pickedAt` | the first grill of the parent starts: the pick-up from Ready |
 | `doneAt` | the split record check first sees the parent in Done, so within one tick of the move |
-| `runs` | each agent run ends, by role: `coordinator` (grill, plan, review decision), `builder` (backend, frontend), `reviewer`, `qa`. Cancelled and limited runs count too |
+| `canceledAt` | the split record check first sees the parent canceled. Its links drop |
+| `updatedAt` | any event for the row |
+| `runs` | each agent run ends, by role. A run whose parent is not in memory, after a restart, resolves through the saved links: `coordinator` (grill, plan, review decision), `builder` (backend, frontend), `reviewer`, `qa`. Cancelled and limited runs count too |
 | `tokens` | each run that reported usage adds its raw tokens (D-040) |
 | `reviewRounds` | the reviewer judges one PR head |
 | `qaRounds` | a QA round judges a part, one per judged part |
@@ -541,6 +543,11 @@ The loop keeps one metrics row per parent issue in `<repo>/.harnessd/state/metri
 | `humanActions` | a `needs_human` notice: a PR waits for a human at the merge gate |
 | `stalls`, `stops` | a run ends so that its next run moves to another harness (D-048). A stall counts in `stalls`; the other classes are `timed_out`, `limited`, `signed_out` and `failed` |
 
-An event for an issue the recorder cannot tie to a parent is dropped. Recording never throws into the loop. A failed write logs one line, `metrics: could not save: …`, and the row stays in memory. An unreadable file is moved aside to `metrics.json.corrupt-<ts>`.
+An event for an issue the recorder cannot tie to a parent is dropped. Recording never throws into the loop. A failed write logs one line, `metrics: could not save: …`, and the row stays in memory.
+
+- **Load.** The file loads once, and every event and read waits for that one load. A missing file starts empty. A file that is not JSON is moved aside to `metrics.json.corrupt-<ts>`, and then the recorder starts empty. When the read or the move fails (for example EMFILE, EIO or EACCES), nothing is written over the file. The events wait in memory, one line is logged, and the next event or read tries the load again. Once it loads, the waiting events apply to it.
+- **Bounds.** A row with no event for 90 days drops, and so do all but the 500 most recently touched rows. The links of a dropped, done or canceled parent drop with it. So the file stays small, though each event still writes it whole.
+- **Reads.** A read waits at most 2 s for pending writes. After that it serves the view in memory and logs one line, so a hung disk cannot block GET /api/metrics or the daily summary.
+- **Limit: a crash can count twice.** The recorder writes its own file, apart from `loop.json`. A review verdict or a QA round is recorded before `loop.json` is saved. If the daemon stops between the two writes, the restart can judge the same head again, and the round counts twice. The metrics are a baseline, so the loop accepts this rare overcount.
 
 GET /api/metrics returns the rows and the totals next to their targets (docs/API.md). The daily summary adds one line with the same totals.

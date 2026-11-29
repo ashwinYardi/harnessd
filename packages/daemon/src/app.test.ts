@@ -350,6 +350,14 @@ test("GET /api/metrics serves the rows in metrics.json and the totals, in setup 
     });
     assert.deepEqual(body.totals.runsPerPr, { value: 3, target: 3, goal: "at_most", met: true });
     assert.equal(body.totals.tickets, 1);
+
+    const limited = (await (await fetch(`${daemon.url}/api/metrics?limit=1`)).json()) as {
+      tickets: unknown[];
+    };
+    assert.equal(limited.tickets.length, 1);
+    const bad = await fetch(`${daemon.url}/api/metrics?limit=0`);
+    assert.equal(bad.status, 400);
+    assert.equal(((await bad.json()) as { error: string }).error, "invalid_query");
   } finally {
     app.close();
     await daemon.close();

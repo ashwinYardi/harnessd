@@ -11,6 +11,8 @@ export interface ApiRequest {
   body: unknown;
   /** The `:name` segments of the route's path, as sent: not decoded. Empty when none. */
   params?: Record<string, string>;
+  /** The query string, parsed. Empty when none. */
+  query?: URLSearchParams;
 }
 
 export interface Route {
@@ -232,7 +234,8 @@ export function createRouter(
         body = await readBody(req);
       }
       const params = matchPath(route.path, path) ?? {};
-      const result = await route.handler({ method: route.method, path, body, params });
+      const query = new URLSearchParams((req.url ?? "").split("?")[1] ?? "");
+      const result = await route.handler({ method: route.method, path, body, params, query });
       if (result instanceof EventStream) {
         openStream(req, res, result, options.streams);
       } else if (result instanceof RawBody) {

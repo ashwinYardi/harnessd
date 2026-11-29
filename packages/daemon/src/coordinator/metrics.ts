@@ -2,7 +2,8 @@
 // stops of each parent issue, and the totals next to the fast-loop targets. The loop calls
 // `record` at a few points; GET /api/metrics and the daily summary read `snapshot`. State
 // lives in `<repo>/.harnessd/state/metrics.json`, so the rows survive a daemon restart.
-// Recording never throws into the loop: a failed write logs one line.
+// Recording never throws into the loop: a failed write logs one line. A file that does
+// not load is never written over: events wait in memory and the load is retried.
 import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -29,8 +30,14 @@ export type MetricsEvent =
   | { type: "picked"; parentId: string; key: string }
   /** A sub-issue run starts: its id and key now resolve to the parent. */
   | { type: "link"; issueId: string; issueKey: string; parentId: string }
-  /** An agent run finished. `tokens` is unset when the run reported no usage. */
-  | { type: "run"; parentId: string; role: MetricsRole; tokens?: TokenSum }
+  /**
+   * An agent run finished. `tokens` is unset when the run reported no usage. Without a
+   * `parentId`, the run's issue key or id in `ref` resolves through the saved links.
+   */
+  | ({ type: "run"; role: MetricsRole; tokens?: TokenSum } & (
+      | { parentId: string; ref?: undefined }
+      | { parentId?: undefined; ref: string }
+    ))
   /** The reviewer judged one PR head. */
   | { type: "review"; parentId: string }
   /** A QA round judged `judged` parts. */
@@ -40,13 +47,15 @@ export type MetricsEvent =
   /** A notice the loop sent: a merge, a Needs input or a PR that waits for a human. */
   | { type: "notice"; kind: Notice["kind"]; ref: string; part?: string }
   /** The loop saw the parent in Done. The first one counts. */
-  | { type: "done"; parentId: string; key: string };
+  | { type: "done"; parentId: string; key: string }
+  /** The loop saw the parent canceled: its links drop, and its row keeps the time. */
+  | { type: "canceled"; parentId: string };
 
 export interface MetricsState {
   version: 1;
   /** One row per parent issue id. */
   tickets: Record<string, TicketMetrics>;
-  /** Issue id or key to parent id, for the events that name a part. Pruned at Done. */
+  /** Issue id or key to parent id, for the events that name a part. Pruned at Done and cancel. */
   links: Record<string, string>;
 }
 
@@ -58,17 +67,33 @@ export interface MetricsStore {
 export interface MetricsRecorder {
   /** Applies one event, then writes the file. Never throws and never waits. */
   record(event: MetricsEvent): void;
-  /** The rows and totals after every event recorded so far. */
-  snapshot(): Promise<MetricsView>;
+  /**
+   * The rows and totals after every event recorded so far, the newest `limit` rows only
+   * when it is set. The totals always use every kept row. A write that hangs past the
+   * timeout gives the view in memory instead.
+   */
+  snapshot(options?: { limit?: number }): Promise<MetricsView>;
 }
 
 export interface MetricsRecorderOptions {
   store: MetricsStore;
   now?: () => Date;
   log?: (line: string) => void;
+  /** How long a snapshot waits for pending writes. Default METRICS_SNAPSHOT_TIMEOUT_MS. */
+  snapshotTimeoutMs?: number;
 }
 
 const DAY_MS = 24 * 60 * 60_000;
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Rows untouched for longer than this drop from the file. */
+export const METRICS_KEEP_DAYS = 90;
+/** At most this many rows stay in the file: the most recently touched ones. */
+export const METRICS_MAX_TICKETS = 500;
+export const METRICS_SNAPSHOT_TIMEOUT_MS = 2_000;
 
 /** The metrics role of a config role: backend and frontend agents are builders. */
 export function metricsRoleOf(role: AgentRole | undefined): MetricsRole | undefined {
@@ -107,11 +132,19 @@ function emptyState(): MetricsState {
 export function applyEvent(state: MetricsState, event: MetricsEvent, at: string): void {
   const row = (parentId: string): TicketMetrics => {
     state.tickets[parentId] ??= emptyTicket(parentId);
-    return state.tickets[parentId];
+    const t = state.tickets[parentId];
+    t.updatedAt = at;
+    return t;
   };
   const resolve = (ref: string): TicketMetrics | undefined => {
-    const id = state.links[ref] ?? ref;
-    return state.tickets[id];
+    const t = state.tickets[state.links[ref] ?? ref];
+    if (t !== undefined) t.updatedAt = at;
+    return t;
+  };
+  const unlink = (parentId: string): void => {
+    for (const [ref, parent] of Object.entries(state.links)) {
+      if (parent === parentId) delete state.links[ref];
+    }
   };
   switch (event.type) {
     case "picked": {
@@ -126,7 +159,8 @@ export function applyEvent(state: MetricsState, event: MetricsEvent, at: string)
       state.links[event.issueKey] = event.parentId;
       return;
     case "run": {
-      const t = row(event.parentId);
+      const t = event.parentId !== undefined ? row(event.parentId) : resolve(event.ref);
+      if (t === undefined) return;
       t.runs[event.role] += 1;
       if (event.tokens !== undefined) {
         const sum = t.tokens ?? { input: 0, cached: 0, output: 0 };
@@ -167,11 +201,38 @@ export function applyEvent(state: MetricsState, event: MetricsEvent, at: string)
       t.key ??= event.key;
       t.doneAt ??= at;
       // The parent is finished: its parts no longer need to resolve.
-      for (const [ref, parent] of Object.entries(state.links)) {
-        if (parent === event.parentId) delete state.links[ref];
-      }
+      unlink(event.parentId);
       return;
     }
+    case "canceled": {
+      const t = state.tickets[event.parentId];
+      if (t !== undefined) {
+        t.canceledAt ??= at;
+        t.updatedAt = at;
+      }
+      unlink(event.parentId);
+      return;
+    }
+  }
+}
+
+/**
+ * Keeps the file bounded: drops the rows untouched for METRICS_KEEP_DAYS, then all but the
+ * METRICS_MAX_TICKETS most recently touched, and the links of every dropped row.
+ */
+export function pruneState(state: MetricsState, now: Date): void {
+  const touched = (t: TicketMetrics): string =>
+    t.updatedAt ?? t.doneAt ?? t.canceledAt ?? t.pickedAt ?? now.toISOString();
+  const cutoff = now.getTime() - METRICS_KEEP_DAYS * DAY_MS;
+  const rows = Object.values(state.tickets).sort((a, b) => touched(b).localeCompare(touched(a)));
+  const dropped = new Set<string>();
+  rows.forEach((t, i) => {
+    if (i >= METRICS_MAX_TICKETS || Date.parse(touched(t)) < cutoff) dropped.add(t.parentId);
+  });
+  if (dropped.size === 0) return;
+  for (const id of dropped) delete state.tickets[id];
+  for (const [ref, parent] of Object.entries(state.links)) {
+    if (dropped.has(parent)) delete state.links[ref];
   }
 }
 
@@ -257,11 +318,12 @@ function newestFirst(a: TicketMetrics, b: TicketMetrics): number {
 }
 
 /** The view of GET /api/metrics. */
-export function metricsView(state: MetricsState, now: Date): MetricsView {
+export function metricsView(state: MetricsState, now: Date, limit?: number): MetricsView {
   const tickets = Object.values(state.tickets);
+  const sorted = [...tickets].sort(newestFirst);
   return {
     at: now.toISOString(),
-    tickets: [...tickets].sort(newestFirst).map(row),
+    tickets: (limit === undefined ? sorted : sorted.slice(0, limit)).map(row),
     totals: totals(tickets, now),
   };
 }
@@ -293,20 +355,41 @@ export function createMetricsRecorder(options: MetricsRecorderOptions): MetricsR
   const { store } = options;
   const now = options.now ?? (() => new Date());
   const log = options.log ?? (() => {});
+  const timeoutMs = options.snapshotTimeoutMs ?? METRICS_SNAPSHOT_TIMEOUT_MS;
+  /** Set once the file loaded. Nothing is saved before, so a file that failed to load stays. */
   let state: MetricsState | undefined;
+  /** The one load in progress: every path awaits it, so two loads never race. */
+  let loading: Promise<MetricsState | undefined> | undefined;
+  /** Events recorded while the file could not load. They apply once it loads. */
+  const held: Array<{ event: MetricsEvent; at: string }> = [];
   /** Every step runs in turn, so events apply in the order they were recorded. */
   let chain: Promise<unknown> = Promise.resolve();
 
-  async function current(): Promise<MetricsState> {
-    if (state === undefined) {
-      try {
-        state = await store.load();
-      } catch (error) {
-        log(`metrics: could not load the state, starting empty: ${(error as Error).message}`);
-        state = emptyState();
-      }
-    }
-    return state;
+  function load(): Promise<MetricsState | undefined> {
+    if (state !== undefined) return Promise.resolve(state);
+    loading ??= store.load().then(
+      (loaded) => {
+        for (const h of held) applyEvent(loaded, h.event, h.at);
+        held.length = 0;
+        state = loaded;
+        return loaded;
+      },
+      (error: unknown) => {
+        // Retried on the next event or snapshot. The file on disk is never replaced meanwhile.
+        loading = undefined;
+        log(`metrics: could not load the file, keeping events in memory: ${message(error)}`);
+        return undefined;
+      },
+    );
+    return loading;
+  }
+
+  /** The state as it is in memory now: the loaded one, or the held events on an empty one. */
+  function inMemory(): MetricsState {
+    if (state !== undefined) return state;
+    const s = emptyState();
+    for (const h of held) applyEvent(s, h.event, h.at);
+    return s;
   }
 
   return {
@@ -315,21 +398,33 @@ export function createMetricsRecorder(options: MetricsRecorderOptions): MetricsR
       const at = now().toISOString();
       chain = chain
         .then(async () => {
-          const s = await current();
+          const s = await load();
+          if (s === undefined) {
+            held.push({ event, at });
+            return;
+          }
           applyEvent(s, event, at);
+          pruneState(s, new Date(at));
           try {
             await store.save(s);
           } catch (error) {
-            log(`metrics: could not save: ${(error as Error).message}`);
+            log(`metrics: could not save: ${message(error)}`);
           }
         })
         .catch((error: unknown) => {
-          log(`metrics: could not record ${event.type}: ${(error as Error).message}`);
+          log(`metrics: could not record ${event.type}: ${message(error)}`);
         });
     },
-    async snapshot() {
-      await chain;
-      return metricsView(await current(), now());
+    async snapshot(opts = {}) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const late = new Promise<"late">((resolve) => {
+        timer = setTimeout(() => resolve("late"), timeoutMs);
+        timer.unref?.();
+      });
+      const settled = await Promise.race([chain.then(() => load()), late]);
+      clearTimeout(timer);
+      if (settled === "late") log("metrics: a write is slow, serving the view in memory");
+      return metricsView(inMemory(), now(), opts.limit);
     },
   };
 }
@@ -369,6 +464,10 @@ function parseTicket(id: string, value: unknown): TicketMetrics | undefined {
   if (picked !== undefined) t.pickedAt = picked;
   const done = iso(v.doneAt);
   if (done !== undefined) t.doneAt = done;
+  const canceled = iso(v.canceledAt);
+  if (canceled !== undefined) t.canceledAt = canceled;
+  const updated = iso(v.updatedAt);
+  if (updated !== undefined) t.updatedAt = updated;
   const runs = (typeof v.runs === "object" && v.runs !== null ? v.runs : {}) as Record<
     string,
     unknown

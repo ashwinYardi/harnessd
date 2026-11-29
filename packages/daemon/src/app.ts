@@ -471,7 +471,14 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     {
       method: "GET",
       path: "/api/metrics",
-      handler: (): Promise<MetricsView> => metrics.snapshot(),
+      handler: (request): Promise<MetricsView> => {
+        const raw = request.query?.get("limit");
+        if (raw === null || raw === undefined) return metrics.snapshot();
+        if (!/^[1-9]\d{0,3}$/.test(raw)) {
+          throw new HttpError(400, "invalid_query", "limit must be a whole number from 1 to 9999");
+        }
+        return metrics.snapshot({ limit: Number(raw) });
+      },
     },
   ];
 

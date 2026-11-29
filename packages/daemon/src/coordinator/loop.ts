@@ -659,10 +659,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     usageUnknown?: boolean,
   ): void {
     const role = metricsRoleOf(config.agents[agent]?.role);
-    if (parentId !== undefined && role !== undefined) {
+    if (role !== undefined) {
+      // runParents is in memory only: without it, the saved links resolve the run's key.
       metrics?.record({
         type: "run",
-        parentId,
+        ...(parentId !== undefined ? { parentId } : { ref: key }),
         role,
         ...(usageUnknown === true ? {} : { tokens: tokenSumOf(tokens) }),
       });
@@ -1167,9 +1168,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         delete s.splits[id];
         // Done ends any harness switch for the parent (D-048).
         clearSwitch(id);
-        if (issue.state.toLowerCase() === "done") {
-          metrics?.record({ type: "done", parentId: id, key: record.key });
-        }
+        metrics?.record(
+          issue.state.toLowerCase() === "done"
+            ? { type: "done", parentId: id, key: record.key }
+            : { type: "canceled", parentId: id },
+        );
         changed = true;
       }
     }
