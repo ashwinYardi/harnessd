@@ -19,7 +19,6 @@ import {
   decideTriage,
   errorSignature,
   formatTriageComment,
-  parseTriageReply,
   passesOnRerun,
   recentlyPaused,
   runHeadChecks,

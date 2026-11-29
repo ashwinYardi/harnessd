@@ -387,6 +387,38 @@ test("a setup job change is a durable job frame on /api/events", async () => {
   }
 });
 
+test("a first connect gets the current setup job as state, without an id", async () => {
+  let finish: (code: number) => void = () => {};
+  const setupRunner: SetupRunner = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  const { app } = await makeApp({ setupRunner });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const started = await fetch(`${daemon.url}/api/harnesses/codex/install`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(started.status, 200);
+    await started.json();
+    const stream = await fetch(`${daemon.url}/api/events`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    const seen = await readEvents(stream, (events) =>
+      events.some((e) => e.event === "job" && e.id === undefined),
+    );
+    const current = seen.find((e) => e.event === "job" && e.id === undefined);
+    assert.ok(current, "the current job arrives on a first connect");
+    assert.equal((current.data as JobView).state, "running");
+  } finally {
+    finish(0);
+    app.close();
+    await daemon.close();
+  }
+});
+
 test("a reconnect with an older Last-Event-ID replays the missed job frame", async () => {
   let finish: (code: number) => void = () => {};
   const setupRunner: SetupRunner = (_cmd, _args, onLine) => {

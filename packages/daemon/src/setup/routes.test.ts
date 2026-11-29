@@ -223,6 +223,34 @@ test("a reconnect with an older Last-Event-ID replays the missed job frame", asy
   }
 });
 
+test("a replayed frame keeps the state it had when it was published", async () => {
+  const bus = createEventBus({ instanceId: "daemon" });
+  const s = await serve({ bus });
+  try {
+    const running = nextFrame(bus, (event) => event.type === "job");
+    await s.post("/api/harnesses/codex/install", {});
+    await running;
+    const finished = nextFrame(
+      bus,
+      (event) => event.type === "job" && (event.data as JobView).state === "failed",
+    );
+    s.finish(1);
+    await finished;
+
+    // A cursor before the first frame replays the running frame itself, not the job's
+    // final state: a durable frame is a snapshot, so later changes cannot rewrite it.
+    const replayed = await nextFrame(
+      bus,
+      (event) => event.type === "job" && (event.data as JobView).state === "running",
+      formatEventId("daemon", 0),
+    );
+    assert.equal(replayed.id, "daemon:1");
+    assert.deepEqual((replayed.event.data as JobView).lines, []);
+  } finally {
+    await s.close();
+  }
+});
+
 test("a cursor too old for the ring asks for a snapshot instead of replaying jobs", async () => {
   const bus = createEventBus({ instanceId: "daemon", ringSize: 1 });
   const s = await serve({ bus });

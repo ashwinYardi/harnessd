@@ -157,6 +157,7 @@ vite.config.ts.timestamp-*
 .nx/migrate-runs
 
 # harnessd sync output that holds local paths or secrets (docs/SYNC.md)
+.harnessd-run/
 .mcp.json
 .codex/
 opencode.json

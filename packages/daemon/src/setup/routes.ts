@@ -255,8 +255,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   let modelsCache: { at: number; models: string[] } | undefined;
   const queue = serial();
   // Each change is durable on the one bus: it gets a seq, becomes the SSE id and replays.
+  // Publish a snapshot, so a later change to the live job cannot rewrite a frame in the ring.
   const emit = (job: JobView): void => {
-    options.bus.publish({ type: "job", data: job });
+    options.bus.publish({ type: "job", data: { ...job, lines: [...job.lines] } });
   };
 
   const mergedConfig = () =>
