@@ -8,16 +8,28 @@ export function globalStateDir(globalDir: string): string {
   return join(globalDir, "state");
 }
 
+export interface WriteJsonAtomicOptions {
+  /** Also write the folder's `.gitignore` of `*`. Defaults to true. */
+  gitignore?: boolean;
+}
+
 /**
  * Writes `value` as JSON: tmp file, fsync, rename, so readers see the old or the new
- * file, never half of one. The folder is created with a `.gitignore` of `*`.
+ * file, never half of one. The folder is created with a `.gitignore` of `*` unless
+ * the caller turns it off.
  */
-export async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+export async function writeJsonAtomic(
+  file: string,
+  value: unknown,
+  options: WriteJsonAtomicOptions = {},
+): Promise<void> {
   const dir = dirname(file);
   await mkdir(dir, { recursive: true });
-  await writeFile(join(dir, ".gitignore"), "*\n", { flag: "wx" }).catch((error) => {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  });
+  if (options.gitignore ?? true) {
+    await writeFile(join(dir, ".gitignore"), "*\n", { flag: "wx" }).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    });
+  }
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   const handle = await open(tmp, "w");
   try {

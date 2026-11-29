@@ -1,8 +1,7 @@
 // Loop state at `<repo>/.harnessd/state/loop.json`. Linear stays the source of truth;
 // this only remembers what a crash would otherwise lose. See docs/LOOP.md.
-import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile, rename } from "node:fs/promises";
+import { join } from "node:path";
 import {
   type AgentRole,
   type HarnessId,
@@ -12,6 +11,7 @@ import {
   type SelfUpdateView,
   type TokenSum,
 } from "@harnessd/shared";
+import { writeJsonAtomic } from "../control/files.ts";
 import type { ReviewEvent } from "../github/client.ts";
 import type { WorktreeKeepReason } from "../worktrees/index.ts";
 import type { ReviewEscalation, ReviewFinding, ReviewNotJudged } from "./review.ts";
@@ -1178,25 +1178,7 @@ export function createFileLoopStore(repoDir: string): LoopStore {
       }
     },
     async save(state) {
-      const dir = dirname(file);
-      await mkdir(dir, { recursive: true });
-      await writeFile(join(dir, ".gitignore"), "*\n", { flag: "wx" }).catch((error) => {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      });
-      const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-      const handle = await open(tmp, "w");
-      try {
-        await handle.writeFile(`${JSON.stringify(state, null, 2)}\n`);
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      try {
-        await rename(tmp, file);
-      } catch (error) {
-        await rm(tmp, { force: true });
-        throw error;
-      }
+      await writeJsonAtomic(file, state);
     },
   };
 }
