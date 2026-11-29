@@ -7,11 +7,11 @@
  * a record that `recoverOnStartup` can reconcile.
  */
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdir, open, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
+import { writeJsonAtomic } from "../control/files.ts";
 import { excludesEnv } from "./excludes.ts";
 
 const run = promisify(execFile);
@@ -252,24 +252,9 @@ export async function readManifest(root: string): Promise<Manifest> {
   }
 }
 
-/** Writes tmp, fsyncs, then renames, so readers see the old or the new file, never half. */
+/** Writes the manifest atomically, keeping no folder `.gitignore`: the repo has its own. */
 async function writeManifest(root: string, manifest: Manifest): Promise<void> {
-  await mkdir(root, { recursive: true });
-  const file = manifestPath(root);
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  const handle = await open(tmp, "w");
-  try {
-    await handle.writeFile(`${JSON.stringify(manifest, null, 2)}\n`);
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    await rename(tmp, file);
-  } catch (error) {
-    await rm(tmp, { force: true });
-    throw error;
-  }
+  await writeJsonAtomic(manifestPath(root), manifest, { gitignore: false });
 }
 
 const locks = new Map<string, Promise<unknown>>();
