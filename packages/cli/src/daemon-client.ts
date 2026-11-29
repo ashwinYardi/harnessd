@@ -6,21 +6,39 @@ import { readDaemonInfo } from "@harnessd/daemon";
 /** Long enough for a SIGKILL after the 5 s grace, plus the Linear updates. */
 export const DAEMON_REQUEST_TIMEOUT_MS = 20_000;
 
+/** What the client learned about a failed exchange. */
+export interface DaemonErrorDetails {
+  /** Base url of the daemon, without the endpoint path. */
+  url: string;
+  /** HTTP status, when the daemon answered. */
+  status?: number;
+  /** `error` from the body, `http_error`, or `unreachable`. */
+  code: string;
+  message: string;
+  /** Field errors from a body for a form to show inline. */
+  fields?: Record<string, string>;
+  /** The transport or body failure, when the daemon did not answer. */
+  cause?: unknown;
+}
+
 /**
- * The one error the client throws: the status and code of the answer, its message and,
- * when the API sent field errors for a form, the `fields` record from the body.
+ * The one error the client throws: the base url, the status and code of the answer,
+ * its message and, when the API sent them, the field errors. Callers that print for a
+ * person build their own line from the fields; the message is for `ctl` and logs.
  */
 export class DaemonError extends Error {
-  readonly status: number;
+  readonly url: string;
+  readonly status: number | undefined;
   readonly code: string;
   readonly fields: Record<string, string> | undefined;
 
-  constructor(status: number, code: string, message: string, fields?: Record<string, string>) {
-    super(message);
+  constructor(details: DaemonErrorDetails) {
+    super(details.message, details.cause === undefined ? undefined : { cause: details.cause });
     this.name = "DaemonError";
-    this.status = status;
-    this.code = code;
-    this.fields = fields;
+    this.url = details.url;
+    this.status = details.status;
+    this.code = details.code;
+    this.fields = details.fields;
   }
 }
 
@@ -48,8 +66,20 @@ function fieldsOf(value: unknown): Record<string, string> | undefined {
   return fields;
 }
 
+/** A 2xx or error body must be JSON; an empty or broken one is a failed exchange. */
 function parseBody(text: string): unknown {
-  return text.trim() === "" ? undefined : JSON.parse(text);
+  return JSON.parse(text);
+}
+
+function didNotAnswer(url: string, cause: unknown): DaemonError {
+  const message = (cause as { message?: unknown } | null | undefined)?.message;
+  const reason = typeof message === "string" ? message : String(cause);
+  return new DaemonError({
+    url,
+    code: "unreachable",
+    message: `${url} did not answer: ${reason}`,
+    cause,
+  });
 }
 
 /** Maps the `{ error, message, fields }` body router.ts sends to one DaemonError. */
@@ -63,10 +93,17 @@ async function responseError(url: string, res: Response): Promise<DaemonError> {
   }
   const value = body as { error?: unknown; message?: unknown; fields?: unknown } | undefined;
   if (typeof value !== "object" || value === null || typeof value.error !== "string") {
-    return new DaemonError(res.status, "http_error", fallback);
+    return new DaemonError({ url, status: res.status, code: "http_error", message: fallback });
   }
   const message = typeof value.message === "string" ? value.message : fallback;
-  return new DaemonError(res.status, value.error, message, fieldsOf(value.fields));
+  const fields = fieldsOf(value.fields);
+  return new DaemonError({
+    url,
+    status: res.status,
+    code: value.error,
+    message,
+    ...(fields === undefined ? {} : { fields }),
+  });
 }
 
 export function createDaemonClient(
@@ -83,17 +120,18 @@ export function createDaemonClient(
     let res: Response;
     try {
       res = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-    } catch (error) {
-      const cause = (error as { cause?: { code?: string } }).cause?.code;
+    } catch (cause) {
+      const code = (cause as { cause?: { code?: string } }).cause?.code;
       // A refused connection is a daemon that stopped without cleaning up: none is running.
-      if (cause === "ECONNREFUSED") return undefined;
-      throw new DaemonError(0, "unreachable", `${url} did not answer: ${(error as Error).message}`);
+      if (code === "ECONNREFUSED") return undefined;
+      throw didNotAnswer(info.url, cause);
     }
-    if (!res.ok) throw await responseError(url, res);
+    if (!res.ok) throw await responseError(info.url, res);
     try {
       return parseBody(await res.text());
-    } catch (error) {
-      throw new DaemonError(0, "unreachable", `${url} did not answer: ${(error as Error).message}`);
+    } catch (cause) {
+      // The old `res.json()` failure: a 2xx with no body, or one that is not JSON.
+      throw didNotAnswer(info.url, cause);
     }
   }
 

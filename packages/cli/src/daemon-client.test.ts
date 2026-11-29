@@ -85,10 +85,27 @@ test("an error body becomes one DaemonError with its code, message and fields", 
   await assert.rejects(client.post("/api/worktrees", {}), (error: unknown) => {
     assert.ok(error instanceof DaemonError);
     assert.equal(error.name, "DaemonError");
+    assert.equal(error.url, URL_BASE);
     assert.equal(error.status, 422);
     assert.equal(error.code, "invalid_request");
     assert.equal(error.message, "path must be absolute");
     assert.deepEqual(error.fields, { path: "Enter an absolute path." });
+    return true;
+  });
+});
+
+test("a structured 500 keeps its status, error code and message", async () => {
+  const home = await homeWithDaemon();
+  const client = createDaemonClient(home, {
+    fetch: async () => json({ error: "internal_error", message: "internal error" }, 500),
+  });
+  await assert.rejects(client.post("/api/pause", {}), (error: unknown) => {
+    assert.ok(error instanceof DaemonError);
+    assert.equal(error.url, URL_BASE);
+    assert.equal(error.status, 500);
+    assert.equal(error.code, "internal_error");
+    assert.equal(error.message, "internal error");
+    assert.equal(error.fields, undefined);
     return true;
   });
 });
@@ -100,6 +117,7 @@ test("an error body without fields leaves fields undefined", async () => {
   });
   await assert.rejects(client.post("/api/resume", {}), (error: unknown) => {
     assert.ok(error instanceof DaemonError);
+    assert.equal(error.url, URL_BASE);
     assert.equal(error.status, 409);
     assert.equal(error.code, "not_paused");
     assert.equal(error.message, "the loop is not paused");
@@ -113,9 +131,10 @@ test("a non-2xx body with no error field is http_error", async () => {
   const client = createDaemonClient(home, { fetch: async () => json({}, 500) });
   await assert.rejects(client.post("/api/pause", {}), (error: unknown) => {
     assert.ok(error instanceof DaemonError);
+    assert.equal(error.url, URL_BASE, "the base url only, never the endpoint path");
     assert.equal(error.status, 500);
     assert.equal(error.code, "http_error");
-    assert.equal(error.message, `${URL_BASE}/api/pause answered 500`);
+    assert.equal(error.message, `${URL_BASE} answered 500`);
     assert.equal(error.fields, undefined);
     return true;
   });
@@ -128,8 +147,9 @@ test("a non-2xx answer with an empty body is still http_error", async () => {
   });
   await assert.rejects(client.get("/api/status"), (error: unknown) => {
     assert.ok(error instanceof DaemonError);
+    assert.equal(error.status, 503);
     assert.equal(error.code, "http_error");
-    assert.equal(error.message, `${URL_BASE}/api/status answered 503`);
+    assert.equal(error.message, `${URL_BASE} answered 503`);
     return true;
   });
 });
@@ -168,9 +188,52 @@ test("a timeout is an unreachable DaemonError", async () => {
   });
   await assert.rejects(client.post("/api/pause", {}), (error: unknown) => {
     assert.ok(error instanceof DaemonError);
+    assert.equal(error.url, URL_BASE);
+    assert.equal(error.status, undefined);
     assert.equal(error.code, "unreachable");
-    assert.equal(error.status, 0);
-    assert.match(error.message, new RegExp(`^${URL_BASE}/api/pause did not answer: .*timeout`));
+    assert.match(error.message, new RegExp(`^${URL_BASE} did not answer: .*timeout`));
+    assert.match((error.cause as Error).message, /timeout/);
+    return true;
+  });
+});
+
+test("an empty 2xx body rejects instead of meaning no daemon", async () => {
+  const home = await homeWithDaemon();
+  const client = createDaemonClient(home, {
+    fetch: async () => new Response(null, { status: 200 }),
+  });
+  await assert.rejects(client.post("/api/pause", {}), (error: unknown) => {
+    assert.ok(error instanceof DaemonError);
+    assert.equal(error.status, undefined);
+    assert.equal(error.code, "unreachable");
+    assert.match(error.message, new RegExp(`^${URL_BASE} did not answer: `));
+    return true;
+  });
+});
+
+test("a whitespace-only 2xx body rejects instead of meaning no daemon", async () => {
+  const home = await homeWithDaemon();
+  const client = createDaemonClient(home, {
+    fetch: async () => new Response("  \n\t", { status: 200 }),
+  });
+  await assert.rejects(client.get("/api/status"), (error: unknown) => {
+    assert.ok(error instanceof DaemonError);
+    assert.equal(error.status, undefined);
+    assert.equal(error.code, "unreachable");
+    assert.match(error.message, new RegExp(`^${URL_BASE} did not answer: `));
+    return true;
+  });
+});
+
+test("a 2xx body that is not JSON rejects", async () => {
+  const home = await homeWithDaemon();
+  const client = createDaemonClient(home, {
+    fetch: async () => new Response("not json", { status: 200 }),
+  });
+  await assert.rejects(client.get("/api/status"), (error: unknown) => {
+    assert.ok(error instanceof DaemonError);
+    assert.equal(error.code, "unreachable");
+    assert.match(error.message, new RegExp(`^${URL_BASE} did not answer: `));
     return true;
   });
 });

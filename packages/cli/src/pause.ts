@@ -35,6 +35,19 @@ function runs(n: number): string {
   return n === 1 ? "1 run" : `${n} runs`;
 }
 
+/**
+ * The warning text each command has always printed (D-014): the base url and how it
+ * answered, never the endpoint path. Built from the client's fields, not its message.
+ */
+function whyText(error: DaemonError): string {
+  if (error.status === undefined) {
+    const message = (error.cause as { message?: unknown } | undefined)?.message;
+    const reason = typeof message === "string" ? message : error.message;
+    return `${error.url} did not answer: ${reason}`;
+  }
+  return `${error.url} answered ${error.status}`;
+}
+
 export async function runPause(args: readonly string[], io: PauseIO): Promise<number> {
   const parsed = parsePauseArgs(args);
   if (typeof parsed === "string") {
@@ -57,7 +70,7 @@ export async function runPause(args: readonly string[], io: PauseIO): Promise<nu
     body = await client.post("/api/pause", parsed);
   } catch (error) {
     if (!(error instanceof DaemonError)) throw error;
-    io.out(`Paused. Could not tell the daemon (${error.message}); it stops its runs within 10 s.`);
+    io.out(`Paused. Could not tell the daemon (${whyText(error)}); it stops its runs within 10 s.`);
     return 0;
   }
   if (body === undefined) {
@@ -92,7 +105,7 @@ export async function runResume(args: readonly string[], io: PauseIO): Promise<n
   } catch (error) {
     if (!(error instanceof DaemonError)) throw error;
     io.out(
-      `Resumed. Could not tell the daemon (${error.message}); it dispatches at its next tick.`,
+      `Resumed. Could not tell the daemon (${whyText(error)}); it dispatches at its next tick.`,
     );
   }
   return 0;
