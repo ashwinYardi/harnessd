@@ -541,8 +541,19 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
   });
 
-  const ui = createUiApi({
+  // Setup jobs publish on the same bus. Its first-connect job frames go before live events,
+  // so the UI subscribes through the setup bus and gets the current cards at once.
+  const setup = setupRoutes({
+    repoDir: deps.repoDir,
+    globalDir: deps.globalDir,
+    env: deps.env,
     bus,
+    checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
+    ...(deps.setupRunner ? { runner: deps.setupRunner } : {}),
+  });
+
+  const ui = createUiApi({
+    bus: setup.bus,
     board: boardSource,
     agents: agentsSnapshot,
     logs,
@@ -581,13 +592,6 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const status = statusRoutes(() =>
     deps.checks({ ...options, servingPort: true, freshWorktreeWrite: false }),
   );
-  const setup = setupRoutes({
-    repoDir: deps.repoDir,
-    globalDir: deps.globalDir,
-    env: deps.env,
-    checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
-    ...(deps.setupRunner ? { runner: deps.setupRunner } : {}),
-  });
   const secretApi = secretRoutes({
     store: secrets,
     checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),

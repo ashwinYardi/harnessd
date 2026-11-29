@@ -3,9 +3,16 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import type { JobView, ServerEvent } from "@harnessd/shared";
 import { loadConfig } from "../config/load.ts";
 import { resolveAgentConfig } from "../config/merge.ts";
 import { startDaemon } from "../server/daemon.ts";
+import {
+  createEventBus,
+  type EventBus,
+  formatEventId,
+  type SendServerEvent,
+} from "../server/events.ts";
 import type { ExecResult } from "../status/detect.ts";
 import type { Check } from "../status/status.ts";
 import { MODELS_CACHE_MS, type SetupOptions, setupRoutes, spawnRunner } from "./routes.ts";
@@ -71,6 +78,7 @@ async function serve(extra: Partial<SetupOptions> = {}, workspace = WORKSPACE) {
   await writeFile(join(globalDir, "config.toml"), "# Machine settings.\n[daemon]\nport = 4747\n");
   const runs: string[] = [];
   const syncs: string[] = [];
+  const bus = extra.bus ?? createEventBus({ instanceId: "daemon" });
   let finish: (code: number) => void = () => {};
   const setup = setupRoutes({
     repoDir,
@@ -90,6 +98,7 @@ async function serve(extra: Partial<SetupOptions> = {}, workspace = WORKSPACE) {
       return { changed: ["AGENTS.md"], skipped: [], paths: ["AGENTS.md"] };
     },
     ...extra,
+    bus,
   });
   const daemon = await startDaemon({ routes: setup.routes });
   const get = async (path: string) => (await fetch(daemon.url + path)).json();
@@ -104,12 +113,175 @@ async function serve(extra: Partial<SetupOptions> = {}, workspace = WORKSPACE) {
     globalDir,
     runs,
     syncs,
+    bus: setup.bus,
     get,
     post,
     finish: (code: number) => finish(code),
     close: () => daemon.close(),
   };
 }
+
+interface Frame {
+  event: ServerEvent;
+  id?: string;
+}
+
+/** Resolves on the next frame that matches, once the subscription has its stop function. */
+function nextFrame(
+  bus: EventBus,
+  match: (event: ServerEvent, id?: string) => boolean,
+  lastEventId?: string,
+): Promise<Frame> {
+  return new Promise((resolve) => {
+    let stop: (() => void) | undefined;
+    const send: SendServerEvent = Object.assign(
+      (event: ServerEvent, id?: string): boolean => {
+        if (match(event, id)) {
+          const frame: Frame = id === undefined ? { event } : { event, id };
+          queueMicrotask(() => {
+            stop?.();
+            resolve(frame);
+          });
+        }
+        return true;
+      },
+      { onDrain: () => () => {}, close: () => {} },
+    );
+    stop = bus.subscribe(lastEventId, send);
+  });
+}
+
+/** A sink that reports backpressure on its first frame and now reports when it is dropped. */
+function stalledSink() {
+  let drain: (() => void) | undefined;
+  let signalClosed!: () => void;
+  const closed = new Promise<void>((resolve) => {
+    signalClosed = resolve;
+  });
+  const send: SendServerEvent = Object.assign((): boolean => false, {
+    onDrain(listener: () => void): () => void {
+      drain = listener;
+      return () => {
+        if (drain === listener) drain = undefined;
+      };
+    },
+    close(): void {
+      signalClosed();
+    },
+  });
+  return { send, closed };
+}
+
+test("a setup job change is a durable job frame on the one bus", async () => {
+  const bus = createEventBus({ instanceId: "daemon" });
+  const s = await serve({ bus });
+  try {
+    const running = nextFrame(bus, (event) => event.type === "job");
+    assert.equal((await s.post("/api/harnesses/codex/install", {})).status, 200);
+    const started = await running;
+    assert.equal(started.event.type, "job");
+    assert.equal(started.id, "daemon:1");
+    assert.equal((started.event.data as JobView).state, "running");
+
+    const finished = nextFrame(
+      bus,
+      (event) => event.type === "job" && (event.data as JobView).state === "failed",
+    );
+    s.finish(1);
+    // The runner emits one output line first, so the failed frame is the third change.
+    assert.equal((await finished).id, "daemon:3");
+  } finally {
+    await s.close();
+  }
+});
+
+test("a reconnect with an older Last-Event-ID replays the missed job frame", async () => {
+  const bus = createEventBus({ instanceId: "daemon" });
+  const s = await serve({ bus });
+  try {
+    const running = nextFrame(bus, (event) => event.type === "job");
+    await s.post("/api/harnesses/codex/install", {});
+    const started = await running;
+    assert.equal(started.id, "daemon:1");
+
+    const finished = nextFrame(
+      bus,
+      (event) => event.type === "job" && (event.data as JobView).state === "failed",
+    );
+    s.finish(1);
+    await finished;
+
+    const replayed = await nextFrame(
+      bus,
+      (event) => event.type === "job" && (event.data as JobView).state === "failed",
+      formatEventId("daemon", 1),
+    );
+    assert.equal(replayed.id, "daemon:3");
+    assert.deepEqual((replayed.event.data as JobView).lines, ["added 1 package"]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a cursor too old for the ring asks for a snapshot instead of replaying jobs", async () => {
+  const bus = createEventBus({ instanceId: "daemon", ringSize: 1 });
+  const s = await serve({ bus });
+  try {
+    const running = nextFrame(bus, (event) => event.type === "job");
+    await s.post("/api/harnesses/codex/install", {});
+    await running;
+    const finished = nextFrame(
+      bus,
+      (event) => event.type === "job" && (event.data as JobView).state === "failed",
+    );
+    s.finish(1);
+    await finished;
+
+    const asked = await nextFrame(
+      s.bus,
+      (event) => event.type === "snapshot-required",
+      formatEventId("daemon", 0),
+    );
+    assert.deepEqual(asked.event.data, { reason: "too-old" });
+  } finally {
+    await s.close();
+  }
+});
+
+test("a first connect gets every current job as state, without an id", async () => {
+  const bus = createEventBus({ instanceId: "daemon" });
+  const s = await serve({ bus });
+  try {
+    const running = nextFrame(bus, (event) => event.type === "job");
+    await s.post("/api/harnesses/codex/install", {});
+    await running;
+
+    const current = await nextFrame(
+      s.bus,
+      (event) => event.type === "job" && (event.data as JobView).state === "running",
+    );
+    assert.equal(current.id, undefined);
+    assert.equal((current.event.data as JobView).harness, "codex");
+  } finally {
+    await s.close();
+  }
+});
+
+test("a client that stops reading job frames is dropped", async () => {
+  const bus = createEventBus({ instanceId: "daemon", queueSize: 1 });
+  const sink = stalledSink();
+  bus.subscribe(undefined, sink.send);
+  const s = await serve({ bus });
+  try {
+    assert.equal((await s.post("/api/harnesses/claude-code/install", {})).status, 200);
+    assert.equal((await s.post("/api/harnesses/codex/install", {})).status, 200);
+    s.finish(0);
+    await sink.closed;
+    assert.equal(bus.subscriberCount, 0);
+  } finally {
+    await s.close();
+  }
+});
 
 test("GET /api/harnesses has one card per harness, from the status checks", async () => {
   const s = await serve();

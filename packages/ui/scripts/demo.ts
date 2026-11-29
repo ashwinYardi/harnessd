@@ -222,13 +222,6 @@ const board = createBoardSource({
   },
   loop: snapshot,
 });
-const ui = createUiApi({
-  bus,
-  board,
-  agents: () => agentsView(config, snapshot()),
-  logs,
-});
-
 const ok = (id: string, detail: string): Check => ({ id, state: "ok", detail, fix: "" });
 // --setup starts with Claude Code missing and Codex signed out; Install fixes the first.
 let claudeInstalled = !setup;
@@ -382,6 +375,7 @@ const setupApi = setupRoutes({
   repoDir,
   globalDir,
   env: {},
+  bus,
   checks: async (o) => {
     await sleep(300);
     return o.harnessesOnly ? harnessChecks() : fresh();
@@ -405,6 +399,12 @@ const setupApi = setupRoutes({
     if (args.includes("@anthropic-ai/claude-code")) claudeInstalled = true;
     return 0;
   },
+});
+const ui = createUiApi({
+  bus: setupApi.bus,
+  board,
+  agents: () => agentsView(config, snapshot()),
+  logs,
 });
 let started = !setup;
 const selfUpdateState = args.includes("--self-update")

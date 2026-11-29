@@ -23,7 +23,8 @@ import { parse } from "smol-toml";
 import { applyTableKey, withFileLock } from "../config/edit.ts";
 import { loadConfig } from "../config/load.ts";
 import { applyTeam, type TeamChange, TeamEditError } from "../config/team.ts";
-import { EventStream, HttpError, type Route, type SendEvent } from "../server/router.ts";
+import type { EventBus } from "../server/events.ts";
+import { HttpError, type Route } from "../server/router.ts";
 import { type Exec, execFile, isExecutableFile } from "../status/detect.ts";
 import {
   OPENCODE_AUTH_LIST,
@@ -67,6 +68,8 @@ export interface SetupOptions {
   repoDir: string;
   globalDir: string;
   env: NodeJS.ProcessEnv;
+  /** The one bus behind GET /api/events (D-024, MET-264). */
+  bus: EventBus;
   /** The status engine, with options merged over the daemon's own. */
   checks: (options: Partial<StatusOptions>) => Promise<Check[]>;
   runner?: SetupRunner;
@@ -216,7 +219,31 @@ interface TeamAgentView {
   removable: boolean;
 }
 
-export function setupRoutes(options: SetupOptions): { routes: Route[] } {
+/**
+ * The bus as the UI subscribes to it. A first connect gets every current setup job after
+ * the snapshots, as state and without an id; a reconnect replays missed durable job frames
+ * through the bus instead. Nothing else about the bus changes.
+ */
+function withCurrentJobs(bus: EventBus, current: () => Iterable<JobView>): EventBus {
+  return {
+    instanceId: bus.instanceId,
+    queueSize: bus.queueSize,
+    get subscriberCount() {
+      return bus.subscriberCount;
+    },
+    publish: (event) => bus.publish(event),
+    subscribe(lastEventId, send) {
+      const stop = bus.subscribe(lastEventId, send);
+      if (lastEventId === undefined) {
+        for (const job of current()) send({ type: "job", data: job });
+      }
+      return stop;
+    },
+    close: () => bus.close(),
+  };
+}
+
+export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: EventBus } {
   const runner = options.runner ?? spawnRunner;
   const isExec = options.isExecutable ?? isExecutableFile;
   const sync = options.sync ?? syncRepo;
@@ -227,9 +254,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[] } {
   const jobs = new Map<SetupHarness, JobView>();
   let modelsCache: { at: number; models: string[] } | undefined;
   const queue = serial();
-  const listeners = new Set<SendEvent>();
-  const emit = (job: JobView) => {
-    for (const send of listeners) send("job", job);
+  // Each change is durable on the one bus: it gets a seq, becomes the SSE id and replays.
+  const emit = (job: JobView): void => {
+    options.bus.publish({ type: "job", data: job });
   };
 
   const mergedConfig = () =>
@@ -607,16 +634,6 @@ export function setupRoutes(options: SetupOptions): { routes: Route[] } {
     { method: "GET", path: "/api/harnesses", handler: harnesses },
     { method: "GET", path: "/api/team", handler: team },
     { method: "POST", path: "/api/team", handler: ({ body }) => queue(() => saveTeam(body)) },
-    {
-      method: "GET",
-      path: "/api/setup/events",
-      handler: () =>
-        new EventStream((send) => {
-          listeners.add(send);
-          for (const job of jobs.values()) send("job", job);
-          return () => listeners.delete(send);
-        }),
-    },
   ];
   for (const harness of SETUP_HARNESSES) {
     const spec = harnessSetupSpec(harness);
@@ -670,5 +687,5 @@ export function setupRoutes(options: SetupOptions): { routes: Route[] } {
       handler: ({ body, params }) => providerSignin(params?.provider, body),
     },
   );
-  return { routes };
+  return { routes, bus: withCurrentJobs(options.bus, () => jobs.values()) };
 }
