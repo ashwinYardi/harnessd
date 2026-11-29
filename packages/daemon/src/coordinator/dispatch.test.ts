@@ -442,3 +442,19 @@ test("a resumed QA or review send-back also asks for the whole Evidence section 
   const none = buildResumePrompt({ issue, review: { failing: ["x"] } });
   assert.ok(!none.includes("## Evidence"), "no items, no section");
 });
+
+test("a review send-back that an evidence miss joined lists both, cold and resumed (D-066)", () => {
+  const review = {
+    source: "review" as const,
+    prUrl: "https://github.test/o/r/pull/7",
+    failing: ["R1 (src/api.ts:12) Fix it."],
+    evidence: ["1. Avatars show"],
+  };
+  const cold = buildPartPrompt({ agent, issue: briefIssue, branch: "b", review });
+  assert.ok(cold.includes("R1 (src/api.ts:12) Fix it."));
+  assert.ok(cold.includes("## Evidence missing"));
+  assert.ok(cold.includes("- 1. Avatars show"));
+  const resume = buildResumePrompt({ issue: briefIssue, review });
+  assert.ok(resume.includes("Findings to fix:\nR1 (src/api.ts:12) Fix it."));
+  assert.ok(resume.includes("No evidence for these Done-when items:\n- 1. Avatars show"));
+});

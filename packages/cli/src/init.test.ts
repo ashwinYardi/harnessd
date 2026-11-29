@@ -310,9 +310,11 @@ test("a build without the pack, or a broken config.toml, fails the skills step",
 });
 
 const VERIFY_APP = `${REPO}/.harnessd/skills/verify-app/SKILL.md`;
+const CLAUDE_APP = `${REPO}/.claude/skills/verify-app/SKILL.md`;
+const AGENTS_APP = `${REPO}/.agents/skills/verify-app/SKILL.md`;
 
-test("init writes a first verify-app skill into a workspace repo that has none (D-066)", async () => {
-  const f = fake({ installed: ALL });
+test("init writes a first verify-app skill into the harnessd folder a repo already has (D-066)", async () => {
+  const f = fake({ installed: ALL, files: { [`${REPO}/.harnessd/config.toml`]: "" } });
   assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
   assert.equal(f.files.get(VERIFY_APP), VERIFY_APP_SKILL);
   assert.ok(
@@ -325,12 +327,40 @@ test("init writes a first verify-app skill into a workspace repo that has none (
   assert.match(VERIFY_APP_SKILL, /^---\nname: verify-app\ndescription: /);
 });
 
-test("init keeps a verify-app skill the repo already has, and skips a folder with no git (D-066)", async () => {
-  for (const path of [VERIFY_APP, `${REPO}/.claude/skills/verify-app/SKILL.md`]) {
+test("init writes verify-app into an existing skills root, else only says where it goes (D-066)", async () => {
+  for (const [root, path] of [
+    [".claude/skills", CLAUDE_APP],
+    [".agents/skills", AGENTS_APP],
+  ] as const) {
+    const f = fake({ installed: ALL, files: { [`${REPO}/${root}/tdd/SKILL.md`]: "tdd" } });
+    assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
+    assert.equal(f.files.get(path), VERIFY_APP_SKILL, root);
+    assert.ok(
+      ![...f.files.keys()].some((k) => k.startsWith(`${REPO}/.harnessd/`)),
+      "no opt-in marker",
+    );
+  }
+  const bare = fake({ installed: ALL });
+  assert.equal(await runInit(["--no-service"], bare.io, bare.sys), 0);
+  assert.ok(
+    ![...bare.files.keys()].some((k) => k.startsWith(`${REPO}/.`)),
+    "nothing written in the repo",
+  );
+  assert.ok(
+    bare.out.includes(
+      `verify-app: no skills folder in ${REPO}; copy ${PACK_DIR}/templates/verify-app/SKILL.md to .harnessd/skills/verify-app/SKILL.md when the repo uses harnessd`,
+    ),
+    bare.out.join("\n"),
+  );
+});
+
+test("init keeps a verify-app skill in any skills root, and skips a folder with no git (D-066)", async () => {
+  for (const path of [VERIFY_APP, CLAUDE_APP, AGENTS_APP]) {
     const f = fake({ installed: ALL, files: { [path]: "ours\n" } });
     assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
     assert.equal(f.files.get(path), "ours\n");
-    assert.ok(!f.files.has(VERIFY_APP) || path === VERIFY_APP, "no second copy");
+    const copies = [...f.files.keys()].filter((k) => k.endsWith("verify-app/SKILL.md"));
+    assert.deepEqual(copies, [path], "no second copy");
     assert.ok(
       f.out.some((l) => l.startsWith("verify-app: kept ")),
       f.out.join("\n"),
