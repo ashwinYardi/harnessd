@@ -6,7 +6,7 @@
 - If a change contradicts a decision, add a new decision record (D-044). Don't silently diverge.
 - Work only on Linear issues in **Ready** (team Meta Harness, project harnessd). One issue = one branch = one small PR. Put `MET-<n>` in the PR title.
 - Harness integration goes through CLIs only (D-002). Never add a vendor SDK.
-- UI: dense, quiet, keyboard-first and professional. No gradients, emoji, or filler copy.
+- UI: keyboard-first and fast to scan, with craft and character: teammates with identity, purposeful motion, depth and delight (D-072). No emoji, filler copy, gradient text or glass.
 - Every PR has tests or a clear reason why not. CI must be green.
 - **Builder runs.** harnessd commits, pushes and opens the PR after your run. Do not run `git commit`, `git push` or `gh pr create`.
 - Don't touch protected paths without human review: auth, payments, secrets, release config, merge-gate config.

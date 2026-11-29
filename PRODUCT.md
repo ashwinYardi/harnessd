@@ -9,7 +9,7 @@ A local daemon and desktop app that runs a team of coding agents (coordinator, B
 One developer, or a small team lead, who runs harnessd on their own Mac. They are technical. They check in a few times a day, and they want to know three things fast: what is running, what is blocked, and what needs them.
 
 ## Mode
-**Operate.** This is a tool, not a marketing surface. Scanability, consistency and keyboard speed come before expression. The brand shows in precise details.
+**Operate, with craft (D-072).** It is a tool first: scanability, consistency and keyboard speed come first. On top of that core, the app should feel like a crafted team you enjoy working with: teammates with identity, motion that explains change, depth, and moments of delight.
 
 ## The surfaces in v0.1
 - The board: issues by state.
@@ -25,9 +25,11 @@ One developer, or a small team lead, who runs harnessd on their own Mac. They ar
 Settings has a sub-nav and one card per harness or connection. Each card shows the service's logo and name, a state badge, what was found, the fix for a failure, and its actions. A card answers "does this work, and if not, what do I do" without a click.
 
 ## Pinned aesthetic
-- Dense, quiet, keyboard-first, professional. Small type, tight rows and thin borders let one screen hold the whole team. Color is rare, so a red Needs you count stands out at once. Every action has a key. The UI looks like a well-made tool, not a product page.
+- Keyboard-first and fast to scan, with craft and character (D-072). Data rows stay tight, so one screen holds the whole team. Needs you stays the loudest thing on screen. Every action has a key.
+- Each agent is a teammate: an original illustrated avatar, a name and a role, with its live state shown on the avatar.
+- Motion explains change: cards travel, runs grow in, a merge settles. Depth and a gentle glow mark live work. Empty states, first run and finished work get small, original moments of delight.
 - Real service logos (GitHub, Linear, Slack, Claude, OpenAI, OpenCode, git) next to their names, in one color, so the eye finds a service by its shape first.
-- No gradients, no emoji, no filler copy, no decorative illustration (AGENTS.md).
+- No emoji, no filler copy, no gradient text, no glass or backdrop blur (AGENTS.md, `impeccable detect`). Illustration is original and has a job: identity, an empty state or a moment of delight.
 - Light and dark themes. Text contrast meets WCAG AA.
 
 ## UX rules
