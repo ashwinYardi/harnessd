@@ -40,6 +40,7 @@ export const PLAN_RULES = [
   "shape",
   "empty_field",
   "ui_part_role",
+  "daemon_verify",
   "part_order",
   "docs_only_part",
   "done_when_range",
@@ -63,6 +64,7 @@ export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   shape: "D-049",
   empty_field: "D-049",
   ui_part_role: "D-071",
+  daemon_verify: "D-071",
   part_order: "D-049",
   docs_only_part: "D-049",
   done_when_range: "D-049",
@@ -78,6 +80,8 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   empty_field:
     "fill every brief field: goal, files, steps, verify and outOfScope, and give the part a parent Done-when number when the parent has items",
   ui_part_role: "a part with UI files takes the frontend role; it may also change daemon files",
+  daemon_verify:
+    "a UI part that changes the daemon adds a Verify command that runs the daemon tests",
   part_order: "plan the backend part before the frontend part",
   docs_only_part: "keep a docs-only ticket as one part",
   done_when_range: "use Done-when numbers from the parent list",
@@ -139,25 +143,31 @@ export function briefPointer(text: string, teamKey: string): string | undefined 
   return undefined;
 }
 
-/** Paths of the frontend area: the UI app (MET-161). */
-export const FRONTEND_AREA_PREFIX = "packages/ui/app/";
+/** Paths of the frontend area: the whole UI package (MET-161, D-071). */
+export const FRONTEND_AREA_PREFIX = "packages/ui/";
 
-/**
- * Paths of the backend area: daemon, shared types, CLI and the daemon-side UI serving
- * (MET-161).
- */
+/** Paths of the backend area: daemon, shared types and CLI (MET-161). */
 export const BACKEND_AREA_PREFIXES = [
   "packages/daemon/",
   "packages/shared/",
   "packages/cli/",
-  "packages/ui/src/",
 ] as const;
+
+/** Paths of the daemon; a UI part that changes one runs the daemon tests (D-071). */
+export const DAEMON_AREA_PREFIX = "packages/daemon/";
+
+/**
+ * A Verify command that runs the daemon tests: the daemon filter, every package or the root
+ * test script (D-071).
+ */
+const DAEMON_TEST_COMMAND =
+  /\bpnpm\s+(?:--filter[=\s]+@harnessd\/daemon\s+(?:run\s+)?test|-r\s+(?:run\s+)?test|(?:run\s+)?test)(?=$|[\s;&|])/;
 
 /** The area a repo path belongs to. Docs may sit in a part of either area (MET-161). */
 export type FileArea = "frontend" | "backend" | "docs" | "other";
 
 function repoPath(file: string): string {
-  return file.trim().replace(/^\.\//, "");
+  return file.trim().replace(/^(?:\.\/|\/)+/, "");
 }
 
 /** A path's area, from its prefix. A `.md` file or a `docs/` path is docs (MET-161). */
@@ -506,6 +516,8 @@ function parsePartCalls(
  * - every brief field is non-empty, and the arrays hold at least one entry;
  * - a part that lists a UI file has the frontend role, so its QA area, QA mode and skills
  *   follow the UI work (D-071); a frontend part may still list daemon files;
+ * - a frontend part that changes the daemon runs the daemon tests in Verify, because its QA
+ *   browses only the demo app (D-071);
  * - no docs-only part joins a multi-part plan;
  * - no frontend part comes before a backend part;
  * - every Done-when number points into the parent's parsed list;
@@ -555,6 +567,18 @@ export function checkPlan(
       fail(
         "ui_part_role",
         `${path}.role: a part that lists the UI file "${uiFile}" takes the frontend role; it may also change daemon files (D-071)`,
+      );
+    }
+    // QA of a frontend part browses the demo app, so tests prove its daemon side (D-071).
+    const daemonFile = part.files.find((file) => repoPath(file).startsWith(DAEMON_AREA_PREFIX));
+    if (
+      part.role === "frontend" &&
+      daemonFile !== undefined &&
+      !part.verify.some((check) => DAEMON_TEST_COMMAND.test(check.run))
+    ) {
+      fail(
+        "daemon_verify",
+        `${path}.verify: a UI part that changes "${daemonFile}" adds a Verify command that runs the daemon tests (pnpm --filter @harnessd/daemon test) (D-071)`,
       );
     }
     // Docs changes go in the part whose code they describe, never in a docs part.
@@ -685,7 +709,7 @@ export function buildPlanPrompt({
     "You are the harnessd coordinator. Plan the parts of this Linear issue for the Backend and Frontend agents.",
     [
       "Rules:",
-      '- A part has role "backend" (daemon, CLI, adapters, integrations, shared types, docs) or "frontend" (the UI in packages/ui/app/). A part that lists any file under "packages/ui/app/" takes the frontend role; a frontend part may also change daemon, shared and CLI files.',
+      '- A part has role "backend" (daemon, CLI, adapters, integrations, shared types, docs) or "frontend" (the UI in packages/ui/). A part that lists any file under "packages/ui/" takes the frontend role; a frontend part may also change daemon, shared and CLI files. A frontend part that changes a file under "packages/daemon/" adds a Verify command that runs the daemon tests (pnpm --filter @harnessd/daemon test), because its QA browses only the demo app.',
       "- Split rule: plan ONE part by default. The ticket already is the breakdown the owner and the coordinator made while planning. Split only for a reason you state: the work will not fit one part of size M, or it has independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost (cold builder start, PR, CI, review, QA, merge, restart), and parts run one after another. Every part is at most size M (D-071).",
       "- When you split by area, the backend part (shared types, API, daemon) comes first and blocks the frontend part, which builds against the merged contract.",
       "- A part lists the repo paths it changes.",

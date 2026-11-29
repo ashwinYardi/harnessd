@@ -14,6 +14,7 @@ import type {
 import {
   buildPlanPrompt,
   checkPlan,
+  fileArea,
   MAX_PLAN_PARTS,
   PLAN_RULE_FIXES,
   PLAN_RULES,
@@ -423,6 +424,7 @@ test("checkPlan sets no per-part Done-when or file cap (D-071)", () => {
     assert.ok(!(PLAN_RULES as readonly string[]).includes(rule), rule);
   }
   assert.ok((PLAN_RULES as readonly string[]).includes("ui_part_role"));
+  assert.ok((PLAN_RULES as readonly string[]).includes("daemon_verify"));
 });
 
 test("a 6-item backend-plus-UI ticket passes the plan check as one part (D-071)", () => {
@@ -500,7 +502,7 @@ test("a part may list backend and UI files; its role names where most work is (D
   assert.deepEqual(checkPlan([part({ role: "frontend", files: mixed })], issue()), []);
   // A backend part with no UI file passes.
   assert.deepEqual(
-    checkPlan([part({ files: mixed.filter((f) => !f.startsWith("packages/ui/app/")) })], issue()),
+    checkPlan([part({ files: mixed.filter((f) => !f.startsWith("packages/ui/")) })], issue()),
     [],
   );
 });
@@ -531,6 +533,70 @@ test("a part with UI files must take the frontend role (ui_part_role, D-071)", (
     assert.equal(frontend.parts.length, 1);
     assert.deepEqual(checkPlan(frontend.parts, issue()), []);
   }
+});
+
+test("every path under packages/ui/ is a UI file, also with a leading slash (D-071)", () => {
+  for (const file of [
+    "packages/ui/vite.config.ts",
+    "packages/ui/src/serve.ts",
+    "/packages/ui/app/src/x.tsx",
+    "./packages/ui/index.html",
+  ]) {
+    assert.equal(fileArea(file), "frontend", file);
+  }
+  assert.equal(fileArea("packages/ui/README.md"), "docs");
+  assert.equal(fileArea("/packages/daemon/src/a.ts"), "backend");
+  const backend = parsePlanReply(reply([brief({ files: ["packages/ui/vite.config.ts"] })]));
+  assert.equal(backend.ok, true);
+  if (backend.ok) {
+    assert.deepEqual(
+      checkPlan(backend.parts, issue()).map((e) => e.rule),
+      ["ui_part_role"],
+    );
+  }
+});
+
+test("a UI part that changes the daemon runs the daemon tests (daemon_verify, D-071)", () => {
+  const files = ["packages/ui/app/src/x.tsx", "packages/daemon/src/api.ts"];
+  const ui = (run: string) =>
+    parsePlanReply(
+      reply([brief({ role: "frontend", files, verify: [{ run, expect: "passes" }] })]),
+    );
+  const without = ui("pnpm --filter @harnessd/ui test");
+  assert.equal(without.ok, true);
+  if (without.ok) {
+    const errors = checkPlan(without.parts, issue());
+    assert.deepEqual(
+      errors.map((e) => e.rule),
+      ["daemon_verify"],
+      text(errors),
+    );
+    assert.match(
+      errors[0]?.text ?? "",
+      /parts\[0\]\.verify: a UI part that changes "packages\/daemon\/src\/api\.ts"/,
+    );
+  }
+  assert.equal(
+    PLAN_RULE_FIXES.daemon_verify,
+    "a UI part that changes the daemon adds a Verify command that runs the daemon tests",
+  );
+  for (const run of ["pnpm --filter @harnessd/daemon test", "pnpm -r test", "pnpm test"]) {
+    const ok = ui(run);
+    assert.equal(ok.ok, true);
+    if (ok.ok) assert.deepEqual(checkPlan(ok.parts, issue()), [], run);
+  }
+  // A UI part with no daemon file needs no daemon tests.
+  const plain = parsePlanReply(
+    reply([
+      brief({
+        role: "frontend",
+        files: ["packages/ui/app/src/x.tsx", "packages/shared/src/a.ts"],
+        verify: [{ run: "pnpm --filter @harnessd/ui test", expect: "passes" }],
+      }),
+    ]),
+  );
+  assert.equal(plain.ok, true);
+  if (plain.ok) assert.deepEqual(checkPlan(plain.parts, issue()), []);
 });
 
 test("checkPlan rejects a frontend part that comes before a backend part (MET-161)", () => {
@@ -765,8 +831,9 @@ test("the plan prompt makes one part the default and asks for a stated split rea
   assert.match(prompt, /a frontend part may also change daemon, shared and CLI files/);
   assert.match(
     prompt,
-    /A part that lists any file under "packages\/ui\/app\/" takes the frontend role/,
+    /A frontend part that changes a file under "packages\/daemon\/" adds a Verify command that runs the daemon tests/,
   );
+  assert.match(prompt, /A part that lists any file under "packages\/ui\/" takes the frontend role/);
   assert.match(prompt, /Every part is at most size M/);
   assert.match(prompt, /When you split by area, the backend part .* comes first/);
   assert.match(prompt, /Docs changes go in the part whose code they describe/);

@@ -7,7 +7,7 @@ Status: accepted 2026-11-29 by the owner. Amends D-049 (the size rule, the area 
 - **One part by default.** The tickets already are the breakdown that the owner and the coordinator made while planning. The plan step does not force a second split by fixed rules.
 - **The coordinator splits only for a reason it states.** For example, the work will not fit one part of size M, or it has independent chunks. The plan's `reason` (MET-160) carries it, for a one-part plan and for a split.
 - **The cost of a split.** Each extra part adds about 10 to 15 minutes of fixed cost: a cold builder start, a PR, CI, review, QA, the merge and a restart. Parts run one after another (D-040), so the cost adds up.
-- **A part may touch backend and UI.** A part that lists any UI file (`fileArea` is frontend, under `packages/ui/app/`) takes the frontend role. A frontend part may also change daemon, shared and CLI files. A part with no UI file takes the backend role. When the coordinator does split by area, the backend part still comes first.
+- **A part may touch backend and UI.** A part that lists any UI file (`fileArea` is frontend: every path under `packages/ui/` except `.md` docs, with a leading `./` or `/` ignored) takes the frontend role. A frontend part may also change daemon, shared and CLI files. A part with no UI file takes the backend role. When the coordinator does split by area, the backend part still comes first.
 - **Why the role matters.** The QA area (browser QA for a frontend part, in `qa.ts`), the QA mode (`qa_mode`: a frontend part needs agent QA) and the skill set (impeccable is withheld from non-UI runs, in `worktree-sync.ts`) all follow the part role. A UI file in a backend part would get no browser QA, could use `qa: "tests"` and would lose impeccable.
 - **Size M is the upper size of one part.** The prompt still allows only S or M, and an L part still goes to Needs input (D-014).
 
@@ -24,6 +24,9 @@ The prompt drops the "Size rule" line (one area, about 3 Done-when items, about 
 This rule is new. It guards correctness, not size:
 
 - `ui_part_role`: a part that lists a UI file has the frontend role. Fix: "a part with UI files takes the frontend role; it may also change daemon files". It never forces a split: the same part passes as one part with the frontend role.
+- `daemon_verify`: a frontend part that lists a file under `packages/daemon/` has a Verify command that runs the daemon tests (`pnpm --filter @harnessd/daemon test`, `pnpm -r test` or `pnpm test`). Fix: "a UI part that changes the daemon adds a Verify command that runs the daemon tests".
+
+The limit: QA of a mixed part browses the demo app only, because the QA area follows the frontend role. The demo app does not run the daemon, so a broken daemon route does not show in QA. The daemon side of a mixed part is proved by its Verify tests and by CI.
 
 These rules stay, because each one guards correctness or shape, not size:
 
