@@ -222,15 +222,16 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
         );
       }
       case "pause": {
-        const parsed = parseArgs(rest, new Set(["--reason"]));
+        const parsed = parseArgs(rest, new Set(["--reason", "--idempotency-key"]));
         one(parsed, "no positional arguments", 0);
         const reason = flag(parsed, "--reason");
+        // The pause route has no idempotency key; ctl accepts the flag for a uniform CLI.
         return needsDaemon(
           await createClient(io).post("/api/pause", reason === undefined ? {} : { reason }),
         );
       }
       case "resume": {
-        one(parseArgs(rest, new Set()), "no arguments", 0);
+        one(parseArgs(rest, new Set(["--idempotency-key"])), "no arguments", 0);
         return needsDaemon(await createClient(io).post("/api/resume", {}));
       }
       case "status": {

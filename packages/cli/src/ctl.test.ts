@@ -217,6 +217,31 @@ test("ctl pause and resume call their routes and print the answer", async () => 
   });
 });
 
+test("ctl pause and resume accept the optional idempotency key", async () => {
+  const paused = { paused: true, since: "2026-11-30T09:00:00.000Z", cancelled: 1 };
+  const pause = await run(["pause", "--idempotency-key", "met-308-pause"], {
+    fetch: async () => json(paused),
+  });
+  assert.equal(pause.code, 0);
+  assert.deepEqual(pause.body, paused);
+  assert.deepEqual(pause.calls[0], {
+    url: `${URL_BASE}/api/pause`,
+    method: "POST",
+    body: {},
+  });
+
+  const resume = await run(["resume", "--idempotency-key", "met-308-resume"], {
+    fetch: async () => json({ paused: false }),
+  });
+  assert.equal(resume.code, 0);
+  assert.deepEqual(resume.body, { paused: false });
+  assert.deepEqual(resume.calls[0], {
+    url: `${URL_BASE}/api/resume`,
+    method: "POST",
+    body: {},
+  });
+});
+
 test("ctl status reads /api/loop and /api/pause, never /api/status", async () => {
   const loop = { state: "running", blocking: [] };
   const pause = { paused: false };

@@ -15,10 +15,12 @@ Every command prints **one compact JSON object on stdout**.
   `{ "error", "message", "status"?, "fields"? }`.
 - **Exit 2** — a usage error; stdout is `{ "error": "usage", "message" }`.
 
-A write command takes an optional `--idempotency-key <key>`. Without one, ctl sends a new
-random UUID. Repeating a call with the same key is safe while the daemon keeps the key:
-the same body returns the saved answer, and a different body answers 409
+Every issue write command takes an optional `--idempotency-key <key>`. Without one, ctl
+sends a new random UUID. Repeating a call with the same key is safe while the daemon keeps
+the key: the same body returns the saved answer, and a different body answers 409
 `idempotency_conflict`. See [docs/API.md](API.md#issue-routes-met-257) for the body rules.
+`pause` and `resume` also accept the flag for a uniform command line, but their routes have
+no idempotency key and ctl does not send it.
 
 When no daemon is running, every command prints:
 
@@ -95,10 +97,11 @@ harnessd ctl comment MET-307 "Please re-run QA at the new head." --idempotency-k
 Exit 0 on the updated issue; exit 1 when the issue is not found or the daemon is not
 running. Exit 2 when both text and `--file` are given, or the comment is empty.
 
-## `pause [--reason <text>]`
+## `pause [--reason <text>] [--idempotency-key <key>]`
 
-Arguments: an optional reason. Calls `POST /api/pause`. This is the API pause, not the
-flag file: `harnessd pause` remains the kill switch that works with no daemon (D-014).
+Arguments: an optional reason and an optional idempotency key. Calls `POST /api/pause`.
+This is the API pause, not the flag file: `harnessd pause` remains the kill switch that
+works with no daemon (D-014).
 
 ```sh
 harnessd ctl pause --reason "deploy freeze"
@@ -107,9 +110,9 @@ harnessd ctl pause --reason "deploy freeze"
 
 Exit 0 on the new pause state; exit 1 if the daemon is not running or the route fails.
 
-## `resume`
+## `resume [--idempotency-key <key>]`
 
-Arguments: none. Calls `POST /api/resume`.
+Arguments: an optional idempotency key. Calls `POST /api/resume`.
 
 ```sh
 harnessd ctl resume
