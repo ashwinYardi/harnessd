@@ -1,7 +1,7 @@
 // Merges what sync owns into a harness settings file that the user may also edit:
 // `.claude/settings.json`, `.codex/hooks.json` and `opencode.json`. Sync replaces its top-level keys,
 // such as OpenCode permission and websearch, and preserves user-owned settings. See docs/SYNC.md "Hooks and subagents".
-import type { HookEvents, HookGroup } from "@harnessd/shared";
+import { type HookEvents, type HookGroup, isRecord } from "@harnessd/shared";
 import { jsonFile } from "./format.ts";
 
 /** The part of a settings file that sync owns. */
@@ -19,21 +19,17 @@ export interface NativeSettings {
 
 type Json = Record<string, unknown>;
 
-function isObject(value: unknown): value is Json {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function refuse(path: string, why: string): never {
   throw new Error(`harnessd sync: ${path} ${why}. Fix it or delete it, then run sync again.`);
 }
 
 /** True when `group` is the same group as `ours`: same matcher and a shared command. */
 function sameGroup(group: unknown, ours: HookGroup): boolean {
-  if (!isObject(group) || group.matcher !== ours.matcher || !Array.isArray(group.hooks)) {
+  if (!isRecord(group) || group.matcher !== ours.matcher || !Array.isArray(group.hooks)) {
     return false;
   }
   return group.hooks.some(
-    (hook) => isObject(hook) && ours.hooks.some((h) => h.command === hook.command),
+    (hook) => isRecord(hook) && ours.hooks.some((h) => h.command === hook.command),
   );
 }
 
@@ -42,7 +38,7 @@ function sameGroup(group: unknown, ours: HookGroup): boolean {
  * shared command) is replaced in place; any other group is appended. The rest stays.
  */
 export function mergeHooks(existing: unknown, ours: HookEvents, path: string): Json {
-  if (existing !== undefined && !isObject(existing))
+  if (existing !== undefined && !isRecord(existing))
     refuse(path, 'has a "hooks" that is not an object');
   const out: Json = { ...(existing ?? {}) };
   for (const [event, groups] of Object.entries(ours)) {
@@ -75,14 +71,14 @@ export function mergeSettings(
     } catch {
       refuse(path, "is not valid JSON");
     }
-    if (!isObject(data)) refuse(path, "is not a JSON object");
-    base = data;
+    if (!isRecord(data)) refuse(path, "is not a JSON object");
+    base = data as Json;
   }
   const out: Json = { ...base, ...ours.keys };
   if (Object.keys(ours.hooks).length > 0) out.hooks = mergeHooks(base.hooks, ours.hooks, path);
   for (const [key, entries] of Object.entries(ours.entries ?? {})) {
     const current = base[key];
-    if (current !== undefined && !isObject(current)) {
+    if (current !== undefined && !isRecord(current)) {
       refuse(path, `has a "${key}" that is not an object`);
     }
     out[key] = { ...(current ?? {}), ...entries };
@@ -103,7 +99,7 @@ export function missingHookEvents(text: string | undefined, ours: HookEvents): s
   }
   return Object.entries(ours)
     .filter(([event, groups]) => {
-      const current = isObject(hooks) ? hooks[event] : undefined;
+      const current = isRecord(hooks) ? hooks[event] : undefined;
       return groups.some((g) => !Array.isArray(current) || !current.some((c) => sameGroup(c, g)));
     })
     .map(([event]) => event);

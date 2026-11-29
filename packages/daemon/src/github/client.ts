@@ -2,7 +2,7 @@
 // Auth is whatever `gh` uses (GH_TOKEN, GITHUB_TOKEN or `gh auth login`); harnessd never
 // reads or stores a token. See docs/LOOP.md.
 import { spawn } from "node:child_process";
-import type { MergeMethod } from "@harnessd/shared";
+import { isRecord, type MergeMethod } from "@harnessd/shared";
 
 /** An open pull request, as `gh pr list --json` reports it. */
 export interface PullRequest {
@@ -121,10 +121,6 @@ const PR_FIELDS = "number,title,url,headRefName,headRefOid,baseRefName,isDraft,i
 
 type Obj = Record<string, unknown>;
 
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function parseJson(text: string, what: string): unknown {
   try {
     return JSON.parse(text);
@@ -145,7 +141,7 @@ export function parsePullRequests(text: string): PullRequest[] {
   if (!Array.isArray(value)) throw new GitHubError("gh pr list: expected a JSON array");
   return value.map((raw, i) => {
     const what = `pr list[${i}]`;
-    if (!isObj(raw)) throw new GitHubError(`gh ${what}: expected an object`);
+    if (!isRecord(raw)) throw new GitHubError(`gh ${what}: expected an object`);
     return {
       number: field<number>(raw, "number", "number", what),
       title: field<string>(raw, "title", "string", what),
@@ -162,12 +158,12 @@ export function parsePullRequests(text: string): PullRequest[] {
 /** Parses `gh pr view <n> --json files`. */
 export function parsePullRequestFiles(text: string): PullRequestFile[] {
   const value = parseJson(text, "pr view");
-  if (!isObj(value) || !Array.isArray(value.files)) {
+  if (!isRecord(value) || !Array.isArray(value.files)) {
     throw new GitHubError("gh pr view: expected an object with a files array");
   }
   return value.files.map((raw, i) => {
     const what = `pr view files[${i}]`;
-    if (!isObj(raw)) throw new GitHubError(`gh ${what}: expected an object`);
+    if (!isRecord(raw)) throw new GitHubError(`gh ${what}: expected an object`);
     return {
       path: field<string>(raw, "path", "string", what),
       additions: field<number>(raw, "additions", "number", what),
@@ -240,7 +236,7 @@ function parseCheck(raw: Obj): PullRequestCheck & { key: string; at: string } {
 export function parsePullRequestStatus(text: string): PullRequestStatus {
   const value = parseJson(text, "pr view");
   const what = "pr view";
-  if (!isObj(value)) throw new GitHubError(`gh ${what}: expected an object`);
+  if (!isRecord(value)) throw new GitHubError(`gh ${what}: expected an object`);
   const state = field<string>(value, "state", "string", what);
   if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") {
     throw new GitHubError(`gh ${what}: state: unexpected ${JSON.stringify(state)}`);
@@ -251,7 +247,7 @@ export function parsePullRequestStatus(text: string): PullRequestStatus {
   // A re-run leaves the earlier run in the rollup too: the latest one per name decides.
   const latest = new Map<string, PullRequestCheck & { key: string; at: string }>();
   for (const raw of rollup) {
-    if (!isObj(raw)) continue;
+    if (!isRecord(raw)) continue;
     const check = parseCheck(raw);
     const seen = latest.get(check.key);
     if (seen === undefined || check.at >= seen.at) latest.set(check.key, check);
@@ -335,8 +331,8 @@ export function createGhCli(options: GhCliOptions): GitHub {
     async defaultBranch() {
       const { stdout } = await gh(["repo", "view", "--json", "defaultBranchRef"]);
       const value = parseJson(stdout, "repo view");
-      const ref = isObj(value) ? value.defaultBranchRef : undefined;
-      const name = isObj(ref) ? ref.name : undefined;
+      const ref = isRecord(value) ? value.defaultBranchRef : undefined;
+      const name = isRecord(ref) ? ref.name : undefined;
       if (typeof name !== "string" || name === "") {
         throw new GitHubError("gh repo view: defaultBranchRef: expected a branch name");
       }
@@ -415,7 +411,7 @@ export function createGhCli(options: GhCliOptions): GitHub {
         JSON.stringify(payload),
       );
       const value = parseJson(stdout, "api reviews");
-      if (!isObj(value) || typeof value.html_url !== "string") {
+      if (!isRecord(value) || typeof value.html_url !== "string") {
         throw new GitHubError("gh api reviews: expected an object with html_url");
       }
       return value.html_url;

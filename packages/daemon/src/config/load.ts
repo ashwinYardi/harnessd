@@ -10,6 +10,7 @@ import {
   type ConfigLayer,
   type ConfigScope,
   type HookEvents,
+  isRecord,
   type MergedConfig,
   parseAgentSettings,
   parseConfigFile,
@@ -88,27 +89,23 @@ export const PACK_MARKER = ".harnessd-pack";
  */
 export const NATIVE_DIR = ".harnessd-native";
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** Checks the shape of one harness's hooks in hooks.json. */
 function parseHookEvents(value: unknown, label: string, key: string): HookEvents {
-  if (!isObject(value)) throw new ConfigError(label, key, "expected a table of hook events");
+  if (!isRecord(value)) throw new ConfigError(label, key, "expected a table of hook events");
   for (const [event, groups] of Object.entries(value)) {
     if (!Array.isArray(groups)) {
       throw new ConfigError(label, `${key}.${event}`, "expected an array of hook groups");
     }
     groups.forEach((group, i) => {
       const at = `${key}.${event}[${i}]`;
-      if (!isObject(group) || !Array.isArray(group.hooks)) {
+      if (!isRecord(group) || !Array.isArray(group.hooks)) {
         throw new ConfigError(label, at, "expected { matcher?, hooks: [...] }");
       }
       if (group.matcher !== undefined && typeof group.matcher !== "string") {
         throw new ConfigError(label, `${at}.matcher`, "expected a string");
       }
       group.hooks.forEach((hook, j) => {
-        if (!isObject(hook) || typeof hook.command !== "string") {
+        if (!isRecord(hook) || typeof hook.command !== "string") {
           throw new ConfigError(label, `${at}.hooks[${j}].command`, "expected a string");
         }
         if (typeof hook.type !== "string") {
@@ -137,7 +134,7 @@ async function loadNative(
     } catch (e) {
       throw new ConfigError(label, undefined, `invalid JSON: ${(e as Error).message}`);
     }
-    if (!isObject(data)) throw new ConfigError(label, undefined, "expected a JSON object");
+    if (!isRecord(data)) throw new ConfigError(label, undefined, "expected a JSON object");
     for (const key of Object.keys(data)) {
       if (key !== "claude" && key !== "codex") {
         throw new ConfigError(label, key, "unknown key; expected claude or codex");

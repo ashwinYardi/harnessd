@@ -508,9 +508,7 @@ function readLines(stream: Readable, onLine: (line: string) => void): void {
   stream.on("error", () => {});
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+export { isRecord } from "@harnessd/shared";
 
 export function count(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
