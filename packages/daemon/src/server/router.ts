@@ -46,8 +46,16 @@ export class RawBody {
   }
 }
 
-/** Sends one server-sent event. `data` goes out as one line of JSON, and `seq` as the `id:`. */
-export type SendEvent = (event: string, data: unknown, seq?: number) => boolean;
+/**
+ * Sends one server-sent event. `data` goes out as one line of JSON and `id` as the `id:`.
+ * The result is false when the response is backed up (the frame is still queued in it).
+ * `onDrain` arms a one-shot listener for the next drain; `close` destroys the response.
+ */
+export interface SendEvent {
+  (event: string, data: unknown, id?: string): boolean;
+  onDrain(listener: () => void): () => void;
+  close(): void;
+}
 
 /** Starts a stream: `send` writes a frame, `lastEventId` is the client's Last-Event-ID. */
 export type OpenEventStream = (send: SendEvent, lastEventId?: string) => () => void;
@@ -55,7 +63,7 @@ export type OpenEventStream = (send: SendEvent, lastEventId?: string) => () => v
 /**
  * A 200 that stays open as server-sent events (D-024). `open` starts sending and returns
  * the function that stops it, called when the client goes or the server closes.
- * `queueSize` is how many unsent frames a backed-up response may hold before it ends.
+ * `queueSize` is how many unsent frames a backed-up response may hold before it is dropped.
  */
 export class EventStream {
   readonly open: OpenEventStream;
@@ -178,43 +186,74 @@ function openStream(
   });
   res.write(": open\n\n");
   // res.write returns false when the response is backed up; frames then wait for drain.
-  // Once more than the queue bound wait there, the client is too far behind: end it, and
-  // its reconnect replays from Last-Event-ID or asks for a snapshot.
+  // Once more than the queue bound wait there, the client is too far behind: destroy the
+  // response, and its reconnect replays from Last-Event-ID or asks for a snapshot.
   let waiting = false;
   let unsent = 0;
-  const send: SendEvent = (event, data, seq) => {
-    if (res.writableEnded) return false;
-    if (waiting) {
-      unsent += 1;
-      if (unsent > stream.queueSize) {
-        res.end();
-        return false;
-      }
-    }
-    const id = seq === undefined ? "" : `id: ${seq}\n`;
-    const ok = res.write(`${id}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    if (!ok && !waiting) {
-      waiting = true;
-      unsent = 1;
-    }
-    return ok;
-  };
+  let stop: (() => void) | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+
   const drained = (): void => {
     waiting = false;
     unsent = 0;
   };
-  res.on("drain", drained);
-  const heartbeat = setInterval(() => res.write(": ping\n\n"), STREAM_HEARTBEAT_MS);
-  heartbeat.unref();
-  streams?.add(res);
-  let stop: (() => void) | undefined;
   const end = (): void => {
-    clearInterval(heartbeat);
+    if (heartbeat !== undefined) clearInterval(heartbeat);
+    heartbeat = undefined;
     res.off("drain", drained);
     streams?.delete(res);
     stop?.();
     stop = undefined;
   };
+  // A client that never resumes reading must not keep the response and subscription alive.
+  const disconnect = (): void => {
+    end();
+    res.destroy();
+  };
+
+  const send: SendEvent = Object.assign(
+    (event: string, data: unknown, id?: string): boolean => {
+      if (res.writableEnded || res.destroyed) return false;
+      if (waiting) {
+        unsent += 1;
+        if (unsent > stream.queueSize) {
+          disconnect();
+          return false;
+        }
+      }
+      const line = id === undefined ? "" : `id: ${id}\n`;
+      const ok = res.write(`${line}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      if (ok) {
+        waiting = false;
+        unsent = 0;
+      } else if (!waiting) {
+        waiting = true;
+        unsent = 1;
+      }
+      return ok;
+    },
+    {
+      onDrain(listener: () => void): () => void {
+        const once = (): void => {
+          res.off("drain", once);
+          listener();
+        };
+        res.on("drain", once);
+        return () => res.off("drain", once);
+      },
+      close(): void {
+        disconnect();
+      },
+    },
+  );
+
+  res.on("drain", drained);
+  // A heartbeat while the response is backed up would add frames outside the bound.
+  heartbeat = setInterval(() => {
+    if (!waiting && !res.writableNeedDrain) res.write(": ping\n\n");
+  }, STREAM_HEARTBEAT_MS);
+  heartbeat.unref();
+  streams?.add(res);
   req.on("close", end);
   res.on("close", end);
   const header = req.headers["last-event-id"];

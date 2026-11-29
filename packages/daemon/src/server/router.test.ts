@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { request } from "node:http";
 import { test } from "node:test";
 import type { ServerEvent } from "@harnessd/shared";
 import { startDaemon } from "./daemon.ts";
-import { createEventBus } from "./events.ts";
-import { EventStream, HttpError, isLoopbackHost, matchRoute, type Route } from "./router.ts";
+import { createEventBus, formatEventId, type SendServerEvent } from "./events.ts";
+import {
+  EventStream,
+  HttpError,
+  isLoopbackHost,
+  matchRoute,
+  type Route,
+  type SendEvent,
+} from "./router.ts";
 
 const routes: Route[] = [
   { method: "GET", path: "/api/pause", handler: () => ({}) },
@@ -39,7 +47,6 @@ function parseFrame(raw: string): SseFrame | undefined {
 function sse(res: Response) {
   const reader = (res.body as ReadableStream<Uint8Array>).getReader();
   const decoder = new TextDecoder();
-  const frames: SseFrame[] = [];
   let buffer = "";
   let done = false;
 
@@ -59,14 +66,11 @@ function sse(res: Response) {
       if (end === -1) return undefined;
       const frame = parseFrame(buffer.slice(0, end));
       buffer = buffer.slice(end + 2);
-      if (frame === undefined) continue;
-      frames.push(frame);
-      if (match(frame)) return frame;
+      if (frame !== undefined && match(frame)) return frame;
     }
   }
 
   return {
-    frames,
     async next(match: (frame: SseFrame) => boolean): Promise<SseFrame | undefined> {
       for (;;) {
         const hit = take(match);
@@ -74,13 +78,55 @@ function sse(res: Response) {
         if (done || !(await fill())) return undefined;
       }
     },
-    /** Reads until the response closes, and gives every frame it carried. */
-    async all(): Promise<SseFrame[]> {
-      while (!done) {
-        await fill();
-        take(() => false);
-      }
-      return frames;
+  };
+}
+
+/** Lets the bus write through the router's send and share its drain signal. */
+function busSink(send: SendEvent): SendServerEvent {
+  return Object.assign(
+    (event: ServerEvent, id?: string): boolean => send(event.type, event.data, id),
+    { onDrain: send.onDrain, close: send.close },
+  );
+}
+
+/**
+ * Opens an SSE response with a raw client that reads the first frame, then pauses.
+ * `first` resolves once the response is established; `closed` once it is gone.
+ */
+function pausedClient(
+  url: string,
+  headers: Record<string, string> = {},
+): Promise<{ first: Promise<void>; closed: Promise<void> }> {
+  return new Promise((resolve, reject) => {
+    const req = request(url, { headers });
+    let signalFirst!: () => void;
+    const first = new Promise<void>((done) => {
+      signalFirst = done;
+    });
+    req.on("error", reject);
+    req.on("response", (res) => {
+      res.once("data", () => {
+        res.pause();
+        signalFirst();
+      });
+      res.on("error", () => {});
+      res.on("close", signalFirst);
+      resolve({ first, closed: new Promise((done) => res.on("close", () => done())) });
+    });
+    req.end();
+  });
+}
+
+/** A log line too large for the socket buffer, so its write reports backpressure. */
+function bigLog(marker: string): ServerEvent {
+  return {
+    type: "log",
+    data: {
+      seq: 1,
+      at: "2026-11-29T10:00:00.000Z",
+      source: "loop",
+      level: "info",
+      text: `${marker}-${"x".repeat(4_000_000)}`,
     },
   };
 }
@@ -123,7 +169,7 @@ test("matchPath reads :name segments; an exact path wins over a pattern", async 
   assert.ok(wrong instanceof HttpError && wrong.status === 405);
 });
 
-test("an SSE frame with a seq writes an id line, and the stream gets Last-Event-ID", async () => {
+test("an SSE frame with an id writes an id line, and the stream gets Last-Event-ID", async () => {
   const seen: Array<string | undefined> = [];
   const daemon = await startDaemon({
     routes: [
@@ -143,7 +189,7 @@ test("an SSE frame with a seq writes an id line, and the stream gets Last-Event-
                 level: "info",
                 text: "hi",
               },
-              42,
+              "daemon:42",
             );
             return () => {};
           }),
@@ -152,26 +198,26 @@ test("an SSE frame with a seq writes an id line, and the stream gets Last-Event-
   });
   try {
     const res = await fetch(`${daemon.url}/api/events`, {
-      headers: { "last-event-id": "41" },
+      headers: { "last-event-id": "daemon:41" },
     });
     const frames = sse(res);
     const pause = await frames.next((frame) => frame.event === "pause");
     const log = await frames.next((frame) => frame.event === "log");
     assert.equal(pause?.id, undefined, "an ephemeral frame has no id");
-    assert.equal(log?.id, "42", "a durable frame carries its seq as id");
+    assert.equal(log?.id, "daemon:42", "a durable frame carries its instance and seq");
     assert.equal(JSON.parse(log?.data ?? "").text, "hi");
-    assert.deepEqual(seen, ["41"]);
+    assert.deepEqual(seen, ["daemon:41"]);
 
     const plain = await fetch(`${daemon.url}/api/events`);
     await sse(plain).next((frame) => frame.event === "pause");
-    assert.deepEqual(seen, ["41", undefined], "a first connect sends no Last-Event-ID");
+    assert.deepEqual(seen, ["daemon:41", undefined], "a first connect sends no Last-Event-ID");
   } finally {
     await daemon.close();
   }
 });
 
 test("a reconnect replays the durable events it missed over the stream", async () => {
-  const bus = createEventBus({ now: () => 100 });
+  const bus = createEventBus({ instanceId: "daemon" });
   bus.publish({
     type: "log",
     data: { seq: 1, at: "2026-11-29T10:00:00.000Z", source: "loop", level: "info", text: "one" },
@@ -187,20 +233,17 @@ test("a reconnect replays the durable events it missed over the stream", async (
         path: "/api/events",
         handler: () =>
           new EventStream((send, lastEventId) => {
-            const stop = bus.subscribe(lastEventId, (event, seq) => {
-              send(event.type, event.data, seq);
-            });
-            return stop;
+            return bus.subscribe(lastEventId, busSink(send));
           }, bus.queueSize),
       },
     ],
   });
   try {
     const res = await fetch(`${daemon.url}/api/events`, {
-      headers: { "last-event-id": "100" },
+      headers: { "last-event-id": formatEventId("daemon", 1) },
     });
     const frame = await sse(res).next((f) => f.event === "log");
-    assert.equal(frame?.id, "101");
+    assert.equal(frame?.id, "daemon:2");
     assert.equal(JSON.parse(frame?.data ?? "").text, "two");
   } finally {
     bus.close();
@@ -208,8 +251,9 @@ test("a reconnect replays the durable events it missed over the stream", async (
   }
 });
 
-test("a paused reader whose queue overflows has its response closed", async () => {
-  const bus = createEventBus({ ringSize: 1, queueSize: 1 });
+test("a paused reader past the queue bound is disconnected and unsubscribed", async () => {
+  const bus = createEventBus({ instanceId: "daemon", queueSize: 3 });
+  bus.publish({ type: "pause", data: { paused: false } });
   let opened!: () => void;
   const ready = new Promise<void>((resolve) => {
     opened = resolve;
@@ -221,9 +265,7 @@ test("a paused reader whose queue overflows has its response closed", async () =
         path: "/api/events",
         handler: () =>
           new EventStream((send, lastEventId) => {
-            const stop = bus.subscribe(lastEventId, (event, seq) => {
-              send(event.type, event.data, seq);
-            });
+            const stop = bus.subscribe(lastEventId, busSink(send));
             opened();
             return stop;
           }, bus.queueSize),
@@ -231,29 +273,47 @@ test("a paused reader whose queue overflows has its response closed", async () =
     ],
   });
   try {
-    const res = await fetch(`${daemon.url}/api/events`);
+    const client = await pausedClient(`${daemon.url}/api/events`);
     await ready;
-    const text = "x".repeat(4_000_000);
-    for (let i = 0; i < 4; i++) {
-      const event: ServerEvent = {
-        type: "log",
-        data: {
-          seq: i,
-          at: "2026-11-29T10:00:00.000Z",
-          source: "loop",
-          level: "info",
-          text: `frame-${i}-${text}`,
-        },
-      };
-      bus.publish(event);
-    }
-    const frames = await sse(res).all();
-    const logs = frames.filter((frame) => frame.event === "log");
-    assert.ok(logs.length > 0, "the reader got the start of the stream");
-    assert.ok(logs.length < 4, `the response closed after ${logs.length} of 4 frames`);
-    assert.ok(!logs.some((frame) => frame.data.includes("frame-3-")));
+    await client.first;
+    assert.equal(bus.subscriberCount, 1, "the stream subscribed");
+    for (let i = 0; i < 10; i++) bus.publish(bigLog(`live-${i}`));
+    await client.closed;
+    assert.equal(bus.subscriberCount, 0, "the dropped client is unsubscribed");
   } finally {
     bus.close();
+    await daemon.close();
+  }
+});
+
+test("a response past the router queue bound is destroyed", async () => {
+  let flood!: () => void;
+  let stopped = false;
+  const daemon = await startDaemon({
+    routes: [
+      {
+        method: "GET",
+        path: "/api/events",
+        handler: () =>
+          new EventStream((send) => {
+            send("log", { seq: 0, text: "start" });
+            flood = () => {
+              for (let i = 0; i < 10; i++) send("log", bigLog(`frame-${i}`).data, `x:${i}`);
+            };
+            return () => {
+              stopped = true;
+            };
+          }, 1),
+      },
+    ],
+  });
+  try {
+    const client = await pausedClient(`${daemon.url}/api/events`);
+    await client.first;
+    flood();
+    await client.closed;
+    assert.equal(stopped, true, "the stream stopped with the response");
+  } finally {
     await daemon.close();
   }
 });

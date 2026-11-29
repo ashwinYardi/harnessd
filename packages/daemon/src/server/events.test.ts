@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ServerEvent } from "@harnessd/shared";
-import { createEventBus } from "./events.ts";
+import { createEventBus, formatEventId, type SendServerEvent } from "./events.ts";
 
 const log = (text: string): ServerEvent => ({
   type: "log",
@@ -35,35 +35,79 @@ const pause = (paused: boolean): ServerEvent => ({
 
 interface Frame {
   event: ServerEvent;
-  seq?: number;
+  id?: string;
 }
 
 function recorder() {
   const frames: Frame[] = [];
-  const send = (event: ServerEvent, seq?: number): void => {
-    frames.push(seq === undefined ? { event } : { event, seq });
-  };
+  const send: SendServerEvent = Object.assign(
+    (event: ServerEvent, id?: string): boolean => {
+      frames.push(id === undefined ? { event } : { event, id });
+      return true;
+    },
+    {
+      onDrain: () => () => {},
+      close: () => {},
+    },
+  );
   const types = (): string[] => frames.map((f) => f.event.type);
   return { frames, send, types };
 }
 
-test("a durable event gets the start time as its first seq and counts up", () => {
-  const bus = createEventBus({ now: () => 1_000 });
+/** A sink that reports backpressure after `pauseAfter` frames, and resumes on request. */
+function pausedSink(pauseAfter: number) {
+  const frames: Frame[] = [];
+  let drain: (() => void) | undefined;
+  let closed = false;
+  const send: SendServerEvent = Object.assign(
+    (event: ServerEvent, id?: string): boolean => {
+      frames.push(id === undefined ? { event } : { event, id });
+      return frames.length !== pauseAfter;
+    },
+    {
+      onDrain(listener: () => void): () => void {
+        drain = listener;
+        return () => {
+          if (drain === listener) drain = undefined;
+        };
+      },
+      close(): void {
+        closed = true;
+      },
+    },
+  );
+  return {
+    send,
+    frames,
+    get closed(): boolean {
+      return closed;
+    },
+    resume(): void {
+      const listener = drain;
+      drain = undefined;
+      listener?.();
+    },
+  };
+}
+
+test("a durable event gets the instance id and a seq that starts at one", () => {
+  const bus = createEventBus({ instanceId: "daemon" });
   const r = recorder();
   bus.subscribe(undefined, r.send);
   bus.publish(log("one"));
   bus.publish(log("two"));
+  assert.equal(bus.instanceId, "daemon");
   assert.deepEqual(
-    r.frames.map((f) => [f.event.type, f.seq]),
+    r.frames.map((f) => [f.event.type, f.id]),
     [
-      ["log", 1_000],
-      ["log", 1_001],
+      ["log", "daemon:1"],
+      ["log", "daemon:2"],
     ],
   );
 });
 
-test("an ephemeral state event carries no seq and is sent once while unchanged", () => {
-  const bus = createEventBus({ now: () => 1_000 });
+test("an ephemeral state event carries no id and is sent once while unchanged", () => {
+  const bus = createEventBus({ instanceId: "daemon" });
   const r = recorder();
   bus.subscribe(undefined, r.send);
   bus.publish(board("same"));
@@ -73,13 +117,13 @@ test("an ephemeral state event carries no seq and is sent once while unchanged",
   bus.publish(pause(false));
   assert.deepEqual(r.types(), ["board", "pause", "pause"]);
   assert.deepEqual(
-    r.frames.map((f) => f.seq),
+    r.frames.map((f) => f.id),
     [undefined, undefined, undefined],
   );
 });
 
 test("a new subscriber gets the current snapshots first, then live events", () => {
-  const bus = createEventBus({ now: () => 100 });
+  const bus = createEventBus({ instanceId: "daemon" });
   bus.publish(pause(true));
   bus.publish(board("first"));
   const r = recorder();
@@ -87,60 +131,60 @@ test("a new subscriber gets the current snapshots first, then live events", () =
   assert.deepEqual(r.types(), ["pause", "board"]);
   bus.publish(log("live"));
   assert.deepEqual(r.types(), ["pause", "board", "log"]);
-  assert.equal(r.frames.at(-1)?.seq, 100);
+  assert.equal(r.frames.at(-1)?.id, "daemon:1");
 });
 
 test("a durable event published before a subscriber is replayed after Last-Event-ID", () => {
-  const bus = createEventBus({ now: () => 100 });
+  const bus = createEventBus({ instanceId: "daemon" });
   const before = recorder();
   bus.subscribe(undefined, before.send);
   bus.publish(log("one"));
   bus.publish(log("two"));
   bus.publish(log("three"));
   const after = recorder();
-  bus.subscribe("101", after.send);
+  bus.subscribe(formatEventId("daemon", 1), after.send);
   assert.deepEqual(
-    after.frames.map((f) => [(f.event.data as { text: string }).text, f.seq]),
-    [["three", 102]],
+    after.frames.map((f) => [(f.event.data as { text: string }).text, f.id]),
+    [
+      ["two", "daemon:2"],
+      ["three", "daemon:3"],
+    ],
   );
   bus.publish(log("live"));
   assert.deepEqual(
-    after.frames.map((f) => [f.event.type, f.seq]),
-    [
-      ["log", 102],
-      ["log", 103],
-    ],
+    after.frames.map((f) => f.id),
+    ["daemon:2", "daemon:3", "daemon:4"],
   );
 });
 
 test("Last-Event-ID at the oldest ring seq minus one replays the whole ring", () => {
-  const bus = createEventBus({ now: () => 100 });
+  const bus = createEventBus({ instanceId: "daemon" });
   bus.subscribe(undefined, recorder().send);
   for (const text of ["one", "two", "three"]) bus.publish(log(text));
   const r = recorder();
-  bus.subscribe("99", r.send);
+  bus.subscribe(formatEventId("daemon", 0), r.send);
   assert.deepEqual(
-    r.frames.map((f) => f.seq),
-    [100, 101, 102],
+    r.frames.map((f) => f.id),
+    ["daemon:1", "daemon:2", "daemon:3"],
   );
 });
 
 test("a gap too old for the ring asks for a snapshot and replays nothing", () => {
-  const bus = createEventBus({ now: () => 100, ringSize: 2 });
+  const bus = createEventBus({ instanceId: "daemon", ringSize: 2 });
   bus.subscribe(undefined, recorder().send);
   for (const text of ["one", "two", "three", "four"]) bus.publish(log(text));
   const r = recorder();
-  bus.subscribe("100", r.send);
+  bus.subscribe(formatEventId("daemon", 1), r.send);
   assert.deepEqual(r.types(), ["snapshot-required"]);
   assert.deepEqual(r.frames[0]?.event.data, { reason: "too-old" });
-  assert.equal(r.frames[0]?.seq, undefined);
+  assert.equal(r.frames[0]?.id, undefined);
 });
 
-test("a Last-Event-ID that is not an integer asks for a snapshot", () => {
-  const bus = createEventBus({ now: () => 100 });
+test("a Last-Event-ID that is not a usable cursor asks for a snapshot", () => {
+  const bus = createEventBus({ instanceId: "daemon" });
   bus.subscribe(undefined, recorder().send);
   bus.publish(log("one"));
-  for (const id of ["abc", "1.5", "1e3", "-1", ""]) {
+  for (const id of ["abc", "1.5", "1e3", "-1", "", "daemon", "daemon:1.5", ":1"]) {
     const r = recorder();
     bus.subscribe(id, r.send);
     assert.deepEqual(r.types(), ["snapshot-required"], id);
@@ -148,18 +192,31 @@ test("a Last-Event-ID that is not an integer asks for a snapshot", () => {
   }
 });
 
-test("an id above the current seq is from another daemon and asks for a snapshot", () => {
-  const bus = createEventBus({ now: () => 100 });
+test("an id above the current seq is from another process and asks for a snapshot", () => {
+  const bus = createEventBus({ instanceId: "daemon" });
   bus.subscribe(undefined, recorder().send);
   bus.publish(log("one"));
   const r = recorder();
-  bus.subscribe("500", r.send);
+  bus.subscribe(formatEventId("daemon", 500), r.send);
+  assert.deepEqual(r.types(), ["snapshot-required"]);
+  assert.deepEqual(r.frames[0]?.event.data, { reason: "from-another-process" });
+});
+
+test("a cursor from another daemon instance asks for a snapshot, even with overlapping seqs", () => {
+  const first = createEventBus({ instanceId: "first" });
+  const second = createEventBus({ instanceId: "second" });
+  first.publish(log("a1"));
+  first.publish(log("a2"));
+  second.publish(log("b1"));
+  second.publish(log("b2"));
+  const r = recorder();
+  second.subscribe(formatEventId("first", 1), r.send);
   assert.deepEqual(r.types(), ["snapshot-required"]);
   assert.deepEqual(r.frames[0]?.event.data, { reason: "from-another-process" });
 });
 
 test("a first connect sends snapshots only: no replay and no snapshot-required", () => {
-  const bus = createEventBus({ now: () => 100 });
+  const bus = createEventBus({ instanceId: "daemon" });
   bus.publish(pause(false));
   bus.publish(board("first"));
   bus.publish(log("already sent"));
@@ -169,7 +226,7 @@ test("a first connect sends snapshots only: no replay and no snapshot-required",
 });
 
 test("snapshot-required comes after the snapshots and only once", () => {
-  const bus = createEventBus({ now: () => 100 });
+  const bus = createEventBus({ instanceId: "daemon" });
   bus.publish(pause(true));
   bus.publish(board("first"));
   bus.subscribe(undefined, recorder().send);
@@ -181,8 +238,47 @@ test("snapshot-required comes after the snapshots and only once", () => {
   assert.deepEqual(r.types(), ["pause", "board", "snapshot-required", "log"]);
 });
 
+test("a long replay waits for drain and keeps live events after it", () => {
+  const bus = createEventBus({ instanceId: "daemon", ringSize: 2_000 });
+  for (let i = 0; i < 300; i++) bus.publish(log(`replay-${i}`));
+  const sink = pausedSink(10);
+  bus.subscribe(formatEventId("daemon", 0), sink.send);
+  assert.equal(sink.frames.length, 10, "the replay stopped at the first backpressure");
+  assert.equal(bus.subscriberCount, 1);
+
+  bus.publish(log("live"));
+  assert.equal(sink.frames.length, 10, "a live event waits behind the replay");
+
+  sink.resume();
+  assert.equal(sink.frames.length, 301, "every replay frame then the live one");
+  assert.deepEqual(
+    sink.frames.map((f) => f.id),
+    Array.from({ length: 301 }, (_, i) => formatEventId("daemon", i + 1)),
+  );
+  const last = sink.frames.at(-1);
+  assert.ok(last !== undefined);
+  assert.equal((last.event.data as { text: string }).text, "live");
+  assert.equal(sink.closed, false);
+});
+
+test("a subscriber past the queue bound is dropped and its response closed", () => {
+  const bus = createEventBus({ instanceId: "daemon", ringSize: 10, queueSize: 2 });
+  bus.publish(log("one"));
+  bus.publish(log("two"));
+  const sink = pausedSink(1);
+  bus.subscribe(formatEventId("daemon", 0), sink.send);
+  assert.equal(bus.subscriberCount, 1);
+
+  bus.publish(log("live-1"));
+  bus.publish(log("live-2"));
+  assert.equal(sink.closed, false);
+  bus.publish(log("live-3"));
+  assert.equal(sink.closed, true);
+  assert.equal(bus.subscriberCount, 0);
+});
+
 test("an unsubscribed or closed bus sends nothing", () => {
-  const bus = createEventBus({ now: () => 100 });
+  const bus = createEventBus({ instanceId: "daemon" });
   const r = recorder();
   const stop = bus.subscribe(undefined, r.send);
   bus.publish(log("one"));
@@ -190,6 +286,7 @@ test("an unsubscribed or closed bus sends nothing", () => {
   bus.publish(log("two"));
   bus.close();
   bus.publish(log("three"));
+  assert.equal(bus.subscriberCount, 0);
   assert.deepEqual(
     r.frames.map((f) => (f.event.data as { text: string }).text),
     ["one"],
