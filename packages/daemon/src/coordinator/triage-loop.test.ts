@@ -41,6 +41,11 @@ function allAs(cls: string, extra: Record<string, unknown> = {}) {
   };
 }
 
+/** The intake pause, read fresh (an earlier assert must not narrow it away). */
+function pauseOf(t: ReturnType<typeof setup>) {
+  return t.memory.state.triage?.intakePause;
+}
+
 function triageComments(t: ReturnType<typeof setup>, key: string): string[] {
   return t.linear.comments
     .filter((c) => c.key === key && c.body.startsWith("**harnessd triage**"))
@@ -170,6 +175,8 @@ test("flaky reruns QA once; the same case failing again the same way is code and
   assert.deepEqual(t.memory.state.qaFailures, {});
   assert.equal(backend.state, "In Review");
   assert.deepEqual(t.memory.state.triage?.flaky?.[backend.id], { head: "sha7", items: ["item 2"] });
+  // A flaky round counts in the D-052 not-judged count, which lives in loop.json.
+  assert.equal(t.memory.state.qaNotJudged?.[backend.id]?.count, 1);
 
   assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
   (await nextRun(t.adapter, 2)).finish("ok", undefined, verdict(true, false));
@@ -196,39 +203,38 @@ test("harness switches the QA run to the next harness and counts no QA failure",
   await t.loop.idle();
   assert.deepEqual(t.memory.state.qaFailures, {});
   assert.equal(t.memory.state.harnessSwitch?.[qa.id]?.from, "claude-code");
+  assert.equal(t.memory.state.qaNotJudged, undefined, "harness adds no D-052 round");
   assert.equal(qa.state, "Ready");
   assert.match(triageComments(t, backend.key)[0] ?? "", /is `harness`\./);
 });
 
-test("external backs off; a second not-code verdict at the same head goes to Needs input (D-052)", async () => {
+test("external backs off, counts no D-052 round, and stops after 6 tries at one head", async () => {
   const time = manualClock();
   const adapter = fakeAdapter({ triageReply: allAs("external") });
   const t = setup({ adapter, extra: { clock: time.clock } });
   const { parent, backend, qa } = qaFixture(t);
   t.gh.open(backend.key, 7);
 
-  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
-  (await nextRun(t.adapter)).finish("ok", undefined, verdict(true, false));
-  await t.loop.idle();
-  assert.deepEqual(t.memory.state.qaFailures, {});
-  assert.equal(t.memory.state.triage?.backoff?.[qa.id]?.ms, 15 * 60_000);
-  assert.equal(t.memory.state.triage?.intakePause, undefined, "not permanent");
-  // The D-052 count lives in loop.json, so a restart keeps it.
-  assert.deepEqual(t.memory.state.qaNotJudged?.[backend.id]?.count, 1);
-  resetQaAppFailures();
-  assert.deepEqual((await t.loop.tick()).dispatched, [], "QA waits out its backoff");
-
-  // Every retry class has a hard bound: the second not-code verdict at one head is the
-  // D-052 not-judged stop, with one notice.
-  time.advance(16 * 60_000);
-  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
-  (await nextRun(t.adapter, 2)).finish("ok", undefined, verdict(true, false));
-  await t.loop.idle();
+  const waits = [15, 30, 60, 120, 120, 120];
+  for (let n = 1; n <= 6; n++) {
+    assert.deepEqual((await t.loop.tick()).dispatched, [qa.key], `try ${n}`);
+    (await nextRun(t.adapter, n)).finish("ok", undefined, verdict(true, false));
+    await t.loop.idle();
+    assert.deepEqual(t.memory.state.qaFailures, {});
+    assert.equal(t.memory.state.qaNotJudged, undefined, "external adds no D-052 round");
+    if (n < 6) {
+      assert.equal(qa.state, "Ready", `try ${n} waits and runs again`);
+      assert.equal(t.memory.state.triage?.backoff?.[qa.id]?.ms, (waits[n - 1] ?? 0) * 60_000);
+      assert.deepEqual((await t.loop.tick()).dispatched, [], "QA waits out its backoff");
+      time.advance(((waits[n - 1] ?? 0) + 1) * 60_000);
+    }
+  }
+  // The sixth external verdict at one head is the honest stop: Needs input, one notice.
   assert.equal(qa.state, "Needs input");
   assert.equal(parent.state, "Needs input");
-  assert.deepEqual(t.memory.state.qaFailures, {});
   assert.equal(t.pings.length, 1);
-  assert.match(t.pings[0] ?? "", /QA not judged twice/);
+  assert.match(t.pings[0] ?? "", /QA external 6 times at sha7/);
+  assert.equal(t.memory.state.triage?.intakePause, undefined, "not permanent");
   await t.loop.pause();
 });
 
@@ -333,6 +339,18 @@ test("a paused intake probes the failing service every 10 minutes and resumes wh
   assert.equal(t.linear.viewerCalls, 2);
   assert.equal(t.memory.state.triage?.intakePause, undefined);
   assert.ok(t.logs.includes("intake resumed: linear answered"), t.logs.join("\n"));
+  assert.equal(t.pings.length, 1);
+
+  // The same signature within 24 hours pauses again with one line and no new notice.
+  const run = t.adapter.pending.at(-1);
+  assert.ok(run, "the part retried after its backoff");
+  run.finish("ok");
+  await t.loop.idle();
+  assert.deepEqual(pauseOf(t)?.signatures, ["linear:401"]);
+  assert.ok(
+    t.logs.includes("intake paused again: linear:401 within 24 h of the last pause, no new notice"),
+    t.logs.join("\n"),
+  );
   assert.equal(t.pings.length, 1);
   await t.loop.pause();
 });

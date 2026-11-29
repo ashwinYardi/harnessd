@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { test } from "node:test";
 import {
   type HarnessAdapter,
@@ -19,6 +21,7 @@ import {
   formatTriageComment,
   parseTriageReply,
   passesOnRerun,
+  recentlyPaused,
   runHeadChecks,
   TRIAGE_ENV_KEYS,
   type TriageFacts,
@@ -433,7 +436,8 @@ test("runHeadChecks reruns each case command on a fresh checkout of the PR head,
       env: { PATH: "/bin", HOME: "/home/x", LANG: "C", GH_TOKEN: "secret", LINEAR_API_KEY: "k" },
       budgetMs: 60_000,
       runCommand: async (command, cwd, timeoutMs, _signal, env) => {
-        ran.push({ command, cwd, timeoutMs, ...(env === undefined ? {} : { env }) });
+        ran.push({ command, cwd, timeoutMs, ...(env === undefined ? {} : { env: { ...env } }) });
+        assert.ok(existsSync(env?.HOME ?? ""), "the temp HOME exists while commands run");
         return command === "pnpm --filter x test"
           ? { exitCode: 1, timedOut: false, output: "fail" }
           : { exitCode: 0, timedOut: false, output: "ok" };
@@ -447,13 +451,19 @@ test("runHeadChecks reruns each case command on a fresh checkout of the PR head,
     ran.map((r) => r.command),
     ["pnpm install", "pnpm test", "pnpm --filter x test"],
   );
+  const homes = new Set(ran.map((r) => r.env?.HOME));
+  assert.equal(homes.size, 1, "one HOME for the whole rerun");
+  const home = [...homes][0] ?? "";
+  assert.notEqual(home, "/home/x", "never the daemon's HOME");
+  assert.ok(home.startsWith(tmpdir()), home);
+  assert.equal(existsSync(home), false, "the temp HOME is removed afterwards");
   for (const r of ran) {
     assert.equal(r.cwd, "/wt/head");
     assert.ok(r.timeoutMs > 0 && r.timeoutMs <= 60_000, "each command has a timeout");
-    // No token reaches a command from an agent's repro.
-    assert.deepEqual(r.env, { PATH: "/bin", HOME: "/home/x", LANG: "C", CI: "1" });
+    // No token and no daemon HOME reach a command from an agent's repro.
+    assert.deepEqual(r.env, { PATH: "/bin", LANG: "C", HOME: home, CI: "1" });
   }
-  assert.deepEqual([...TRIAGE_ENV_KEYS], ["PATH", "HOME", "LANG"]);
+  assert.deepEqual([...TRIAGE_ENV_KEYS], ["PATH", "LANG"]);
   assert.deepEqual(removed, ["/wt/head"]);
   assert.deepEqual(rerun, {
     T1: [{ command: "pnpm test", passed: true, detail: "exit 0" }],
@@ -576,4 +586,16 @@ test("classifyRunFailure: a stall, timeout or adapter error is harness; a networ
     classifyRunFailure(run({ reason: "turn_cap", error: "turn cap (80 turns)" })).class,
     "code",
   );
+});
+
+test("recentlyPaused remembers an ended pause's signature for 24 hours", () => {
+  const now = new Date("2026-11-29T12:00:00.000Z");
+  const recent = {
+    "linear:401": "2026-11-29T00:00:00.000Z",
+    "github:403": "2026-11-28T11:00:00.000Z",
+  };
+  assert.equal(recentlyPaused(recent, "linear:401", now), true);
+  assert.equal(recentlyPaused(recent, "github:403", now), false, "older than 24 hours");
+  assert.equal(recentlyPaused(recent, "linear:403", now), false);
+  assert.equal(recentlyPaused(undefined, "linear:401", now), false);
 });

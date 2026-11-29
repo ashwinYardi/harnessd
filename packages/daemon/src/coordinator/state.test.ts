@@ -1141,6 +1141,8 @@ test("the setup record and a pause with signatures and no end load (D-068)", () 
           signatures: ["linear:401", 3],
           probedAt: "2026-11-29T10:10:00Z",
         },
+        pausedSignatures: { "github:403": "2026-11-29T09:00:00Z", bad: "x" },
+        externalTries: { p1: { head: "sha7", count: 2 }, bad: { head: "sha7", count: 0 } },
       },
       qaNotJudged: {
         p1: { head: "sha7", count: 1, reasons: ["timed out"] },
@@ -1156,6 +1158,8 @@ test("the setup record and a pause with signatures and no end load (D-068)", () 
       signatures: ["linear:401"],
       probedAt: "2026-11-29T10:10:00Z",
     },
+    pausedSignatures: { "github:403": "2026-11-29T09:00:00Z" },
+    externalTries: { p1: { head: "sha7", count: 2 } },
   });
   assert.deepEqual(state.qaNotJudged, { p1: { head: "sha7", count: 1, reasons: ["timed out"] } });
   assert.equal(parseLoopState(JSON.stringify(emptyLoopState())).qaNotJudged, undefined);
