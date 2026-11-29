@@ -15,7 +15,7 @@ import {
   renderPlist,
   runInit,
 } from "./init.ts";
-import { buildPack } from "./pack.ts";
+import { buildPack, VERIFY_APP_SKILL } from "./pack.ts";
 
 const HOME = "/Users/ada";
 const PLIST = `${HOME}/Library/LaunchAgents/dev.harnessd.daemon.plist`;
@@ -307,6 +307,39 @@ test("a build without the pack, or a broken config.toml, fails the skills step",
   assert.equal(await runInit(["--no-service"], broken.io, broken.sys), 1);
   assert.match(broken.err.join("\n"), /config\.toml: invalid TOML at line 1/);
   assert.equal(broken.files.get(CONFIG), "[skills\n");
+});
+
+const VERIFY_APP = `${REPO}/.harnessd/skills/verify-app/SKILL.md`;
+
+test("init writes a first verify-app skill into a workspace repo that has none (D-065)", async () => {
+  const f = fake({ installed: ALL });
+  assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
+  assert.equal(f.files.get(VERIFY_APP), VERIFY_APP_SKILL);
+  assert.ok(
+    f.out.includes(`verify-app: wrote ${VERIFY_APP}; edit it for this app`),
+    f.out.join("\n"),
+  );
+  for (const section of ["Launch", "Doctor", "Drive", "Evidence", "Cleanup"]) {
+    assert.match(VERIFY_APP_SKILL, new RegExp(`^## ${section}$`, "m"), section);
+  }
+  assert.match(VERIFY_APP_SKILL, /^---\nname: verify-app\ndescription: /);
+});
+
+test("init keeps a verify-app skill the repo already has, and skips a folder with no git (D-065)", async () => {
+  for (const path of [VERIFY_APP, `${REPO}/.claude/skills/verify-app/SKILL.md`]) {
+    const f = fake({ installed: ALL, files: { [path]: "ours\n" } });
+    assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
+    assert.equal(f.files.get(path), "ours\n");
+    assert.ok(!f.files.has(VERIFY_APP) || path === VERIFY_APP, "no second copy");
+    assert.ok(
+      f.out.some((l) => l.startsWith("verify-app: kept ")),
+      f.out.join("\n"),
+    );
+  }
+  const f = fake({ installed: ALL });
+  assert.equal(await runInit(["--no-service", "--workspace", "/elsewhere"], f.io, f.sys), 0);
+  assert.ok(![...f.files.keys()].some((k) => k.includes("verify-app")));
+  assert.ok(f.out.includes("verify-app: skipped; /elsewhere is not a git repo"));
 });
 
 test("a changed plist is rewritten and the loaded service is booted out and back in", async () => {

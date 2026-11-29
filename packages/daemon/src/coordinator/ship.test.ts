@@ -6,7 +6,14 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import type { CreatePrInput, GitHub, PullRequest } from "../github/client.ts";
 import { createGitWorktrees } from "../worktrees/index.ts";
-import { MAX_COMMIT_BODY, prBody, shipPart, shipTitle } from "./ship.ts";
+import {
+  evidenceSection,
+  MAX_COMMIT_BODY,
+  missingEvidence,
+  prBody,
+  shipPart,
+  shipTitle,
+} from "./ship.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -462,4 +469,113 @@ test("a send-back posts the scope note only when the flagged files changed since
   assert.deepEqual(same.comments, [], "the same set was already noted");
   const changed = await ship(["other.json"]);
   assert.equal(changed.comments.length, 1, "a changed set is noted again");
+});
+
+// --- builder evidence (D-065) ------------------------------------------------
+
+const ITEMS = ["The queue caps at one", "It has tests"];
+
+test("missingEvidence names every Done-when item when the report has no Evidence section (D-065)", () => {
+  assert.equal(evidenceSection("Capped it."), undefined);
+  assert.deepEqual(missingEvidence("Capped it.", ITEMS), ITEMS);
+  assert.deepEqual(missingEvidence(undefined, ITEMS), ITEMS);
+});
+
+test("missingEvidence names only the items with no numbered entry (D-065)", () => {
+  const text = [
+    "Capped it.",
+    "",
+    "## Evidence",
+    "1. The queue caps at one: `pnpm test -- queue` → 3 passed",
+    "2.",
+    "",
+    "## Notes",
+    "2. It has tests: this line is outside the section",
+  ].join("\n");
+  assert.deepEqual(missingEvidence(text, ITEMS), ["It has tests"]);
+  assert.equal(
+    evidenceSection(text),
+    "1. The queue caps at one: `pnpm test -- queue` → 3 passed\n2.",
+  );
+});
+
+test("missingEvidence passes a full Evidence section, in bullets or a bold header (D-065)", () => {
+  const heading = "## Evidence\n1. caps: `pnpm test` → ok\n2. tests: screenshot qa/run/home.png";
+  assert.deepEqual(missingEvidence(heading, ITEMS), []);
+  const bold =
+    "**Evidence**\n- 1) caps: note: read the cap in limits.ts\n- 2) tests: `pnpm test` exit 0";
+  assert.deepEqual(missingEvidence(bold, ITEMS), []);
+  assert.deepEqual(missingEvidence("no section", []), [], "no items, nothing to prove");
+});
+
+test("shipPart reports the missing evidence and still opens the PR (D-065)", async () => {
+  const r = await repo();
+  const { github, created } = fakeGithub();
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Capped it.\n\n## Evidence\n1. caps: `pnpm test` → ok",
+    doneWhen: ITEMS,
+    github,
+  });
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.evidence, {
+    section: "1. caps: `pnpm test` → ok",
+    missing: ["It has tests"],
+  });
+  assert.equal(created.length, 1, "the PR opens: the loop decides the send-back");
+});
+
+test("a send-back to an open PR posts its Evidence section as a PR comment (D-065)", async () => {
+  const r = await repo();
+  const { github, comments } = fakeGithub({
+    number: 7,
+    title: "MET-41: Ship it",
+    url: "https://github.test/o/r/pull/7",
+    headRefName: r.worktree.branch,
+    headRefOid: "sha7",
+    baseRefName: "main",
+    isDraft: false,
+  });
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Fixed it.\n\n## Evidence\n1. caps: ok\n2. tests: `pnpm test` → ok",
+    doneWhen: ITEMS,
+    github,
+  });
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.evidence?.missing, []);
+  assert.deepEqual(comments, [
+    { number: 7, body: "## Evidence\n1. caps: ok\n2. tests: `pnpm test` → ok" },
+  ]);
+});
+
+test("shipPart with no Done-when items reports no evidence check (D-065)", async () => {
+  const r = await repo();
+  const { github } = fakeGithub();
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Capped it.",
+    github,
+  });
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.evidence, undefined);
 });

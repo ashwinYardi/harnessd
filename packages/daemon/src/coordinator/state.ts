@@ -95,8 +95,11 @@ export interface QaCase {
 
 /** What QA or the reviewer asked a part to fix; its next run's prompt carries it. */
 export interface QaFeedback {
-  /** Who sent the part back: QA by default, `review` for a reviewer send-back (MET-225). */
-  source?: "qa" | "review";
+  /**
+   * Who sent the part back: QA by default, `review` for a reviewer send-back (MET-225), and
+   * `evidence` for a PR body that misses Done-when evidence (D-065).
+   */
+  source?: "qa" | "review" | "evidence";
   /** The part's PR, when one was found. */
   prUrl?: string;
   /** The request-changes review, when it was posted. */
@@ -175,6 +178,8 @@ export interface ShippedPart {
   branch: string;
   prUrl: string;
   at: string;
+  /** The report's Evidence section at this ship, for the reviewer and QA (D-065). */
+  evidence?: string;
 }
 
 /** What QA decided about one part at one PR head (D-040). */
@@ -583,7 +588,9 @@ function feedback(value: unknown): Record<string, QaFeedback> {
     const f = raw as Partial<QaFeedback> | null;
     if (typeof f !== "object" || f === null || !Array.isArray(f.failing)) continue;
     const entry: QaFeedback = { failing: f.failing.filter((l) => typeof l === "string") };
-    if (f.source === "qa" || f.source === "review") entry.source = f.source;
+    if (f.source === "qa" || f.source === "review" || f.source === "evidence") {
+      entry.source = f.source;
+    }
     if (typeof f.prUrl === "string") entry.prUrl = f.prUrl;
     if (typeof f.reviewUrl === "string") entry.reviewUrl = f.reviewUrl;
     if (typeof f.testTail === "string") entry.testTail = f.testTail;
@@ -901,6 +908,7 @@ function shippedParts(value: unknown): Record<string, ShippedPart> {
       branch: p.branch,
       prUrl: typeof p.prUrl === "string" ? p.prUrl : "",
       at: typeof p.at === "string" ? p.at : "",
+      ...(typeof p.evidence === "string" ? { evidence: p.evidence } : {}),
     };
   }
   return out;

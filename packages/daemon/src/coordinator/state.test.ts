@@ -759,6 +759,18 @@ test("qaFeedback keeps the review send-back source and drops an unknown one (MET
   });
 });
 
+test("qaFeedback keeps the evidence send-back source (D-065)", () => {
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      qaFeedback: { a: { source: "evidence", prUrl: "https://pr", failing: ["2. Has tests"] } },
+    }),
+  );
+  assert.deepEqual(parsed.qaFeedback, {
+    a: { source: "evidence", prUrl: "https://pr", failing: ["2. Has tests"] },
+  });
+});
+
 test("pendingReview is optional, keeps a valid entry and drops a malformed one (MET-224, D-058)", async () => {
   assert.equal(parseLoopState('{"inFlight":[]}').pendingReview, undefined, "old files still load");
   const valid = {

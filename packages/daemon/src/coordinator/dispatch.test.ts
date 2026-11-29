@@ -4,6 +4,7 @@ import type { LinkedIssue, ResolvedAgentConfig } from "@harnessd/shared";
 import { mergeLayers } from "../config/merge.ts";
 import {
   agentForRole,
+  briefDoneWhen,
   budgetMs,
   buildPartPrompt,
   buildResumePrompt,
@@ -371,4 +372,73 @@ test("the part prompt asks for a Scope line for each edit outside the Files list
       "If you edit a file outside the brief's Files list, add one line per file to your last message: `Scope: <file>: <why>`.",
     ),
   );
+});
+
+// --- builder evidence (D-065) ------------------------------------------------
+
+test("the part prompt asks for a numbered Evidence section, one entry per Done-when item (D-065)", () => {
+  const prompt = buildPartPrompt({ agent, issue: briefIssue, branch: "met-41-serve-avatars" });
+  for (const text of [
+    "Your last message becomes the PR body. End it with an `## Evidence` section",
+    "one numbered entry per Done-when item, in this order, as `<n>. <item>: <proof>`",
+    "a command and its result, a screenshot path for a UI item, or a short note",
+    "1. Avatars show",
+  ]) {
+    assert.ok(prompt.includes(text), text);
+  }
+  assert.deepEqual(briefDoneWhen(briefIssue.description), ["Avatars show"]);
+  const old = buildPartPrompt({ agent, issue, branch: "met-41-serve-avatars" });
+  assert.ok(!old.includes("## Evidence"), "a body with no Done-when items asks for none");
+});
+
+test("an evidence send-back lists the unproven items, cold and resumed (D-065)", () => {
+  const review = {
+    source: "evidence" as const,
+    prUrl: "https://github.test/o/r/pull/7",
+    failing: ["1. Avatars show"],
+  };
+  const cold = buildPartPrompt({
+    agent,
+    issue: briefIssue,
+    branch: "met-41-serve-avatars",
+    review,
+  });
+  for (const text of [
+    "## Evidence missing",
+    "harnessd checked your PR body before review. It has no evidence for these Done-when items:",
+    "- 1. Avatars show",
+    "End it with an `## Evidence` section",
+  ]) {
+    assert.ok(cold.includes(text), text);
+  }
+  assert.ok(!cold.includes("## QA requested changes"));
+
+  const resume = buildResumePrompt({ issue: briefIssue, review });
+  for (const text of [
+    "## Evidence send-back",
+    "PR: https://github.test/o/r/pull/7",
+    "No evidence for these Done-when items:\n- 1. Avatars show",
+    "End your last message with the whole `## Evidence` section, one numbered entry per Done-when item, in this order:\n1. Avatars show",
+    "Do not commit, push or open a PR",
+  ]) {
+    assert.ok(resume.includes(text), text);
+  }
+  assert.ok(!resume.includes("## QA send-back"));
+});
+
+test("a resumed QA or review send-back also asks for the whole Evidence section (D-065)", () => {
+  for (const review of [
+    { failing: ["Avatars show: no test"] },
+    { source: "review" as const, failing: ["R1 (src/api.ts:12) Fix it."] },
+  ]) {
+    const resume = buildResumePrompt({ issue: briefIssue, review });
+    assert.ok(
+      resume.includes(
+        "- End your last message with the whole `## Evidence` section, one numbered entry per Done-when item, in this order:\n1. Avatars show",
+      ),
+      resume,
+    );
+  }
+  const none = buildResumePrompt({ issue, review: { failing: ["x"] } });
+  assert.ok(!none.includes("## Evidence"), "no items, no section");
 });

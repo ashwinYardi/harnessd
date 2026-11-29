@@ -35,8 +35,21 @@ export interface ShipInput {
   allowedFiles?: readonly string[];
   /** The files the part's last scope note named; a send-back with the same set posts none. */
   lastScopeNote?: readonly string[];
+  /**
+   * The part's Done-when items. When set, the report's Evidence section is checked for one
+   * numbered entry per item, and the result says which items it misses (D-065).
+   */
+  doneWhen?: readonly string[];
   github: GitHub;
   timeoutMs?: number;
+}
+
+/** What the ship step found in the report's Evidence section (D-065). */
+export interface EvidenceCheck {
+  /** The section's text, without its heading; undefined when the report has none. */
+  section?: string;
+  /** The Done-when items with no numbered entry, in brief order. */
+  missing: string[];
 }
 
 /** Files a run edited outside its Files list, and those its report gives no reason for. */
@@ -54,6 +67,8 @@ export interface Shipped {
   created: boolean;
   /** Set when the run edited files outside its Files list (MET-289). */
   outOfScope?: ScopeFlag;
+  /** Set when the input named Done-when items (D-065). */
+  evidence?: EvidenceCheck;
 }
 
 export interface ShipFailed {
@@ -209,6 +224,54 @@ export function shipTitle(issueKey: string, title: string): string {
   return rest === "" ? issueKey : `${issueKey}: ${rest}`;
 }
 
+/** An Evidence heading: `## Evidence` at any level, or a bold `**Evidence**` line. */
+const EVIDENCE_HEADER = /^\s*(?:#{1,6}\s*Evidence|\*\*Evidence\*\*:?)\s*$/i;
+/** The next heading ends the section. */
+const NEXT_HEADING = /^\s*#{1,6}\s/;
+/** One numbered entry with text after its number: `1. …`, `- 1) …`. */
+const EVIDENCE_ENTRY = /^\s*(?:[-*]\s+)?(\d+)[.)]\s+\S/;
+
+/**
+ * The text of the report's first Evidence section, from its heading to the next heading,
+ * trimmed. Undefined when the report has no such section (D-065).
+ */
+export function evidenceSection(text: string | undefined): string | undefined {
+  const lines = (text ?? "").split(/\r?\n/);
+  const start = lines.findIndex((line) => EVIDENCE_HEADER.test(line));
+  if (start === -1) return undefined;
+  const out: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (NEXT_HEADING.test(line)) break;
+    out.push(line);
+  }
+  return out.join("\n").trim();
+}
+
+/**
+ * The Done-when items the report's Evidence section gives no numbered entry for, in order.
+ * Entry `n.` proves item n; an entry with no text after its number proves nothing. A report
+ * with no section misses every item (D-065).
+ */
+export function missingEvidence(text: string | undefined, doneWhen: readonly string[]): string[] {
+  const section = evidenceSection(text);
+  const proved = new Set<number>();
+  for (const line of (section ?? "").split(/\r?\n/)) {
+    const match = EVIDENCE_ENTRY.exec(line);
+    if (match?.[1] !== undefined) proved.add(Number(match[1]));
+  }
+  return doneWhen.filter((_, i) => !proved.has(i + 1));
+}
+
+/** The evidence check of a report, when the part names Done-when items (D-065). */
+function evidenceCheck(input: ShipInput): EvidenceCheck | undefined {
+  if (input.doneWhen === undefined || input.doneWhen.length === 0) return undefined;
+  const section = evidenceSection(input.finalText);
+  return {
+    ...(section === undefined ? {} : { section }),
+    missing: missingEvidence(input.finalText, input.doneWhen),
+  };
+}
+
 /** True when both lists hold the same files, in any order. */
 function sameFiles(a: readonly string[], b: readonly string[]): boolean {
   const left = [...new Set(a)].sort();
@@ -307,7 +370,11 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
     return { ok: false, error: `push failed: ${asError(error)}` };
   }
 
-  const scoped = flag === undefined ? {} : { outOfScope: flag };
+  const evidence = evidenceCheck(input);
+  const scoped = {
+    ...(flag === undefined ? {} : { outOfScope: flag }),
+    ...(evidence === undefined ? {} : { evidence }),
+  };
   /**
    * An open PR keeps its body, so a send-back posts the scope note as a PR comment. A failed
    * comment never fails the ship: the commit body and the review prompt still carry the flag.
@@ -317,10 +384,19 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
     if (sameFiles(flag.unexplained, input.lastScopeNote ?? [])) return;
     await input.github.commentPr(number, scopeNote(flag.unexplained)).catch(() => undefined);
   };
+  /**
+   * An open PR keeps its body, so a send-back posts its Evidence section as a PR comment
+   * (D-065). A failed comment never fails the ship: the loop keeps the section for review.
+   */
+  const commentEvidence = async (number: number): Promise<void> => {
+    if (evidence?.section === undefined || evidence.section === "") return;
+    await input.github.commentPr(number, `## Evidence\n${evidence.section}`).catch(() => undefined);
+  };
   try {
     const open = await input.github.findPrByHead(input.branch);
     if (open !== undefined) {
       await commentScope(open.number);
+      await commentEvidence(open.number);
       return { ok: true, committed, prUrl: open.url, created: false, ...scoped };
     }
     const issuePr = await input.github.findPrForIssue(input.issueKey);
@@ -334,6 +410,7 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
           };
         }
         await commentScope(issuePr.number);
+        await commentEvidence(issuePr.number);
         return { ok: true, committed, prUrl: issuePr.url, created: false, ...scoped };
       }
       return {

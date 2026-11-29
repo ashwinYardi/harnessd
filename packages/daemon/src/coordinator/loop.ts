@@ -43,6 +43,7 @@ import type { TaskWorktrees, WorktreeKeepReason } from "../worktrees/index.ts";
 import { createFileDecisionSink, type DecisionSink, workspaceVaultDir } from "./decisions.ts";
 import {
   agentForRole,
+  briefDoneWhen,
   budgetMs,
   buildPartPrompt,
   buildResumePrompt,
@@ -112,6 +113,7 @@ import type {
   PartSession,
   PendingQa,
   PendingQaReview,
+  QaFeedback,
   ReviewedHead,
   SelfUpdateRecord,
   SelfUpdateTrigger,
@@ -642,6 +644,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runTitles = new Map<string, string>();
   /** The part's Files list per run, for the scope check at ship time (MET-289). */
   const runFiles = new Map<string, string[]>();
+  /** Each part run's Done-when items, for the ship step's evidence check (D-065). */
+  const runDoneWhen = new Map<string, string[]>();
   /** The parent issue id per sub-issue id, for the token sum (D-040). */
   const runParents = new Map<string, string>();
   /** The harness a part run started on, so its session is stored with the right one (MET-156). */
@@ -1733,6 +1737,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // The daemon ships an ok part run: commit, push and open or update the PR (MET-109).
       // It runs before the worktree is removed and before the move to In Review.
       let outcome: RunResult = result;
+      /** Set when the PR body misses Done-when evidence and the builder gets one fix (D-065). */
+      let evidenceBack: QaFeedback | undefined;
       if (result.status === "ok" && entry.role !== "qa" && entry.worktree !== "") {
         const env = runEnvs.get(entry.issueId);
         const title = runTitles.get(entry.issueId) ?? entry.issueKey;
@@ -1748,21 +1754,41 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             ...(env ? { env } : {}),
             allowedFiles: runFiles.get(entry.issueId) ?? [],
             lastScopeNote: s.scopeNotes?.[entry.issueId] ?? [],
+            doneWhen: runDoneWhen.get(entry.issueId) ?? [],
             github,
           });
         } catch (error) {
           shipped = { ok: false, error: `push failed: ${oneLine(message(error))}` };
         }
         if (shipped.ok) {
-          // The part is recorded as shipped before the move, so a Linear automation that moves
-          // it back to In Progress is repaired on the next tick, and a failed move too (MET-128).
-          s.shipped ??= {};
-          s.shipped[entry.issueId] = {
-            key: entry.issueKey,
-            branch: entry.branch,
-            prUrl: shipped.prUrl,
-            at: clock.now().toISOString(),
-          };
+          const missing = shipped.evidence?.missing ?? [];
+          const doneWhen = runDoneWhen.get(entry.issueId) ?? [];
+          if (missing.length > 0 && s.qaFeedback[id]?.source !== "evidence") {
+            // One fix before review (D-065). No shipped record: the part is not In Review.
+            evidenceBack = {
+              source: "evidence",
+              prUrl: shipped.prUrl,
+              failing: missing.map((item) => `${doneWhen.indexOf(item) + 1}. ${item}`),
+            };
+          } else {
+            if (missing.length > 0) {
+              log(
+                `${entry.issueKey}: evidence still misses ${missing.length} Done-when item(s) after one fix, on to review`,
+              );
+            }
+            // The part is recorded as shipped before the move, so a Linear automation that moves
+            // it back to In Progress is repaired on the next tick, and a failed move too (MET-128).
+            s.shipped ??= {};
+            s.shipped[entry.issueId] = {
+              key: entry.issueKey,
+              branch: entry.branch,
+              prUrl: shipped.prUrl,
+              at: clock.now().toISOString(),
+              ...(shipped.evidence?.section === undefined
+                ? {}
+                : { evidence: shipped.evidence.section }),
+            };
+          }
           log(`${entry.issueKey}: ${shipped.created ? "opened" : "updated"} PR ${shipped.prUrl}`);
           const scope = shipped.outOfScope;
           if (scope !== undefined && scope.unexplained.length > 0) {
@@ -1789,6 +1815,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       runEnvs.delete(entry.issueId);
       runTitles.delete(entry.issueId);
       runFiles.delete(entry.issueId);
+      runDoneWhen.delete(entry.issueId);
       runParents.delete(entry.issueId);
       runHarnesses.delete(entry.issueId);
       if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
@@ -1805,6 +1832,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         const why = outcome.error ? oneLine(outcome.error) : "no turns";
         await requeueEntry();
         log(`${entry.issueKey}: resume failed (${why}), cold next`);
+      } else if (outcome.status === "ok" && evidenceBack !== undefined) {
+        // The builder's run worked, so no attempt counts; its next run is a send-back (D-065).
+        delete s.attempts[id];
+        clearSwitch(id);
+        s.qaFeedback[id] = evidenceBack;
+        const items = evidenceBack.failing;
+        await safely(`comment on ${entry.issueKey}`, () =>
+          linear.comment(
+            id,
+            `**harnessd**: the PR has no evidence for ${items.length} Done-when item(s), so it goes back for one fix before review (D-065):\n${items.map((item) => `- ${item}`).join("\n")}`,
+          ),
+        );
+        await requeueEntry();
+        log(
+          `${entry.issueKey}: PR has no evidence for ${items.length} Done-when item(s), back for one fix`,
+        );
       } else if (outcome.status === "ok") {
         delete s.attempts[id];
         delete s.qaFeedback[id];
@@ -1921,6 +1964,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (s.shipped !== undefined) delete s.shipped[issue.id];
     runTitles.set(issue.id, issue.title);
     runFiles.set(issue.id, briefFiles(issue.description));
+    runDoneWhen.set(issue.id, briefDoneWhen(issue.description));
     runParents.set(issue.id, qa?.parent.id ?? issue.parentId ?? issue.id);
     metrics?.record({
       type: "link",
