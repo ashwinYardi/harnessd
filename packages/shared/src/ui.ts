@@ -125,6 +125,40 @@ export interface LoopView {
   selfUpdate?: SelfUpdateView;
 }
 
+/** The global kill switch (D-014, MET-15), as GET /api/pause returns it and the stream sends it. */
+export interface PauseState {
+  paused: boolean;
+  /** ISO time the pause started. Set when paused. */
+  since?: string;
+  reason?: string;
+}
+
+/** A harness action the Settings page can run (MET-28). */
+export type HarnessAction = "install" | "update" | "signin";
+
+/** One setup job, as the Settings routes return it and the event stream will send it (MET-266). */
+export interface JobView {
+  id: string;
+  harness: HarnessId;
+  action: HarnessAction;
+  /** The command as a person would type it. */
+  command: string;
+  state: "running" | "ok" | "failed";
+  exitCode?: number;
+  lines: string[];
+  startedAt: string;
+  /** Sign-in only: the first https URL in the output, for the app to open on a click. */
+  url?: string;
+  /** Sign-in only: the first device code in the output, for the person to copy. */
+  code?: string;
+  /** OpenCode sign-in only: the provider, from the daemon's own allowed set. */
+  provider?: string;
+  /**
+   * The one command to run in a terminal, when the daemon does not or could not run it:
+   * the OpenCode installer, or a provider sign-in that waits for a typed key (D-037).
+   */
+  manual?: string;
+}
 /** The agent roles a ticket's runs are counted by (MET-288). Grill and plan runs are `coordinator`. */
 export type MetricsRole = "coordinator" | "builder" | "reviewer" | "qa";
 

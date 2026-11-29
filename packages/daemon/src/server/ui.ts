@@ -230,6 +230,8 @@ export function createUiApi(options: UiApiOptions): UiApi {
         }
         for (const line of early ?? []) send("log", line);
         early = undefined;
+        // A backlog that overflowed the queue destroyed the response and closed the stream.
+        if (!open) return;
         // Joined after its first state, so a poll never overtakes it.
         if (clients.size === 0) start();
         clients.add(send);

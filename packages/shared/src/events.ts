@@ -1,0 +1,92 @@
+// The one event union the daemon pushes to the UI (D-024, MET-264). See docs/API.md.
+//
+// A durable event changes a log of what happened: it gets a bus seq, is kept for replay
+// and is written as the SSE `id:`. An ephemeral event is state: a newer one replaces it,
+// so it has no seq and is never replayed. A client gets the latest state first.
+import type {
+  AgentsSnapshot,
+  BoardSnapshot,
+  JobView,
+  LogLine,
+  LoopView,
+  PauseState,
+} from "./ui.ts";
+
+/** Why the daemon asks a client to refetch everything instead of replaying. */
+export type SnapshotRequiredReason = "invalid-id" | "too-old" | "from-another-process";
+
+/** Sent once on reconnect when the missing events are too old, or the id is not usable. */
+export interface SnapshotRequired {
+  reason: SnapshotRequiredReason;
+}
+
+/**
+ * Reserved for chat deltas and tool calls (MET-49). A later PR fills the payload; it is
+ * durable because a client must see every delta in order.
+ */
+export type ChatEvent = Record<string, unknown>;
+
+/** The payload each event type carries. Both the daemon and the UI type the stream from it. */
+export interface ServerEventPayloads {
+  pause: PauseState;
+  board: BoardSnapshot;
+  agents: AgentsSnapshot;
+  loop: LoopView;
+  log: LogLine;
+  job: JobView;
+  "snapshot-required": SnapshotRequired;
+  chat: ChatEvent;
+}
+
+export type ServerEventType = keyof ServerEventPayloads;
+
+/** One event of a given type, with its payload. */
+export type ServerEventOf<T extends ServerEventType> = {
+  type: T;
+  data: ServerEventPayloads[T];
+};
+
+/** Everything the one GET /api/events stream can carry. */
+export type ServerEvent = {
+  [T in ServerEventType]: ServerEventOf<T>;
+}[ServerEventType];
+
+export type Durability = "durable" | "ephemeral";
+
+/**
+ * Which event types are durable, keyed by type. `log` and `job` replay; the four state
+ * snapshots do not, and neither does the control frame the bus sends itself.
+ */
+export const SERVER_EVENT_DURABILITY = {
+  pause: "ephemeral",
+  board: "ephemeral",
+  agents: "ephemeral",
+  loop: "ephemeral",
+  log: "durable",
+  job: "durable",
+  "snapshot-required": "ephemeral",
+  chat: "durable",
+} as const satisfies Record<ServerEventType, Durability>;
+
+export type DurableEventType = {
+  [T in ServerEventType]: (typeof SERVER_EVENT_DURABILITY)[T] extends "durable" ? T : never;
+}[ServerEventType];
+
+export type EphemeralEventType = Exclude<ServerEventType, DurableEventType>;
+
+/** True when the bus numbers the event and keeps it for replay. */
+export function isDurable(type: ServerEventType): boolean {
+  return SERVER_EVENT_DURABILITY[type] === "durable";
+}
+
+/**
+ * The state snapshots, in the order a new client gets them: the kill switch first, then
+ * the agents, the board and the loop state. Snapshot-required is ephemeral but not state.
+ */
+export const SNAPSHOT_EVENT_TYPES = ["pause", "agents", "board", "loop"] as const;
+
+export type SnapshotEventType = (typeof SNAPSHOT_EVENT_TYPES)[number];
+
+export function isSnapshotEvent(type: ServerEventType): type is SnapshotEventType {
+  return (SNAPSHOT_EVENT_TYPES as readonly ServerEventType[]).includes(type);
+}
