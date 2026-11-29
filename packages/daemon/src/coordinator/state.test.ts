@@ -1114,12 +1114,24 @@ test("the setup record and a pause with signatures and no end load (D-068)", () 
           reason: "HTTP 401",
           at: "2026-11-29T10:00:00Z",
           signatures: ["linear:401", 3],
+          probedAt: "2026-11-29T10:10:00Z",
         },
+      },
+      qaNotJudged: {
+        p1: { head: "sha7", count: 1, reasons: ["timed out"] },
+        bad: { head: "sha7", count: 0, reasons: [] },
       },
     }),
   );
   assert.deepEqual(state.triage, {
     setup: { p1: { head: "sha7", items: ["Tests"] } },
-    intakePause: { reason: "HTTP 401", at: "2026-11-29T10:00:00Z", signatures: ["linear:401"] },
+    intakePause: {
+      reason: "HTTP 401",
+      at: "2026-11-29T10:00:00Z",
+      signatures: ["linear:401"],
+      probedAt: "2026-11-29T10:10:00Z",
+    },
   });
+  assert.deepEqual(state.qaNotJudged, { p1: { head: "sha7", count: 1, reasons: ["timed out"] } });
+  assert.equal(parseLoopState(JSON.stringify(emptyLoopState())).qaNotJudged, undefined);
 });

@@ -44,7 +44,7 @@ A round that mixes a setup error and a not-judged review treats both as "no verd
 
 ## The count and the escalation
 
-The count is in memory in `qa.ts`, a map of part id to its head, count and reasons, like the D-051 app setup count (`countAppSetupFailure`). A restart resets it, which costs at most one extra QA run. `loop.json` keeps its shape.
+The count is in memory in `qa.ts`, a map of part id to its head, count and reasons, like the D-051 app setup count (`countAppSetupFailure`). A restart resets it, which costs at most one extra QA run. `loop.json` keeps its shape. Amended by D-068: the count now lives in `loop.json` as `qaNotJudged`, so a restart keeps it.
 
 - The count goes up on each not-judged review on that head.
 - A judged verdict (approve or request_changes) clears it.

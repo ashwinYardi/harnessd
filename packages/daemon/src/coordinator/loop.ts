@@ -133,6 +133,7 @@ export type LoopLinear = Pick<
   | "comment"
   | "getIssue"
   | "updateDescription"
+  | "viewer"
 > & {
   /** Drops the pooled connections after 3 failed ticks (MET-213); a fake may omit it. */
   resetConnections?(): void;
@@ -1037,6 +1038,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     ...(options.runCommand ? { runCommand: options.runCommand } : {}),
     log,
     safely,
+    probe: async (service) =>
+      service === "linear" ? await linear.viewer() : await github.defaultBranch(),
     harnessCount,
     chooseForRun,
     recordUsage,
@@ -3019,8 +3022,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // A permanent outside error pauses intake: no new parent is split until it ends (D-068).
     const pause = state?.triage?.intakePause;
     if (pause !== undefined) {
-      // A pause holds until a call succeeds; only an old file's `until` ends one by time.
-      if (pause.until === undefined || stillWaiting({ until: pause.until }, clock.now())) return;
+      // A pause holds until a call succeeds: a probe every 10 minutes ends it when the service
+      // answers. Only an old file's `until` ends one by time.
+      if (pause.until === undefined) {
+        if (state === undefined || !(await triage.probeIntake(state))) {
+          await save();
+          return;
+        }
+        await save();
+        return splitReady(report, waits);
+      }
+      if (stillWaiting({ until: pause.until }, clock.now())) return;
       if (state?.triage !== undefined) delete state.triage.intakePause;
       log("intake resumed");
       await save();

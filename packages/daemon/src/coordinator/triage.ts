@@ -790,8 +790,24 @@ export function formatTriageComment(message: Envelope<"triage">): string {
 /** The first wait after an outside error; each next one doubles, up to the cap (D-068). */
 export const TRIAGE_BACKOFF_MS = 15 * 60_000;
 export const TRIAGE_BACKOFF_MAX_MS = 2 * 60 * 60_000;
-/** How long a permanent outside error pauses intake (D-068). */
+/** How long a permanent outside error pauses intake (D-068). Old files only. */
 export const INTAKE_PAUSE_MS = 60 * 60_000;
+/** How often a paused intake probes the failing services with one cheap read (D-068). */
+export const INTAKE_PROBE_MS = 10 * 60_000;
+
+/** The services a signature names: `linear`, `github`, or both for `other`. */
+export function probeServices(signatures: readonly string[]): Array<"linear" | "github"> {
+  const out = new Set<"linear" | "github">();
+  for (const signature of signatures) {
+    const service = signature.split(":")[0];
+    if (service === "linear" || service === "github") out.add(service);
+    else {
+      out.add("linear");
+      out.add("github");
+    }
+  }
+  return [...out];
+}
 
 /** The next backoff for an issue: 15 minutes, doubled after each one, at most 2 hours. */
 export function nextBackoff(previous: TriageBackoff | undefined, now: Date): TriageBackoff {
@@ -936,6 +952,8 @@ export interface LoopTriageDeps {
   repoDir: string;
   runCommand?: CommandRunner;
   log(line: string): void;
+  /** One cheap read of a service (Linear: viewer; GitHub: repo view). It throws on failure. */
+  probe(service: "linear" | "github"): Promise<unknown>;
   /** Runs a write and logs its error instead of throwing. */
   safely(what: string, fn: () => Promise<unknown>): Promise<boolean>;
   /**
@@ -1002,6 +1020,11 @@ export interface LoopTriage {
   runFailureComment(key: string, round: number, triage: RunTriage): string;
   /** A call succeeded: a permanent-error intake pause ends. True when one ended. */
   resumeIntake(s: LoopState): boolean;
+  /**
+   * While a pause holds, probes its services at most every 10 minutes. True when every probe
+   * answered and the pause ended; a failing probe changes nothing and sends nothing.
+   */
+  probeIntake(s: LoopState): Promise<boolean>;
 }
 
 /** The key the coordinator's own triage runs switch harness on: never the builder part's. */
@@ -1172,6 +1195,25 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
           deps.linear.moveTo(qaIssue.id, "Needs input"),
         );
       }
+    },
+    async probeIntake(s) {
+      const pause = s.triage?.intakePause;
+      if (pause === undefined) return false;
+      const now = deps.clock.now();
+      const last = Date.parse(pause.probedAt ?? pause.at);
+      if (now.getTime() - last < INTAKE_PROBE_MS) return false;
+      pause.probedAt = now.toISOString();
+      const services = probeServices(pause.signatures ?? ["other"]);
+      for (const service of services) {
+        try {
+          await deps.probe(service);
+        } catch {
+          return false;
+        }
+      }
+      if (s.triage !== undefined) delete s.triage.intakePause;
+      log(`intake resumed: ${services.join(", ")} answered`);
+      return true;
     },
     resumeIntake(s) {
       if (s.triage?.intakePause === undefined) return false;
