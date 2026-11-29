@@ -485,7 +485,8 @@ test("compaction writes one record and starts the next message cold with the sum
   first.start();
   first.push({
     type: "usage",
-    tokens: { input: CONTEXT_BUDGET, output: 10, cacheRead: 0, cacheWrite: 0 },
+    tokens: { input: CONTEXT_BUDGET + 1, output: 10, cacheRead: 0, cacheWrite: 0 },
+    contextTokens: CONTEXT_BUDGET + 1,
   });
   first.finish({
     text: "The old reply.",
@@ -523,7 +524,10 @@ test("the last usage event decides the budget, not the cumulative end total", as
   await h.chat.post({ text: "A long turn.", idempotencyKey: "key-context-1" });
   const first = await waitFor(() => h.fake.runs[0]);
   first.start();
-  first.push({ type: "usage", tokens: tokens(80_000) });
+  // The production sequence: a per-call usage, then a final usage carrying the
+  // cumulative accounting totals, then end.
+  first.push({ type: "usage", tokens: tokens(80_000), contextTokens: 100_000 });
+  first.push({ type: "usage", tokens: tokens(160_000), contextTokens: 100_000 });
   first.finish({
     text: "Done.",
     sessionId: "qa-context",

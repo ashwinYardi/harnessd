@@ -139,7 +139,8 @@ interface LiveTurn {
   blocks: string[];
   deltaText: string;
   tokens: TokenUsage;
-  contextTokens: number;
+  /** The latest model call's prompt size, from usage events only (D-074). */
+  contextTokens?: number;
   result?: RunResult;
   done: Promise<void>;
   finish: () => void;
@@ -517,7 +518,6 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       blocks: [],
       deltaText: "",
       tokens: emptyTokenUsage(),
-      contextTokens: 0,
       done,
       finish: () => {
         current = undefined;
@@ -571,7 +571,8 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         return;
       case "usage":
         live.tokens = event.tokens;
-        live.contextTokens = event.tokens.input + event.tokens.cacheRead + event.tokens.cacheWrite;
+        // Only the adapter's per-call context counts; cumulative tokens never set it.
+        if (event.contextTokens !== undefined) live.contextTokens = event.contextTokens;
         return;
       case "end":
         // Context size comes from the last usage event, never the cumulative end total.
@@ -673,9 +674,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       const sessionId = result?.sessionId ?? t.meta.sessionId;
       await t.updateMeta({
         ...(sessionId === undefined ? {} : { sessionId }),
-        contextTokens: live.contextTokens,
+        contextTokens: live.contextTokens ?? t.meta.contextTokens,
       });
-      if (live.contextTokens >= CONTEXT_BUDGET) {
+      if (live.contextTokens !== undefined && live.contextTokens >= CONTEXT_BUDGET) {
         try {
           await compact(t, live);
         } catch (error) {

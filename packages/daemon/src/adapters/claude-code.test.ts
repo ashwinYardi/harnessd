@@ -237,6 +237,8 @@ test("ok run streams events in order and reports totals", async () => {
   assert.deepEqual(ordered[6], {
     type: "usage",
     tokens: { input: 13, output: 12, cacheRead: 300, cacheWrite: 20 },
+    // The latest message's prompt size, not the run's cumulative total.
+    contextTokens: 203,
   });
   assert.deepEqual(events.at(-1), { type: "end", result });
 
@@ -249,6 +251,58 @@ test("ok run streams events in order and reports totals", async () => {
   assert.equal(result.turns, 2);
   assert.equal(result.error, undefined);
   assert.ok(result.durationMs >= 0);
+});
+
+test("the result usage keeps the last model call's context, not the cumulative total", async () => {
+  const transcript = join(scratch, `usage-context-${Math.random().toString(36).slice(2)}.jsonl`);
+  writeFileSync(
+    transcript,
+    `${[
+      {
+        type: "system",
+        session_id: "ctx-session",
+      },
+      {
+        type: "assistant",
+        message: {
+          id: "msg_1",
+          role: "assistant",
+          content: [{ type: "text", text: "Working." }],
+          usage: {
+            input_tokens: 79_000,
+            output_tokens: 20,
+            cache_read_input_tokens: 1_000,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "Done.",
+        session_id: "ctx-session",
+        usage: {
+          input_tokens: 160_000,
+          output_tokens: 100,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      },
+    ]
+      .map((line) => JSON.stringify(line))
+      .join("\n")}\n`,
+  );
+  const { run: r } = start({ FAKE_CLAUDE_TRANSCRIPT: transcript, FAKE_CLAUDE_EXIT: "0" }, task());
+  const events = await collect(r);
+  const usages = events.filter(
+    (event): event is Extract<AdapterEvent, { type: "usage" }> => event.type === "usage",
+  );
+  const last = usages.at(-1);
+  assert.ok(last);
+  assert.equal(last.contextTokens, 80_000, "the latest model call's prompt size");
+  assert.equal(last.tokens.input, 160_000, "accounting stays cumulative");
+  await r.result;
 });
 
 test("passes prompt, model, permissions and worktree cwd to the CLI", async () => {

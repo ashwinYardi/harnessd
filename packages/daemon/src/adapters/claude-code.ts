@@ -179,6 +179,8 @@ class StreamJsonParser implements LineParser {
   /** Usage per assistant message id: Claude repeats a message's usage on each content block. */
   #messageUsage = new Map<string, TokenUsage>();
   #resultUsage: TokenUsage | undefined;
+  /** The latest assistant message's prompt size: input + cache read + cache write. */
+  #contextTokens: number | undefined;
   #anonymous = 0;
   /** Tool calls of this run by id, so a tool_result can name the call it answers (MET-278). */
   #tools = new Map<string, { name: string; summary: string; input: unknown }>();
@@ -318,6 +320,7 @@ class StreamJsonParser implements LineParser {
     }
     const usage = parseUsage(message.usage);
     if (!usage) return;
+    this.#contextTokens = usage.input + usage.cacheRead + usage.cacheWrite;
     const id = typeof message.id === "string" ? message.id : `anonymous-${this.#anonymous++}`;
     const previous = this.#messageUsage.get(id);
     this.#messageUsage.set(id, usage);
@@ -374,11 +377,12 @@ class StreamJsonParser implements LineParser {
 
   #emitUsage(): void {
     const tokens = this.tokens();
-    this.#emit(
-      this.costUsd === undefined
-        ? { type: "usage", tokens }
-        : { type: "usage", tokens, costUsd: this.costUsd },
-    );
+    this.#emit({
+      type: "usage",
+      tokens,
+      ...(this.#contextTokens === undefined ? {} : { contextTokens: this.#contextTokens }),
+      ...(this.costUsd === undefined ? {} : { costUsd: this.costUsd }),
+    });
   }
 }
 
