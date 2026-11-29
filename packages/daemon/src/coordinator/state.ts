@@ -360,6 +360,10 @@ export interface TriageState {
   reruns?: Record<string, TriageRerun>;
   backoff?: Record<string, TriageBackoff>;
   intakePause?: IntakePause;
+  /** Each signature of an ended pause, with when it ended; kept 24 hours (D-068). */
+  pausedSignatures?: Record<string, string>;
+  /** QA `external` verdicts of a part at one head; at most 6 (D-068). */
+  externalTries?: Record<string, TriageRerun>;
 }
 
 /** One review of a QA round that a network error left to post (MET-213, D-058). */
@@ -1230,6 +1234,20 @@ function triageState(value: unknown): TriageState | undefined {
     backoff[id] = { until: b.until, ms: b.ms };
   }
   if (Object.keys(backoff).length > 0) out.backoff = backoff;
+  const pausedSignatures: Record<string, string> = {};
+  for (const [sig, at] of Object.entries((raw.pausedSignatures as Record<string, unknown>) ?? {})) {
+    if (sig !== "" && isoString(at)) pausedSignatures[sig] = at;
+  }
+  if (Object.keys(pausedSignatures).length > 0) out.pausedSignatures = pausedSignatures;
+  const externalTries: Record<string, TriageRerun> = {};
+  for (const [id, entry] of Object.entries((raw.externalTries as Record<string, unknown>) ?? {})) {
+    const r = entry as Partial<TriageRerun> | null;
+    if (typeof r !== "object" || r === null || typeof r.head !== "string" || r.head === "")
+      continue;
+    if (typeof r.count !== "number" || !Number.isInteger(r.count) || r.count <= 0) continue;
+    externalTries[id] = { head: r.head, count: r.count };
+  }
+  if (Object.keys(externalTries).length > 0) out.externalTries = externalTries;
   const pause = raw.intakePause as Partial<IntakePause> | null | undefined;
   if (
     typeof pause === "object" &&

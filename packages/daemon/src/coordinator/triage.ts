@@ -7,6 +7,9 @@
 // Only the reviewer and QA pass a PR. Triage never records an approval and never turns a
 // fail into a pass: a class that is not `code` re-runs QA, it does not skip it.
 
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type Envelope,
   ESCALATION_TRIGGER_LABELS,
@@ -113,10 +116,13 @@ export function passesOnRerun(c: QaCase, facts: TriageFacts): boolean {
   return commands.every((command) => rerun.some((b) => b.command === command && b.passed));
 }
 
-/** The only variables a triage rerun passes on: no token reaches an agent's repro command. */
-export const TRIAGE_ENV_KEYS = ["PATH", "HOME", "LANG"] as const;
+/**
+ * The only variables a triage rerun passes on: no token reaches an agent's repro command.
+ * HOME is a new empty temp folder per rerun, never the daemon's.
+ */
+export const TRIAGE_ENV_KEYS = ["PATH", "LANG"] as const;
 
-/** The minimal env of a triage rerun: PATH, HOME and LANG when set, and CI=1. */
+/** The minimal env of a triage rerun: PATH and LANG when set, and CI=1. */
 export function triageEnv(from: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const key of TRIAGE_ENV_KEYS) {
@@ -142,7 +148,7 @@ export interface HeadCheckDeps {
   setupCommand?: string;
   /** Wall-clock budget of all the reruns; each command gets what is left. Default 10 minutes. */
   budgetMs?: number;
-  /** The env the reruns start from; only TRIAGE_ENV_KEYS pass. Default `process.env`. */
+  /** The env the reruns start from; only TRIAGE_ENV_KEYS pass, and HOME is a temp folder. */
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   log?: (line: string) => void;
@@ -193,7 +199,11 @@ export async function runHeadChecks(
   const out: Record<string, CaseCheck[]> = {};
   const deadline = now() + (deps.budgetMs ?? DEFAULT_HEAD_CHECK_BUDGET_MS);
   const ran = new Map<string, CaseCheck>();
+  let home: string | undefined;
   try {
+    // A new empty HOME: a repro command sees no daemon credentials or config.
+    home = await mkdtemp(join(tmpdir(), "harnessd-triage-home-"));
+    env.HOME = home;
     const setup = deps.setupCommand?.trim() ?? "";
     let setupOk = true;
     if (setup !== "") {
@@ -235,7 +245,14 @@ export async function runHeadChecks(
       }
       out[c.id] = checks;
     }
+  } catch (error) {
+    log(`${input.partKey}: triage rerun failed: ${oneLine(message(error))}`);
   } finally {
+    if (home !== undefined) {
+      await rm(home, { recursive: true, force: true }).catch((error) => {
+        log(`${input.partKey}: could not remove the triage HOME: ${message(error)}`);
+      });
+    }
     await deps.worktrees.remove(path, { force: true }).catch((error) => {
       log(`${input.partKey}: could not remove the triage checkout: ${message(error)}`);
     });
@@ -792,6 +809,22 @@ export const TRIAGE_BACKOFF_MS = 15 * 60_000;
 export const TRIAGE_BACKOFF_MAX_MS = 2 * 60 * 60_000;
 /** How long a permanent outside error pauses intake (D-068). Old files only. */
 export const INTAKE_PAUSE_MS = 60 * 60_000;
+/** How long an ended pause's signature is remembered: within it, the same error re-pauses quietly. */
+export const PAUSE_MEMORY_MS = 24 * 60 * 60_000;
+
+/** True when this signature ended a pause less than 24 hours ago (D-068). */
+export function recentlyPaused(
+  recent: Readonly<Record<string, string>> | undefined,
+  signature: string,
+  now: Date,
+): boolean {
+  const ended = recent?.[signature];
+  return ended !== undefined && now.getTime() - Date.parse(ended) < PAUSE_MEMORY_MS;
+}
+
+/** QA `external` verdicts one head may get; the next one is the honest stop (D-068). */
+export const MAX_EXTERNAL_TRIES = 6;
+
 /** How often a paused intake probes the failing services with one cheap read (D-068). */
 export const INTAKE_PROBE_MS = 10 * 60_000;
 
@@ -848,6 +881,8 @@ export interface QaTriageOutcome {
   part: LinkedIssue;
   pr: PullRequest;
   triage: PartTriage;
+  /** Set when a bound is reached: the parent and QA go to Needs input with one notice. */
+  stop?: string;
 }
 
 /**
@@ -912,10 +947,12 @@ export async function triageQaReviews(
     if (triage.class === "code") {
       if (triage.fixCases.length < cases.length) r.fixCases = triage.fixCases;
     } else {
-      // Not judged and no QA failure: the settle re-queues QA, and a second not-judged round
-      // at the same head goes to Needs input (D-052). Every retry class is bounded.
+      // Not judged and no QA failure: the settle re-queues QA. Setup and flaky count in the
+      // D-052 not-judged count; harness is bounded by the D-048 switch and external by its own
+      // tries per head, so neither adds a D-052 round.
       r.decision = "error";
-      r.notJudged = "triage";
+      if (triage.class === "harness" || triage.class === "external") r.setup = true;
+      else r.notJudged = "triage";
       r.error = `triaged as ${triage.class}: ${triage.evidence}`;
     }
     const msg = triageMessage({
@@ -1058,6 +1095,11 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
       at: pause?.at ?? now.toISOString(),
       signatures: [...seen, signature],
     };
+    // The same error within 24 hours of its last pause re-pauses with one line, no notice.
+    if (recentlyPaused(s.triage.pausedSignatures, signature, now)) {
+      log(`intake paused again: ${signature} within 24 h of the last pause, no new notice`);
+      return;
+    }
     log(`intake paused: ${evidence} (${signature})`);
     const issue = target.url ? { key: target.key, url: target.url } : { key: target.key };
     await safely("send the notice", () =>
@@ -1069,6 +1111,20 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
         detail: `${signature}: ${evidence}`,
       }),
     );
+  }
+
+  /** Ends the pause and remembers its signatures for 24 hours; older ones are dropped. */
+  function endPause(s: LoopState, now: Date): void {
+    const pause = s.triage?.intakePause;
+    if (s.triage === undefined || pause === undefined) return;
+    const kept: Record<string, string> = {};
+    for (const [signature, at] of Object.entries(s.triage.pausedSignatures ?? {})) {
+      if (recentlyPaused({ [signature]: at }, signature, now)) kept[signature] = at;
+    }
+    for (const signature of pause.signatures ?? []) kept[signature] = now.toISOString();
+    delete s.triage.intakePause;
+    if (Object.keys(kept).length > 0) s.triage.pausedSignatures = kept;
+    else delete s.triage.pausedSignatures;
   }
 
   async function decideFor(
@@ -1169,12 +1225,51 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
           deps.recordSwitch(s, qaIssue.id, qaHarness, "failed (triage)");
         if (triage.class === "external") {
           await backOff(s, qaIssue, triage.evidence, triage.permanent === true);
+          // At most MAX_EXTERNAL_TRIES external verdicts per head; then the honest stop.
+          const previous = s.triage.externalTries?.[part.id];
+          const count = previous?.head === o.pr.headRefOid ? previous.count + 1 : 1;
+          s.triage.externalTries = {
+            ...s.triage.externalTries,
+            [part.id]: { head: o.pr.headRefOid, count },
+          };
+          if (count >= MAX_EXTERNAL_TRIES) {
+            delete s.triage.externalTries[part.id];
+            o.stop = `QA external ${count} times at ${o.pr.headRefOid.slice(0, 7)}`;
+          }
+        } else if (s.triage.externalTries?.[part.id] !== undefined) {
+          delete s.triage.externalTries[part.id];
         }
       }
       return outcomes;
     },
     async askOwner(qaIssue, parent, outcomes) {
       for (const o of outcomes) {
+        if (o.stop !== undefined) {
+          const reason = o.stop;
+          await safely(`comment on ${parent.key}`, () =>
+            deps.linear.comment(
+              parent.id,
+              `**harnessd triage**: ${reason} on ${o.part.key}, so this stops here (D-068). ${qaIssue.key} and ${parent.key} are in Needs input.\n\n- Evidence: ${o.triage.evidence}\n`,
+            ),
+          );
+          await safely(`move ${qaIssue.key} to Needs input`, () =>
+            deps.linear.moveTo(qaIssue.id, "Needs input"),
+          );
+          await safely(`move ${parent.key} to Needs input`, () =>
+            deps.linear.moveTo(parent.id, "Needs input"),
+          );
+          await safely("send the notice", () =>
+            deps.notifier.notify({
+              kind: "needs_input",
+              issue: parent.url ? { key: parent.key, url: parent.url } : { key: parent.key },
+              part: o.part.key,
+              prs: [{ number: o.pr.number, url: o.pr.url }],
+              reason,
+            }),
+          );
+          log(`${parent.key}: ${reason}, Needs input`);
+          continue;
+        }
         const e = o.triage.escalation;
         if (o.triage.class !== "d011" || e === undefined) continue;
         await deps.escalate(
@@ -1211,13 +1306,13 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
           return false;
         }
       }
-      if (s.triage !== undefined) delete s.triage.intakePause;
+      endPause(s, now);
       log(`intake resumed: ${services.join(", ")} answered`);
       return true;
     },
     resumeIntake(s) {
       if (s.triage?.intakePause === undefined) return false;
-      delete s.triage.intakePause;
+      endPause(s, deps.clock.now());
       log("intake resumed");
       return true;
     },
