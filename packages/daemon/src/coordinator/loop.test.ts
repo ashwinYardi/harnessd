@@ -25,8 +25,10 @@ import type { SelfUpdateResult, SelfUpdateTarget } from "../selfupdate/index.ts"
 import { createGitWorktrees } from "../worktrees/index.ts";
 import type { HoldEvent } from "./limits.ts";
 import {
+  type CoordinatorLoop,
   checkNormalizedDoneWhen,
   type LoopSelfUpdate,
+  type LoopSnapshot,
   RESUMED_RUN_NOTE,
   systemClock,
   tokenBudgetFor,
@@ -2195,6 +2197,42 @@ test("a hold shows in the snapshot and reports its start and end once (MET-82)",
     "ends at its reset time, with its own start",
   );
   assert.equal(holds.length, 2);
+  for (const run of [...t.adapter.pending]) run.finish("ok");
+  await t.loop.idle();
+});
+
+test("onChange fires when a hold starts and ends (MET-82)", async () => {
+  const time = manualClock();
+  let loop: CoordinatorLoop | undefined;
+  const changes: LoopSnapshot[] = [];
+  const t = setup({
+    extra: {
+      clock: time.clock,
+      onChange: () => {
+        if (loop !== undefined) changes.push(loop.snapshot());
+      },
+    },
+  });
+  loop = t.loop;
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  part(t, parent.id, "backend", "A");
+  part(t, parent.id, "backend", "B");
+
+  await t.loop.tick();
+  const resetAt = time.at(60 * MINUTE);
+  for (const run of [...t.adapter.pending])
+    run.finish("limited", "usage limit reached", undefined, resetAt);
+  await t.loop.idle();
+  assert.ok(
+    changes.some((snapshot) => snapshot.limits.length === 1),
+    "a hold start publishes",
+  );
+
+  const beforeEnd = changes.length;
+  time.advance(61 * MINUTE);
+  await t.loop.tick();
+  assert.ok(changes.length > beforeEnd, "a hold end publishes");
+  assert.deepEqual(changes.at(-1)?.limits, [], "the end shows no hold");
   for (const run of [...t.adapter.pending]) run.finish("ok");
   await t.loop.idle();
 });
@@ -4928,6 +4966,55 @@ test("snapshot lists each run with its budget, tokens and latest action", async 
   t.adapter.pending[0]?.finish("ok");
   await t.loop.idle();
   assert.deepEqual(t.loop.snapshot().runs, []);
+});
+
+test("onChange fires when a run starts, reports a lastAction and ends", async () => {
+  let loop: CoordinatorLoop | undefined;
+  const changes: LoopSnapshot[] = [];
+  const t = setup({
+    adapter: chattyAdapter(fakeAdapter()),
+    extra: {
+      clock: fakeClock(),
+      onChange: () => {
+        if (loop !== undefined) changes.push(loop.snapshot());
+      },
+    },
+  });
+  loop = t.loop;
+  const parent = t.linear.add({ title: "Board", state: "In Progress" });
+  t.linear.add({
+    title: "Board API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  assert.equal(changes.length, 0, "nothing changed before the first tick");
+
+  await t.loop.tick();
+  await settle();
+  assert.ok(
+    changes.some((snapshot) => snapshot.runs.length === 1),
+    "a run start publishes",
+  );
+  assert.ok(
+    changes.some((snapshot) => snapshot.runs[0]?.lastAction === "Edit src/app.ts"),
+    "a lastAction publishes",
+  );
+
+  const beforeEnd = changes.length;
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+  assert.ok(changes.length > beforeEnd, "a run end publishes");
+  assert.deepEqual(changes.at(-1)?.runs, []);
+});
+
+test("start publishes once when the loop leaves setup", async () => {
+  let changes = 0;
+  const t = setup({ extra: { clock: fakeClock(), onChange: () => changes++ } });
+  assert.equal(changes, 0);
+  t.loop.start();
+  assert.equal(changes, 1, "the move out of setup publishes");
+  t.loop.stop();
+  await t.loop.idle();
 });
 
 test("the live log receives one tool event per call id", async () => {

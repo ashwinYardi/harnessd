@@ -16,6 +16,7 @@ import {
   agentsView,
   type Check,
   createBoardSource,
+  createEventBus,
   createLogBuffer,
   createSecretStore,
   createUiApi,
@@ -31,7 +32,7 @@ import {
   staticRoutes,
   statusRoutes,
 } from "@harnessd/daemon";
-import type { BoardIssue } from "@harnessd/shared";
+import type { BoardIssue, LoopView } from "@harnessd/shared";
 
 const UI_DIR = fileURLToPath(new URL("../dist/app/", import.meta.url));
 const args = process.argv.slice(2);
@@ -155,17 +156,22 @@ const SNAPSHOT: LoopSnapshot = {
   },
 };
 
+const bus = createEventBus({ instanceId: "demo" });
 let paused: PauseState = { paused: false };
 const pause: PauseControl = {
   status: async () => paused,
   async pause(reason) {
     paused = { paused: true, since: new Date().toISOString() };
     if (reason) paused.reason = reason;
+    bus.publish({ type: "pause", data: paused });
+    publishSnapshots();
     await sleep(1200); // runs take a moment to exit
     return { ...paused, cancelled: empty ? 0 : SNAPSHOT.runs.length };
   },
   async resume() {
     paused = { paused: false };
+    bus.publish({ type: "pause", data: paused });
+    publishSnapshots();
     return paused;
   },
 };
@@ -208,18 +214,19 @@ if (!empty && !staticMode) {
 }
 
 const config = mergeLayers([]);
+const board = createBoardSource({
+  async read() {
+    if (slow) await sleep(60_000);
+    if (broken) throw new Error("Linear answered 401: the API key is not valid.");
+    return empty ? [] : ISSUES;
+  },
+  loop: snapshot,
+});
 const ui = createUiApi({
-  board: createBoardSource({
-    async read() {
-      if (slow) await sleep(60_000);
-      if (broken) throw new Error("Linear answered 401: the API key is not valid.");
-      return empty ? [] : ISSUES;
-    },
-    loop: snapshot,
-  }),
+  bus,
+  board,
   agents: () => agentsView(config, snapshot()),
   logs,
-  pause,
 });
 
 const ok = (id: string, detail: string): Check => ({ id, state: "ok", detail, fix: "" });
@@ -403,33 +410,49 @@ let started = !setup;
 const selfUpdateState = args.includes("--self-update")
   ? args[args.indexOf("--self-update") + 1]
   : undefined;
-const selfUpdate = selfUpdateState
-  ? {
-      from: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b",
-      to: "5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e",
-      at: new Date(Date.now() - 20 * 60_000).toISOString(),
-      state: selfUpdateState,
-      ...(selfUpdateState === "failed" ? { error: "pnpm build exited 1" } : {}),
-    }
-  : undefined;
+const selfUpdate: LoopView["selfUpdate"] =
+  selfUpdateState === "pending" ||
+  selfUpdateState === "applying" ||
+  selfUpdateState === "done" ||
+  selfUpdateState === "blocked" ||
+  selfUpdateState === "failed"
+    ? {
+        from: "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b",
+        to: "5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e",
+        at: new Date(Date.now() - 20 * 60_000).toISOString(),
+        state: selfUpdateState,
+        ...(selfUpdateState === "failed" ? { error: "pnpm build exited 1" } : {}),
+      }
+    : undefined;
 const inMinutes = (m: number) => new Date(Date.now() + m * 60_000).toISOString();
+const limits: LoopView["limits"] = limited
+  ? [
+      { harness: "claude-code", until: inMinutes(60), backoff: false },
+      { harness: "codex", until: inMinutes(15), backoff: true },
+    ]
+  : undefined;
+const loopView = (): LoopView => ({
+  state: started ? "running" : "setup",
+  blocking: started ? [] : blocking(),
+  ...(selfUpdate ? { selfUpdate } : {}),
+  ...(limits ? { limits } : {}),
+});
+const publishSnapshots = (): void => {
+  bus.publish({ type: "agents", data: agentsView(config, snapshot()) });
+  bus.publish({ type: "loop", data: loopView() });
+  const cached = board.cached?.();
+  if (cached !== undefined) bus.publish({ type: "board", data: cached });
+};
+bus.publish({ type: "pause", data: paused });
+bus.publish({ type: "board", data: { fetchedAt: null, issues: [] } });
+publishSnapshots();
 const loopRoutes: Route[] = [
   {
     method: "GET",
     path: "/api/loop",
     handler: async () => {
       await fresh();
-      return {
-        state: started ? "running" : "setup",
-        blocking: started ? [] : blocking(),
-        ...(selfUpdate ? { selfUpdate } : {}),
-        ...(limited && {
-          limits: [
-            { harness: "claude-code", until: inMinutes(60), backoff: false },
-            { harness: "codex", until: inMinutes(15), backoff: true },
-          ],
-        }),
-      };
+      return loopView();
     },
   },
   {
@@ -441,7 +464,8 @@ const loopRoutes: Route[] = [
       if (now.length > 0)
         throw new HttpError(409, "setup_incomplete", `Fix these first: ${now.join(", ")}.`);
       started = true;
-      return { state: "running", blocking: [] };
+      publishSnapshots();
+      return loopView();
     },
   },
 ];

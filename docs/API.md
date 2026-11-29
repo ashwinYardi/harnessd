@@ -52,16 +52,26 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
 | GET | `/`, `/index.html`, `/assets/…` | The built UI |
 
 - **Board.** Every issue of the team and project that is not canceled. Done shows the last 7 days. Linear is read at most once per 15 s; concurrent reads share one call. A failed read keeps the last good issues and sets `error`; before the first good read, `fetchedAt` is null. The loop adds `agent` to an issue it runs, `blocked` (the reason) to a part whose PR waits for a human at the merge gate, and `tokens` (`{ input, cached, output }`) to a parent that has used any tokens (D-040).
-- **Agents.** Every configured agent, coordinator first. Each run has its `startedAt`, its size budget `budgetMs`, the `tokens` used so far (input plus output) and its `lastAction` (the latest tool call or message). `stopping` is true while a pause stops it. `limits` lists the harness holds in force, the same as on `/api/loop`. A hold that starts or ends changes it, so the `agents` event carries it within a second.
-- **Logs.** Each loop log line and each agent tool call, with a `seq` that grows by one. The first `seq` is the daemon start time in ms, so a restarted daemon never reuses one. `level` is `warn` for failures, timeouts and escalations.
-- **Events.** One stream per page. On connect it sends `pause`, `agents` and `board` with the current state. After that, each change goes out once as the same event: the pause flag and the agents are checked every second, the board every 15 s. Each new log line goes out as a `log` event. A comment line goes out every 15 s, so idle connections stay open. The stream ends when the daemon stops; the browser then reconnects, and the UI fetches `/api/logs` again to fill any gap.
+- **Agents.** Every configured agent, coordinator first. Each run has its `startedAt`, its size budget `budgetMs`, the `tokens` used so far (input plus output) and its `lastAction` (the latest tool call or message). `stopping` is true while a pause stops it. `limits` lists the harness holds in force, the same as on `/api/loop`. A hold that starts or ends publishes the event when it changes.
+- **Logs.** Each loop log line and each agent tool call, with a `seq` that grows by one. The first `seq` is the daemon start time in ms, so a restarted daemon never reuses one. `level` is `warn` for failures, timeouts and escalations. Each line is a durable `log` event, so it has an SSE `id:` and replays after a reconnect.
+- **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and later chat) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`) is state: it has no `id:`, is never replayed, and each new one replaces the old.
+
+  On every connect, with or without `Last-Event-ID`, the stream first sends the current snapshots in this order: `pause`, `agents`, `board`, `loop`. It then replays the durable events after `Last-Event-ID`, then live events. When the id is unusable, comes from another daemon process, is in the future, or is older than the 1,000-event ring, the stream sends `snapshot-required` with `reason` `invalid-id`, `from-another-process` or `too-old` in place of replay. Clients can use that signal to refetch the read routes.
+
+  A client that stops reading keeps at most 256 live frames. Past that the daemon drops the response, and its reconnect replays or asks for a snapshot. The board alone keeps a poll at 15 s (`BOARD_TTL_MS`), because Linear gives no change signal (D-024); every other event is published when it changes. A comment line goes out every 15 s, so idle connections stay open.
+
+  `loop` carries a `LoopView`: `{ "state": "setup" | "running", "blocking": string[], "limits"?: HarnessLimit[], "selfUpdate"?: SelfUpdateView }`. It is published when the loop leaves setup, when a run starts, ends or reports a `lastAction`, when a hold starts or ends, and when a self-update changes. The bus sends each state snapshot only when its payload changes. The `agents` snapshot also carries `limits`. `job` carries one `JobView` (the setup routes, MET-266); setup jobs still use `/api/setup/events` until they move onto this stream.
 
   ```text
-  event: pause
-  data: {"paused":false}
-
+  id: 8f9b0c1d:42
   event: log
   data: {"seq":42,"at":"…","source":"backend","issueKey":"MET-41","level":"info","text":"Edit src/app.ts"}
+
+  event: loop
+  data: {"state":"running","blocking":[],"limits":[]}
+
+  event: snapshot-required
+  data: {"reason":"too-old"}
   ```
 - **The UI's files** are read once at start from `packages/ui/dist/app`, the Vite build. Each file is its own exact route, so no other path is served. The HTML carries a strict `content-security-policy` (only its own scripts, styles and connections; no framing). One inline style is allowed by its hash: the fixed scrollbar rule that Base UI renders (D-025). Hashed assets are cached for a year. If the UI is not built, `harnessd run` says so and serves the API alone.
 

@@ -264,6 +264,88 @@ test("createApp builds the loop at begin, and GET /api/loop keeps both states", 
   }
 });
 
+test("POST /api/start publishes the running loop view on /api/events", async () => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const res = await fetch(`${daemon.url}/api/events`, { signal: AbortSignal.timeout(5_000) });
+    const seen = readEvents(res, (events) =>
+      events.some((e) => e.event === "loop" && (e.data as { state?: string }).state === "running"),
+    );
+    const started = await fetch(`${daemon.url}/api/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(started.status, 200);
+    const events = await seen;
+    const loop = events.find(
+      (e) => e.event === "loop" && (e.data as { state?: string }).state === "running",
+    )?.data;
+    assert.deepEqual(loop, { state: "running", blocking: [], limits: [] });
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("pause and resume routes publish the new pause flag", async () => {
+  const { app } = await makeApp();
+  await app.begin([]);
+  const daemon = await startDaemon({ pause: app.pause, routes: app.routes });
+  try {
+    const res = await fetch(`${daemon.url}/api/events`, { signal: AbortSignal.timeout(5_000) });
+    const seen = readEvents(
+      res,
+      (events) => events.filter((e) => e.event === "pause").length === 3,
+    );
+    for (const route of ["pause", "resume"]) {
+      const response = await fetch(`${daemon.url}/api/${route}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(response.status, 200);
+    }
+    const events = (await seen).filter((e) => e.event === "pause");
+    assert.deepEqual(
+      events.map((e) => (e.data as { paused: boolean }).paused),
+      [false, true, false],
+    );
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
+/** Reads server-sent events until `until` holds. */
+async function readEvents(
+  res: Response,
+  until: (events: Array<{ event: string; data: unknown }>) => boolean,
+) {
+  const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  const events: Array<{ event: string; data: unknown }> = [];
+  let buffer = "";
+  while (!until(events)) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let end = buffer.indexOf("\n\n");
+    while (end !== -1) {
+      const frame = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      const event = /^event: (.*)$/m.exec(frame)?.[1];
+      const data = /^data: (.*)$/m.exec(frame)?.[1];
+      if (event && data) events.push({ event, data: JSON.parse(data) });
+      end = buffer.indexOf("\n\n");
+    }
+  }
+  await reader.cancel();
+  return events;
+}
+
 test("a team change after createApp is the one the loop and the board use", async () => {
   const teams: string[] = [];
   const { app, repo } = await makeApp({

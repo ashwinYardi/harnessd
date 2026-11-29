@@ -2,6 +2,7 @@
 // CLI passes its seams in, then starts the HTTP server with `routes`. See docs/ARCHITECTURE.md.
 import { join } from "node:path";
 import {
+  type AgentsSnapshot,
   ConfigError,
   type HarnessAdapter,
   type HarnessId,
@@ -29,6 +30,7 @@ import { secretRoutes } from "./secrets/routes.ts";
 import { createSecretStore, SecretError, type SecretStore } from "./secrets/store.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
 import type { SelfUpdater } from "./selfupdate/index.ts";
+import { createEventBus } from "./server/events.ts";
 import { createLogBuffer, type LogBuffer } from "./server/logs.ts";
 import { HttpError, type Route } from "./server/router.ts";
 import { staticRoutes } from "./server/static.ts";
@@ -243,9 +245,15 @@ const isBlocker = (value: Built | LoopBlocker): value is LoopBlocker => !("loop"
 
 /** Builds every object and every route of one daemon. */
 export async function createApp(deps: AppDeps): Promise<DaemonApp> {
+  // One bus for every published event: pause, agents, loop, board and log (D-024, MET-264).
+  const bus = createEventBus();
   const pauseStore = createFilePauseStore(deps.globalDir);
   const loops: CoordinatorLoop[] = [];
-  const pause = createPauseController({ store: pauseStore, loops });
+  const pause = createPauseController({
+    store: pauseStore,
+    loops,
+    onChange: (state) => bus.publish({ type: "pause", data: state }),
+  });
   const logs = createLogBuffer();
   // The CLI prints each line; the app pushes the same line to the buffer of the UI.
   const log = (line: string) => {
@@ -293,6 +301,43 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const runningVisibility = () => active?.visibility;
   const runningTeamId = () => active?.teamId;
 
+  let setupBlocking: string[] = [];
+
+  const agentsSnapshot = (): AgentsSnapshot =>
+    agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT);
+
+  /** The loop state as GET /api/loop shows it, without running the checks again. */
+  const currentLoopView = (): LoopView => {
+    const built = active;
+    if (built !== undefined) {
+      const { limits, selfUpdate } = built.loop.snapshot();
+      return {
+        state: "running",
+        blocking: [],
+        limits,
+        ...(selfUpdate ? { selfUpdate } : {}),
+      };
+    }
+    return { state: "setup", blocking: setupBlocking };
+  };
+
+  const publishAgents = (): void => {
+    bus.publish({ type: "agents", data: agentsSnapshot() });
+  };
+  const publishLoop = (): void => {
+    bus.publish({ type: "loop", data: currentLoopView() });
+  };
+  /**
+   * The loop changed: publish the agents and loop views, and the board from the cache. The
+   * loop's own marks (agent, blocked, tokens) change the board without a Linear read (D-024).
+   */
+  const publishOnChange = (): void => {
+    publishAgents();
+    publishLoop();
+    const board = boardSource.cached?.();
+    if (board !== undefined) bus.publish({ type: "board", data: board });
+  };
+
   async function buildLoop(ready: LoopReadiness): Promise<Built | LoopBlocker> {
     if (!ready.ready) return ready;
     const { config, teamId, team } = ready;
@@ -329,7 +374,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         ? {
             selfUpdate: {
               updater: selfUpdater,
-              pause: (reason: string) => pauseStore.pause(reason),
+              pause: async (reason: string) => {
+                const state = await pauseStore.pause(reason);
+                bus.publish({ type: "pause", data: state });
+                return state;
+              },
             },
           }
         : {}),
@@ -339,6 +388,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       harnessChecks: () => latestChecks,
       // Each hold's start and end goes to the daily summary (MET-82).
       onHold: (event) => void visibility.hold(event),
+      // A run start or end, a lastAction, a hold or a self-update publishes the views.
+      onChange: () => publishOnChange(),
       log,
       // The coordinator forwards the first event of each tool call to the live log.
       onAgentEvent: (run, event) => {
@@ -380,13 +431,19 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       active = initial;
       loops.push(initial.loop);
     }
+    setupBlocking = startChecks.filter(isBlocking).map((check) => check.id);
+    if (initial !== undefined && isBlocker(initial)) {
+      setupBlocking = [...new Set([initial.check, ...setupBlocking])];
+    }
+    // The first frame set, so a client that connects before any change sees current state.
+    try {
+      bus.publish({ type: "pause", data: await pause.status() });
+    } catch {
+      // The status route reports an unreadable pause flag.
+    }
+    bus.publish({ type: "board", data: boardSource.cached?.() ?? { fetchedAt: null, issues: [] } });
+    publishOnChange();
   };
-
-  const runningView = (built: Built): LoopView => ({
-    state: "running",
-    blocking: [],
-    limits: built.loop.snapshot().limits,
-  });
 
   // The blocking ids from the checks as they are now, the loop's own blocker first.
   // `fresh` re-checks each harness sandbox; Start uses it, GET /api/loop may cache (MET-115).
@@ -401,12 +458,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       secrets,
     });
     const ids = now.filter(isBlocking).map((check) => check.id);
-    if (ready.ready) return { blocking: ids };
-    return { blocking: [...new Set([ready.check, ...ids])], blocker: ready };
+    setupBlocking = ready.ready ? ids : [...new Set([ready.check, ...ids])];
+    if (!active) publishLoop();
+    return ready.ready ? { blocking: setupBlocking } : { blocking: setupBlocking, blocker: ready };
   };
 
   const start = async (): Promise<LoopView> => {
-    if (active) return runningView(active);
+    if (active) return currentLoopView();
     const now = await currentBlocking(true);
     if (now.blocking.length > 0) {
       throw new HttpError(
@@ -425,11 +483,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         `Fix these first: ${next.check}. ${next.message}`,
       );
     }
-    if (active) return runningView(active);
+    if (active) return currentLoopView();
     active = next;
     loops.push(next.loop);
+    // Start moved the loop from setup to running (D-026).
+    publishOnChange();
     resolveStarted();
-    return runningView(next);
+    return currentLoopView();
   };
 
   // The board reads Linear through its cache; in setup it names the reason it is empty.
@@ -446,10 +506,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   });
 
   const ui = createUiApi({
+    bus,
     board: boardSource,
-    agents: () => agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT),
+    agents: agentsSnapshot,
     logs,
-    pause,
   });
 
   const loopRoutes: Route[] = [
@@ -462,8 +522,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       handler: async (): Promise<LoopView> => {
         const running = runningLoop();
         if (!running) return { state: "setup", blocking: (await currentBlocking()).blocking };
-        const { limits, selfUpdate } = running.snapshot();
-        return { state: "running", blocking: [], limits, ...(selfUpdate ? { selfUpdate } : {}) };
+        return currentLoopView();
       },
     },
     { method: "POST", path: "/api/start", handler: start },
@@ -531,6 +590,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     get hasUi() {
       return (page?.length ?? 0) > 0;
     },
-    close: () => ui.close(),
+    close: () => {
+      ui.close();
+      bus.close();
+    },
   };
 }
