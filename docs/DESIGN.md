@@ -106,8 +106,12 @@ All figures are tabular. Monospace only for data, never as a costume.
 | fast | 100 ms | Hover, tooltip, sidebar row |
 | base | 150 ms | Button, dialog, toast, select, tabs |
 | max | 200 ms | Switch, theme change |
+| view | 250–350 ms | A view transition, a shared-element move, card travel and the merge settle; spring or ease-out (D-072) |
 | ease | ease-out; drawer `cubic-bezier(0.32, 0.72, 0, 1)` | Sheets and drawers |
 | reduced | `prefers-reduced-motion` stops every transition and animation | Always |
+
+Interface motion stays at 200 ms or less; a view move — a transition, a shared element or
+card travel — takes at most 350 ms (D-072). `prefers-reduced-motion` stops them all.
 
 ## The rules every later UI ticket follows
 
@@ -120,8 +124,10 @@ All figures are tabular. Monospace only for data, never as a costume.
 4. **Colour does one job each.** The brand accent is the only accent; red is Needs you,
    Blocked and failures; amber is budgets, stopping and paused; emerald is live and ok. State
    names are words next to dots, not colour alone.
-5. **No decoration.** No gradients, glass, backdrop blur, emoji, eyebrow labels, filler copy
-   or decorative illustration. Icons come from lucide at 16 px, with a name or a tooltip.
+5. **No decoration without a job.** No gradient text, glass, backdrop blur, emoji, eyebrow
+   labels or filler copy. Illustration is welcome where it has a job — identity, an empty
+   state or a moment of delight — and it is always original, made for harnessd (D-072).
+   Icons come from lucide at 16 px, with a name or a tooltip.
 6. **The shell is the shell.** The sidebar holds the repo name, the views, the loop state and
    the one pause control; the header holds the view title and time-bound context; the detail
    pane is the only right-hand slot, closed by default, an overlay below 1024 px. New views
