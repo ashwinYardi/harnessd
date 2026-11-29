@@ -40,7 +40,7 @@ const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(naviga
 
 export function App() {
   const loop = useLoop();
-  const api = useHarnessd(loop.applyLive);
+  const api = useHarnessd(loop.applyLive, loop.applySnapshot);
   const now = useNow();
   const { route, go } = useRoute();
   const { theme, setTheme } = useTheme();

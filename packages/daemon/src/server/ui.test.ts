@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import type { AgentsSnapshot, BoardIssue, BoardSnapshot } from "@harnessd/shared";
+import type { AgentsSnapshot, BoardIssue, BoardSnapshot, LoopView } from "@harnessd/shared";
 import { mergeLayers } from "../config/merge.ts";
-import type { PauseControl, PauseState } from "../control/pause.ts";
 import type { LoopSnapshot } from "../coordinator/loop.ts";
 import { startDaemon } from "./daemon.ts";
+import { createEventBus } from "./events.ts";
 import { createLogBuffer } from "./logs.ts";
 import { staticRoutes } from "./static.ts";
 import { agentsView, buildBoard, createBoardSource, createUiApi } from "./ui.ts";
@@ -62,22 +61,7 @@ const running: LoopSnapshot = {
   usage: { "id-MET-41": { input: 100, cached: 20, output: 5 } },
 };
 
-function fakePause() {
-  let state: PauseState = { paused: false };
-  const control: PauseControl = {
-    status: async () => state,
-    async pause(reason) {
-      state = { paused: true, since: "2026-11-20T10:00:00.000Z" };
-      if (reason) state.reason = reason;
-      return { ...state, cancelled: 1 };
-    },
-    async resume() {
-      state = { paused: false };
-      return state;
-    },
-  };
-  return control;
-}
+const runningView: LoopView = { state: "running", blocking: [], limits: [] };
 
 test("buildBoard marks running and blocked issues from the loop", () => {
   const board = buildBoard(
@@ -126,34 +110,7 @@ test("agentsView carries the harness holds in force (MET-82)", () => {
   assert.deepEqual(agentsView(mergeLayers([]), { ...idle, limits }).limits, limits);
 });
 
-test("a hold that starts goes out as an agents event on the open stream (MET-82)", async () => {
-  let snapshot = idle;
-  const { daemon, ui } = await api(() => snapshot);
-  const held = {
-    harness: "claude-code" as const,
-    until: "2026-11-20T12:00:00.000Z",
-    backoff: true,
-  };
-  try {
-    const res = await fetch(`${daemon.url}/api/events`);
-    const seen = readEvents(res, (events) =>
-      events.some((e) => e.event === "agents" && (e.data as AgentsSnapshot).limits?.length === 1),
-    );
-    setTimeout(() => {
-      snapshot = { ...idle, limits: [held] };
-    }, 30);
-    const agents = (await seen)
-      .filter((e) => e.event === "agents")
-      .map((e) => e.data as AgentsSnapshot);
-    assert.deepEqual(agents[0]?.limits, [], "no hold at first");
-    assert.deepEqual(agents.at(-1)?.limits, [held]);
-  } finally {
-    ui.close();
-    await daemon.close();
-  }
-});
-
-test("the board source caches Linear, and keeps the last good read on an error", async () => {
+test("the board source caches Linear, keeps the last good read, and serves it without a read", async () => {
   let reads = 0;
   let fail = false;
   let now = 0;
@@ -167,9 +124,11 @@ test("the board source caches Linear, and keeps the last good read on an error",
     ttlMs: 15_000,
     now: () => new Date(Date.UTC(2026, 10, 20, 10) + now),
   });
+  assert.equal(board.cached?.(), undefined, "nothing cached before the first read");
   const first = await board.read();
   assert.equal(first.fetchedAt, "2026-11-20T10:00:00.000Z");
   assert.equal(first.issues[0]?.agent, "backend");
+  assert.deepEqual(board.cached?.(), first, "the cached board carries the loop's marks");
   await Promise.all([board.read(), board.read()]);
   assert.equal(reads, 1, "fresh reads come from the cache");
 
@@ -180,20 +139,31 @@ test("the board source caches Linear, and keeps the last good read on an error",
   assert.equal(stale.error, "Linear is down");
   assert.equal(stale.fetchedAt, "2026-11-20T10:00:00.000Z", "the last good read stays");
   assert.equal(stale.issues.length, 1);
+  assert.deepEqual(board.cached?.(), stale, "the cached board reports the error too");
 });
 
-async function api(loop: () => LoopSnapshot = () => running) {
+async function api(
+  options: {
+    loop?: () => LoopSnapshot;
+    board?: () => Promise<BoardSnapshot>;
+    boardPollMs?: number;
+  } = {},
+) {
   const logs = createLogBuffer({ now: () => new Date("2026-11-20T10:00:00.000Z") });
-  const pause = fakePause();
+  const bus = createEventBus({ instanceId: "test" });
+  const loop = options.loop ?? (() => running);
+  const boardSource = {
+    read: options.board ?? (async (): Promise<BoardSnapshot> => ({ fetchedAt: null, issues: [] })),
+  };
   const ui = createUiApi({
-    board: { read: async (): Promise<BoardSnapshot> => ({ fetchedAt: null, issues: [] }) },
+    bus,
+    board: boardSource,
     agents: (): AgentsSnapshot => agentsView(mergeLayers([]), loop()),
     logs,
-    pause,
-    pollMs: 20,
+    ...(options.boardPollMs === undefined ? {} : { boardPollMs: options.boardPollMs }),
   });
-  const daemon = await startDaemon({ pause, routes: ui.routes });
-  return { daemon, logs, pause, ui };
+  const daemon = await startDaemon({ routes: ui.routes });
+  return { daemon, logs, bus, ui };
 }
 
 test("GET /api/board, /api/agents and /api/logs return the read models", async () => {
@@ -221,11 +191,11 @@ test("GET /api/board, /api/agents and /api/logs return the read models", async (
 /** Reads server-sent events until `until` holds. */
 async function readEvents(
   res: Response,
-  until: (events: Array<{ event: string; data: unknown }>) => boolean,
+  until: (events: Array<{ event: string; data: unknown; id?: string }>) => boolean,
 ) {
   const reader = (res.body as ReadableStream<Uint8Array>).getReader();
   const decoder = new TextDecoder();
-  const events: Array<{ event: string; data: unknown }> = [];
+  const events: Array<{ event: string; data: unknown; id?: string }> = [];
   let buffer = "";
   while (!until(events)) {
     const { value, done } = await reader.read();
@@ -237,7 +207,10 @@ async function readEvents(
       buffer = buffer.slice(end + 2);
       const event = /^event: (.*)$/m.exec(frame)?.[1];
       const data = /^data: (.*)$/m.exec(frame)?.[1];
-      if (event && data) events.push({ event, data: JSON.parse(data) });
+      const id = /^id: (.*)$/m.exec(frame)?.[1];
+      if (event && data) {
+        events.push({ event, data: JSON.parse(data), ...(id === undefined ? {} : { id }) });
+      }
       end = buffer.indexOf("\n\n");
     }
   }
@@ -245,72 +218,41 @@ async function readEvents(
   return events;
 }
 
-/** Opens an SSE response, reads the first chunk, then pauses the socket. */
-function pausedClient(url: string): Promise<{ first: Promise<void>; closed: Promise<void> }> {
-  return new Promise((resolve, reject) => {
-    const req = request(url);
-    let signalFirst!: () => void;
-    const first = new Promise<void>((done) => {
-      signalFirst = done;
-    });
-    req.on("error", reject);
-    req.on("response", (res) => {
-      res.once("data", () => {
-        res.pause();
-        signalFirst();
-      });
-      res.on("error", () => {});
-      res.on("close", signalFirst);
-      resolve({ first, closed: new Promise((done) => res.on("close", () => done())) });
-    });
-    req.end();
-  });
-}
-
-test("GET /api/events streams the state, then pause, agent and log changes", async () => {
-  let snapshot = idle;
-  const { daemon, logs, ui } = await api(() => snapshot);
+test("GET /api/events sends the state first, then agent, loop, pause and log changes", async () => {
+  const { daemon, logs, bus, ui } = await api({ loop: () => idle });
   try {
+    bus.publish({ type: "pause", data: { paused: false } });
+    bus.publish({ type: "agents", data: agentsView(mergeLayers([]), idle) });
+    bus.publish({ type: "board", data: { fetchedAt: null, issues: [] } });
+    bus.publish({ type: "loop", data: { state: "setup", blocking: [] } });
+
     const res = await fetch(`${daemon.url}/api/events`);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("content-type"), "text/event-stream");
     assert.equal(res.headers.get("cache-control"), "no-store");
-    let pushed = false;
-    const pushLog = () => {
-      if (pushed) return;
-      pushed = true;
-      logs.push("MET-41: paused, re-queued");
-    };
+    let published = false;
     const seen = readEvents(res, (events) => {
-      // The stream is the only signal that the pause and the agents change were read: push
-      // the log only after both, so a slow poll never lets the log arrive first (T1).
-      const paused = events.some((e) => e.event === "pause" && (e.data as PauseState).paused);
-      const runningSeen = events.some(
-        (e) =>
-          e.event === "agents" &&
-          (e.data as AgentsSnapshot).agents[1]?.runs[0]?.issueKey === "MET-41",
-      );
-      if (paused && runningSeen) pushLog();
+      if (!published && events.length >= 4) {
+        published = true;
+        bus.publish({ type: "agents", data: agentsView(mergeLayers([]), running) });
+        bus.publish({ type: "loop", data: runningView });
+        bus.publish({ type: "pause", data: { paused: true, since: "2026-11-20T10:00:00.000Z" } });
+        logs.push("MET-41: paused, re-queued");
+      }
       return events.some((e) => e.event === "log");
     });
-    // If the pause never reaches the stream, the log still ends the read and the assertion
-    // below fails on the last pause value instead of hanging the suite.
-    const fallback = setTimeout(pushLog, 5_000);
-    setTimeout(async () => {
-      await fetch(`${daemon.url}/api/pause`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-      }).catch(() => {});
-      snapshot = running;
-    }, 30);
-    const events = await seen.finally(() => clearTimeout(fallback));
-    const names = events.map((e) => e.event);
-    assert.deepEqual(names.slice(0, 3).sort(), ["agents", "board", "pause"], "the state first");
-    const pauses = events.filter((e) => e.event === "pause").map((e) => e.data);
-    assert.deepEqual(pauses.at(-1), { paused: true, since: "2026-11-20T10:00:00.000Z" });
+    const events = await seen;
+    assert.deepEqual(
+      events.slice(0, 4).map((e) => e.event),
+      ["pause", "agents", "board", "loop"],
+      "the state first, in one order",
+    );
+    const loops = events.filter((e) => e.event === "loop").map((e) => e.data as LoopView);
+    assert.deepEqual(loops.at(-1), runningView, "the dead loop listener's shape");
     const agents = events.filter((e) => e.event === "agents").at(-1)?.data as AgentsSnapshot;
     assert.equal(agents.agents[1]?.runs[0]?.issueKey, "MET-41");
+    const pauses = events.filter((e) => e.event === "pause").map((e) => e.data);
+    assert.deepEqual(pauses.at(-1), { paused: true, since: "2026-11-20T10:00:00.000Z" });
     assert.deepEqual(events.at(-1)?.event, "log");
     assert.equal(
       (events.at(-1)?.data as { text?: string } | undefined)?.text,
@@ -322,53 +264,59 @@ test("GET /api/events streams the state, then pause, agent and log changes", asy
   }
 });
 
-test("a pause that resolves slowly still reaches the stream before the next log line (T1)", async () => {
-  const logs = createLogBuffer({ now: () => new Date("2026-11-20T10:00:00.000Z") });
-  const base = fakePause();
-  const pause: PauseControl = {
-    status: base.status,
-    async pause(reason) {
-      // A loaded machine can take this long to record the pause.
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      return base.pause(reason);
-    },
-    resume: base.resume,
+test("an unchanged snapshot is not sent twice, and a log line carries its SSE id", async () => {
+  const board: BoardSnapshot = {
+    fetchedAt: "2026-11-20T10:00:00.000Z",
+    issues: [issue("MET-41", "In Progress")],
   };
-  const ui = createUiApi({
-    board: { read: async (): Promise<BoardSnapshot> => ({ fetchedAt: null, issues: [] }) },
-    agents: (): AgentsSnapshot => agentsView(mergeLayers([]), idle),
-    logs,
-    pause,
-    pollMs: 20,
-  });
-  const daemon = await startDaemon({ pause, routes: ui.routes });
+  const { daemon, logs, bus, ui } = await api({ board: async () => board });
   try {
+    bus.publish({ type: "board", data: board });
+    bus.publish({ type: "board", data: board });
     const res = await fetch(`${daemon.url}/api/events`);
-    let pushed = false;
-    const pushLog = () => {
-      if (pushed) return;
-      pushed = true;
-      logs.push("MET-41: paused, re-queued");
-    };
+    let repeated = false;
     const seen = readEvents(res, (events) => {
-      if (events.some((e) => e.event === "pause" && (e.data as PauseState).paused)) pushLog();
+      if (!repeated && events.some((e) => e.event === "board")) {
+        repeated = true;
+        bus.publish({ type: "board", data: board });
+        bus.publish({ type: "board", data: board });
+        logs.push("MET-41: sentinel");
+      }
       return events.some((e) => e.event === "log");
     });
-    const fallback = setTimeout(pushLog, 5_000);
-    setTimeout(async () => {
-      await fetch(`${daemon.url}/api/pause`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-      }).catch(() => {});
-    }, 10);
-    const events = await seen.finally(() => clearTimeout(fallback));
-    const pauses = events.filter((e) => e.event === "pause").map((e) => e.data);
-    assert.deepEqual(pauses.at(-1), { paused: true, since: "2026-11-20T10:00:00.000Z" });
+    const events = await seen;
     assert.equal(
-      (events.at(-1)?.data as { text?: string } | undefined)?.text,
-      "MET-41: paused, re-queued",
+      events.filter((e) => e.event === "board").length,
+      1,
+      "the same board went out once",
     );
+    const log = events.find((e) => e.event === "log");
+    assert.match(log?.id ?? "", /^test:\d+$/, "a durable log event has an id");
+  } finally {
+    ui.close();
+    await daemon.close();
+  }
+});
+
+test("GET /api/events refreshes the board before the replayed frames", async () => {
+  const fresh: BoardSnapshot = {
+    fetchedAt: "2026-11-20T10:00:00.000Z",
+    issues: [issue("MET-41", "In Progress")],
+  };
+  const { daemon, logs, ui } = await api({ board: async () => fresh });
+  try {
+    logs.push("first");
+    logs.push("missed");
+    const res = await fetch(`${daemon.url}/api/events`, {
+      headers: { "Last-Event-ID": "test:1" },
+      signal: AbortSignal.timeout(5_000),
+    });
+    const events = await readEvents(res, (events) => events.some((e) => e.id === "test:2"));
+    const boardAt = events.findIndex((e) => e.event === "board");
+    const replayAt = events.findIndex((e) => e.id === "test:2");
+    assert.notEqual(boardAt, -1, "the current board is in the snapshot");
+    assert.ok(boardAt < replayAt, "the current board precedes the replayed frames");
+    assert.deepEqual(events[boardAt]?.data, fresh, "not the startup empty board");
   } finally {
     ui.close();
     await daemon.close();
@@ -376,7 +324,8 @@ test("a pause that resolves slowly still reaches the stream before the next log 
 });
 
 test("closing the daemon ends open event streams", async () => {
-  const { daemon, ui } = await api();
+  const { daemon, bus, ui } = await api();
+  bus.publish({ type: "pause", data: { paused: false } });
   const res = await fetch(`${daemon.url}/api/events`);
   assert.equal(res.status, 200);
   ui.close();
@@ -422,69 +371,49 @@ test("staticRoutes of a missing folder serves nothing", async () => {
   assert.deepEqual(await staticRoutes(join(tmpdir(), "harnessd-no-such-ui")), []);
 });
 
-test("a log line pushed while the first state is read still reaches the stream", async () => {
-  const logs = createLogBuffer();
-  const ui = createUiApi({
-    board: {
-      read: async (): Promise<BoardSnapshot> => {
-        await new Promise((r) => setTimeout(r, 150));
-        return { fetchedAt: null, issues: [] };
-      },
-    },
-    agents: (): AgentsSnapshot => agentsView(mergeLayers([]), idle),
-    logs,
-    pollMs: 20,
-  });
-  const daemon = await startDaemon({ routes: ui.routes });
-  try {
-    const res = await fetch(`${daemon.url}/api/events`);
-    setTimeout(() => logs.push("MET-41: backend started (S, 30 min)"), 30);
-    const events = await readEvents(res, (e) => e.some((x) => x.event === "log"));
-    assert.deepEqual(
-      events.map((e) => e.event),
-      ["agents", "board", "log"],
-      "the state first, then the early line",
-    );
-  } finally {
-    ui.close();
-    await daemon.close();
-  }
-});
-
-test("a stream whose initial backlog overflows is not registered with a poll", async (t) => {
+test("closing the last stream stops the board poll", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval"] });
-  const logs = createLogBuffer();
   let boardReads = 0;
-  let releaseBoard!: (snapshot: BoardSnapshot) => void;
-  const firstBoard = new Promise<BoardSnapshot>((resolve) => {
-    releaseBoard = resolve;
-  });
-  const ui = createUiApi({
-    board: {
-      read: () => {
-        boardReads += 1;
-        return boardReads === 1 ? firstBoard : Promise.resolve({ fetchedAt: null, issues: [] });
-      },
+  const { daemon, ui } = await api({
+    board: async () => {
+      boardReads += 1;
+      return { fetchedAt: null, issues: [] };
     },
-    agents: (): AgentsSnapshot => agentsView(mergeLayers([]), idle),
-    logs,
-    pause: fakePause(),
-    pollMs: 10,
     boardPollMs: 10,
   });
-  const daemon = await startDaemon({ routes: ui.routes });
   try {
-    const client = await pausedClient(`${daemon.url}/api/events`);
-    await client.first;
-    for (let i = 0; i < 300; i++) logs.push(`backlog ${i}`);
-    releaseBoard({
-      fetchedAt: "2026-11-20T10:00:00.000Z",
-      issues: [issue("MET-41", "In Progress", { title: "x".repeat(4_000_000) })],
+    const res = await fetch(`${daemon.url}/api/events`);
+    await readEvents(res, (events) => events.some((event) => event.event === "board"));
+    assert.equal(boardReads, 1);
+  } finally {
+    // Daemon shutdown waits for the response's cleanup.
+    await daemon.close();
+    ui.close();
+  }
+  t.mock.timers.tick(100);
+  assert.equal(boardReads, 1);
+});
+
+test("GET /api/events replays durable frames after the current snapshots", async () => {
+  const { daemon, logs, bus, ui } = await api();
+  try {
+    bus.publish({ type: "pause", data: { paused: true } });
+    logs.push("first");
+    logs.push("missed");
+    const res = await fetch(`${daemon.url}/api/events`, {
+      headers: { "Last-Event-ID": "test:1" },
+      signal: AbortSignal.timeout(5_000),
     });
-    await client.closed;
-    assert.equal(boardReads, 1, "the initial read only");
-    t.mock.timers.tick(100);
-    assert.equal(boardReads, 1, "the dropped stream started no poll");
+    const events = await readEvents(res, (events) => events.some((event) => event.id === "test:2"));
+    assert.deepEqual(
+      events.slice(0, 3).map(({ event, id }) => [event, id]),
+      [
+        ["pause", undefined],
+        ["board", undefined],
+        ["log", "test:2"],
+      ],
+      "the current snapshots, including the refreshed board, precede the replay",
+    );
   } finally {
     ui.close();
     await daemon.close();

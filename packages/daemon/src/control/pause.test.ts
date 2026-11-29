@@ -9,6 +9,7 @@ import {
   createPauseController,
   MAX_PAUSE_REASON,
   type PausableLoop,
+  type PauseState,
   PauseStateError,
   parsePauseState,
   pauseStatePath,
@@ -113,4 +114,31 @@ test("the controller writes the flag, then pauses every loop and counts the runs
   assert.deepEqual(await control.resume(), { paused: false });
   assert.equal((await store.read()).paused, false);
   assert.deepEqual(calls, ["pause MET-1,MET-2", "pause ", "resume", "resume"]);
+});
+
+test("pause and resume report each new state to the change listener", async () => {
+  const dir = await home();
+  const seen: PauseState[] = [];
+  const control = createPauseController({
+    store: createFilePauseStore(dir, { now: at("2026-11-19T10:00:00.000Z") }),
+    onChange: (state) => seen.push(state),
+  });
+  await control.pause("why");
+  await control.resume();
+  assert.deepEqual(seen, [
+    { paused: true, since: "2026-11-19T10:00:00.000Z", reason: "why" },
+    { paused: false },
+  ]);
+});
+
+test("a failing change listener does not fail pause or resume", async () => {
+  const dir = await home();
+  const control = createPauseController({
+    store: createFilePauseStore(dir),
+    onChange: () => {
+      throw new Error("the stream is gone");
+    },
+  });
+  assert.equal((await control.pause()).paused, true);
+  assert.equal((await control.resume()).paused, false);
 });

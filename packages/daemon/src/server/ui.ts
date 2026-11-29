@@ -5,20 +5,17 @@ import {
   type AgentView,
   type BoardIssue,
   type BoardSnapshot,
-  type LogLine,
   type MergedConfig,
   type RunView,
+  type ServerEvent,
 } from "@harnessd/shared";
-import type { PauseControl } from "../control/pause.ts";
 import type { LoopSnapshot } from "../coordinator/loop.ts";
+import type { EventBus, SendServerEvent } from "./events.ts";
 import type { LogBuffer } from "./logs.ts";
-import { EventStream, type Route, type SendEvent } from "./router.ts";
+import { EventStream, type Route } from "./router.ts";
 
 /** How long a read of Linear serves the board (D-024). */
 export const BOARD_TTL_MS = 15_000;
-
-/** How often open streams check the pause flag and the agents for a change. */
-export const UI_POLL_MS = 1_000;
 
 /** Marks the issues the loop is running, and the parts whose PR waits for a human. */
 export function buildBoard(issues: readonly BoardIssue[], loop: LoopSnapshot): BoardIssue[] {
@@ -74,6 +71,11 @@ export function agentsView(config: MergedConfig, loop: LoopSnapshot): AgentsSnap
 
 export interface BoardReader {
   read(): Promise<BoardSnapshot>;
+  /**
+   * The last cached board with the loop's marks applied right now, without a Linear read.
+   * Undefined before the first read. The loop's own marks republish through this.
+   */
+  cached?(): BoardSnapshot | undefined;
 }
 
 export interface BoardSourceOptions {
@@ -109,6 +111,12 @@ export function createBoardSource(options: BoardSourceOptions): BoardReader {
     readAt = at.getTime();
   }
 
+  function snapshot(): BoardSnapshot {
+    const out: BoardSnapshot = { fetchedAt, issues: buildBoard(issues, options.loop()) };
+    if (error !== undefined) out.error = error;
+    return out;
+  }
+
   return {
     async read() {
       if (now().getTime() - readAt >= ttl) {
@@ -117,140 +125,119 @@ export function createBoardSource(options: BoardSourceOptions): BoardReader {
         });
         await reading;
       }
-      const snapshot: BoardSnapshot = { fetchedAt, issues: buildBoard(issues, options.loop()) };
-      if (error !== undefined) snapshot.error = error;
-      return snapshot;
+      return snapshot();
+    },
+    cached() {
+      return readAt === Number.NEGATIVE_INFINITY ? undefined : snapshot();
     },
   };
 }
 
 export interface UiApiOptions {
+  /** The one publisher behind GET /api/events (MET-264). */
+  bus: EventBus;
   board: BoardReader;
   agents: () => AgentsSnapshot;
   logs: LogBuffer;
-  /** Without it the stream sends no pause events. */
-  pause?: PauseControl;
-  /** Default UI_POLL_MS. */
-  pollMs?: number;
-  /** Default BOARD_TTL_MS. */
+  /** Default BOARD_TTL_MS. Linear has no change signal, so the board keeps a poll (D-024). */
   boardPollMs?: number;
 }
 
 export interface UiApi {
   routes: Route[];
-  /** Stops the polling. Open streams end when the daemon closes. */
+  /** Stops the board poll and the log subscription. Open streams end when the bus closes. */
   close(): void;
 }
 
-type Channel = "pause" | "agents" | "board";
-
 /**
- * GET /api/board, /api/agents, /api/logs and /api/events. While a stream is open, the
- * pause flag and the agents are checked every `pollMs` and the board every
- * `boardPollMs`. Each change goes out once, to every stream. Log lines go out as they come.
+ * GET /api/board, /api/agents, /api/logs and /api/events. The stream is the bus: the app
+ * publishes pause, agents, loop and board on change, and log lines go out as they come.
+ * The board alone keeps a poll while a stream is open, because Linear has no change signal.
  */
 export function createUiApi(options: UiApiOptions): UiApi {
-  const pollMs = options.pollMs ?? UI_POLL_MS;
+  const bus = options.bus;
   const boardPollMs = options.boardPollMs ?? BOARD_TTL_MS;
-  const clients = new Set<SendEvent>();
-  const last = new Map<Channel, string>();
-  let timers: ReturnType<typeof setInterval>[] = [];
+  let clients = 0;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let polling: Promise<void> | undefined;
 
-  function publish(channel: Channel, data: unknown): void {
-    const json = JSON.stringify(data);
-    if (last.get(channel) === json) return;
-    last.set(channel, json);
-    for (const send of clients) send(channel, data);
+  // The log buffer is the source; each line is durable on the bus and replays on reconnect.
+  const offLog = options.logs.subscribe((line) => bus.publish({ type: "log", data: line }));
+
+  async function readBoard(): Promise<BoardSnapshot> {
+    const board = await options.board.read();
+    bus.publish({ type: "board", data: board });
+    return board;
   }
 
-  const ignore = (): void => {};
-  // A poll that is still running is not started again, so an old value never wins.
-  const busy = new Set<string>();
-  async function once(name: string, poll: () => Promise<void>): Promise<void> {
-    if (busy.has(name)) return;
-    busy.add(name);
-    try {
-      await poll();
-    } finally {
-      busy.delete(name);
-    }
+  // One read at a time, so an old value never wins. A client that connects while a read
+  // is running waits for that read, so its snapshot carries the current board.
+  function pollBoard(): Promise<void> {
+    const running = polling;
+    if (running !== undefined) return running;
+    const next = (async () => {
+      try {
+        await readBoard();
+      } catch {
+        // A failed read keeps the last board the cache holds; the next poll reports it.
+      }
+    })().finally(() => {
+      if (polling === next) polling = undefined;
+    });
+    polling = next;
+    return next;
   }
-  const pollFast = () =>
-    once("fast", async () => {
-      if (options.pause) publish("pause", await options.pause.status());
-      publish("agents", options.agents());
-    });
-  const pollBoard = () =>
-    once("board", async () => {
-      publish("board", await options.board.read());
-    });
 
   function start(): void {
-    timers = [
-      setInterval(() => void pollFast().catch(ignore), pollMs),
-      setInterval(() => void pollBoard().catch(ignore), boardPollMs),
-    ];
-    for (const t of timers) t.unref();
+    if (timer !== undefined) return;
+    // The event route refreshes the board before it opens the stream, so no read here.
+    timer = setInterval(() => void pollBoard(), boardPollMs);
+    timer.unref();
   }
 
   function stop(): void {
-    for (const t of timers) clearInterval(t);
-    timers = [];
-    last.clear();
+    if (timer !== undefined) clearInterval(timer);
+    timer = undefined;
   }
 
   const events = (): EventStream =>
-    new EventStream((send) => {
-      let open = true;
-      // Each stream hears log lines from the moment it opens. Lines that come before its
-      // first state wait, so the state still goes out first and no line is lost.
-      let early: LogLine[] | undefined = [];
-      const offLog = options.logs.subscribe((line) => {
-        if (early) early.push(line);
-        else send("log", line);
-      });
-      void (async () => {
-        // A failed read leaves that event out; the polls send it once it works.
-        const [pause, board] = await Promise.allSettled([
-          options.pause?.status(),
-          options.board.read(),
-        ]);
-        if (!open) return;
-        const first: Array<[Channel, unknown]> = [["agents", options.agents()]];
-        if (pause.status === "fulfilled" && pause.value !== undefined) {
-          first.unshift(["pause", pause.value]);
-        }
-        if (board.status === "fulfilled") first.push(["board", board.value]);
-        for (const [channel, data] of first) {
-          send(channel, data);
-          // The polls only send changes: a newer value they already sent goes out now.
-          const newer = last.get(channel);
-          if (newer !== undefined && newer !== JSON.stringify(data))
-            send(channel, JSON.parse(newer));
-        }
-        for (const line of early ?? []) send("log", line);
-        early = undefined;
-        // A backlog that overflowed the queue destroyed the response and closed the stream.
-        if (!open) return;
-        // Joined after its first state, so a poll never overtakes it.
-        if (clients.size === 0) start();
-        clients.add(send);
-      })().catch(ignore);
+    new EventStream((send, lastEventId) => {
+      const forward: SendServerEvent = Object.assign(
+        (event: ServerEvent, id?: string) => send(event.type, event.data, id),
+        {
+          onDrain: (listener: () => void) => send.onDrain(listener),
+          close: () => send.close(),
+        },
+      );
+      const unsubscribe = bus.subscribe(lastEventId, forward);
+      clients += 1;
+      if (clients === 1) start();
       return () => {
-        open = false;
-        offLog();
-        clients.delete(send);
-        if (clients.size === 0) stop();
+        unsubscribe();
+        clients = Math.max(0, clients - 1);
+        if (clients === 0) stop();
       };
     });
 
   return {
     routes: [
-      { method: "GET", path: "/api/board", handler: () => options.board.read() },
+      { method: "GET", path: "/api/board", handler: readBoard },
       { method: "GET", path: "/api/agents", handler: () => options.agents() },
       { method: "GET", path: "/api/logs", handler: () => ({ lines: options.logs.tail() }) },
-      { method: "GET", path: "/api/events", handler: events },
+      {
+        method: "GET",
+        path: "/api/events",
+        // Refresh through the TTL cache first: the snapshots that precede the replay must
+        // carry the current board, not the startup empty one or an expired cache (R2).
+        handler: async (): Promise<EventStream> => {
+          await pollBoard();
+          return events();
+        },
+      },
     ],
-    close: stop,
+    close() {
+      stop();
+      offLog();
+    },
   };
 }

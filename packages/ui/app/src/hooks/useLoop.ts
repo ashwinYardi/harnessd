@@ -2,7 +2,7 @@
 // (POST /api/start, D-026).
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "../components/ui/toast.tsx";
-import { applyLiveLoop, applyLoopRead, emptyLoop } from "../lib/limits.ts";
+import { applyLiveLoop, applyLoopRead, applyLoopSnapshot, emptyLoop } from "../lib/limits.ts";
 import type { LoopState } from "../lib/route.ts";
 import { readLoop, startLoop } from "../setupApi.ts";
 
@@ -32,6 +32,12 @@ export function useLoop() {
     const at = seq.current;
     setStore((s) => applyLiveLoop(s, next, at));
   }, []);
+  /** A full `loop` snapshot: every field replaces the old one, selfUpdate included (R3). */
+  const applySnapshot = useCallback((next: LoopState) => {
+    seq.current += 1;
+    const at = seq.current;
+    setStore((s) => applyLoopSnapshot(s, next, at));
+  }, []);
   const start = useCallback(async () => {
     setStarting(true);
     const sentAt = seq.current;
@@ -54,7 +60,7 @@ export function useLoop() {
       setStarting(false);
     }
   }, [refresh, land]);
-  return { loop: store.loop, starting, start, refresh, applyLive };
+  return { loop: store.loop, starting, start, refresh, applyLive, applySnapshot };
 }
 
 export type Loop = ReturnType<typeof useLoop>;

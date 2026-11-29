@@ -136,20 +136,31 @@ export interface PauseControllerOptions {
   store: PauseStore;
   /** The loops in this process. None is fine: then only the flag changes. */
   loops?: PausableLoop[];
+  /** Called after the flag changes, with the new state, so the UI hears pause and resume. */
+  onChange?: (state: PauseState) => void;
 }
 
 export function createPauseController(options: PauseControllerOptions): PauseControl {
   const { store } = options;
   const loops = options.loops ?? [];
+  const changed = (state: PauseState): void => {
+    try {
+      options.onChange?.(state);
+    } catch {
+      // A failing listener must not make pause or resume fail.
+    }
+  };
   return {
     status: () => store.read(),
     async pause(reason) {
       const state = await store.pause(reason);
+      changed(state);
       const cancelled = await Promise.all(loops.map((loop) => loop.pause()));
       return { ...state, cancelled: cancelled.reduce((n, keys) => n + keys.length, 0) };
     },
     async resume() {
       const state = await store.resume();
+      changed(state);
       for (const loop of loops) loop.resume();
       return state;
     },
