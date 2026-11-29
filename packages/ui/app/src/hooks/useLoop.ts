@@ -14,15 +14,19 @@ export function useLoop() {
   const land = useCallback((read: LoopState, sentAt: number) => {
     setStore((s) => applyLoopRead(s, read, sentAt));
   }, []);
-  const refresh = useCallback(async () => {
-    const sentAt = seq.current;
-    try {
-      land(await readLoop(), sentAt);
-    } catch {
-      // An older daemon has no /api/loop; it runs the loop already.
-      land({ state: "running", blocking: [] }, sentAt);
-    }
-  }, [land]);
+  const refresh = useCallback(
+    async (strict = false) => {
+      const sentAt = seq.current;
+      try {
+        land(await readLoop(), sentAt);
+      } catch (error) {
+        if (strict) throw error;
+        // An older daemon has no /api/loop; it runs the loop already.
+        land({ state: "running", blocking: [] }, sentAt);
+      }
+    },
+    [land],
+  );
   useEffect(() => {
     void refresh();
   }, [refresh]);

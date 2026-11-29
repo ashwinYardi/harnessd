@@ -7,9 +7,16 @@
 // Reconnects back off with full jitter: random(0, min(30 s, 1 s x 2^attempt)), reset by a
 // good open. A watchdog aborts a stream that sends no frame or `: ping` for 45 s (three
 // missed 15 s heartbeats) and lets the backoff take over. The status reports the transport
-// (`connection`) and the data (`fresh`): fresh turns false at a drop or a snapshot-required
-// and back to true when the refetch that fills the gap completes.
-import type { ServerEventPayloads, ServerEventType } from "@harnessd/shared";
+// (`connection`) and the data (`fresh`): fresh turns false at a drop or a snapshot-required,
+// and back to true only when the stream itself proves the connection current — a replayed
+// or live frame, or a keepalive, with no snapshot-required in front of it — or when the
+// snapshot refill the daemon asked for has completed and every loader succeeded. Each
+// connection has a generation, so a refill that outlives it never marks a newer one fresh.
+import {
+  type ServerEventPayloads,
+  type ServerEventType,
+  SNAPSHOT_EVENT_TYPES,
+} from "@harnessd/shared";
 
 /** The transport's state: opening, open, or down and retrying. */
 export type Connection = "connecting" | "live" | "reconnecting";
@@ -48,6 +55,12 @@ export interface EventsClient {
     type: T,
     handler: (data: ServerEventPayloads[T]) => void,
   ): () => void;
+  /**
+   * Registers a read the snapshot-required refill runs and waits for, such as the harness
+   * page's job reconciliation. A failed read is retried with the refill. Returns the
+   * function that unregisters it.
+   */
+  addRefetch(read: () => Promise<unknown>): () => void;
   /** Calls `listener` at once and on each status change. */
   onStatus(listener: (status: EventsStatus) => void): () => void;
   /** Stops the stream and every pending reconnect. A closed client is done for good. */
@@ -76,6 +89,7 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
 
   const handlers = new Map<ServerEventType, Set<(data: unknown) => void>>();
   const listeners = new Set<(status: EventsStatus) => void>();
+  const extraReads = new Set<() => Promise<unknown>>();
   let status: EventsStatus = { connection: "connecting", fresh: true };
   let lastId: string | undefined;
   let attempt = 0;
@@ -86,6 +100,14 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
   let refetchRetry: unknown;
   let refetchAttempt = 0;
   let control: AbortController | undefined;
+  // Each connection gets a generation, so a refill that outlives it is dropped instead of
+  // marking a newer connection fresh.
+  let generation = 0;
+  let refillId = 0;
+  // Per connection: a snapshot-required turns the refill into the only path back to fresh,
+  // and the connect's leading snapshot frames are not proof of anything yet.
+  let sawSnapshotRequired = false;
+  let nextSnapshotIndex = 0;
 
   const setStatus = (next: Partial<EventsStatus>): void => {
     status = { ...status, ...next };
@@ -94,7 +116,7 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
 
   const armWatchdog = (): void => {
     timers.clear(watchdog);
-    watchdog = timers.set(() => control?.abort(), watchdogMs);
+    watchdog = timers.set(disconnect, watchdogMs);
   };
 
   // The reads a drop or a snapshot-required lost. A failed read is retried on the same
@@ -104,15 +126,28 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
     timers.clear(refetchRetry);
     refetchRetry = undefined;
   };
+  // The refill: the owner's reads, plus the reads a mounted view registered for a
+  // snapshot-required, all of which must succeed before the data is fresh.
+  const refill = (reason: "reconnect" | "snapshot-required"): Promise<unknown> => {
+    if (reason === "reconnect") return Promise.resolve(refetch?.("reconnect"));
+    return Promise.all([refetch?.("snapshot-required"), ...[...extraReads].map((read) => read())]);
+  };
   const runRefetch = (reason: "reconnect" | "snapshot-required"): void => {
     clearRefetchRetry();
-    void Promise.resolve(refetch?.(reason)).then(
+    const atConnection = generation;
+    const id = ++refillId;
+    const current = () => !closed && atConnection === generation && id === refillId;
+    void refill(reason).then(
       () => {
+        if (!current()) return;
         refetchAttempt = 0;
-        if (!closed) setStatus({ fresh: true });
+        // Only a snapshot refill for the current connection makes the data fresh: the
+        // reconnect log read never does, and a stale refill result is dropped.
+        if (reason !== "snapshot-required") return;
+        setStatus({ fresh: true });
       },
       () => {
-        if (closed) return;
+        if (!current()) return;
         const delay = random() * Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** refetchAttempt);
         refetchAttempt += 1;
         refetchRetry = timers.set(() => {
@@ -125,6 +160,18 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
 
   // The parser: frames are fields ended by a blank line, split by "\n\n".
   let buffer = "";
+  // The daemon sends the initial snapshots in shared order, at most once each.
+  // The frame after that prefix proves the cursor was accepted unless a refill is required.
+  const markFreshFromStream = (type?: ServerEventType): void => {
+    const index = (SNAPSHOT_EVENT_TYPES as readonly string[]).indexOf(type ?? "");
+    if (index >= nextSnapshotIndex) {
+      nextSnapshotIndex = index + 1;
+      return;
+    }
+    nextSnapshotIndex = SNAPSHOT_EVENT_TYPES.length;
+    if (!closed && !status.fresh && !sawSnapshotRequired) setStatus({ fresh: true });
+  };
+
   const handleFrame = (raw: string): void => {
     // Any complete frame, `: ping` included, proves the transport lives.
     armWatchdog();
@@ -141,7 +188,11 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       else if (field === "event") event = value;
       else if (field === "data") data = data === undefined ? value : `${data}\n${value}`;
     }
-    if (data === undefined) return;
+    if (data === undefined) {
+      // A keepalive is stream proof too, when no snapshot-required came first.
+      if (id !== undefined || raw.split("\n").includes(": ping")) markFreshFromStream();
+      return;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);
@@ -153,10 +204,13 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
     for (const handler of handlers.get(type) ?? []) handler(parsed);
     if (type === "snapshot-required") {
       // The daemon refused the replay: the caller refills every read, and fresh returns
-      // when that completes. A failed read is retried; it reports its own error.
+      // when that refill completes. A failed read is retried; it reports its own error.
+      sawSnapshotRequired = true;
       setStatus({ fresh: false });
       runRefetch("snapshot-required");
+      return;
     }
+    markFreshFromStream(id === undefined ? type : undefined);
   };
 
   const feed = (chunk: string): void => {
@@ -166,7 +220,7 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       buffer = buffer.slice(end + 2);
     }
     // A frame with no end in sight would grow without bound.
-    if (buffer.length > MAX_FRAME_BYTES) control?.abort();
+    if (buffer.length > MAX_FRAME_BYTES) disconnect();
   };
 
   const schedule = (): void => {
@@ -178,19 +232,37 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
     }, delay);
   };
 
+  function disconnect(): void {
+    if (closed) return;
+    generation += 1;
+    timers.clear(watchdog);
+    clearRefetchRetry();
+    refetchAttempt = 0;
+    control?.abort();
+    setStatus({ connection: "reconnecting", fresh: false });
+    if (!closed) schedule();
+  }
+
   async function run(): Promise<void> {
     if (closed) return;
-    control = new AbortController();
+    const request = new AbortController();
+    control = request;
+    // The watchdog guards the whole connect, not just the body: a request that stalls
+    // before the headers must abort and take the reconnect path like any other drop.
+    armWatchdog();
     try {
       const res = await doFetch(url, {
         headers: {
           accept: "text/event-stream",
           ...(lastId === undefined ? {} : { "last-event-id": lastId }),
         },
-        signal: control.signal,
+        signal: request.signal,
       });
+      if (request.signal.aborted) return;
       if (!res.ok || res.body === null) throw new Error(`the event stream answered ${res.status}`);
       attempt = 0;
+      sawSnapshotRequired = false;
+      nextSnapshotIndex = 0;
       const firstOpen = !opened;
       opened = true;
       setStatus({ connection: "live" });
@@ -198,7 +270,8 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       buffer = "";
       if (!firstOpen) {
         // What was missed while the stream was down is replayed here and read again now;
-        // the reads run beside the replay, so neither holds the other back.
+        // the reads run beside the replay, so neither holds the other back. The read never
+        // marks fresh: the replay's frames, a live frame or a keepalive does.
         setStatus({ fresh: false });
         runRefetch("reconnect");
         if (closed) return;
@@ -207,17 +280,14 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       const decoder = new TextDecoder();
       for (;;) {
         const { done, value } = await reader.read();
+        if (request.signal.aborted) return;
         if (done) break;
         feed(decoder.decode(value, { stream: true }));
       }
       // The server closed the stream: a drop, the same as an error.
       throw new Error("the event stream closed");
     } catch {
-      // The stream is over: its watchdog must not outlive it.
-      timers.clear(watchdog);
-      if (closed) return;
-      setStatus({ connection: "reconnecting", fresh: false });
-      schedule();
+      if (!request.signal.aborted) disconnect();
     }
   }
 
@@ -234,6 +304,12 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       set.add(on);
       return () => {
         set.delete(on);
+      };
+    },
+    addRefetch(read) {
+      extraReads.add(read);
+      return () => {
+        extraReads.delete(read);
       };
     },
     onStatus(listener) {

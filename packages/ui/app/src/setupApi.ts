@@ -3,6 +3,8 @@
 import type { JobView } from "@harnessd/shared";
 import { post, request } from "./api.ts";
 import type { Check } from "./lib/checks.ts";
+import type { EventsClient } from "./lib/events.ts";
+import { jobKey } from "./lib/opencode.ts";
 import type { LoopState } from "./lib/route.ts";
 import type { SecretId, SecretState } from "./lib/secrets.ts";
 
@@ -57,6 +59,39 @@ export interface TeamAgent {
 }
 
 export const readHarnesses = () => request<{ harnesses: HarnessCard[] }>("/api/harnesses");
+
+export const jobsFromHarnesses = (harnesses: HarnessCard[]): Record<string, Job> =>
+  Object.fromEntries(harnesses.flatMap((h) => (h.job ? [[jobKey(h.job), h.job] as const] : [])));
+
+/** Reconcile setup state after a replay gap while preserving job updates received during the read. */
+export function registerHarnessRefill(
+  events: Pick<EventsClient, "addRefetch">,
+  currentJobs: () => Record<string, Job>,
+  apply: (
+    harnesses: HarnessCard[],
+    reconcileJobs: (current: Record<string, Job>) => Record<string, Job>,
+  ) => void,
+): () => void {
+  let revision = 0;
+  const unsubscribe = events.addRefetch(async () => {
+    const requested = ++revision;
+    const before = currentJobs();
+    const { harnesses } = await readHarnesses();
+    if (requested !== revision) return;
+    apply(harnesses, (current) => {
+      const jobs = jobsFromHarnesses(harnesses);
+      for (const [key, job] of Object.entries(current)) {
+        if (job !== before[key]) jobs[key] = job;
+      }
+      return jobs;
+    });
+  });
+  return () => {
+    revision += 1;
+    unsubscribe();
+  };
+}
+
 export const runHarnessAction = (id: HarnessId, action: HarnessAction) =>
   post<Job>(`/api/harnesses/${id}/${action}`, {});
 export const setHarnessPath = (id: HarnessId, path: string | null) =>

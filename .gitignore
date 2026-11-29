@@ -161,3 +161,8 @@ vite.config.ts.timestamp-*
 .mcp.json
 .codex/
 opencode.json
+
+# QA screenshots are attached to the PR comment, not committed (docs/agents, "QA")
+/1280x800.png
+/390x844.png
+/setup-install.png

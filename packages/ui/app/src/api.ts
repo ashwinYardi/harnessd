@@ -7,7 +7,7 @@ import type {
   ServerEventPayloads,
   ServerEventType,
 } from "@harnessd/shared";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type EventsStatus, sharedEvents } from "./lib/events.ts";
 import { appendLines } from "./lib/log.ts";
 import type { PauseState } from "./lib/pause.ts";
@@ -67,6 +67,50 @@ export const post = <T>(path: string, body: unknown) =>
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** The reads the stream's refill runs (MET-293). Each rejects on a non-2xx answer or a
+    network error, so a failed refill reaches the stream's retry path. */
+export const readBoard = (): Promise<BoardSnapshot> => request<BoardSnapshot>("/api/board");
+export const readAgents = (): Promise<AgentsSnapshot> => request<AgentsSnapshot>("/api/agents");
+export const readLogs = (): Promise<LogSnapshot> => request<LogSnapshot>("/api/logs");
+export const readPause = (): Promise<PauseState> => request<PauseState>("/api/pause");
+
+/** One read of the stream's refill: the view's state follows the answer, and a failed read
+    rejects after the state is set, so the refill goes to the retry path (MET-293). */
+export const refillLoader = <T>(
+  read: Promise<T>,
+  apply: (data: T) => void,
+  fail: (error: unknown) => void,
+): Promise<void> =>
+  read.then(apply, (e: unknown) => {
+    fail(e);
+    throw e;
+  });
+
+/** A read the refill runs once and waits for. */
+export type Loader = () => Promise<void>;
+
+/** The refill the stream's owner passes to the client (MET-293): on a reconnect, the log
+    read, which the replay may not fill (repeats are dropped by seq); on a snapshot-required,
+    every view at once, plus the loop state, which no snapshot event carries in full. */
+export const makeRefetch =
+  (views: {
+    board: Loader;
+    agents: Loader;
+    logs: Loader;
+    pause: Loader;
+    loop?: () => Promise<unknown>;
+  }) =>
+  (reason: "reconnect" | "snapshot-required"): Promise<unknown> =>
+    reason === "reconnect"
+      ? views.logs()
+      : Promise.all([
+          views.board(),
+          views.agents(),
+          views.logs(),
+          views.pause(),
+          views.loop?.() ?? Promise.resolve(),
+        ]);
+
 /**
  * `onLoop` gets each partial live change to the loop state, such as the `limits` an `agents`
  * event carries (MET-70). `onLoopSnapshot` gets each full `loop` event, which replaces the
@@ -76,7 +120,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export function useHarnessd(
   onLoop?: (next: Partial<LoopState>) => void,
   onLoopSnapshot?: (next: LoopState) => void,
-  onLoopRefresh?: () => Promise<void> | void,
+  onLoopRefresh?: (strict: boolean) => Promise<void> | void,
 ) {
   // Refs, so new callbacks do not reopen the event stream.
   const loopRef = useRef(onLoop);
@@ -93,24 +137,28 @@ export function useHarnessd(
   const [pause, setPause] = useState<Load<PauseState>>({ status: "loading" });
   const [status, setStatus] = useState<EventsStatus>({ connection: "connecting", fresh: true });
 
-  // Each read returns its promise, so the stream's refetch can wait for it (MET-293).
+  // Each read runs the production loader: the view's state follows the answer, and a failed
+  // read rejects, so the stream's refill goes to its retry path (MET-293).
   const loadBoard = useCallback((): Promise<void> => {
     setBoard((b) => (b.status === "ready" ? b : { status: "loading" }));
-    return request<BoardSnapshot>("/api/board").then(
+    return refillLoader(
+      readBoard(),
       (data) => setBoard({ status: "ready", data }),
       (e) => setBoard({ status: "error", error: message(e) }),
     );
   }, []);
   const loadAgents = useCallback((): Promise<void> => {
     setAgents((a) => (a.status === "ready" ? a : { status: "loading" }));
-    return request<AgentsSnapshot>("/api/agents").then(
+    return refillLoader(
+      readAgents(),
       (data) => setAgents({ status: "ready", data }),
       (e) => setAgents({ status: "error", error: message(e) }),
     );
   }, []);
   const loadLogs = useCallback((): Promise<void> => {
     setLogs((l) => (l.status === "ready" ? l : { status: "loading" }));
-    return request<LogSnapshot>("/api/logs").then(
+    return refillLoader(
+      readLogs(),
       (data) =>
         setLogs((l) => ({
           status: "ready",
@@ -120,34 +168,30 @@ export function useHarnessd(
     );
   }, []);
   const loadPause = useCallback((): Promise<void> => {
-    return request<PauseState>("/api/pause").then(
+    return refillLoader(
+      readPause(),
       (data) => setPause({ status: "ready", data }),
       (e) => setPause((p) => (p.status === "ready" ? p : { status: "error", error: message(e) })),
     );
   }, []);
 
-  // The reads the stream's owner asks for: on a reconnect, the log, which the replay may
-  // not fill (repeats are dropped by seq); on a snapshot-required, every view at once, plus
-  // the loop state, which no snapshot event carries in full.
-  const refetch = useCallback(
-    (reason: "reconnect" | "snapshot-required"): Promise<unknown> => {
-      if (reason === "reconnect") return loadLogs();
-      return Promise.all([
-        loadBoard(),
-        loadAgents(),
-        loadLogs(),
-        loadPause(),
-        loopRefreshRef.current?.() ?? Promise.resolve(),
-      ]);
-    },
+  const refetch = useMemo(
+    () =>
+      makeRefetch({
+        board: loadBoard,
+        agents: loadAgents,
+        logs: loadLogs,
+        pause: loadPause,
+        loop: () => loopRefreshRef.current?.(true) ?? Promise.resolve(),
+      }),
     [loadBoard, loadAgents, loadLogs, loadPause],
   );
 
   useEffect(() => {
-    loadBoard();
-    loadAgents();
-    loadLogs();
-    loadPause();
+    loadBoard().catch(() => {});
+    loadAgents().catch(() => {});
+    loadLogs().catch(() => {});
+    loadPause().catch(() => {});
     const events = sharedEvents({ refetch });
     const on = <T extends ServerEventType>(
       name: T,
@@ -183,7 +227,13 @@ export function useHarnessd(
     connection: status.connection,
     fresh: status.fresh,
     setPause,
-    retry: { board: loadBoard, agents: loadAgents, logs: loadLogs },
+    // The palette's and the views' manual reads swallow the rejection: the state above
+    // already shows it, and a failed read is the stream client's to retry (MET-293).
+    retry: {
+      board: () => loadBoard().catch(() => {}),
+      agents: () => loadAgents().catch(() => {}),
+      logs: () => loadLogs().catch(() => {}),
+    },
   };
 }
 

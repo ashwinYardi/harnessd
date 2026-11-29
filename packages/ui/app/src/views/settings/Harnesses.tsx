@@ -31,9 +31,11 @@ import {
   type HarnessAction,
   type HarnessCard,
   type Job,
+  jobsFromHarnesses,
   type OpencodeProviders,
   readHarnesses,
   readOpencodeProviders,
+  registerHarnessRefill,
   runHarnessAction,
   setHarnessPath,
   setupJob,
@@ -615,10 +617,9 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
     try {
       const { harnesses } = await readHarnesses();
       setCards({ status: "ready", data: harnesses });
-      setJobs((j) => ({
-        ...Object.fromEntries(harnesses.flatMap((h) => (h.job ? [[jobKey(h.job), h.job]] : []))),
-        ...j,
-      }));
+      // The stream's job events stay fresher than the response's snapshot of them, so the
+      // local jobs win here (MET-41).
+      setJobs((j) => ({ ...jobsFromHarnesses(harnesses), ...j }));
       if (harnesses.some((h) => h.id === "opencode")) await loadProviders();
     } catch (e) {
       setCards((c) => (c.status === "ready" ? c : { status: "error", error: message(e) }));
@@ -626,6 +627,9 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
       setChecking(false);
     }
   }, [loadProviders]);
+
+  const latestJobs = useRef(jobs);
+  latestJobs.current = jobs;
 
   const changed = useRef(onChecksChanged);
   changed.current = onChecksChanged;
@@ -655,10 +659,23 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
       recheck,
     });
     stream.current = onJob;
-    return sharedEvents().subscribe("job", (event) => {
+    const events = sharedEvents();
+    const offJob = events.subscribe("job", (event) => {
       const job = setupJob(event);
       if (job !== undefined) onJob(job);
     });
+    const offRefill = registerHarnessRefill(
+      events,
+      () => latestJobs.current,
+      (harnesses, reconcileJobs) => {
+        setCards({ status: "ready", data: harnesses });
+        setJobs(reconcileJobs);
+      },
+    );
+    return () => {
+      offJob();
+      offRefill();
+    };
   }, [load, recheck]);
 
   async function act(card: HarnessCard, action: HarnessAction) {

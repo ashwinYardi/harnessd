@@ -1,22 +1,15 @@
 // Tests drive the client with a fake fetch stream, a fake timer source and a fake random
 // source. Every wait resolves on an event or a status change, never on a sleep.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test as runTest } from "node:test";
 import type { JobView, LogLine, ServerEventType } from "@harnessd/shared";
+import { makeRefetch, readAgents, readBoard, readLogs, readPause, refillLoader } from "../api.ts";
+import { type Job, registerHarnessRefill } from "../setupApi.ts";
 import { connectEvents, type EventsStatus, sharedEvents } from "./events.ts";
 
-const ENC = new TextEncoder();
+const test = (name: string, fn: () => Promise<void>) => runTest(name, { timeout: 2_000 }, fn);
 
-/** Fails the test when the awaited event never comes, so a broken wait cannot hang the suite. */
-function deadline<T>(promise: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("the wait did not resolve in 2 s")), 2_000);
-    }),
-  ]).finally(() => clearTimeout(timer));
-}
+const ENC = new TextEncoder();
 
 /**
  * One response body the test feeds frames into, as the daemon's SSE response does. An abort
@@ -65,6 +58,7 @@ class FakeBody {
 interface FakeRequest {
   url: string;
   headers: Record<string, string>;
+  signal: AbortSignal | undefined;
 }
 
 /** One queued answer to a connect: a stream to open, a status to answer with, or a failure. */
@@ -110,11 +104,21 @@ function fakeFetch() {
     new Headers(init?.headers).forEach((value, key) => {
       headers[key] = value;
     });
-    requests.push({ url: String(url), headers });
-    return new Promise<Response>((resolve, reject) => {
-      waiting.push({ resolve, reject, signal: init?.signal ?? undefined });
+    requests.push({ url: String(url), headers, signal: init?.signal ?? undefined });
+    let waiter: (typeof waiting)[number] | undefined;
+    const promise = new Promise<Response>((resolve, reject) => {
+      waiter = { resolve, reject, signal: init?.signal ?? undefined };
+      // A real fetch rejects when the request is aborted, even before the headers arrive,
+      // and the dead request no longer holds a place in the answer queue.
+      init?.signal?.addEventListener("abort", () => {
+        const at = waiting.indexOf(waiter as (typeof waiting)[number]);
+        if (at !== -1) waiting.splice(at, 1);
+        reject(new Error("aborted"));
+      });
+      waiting.push(waiter as (typeof waiting)[number]);
       answer();
     });
+    return promise;
   };
   return {
     fetch: connect as typeof fetch,
@@ -200,18 +204,16 @@ function recorder() {
         cursor = index + 1;
         return Promise.resolve(seen[index] as EventsStatus);
       }
-      return deadline(
-        new Promise<EventsStatus>((resolve) => {
-          waiters.push({
-            want: (s) => {
-              if (!want(s)) return false;
-              cursor = seen.indexOf(s) + 1;
-              return true;
-            },
-            resolve,
-          });
-        }),
-      );
+      return new Promise<EventsStatus>((resolve) => {
+        waiters.push({
+          want: (s) => {
+            if (!want(s)) return false;
+            cursor = seen.indexOf(s) + 1;
+            return true;
+          },
+          resolve,
+        });
+      });
     },
   };
 }
@@ -238,16 +240,66 @@ const job = (id: string, state: JobView["state"]): JobView => ({
   startedAt: new Date(2026, 10, 29).toISOString(),
 });
 
+/**
+ * Serves the daemon's read routes with JSON while a test runs, so the production reads in
+ * api.ts run for real; a status other than 200 tests a failed read. Returns the restore.
+ */
+function jsonFetch(routes: Record<string, { status?: number; body: unknown }>): () => void {
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const route = routes[String(input)] ?? { status: 404, body: {} };
+    return {
+      ok: (route.status ?? 200) === 200,
+      status: route.status ?? 200,
+      json: async () => route.body,
+    } as Response;
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = original;
+  };
+}
+
+/**
+ * The loaders as useHarnessd builds them (api.ts): each read's answer lands in the view and
+ * a failed read rejects. The view state is an array here, so a test can watch it land.
+ */
+function testLoaders(state: unknown[] = []): Parameters<typeof makeRefetch>[0] {
+  return {
+    board: () =>
+      refillLoader(
+        readBoard(),
+        (data) => state.push(data),
+        () => {},
+      ),
+    agents: () =>
+      refillLoader(
+        readAgents(),
+        (data) => state.push(data),
+        () => {},
+      ),
+    logs: () =>
+      refillLoader(
+        readLogs(),
+        (data) => state.push(data),
+        () => {},
+      ),
+    pause: () =>
+      refillLoader(
+        readPause(),
+        (data) => state.push(data),
+        () => {},
+      ),
+  };
+}
+
 /** Waits for the next event of a type a subscriber sees, and subscribes at once. */
 function nextEvent(
   client: ReturnType<typeof connectEvents>,
   type: ServerEventType,
 ): Promise<{ data: unknown }> {
-  return deadline(
-    new Promise((resolve) => {
-      client.subscribe(type, (data) => resolve({ data }));
-    }),
-  );
+  return new Promise((resolve) => {
+    client.subscribe(type, (data) => resolve({ data }));
+  });
 }
 
 test("the client opens the stream and dispatches each typed event to its subscriber", async () => {
@@ -315,7 +367,7 @@ test("a reconnect sends the last durable id as Last-Event-ID, and the replay arr
   client.close();
 });
 
-test("snapshot-required asks the caller to refetch, and fresh returns when it completes", async () => {
+test("snapshot-required asks the caller to refetch, and fresh returns when the refill completes", async () => {
   const server = fakeFetch();
   const timers = fakeTimers();
   const reasons: string[] = [];
@@ -342,16 +394,20 @@ test("snapshot-required asks the caller to refetch, and fresh returns when it co
   resolvers.shift()?.();
   await statuses.next((s) => s.fresh);
 
-  // The same refetch follows a reconnect, where the replay may not fill every read.
+  // A reconnect reads again, but only the stream's own proof marks it fresh: the log read
+  // completing does not, because the replay may carry nothing to prove.
   body.end();
   const dropped = await statuses.next((s) => s.connection === "reconnecting");
   assert.equal(dropped.fresh, false, "a drop makes the data not fresh at once");
-  server.respond();
+  const second = server.respond();
   await timers.advance(timers.delays()[0] ?? 0);
   await statuses.next((s) => s.connection === "live");
   assert.deepEqual(reasons, ["snapshot-required", "reconnect"]);
   assert.equal(statuses.seen.at(-1)?.fresh, false, "still not fresh while the refetch runs");
   resolvers.shift()?.();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(statuses.seen.at(-1)?.fresh, false, "the reconnect read never marks the UI fresh");
+  second.push(": ping\n\n");
   await statuses.next((s) => s.fresh);
   client.close();
 });
@@ -380,8 +436,8 @@ test("a refetch that fails leaves the data not fresh until the next one complete
   rejectNext = true;
   body.push(frame("snapshot-required", { reason: "too-old" }));
   await statuses.next((s) => !s.fresh);
-  await deadline(new Promise((r) => setImmediate(r)));
-  await deadline(new Promise((r) => setImmediate(r)));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
   assert.equal(statuses.seen.at(-1)?.fresh, false, "a failed refetch does not make it fresh");
   client.close();
 });
@@ -475,15 +531,13 @@ test("an unsubscribed handler stops seeing events", async () => {
   const seen: LogLine[] = [];
   const off = client.subscribe("log", (line) => seen.push(line));
   body.push(frame("log", log(1, "first")));
-  await deadline(
-    new Promise<void>((resolve) => {
-      const check = () => {
-        if (seen.length > 0) resolve();
-        else setImmediate(check);
-      };
-      check();
-    }),
-  );
+  await new Promise<void>((resolve) => {
+    const check = () => {
+      if (seen.length > 0) resolve();
+      else setImmediate(check);
+    };
+    check();
+  });
   off();
   body.push(frame("log", log(2, "second")));
   assert.deepEqual(seen, [log(1, "first")]);
@@ -510,7 +564,7 @@ test("a failed refetch is retried on the backoff until it completes, and fresh w
   await statuses.next((s) => s.connection === "live");
   body.push(frame("snapshot-required", { reason: "too-old" }));
   await statuses.next((s) => !s.fresh);
-  await deadline(new Promise((r) => setImmediate(r)));
+  await new Promise((r) => setImmediate(r));
   assert.deepEqual(calls, ["snapshot-required"]);
   assert.equal(statuses.seen.at(-1)?.fresh, false, "the failed read does not make it fresh");
   assert.deepEqual(
@@ -548,7 +602,7 @@ test("a refetch that keeps failing backs off to the cap, and close stops the ret
   await statuses.next((s) => s.connection === "live");
   body.push(frame("snapshot-required", { reason: "too-old" }));
   await statuses.next((s) => !s.fresh);
-  await deadline(new Promise((r) => setImmediate(r)));
+  await new Promise((r) => setImmediate(r));
   // random() = 1 takes each retry to its bound: 1 s x 2^attempt, capped at 30 s. The 45 s
   // watchdog keeps the stream company, so the retry is the sooner of the two.
   assert.deepEqual(timers.delays(), [1_000, 45_000]);
@@ -582,4 +636,251 @@ test("the shared client takes a refetch registered after it was made", async () 
   await statuses.next((s) => s.fresh);
   assert.deepEqual(reasons, ["snapshot-required"], "the late refetch is the one that runs");
   client.close();
+});
+
+test("through the production reads: a reconnect with zero replay frames stays not fresh until the stream proves it", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const restore = jsonFetch({
+    "/api/board": { body: { fetchedAt: null, issues: [] } },
+    "/api/agents": { body: {} },
+    "/api/logs": { body: { lines: [] } },
+    "/api/pause": { body: {} },
+  });
+  try {
+    const client = connectEvents({
+      fetch: server.fetch,
+      timers,
+      refetch: makeRefetch(testLoaders()),
+    });
+    const statuses = recorder();
+    client.onStatus(statuses.listener);
+    const first = server.respond();
+    await statuses.next((s) => s.connection === "live");
+    const durable = nextEvent(client, "job");
+    first.push(frame("job", job("j1", "running"), "epoch:1"));
+    await durable;
+    first.end();
+    await statuses.next((s) => s.connection === "reconnecting");
+    const second = server.respond();
+    await timers.advance(timers.delays()[0] ?? 0);
+    await statuses.next((s) => s.connection === "live");
+    assert.equal(server.requests[1]?.headers["last-event-id"], "epoch:1");
+    // The daemon had nothing to replay: only the connect's snapshot frames go out, and the
+    // log read resolves. None of that is proof the connection is current.
+    const leadingSnapshot = nextEvent(client, "pause");
+    second.push('event: pause\ndata: {"paused":false}\n\n');
+    await leadingSnapshot;
+    await timers.advance(0);
+    assert.equal(statuses.seen.at(-1)?.fresh, false, "no replay frame and no read marks it fresh");
+    // The keepalive is the stream's own proof that no snapshot-required got in the way.
+    second.push(": ping\n\n");
+    await statuses.next((s) => s.fresh);
+    client.close();
+  } finally {
+    restore();
+  }
+});
+
+test("through the production reads: an older refill that settles after a newer reconnect never marks it fresh", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const logWaiters: Array<(res: Response) => void> = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    if (String(input) === "/api/logs") {
+      return new Promise<Response>((resolve) => logWaiters.push(resolve));
+    }
+    return { ok: true, status: 200, json: async () => ({}) } as Response;
+  }) as typeof fetch;
+  try {
+    const client = connectEvents({
+      fetch: server.fetch,
+      timers,
+      refetch: makeRefetch(testLoaders()),
+    });
+    const statuses = recorder();
+    client.onStatus(statuses.listener);
+    const first = server.respond();
+    await statuses.next((s) => s.connection === "live");
+    first.push(frame("snapshot-required", { reason: "too-old" }));
+    await statuses.next((s) => !s.fresh);
+    first.end();
+    await statuses.next((s) => s.connection === "reconnecting");
+    const second = server.respond();
+    await timers.advance(timers.delays()[0] ?? 0);
+    await statuses.next((s) => s.connection === "live");
+    // The older connection's read settles now: it belongs to a generation that is gone.
+    for (const waiter of logWaiters.splice(0)) {
+      waiter({ ok: true, status: 200, json: async () => ({ lines: [] }) } as Response);
+    }
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(statuses.seen.at(-1)?.fresh, false, "a refill of an older connection is dropped");
+    second.push(": ping\n\n");
+    await statuses.next((s) => s.fresh);
+    client.close();
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("through the production reads: a loader that answers 500 keeps the UI not fresh and schedules the retry", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const routes: Record<string, { status?: number; body: unknown }> = {
+    "/api/board": { status: 500, body: { message: "the board read failed" } },
+    "/api/agents": { body: {} },
+    "/api/logs": { body: { lines: [] } },
+    "/api/pause": { body: {} },
+  };
+  const restore = jsonFetch(routes);
+  try {
+    const client = connectEvents({
+      fetch: server.fetch,
+      timers,
+      random: () => 1,
+      refetch: makeRefetch(testLoaders()),
+    });
+    const statuses = recorder();
+    client.onStatus(statuses.listener);
+    const body = server.respond();
+    await statuses.next((s) => s.connection === "live");
+    body.push(frame("snapshot-required", { reason: "too-old" }));
+    await statuses.next((s) => !s.fresh);
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(statuses.seen.at(-1)?.fresh, false, "a failed read never marks the UI fresh");
+    assert.deepEqual(timers.delays(), [1_000, 45_000], "the failed refill is on the retry path");
+    routes["/api/board"] = { body: { fetchedAt: null, issues: [] } };
+    await timers.advance(1_000);
+    await statuses.next((s) => s.fresh);
+    client.close();
+  } finally {
+    restore();
+  }
+});
+
+test("the watchdog aborts a connection that never returns headers, and the backoff retries it", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  let stalled: AbortSignal | null | undefined;
+  const fetch: typeof globalThis.fetch = (url, init) => {
+    if (stalled === undefined) {
+      stalled = init?.signal ?? null;
+      return new Promise(() => {});
+    }
+    return server.fetch(url, init);
+  };
+  const client = connectEvents({ fetch, timers, random: () => 1 });
+  assert.deepEqual(timers.delays(), [45_000], "the watchdog guards the connect too");
+  await timers.advance(45_000);
+  assert.equal(stalled?.aborted, true, "the stalled request is aborted");
+  assert.deepEqual(timers.delays(), [1_000], "the abort lands on the jittered reconnect");
+  server.respond();
+  await timers.advance(1_000);
+  const statuses = recorder();
+  client.onStatus(statuses.listener);
+  await statuses.next((s) => s.connection === "live");
+  client.close();
+});
+
+test("a read the page registered joins the snapshot-required refill, and fresh waits for it", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const body = server.respond();
+  const client = connectEvents({
+    fetch: server.fetch,
+    timers,
+    refetch: () => Promise.resolve(),
+  });
+  let releaseJobs: (() => void) | undefined;
+  client.addRefetch(
+    () =>
+      new Promise<unknown>((resolve) => {
+        releaseJobs = () => resolve({});
+      }),
+  );
+  const statuses = recorder();
+  client.onStatus(statuses.listener);
+  await statuses.next((s) => s.connection === "live");
+  body.push(frame("snapshot-required", { reason: "too-old" }));
+  await statuses.next((s) => !s.fresh);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(statuses.seen.at(-1)?.fresh, false, "the registered read holds the refill open");
+  releaseJobs?.();
+  await statuses.next((s) => s.fresh);
+  client.close();
+});
+
+test("a registered read that fails is retried with the refill", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const body = server.respond();
+  const client = connectEvents({
+    fetch: server.fetch,
+    timers,
+    random: () => 1,
+    refetch: () => Promise.resolve(),
+  });
+  let calls = 0;
+  client.addRefetch(() => {
+    calls += 1;
+    return calls === 1 ? Promise.reject(new Error("the read failed")) : Promise.resolve();
+  });
+  const statuses = recorder();
+  client.onStatus(statuses.listener);
+  await statuses.next((s) => s.connection === "live");
+  body.push(frame("snapshot-required", { reason: "too-old" }));
+  await statuses.next((s) => !s.fresh);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(timers.delays(), [1_000, 45_000], "the registered read is on the retry path");
+  await timers.advance(1_000);
+  await statuses.next((s) => s.fresh);
+  assert.equal(calls, 2, "the retry re-runs the registered read");
+  client.close();
+});
+
+test("through the setup read: a job that finished during a gap shows done after the snapshot-required refill", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const restore = jsonFetch({
+    "/api/harnesses": {
+      body: {
+        harnesses: [
+          {
+            id: "codex",
+            name: "Codex",
+            required: false,
+            bin: null,
+            checks: [],
+            commands: { install: "npm i -g codex", update: "npm i -g codex@latest", signin: "" },
+            job: job("j1", "ok"),
+          },
+        ],
+      },
+    },
+  });
+  try {
+    const client = connectEvents({ fetch: server.fetch, timers, refetch: () => Promise.resolve() });
+    let jobs: Record<string, Job> = { codex: job("j1", "running") as Job };
+    registerHarnessRefill(
+      client,
+      () => jobs,
+      (_harnesses, reconcileJobs) => {
+        jobs = reconcileJobs(jobs);
+      },
+    );
+    const statuses = recorder();
+    client.onStatus(statuses.listener);
+    const body = server.respond();
+    await statuses.next((s) => s.connection === "live");
+    assert.equal(jobs.codex?.state, "running");
+    body.push(frame("snapshot-required", { reason: "too-old" }));
+    await statuses.next((s) => s.fresh);
+    assert.equal(jobs.codex?.state, "ok", "the response's final state replaces running");
+    client.close();
+  } finally {
+    restore();
+  }
 });
