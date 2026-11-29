@@ -47,7 +47,7 @@ import type { PartQa } from "./plan.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { type QaApp, type QaAppInput, type QaAppStart, startQaApp } from "./qa-app.ts";
 import { extractSection, readPartMarker, sectionList } from "./split.ts";
-import type { LoopState, QaCase, ReviewedHead } from "./state.ts";
+import type { LoopState, NotJudgedCount, QaCase, ReviewedHead } from "./state.ts";
 
 // The review parser reuses the QA parse steps (MET-223, D-041, D-052).
 export { extractJson };
@@ -1057,11 +1057,17 @@ export interface PrReview {
    * Such a round counts no QA failure, and two in a row on one PR head go to the human
    * (MET-196, D-052).
    */
-  notJudged?: "turn_cap" | "timeout" | "stalled" | "not_json" | "no_cases";
+  /** Why the round gave no verdict (D-052); `triage` is a not-code class from triage (D-068). */
+  notJudged?: "turn_cap" | "timeout" | "stalled" | "not_json" | "no_cases" | "triage";
   /** One line per failing item: the item and its evidence. */
   failing: string[];
   /** Each failing item's case, or the daemon-built T1, for the send-back (D-054). */
   cases?: QaCase[];
+  /**
+   * The open code cases triage sends to the builder (D-068). `cases` keeps every case, so the
+   * re-QA checks them all again; the fix carries only these.
+   */
+  fixCases?: QaCase[];
   /** The checked per-case verdict of a re-QA round (D-054). */
   reQa?: ReQaVerdict;
   /** The last lines of the tests when they failed, for the send-back prompt (MET-156). */
@@ -1292,16 +1298,9 @@ export const MAX_APP_SETUP_FAILURES = 3;
 /** In-memory app setup errors per part, with the head they happened on (D-051). */
 const appSetupFailures = new Map<string, { head: string; count: number }>();
 
-/**
- * In-memory not-judged runs per part, with the head they happened on and why (D-052).
- * A restart resets it, which costs at most one extra QA run.
- */
-const notJudgedRuns = new Map<string, { head: string; count: number; reasons: string[] }>();
-
 /** Forgets every counted app setup error and not-judged run; tests start clean with it. */
 export function resetQaAppFailures(): void {
   appSetupFailures.clear();
-  notJudgedRuns.clear();
 }
 
 /** Counts one app setup error for this part and head; a new head starts at one. */
@@ -1317,13 +1316,16 @@ function clearAppSetupFailures(partId: string): void {
   appSetupFailures.delete(partId);
 }
 
+type NotJudgedState = Pick<LoopState, "qaNotJudged">;
+
 /** The not-judged count this round would make for this part and head (D-052). */
 function nextNotJudged(
+  state: NotJudgedState,
   partId: string,
   head: string,
   reason: string,
-): { head: string; count: number; reasons: string[] } {
-  const previous = notJudgedRuns.get(partId);
+): NotJudgedCount {
+  const previous = state.qaNotJudged?.[partId];
   const sameHead = previous?.head === head;
   return {
     head,
@@ -1332,17 +1334,19 @@ function nextNotJudged(
   };
 }
 
-/** Counts one not-judged run; the settle commits it only once its writes are done (MET-213). */
-function commitNotJudged(
-  partId: string,
-  counted: { head: string; count: number; reasons: string[] },
-): void {
-  notJudgedRuns.set(partId, counted);
+/**
+ * Counts one not-judged run in loop.json, so a restart keeps it (D-068); the settle commits
+ * it only once its writes are done (MET-213).
+ */
+function commitNotJudged(state: NotJudgedState, partId: string, counted: NotJudgedCount): void {
+  state.qaNotJudged = { ...state.qaNotJudged, [partId]: counted };
 }
 
 /** A judged verdict (or a new head) drops the earlier not-judged runs for this part. */
-function clearNotJudged(partId: string): void {
-  notJudgedRuns.delete(partId);
+function clearNotJudged(state: NotJudgedState, partId: string): void {
+  if (state.qaNotJudged === undefined) return;
+  delete state.qaNotJudged[partId];
+  if (Object.keys(state.qaNotJudged).length === 0) delete state.qaNotJudged;
 }
 
 /** The reason a not-judged review adds to the log line and the escalation (D-052). */
@@ -2059,7 +2063,10 @@ function clearSavedCases(
  * loop keeps the round for a retry and skips the steps already done (MET-213, D-058).
  */
 export async function settleQa(
-  state: Pick<LoopState, "qaFailures" | "qaFeedback" | "sessions" | "reviewedHeads">,
+  state: Pick<
+    LoopState,
+    "qaFailures" | "qaFeedback" | "sessions" | "reviewedHeads" | "qaNotJudged"
+  >,
   input: { qa: LinkedIssue; parent: Issue },
   result: QaRunResult,
   deps: QaSettleDeps,
@@ -2107,7 +2114,7 @@ export async function settleQa(
     await safely(`move ${qa.key} to Ready`, () => deps.linear.moveTo(qa.id, "Ready"));
     if (stopped) return "pending";
     delete state.qaFailures[parent.id];
-    for (const r of result.reviews) clearNotJudged(r.part.id);
+    for (const r of result.reviews) clearNotJudged(state, r.part.id);
     return "approved";
   }
 
@@ -2133,15 +2140,15 @@ export async function settleQa(
   for (const r of result.reviews) {
     // A stale verdict is never settled, so its saved marker must not drive the count (MET-233).
     if (r.notJudged === undefined || r.stale === true) continue;
-    const next = nextNotJudged(r.part.id, r.pr?.headRefOid ?? "", notJudgedReason(r));
+    const next = nextNotJudged(state, r.part.id, r.pr?.headRefOid ?? "", notJudgedReason(r));
     const entry = { part: r.part, ...(r.pr === undefined ? {} : { pr: r.pr }), counted: next };
     counted.push(entry);
     if (next.count >= 2) twice = entry;
   }
   /** Commits the not-judged counts once this round's writes are done (D-052). */
   const commitCounts = (): void => {
-    for (const entry of counted) commitNotJudged(entry.part.id, entry.counted);
-    for (const partId of clears) clearNotJudged(partId);
+    for (const entry of counted) commitNotJudged(state, entry.part.id, entry.counted);
+    for (const partId of clears) clearNotJudged(state, partId);
   };
   if (twice !== undefined) {
     // Two runs in a row gave no verdict: a human decides, and no QA failure is counted.
@@ -2173,8 +2180,8 @@ export async function settleQa(
       false,
     );
     if (stopped) return "pending";
-    for (const entry of counted) clearNotJudged(entry.part.id);
-    for (const partId of clears) clearNotJudged(partId);
+    for (const entry of counted) clearNotJudged(state, entry.part.id);
+    for (const partId of clears) clearNotJudged(state, partId);
     clearSavedCases(state, twice.part.id);
     return "escalated";
   }
@@ -2227,7 +2234,7 @@ export async function settleQa(
       delete state.qaFeedback[r.part.id];
       clearSavedCases(state, r.part.id);
       if (state.sessions !== undefined) delete state.sessions[r.part.id];
-      clearNotJudged(r.part.id);
+      clearNotJudged(state, r.part.id);
     }
     return "escalated";
   }
@@ -2239,7 +2246,9 @@ export async function settleQa(
     if (r.pr) feedback.prUrl = r.pr.url;
     if (r.reviewUrl) feedback.reviewUrl = r.reviewUrl;
     if (r.testTail !== undefined) feedback.testTail = r.testTail;
-    if (r.cases !== undefined) feedback.cases = r.cases;
+    // Triage sends only the open code cases; the reviewed head keeps them all (D-068).
+    const fix = r.fixCases ?? r.cases;
+    if (fix !== undefined) feedback.cases = fix;
     feedbackEntries.push([feedback, r]);
     const role = readPartMarker(r.part.description)?.role ?? "part";
     const where = r.pr

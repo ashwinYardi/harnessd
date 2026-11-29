@@ -2,7 +2,7 @@
 
 `harnessd run` polls Linear, splits Ready issues into sub-issues, runs one agent per sub-issue, has QA review every PR and merges what passes the gate (SPEC "Autonomy loop" steps 1 to 7, D-010, D-012, D-013, D-014). Code: `packages/daemon/src/coordinator/loop.ts`.
 
-Agents and the coordinator talk through typed messages: see docs/PROTOCOL.md (D-065, spec only, not yet in the loop).
+Agents and the coordinator talk through typed messages: see docs/PROTOCOL.md (D-065). The loop writes its `triage` messages as Linear comments (D-068).
 
 ## Running it
 ```sh
@@ -388,6 +388,7 @@ After the round:
 | pending settlement | A network error while posting the review or settling its Linear writes leaves the QA ticket In Progress and saves the verdict in `pendingQa`. Later ticks resume the unfinished writes without rerunning QA (D-058). The saved review keeps its `stale` flag, so a reload after a restart re-queues the round with no QA failure and no escalation (MET-232). **Head check (MET-233).** Before the first retry post or settle step, the retry re-reads each review's PR head with `github.findPrForIssue`; the open PR must be the saved number at the saved head. A head that moved, a saved PR that closed, or another PR on the issue marks that review stale (`decision` error, `stale` true, `done` true, its saved not-judged marker cleared, and its matching `reviewedHeads` entry cleared): its verdict is never posted, and the settle's no-verdict path re-queues QA with no QA failure (D-041). A network error on that read keeps the record for the next tick (D-058). Once a settle step is done, the record finishes as saved. |
 | approved | The part's PR goes to `merges` in `loop.json` as one entry with one PR, pinned to the reviewed head, and the merge gate takes it. `reviewedHeads` records `approved` with no cases (D-055). QA stays Ready for the next part. |
 | changes requested, first failure | The part goes back to Ready with a comment that links its review. The reviewed head records `changes_requested` with the cases; QA runs again only on a new head, as a re-QA of those cases (D-055). Its next run resumes the part's own session on the same harness and worktree when it can, with only the failures; otherwise it starts cold (D-046). The cases are saved in `qaFeedback` and the send-back prompt gives them as a numbered fix list (D-054). A failed re-QA saves only the cases that still fail, each with its new actual (D-056). |
+| triaged, not code | Triage (D-068) classed the verdict `setup`, `flaky`, `harness` or `external`. QA goes back to Ready and runs again, with no QA failure and no `reviewedHeads` entry. A `setup` or `flaky` round counts as not judged, so a second one at the same head is the D-052 stop. |
 | QA could not set up the review | QA goes back to Ready and runs again. No QA failure is counted and no comment is posted: the PR lookup, checkout, worktree sync, the budget before the agent, an app build, seed, start or health step, or the browser step failed (D-041, D-051). |
 | QA not judged | QA goes back to Ready and runs again. No QA failure is counted, no review is posted, nothing goes to `reviewedHeads` and the same head runs again: the QA agent run ended on its turn cap, its time limit or a stall, its verdict was not valid JSON after the backslash repair, or it requested changes with `cases: []`. The log line is `<QA key>: QA not judged (<reason>), re-queued`, with `turn cap (<n> turns)`, `timed out`, `stalled`, `verdict not JSON: <error>` or `verdict has no failing case`. A round that mixes setup errors and not-judged reviews is re-queued the same way; any `request_changes` in it still counts one failure (D-052, D-054). |
 | QA not judged twice in a row on one head | QA and the parent move to Needs input. One comment on the parent states the reason and one notice says `QA not judged twice`. `qaFailures` and the part's session do not change, and the part's saved cases are deleted from `reviewedHeads` and `qaFeedback`, so the next QA after a human move is a full round. The in-memory count clears. A judged verdict or a new head clears the count; a setup error leaves it as it is (D-052, D-056). |
@@ -411,6 +412,43 @@ A QA agent run that ends `limited` stops the round. No review is posted, no QA f
 A QA agent run that ends at its turn cap (S 40, M 80) is not judged: it re-queues with no QA failure and the same head runs again (D-052). A timeout, a stall and a verdict that is not JSON after the repair follow the same rule. The second not-judged run in a row on that head goes to the human.
 
 The whole round runs within the QA sub-issue's size budget. Failures are counted per parent, up to `limits.qa_max_failures` (default 2).
+
+## Triage (D-068)
+The coordinator classifies each failure and acts on its class (fast loop F3, MET-287). Code: `packages/daemon/src/coordinator/triage.ts`.
+
+**A failed QA verdict.** A `changes_requested` verdict with cases takes one read-only coordinator run before the round is saved, as a blocking review does (D-062). The prompt holds each failing case (`repro`, `expected`, `actual`), the PR's CI at the head QA judged, and, only when CI passed at that head, each case's commands run again on a fresh checkout of the same PR head after `qa.setup_command`. A case's commands are the daemon case T1's command, or each backticked command in an agent case's `repro`. They come from an agent, so they run only in that fresh checkout, with a minimal env (`PATH`, `LANG`, `CI=1`, and `HOME` set to a new empty temp folder that is removed afterwards; no token, never the daemon's HOME), within 10 minutes; the checkout is removed afterwards. CI read for another head than the one QA judged is `unknown`, so nothing reruns. The reply gives each case one class with its evidence:
+
+```json
+{
+  "cases": [{ "id": "C1", "class": "code" | "setup" | "flaky" | "harness" | "external" | "d011", "evidence": "…" }],
+  "permanent": false,
+  "escalation": null
+}
+```
+
+An unusable reply, a failed run or no coordinator harness makes every case `code`. Then the code applies its rules, which win: a case is `setup` only when its commands pass on the fresh checkout of the same head, and then it is `setup` whatever the coordinator said; a `setup` claim whose commands fail there, or that has no rerun, is `code` (a pass on the base branch proves nothing, because the PR may cause the failure); a `setup` or `flaky` case that fails again at the same head on the same item is `code`, logged as `<key>: setup case <id> (<item>) failed again at <head7> after a fresh rerun, treated as code` or `<key>: flaky case <id> (<item>) failed again at <head7>, treated as code; nothing filed`. `triage.setup[part]` and `triage.flaky[part]` keep these records per case, whatever class decided the part; a `d011` class with no D-011 escalation is `code`. One class decides the part, in the order code, d011, setup, flaky, harness, external.
+
+| Class | Action |
+|---|---|
+| code | The builder gets a `fix` with only the open code cases in `qaFeedback.cases`. `reviewedHeads.cases` keeps every case, so the re-QA checks them all. The QA failure counts as before. |
+| setup | QA runs again on a fresh checkout, at most once per case and head. No QA failure counts and the round is not judged. |
+| flaky | QA runs again once per case and head, not judged. |
+| harness | The QA issue moves to the next harness (D-048). No QA failure counts. |
+| external | The QA issue waits out `triage.backoff`: 15 minutes, doubled each time, at most 2 hours. A `permanent` error (a revoked token, a plan limit) also pauses intake with one `notice`, once per error signature such as `linear:401`: no new parent is split, and the loop logs `intake paused: <evidence> (<signature>)`. The pause has no end time. While it holds, the same signature does not pause or notify again. An ended pause's signatures stay in `triage.pausedSignatures` for 24 hours: the same signature within that time pauses again with one line, `intake paused again: <signature> within 24 h of the last pause, no new notice`, and no notice. Every 10 minutes the loop probes each failing service with one cheap read (Linear: `viewer`; GitHub: repo view). When every probe answers, the pause ends and the loop logs `intake resumed: <services> answered`; a failing probe sends nothing new. An ok part run also ends it (`intake resumed`). So the pause needs no human once the service recovers. At most 6 `external` verdicts per head: the sixth moves QA and the parent to Needs input with one notice, `QA external 6 times at <head7>`. No QA failure counts and no D-052 round. |
+| d011 | The parent and QA move to Needs input with one comment (trigger, question, options, recommendation) and one notice. |
+
+**Every retry class has a hard bound.** A `setup` or `flaky` verdict makes the round not judged (`notJudged: "triage"`). A `harness` verdict is bounded by the D-048 switch and an `external` verdict by its 6 tries per head, so neither adds a D-052 round. The count lives in `loop.json` as `qaNotJudged`, so a restart keeps it. A second not-judged round at the same head is the D-052 stop: QA and the parent move to Needs input with one notice, `QA not judged twice`, and no QA failure counts. A second `setup` or `flaky` verdict for the same case and head is `code` before that, so the builder gets the fix. Triage never records an approval or turns a fail into a pass.
+
+**A failed part run.** The run's result decides, with no coordinator run. A stall, a timeout, a sign-in failure or another adapter error is `harness`: while `harnessSwitch[issue].tries`, the harness failures in a row, is below the number of usable harnesses, the run counts no attempt and goes to the next harness. That number counts a harness that failed sign-in on this issue, so a sign-in failure counts no attempt while another harness can still retry. Only when every usable harness has failed once in a row does a failure count an attempt (D-014). A Linear, GitHub or network error in the run or the ship step is `external`: no attempt, and the part waits out its backoff; an HTTP 401 or 403, bad credentials or a plan limit also pauses intake, once per error signature, until a call succeeds. Anything else is `code` and keeps the D-014 rule. An ok run clears the streak and the backoff. The coordinator's own triage run switches harness on its own key, `<part id>:coordinator`, never on the builder part's.
+
+**One comment per decision.** Each decision posts one comment on the part, the `triage` message as text:
+
+```text
+**harnessd triage**: MET-287 round 1 is `setup`.
+
+- Evidence: T1: CI passed at the head and `pnpm test` passed on a fresh checkout of the head
+- Action: Rerun QA on a fresh worktree; no QA failure counted, the round is not judged
+```
 
 ## Token budget and usage
 Each run ends with one log line: `<key>: <agent> used <input> input, <cached> cached, <output> output tokens in <n> turns`, where cached is cache read plus cache write. `n` is the harness's own count: OpenCode's `step_start` steps, Codex's completed tool items (a command run, a file change, an MCP tool call or a web search), or Claude Code's `num_turns`. A run with no count keeps the line without `in <n> turns`. The loop adds the run's raw tokens to the parent's **usage sum** in `loop.json` under `usage`, so the sum survives a restart. The board shows the sum as one compact count with a tooltip that splits input, cached and output.
@@ -465,11 +503,11 @@ A run that fails on its harness moves to the next harness in a fixed role order.
 
 | Run ends | Switch? | Attempt |
 |---|---|---|
-| `timeout`, a stall (`stalled`), reason `auth`, any other adapter error | yes | counted, as before (D-014) |
+| `timeout`, a stall (`stalled`), reason `auth`, any other adapter error | yes | none while another usable harness can retry it; counted once each usable harness failed in a row (D-068) |
 | `limited` | yes: the harness is held (D-034) | none |
 | turn cap (D-045), ship failure (`no changes`, `push failed`, `pr failed`), invalid QA verdict, invalid grill or plan reply | no: same harness | as before |
 
-A switch is recorded in `harnessSwitch` in `loop.json`. The next dispatch picks the first usable harness after `from`, or the first usable one when none follows. An ok run, Needs input and Done delete the record. A grill or plan timeout, stall or harness error records the switch on the parent, and the next tick uses the next coordinator harness. MAX_RUN_ATTEMPTS stays 2.
+A switch is recorded in `harnessSwitch` in `loop.json`, with `tries`, the harness failures in a row (D-068). The next dispatch picks the first usable harness after `from`, or the first usable one when none follows. An ok run, Needs input and Done delete the record. A grill or plan timeout, stall or harness error records the switch on the parent, and the next tick uses the next coordinator harness. MAX_RUN_ATTEMPTS stays 2.
 
 **Stall watchdog.** A run with no event for 10 minutes is stopped like a timeout and ends `error` with `stalled (no output for 10 min)` and reason `stalled`. Every stop (cap, stall, timeout, pause, cancel, daemon exit, the QA test command) signals the run's group and each descendant's group, then SIGKILLs after the grace time.
 

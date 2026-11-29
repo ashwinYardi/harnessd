@@ -1055,3 +1055,87 @@ test("scopeNotes keeps each part's noted files and drops a malformed entry (MET-
   );
   assert.deepEqual(parsed.scopeNotes, { a: ["biome.json", "x.ts"], c: [] });
 });
+
+test("the triage record and the harness streak load, and malformed entries drop (D-068)", () => {
+  const state = parseLoopState(
+    JSON.stringify({
+      ...emptyLoopState(),
+      harnessSwitch: {
+        a: { from: "codex", reason: "stalled", at: "2026-11-29T10:00:00Z", tries: 2 },
+      },
+      triage: {
+        flaky: { p1: { head: "sha7", items: ["item 2"] }, bad: { head: "", items: [] } },
+        reruns: { p1: { head: "sha7", count: 1 }, bad: { head: "sha7", count: 0 } },
+        backoff: { q1: { until: "2026-11-29T10:15:00Z", ms: 900000 }, bad: { until: "x", ms: 1 } },
+        intakePause: {
+          reason: "HTTP 403",
+          at: "2026-11-29T10:00:00Z",
+          until: "2026-11-29T11:00:00Z",
+        },
+      },
+      pendingQa: {
+        q: {
+          parentId: "p",
+          reviews: [
+            {
+              partId: "p1",
+              partKey: "MET-1",
+              decision: "error",
+              failing: [],
+              done: true,
+              setup: true,
+              fixCases: [{ id: "C1", item: "x", repro: "r", expected: "e", actual: "a" }],
+            },
+          ],
+          done: [],
+        },
+      },
+    }),
+  );
+  assert.equal(state.harnessSwitch?.a?.tries, 2);
+  assert.deepEqual(state.triage, {
+    flaky: { p1: { head: "sha7", items: ["item 2"] } },
+    reruns: { p1: { head: "sha7", count: 1 } },
+    backoff: { q1: { until: "2026-11-29T10:15:00Z", ms: 900000 } },
+    intakePause: { reason: "HTTP 403", at: "2026-11-29T10:00:00Z", until: "2026-11-29T11:00:00Z" },
+  });
+  assert.equal(state.pendingQa?.q?.reviews[0]?.setup, true);
+  assert.equal(state.pendingQa?.q?.reviews[0]?.fixCases?.[0]?.id, "C1");
+  assert.equal(parseLoopState(JSON.stringify(emptyLoopState())).triage, undefined);
+});
+
+test("the setup record and a pause with signatures and no end load (D-068)", () => {
+  const state = parseLoopState(
+    JSON.stringify({
+      ...emptyLoopState(),
+      triage: {
+        setup: { p1: { head: "sha7", items: ["Tests"] }, bad: { head: "", items: [] } },
+        intakePause: {
+          reason: "HTTP 401",
+          at: "2026-11-29T10:00:00Z",
+          signatures: ["linear:401", 3],
+          probedAt: "2026-11-29T10:10:00Z",
+        },
+        pausedSignatures: { "github:403": "2026-11-29T09:00:00Z", bad: "x" },
+        externalTries: { p1: { head: "sha7", count: 2 }, bad: { head: "sha7", count: 0 } },
+      },
+      qaNotJudged: {
+        p1: { head: "sha7", count: 1, reasons: ["timed out"] },
+        bad: { head: "sha7", count: 0, reasons: [] },
+      },
+    }),
+  );
+  assert.deepEqual(state.triage, {
+    setup: { p1: { head: "sha7", items: ["Tests"] } },
+    intakePause: {
+      reason: "HTTP 401",
+      at: "2026-11-29T10:00:00Z",
+      signatures: ["linear:401"],
+      probedAt: "2026-11-29T10:10:00Z",
+    },
+    pausedSignatures: { "github:403": "2026-11-29T09:00:00Z" },
+    externalTries: { p1: { head: "sha7", count: 2 } },
+  });
+  assert.deepEqual(state.qaNotJudged, { p1: { head: "sha7", count: 1, reasons: ["timed out"] } });
+  assert.equal(parseLoopState(JSON.stringify(emptyLoopState())).qaNotJudged, undefined);
+});

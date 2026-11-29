@@ -1,6 +1,6 @@
 # Agent protocol
 
-Agents and the coordinator talk only through typed messages (D-065, MET-207). This file is the spec. Types and validator: `packages/shared/src/protocol.ts` (`validateMessage`). The loop does not use it yet. The owner approved this spec on 2026-11-29 (D-011).
+Agents and the coordinator talk only through typed messages (D-065, MET-207). This file is the spec. Types and validator: `packages/shared/src/protocol.ts` (`validateMessage`). The loop uses the `triage` message for its triage comments and the `notice` kind for stops that need no human (D-068); the other types are not wired yet. The owner approved this spec on 2026-11-29 (D-011).
 
 ## Flow
 

@@ -304,6 +304,66 @@ export interface HarnessSwitch {
   /** Why it moved, as the log says it: "timed out", "stalled", "hit its usage limit", … */
   reason: string;
   at: string;
+  /**
+   * Harness failures in a row for this issue, counting this one (D-068). While it is below the
+   * number of usable harnesses, a harness failure counts no run attempt. Optional for old files.
+   */
+  tries?: number;
+}
+
+/** A flaky QA rerun a part already had: the head and the items that failed (D-068). */
+export interface FlakyRerun {
+  head: string;
+  items: string[];
+}
+
+/** An issue that waits after an outside error, until `until` (D-068). */
+export interface TriageBackoff {
+  until: string;
+  /** The wait this time; the next one doubles it, up to the cap. */
+  ms: number;
+}
+
+/**
+ * Intake paused by a permanent outside error: no new parent is split (D-068). The pause has no
+ * end time: it holds until a call succeeds. `signatures` lists each error that paused it, so
+ * one signature pauses and notifies once. An old file's `until` still ends its pause.
+ */
+export interface IntakePause {
+  reason: string;
+  at: string;
+  until?: string;
+  signatures?: string[];
+  /** When the loop last probed the failing services; the next probe is 10 minutes later. */
+  probedAt?: string;
+}
+
+/** Not-code QA reruns of a part at one head (D-068): the second one waits and sends a notice. */
+export interface TriageRerun {
+  head: string;
+  count: number;
+}
+
+/** Not-judged QA rounds of a part at one head, and why (D-052). */
+export interface NotJudgedCount {
+  head: string;
+  count: number;
+  reasons: string[];
+}
+
+/** What triage keeps across ticks (D-068). Every key is optional, for old files. */
+export interface TriageState {
+  flaky?: Record<string, FlakyRerun>;
+  /** The cases of a part that already reran as setup, at one head (D-068). */
+  setup?: Record<string, FlakyRerun>;
+  /** Old files only: the loop no longer writes it; the D-052 not-judged count bounds reruns. */
+  reruns?: Record<string, TriageRerun>;
+  backoff?: Record<string, TriageBackoff>;
+  intakePause?: IntakePause;
+  /** Each signature of an ended pause, with when it ended; kept 24 hours (D-068). */
+  pausedSignatures?: Record<string, string>;
+  /** QA `external` verdicts of a part at one head; at most 6 (D-068). */
+  externalTries?: Record<string, TriageRerun>;
 }
 
 /** One review of a QA round that a network error left to post (MET-213, D-058). */
@@ -313,6 +373,8 @@ export interface PendingQaReview {
   decision: "approve" | "request_changes" | "error";
   failing: string[];
   cases?: QaCase[];
+  /** The open code cases triage sends to the builder, when fewer than `cases` (D-068). */
+  fixCases?: QaCase[];
   /** The PR and the head the review names. Unset when the review had no PR. */
   prNumber?: number;
   prUrl?: string;
@@ -326,7 +388,7 @@ export interface PendingQaReview {
   setup?: boolean;
   /** True when the PR head moved while QA ran; such a verdict is never settled (MET-226). */
   stale?: boolean;
-  notJudged?: "turn_cap" | "timeout" | "stalled" | "not_json" | "no_cases";
+  notJudged?: "turn_cap" | "timeout" | "stalled" | "not_json" | "no_cases" | "triage";
   error?: string;
   testTail?: string;
   reviewUrl?: string;
@@ -366,6 +428,11 @@ export interface LoopState {
   attempts: Record<string, number>;
   /** Failed QA rounds per parent issue id (D-014: the second one escalates). */
   qaFailures: Record<string, number>;
+  /**
+   * The D-052 not-judged rounds of each part at one head, by part id (D-068). It lives in the
+   * file, so a restart keeps the bound. Optional for old files.
+   */
+  qaNotJudged?: Record<string, NotJudgedCount>;
   /**
    * Changes_requested review rounds per part id, capped by `limits.max_review_rounds`
    * (D-062). Earlier versions also counted no-verdict runs here.
@@ -425,6 +492,8 @@ export interface LoopState {
    * file from before it loads; the warning comes again only when the key is removed.
    */
   qaLiveWarned?: string;
+  /** Flaky reruns, outside-error backoffs and the intake pause (D-068). Optional for old files. */
+  triage?: TriageState;
 }
 
 export function emptyLoopState(): LoopState {
@@ -960,6 +1029,9 @@ function harnessSwitches(value: unknown): Record<string, HarnessSwitch> {
     if (typeof s.reason !== "string" || s.reason === "") continue;
     if (typeof s.at !== "string" || s.at === "") continue;
     out[id] = { from: s.from, reason: s.reason, at: s.at };
+    if (typeof s.tries === "number" && Number.isInteger(s.tries) && s.tries > 0) {
+      out[id].tries = s.tries;
+    }
   }
   return out;
 }
@@ -977,6 +1049,7 @@ function pendingQaReview(value: unknown): PendingQaReview | undefined {
   }
   if (typeof r.done !== "boolean") return undefined;
   if (r.cases !== undefined && qaCases(r.cases) === undefined) return undefined;
+  if (r.fixCases !== undefined && qaCases(r.fixCases) === undefined) return undefined;
   const optionalEvent = (v: unknown): v is ReviewEvent | undefined =>
     v === undefined || v === "APPROVE" || v === "REQUEST_CHANGES" || v === "COMMENT";
   if (
@@ -995,7 +1068,8 @@ function pendingQaReview(value: unknown): PendingQaReview | undefined {
       r.notJudged !== "timeout" &&
       r.notJudged !== "stalled" &&
       r.notJudged !== "not_json" &&
-      r.notJudged !== "no_cases") ||
+      r.notJudged !== "no_cases" &&
+      r.notJudged !== "triage") ||
     (r.prNumber !== undefined &&
       (typeof r.prNumber !== "number" || !Number.isInteger(r.prNumber) || r.prNumber <= 0))
   ) {
@@ -1013,6 +1087,8 @@ function pendingQaReview(value: unknown): PendingQaReview | undefined {
   };
   const cases = qaCases(r.cases);
   if (cases !== undefined) out.cases = cases;
+  const fixCases = qaCases(r.fixCases);
+  if (fixCases !== undefined) out.fixCases = fixCases;
   if (r.prNumber !== undefined) out.prNumber = r.prNumber;
   if (r.prUrl !== undefined) out.prUrl = r.prUrl;
   if (r.head !== undefined) out.head = r.head;
@@ -1117,6 +1193,84 @@ function usageBaselines(value: unknown): Record<string, UsageBaseline> {
   return out;
 }
 
+function isoString(value: unknown): value is string {
+  return typeof value === "string" && value !== "" && !Number.isNaN(Date.parse(value));
+}
+
+/** The triage record, keeping only well-formed entries (D-068). Undefined when nothing is left. */
+function triageState(value: unknown): TriageState | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const raw = value as Record<string, unknown>;
+  const out: TriageState = {};
+  const caseRecords = (key: string): Record<string, FlakyRerun> => {
+    const records: Record<string, FlakyRerun> = {};
+    for (const [id, entry] of Object.entries((raw[key] as Record<string, unknown>) ?? {})) {
+      const f = entry as Partial<FlakyRerun> | null;
+      if (typeof f !== "object" || f === null || typeof f.head !== "string" || f.head === "")
+        continue;
+      if (!Array.isArray(f.items) || !f.items.every((item) => typeof item === "string")) continue;
+      records[id] = { head: f.head, items: [...f.items] };
+    }
+    return records;
+  };
+  const flaky = caseRecords("flaky");
+  if (Object.keys(flaky).length > 0) out.flaky = flaky;
+  const setup = caseRecords("setup");
+  if (Object.keys(setup).length > 0) out.setup = setup;
+  const reruns: Record<string, TriageRerun> = {};
+  for (const [id, entry] of Object.entries((raw.reruns as Record<string, unknown>) ?? {})) {
+    const r = entry as Partial<TriageRerun> | null;
+    if (typeof r !== "object" || r === null || typeof r.head !== "string" || r.head === "")
+      continue;
+    if (typeof r.count !== "number" || !Number.isInteger(r.count) || r.count <= 0) continue;
+    reruns[id] = { head: r.head, count: r.count };
+  }
+  if (Object.keys(reruns).length > 0) out.reruns = reruns;
+  const backoff: Record<string, TriageBackoff> = {};
+  for (const [id, entry] of Object.entries((raw.backoff as Record<string, unknown>) ?? {})) {
+    const b = entry as Partial<TriageBackoff> | null;
+    if (typeof b !== "object" || b === null || !isoString(b.until)) continue;
+    if (typeof b.ms !== "number" || !Number.isFinite(b.ms) || b.ms <= 0) continue;
+    backoff[id] = { until: b.until, ms: b.ms };
+  }
+  if (Object.keys(backoff).length > 0) out.backoff = backoff;
+  const pausedSignatures: Record<string, string> = {};
+  for (const [sig, at] of Object.entries((raw.pausedSignatures as Record<string, unknown>) ?? {})) {
+    if (sig !== "" && isoString(at)) pausedSignatures[sig] = at;
+  }
+  if (Object.keys(pausedSignatures).length > 0) out.pausedSignatures = pausedSignatures;
+  const externalTries: Record<string, TriageRerun> = {};
+  for (const [id, entry] of Object.entries((raw.externalTries as Record<string, unknown>) ?? {})) {
+    const r = entry as Partial<TriageRerun> | null;
+    if (typeof r !== "object" || r === null || typeof r.head !== "string" || r.head === "")
+      continue;
+    if (typeof r.count !== "number" || !Number.isInteger(r.count) || r.count <= 0) continue;
+    externalTries[id] = { head: r.head, count: r.count };
+  }
+  if (Object.keys(externalTries).length > 0) out.externalTries = externalTries;
+  const pause = raw.intakePause as Partial<IntakePause> | null | undefined;
+  if (
+    typeof pause === "object" &&
+    pause !== null &&
+    typeof pause.reason === "string" &&
+    pause.reason !== "" &&
+    isoString(pause.at) &&
+    (pause.until === undefined || isoString(pause.until))
+  ) {
+    const signatures = Array.isArray(pause.signatures)
+      ? pause.signatures.filter((x): x is string => typeof x === "string" && x !== "")
+      : [];
+    out.intakePause = {
+      reason: pause.reason,
+      at: pause.at,
+      ...(pause.until === undefined ? {} : { until: pause.until }),
+      ...(signatures.length > 0 ? { signatures } : {}),
+      ...(isoString(pause.probedAt) ? { probedAt: pause.probedAt } : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Reads a state file's JSON, keeping only well-formed parts. Throws on anything unreadable. */
 export function parseLoopState(text: string): LoopState {
   const raw = JSON.parse(text) as Partial<LoopState> | null;
@@ -1154,6 +1308,17 @@ export function parseLoopState(text: string): LoopState {
   // An empty record drops the key, so a finished retry leaves no trace in the file.
   const pendingRequeue =
     requeues !== undefined && Object.keys(requeues).length > 0 ? requeues : undefined;
+  const triage = triageState(raw.triage);
+  const qaNotJudged: Record<string, NotJudgedCount> = {};
+  for (const [id, entry] of Object.entries((raw.qaNotJudged as Record<string, unknown>) ?? {})) {
+    const n = entry as Partial<NotJudgedCount> | null;
+    if (typeof n !== "object" || n === null || typeof n.head !== "string") continue;
+    if (typeof n.count !== "number" || !Number.isInteger(n.count) || n.count < 1) continue;
+    const reasons = Array.isArray(n.reasons)
+      ? n.reasons.filter((r): r is string => typeof r === "string")
+      : [];
+    qaNotJudged[id] = { head: n.head, count: n.count, reasons };
+  }
   return {
     version: 1,
     lastPollAt: typeof raw.lastPollAt === "string" ? raw.lastPollAt : null,
@@ -1194,6 +1359,8 @@ export function parseLoopState(text: string): LoopState {
     ...(typeof raw.qaLiveWarned === "string" && raw.qaLiveWarned !== ""
       ? { qaLiveWarned: raw.qaLiveWarned }
       : {}),
+    ...(triage === undefined ? {} : { triage }),
+    ...(Object.keys(qaNotJudged).length > 0 ? { qaNotJudged } : {}),
   };
 }
 

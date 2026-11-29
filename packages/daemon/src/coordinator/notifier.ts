@@ -16,7 +16,7 @@ export interface NoticePr {
  * part); `part` is the sub-issue the event is about, when it differs.
  */
 export interface Notice {
-  kind: "merged" | "needs_input" | "needs_human";
+  kind: "merged" | "needs_input" | "needs_human" | "notice";
   issue: NoticeIssue;
   part?: string;
   prs: NoticePr[];
@@ -40,6 +40,8 @@ const VERBS: Record<Notice["kind"], string> = {
   merged: "merged",
   needs_input: "needs input",
   needs_human: "needs a human",
+  // A stop that needs no human: the loop says what stopped and goes on (D-065, D-068).
+  notice: "stopped",
 };
 
 function oneLine(text: string): string {

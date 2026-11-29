@@ -788,3 +788,9 @@ test("listBoard reads open issues and recent Done ones, sorted by priority then 
     or: [{ state: { type: { neq: "completed" } } }, { completedAt: { gt: "-P7D" } }],
   });
 });
+
+test("viewer reads the signed-in user's id with one cheap query (D-068 probe)", async () => {
+  const { linear, sent } = client([{ body: { data: { viewer: { id: "user-1" } } } }]);
+  assert.equal(await linear.viewer(), "user-1");
+  assert.match(sent[0]?.query ?? "", /query Viewer \{ viewer \{ id \} \}/);
+});

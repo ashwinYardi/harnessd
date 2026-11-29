@@ -16,6 +16,8 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
 **Notice**: one line to the owner about one event, a merge or a block. It links the issue, and the PR when there is one (D-015, D-021). _Avoid_: ping, alert, notification.
 
+**Triage**: the coordinator's class for one failure: `code`, `setup`, `flaky`, `harness`, `external` or `d011`, and the one action that follows (D-068). Only `code` goes to the builder, and only `d011` goes to the owner. _Avoid_: diagnosis.
+
 **Block**: work that stops until a human acts: Needs input, an escalation, two QA or gate failures, or a protected PR that waits for a human. _Avoid_: blocker, failure.
 
 **Daily summary**: one message a day, at the summary time, that lists the merges and blocks since the last daily summary and the work in progress. _Avoid_: digest, report, recap.
