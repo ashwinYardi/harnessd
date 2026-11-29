@@ -106,6 +106,28 @@ test("a shipped part in In Review gets one review before QA, at its PR head (MET
   await t.loop.idle();
 });
 
+test("the review prompt carries the shipped Evidence and the PR's CI (D-066)", async () => {
+  const fx = reviewFixture();
+  const shipped = fx.state.shipped?.[fx.part.id];
+  assert.ok(shipped);
+  shipped.evidence = "1. Works: `pnpm test` → 4 passed";
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  await t.loop.tick();
+  const prompt = t.adapter.runs()[0]?.prompt ?? "";
+  assert.match(prompt, /## Builder evidence\n1\. Works: `pnpm test` → 4 passed/);
+  assert.match(prompt, /## CI\n/);
+  assert.doesNotMatch(prompt, /could not read the checks/, "the round reads the PR's CI");
+  t.adapter.pending[0]?.finish(
+    "ok",
+    undefined,
+    JSON.stringify({ decision: "approve", findings: [] }),
+  );
+  await t.loop.idle();
+});
+
 test("a part of a parent with no split record still gets the review QA waits for (MET-226)", async () => {
   const t = setup({ config: ONE_AT_A_TIME });
   const parent = t.linear.add({ title: "P", state: "In Progress", description: BODY("M") });
@@ -290,6 +312,7 @@ test("a failed review post is kept in pendingReview and retried with no failure 
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -351,6 +374,7 @@ test("a network error while a review settles keeps the record and retries its un
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -438,6 +462,7 @@ test("a part whose Ready move landed before a timeout waits for its review settl
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -484,6 +509,7 @@ test("a pending review written without a verdict recovers it from reviewerHeads 
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -757,6 +783,7 @@ test("a restart replays a saved review decision with no second coordinator run a
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -809,6 +836,7 @@ test("a retried review decision waits for a free run slot (MET-243)", async () =
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -897,6 +925,7 @@ test("no coordinator harness keeps the review round pending with no writes (MET-
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -957,6 +986,7 @@ test("an upgrade finishes a legacy escalation without posting its comment twice 
     file: "src/shape.ts",
     line: 4,
     severity: "blocking",
+    why: "correctness",
     kind: "design",
     text: "This belongs in the review module, not the loop.",
   };
@@ -1018,6 +1048,7 @@ test("an upgrade keeps a legacy send-back's completed steps and posts no comment
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -1074,6 +1105,7 @@ test("an upgrade finishes a started legacy send-back as fix even at the round ca
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -1151,6 +1183,7 @@ test("an upgrade finishes a legacy send-back's Ready move with no coordinator ha
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -1221,6 +1254,7 @@ test("a blocking code finding sends the part back and the next run resumes the b
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -1316,6 +1350,7 @@ test("a re-review checks only the saved findings and sends back only the open on
     file: "api.ts",
     line: 1,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The cache grows without a limit.",
   };
@@ -1394,6 +1429,7 @@ test("a re-review with no readable delta falls back to the full review (MET-234,
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -1484,6 +1520,7 @@ test("an escalated review's moved head gets a full first review, not a delta (ME
     file: "api.ts",
     line: 1,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The cache grows without a limit.",
   };
@@ -1591,6 +1628,7 @@ test("the review after a fix round is still a re-review (MET-243, D-061)", async
     file: "api.ts",
     line: 1,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The cache grows without a limit.",
   };
@@ -1696,6 +1734,7 @@ test("a legacy confirmed send-back still gets a re-review on its next head (MET-
     file: "api.ts",
     line: 1,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The cache grows without a limit.",
   };
@@ -1809,6 +1848,7 @@ test("a blocking design finding is sent back as a fix with the coordinator's hin
     file: "src/shape.ts",
     line: 4,
     severity: "blocking",
+    why: "correctness",
     kind: "design",
     text: "This belongs in the review module, not the loop.",
   };
@@ -1863,6 +1903,7 @@ test("review round 6 at limits.max_review_rounds escalates with no coordinator r
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -1922,6 +1963,7 @@ test("a cap escalation whose parent move fails retries with the cap reason (MET-
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -1967,6 +2009,7 @@ test("a saved fix replays as a send-back after the cap is lowered (MET-244, D-06
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -2051,6 +2094,7 @@ test("a D-011 trigger escalates with the question, options and recommendation on
     file: "src/shape.ts",
     line: 4,
     severity: "blocking",
+    why: "correctness",
     kind: "design",
     text: "This belongs in the review module, not the loop.",
   };
@@ -2103,6 +2147,7 @@ test("a design finding that needs a data model change escalates under D-011 (MET
     file: "src/state.ts",
     line: 42,
     severity: "blocking",
+    why: "correctness",
     kind: "design",
     text: "The fix needs a new persisted field on LoopState.",
   };
@@ -2152,6 +2197,7 @@ test("an escalation without a D-011 trigger is sent back as fix (MET-243)", asyn
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -2182,6 +2228,7 @@ test("an invalid coordinator reply is sent back as fix (MET-243)", async () => {
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -2214,6 +2261,7 @@ test("a second failed review asks the coordinator again instead of Needs input (
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -2251,6 +2299,7 @@ test("a review run failure that is not a not-judged reason counts one review fai
           file: "src/api.ts",
           line: 12,
           severity: "blocking",
+          why: "correctness",
           kind: "code",
           text: "The loop reads the file on every tick.",
         },
@@ -2331,6 +2380,7 @@ test("a new head after a review reads only the sha..head delta (MET-225, D-060)"
     file: "src/cache.ts",
     line: 42,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The cache grows without a limit.",
   };
@@ -2394,6 +2444,7 @@ test("a recorded sha that is not an ancestor falls back to the full PR diff (MET
     file: "src/cache.ts",
     line: 42,
     severity: "blocking",
+    why: "correctness",
     kind: "code",
     text: "The cache grows without a limit.",
   };

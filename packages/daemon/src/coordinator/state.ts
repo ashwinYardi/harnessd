@@ -754,6 +754,15 @@ function reviewFinding(value: unknown): ReviewFinding | undefined {
     text: f.text,
   };
   if (typeof f.item === "string" && f.item.trim() !== "") finding.item = f.item.trim();
+  // The reason a blocking finding blocks (D-066); an unknown value is dropped.
+  if (
+    f.why === "correctness" ||
+    f.why === "security" ||
+    f.why === "scope" ||
+    f.why === "done_when"
+  ) {
+    finding.why = f.why;
+  }
   if (typeof f.evidence === "string" && f.evidence.trim() !== "") {
     finding.evidence = f.evidence.trim();
   }

@@ -2699,3 +2699,31 @@ test("without a [qa] table no app starts, and the review says it did not run liv
   assert.doesNotMatch(prompt, /code style|code quality|Judge from this diff|file and line/);
   assert.doesNotMatch(prompt, /qa-browser|390x844|Call the api with curl/);
 });
+
+// --- one-pass QA (D-066) -----------------------------------------------------
+
+test("QA checks each Done-when item against the builder's Evidence in its clean worktree (D-066)", async () => {
+  const h = harness({ replies: [verdict([true, true])] });
+  const result = await runQa(
+    { ...h.input, evidence: { [backend.id]: "1. Avatars show: `pnpm test -- avatars` → ok" } },
+    h.deps,
+  );
+  assert.equal(result.outcome, "approved");
+  const prompt = h.tasks[0]?.prompt ?? "";
+  for (const text of [
+    "## Builder evidence\n1. Avatars show: `pnpm test -- avatars` → ok",
+    "Check each Done-when item once, against the builder's Evidence for it: run the Evidence command again in this clean worktree, or repeat its step against the running product, and quote what you saw.",
+    "An item whose Evidence does not reproduce, or that has no Evidence and no test that proves it, fails and gets one case.",
+    "Do not probe past the items: an edge case that no item names is not a failing item.",
+  ]) {
+    assert.ok(prompt.includes(text), text);
+  }
+
+  const bare = harness({ replies: [verdict([true, true])] });
+  await runQa(bare.input, bare.deps);
+  assert.ok(
+    (bare.tasks[0]?.prompt ?? "").includes(
+      "## Builder evidence\n(the PR body has no Evidence section)",
+    ),
+  );
+});

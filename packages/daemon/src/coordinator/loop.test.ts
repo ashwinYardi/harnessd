@@ -6677,6 +6677,22 @@ test("a report that still misses evidence after its one fix goes on to review (D
   );
 });
 
+test("the QA run gets the shipped part's Evidence section (D-066)", async () => {
+  const t = setup({ config: ONE_AT_A_TIME });
+  const fx = qaFixture(t);
+  trackShippedPart(t, fx);
+  const shipped = t.memory.state.shipped?.[fx.backend.id];
+  assert.ok(shipped);
+  shipped.evidence = "1. Works: `pnpm test` → ok";
+  t.gh.open(fx.backend.key, 7);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.qa.key]);
+  const run = await nextRun(t.adapter);
+  assert.match(run.task.prompt, /## Builder evidence\n1\. Works: `pnpm test` → ok/);
+  run.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+});
+
 test("QA, grill and plan runs never ship", async () => {
   const shipped: ShipInput[] = [];
   const spy: ShipRun = async (input) => {

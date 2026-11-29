@@ -902,6 +902,8 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       // An escalated review cleared its round count, so the next review after the head
       // moves is a full first review, not a delta from the rejected head (D-061).
       const useSince = recorded !== undefined && (recorded.verdict === "approved" || rounds > 0);
+      // The builder's Evidence from the last ship, for the one-pass review (D-065, D-066).
+      const evidence = s.shipped?.[part.id]?.evidence;
       try {
         result = await runReview(
           {
@@ -914,6 +916,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
               ? { since: { sha: recorded.sha, findings: recorded.findings } }
               : {}),
             ...(reReview ? { reReview: true } : {}),
+            ...(evidence === undefined ? {} : { evidence }),
           },
           {
             github,

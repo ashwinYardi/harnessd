@@ -615,6 +615,15 @@ function trackLinearErrors(target: LoopLinear, onError: () => void): LoopLinear 
   }) as LoopLinear;
 }
 
+/** The builder's Evidence section per shipped part, for the QA prompt (D-065, D-066). */
+function shippedEvidence(s: LoopState): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [id, part] of Object.entries(s.shipped ?? {})) {
+    if (part.evidence !== undefined) out[id] = part.evidence;
+  }
+  return out;
+}
+
 export function createCoordinatorLoop(options: CoordinatorLoopOptions): CoordinatorLoop {
   const { config, adapters, worktrees, github, store, repoDir, team } = options;
   const linearClient = options.linear;
@@ -2189,6 +2198,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             round: (s.qaFailures[qa.parent.id] ?? 0) + 1,
             maxRounds,
             ...(s.reviewedHeads === undefined ? {} : { reviewedHeads: s.reviewedHeads }),
+            evidence: shippedEvidence(s),
           },
           {
             github,

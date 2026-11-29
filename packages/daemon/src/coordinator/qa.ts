@@ -828,6 +828,8 @@ export interface QaPromptInput {
   memory?: AgentMemory;
   /** The running app, when the repo declares one (MET-177, D-051). */
   app?: { kind: QaKind; url?: string; command?: string };
+  /** The builder's Evidence section from the last ship (D-065, D-066). */
+  evidence?: string;
 }
 
 /** The diff, cut to `MAX_PROMPT_DIFF`, and how much was left out. */
@@ -836,7 +838,8 @@ export function cutDiff(diff: string): { text: string; omitted: number } {
   return { text: diff.slice(0, MAX_PROMPT_DIFF), omitted: diff.length - MAX_PROMPT_DIFF };
 }
 
-function describeCi(checks: PullRequestCheck[] | undefined): string {
+/** The CI checks as one line each, for the QA and review prompts (D-066). */
+export function describeCi(checks: PullRequestCheck[] | undefined): string {
   if (checks === undefined) return "(could not read the checks; run `gh pr checks`)";
   if (checks.length === 0) return "(no checks yet)";
   return checks.map((c) => `- ${c.name}: ${c.detail.toLowerCase()}`).join("\n");
@@ -863,8 +866,22 @@ function appSection(app: NonNullable<QaPromptInput["app"]>): string {
 
 /** The QA agent's prompt for one PR. */
 export function buildQaPrompt(input: QaPromptInput): string {
-  const { agent, qa, parent, part, pr, diff, ci, files, checklist, verify, tests, memory, app } =
-    input;
+  const {
+    agent,
+    qa,
+    parent,
+    part,
+    pr,
+    diff,
+    ci,
+    files,
+    checklist,
+    verify,
+    tests,
+    memory,
+    app,
+    evidence,
+  } = input;
   const out = agentPromptHeader(agent, qa);
   const ownItems = partHasItems(part);
   const doneWhen = ownItems ? `${part.key}: ${part.title}` : `${parent.key}: ${parent.title}`;
@@ -904,6 +921,7 @@ export function buildQaPrompt(input: QaPromptInput): string {
     ...(app === undefined ? [] : [appSection(app)]),
     `## Part brief\n${part.description.trim() || "(none)"}`,
     `## Done when (${doneWhen})\n${checklist.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
+    `## Builder evidence\n${evidence?.trim() || "(the PR body has no Evidence section)"}`,
     ...(verify !== undefined && verify.length > 0
       ? [
           `## Verify\nRun each command in the part brief and quote its result as the evidence for the last item:\n${verify.map((v) => `- ${v}`).join("\n")}`,
@@ -911,6 +929,9 @@ export function buildQaPrompt(input: QaPromptInput): string {
       : []),
     [
       "## How to verify",
+      "- Check each Done-when item once, against the builder's Evidence for it: run the Evidence command again in this clean worktree, or repeat its step against the running product, and quote what you saw.",
+      "- An item whose Evidence does not reproduce, or that has no Evidence and no test that proves it, fails and gets one case.",
+      "- Do not probe past the items: an edge case that no item names is not a failing item.",
       ...(app === undefined
         ? [
             "- Read this part's brief, the decision IDs it names in the part body, the part's \"Done when\" and Verify sections and the tests. Do not read docs/SPEC.md or every decision record.",
@@ -1359,6 +1380,8 @@ export interface QaRunInput {
   round: number;
   /** `limits.qa_max_failures`. */
   maxRounds: number;
+  /** The builder's Evidence section per part id, from the last ship (D-065, D-066). */
+  evidence?: Readonly<Record<string, string>>;
 }
 
 export interface QaRunDeps {
@@ -1686,6 +1709,9 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
                   tests,
                   ...(appInput === undefined ? {} : { app: appInput }),
                   ...(deps.memory ? { memory: deps.memory } : {}),
+                  ...(input.evidence?.[part.id] === undefined
+                    ? {}
+                    : { evidence: input.evidence[part.id] }),
                 })
               : buildReQaPrompt({
                   agent: deps.agent,
