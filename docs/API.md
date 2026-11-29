@@ -14,12 +14,13 @@
 | 400 | `invalid_query` (a query value the route rejects), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
 | 403 | `forbidden_host` |
 | 404 | `not_found` |
-| 409 | `busy`, `idempotency_conflict`, `setup_incomplete` |
+| 409 | `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
 | 405 | `method_not_allowed`, with an `Allow` header |
 | 413 | `payload_too_large` |
 | 415 | `unsupported_media_type` |
 | 500 | `internal_error` |
 | 502 | `linear_error` (a Linear failure other than `not_found`; the message comes from Linear) |
+| 503 | `ctl_unavailable` (the coordinator chat's own `harnessd` shim could not be written) |
 
 ## Routes
 | Method | Path | Body | Response |
@@ -55,7 +56,7 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
 - **Board.** Every issue of the team and project that is not canceled. Done shows the last 7 days. Linear is read at most once per 15 s; concurrent reads share one call. A failed read keeps the last good issues and sets `error`; before the first good read, `fetchedAt` is null. The loop adds `agent` to an issue it runs, `blocked` (the reason) to a part whose PR waits for a human at the merge gate, and `tokens` (`{ input, cached, output }`) to a parent that has used any tokens (D-040).
 - **Agents.** Every configured agent, coordinator first. Each run has its `startedAt`, its size budget `budgetMs`, the `tokens` used so far (input plus output) and its `lastAction` (the latest tool call or message). `stopping` is true while a pause stops it. `limits` lists the harness holds in force, the same as on `/api/loop`. A hold that starts or ends publishes the event when it changes.
 - **Logs.** Each loop log line and each agent tool call, with a `seq` that grows by one. The first `seq` is the daemon start time in ms, so a restarted daemon never reuses one. `level` is `warn` for failures, timeouts and escalations. Each line is a durable `log` event, so it has an SSE `id:` and replays after a reconnect.
-- **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and later chat) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`) is state: it has no `id:`, is never replayed, and each new one replaces the old.
+- **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and the coordinator chat's stored `coordinator.message`, `coordinator.tool`, `coordinator.turn` and `coordinator.compaction`) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`, and the chat's streamed `coordinator.delta`) is state: it has no `id:`, is never replayed, and each new one replaces the old. A chat delta is live only: the durable assistant message at the turn's end is the record.
 
   On every connect, with or without `Last-Event-ID`, the stream first sends the current snapshots in this order: `pause`, `agents`, `board`, `loop`. The board is refreshed through its 15 s cache before the snapshots go out, so a reconnect gets the current board before the replay; a failed read keeps the last good one. A first connect (no `Last-Event-ID`) then sends every current setup job as `job` state, without an `id:`. Otherwise it replays the durable events after `Last-Event-ID`. Once the state and any replay are fully sent, the stream sends one ephemeral `caught-up` frame, ordered before any live event, so a client can tell the catch-up from what follows it: the 15 s heartbeat comment is skipped while the response is backed up, so it proves nothing (MET-293). When the id is unusable, comes from another daemon process, is in the future, or is older than the 1,000-event ring, the stream sends `snapshot-required` with `reason` `invalid-id`, `from-another-process` or `too-old` in place of replay. Clients can use that signal to refetch the read routes. The job frames join the same ordered queue as the snapshots, so a stalled write holds them and waits for drain like any other frame.
 
@@ -76,21 +77,34 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
 
   event: caught-up
   data: {}
+
+  id: 8f9b0c1d:43
+  event: coordinator.turn
+  data: {"seq":2,"v":1,"id":"…","at":"…","turnId":"…","type":"turn","state":"started"}
+
+  event: coordinator.delta
+  data: {"turnId":"…","text":"Three issues are ready"}
+
+  id: 8f9b0c1d:44
+  event: coordinator.tool
+  data: {"seq":3,"v":1,"id":"…","at":"…","turnId":"…","type":"tool","callId":"call-1","tool":"Bash","args":{"command":"harnessd ctl board"},"status":"done","result":"{…}"}
   ```
 - **The UI's files** are read once at start from `packages/ui/dist/app`, the Vite build. Each file is its own exact route, so no other path is served. The HTML carries a strict `content-security-policy` (only its own scripts, styles and connections; no framing). One inline style is allowed by its hash: the fixed scrollbar rule that Base UI renders (D-025). Hashed assets are cached for a year. If the UI is not built, `harnessd run` says so and serves the API alone.
 
 ## Issue routes (MET-257)
-The board's write path (code: `packages/daemon/src/server/board-writer.ts`, D-073). Every route is loopback only; a POST needs `content-type: application/json`, and the 64 KiB body limit applies. While the daemon is in setup, all four routes answer 409 `setup_incomplete`; pause and resume keep working.
+The board's write path (code: `packages/daemon/src/server/board-writer.ts`, D-073). Every route is loopback only; a POST needs `content-type: application/json`, and the 64 KiB body limit applies. While the daemon is in setup, the issue write and detail routes answer 409 `setup_incomplete`; pause and resume keep working.
 
 | Method | Path | Body | Response |
 |---|---|---|---|
 | POST | `/api/issues` | `{ "title", "description"?, "milestone"?, "priority"?, "state"?, "idempotencyKey" }` | `BoardIssue` |
+| POST | `/api/issues/<key>/edit` | `{ "title"?, "description"?, "priority"?, "idempotencyKey" }` | `BoardIssue` |
 | POST | `/api/issues/<key>/move` | `{ "state", "after"?, "idempotencyKey" }` | `BoardIssue` |
 | POST | `/api/issues/<key>/comment` | `{ "body", "idempotencyKey" }` | `BoardIssue` |
 | GET | `/api/issues/<key>` | | `IssueDetail` |
 
 - **The key.** `<key>` must match `^[A-Z][A-Z0-9]*-\d+$`, or the route answers 400 `invalid_body` with a `key` field. An issue outside the configured `linear.team_id` and `linear.project` answers 404 `not_found`, so ctl cannot write to another team or project.
 - **Create.** `title` is required and 1 to 255 characters. `description` is optional markdown. `milestone` is a project milestone name, matched case-insensitively; its project comes from `linear.project`. `priority` is an integer 0 to 4, where 0 is none and 1 is urgent. `state` is a workflow state name and defaults to `Backlog`, so a new issue does not enter the loop's Ready queue unless the caller asks. An unknown state or milestone name is 400 `invalid_body` with a `fields` entry.
+- **Edit (MET-309).** At least one of `title` (1 to 255 characters), `description` (markdown) and `priority` (0 to 4) is required; the others stay as they are. The write goes through the same serialized writer, key check, 404/409/502 rules, idempotency and write-through upsert, and it answers 409 `busy` while the issue is running. `harnessd ctl edit` calls it.
 - **Move.** `state` is required. With no `after`, only the state changes. With `after: null`, the issue goes to the top of the target column: its `sortOrder` becomes the lowest one there minus 1. With `after: "<key>"`, its `sortOrder` becomes the midpoint between that issue and the next one in the column, or that issue plus 1 when it is last. The state and `sortOrder` go in one update. An `after` issue outside the target state, an `after` issue that is the moved issue itself, or a key the board has not read yet is 400 `invalid_body` with an `after` field. Linear's manual order is `sortOrder`, ascending, top first (D-006, D-050).
 - **Busy.** A move answers 409 `busy` when the issue key is in `loop.running()`, the set the board's `agent` mark comes from. The check runs inside the serialized write, right before the Linear call. Create and comment never answer busy.
 - **Comment.** `body` is non-empty markdown. The route posts it on the issue and returns the issue's `BoardIssue`; it posts no extra Linear comment and sends no Slack notice.
@@ -105,6 +119,58 @@ curl -s -X POST -H 'content-type: application/json' \
   -d '{"title":"New issue","state":"Backlog","idempotencyKey":"6f1c2d3e-4a5b"}' \
   http://127.0.0.1:4747/api/issues
 # {"id":"…","key":"MET-308","title":"New issue","state":"Backlog",…}
+```
+
+## Coordinator chat routes (MET-309)
+The owner's chat with the coordinator (D-074, docs/COORDINATOR.md "Chat"). The wire types
+are `CoordinatorMessageRequest`, `CoordinatorMessageAccepted`, `CoordinatorMessagesView`
+and `CoordinatorItem` in `packages/shared/src/api.ts`. All three routes keep the loopback
+Host check, the JSON content type and the 64 KiB body limit.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| POST | `/api/coordinator/messages` | `{ "text", "idempotencyKey" }` | 202 `{ "messageId", "turnId", "seq" }` |
+| GET | `/api/coordinator/messages?after=<seq>` | | `{ "threadId", "version", "items": CoordinatorItem[] }` |
+| POST | `/api/coordinator/stop` | `{ "turnId" }` | `{ "turnId", "stopped": true }` |
+
+- **POST messages.** `text` is 1 to 32 KiB after trimming; `idempotencyKey` is 8 to 128
+  characters. The answer comes once the user message is durable and the turn is queued;
+  the reply streams on `/api/events`, never in this response. A second message while a
+  turn runs answers 409 `busy` (one turn at a time, no hidden queue). In setup it answers
+  409 `setup_incomplete`. A pause does not block it. The same idempotency key with the same
+  text returns the saved answer; a different text is 409 `idempotency_conflict`. The map is
+  in memory and does not survive a restart. `no_harness` and `harness_unsupported` are 409
+  with the reason (below).
+- **GET messages.** `after` is a seq; the route returns the stored items after it, in seq
+  order, or the whole thread when `after` is omitted. Items are user and assistant
+  messages, tool calls at their start and settle, turn records and compaction records. A
+  torn last line is dropped on load and a malformed line is skipped, so a damaged file
+  does not hide the rest. The history lives at
+  `<HARNESSD_HOME>/coordinator/<repo id>/thread.jsonl` and survives a restart.
+- **POST stop.** Kills the turn's process tree (D-048) and keeps the session id. Before the
+  turn-started signal it answers 409 `not_started`; after the turn ends, or for another
+  turn id, 409 `not_running`. Running tool calls settle as `interrupted` before the turn's
+  end record.
+- **Harness.** Claude Code is the only harness that enforces the chat's limit (read-only
+  plus a Bash allow of `harnessd ctl`). Codex and OpenCode answer 409 `harness_unsupported`.
+  If no adapter is available the answer is 409 `no_harness`, with the reasons in the
+  message. Neither answer hangs.
+- **The ctl command.** The session PATH starts with a per-repo `harnessd` shim that runs
+  the running daemon's own node and CLI `bin.js`, so `harnessd ctl` is this daemon even
+  when the install started it through a wrapper. If that shim cannot be resolved or
+  written, `POST /api/coordinator/messages` answers 503 `ctl_unavailable` with the shim
+  path and cause. It never falls back to the inherited PATH, so it cannot call another
+  installation, and it writes no history line and starts no harness run.
+- **Compaction.** After a turn whose last usage event is at or over 150,000 context tokens
+  (input plus cache read plus cache write), the chat runs a summary turn, writes a
+  `compaction` item and drops the session id. The next message starts cold with the base
+  prompt plus the summary.
+
+```sh
+curl -s -X POST -H 'content-type: application/json' \
+  -d '{"text":"What is ready?","idempotencyKey":"6f1c2d3e-4a5b"}' \
+  http://127.0.0.1:4747/api/coordinator/messages
+# 202 {"messageId":"…","turnId":"…","seq":1}
 ```
 
 ## Metrics route (MET-288)

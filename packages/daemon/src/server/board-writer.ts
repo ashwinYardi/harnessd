@@ -39,6 +39,14 @@ export interface CommentIssueBody {
   idempotencyKey: string;
 }
 
+/** A partial edit of an issue's own fields (MET-309); at least one field is required. */
+export interface EditIssueBody {
+  title?: string;
+  description?: string;
+  priority?: number;
+  idempotencyKey: string;
+}
+
 const CREATE_BODY: BodySpec = {
   title: { type: "string", required: true, min: 1, max: 255 },
   description: { type: "string", max: 65_535 },
@@ -56,6 +64,13 @@ const MOVE_BODY: BodySpec = {
 
 const COMMENT_BODY: BodySpec = {
   body: { type: "string", required: true, max: 65_535 },
+  idempotencyKey: { type: "string", required: true, min: 8, max: 128 },
+};
+
+const EDIT_BODY: BodySpec = {
+  title: { type: "string", nonEmpty: true, max: 255 },
+  description: { type: "string", max: 65_535 },
+  priority: { type: "integer", min: 0, max: 4 },
   idempotencyKey: { type: "string", required: true, min: 8, max: 128 },
 };
 
@@ -90,6 +105,20 @@ export function parseCommentBody(body: unknown): CommentIssueBody {
   };
 }
 
+export function parseEditBody(body: unknown): EditIssueBody {
+  const value = parseBody(body, EDIT_BODY);
+  const out: EditIssueBody = { idempotencyKey: value.idempotencyKey as string };
+  if (value.title !== undefined) out.title = value.title as string;
+  if (value.description !== undefined) out.description = value.description as string;
+  if (value.priority !== undefined) out.priority = value.priority as number;
+  if (out.title === undefined && out.description === undefined && out.priority === undefined) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      edit: "Give a title, a description or a priority.",
+    });
+  }
+  return out;
+}
+
 /** The `:key` path parameter, or the route's 400 invalid_body. */
 export function parseIssueKey(params: Record<string, string> | undefined): string {
   const key = params?.key;
@@ -121,6 +150,7 @@ export interface BoardWriterOptions {
 
 export interface BoardWriter {
   create(input: CreateIssueBody): Promise<BoardIssue>;
+  edit(key: string, input: EditIssueBody): Promise<BoardIssue>;
   move(key: string, input: MoveIssueBody): Promise<BoardIssue>;
   comment(key: string, input: CommentIssueBody): Promise<BoardIssue>;
   detail(key: string): Promise<IssueDetail>;
@@ -338,6 +368,24 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
     return publish(issue);
   }
 
+  async function writeEdit(
+    context: Context,
+    key: string,
+    input: EditIssueBody,
+  ): Promise<BoardIssue> {
+    const record = await readInScope(context, key);
+    if (options.loop().runs.some((run) => run.issueKey === key)) {
+      throw new HttpError(409, "busy", `${key} is running. Pause or wait for the run to end.`);
+    }
+    const issue = await context.linear.updateIssue(record.issue.id, {
+      ...(input.title === undefined ? {} : { title: input.title }),
+      ...(input.description === undefined ? {} : { description: input.description }),
+      ...(input.priority === undefined ? {} : { priority: input.priority }),
+    });
+    options.log(`board: edited ${key}`);
+    return publish(issue);
+  }
+
   async function writeMove(
     context: Context,
     key: string,
@@ -407,6 +455,19 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         if (previous !== undefined) return previous;
         const answer = await writeCreate(context, input);
         save("create", input.idempotencyKey, hash, answer);
+        return answer;
+      });
+    },
+
+    edit(key, input) {
+      const hash = bodyHash(input);
+      const route = `edit:${key}`;
+      return enqueue(async () => {
+        const context = contextOrSetup();
+        const previous = repeat(route, input.idempotencyKey, hash);
+        if (previous !== undefined) return previous;
+        const answer = await writeEdit(context, key, input);
+        save(route, input.idempotencyKey, hash, answer);
         return answer;
       });
     },
@@ -488,6 +549,12 @@ export function issueRoutes(writer: BoardWriter): Route[] {
       method: "POST",
       path: "/api/issues",
       handler: ({ body }) => withLinearErrors(async () => writer.create(parseCreateBody(body))),
+    },
+    {
+      method: "POST",
+      path: "/api/issues/:key/edit",
+      handler: ({ body, params }) =>
+        withLinearErrors(async () => writer.edit(parseIssueKey(params), parseEditBody(body))),
     },
     {
       method: "POST",

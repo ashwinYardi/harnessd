@@ -136,3 +136,54 @@ After the grill, the coordinator plans the parts. `MAX_PLAN_PARTS` is 6, a hard 
 **Split note.** The parent's split comment lists each part with its key, role, size, goal and files, and the QA sub-issue with its blockers. It always ends with `Reason: …`, for a split and for a one-part plan.
 
 Parts of a split issue run one after another (docs/LOOP.md "Dispatch"). Each part blocks the next, so only one PR of the parent is open at a time. An L part is refused: the issue goes to Needs input (D-014).
+
+## Chat (MET-309, D-074)
+The owner chats with the coordinator through the local API. The chat is one long-lived
+harness session per repo, on the coordinator agent's harness and model, resumed for each
+message. It acts only through `harnessd ctl` (docs/CTL.md), so it can read the board and
+its issues, file, edit, move, reorder and comment on issues, and pause or resume the loop.
+It cannot edit repo files, write to git, or change the board or the loop any other way.
+The session env prepends a per-repo `harnessd` shim that runs the running daemon's own node
+and CLI `bin.js`, so `harnessd ctl` reaches this daemon even when the daemon was launched
+through an install wrapper. `HARNESSD_HOME` is passed through and no secret is added. If
+the shim cannot be resolved or written, a message answers 503 `ctl_unavailable` and no turn
+starts; the inherited PATH is never a fallback.
+Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts` and `chat-prompt.ts`.
+
+- **Session.** The cwd is the owner's checkout, the same one grill and plan runs use, and
+  it never changes across resumes: Claude Code keys its sessions by cwd. Later messages
+  send only the owner's text; the first prompt of a session carries the repo docs index,
+  the skill text (grill-with-docs with grilling and domain-modeling, to-tickets and
+  to-spec), the ctl usage and the owner permission rule. `fallback_harness` applies only
+  while a hold is on the main harness (D-035) and only if it passes the permission rule. A
+  harness switch starts a new session from a summary (D-046).
+- **Harness.** Claude Code is the only harness the chat runs on. Its task is read-only plus
+  `--allowedTools 'Bash(harnessd ctl:*)'`; the edit and vault-write tools stay disallowed,
+  and it gets no auto approval mode (D-074). Codex (its read-only sandbox blocks network)
+  and OpenCode (no proven Bash pattern allow) answer 409 `harness_unsupported`. No harness
+  is given wider rights. No usable harness is 409 `no_harness`, with the reasons.
+- **One turn at a time.** A second message while a turn runs is 409 `busy`; the client
+  resends when the turn ends. `POST /api/coordinator/stop` kills the turn's process tree
+  (D-048) and keeps the session id. In setup the message route is 409 `setup_incomplete`.
+  A pause does not block the chat, because the chat must be able to resume the loop.
+- **History.** Append-only JSONL at
+  `<HARNESSD_HOME>/coordinator/<repo id>/thread.jsonl`, with a `thread.json` sidecar for
+  the session. It survives a restart. A torn last line is dropped and a malformed line is
+  skipped with one log line. A turn the previous daemon left open settles its running calls
+  as `interrupted` and writes a failed turn record before the first new message.
+- **Compaction.** After a turn whose last usage event is at or over
+  `CONTEXT_BUDGET = 150000` (input plus cache read plus cache write), the chat runs one
+  summary turn on the same session. The summary covers the open decisions, the issues
+  touched and the owner's preferences. The session id is dropped, a `compaction` record is
+  written, and the next message starts cold with the base prompt plus the summary. A
+  failed summary falls back to the last 20 messages.
+- **Events.** Reply text streams as an ephemeral `coordinator.delta`. Stored messages, tool
+  calls, turn records and compactions are durable `coordinator.*` events on
+  `/api/events`, so a reconnect replays them.
+- **Accounting.** The chat never counts for `max_concurrent` or `max_parents`, and its
+  tokens go into no parent's budget. Each turn logs one usage line. A self-update waits for
+  a running chat turn at the D-033 safe point.
+
+The chat amends D-059; D-059 still holds for every loop run (grill, plan, review decision,
+triage). A change the chat causes under a D-011 protected path still goes through the merge
+gate (D-013). The chat UI and a "needs input in the chat" flow are later work.

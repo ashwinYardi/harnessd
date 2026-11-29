@@ -8,7 +8,7 @@ import {
   type ServerEventType,
 } from "./events.ts";
 
-test("the durability map marks log and job durable, and pause, board, agents and loop ephemeral", () => {
+test("the durability map marks log, job and stored chat items durable", () => {
   assert.deepEqual(SERVER_EVENT_DURABILITY, {
     pause: "ephemeral",
     board: "ephemeral",
@@ -19,14 +19,25 @@ test("the durability map marks log and job durable, and pause, board, agents and
     // Control frames the bus sends on subscribe: never numbered or replayed.
     "snapshot-required": "ephemeral",
     "caught-up": "ephemeral",
-    // Reserved for chat (MET-49), whose deltas must replay.
-    chat: "durable",
+    // The chat's stored items replay; streamed text is state and is never stored.
+    "coordinator.message": "durable",
+    "coordinator.tool": "durable",
+    "coordinator.turn": "durable",
+    "coordinator.compaction": "durable",
+    "coordinator.delta": "ephemeral",
   });
 });
 
 test("isDurable names the replayable types", () => {
   const types = Object.keys(SERVER_EVENT_DURABILITY) as ServerEventType[];
-  assert.deepEqual(types.filter(isDurable).sort(), ["chat", "job", "log"]);
+  assert.deepEqual(types.filter(isDurable).sort(), [
+    "coordinator.compaction",
+    "coordinator.message",
+    "coordinator.tool",
+    "coordinator.turn",
+    "job",
+    "log",
+  ]);
 });
 
 test("isSnapshotEvent picks the four state channels and not the durable or control ones", () => {
@@ -34,8 +45,11 @@ test("isSnapshotEvent picks the four state channels and not the durable or contr
   assert.deepEqual(types.filter(isSnapshotEvent).sort(), ["agents", "board", "loop", "pause"]);
 });
 
-test("the reserved chat slot accepts a payload and is durable", () => {
-  const chat: ServerEvent = { type: "chat", data: { sessionId: "s1", delta: "hi" } };
-  assert.equal(chat.type, "chat");
-  assert.equal(isDurable(chat.type), true);
+test("a coordinator delta is accepted and stays ephemeral", () => {
+  const delta: ServerEvent = {
+    type: "coordinator.delta",
+    data: { turnId: "turn-1", text: "hi" },
+  };
+  assert.equal(delta.type, "coordinator.delta");
+  assert.equal(isDurable(delta.type), false);
 });

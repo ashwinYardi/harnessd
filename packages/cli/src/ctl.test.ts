@@ -178,6 +178,50 @@ test("ctl create reads --description-file", async () => {
   );
 });
 
+test("ctl edit sends the changed fields and an idempotency key", async () => {
+  const result = await run(
+    [
+      "edit",
+      "MET-12",
+      "--title",
+      "New title",
+      "--description",
+      "New body",
+      "--priority",
+      "1",
+      "--idempotency-key",
+      "edit-key-1",
+    ],
+    { fetch: async () => json({ key: "MET-12" }) },
+  );
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.calls[0], {
+    url: `${URL_BASE}/api/issues/MET-12/edit`,
+    method: "POST",
+    body: {
+      idempotencyKey: "edit-key-1",
+      title: "New title",
+      description: "New body",
+      priority: 1,
+    },
+  });
+});
+
+test("ctl edit reads --description-file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-ctl-file-"));
+  roots.push(dir);
+  await writeFile(join(dir, "description.md"), "From a file.");
+  const result = await run(
+    ["edit", "MET-12", "--description-file", "description.md", "--idempotency-key", "edit-key-2"],
+    { cwd: dir, fetch: async () => json({ key: "MET-12" }) },
+  );
+  assert.equal(result.code, 0);
+  assert.equal(
+    ((result.calls[0]?.body ?? {}) as { description: string }).description,
+    "From a file.",
+  );
+});
+
 test("ctl comment sends text or a file", async () => {
   const text = await run(["comment", "MET-12", "Picked up.", "--idempotency-key", "comment-key1"], {
     fetch: async () => json({ key: "MET-12" }),
@@ -320,6 +364,8 @@ test("ctl prints one usage object and exits 2", async () => {
     ["move", "MET-12"],
     ["move", "MET-12", "Ready", "--top", "--after", "MET-9"],
     ["create"],
+    ["edit", "MET-12"],
+    ["edit", "MET-12", "--title", "T", "--priority", "9"],
     ["comment", "MET-12"],
     ["create", "--title", "T", "--priority", "9"],
     ["nope"],

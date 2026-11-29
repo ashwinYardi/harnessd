@@ -49,3 +49,29 @@ export const writeJsonAtomic = async function writeJsonAtomic(
     throw error;
   }
 };
+
+/**
+ * Appends one JSON line: the folder is created with a `.gitignore` of `*`, the line is
+ * written and fsynced, and a reader sees it whole or not at all once the write returns.
+ * The coordinator chat thread is the first caller (MET-309); it is append-only by design.
+ */
+export async function appendJsonLine(
+  file: string,
+  value: unknown,
+  options: WriteJsonAtomicOptions = {},
+): Promise<void> {
+  const dir = dirname(file);
+  await mkdir(dir, { recursive: true });
+  if (options.gitignore ?? true) {
+    await writeFile(join(dir, ".gitignore"), "*\n", { flag: "wx" }).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    });
+  }
+  const handle = await open(file, "a");
+  try {
+    await handle.writeFile(`${JSON.stringify(value)}\n`);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}

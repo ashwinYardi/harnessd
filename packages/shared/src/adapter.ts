@@ -24,6 +24,12 @@ export interface Task {
    */
   readOnly?: boolean;
   /**
+   * A coordinator chat turn (MET-309, D-074): read-only plus a shell limited to
+   * `harnessd ctl`, so it changes the board and the loop and never edits repo files.
+   * Only adapters that can enforce that limit support it; the others answer 409.
+   */
+  chat?: boolean;
+  /**
    * The role the task runs as. A reviewer read-only run also gets the Agent tool, so the
    * code-review skill can start its sub-agents (MET-223, D-059).
    */
@@ -105,8 +111,12 @@ export type AdapterEvent =
       /** The tool output as text, cut with `cutToolResult`. An error's text when status is error. */
       result?: string;
     }
-  /** Running token totals for the run so far. */
-  | { type: "usage"; tokens: TokenUsage; costUsd?: number }
+  /**
+   * Running token totals for the run so far. `contextTokens` is the latest model call's
+   * prompt size (input + cache read + cache write), not the cumulative run total; the
+   * coordinator chat uses it for its compaction budget (D-074).
+   */
+  | { type: "usage"; tokens: TokenUsage; contextTokens?: number; costUsd?: number }
   /** A raw line the adapter did not turn into an event: stderr, or unparseable stdout. */
   | { type: "log"; stream: "stdout" | "stderr"; line: string }
   | { type: "end"; result: RunResult };

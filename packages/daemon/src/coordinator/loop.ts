@@ -223,6 +223,11 @@ export interface CoordinatorLoopOptions {
    * and the loop's board marks from it (MET-291).
    */
   onChange?: () => void;
+  /**
+   * True while a coordinator chat turn runs. The D-033 safe point waits for it as it waits
+   * for loop runs (MET-309).
+   */
+  chatRunning?: () => boolean;
   /** Recorded as the owner of runs. Default this process. */
   pid?: number;
   /** Not set when `[daemon] self_update = false`: then the loop never updates itself. */
@@ -3335,6 +3340,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     await markStopped(over, "self-update");
     await awaitStopped(over);
     if (s.inFlight.length > 0) return;
+    // A chat turn is outside loop accounting (D-074), but a self-update still waits for it.
+    if (options.chatRunning?.() === true) return;
     await applyUpdate(s, up);
   }
 

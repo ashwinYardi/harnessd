@@ -1,6 +1,7 @@
 // The wire types the daemon serves and the UI reads (MET-301). The JSON of every route and
 // event is pinned by D-024: only the declarations moved here, no payload changed. docs/API.md
 // "UI routes" and "Settings routes" name the routes each view feeds.
+import type { ToolCallStatus } from "./adapter.ts";
 import type { AgentRole } from "./config.ts";
 import type { HarnessId } from "./index.ts";
 
@@ -170,3 +171,102 @@ export interface HarnessCard {
    */
   capabilities?: HarnessCapabilities;
 }
+
+/** The coordinator chat's thread format (MET-309, D-074). */
+export const COORDINATOR_THREAD_VERSION = 1;
+
+/** Fields every stored chat item carries. The thread is append-only JSONL. */
+export interface CoordinatorItemBase {
+  /** The thread's own order, from 1. GET ?after=<seq> reads past it. */
+  seq: number;
+  /** The item format version, so a later reader can migrate. */
+  v: 1;
+  /** Stable id, used by compaction's `replaces` pair. */
+  id: string;
+  /** ISO time the item was written. */
+  at: string;
+  turnId: string;
+}
+
+/** A message the owner sent. */
+export interface CoordinatorUserItem extends CoordinatorItemBase {
+  type: "user";
+  text: string;
+}
+
+/** A reply the coordinator finished. Streaming text is ephemeral and never stored. */
+export interface CoordinatorAssistantItem extends CoordinatorItemBase {
+  type: "assistant";
+  text: string;
+}
+
+/** One tool call at its start (`running`) or at its settle (`done`, `error`, `interrupted`). */
+export interface CoordinatorToolItem extends CoordinatorItemBase {
+  type: "tool";
+  /** The harness's own call id, as the adapter reports it. */
+  callId: string;
+  tool: string;
+  args: unknown;
+  status: ToolCallStatus;
+  result?: string;
+}
+
+/** The turn's lifecycle. `started` has no terminal state yet. */
+export interface CoordinatorTurnItem extends CoordinatorItemBase {
+  type: "turn";
+  state: "started" | "ended" | "stopped" | "failed";
+  error?: string;
+}
+
+/** A summary that replaces earlier messages after the context budget was reached. */
+export interface CoordinatorCompactionItem extends CoordinatorItemBase {
+  type: "compaction";
+  summary: string;
+  /** The first and last replaced item ids, inclusive. */
+  replaces: [string, string];
+}
+
+/** Everything a coordinator thread stores, in seq order. */
+export type CoordinatorItem =
+  | CoordinatorUserItem
+  | CoordinatorAssistantItem
+  | CoordinatorToolItem
+  | CoordinatorTurnItem
+  | CoordinatorCompactionItem;
+
+/** GET /api/coordinator/messages?after=<seq>. */
+export interface CoordinatorMessagesView {
+  threadId: string;
+  version: number;
+  /** Items after `after`, in seq order. */
+  items: CoordinatorItem[];
+}
+
+/** POST /api/coordinator/messages. */
+export interface CoordinatorMessageRequest {
+  text: string;
+  idempotencyKey: string;
+}
+
+/** POST /api/coordinator/messages answers 202 once the user message is durable. */
+export interface CoordinatorMessageAccepted {
+  messageId: string;
+  turnId: string;
+  seq: number;
+}
+
+/** POST /api/coordinator/stop. */
+export interface CoordinatorStopRequest {
+  turnId: string;
+}
+
+/** The error codes the coordinator chat routes can answer (docs/API.md). */
+export type CoordinatorChatErrorCode =
+  | "busy"
+  | "idempotency_conflict"
+  | "setup_incomplete"
+  | "no_harness"
+  | "harness_unsupported"
+  | "not_started"
+  | "not_running"
+  | "ctl_unavailable";

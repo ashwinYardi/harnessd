@@ -211,8 +211,13 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
     if (closed) return;
     if (!isDurable(event.type)) {
       // The bus's own control frames — snapshot-required and caught-up — are not state;
-      // publishing one would make it state, so only pump writes them.
-      if (!isSnapshotEvent(event.type)) return;
+      // publishing one would make it state, so only pump writes them. Any other ephemeral
+      // event (the chat's streamed delta) goes to live subscribers only and is never kept.
+      if (!isSnapshotEvent(event.type)) {
+        if (event.type === "snapshot-required" || event.type === "caught-up") return;
+        for (const sub of subscribers) deliver(sub, { event });
+        return;
+      }
       const json = JSON.stringify(event.data);
       if (snapshotJson.get(event.type) === json) return;
       snapshotJson.set(event.type, json);

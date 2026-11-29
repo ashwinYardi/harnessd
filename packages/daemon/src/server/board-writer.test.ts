@@ -355,6 +355,44 @@ test("GET /api/issues/:key returns a part's own shipped PR", async () => {
   assert.deepEqual(detail.parts, []);
 });
 
+test("POST /api/issues/:key/edit changes title, description and priority once", async () => {
+  const { client, sent } = fakeLinear();
+  const { writer, events } = makeWriter({ linear: client, team: scope });
+  const daemon = await serve(writer);
+  const body = {
+    title: "New title",
+    description: "New body",
+    priority: 1,
+    idempotencyKey: "edit-key-1",
+  };
+  const res = await post(daemon.url, "/api/issues/MET-12/edit", body);
+  assert.equal(res.status, 200);
+  assert.equal(((await res.json()) as BoardIssue).key, "MET-12");
+  assert.deepEqual(sent.at(-1)?.input, {
+    title: "New title",
+    description: "New body",
+    priority: 1,
+  });
+
+  const repeat = await post(daemon.url, "/api/issues/MET-12/edit", body);
+  assert.equal(repeat.status, 200);
+  assert.equal(sent.length, 1, "the saved answer makes no second Linear call");
+  assert.equal(events.filter((event) => event.type === "board").length, 1);
+});
+
+test("an edit with no field is 400 invalid_body", async () => {
+  const { client } = fakeLinear();
+  const { writer } = makeWriter({ linear: client, team: scope });
+  const daemon = await serve(writer);
+  const res = await post(daemon.url, "/api/issues/MET-12/edit", {
+    idempotencyKey: "edit-key-empty",
+  });
+  assert.equal(res.status, 400);
+  assert.deepEqual(((await res.json()) as { fields: unknown }).fields, {
+    edit: "Give a title, a description or a priority.",
+  });
+});
+
 test("POST /api/issues/:key/comment posts the markdown and returns the BoardIssue", async () => {
   const { client, sent } = fakeLinear();
   const { writer, events } = makeWriter({ linear: client, team: scope });
@@ -411,7 +449,7 @@ test("an unknown issue answers 404 and a Linear failure answers 502", async () =
   assert.deepEqual(await failed.json(), { error: "linear_error", message: "Linear is down." });
 });
 
-test("a running issue answers 409 busy on move, but create and comment do not", async () => {
+test("a running issue answers 409 busy on move and edit, but create and comment do not", async () => {
   const { client, sent } = fakeLinear();
   const running: LoopSnapshot = {
     ...idle,
@@ -438,6 +476,14 @@ test("a running issue answers 409 busy on move, but create and comment do not", 
   });
   assert.equal(moved.status, 409);
   assert.equal(((await moved.json()) as { error: string }).error, "busy");
+  assert.equal(sent.length, 0, "no Linear write");
+
+  const edited = await post(daemon.url, "/api/issues/MET-12/edit", {
+    title: "Nope",
+    idempotencyKey: "edit-busy-key1",
+  });
+  assert.equal(edited.status, 409);
+  assert.equal(((await edited.json()) as { error: string }).error, "busy");
   assert.equal(sent.length, 0, "no Linear write");
 
   assert.equal(
@@ -601,11 +647,12 @@ test("GET /api/issues/:key returns the IssueDetail with Done-when, parts and PR"
   assert.equal(detail.pr, "https://github.test/pull/7, https://github.test/pull/8");
 });
 
-test("the four issue routes answer 409 setup_incomplete while the daemon is in setup", async () => {
+test("the issue routes answer 409 setup_incomplete while the daemon is in setup", async () => {
   const { writer } = makeWriter();
   const daemon = await serve(writer);
   const requests: Array<[string, unknown]> = [
     ["/api/issues", { title: "New", idempotencyKey: "setup-create1" }],
+    ["/api/issues/MET-12/edit", { title: "New", idempotencyKey: "setup-edit1" }],
     ["/api/issues/MET-12/move", { state: "Ready", idempotencyKey: "setup-move1" }],
     ["/api/issues/MET-12/comment", { body: "hi", idempotencyKey: "setup-comment1" }],
   ];

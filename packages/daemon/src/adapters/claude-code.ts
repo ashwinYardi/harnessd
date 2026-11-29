@@ -60,6 +60,14 @@ export const REVIEWER_READ_ONLY_TOOLS = "Read,Grep,Glob,Agent";
  */
 export const READ_ONLY_DISALLOWED_TOOLS =
   "Edit,Write,NotebookEdit,Bash,mcp__harnessd-memory__write_note";
+/**
+ * MET-309 (D-074): the coordinator chat is read-only plus a shell limited to `harnessd ctl`.
+ * The session's PATH has a `harnessd` shim for this daemon, so the allow rule names the
+ * same command. The edit and vault-write tools stay denied.
+ */
+export const CHAT_TOOLS = "Read,Grep,Glob,Bash";
+export const CHAT_DISALLOWED_TOOLS = "Edit,Write,NotebookEdit,mcp__harnessd-memory__write_note";
+export const CHAT_ALLOWED_TOOLS = "Bash(harnessd ctl:*)";
 
 function isolationArgs(cwd: string | undefined): string[] {
   // MET-286: a worktree run's own MCP file wins over a `.mcp.json` the repo may commit.
@@ -108,17 +116,29 @@ export function claudeArgs(task: Task, options: ClaudeCodeOptions = {}, cwd?: st
   const model = task.model ?? options.model;
   if (model) args.push("--model", model);
   // MET-219: a coordinator run gets read-only tools only. The D-031 flags above stay.
+  // MET-309: a chat adds Bash, but an allow rule admits `harnessd ctl` only.
   const readOnly = task.readOnly === true;
-  if (readOnly) {
+  const chat = task.chat === true;
+  if (chat) {
+    args.push(
+      "--tools",
+      CHAT_TOOLS,
+      "--disallowedTools",
+      CHAT_DISALLOWED_TOOLS,
+      "--allowedTools",
+      CHAT_ALLOWED_TOOLS,
+    );
+  } else if (readOnly) {
     // MET-223: only the reviewer gets the Agent tool, so code-review can start sub-agents.
     const tools = task.role === "reviewer" ? REVIEWER_READ_ONLY_TOOLS : READ_ONLY_TOOLS;
     args.push("--tools", tools, "--disallowedTools", READ_ONLY_DISALLOWED_TOOLS);
   }
-  // Read-only needs no approval flags; `auto` would also approve writes the tool limits deny.
-  if (options.permissionMode && !(readOnly && options.permissionMode === "auto")) {
+  // Read-only and chat need no approval flags; `auto` would also approve writes the tool
+  // limits deny.
+  if (options.permissionMode && !((readOnly || chat) && options.permissionMode === "auto")) {
     args.push("--permission-mode", options.permissionMode);
   }
-  if (options.skipPermissions && !readOnly) args.push("--dangerously-skip-permissions");
+  if (options.skipPermissions && !readOnly && !chat) args.push("--dangerously-skip-permissions");
   if (task.maxTurns !== undefined) args.push("--max-turns", String(task.maxTurns));
   return args;
 }
@@ -159,6 +179,8 @@ class StreamJsonParser implements LineParser {
   /** Usage per assistant message id: Claude repeats a message's usage on each content block. */
   #messageUsage = new Map<string, TokenUsage>();
   #resultUsage: TokenUsage | undefined;
+  /** The latest assistant message's prompt size: input + cache read + cache write. */
+  #contextTokens: number | undefined;
   #anonymous = 0;
   /** Tool calls of this run by id, so a tool_result can name the call it answers (MET-278). */
   #tools = new Map<string, { name: string; summary: string; input: unknown }>();
@@ -298,6 +320,7 @@ class StreamJsonParser implements LineParser {
     }
     const usage = parseUsage(message.usage);
     if (!usage) return;
+    this.#contextTokens = usage.input + usage.cacheRead + usage.cacheWrite;
     const id = typeof message.id === "string" ? message.id : `anonymous-${this.#anonymous++}`;
     const previous = this.#messageUsage.get(id);
     this.#messageUsage.set(id, usage);
@@ -354,11 +377,12 @@ class StreamJsonParser implements LineParser {
 
   #emitUsage(): void {
     const tokens = this.tokens();
-    this.#emit(
-      this.costUsd === undefined
-        ? { type: "usage", tokens }
-        : { type: "usage", tokens, costUsd: this.costUsd },
-    );
+    this.#emit({
+      type: "usage",
+      tokens,
+      ...(this.#contextTokens === undefined ? {} : { contextTokens: this.#contextTokens }),
+      ...(this.costUsd === undefined ? {} : { costUsd: this.costUsd }),
+    });
   }
 }
 
