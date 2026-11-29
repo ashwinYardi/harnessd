@@ -1063,14 +1063,17 @@ test("checkPlan rejects a brief that points to a comment or another issue instea
   const pointers = [
     "See the comment above.",
     "see the comment above",
-    "Take the names from the comments below.",
+    "Read the comments below.",
     "Per the comment on MET-123, keep the cap.",
     "Apply the fix per the comment on MET-123.",
     "As described in MET-123",
     "Build the table as stated in MET-123.",
     "Read the owner's comment",
-    "Follow the owner's comment for the field names.",
-    "Check MET-123's comment for the cases.",
+    "See the comment below for the API shape",
+    "Per the comment above, keep the cap",
+    "As described in MET-123, add the flag",
+    "Read the owner's comment for the field names.",
+    "See MET-123's comment for the cases.",
     "See MET-123 for the list.",
   ];
   for (const pointer of pointers) {
@@ -1120,6 +1123,10 @@ test("checkPlan keeps a brief that names an issue, a decision or a code comment 
     "Rewrite the comment above it.",
     "Fix the comments below `parse`.",
     "Port the comment thread view.",
+    "Reuse the isRecord helper from MET-283",
+    "Keep the format from the issue MET-210",
+    "Check MET-288 metrics totals still pass",
+    "Follow the reviewer's comment format in review.ts",
   ]) {
     const parsed = parsePlanReply(reply([brief({ goal, steps: [goal] })]));
     assert.equal(parsed.ok, true, goal);

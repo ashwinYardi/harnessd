@@ -1769,6 +1769,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             // The PR body or a PR comment now names this set (MET-289).
             s.scopeNotes ??= {};
             s.scopeNotes[entry.issueId] = [...scope.unexplained];
+          } else if (s.scopeNotes !== undefined) {
+            // A round that flags no files clears the note, so a later flag is posted again.
+            delete s.scopeNotes[entry.issueId];
           }
           if (scope !== undefined) {
             const why =
@@ -1797,6 +1800,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // The harness no longer has the session: drop it and let the next run start cold,
         // with the full brief. No attempt is counted (MET-156).
         if (s.sessions !== undefined) delete s.sessions[id];
+        // The scope note goes with the session (MET-289).
+        if (s.scopeNotes !== undefined) delete s.scopeNotes[id];
         const why = outcome.error ? oneLine(outcome.error) : "no turns";
         await requeueEntry();
         log(`${entry.issueKey}: resume failed (${why}), cold next`);

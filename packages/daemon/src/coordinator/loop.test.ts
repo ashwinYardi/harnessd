@@ -6535,6 +6535,7 @@ test("a part run ships with its Files list and logs an edit outside it, without 
 
 test("the loop keeps the last scope note per part and passes it to the next ship (MET-289)", async () => {
   const shipped: ShipInput[] = [];
+  let clean = false;
   const spy: ShipRun = async (input) => {
     shipped.push(input);
     return {
@@ -6542,7 +6543,7 @@ test("the loop keeps the last scope note per part and passes it to the next ship
       committed: true,
       prUrl: "https://github.test/pr",
       created: shipped.length === 1,
-      outOfScope: { files: ["biome.json"], unexplained: ["biome.json"] },
+      ...(clean ? {} : { outOfScope: { files: ["biome.json"], unexplained: ["biome.json"] } }),
     };
   };
   const t = setup({ extra: { ship: spy } });
@@ -6564,6 +6565,32 @@ test("the loop keeps the last scope note per part and passes it to the next ship
   t.adapter.pending.at(-1)?.finish("ok", undefined, "Fixed it.");
   await t.loop.idle();
   assert.deepEqual(shipped[1]?.lastScopeNote, ["biome.json"]);
+
+  // A round that flags no files clears the entry.
+  clean = true;
+  part.state = "Ready";
+  await t.loop.tick();
+  t.adapter.pending.at(-1)?.finish("ok", undefined, "Done.");
+  await t.loop.idle();
+  assert.equal(t.memory.state.scopeNotes?.[part.id], undefined, "a clean round clears it");
+});
+
+test("a part's scope note drops with its session (MET-289)", async () => {
+  const { linear, backend, state } = sendBackFixture();
+  state.sessions = { [backend.id]: storedSession(backend) };
+  state.scopeNotes = { [backend.id]: ["biome.json"] };
+  const adapter = fakeAdapter({ canResume: true });
+  const store = memoryStore(state);
+  const t = setup({ linear, adapter, store });
+
+  await t.loop.tick();
+  assert.equal(t.adapter.runs().at(-1)?.resumeSessionId, "sess-a", "the run resumes");
+  t.adapter.pending.at(-1)?.finish("error", "session not found");
+  await t.loop.idle();
+
+  assert.equal(store.state.sessions?.[backend.id], undefined, "the session is dropped");
+  assert.equal(store.state.scopeNotes?.[backend.id], undefined, "the note drops with it");
+  await t.loop.pause();
 });
 
 test("QA, grill and plan runs never ship", async () => {

@@ -97,9 +97,11 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   brief_pointer: "copy the required text into Goal and Steps; put a link only in Spec links",
 };
 
-/** Verbs and phrases that send the reader somewhere else for the text. Case is ignored. */
-const POINTER_VERB =
-  "(?:see|per|read|follow|check|from|according to|(?:as\\s+)?(?:described|stated|noted|written|specified|explained|outlined|listed)\\s+in)";
+/**
+ * Verbs and phrases that send the reader somewhere else for the text. Case is ignored. Kept
+ * narrow on purpose: a missed pointer is cheap, a false positive sends a parent to Needs input.
+ */
+const POINTER_VERB = "(?:see|per|read|according to|(?:as\\s+)?(?:described|stated|noted)\\s+in)";
 
 function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -109,8 +111,9 @@ function escapeRegex(text: string): string {
  * Phrases that send the builder to a tracker comment or another issue for required text
  * (MET-289). A builder reads only its brief, so the text must be copied in. Each pattern is a
  * pointer verb, then a tracker reference:
- * - "the comment above/below" at the end of its clause, never before a code name;
- * - "the comment on <TEAM-n>", "<TEAM-n>'s comment" or "the owner's comment";
+ * - "the comment above/below", "<TEAM-n>'s comment" or "the owner's comment", each at the end
+ *   of its clause, so "the reviewer's comment format" is no pointer;
+ * - "the comment on <TEAM-n>";
  * - the issue "<TEAM-n>" itself.
  * Only the parent's own team key counts, so D-049, ISO-8601 or UTF-8 is no pointer. A task
  * about a comment ("add a Linear comment", "update the comment above loadState") is none.
@@ -123,14 +126,14 @@ function briefPointers(teamKey: string): RegExp[] {
   const verb = `\\b${ci(POINTER_VERB)}\\s+`;
   const comment = ci("comments?");
   const the = `(?:${ci("the")}\\s+)?`;
+  // The reference ends its clause: "see the comment above." or "... above for the shape".
+  const clauseEnd = `(?=\\s*(?:$|[.,;:!?)]|\\s${ci("for")}\\b))`;
   return [
-    new RegExp(
-      `${verb}${ci("the")}\\s+${comment}\\s+${ci("(?:above|below)")}(?=\\s*(?:$|[.,;:!?)]|\\s${ci("for")}\\b))`,
-    ),
+    new RegExp(`${verb}${ci("the")}\\s+${comment}\\s+${ci("(?:above|below)")}${clauseEnd}`),
     new RegExp(`${verb}${the}${comment}\\s+${ci("on")}\\s+${the}(?:${ci("issue")}\\s+)?${key}`),
-    new RegExp(`${verb}${key}'s\\s+${comment}`),
+    new RegExp(`${verb}${key}'s\\s+${comment}${clauseEnd}`),
     new RegExp(
-      `${verb}${ci("the")}\\s+${ci("(?:owner|coordinator|human|reviewer|parent)")}'s\\s+${comment}`,
+      `${verb}${ci("the")}\\s+${ci("(?:owner|coordinator|human|reviewer|parent)")}'s\\s+${comment}${clauseEnd}`,
     ),
     new RegExp(`${verb}${the}(?:${ci("issue")}\\s+|${ci("ticket")}\\s+)?${key}`),
   ];
