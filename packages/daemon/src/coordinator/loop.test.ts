@@ -13,6 +13,7 @@ import {
   limitAvailableLine,
   limitHoldLine,
   type RunResult,
+  type Task,
   type WorkflowStateName,
   weightedTokens,
 } from "@harnessd/shared";
@@ -2789,6 +2790,64 @@ test("refreshAgents swaps the agent table, so the next dispatch runs on the new 
   assert.equal(codex.runs()[1]?.model, undefined);
   codex.pending[1]?.finish("ok");
   await t.loop.idle();
+});
+
+test("a team save during the grill dispatches the plan on the new harness and model (QA case C1)", async () => {
+  const time = manualClock();
+  let onGrillStart: ((task: Task) => void) | undefined;
+  const claude = fakeAdapter({ onStart: (task) => onGrillStart?.(task) });
+  const codex = fakeAdapter({
+    id: "codex",
+    plans: { "MET-100": plan(["backend", "S", "API for avatars"]) },
+  });
+  const config = mergeLayers([
+    {
+      scope: "workspace",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const t = setup({
+    adapter: claude,
+    config,
+    extra: { clock: time.clock, adapters: { "claude-code": claude.adapter, codex: codex.adapter } },
+  });
+  const parent = t.linear.add({ title: "Agents show avatars", labels: ["coordinator", "p1"] });
+  parent.description = BODY("M");
+
+  // The grill starts on Claude Code; mid-run, a team save refreshes the running loop's
+  // agent table: the coordinator is now Codex with gpt-5, as POST /api/team does (MET-305).
+  onGrillStart = (task) => {
+    if (!task.id.startsWith("grill-")) return;
+    const coordinator = config.agents.coordinator;
+    assert.ok(coordinator);
+    t.loop.refreshAgents({
+      ...config.agents,
+      coordinator: { ...coordinator, harness: "codex", model: "gpt-5" },
+    });
+  };
+
+  const report = await t.loop.tick();
+
+  // The grill in flight kept Claude Code; the plan, the next coordinator run, went to
+  // Codex with the saved model.
+  const coordinatorTasks = (a: ReturnType<typeof fakeAdapter>) =>
+    a.tasks.filter((task) => /^(grill|plan)-/.test(task.id));
+  assert.deepEqual(
+    coordinatorTasks(claude).map((task) => task.id),
+    ["grill-MET-100-1"],
+  );
+  assert.deepEqual(
+    coordinatorTasks(codex).map((task) => [task.id, task.model]),
+    [["plan-MET-100", "gpt-5"]],
+  );
+  assert.deepEqual(report.split, [parent.key]);
+  assert.equal(parent.state, "In Progress");
 });
 
 test("a timeout moves the next try to the next harness; it counts an attempt only once no other harness is left (D-048, D-068)", async () => {

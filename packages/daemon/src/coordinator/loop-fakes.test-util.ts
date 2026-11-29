@@ -290,6 +290,9 @@ export function fakeAdapter(
     triageReply?: string | ((prompt: string) => string);
     /** Makes the triage run itself fail, for example a timeout (D-068). */
     triageFail?: { status: RunResult["status"]; error: string };
+    /** Runs at each start, before the run's reply is wired: a test hooks a mid-run
+     *  change here, such as the refreshAgents a team save runs (QA case C1). */
+    onStart?: (task: Task) => void;
   } = {},
 ) {
   const tasks: Task[] = [];
@@ -298,6 +301,7 @@ export function fakeAdapter(
     id: options.id ?? "claude-code",
     ...(options.canResume === true ? { canResume: true } : {}),
     start(task, cwd) {
+      options.onStart?.(task);
       tasks.push(task);
       const result = (
         status: RunResult["status"],

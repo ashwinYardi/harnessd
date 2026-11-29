@@ -2804,9 +2804,28 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           return;
         }
       }
+      // The plan re-resolves the coordinator at its start (QA case C1): the grill in
+      // flight kept the harness and model it started with, and a team save or a switch
+      // during the grill must reach the next coordinator run.
+      const planName = agentForRole(config, "coordinator");
+      if (planName === undefined) {
+        log("no agent has role coordinator");
+        return;
+      }
+      const planChoice = chooseForRun(s, issue.id, resolveAgentConfig(config, planName));
+      const planAgent = planChoice.agent;
+      const planHarness = planAgent && adapters[planAgent.harness];
+      if (planAgent === undefined || planHarness === undefined) {
+        logNoHarness(issue.key, issue.id, planChoice.skipped);
+        return;
+      }
+      const planAdapter = tracked(planHarness);
+      if (planAgent.harness !== agent.harness) {
+        log(`${issue.key}: plan runs on ${harnessName(planAgent.harness)}`);
+      }
       plan = await planIssue(issue, {
-        adapter,
-        agent,
+        adapter: planAdapter,
+        agent: planAgent,
         context,
         cwd: repoDir,
         calls: grill.calls,
@@ -2818,7 +2837,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           state,
           issue.id,
           issue.key,
-          agent.name,
+          planAgent.name,
           plan.tokens ?? emptyTokenUsage(),
           plan.turns,
           plan.usageUnknown === true,
