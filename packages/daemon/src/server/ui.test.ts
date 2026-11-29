@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -244,6 +245,28 @@ async function readEvents(
   return events;
 }
 
+/** Opens an SSE response, reads the first chunk, then pauses the socket. */
+function pausedClient(url: string): Promise<{ first: Promise<void>; closed: Promise<void> }> {
+  return new Promise((resolve, reject) => {
+    const req = request(url);
+    let signalFirst!: () => void;
+    const first = new Promise<void>((done) => {
+      signalFirst = done;
+    });
+    req.on("error", reject);
+    req.on("response", (res) => {
+      res.once("data", () => {
+        res.pause();
+        signalFirst();
+      });
+      res.on("error", () => {});
+      res.on("close", signalFirst);
+      resolve({ first, closed: new Promise((done) => res.on("close", () => done())) });
+    });
+    req.end();
+  });
+}
+
 test("GET /api/events streams the state, then pause, agent and log changes", async () => {
   let snapshot = idle;
   const { daemon, logs, ui } = await api(() => snapshot);
@@ -422,6 +445,46 @@ test("a log line pushed while the first state is read still reaches the stream",
       ["agents", "board", "log"],
       "the state first, then the early line",
     );
+  } finally {
+    ui.close();
+    await daemon.close();
+  }
+});
+
+test("a stream whose initial backlog overflows is not registered with a poll", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const logs = createLogBuffer();
+  let boardReads = 0;
+  let releaseBoard!: (snapshot: BoardSnapshot) => void;
+  const firstBoard = new Promise<BoardSnapshot>((resolve) => {
+    releaseBoard = resolve;
+  });
+  const ui = createUiApi({
+    board: {
+      read: () => {
+        boardReads += 1;
+        return boardReads === 1 ? firstBoard : Promise.resolve({ fetchedAt: null, issues: [] });
+      },
+    },
+    agents: (): AgentsSnapshot => agentsView(mergeLayers([]), idle),
+    logs,
+    pause: fakePause(),
+    pollMs: 10,
+    boardPollMs: 10,
+  });
+  const daemon = await startDaemon({ routes: ui.routes });
+  try {
+    const client = await pausedClient(`${daemon.url}/api/events`);
+    await client.first;
+    for (let i = 0; i < 300; i++) logs.push(`backlog ${i}`);
+    releaseBoard({
+      fetchedAt: "2026-11-20T10:00:00.000Z",
+      issues: [issue("MET-41", "In Progress", { title: "x".repeat(4_000_000) })],
+    });
+    await client.closed;
+    assert.equal(boardReads, 1, "the initial read only");
+    t.mock.timers.tick(100);
+    assert.equal(boardReads, 1, "the dropped stream started no poll");
   } finally {
     ui.close();
     await daemon.close();
