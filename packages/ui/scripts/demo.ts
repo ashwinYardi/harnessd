@@ -5,8 +5,10 @@
 // --setup makes the harness checks fail, as on a fresh machine.
 // --self-update <pending|done|failed|blocked> adds the last self-update to GET /api/loop (MET-67).
 // --limited holds Claude Code until an hour from now and Codex on a backoff (MET-70).
-// --static serves no live event stream, so a page scanner such as `impeccable detect <url>`
-// sees the network go idle. The page loads its data once and shows the stream as down.
+// --static serves no live event stream. The page's client retries with backoff, with waits
+// that grow from 1 s to a jittered 30 s at most, and a page scanner such as
+// `impeccable detect <url>` sees a page that loads its data once and shows the stream as
+// reconnecting.
 
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -474,7 +476,8 @@ const daemon = await startDaemon({
   port,
   pause,
   routes: [
-    // A 503 ends an EventSource for good: it does not reconnect, so the network goes idle.
+    // A 503 ends the stream: the page's client backs off and retries it, so a scanner sees
+    // an idle network between the attempts.
     ...ui.routes.map((route) =>
       staticMode && route.path === "/api/events"
         ? {

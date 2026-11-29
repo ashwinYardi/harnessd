@@ -21,6 +21,7 @@ import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import { toast } from "../../components/ui/toast.tsx";
 import { cn } from "../../lib/cn.ts";
+import { sharedEvents } from "../../lib/events.ts";
 import { jobKey, providerList, providerRow } from "../../lib/opencode.ts";
 import { hrefFor } from "../../lib/route.ts";
 import { harnessService } from "../../lib/services.ts";
@@ -35,6 +36,7 @@ import {
   readOpencodeProviders,
   runHarnessAction,
   setHarnessPath,
+  setupJob,
   signinOpencodeProvider,
 } from "../../setupApi.ts";
 import { ErrorState } from "../common.tsx";
@@ -632,8 +634,9 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
     void load().then(() => changed.current());
   }, [load]);
 
-  // One stream for the page. A job ends once, when it leaves "running": then the card and the
-  // checks load again, and the loop state after them (MET-41). Replayed jobs are not announced.
+  // One stream for the page, the same one client every view shares (D-024, MET-293). A job
+  // ends once, when it leaves "running": then the card and the checks load again, and the
+  // loop state after them (MET-41). Jobs replayed on connect are not announced.
   const stream = useRef<ReturnType<typeof jobStream>>(undefined);
   useEffect(() => {
     void load();
@@ -652,11 +655,10 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
       recheck,
     });
     stream.current = onJob;
-    const events = new EventSource("/api/setup/events");
-    events.addEventListener("job", (e) => {
-      onJob(JSON.parse((e as MessageEvent<string>).data) as Job);
+    return sharedEvents().subscribe("job", (event) => {
+      const job = setupJob(event);
+      if (job !== undefined) onJob(job);
     });
-    return () => events.close();
   }, [load, recheck]);
 
   async function act(card: HarnessCard, action: HarnessAction) {

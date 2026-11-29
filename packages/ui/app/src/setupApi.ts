@@ -1,11 +1,14 @@
 // The Settings routes (docs/API.md, "Settings routes", MET-28).
 
+import type { JobView } from "@harnessd/shared";
 import { post, request } from "./api.ts";
 import type { Check } from "./lib/checks.ts";
 import type { LoopState } from "./lib/route.ts";
 import type { SecretId, SecretState } from "./lib/secrets.ts";
 
-export type HarnessId = "claude-code" | "codex" | "opencode";
+const SETUP_HARNESSES = ["claude-code", "codex", "opencode"] as const;
+
+export type HarnessId = (typeof SETUP_HARNESSES)[number];
 export type HarnessAction = "install" | "update" | "signin";
 
 export interface Job {
@@ -26,6 +29,13 @@ export interface Job {
   /** The one command to run in a terminal: the OpenCode installer, or a key sign-in. */
   manual?: string;
 }
+
+/**
+ * A `job` event's view narrowed to the setup harnesses (MET-293). The setup routes run only
+ * these three (docs/API.md), so a job of any other harness has no card and is dropped.
+ */
+export const setupJob = (view: JobView): Job | undefined =>
+  (SETUP_HARNESSES as readonly string[]).includes(view.harness) ? (view as Job) : undefined;
 
 export interface HarnessCard {
   id: HarnessId;

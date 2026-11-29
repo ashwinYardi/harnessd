@@ -8,6 +8,7 @@ import type {
   ServerEventType,
 } from "@harnessd/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { type EventsStatus, sharedEvents } from "./lib/events.ts";
 import { appendLines } from "./lib/log.ts";
 import type { PauseState } from "./lib/pause.ts";
 import type { LoopState } from "./lib/route.ts";
@@ -19,8 +20,8 @@ export type Load<T> =
   | { status: "error"; error: string }
   | { status: "ready"; data: T };
 
-/** "live" once the event stream is open; "reconnecting" while the browser retries it. */
-export type Connection = "connecting" | "live" | "reconnecting";
+/** The stream's transport state, from lib/events.ts. */
+export type { Connection } from "./lib/events.ts";
 
 /** An API error, with the field errors a form shows inline. */
 export class ApiError extends Error {
@@ -69,42 +70,47 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /**
  * `onLoop` gets each partial live change to the loop state, such as the `limits` an `agents`
  * event carries (MET-70). `onLoopSnapshot` gets each full `loop` event, which replaces the
- * state so an omitted selfUpdate clears (MET-291).
+ * state so an omitted selfUpdate clears (MET-291). `onLoopRefresh` reads the loop state once,
+ * for the snapshot-required refill (MET-293).
  */
 export function useHarnessd(
   onLoop?: (next: Partial<LoopState>) => void,
   onLoopSnapshot?: (next: LoopState) => void,
+  onLoopRefresh?: () => Promise<void> | void,
 ) {
   // Refs, so new callbacks do not reopen the event stream.
   const loopRef = useRef(onLoop);
   const snapshotRef = useRef(onLoopSnapshot);
+  const loopRefreshRef = useRef(onLoopRefresh);
   useEffect(() => {
     loopRef.current = onLoop;
     snapshotRef.current = onLoopSnapshot;
+    loopRefreshRef.current = onLoopRefresh;
   });
   const [board, setBoard] = useState<Load<BoardSnapshot>>({ status: "loading" });
   const [agents, setAgents] = useState<Load<AgentsSnapshot>>({ status: "loading" });
   const [logs, setLogs] = useState<Load<LogLine[]>>({ status: "loading" });
   const [pause, setPause] = useState<Load<PauseState>>({ status: "loading" });
-  const [connection, setConnection] = useState<Connection>("connecting");
+  const [status, setStatus] = useState<EventsStatus>({ connection: "connecting", fresh: true });
 
-  const loadBoard = useCallback(() => {
+  // Each read returns its promise, so the stream's refetch can wait for it (MET-293).
+  const loadBoard = useCallback((): Promise<void> => {
     setBoard((b) => (b.status === "ready" ? b : { status: "loading" }));
-    request<BoardSnapshot>("/api/board").then(
+    return request<BoardSnapshot>("/api/board").then(
       (data) => setBoard({ status: "ready", data }),
       (e) => setBoard({ status: "error", error: message(e) }),
     );
   }, []);
-  const loadAgents = useCallback(() => {
+  const loadAgents = useCallback((): Promise<void> => {
     setAgents((a) => (a.status === "ready" ? a : { status: "loading" }));
-    request<AgentsSnapshot>("/api/agents").then(
+    return request<AgentsSnapshot>("/api/agents").then(
       (data) => setAgents({ status: "ready", data }),
       (e) => setAgents({ status: "error", error: message(e) }),
     );
   }, []);
-  const loadLogs = useCallback(() => {
+  const loadLogs = useCallback((): Promise<void> => {
     setLogs((l) => (l.status === "ready" ? l : { status: "loading" }));
-    request<LogSnapshot>("/api/logs").then(
+    return request<LogSnapshot>("/api/logs").then(
       (data) =>
         setLogs((l) => ({
           status: "ready",
@@ -113,54 +119,69 @@ export function useHarnessd(
       (e) => setLogs((l) => (l.status === "ready" ? l : { status: "error", error: message(e) })),
     );
   }, []);
-  const loadPause = useCallback(() => {
-    request<PauseState>("/api/pause").then(
+  const loadPause = useCallback((): Promise<void> => {
+    return request<PauseState>("/api/pause").then(
       (data) => setPause({ status: "ready", data }),
       (e) => setPause((p) => (p.status === "ready" ? p : { status: "error", error: message(e) })),
     );
   }, []);
+
+  // The reads the stream's owner asks for: on a reconnect, the log, which the replay may
+  // not fill (repeats are dropped by seq); on a snapshot-required, every view at once, plus
+  // the loop state, which no snapshot event carries in full.
+  const refetch = useCallback(
+    (reason: "reconnect" | "snapshot-required"): Promise<unknown> => {
+      if (reason === "reconnect") return loadLogs();
+      return Promise.all([
+        loadBoard(),
+        loadAgents(),
+        loadLogs(),
+        loadPause(),
+        loopRefreshRef.current?.() ?? Promise.resolve(),
+      ]);
+    },
+    [loadBoard, loadAgents, loadLogs, loadPause],
+  );
 
   useEffect(() => {
     loadBoard();
     loadAgents();
     loadLogs();
     loadPause();
-    const events = new EventSource("/api/events");
+    const events = sharedEvents({ refetch });
     const on = <T extends ServerEventType>(
       name: T,
       apply: (data: ServerEventPayloads[T]) => void,
-    ) => events.addEventListener(name, (e) => apply(JSON.parse((e as MessageEvent<string>).data)));
-    on("pause", (data) => setPause({ status: "ready", data }));
-    on("agents", ({ limits, ...data }) => {
-      setAgents({ status: "ready", data });
-      if (limits) loopRef.current?.({ limits });
-    });
-    on("loop", (data) => snapshotRef.current?.(data));
-    on("board", (data) => setBoard({ status: "ready", data }));
-    on("log", (line) =>
-      setLogs((l) => ({
-        status: "ready",
-        data: appendLines(l.status === "ready" ? l.data : [], [line]),
-      })),
-    );
-    events.onopen = () => {
-      setConnection("live");
-      // Lines sent before the stream opened, or while it was down, are fetched again.
-      // Repeats are dropped by seq.
-      loadLogs();
+    ) => events.subscribe(name, apply);
+    const off = [
+      on("pause", (data) => setPause({ status: "ready", data })),
+      on("agents", ({ limits, ...data }) => {
+        setAgents({ status: "ready", data });
+        if (limits) loopRef.current?.({ limits });
+      }),
+      on("loop", (data) => snapshotRef.current?.(data)),
+      on("board", (data) => setBoard({ status: "ready", data })),
+      on("log", (line) =>
+        setLogs((l) => ({
+          status: "ready",
+          data: appendLines(l.status === "ready" ? l.data : [], [line]),
+        })),
+      ),
+    ];
+    const offStatus = events.onStatus(setStatus);
+    return () => {
+      for (const unsubscribe of off) unsubscribe();
+      offStatus();
     };
-    events.onerror = () => {
-      setConnection("reconnecting");
-    };
-    return () => events.close();
-  }, [loadBoard, loadAgents, loadLogs, loadPause]);
+  }, [loadBoard, loadAgents, loadLogs, loadPause, refetch]);
 
   return {
     board,
     agents,
     logs,
     pause,
-    connection,
+    connection: status.connection,
+    fresh: status.fresh,
     setPause,
     retry: { board: loadBoard, agents: loadAgents, logs: loadLogs },
   };

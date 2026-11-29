@@ -3,22 +3,27 @@
 // A harness held by its usage limit shows as quiet text next to the loop state (MET-70).
 
 import { PlayIcon } from "lucide-react";
-import type { Connection } from "../api.ts";
+import { useEffect, useState } from "react";
 import { ServiceLogo } from "../components/service-logo.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Spinner } from "../components/ui/spinner.tsx";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip.tsx";
 import { cn } from "../lib/cn.ts";
+import type { Connection } from "../lib/events.ts";
 import { clockTime, sinceText } from "../lib/format.ts";
 import { type HarnessLimit, limitParts, limitText } from "../lib/limits.ts";
 import type { PauseView } from "../lib/pause.ts";
 import { harnessService } from "../lib/services.ts";
 import { PauseButton } from "./PauseButton.tsx";
 
-const CONNECTION: Record<Connection, { text: string; dot: string; hint: string }> = {
+/** The indicator adds the data state to the transport: live but not fresh is "Syncing". */
+type IndicatorState = Connection | "syncing";
+
+const CONNECTION: Record<IndicatorState, { text: string; dot: string; hint: string }> = {
   connecting: { text: "Connecting", dot: "bg-warning", hint: "Opening the event stream." },
   live: { text: "Live", dot: "bg-success", hint: "Changes arrive as they happen." },
+  syncing: { text: "Syncing", dot: "bg-warning", hint: "Catching up after a drop." },
   reconnecting: {
     text: "Reconnecting",
     dot: "bg-warning",
@@ -26,12 +31,17 @@ const CONNECTION: Record<Connection, { text: string; dot: string; hint: string }
   },
 };
 
+/** A refill shorter than this is noise, not information: the word stays "Live". */
+const SYNC_GATE_MS = 400;
+
 interface AppHeaderProps {
   title: string;
   pause: PauseView;
   pauseUnknown: string | undefined;
   onTogglePause: () => void;
   connection: Connection;
+  /** False from a drop or a snapshot-required until the replay or refetch completes (MET-293). */
+  fresh: boolean;
   lastPollAt: string | null | undefined;
   /** Harness holds in force; one entry each. */
   limits: readonly HarnessLimit[];
@@ -51,6 +61,7 @@ export function AppHeader({
   pauseUnknown,
   onTogglePause,
   connection,
+  fresh,
   lastPollAt,
   limits,
   needsYou,
@@ -60,7 +71,22 @@ export function AppHeader({
   setup,
 }: AppHeaderProps) {
   const paused = pause.shown.paused;
-  const c = CONNECTION[connection];
+  // The transport word covers a drop and the first open; only a live stream that is still
+  // refilling shows the data state, and only once the refill outlasts the gate, so a fast
+  // replay never flashes the word (MET-293).
+  const syncing = connection === "live" && !fresh;
+  const [heldSyncing, setHeldSyncing] = useState(false);
+  useEffect(() => {
+    if (!syncing) {
+      setHeldSyncing(false);
+      return;
+    }
+    const t = setTimeout(() => setHeldSyncing(true), SYNC_GATE_MS);
+    return () => clearTimeout(t);
+  }, [syncing]);
+  const state: IndicatorState =
+    connection === "live" ? (heldSyncing ? "syncing" : "live") : connection;
+  const c = CONNECTION[state];
   const since = pause.confirmed.paused ? pause.confirmed.since : undefined;
   return (
     <header
@@ -83,13 +109,24 @@ export function AppHeader({
             aria-label={`Connection: ${c.text}. ${c.hint}`}
           >
             <span aria-hidden="true" className={cn("size-1.5 rounded-full", c.dot)} />
-            {/* While a hold shows, the dot and its tooltip carry the state below lg. */}
-            <span className={cn("hidden", limits.length > 0 ? "lg:inline" : "sm:inline")}>
+            {/* The word stays quiet while nothing is wrong: "Live" hides below sm, or below
+                lg when a hold shows. A state that needs the user always names itself. */}
+            <span
+              className={cn(
+                "hidden",
+                state === "live" ? (limits.length > 0 ? "lg:inline" : "sm:inline") : "inline",
+              )}
+            >
               {c.text}
             </span>
           </TooltipTrigger>
           <TooltipContent side="bottom">{c.hint}</TooltipContent>
         </Tooltip>
+        {/* The state word announces itself politely: the button's label covers focus, not
+            change, so a screen reader hears Live, Syncing and Reconnecting as they flip. */}
+        <span className="sr-only" role="status">
+          {c.text}
+        </span>
         <p className="min-w-0 truncate" role="status" aria-live="polite">
           {paused && (
             <span className="font-medium text-warning-foreground">
