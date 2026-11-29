@@ -1097,6 +1097,48 @@ test("a part an interrupted split created but did not reuse never runs (MET-289,
   assert.equal(orphan.state, "Ready", "the orphan keeps its place");
 });
 
+test("a parent read error lets the part run, reads once per tick and logs once (MET-289)", async () => {
+  class FailingParent extends FakeLinear {
+    failId = "";
+    reads = 0;
+    override async getIssue(keyOrId: string) {
+      if (keyOrId === this.failId) {
+        this.reads++;
+        throw new Error("network down");
+      }
+      return super.getIssue(keyOrId);
+    }
+  }
+  const linear = new FailingParent();
+  const parent = linear.add({ title: "P", state: "In Progress" });
+  const a = linear.add({
+    title: "API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const b = linear.add({
+    title: "More API",
+    parentId: parent.id,
+    description: `${partMarker("backend-2")}\n**Size**: S`,
+  });
+  linear.failId = parent.id;
+  const t = setup({ linear });
+
+  const report = await t.loop.tick();
+  assert.deepEqual(report.dispatched, [a.key, b.key], "a read error fails open for dispatch");
+  // Each run start reads the parent for its token budget; the split check adds one read for
+  // both parts, not one per part.
+  assert.equal(linear.reads, 1 + report.dispatched.length, "one check read per tick");
+  for (const run of t.adapter.pending) run.finish("error");
+  await t.loop.idle();
+  await t.loop.tick();
+  assert.deepEqual(
+    t.logs.filter((line) => line.startsWith("could not read the parent ")),
+    [`could not read the parent ${parent.key}: network down`],
+    "the split check's read error logs once",
+  );
+});
+
 test("a pause never moves a Canceled part back to Ready (MET-289, MET-275)", async () => {
   const t = setup();
   const part = onePart(t.linear);
@@ -1117,6 +1159,46 @@ test("a pause never moves a Canceled part back to Ready (MET-289, MET-275)", asy
   const resumed = await t.loop.tick();
   assert.ok(!resumed.dispatched.includes(part.key), "the Canceled part does not run again");
   assert.equal(part.state, "Canceled");
+});
+
+test("a paused QA checkout of a Canceled issue is removed with force (MET-289)", async () => {
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress" });
+  const qa = linear.add({
+    title: "QA: P",
+    state: "Canceled",
+    parentId: parent.id,
+    description: partMarker("qa"),
+  });
+  const state = emptyLoopState();
+  state.inFlight.push({
+    issueId: qa.id,
+    issueKey: qa.key,
+    role: "qa",
+    agent: "qa",
+    worktree: "/wt/met-qa",
+    branch: "met-qa",
+    startedAt: "2026-11-29T00:00:00.000Z",
+    pid: 1,
+    pausedAt: "2026-11-29T00:00:01.000Z",
+  });
+  const removed: Array<{ path: string; force: boolean }> = [];
+  const base = fakeWorktrees();
+  const worktrees = {
+    ...base.worktrees,
+    async remove(path: string, options?: { force?: boolean }) {
+      removed.push({ path, force: options?.force === true });
+      return { removed: true };
+    },
+  };
+  const store = memoryStore(state);
+  const t = setup({ linear, store, worktrees });
+
+  await t.loop.tick();
+
+  assert.equal(qa.state, "Canceled");
+  assert.deepEqual(removed, [{ path: "/wt/met-qa", force: true }]);
+  assert.deepEqual(store.state.inFlight, []);
 });
 
 test("a paused startup re-queue never moves a Canceled part back to Ready (MET-289)", async () => {

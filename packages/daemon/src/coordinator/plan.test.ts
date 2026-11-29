@@ -1062,9 +1062,12 @@ test("the plan retry carries the repo's runner hint (MET-270)", async () => {
 test("checkPlan rejects a brief that points to a comment or another issue instead of copying it (MET-289)", () => {
   const pointers = [
     "see the comment above",
+    "Use the names in the comment below.",
     "Apply the fix per the comment on MET-123.",
     "Build the table as described in MET-123.",
     "Follow the owner's comment for the field names.",
+    "Take the list from the Linear comment.",
+    "Read the comment thread for the cases.",
     "See MET-123 for the list.",
   ];
   for (const pointer of pointers) {
@@ -1079,25 +1082,36 @@ test("checkPlan rejects a brief that points to a comment or another issue instea
       assert.match(errors[0]?.text ?? "", /copy the text into the brief/);
     }
   }
-  // A Done-when item the part covers is checked too.
-  const parsed = parsePlanReply(reply([brief()]));
-  assert.equal(parsed.ok, true);
-  if (parsed.ok) {
-    const parent = issue({ doneWhen: [{ text: "As described in MET-12", checked: false }] });
-    const errors = checkPlan(parsed.parts, parent).filter((e) => e.rule === "brief_pointer");
-    assert.equal(errors.length, 1, text(errors));
-    assert.match(errors[0]?.text ?? "", /parts\[0\]\.doneWhen\[0\]/);
-  }
   assert.match(PLAN_RULE_FIXES.brief_pointer, /copy the required text/);
 });
 
-test("checkPlan keeps a brief that names an issue or a comment without pointing to it (MET-289)", () => {
+test("checkPlan never checks the parent's Done-when text, which a human wrote (MET-289)", () => {
+  const parsed = parsePlanReply(reply([brief()]));
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  const parent = issue({ doneWhen: [{ text: "Admission stays per MET-200", checked: false }] });
+  assert.deepEqual(checkPlan(parsed.parts, parent), []);
+});
+
+test("checkPlan keeps a brief that names an issue, a decision or a code comment (MET-289)", () => {
   for (const goal of [
     "Add a comment above the helper that explains the cap.",
+    "Update the comment above the helper.",
     "Port the MET-123 parser to the daemon.",
     "Strip the marker from the comment body.",
+    "Keep the area split per D-049.",
+    "Write the times as described in D-049.",
+    "Format the time per ISO-8601.",
+    "Hash the body per SHA-256.",
+    "Read the file as UTF-8.",
+    "See ISO-8601 for the format.",
+    "Follow the doc comments in loop.ts.",
+    "Follow the JSDoc comment style.",
+    "Keep the inline comments short.",
+    "Read the TODO comments in plan.ts.",
+    "See OTHER-12 for the upstream bug.",
   ]) {
-    const parsed = parsePlanReply(reply([brief({ goal })]));
+    const parsed = parsePlanReply(reply([brief({ goal, steps: [goal] })]));
     assert.equal(parsed.ok, true, goal);
     if (parsed.ok) assert.deepEqual(checkPlan(parsed.parts, issue()), [], goal);
   }

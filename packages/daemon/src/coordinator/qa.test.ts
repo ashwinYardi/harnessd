@@ -268,6 +268,7 @@ function harness(options: Options = {}) {
     }),
     mergePr: () => Promise.reject(new Error("QA never merges")),
     addLabel: () => Promise.reject(new Error("QA never labels")),
+    commentPr: () => Promise.reject(new Error("QA never comments")),
   };
   const { adapter, tasks, cwds } = fakeAdapter(options.replies ?? []);
   const runCommand: CommandRunner = async (command, cwd): Promise<CommandResult> => {

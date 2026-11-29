@@ -1643,8 +1643,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       return false;
     }
     if (state === "done" || isCanceledState(state)) {
-      // The guard still keeps a worktree with unshipped work.
-      if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
+      // The guard still keeps a part worktree with unshipped work. A QA or review checkout is
+      // never kept, as in the crash re-queue.
+      if (entry.worktree !== "") {
+        await removeWithGuard(s, entry, entry.worktree, {
+          force: entry.role === "qa" || entry.role === "reviewer",
+        });
+      }
       s.inFlight = s.inFlight.filter((e) => e !== entry);
       await save();
       log(`${entry.issueKey}: ${state}, not re-queued`);
@@ -2271,18 +2276,29 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (pausedNow) void pauseRuns();
   }
 
+  /** Parents whose read failed and was logged, so a lasting error logs one line. */
+  const parentReadFailed = new Set<string>();
+
   /**
-   * True when the parent is Ready, read once per dispatch pass. A read error counts as Ready,
-   * so a part of an unknown parent waits for the next tick.
+   * True when the parent is Ready, read once per tick (`seen` lives for one tick). A read error
+   * fails open: the part runs as before, and the error logs once until a read succeeds.
    */
-  async function parentIsReady(parentId: string, seen: Map<string, boolean>): Promise<boolean> {
+  async function parentIsReady(
+    parentId: string,
+    parentKey: string | undefined,
+    seen: Map<string, boolean>,
+  ): Promise<boolean> {
     const known = seen.get(parentId);
     if (known !== undefined) return known;
-    let ready = true;
+    let ready = false;
     try {
       ready = (await linear.getIssue(parentId)).state.toLowerCase() === "ready";
+      parentReadFailed.delete(parentId);
     } catch (error) {
-      log(`could not read the parent ${parentId}: ${message(error)}`);
+      if (!parentReadFailed.has(parentId)) {
+        parentReadFailed.add(parentId);
+        log(`could not read the parent ${parentKey ?? parentId}: ${message(error)}`);
+      }
     }
     seen.set(parentId, ready);
     return ready;
@@ -2293,13 +2309,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     s: LoopState,
     report: TickReport,
     waiting: Set<string>,
+    parentStates: Map<string, boolean>,
   ): Promise<void> {
     const max = config.limits.max_concurrent;
     if (pausedNow) return;
     const candidates = await linear.listReadyContaining(team, PART_MARKER_PREFIX);
     const { ids: admitted, parents: holders } = admittedParents(await inFlightParents(s));
     const needsInput = new Set(holders.filter((p) => p.needsInput).map((p) => p.id));
-    const parentStates = new Map<string, boolean>();
     for (const issue of candidates) {
       if (pausedNow) break;
       if (s.inFlight.some((e) => e.issueId === issue.id)) continue;
@@ -2335,7 +2351,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (
         parentRecord === undefined &&
         issue.parentId !== undefined &&
-        (await parentIsReady(issue.parentId, parentStates))
+        (await parentIsReady(issue.parentId, issue.parentKey, parentStates))
       ) {
         continue;
       }
@@ -3247,9 +3263,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const waiting = new Set<string>();
     // The review of an In Review part starts before QA sees the same head (MET-224).
     await reviewRound.dispatchReviews(s, report);
-    await dispatchEligible(s, report, waiting);
+    // One parent read per tick for the unfinished-split check (MET-289).
+    const parentStates = new Map<string, boolean>();
+    await dispatchEligible(s, report, waiting, parentStates);
     await splitReady(report, waiting);
-    await dispatchEligible(s, report, waiting);
+    await dispatchEligible(s, report, waiting, parentStates);
     clearWaits(waiting);
     await save();
     report.paused = pausedNow;

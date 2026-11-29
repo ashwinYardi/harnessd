@@ -467,6 +467,7 @@ export function fakeGitHub() {
     async addLabel(number, label) {
       labels.push({ number, label });
     },
+    async commentPr() {},
   };
   const open = (key: string, number: number, branch = key.toLowerCase()): PullRequest => {
     const pr: PullRequest = {

@@ -496,8 +496,8 @@ const RUBRIC = [
 ].join("\n\n");
 
 /**
- * The scope check for the reviewer (MET-289): files the diff edits outside the part's Files
- * list. The flag never fails the run; the reviewer judges each edit.
+ * The scope check for the reviewer (MET-289): files the whole PR diff edits outside the part's
+ * Files list, also on a re-review. The flag never fails the run; the reviewer judges each edit.
  */
 function scopeSection(part: LinkedIssue, diff: string | undefined): string[] {
   if (diff === undefined) return [];
@@ -529,7 +529,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     `## Parent issue ${parent.key}: ${parent.title}\n${parent.url}\n\n` +
       `${parent.description.trim() || "(none)"}`,
     `## Part brief\n${reviewBrief(part)}`,
-    ...scopeSection(part, delta ?? diff),
+    ...scopeSection(part, diff ?? delta),
     ...(earlierBlocking.length > 0
       ? [
           `## Earlier blocking findings (${earlierBlocking.length})\n` +
@@ -563,6 +563,8 @@ export interface ReReviewPromptInput {
   pr: PullRequest;
   /** The diff since the last review. */
   delta: string;
+  /** The whole PR diff, for the scope check (MET-289). The prompt shows only the delta. */
+  diff?: string;
   /** The blocking findings of the earlier review round, in `reviewFindingList` order. */
   savedFindings?: readonly ReviewFinding[];
   /** Alias for `savedFindings`, matching `ReviewPromptInput` (D-061). */
@@ -590,7 +592,7 @@ function reReviewBrief(part: LinkedIssue): string {
  * turn into a full new review.
  */
 export function buildReReviewPrompt(input: ReReviewPromptInput): string {
-  const { agent, part, pr, delta, memory } = input;
+  const { agent, part, pr, delta, diff, memory } = input;
   const savedFindings = (
     input.savedFindings ??
     input.earlierFindings ??
@@ -608,6 +610,7 @@ export function buildReReviewPrompt(input: ReReviewPromptInput): string {
         .map((line) => `- ${line}`)
         .join("\n")}`,
     `## Part brief\n${reReviewBrief(part)}`,
+    ...scopeSection(part, diff ?? delta),
     [
       "## How to re-review",
       "- This is a re-review after a send-back. Judge only the saved findings above and the delta since the last review.",
@@ -882,6 +885,7 @@ export async function runReview(
           part,
           pr,
           delta: delta as string,
+          diff,
           savedFindings: saved,
           ...(deps.memory === undefined ? {} : { memory: deps.memory }),
         })

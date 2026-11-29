@@ -98,20 +98,37 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
     "copy the required text into Goal, Done when and Steps; put a link only in Spec links",
 };
 
+/** Verbs that send the reader somewhere else for the text. */
+const POINTER_VERB =
+  "(?:[Ss]ee|[Pp]er|[Rr]ead|[Ff]ollow|[Aa]ccording to|(?:[Aa]s\\s+)?(?:described|noted|stated|written|specified|explained|outlined|listed|discussed)\\s+in)";
+
+function escapeRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
- * Phrases that send the builder to a comment or another issue for required text (MET-289).
- * A builder reads only its brief, so the text must be copied in. Naming an issue or a
- * comment as a subject ("port the MET-12 parser", "add a comment above") stays allowed.
+ * Phrases that send the builder to a tracker comment or another issue for required text
+ * (MET-289). A builder reads only its brief, so the text must be copied in. Only the
+ * parent's own team key counts as an issue, so D-049, ISO-8601 or UTF-8 is no pointer. A code
+ * comment ("doc comments in loop.ts", "update the comment above the helper") is no pointer.
  */
-const BRIEF_POINTERS: readonly RegExp[] = [
-  /\b(?:see|per|read|follow|according to|(?:as\s+)?(?:described|noted|stated|written|specified|explained|outlined|listed|discussed)\s+in)\s+(?:the\s+)?(?:[\w'-]+\s+){0,2}comments?\b/i,
-  // The verbs ignore case; the issue key does not, so "per step-2" is no pointer.
-  /\b(?:[Ss]ee|[Pp]er|[Rr]ead|[Ff]ollow|[Aa]ccording to|(?:[Aa]s\s+)?(?:described|noted|stated|written|specified|explained|outlined|listed|discussed)\s+in)\s+(?:the\s+)?(?:issue\s+|ticket\s+)?[A-Z][A-Z0-9]*-\d+\b/,
-];
+function briefPointers(teamKey: string): RegExp[] {
+  const key = `${escapeRegex(teamKey)}-\\d+\\b`;
+  return [
+    // "the comment above", "the owner's comment below", unless a code target follows.
+    /\bthe\s+(?:[\w-]+'s\s+)?comments?\s+(?:above|below)\b(?!\s+(?:the|a|an|this|that|each|every|its|their)\b)/i,
+    new RegExp(`\\b[Cc]omments?\\s+(?:on|in)\\s+(?:the\\s+)?(?:issue\\s+)?${key}`),
+    /\bLinear\s+comments?\b/i,
+    /\bcomment\s+threads?\b/i,
+    /\b(?:see|per|read|follow|according to)\s+the\s+(?:owner|coordinator|human|reviewer|grill|parent)'s\s+comments?\b/i,
+    // The verbs ignore case; the key does not.
+    new RegExp(`\\b${POINTER_VERB}\\s+(?:the\\s+)?(?:issue\\s+|ticket\\s+)?${key}`),
+  ];
+}
 
 /** The first phrase in the text that points away from the brief, if any (MET-289). */
-export function briefPointer(text: string): string | undefined {
-  for (const pattern of BRIEF_POINTERS) {
+export function briefPointer(text: string, teamKey: string): string | undefined {
+  for (const pattern of briefPointers(teamKey)) {
     const match = pattern.exec(text);
     if (match !== null) return match[0];
   }
@@ -525,6 +542,7 @@ export function checkPlan(
   };
   const total = parent.doneWhen.length;
   const covered = new Set<number>();
+  const teamKey = parent.key.replace(/-\d+$/, "");
   for (const [i, part] of parts.entries()) {
     const path = `parts[${i}]`;
     if (part.goal.trim() === "") {
@@ -594,16 +612,13 @@ export function checkPlan(
       }
     }
     // A builder reads only its brief: required text is copied in, not pointed to (MET-289).
+    // Only the text the coordinator writes is checked; the parent's Done when is the human's.
     const pointed: Array<[string, string]> = [
       [`${path}.goal`, part.goal],
       ...part.steps.map((step, j): [string, string] => [`${path}.steps[${j}]`, step]),
-      ...part.doneWhen.map((n, j): [string, string] => [
-        `${path}.doneWhen[${j}]`,
-        parent.doneWhen[n - 1]?.text ?? "",
-      ]),
     ];
     for (const [where, value] of pointed) {
-      const phrase = briefPointer(value);
+      const phrase = briefPointer(value, teamKey);
       if (phrase === undefined) continue;
       fail(
         "brief_pointer",

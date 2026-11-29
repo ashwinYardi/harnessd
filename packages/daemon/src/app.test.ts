@@ -30,6 +30,7 @@ function stubGitHub(): GitHub {
     prStatus: unused,
     mergePr: unused,
     addLabel: unused,
+    commentPr: unused,
   };
 }
 

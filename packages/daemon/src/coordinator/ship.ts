@@ -208,7 +208,7 @@ export function shipTitle(issueKey: string, title: string): string {
 }
 
 /**
- * The staged tree's edits against base that the Files list leaves out (MET-289). The index
+ * The staged tree's edits since the branch point that the Files list leaves out (MET-289). The index
  * holds the agent's commits and its staged work, so one diff covers both. A git error skips
  * the check: it only informs the reviewer.
  */
@@ -222,7 +222,11 @@ async function scopeFlag(
   try {
     const base = await defaultBranch(input.worktree, env).catch(() => "main");
     const ref = await baseRef(input.worktree, base, env);
-    const out = await git(input.worktree, ["diff", "--cached", "--name-only", "-z", ref], env, {
+    // From the branch point, so commits main gained since then are not the run's edits.
+    const fork = (
+      await git(input.worktree, ["merge-base", "HEAD", ref], env, { timeoutMs })
+    ).trim();
+    const out = await git(input.worktree, ["diff", "--cached", "--name-only", "-z", fork], env, {
       timeoutMs,
     });
     changed = out.split("\0").filter((file) => file !== "");
@@ -295,9 +299,18 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
   }
 
   const scoped = flag === undefined ? {} : { outOfScope: flag };
+  /**
+   * An open PR keeps its body, so a send-back posts the scope note as a PR comment. A failed
+   * comment never fails the ship: the commit body and the review prompt still carry the flag.
+   */
+  const commentScope = async (number: number): Promise<void> => {
+    if (flag === undefined || flag.unexplained.length === 0) return;
+    await input.github.commentPr(number, scopeNote(flag.unexplained)).catch(() => undefined);
+  };
   try {
     const open = await input.github.findPrByHead(input.branch);
     if (open !== undefined) {
+      await commentScope(open.number);
       return { ok: true, committed, prUrl: open.url, created: false, ...scoped };
     }
     const issuePr = await input.github.findPrForIssue(input.issueKey);
@@ -310,6 +323,7 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
             error: `pr failed: the open PR for ${input.issueKey} is from a fork`,
           };
         }
+        await commentScope(issuePr.number);
         return { ok: true, committed, prUrl: issuePr.url, created: false, ...scoped };
       }
       return {
