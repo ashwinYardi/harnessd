@@ -279,6 +279,8 @@ export function fakeAdapter(
     reviewDecision?: string;
     /** The coordinator's reply to a QA triage (D-068); the default makes every case code. */
     triageReply?: string | ((prompt: string) => string);
+    /** Makes the triage run itself fail, for example a timeout (D-068). */
+    triageFail?: { status: RunResult["status"]; error: string };
   } = {},
 ) {
   const tasks: Task[] = [];
@@ -343,6 +345,10 @@ export function fakeAdapter(
             undefined,
             options.planReason,
           ),
+        );
+      } else if (task.id.startsWith("triage-") && options.triageFail !== undefined) {
+        promise = Promise.resolve(
+          result(options.triageFail.status, undefined, options.triageFail.error),
         );
       } else if (task.id.startsWith("triage-")) {
         const reply = options.triageReply;

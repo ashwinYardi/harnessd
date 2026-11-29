@@ -1103,3 +1103,23 @@ test("the triage record and the harness streak load, and malformed entries drop 
   assert.equal(state.pendingQa?.q?.reviews[0]?.fixCases?.[0]?.id, "C1");
   assert.equal(parseLoopState(JSON.stringify(emptyLoopState())).triage, undefined);
 });
+
+test("the setup record and a pause with signatures and no end load (D-068)", () => {
+  const state = parseLoopState(
+    JSON.stringify({
+      ...emptyLoopState(),
+      triage: {
+        setup: { p1: { head: "sha7", items: ["Tests"] }, bad: { head: "", items: [] } },
+        intakePause: {
+          reason: "HTTP 401",
+          at: "2026-11-29T10:00:00Z",
+          signatures: ["linear:401", 3],
+        },
+      },
+    }),
+  );
+  assert.deepEqual(state.triage, {
+    setup: { p1: { head: "sha7", items: ["Tests"] } },
+    intakePause: { reason: "HTTP 401", at: "2026-11-29T10:00:00Z", signatures: ["linear:401"] },
+  });
+});

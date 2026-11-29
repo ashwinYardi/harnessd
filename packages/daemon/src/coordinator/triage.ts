@@ -1,7 +1,7 @@
 // Triage: the coordinator classifies each failure and acts (fast loop F3, MET-287, D-068).
 // A QA verdict that requests changes goes to one read-only coordinator run, as a blocking
 // review does (D-062). The run sees the failing cases, the PR's CI at that head and the same
-// commands on the base branch, and gives each case a class. The rules below then pick one
+// commands rerun on a fresh checkout of that head, and gives each case a class. The rules below then pick one
 // action per part. A failed run (stall, timeout, harness error) is triaged from its result.
 //
 // Only the reviewer and QA pass a PR. Triage never records an approval and never turns a
@@ -66,24 +66,27 @@ function isTriageClass(value: unknown): value is TriageClass {
 
 // --- the facts the coordinator sees -------------------------------------------
 
-/** One command of a case, run again on the base branch. */
-export interface BaseCheck {
+/** One command of a case, run again on a fresh checkout of the PR head. */
+export interface CaseCheck {
   command: string;
   passed: boolean;
   /** `exit 0`, `exit 1`, `timed out` or `could not run (…)`. */
   detail: string;
 }
 
-/** What triage knows besides the cases: CI at the PR head and the base-branch runs. */
+/** What triage knows besides the cases: CI at the judged head and the fresh reruns there. */
 export interface TriageFacts {
-  /** CI at the PR head: `pass` only when every check passed (D-013). */
+  /** CI at the head QA judged: `pass` only when every check passed (D-013). */
   ci: { state: "pass" | "fail" | "pending" | "unknown"; lines: string };
-  /** The case's commands on the base branch, by case id. A case with no command has none. */
-  base: Record<string, BaseCheck[]>;
+  /**
+   * The case's commands rerun on a fresh checkout of the same head, by case id. They run only
+   * when CI passed at that head; a case with no command has none.
+   */
+  rerun: Record<string, CaseCheck[]>;
 }
 
 /**
- * The commands a case names, which CI and the base branch can also run. The daemon's own
+ * The commands a case names, which a fresh checkout of the head can run again. The daemon's own
  * case (T1) is its command; an agent case gives each backticked command of its repro. A
  * functional step such as "open the page" has none.
  */
@@ -99,17 +102,32 @@ export function caseCommands(c: QaCase): string[] {
 
 /**
  * True when the case fails in QA but CI is green at the same head and every one of its
- * commands passed on the base branch. Such a case is setup, never code (D-068).
+ * commands passed when rerun on a fresh checkout of that head. Only such a case is setup;
+ * a pass on the base branch proves nothing, since the PR may have caused the failure (D-068).
  */
-export function passesElsewhere(c: QaCase, facts: TriageFacts): boolean {
+export function passesOnRerun(c: QaCase, facts: TriageFacts): boolean {
   if (facts.ci.state !== "pass") return false;
   const commands = caseCommands(c);
   if (commands.length === 0) return false;
-  const base = facts.base[c.id] ?? [];
-  return commands.every((command) => base.some((b) => b.command === command && b.passed));
+  const rerun = facts.rerun[c.id] ?? [];
+  return commands.every((command) => rerun.some((b) => b.command === command && b.passed));
 }
 
-export interface BaseCheckDeps {
+/** The only variables a triage rerun passes on: no token reaches an agent's repro command. */
+export const TRIAGE_ENV_KEYS = ["PATH", "HOME", "LANG"] as const;
+
+/** The minimal env of a triage rerun: PATH, HOME and LANG when set, and CI=1. */
+export function triageEnv(from: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of TRIAGE_ENV_KEYS) {
+    const value = from[key];
+    if (value !== undefined) env[key] = value;
+  }
+  env.CI = "1";
+  return env;
+}
+
+export interface HeadCheckDeps {
   worktrees: {
     checkout(input: {
       issueKey: string;
@@ -122,13 +140,15 @@ export interface BaseCheckDeps {
   runCommand: CommandRunner;
   /** `qa.setup_command`, run once before the case commands. Empty skips it. */
   setupCommand?: string;
-  /** Wall-clock budget of all the base runs. Default 10 minutes. */
+  /** Wall-clock budget of all the reruns; each command gets what is left. Default 10 minutes. */
   budgetMs?: number;
+  /** The env the reruns start from; only TRIAGE_ENV_KEYS pass. Default `process.env`. */
+  env?: NodeJS.ProcessEnv;
   now?: () => number;
   log?: (line: string) => void;
 }
 
-export const DEFAULT_BASE_CHECK_BUDGET_MS = 10 * 60_000;
+export const DEFAULT_HEAD_CHECK_BUDGET_MS = 10 * 60_000;
 
 function detailOf(result: { exitCode: number | null; timedOut: boolean; error?: string }): string {
   if (result.error !== undefined) return `could not run (${oneLine(result.error)})`;
@@ -137,49 +157,58 @@ function detailOf(result: { exitCode: number | null; timedOut: boolean; error?: 
 }
 
 /**
- * Runs each case's commands on a fresh detached checkout of the base branch, then removes
- * the checkout. A case with no command is left out. A checkout error logs one line and gives
- * no base result, so the setup rule cannot apply. Never throws.
+ * Reruns each case's commands on a fresh checkout of the PR head QA judged, then removes the
+ * checkout. The commands come from an agent's repro, so they run only there, with a minimal
+ * env (TRIAGE_ENV_KEYS and CI=1, no token) and within the budget. A case with no command is
+ * left out. A checkout error logs one line and gives no result, so no case can be setup.
+ * Never throws. The caller runs it only when CI passed at that head (D-068).
  */
-export async function runBaseChecks(
-  input: { partKey: string; base: string; cases: readonly QaCase[] },
-  deps: BaseCheckDeps,
-): Promise<Record<string, BaseCheck[]>> {
+export async function runHeadChecks(
+  input: { partKey: string; branch: string; head: string; cases: readonly QaCase[] },
+  deps: HeadCheckDeps,
+): Promise<Record<string, CaseCheck[]>> {
   const log = deps.log ?? (() => {});
   const now = deps.now ?? Date.now;
+  const env = triageEnv(deps.env);
   const wanted = input.cases
     .map((c) => ({ id: c.id, commands: caseCommands(c) }))
     .filter((c) => c.commands.length > 0);
-  if (wanted.length === 0 || input.base.trim() === "") return {};
+  if (wanted.length === 0 || input.head.trim() === "") return {};
   let path: string;
   try {
     path = (
       await deps.worktrees.checkout({
-        issueKey: `${input.partKey}-base`,
-        title: "triage base",
-        branch: input.base,
-        sha: `origin/${input.base}`,
+        issueKey: `${input.partKey}-triage`,
+        title: "triage rerun",
+        branch: input.branch,
+        sha: input.head,
       })
     ).path;
   } catch (error) {
     log(
-      `${input.partKey}: could not check out ${input.base} for triage: ${oneLine(message(error))}`,
+      `${input.partKey}: could not check out ${input.head.slice(0, 7)} for triage: ${oneLine(message(error))}`,
     );
     return {};
   }
-  const out: Record<string, BaseCheck[]> = {};
-  const deadline = now() + (deps.budgetMs ?? DEFAULT_BASE_CHECK_BUDGET_MS);
-  const ran = new Map<string, BaseCheck>();
+  const out: Record<string, CaseCheck[]> = {};
+  const deadline = now() + (deps.budgetMs ?? DEFAULT_HEAD_CHECK_BUDGET_MS);
+  const ran = new Map<string, CaseCheck>();
   try {
     const setup = deps.setupCommand?.trim() ?? "";
     let setupOk = true;
     if (setup !== "") {
-      const result = await deps.runCommand(setup, path, Math.max(1, deadline - now()));
+      const result = await deps.runCommand(
+        setup,
+        path,
+        Math.max(1, deadline - now()),
+        undefined,
+        env,
+      );
       setupOk = result.exitCode === 0 && !result.timedOut && result.error === undefined;
-      if (!setupOk) log(`${input.partKey}: base setup failed for triage (${detailOf(result)})`);
+      if (!setupOk) log(`${input.partKey}: triage setup failed (${detailOf(result)})`);
     }
     for (const c of wanted) {
-      const checks: BaseCheck[] = [];
+      const checks: CaseCheck[] = [];
       for (const command of c.commands) {
         let check = ran.get(command);
         if (check === undefined) {
@@ -188,7 +217,7 @@ export async function runBaseChecks(
             check = { command, passed: false, detail: setupOk ? "timed out" : "setup failed" };
           } else {
             try {
-              const result = await deps.runCommand(command, path, left);
+              const result = await deps.runCommand(command, path, left, undefined, env);
               const passed =
                 result.exitCode === 0 && !result.timedOut && result.error === undefined;
               check = { command, passed, detail: detailOf(result) };
@@ -208,7 +237,7 @@ export async function runBaseChecks(
     }
   } finally {
     await deps.worktrees.remove(path, { force: true }).catch((error) => {
-      log(`${input.partKey}: could not remove the triage base checkout: ${message(error)}`);
+      log(`${input.partKey}: could not remove the triage checkout: ${message(error)}`);
     });
   }
   return out;
@@ -333,7 +362,7 @@ export function parseTriageReply(text: string, caseIds: readonly string[]): Pars
 const CLASS_MEANING: Record<TriageClass, string> = {
   code: "the PR's code is wrong; the builder must fix it",
   setup:
-    "the QA checkout or environment broke (install, port, browser, a stale build), not the code",
+    "the QA checkout or environment broke (install, port, browser, a stale build), not the code; only a case whose commands pass on a fresh checkout of this head can be setup",
   flaky: "the check fails some of the time with no change; a rerun may pass",
   harness: "the QA agent's harness or tool failed (a crash, a stall, a broken CLI)",
   external: "a service outside the repo failed: Linear, GitHub, a usage limit or the network",
@@ -349,12 +378,13 @@ function caseBlock(c: QaCase): string {
   ].join("\n");
 }
 
-function baseLine(c: QaCase, facts: TriageFacts): string {
-  const checks = facts.base[c.id];
+function rerunLine(c: QaCase, facts: TriageFacts): string {
+  const checks = facts.rerun[c.id];
   if (checks === undefined || checks.length === 0) {
-    return caseCommands(c).length === 0
-      ? `- ${c.id}: no command to run`
-      : `- ${c.id}: not run on the base branch`;
+    if (caseCommands(c).length === 0) return `- ${c.id}: no command to run`;
+    return facts.ci.state === "pass"
+      ? `- ${c.id}: not rerun`
+      : `- ${c.id}: not rerun (CI did not pass at this head)`;
   }
   return `- ${c.id}: ${checks
     .map((b) => `\`${b.command}\` ${b.passed ? "passed" : "failed"} (${b.detail})`)
@@ -387,21 +417,21 @@ ${cases.map(caseBlock).join("\n")}`,
 
 State: ${facts.ci.state}
 ${facts.ci.lines.trim() || "(no checks)"}`,
-    `## Base branch
+    `## Fresh rerun at ${head.slice(0, 7)}
 
-${cases.map((c) => baseLine(c, facts)).join("\n")}`,
+${cases.map((c) => rerunLine(c, facts)).join("\n")}`,
     `## Classes
 
 ${TRIAGE_CLASSES.map((c) => `- \`${c}\`: ${CLASS_MEANING[c]}`).join("\n")}
 
-A case that fails in QA but passes on CI at this head and on the base branch is \`setup\`, never \`code\`. harnessd applies that rule itself.`,
+A case is \`setup\` only when CI passed at this head and its commands passed on a fresh checkout of this head. A command that fails there is \`code\`, whatever the base branch does. harnessd applies that rule itself.`,
     `## D-011 escalation triggers
 
 Use \`d011\` only when the fix needs one of these, and fill \`escalation\`:
 ${ESCALATION_TRIGGERS.map((t) => `- \`${t}\` — ${ESCALATION_TRIGGER_LABELS[t]}`).join("\n")}`,
     `## How to decide
 
-- Read the case evidence, the CI result and the base result. Open files in this checkout read-only when you need them.
+- Read the case evidence, the CI result and the fresh rerun. Open files in this checkout read-only when you need them.
 - Edit nothing: do not edit files, commit, push or comment. This run is read-only.
 - Never pass a case. You only say why it failed; QA judges it again.
 - Set \`permanent\` to true only for an \`external\` error that will not pass with time, such as a revoked token or a plan limit.`,
@@ -509,8 +539,10 @@ export interface PartTriageInput {
   /** The coordinator's classes; a missing case counts as code. */
   decided: readonly CaseTriage[];
   facts: TriageFacts;
-  /** The flaky rerun this part already had, if any. */
+  /** The cases this part already reran as flaky, and at which head. */
   flaky?: FlakyRerun;
+  /** The cases this part already reran as setup, and at which head. */
+  setup?: FlakyRerun;
   escalation?: TriageEscalation;
   permanent?: boolean;
 }
@@ -524,8 +556,10 @@ export interface PartTriage {
   fixCases: QaCase[];
   evidence: string;
   action: string;
-  /** Set on a first flaky rerun: the loop saves it, so a second failure is code. */
+  /** Every case classed flaky at this head, whatever the part's class: a second one is code. */
   flaky?: FlakyRerun;
+  /** Every case classed setup at this head, whatever the part's class: a second one is code. */
+  setup?: FlakyRerun;
   escalation?: TriageEscalation;
   permanent?: boolean;
   /** Lines the loop logs. */
@@ -556,8 +590,9 @@ function actionFor(cls: TriageClass, fix: number, permanent: boolean): string {
 
 /**
  * Applies the triage rules to one part's failing cases (D-068) and picks one action:
- * - a case that fails in QA but passes on CI and base is setup, whatever the coordinator said;
- * - a flaky case that fails again at the same head is code, and nothing is filed;
+ * - a case is setup only when CI passed and its commands pass on a fresh checkout of the same
+ *   head; then it is setup whatever the coordinator said, and a setup claim without that is code;
+ * - a setup or flaky case that fails again at the same head is code, and nothing is filed;
  * - a d011 class with no valid escalation is code;
  * - any code case makes the part code, and the builder gets only the code cases;
  * - otherwise the first class in d011, setup, flaky, harness, external decides.
@@ -571,22 +606,30 @@ export function triagePart(input: PartTriageInput): PartTriage {
     const given = byId.get(c.id) ?? { id: c.id, class: "code" as const, evidence: "no class" };
     let cls = given.class;
     let evidence = given.evidence;
-    if (passesElsewhere(c, input.facts)) {
+    const again = (record: FlakyRerun | undefined) =>
+      record !== undefined && record.head === input.head && record.items.includes(c.item);
+    if (passesOnRerun(c, input.facts)) {
       if (cls !== "setup") {
         logs.push(
-          `${input.partKey}: ${c.id} fails in QA but passes on CI and base, setup (not ${cls})`,
+          `${input.partKey}: ${c.id} fails in QA but passes on a fresh checkout of ${head7}, setup (not ${cls})`,
         );
       }
       cls = "setup";
       evidence = `CI passed at the head and ${caseCommands(c)
         .map((command) => `\`${command}\``)
-        .join(", ")} passed on the base branch`;
-    } else if (
-      cls === "flaky" &&
-      input.flaky !== undefined &&
-      input.flaky.head === input.head &&
-      input.flaky.items.includes(c.item)
-    ) {
+        .join(", ")} passed on a fresh checkout of the head`;
+    } else if (cls === "setup") {
+      cls = "code";
+      evidence = `${given.evidence}; it did not pass on a fresh checkout of ${head7}`;
+      logs.push(`${input.partKey}: ${c.id} setup not shown on a fresh checkout of ${head7}, code`);
+    }
+    if (cls === "setup" && again(input.setup)) {
+      cls = "code";
+      evidence = `${evidence}; it failed in QA again at ${head7} after a fresh rerun`;
+      logs.push(
+        `${input.partKey}: setup case ${c.id} (${c.item}) failed again at ${head7} after a fresh rerun, treated as code`,
+      );
+    } else if (cls === "flaky" && again(input.flaky)) {
       cls = "code";
       evidence = `${given.evidence}; it failed again after a rerun at ${head7}`;
       logs.push(
@@ -614,14 +657,20 @@ export function triagePart(input: PartTriageInput): PartTriage {
     action: actionFor(cls, fixCases.length, input.permanent === true),
     logs,
   };
-  if (cls === "flaky") {
-    out.flaky = {
-      head: input.head,
-      items: input.cases
-        .filter((c) => cases.find((t) => t.id === c.id)?.class === "flaky")
-        .map((c) => c.item),
-    };
-  }
+  // The records are per case: a case's second flaky or setup verdict at this head is code,
+  // even when another class decided the part this time.
+  const record = (kind: TriageClass, previous: FlakyRerun | undefined) => {
+    const items = input.cases
+      .filter((c) => cases.find((t) => t.id === c.id)?.class === kind)
+      .map((c) => c.item);
+    if (items.length === 0) return undefined;
+    const kept = previous?.head === input.head ? previous.items : [];
+    return { head: input.head, items: [...new Set([...kept, ...items])] };
+  };
+  const flaky = record("flaky", input.flaky);
+  if (flaky !== undefined) out.flaky = flaky;
+  const setup = record("setup", input.setup);
+  if (setup !== undefined) out.setup = setup;
   if (cls === "d011" && input.escalation !== undefined) out.escalation = input.escalation;
   if (cls === "external" && input.permanent === true) out.permanent = true;
   return out;
@@ -647,6 +696,28 @@ function externalKind(text: string): "permanent" | "transient" | undefined {
   if (PERMANENT.some((p) => p.test(text))) return "permanent";
   if (TRANSIENT.some((p) => p.test(text)) || isNetworkError(new Error(text))) return "transient";
   return undefined;
+}
+
+/**
+ * A short name for an outside error, `<service>:<error>`, such as `linear:401`. One signature
+ * pauses intake once and sends one notice, until a call succeeds (D-068).
+ */
+export function errorSignature(text: string): string {
+  const service = /linear/i.test(text)
+    ? "linear"
+    : /github|\bgh\b|\bpush\b|\bgit\b/i.test(text)
+      ? "github"
+      : "other";
+  const code = /\b401\b|unauthori[sz]ed|bad credentials|authentication|revoked/i.test(text)
+    ? "401"
+    : /\b403\b|forbidden/i.test(text)
+      ? "403"
+      : /\b429\b|rate limit/i.test(text)
+        ? "429"
+        : /\blimit\b/i.test(text)
+          ? "limit"
+          : "error";
+  return `${service}:${code}`;
 }
 
 export interface RunTriage {
@@ -737,14 +808,14 @@ export function waiting(entry: { until: string } | undefined, now: Date): boolea
 // --- a QA round ---------------------------------------------------------------
 
 export interface QaTriageDeps {
-  /** CI at the PR head. A throw counts as `unknown`. */
-  readCi(prNumber: number): Promise<TriageFacts["ci"]>;
-  /** The case commands on the base branch. */
-  runBase(
+  /** CI at the PR's current head, and that head. A throw counts as `unknown`. */
+  readCi(prNumber: number): Promise<TriageFacts["ci"] & { head?: string }>;
+  /** The case commands rerun on a fresh checkout of the judged head. */
+  runHead(
     part: LinkedIssue,
     pr: PullRequest,
     cases: readonly QaCase[],
-  ): Promise<Record<string, BaseCheck[]>>;
+  ): Promise<Record<string, CaseCheck[]>>;
   /** The coordinator's classes, or undefined when no coordinator harness can run. */
   decide(input: {
     part: LinkedIssue;
@@ -766,13 +837,19 @@ export interface QaTriageOutcome {
 /**
  * Triages each review of a QA round that requests changes with cases (D-068). A `code`
  * review keeps its verdict and gets `fixCases`, the open code cases. Any other class turns
- * the review into a not-judged one with `setup: true`, so the settle counts no QA failure and
- * QA runs again. The caller applies the class's other action (a flaky record, a harness
- * switch, a backoff, a D-011 question) and bounds the reruns per head.
+ * the review into a not-judged one (`notJudged: "triage"`), so the settle counts no QA failure,
+ * QA runs again, and a second not-judged round at the same head goes to Needs input (D-052).
+ * The caller applies the class's other action (the flaky and setup records, a harness switch,
+ * a backoff, a D-011 question).
  */
 export async function triageQaReviews(
   reviews: PrReview[],
-  input: { issueKey: string; round: number; flaky: Readonly<Record<string, FlakyRerun>> },
+  input: {
+    issueKey: string;
+    round: number;
+    flaky: Readonly<Record<string, FlakyRerun>>;
+    setup: Readonly<Record<string, FlakyRerun>>;
+  },
   deps: QaTriageDeps,
 ): Promise<QaTriageOutcome[]> {
   const out: QaTriageOutcome[] = [];
@@ -782,17 +859,28 @@ export async function triageQaReviews(
     if (r.decision !== "request_changes" || pr === undefined || cases.length === 0) continue;
     let ci: TriageFacts["ci"];
     try {
-      ci = await deps.readCi(pr.number);
+      const read = await deps.readCi(pr.number);
+      // CI counts only for the head QA judged; a newer push makes it unknown here.
+      ci =
+        read.head !== undefined && read.head !== pr.headRefOid
+          ? {
+              state: "unknown",
+              lines: `(CI is for ${read.head.slice(0, 7)}, not the judged head ${pr.headRefOid.slice(0, 7)})`,
+            }
+          : { state: read.state, lines: read.lines };
     } catch (error) {
       deps.log(`${r.part.key}: could not read CI for triage: ${oneLine(message(error))}`);
       ci = { state: "unknown", lines: "(could not read the checks)" };
     }
-    const facts: TriageFacts = { ci, base: await deps.runBase(r.part, pr, cases) };
+    // Commands from a repro run only when CI passed at the judged head.
+    const rerun = ci.state === "pass" ? await deps.runHead(r.part, pr, cases) : {};
+    const facts: TriageFacts = { ci, rerun };
     const decided = await deps.decide({ part: r.part, head: pr.headRefOid, cases, facts });
     if (decided === undefined) {
       deps.log(`${r.part.key}: no coordinator harness for triage, every case is code`);
     }
     const flaky = input.flaky[r.part.id];
+    const setup = input.setup[r.part.id];
     const triage = triagePart({
       partKey: r.part.key,
       head: pr.headRefOid,
@@ -800,6 +888,7 @@ export async function triageQaReviews(
       decided: decided?.cases ?? [],
       facts,
       ...(flaky === undefined ? {} : { flaky }),
+      ...(setup === undefined ? {} : { setup }),
       ...(decided?.escalation === undefined ? {} : { escalation: decided.escalation }),
       ...(decided?.permanent === true ? { permanent: true } : {}),
     });
@@ -807,9 +896,10 @@ export async function triageQaReviews(
     if (triage.class === "code") {
       if (triage.fixCases.length < cases.length) r.fixCases = triage.fixCases;
     } else {
-      // Not judged and no QA failure: the settle re-queues QA as for a setup error (D-041).
+      // Not judged and no QA failure: the settle re-queues QA, and a second not-judged round
+      // at the same head goes to Needs input (D-052). Every retry class is bounded.
       r.decision = "error";
-      r.setup = true;
+      r.notJudged = "triage";
       r.error = `triaged as ${triage.class}: ${triage.evidence}`;
     }
     const msg = triageMessage({
@@ -835,7 +925,7 @@ export async function triageQaReviews(
 export interface LoopTriageDeps {
   config: MergedConfig;
   github: Pick<GitHub, "prStatus">;
-  worktrees: BaseCheckDeps["worktrees"];
+  worktrees: HeadCheckDeps["worktrees"];
   linear: {
     comment(id: string, body: string): Promise<unknown>;
     moveTo(id: string, state: "Needs input"): Promise<unknown>;
@@ -848,8 +938,11 @@ export interface LoopTriageDeps {
   log(line: string): void;
   /** Runs a write and logs its error instead of throwing. */
   safely(what: string, fn: () => Promise<unknown>): Promise<boolean>;
-  /** The harnesses a run of this issue may use now, in order (D-048). */
-  orderFor(issueId: string, main: ResolvedAgentConfig): ResolvedAgentConfig[];
+  /**
+   * How many harnesses could run this issue, not counting a sign-in failure on this issue
+   * itself (D-048): a harness that just failed sign-in still counts toward the streak bound.
+   */
+  harnessCount(issueId: string, main: ResolvedAgentConfig): number;
   /** The next harness for this issue's run (D-048). */
   chooseForRun(
     s: LoopState,
@@ -881,7 +974,10 @@ export interface LoopTriageDeps {
 export interface LoopTriage {
   /** True when a harness failure can still move to a harness this issue has not failed on. */
   canSwitchAgain(s: LoopState, issueId: string, agentName: string): boolean;
-  /** An outside error: a doubling backoff, and for a permanent one a one-time intake pause. */
+  /**
+   * An outside error: a doubling backoff. A permanent one pauses intake and sends one notice
+   * per error signature; the pause holds until a call succeeds (`resumeIntake`).
+   */
   backOff(
     s: LoopState,
     target: { id: string; key: string; url?: string },
@@ -904,6 +1000,13 @@ export interface LoopTriage {
   ): Promise<void>;
   /** The one comment a triaged run failure posts on the part. */
   runFailureComment(key: string, round: number, triage: RunTriage): string;
+  /** A call succeeded: a permanent-error intake pause ends. True when one ended. */
+  resumeIntake(s: LoopState): boolean;
+}
+
+/** The key the coordinator's own triage runs switch harness on: never the builder part's. */
+export function coordinatorSwitchKey(partId: string): string {
+  return `${partId}:coordinator`;
 }
 
 export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
@@ -921,13 +1024,18 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
     const next = nextBackoff(s.triage.backoff[target.id], now);
     s.triage.backoff[target.id] = next;
     log(`${target.key}: outside error, waits ${Math.round(next.ms / 60_000)} min`);
-    if (!permanent || waiting(s.triage.intakePause, now)) return;
+    if (!permanent) return;
+    // One pause and one notice per error signature; the pause holds until a call succeeds.
+    const signature = errorSignature(evidence);
+    const pause = s.triage.intakePause;
+    const seen = pause?.signatures ?? [];
+    if (seen.includes(signature)) return;
     s.triage.intakePause = {
-      reason: evidence,
-      at: now.toISOString(),
-      until: new Date(now.getTime() + INTAKE_PAUSE_MS).toISOString(),
+      reason: pause?.reason ?? evidence,
+      at: pause?.at ?? now.toISOString(),
+      signatures: [...seen, signature],
     };
-    log(`intake paused: ${evidence}`);
+    log(`intake paused: ${evidence} (${signature})`);
     const issue = target.url ? { key: target.key, url: target.url } : { key: target.key };
     await safely("send the notice", () =>
       deps.notifier.notify({
@@ -935,7 +1043,7 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
         issue,
         prs: [],
         reason: "intake paused",
-        detail: evidence,
+        detail: `${signature}: ${evidence}`,
       }),
     );
   }
@@ -948,7 +1056,9 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
     const name = agentForRole(config, "coordinator");
     if (name === undefined) return undefined;
     const main = resolveAgentConfig(config, name);
-    const agent = deps.chooseForRun(s, input.part.id, main).agent;
+    // The coordinator's run has its own switch key; the builder part's harness is not its.
+    const key = coordinatorSwitchKey(input.part.id);
+    const agent = deps.chooseForRun(s, key, main).agent;
     const adapter = agent === undefined ? undefined : deps.adapters[agent.harness];
     if (agent === undefined || adapter === undefined) return undefined;
     const result = await decideTriage(input, {
@@ -967,44 +1077,16 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
       result.usageUnknown === true,
     );
     if (result.switchReason !== undefined) {
-      deps.recordSwitch(s, input.part.id, agent.harness, result.switchReason);
+      deps.recordSwitch(s, key, agent.harness, result.switchReason);
     }
     return result;
-  }
-
-  /** One rerun per head runs at once; a second one waits out a backoff and sends one notice. */
-  async function boundRerun(
-    s: LoopState,
-    qaIssue: LinkedIssue,
-    parent: Issue,
-    o: QaTriageOutcome,
-  ): Promise<void> {
-    const { part, pr, triage } = o;
-    s.triage ??= {};
-    const previous = s.triage.reruns?.[part.id];
-    const count = previous?.head === pr.headRefOid ? previous.count + 1 : 1;
-    s.triage.reruns = { ...s.triage.reruns, [part.id]: { head: pr.headRefOid, count } };
-    if (count < 2) return;
-    if (triage.class !== "external") await backOff(s, qaIssue, triage.evidence, false);
-    if (count > 2) return;
-    const issue = parent.url ? { key: parent.key, url: parent.url } : { key: parent.key };
-    await safely("send the notice", () =>
-      deps.notifier.notify({
-        kind: "notice",
-        issue,
-        part: part.key,
-        prs: [{ number: pr.number, url: pr.url }],
-        reason: `QA ${triage.class} twice at ${pr.headRefOid.slice(0, 7)}`,
-        detail: `${qaIssue.key} waits and runs again; a new head runs it at once`,
-      }),
-    );
   }
 
   return {
     canSwitchAgain(s, issueId, agentName) {
       const record = s.harnessSwitch?.[issueId];
       if (record === undefined) return false;
-      const usable = deps.orderFor(issueId, resolveAgentConfig(config, agentName)).length;
+      const usable = deps.harnessCount(issueId, resolveAgentConfig(config, agentName));
       return (record.tries ?? 1) < usable;
     },
     backOff,
@@ -1015,15 +1097,20 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
           issueKey: qa.parent.key,
           round: (s.qaFailures[qa.parent.id] ?? 0) + 1,
           flaky: s.triage?.flaky ?? {},
+          setup: s.triage?.setup ?? {},
         },
         {
           readCi: async (number) => {
-            const checks = (await deps.github.prStatus(number)).checks;
-            return { state: ciVerdict(checks).state, lines: describeCi(checks) };
+            const status = await deps.github.prStatus(number);
+            return {
+              state: ciVerdict(status.checks).state,
+              lines: describeCi(status.checks),
+              head: status.headRefOid,
+            };
           },
-          runBase: (part, pr, cases) =>
-            runBaseChecks(
-              { partKey: part.key, base: pr.baseRefName, cases },
+          runHead: (part, pr, cases) =>
+            runHeadChecks(
+              { partKey: part.key, branch: pr.headRefName, head: pr.headRefOid, cases },
               {
                 worktrees: deps.worktrees,
                 runCommand: deps.runCommand ?? runShellCommand,
@@ -1042,21 +1129,23 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
       result.outcome = deps.outcomeFor(result.reviews);
       for (const o of outcomes) {
         const { part, triage } = o;
-        if (triage.class === "flaky" && triage.flaky !== undefined) {
-          s.triage ??= {};
-          s.triage.flaky = { ...s.triage.flaky, [part.id]: triage.flaky };
-        } else if (s.triage?.flaky?.[part.id] !== undefined) {
-          delete s.triage.flaky[part.id];
+        s.triage ??= {};
+        if (triage.class === "code" || triage.class === "d011") {
+          // A judged verdict ends this head's records.
+          if (s.triage.flaky?.[part.id] !== undefined) delete s.triage.flaky[part.id];
+          if (s.triage.setup?.[part.id] !== undefined) delete s.triage.setup[part.id];
+        } else {
+          if (triage.flaky !== undefined) {
+            s.triage.flaky = { ...s.triage.flaky, [part.id]: triage.flaky };
+          }
+          if (triage.setup !== undefined) {
+            s.triage.setup = { ...s.triage.setup, [part.id]: triage.setup };
+          }
         }
         if (triage.class === "harness")
           deps.recordSwitch(s, qaIssue.id, qaHarness, "failed (triage)");
         if (triage.class === "external") {
           await backOff(s, qaIssue, triage.evidence, triage.permanent === true);
-        }
-        if (triage.class === "code" || triage.class === "d011") {
-          if (s.triage?.reruns?.[part.id] !== undefined) delete s.triage.reruns[part.id];
-        } else {
-          await boundRerun(s, qaIssue, qa.parent, o);
         }
       }
       return outcomes;
@@ -1084,10 +1173,16 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
         );
       }
     },
+    resumeIntake(s) {
+      if (s.triage?.intakePause === undefined) return false;
+      delete s.triage.intakePause;
+      log("intake resumed");
+      return true;
+    },
     runFailureComment(key, round, triage) {
       const action =
         triage.class === "external"
-          ? `Back off and run again later${triage.permanent === true ? "; intake paused once" : ""}; no attempt counted`
+          ? `Back off and run again later${triage.permanent === true ? "; intake paused until a call succeeds" : ""}; no attempt counted`
           : "Run again on the next harness (D-048); no attempt counted";
       return formatTriageComment(
         triageMessage({

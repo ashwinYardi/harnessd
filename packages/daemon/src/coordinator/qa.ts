@@ -1057,7 +1057,8 @@ export interface PrReview {
    * Such a round counts no QA failure, and two in a row on one PR head go to the human
    * (MET-196, D-052).
    */
-  notJudged?: "turn_cap" | "timeout" | "stalled" | "not_json" | "no_cases";
+  /** Why the round gave no verdict (D-052); `triage` is a not-code class from triage (D-068). */
+  notJudged?: "turn_cap" | "timeout" | "stalled" | "not_json" | "no_cases" | "triage";
   /** One line per failing item: the item and its evidence. */
   failing: string[];
   /** Each failing item's case, or the daemon-built T1, for the send-back (D-054). */

@@ -324,11 +324,16 @@ export interface TriageBackoff {
   ms: number;
 }
 
-/** Intake paused by a permanent outside error: no new parent is split until `until` (D-068). */
+/**
+ * Intake paused by a permanent outside error: no new parent is split (D-068). The pause has no
+ * end time: it holds until a call succeeds. `signatures` lists each error that paused it, so
+ * one signature pauses and notifies once. An old file's `until` still ends its pause.
+ */
 export interface IntakePause {
   reason: string;
   at: string;
-  until: string;
+  until?: string;
+  signatures?: string[];
 }
 
 /** Not-code QA reruns of a part at one head (D-068): the second one waits and sends a notice. */
@@ -340,6 +345,9 @@ export interface TriageRerun {
 /** What triage keeps across ticks (D-068). Every key is optional, for old files. */
 export interface TriageState {
   flaky?: Record<string, FlakyRerun>;
+  /** The cases of a part that already reran as setup, at one head (D-068). */
+  setup?: Record<string, FlakyRerun>;
+  /** Old files only: the loop no longer writes it; the D-052 not-judged count bounds reruns. */
   reruns?: Record<string, TriageRerun>;
   backoff?: Record<string, TriageBackoff>;
   intakePause?: IntakePause;
@@ -367,7 +375,7 @@ export interface PendingQaReview {
   setup?: boolean;
   /** True when the PR head moved while QA ran; such a verdict is never settled (MET-226). */
   stale?: boolean;
-  notJudged?: "turn_cap" | "timeout" | "stalled" | "not_json" | "no_cases";
+  notJudged?: "turn_cap" | "timeout" | "stalled" | "not_json" | "no_cases" | "triage";
   error?: string;
   testTail?: string;
   reviewUrl?: string;
@@ -1042,7 +1050,8 @@ function pendingQaReview(value: unknown): PendingQaReview | undefined {
       r.notJudged !== "timeout" &&
       r.notJudged !== "stalled" &&
       r.notJudged !== "not_json" &&
-      r.notJudged !== "no_cases") ||
+      r.notJudged !== "no_cases" &&
+      r.notJudged !== "triage") ||
     (r.prNumber !== undefined &&
       (typeof r.prNumber !== "number" || !Number.isInteger(r.prNumber) || r.prNumber <= 0))
   ) {
@@ -1175,15 +1184,21 @@ function triageState(value: unknown): TriageState | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const raw = value as Record<string, unknown>;
   const out: TriageState = {};
-  const flaky: Record<string, FlakyRerun> = {};
-  for (const [id, entry] of Object.entries((raw.flaky as Record<string, unknown>) ?? {})) {
-    const f = entry as Partial<FlakyRerun> | null;
-    if (typeof f !== "object" || f === null || typeof f.head !== "string" || f.head === "")
-      continue;
-    if (!Array.isArray(f.items) || !f.items.every((item) => typeof item === "string")) continue;
-    flaky[id] = { head: f.head, items: [...f.items] };
-  }
+  const caseRecords = (key: string): Record<string, FlakyRerun> => {
+    const records: Record<string, FlakyRerun> = {};
+    for (const [id, entry] of Object.entries((raw[key] as Record<string, unknown>) ?? {})) {
+      const f = entry as Partial<FlakyRerun> | null;
+      if (typeof f !== "object" || f === null || typeof f.head !== "string" || f.head === "")
+        continue;
+      if (!Array.isArray(f.items) || !f.items.every((item) => typeof item === "string")) continue;
+      records[id] = { head: f.head, items: [...f.items] };
+    }
+    return records;
+  };
+  const flaky = caseRecords("flaky");
   if (Object.keys(flaky).length > 0) out.flaky = flaky;
+  const setup = caseRecords("setup");
+  if (Object.keys(setup).length > 0) out.setup = setup;
   const reruns: Record<string, TriageRerun> = {};
   for (const [id, entry] of Object.entries((raw.reruns as Record<string, unknown>) ?? {})) {
     const r = entry as Partial<TriageRerun> | null;
@@ -1208,9 +1223,17 @@ function triageState(value: unknown): TriageState | undefined {
     typeof pause.reason === "string" &&
     pause.reason !== "" &&
     isoString(pause.at) &&
-    isoString(pause.until)
+    (pause.until === undefined || isoString(pause.until))
   ) {
-    out.intakePause = { reason: pause.reason, at: pause.at, until: pause.until };
+    const signatures = Array.isArray(pause.signatures)
+      ? pause.signatures.filter((x): x is string => typeof x === "string" && x !== "")
+      : [];
+    out.intakePause = {
+      reason: pause.reason,
+      at: pause.at,
+      ...(pause.until === undefined ? {} : { until: pause.until }),
+      ...(signatures.length > 0 ? { signatures } : {}),
+    };
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
