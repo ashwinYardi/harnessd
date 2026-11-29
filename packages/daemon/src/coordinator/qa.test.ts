@@ -16,6 +16,7 @@ import {
 } from "@harnessd/shared";
 import type { GitHub, PullRequest, PullRequestStatus, ReviewInput } from "../github/client.ts";
 import type { Worktree } from "../worktrees/index.ts";
+import { briefDoneWhen } from "./dispatch.ts";
 import { formatNotice, type Notifier } from "./notifier.ts";
 import {
   buildQaPrompt,
@@ -28,6 +29,7 @@ import {
   type PrReview,
   parseQaVerdict,
   parseReQaVerdict,
+  partItems,
   type QaRunInput,
   type QaRunResult,
   qaBrowserBinDir,
@@ -2698,4 +2700,65 @@ test("without a [qa] table no app starts, and the review says it did not run liv
   assert.match(prompt, /An item is about behaviour/);
   assert.doesNotMatch(prompt, /code style|code quality|Judge from this diff|file and line/);
   assert.doesNotMatch(prompt, /qa-browser|390x844|Call the api with curl/);
+});
+
+// --- one-pass QA (D-067) -----------------------------------------------------
+
+test("QA checks each Done-when item against the builder's Evidence in its clean worktree (D-067)", async () => {
+  const h = harness({ replies: [verdict([true, true])] });
+  const result = await runQa(
+    { ...h.input, evidence: { [backend.id]: "1. Avatars show: `pnpm test -- avatars` → ok" } },
+    h.deps,
+  );
+  assert.equal(result.outcome, "approved");
+  const prompt = h.tasks[0]?.prompt ?? "";
+  for (const text of [
+    "## Builder evidence\n1. Avatars show: `pnpm test -- avatars` → ok",
+    "Check each Done-when item once, against the builder's Evidence for it: run the Evidence command again in this clean worktree, or repeat its step against the running product, and quote what you saw.",
+    "When the Evidence does not reproduce, judge the item from its test or your own check and say so in its evidence. Fail it only when the behaviour is wrong, and give it one case.",
+    "An item with no matching Evidence is judged from its test or your own check. Missing Evidence alone never fails an item.",
+    "Do not probe past the items: an edge case that no item names is not a failing item.",
+    "This list is the parent's, not the builder's: match each Evidence entry to an item by its text, not by its number.",
+  ]) {
+    assert.ok(prompt.includes(text), text);
+  }
+
+  const bare = harness({ replies: [verdict([true, true])] });
+  await runQa(bare.input, bare.deps);
+  assert.ok(
+    (bare.tasks[0]?.prompt ?? "").includes(
+      "## Builder evidence\n(the PR body has no Evidence section)",
+    ),
+  );
+});
+
+test("QA numbers the part's own Done-when list as the builder did, so Evidence n is item n (D-067)", () => {
+  const tests: TestRun = {
+    passed: true,
+    command: "pnpm test",
+    exitCode: 0,
+    timedOut: false,
+    output: "ok",
+  };
+  const prompt = buildQaPrompt({
+    agent,
+    qa,
+    parent,
+    part: briefed,
+    pr: pr(7, briefed.key),
+    files: [],
+    checklist: qaChecklist(parent, briefed),
+    tests,
+    evidence: "1. x: ok",
+  });
+  const items = briefDoneWhen(briefed.description);
+  assert.ok(items.length > 0);
+  assert.deepEqual(partItems(briefed), items, "QA and the builder read one list");
+  for (const [i, item] of items.entries()) assert.ok(prompt.includes(`${i + 1}. ${item}`), item);
+  assert.ok(
+    prompt.includes(
+      "This list is the part's, the one the builder numbered: Evidence entry n is item n.",
+    ),
+  );
+  assert.ok(!prompt.includes("match each Evidence entry to an item by its text"));
 });

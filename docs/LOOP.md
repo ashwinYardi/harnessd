@@ -286,10 +286,12 @@ The reviewer returns strict JSON:
 {
   "decision": "approve" | "changes_requested",
   "findings": [
-    { "file": "string", "line": 1, "severity": "blocking" | "nit", "kind": "code" | "design", "text": "string" }
+    { "file": "string", "line": 1, "severity": "blocking" | "nit", "kind": "code" | "design", "why": "correctness" | "security" | "scope" | "done_when", "text": "string" }
   ]
 }
 ```
+
+**One pass (D-067).** The prompt holds the diff, the part brief, the PR head's `## CI` checks and the `## Builder evidence` from `shipped[part].evidence` (D-066). The reviewer blocks only on correctness, security, scope, or a Done-when item that the change misses or the Evidence does not prove; everything else is a nit. A finding marked `nit` never blocks. The parser fails closed: a blocking finding with no allowed `why` stays blocking, and the loop logs `<part key>: blocking finding <file>:<line> has no allowed why, kept blocking` once. A new head after an approval gets a delta review: the prompt tells the reviewer to focus on the delta and to block on any defect the delta causes, wherever it shows, such as a broken caller in another file. A new head after changes_requested gets the re-review below (D-061). The code never changes a severity and never turns `changes_requested` into an approval: only the reviewer passes a PR. The re-review prompt gets the same CI and Evidence sections and keeps its own rules (D-061).
 
 The daemon posts one GitHub `COMMENT` review at the head with every blocking finding and nit, each with its file and line. Nits stay on the PR: they never send a part back, never reach `qaFeedback` and never start the builder.
 
@@ -351,6 +353,8 @@ For each part:
      "cases": [{ "id": "C1", "item": "…", "repro": "…", "expected": "…", "actual": "…" }]
    }
    ```
+
+   **Builder evidence (D-067).** The prompt also holds the `## Builder evidence` section from `shipped[part].evidence` (D-066). QA checks each Done-when item once, against that Evidence: it runs the Evidence command again in its clean checkout, or repeats the step against the running product, and quotes what it saw. When the Evidence does not reproduce, or an item has no matching Evidence, QA judges the item from its test or its own check; missing Evidence alone never fails an item, and a wrong behaviour fails it with one case. QA numbers the items from the part's own Done-when list, the list the builder numbered, so Evidence entry n is item n. On the parent-list fallback, it matches Evidence by item text, not by number. QA does not probe past the items. A re-QA checks only the saved cases (D-055).
 
    In the `Verify` item, QA runs each command of the part's Verify section and quotes its result as the evidence. A part body without the sections uses the parent's checklist, as before.
 
