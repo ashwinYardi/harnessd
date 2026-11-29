@@ -3,11 +3,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type AdapterEvent,
+  cutToolResult,
   emptyTokenUsage,
   type HarnessAdapter,
+  type HarnessCapabilities,
   type RunFailureReason,
   type Task,
   type TokenUsage,
+  type ToolCallStatus,
 } from "@harnessd/shared";
 import { parse as parseToml } from "smol-toml";
 import {
@@ -70,10 +73,20 @@ export function codexArgs(task: Task, options: CodexOptions = {}, cwd?: string):
   return args;
 }
 
+/** MET-279: what Codex can do, as the Team view reads it. `codex exec --json` has no deltas. */
+export const CODEX_CAPABILITIES: HarnessCapabilities = {
+  resume: true,
+  interrupt: false,
+  readOnly: true,
+  streamingDeltas: false,
+  models: { kind: "none" },
+};
+
 export function createCodexAdapter(options: CodexOptions = {}): HarnessAdapter {
   return {
     id: "codex",
     canResume: true,
+    capabilities: CODEX_CAPABILITIES,
     start: (task, worktree) =>
       startProcessRun({
         task,
@@ -175,8 +188,10 @@ class CodexJsonParser implements LineParser {
   #turnCompleted = 0;
   #failure: string | undefined;
   #lastStderr: string | undefined;
-  /** Items already shown as a tool event, so a started item is not shown twice. */
-  #shown = new Set<string>();
+  /** Fallback ids for items the harness did not name: one `<harness>-<n>` per call. */
+  #fallbackTools = 0;
+  /** Ids of anonymous calls still open, one queue per input signature. */
+  #pendingIds = new Map<string, string[]>();
 
   constructor(emit: (event: AdapterEvent) => void) {
     this.#emit = emit;
@@ -269,7 +284,6 @@ class CodexJsonParser implements LineParser {
   }
 
   #item(phase: ItemPhase, item: Record<string, unknown>): boolean {
-    const id = typeof item.id === "string" ? item.id : undefined;
     switch (item.type) {
       case "agent_message":
         if (phase === "item.completed" && typeof item.text === "string" && item.text !== "") {
@@ -279,53 +293,138 @@ class CodexJsonParser implements LineParser {
         return true;
       case "command_execution": {
         const command = typeof item.command === "string" ? item.command : "";
-        if (phase === "item.started") this.#tool("shell", command);
-        if (phase === "item.completed") {
-          const code = typeof item.exit_code === "number" ? ` (exit ${item.exit_code})` : "";
-          this.#tool("shell", `${command}${code}`);
+        // MET-279: the raw input is the command; started and completed keep one call id.
+        const input = { command };
+        const key = `command:${command}`;
+        if (phase === "item.started") {
+          const id = this.#startId(item, key);
+          this.#tool({ id, name: "shell", summary: command, input, status: "running" });
+        } else if (phase === "item.completed") {
+          const id = this.#completedId(item, key);
+          const exit = typeof item.exit_code === "number" ? item.exit_code : undefined;
+          const failed = item.status === "failed" || (exit !== undefined && exit !== 0);
+          this.#tool({
+            id,
+            name: "shell",
+            summary: exit === undefined ? command : `${command} (exit ${exit})`,
+            input,
+            status: failed ? "error" : "done",
+            ...resultField(item.aggregated_output),
+          });
         }
         return true;
       }
       case "file_change": {
+        // Codex sends a file change only finished: one done event, with its paths as input.
         if (phase !== "item.completed") return true;
         const changes = Array.isArray(item.changes) ? item.changes : [];
         const paths = changes.flatMap((c) =>
           isRecord(c) && typeof c.path === "string" ? [c.path] : [],
         );
-        this.#tool("edit", paths.join(", "));
+        this.#tool({
+          id: this.#completedId(item, `file_change:${paths.join(",")}`),
+          name: "edit",
+          summary: paths.join(", "),
+          input: paths,
+          status: "done",
+        });
         return true;
       }
       case "mcp_tool_call": {
         const server = typeof item.server === "string" ? item.server : "mcp";
         const tool = typeof item.tool === "string" ? item.tool : "tool";
         const args = item.arguments === undefined ? "" : (JSON.stringify(item.arguments) ?? "");
-        this.#once(id, phase, `${server}.${tool}`, args);
+        const input = item.arguments ?? {};
+        const key = `mcp:${server}.${tool}:${args}`;
+        if (phase === "item.started") {
+          const id = this.#startId(item, key);
+          this.#tool({ id, name: `${server}.${tool}`, summary: args, input, status: "running" });
+        } else if (phase === "item.completed") {
+          const id = this.#completedId(item, key);
+          const error = mcpError(item.error);
+          const failed = error !== undefined || item.status === "failed";
+          this.#tool({
+            id,
+            name: `${server}.${tool}`,
+            summary: args,
+            input,
+            status: failed ? "error" : "done",
+            ...resultField(error ?? item.result),
+          });
+        }
         return true;
       }
-      case "web_search":
-        this.#once(id, phase, "web_search", typeof item.query === "string" ? item.query : "");
+      case "web_search": {
+        const query = typeof item.query === "string" ? item.query : "";
+        const input = { query };
+        const key = `web_search:${query}`;
+        if (phase === "item.started") {
+          const id = this.#startId(item, key);
+          this.#tool({ id, name: "web_search", summary: query, input, status: "running" });
+        } else if (phase === "item.completed") {
+          const id = this.#completedId(item, key);
+          this.#tool({
+            id,
+            name: "web_search",
+            summary: query,
+            input,
+            status: item.status === "failed" ? "error" : "done",
+          });
+        }
         return true;
-      case "todo_list":
-        this.#once(id, phase, "todo", todoSummary(item.items));
+      }
+      case "todo_list": {
+        const items = Array.isArray(item.items) ? item.items : [];
+        const input = { items };
+        // The item texts stay the same as the list is ticked, so started and completed pair.
+        const key = `todo:${todoKey(items)}`;
+        if (phase === "item.started") {
+          const id = this.#startId(item, key);
+          this.#tool({ id, name: "todo", summary: todoSummary(items), input, status: "running" });
+        } else if (phase === "item.completed") {
+          const id = this.#completedId(item, key);
+          this.#tool({ id, name: "todo", summary: todoSummary(items), input, status: "done" });
+        }
         return true;
+      }
       default:
         // reasoning, error warnings and future item types.
         return false;
     }
   }
 
-  /** Shows a tool once per item, at whichever of started or completed comes first. */
-  #once(id: string | undefined, phase: ItemPhase, name: string, summary: string): void {
-    if (phase === "item.updated") return;
-    if (id !== undefined) {
-      if (this.#shown.has(id)) return;
-      this.#shown.add(id);
-    }
-    this.#tool(name, summary);
+  /** The item's own id, or a fresh `<harness>-<n>` that its completion will consume. */
+  #startId(item: Record<string, unknown>, key: string): string {
+    if (typeof item.id === "string" && item.id !== "") return item.id;
+    const id = this.#newId();
+    const pending = this.#pendingIds.get(key);
+    if (pending === undefined) this.#pendingIds.set(key, [id]);
+    else pending.push(id);
+    return id;
   }
 
-  #tool(name: string, summary: string): void {
-    this.#emit({ type: "tool", name, summary: oneLine(summary) });
+  /** The id of the open anonymous call this completion ends, or a fresh one when none is open. */
+  #completedId(item: Record<string, unknown>, key: string): string {
+    if (typeof item.id === "string" && item.id !== "") return item.id;
+    const pending = this.#pendingIds.get(key);
+    const id = pending?.shift();
+    if (pending !== undefined && pending.length === 0) this.#pendingIds.delete(key);
+    return id ?? this.#newId();
+  }
+
+  #newId(): string {
+    return `codex-${++this.#fallbackTools}`;
+  }
+
+  #tool(call: {
+    id: string;
+    name: string;
+    summary: string;
+    input: unknown;
+    status: ToolCallStatus;
+    result?: string;
+  }): void {
+    this.#emit({ type: "tool", ...call, summary: oneLine(call.summary) });
   }
 
   #turn(usage: unknown): void {
@@ -368,4 +467,27 @@ function todoSummary(items: unknown): string {
   const done = list.filter((i) => i.completed === true).length;
   const texts = list.flatMap((i) => (typeof i.text === "string" ? [i.text] : []));
   return `${done}/${list.length} done: ${texts.join("; ")}`;
+}
+
+/** The item texts alone, so a ticked list pairs with the call it started. */
+function todoKey(items: unknown[]): string {
+  return items
+    .flatMap((i) => (isRecord(i) && typeof i.text === "string" ? [i.text] : []))
+    .join("|");
+}
+
+/** An MCP failure's text: a string, or the 0.171.0 `{ message }` shape. */
+function mcpError(value: unknown): string | undefined {
+  if (typeof value === "string") return value === "" ? undefined : value;
+  if (isRecord(value) && typeof value.message === "string" && value.message !== "") {
+    return value.message;
+  }
+  return undefined;
+}
+
+/** A tool result as text, cut with `cutToolResult`; no field when the harness sent none. */
+function resultField(value: unknown): { result?: string } {
+  if (value === undefined || value === null) return {};
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text === undefined ? {} : { result: cutToolResult(text) };
 }

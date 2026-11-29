@@ -91,17 +91,16 @@ export type AdapterEvent =
   /**
    * One tool call. A call may emit several events with the same id; only the latest status
    * counts. The daemon settles a call still `running` as `interrupted` before `end` (MET-277).
-   * `id`, `input` and `status` are optional in this part so the three parsers still compile;
-   * a later part makes them required.
+   * The id is the harness's own call id, or a run-stable `<harness>-<n>` when it gives none.
    */
   | {
       type: "tool";
-      id?: string;
+      id: string;
       name: string;
       summary: string;
       /** The harness's raw input object, not cut. */
-      input?: unknown;
-      status?: ToolCallStatus;
+      input: unknown;
+      status: ToolCallStatus;
       /** The tool output as text, cut with `cutToolResult`. An error's text when status is error. */
       result?: string;
     }

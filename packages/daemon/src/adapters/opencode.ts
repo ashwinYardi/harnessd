@@ -6,11 +6,14 @@ import { stripVTControlCharacters } from "node:util";
 import {
   type AdapterEvent,
   type AdapterRun,
+  cutToolResult,
   emptyTokenUsage,
   type HarnessAdapter,
+  type HarnessCapabilities,
   type RunFailureReason,
   type Task,
   type TokenUsage,
+  type ToolCallStatus,
 } from "@harnessd/shared";
 import {
   count,
@@ -66,10 +69,23 @@ export function openCodeArgs(task: Task, options: OpenCodeOptions = {}): string[
   return args;
 }
 
+/** MET-279: how the Team view lists OpenCode's models: the CLI's own `models` command. */
+export const OPENCODE_MODELS = ["models", "--standalone"] as const;
+
+/** MET-279: what OpenCode can do, as the Team view reads it. `run --format json` has no deltas. */
+export const OPENCODE_CAPABILITIES: HarnessCapabilities = {
+  resume: true,
+  interrupt: false,
+  readOnly: true,
+  streamingDeltas: false,
+  models: { kind: "cli", argv: OPENCODE_MODELS },
+};
+
 export function createOpenCodeAdapter(options: OpenCodeOptions = {}): HarnessAdapter {
   return {
     id: "opencode",
     canResume: true,
+    capabilities: OPENCODE_CAPABILITIES,
     start: (task, worktree) => {
       // D-036 isolation: an empty global config dir replaces ~/.config/opencode for this run.
       const configDir = mkdtempSync(join(tmpdir(), "harnessd-opencode-config-"));
@@ -164,6 +180,8 @@ class OpenCodeJsonParser implements LineParser {
   #stderrError: string | undefined;
   /** Tool calls already shown, so a call is shown once. */
   #shown = new Set<string>();
+  /** Fallback ids for parts the harness did not name: one `<harness>-<n>` per call. */
+  #fallbackTools = 0;
 
   constructor(emit: (event: AdapterEvent) => void) {
     this.#emit = emit;
@@ -272,19 +290,36 @@ class OpenCodeJsonParser implements LineParser {
   }
 
   #tool(part: Record<string, unknown>): void {
-    const id = typeof part.id === "string" ? part.id : undefined;
-    if (id !== undefined) {
-      if (this.#shown.has(id)) return;
-      this.#shown.add(id);
+    const given = typeof part.id === "string" && part.id !== "" ? part.id : undefined;
+    if (given !== undefined) {
+      if (this.#shown.has(given)) return;
+      this.#shown.add(given);
     }
+    const id = given ?? `opencode-${++this.#fallbackTools}`;
     const name = typeof part.tool === "string" ? part.tool : "tool";
     const state = isRecord(part.state) ? part.state : {};
     let summary = inputSummary(state.input);
-    if (state.status === "error") {
+    const status = toolStatus(state.status);
+    if (status === "error") {
       const error = typeof state.error === "string" ? state.error : "failed";
       summary = summary === "" ? `error: ${error}` : `${summary} (error: ${error})`;
     }
-    this.#emit({ type: "tool", name, summary: oneLine(summary) });
+    const result =
+      status === "error"
+        ? resultText(state.error)
+        : status === "done"
+          ? resultText(state.output)
+          : undefined;
+    const event: AdapterEvent = {
+      type: "tool",
+      id,
+      name,
+      summary: oneLine(summary),
+      input: state.input,
+      status,
+    };
+    if (result !== undefined) event.result = result;
+    this.#emit(event);
   }
 
   #usage(part: Record<string, unknown>): void {
@@ -345,4 +380,18 @@ function inputSummary(input: unknown): string {
     if (typeof value === "string" && value !== "") return value;
   }
   return Object.keys(input).length === 0 ? "" : (JSON.stringify(input) ?? "");
+}
+
+/** MET-279: a finished part is done or error; a part still in flight stays running. */
+function toolStatus(value: unknown): ToolCallStatus {
+  if (value === "error") return "error";
+  if (value === "running" || value === "pending") return "running";
+  return "done";
+}
+
+/** A tool result as text, cut with `cutToolResult`; undefined when the harness sent none. */
+function resultText(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text === undefined ? undefined : cutToolResult(text);
 }

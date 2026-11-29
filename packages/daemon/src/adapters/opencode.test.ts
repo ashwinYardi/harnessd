@@ -15,7 +15,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { AdapterEvent, AdapterRun, Task } from "@harnessd/shared";
-import { createOpenCodeAdapter, type OpenCodeOptions, openCodeArgs } from "./opencode.ts";
+import {
+  createOpenCodeAdapter,
+  OPENCODE_CAPABILITIES,
+  OPENCODE_MODELS,
+  type OpenCodeOptions,
+  openCodeArgs,
+} from "./opencode.ts";
 
 const FIXTURES = join(import.meta.dirname, "../../test/fixtures/opencode");
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "harnessd-opencode-")));
@@ -100,6 +106,12 @@ function readRecord(path: string): Record_ {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
+function toolEvents(events: AdapterEvent[]): Extract<AdapterEvent, { type: "tool" }>[] {
+  const calls: Extract<AdapterEvent, { type: "tool" }>[] = [];
+  for (const event of events) if (event.type === "tool") calls.push(event);
+  return calls;
+}
+
 const BASE = ["run", "--format", "json", "--standalone", "--auto"];
 
 test("openCodeArgs runs a standalone JSON run with --auto and ends flags with --", () => {
@@ -181,7 +193,15 @@ test("a real 2.0.20 run streams tool, usage and text, with cost and the session 
     events.map((e) => e.type),
     ["start", "tool", "usage", "text", "end"],
   );
-  assert.deepEqual(events[1], { type: "tool", name: "read", summary: "/worktree/note.txt" });
+  assert.deepEqual(events[1], {
+    type: "tool",
+    id: "call_fake1",
+    name: "read",
+    summary: "/worktree/note.txt",
+    input: { path: "/worktree/note.txt" },
+    status: "done",
+    result: "Read file /worktree/note.txt, lines 1-1\n1: hello",
+  });
   assert.deepEqual(events[2], {
     type: "usage",
     tokens: { input: 9821, output: 47, cacheRead: 512, cacheWrite: 0 },
@@ -251,26 +271,153 @@ test("tool calls show once per call id, and usage keeps running totals and cost"
   const { run: r } = run({ fixture: "tools" });
   const events = await collect(r);
   const result = await r.result;
-  const shown = events.filter((e) => e.type === "tool" || e.type === "usage");
-  assert.deepEqual(shown, [
-    { type: "tool", name: "bash", summary: "pnpm test" },
-    { type: "tool", name: "edit", summary: "src/a.ts (error: oldString not found)" },
+  // MET-279: one event per part id, with its input, status and result.
+  assert.deepEqual(toolEvents(events), [
     {
-      type: "usage",
-      tokens: { input: 1200, output: 40, cacheRead: 200, cacheWrite: 50 },
-      costUsd: 0.25,
+      type: "tool",
+      id: "call_a",
+      name: "bash",
+      summary: "pnpm test",
+      input: { command: "pnpm test", description: "Run the tests" },
+      status: "done",
+      result: "ok",
     },
-    { type: "tool", name: "harnessd-memory_search_notes", summary: "adapters" },
     {
-      type: "usage",
-      tokens: { input: 1700, output: 60, cacheRead: 500, cacheWrite: 50 },
-      costUsd: 0.75,
+      type: "tool",
+      id: "call_b",
+      name: "edit",
+      summary: "src/a.ts (error: oldString not found)",
+      input: { path: "src/a.ts", oldString: "a", newString: "b" },
+      status: "error",
+      result: "oldString not found",
+    },
+    {
+      type: "tool",
+      id: "call_c",
+      name: "harnessd-memory_search_notes",
+      summary: "adapters",
+      input: { query: "adapters" },
+      status: "done",
+      result: "ok",
     },
   ]);
+  assert.deepEqual(
+    events.filter((e) => e.type === "usage"),
+    [
+      {
+        type: "usage",
+        tokens: { input: 1200, output: 40, cacheRead: 200, cacheWrite: 50 },
+        costUsd: 0.25,
+      },
+      {
+        type: "usage",
+        tokens: { input: 1700, output: 60, cacheRead: 500, cacheWrite: 50 },
+        costUsd: 0.75,
+      },
+    ],
+  );
   assert.equal(result.status, "ok");
   assert.deepEqual(result.tokens, { input: 1700, output: 60, cacheRead: 500, cacheWrite: 50 });
   assert.equal(result.costUsd, 0.75);
   assert.equal(result.finalText, "Tests pass.");
+});
+
+test("a crash mid-call settles the open tool call as interrupted before end (MET-279)", async () => {
+  // The crash fixture uses the CLI's part state shape with the call still running: the run
+  // prints a finished tool_use only, so a real one would print nothing for this call.
+  const { run: r } = run({ fixture: "crash-mid-call", exit: 2 });
+  const events = await collect(r);
+  const result = await r.result;
+  const call = {
+    type: "tool",
+    id: "call_crash",
+    name: "bash",
+    summary: "pnpm test",
+    input: { command: "pnpm test", description: "Run the tests" },
+  } as const;
+  assert.deepEqual(toolEvents(events), [
+    { ...call, status: "running" },
+    { ...call, status: "interrupted" },
+  ]);
+  const types = events.map((event) => event.type);
+  assert.ok(types.lastIndexOf("tool") < types.lastIndexOf("end"), "interrupted comes before end");
+  assert.equal(types.at(-1), "end");
+  assert.equal(result.status, "error");
+  assert.equal(result.exitCode, 2);
+});
+
+test("a tool part with no id gets a run-stable opencode-<n> id", async () => {
+  const dir = mkdtempSync(join(scratch, "no-id-"));
+  const fixture = join(dir, "no-id.jsonl");
+  writeFileSync(
+    fixture,
+    [
+      JSON.stringify({ type: "step_start", sessionID: "ses_x", part: {} }),
+      JSON.stringify({
+        type: "tool_use",
+        sessionID: "ses_x",
+        part: { tool: "bash", state: { status: "completed", input: { command: "ls" } } },
+      }),
+      "",
+    ].join("\n"),
+  );
+  const r = createOpenCodeAdapter({ bin: FAKE, env: { FAKE_OC_FIXTURE: fixture } }).start(
+    task(),
+    repo,
+  );
+  assert.deepEqual(
+    toolEvents(await collect(r)).map((call) => call.id),
+    ["opencode-1"],
+  );
+});
+
+test("cuts a tool result at TOOL_RESULT_MAX and marks the cut (MET-279)", async () => {
+  const dir = mkdtempSync(join(scratch, "long-result-"));
+  const fixture = join(dir, "long-result.jsonl");
+  writeFileSync(
+    fixture,
+    [
+      JSON.stringify({ type: "step_start", sessionID: "ses_x", part: {} }),
+      JSON.stringify({
+        type: "tool_use",
+        sessionID: "ses_x",
+        part: {
+          id: "call_long",
+          tool: "bash",
+          state: { status: "completed", input: { command: "cat big" }, output: "x".repeat(5_000) },
+        },
+      }),
+      "",
+    ].join("\n"),
+  );
+  const r = createOpenCodeAdapter({ bin: FAKE, env: { FAKE_OC_FIXTURE: fixture } }).start(
+    task(),
+    repo,
+  );
+  const done = toolEvents(await collect(r)).find((call) => call.status === "done");
+  assert.ok(done !== undefined);
+  assert.equal(done.result?.length, 4_000);
+  assert.ok(done.result?.endsWith("…"));
+});
+
+test("OpenCode declares its capabilities and resume matches canResume (MET-279)", () => {
+  const adapter = createOpenCodeAdapter();
+  assert.deepEqual(OPENCODE_MODELS, ["models", "--standalone"]);
+  assert.deepEqual(OPENCODE_CAPABILITIES, {
+    resume: true,
+    interrupt: false,
+    readOnly: true,
+    streamingDeltas: false,
+    models: { kind: "cli", argv: OPENCODE_MODELS },
+  });
+  assert.deepEqual(adapter.capabilities, OPENCODE_CAPABILITIES);
+  assert.equal(adapter.capabilities?.resume, adapter.canResume);
+});
+
+test("an unset model adds no -m flag, so no Default id is sent (MET-279)", () => {
+  const argv = openCodeArgs(task());
+  assert.ok(!argv.includes("-m"));
+  assert.ok(!argv.includes("Default"));
 });
 
 test("a step with no cost leaves costUsd unset", async () => {

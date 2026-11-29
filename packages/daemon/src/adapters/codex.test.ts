@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { AdapterEvent, AdapterRun, Task } from "@harnessd/shared";
-import { type CodexOptions, codexArgs, createCodexAdapter } from "./codex.ts";
+import { CODEX_CAPABILITIES, type CodexOptions, codexArgs, createCodexAdapter } from "./codex.ts";
 
 const FIXTURES = join(import.meta.dirname, "../../test/fixtures/codex");
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "harnessd-codex-")));
@@ -72,6 +72,12 @@ async function collect(r: AdapterRun): Promise<AdapterEvent[]> {
 
 function readRecord(path: string): { argv: string[]; cwd: string } {
   return JSON.parse(readFileSync(path, "utf8"));
+}
+
+function toolEvents(events: AdapterEvent[]): Extract<AdapterEvent, { type: "tool" }>[] {
+  const calls: Extract<AdapterEvent, { type: "tool" }>[] = [];
+  for (const event of events) if (event.type === "tool") calls.push(event);
+  return calls;
 }
 
 const BASE = [
@@ -234,22 +240,301 @@ test("tool calls, file edits and usage totals map to tool and usage events", asy
   const { run: r } = run({ fixture: "tools" });
   const events = await collect(r);
   const result = await r.result;
-  const shown = events.filter((e) => e.type === "tool" || e.type === "usage");
-  assert.deepEqual(shown, [
-    { type: "tool", name: "shell", summary: "bash -lc 'pnpm test'" },
-    { type: "tool", name: "shell", summary: "bash -lc 'pnpm test' (exit 0)" },
-    { type: "tool", name: "edit", summary: "src/a.ts, src/b.ts" },
-    { type: "tool", name: "harnessd-memory.search_notes", summary: '{"query":"adapters"}' },
-    { type: "tool", name: "web_search", summary: "codex exec json events" },
-    { type: "tool", name: "todo", summary: "1/2 done: Write the test; Make it pass" },
-    { type: "usage", tokens: { input: 400, output: 20, cacheRead: 100, cacheWrite: 0 } },
-    { type: "usage", tokens: { input: 500, output: 30, cacheRead: 300, cacheWrite: 0 } },
+  const command = "bash -lc 'pnpm test'";
+  const todos = [
+    { text: "Write the test", completed: true },
+    { text: "Make it pass", completed: false },
+  ];
+  // MET-279: a started item is running, its completion is done, and both keep one id.
+  assert.deepEqual(toolEvents(events), [
+    {
+      type: "tool",
+      id: "item_0",
+      name: "shell",
+      summary: command,
+      input: { command },
+      status: "running",
+    },
+    {
+      type: "tool",
+      id: "item_0",
+      name: "shell",
+      summary: `${command} (exit 0)`,
+      input: { command },
+      status: "done",
+      result: "ok\n",
+    },
+    {
+      type: "tool",
+      id: "item_1",
+      name: "edit",
+      summary: "src/a.ts, src/b.ts",
+      input: ["src/a.ts", "src/b.ts"],
+      status: "done",
+    },
+    {
+      type: "tool",
+      id: "item_2",
+      name: "harnessd-memory.search_notes",
+      summary: '{"query":"adapters"}',
+      input: { query: "adapters" },
+      status: "running",
+    },
+    {
+      type: "tool",
+      id: "item_2",
+      name: "harnessd-memory.search_notes",
+      summary: '{"query":"adapters"}',
+      input: { query: "adapters" },
+      status: "done",
+    },
+    {
+      type: "tool",
+      id: "item_3",
+      name: "web_search",
+      summary: "codex exec json events",
+      input: { query: "codex exec json events" },
+      status: "done",
+    },
+    {
+      type: "tool",
+      id: "item_4",
+      name: "todo",
+      summary: "1/2 done: Write the test; Make it pass",
+      input: { items: todos },
+      status: "running",
+    },
+    // item.updated emits nothing, and the fixture ends before the todo completes: it settles.
+    {
+      type: "tool",
+      id: "item_4",
+      name: "todo",
+      summary: "1/2 done: Write the test; Make it pass",
+      input: { items: todos },
+      status: "interrupted",
+    },
   ]);
+  assert.deepEqual(
+    events.filter((e) => e.type === "usage"),
+    [
+      { type: "usage", tokens: { input: 400, output: 20, cacheRead: 100, cacheWrite: 0 } },
+      { type: "usage", tokens: { input: 500, output: 30, cacheRead: 300, cacheWrite: 0 } },
+    ],
+  );
   assert.equal(result.status, "ok");
   assert.deepEqual(result.tokens, { input: 500, output: 30, cacheRead: 300, cacheWrite: 0 });
   assert.equal(result.finalText, "Tests pass.");
   // Four completed tool items: command, file change, MCP call and web search. A todo is not one.
   assert.equal(result.turns, 4);
+});
+
+test("a crash mid-call settles the open tool call as interrupted before end (MET-279)", async () => {
+  // Fixtures under test/fixtures/codex follow the CLI's JSONL shapes, not a user's recording.
+  const { run: r } = run({ fixture: "crash-mid-call", exit: 2 });
+  const events = await collect(r);
+  const result = await r.result;
+  const call = {
+    type: "tool",
+    id: "item_0",
+    name: "shell",
+    summary: "bash -lc 'pnpm test'",
+    input: { command: "bash -lc 'pnpm test'" },
+  } as const;
+  assert.deepEqual(toolEvents(events), [
+    { ...call, status: "running" },
+    { ...call, status: "interrupted" },
+  ]);
+  const types = events.map((event) => event.type);
+  assert.ok(types.lastIndexOf("tool") < types.lastIndexOf("end"), "interrupted comes before end");
+  assert.equal(types.at(-1), "end");
+  assert.equal(result.status, "error");
+  assert.equal(result.exitCode, 2);
+});
+
+test("a failed command is an error call whose result is the aggregated output", async () => {
+  const dir = mkdtempSync(join(scratch, "failed-tool-"));
+  const fixture = join(dir, "failed.jsonl");
+  writeFileSync(
+    fixture,
+    [
+      JSON.stringify({ type: "thread.started", thread_id: "thread-fake-8" }),
+      JSON.stringify({ type: "turn.started" }),
+      JSON.stringify({
+        type: "item.started",
+        item: {
+          id: "item_0",
+          type: "command_execution",
+          command: "pnpm test",
+          aggregated_output: "",
+          exit_code: null,
+          status: "in_progress",
+        },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "item_0",
+          type: "command_execution",
+          command: "pnpm test",
+          aggregated_output: "1 failing test\n",
+          exit_code: 1,
+          status: "completed",
+        },
+      }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }),
+      "",
+    ].join("\n"),
+  );
+  const r = createCodexAdapter({ bin: FAKE, env: { FAKE_CODEX_FIXTURE: fixture } }).start(
+    task(),
+    repo,
+  );
+  const calls = toolEvents(await collect(r));
+  assert.deepEqual(calls.at(-1), {
+    type: "tool",
+    id: "item_0",
+    name: "shell",
+    summary: "pnpm test (exit 1)",
+    input: { command: "pnpm test" },
+    status: "error",
+    result: "1 failing test\n",
+  });
+});
+
+test("cuts a command result at TOOL_RESULT_MAX and marks the cut (MET-279)", async () => {
+  const dir = mkdtempSync(join(scratch, "long-result-"));
+  const fixture = join(dir, "long-result.jsonl");
+  writeFileSync(
+    fixture,
+    [
+      JSON.stringify({ type: "thread.started", thread_id: "thread-fake-11" }),
+      JSON.stringify({ type: "turn.started" }),
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "item_0",
+          type: "command_execution",
+          command: "cat big",
+          aggregated_output: "x".repeat(5_000),
+          exit_code: 0,
+          status: "completed",
+        },
+      }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }),
+      "",
+    ].join("\n"),
+  );
+  const r = createCodexAdapter({ bin: FAKE, env: { FAKE_CODEX_FIXTURE: fixture } }).start(
+    task(),
+    repo,
+  );
+  const done = toolEvents(await collect(r)).find((call) => call.status === "done");
+  assert.ok(done !== undefined);
+  assert.equal(done.result?.length, 4_000);
+  assert.ok(done.result?.endsWith("…"));
+});
+
+test("two anonymous calls with identical input get distinct ids and settle one each", async () => {
+  const dir = mkdtempSync(join(scratch, "no-id-"));
+  const fixture = join(dir, "no-id.jsonl");
+  const item = { type: "command_execution", command: "ls", aggregated_output: "", exit_code: 0 };
+  writeFileSync(
+    fixture,
+    [
+      JSON.stringify({ type: "thread.started", thread_id: "thread-fake-10" }),
+      JSON.stringify({ type: "turn.started" }),
+      JSON.stringify({ type: "item.started", item: { ...item, status: "in_progress" } }),
+      JSON.stringify({ type: "item.completed", item: { ...item, status: "completed" } }),
+      JSON.stringify({ type: "item.started", item: { ...item, status: "in_progress" } }),
+      JSON.stringify({ type: "item.completed", item: { ...item, status: "completed" } }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }),
+      "",
+    ].join("\n"),
+  );
+  const r = createCodexAdapter({ bin: FAKE, env: { FAKE_CODEX_FIXTURE: fixture } }).start(
+    task(),
+    repo,
+  );
+  const calls = toolEvents(await collect(r));
+  assert.deepEqual(
+    calls.map((call) => [call.id, call.status]),
+    [
+      ["codex-1", "running"],
+      ["codex-1", "done"],
+      ["codex-2", "running"],
+      ["codex-2", "done"],
+    ],
+  );
+  // Two calls, two ids, and neither is left open at the end of the run.
+  assert.deepEqual(new Set(calls.map((call) => call.id)), new Set(["codex-1", "codex-2"]));
+  assert.equal(calls.filter((call) => call.status === "running").length, 2);
+  assert.equal(calls.filter((call) => call.status === "interrupted").length, 0);
+});
+
+test("an MCP failure reads the 0.171.0 { message } error, capped as its result", async () => {
+  const dir = mkdtempSync(join(scratch, "mcp-error-"));
+  const fixture = join(dir, "mcp-error.jsonl");
+  const message = `MCP call failed: ${"x".repeat(5_000)}`;
+  writeFileSync(
+    fixture,
+    [
+      JSON.stringify({ type: "thread.started", thread_id: "thread-fake-12" }),
+      JSON.stringify({ type: "turn.started" }),
+      JSON.stringify({
+        type: "item.started",
+        item: {
+          id: "item_0",
+          type: "mcp_tool_call",
+          server: "harnessd-memory",
+          tool: "search_notes",
+          arguments: { query: "adapters" },
+        },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "item_0",
+          type: "mcp_tool_call",
+          server: "harnessd-memory",
+          tool: "search_notes",
+          arguments: { query: "adapters" },
+          result: null,
+          error: { message },
+        },
+      }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }),
+      "",
+    ].join("\n"),
+  );
+  const r = createCodexAdapter({ bin: FAKE, env: { FAKE_CODEX_FIXTURE: fixture } }).start(
+    task(),
+    repo,
+  );
+  const failed = toolEvents(await collect(r)).at(-1);
+  assert.ok(failed !== undefined);
+  assert.equal(failed.status, "error");
+  assert.equal(failed.result?.length, 4_000);
+  assert.ok(failed.result?.endsWith("…"));
+  assert.ok(failed.result?.startsWith("MCP call failed: "));
+});
+
+test("Codex declares its capabilities and resume matches canResume (MET-279)", () => {
+  const adapter = createCodexAdapter();
+  assert.deepEqual(CODEX_CAPABILITIES, {
+    resume: true,
+    interrupt: false,
+    readOnly: true,
+    streamingDeltas: false,
+    models: { kind: "none" },
+  });
+  assert.deepEqual(adapter.capabilities, CODEX_CAPABILITIES);
+  assert.equal(adapter.capabilities?.resume, adapter.canResume);
+});
+
+test("an unset model adds no --model flag, so no Default id is sent (MET-279)", () => {
+  const argv = codexArgs(task(), {}, repo);
+  assert.ok(!argv.includes("--model"));
+  assert.ok(!argv.includes("Default"));
 });
 
 test("a recorded 0.171.0 stream reports its exact usage totals", async () => {
