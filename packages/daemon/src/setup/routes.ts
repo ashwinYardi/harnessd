@@ -2,7 +2,7 @@
 // the team. The daemon runs only the fixed command for each harness and action; no text
 // from a request reaches a command line. Writes go through the config validator first.
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -11,6 +11,7 @@ import {
   ConfigError,
   DEFAULT_AGENTS,
   type HarnessAction,
+  type HarnessCapabilities,
   type HarnessCard,
   type HarnessId,
   harnessName,
@@ -26,6 +27,9 @@ import {
   validateTeam,
 } from "@harnessd/shared";
 import { parse } from "smol-toml";
+import { CLAUDE_CODE_CAPABILITIES } from "../adapters/claude-code.ts";
+import { CODEX_CAPABILITIES } from "../adapters/codex.ts";
+import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { applyTableKey, withFileLock } from "../config/edit.ts";
 import { loadConfig } from "../config/load.ts";
 import { applyTeam, type TeamChange, TeamEditError } from "../config/team.ts";
@@ -53,6 +57,12 @@ import { parseLoginPrompt } from "./login-prompt.ts";
 export type { HarnessAction, JobView };
 
 const ACTIONS: readonly HarnessAction[] = ["install", "update", "signin"];
+
+/** The team's revision: a short hash of its rows (review R1). A save carries the revision
+ *  its read returned, and the route rejects a save whose revision is no longer current. */
+function teamRevision(agents: readonly TeamAgent[]): string {
+  return createHash("sha256").update(JSON.stringify(agents)).digest("hex").slice(0, 16);
+}
 
 /** Runs one command without a shell and calls `onLine` for each output line. Resolves the exit code. */
 export type SetupRunner = (
@@ -84,6 +94,16 @@ const JOB_TIMEOUT_MS = 10 * 60_000;
 export const OPENCODE_READ_TIMEOUT_MS = 30_000;
 /** How long a model list stays fresh. */
 export const MODELS_CACHE_MS = 5 * 60_000;
+
+/**
+ * Each setup harness's capabilities, straight from its adapter's own constant (MET-305).
+ * Never derived from a harness name: the adapter declares what its CLI can do.
+ */
+const SETUP_CAPABILITIES: Record<SetupHarnessId, HarnessCapabilities> = {
+  "claude-code": CLAUDE_CODE_CAPABILITIES,
+  codex: CODEX_CAPABILITIES,
+  opencode: OPENCODE_CAPABILITIES,
+};
 
 /** The real runner: no shell, inherited environment, killed after ten minutes. */
 export const spawnRunner: SetupRunner = (cmd, args, onLine) =>
@@ -286,6 +306,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
           checks: checks.filter((c) => c.id.startsWith(`harness.${id}.`)),
           commands: manualCommands(id),
           job: jobs.get(id) ?? null,
+          capabilities: SETUP_CAPABILITIES[id],
         }),
       ),
     };
@@ -363,22 +384,26 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { ...job };
   }
 
-  /** Runs one short OpenCode read with the binary the status engine checks. */
-  async function opencodeRead(
+  /**
+   * Runs one short harness read with the binary the status engine checks. The shown command
+   * names the harness's own id, so a reason reads `opencode models --standalone exited 2`.
+   */
+  async function cliRead(
+    id: SetupHarnessId,
     args: readonly string[],
   ): Promise<{ stdout: string } | { reason: string }> {
-    const found = await locateHarness("opencode", {
+    const found = await locateHarness(id, {
       config: await mergedConfig(),
       env: options.env,
       isExecutable: isExec,
     });
-    if ("absent" in found) return { reason: `${found.absent}. Install OpenCode first.` };
+    if ("absent" in found) return { reason: `${found.absent}. Install ${harnessName(id)} first.` };
     const res = await exec(found.path, args, {
       cwd: options.repoDir,
       env: options.env,
       timeoutMs: OPENCODE_READ_TIMEOUT_MS,
     });
-    const shown = `opencode ${args.slice(0, 2).join(" ")}`;
+    const shown = `${id} ${args.slice(0, 2).join(" ")}`;
     if (res.code === 124) {
       return { reason: `${shown} timed out after ${OPENCODE_READ_TIMEOUT_MS / 1000} s` };
     }
@@ -386,6 +411,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     if (res.code !== 0) return { reason: `${shown} exited ${res.code}` };
     return { stdout: res.stdout };
   }
+
+  /** OpenCode's short reads: the same binary search and limits as any harness read. */
+  const opencodeRead = (args: readonly string[]) => cliRead("opencode", args);
 
   /** GET /api/setup/opencode/models: the `<provider>/<model>` ids OpenCode lists. Never a 500. */
   async function opencodeModels(): Promise<{ models: string[]; reason?: string }> {
@@ -405,6 +433,35 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     }
     modelsCache = { at: now(), models };
     return { models: [...models] };
+  }
+
+  /**
+   * GET /api/harnesses/<id>/models (MET-305): one setup harness's own model ids, decided by
+   * its capabilities alone. kind `none` runs nothing: the menu holds Harness default plus any
+   * configured model. kind `cli` runs the adapter's fixed argv — for OpenCode the same read
+   * and cache as /api/setup/opencode/models. No request text reaches a command line.
+   */
+  async function harnessModels(
+    raw: string | undefined,
+  ): Promise<{ models: string[]; reason?: string }> {
+    if (raw === undefined || !(SETUP_HARNESSES as readonly string[]).includes(raw)) {
+      throw new HttpError(404, "not_found", "harnessd has no setup harness by that id.");
+    }
+    const caps = SETUP_CAPABILITIES[raw as SetupHarnessId];
+    if (caps.models.kind === "none") return { models: [] };
+    if (raw === "opencode") return opencodeModels();
+    let read: { stdout: string } | { reason: string };
+    try {
+      read = await cliRead(raw as SetupHarnessId, caps.models.argv);
+    } catch (e) {
+      read = { reason: (e as Error).message };
+    }
+    if ("reason" in read) return { models: [], reason: read.reason };
+    const models = parseModels(read.stdout);
+    if (models.length === 0) {
+      return { models: [], reason: `${raw} models listed no models. Sign in a provider first.` };
+    }
+    return { models };
   }
 
   /**
@@ -500,7 +557,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { bin };
   }
 
-  async function team(): Promise<{ agents: TeamAgent[] }> {
+  async function team(): Promise<{ agents: TeamAgent[]; revision: string }> {
     try {
       return await readTeam();
     } catch (e) {
@@ -509,7 +566,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     }
   }
 
-  async function readTeam(): Promise<{ agents: TeamAgent[] }> {
+  async function readTeam(): Promise<{ agents: TeamAgent[]; revision: string }> {
     const [merged, base, file] = await Promise.all([
       loadConfig({
         globalDir: options.globalDir,
@@ -520,25 +577,28 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     ]);
     const tables =
       file === "" ? {} : (parseConfigFile(parse(file), ".harnessd/config.toml").agents ?? {});
-    return {
-      agents: Object.values(merged.agents).map((a) => ({
-        name: a.name,
-        role: a.role,
-        harness: a.harness,
-        model: a.model ?? "",
-        removable: a.name in tables && !(a.name in base.agents),
-      })),
-    };
+    const agents: TeamAgent[] = Object.values(merged.agents).map((a) => ({
+      name: a.name,
+      role: a.role,
+      harness: a.harness,
+      model: a.model ?? "",
+      removable: a.name in tables && !(a.name in base.agents),
+    }));
+    return { agents, revision: teamRevision(agents) };
   }
 
   function rowsOf(body: unknown): TeamRow[] {
     const agents = (body as { agents?: unknown } | null)?.agents;
+    const keys = Object.keys(body as object).sort();
     const ok =
       typeof body === "object" &&
       body !== null &&
-      Object.keys(body).length === 1 &&
+      // The picker's save carries the revision it read (review R1); Settings may not.
+      ((keys.length === 1 && keys[0] === "agents") ||
+        (keys.length === 2 && keys[0] === "agents" && keys[1] === "revision")) &&
       Array.isArray(agents) &&
       agents.length <= 50 &&
+      ["undefined", "string"].includes(typeof (body as { revision?: unknown }).revision) &&
       agents.every(
         (a) =>
           typeof a === "object" &&
@@ -553,7 +613,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       throw new HttpError(
         400,
         "invalid_body",
-        'send { "agents": [{ "name", "role", "harness", "model"? }] }',
+        'send { "agents": [{ "name", "role", "harness", "model"? }], "revision"? }',
       );
     }
     return (agents as TeamRow[]).map((a) => ({
@@ -570,6 +630,16 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       throw new HttpError(400, "invalid_body", Object.values(fields)[0] ?? "invalid team", fields);
     }
     const current = await team();
+    // A save the picker queued against an older read is rejected (review R1): a save
+    // another surface made between that read and this post must not be overwritten.
+    const sent = (body as { revision?: unknown }).revision;
+    if (typeof sent === "string" && sent !== current.revision) {
+      throw new HttpError(
+        409,
+        "stale_team",
+        "The team changed since it was read. Reload the team and pick again.",
+      );
+    }
     const merged = new Map(current.agents.map((a) => [a.name, a]));
     const wanted = new Set(rows.map((r) => r.name));
     const change: TeamChange = { set: {}, remove: [] };
@@ -604,7 +674,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       change.set[row.name] = {
         role: row.role as AgentRole,
         harness: row.harness as HarnessId,
-        ...(row.model ? { model: row.model } : {}),
+        // The model is written whenever the row changes, empty included: `model = ""`
+        // clears any model the roster or a lower layer set (review R2). rowsOf has
+        // already normalized a missing model to "".
+        model: row.model ?? "",
       };
     }
     if (Object.keys(change.set).length === 0 && change.remove.length === 0) {
@@ -633,6 +706,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     { method: "GET", path: "/api/harnesses", handler: harnesses },
     { method: "GET", path: "/api/team", handler: team },
     { method: "POST", path: "/api/team", handler: ({ body }) => queue(() => saveTeam(body)) },
+    {
+      method: "GET",
+      path: "/api/harnesses/:id/models",
+      handler: ({ params }) => harnessModels(params?.id),
+    },
   ];
   for (const harness of SETUP_HARNESSES) {
     const spec = harnessSetupSpec(harness);

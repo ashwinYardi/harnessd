@@ -655,7 +655,8 @@ export function parseAgentSettings(
   if (t.harness !== undefined) {
     out.harness = c.oneOf(t.harness, keyPath(path, "harness"), HARNESSES, isHarnessId);
   }
-  if (t.model !== undefined) out.model = c.string(t.model, keyPath(path, "model"));
+  // An empty model is allowed: it is the harness default (review R2).
+  if (t.model !== undefined) out.model = c.text(t.model, keyPath(path, "model"));
   if (t.fallback_harness !== undefined) {
     out.fallback_harness = c.oneOf(
       t.fallback_harness,

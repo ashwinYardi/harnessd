@@ -987,7 +987,7 @@ export async function runReview(
       prompt,
       budgetMs: input.budgetMs,
       ...(input.maxTurns === undefined ? {} : { maxTurns: input.maxTurns }),
-      ...(agent.model === undefined ? {} : { model: agent.model }),
+      ...(agent.model ? { model: agent.model } : {}),
     });
     if (env !== undefined) task.env = env;
     if (cancelled()) return { pr, tokens, cancelled: true };

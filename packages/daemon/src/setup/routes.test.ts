@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { JobView, ServerEvent } from "@harnessd/shared";
+import { CLAUDE_CODE_CAPABILITIES } from "../adapters/claude-code.ts";
+import { CODEX_CAPABILITIES } from "../adapters/codex.ts";
+import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { loadConfig } from "../config/load.ts";
 import { resolveAgentConfig } from "../config/merge.ts";
 import { startDaemon } from "../server/daemon.ts";
@@ -114,6 +117,7 @@ async function serve(extra: Partial<SetupOptions> = {}, workspace = WORKSPACE) {
     runs,
     syncs,
     bus: setup.bus,
+    url: daemon.url,
     get,
     post,
     finish: (code: number) => finish(code),
@@ -829,6 +833,58 @@ test("a saved backend row with harness codex passes the config validator and run
   }
 });
 
+test("GET /api/team answers with a revision, and a POST with a stale one is a 409 that writes nothing (review R1)", async () => {
+  const s = await serve();
+  try {
+    const first = (await s.get("/api/team")) as { agents: unknown[]; revision: string };
+    assert.match(first.revision, /^[0-9a-f]+$/);
+    const stale = await s.post("/api/team", { agents: TEAM, revision: "0".repeat(16) });
+    assert.equal(stale.status, 409);
+    assert.match(
+      ((await stale.json()) as { message: string }).message,
+      /changed since it was read/,
+    );
+    // The stale save wrote nothing and ran no sync.
+    assert.deepEqual(s.syncs, []);
+    // The revision the read returned is still current: a POST with it saves.
+    const current = await s.post("/api/team", { agents: TEAM, revision: first.revision });
+    assert.equal(current.status, 200);
+  } finally {
+    await s.close();
+  }
+});
+
+test('Harness default writes model = "" and the merged config drops the built-in reviewer\'s model (review R2)', async () => {
+  const s = await serve();
+  try {
+    // The reviewer keeps Codex but picks Harness default: the row's model is empty.
+    const team = [
+      { name: "coordinator", role: "coordinator", harness: "claude-code" },
+      { name: "backend", role: "backend", harness: "claude-code" },
+      { name: "frontend", role: "frontend", harness: "claude-code" },
+      { name: "qa", role: "qa", harness: "claude-code" },
+      { name: "reviewer", role: "reviewer", harness: "codex", model: "" },
+      { name: "docs", role: "frontend", harness: "claude-code" },
+    ];
+    const res = await s.post("/api/team", { agents: team });
+    assert.equal(res.status, 200);
+    const file = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.match(file, /\[agents\.reviewer\]\nrole = "reviewer"\nharness = "codex"\nmodel = ""\n/);
+    const merged = await loadConfig({
+      globalDir: s.globalDir,
+      workspaceDir: join(s.repoDir, ".harnessd"),
+    });
+    // The resolver treats the empty key as the harness default: no model id survives.
+    assert.equal(resolveAgentConfig(merged, "reviewer").model, undefined);
+    const listed = (await s.get("/api/team")) as {
+      agents: Array<{ name: string; model: string }>;
+    };
+    assert.equal(listed.agents.find((a) => a.name === "reviewer")?.model, "");
+  } finally {
+    await s.close();
+  }
+});
+
 test("an invalid team writes nothing and names each bad field", async () => {
   const s = await serve();
   try {
@@ -1000,6 +1056,84 @@ test("the models route gives an empty list and a reason, never a 500", async () 
     assert.doesNotMatch(JSON.stringify(failed), /sk-secret-value|token/);
   } finally {
     await broken.close();
+  }
+});
+
+test("GET /api/harnesses cards carry the adapter's capabilities (MET-305)", async () => {
+  const s = await serve();
+  try {
+    const body = (await s.get("/api/harnesses")) as {
+      harnesses: Array<{ id: string; capabilities?: unknown }>;
+    };
+    assert.deepEqual(
+      body.harnesses.map((h) => [h.id, h.capabilities]),
+      [
+        ["claude-code", CLAUDE_CODE_CAPABILITIES],
+        ["codex", CODEX_CAPABILITIES],
+        ["opencode", OPENCODE_CAPABILITIES],
+      ],
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+test("GET /api/harnesses/opencode/models shares the setup models read and its cache (MET-305)", async () => {
+  const s = await serveOpencode();
+  try {
+    const want = {
+      models: [
+        "deepseek/deepseek-chat",
+        "deepseek/deepseek-reasoner",
+        "openrouter/qwen/qwen3-coder:free",
+      ],
+    };
+    assert.deepEqual(await s.get("/api/harnesses/opencode/models"), want);
+    // The same read and cache as /api/setup/opencode/models: no second command.
+    assert.deepEqual(await s.get("/api/setup/opencode/models"), want);
+    assert.deepEqual(await s.fake.calls(), ["models --standalone"]);
+    s.tick(MODELS_CACHE_MS - 1);
+    assert.deepEqual(await s.get("/api/harnesses/opencode/models"), want);
+    assert.deepEqual(await s.fake.calls(), ["models --standalone"]);
+    s.tick(1);
+    assert.deepEqual(await s.get("/api/harnesses/opencode/models"), want);
+    assert.deepEqual(await s.fake.calls(), ["models --standalone", "models --standalone"]);
+    // No request text reaches a command line, and no setup job runs.
+    assert.deepEqual(s.runs, []);
+  } finally {
+    await s.close();
+  }
+});
+
+test("GET /api/harnesses/<id>/models runs nothing when the harness lists no models (MET-305)", async () => {
+  let execCalls = 0;
+  const s = await serve({
+    exec: async () => {
+      execCalls += 1;
+      return { code: 0, stdout: "should never run", stderr: "" };
+    },
+  });
+  try {
+    assert.deepEqual(await s.get("/api/harnesses/claude-code/models"), { models: [] });
+    assert.deepEqual(await s.get("/api/harnesses/codex/models"), { models: [] });
+    assert.equal(execCalls, 0);
+    assert.deepEqual(s.runs, []);
+  } finally {
+    await s.close();
+  }
+});
+
+test("GET /api/harnesses/<unknown id>/models is a 404 that runs nothing (MET-305)", async () => {
+  const s = await serveOpencode();
+  try {
+    for (const id of ["antigravity", "cursor", "grok"]) {
+      const res = await fetch(`${s.url}/api/harnesses/${id}/models`);
+      assert.equal(res.status, 404, id);
+    }
+    assert.deepEqual(await s.fake.calls(), []);
+    assert.deepEqual(s.runs, []);
+  } finally {
+    await s.close();
   }
 });
 

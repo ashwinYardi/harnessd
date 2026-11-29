@@ -437,7 +437,7 @@ export async function decideReview(
     budgetMs: deps.budgetMs ?? DEFAULT_REVIEW_DECISION_BUDGET_MS,
     maxTurns: deps.maxTurns ?? COORDINATOR_MAX_TURNS,
   };
-  if (deps.agent.model !== undefined) task.model = deps.agent.model;
+  if (deps.agent.model) task.model = deps.agent.model;
 
   let reply: Awaited<ReturnType<typeof runForReply>>;
   try {

@@ -135,6 +135,7 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/harnesses",
         "GET /api/team",
         "POST /api/team",
+        "GET /api/harnesses/:id/models",
         "POST /api/harnesses/claude-code/install",
         "POST /api/harnesses/claude-code/update",
         "POST /api/harnesses/claude-code/signin",
@@ -499,6 +500,173 @@ test("a reconnect with an older Last-Event-ID replays the missed job frame", asy
     assert.deepEqual((missed.data as JobView).lines, ["added 1 package"]);
   } finally {
     finish(0);
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("a team save while the loop runs refreshes the running loop's agent table (MET-305)", async (t) => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  const daemon = await startDaemon({ routes: app.routes });
+  const post = (path: string, body: unknown) =>
+    fetch(`${daemon.url}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  try {
+    const seen = readEvents(
+      await fetch(`${daemon.url}/api/events`, { signal: AbortSignal.timeout(10_000) }),
+      (events) =>
+        events.some(
+          (e) =>
+            e.event === "agents" &&
+            ((e.data as { agents?: Array<{ name: string; harness: string }> }).agents ?? []).some(
+              (a) => a.name === "backend" && a.harness === "codex",
+            ),
+        ),
+    );
+    const started = await post("/api/start", {});
+    assert.equal(started.status, 200);
+    const loop = app.loop();
+    assert.ok(loop);
+    const refresh = t.mock.method(loop, "refreshAgents");
+
+    const before = (await (await fetch(`${daemon.url}/api/agents`)).json()) as {
+      agents: Array<{ name: string; harness: string }>;
+    };
+    assert.equal(
+      before.agents.find((a) => a.name === "backend")?.harness,
+      "claude-code",
+      "the loop starts on the config it was built with",
+    );
+
+    // The card save: the whole team, with only backend's harness and model changed.
+    const team = (await (await fetch(`${daemon.url}/api/team`)).json()) as {
+      agents: Array<{ name: string; role: string; harness: string; model: string }>;
+    };
+    const rows = team.agents.map(({ name, role, harness, model }) => ({
+      name,
+      role,
+      harness,
+      model,
+    }));
+    const backend = rows.find((a) => a.name === "backend");
+    assert.ok(backend);
+    backend.harness = "codex";
+    backend.model = "gpt-5";
+    const saved = await post("/api/team", { agents: rows });
+    assert.equal(saved.status, 200);
+
+    // Verify the route updates the dispatch table, as well as the published agent view.
+    assert.equal(refresh.mock.callCount(), 1);
+    const refreshed = refresh.mock.calls[0]?.arguments[0].backend;
+    assert.equal(refreshed?.harness, "codex");
+    assert.equal(refreshed?.model, "gpt-5");
+    const after = (await (await fetch(`${daemon.url}/api/agents`)).json()) as typeof before;
+    assert.equal(after.agents.find((a) => a.name === "backend")?.harness, "codex");
+    const events = await seen;
+    const published = events.find(
+      (e) =>
+        e.event === "agents" &&
+        ((e.data as { agents: Array<{ name: string; harness: string }> }).agents ?? []).some(
+          (a) => a.name === "backend" && a.harness === "codex",
+        ),
+    );
+    assert.ok(published, "the refresh publishes an agents event");
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("a harness switch with the model unset drops the built-in reviewer's model at the next dispatch (review R2)", async (t) => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  const daemon = await startDaemon({ routes: app.routes });
+  const post = (path: string, body: unknown) =>
+    fetch(`${daemon.url}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  try {
+    const started = await post("/api/start", {});
+    assert.equal(started.status, 200);
+    const loop = app.loop();
+    assert.ok(loop);
+    const refresh = t.mock.method(loop, "refreshAgents");
+
+    const before = (await (await fetch(`${daemon.url}/api/team`)).json()) as {
+      agents: Array<{ name: string; role: string; harness: string; model: string }>;
+    };
+    const reviewer = before.agents.find((a) => a.name === "reviewer");
+    assert.equal(reviewer?.harness, "codex");
+    assert.equal(reviewer?.model, "gpt-6.2-sol");
+
+    // The card save: the reviewer switches harness with 'Harness default', which saves
+    // an empty model. The old Codex model id must not pass to the new harness.
+    const rows = before.agents.map((row) =>
+      row.name === "reviewer"
+        ? { name: row.name, role: row.role, harness: "claude-code", model: "" }
+        : { name: row.name, role: row.role, harness: row.harness, model: row.model },
+    );
+    const saved = await post("/api/team", { agents: rows });
+    assert.equal(saved.status, 200);
+
+    assert.equal(refresh.mock.callCount(), 1);
+    const refreshed = refresh.mock.calls[0]?.arguments[0].reviewer;
+    assert.equal(refreshed?.harness, "claude-code");
+    assert.equal(refreshed?.model, undefined, "the harness default, not the inherited id");
+    // The team list also shows the effective model: empty, not the inherited id.
+    const after = (await (await fetch(`${daemon.url}/api/team`)).json()) as typeof before;
+    assert.equal(after.agents.find((a) => a.name === "reviewer")?.model, "");
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("Harness default with the harness unchanged clears the built-in reviewer's model at the next dispatch (review R2)", async (t) => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  const daemon = await startDaemon({ routes: app.routes });
+  const post = (path: string, body: unknown) =>
+    fetch(`${daemon.url}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  try {
+    const started = await post("/api/start", {});
+    assert.equal(started.status, 200);
+    const loop = app.loop();
+    assert.ok(loop);
+    const refresh = t.mock.method(loop, "refreshAgents");
+
+    const before = (await (await fetch(`${daemon.url}/api/team`)).json()) as {
+      agents: Array<{ name: string; role: string; harness: string; model: string }>;
+    };
+    assert.equal(before.agents.find((a) => a.name === "reviewer")?.model, "gpt-6.2-sol");
+
+    // The card save: the reviewer keeps Codex and picks Harness default, which saves an
+    // empty model. The inherited gpt-6.2-sol must not reach the next dispatch.
+    const rows = before.agents.map((row) =>
+      row.name === "reviewer"
+        ? { name: row.name, role: row.role, harness: row.harness, model: "" }
+        : { name: row.name, role: row.role, harness: row.harness, model: row.model },
+    );
+    const saved = await post("/api/team", { agents: rows });
+    assert.equal(saved.status, 200);
+
+    assert.equal(refresh.mock.callCount(), 1);
+    const refreshed = refresh.mock.calls[0]?.arguments[0].reviewer;
+    assert.equal(refreshed?.harness, "codex");
+    assert.equal(refreshed?.model, undefined, "the harness default, not the inherited id");
+    const after = (await (await fetch(`${daemon.url}/api/team`)).json()) as typeof before;
+    assert.equal(after.agents.find((a) => a.name === "reviewer")?.model, "");
+  } finally {
     app.close();
     await daemon.close();
   }

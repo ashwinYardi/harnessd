@@ -841,7 +841,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       budgetMs,
       maxTurns,
     };
-    if (deps.agent.model !== undefined) task.model = deps.agent.model;
+    if (deps.agent.model) task.model = deps.agent.model;
 
     const reply: RunReply = await runForReply(deps.adapter, coordinatorTask(task), deps.cwd);
     if (reply.usageUnknown === true) unknownReplies += 1;

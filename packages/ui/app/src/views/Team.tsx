@@ -1,68 +1,80 @@
-// The team: each agent's run — task, latest action, elapsed time, budget used and tokens
-// (MET-18, MET-303 renames the view). Live changes apply in place; the row under the pointer
-// or focus keeps its place (MET-61). The selected agent's runs open in the detail pane.
-import type { AgentView, HarnessId, HarnessLimit, RunView } from "@harnessd/shared";
+// The team as teammates (MET-305, D-072): one live card per agent, in the agents snapshot's
+// order — coordinator, builders, reviewer, QA. Each card carries a generated avatar with the
+// live state on it, the member's harness (with its logo) and model as menus, and opens the
+// member's activity in the detail pane. Live changes apply in place; one pin group holds the
+// grid's visual order for the card under the pointer or focus (MET-61). The harness and model
+// menus save through POST /api/team: the server's current roster, with only that member
+// changed (review R1).
+import type {
+  AgentView,
+  HarnessCard,
+  HarnessId,
+  HarnessLimit,
+  LogLine,
+  RunView,
+  TeamAgent,
+} from "@harnessd/shared";
+import { HARNESSES } from "@harnessd/shared";
 import { ChevronRightIcon } from "lucide-react";
-import { useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError } from "../api.ts";
+import { AgentAvatar, type AgentAvatarState } from "../components/agent-avatar.tsx";
 import { HarnessName } from "../components/service-logo.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Card } from "../components/ui/card.tsx";
 import { ScrollArea } from "../components/ui/scroll-area.tsx";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
-import { type RowProps, usePin } from "../hooks/usePin.ts";
+import { Spinner } from "../components/ui/spinner.tsx";
+import { usePin } from "../hooks/usePin.ts";
+import { agentCardState, agentStateText } from "../lib/agentState.ts";
 import { cn } from "../lib/cn.ts";
-import { budgetText, budgetUsed, duration, tokens } from "../lib/format.ts";
+import { clockTime, duration, tokens } from "../lib/format.ts";
 import { agentLimit, limitText } from "../lib/limits.ts";
 import type { ShellContext } from "../lib/route.ts";
+import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
 
-/** Past this share of its budget a run is marked, so a timeout is no surprise. */
-const BUDGET_WARN = 0.8;
+/** The Select value for "no model": the route saves an empty model, so POST drops the key. */
+const HARNESS_DEFAULT = "__harness-default__";
 
-function Budget({ run, now }: { run: RunView; now: Date }) {
-  const used = budgetUsed(run.startedAt, run.budgetMs, now);
-  const pct = Math.round(used * 100);
-  const warn = used >= BUDGET_WARN;
-  return (
-    <span className="flex items-center gap-2">
-      <span aria-hidden="true" className="h-1.5 w-20 overflow-hidden rounded-full bg-accent">
-        <span
-          className={cn("block h-full rounded-full", warn ? "bg-warning" : "bg-primary")}
-          style={{ width: `${Math.min(100, pct)}%` }}
-        />
-      </span>
-      <span
-        className={cn(
-          "w-10 text-right tabular-nums",
-          warn && "font-medium text-warning-foreground",
-        )}
-      >
-        {pct}%
-      </span>
-      <span className="text-muted-foreground">of {budgetText(run.budgetMs)}</span>
-    </span>
-  );
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** What one harness's model menu knows: the route's list, or why it could not be read. */
+type ModelList =
+  | { state: "loading" }
+  | { state: "ready"; models: string[] }
+  | { state: "failed"; reason: string };
+
+/** One card's save, as the route's answer or error reported it. */
+type CardSave =
+  | { kind: "saving" }
+  | { kind: "saved"; syncError?: string }
+  | { kind: "error"; text: string };
+
+/** A member's pending pick, until the route's answer replaces it. */
+interface Draft {
+  harness: HarnessId;
+  model: string;
 }
 
-/** One table row: a run, or the Idle row of an agent with no runs. */
-interface AgentRow {
-  key: string;
-  run: RunView | null;
-}
-
-interface AgentGroup {
-  id: string;
-  agent: AgentView;
-  rows: AgentRow[];
-}
-
-const rowKey = (row: AgentRow) => row.key;
-/** The agents' rows stack in one table, so a change above a pinned row holds too. */
-const STACKED = { stacked: true };
+/** The state dot's colour. Red, amber and emerald each keep their one job; the accent never. */
+const STATE_DOT: Record<AgentAvatarState, string> = {
+  working: "bg-success",
+  waiting: "bg-warning",
+  limited: "bg-error",
+  idle: "bg-muted-foreground/50",
+};
 
 /** An agent's opener button, found in the live DOM by its stable agent id (review R3):
- *  a live update can rebuild the row that held the button, so the pane looks the opener
+ *  a live update can rebuild the card that held the button, so the pane looks the opener
  *  up when it closes instead of holding a node that may already be disconnected. */
 function findOpener(name: string): HTMLElement | null {
   for (const button of document.querySelectorAll<HTMLElement>("[data-agent-opener]")) {
@@ -71,151 +83,138 @@ function findOpener(name: string): HTMLElement | null {
   return null;
 }
 
-function toGroups(agents: readonly AgentView[]): AgentGroup[] {
-  return agents.map((agent) => ({
-    id: agent.name,
-    agent,
-    rows:
-      agent.runs.length > 0
-        ? agent.runs.map((run) => ({ key: `${agent.name}/${run.issueKey}`, run }))
-        : [{ key: agent.name, run: null }],
-  }));
-}
-
-function AgentName({
+function StateLine({
   agent,
-  rows,
-  selected,
-  onSelect,
+  holds,
+  paused,
+  setup,
 }: {
   agent: AgentView;
-  rows: number;
-  selected: boolean;
-  onSelect: () => void;
+  holds: readonly HarnessLimit[];
+  paused: boolean;
+  setup: boolean;
 }) {
+  const state = agentCardState(agent, holds, { paused, setup });
   return (
-    <th
-      className="px-3 py-2.5 text-left align-top font-medium md:px-4"
-      rowSpan={Math.max(1, rows)}
-      scope="row"
+    <span
+      className="flex shrink-0 items-center gap-1.5 text-muted-foreground text-xs"
+      data-agent-state={state}
     >
-      <button
-        aria-label={`Show ${agent.name}'s runs`}
-        aria-expanded={selected}
-        className={cn(
-          "-mx-1 flex flex-col items-start gap-0.5 rounded-sm px-1 py-0.5 text-left outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
-          selected && "bg-accent text-foreground",
-        )}
-        data-agent-opener={agent.name}
-        onClick={() => onSelect()}
-        type="button"
-      >
-        <span className="flex items-center gap-1 text-sm">
-          {agent.name}
-          <ChevronRightIcon aria-hidden="true" className="size-3 text-muted-foreground" />
-        </span>
-        <span className="flex items-center gap-1 font-normal text-muted-foreground text-xs">
-          {agent.role === agent.name ? "" : `${agent.role}, `}
-          <HarnessName harness={agent.harness} />
-        </span>
-      </button>
-    </th>
+      <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", STATE_DOT[state])} />
+      <span className="truncate">{agentStateText(agent, holds, state)}</span>
+    </span>
   );
 }
 
-function AgentRows({
-  group,
-  limits,
-  live,
-  now,
-  rowProps,
-  onSelect,
-  selected,
-}: {
-  group: AgentGroup;
-  /** Holds in force. */
-  limits: readonly HarnessLimit[];
-  /** Keys of the rows in the newest snapshot. A pinned run not in it has ended. */
-  live: ReadonlySet<string>;
-  now: Date;
-  rowProps: RowProps;
-  selected: boolean;
-  onSelect: () => void;
-}) {
-  const { agent } = group;
-  // A pinned run that ended keeps its row; the agent is not also shown Idle below it. A pinned
-  // Idle row keeps its place when the agent starts a run, until the pointer and focus leave.
-  const idleBelowRun = (r: AgentRow, i: number) =>
-    !r.run && live.has(r.key) && group.rows.slice(0, i).some((above) => above.run);
-  const rows = group.rows.filter((r, i) => !idleBelowRun(r, i));
+interface CardPickProps {
+  agent: AgentView;
+  cards: Map<string, HarnessCard>;
+  value: Draft;
+  models: Record<string, ModelList>;
+  onHarness: (harness: HarnessId) => void;
+  onModel: (model: string) => void;
+  readOnlyOnly: boolean;
+  teamReady: boolean;
+}
+
+/** The two sibling menus of one card. A menu click never opens the pane (MET-305). */
+function CardPicks({
+  agent,
+  cards,
+  value,
+  models,
+  onHarness,
+  onModel,
+  readOnlyOnly,
+  teamReady,
+}: CardPickProps) {
+  const harness = value.harness;
+  const model = value.model;
+  const cap = cards.get(harness)?.capabilities;
+  const list = models[harness];
+  const listReady = list?.state === "ready";
+  // The model menu turns on from the capabilities' models kind only, never from an id.
+  const modelEnabled = teamReady && cap !== undefined && listReady;
+
+  const modelOptions = useMemo(() => {
+    const ids = cap?.models.kind === "cli" && list?.state === "ready" ? list.models : [];
+    const options = [HARNESS_DEFAULT, ...ids];
+    // A model configured in Settings stays listed, so the menu never shows a bare value.
+    if (model !== "" && !ids.includes(model)) options.push(model);
+    return options;
+  }, [cap, list, model]);
+
   return (
-    <>
-      {rows.map(({ key, run }, i) => {
-        const name = i === 0 && (
-          <AgentName agent={agent} onSelect={onSelect} rows={rows.length} selected={selected} />
-        );
-        if (!run) {
-          // A held harness says why the agent is idle (MET-70): a quiet state, not an error.
-          const hold = agentLimit(agent, limits);
-          return (
-            <tr className="border-t" key={key} {...rowProps(key)}>
-              {name}
-              <td className="truncate px-3 py-2.5 text-muted-foreground md:px-4">
-                {hold ? limitText(hold) : "Idle"}
-              </td>
-            </tr>
-          );
-        }
-        const ended = !live.has(key);
-        return (
-          <tr
-            className={cn("border-t", run.stopping && !ended && "bg-warning-surface")}
-            key={key}
-            {...rowProps(key)}
-          >
-            {name}
-            <td className="max-w-0 px-3 py-2.5 align-top md:px-4">
-              <span className="flex items-baseline gap-2">
-                <span className="shrink-0 font-mono text-muted-foreground text-xs">
-                  {run.issueKey}
-                </span>
-                <span className="truncate">{run.title}</span>
+    <div className="flex min-w-0 items-center gap-2">
+      <Select
+        disabled={!teamReady}
+        onValueChange={(v) => {
+          // A model id belongs to one harness: the pick resets it to the new default.
+          onHarness(String(v) as HarnessId);
+        }}
+        value={harness}
+      >
+        <SelectTrigger
+          aria-label={`Harness of ${agent.name}`}
+          className="min-w-0! flex-1 text-xs"
+          size="sm"
+        >
+          <SelectValue>{(v: string) => <HarnessName harness={v} />}</SelectValue>
+        </SelectTrigger>
+        <SelectContent data-agent-menu={agent.name}>
+          {HARNESSES.map((id) => {
+            const cardCap = cards.get(id)?.capabilities;
+            // A harness is pickable only when its card says what it can do (MET-305); a
+            // coordinator runs read-only, so it sees only the readOnly ones (D-059).
+            if (readOnlyOnly && cardCap?.readOnly !== true) return null;
+            const enabled = cardCap !== undefined;
+            return (
+              <SelectItem disabled={!enabled} key={id} value={id}>
+                <HarnessName harness={id} />
+              </SelectItem>
+            );
+          })}
+        </SelectContent>
+      </Select>
+      <Select
+        disabled={!modelEnabled}
+        onValueChange={(v) => {
+          const picked = String(v);
+          onModel(picked === HARNESS_DEFAULT ? "" : picked);
+        }}
+        value={model === "" ? HARNESS_DEFAULT : model}
+      >
+        <SelectTrigger
+          aria-label={`Model of ${agent.name}`}
+          className="min-w-0! flex-1"
+          size="sm"
+          title={model || "Harness default"}
+        >
+          <SelectValue>
+            {(v: string) => (
+              <span className={cn("truncate text-xs", v !== HARNESS_DEFAULT && "font-mono")}>
+                {v === HARNESS_DEFAULT ? "Harness default" : v}
               </span>
-              <span
-                className={cn(
-                  "flex min-w-0 items-center gap-1.5 overflow-hidden font-mono text-muted-foreground text-xs",
-                  run.stopping && !ended && "text-warning-foreground",
-                )}
-              >
-                <HarnessName
-                  harness={run.harness ?? agent.harness}
-                  className="shrink-0 font-sans"
-                />
-                {run.switchReason !== undefined && run.harness !== agent.harness && (
-                  <span className="hidden shrink-0 sm:inline">· {run.switchReason}</span>
-                )}
-                <span className="truncate">
-                  {ended
-                    ? "Ended"
-                    : run.stopping
-                      ? "Stopping for pause"
-                      : (run.lastAction ?? "Starting")}
-                </span>
+            )}
+          </SelectValue>
+        </SelectTrigger>
+        <SelectContent
+          className="w-max max-w-[min(22rem,calc(100vw-2rem))] min-w-(--anchor-width)"
+          data-agent-menu={agent.name}
+        >
+          {modelOptions.map((id) => (
+            <SelectItem key={id} value={id}>
+              <span className={cn("wrap-anywhere text-xs", id !== HARNESS_DEFAULT && "font-mono")}>
+                {id === HARNESS_DEFAULT ? "Harness default" : id}
               </span>
-            </td>
-            <td className="hidden px-4 py-2.5 text-right align-top tabular-nums md:table-cell">
-              {!ended && duration(now.getTime() - Date.parse(run.startedAt))}
-            </td>
-            <td className="hidden px-4 py-2.5 align-top text-xs lg:table-cell">
-              {!ended && <Budget now={now} run={run} />}
-            </td>
-            <td className="hidden px-4 py-2.5 text-right align-top tabular-nums lg:table-cell">
-              {tokens(run.tokens)}
-            </td>
-          </tr>
-        );
-      })}
-    </>
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {cap === undefined && (
+        <span className="sr-only">{`${agent.name}'s harness reports no capabilities; its menus stay off.`}</span>
+      )}
+    </div>
   );
 }
 
@@ -251,11 +250,33 @@ function RunDetail({
   );
 }
 
-/** The detail pane's content for one agent: its current run, then its recent runs (MET-303). */
+/** The run's log lines: the last 20 this agent wrote on this issue, from the live log. */
+function RunLog({ agentName, lines, run }: { agentName: string; lines: LogLine[]; run: RunView }) {
+  const shown = lines
+    .filter((l) => l.source === agentName && l.issueKey === run.issueKey)
+    .slice(-20);
+  if (shown.length === 0) {
+    return <p className="text-muted-foreground text-xs">No log lines yet.</p>;
+  }
+  return (
+    <ol className="flex flex-col gap-1" aria-label="Log lines">
+      {shown.map((line) => (
+        <li className="flex gap-2 font-mono text-muted-foreground text-xs" key={line.seq}>
+          <span className="shrink-0 tabular-nums">{clockTime(line.at)}</span>
+          <span className="min-w-0 break-words">{line.text}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/** The detail pane's content for one agent: its current run with its log lines and token
+ *  use, then its recent runs (MET-303, MET-305). No full transcript. */
 function AgentDetail({ agentName, shell }: { agentName: string; shell: ShellContext }) {
   const snapshot = shell.api.agents.status === "ready" ? shell.api.agents.data : undefined;
   const agent = snapshot?.agents.find((a) => a.name === agentName);
   const now = shell.now;
+  const logs = shell.api.logs.status === "ready" ? shell.api.logs.data : [];
   if (!agent) {
     return <p className="text-muted-foreground text-xs">The agent is no longer configured.</p>;
   }
@@ -275,7 +296,10 @@ function AgentDetail({ agentName, shell }: { agentName: string; shell: ShellCont
           </p>
         )}
         {agent.runs.map((run) => (
-          <RunDetail agentHarness={agent.harness} key={run.issueKey} now={now} run={run} />
+          <div className="flex flex-col gap-2" key={run.issueKey}>
+            <RunDetail agentHarness={agent.harness} now={now} run={run} />
+            <RunLog agentName={agentName} lines={logs} run={run} />
+          </div>
         ))}
       </section>
       <section aria-label="Recent runs" className="flex flex-col gap-2">
@@ -295,15 +319,97 @@ function AgentDetail({ agentName, shell }: { agentName: string; shell: ShellCont
   );
 }
 
-export function Team({ api, holds, now }: ShellContext) {
+export function Team({ api, holds, loop, pause }: ShellContext) {
   const agents = api.agents;
-  const limits: readonly HarnessLimit[] = holds;
   const retry = api.retry.agents;
   const snapshot = agents.status === "ready" ? agents.data : undefined;
-  const groups = useMemo(() => snapshot && toGroups(snapshot.agents), [snapshot]);
-  const { shown: rows, rowProps } = usePin(groups, rowKey, STACKED);
-  const live = useMemo(() => new Set(groups?.flatMap((g) => g.rows.map(rowKey))), [groups]);
-  const running = snapshot?.agents.reduce((n, a) => n + a.runs.length, 0) ?? 0;
+  const paused = pause.shown.paused;
+  const setup = (loop.loop?.state ?? "running") === "setup";
+
+  // The team rows (GET /api/team) name each member's model; the agents event carries no
+  // model. The list is read again after each save.
+  const [team, setTeam] = useState<
+    | { status: "loading" }
+    | { status: "error"; error: string }
+    | { status: "ready"; agents: TeamAgent[] }
+  >({ status: "loading" });
+  const loadTeam = useCallback(async () => {
+    try {
+      const { agents: rows } = await readTeam();
+      // An older daemon answers without a list; the cards then show what the snapshot has.
+      setTeam({ status: "ready", agents: rows ?? [] });
+    } catch (e) {
+      setTeam({ status: "error", error: message(e) });
+    }
+  }, []);
+  useEffect(() => {
+    void loadTeam();
+  }, [loadTeam]);
+
+  // The harness cards carry each harness's capabilities; without a card, a menu stays off.
+  const [cards, setCards] = useState<Map<string, HarnessCard>>(new Map());
+  useEffect(() => {
+    let live = true;
+    void readHarnesses().then(
+      ({ harnesses }) => {
+        if (live) setCards(new Map(harnesses.map((h) => [h.id, h])));
+      },
+      // A failed read keeps every menu off; the cards' own retry path is the agents stream.
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  // Each harness's model list is read once, from its own route (MET-305).
+  const [models, setModels] = useState<Record<string, ModelList>>({});
+  const asked = useRef(new Set<string>());
+  const askModels = useCallback((id: string) => {
+    if (asked.current.has(id)) return;
+    asked.current.add(id);
+    setModels((m) => ({ ...m, [id]: { state: "loading" } }));
+    readHarnessModels(id).then(
+      (res) =>
+        setModels((m) => ({
+          ...m,
+          [id]:
+            res.models.length === 0 && res.reason !== undefined
+              ? { state: "failed", reason: res.reason }
+              : { state: "ready", models: res.models },
+        })),
+      (e: unknown) => setModels((m) => ({ ...m, [id]: { state: "failed", reason: message(e) } })),
+    );
+  }, []);
+  const harnessesOf = useMemo(() => {
+    const set = new Set<string>();
+    for (const agent of snapshot?.agents ?? []) set.add(agent.harness);
+    if (team.status === "ready") {
+      for (const agent of team.agents) set.add(agent.harness);
+    }
+    return set;
+  }, [snapshot, team]);
+  const wantedKey = [...harnessesOf].sort().join(",");
+  useEffect(() => {
+    for (const id of wantedKey.split(",")) {
+      if (id !== "" && cards.get(id)?.capabilities !== undefined) askModels(id);
+    }
+  }, [wantedKey, cards, askModels]);
+
+  // The card grid keeps the pin rule: the card under the pointer or focus keeps its place
+  // until both leave (MET-61). One group over the whole grid (review R3): the cards pin
+  // against the grid's order, so a live roster change never moves the pinned card, even
+  // when a teammate is inserted before it — while every card still renders its latest
+  // live state. An open menu counts as focus, so a save never moves a card.
+  const groups = useMemo(() => snapshot && [{ id: "team", rows: snapshot.agents }], [snapshot]);
+  const { shown, rowProps } = usePin<AgentView, { id: string; rows: AgentView[] }>(
+    groups,
+    (agent) => agent.name,
+    // Order only (review R3): a held card renders its latest live state, so a run start
+    // or finish above an open picker shows at once instead of waiting for the release.
+  );
+  const grid = shown?.[0]?.rows;
+
   const detail = useDetailPane();
   const openAgent = (name: string) => {
     detail.open({
@@ -315,6 +421,122 @@ export function Team({ api, holds, now }: ShellContext) {
       title: name,
     });
   };
+
+  // A member's pending pick, cleared when the route's answer lands or a 400 rolls it back.
+  const saving = useRef(false);
+  const [savePending, setSavePending] = useState(false);
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
+  const [latestSaveName, setLatestSaveName] = useState<string>();
+  const [saves, setSaves] = useState<Record<string, CardSave>>({});
+
+  const rowOf = useCallback(
+    (name: string): TeamAgent | undefined =>
+      team.status === "ready" ? (team.agents ?? []).find((a) => a.name === name) : undefined,
+    [team],
+  );
+  const memberDraft = useCallback(
+    (agent: AgentView): Draft => {
+      const draft = drafts[agent.name];
+      if (draft) return draft;
+      const row = rowOf(agent.name);
+      return { harness: row?.harness ?? agent.harness, model: row?.model ?? "" };
+    },
+    [drafts, rowOf],
+  );
+
+  const saveCard = useCallback(async (agent: AgentView, next: Draft) => {
+    if (saving.current) return;
+    saving.current = true;
+    setSavePending(true);
+    setLatestSaveName(agent.name);
+    setDrafts((d) => ({ ...d, [agent.name]: next }));
+    setSaves((s) => ({ ...s, [agent.name]: { kind: "saving" } }));
+    try {
+      // The picker applies its change to the server's current roster (review R1): the
+      // rows cached at load or at the last save can be stale, and posting them would
+      // drop a teammate another surface just added or overwrite their edit. The save
+      // carries the revision the read returned; a 409 means another surface saved in
+      // between, so the save reads and posts once more.
+      for (let attempt = 0; ; attempt++) {
+        let fresh: TeamAgent[];
+        let revision: string | undefined;
+        try {
+          const read = await readTeam();
+          fresh = read.agents ?? [];
+          revision = read.revision;
+        } catch (e) {
+          throw new Error(`Could not read the team before saving. ${message(e)}`);
+        }
+        // An abort leaves the view as it was: only a save that goes out adopts the read.
+        if (!fresh.some((row) => row.name === agent.name)) {
+          throw new Error(`${agent.name} is no longer in the team. Reload the view first.`);
+        }
+        setTeam({ status: "ready", agents: fresh });
+        // The whole fresh team goes out, with only this member's harness and model
+        // changed (MET-305).
+        const rows = fresh.map((row) =>
+          row.name === agent.name
+            ? { name: row.name, role: row.role, harness: next.harness, model: next.model }
+            : { name: row.name, role: row.role, harness: row.harness, model: row.model },
+        );
+        try {
+          const res = await saveTeam(rows, revision);
+          setTeam({ status: "ready", agents: res.agents ?? [] });
+
+          setSaves((s) => ({
+            ...s,
+            [agent.name]: { kind: "saved", ...(res.syncError ? { syncError: res.syncError } : {}) },
+          }));
+          // The saved rows remain usable if the follow-up read fails.
+          await readTeam().then(
+            (saved) => setTeam({ status: "ready", agents: saved.agents ?? [] }),
+            () => {},
+          );
+          return;
+        } catch (e) {
+          // One retry on a stale answer; a second one is the error the card shows.
+          if (!(e instanceof ApiError && e.status === 409 && attempt === 0)) throw e;
+        }
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 400) {
+        // Roll the menus back to what the route had, and show the field error inline.
+        const field = Object.entries(e.fields).find(
+          ([key]) => key.endsWith(".harness") || key.endsWith(".model"),
+        );
+        setSaves((s) => ({
+          ...s,
+          [agent.name]: { kind: "error", text: field?.[1] ?? e.message },
+        }));
+      } else {
+        setSaves((s) => ({ ...s, [agent.name]: { kind: "error", text: message(e) } }));
+      }
+    } finally {
+      setDrafts((d) => {
+        const { [agent.name]: _drop, ...rest } = d;
+        return rest;
+      });
+      saving.current = false;
+      setSavePending(false);
+    }
+  }, []);
+
+  const running = snapshot?.agents.reduce((n, a) => n + a.runs.length, 0) ?? 0;
+  // The save feedback reads in the toolbar's stable height, so a save never reflows the grid.
+  const saveStatus = useMemo(() => {
+    if (latestSaveName === undefined) return undefined;
+    const name = latestSaveName;
+    const save = saves[name];
+    if (save === undefined) return undefined;
+    if (save.kind === "saving") return { name, kind: "saving" as const };
+    if (save.kind === "saved")
+      return {
+        name,
+        kind: "saved" as const,
+        ...(save.syncError ? { syncError: save.syncError } : {}),
+      };
+    return undefined;
+  }, [latestSaveName, saves]);
 
   return (
     <section
@@ -328,11 +550,32 @@ export function Team({ api, holds, now }: ShellContext) {
             {running} of {snapshot.maxConcurrent} running
           </Badge>
         )}
+        {saveStatus && (
+          <span aria-live="polite" className="flex items-center gap-1.5 text-xs">
+            {saveStatus.kind === "saving" && (
+              <>
+                <Spinner className="size-3" />
+                <span className="text-muted-foreground">Saving {saveStatus.name}…</span>
+              </>
+            )}
+            {saveStatus.kind === "saved" && saveStatus.syncError !== undefined && (
+              <span className="text-warning-foreground">
+                Saved {saveStatus.name}. Sync warning: {saveStatus.syncError}
+              </span>
+            )}
+            {saveStatus.kind === "saved" && saveStatus.syncError === undefined && (
+              <span className="text-success-foreground">Saved {saveStatus.name}</span>
+            )}
+          </span>
+        )}
       </ViewToolbar>
       {agents.status === "loading" && !snapshot && (
-        <div className="flex flex-col gap-2 px-4" aria-hidden="true">
+        <div
+          aria-hidden="true"
+          className="grid grid-cols-1 gap-3 px-4 pb-4 sm:grid-cols-2 xl:grid-cols-3"
+        >
           {[0, 1, 2, 3].map((i) => (
-            <Skeleton className="h-12" shape="card" key={i} />
+            <Skeleton className="h-28" key={i} shape="card" />
           ))}
         </div>
       )}
@@ -344,55 +587,97 @@ export function Team({ api, holds, now }: ShellContext) {
           No agents are configured. Add one under [agents] in .harnessd/config.toml.
         </EmptyState>
       )}
+      {team.status === "error" && (
+        <div className="mx-4 mb-2 flex items-center gap-3 rounded-lg border p-2 text-muted-foreground text-xs">
+          The team list could not be read, so the menus stay off. {team.error}
+          <button
+            className="rounded-sm underline outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            onClick={() => void loadTeam()}
+            type="button"
+          >
+            Retry
+          </button>
+        </div>
+      )}
       {snapshot && snapshot.agents.length > 0 && (
         <ScrollArea className="min-h-0 flex-1">
-          <div className="px-4 pb-4">
-            <Card className="overflow-hidden">
-              <table className="w-full table-fixed border-collapse text-sm">
-                <thead className="bg-muted/72 text-muted-foreground text-xs">
-                  <tr>
-                    <th className="w-28 px-4 py-2 text-left font-medium md:w-44" scope="col">
-                      Agent
-                    </th>
-                    <th className="px-4 py-2 text-left font-medium" scope="col">
-                      Task
-                    </th>
-                    <th
-                      className="hidden w-24 px-4 py-2 text-right font-medium md:table-cell"
-                      scope="col"
+          <div className="grid grid-cols-1 gap-3 px-4 pb-4 sm:grid-cols-2 xl:grid-cols-3">
+            {grid?.map((agent) => {
+              if (agent === undefined) return null;
+              const save = saves[agent.name];
+              const pin = rowProps(agent.name);
+              const value = memberDraft(agent);
+              const list = models[value.harness];
+              return (
+                <Card
+                  className="flex min-w-0 flex-col gap-3 p-3"
+                  data-agent-card=""
+                  data-agent-name={agent.name}
+                  key={agent.name}
+                  {...pin}
+                  onBlur={(event) => {
+                    const target = event.relatedTarget;
+                    if (
+                      target instanceof Element &&
+                      target.closest("[data-agent-menu]")?.getAttribute("data-agent-menu") ===
+                        agent.name
+                    )
+                      return;
+                    pin.onBlur(event);
+                  }}
+                >
+                  <div className="flex items-start gap-2">
+                    <button
+                      aria-expanded={detail.id === agent.name}
+                      aria-label={`Show ${agent.name}'s activity`}
+                      className="-m-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-lg p-1 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                      data-agent-opener={agent.name}
+                      onClick={() => openAgent(agent.name)}
+                      type="button"
                     >
-                      Elapsed
-                    </th>
-                    <th
-                      className="hidden w-56 px-4 py-2 text-left font-medium lg:table-cell"
-                      scope="col"
-                    >
-                      Budget used
-                    </th>
-                    <th
-                      className="hidden w-20 px-4 py-2 text-right font-medium lg:table-cell"
-                      scope="col"
-                    >
-                      Tokens
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows?.map((group) => (
-                    <AgentRows
-                      group={group}
-                      key={group.id}
-                      limits={limits}
-                      live={live}
-                      now={now}
-                      onSelect={() => openAgent(group.agent.name)}
-                      rowProps={rowProps}
-                      selected={detail.id === group.agent.name}
-                    />
-                  ))}
-                </tbody>
-              </table>
-            </Card>
+                      <AgentAvatar
+                        name={agent.name}
+                        state={agentCardState(agent, holds, { paused, setup })}
+                      />
+                      <span className="flex min-w-0 flex-col">
+                        <span className="flex items-center gap-1 text-sm">
+                          <span className="truncate font-medium">{agent.name}</span>
+                          <ChevronRightIcon
+                            aria-hidden="true"
+                            className="size-3 shrink-0 text-muted-foreground"
+                          />
+                        </span>
+                        <span className="truncate text-muted-foreground text-xs" data-agent-role="">
+                          {agent.role}
+                        </span>
+                      </span>
+                    </button>
+                    <StateLine agent={agent} holds={holds} paused={paused} setup={setup} />
+                  </div>
+                  <CardPicks
+                    agent={agent}
+                    cards={cards}
+                    models={models}
+                    onHarness={(harness) => void saveCard(agent, { harness, model: "" })}
+                    onModel={(model) => void saveCard(agent, { ...memberDraft(agent), model })}
+                    readOnlyOnly={agent.role === "coordinator"}
+                    teamReady={!savePending && rowOf(agent.name) !== undefined}
+                    value={value}
+                  />
+                  {/* Only a failure grows the card; saving and saved read in the toolbar. */}
+                  {save?.kind === "error" && (
+                    <p className="wrap-anywhere text-destructive-foreground text-xs" role="alert">
+                      {save.text}
+                    </p>
+                  )}
+                  {list?.state === "failed" && (
+                    <p className="truncate text-muted-foreground text-xs" title={list.reason}>
+                      {list.reason}
+                    </p>
+                  )}
+                </Card>
+              );
+            })}
           </div>
         </ScrollArea>
       )}

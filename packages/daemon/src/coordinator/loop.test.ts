@@ -13,6 +13,7 @@ import {
   limitAvailableLine,
   limitHoldLine,
   type RunResult,
+  type Task,
   type WorkflowStateName,
   weightedTokens,
 } from "@harnessd/shared";
@@ -2727,6 +2728,188 @@ test("no fallback harness, or one with no adapter: a held agent waits as before"
   assert.deepEqual((await t.loop.tick()).dispatched, [], "codex has no adapter");
   assert.ok(!t.logs.some((l) => / while /.test(l)));
   assert.equal(a.state, "Ready");
+});
+
+test("refreshAgents swaps the agent table, so the next dispatch runs on the new harness and model (MET-305)", async () => {
+  const time = manualClock();
+  const claude = fakeAdapter();
+  const codex = fakeAdapter({ id: "codex" });
+  const config = mergeLayers([
+    {
+      scope: "workspace",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 1 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const t = setup({
+    adapter: claude,
+    config,
+    extra: { clock: time.clock, adapters: { "claude-code": claude.adapter, codex: codex.adapter } },
+  });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+  const b = part(t, parent.id, "backend", "B");
+
+  // The first dispatch uses the table the loop was built with: Claude Code, harness default.
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  assert.equal(claude.runs().length, 1);
+  assert.equal(claude.runs()[0]?.model, undefined);
+  claude.pending[0]?.finish("ok");
+  await t.loop.idle();
+
+  // The save refreshes the running loop's agent table; the run in flight is already gone.
+  const backend = config.agents.backend;
+  assert.ok(backend, "the default team has a backend agent");
+  const agents: typeof config.agents = {
+    ...config.agents,
+    backend: { ...backend, harness: "codex", model: "gpt-5" },
+  };
+  t.loop.refreshAgents(agents);
+
+  // The next dispatch resolves the new harness and model.
+  assert.deepEqual((await t.loop.tick()).dispatched, [b.key]);
+  assert.equal(claude.runs().length, 1, "the old harness starts nothing more");
+  assert.equal(codex.runs()[0]?.model, "gpt-5");
+  codex.pending[0]?.finish("ok");
+  await t.loop.idle();
+
+  // 'Harness default' (an empty model) clears the model: the next dispatch runs with no
+  // model id at all, so the harness default applies (review R2).
+  const c = part(t, parent.id, "backend", "C");
+  const cleared: typeof config.agents = {
+    ...config.agents,
+    backend: { ...backend, harness: "codex", model: "" },
+  };
+  t.loop.refreshAgents(cleared);
+  assert.deepEqual((await t.loop.tick()).dispatched, [c.key]);
+  assert.equal(codex.runs()[1]?.model, undefined);
+  codex.pending[1]?.finish("ok");
+  await t.loop.idle();
+});
+
+/** The mid-grill team-save fixture (QA case C1): the grill starts on Claude Code, and the
+ *  fake adapter's grill start refreshes the running loop's agent table to Codex with
+ *  gpt-5, as POST /api/team does (MET-305). */
+function midGrillFixture(codexOptions: Parameters<typeof fakeAdapter>[0] = {}) {
+  const time = manualClock();
+  let onGrillStart: ((task: Task) => void) | undefined;
+  const claude = fakeAdapter({
+    plans: { "MET-100": plan(["backend", "S", "API for avatars"]) },
+    onStart: (task) => onGrillStart?.(task),
+  });
+  const codex = fakeAdapter({
+    id: "codex",
+    plans: { "MET-100": plan(["backend", "S", "API for avatars"]) },
+    ...codexOptions,
+  });
+  const config = mergeLayers([
+    {
+      scope: "workspace",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const t = setup({
+    adapter: claude,
+    config,
+    extra: { clock: time.clock, adapters: { "claude-code": claude.adapter, codex: codex.adapter } },
+  });
+  const parent = t.linear.add({ title: "Agents show avatars", labels: ["coordinator", "p1"] });
+  parent.description = BODY("M");
+  onGrillStart = (task) => {
+    if (!task.id.startsWith("grill-")) return;
+    const coordinator = config.agents.coordinator;
+    assert.ok(coordinator);
+    t.loop.refreshAgents({
+      ...config.agents,
+      coordinator: { ...coordinator, harness: "codex", model: "gpt-5" },
+    });
+  };
+  return { t, parent, claude, codex };
+}
+
+test("a team save during the grill dispatches the plan on the new harness and model (QA case C1)", async () => {
+  const { t, parent, claude, codex } = midGrillFixture();
+
+  const report = await t.loop.tick();
+
+  // The grill in flight kept Claude Code; the plan, the next coordinator run, went to
+  // Codex with the saved model.
+  const coordinatorTasks = (a: ReturnType<typeof fakeAdapter>) =>
+    a.tasks.filter((task) => /^(grill|plan)-/.test(task.id));
+  assert.deepEqual(
+    coordinatorTasks(claude).map((task) => task.id),
+    ["grill-MET-100-1"],
+  );
+  assert.deepEqual(
+    coordinatorTasks(codex).map((task) => [task.id, task.model]),
+    [["plan-MET-100", "gpt-5"]],
+  );
+  assert.deepEqual(report.split, [parent.key]);
+  assert.equal(parent.state, "In Progress");
+});
+
+test("a mid-grill save's plan timeout records Codex as the failed harness, not Claude Code (review R1)", async () => {
+  const { t, parent, claude, codex } = midGrillFixture({
+    planStatus: "timeout",
+    planError: "budget of 1800000ms exceeded",
+  });
+
+  const report = await t.loop.tick();
+
+  // The grill stayed on Claude Code; the plan ran on Codex and timed out there.
+  assert.deepEqual(
+    claude.tasks.filter((task) => /^(grill|plan)-/.test(task.id)).map((task) => task.id),
+    ["grill-MET-100-1"],
+  );
+  assert.deepEqual(
+    codex.tasks.map((task) => task.id),
+    ["plan-MET-100"],
+  );
+  // D-048 names the harness that failed: Codex, not the grill's Claude Code.
+  assert.equal(t.memory.state.harnessSwitch?.[parent.id]?.from, "codex");
+  assert.equal(t.memory.state.harnessSwitch?.[parent.id]?.reason, "timed out");
+  assert.match(t.logs.join("\n"), /plan failed, retrying next tick/);
+  assert.deepEqual(report.split, [], "the split waits for the next tick");
+});
+
+test("a plan sign-in failure marks Codex unavailable and the split completes on Claude Code (review R1)", async () => {
+  const { t, parent, claude, codex } = midGrillFixture({
+    planStatus: "error",
+    planError: "not signed in",
+    planReason: "auth",
+  });
+
+  const first = await t.loop.tick();
+  // The switch record names the plan's own harness, so healthy Claude Code is not marked.
+  assert.equal(t.memory.state.harnessSwitch?.[parent.id]?.from, "codex");
+  assert.equal(t.memory.state.harnessSwitch?.[parent.id]?.reason, "is not signed in");
+  assert.deepEqual(first.split, []);
+
+  // The next tick: Codex is not signed in for this issue, so the grill and the plan run
+  // on Claude Code, and the split completes there.
+  const second = await t.loop.tick();
+  assert.deepEqual(second.split, [parent.key]);
+  assert.deepEqual(
+    codex.tasks.map((task) => task.id),
+    ["plan-MET-100"],
+    "Codex runs nothing more",
+  );
+  assert.equal(
+    claude.tasks.filter((task) => task.id.startsWith("grill-")).length,
+    2,
+    "the retry grilled on Claude Code",
+  );
 });
 
 test("a timeout moves the next try to the next harness; it counts an attempt only once no other harness is left (D-048, D-068)", async () => {

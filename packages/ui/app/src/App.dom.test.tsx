@@ -178,7 +178,9 @@ test("the detail pane opens with the selected agent's runs, and Esc closes it", 
   await renderApp();
   await go("team");
 
-  const button = document.querySelector<HTMLButtonElement>('button[aria-label="Show ada\'s runs"]');
+  const button = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Show ada\u0027s activity"]',
+  );
   expect(button).not.toBeNull();
   await act(async () => {
     button?.click();
@@ -247,7 +249,9 @@ test("Esc restores focus to the rebuilt opener after a live update replaces its 
   await renderApp();
   await go("team");
 
-  const button = document.querySelector<HTMLButtonElement>('button[aria-label="Show ada\'s runs"]');
+  const button = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Show ada\u0027s activity"]',
+  );
   expect(button).not.toBeNull();
   await act(async () => {
     button?.click();
@@ -255,7 +259,12 @@ test("Esc restores focus to the rebuilt opener after a live update replaces its 
   });
   expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).not.toBeNull();
 
-  // A live update ends the run, so the row's key changes and React rebuilds the opener.
+  // A live update replaces the opener's element: the card that held it leaves the snapshot,
+  // and a later event brings ada back, so React builds her opener at a new node.
+  await act(async () => {
+    const data = { agents: [], lastPollAt: null, maxConcurrent: 2 };
+    stream?.enqueue(new TextEncoder().encode(`event: agents\ndata: ${JSON.stringify(data)}\n\n`));
+  });
   await act(async () => {
     const data = {
       agents: [{ name: "ada", role: "frontend", harness: "claude-code", runs: [] }],
@@ -265,7 +274,7 @@ test("Esc restores focus to the rebuilt opener after a live update replaces its 
     stream?.enqueue(new TextEncoder().encode(`event: agents\ndata: ${JSON.stringify(data)}\n\n`));
   });
   const rebuilt = document.querySelector<HTMLButtonElement>(
-    'button[aria-label="Show ada\'s runs"]',
+    'button[aria-label="Show ada\u0027s activity"]',
   );
   expect(rebuilt).not.toBeNull();
   expect(rebuilt).not.toBe(button);
@@ -283,7 +292,9 @@ test("Esc restores focus to the rebuilt opener after a live update replaces its 
 test("Esc with the opener's agent gone moves focus to the main pane (review R3)", async () => {
   await renderApp();
   await go("team");
-  const button = document.querySelector<HTMLButtonElement>('button[aria-label="Show ada\'s runs"]');
+  const button = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Show ada\u0027s activity"]',
+  );
   expect(button).not.toBeNull();
   await act(async () => {
     button?.click();
@@ -295,7 +306,7 @@ test("Esc with the opener's agent gone moves focus to the main pane (review R3)"
     const data = { agents: [], lastPollAt: null, maxConcurrent: 2 };
     stream?.enqueue(new TextEncoder().encode(`event: agents\ndata: ${JSON.stringify(data)}\n\n`));
   });
-  expect(document.querySelector('button[aria-label="Show ada\'s runs"]')).toBeNull();
+  expect(document.querySelector('button[aria-label="Show ada\u0027s activity"]')).toBeNull();
 
   await act(async () => {
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));

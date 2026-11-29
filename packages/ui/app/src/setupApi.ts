@@ -93,9 +93,21 @@ export const readOpencodeModels = () => request<OpencodeModels>("/api/setup/open
 /** The path value must be a provider the daemon listed; the body is always `{}`. */
 export const signinOpencodeProvider = (provider: string) =>
   post<Job>(`/api/setup/opencode/providers/${encodeURIComponent(provider)}/signin`, {});
-export const readTeam = () => request<{ agents: TeamAgent[] }>("/api/team");
-export const saveTeam = (agents: Array<Omit<TeamAgent, "removable">>) =>
-  post<{ agents: TeamAgent[]; synced: string[]; syncError?: string }>("/api/team", { agents });
+/** GET /api/team also answers with a revision: the picker save carries it (review R1). */
+export const readTeam = () => request<{ agents: TeamAgent[]; revision?: string }>("/api/team");
+export const saveTeam = (agents: Array<Omit<TeamAgent, "removable">>, revision?: string) =>
+  post<{ agents: TeamAgent[]; synced: string[]; syncError?: string }>("/api/team", {
+    agents,
+    // A save against a roster that changed since the read is rejected with a 409 (R1).
+    ...(revision ? { revision } : {}),
+  });
+/** One setup harness's own model ids (MET-305). A `reason` means the read failed. */
+export interface HarnessModels {
+  models: string[];
+  reason?: string;
+}
+export const readHarnessModels = (id: string) =>
+  request<HarnessModels>(`/api/harnesses/${id}/models`);
 export const readLoop = () => request<LoopView>("/api/loop");
 export const startLoop = () => post<LoopView>("/api/start", {});
 

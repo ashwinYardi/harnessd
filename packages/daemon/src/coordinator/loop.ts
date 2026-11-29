@@ -323,6 +323,11 @@ export interface CoordinatorLoop {
   /** Keys of the sub-issues running in this process. */
   running(): string[];
   /**
+   * Replaces the agent table (harness and model per agent) from a fresh merged config
+   * (MET-305). The next dispatch resolves it; a run in flight keeps its harness and model.
+   */
+  refreshAgents(agents: MergedConfig["agents"]): void;
+  /**
    * Stops dispatching and cancels every run in flight, coordinator runs included. Their
    * worktrees are kept. Resolves with the cancelled sub-issue keys once they have exited.
    */
@@ -636,7 +641,10 @@ function shippedEvidence(s: LoopState): Record<string, string> {
 }
 
 export function createCoordinatorLoop(options: CoordinatorLoopOptions): CoordinatorLoop {
-  const { config, adapters, worktrees, github, store, repoDir, team } = options;
+  const { adapters, worktrees, github, store, repoDir, team } = options;
+  // `let`, so a team save can refresh the agent table below (MET-305): the closures read
+  // this binding each dispatch, and a run in flight has already resolved its config.
+  let config: MergedConfig = options.config;
   const linearClient = options.linear;
   /** Linear runs can settle between ticks, so consume transport failures at the end of a tick. */
   let linearNetworkThisTick = false;
@@ -2187,7 +2195,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       };
       const turnCap = maxTurnsFor(role, issue.size, config.limits);
       if (turnCap !== undefined) task.maxTurns = turnCap;
-      if (agent.model !== undefined) task.model = agent.model;
+      if (agent.model) task.model = agent.model;
       if (env !== undefined) task.env = env;
       if (resumeSessionId !== undefined) {
         task.resumeSessionId = resumeSessionId;
@@ -2796,9 +2804,28 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           return;
         }
       }
+      // The plan re-resolves the coordinator at its start (QA case C1): the grill in
+      // flight kept the harness and model it started with, and a team save or a switch
+      // during the grill must reach the next coordinator run.
+      const planName = agentForRole(config, "coordinator");
+      if (planName === undefined) {
+        log("no agent has role coordinator");
+        return;
+      }
+      const planChoice = chooseForRun(s, issue.id, resolveAgentConfig(config, planName));
+      const planAgent = planChoice.agent;
+      const planHarness = planAgent && adapters[planAgent.harness];
+      if (planAgent === undefined || planHarness === undefined) {
+        logNoHarness(issue.key, issue.id, planChoice.skipped);
+        return;
+      }
+      const planAdapter = tracked(planHarness);
+      if (planAgent.harness !== agent.harness) {
+        log(`${issue.key}: plan runs on ${harnessName(planAgent.harness)}`);
+      }
       plan = await planIssue(issue, {
-        adapter,
-        agent,
+        adapter: planAdapter,
+        agent: planAgent,
         context,
         cwd: repoDir,
         calls: grill.calls,
@@ -2810,7 +2837,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           state,
           issue.id,
           issue.key,
-          agent.name,
+          planAgent.name,
           plan.tokens ?? emptyTokenUsage(),
           plan.turns,
           plan.usageUnknown === true,
@@ -2822,14 +2849,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       if (plan.source === "limited") {
         if (plan.switchReason !== undefined) {
-          recordSwitch(s, issue.id, agent.harness, plan.switchReason);
+          // The plan's own harness, not the grill's: a mid-grill team save may have
+          // moved the plan (review R1), and D-048 must record the harness that failed.
+          recordSwitch(s, issue.id, planAgent.harness, plan.switchReason);
         }
         log(`${issue.key}: plan limited, the issue stays Ready`);
         return;
       }
       if (plan.source === "harness") {
         if (plan.switchReason !== undefined) {
-          recordSwitch(s, issue.id, agent.harness, plan.switchReason);
+          recordSwitch(s, issue.id, planAgent.harness, plan.switchReason);
         }
         log(`${issue.key}: plan failed, retrying next tick: ${plan.error ?? "unknown"}`);
         return;
@@ -3576,6 +3605,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         ticking = undefined;
       });
       return ticking;
+    },
+    refreshAgents(agents) {
+      config = { ...config, agents };
     },
     async releaseExpiredHolds() {
       await releaseHolds(await init());

@@ -50,10 +50,16 @@ test("every capture waits out the placeholders, and only Settings waits for a ca
     // renders the data-slot marker, so the views need no new aria-busy of their own.
     assert.deepEqual(ready.none, ['main [aria-busy="true"]', 'main [data-slot="skeleton"]']);
     // Settings fetches its harness cards apart from the loop read: its capture waits for a
-    // rendered card — the harness card's own Recheck button — before the shot.
+    // rendered card — the harness card's own Recheck button — before the shot. The Team view
+    // reads its agents snapshot apart from the loop too: its capture waits for a teammate
+    // card (MET-305).
     assert.equal(
       ready.atLeastOne,
-      view === "settings" ? 'main [data-slot="card"]:has(button:has-text("Recheck"))' : undefined,
+      view === "settings"
+        ? 'main [data-slot="card"]:has(button:has-text("Recheck"))'
+        : view === "team"
+          ? 'main [data-agent-card] button[aria-label="Model of backend"]:enabled'
+          : undefined,
     );
   }
   // A shot never waits forever.

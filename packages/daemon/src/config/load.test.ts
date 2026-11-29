@@ -144,7 +144,9 @@ test("global and workspace folders load and merge", async () => {
 
   const backend = resolveAgentConfig(merged, "backend");
   assert.equal(backend.harness, "codex");
-  assert.equal(backend.model, "opus");
+  // The workspace changes the harness without a model, so the model the global layer
+  // set for the old harness drops (review R2): a model id belongs to one harness.
+  assert.equal(backend.model, undefined);
   assert.equal(
     backend.instructions,
     "# Global\nBe terse.\n\nWorkspace rules.\n\nGlobal backend notes.\n\nWorkspace backend notes.",

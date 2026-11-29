@@ -137,6 +137,23 @@ export interface TeamAgent {
   removable: boolean;
 }
 
+/**
+ * What a harness CLI can do, declared by its adapter (MET-265). A view turns its controls
+ * on from these flags only, never from a harness name or id.
+ */
+export interface HarnessCapabilities {
+  /** Honors `Task.resumeSessionId` (MET-156). */
+  resume: boolean;
+  /** Can stop a live run on request. */
+  interrupt: boolean;
+  /** Can run with read-only tools only (MET-219, D-059). */
+  readOnly: boolean;
+  /** Streams text as `text_delta` events, not only finished blocks. */
+  streamingDeltas: boolean;
+  /** How to list models: none, or the CLI's own argv. Never send a "Default" model id. */
+  models: { kind: "none" } | { kind: "cli"; argv: readonly string[] };
+}
+
 /** One harness card of GET /api/harnesses (MET-28): checks, commands and the running job. */
 export interface HarnessCard {
   id: SetupHarnessId;
@@ -147,4 +164,9 @@ export interface HarnessCard {
   checks: Check[];
   commands: Record<HarnessAction, string>;
   job: JobView | null;
+  /**
+   * What this harness can do, from its adapter's own constant (MET-305). A view enables a
+   * control only when the card carries this; unset means unknown, so everything stays off.
+   */
+  capabilities?: HarnessCapabilities;
 }

@@ -48,6 +48,7 @@ const limited = flag("limited");
 const staticMode = flag("static");
 
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+const ahead = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const issue = (
@@ -109,7 +110,6 @@ const SNAPSHOT: LoopSnapshot = {
       agent: "backend",
       role: "backend",
       harness: "opencode",
-      switchReason: "timed out",
       startedAt: ago(26),
       budgetMs: 30 * 60_000,
       tokens: 184_300,
@@ -122,24 +122,25 @@ const SNAPSHOT: LoopSnapshot = {
       title: "Agent list shows task, elapsed time and budget",
       agent: "frontend",
       role: "frontend",
-      harness: "opencode",
+      harness: "claude-code",
       startedAt: ago(41),
       budgetMs: 120 * 60_000,
       tokens: 96_800,
       lastAction: "Edit packages/ui/app/src/views/Team.tsx",
-      stopping: false,
+      // A run a pause is stopping: the teammate card shows Waiting (MET-305).
+      stopping: true,
     },
     {
-      issueId: "demo-48",
-      issueKey: "MET-48",
-      title: "QA: Worktree cleanup after a crash",
-      agent: "qa",
-      role: "qa",
+      issueId: "demo-52",
+      issueKey: "MET-52",
+      title: "Merge gate reads code owners from the repo",
+      agent: "reviewer",
+      role: "reviewer",
       harness: "codex",
-      startedAt: ago(4),
+      startedAt: ago(9),
       budgetMs: 30 * 60_000,
-      tokens: 12_400,
-      lastAction: "Read packages/daemon/src/worktrees/index.ts",
+      tokens: 41_200,
+      lastAction: "Read packages/daemon/src/coordinator/merge-gate.ts",
       stopping: false,
     },
   ],
@@ -151,7 +152,8 @@ const SNAPSHOT: LoopSnapshot = {
       reason: "touches protected paths",
     },
   ],
-  limits: [],
+  // Codex is on hold, so qa (no run) shows Limited with its reset time (MET-305).
+  limits: [{ harness: "codex", until: ahead(45), backoff: false }],
   usage: {
     "demo-50": { input: 1_250_000, cached: 5_990_000, output: 160_000 },
     "demo-16": { input: 180_000, cached: 340_000, output: 12_000 },
@@ -183,7 +185,7 @@ const snapshot = (): LoopSnapshot =>
     ? { lastPollAt: ago(0.1), runs: [], blocked: [], limits: [], usage: {} }
     : {
         ...SNAPSHOT,
-        runs: SNAPSHOT.runs.map((r) => ({ ...r, stopping: paused.paused })),
+        runs: SNAPSHOT.runs.map((r) => ({ ...r, stopping: paused.paused || r.stopping })),
       };
 
 const logs = createLogBuffer();
@@ -215,7 +217,33 @@ if (!empty && !staticMode) {
   }, 4000).unref();
 }
 
-const config = mergeLayers([]);
+const config = mergeLayers([
+  {
+    scope: "workspace",
+    dir: "/repo/.harnessd",
+    settings: { limits: { max_concurrent: 3 } },
+    // Matches the scratch config.toml below, so the cards and GET /api/team agree (MET-305).
+    agents: {
+      backend: {
+        harness: "opencode",
+        model: "opencode-go/glm-5.3-flash",
+        label: "backend",
+        keyPrefix: "agents.backend",
+      },
+      qa: { harness: "codex", model: "gpt-5", label: "qa", keyPrefix: "agents.qa" },
+      docs: {
+        role: "frontend",
+        harness: "claude-code",
+        label: "docs",
+        keyPrefix: "agents.docs",
+      },
+    },
+    rules: [],
+    skills: [],
+    mcp: {},
+    skillSettings: {},
+  },
+]);
 config.limits.max_concurrent = 3;
 const board = createBoardSource({
   async read() {
@@ -372,18 +400,31 @@ if (!setup) await secrets.save("linear.api_key", "lin_api_demo0000000000000000")
 connectionChecks = await connections();
 await writeFile(
   join(repoDir, ".harnessd", "config.toml"),
-  '# Demo workspace.\n[linear]\nteam_id = "MET"\n\n# QA runs on Codex.\n[agents.qa]\nharness = "codex"\nmodel = "gpt-5"\n\n# Writes the docs.\n[agents.docs]\nrole = "frontend"\nharness = "claude-code"\n',
+  '# Demo workspace.\n[linear]\nteam_id = "MET"\n\n# Backend runs on OpenCode.\n[agents.backend]\nharness = "opencode"\nmodel = "opencode-go/glm-5.3-flash"\n\n# QA runs on Codex.\n[agents.qa]\nharness = "codex"\nmodel = "gpt-5"\n\n# Writes the docs.\n[agents.docs]\nrole = "frontend"\nharness = "claude-code"\n',
 );
 const setupApi = setupRoutes({
   repoDir,
   globalDir,
-  env: {},
+  // The fake OpenCode binary the status engine and the models route find (MET-305).
+  env: { HARNESSD_OPENCODE_BIN: "/opt/bin/opencode" },
   bus,
   checks: async (o) => {
     await sleep(300);
     return o.harnessesOnly ? harnessChecks() : fresh();
   },
   isExecutable: async (p) => p.startsWith("/opt/"),
+  // The short OpenCode reads are synthetic: nothing is installed on this machine.
+  exec: async (_path, args) => {
+    if (args[0] === "models") {
+      return {
+        code: 0,
+        stdout:
+          "opencode-go/glm-5.3-flash\ndeepseek/deepseek-chat\nopenrouter/qwen/qwen3-coder:free\n",
+        stderr: "",
+      };
+    }
+    return { code: 1, stdout: "", stderr: "" };
+  },
   sync: async () => ({
     changed: ["AGENTS.md", ".claude/agents/docs.md"],
     skipped: [],
@@ -427,13 +468,14 @@ const selfUpdate: LoopView["selfUpdate"] =
         ...(selfUpdateState === "failed" ? { error: "pnpm build exited 1" } : {}),
       }
     : undefined;
-const inMinutes = (m: number) => new Date(Date.now() + m * 60_000).toISOString();
+const inMinutes = (m: number) => ahead(m);
 const limits: LoopView["limits"] = limited
   ? [
       { harness: "claude-code", until: inMinutes(60), backoff: false },
       { harness: "codex", until: inMinutes(15), backoff: true },
     ]
-  : undefined;
+  : // The default fixture holds Codex, so the qa card shows Limited with its reset time.
+    [{ harness: "codex", until: inMinutes(45), backoff: false }];
 // The demo's loop view. The repo name is neutral: the sidebar shows it (MET-303).
 const loopView = (): LoopView => ({
   state: started ? "running" : "setup",
