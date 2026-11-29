@@ -190,7 +190,8 @@ class CodexJsonParser implements LineParser {
   #lastStderr: string | undefined;
   /** Fallback ids for items the harness did not name: one `<harness>-<n>` per call. */
   #fallbackTools = 0;
-  #anonymousIds = new Map<string, string>();
+  /** Ids of anonymous calls still open, one queue per input signature. */
+  #pendingIds = new Map<string, string[]>();
 
   constructor(emit: (event: AdapterEvent) => void) {
     this.#emit = emit;
@@ -294,10 +295,12 @@ class CodexJsonParser implements LineParser {
         const command = typeof item.command === "string" ? item.command : "";
         // MET-279: the raw input is the command; started and completed keep one call id.
         const input = { command };
-        const id = this.#callId(item, `command:${command}`);
+        const key = `command:${command}`;
         if (phase === "item.started") {
+          const id = this.#startId(item, key);
           this.#tool({ id, name: "shell", summary: command, input, status: "running" });
         } else if (phase === "item.completed") {
+          const id = this.#completedId(item, key);
           const exit = typeof item.exit_code === "number" ? item.exit_code : undefined;
           const failed = item.status === "failed" || (exit !== undefined && exit !== 0);
           this.#tool({
@@ -319,7 +322,7 @@ class CodexJsonParser implements LineParser {
           isRecord(c) && typeof c.path === "string" ? [c.path] : [],
         );
         this.#tool({
-          id: this.#callId(item, `file_change:${paths.join(",")}`),
+          id: this.#completedId(item, `file_change:${paths.join(",")}`),
           name: "edit",
           summary: paths.join(", "),
           input: paths,
@@ -332,12 +335,13 @@ class CodexJsonParser implements LineParser {
         const tool = typeof item.tool === "string" ? item.tool : "tool";
         const args = item.arguments === undefined ? "" : (JSON.stringify(item.arguments) ?? "");
         const input = item.arguments ?? {};
-        const id = this.#callId(item, `mcp:${server}.${tool}:${args}`);
+        const key = `mcp:${server}.${tool}:${args}`;
         if (phase === "item.started") {
+          const id = this.#startId(item, key);
           this.#tool({ id, name: `${server}.${tool}`, summary: args, input, status: "running" });
         } else if (phase === "item.completed") {
-          const error =
-            typeof item.error === "string" && item.error !== "" ? item.error : undefined;
+          const id = this.#completedId(item, key);
+          const error = mcpError(item.error);
           const failed = error !== undefined || item.status === "failed";
           this.#tool({
             id,
@@ -353,10 +357,12 @@ class CodexJsonParser implements LineParser {
       case "web_search": {
         const query = typeof item.query === "string" ? item.query : "";
         const input = { query };
-        const id = this.#callId(item, `web_search:${query}`);
+        const key = `web_search:${query}`;
         if (phase === "item.started") {
+          const id = this.#startId(item, key);
           this.#tool({ id, name: "web_search", summary: query, input, status: "running" });
         } else if (phase === "item.completed") {
+          const id = this.#completedId(item, key);
           this.#tool({
             id,
             name: "web_search",
@@ -371,10 +377,12 @@ class CodexJsonParser implements LineParser {
         const items = Array.isArray(item.items) ? item.items : [];
         const input = { items };
         // The item texts stay the same as the list is ticked, so started and completed pair.
-        const id = this.#callId(item, `todo:${todoKey(items)}`);
+        const key = `todo:${todoKey(items)}`;
         if (phase === "item.started") {
+          const id = this.#startId(item, key);
           this.#tool({ id, name: "todo", summary: todoSummary(items), input, status: "running" });
         } else if (phase === "item.completed") {
+          const id = this.#completedId(item, key);
           this.#tool({ id, name: "todo", summary: todoSummary(items), input, status: "done" });
         }
         return true;
@@ -385,15 +393,27 @@ class CodexJsonParser implements LineParser {
     }
   }
 
-  /** The item's own id, or one run-stable `<harness>-<n>` per call when it gives none. */
-  #callId(item: Record<string, unknown>, key: string): string {
+  /** The item's own id, or a fresh `<harness>-<n>` that its completion will consume. */
+  #startId(item: Record<string, unknown>, key: string): string {
     if (typeof item.id === "string" && item.id !== "") return item.id;
-    let id = this.#anonymousIds.get(key);
-    if (id === undefined) {
-      id = `codex-${++this.#fallbackTools}`;
-      this.#anonymousIds.set(key, id);
-    }
+    const id = this.#newId();
+    const pending = this.#pendingIds.get(key);
+    if (pending === undefined) this.#pendingIds.set(key, [id]);
+    else pending.push(id);
     return id;
+  }
+
+  /** The id of the open anonymous call this completion ends, or a fresh one when none is open. */
+  #completedId(item: Record<string, unknown>, key: string): string {
+    if (typeof item.id === "string" && item.id !== "") return item.id;
+    const pending = this.#pendingIds.get(key);
+    const id = pending?.shift();
+    if (pending !== undefined && pending.length === 0) this.#pendingIds.delete(key);
+    return id ?? this.#newId();
+  }
+
+  #newId(): string {
+    return `codex-${++this.#fallbackTools}`;
   }
 
   #tool(call: {
@@ -454,6 +474,15 @@ function todoKey(items: unknown[]): string {
   return items
     .flatMap((i) => (isRecord(i) && typeof i.text === "string" ? [i.text] : []))
     .join("|");
+}
+
+/** An MCP failure's text: a string, or the 0.171.0 `{ message }` shape. */
+function mcpError(value: unknown): string | undefined {
+  if (typeof value === "string") return value === "" ? undefined : value;
+  if (isRecord(value) && typeof value.message === "string" && value.message !== "") {
+    return value.message;
+  }
+  return undefined;
 }
 
 /** A tool result as text, cut with `cutToolResult`; no field when the harness sent none. */

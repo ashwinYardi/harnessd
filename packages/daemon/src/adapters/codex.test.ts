@@ -434,7 +434,7 @@ test("cuts a command result at TOOL_RESULT_MAX and marks the cut (MET-279)", asy
   assert.ok(done.result?.endsWith("…"));
 });
 
-test("a tool item with no id gets a run-stable codex-<n> id across its events", async () => {
+test("two anonymous calls with identical input get distinct ids and settle one each", async () => {
   const dir = mkdtempSync(join(scratch, "no-id-"));
   const fixture = join(dir, "no-id.jsonl");
   const item = { type: "command_execution", command: "ls", aggregated_output: "", exit_code: 0 };
@@ -443,6 +443,8 @@ test("a tool item with no id gets a run-stable codex-<n> id across its events", 
     [
       JSON.stringify({ type: "thread.started", thread_id: "thread-fake-10" }),
       JSON.stringify({ type: "turn.started" }),
+      JSON.stringify({ type: "item.started", item: { ...item, status: "in_progress" } }),
+      JSON.stringify({ type: "item.completed", item: { ...item, status: "completed" } }),
       JSON.stringify({ type: "item.started", item: { ...item, status: "in_progress" } }),
       JSON.stringify({ type: "item.completed", item: { ...item, status: "completed" } }),
       JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }),
@@ -459,8 +461,61 @@ test("a tool item with no id gets a run-stable codex-<n> id across its events", 
     [
       ["codex-1", "running"],
       ["codex-1", "done"],
+      ["codex-2", "running"],
+      ["codex-2", "done"],
     ],
   );
+  // Two calls, two ids, and neither is left open at the end of the run.
+  assert.deepEqual(new Set(calls.map((call) => call.id)), new Set(["codex-1", "codex-2"]));
+  assert.equal(calls.filter((call) => call.status === "running").length, 2);
+  assert.equal(calls.filter((call) => call.status === "interrupted").length, 0);
+});
+
+test("an MCP failure reads the 0.171.0 { message } error, capped as its result", async () => {
+  const dir = mkdtempSync(join(scratch, "mcp-error-"));
+  const fixture = join(dir, "mcp-error.jsonl");
+  const message = `MCP call failed: ${"x".repeat(5_000)}`;
+  writeFileSync(
+    fixture,
+    [
+      JSON.stringify({ type: "thread.started", thread_id: "thread-fake-12" }),
+      JSON.stringify({ type: "turn.started" }),
+      JSON.stringify({
+        type: "item.started",
+        item: {
+          id: "item_0",
+          type: "mcp_tool_call",
+          server: "harnessd-memory",
+          tool: "search_notes",
+          arguments: { query: "adapters" },
+        },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "item_0",
+          type: "mcp_tool_call",
+          server: "harnessd-memory",
+          tool: "search_notes",
+          arguments: { query: "adapters" },
+          result: null,
+          error: { message },
+        },
+      }),
+      JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }),
+      "",
+    ].join("\n"),
+  );
+  const r = createCodexAdapter({ bin: FAKE, env: { FAKE_CODEX_FIXTURE: fixture } }).start(
+    task(),
+    repo,
+  );
+  const failed = toolEvents(await collect(r)).at(-1);
+  assert.ok(failed !== undefined);
+  assert.equal(failed.status, "error");
+  assert.equal(failed.result?.length, 4_000);
+  assert.ok(failed.result?.endsWith("…"));
+  assert.ok(failed.result?.startsWith("MCP call failed: "));
 });
 
 test("Codex declares its capabilities and resume matches canResume (MET-279)", () => {
