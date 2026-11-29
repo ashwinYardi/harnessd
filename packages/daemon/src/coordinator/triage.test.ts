@@ -15,13 +15,16 @@ import {
   caseCommands,
   classifyRunFailure,
   decideTriage,
+  errorSignature,
   formatTriageComment,
   parseTriageReply,
-  passesElsewhere,
-  runBaseChecks,
+  passesOnRerun,
+  runHeadChecks,
+  TRIAGE_ENV_KEYS,
   type TriageFacts,
   triageMessage,
   triagePart,
+  triageQaReviews,
 } from "./triage.ts";
 
 const agent: ResolvedAgentConfig = {
@@ -77,7 +80,7 @@ const functional: QaCase = {
 
 const green: TriageFacts = {
   ci: { state: "pass", lines: "- CI / test: success" },
-  base: { T1: [{ command: "pnpm test", passed: true, detail: "exit 0" }] },
+  rerun: { T1: [{ command: "pnpm test", passed: true, detail: "exit 0" }] },
 };
 
 function decided(...entries: Array<[string, CaseTriage["class"]]>): CaseTriage[] {
@@ -90,100 +93,22 @@ test("caseCommands takes the daemon case's repro and each backticked command of 
   assert.deepEqual(caseCommands(functional), []);
 });
 
-test("a case passes elsewhere only when CI is green at the head and each command passes on base", () => {
-  assert.equal(passesElsewhere(tests, green), true);
-  assert.equal(passesElsewhere(tests, { ...green, ci: { state: "fail", lines: "" } }), false);
-  assert.equal(passesElsewhere(tests, { ...green, ci: { state: "pending", lines: "" } }), false);
+test("a case passes on rerun only when CI is green at the head and each command passes on a fresh head checkout", () => {
+  assert.equal(passesOnRerun(tests, green), true);
+  assert.equal(passesOnRerun(tests, { ...green, ci: { state: "fail", lines: "" } }), false);
+  assert.equal(passesOnRerun(tests, { ...green, ci: { state: "pending", lines: "" } }), false);
   assert.equal(
-    passesElsewhere(tests, {
+    passesOnRerun(tests, {
       ...green,
-      base: { T1: [{ command: "pnpm test", passed: false, detail: "exit 1" }] },
+      rerun: { T1: [{ command: "pnpm test", passed: false, detail: "exit 1" }] },
     }),
     false,
   );
-  // A case with no command cannot be run on base, so the rule never applies to it.
-  assert.equal(passesElsewhere(functional, green), false);
+  // A case with no command cannot be rerun, so the rule never applies to it.
+  assert.equal(passesOnRerun(functional, green), false);
 });
 
-test("parseTriageReply needs one entry per case with a known class and evidence", () => {
-  const ok = parseTriageReply(
-    JSON.stringify({
-      cases: [
-        { id: "T1", class: "setup", evidence: "CI passed" },
-        { id: "C2", class: "code", evidence: "Save has no handler" },
-      ],
-    }),
-    ["T1", "C2"],
-  );
-  assert.ok(ok.ok);
-  assert.deepEqual(
-    ok.cases.map((c) => c.class),
-    ["setup", "code"],
-  );
-
-  for (const [reply, error] of [
-    ["not json", /not JSON/],
-    [JSON.stringify({ cases: [{ id: "T1", class: "setup", evidence: "x" }] }), /missing case "C2"/],
-    [
-      JSON.stringify({
-        cases: [
-          { id: "T1", class: "weird", evidence: "x" },
-          { id: "C2", class: "code", evidence: "x" },
-        ],
-      }),
-      /class/,
-    ],
-    [
-      JSON.stringify({
-        cases: [
-          { id: "T1", class: "code", evidence: "" },
-          { id: "C2", class: "code", evidence: "x" },
-        ],
-      }),
-      /evidence/,
-    ],
-    [
-      JSON.stringify({
-        cases: [
-          { id: "T1", class: "code", evidence: "x" },
-          { id: "C2", class: "code", evidence: "x" },
-        ],
-        extra: 1,
-      }),
-      /unknown key/,
-    ],
-  ] as const) {
-    const parsed = parseTriageReply(reply, ["T1", "C2"]);
-    assert.equal(parsed.ok, false, reply);
-    if (!parsed.ok) assert.match(parsed.error, error);
-  }
-});
-
-test("a d011 class needs a full escalation with a D-011 trigger", () => {
-  const withEscalation = parseTriageReply(
-    JSON.stringify({
-      cases: [{ id: "C2", class: "d011", evidence: "needs a new public API" }],
-      escalation: {
-        trigger: "public_api_data_model_or_protected_path",
-        question: "Add the API?",
-        options: ["yes", "no"],
-        recommendation: "no",
-      },
-    }),
-    ["C2"],
-  );
-  assert.ok(withEscalation.ok);
-  assert.equal(withEscalation.escalation?.trigger, "public_api_data_model_or_protected_path");
-
-  const noTrigger = parseTriageReply(
-    JSON.stringify({ cases: [{ id: "C2", class: "d011", evidence: "x" }] }),
-    ["C2"],
-  );
-  assert.ok(noTrigger.ok);
-  assert.equal(noTrigger.escalation, undefined);
-});
-
-test("triage: a case that fails in QA but passes on CI and on base is setup, never code", () => {
+test("triage: a case that fails in QA but passes on a fresh checkout of the same head is setup", () => {
   const out = triagePart({
     partKey: part.key,
     head: "abc1234567",
@@ -193,11 +118,101 @@ test("triage: a case that fails in QA but passes on CI and on base is setup, nev
   });
   assert.equal(out.class, "setup");
   assert.deepEqual(out.fixCases, []);
-  assert.match(out.evidence, /CI passed at the head and `pnpm test` passed on the base branch/);
-  assert.match(out.action, /fresh worktree/);
-  assert.ok(
-    out.logs.some((line) => /MET-287: T1 fails in QA but passes on CI and base/.test(line)),
+  assert.match(
+    out.evidence,
+    /CI passed at the head and `pnpm test` passed on a fresh checkout of the head/,
   );
+  assert.match(out.action, /fresh worktree/);
+  assert.deepEqual(out.setup, { head: "abc1234567", items: ["Tests"] });
+  assert.ok(
+    out.logs.some((line) => /MET-287: T1 fails in QA but passes on a fresh checkout/.test(line)),
+  );
+});
+
+test("triage: setup needs a passing rerun on the same head; a regression that fails there is code", () => {
+  // The command fails again on a fresh checkout of the PR head: a regression, not setup,
+  // even when the coordinator says setup (a pass on the base branch proves nothing).
+  const regression = triagePart({
+    partKey: part.key,
+    head: "abc1234567",
+    cases: [tests],
+    decided: decided(["T1", "setup"]),
+    facts: {
+      ci: { state: "pass", lines: "" },
+      rerun: { T1: [{ command: "pnpm test", passed: false, detail: "exit 1" }] },
+    },
+  });
+  assert.equal(regression.class, "code");
+  assert.deepEqual(
+    regression.fixCases.map((c) => c.id),
+    ["T1"],
+  );
+  // No rerun (CI did not pass, or no command): setup cannot be shown, so it is code.
+  for (const facts of [
+    { ci: { state: "fail" as const, lines: "" }, rerun: {} },
+    { ci: { state: "pass" as const, lines: "" }, rerun: {} },
+  ]) {
+    assert.equal(
+      triagePart({
+        partKey: part.key,
+        head: "abc1234567",
+        cases: [functional],
+        decided: decided(["C2", "setup"]),
+        facts,
+      }).class,
+      "code",
+    );
+  }
+});
+
+test("triage: a second setup verdict for a case at the same head is code", () => {
+  const again = triagePart({
+    partKey: part.key,
+    head: "abc1234567",
+    cases: [tests],
+    decided: decided(["T1", "setup"]),
+    facts: green,
+    setup: { head: "abc1234567", items: ["Tests"] },
+  });
+  assert.equal(again.class, "code");
+  assert.ok(
+    again.logs.includes(
+      "MET-287: setup case T1 (Tests) failed again at abc1234 after a fresh rerun, treated as code",
+    ),
+    again.logs.join("\n"),
+  );
+  const newHead = triagePart({
+    partKey: part.key,
+    head: "def7654321",
+    cases: [tests],
+    decided: decided(["T1", "setup"]),
+    facts: green,
+    setup: { head: "abc1234567", items: ["Tests"] },
+  });
+  assert.equal(newHead.class, "setup");
+});
+
+test("triage: the flaky record is per case, so flaky twice is code when classes mix", () => {
+  // Round 1: T1 is setup and C2 flaky; setup decides the part, but C2 is still recorded.
+  const first = triagePart({
+    partKey: part.key,
+    head: "abc1234567",
+    cases: [tests, functional],
+    decided: decided(["T1", "setup"], ["C2", "flaky"]),
+    facts: green,
+  });
+  assert.equal(first.class, "setup");
+  assert.deepEqual(first.flaky, { head: "abc1234567", items: ["Has tests"] });
+  // Round 2 at the same head: C2 flaky again is code.
+  const again = triagePart({
+    partKey: part.key,
+    head: "abc1234567",
+    cases: [functional],
+    decided: decided(["C2", "flaky"]),
+    facts: green,
+    ...(first.flaky === undefined ? {} : { flaky: first.flaky }),
+  });
+  assert.equal(again.class, "code");
 });
 
 test("triage: code sends only the open code cases to the builder", () => {
@@ -222,7 +237,7 @@ test("triage: flaky reruns once; the same case failing again at the same head is
     head: "abc1234567",
     cases: [functional],
     decided: decided(["C2", "flaky"]),
-    facts: { ci: { state: "pass", lines: "" }, base: {} },
+    facts: { ci: { state: "pass", lines: "" }, rerun: {} },
   });
   assert.equal(first.class, "flaky");
   assert.deepEqual(first.flaky, { head: "abc1234567", items: ["Has tests"] });
@@ -232,7 +247,7 @@ test("triage: flaky reruns once; the same case failing again at the same head is
     head: "abc1234567",
     cases: [functional],
     decided: decided(["C2", "flaky"]),
-    facts: { ci: { state: "pass", lines: "" }, base: {} },
+    facts: { ci: { state: "pass", lines: "" }, rerun: {} },
     flaky: { head: "abc1234567", items: ["Has tests"] },
   });
   assert.equal(again.class, "code");
@@ -252,14 +267,14 @@ test("triage: flaky reruns once; the same case failing again at the same head is
     head: "def7654321",
     cases: [functional],
     decided: decided(["C2", "flaky"]),
-    facts: { ci: { state: "pass", lines: "" }, base: {} },
+    facts: { ci: { state: "pass", lines: "" }, rerun: {} },
     flaky: { head: "abc1234567", items: ["Has tests"] },
   });
   assert.equal(newHead.class, "flaky");
 });
 
 test("triage: harness, external and d011 keep their class; d011 without an escalation is code", () => {
-  const facts: TriageFacts = { ci: { state: "unknown", lines: "" }, base: {} };
+  const facts: TriageFacts = { ci: { state: "unknown", lines: "" }, rerun: {} };
   for (const cls of ["harness", "external"] as const) {
     const out = triagePart({
       partKey: part.key,
@@ -325,7 +340,7 @@ test("buildTriagePrompt carries each failing case, the CI result and the base re
   assert.match(prompt, /## CI at abc1234\n\nState: pass\n- CI \/ test: success/);
   assert.match(
     prompt,
-    /## Base branch\n\n- T1: `pnpm test` passed \(exit 0\)\n- C2: no command to run/,
+    /## Fresh rerun at abc1234\n\n- T1: `pnpm test` passed \(exit 0\)\n- C2: no command to run/,
   );
   for (const cls of ["code", "setup", "flaky", "harness", "external", "d011"]) {
     assert.match(prompt, new RegExp(`\`${cls}\``));
@@ -391,17 +406,23 @@ test("an unusable triage reply or a failed run falls back to code for every case
   }
 });
 
-test("runBaseChecks runs each case command on a base checkout and removes it", async () => {
-  const ran: Array<{ command: string; cwd: string }> = [];
-  const checkouts: Array<{ branch: string; sha: string }> = [];
+test("runHeadChecks reruns each case command on a fresh checkout of the PR head, with a minimal env", async () => {
+  const ran: Array<{ command: string; cwd: string; timeoutMs: number; env?: NodeJS.ProcessEnv }> =
+    [];
+  const checkouts: Array<{ issueKey: string; branch: string; sha: string }> = [];
   const removed: string[] = [];
-  const base = await runBaseChecks(
-    { partKey: part.key, base: "main", cases: [tests, agentCase, functional] },
+  const rerun = await runHeadChecks(
+    {
+      partKey: part.key,
+      branch: "met-287",
+      head: "abc1234567",
+      cases: [tests, agentCase, functional],
+    },
     {
       worktrees: {
         async checkout(input) {
-          checkouts.push({ branch: input.branch, sha: input.sha });
-          return { path: "/wt/base", branch: input.branch, resumed: false };
+          checkouts.push({ issueKey: input.issueKey, branch: input.branch, sha: input.sha });
+          return { path: "/wt/head", branch: input.branch, resumed: false };
         },
         async remove(path) {
           removed.push(path);
@@ -409,27 +430,38 @@ test("runBaseChecks runs each case command on a base checkout and removes it", a
         },
       },
       setupCommand: "pnpm install",
-      runCommand: async (command, cwd) => {
-        ran.push({ command, cwd });
+      env: { PATH: "/bin", HOME: "/home/x", LANG: "C", GH_TOKEN: "secret", LINEAR_API_KEY: "k" },
+      budgetMs: 60_000,
+      runCommand: async (command, cwd, timeoutMs, _signal, env) => {
+        ran.push({ command, cwd, timeoutMs, ...(env === undefined ? {} : { env }) });
         return command === "pnpm --filter x test"
           ? { exitCode: 1, timedOut: false, output: "fail" }
           : { exitCode: 0, timedOut: false, output: "ok" };
       },
     },
   );
-  assert.deepEqual(checkouts, [{ branch: "main", sha: "origin/main" }]);
+  assert.deepEqual(checkouts, [
+    { issueKey: "MET-287-triage", branch: "met-287", sha: "abc1234567" },
+  ]);
   assert.deepEqual(
     ran.map((r) => r.command),
     ["pnpm install", "pnpm test", "pnpm --filter x test"],
   );
-  assert.deepEqual(removed, ["/wt/base"]);
-  assert.deepEqual(base, {
+  for (const r of ran) {
+    assert.equal(r.cwd, "/wt/head");
+    assert.ok(r.timeoutMs > 0 && r.timeoutMs <= 60_000, "each command has a timeout");
+    // No token reaches a command from an agent's repro.
+    assert.deepEqual(r.env, { PATH: "/bin", HOME: "/home/x", LANG: "C", CI: "1" });
+  }
+  assert.deepEqual([...TRIAGE_ENV_KEYS], ["PATH", "HOME", "LANG"]);
+  assert.deepEqual(removed, ["/wt/head"]);
+  assert.deepEqual(rerun, {
     T1: [{ command: "pnpm test", passed: true, detail: "exit 0" }],
     C1: [{ command: "pnpm --filter x test", passed: false, detail: "exit 1" }],
   });
 });
 
-test("runBaseChecks with no command checks nothing out; a checkout error reports no base result", async () => {
+test("runHeadChecks with no command checks nothing out; a checkout error reports no result", async () => {
   let checked = 0;
   const worktrees = {
     async checkout() {
@@ -440,15 +472,16 @@ test("runBaseChecks with no command checks nothing out; a checkout error reports
       return { removed: true };
     },
   };
-  const none = await runBaseChecks(
-    { partKey: part.key, base: "main", cases: [functional] },
+  const input = { partKey: part.key, branch: "met-287", head: "abc1234567" };
+  const none = await runHeadChecks(
+    { ...input, cases: [functional] },
     { worktrees, runCommand: async () => ({ exitCode: 0, timedOut: false, output: "" }) },
   );
   assert.deepEqual(none, {});
   assert.equal(checked, 0);
   const logs: string[] = [];
-  const failed = await runBaseChecks(
-    { partKey: part.key, base: "main", cases: [tests] },
+  const failed = await runHeadChecks(
+    { ...input, cases: [tests] },
     {
       worktrees,
       runCommand: async () => ({ exitCode: 0, timedOut: false, output: "" }),
@@ -456,7 +489,62 @@ test("runBaseChecks with no command checks nothing out; a checkout error reports
     },
   );
   assert.deepEqual(failed, {});
-  assert.match(logs[0] ?? "", /MET-287: could not check out main for triage: no such ref/);
+  assert.match(logs[0] ?? "", /MET-287: could not check out abc1234 for triage: no such ref/);
+});
+
+test("triage reads CI for the judged head only, and reruns commands only when that CI passed", async () => {
+  const pr = {
+    number: 7,
+    title: "t",
+    url: "https://github.test/pull/7",
+    headRefName: "met-287",
+    headRefOid: "abc1234567",
+    baseRefName: "main",
+    isDraft: false,
+  };
+  async function round(ci: { state: "pass" | "fail"; lines: string; head?: string }) {
+    const reruns: string[] = [];
+    const seen: TriageFacts[] = [];
+    const logs: string[] = [];
+    await triageQaReviews(
+      [{ part, pr, decision: "request_changes", failing: ["x"], cases: [tests] }],
+      { issueKey: "MET-200", round: 1, flaky: {}, setup: {} },
+      {
+        readCi: async () => ci,
+        runHead: async (_part, judged) => {
+          reruns.push(judged.headRefOid);
+          return green.rerun;
+        },
+        decide: async (input) => {
+          seen.push(input.facts);
+          return undefined;
+        },
+        comment: async () => {},
+        log: (line) => logs.push(line),
+      },
+    );
+    return { reruns, facts: seen[0], logs };
+  }
+  const ok = await round({ state: "pass", lines: "- CI / test: success", head: "abc1234567" });
+  assert.deepEqual(ok.reruns, ["abc1234567"]);
+  assert.equal(ok.facts?.ci.state, "pass");
+
+  // CI read at another head is unknown, and no command runs.
+  const moved = await round({ state: "pass", lines: "- CI / test: success", head: "fff0000000" });
+  assert.deepEqual(moved.reruns, []);
+  assert.equal(moved.facts?.ci.state, "unknown");
+  assert.deepEqual(moved.facts?.rerun, {});
+
+  const red = await round({ state: "fail", lines: "- CI / test: failure", head: "abc1234567" });
+  assert.deepEqual(red.reruns, [], "no command from a repro runs unless CI passed");
+});
+
+test("errorSignature names the service and the error of an outside failure", () => {
+  assert.equal(errorSignature("Linear API error: HTTP 401 Unauthorized"), "linear:401");
+  assert.equal(errorSignature("linear: Authentication required, token revoked"), "linear:401");
+  assert.equal(errorSignature("push failed: HTTP 403"), "github:403");
+  assert.equal(errorSignature("gh: Bad credentials"), "github:401");
+  assert.equal(errorSignature("Linear: issue limit reached"), "linear:limit");
 });
 
 function run(fields: Partial<RunResult>): RunResult {

@@ -1129,3 +1129,23 @@ test("the babysit record loads, and malformed entries drop (D-069)", () => {
     babysitFixes: { "https://github.test/pull/7": { head: "sha7", count: 3, noticed: true } },
   });
 });
+
+test("the setup record and a pause with signatures and no end load (D-068)", () => {
+  const state = parseLoopState(
+    JSON.stringify({
+      ...emptyLoopState(),
+      triage: {
+        setup: { p1: { head: "sha7", items: ["Tests"] }, bad: { head: "", items: [] } },
+        intakePause: {
+          reason: "HTTP 401",
+          at: "2026-11-29T10:00:00Z",
+          signatures: ["linear:401", 3],
+        },
+      },
+    }),
+  );
+  assert.deepEqual(state.triage, {
+    setup: { p1: { head: "sha7", items: ["Tests"] } },
+    intakePause: { reason: "HTTP 401", at: "2026-11-29T10:00:00Z", signatures: ["linear:401"] },
+  });
+});

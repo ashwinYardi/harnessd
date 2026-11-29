@@ -914,6 +914,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     return harnessForRun(main, availability(issueId));
   }
 
+  /**
+   * How many harnesses could run this issue, ignoring a sign-in failure on this issue itself
+   * (D-068): the harness streak, not the sign-in record, bounds the free retries.
+   */
+  function harnessCount(issueId: string, main: ResolvedAgentConfig): number {
+    return harnessForRun(main, {
+      ...availability(issueId),
+      signedIn: (h) => harnessCheckOk(h, "auth"),
+    }).length;
+  }
+
   /** The one log line a first run on another harness writes (D-048). */
   function switchLine(
     key: string,
@@ -1026,7 +1037,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     ...(options.runCommand ? { runCommand: options.runCommand } : {}),
     log,
     safely,
-    orderFor,
+    harnessCount,
     chooseForRun,
     recordUsage,
     recordSwitch,
@@ -1910,6 +1921,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         delete s.attempts[id];
         delete s.qaFeedback[id];
         if (s.triage?.backoff !== undefined) delete s.triage.backoff[id];
+        // Its calls succeeded, so a permanent-error intake pause ends (D-068).
+        triage.resumeIntake(s);
         // An ok run ends the harness switch for this issue (D-048).
         clearSwitch(id);
         await safely(`move ${entry.issueKey} to In Review`, () => linear.moveTo(id, "In Review"));
@@ -2997,7 +3010,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // A permanent outside error pauses intake: no new parent is split until it ends (D-068).
     const pause = state?.triage?.intakePause;
     if (pause !== undefined) {
-      if (stillWaiting(pause, clock.now())) return;
+      // A pause holds until a call succeeds; only an old file's `until` ends one by time.
+      if (pause.until === undefined || stillWaiting({ until: pause.until }, clock.now())) return;
       if (state?.triage !== undefined) delete state.triage.intakePause;
       log("intake resumed");
       await save();

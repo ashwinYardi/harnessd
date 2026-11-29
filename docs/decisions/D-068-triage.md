@@ -10,7 +10,7 @@ A `changes_requested` QA verdict with cases takes one read-only coordinator run 
 
 - each failing case with its `repro`, `expected` and `actual`;
 - the PR's CI at the head QA judged (`gh pr view`), with its overall state;
-- the same commands on the base branch: each case's commands (the daemon case T1's command, or each backticked command of an agent case's repro) run on a fresh detached checkout of `origin/<base>`, after `qa.setup_command`, within 10 minutes. The checkout is removed afterwards.
+- the same commands on the same head: each case's commands (the daemon case T1's command, or each backticked command of an agent case's repro) run on a fresh checkout of the PR head QA judged, after `qa.setup_command`, within 10 minutes. They run only when CI passed at that head, and only in that checkout, with a minimal env (`PATH`, `HOME`, `LANG`, `CI=1`; no token). The checkout is removed afterwards. CI read at another head than the judged one is `unknown`.
 
 The reply is strict JSON: one entry per case id with a class (`code`, `setup`, `flaky`, `harness`, `external` or `d011`) and its evidence, an optional `permanent` flag for an outside error, and an `escalation` (a D-011 trigger, a question, options and a recommendation) for `d011`. An unusable reply, a failed run or no coordinator harness makes every case `code`, which is the send-back QA asked for.
 
@@ -18,8 +18,9 @@ The reply is strict JSON: one entry per case id with a class (`code`, `setup`, `
 
 The code applies these after the reply, and they win:
 
-- A case that fails in QA but whose commands pass on CI at that head and on the base branch is `setup`, never `code`. A case with no command (a functional step) has no base result, so the rule does not apply to it.
-- A `flaky` case that fails again at the same head, on the same item, is `code`. Nothing is filed; the loop logs `<key>: flaky case <id> (<item>) failed again at <head7>, treated as code; nothing filed`.
+- A case is `setup` only when CI passed at that head and its commands pass on the fresh checkout of the same head. Then it is `setup` whatever the coordinator said. A `setup` claim whose commands fail there, or that has no rerun (no command, or CI did not pass), is `code`. A pass on the base branch proves nothing: a command that passes on base and fails on the PR is a regression.
+- A `setup` case that fails again at the same head is `code`: `<key>: setup case <id> (<item>) failed again at <head7> after a fresh rerun, treated as code`.
+- A `flaky` case that fails again at the same head, on the same item, is `code`. The `flaky` and `setup` records are per case, whatever class decided the part. Nothing is filed; the loop logs `<key>: flaky case <id> (<item>) failed again at <head7>, treated as code; nothing filed`.
 - A `d011` class with no valid escalation is `code`.
 
 One class decides the part's action, in this order: `code`, `d011`, `setup`, `flaky`, `harness`, `external`.
@@ -27,13 +28,13 @@ One class decides the part's action, in this order: `code`, `d011`, `setup`, `fl
 | Class | Action |
 |---|---|
 | code | The builder gets a `fix` with only the open code cases (`qaFeedback.cases`). `reviewedHeads.cases` keeps every case, so the re-QA checks them all again. The QA failure counts as before. |
-| setup | QA runs again on a fresh worktree (QA never keeps a checkout, D-041). No QA failure counts and the round is not judged: the review becomes a setup error, so the settle re-queues QA. |
-| flaky | QA runs again once, not judged. `loop.json` keeps `triage.flaky[part] = { head, items }`. |
+| setup | QA runs again on a fresh worktree (QA never keeps a checkout, D-041), at most once per case and head. No QA failure counts and the round is not judged. |
+| flaky | QA runs again once per case and head, not judged. `loop.json` keeps `triage.flaky[part] = { head, items }`. |
 | harness | QA runs again on the next harness (the D-048 switch on the QA issue). No QA failure counts. |
-| external | The QA issue waits: `triage.backoff[issue]` starts at 15 minutes, doubles each time and stops at 2 hours. A `permanent` error also pauses intake (no new parent is split) for one hour, once, with one `notice`. No QA failure counts. |
+| external | The QA issue waits: `triage.backoff[issue]` starts at 15 minutes, doubles each time and stops at 2 hours. A `permanent` error also pauses intake (no new parent is split) with one `notice`, once per error signature such as `linear:401`. The pause has no end time; the same signature never pauses or notifies again; an ok part run (a call that succeeded) ends it. No QA failure counts. |
 | d011 | The parent and QA move to Needs input with one comment (trigger, question, options, recommendation) and one notice. |
 
-**At most once per head.** `triage.reruns[part] = { head, count }` counts the not-code reruns at one head. The first one runs at once. The second one at the same head puts the QA issue on the backoff above and sends one `notice` (`QA <class> twice at <head7>`); later ones keep the doubling backoff. A new head starts at once again. None of this moves an issue to Needs input or counts a QA failure, and the D-052 not-judged count does not change. A `code` or `d011` class clears the count.
+**Every retry class has a hard bound.** A not-code verdict makes the round not judged (`notJudged: "triage"`), so it counts in the D-052 not-judged count. A second not-judged round at the same head moves QA and the parent to Needs input with one notice (`QA not judged twice`), and no QA failure counts. A second `setup` or `flaky` verdict for the same case and head is `code` before that. A `code` or `d011` class clears the records. An honest stop beats an endless loop.
 
 Triage never records an approval and never turns a fail into a pass. Every class but `code` runs QA again; only QA and the reviewer pass a PR.
 
@@ -41,16 +42,16 @@ Triage never records an approval and never turns a fail into a pass. Every class
 
 A part run that fails is triaged from its result, with no coordinator run:
 
-- **harness**: a stall, a timeout, a sign-in failure or another adapter error (the D-048 switch rule). While `harnessSwitch[issue].tries`, the harness failures in a row, is below the number of usable harnesses, the failure counts no attempt. When each usable harness has failed once in a row, the next failure counts an attempt as before, so a part that fails everywhere still reaches Needs input after `MAX_RUN_ATTEMPTS`. An ok run clears the streak.
-- **external**: a Linear, GitHub or network error in the run or the ship step, for example `push failed: fetch failed`. It counts no attempt and the part waits out its backoff. An HTTP 401 or 403, bad credentials or a plan limit is permanent and pauses intake as above.
+- **harness**: a stall, a timeout, a sign-in failure or another adapter error (the D-048 switch rule). While `harnessSwitch[issue].tries`, the harness failures in a row, is below the number of usable harnesses, the failure counts no attempt. That number counts a harness that failed sign-in on this issue, so a sign-in failure counts no attempt while another harness can still retry. The coordinator's triage run switches on its own key, `<part id>:coordinator`, never on the builder part's. When each usable harness has failed once in a row, the next failure counts an attempt as before, so a part that fails everywhere still reaches Needs input after `MAX_RUN_ATTEMPTS`. An ok run clears the streak.
+- **external**: a Linear, GitHub or network error in the run or the ship step, for example `push failed: fetch failed`. It counts no attempt and the part waits out its backoff. An HTTP 401 or 403, bad credentials or a plan limit is permanent and pauses intake as above, once per error signature.
 - **code**: anything else, such as a turn cap or `no changes`. The D-014 rule does not change.
 
 ## Records
 
-Each decision is one Linear comment on the part: the `triage` message (D-065) as readable text, with the class, the evidence and the action. `loop.json` gains the optional key `triage` (`flaky`, `reruns`, `backoff`, `intakePause`), `harnessSwitch` entries gain `tries`, and a pending QA review keeps `fixCases`. An old file loads unchanged. Notices gain the kind `notice`, a stop that needs no human.
+Each decision is one Linear comment on the part: the `triage` message (D-065) as readable text, with the class, the evidence and the action. `loop.json` gains the optional key `triage` (`flaky`, `setup`, `backoff`, `intakePause` with `signatures`; `reruns` only loads from old files), `harnessSwitch` entries gain `tries`, and a pending QA review keeps `fixCases`. An old file loads unchanged. Notices gain the kind `notice`, a stop that needs no human.
 
 ## Why
 
-The owner's rule: only a D-011 trigger reaches the owner as `escalate`, and every other stop is a `notice` that needs no human. A builder run is the wrong fix for a fault outside the code. The CI-and-base rule is deterministic, so it needs no trust in the model. The trade-off: one more coordinator run and one base checkout per failed QA verdict. The setup rerun and the flaky rerun are each bounded to one per head, and the harness streak is bounded by the number of harnesses.
+The owner's rule: only a D-011 trigger reaches the owner as `escalate`, and every other stop is a `notice` that needs no human. A builder run is the wrong fix for a fault outside the code. The fresh-rerun rule is deterministic, so it needs no trust in the model, and it never hides a regression. The trade-off: one more coordinator run and one fresh head checkout per failed QA verdict with green CI. The setup and flaky reruns are each bounded to one per case and head, every not-code class to one not-judged round per head (D-052), and the harness streak to the number of harnesses.
 
 Known limits: the triage comment is best effort and is not replayed after a restart; the QA review posted on GitHub keeps its own verdict text; a part whose runs fail on every harness still reaches Needs input by D-014, since no other harness can retry it.
