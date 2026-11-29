@@ -438,12 +438,21 @@ export class LinearClient {
     return toBoardIssue(data.issueCreate.issue, this.#remember(data.issueCreate.issue));
   }
 
-  /** Sets an issue's state and/or Linear manual position in one update (MET-307). */
+  /** Sets an issue's fields, state and/or Linear manual position in one update (MET-307, MET-309). */
   async updateIssue(
     id: string,
-    input: { stateId?: string; sortOrder?: number },
+    input: {
+      title?: string;
+      description?: string;
+      priority?: number;
+      stateId?: string;
+      sortOrder?: number;
+    },
   ): Promise<BoardIssue> {
     const update: Record<string, unknown> = {};
+    if (input.title !== undefined) update.title = input.title;
+    if (input.description !== undefined) update.description = input.description;
+    if (input.priority !== undefined) update.priority = input.priority;
     if (input.stateId !== undefined) update.stateId = input.stateId;
     if (input.sortOrder !== undefined) update.sortOrder = input.sortOrder;
     const data: { issueUpdate: { success: boolean; issue: RawIssue | null } } = await this.request(

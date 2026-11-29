@@ -45,7 +45,7 @@ Commands:
   resume       Let the loop dispatch again
   ctl <command>
                Read or write the board through the running daemon: board, show,
-               move, create, comment, pause, resume and status (docs/CTL.md)
+               move, create, edit, comment, pause, resume and status (docs/CTL.md)
   mcp memory [--workspace <dir>]
                Serve the memory vaults over MCP on stdio (sync registers it)
   version      Print the version

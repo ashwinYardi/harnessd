@@ -31,6 +31,17 @@ export interface Route {
   handler: (request: ApiRequest) => unknown;
 }
 
+/** A JSON answer with a status other than 200, such as the coordinator's 202 (MET-309). */
+export class JsonResult {
+  readonly status: number;
+  readonly body: unknown;
+
+  constructor(status: number, body: unknown) {
+    this.status = status;
+    this.body = body;
+  }
+}
+
 /** A 200 that is not JSON: a file of the built UI (D-024). */
 export class RawBody {
   readonly contentType: string;
@@ -310,6 +321,8 @@ export function createRouter(
       const result = await route.handler({ method: route.method, path, body, params, query });
       if (result instanceof EventStream) {
         openStream(req, res, result, options.streams);
+      } else if (result instanceof JsonResult) {
+        send(res, result.status, result.body);
       } else if (result instanceof RawBody) {
         res.writeHead(200, { "content-type": result.contentType, ...result.headers });
         res.end(result.body);

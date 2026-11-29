@@ -2,7 +2,8 @@
 
 `harnessd ctl` reads and changes the board through the running daemon's loopback API
 (MET-307, D-073). It is a thin client: every command calls one or two routes from
-[docs/API.md](API.md) and prints the route's answer.
+[docs/API.md](API.md) and prints the route's answer. It is also the coordinator chat's one
+tool (MET-309, D-074).
 
 ```sh
 harnessd ctl board
@@ -83,6 +84,21 @@ harnessd ctl create --title "Record the pick" --description-file brief.md --stat
 
 Exit 0 on the new issue; exit 1 on a Linear failure, an unknown state or milestone, or no
 daemon. Exit 2 on a missing title, both description forms, or a priority outside 0 to 4.
+
+## `edit <key> [--title <text>] [--description <text> | --description-file <path>] [--priority 0-4] [--idempotency-key <key>]`
+
+Arguments: an issue key and at least one of `--title`, `--description`, `--description-file`
+or `--priority`. Give the body as text or as a file, not both. Calls
+`POST /api/issues/<key>/edit`.
+
+```sh
+harnessd ctl edit MET-309 --title "Coordinator chat, first cut" --priority 2 --idempotency-key edit-met-309
+{"id":"…","key":"MET-309","title":"Coordinator chat, first cut","priority":2,…}
+```
+
+Exit 0 on the updated issue; exit 1 when the issue is not found or is outside the
+configured team or project (404), or the write fails. Exit 2 on no changed field, both
+description forms, or a priority outside 0 to 4.
 
 ## `comment <key> (<text> | --file <path>) [--idempotency-key <key>]`
 

@@ -1,6 +1,6 @@
 // The daemon's app: every object and every route that `harnessd run` serves (MET-281). The
 // CLI passes its seams in, then starts the HTTP server with `routes`. See docs/ARCHITECTURE.md.
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   type AgentsSnapshot,
   ConfigError,
@@ -21,6 +21,11 @@ import {
   type PauseState,
   type PauseStore,
 } from "./control/pause.ts";
+import {
+  type CoordinatorChat,
+  coordinatorRoutes,
+  createCoordinatorChat,
+} from "./coordinator/chat.ts";
 import {
   type CoordinatorLoop,
   createCoordinatorLoop,
@@ -147,6 +152,12 @@ export function harnessAdapters(
   };
 }
 
+/** The folder of the running daemon's own CLI, so `harnessd ctl` reaches this daemon. */
+function defaultCliPath(): string | undefined {
+  const argv1 = process.argv[1];
+  return argv1 === undefined || argv1 === "" ? undefined : dirname(argv1);
+}
+
 /** The empty loop view a page reads in setup. */
 const EMPTY_SNAPSHOT: LoopSnapshot = {
   lastPollAt: null,
@@ -188,6 +199,8 @@ export interface AppDeps {
   selfUpdateRunner?: SelfUpdateRunner;
   /** Resolves when the loop should stop. Default: the CLI uses SIGINT or SIGTERM. */
   stopSignal?: () => Promise<string>;
+  /** The folder holding the running daemon's own `harnessd` CLI. Default: argv[1]'s folder. */
+  cliPath?: string;
   /** Rebuilds and restarts harnessd after a merge into its own repo (MET-63). */
   selfUpdater?: SelfUpdater;
 }
@@ -224,6 +237,8 @@ export interface DaemonApp {
   options: StatusOptions;
   /** The live log. */
   logs: LogBuffer;
+  /** The coordinator chat's thread and session (MET-309). */
+  chat: CoordinatorChat;
   /** Prints one line and keeps it for the UI. */
   log: (line: string) => void;
   /** The GitHub client: the injected one, or the `gh` CLI in the workspace. */
@@ -320,6 +335,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
   let active: Built | undefined;
+  /** The coordinator chat: one thread and session per repo (MET-309, D-074). */
+  let chat: CoordinatorChat | undefined;
   /** The loop of the last readiness read, or its blocker. Built before the start checks. */
   let initial: Built | LoopBlocker | undefined;
   /** The readiness read that `initial` and the board use. */
@@ -447,6 +464,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           });
         }
       },
+      // D-033: a self-update waits for a running chat turn as it waits for runs.
+      chatRunning: () => chat?.running() === true,
     });
     return { loop, linear, adapters, team, teamId, config, visibility };
   }
@@ -566,6 +585,29 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     log,
   });
 
+  // One long-lived coordinator chat thread per repo, resumed for each message (MET-309).
+  const chatCliPath = deps.cliPath ?? defaultCliPath();
+  const coordinatorChat = createCoordinatorChat({
+    repoDir: deps.repoDir,
+    globalDir: deps.globalDir,
+    repoName,
+    skillsDir: join(deps.globalDir, "skills"),
+    config: runningConfig,
+    adapters: runningAdapters,
+    bus,
+    log,
+    ready: () => active !== undefined,
+    held: (harness) =>
+      (runningLoop()?.snapshot().limits ?? []).some(
+        (limit) => limit.harness === harness && Date.parse(limit.until) > Date.now(),
+      ),
+    env: deps.env,
+    ...(chatCliPath === undefined ? {} : { cliPath: chatCliPath }),
+  });
+  chat = coordinatorChat;
+  // A turn the previous daemon left open is settled before any message is accepted.
+  await coordinatorChat.recover();
+
   // Setup jobs publish on the same bus. Its first-connect job frames go before live events,
   // so the UI subscribes through the setup bus and gets the current cards at once.
   const setup = setupRoutes({
@@ -666,6 +708,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       return [
         ...ui.routes,
         ...issueRoutes(boardWriter),
+        ...coordinatorRoutes(coordinatorChat),
         ...status,
         ...loopRoutes,
         ...setupRoutesWithTeamRefresh,
@@ -687,6 +730,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     secrets,
     options,
     logs,
+    chat: coordinatorChat,
     log,
     github,
     selfUpdateRunner: deps.selfUpdateRunner,

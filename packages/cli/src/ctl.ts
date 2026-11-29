@@ -23,6 +23,8 @@ Commands:
   create --title <text> [--description <text> | --description-file <path>]
          [--milestone <name>] [--priority 0-4] [--state <name>]
          [--idempotency-key <key>]
+  edit <key> [--title <text>] [--description <text> | --description-file <path>]
+         [--priority 0-4] [--idempotency-key <key>]
   comment <key> (<text> | --file <path>) [--idempotency-key <key>]
   pause [--reason <text>]
   resume
@@ -199,6 +201,47 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
           body.priority = Number(priority);
         }
         return needsDaemon(await createClient(io).post("/api/issues", body));
+      }
+      case "edit": {
+        const parsed = parseArgs(
+          rest,
+          new Set([
+            "--title",
+            "--description",
+            "--description-file",
+            "--priority",
+            "--idempotency-key",
+          ]),
+        );
+        one(parsed, "<key>");
+        const key = parsed.positionals[0] ?? "";
+        if (parsed.flags.has("--description") && parsed.flags.has("--description-file")) {
+          throw new UsageError("Use either --description or --description-file.");
+        }
+        const body: Record<string, unknown> = { idempotencyKey: idempotencyKey(parsed) };
+        const title = flag(parsed, "--title");
+        if (title !== undefined) body.title = title;
+        const description = flag(parsed, "--description");
+        const file = flag(parsed, "--description-file");
+        if (description !== undefined) body.description = description;
+        else if (file !== undefined) body.description = await readText(io, file);
+        const priority = flag(parsed, "--priority");
+        if (priority !== undefined) {
+          if (!/^\d$/.test(priority) || Number(priority) > 4) {
+            throw new UsageError("--priority must be an integer from 0 to 4.");
+          }
+          body.priority = Number(priority);
+        }
+        if (
+          body.title === undefined &&
+          body.description === undefined &&
+          body.priority === undefined
+        ) {
+          throw new UsageError("Give --title, --description, --description-file or --priority.");
+        }
+        return needsDaemon(
+          await createClient(io).post(`/api/issues/${encodeURIComponent(key)}/edit`, body),
+        );
       }
       case "comment": {
         const parsed = parseArgs(rest, new Set(["--file", "--idempotency-key"]));

@@ -1,0 +1,245 @@
+// The coordinator chat's thread store (MET-309, D-074): append-only JSONL plus a small
+// atomic meta file under the harnessd home. See docs/COORDINATOR.md "Chat".
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import {
+  COORDINATOR_THREAD_VERSION,
+  type CoordinatorAssistantItem,
+  type CoordinatorCompactionItem,
+  type CoordinatorItem,
+  type CoordinatorToolItem,
+  type CoordinatorTurnItem,
+  type CoordinatorUserItem,
+  type HarnessId,
+} from "@harnessd/shared";
+import { appendJsonLine, writeJsonAtomic } from "../control/files.ts";
+
+export const THREAD_FILE = "thread.jsonl";
+export const META_FILE = "thread.json";
+
+/** The sidecar that points at the current session. The transcript itself is the JSONL. */
+export interface ThreadMeta {
+  threadId: string;
+  version: number;
+  /** The harness that owns the current session. */
+  harness?: HarnessId | undefined;
+  /** The resumed session id. Absent after compaction or a harness switch. */
+  sessionId?: string | undefined;
+  /** Fixed for the thread: Claude Code keys its sessions by cwd (D-046). */
+  cwd: string;
+  /** The next item's seq. */
+  nextSeq: number;
+  /** Input + cache read + cache write from the last usage event. */
+  contextTokens: number;
+}
+
+/** An item before the store gives it a seq, id and time. */
+export type NewCoordinatorItem =
+  | (Omit<CoordinatorUserItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
+  | (Omit<CoordinatorAssistantItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
+  | (Omit<CoordinatorToolItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
+  | (Omit<CoordinatorTurnItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
+  | (Omit<CoordinatorCompactionItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string });
+
+export interface ThreadStoreOptions {
+  /** The harnessd home. */
+  home: string;
+  /** The repo the thread belongs to. */
+  repoDir: string;
+  /** The repo name the daemon already shows; defaults to the path's base name. */
+  repoName?: string;
+  /** The fixed run cwd. Defaults to `repoDir`. */
+  cwd?: string;
+  now?: () => Date;
+  /** One line per skipped malformed line or dropped torn tail. */
+  log?: (line: string) => void;
+}
+
+export interface ThreadStore {
+  /** The thread's folder under `<home>/coordinator/`. */
+  readonly dir: string;
+  readonly threadPath: string;
+  readonly metaPath: string;
+  /** The meta after `load`. */
+  readonly meta: ThreadMeta;
+  /** Every stored item, in seq order. */
+  readonly items: readonly CoordinatorItem[];
+  load(): Promise<void>;
+  append(input: NewCoordinatorItem): Promise<CoordinatorItem>;
+  /** Merges a patch into the meta and writes it atomically. */
+  updateMeta(patch: Partial<ThreadMeta>): Promise<ThreadMeta>;
+}
+
+const ITEM_TYPES = new Set(["user", "assistant", "tool", "turn", "compaction"]);
+
+/** A stable folder name: the repo name, then a short hash of its path. */
+export function coordinatorRepoId(repoDir: string, repoName = basename(repoDir)): string {
+  const slug =
+    repoName
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "repo";
+  return `${slug}-${createHash("sha256").update(repoDir).digest("hex").slice(0, 8)}`;
+}
+
+/** `<home>/coordinator/<repo id>`. */
+export function coordinatorThreadDir(options: {
+  home: string;
+  repoDir: string;
+  repoName?: string;
+}): string {
+  const id = coordinatorRepoId(options.repoDir, options.repoName);
+  return join(options.home, "coordinator", id);
+}
+
+async function readIfPresent(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function parseMeta(text: string | undefined, cwd: string): ThreadMeta {
+  const empty: ThreadMeta = {
+    threadId: randomUUID(),
+    version: COORDINATOR_THREAD_VERSION,
+    cwd,
+    nextSeq: 1,
+    contextTokens: 0,
+  };
+  if (text === undefined) return empty;
+  try {
+    const value = JSON.parse(text) as Partial<ThreadMeta>;
+    if (typeof value.threadId !== "string" || value.threadId === "") return empty;
+    return {
+      threadId: value.threadId,
+      version: typeof value.version === "number" ? value.version : COORDINATOR_THREAD_VERSION,
+      cwd: typeof value.cwd === "string" && value.cwd !== "" ? value.cwd : cwd,
+      nextSeq: typeof value.nextSeq === "number" && value.nextSeq > 0 ? value.nextSeq : 1,
+      contextTokens:
+        typeof value.contextTokens === "number" && value.contextTokens >= 0
+          ? value.contextTokens
+          : 0,
+      ...(typeof value.harness === "string" ? { harness: value.harness as HarnessId } : {}),
+      ...(typeof value.sessionId === "string" ? { sessionId: value.sessionId } : {}),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/** A line that is safe to use: an object of this format with the required strings. */
+function parseItem(line: string): CoordinatorItem | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const item = value as Record<string, unknown>;
+  if (typeof item.seq !== "number" || !Number.isSafeInteger(item.seq) || item.seq < 1) {
+    return undefined;
+  }
+  if (item.v !== 1) return undefined;
+  if (typeof item.type !== "string" || !ITEM_TYPES.has(item.type)) return undefined;
+  if (typeof item.id !== "string" || item.id === "") return undefined;
+  if (typeof item.at !== "string" || item.at === "") return undefined;
+  if (typeof item.turnId !== "string" || item.turnId === "") return undefined;
+  return item as unknown as CoordinatorItem;
+}
+
+/** Opens the thread at `<home>/coordinator/<repo id>/`. Reads it on `load`. */
+export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
+  const now = options.now ?? (() => new Date());
+  const dir = coordinatorThreadDir(options);
+  const threadPath = join(dir, THREAD_FILE);
+  const metaPath = join(dir, META_FILE);
+  const cwd = options.cwd ?? options.repoDir;
+  let meta: ThreadMeta = {
+    threadId: randomUUID(),
+    version: COORDINATOR_THREAD_VERSION,
+    cwd,
+    nextSeq: 1,
+    contextTokens: 0,
+  };
+  let items: CoordinatorItem[] = [];
+  let loaded = false;
+
+  async function saveMeta(): Promise<ThreadMeta> {
+    await writeJsonAtomic(metaPath, meta);
+    return { ...meta };
+  }
+
+  return {
+    dir,
+    threadPath,
+    metaPath,
+    get meta() {
+      return meta;
+    },
+    get items() {
+      return items;
+    },
+
+    async load() {
+      if (loaded) return;
+      await mkdir(dir, { recursive: true });
+      meta = parseMeta(await readIfPresent(metaPath), cwd);
+      // An older meta may lack fields the current format has.
+      meta = {
+        ...meta,
+        version: COORDINATOR_THREAD_VERSION,
+        cwd: meta.cwd || cwd,
+        contextTokens: meta.contextTokens ?? 0,
+      };
+      const text = (await readIfPresent(threadPath)) ?? "";
+      const lines = text.split("\n");
+      // A write that stopped between the line and its newline leaves a torn tail: drop it.
+      if (text !== "" && !text.endsWith("\n")) {
+        lines.pop();
+        options.log?.("coordinator chat: dropped a torn last thread line");
+      }
+      const read: CoordinatorItem[] = [];
+      for (const [index, line] of lines.entries()) {
+        if (line.trim() === "") continue;
+        const item = parseItem(line);
+        if (item === undefined) {
+          options.log?.(`coordinator chat: skipped malformed thread line ${index + 1}`);
+          continue;
+        }
+        read.push(item);
+      }
+      items = read;
+      const last = read.at(-1)?.seq ?? 0;
+      meta = { ...meta, nextSeq: Math.max(meta.nextSeq, last + 1) };
+      loaded = true;
+    },
+
+    async append(input) {
+      if (!loaded) await this.load();
+      const base = {
+        ...input,
+        seq: meta.nextSeq,
+        v: 1 as const,
+        id: input.id ?? randomUUID(),
+        at: input.at ?? now().toISOString(),
+      };
+      const item = base as CoordinatorItem;
+      await appendJsonLine(threadPath, item);
+      items = [...items, item];
+      meta = { ...meta, nextSeq: item.seq + 1 };
+      await saveMeta();
+      return item;
+    },
+
+    async updateMeta(patch) {
+      if (!loaded) await this.load();
+      meta = { ...meta, ...patch };
+      return saveMeta();
+    },
+  };
+}

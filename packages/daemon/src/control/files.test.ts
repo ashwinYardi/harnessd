@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { writeJsonAtomic } from "./files.ts";
+import { appendJsonLine, writeJsonAtomic } from "./files.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -44,6 +44,19 @@ test("writeJsonAtomic keeps an existing .gitignore", async () => {
   assert.equal(await readFile(join(dir, "nested", ".gitignore"), "utf8"), "*\n");
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { pid: 2 });
   assert.deepEqual((await readdir(join(dir, "nested"))).sort(), [".gitignore", "daemon.json"]);
+});
+
+test("appendJsonLine adds one JSON line per call and keeps the folder .gitignore", async () => {
+  const dir = await temp();
+  const file = join(dir, "coordinator", "repo", "thread.jsonl");
+  await appendJsonLine(file, { seq: 1, type: "user", text: "one" });
+  await appendJsonLine(file, { seq: 2, type: "assistant", text: "two" });
+
+  assert.equal(
+    await readFile(file, "utf8"),
+    '{"seq":1,"type":"user","text":"one"}\n{"seq":2,"type":"assistant","text":"two"}\n',
+  );
+  assert.equal(await readFile(join(dir, "coordinator", "repo", ".gitignore"), "utf8"), "*\n");
 });
 
 test("the loop store and the worktree manifest keep no JSON write of their own", async () => {

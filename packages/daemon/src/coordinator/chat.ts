@@ -1,0 +1,779 @@
+// The coordinator chat (MET-309, D-074): one long-lived harness session per repo, resumed
+// for each message, acting only through `harnessd ctl`. See docs/COORDINATOR.md "Chat".
+import { createHash, randomUUID } from "node:crypto";
+import { delimiter } from "node:path";
+import type {
+  AdapterEvent,
+  AdapterRun,
+  CoordinatorItem,
+  CoordinatorMessageAccepted,
+  CoordinatorMessageRequest,
+  CoordinatorMessagesView,
+  CoordinatorStopRequest,
+  CoordinatorTurnItem,
+  CoordinatorUserItem,
+  HarnessAdapter,
+  HarnessId,
+  MergedConfig,
+  ResolvedAgentConfig,
+  RunResult,
+  Task,
+  TokenUsage,
+} from "@harnessd/shared";
+import { emptyTokenUsage } from "@harnessd/shared";
+import { killProcessTree } from "../adapters/process.ts";
+import { resolveAgentConfig } from "../config/merge.ts";
+import { type BodySpec, parseBody } from "../server/body.ts";
+import type { EventBus } from "../server/events.ts";
+import { HttpError, JsonResult, type Route } from "../server/router.ts";
+import { buildChatPrompt } from "./chat-prompt.ts";
+import { type NewCoordinatorItem, openThreadStore, type ThreadStore } from "./chat-store.ts";
+
+/** After a turn at or over this context size, the thread compacts (D-074). No config key. */
+export const CONTEXT_BUDGET = 150_000;
+
+/** The harnesses that can limit a shell to `harnessd ctl` today (D-074). */
+export const CHAT_HARNESSES: readonly HarnessId[] = ["claude-code"];
+
+/** One chat turn's wall-clock budget. A session stays open across turns. */
+export const CHAT_TURN_BUDGET_MS = 30 * 60_000;
+
+/** The summary turn that compacts a thread. */
+export const CHAT_SUMMARY_BUDGET_MS = 5 * 60_000;
+
+const MAX_MESSAGE_BYTES = 32 * 1024;
+
+/** True when the chat can run on this harness without giving it wider rights. */
+export function isChatHarness(harness: HarnessId): boolean {
+  return CHAT_HARNESSES.includes(harness);
+}
+
+/** Why a harness cannot run the chat. Never a reason to widen its rights (D-074). */
+export function chatHarnessRejection(harness: HarnessId): string {
+  if (harness === "codex") {
+    return "Codex's read-only sandbox blocks network, so it cannot reach harnessd ctl.";
+  }
+  if (harness === "opencode") {
+    return "OpenCode has no proven Bash pattern allow, so it cannot be limited to harnessd ctl.";
+  }
+  return `${harness} cannot limit its shell to harnessd ctl.`;
+}
+
+export interface CoordinatorChatOptions {
+  repoDir: string;
+  globalDir: string;
+  /** The repo name the daemon shows; defaults to the path's base name. */
+  repoName?: string;
+  skillsDir?: string;
+  config: () => MergedConfig;
+  adapters: () => Partial<Record<HarnessId, HarnessAdapter>> | undefined;
+  bus: EventBus;
+  log: (line: string) => void;
+  /** True once the loop left setup; a chat message in setup is 409 setup_incomplete. */
+  ready: () => boolean;
+  /** True while a hold is in force on a harness (D-035). */
+  held?: (harness: HarnessId) => boolean;
+  /** The folder holding the daemon's own `harnessd` CLI, put first on PATH. */
+  cliPath?: string;
+  env?: NodeJS.ProcessEnv;
+  now?: () => Date;
+  /** Tests inject a store; the default opens the home's thread folder. */
+  store?: ThreadStore;
+}
+
+export interface CoordinatorChat {
+  /** Validates, stores the user message and queues the turn. */
+  post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted>;
+  /** The thread after `after` (all items when undefined), in seq order. */
+  history(after?: number): Promise<CoordinatorMessagesView>;
+  /** Kills the turn's process tree and keeps the session id (D-048). */
+  stop(input: CoordinatorStopRequest): Promise<{ turnId: string; stopped: true }>;
+  /** Settles a turn a previous daemon left open. Called before the first message. */
+  recover(): Promise<void>;
+  /** True while a turn or its compaction runs. A self-update waits for it (D-033). */
+  running(): boolean;
+  /** The running turn's id, for diagnostics. */
+  turnId(): string | undefined;
+  close(): void;
+}
+
+interface OpenCall {
+  tool: string;
+  args: unknown;
+}
+
+interface LiveTurn {
+  turnId: string;
+  messageId: string;
+  harness: HarnessId;
+  adapter: HarnessAdapter;
+  model?: string;
+  run?: AdapterRun;
+  pid?: number;
+  started: boolean;
+  stopRequested: boolean;
+  ended: boolean;
+  openCalls: Map<string, OpenCall>;
+  blocks: string[];
+  deltaText: string;
+  tokens: TokenUsage;
+  contextTokens: number;
+  result?: RunResult;
+  done: Promise<void>;
+  finish: () => void;
+}
+
+interface SavedAnswer {
+  hash: string;
+  answer: CoordinatorMessageAccepted;
+}
+
+const MESSAGE_BODY: BodySpec = {
+  text: { type: "string", required: true, nonEmpty: true, max: MAX_MESSAGE_BYTES },
+  idempotencyKey: { type: "string", required: true, min: 8, max: 128 },
+};
+
+const STOP_BODY: BodySpec = {
+  turnId: { type: "string", required: true, nonEmpty: true, max: 128 },
+};
+
+/** POST /api/coordinator/messages. The text is measured after trimming. */
+export function parseMessageBody(body: unknown): CoordinatorMessageRequest {
+  const value = parseBody(body, MESSAGE_BODY);
+  const text = (value.text as string).trim();
+  if (text.length === 0) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      text: "Must not be empty.",
+    });
+  }
+  if (Buffer.byteLength(text, "utf8") > MAX_MESSAGE_BYTES) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      text: `Must be at most ${MAX_MESSAGE_BYTES} bytes.`,
+    });
+  }
+  return { text, idempotencyKey: value.idempotencyKey as string };
+}
+
+export function parseStopBody(body: unknown): CoordinatorStopRequest {
+  return { turnId: parseBody(body, STOP_BODY).turnId as string };
+}
+
+/** GET ?after: a non-negative integer, or undefined for the whole thread. */
+export function parseAfter(query: URLSearchParams | undefined): number | undefined {
+  const raw = query?.get("after");
+  if (raw === null || raw === undefined || raw === "") return undefined;
+  if (!/^\d+$/.test(raw)) {
+    throw new HttpError(400, "invalid_query", "after must be a whole number from 0.");
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new HttpError(400, "invalid_query", "after must be a whole number from 0.");
+  }
+  return value;
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/** A stable hash of the trimmed text, so the same key with new text is a conflict. */
+function textHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/** The last 20 messages as a plain summary, the fallback when a summary turn fails. */
+export function summaryFromItems(items: readonly CoordinatorItem[], limit = 20): string {
+  const lines: string[] = [];
+  for (const item of items.slice(-limit)) {
+    if (item.type === "user") lines.push(`Owner: ${oneLine(item.text)}`);
+    else if (item.type === "assistant") lines.push(`Coordinator: ${oneLine(item.text)}`);
+    else if (item.type === "compaction") lines.push(`Earlier summary: ${oneLine(item.summary)}`);
+  }
+  return lines.join("\n");
+}
+
+/** The most recent compaction's summary, when there is one. */
+export function lastCompactionSummary(items: readonly CoordinatorItem[]): string | undefined {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item?.type === "compaction") return item.summary;
+  }
+  return undefined;
+}
+
+const SUMMARY_PROMPT = [
+  "Summarize the conversation so far for a fresh session that continues it.",
+  "Cover, in a few short sections: the open decisions, the issues and keys you touched, and the owner's preferences and instructions.",
+  "Write only the summary. Do not call a tool and do not edit anything.",
+].join("\n");
+
+export function createCoordinatorChat(options: CoordinatorChatOptions): CoordinatorChat {
+  const now = options.now ?? (() => new Date());
+  const env = options.env ?? process.env;
+  let store: ThreadStore | undefined;
+  let current: LiveTurn | undefined;
+  const saved = new Map<string, SavedAnswer>();
+
+  function thread(): ThreadStore {
+    store ??=
+      options.store ??
+      openThreadStore({
+        home: options.globalDir,
+        repoDir: options.repoDir,
+        ...(options.repoName === undefined ? {} : { repoName: options.repoName }),
+        cwd: options.repoDir,
+        now,
+        log: options.log,
+      });
+    return store;
+  }
+
+  async function loaded(): Promise<ThreadStore> {
+    const t = thread();
+    await t.load();
+    return t;
+  }
+
+  function ready(): void {
+    if (!options.ready()) {
+      throw new HttpError(
+        409,
+        "setup_incomplete",
+        "The loop has not started. Finish setup in Settings.",
+      );
+    }
+  }
+
+  /** The coordinator's harness and model, or a 409 that names every reason. */
+  function chooseHarness(): {
+    harness: HarnessId;
+    adapter: HarnessAdapter;
+    agent: ResolvedAgentConfig;
+  } {
+    let agent: ResolvedAgentConfig;
+    try {
+      agent = resolveAgentConfig(options.config(), "coordinator");
+    } catch (error) {
+      throw new HttpError(
+        409,
+        "no_harness",
+        `No coordinator agent is configured: ${(error as Error).message}`,
+      );
+    }
+    const adapters = options.adapters() ?? {};
+    const reasons: string[] = [];
+    const candidates: HarnessId[] = [];
+    // D-035: while a hold is on the configured harness, only the fallback applies.
+    if (options.held?.(agent.harness) === true) {
+      if (agent.fallback_harness === undefined) {
+        reasons.push(`${agent.harness}: held`);
+      } else {
+        candidates.push(agent.fallback_harness);
+      }
+    } else {
+      candidates.push(agent.harness);
+    }
+    let unsupported: HarnessId | undefined;
+    for (const harness of candidates) {
+      const adapter = adapters[harness];
+      if (adapter === undefined) {
+        reasons.push(`${harness}: no adapter is available`);
+        continue;
+      }
+      if (!isChatHarness(harness)) {
+        unsupported ??= harness;
+        reasons.push(`${harness}: ${chatHarnessRejection(harness)}`);
+        continue;
+      }
+      return {
+        harness,
+        adapter,
+        agent,
+      };
+    }
+    const message = reasons.join(" ");
+    if (unsupported !== undefined) {
+      throw new HttpError(
+        409,
+        "harness_unsupported",
+        `The coordinator chat cannot run on ${unsupported}. ${message}`,
+      );
+    }
+    throw new HttpError(409, "no_harness", `No harness can run the coordinator chat. ${message}`);
+  }
+
+  /** PATH first has the daemon's own CLI, so `harnessd ctl` reaches this daemon. */
+  function chatEnv(): Record<string, string> {
+    const path = [options.cliPath, env.PATH]
+      .filter((value): value is string => value !== undefined && value !== "")
+      .join(delimiter);
+    const home = env.HARNESSD_HOME ?? options.globalDir;
+    return {
+      HARNESSD_HOME: home,
+      ...(path === "" ? {} : { PATH: path }),
+    };
+  }
+
+  function publish(item: CoordinatorItem): void {
+    switch (item.type) {
+      case "user":
+      case "assistant":
+        options.bus.publish({ type: "coordinator.message", data: item });
+        return;
+      case "tool":
+        options.bus.publish({ type: "coordinator.tool", data: item });
+        return;
+      case "turn":
+        options.bus.publish({ type: "coordinator.turn", data: item });
+        return;
+      case "compaction":
+        options.bus.publish({ type: "coordinator.compaction", data: item });
+        return;
+    }
+  }
+
+  async function append(t: ThreadStore, item: NewCoordinatorItem): Promise<CoordinatorItem> {
+    const stored = await t.append(item);
+    publish(stored);
+    return stored;
+  }
+
+  async function turnRecord(
+    t: ThreadStore,
+    turnId: string,
+    state: CoordinatorTurnItem["state"],
+    error?: string,
+  ): Promise<CoordinatorTurnItem> {
+    const item = (await t.append({
+      type: "turn",
+      turnId,
+      state,
+      ...(error === undefined ? {} : { error }),
+    })) as CoordinatorTurnItem;
+    publish(item);
+    return item;
+  }
+
+  /** Every call still running in this turn settles as interrupted before the end record. */
+  async function settleOpenCalls(t: ThreadStore, live: LiveTurn): Promise<void> {
+    for (const [callId, call] of live.openCalls) {
+      await append(t, {
+        type: "tool",
+        turnId: live.turnId,
+        callId,
+        tool: call.tool,
+        args: call.args,
+        status: "interrupted",
+      });
+    }
+    live.openCalls.clear();
+  }
+
+  function liveTurn(
+    turnId: string,
+    messageId: string,
+    chosen: { harness: HarnessId; adapter: HarnessAdapter; agent: ResolvedAgentConfig },
+  ): LiveTurn {
+    let finish: () => void = () => undefined;
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const model =
+      chosen.harness === chosen.agent.harness ? chosen.agent.model : chosen.agent.fallback_model;
+    return {
+      turnId,
+      messageId,
+      harness: chosen.harness,
+      adapter: chosen.adapter,
+      ...(model === undefined ? {} : { model }),
+      started: false,
+      stopRequested: false,
+      ended: false,
+      openCalls: new Map(),
+      blocks: [],
+      deltaText: "",
+      tokens: emptyTokenUsage(),
+      contextTokens: 0,
+      done,
+      finish: () => {
+        current = undefined;
+        finish();
+      },
+    };
+  }
+
+  async function handleEvent(t: ThreadStore, live: LiveTurn, event: AdapterEvent): Promise<void> {
+    switch (event.type) {
+      case "start":
+        live.started = true;
+        live.pid = event.pid;
+        await turnRecord(t, live.turnId, "started");
+        return;
+      case "text_delta":
+        live.deltaText += event.text;
+        options.bus.publish({
+          type: "coordinator.delta",
+          data: { turnId: live.turnId, text: event.text },
+        });
+        return;
+      case "text":
+        live.blocks.push(event.text);
+        return;
+      case "tool":
+        if (event.status === "running") {
+          // A harness may repeat a running update; the start is stored once.
+          if (live.openCalls.has(event.id)) return;
+          live.openCalls.set(event.id, { tool: event.name, args: event.input });
+          await append(t, {
+            type: "tool",
+            turnId: live.turnId,
+            callId: event.id,
+            tool: event.name,
+            args: event.input,
+            status: "running",
+          });
+        } else {
+          live.openCalls.delete(event.id);
+          await append(t, {
+            type: "tool",
+            turnId: live.turnId,
+            callId: event.id,
+            tool: event.name,
+            args: event.input,
+            status: event.status,
+            ...(event.result === undefined ? {} : { result: event.result }),
+          });
+        }
+        return;
+      case "usage":
+        live.tokens = event.tokens;
+        live.contextTokens = event.tokens.input + event.tokens.cacheRead + event.tokens.cacheWrite;
+        return;
+      case "end":
+        live.result = event.result;
+        live.tokens = event.result.tokens;
+        live.contextTokens = Math.max(
+          live.contextTokens,
+          event.result.tokens.input +
+            event.result.tokens.cacheRead +
+            event.result.tokens.cacheWrite,
+        );
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** The assistant text: the harness's final result, then the finished blocks, then deltas. */
+  function replyText(live: LiveTurn): string {
+    const final = live.result?.finalText?.trim();
+    if (final !== undefined && final !== "") return live.result?.finalText ?? final;
+    if (live.blocks.length > 0) return live.blocks.join("\n\n");
+    return live.deltaText;
+  }
+
+  function logUsage(live: LiveTurn, result: RunResult | undefined): void {
+    const tokens = result?.tokens ?? live.tokens;
+    const cached = tokens.cacheRead + tokens.cacheWrite;
+    options.log(
+      `coordinator chat: ${live.harness} used ${tokens.input} input, ${cached} cached, ${tokens.output} output tokens`,
+    );
+  }
+
+  async function runTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
+    try {
+      const meta = t.meta;
+      const switched = meta.harness !== undefined && meta.harness !== live.harness;
+      const summary = switched
+        ? (lastCompactionSummary(t.items) ?? summaryFromItems(t.items))
+        : lastCompactionSummary(t.items);
+      const cold = meta.sessionId === undefined || switched;
+      const prompt = cold
+        ? `${await buildChatPrompt({
+            repoDir: options.repoDir,
+            ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
+            ...(summary === undefined || summary === "" ? {} : { summary }),
+          })}\n## Owner message\n\n${text}\n`
+        : text;
+      if (switched || meta.harness === undefined) {
+        await t.updateMeta({
+          harness: live.harness,
+          ...(switched ? { sessionId: undefined } : {}),
+        });
+      }
+      const resume = cold ? undefined : t.meta.sessionId;
+      const task: Task = {
+        id: `coordinator-chat-${live.turnId}`,
+        title: "Coordinator chat",
+        prompt,
+        budgetMs: CHAT_TURN_BUDGET_MS,
+        chat: true,
+        env: chatEnv(),
+        ...(live.model === undefined ? {} : { model: live.model }),
+        ...(resume === undefined ? {} : { resumeSessionId: resume }),
+      };
+      const run = live.adapter.start(task, options.repoDir);
+      live.run = run;
+      for await (const event of run.events) {
+        await handleEvent(t, live, event);
+      }
+      await finishTurn(t, live);
+    } catch (error) {
+      await failTurn(t, live, error);
+    }
+  }
+
+  async function finishTurn(t: ThreadStore, live: LiveTurn): Promise<void> {
+    if (live.ended) return;
+    live.ended = true;
+    try {
+      await settleOpenCalls(t, live);
+      const text = replyText(live);
+      if (text.trim() !== "") {
+        await append(t, {
+          type: "assistant",
+          turnId: live.turnId,
+          text,
+        } satisfies NewCoordinatorItem);
+      }
+      const result = live.result;
+      const stopped = live.stopRequested || result?.status === "cancelled";
+      if (stopped) {
+        await turnRecord(t, live.turnId, "stopped");
+      } else if (result === undefined || result.status !== "ok") {
+        await turnRecord(
+          t,
+          live.turnId,
+          "failed",
+          result?.error ?? result?.status ?? "the harness ended without a result",
+        );
+      } else {
+        await turnRecord(t, live.turnId, "ended");
+      }
+      logUsage(live, result);
+      const sessionId = result?.sessionId ?? t.meta.sessionId;
+      await t.updateMeta({
+        ...(sessionId === undefined ? {} : { sessionId }),
+        contextTokens: live.contextTokens,
+      });
+      if (live.contextTokens >= CONTEXT_BUDGET) {
+        try {
+          await compact(t, live);
+        } catch (error) {
+          // The turn itself ended and is recorded; a failed compaction must not hide that.
+          options.log(`coordinator chat: compaction failed: ${(error as Error).message}`);
+        }
+      }
+    } finally {
+      live.finish();
+    }
+  }
+
+  async function failTurn(t: ThreadStore, live: LiveTurn, error: unknown): Promise<void> {
+    if (live.ended) return;
+    live.ended = true;
+    try {
+      await settleOpenCalls(t, live);
+      const message = error instanceof Error ? error.message : String(error);
+      await turnRecord(t, live.turnId, "failed", message);
+      logUsage(live, live.result);
+    } catch (secondary) {
+      options.log(`coordinator chat: could not record the failed turn: ${String(secondary)}`);
+    } finally {
+      live.finish();
+    }
+  }
+
+  /** One summary turn, then a compaction record and a cold next message (D-074). */
+  async function compact(t: ThreadStore, live: LiveTurn): Promise<void> {
+    const before = t.items.filter((item) => item.type === "compaction").at(-1)?.seq ?? 0;
+    const replaced = t.items.filter((item) => item.seq > before);
+    const summary = (await summaryTurn(t, live)) || summaryFromItems(t.items);
+    const first = replaced[0];
+    const last = replaced.at(-1);
+    if (first === undefined || last === undefined) return;
+    await append(t, {
+      type: "compaction",
+      turnId: live.turnId,
+      summary,
+      replaces: [first.id, last.id],
+    });
+    // Drop the session, so the next message starts cold with the base prompt and summary.
+    await t.updateMeta({ sessionId: undefined, contextTokens: 0 });
+  }
+
+  /**
+   * Runs one summary turn on the same session. Any failure falls back to the last 20
+   * messages, so a compaction never stalls the chat.
+   */
+  async function summaryTurn(t: ThreadStore, live: LiveTurn): Promise<string | undefined> {
+    const sessionId = t.meta.sessionId;
+    if (sessionId === undefined) return undefined;
+    const prompt = SUMMARY_PROMPT;
+    const task: Task = {
+      id: `coordinator-chat-${live.turnId}-summary`,
+      title: "Compact the coordinator chat",
+      prompt,
+      budgetMs: CHAT_SUMMARY_BUDGET_MS,
+      chat: true,
+      resumeSessionId: sessionId,
+      env: chatEnv(),
+      ...(live.model === undefined ? {} : { model: live.model }),
+    };
+    let text: string | undefined;
+    let result: RunResult | undefined;
+    try {
+      const run = live.adapter.start(task, options.repoDir);
+      for await (const event of run.events) {
+        if (event.type === "end") result = event.result;
+      }
+      if (result?.status === "ok" && result.finalText !== undefined) {
+        text = result.finalText.trim();
+      }
+      if (result !== undefined) {
+        const tokens = result.tokens;
+        options.log(
+          `coordinator chat: ${live.harness} used ${tokens.input} input, ${
+            tokens.cacheRead + tokens.cacheWrite
+          } cached, ${tokens.output} output tokens (summary)`,
+        );
+      }
+    } catch (error) {
+      options.log(`coordinator chat: summary turn failed: ${(error as Error).message}`);
+    }
+    return text === undefined || text === "" ? undefined : text;
+  }
+
+  async function post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted> {
+    ready();
+    const text = input.text.trim();
+    if (text.length === 0 || Buffer.byteLength(text, "utf8") > MAX_MESSAGE_BYTES) {
+      throw new HttpError(400, "invalid_body", "the message text is invalid");
+    }
+    const hash = textHash(text);
+    const previous = saved.get(input.idempotencyKey);
+    if (previous !== undefined) {
+      if (previous.hash !== hash) {
+        throw new HttpError(
+          409,
+          "idempotency_conflict",
+          "This idempotency key was already used with a different message.",
+        );
+      }
+      return previous.answer;
+    }
+    if (current !== undefined) {
+      throw new HttpError(
+        409,
+        "busy",
+        "A coordinator chat turn is running. Send again when it ends.",
+      );
+    }
+    const chosen = chooseHarness();
+    const t = await loaded();
+    const turnId = randomUUID();
+    const user = (await append(t, {
+      type: "user",
+      turnId,
+      text,
+    })) as CoordinatorUserItem;
+    const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
+    saved.set(input.idempotencyKey, { hash, answer });
+    const live = liveTurn(turnId, user.id, chosen);
+    current = live;
+    void runTurn(t, live, text);
+    return answer;
+  }
+
+  async function history(after?: number): Promise<CoordinatorMessagesView> {
+    const t = await loaded();
+    return {
+      threadId: t.meta.threadId,
+      version: t.meta.version,
+      items: after === undefined ? [...t.items] : t.items.filter((item) => item.seq > after),
+    };
+  }
+
+  async function stop(input: CoordinatorStopRequest): Promise<{ turnId: string; stopped: true }> {
+    const live = current;
+    if (live === undefined || live.turnId !== input.turnId || live.ended) {
+      throw new HttpError(409, "not_running", "That coordinator chat turn is not running.");
+    }
+    if (!live.started) {
+      throw new HttpError(409, "not_started", "That coordinator chat turn has not started yet.");
+    }
+    if (live.stopRequested) {
+      throw new HttpError(409, "not_running", "That coordinator chat turn is already stopping.");
+    }
+    live.stopRequested = true;
+    if (live.pid !== undefined) {
+      // D-048: the turn's process tree goes, grace included; the adapter settles the run.
+      void killProcessTree(live.pid, 5_000).catch(() => undefined);
+    }
+    await live.run?.cancel();
+    await live.done;
+    return { turnId: live.turnId, stopped: true };
+  }
+
+  async function recover(): Promise<void> {
+    const t = await loaded();
+    let openTurn: CoordinatorTurnItem | undefined;
+    for (const item of t.items) {
+      if (item.type === "turn") {
+        if (item.state === "started") openTurn = item;
+        else openTurn = undefined;
+      }
+    }
+    if (openTurn === undefined) return;
+    const open = new Map<string, OpenCall>();
+    for (const item of t.items) {
+      if (item.seq <= openTurn.seq || item.type !== "tool") continue;
+      if (item.status === "running") open.set(item.callId, { tool: item.tool, args: item.args });
+      else open.delete(item.callId);
+    }
+    for (const [callId, call] of open) {
+      await append(t, {
+        type: "tool",
+        turnId: openTurn.turnId,
+        callId,
+        tool: call.tool,
+        args: call.args,
+        status: "interrupted",
+      });
+    }
+    await turnRecord(t, openTurn.turnId, "failed", "daemon restarted");
+  }
+
+  return {
+    post,
+    history,
+    stop,
+    recover,
+    running: () => current !== undefined,
+    turnId: () => current?.turnId,
+    close: () => {
+      current = undefined;
+    },
+  };
+}
+
+/** The three coordinator routes (MET-309). */
+export function coordinatorRoutes(chat: CoordinatorChat): Route[] {
+  return [
+    {
+      method: "POST",
+      path: "/api/coordinator/messages",
+      handler: async ({ body }) => new JsonResult(202, await chat.post(parseMessageBody(body))),
+    },
+    {
+      method: "GET",
+      path: "/api/coordinator/messages",
+      handler: ({ query }) => chat.history(parseAfter(query)),
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/stop",
+      handler: ({ body }) => chat.stop(parseStopBody(body)),
+    },
+  ];
+}

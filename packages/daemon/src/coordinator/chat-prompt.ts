@@ -1,0 +1,131 @@
+// The first prompt of a coordinator chat session (MET-309, D-074). Later messages send only
+// the owner's text. See docs/COORDINATOR.md "Chat".
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { stripFrontmatter } from "../memory/vault.ts";
+
+/** The skills whose full text the first prompt carries, as the grill's do (D-022). */
+export const CHAT_SKILLS = [
+  "grill-with-docs",
+  "grilling",
+  "domain-modeling",
+  "to-tickets",
+  "to-spec",
+] as const;
+
+/** The owner's decision of 2026-11-28, carried word for word (D-074). */
+export const OWNER_PERMISSION = [
+  "Owner decision (2026-11-28): for this basic version, the coordinator chat has full permission over harnessd and the task source. It acts, then shows what it did. Changes to D-011 protected paths in a repo still go through the merge gate.",
+  "",
+  "You act only through `harnessd ctl`. You cannot edit repo files, write to git, or change the board or the loop any other way. Read repo files with Read, Grep and Glob. After an action, say what you did and show the ctl answer's result.",
+].join("\n");
+
+const HEADLESS_NOTES = [
+  "You are the coordinator, running headless inside harnessd as a chat session.",
+  "- Reply to the owner in plain prose. Do not call the Skill tool.",
+  "- Do not edit, write or delete any repo file, and do not run git commands.",
+  "- Read the repo with Read, Grep and Glob; change the board and the loop only with `harnessd ctl`.",
+].join("\n");
+
+async function readIfPresent(path: string): Promise<string | undefined> {
+  try {
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/** The first markdown heading of a document, or undefined. */
+export function firstHeading(text: string): string | undefined {
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^#{1,6}\s+(.+?)\s*$/.exec(line);
+    if (match?.[1] !== undefined) return match[1];
+  }
+  return undefined;
+}
+
+async function markdownFiles(dir: string): Promise<string[]> {
+  try {
+    const names = await readdir(dir);
+    return names.filter((name) => name.endsWith(".md")).sort();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+/** The path and first heading of each repo doc; bodies stay on disk for the session to read. */
+export async function docsIndex(repoDir: string): Promise<string[]> {
+  const lines: string[] = [];
+  for (const name of await markdownFiles(join(repoDir, "docs"))) {
+    const text = (await readIfPresent(join(repoDir, "docs", name))) ?? "";
+    const heading = firstHeading(text);
+    lines.push(`- docs/${name}${heading === undefined ? "" : ` — ${heading}`}`);
+  }
+  for (const name of await markdownFiles(join(repoDir, "docs", "decisions"))) {
+    const text = (await readIfPresent(join(repoDir, "docs", "decisions", name))) ?? "";
+    const heading = firstHeading(text);
+    lines.push(`- docs/decisions/${name}${heading === undefined ? "" : ` — ${heading}`}`);
+  }
+  for (const name of ["GLOSSARY.md", "AGENTS.md"]) {
+    if ((await readIfPresent(join(repoDir, name))) !== undefined) lines.push(`- ${name}`);
+  }
+  return lines;
+}
+
+/** The installed skill pack's text for the chat, frontmatter dropped. */
+export async function chatSkills(skillsDir: string | undefined): Promise<string[]> {
+  if (skillsDir === undefined) return [];
+  const parts: string[] = [];
+  for (const name of CHAT_SKILLS) {
+    const text = await readIfPresent(join(skillsDir, name, "SKILL.md")).catch(() => undefined);
+    const body = text === undefined ? "" : stripFrontmatter(text).trim();
+    if (body !== "") parts.push(`### ${name}\n\n${body}`);
+  }
+  return parts;
+}
+
+export interface ChatPromptOptions {
+  repoDir: string;
+  /** `~/.harnessd/skills`, where the default skill pack is installed. */
+  skillsDir?: string;
+  /** A compaction or harness-switch summary to carry into a cold session. */
+  summary?: string;
+}
+
+/** The full first prompt of a session (or of a cold restart). */
+export async function buildChatPrompt(options: ChatPromptOptions): Promise<string> {
+  const index = await docsIndex(options.repoDir);
+  const skills = await chatSkills(options.skillsDir);
+  const ctl = (await readIfPresent(join(options.repoDir, "docs", "CTL.md")))?.trim();
+
+  const sections: string[] = [
+    "# Coordinator chat",
+    HEADLESS_NOTES,
+    "## Permission",
+    OWNER_PERMISSION,
+  ];
+  if (options.summary !== undefined && options.summary.trim() !== "") {
+    sections.push("## Summary of the earlier conversation", options.summary.trim());
+  }
+  sections.push(
+    "## Repo docs",
+    "Read a file with Read when you need its body. This is the index only:",
+    index.length === 0 ? "- No docs found." : index.join("\n"),
+  );
+  if (skills.length > 0) {
+    sections.push("## Skills", skills.join("\n\n"));
+  } else {
+    sections.push(
+      "## Skills",
+      "The installed skill pack has no chat skills. Rely on the repo docs and the decisions named there.",
+    );
+  }
+  sections.push(
+    "## harnessd ctl",
+    ctl ??
+      "Run `harnessd ctl help`. Every command prints one JSON object; use `ctl show` and `ctl board` to read, and `ctl create`, `ctl edit`, `ctl move`, `ctl comment`, `ctl pause` and `ctl resume` to act.",
+  );
+  return `${sections.join("\n\n")}\n`;
+}

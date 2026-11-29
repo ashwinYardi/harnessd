@@ -24,6 +24,12 @@ export interface Task {
    */
   readOnly?: boolean;
   /**
+   * A coordinator chat turn (MET-309, D-074): read-only plus a shell limited to
+   * `harnessd ctl`, so it changes the board and the loop and never edits repo files.
+   * Only adapters that can enforce that limit support it; the others answer 409.
+   */
+  chat?: boolean;
+  /**
    * The role the task runs as. A reviewer read-only run also gets the Agent tool, so the
    * code-review skill can start its sub-agents (MET-223, D-059).
    */

@@ -129,9 +129,13 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/logs",
         "GET /api/events",
         "POST /api/issues",
+        "POST /api/issues/:key/edit",
         "POST /api/issues/:key/move",
         "POST /api/issues/:key/comment",
         "GET /api/issues/:key",
+        "POST /api/coordinator/messages",
+        "GET /api/coordinator/messages",
+        "POST /api/coordinator/stop",
         "GET /api/status",
         "GET /api/loop",
         "POST /api/start",
@@ -164,6 +168,38 @@ test("createApp holds every method and path of the routes runLoop served", async
       ],
     );
   } finally {
+    app.close();
+  }
+});
+
+test("the coordinator routes answer in setup: an empty thread, a 409 POST and a 409 stop", async () => {
+  const { app } = await makeApp();
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const history = await fetch(`${daemon.url}/api/coordinator/messages`);
+    assert.equal(history.status, 200);
+    const view = (await history.json()) as { threadId: string; version: number; items: unknown[] };
+    assert.equal(view.version, 1);
+    assert.equal(view.threadId.length > 0, true);
+    assert.deepEqual(view.items, []);
+
+    const posted = await fetch(`${daemon.url}/api/coordinator/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "Hello.", idempotencyKey: "key-setup-1" }),
+    });
+    assert.equal(posted.status, 409);
+    assert.equal(((await posted.json()) as { error: string }).error, "setup_incomplete");
+
+    const stopped = await fetch(`${daemon.url}/api/coordinator/stop`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ turnId: "turn-1" }),
+    });
+    assert.equal(stopped.status, 409);
+    assert.equal(((await stopped.json()) as { error: string }).error, "not_running");
+  } finally {
+    await daemon.close();
     app.close();
   }
 });

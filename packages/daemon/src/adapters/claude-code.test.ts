@@ -354,6 +354,30 @@ test("a read-only reviewer gets the Agent tool and no write tools (MET-223, D-05
   assert.deepEqual(argv.slice(-2), ["--max-turns", "15"]);
 });
 
+test("a chat task gets Bash limited to harnessd ctl and no edit tools (MET-309, D-074)", () => {
+  const argv = claudeArgs(
+    task({ chat: true, maxTurns: 30 }),
+    { permissionMode: "auto", skipPermissions: true },
+    scratch,
+  );
+  const tools = argv[argv.indexOf("--tools") + 1]?.split(",") ?? [];
+  assert.deepEqual(tools, ["Read", "Grep", "Glob", "Bash"]);
+  assert.equal(
+    argv[argv.indexOf("--disallowedTools") + 1],
+    "Edit,Write,NotebookEdit,mcp__harnessd-memory__write_note",
+  );
+  assert.equal(argv[argv.indexOf("--allowedTools") + 1], "Bash(harnessd ctl:*)");
+  for (const tool of ["Edit", "Write", "NotebookEdit"]) {
+    assert.ok(!tools.includes(tool), tool);
+  }
+  assert.ok(!argv.includes("--dangerously-skip-permissions"));
+  assert.ok(!argv.includes("--permission-mode"), "no auto approval mode");
+  for (const flag of ["--setting-sources", "--strict-mcp-config", "--mcp-config"]) {
+    assert.ok(argv.includes(flag), flag);
+  }
+  assert.deepEqual(argv.slice(-2), ["--max-turns", "30"]);
+});
+
 test("a task without readOnly keeps today's argv and gains no tool limits", () => {
   const argv = claudeArgs(task(), { permissionMode: "auto", skipPermissions: true }, scratch);
   assert.deepEqual(argv, [

@@ -123,6 +123,22 @@ test("an ephemeral state event carries no id and is sent once while unchanged", 
   );
 });
 
+test("a chat delta is live only: no id, never replayed, and not state for a new client", () => {
+  const bus = createEventBus({ instanceId: "p" });
+  const live = recorder();
+  bus.subscribe(undefined, live.send);
+  bus.publish({
+    type: "coordinator.delta",
+    data: { turnId: "turn-1", text: "hello" },
+  });
+  assert.deepEqual(live.types(), ["caught-up", "coordinator.delta"]);
+  assert.equal(live.frames[1]?.id, undefined);
+
+  const later = recorder();
+  bus.subscribe(undefined, later.send);
+  assert.deepEqual(later.types(), ["caught-up"]);
+});
+
 test("a new subscriber gets the current snapshots first, then caught-up, then live events", () => {
   const bus = createEventBus({ instanceId: "daemon" });
   bus.publish(pause(true));
