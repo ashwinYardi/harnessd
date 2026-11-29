@@ -483,6 +483,10 @@ test("compaction writes one record and starts the next message cold with the sum
   await h.chat.post({ text: "Old context.", idempotencyKey: "key-compact-1" });
   const first = await waitFor(() => h.fake.runs[0]);
   first.start();
+  first.push({
+    type: "usage",
+    tokens: { input: CONTEXT_BUDGET, output: 10, cacheRead: 0, cacheWrite: 0 },
+  });
   first.finish({
     text: "The old reply.",
     sessionId: "session-old",
@@ -510,6 +514,35 @@ test("compaction writes one record and starts the next message cold with the sum
   assert.match(next.task.prompt, /Open decisions: none/);
   assert.match(next.task.prompt, /Fresh start\./);
   next.finish({ text: "Done.", sessionId: "session-new" });
+  await idle(h.chat);
+});
+
+test("the last usage event decides the budget, not the cumulative end total", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  await h.chat.post({ text: "A long turn.", idempotencyKey: "key-context-1" });
+  const first = await waitFor(() => h.fake.runs[0]);
+  first.start();
+  first.push({ type: "usage", tokens: tokens(80_000) });
+  first.finish({
+    text: "Done.",
+    sessionId: "qa-context",
+    usage: tokens(160_000),
+  });
+  await idle(h.chat);
+
+  assert.equal(h.fake.runs.length, 1, "no summary run");
+  const items = (await h.chat.history()).items;
+  assert.equal(
+    items.some((item) => item.type === "compaction"),
+    false,
+    "no compaction record",
+  );
+
+  await h.chat.post({ text: "Next.", idempotencyKey: "key-context-2" });
+  const next = await waitFor(() => h.fake.runs[1]);
+  assert.equal(next.task.resumeSessionId, "qa-context");
+  next.finish({ text: "Again.", sessionId: "qa-context" });
   await idle(h.chat);
 });
 

@@ -574,14 +574,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         live.contextTokens = event.tokens.input + event.tokens.cacheRead + event.tokens.cacheWrite;
         return;
       case "end":
+        // Context size comes from the last usage event, never the cumulative end total.
         live.result = event.result;
         live.tokens = event.result.tokens;
-        live.contextTokens = Math.max(
-          live.contextTokens,
-          event.result.tokens.input +
-            event.result.tokens.cacheRead +
-            event.result.tokens.cacheWrite,
-        );
         return;
       default:
         return;
