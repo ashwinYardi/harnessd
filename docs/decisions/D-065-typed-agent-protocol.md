@@ -1,6 +1,6 @@
 # D-065 Agents talk only through the coordinator with typed messages
 
-Status: proposed 2026-11-29. Issue: MET-207. The owner approves it before any implementation part starts (D-011). Extends D-022 (the reply contract) and D-062 (a blocking review goes to the coordinator). Amends D-049 where it names how a builder, reviewer or QA agent reports.
+Status: accepted 2026-11-29. Issue: MET-207. The owner approved the spec on 2026-11-29 (D-011). Extends D-022 (the reply contract) and D-062 (a blocking review goes to the coordinator). Amends D-049 where it names how a builder, reviewer or QA agent reports.
 
 Today each agent reports in its own prose. The coordinator parses that prose, and a failure often shows up only as a stalled loop. Agents ask questions in free text with no rule for who answers. The chat and the Team view have no common record to read.
 
