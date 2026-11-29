@@ -835,6 +835,8 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     budget: number,
     report: TickReport,
   ): void {
+    // A review means the builder's run is over: an evidence fix still due is stale (D-066).
+    if (s.qaFeedback[part.id]?.evidence !== undefined) delete s.qaFeedback[part.id];
     const entry: InFlightRun = {
       issueId: part.id,
       issueKey: part.key,

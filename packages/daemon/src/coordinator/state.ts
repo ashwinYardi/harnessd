@@ -112,6 +112,13 @@ export interface QaFeedback {
   cases?: QaCase[];
   /** The coordinator's fix hint per finding id, printed under its `R<n>` line (MET-243). */
   hints?: ReviewFixHint[];
+  /**
+   * The Done-when items the PR proves no evidence for, as `<n>. <item>`, while the one
+   * evidence fix is due (D-066). Set on an evidence send-back and on a send-back it joined.
+   */
+  evidence?: string[];
+  /** True once the state check moved the part back to Ready for its evidence fix (D-066). */
+  reasserted?: boolean;
 }
 
 /** A part run's session, so a QA send-back can resume it (MET-156). */
@@ -598,6 +605,10 @@ function feedback(value: unknown): Record<string, QaFeedback> {
     if (cases !== undefined) entry.cases = cases;
     const hints = f.hints === undefined ? undefined : reviewFixHints(f.hints);
     if (hints !== undefined) entry.hints = hints;
+    if (Array.isArray(f.evidence)) {
+      entry.evidence = f.evidence.filter((line) => typeof line === "string");
+    }
+    if (f.reasserted === true) entry.reasserted = true;
     out[id] = entry;
   }
   return out;

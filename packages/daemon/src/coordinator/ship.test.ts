@@ -487,16 +487,12 @@ test("missingEvidence names only the items with no numbered entry (D-066)", () =
     "",
     "## Evidence",
     "1. The queue caps at one: `pnpm test -- queue` → 3 passed",
-    "2.",
     "",
     "## Notes",
     "2. It has tests: this line is outside the section",
   ].join("\n");
   assert.deepEqual(missingEvidence(text, ITEMS), ["It has tests"]);
-  assert.equal(
-    evidenceSection(text),
-    "1. The queue caps at one: `pnpm test -- queue` → 3 passed\n2.",
-  );
+  assert.equal(evidenceSection(text), "1. The queue caps at one: `pnpm test -- queue` → 3 passed");
 });
 
 test("missingEvidence passes a full Evidence section, in bullets or a bold header (D-066)", () => {
@@ -578,4 +574,121 @@ test("shipPart with no Done-when items reports no evidence check (D-066)", async
   assert.equal(result.ok, true);
   if (!result.ok) return;
   assert.equal(result.evidence, undefined);
+});
+
+// --- a lenient Evidence check (D-066 review) ----------------------------------
+
+const THREE = ["Works", "Has tests", "Logs once"];
+
+test("every Evidence header form counts, in any case (D-066)", () => {
+  for (const header of [
+    "## Evidence",
+    "### EVIDENCE",
+    "## Evidence (D-066)",
+    "## Evidence:",
+    "**Evidence**",
+    "**Evidence:**",
+    "**Evidence**:",
+    "**evidence**",
+  ]) {
+    const text = `Did it.\n\n${header}\n1. a\n2. b\n3. c`;
+    assert.deepEqual(missingEvidence(text, THREE), [], header);
+  }
+});
+
+test("a fenced block or a sub-heading per item does not end the Evidence section (D-066)", () => {
+  const fenced = [
+    "## Evidence",
+    "1. Works: `node --test`",
+    "```text",
+    "# tests 4",
+    "## not a heading",
+    "```",
+    "2. Has tests: ok",
+    "3. Logs once: ok",
+    "## Notes",
+    "unrelated",
+  ].join("\n");
+  assert.deepEqual(missingEvidence(fenced, THREE), []);
+  const sub = [
+    "## Evidence",
+    "### 1. Works",
+    "`pnpm test` → ok",
+    "### 2. Has tests",
+    "ok",
+    "### 3. Logs once",
+    "ok",
+  ].join("\n");
+  assert.deepEqual(missingEvidence(sub, THREE), []);
+  const ended = "## Evidence\n1. a\n## Next\n2. b\n3. c";
+  assert.deepEqual(
+    missingEvidence(ended, THREE),
+    ["Has tests", "Logs once"],
+    "a same-level heading ends it",
+  );
+});
+
+test("bullets, bold numbers, table rows and lazy numbering each count as entries (D-066)", () => {
+  const forms: Record<string, string> = {
+    bullets: "- works: ok\n- tests: ok\n* logs: ok",
+    bold: "**1.** works: ok\n**2. Has tests**: ok\n**3.** logs: ok",
+    table:
+      "| # | Item | Proof |\n|---|---|---|\n| 1 | Works | ok |\n| 2 | Has tests | ok |\n| 3 | Logs once | ok |",
+    lazy: "1. works: ok\n1. tests: ok\n1. logs: ok",
+  };
+  for (const [name, body] of Object.entries(forms)) {
+    assert.deepEqual(missingEvidence(`## Evidence\n${body}`, THREE), [], name);
+  }
+  const header = "## Evidence\n| Item | Proof |\n|---|---|\n| Works | ok |";
+  assert.deepEqual(
+    missingEvidence(header, THREE),
+    ["Has tests", "Logs once"],
+    "the header row is no entry",
+  );
+});
+
+test("nested sub-items are not entries, but an item named by its text counts (D-066)", () => {
+  const nested = "## Evidence\n1. works: ok\n   - step one\n   - step two\n   - step three";
+  assert.deepEqual(missingEvidence(nested, THREE), ["Has tests", "Logs once"]);
+  const named = "## Evidence\n- Works and Logs once: `pnpm test` → ok";
+  assert.deepEqual(
+    missingEvidence(named, THREE),
+    ["Has tests"],
+    "order gives item 1, text gives item 3",
+  );
+});
+
+test("the Evidence comment goes out only when the check passes and the section changed (D-066)", async () => {
+  const r = await repo();
+  const open: PullRequest = {
+    number: 7,
+    title: "MET-41: Ship it",
+    url: "https://github.test/o/r/pull/7",
+    headRefName: r.worktree.branch,
+    headRefOid: "sha7",
+    baseRefName: "main",
+    isDraft: false,
+  };
+  const ship = async (finalText: string, lastEvidence?: string) => {
+    const fake = fakeGithub(open);
+    await writeFile(join(r.worktree.path, "ship.ts"), `export const n = ${Math.random()};\n`);
+    await shipPart({
+      worktree: r.worktree.path,
+      branch: r.worktree.branch,
+      issueKey: "MET-41",
+      title: "Ship it",
+      finalText,
+      doneWhen: ITEMS,
+      ...(lastEvidence === undefined ? {} : { lastEvidence }),
+      github: fake.github,
+    });
+    return fake.comments;
+  };
+  assert.deepEqual(await ship("## Evidence\n1. caps: ok"), [], "a failing check posts nothing");
+  assert.deepEqual(
+    await ship("## Evidence\n1. caps: ok\n2. tests: ok", "1. caps: ok\n2. tests: ok"),
+    [],
+    "the same section is not posted twice",
+  );
+  assert.equal((await ship("## Evidence\n1. caps: ok\n2. tests: ok", "1. caps: ok")).length, 1);
 });

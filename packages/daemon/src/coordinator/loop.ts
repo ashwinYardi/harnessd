@@ -655,6 +655,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runFiles = new Map<string, string[]>();
   /** Each part run's Done-when items, for the ship step's evidence check (D-066). */
   const runDoneWhen = new Map<string, string[]>();
+  /** Each part run's last shipped Evidence section, so the same one is not posted again. */
+  const runLastEvidence = new Map<string, string>();
   /** The parent issue id per sub-issue id, for the token sum (D-040). */
   const runParents = new Map<string, string>();
   /** The harness a part run started on, so its session is stored with the right one (MET-156). */
@@ -1216,6 +1218,30 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       }
       const current = issue.state.toLowerCase();
+      const fix = s.qaFeedback[id];
+      if (fix?.evidence !== undefined) {
+        // An evidence fix is due (D-066): Ready is right, and a Linear move is undone once.
+        if (current === "ready") continue;
+        if (current === "in review" || current === "in progress") {
+          if (fix.reasserted !== true) {
+            const moved = await safely(`move ${record.key} to Ready`, () =>
+              linear.moveTo(id, "Ready"),
+            );
+            if (moved) {
+              fix.reasserted = true;
+              changed = true;
+              log(
+                `${record.key}: Linear moved it to ${issue.state} before its evidence fix; back to Ready`,
+              );
+            }
+            continue;
+          }
+          // A second move is a choice: drop the fix, and the reviewer judges the gap.
+          delete s.qaFeedback[id];
+          changed = true;
+          log(`${record.key}: moved to ${issue.state} again before its evidence fix; on to review`);
+        }
+      }
       if (current === "in review") continue;
       if (current !== "in progress") {
         delete s.shipped[id];
@@ -1764,6 +1790,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             allowedFiles: runFiles.get(entry.issueId) ?? [],
             lastScopeNote: s.scopeNotes?.[entry.issueId] ?? [],
             doneWhen: runDoneWhen.get(entry.issueId) ?? [],
+            ...(runLastEvidence.has(entry.issueId)
+              ? { lastEvidence: runLastEvidence.get(entry.issueId) as string }
+              : {}),
             github,
           });
         } catch (error) {
@@ -1772,32 +1801,32 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         if (shipped.ok) {
           const missing = shipped.evidence?.missing ?? [];
           const doneWhen = runDoneWhen.get(entry.issueId) ?? [];
-          if (missing.length > 0 && s.qaFeedback[id]?.source !== "evidence") {
-            // One fix before review (D-066). No shipped record: the part is not In Review.
-            evidenceBack = {
-              source: "evidence",
-              prUrl: shipped.prUrl,
-              failing: missing.map((item) => `${doneWhen.indexOf(item) + 1}. ${item}`),
-            };
-          } else {
-            if (missing.length > 0) {
-              log(
-                `${entry.issueKey}: evidence still misses ${missing.length} Done-when item(s) after one fix, on to review`,
-              );
-            }
-            // The part is recorded as shipped before the move, so a Linear automation that moves
-            // it back to In Progress is repaired on the next tick, and a failed move too (MET-128).
-            s.shipped ??= {};
-            s.shipped[entry.issueId] = {
-              key: entry.issueKey,
-              branch: entry.branch,
-              prUrl: shipped.prUrl,
-              at: clock.now().toISOString(),
-              ...(shipped.evidence?.section === undefined
-                ? {}
-                : { evidence: shipped.evidence.section }),
-            };
+          const current = s.qaFeedback[id];
+          if (missing.length > 0 && current?.evidence === undefined) {
+            // One fix before review (D-066). It joins a pending send-back, never replaces it.
+            const lines = missing.map((item) => `${doneWhen.indexOf(item) + 1}. ${item}`);
+            evidenceBack =
+              current === undefined || current.source === "evidence"
+                ? { source: "evidence", prUrl: shipped.prUrl, failing: lines, evidence: lines }
+                : { ...current, evidence: lines };
+          } else if (missing.length > 0) {
+            log(
+              `${entry.issueKey}: evidence still misses ${missing.length} Done-when item(s) after one fix, on to review`,
+            );
           }
+          // The part is recorded as shipped before the move, so a Linear automation that moves
+          // it back to In Progress is repaired on the next tick, and a failed move too (MET-128).
+          // An evidence send-back keeps the record too: the state check holds it at Ready.
+          s.shipped ??= {};
+          s.shipped[entry.issueId] = {
+            key: entry.issueKey,
+            branch: entry.branch,
+            prUrl: shipped.prUrl,
+            at: clock.now().toISOString(),
+            ...(shipped.evidence?.section === undefined
+              ? {}
+              : { evidence: shipped.evidence.section }),
+          };
           log(`${entry.issueKey}: ${shipped.created ? "opened" : "updated"} PR ${shipped.prUrl}`);
           const scope = shipped.outOfScope;
           if (scope !== undefined && scope.unexplained.length > 0) {
@@ -1825,6 +1854,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       runTitles.delete(entry.issueId);
       runFiles.delete(entry.issueId);
       runDoneWhen.delete(entry.issueId);
+      runLastEvidence.delete(entry.issueId);
       runParents.delete(entry.issueId);
       runHarnesses.delete(entry.issueId);
       if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
@@ -1846,7 +1876,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         delete s.attempts[id];
         clearSwitch(id);
         s.qaFeedback[id] = evidenceBack;
-        const items = evidenceBack.failing;
+        const items = evidenceBack.evidence ?? [];
         await safely(`comment on ${entry.issueKey}`, () =>
           linear.comment(
             id,
@@ -1969,6 +1999,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       pid,
     };
     s.inFlight.push(entry);
+    const lastEvidence = s.shipped?.[issue.id]?.evidence;
+    if (lastEvidence !== undefined) runLastEvidence.set(issue.id, lastEvidence);
     // A part that runs again is no longer shipped: its state is not repaired (MET-128).
     if (s.shipped !== undefined) delete s.shipped[issue.id];
     runTitles.set(issue.id, issue.title);

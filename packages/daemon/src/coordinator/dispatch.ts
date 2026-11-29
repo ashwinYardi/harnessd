@@ -227,6 +227,12 @@ export function buildPartPrompt({ agent, issue, branch, review, memory }: PartPr
         ? "Review requested changes"
         : "QA requested changes";
     parts.push(`## ${title}\n${intro}\n${where.join("\n")}\n\n${reviewBlock(review)}`);
+    if (!fromEvidence && review.evidence !== undefined && review.evidence.length > 0) {
+      parts.push(
+        "## Evidence missing\nharnessd checked your PR body before review. It has no evidence for these Done-when items:\n" +
+          review.evidence.map((f) => `- ${f}`).join("\n"),
+      );
+    }
   }
   if (memory) parts.push(memorySection(memory));
   parts.push(
@@ -267,6 +273,11 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
     parts.push(`Findings to fix:\n${reviewLines(review)}`);
   } else if (review.failing.length > 0) {
     parts.push(`Failing items:\n${review.failing.map((f) => `- ${f}`).join("\n")}`);
+  }
+  if (review.evidence !== undefined && review.evidence.length > 0) {
+    parts.push(
+      `No evidence for these Done-when items:\n${review.evidence.map((f) => `- ${f}`).join("\n")}`,
+    );
   }
   if (review.testTail !== undefined) {
     parts.push(`Last lines of the tests:\n\`\`\`text\n${review.testTail || "(no output)"}\n\`\`\``);
