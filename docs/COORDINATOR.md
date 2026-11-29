@@ -2,6 +2,8 @@
 
 Before any work starts, the coordinator grills each picked issue itself (SPEC "Autonomy loop" steps 2 and 3, D-011). It uses the grill-with-docs method (D-017), run headless (D-022). Code: `packages/daemon/src/coordinator/`. Types and trigger names: `packages/shared/src/coordinator.ts`.
 
+Agents and the coordinator talk through typed messages: see docs/PROTOCOL.md (D-065, spec only, not yet in the loop).
+
 ## Contract
 `grillIssue(issue, deps)` returns `{ calls, escalation, outcome }`, where `outcome` is `proceed`, `needs_input` or `error`.
 
