@@ -2792,13 +2792,20 @@ test("refreshAgents swaps the agent table, so the next dispatch runs on the new 
   await t.loop.idle();
 });
 
-test("a team save during the grill dispatches the plan on the new harness and model (QA case C1)", async () => {
+/** The mid-grill team-save fixture (QA case C1): the grill starts on Claude Code, and the
+ *  fake adapter's grill start refreshes the running loop's agent table to Codex with
+ *  gpt-5, as POST /api/team does (MET-305). */
+function midGrillFixture(codexOptions: Parameters<typeof fakeAdapter>[0] = {}) {
   const time = manualClock();
   let onGrillStart: ((task: Task) => void) | undefined;
-  const claude = fakeAdapter({ onStart: (task) => onGrillStart?.(task) });
+  const claude = fakeAdapter({
+    plans: { "MET-100": plan(["backend", "S", "API for avatars"]) },
+    onStart: (task) => onGrillStart?.(task),
+  });
   const codex = fakeAdapter({
     id: "codex",
     plans: { "MET-100": plan(["backend", "S", "API for avatars"]) },
+    ...codexOptions,
   });
   const config = mergeLayers([
     {
@@ -2819,9 +2826,6 @@ test("a team save during the grill dispatches the plan on the new harness and mo
   });
   const parent = t.linear.add({ title: "Agents show avatars", labels: ["coordinator", "p1"] });
   parent.description = BODY("M");
-
-  // The grill starts on Claude Code; mid-run, a team save refreshes the running loop's
-  // agent table: the coordinator is now Codex with gpt-5, as POST /api/team does (MET-305).
   onGrillStart = (task) => {
     if (!task.id.startsWith("grill-")) return;
     const coordinator = config.agents.coordinator;
@@ -2831,6 +2835,11 @@ test("a team save during the grill dispatches the plan on the new harness and mo
       coordinator: { ...coordinator, harness: "codex", model: "gpt-5" },
     });
   };
+  return { t, parent, claude, codex };
+}
+
+test("a team save during the grill dispatches the plan on the new harness and model (QA case C1)", async () => {
+  const { t, parent, claude, codex } = midGrillFixture();
 
   const report = await t.loop.tick();
 
@@ -2848,6 +2857,59 @@ test("a team save during the grill dispatches the plan on the new harness and mo
   );
   assert.deepEqual(report.split, [parent.key]);
   assert.equal(parent.state, "In Progress");
+});
+
+test("a mid-grill save's plan timeout records Codex as the failed harness, not Claude Code (review R1)", async () => {
+  const { t, parent, claude, codex } = midGrillFixture({
+    planStatus: "timeout",
+    planError: "budget of 1800000ms exceeded",
+  });
+
+  const report = await t.loop.tick();
+
+  // The grill stayed on Claude Code; the plan ran on Codex and timed out there.
+  assert.deepEqual(
+    claude.tasks.filter((task) => /^(grill|plan)-/.test(task.id)).map((task) => task.id),
+    ["grill-MET-100-1"],
+  );
+  assert.deepEqual(
+    codex.tasks.map((task) => task.id),
+    ["plan-MET-100"],
+  );
+  // D-048 names the harness that failed: Codex, not the grill's Claude Code.
+  assert.equal(t.memory.state.harnessSwitch?.[parent.id]?.from, "codex");
+  assert.equal(t.memory.state.harnessSwitch?.[parent.id]?.reason, "timed out");
+  assert.match(t.logs.join("\n"), /plan failed, retrying next tick/);
+  assert.deepEqual(report.split, [], "the split waits for the next tick");
+});
+
+test("a plan sign-in failure marks Codex unavailable and the split completes on Claude Code (review R1)", async () => {
+  const { t, parent, claude, codex } = midGrillFixture({
+    planStatus: "error",
+    planError: "not signed in",
+    planReason: "auth",
+  });
+
+  const first = await t.loop.tick();
+  // The switch record names the plan's own harness, so healthy Claude Code is not marked.
+  assert.equal(t.memory.state.harnessSwitch?.[parent.id]?.from, "codex");
+  assert.equal(t.memory.state.harnessSwitch?.[parent.id]?.reason, "is not signed in");
+  assert.deepEqual(first.split, []);
+
+  // The next tick: Codex is not signed in for this issue, so the grill and the plan run
+  // on Claude Code, and the split completes there.
+  const second = await t.loop.tick();
+  assert.deepEqual(second.split, [parent.key]);
+  assert.deepEqual(
+    codex.tasks.map((task) => task.id),
+    ["plan-MET-100"],
+    "Codex runs nothing more",
+  );
+  assert.equal(
+    claude.tasks.filter((task) => task.id.startsWith("grill-")).length,
+    2,
+    "the retry grilled on Claude Code",
+  );
 });
 
 test("a timeout moves the next try to the next harness; it counts an attempt only once no other harness is left (D-048, D-068)", async () => {

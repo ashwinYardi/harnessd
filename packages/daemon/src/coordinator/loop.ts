@@ -2849,14 +2849,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       if (plan.source === "limited") {
         if (plan.switchReason !== undefined) {
-          recordSwitch(s, issue.id, agent.harness, plan.switchReason);
+          // The plan's own harness, not the grill's: a mid-grill team save may have
+          // moved the plan (review R1), and D-048 must record the harness that failed.
+          recordSwitch(s, issue.id, planAgent.harness, plan.switchReason);
         }
         log(`${issue.key}: plan limited, the issue stays Ready`);
         return;
       }
       if (plan.source === "harness") {
         if (plan.switchReason !== undefined) {
-          recordSwitch(s, issue.id, agent.harness, plan.switchReason);
+          recordSwitch(s, issue.id, planAgent.harness, plan.switchReason);
         }
         log(`${issue.key}: plan failed, retrying next tick: ${plan.error ?? "unknown"}`);
         return;
