@@ -415,7 +415,13 @@ export function fakeAdapter(
 export function fakeWorktrees() {
   const created: string[] = [];
   const removed: string[] = [];
-  const checkouts: Array<{ issueKey: string; title: string; branch: string; sha: string }> = [];
+  const checkouts: Array<{
+    issueKey: string;
+    title: string;
+    suffix?: string;
+    branch: string;
+    sha: string;
+  }> = [];
   const worktrees: TaskWorktrees = {
     async create({ issueKey }): Promise<Worktree> {
       created.push(issueKey);
@@ -423,7 +429,11 @@ export function fakeWorktrees() {
     },
     async checkout(input): Promise<Worktree> {
       checkouts.push(input);
-      return { path: `/wt/${input.issueKey}-${input.sha}`, branch: input.branch, resumed: false };
+      return {
+        path: `/wt/${input.issueKey}${input.suffix === undefined ? "" : `-${input.suffix}`}-${input.sha}`,
+        branch: input.branch,
+        resumed: false,
+      };
     },
     async remove(path) {
       removed.push(path);
