@@ -66,8 +66,17 @@ export interface EventBus {
   /**
    * Sends the current state, then what `lastEventId` missed (or snapshot-required), then
    * live events. Returns the function that stops the subscription.
+   *
+   * `connectState` adds frames a caller keeps for a first connect (the setup jobs). They
+   * join the same ordered queue as the bus snapshots: they go after those frames and wait
+   * for drain like any other, so a stalled snapshot holds them and a stalled one counts as
+   * backpressure. Only a first connect passes it; a reconnect replays instead.
    */
-  subscribe(lastEventId: string | undefined, send: SendServerEvent): () => void;
+  subscribe(
+    lastEventId: string | undefined,
+    send: SendServerEvent,
+    connectState?: Iterable<ServerEvent>,
+  ): () => void;
   /** Stops every subscription. Later publishes and subscribes do nothing. */
   close(): void;
 }
@@ -207,13 +216,22 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
     for (const sub of subscribers) deliver(sub, next);
   }
 
-  function subscribe(lastEventId: string | undefined, send: SendServerEvent): () => void {
+  function subscribe(
+    lastEventId: string | undefined,
+    send: SendServerEvent,
+    connectState?: Iterable<ServerEvent>,
+  ): () => void {
     if (closed) return () => {};
     const sub: Subscriber = { send, initial: [], live: [], blocked: false };
     // The state first, in one order, before any replay or live event can overtake it.
     for (const type of SNAPSHOT_EVENT_TYPES) {
       const snapshot = snapshots.get(type);
       if (snapshot !== undefined) sub.initial.push({ event: snapshot });
+    }
+    // State the caller keeps itself, such as the setup jobs on a first connect. It goes
+    // through the same queue and pump, so it waits for drain like every other frame.
+    if (connectState !== undefined) {
+      for (const event of connectState) sub.initial.push({ event });
     }
     if (lastEventId !== undefined) {
       const parsed = parseEventId(instanceId, lastEventId);

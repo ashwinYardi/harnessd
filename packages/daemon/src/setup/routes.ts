@@ -24,7 +24,7 @@ import { applyTableKey, withFileLock } from "../config/edit.ts";
 import { loadConfig } from "../config/load.ts";
 import { applyTeam, type TeamChange, TeamEditError } from "../config/team.ts";
 import type { EventBus } from "../server/events.ts";
-import { HttpError, type Route } from "../server/router.ts";
+import { EventStream, HttpError, type Route, type SendEvent } from "../server/router.ts";
 import { type Exec, execFile, isExecutableFile } from "../status/detect.ts";
 import {
   OPENCODE_AUTH_LIST,
@@ -221,8 +221,9 @@ interface TeamAgentView {
 
 /**
  * The bus as the UI subscribes to it. A first connect gets every current setup job after
- * the snapshots, as state and without an id; a reconnect replays missed durable job frames
- * through the bus instead. Nothing else about the bus changes.
+ * the snapshots, as state and without an id; the jobs join the bus's ordered initial queue,
+ * so they wait behind a stalled snapshot and for drain like any other frame. A reconnect
+ * replays missed durable job frames through the bus instead. Nothing else changes.
  */
 function withCurrentJobs(bus: EventBus, current: () => Iterable<JobView>): EventBus {
   return {
@@ -232,13 +233,14 @@ function withCurrentJobs(bus: EventBus, current: () => Iterable<JobView>): Event
       return bus.subscriberCount;
     },
     publish: (event) => bus.publish(event),
-    subscribe(lastEventId, send) {
-      const stop = bus.subscribe(lastEventId, send);
-      if (lastEventId === undefined) {
-        for (const job of current()) send({ type: "job", data: job });
-      }
-      return stop;
-    },
+    subscribe: (lastEventId, send) =>
+      lastEventId === undefined
+        ? bus.subscribe(
+            lastEventId,
+            send,
+            [...current()].map((job) => ({ type: "job", data: job }) as const),
+          )
+        : bus.subscribe(lastEventId, send),
     close: () => bus.close(),
   };
 }
@@ -254,10 +256,15 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   const jobs = new Map<SetupHarness, JobView>();
   let modelsCache: { at: number; models: string[] } | undefined;
   const queue = serial();
+  // The deprecated setup stream's clients; part 4 removes both it and this set.
+  const listeners = new Set<SendEvent>();
   // Each change is durable on the one bus: it gets a seq, becomes the SSE id and replays.
   // Publish a snapshot, so a later change to the live job cannot rewrite a frame in the ring.
+  // The old setup stream gets the same snapshot until the UI moves over (part 4).
   const emit = (job: JobView): void => {
-    options.bus.publish({ type: "job", data: { ...job, lines: [...job.lines] } });
+    const snapshot: JobView = { ...job, lines: [...job.lines] };
+    options.bus.publish({ type: "job", data: snapshot });
+    for (const send of listeners) send("job", snapshot);
   };
 
   const mergedConfig = () =>
@@ -635,6 +642,20 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     { method: "GET", path: "/api/harnesses", handler: harnesses },
     { method: "GET", path: "/api/team", handler: team },
     { method: "POST", path: "/api/team", handler: ({ body }) => queue(() => saveTeam(body)) },
+    {
+      // Deprecated: the bundled Harnesses page moves to the `job` event on /api/events in
+      // part 4, which removes this route and the stream with it. Keep both working until then.
+      method: "GET",
+      path: "/api/setup/events",
+      handler: () =>
+        new EventStream((send) => {
+          listeners.add(send);
+          for (const job of jobs.values()) send("job", job);
+          return () => {
+            listeners.delete(send);
+          };
+        }),
+    },
   ];
   for (const harness of SETUP_HARNESSES) {
     const spec = harnessSetupSpec(harness);

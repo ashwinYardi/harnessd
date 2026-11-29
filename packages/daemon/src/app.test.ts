@@ -129,6 +129,7 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/harnesses",
         "GET /api/team",
         "POST /api/team",
+        "GET /api/setup/events",
         "POST /api/harnesses/claude-code/install",
         "POST /api/harnesses/claude-code/update",
         "POST /api/harnesses/claude-code/signin",
@@ -354,7 +355,7 @@ test("pause and resume routes publish the new pause flag", async () => {
   }
 });
 
-test("a setup job change is a durable job frame on /api/events", async () => {
+test("a setup job change goes out on /api/events and the deprecated setup stream", async () => {
   let finish: (code: number) => void = () => {};
   const setupRunner: SetupRunner = () =>
     new Promise((resolve) => {
@@ -369,6 +370,10 @@ test("a setup job change is a durable job frame on /api/events", async () => {
     const seen = readEvents(stream, (events) =>
       events.some((e) => e.event === "job" && e.id !== undefined),
     );
+    const legacy = await fetch(`${daemon.url}/api/setup/events`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    const seenLegacy = readEvents(legacy, (events) => events.some((e) => e.event === "job"));
     const started = await fetch(`${daemon.url}/api/harnesses/codex/install`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -377,9 +382,13 @@ test("a setup job change is a durable job frame on /api/events", async () => {
     assert.equal(started.status, 200);
     await started.json();
     const running = (await seen).find((e) => e.event === "job" && e.id !== undefined);
-    assert.ok(running, "the job frame arrives on the stream");
+    assert.ok(running, "the job frame arrives on /api/events");
     assert.ok(running.id, "the job frame carries a durable id");
     assert.equal((running.data as JobView).state, "running");
+    const old = (await seenLegacy).find((e) => e.event === "job");
+    assert.ok(old, "the deprecated setup stream still carries the job");
+    assert.equal(old.id, undefined, "the old stream sends no bus id");
+    assert.equal((old.data as JobView).state, "running");
   } finally {
     finish(0);
     app.close();

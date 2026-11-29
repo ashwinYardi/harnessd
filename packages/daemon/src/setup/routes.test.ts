@@ -295,6 +295,58 @@ test("a first connect gets every current job as state, without an id", async () 
   }
 });
 
+test("a first connect queues job state after the snapshots and waits for drain", async () => {
+  const bus = createEventBus({ instanceId: "daemon" });
+  const s = await serve({ bus });
+  try {
+    const running = nextFrame(bus, (event) => event.type === "job");
+    await s.post("/api/harnesses/codex/install", {});
+    await running;
+    bus.publish({ type: "pause", data: { paused: false } });
+    bus.publish({ type: "agents", data: { agents: [], lastPollAt: null, maxConcurrent: 1 } });
+    bus.publish({ type: "board", data: { fetchedAt: null, issues: [] } });
+    bus.publish({ type: "loop", data: { state: "setup", blocking: [] } });
+
+    const frames: string[] = [];
+    let first = true;
+    let release: () => void = () => {};
+    const drained = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const send: SendServerEvent = Object.assign(
+      (event: ServerEvent): boolean => {
+        frames.push(event.type);
+        if (first) {
+          first = false;
+          return false;
+        }
+        return true;
+      },
+      {
+        onDrain(listener: () => void): () => void {
+          // The first write is backed up; the bus resumes the queue on this drain.
+          queueMicrotask(() => {
+            frames.push("drain");
+            listener();
+            release();
+          });
+          return () => {};
+        },
+        close(): void {},
+      },
+    );
+    const stop = s.bus.subscribe(undefined, send);
+    // The stalled snapshot holds every later frame, the job state included.
+    assert.deepEqual(frames, ["pause"]);
+    await drained;
+    stop();
+    assert.deepEqual(frames.slice(0, 5), ["pause", "drain", "agents", "board", "loop"]);
+    assert.equal(frames.at(-1), "job");
+  } finally {
+    await s.close();
+  }
+});
+
 test("a client that stops reading job frames is dropped", async () => {
   const bus = createEventBus({ instanceId: "daemon", queueSize: 1 });
   const sink = stalledSink();
