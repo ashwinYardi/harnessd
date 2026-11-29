@@ -2776,6 +2776,19 @@ test("refreshAgents swaps the agent table, so the next dispatch runs on the new 
   assert.equal(codex.runs()[0]?.model, "gpt-5");
   codex.pending[0]?.finish("ok");
   await t.loop.idle();
+
+  // 'Harness default' (an empty model) clears the model: the next dispatch runs with no
+  // model id at all, so the harness default applies (review R2).
+  const c = part(t, parent.id, "backend", "C");
+  const cleared: typeof config.agents = {
+    ...config.agents,
+    backend: { ...backend, harness: "codex", model: "" },
+  };
+  t.loop.refreshAgents(cleared);
+  assert.deepEqual((await t.loop.tick()).dispatched, [c.key]);
+  assert.equal(codex.runs()[1]?.model, undefined);
+  codex.pending[1]?.finish("ok");
+  await t.loop.idle();
 });
 
 test("a timeout moves the next try to the next harness; it counts an attempt only once no other harness is left (D-048, D-068)", async () => {

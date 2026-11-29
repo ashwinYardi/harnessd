@@ -74,7 +74,12 @@ export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
         if (entry.harness !== draft.harness && entry.model === undefined) delete draft.model;
         draft.harness = entry.harness;
       }
-      if (entry.model !== undefined) draft.model = entry.model;
+      if (entry.model !== undefined) {
+        // An empty model is the harness default: it clears the model a lower layer or
+        // the roster set, so the dispatch passes no model flag (review R2).
+        if (entry.model === "") delete draft.model;
+        else draft.model = entry.model;
+      }
       if (entry.fallback_harness !== undefined) draft.fallback_harness = entry.fallback_harness;
       if (entry.fallback_model !== undefined) draft.fallback_model = entry.fallback_model;
       if (entry.opencode_permission !== undefined) {

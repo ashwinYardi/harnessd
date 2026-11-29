@@ -398,15 +398,15 @@ export function Team({ api, holds, loop, pause }: ShellContext) {
 
   // The card grid keeps the pin rule: the card under the pointer or focus keeps its place
   // until both leave (MET-61). One group over the whole grid (review R3): the cards pin
-  // against the grid's visual order, so a live roster change never moves the pinned card,
-  // even when a teammate is inserted before it. An open menu counts as focus, so a save
-  // never moves a card.
+  // against the grid's order, so a live roster change never moves the pinned card, even
+  // when a teammate is inserted before it — while every card still renders its latest
+  // live state. An open menu counts as focus, so a save never moves a card.
   const groups = useMemo(() => snapshot && [{ id: "team", rows: snapshot.agents }], [snapshot]);
   const { shown, rowProps } = usePin<AgentView, { id: string; rows: AgentView[] }>(
     groups,
     (agent) => agent.name,
-    // Cards change height, so the cards above a pinned card keep their contents (lib/pin.ts).
-    { holdSizes: true },
+    // Order only (review R3): a held card renders its latest live state, so a run start
+    // or finish above an open picker shows at once instead of waiting for the release.
   );
   const grid = shown?.[0]?.rows;
 
@@ -452,39 +452,52 @@ export function Team({ api, holds, loop, pause }: ShellContext) {
     setDrafts((d) => ({ ...d, [agent.name]: next }));
     setSaves((s) => ({ ...s, [agent.name]: { kind: "saving" } }));
     try {
-      // The roster is read fresh at save time (review R1): the rows cached at load or
-      // at the last save can be stale, and posting them would drop a teammate another
-      // surface just added or overwrite their edit.
-      let fresh: TeamAgent[];
-      try {
-        fresh = (await readTeam()).agents ?? [];
-      } catch (e) {
-        throw new Error(`Could not read the team before saving. ${message(e)}`);
-      }
-      // An abort leaves the view as it was: only a save that goes out adopts the read.
-      if (!fresh.some((row) => row.name === agent.name)) {
-        throw new Error(`${agent.name} is no longer in the team. Reload the view first.`);
-      }
-      setTeam({ status: "ready", agents: fresh });
-      // The whole fresh team goes out, with only this member's harness and model
-      // changed (MET-305).
-      const rows = fresh.map((row) =>
-        row.name === agent.name
-          ? { name: row.name, role: row.role, harness: next.harness, model: next.model }
-          : { name: row.name, role: row.role, harness: row.harness, model: row.model },
-      );
-      const res = await saveTeam(rows);
-      setTeam({ status: "ready", agents: res.agents ?? [] });
+      // The picker applies its change to the server's current roster (review R1): the
+      // rows cached at load or at the last save can be stale, and posting them would
+      // drop a teammate another surface just added or overwrite their edit. The save
+      // carries the revision the read returned; a 409 means another surface saved in
+      // between, so the save reads and posts once more.
+      for (let attempt = 0; ; attempt++) {
+        let fresh: TeamAgent[];
+        let revision: string | undefined;
+        try {
+          const read = await readTeam();
+          fresh = read.agents ?? [];
+          revision = read.revision;
+        } catch (e) {
+          throw new Error(`Could not read the team before saving. ${message(e)}`);
+        }
+        // An abort leaves the view as it was: only a save that goes out adopts the read.
+        if (!fresh.some((row) => row.name === agent.name)) {
+          throw new Error(`${agent.name} is no longer in the team. Reload the view first.`);
+        }
+        setTeam({ status: "ready", agents: fresh });
+        // The whole fresh team goes out, with only this member's harness and model
+        // changed (MET-305).
+        const rows = fresh.map((row) =>
+          row.name === agent.name
+            ? { name: row.name, role: row.role, harness: next.harness, model: next.model }
+            : { name: row.name, role: row.role, harness: row.harness, model: row.model },
+        );
+        try {
+          const res = await saveTeam(rows, revision);
+          setTeam({ status: "ready", agents: res.agents ?? [] });
 
-      setSaves((s) => ({
-        ...s,
-        [agent.name]: { kind: "saved", ...(res.syncError ? { syncError: res.syncError } : {}) },
-      }));
-      // The saved rows remain usable if the follow-up read fails.
-      await readTeam().then(
-        (fresh) => setTeam({ status: "ready", agents: fresh.agents }),
-        () => {},
-      );
+          setSaves((s) => ({
+            ...s,
+            [agent.name]: { kind: "saved", ...(res.syncError ? { syncError: res.syncError } : {}) },
+          }));
+          // The saved rows remain usable if the follow-up read fails.
+          await readTeam().then(
+            (saved) => setTeam({ status: "ready", agents: saved.agents ?? [] }),
+            () => {},
+          );
+          return;
+        } catch (e) {
+          // One retry on a stale answer; a second one is the error the card shows.
+          if (!(e instanceof ApiError && e.status === 409 && attempt === 0)) throw e;
+        }
+      }
     } catch (e) {
       if (e instanceof ApiError && e.status === 400) {
         // Roll the menus back to what the route had, and show the field error inline.

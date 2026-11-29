@@ -2,7 +2,7 @@
 // the team. The daemon runs only the fixed command for each harness and action; no text
 // from a request reaches a command line. Writes go through the config validator first.
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -57,6 +57,12 @@ import { parseLoginPrompt } from "./login-prompt.ts";
 export type { HarnessAction, JobView };
 
 const ACTIONS: readonly HarnessAction[] = ["install", "update", "signin"];
+
+/** The team's revision: a short hash of its rows (review R1). A save carries the revision
+ *  its read returned, and the route rejects a save whose revision is no longer current. */
+function teamRevision(agents: readonly TeamAgent[]): string {
+  return createHash("sha256").update(JSON.stringify(agents)).digest("hex").slice(0, 16);
+}
 
 /** Runs one command without a shell and calls `onLine` for each output line. Resolves the exit code. */
 export type SetupRunner = (
@@ -551,7 +557,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { bin };
   }
 
-  async function team(): Promise<{ agents: TeamAgent[] }> {
+  async function team(): Promise<{ agents: TeamAgent[]; revision: string }> {
     try {
       return await readTeam();
     } catch (e) {
@@ -560,7 +566,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     }
   }
 
-  async function readTeam(): Promise<{ agents: TeamAgent[] }> {
+  async function readTeam(): Promise<{ agents: TeamAgent[]; revision: string }> {
     const [merged, base, file] = await Promise.all([
       loadConfig({
         globalDir: options.globalDir,
@@ -571,25 +577,28 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     ]);
     const tables =
       file === "" ? {} : (parseConfigFile(parse(file), ".harnessd/config.toml").agents ?? {});
-    return {
-      agents: Object.values(merged.agents).map((a) => ({
-        name: a.name,
-        role: a.role,
-        harness: a.harness,
-        model: a.model ?? "",
-        removable: a.name in tables && !(a.name in base.agents),
-      })),
-    };
+    const agents: TeamAgent[] = Object.values(merged.agents).map((a) => ({
+      name: a.name,
+      role: a.role,
+      harness: a.harness,
+      model: a.model ?? "",
+      removable: a.name in tables && !(a.name in base.agents),
+    }));
+    return { agents, revision: teamRevision(agents) };
   }
 
   function rowsOf(body: unknown): TeamRow[] {
     const agents = (body as { agents?: unknown } | null)?.agents;
+    const keys = Object.keys(body as object).sort();
     const ok =
       typeof body === "object" &&
       body !== null &&
-      Object.keys(body).length === 1 &&
+      // The picker's save carries the revision it read (review R1); Settings may not.
+      ((keys.length === 1 && keys[0] === "agents") ||
+        (keys.length === 2 && keys[0] === "agents" && keys[1] === "revision")) &&
       Array.isArray(agents) &&
       agents.length <= 50 &&
+      ["undefined", "string"].includes(typeof (body as { revision?: unknown }).revision) &&
       agents.every(
         (a) =>
           typeof a === "object" &&
@@ -604,7 +613,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       throw new HttpError(
         400,
         "invalid_body",
-        'send { "agents": [{ "name", "role", "harness", "model"? }] }',
+        'send { "agents": [{ "name", "role", "harness", "model"? }], "revision"? }',
       );
     }
     return (agents as TeamRow[]).map((a) => ({
@@ -621,6 +630,16 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       throw new HttpError(400, "invalid_body", Object.values(fields)[0] ?? "invalid team", fields);
     }
     const current = await team();
+    // A save the picker queued against an older read is rejected (review R1): a save
+    // another surface made between that read and this post must not be overwritten.
+    const sent = (body as { revision?: unknown }).revision;
+    if (typeof sent === "string" && sent !== current.revision) {
+      throw new HttpError(
+        409,
+        "stale_team",
+        "The team changed since it was read. Reload the team and pick again.",
+      );
+    }
     const merged = new Map(current.agents.map((a) => [a.name, a]));
     const wanted = new Set(rows.map((r) => r.name));
     const change: TeamChange = { set: {}, remove: [] };
@@ -655,7 +674,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       change.set[row.name] = {
         role: row.role as AgentRole,
         harness: row.harness as HarnessId,
-        ...(row.model ? { model: row.model } : {}),
+        // The model is written whenever the row changes, empty included: `model = ""`
+        // clears any model the roster or a lower layer set (review R2). rowsOf has
+        // already normalized a missing model to "".
+        model: row.model ?? "",
       };
     }
     if (Object.keys(change.set).length === 0 && change.remove.length === 0) {

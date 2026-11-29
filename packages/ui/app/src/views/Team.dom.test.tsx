@@ -175,6 +175,9 @@ const posts: Array<{ path: string; body: unknown }> = [];
 let readsAfterPost = 0;
 let savedRows: TeamAgent[] | undefined;
 let nextPost: PostAnswer | undefined;
+// One POST is answered 409 stale_team: a Settings save lands between the picker's read
+// and its post, so the roster gains a teammate and the revision moves (review R1).
+let conflictOnce = false;
 let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
 
 const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -192,6 +195,25 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
   if (init?.method === "POST" && url.includes("/api/team")) {
     const body = JSON.parse(String(init.body)) as { agents: TeamAgent[] };
     posts.push({ path: url, body });
+    if (conflictOnce) {
+      conflictOnce = false;
+      // A Settings save lands between the picker's read and its post: the roster gains a
+      // teammate and the revision moves.
+      READS["/api/team"] = {
+        agents: [
+          ...TEAM.agents,
+          { name: "scout", role: "backend", harness: "claude-code", model: "" },
+        ],
+        revision: "r2",
+      };
+      return new Response(
+        JSON.stringify({
+          error: "stale_team",
+          message: "The team changed since it was read. Reload the team and pick again.",
+        }),
+        { status: 409, headers: { "content-type": "application/json" } },
+      );
+    }
     // The route answers with the saved team; the stub echoes the posted rows.
     const answer = nextPost ?? { status: 200, body: { agents: body.agents, synced: [] } };
     if (answer.status === 200) savedRows = (answer.body as { agents: TeamAgent[] }).agents;
@@ -227,6 +249,7 @@ beforeEach(() => {
   readsAfterPost = 0;
   savedRows = undefined;
   nextPost = undefined;
+  conflictOnce = false;
   // The stream client is a module singleton: its held controller from the first mount
   // stays the one the tests push through, so it is not reset here.
   vi.stubGlobal("EventSource", EventSourceStub);
@@ -662,6 +685,94 @@ test("a live roster change while a picker is open keeps the focused card in plac
     "qa",
     "docs",
   ]);
+  expect(openItems().length).toBeGreaterThan(0);
+});
+
+test("a picker save caught by a stale-revision 409 retries with the fresh roster (review R1)", async () => {
+  await renderTeam();
+  await settle();
+  try {
+    READS["/api/team"] = { agents: TEAM.agents, revision: "r1" };
+    conflictOnce = true;
+    const backendCard = card("backend") as HTMLElement;
+    const modelTrigger = trigger(backendCard, "Model of backend");
+    await act(async () => {
+      modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const item = openItems().find((el) => el.textContent?.includes("deepseek"));
+    await act(async () => {
+      item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      item?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
+    // The first post carried the revision the save read; the route rejected it, and the
+    // retry read the roster the Settings save left and posted that.
+    expect(posts.length).toBe(2);
+    const first = posts[0]?.body as { agents: unknown[]; revision?: string };
+    expect(first.revision).toBe("r1");
+    expect(first.agents).toHaveLength(5);
+    const second = posts[1]?.body as {
+      agents: Array<{ name: string; model: string }>;
+      revision?: string;
+    };
+    expect(second.revision).toBe("r2");
+    expect(second.agents).toHaveLength(6);
+    expect(second.agents.find((a) => a.name === "scout")).toEqual({
+      name: "scout",
+      role: "backend",
+      harness: "claude-code",
+      model: "",
+    });
+    expect(second.agents.find((a) => a.name === "backend")?.model).toBe("deepseek/deepseek-chat");
+    expect(document.querySelector('[aria-label="Team"]')?.textContent).toContain("Saved backend");
+  } finally {
+    READS["/api/team"] = TEAM;
+  }
+});
+
+test("a run start above an open picker updates that card's live state at once (review R3)", async () => {
+  await renderTeam();
+  await settle();
+  const backendCard = card("backend") as HTMLElement;
+  const modelTrigger = trigger(backendCard, "Model of backend");
+  // Focus enters the card, then the picker opens: an open menu counts as focus (MET-61).
+  await act(async () => {
+    modelTrigger?.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await act(async () => {
+    modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(openItems().length).toBeGreaterThan(0);
+
+  // The coordinator, a card above the picker, starts a run...
+  const coordinatorRun = {
+    issueKey: "MET-77",
+    title: "Split the grill",
+    startedAt: ago(1 * minute),
+    budgetMs: 30 * minute,
+    tokens: 1_200,
+    stopping: false,
+    harness: "claude-code",
+  };
+  await push("agents", {
+    ...AGENTS,
+    agents: [{ ...AGENTS.agents[0], runs: [coordinatorRun] }, ...AGENTS.agents.slice(1)],
+  });
+  // ...and its card shows the new state at once, without waiting for the release.
+  expect(
+    card("coordinator")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("working");
+  expect(card("coordinator")?.textContent).toContain("Working on MET-77");
+
+  // The run ends: idle at once, with the picker still open.
+  await push("agents", AGENTS);
+  expect(
+    card("coordinator")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("idle");
   expect(openItems().length).toBeGreaterThan(0);
 });
 

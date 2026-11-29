@@ -833,6 +833,58 @@ test("a saved backend row with harness codex passes the config validator and run
   }
 });
 
+test("GET /api/team answers with a revision, and a POST with a stale one is a 409 that writes nothing (review R1)", async () => {
+  const s = await serve();
+  try {
+    const first = (await s.get("/api/team")) as { agents: unknown[]; revision: string };
+    assert.match(first.revision, /^[0-9a-f]+$/);
+    const stale = await s.post("/api/team", { agents: TEAM, revision: "0".repeat(16) });
+    assert.equal(stale.status, 409);
+    assert.match(
+      ((await stale.json()) as { message: string }).message,
+      /changed since it was read/,
+    );
+    // The stale save wrote nothing and ran no sync.
+    assert.deepEqual(s.syncs, []);
+    // The revision the read returned is still current: a POST with it saves.
+    const current = await s.post("/api/team", { agents: TEAM, revision: first.revision });
+    assert.equal(current.status, 200);
+  } finally {
+    await s.close();
+  }
+});
+
+test('Harness default writes model = "" and the merged config drops the built-in reviewer\'s model (review R2)', async () => {
+  const s = await serve();
+  try {
+    // The reviewer keeps Codex but picks Harness default: the row's model is empty.
+    const team = [
+      { name: "coordinator", role: "coordinator", harness: "claude-code" },
+      { name: "backend", role: "backend", harness: "claude-code" },
+      { name: "frontend", role: "frontend", harness: "claude-code" },
+      { name: "qa", role: "qa", harness: "claude-code" },
+      { name: "reviewer", role: "reviewer", harness: "codex", model: "" },
+      { name: "docs", role: "frontend", harness: "claude-code" },
+    ];
+    const res = await s.post("/api/team", { agents: team });
+    assert.equal(res.status, 200);
+    const file = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.match(file, /\[agents\.reviewer\]\nrole = "reviewer"\nharness = "codex"\nmodel = ""\n/);
+    const merged = await loadConfig({
+      globalDir: s.globalDir,
+      workspaceDir: join(s.repoDir, ".harnessd"),
+    });
+    // The resolver treats the empty key as the harness default: no model id survives.
+    assert.equal(resolveAgentConfig(merged, "reviewer").model, undefined);
+    const listed = (await s.get("/api/team")) as {
+      agents: Array<{ name: string; model: string }>;
+    };
+    assert.equal(listed.agents.find((a) => a.name === "reviewer")?.model, "");
+  } finally {
+    await s.close();
+  }
+});
+
 test("an invalid team writes nothing and names each bad field", async () => {
   const s = await serve();
   try {

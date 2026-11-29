@@ -3,7 +3,8 @@
 // result with parseConfigFile before it is written.
 import type { AgentRole, HarnessId } from "@harnessd/shared";
 
-/** One agent as the Team page sets it. An empty or missing model removes the key. */
+/** One agent as the Team page sets it. An empty model writes `model = ""`, the harness
+ *  default; a missing model removes the key. */
 export interface TeamEntry {
   role: AgentRole;
   harness: HarnessId;
@@ -122,7 +123,9 @@ function keyLine(key: string, value: string, old: string | undefined): string {
 function tableText(name: string, entry: TeamEntry): string[] {
   const out = [`[agents.${/^[A-Za-z0-9_-]+$/.test(name) ? name : tomlString(name)}]`];
   out.push(`role = ${tomlString(entry.role)}`, `harness = ${tomlString(entry.harness)}`);
-  if (entry.model) out.push(`model = ${tomlString(entry.model)}`);
+  // The model key is written whenever the row sets it, empty included: `model = ""` is
+  // the harness default and clears any model a lower layer set (review R2).
+  if (entry.model !== undefined) out.push(`model = ${tomlString(entry.model)}`);
   return out;
 }
 
@@ -142,11 +145,13 @@ export function applyTeam(text: string, change: TeamChange): string {
       const at = block.keys.get(key);
       if (at !== undefined) {
         edits.push(
-          value
+          // An empty value is written as an empty string, not removed: `model = ""` is
+          // the harness default and must survive the merge (review R2).
+          value !== undefined
             ? { at, remove: 1, insert: [keyLine(key, value, lines[at])] }
             : { at, remove: 1, insert: [] },
         );
-      } else if (value) {
+      } else if (value !== undefined) {
         missing.push(`${key} = ${tomlString(value)}`);
       }
     }

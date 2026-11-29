@@ -79,6 +79,13 @@ test("an unknown harness names the file and key", () => {
   );
 });
 
+test("an agent's model may be empty: the harness default (review R2)", () => {
+  assert.deepEqual(parseConfigFile({ agents: { backend: { model: "" } } }, FILE), {
+    agents: { backend: { model: "" } },
+  });
+  assert.deepEqual(parseAgentSettings({ model: "" }, "agents/qa.md", "", false), { model: "" });
+});
+
 test("fallback_harness and fallback_model parse on an agent", () => {
   const input = {
     agents: {

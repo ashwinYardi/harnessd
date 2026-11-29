@@ -50,6 +50,25 @@ test("applyTeam removes a model when it is cleared", () => {
   assert.doesNotMatch(out, /model = "gpt-5"/);
 });
 
+test("applyTeam writes an empty model key, so Harness default clears an inherited model (review R2)", () => {
+  const out = applyTeam(FILE, {
+    set: { backend: { role: "backend", harness: "codex", model: "" } },
+    remove: [],
+  });
+  // The empty key replaces the inherited model: the merge reads it as the harness default.
+  assert.match(out, /^model = ""$/m);
+  assert.doesNotMatch(out, /model = "gpt-5"/);
+  const parsed = parseConfigFile(parse(out), "config.toml");
+  assert.equal(parsed.agents?.backend?.model, "");
+
+  // A new table carries the explicit empty key too.
+  const added = applyTeam("", {
+    set: { qa: { role: "qa", harness: "codex", model: "" } },
+    remove: [],
+  });
+  assert.equal(added, '[agents.qa]\nrole = "qa"\nharness = "codex"\nmodel = ""\n');
+});
+
 test("applyTeam removes a table with its leading comment and adds new tables after the last agent", () => {
   const out = applyTeam(FILE, {
     set: { reviewer: { role: "qa", harness: "claude-code", model: "sonnet" } },
