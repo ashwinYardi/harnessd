@@ -13,6 +13,7 @@ import {
   type ToolCallStatus,
 } from "@harnessd/shared";
 import { parse as parseToml } from "smol-toml";
+import { RUN_FILES } from "../sync/generate.ts";
 import {
   count,
   isRecord,
@@ -101,21 +102,35 @@ export function createCodexAdapter(options: CodexOptions = {}): HarnessAdapter {
   };
 }
 
-/** One `-c mcp_servers.<name>={...}` per server in the worktree's `.codex/config.toml`. */
+/**
+ * One `-c mcp_servers.<name>={...}` per server in the run's Codex file (`RUN_FILES.codex`, else
+ * the worktree's `.codex/config.toml`), and one
+ * `-c skills.config=[...]` for its `[[skills.config]]` entries, which turn off withheld skills
+ * (MET-286).
+ */
 function mcpOverrides(cwd: string): string[] {
-  const file = join(cwd, ".codex", "config.toml");
+  // MET-286: a worktree run's own file wins over a `.codex/config.toml` the repo may commit.
+  const run = join(cwd, RUN_FILES.codex);
+  const file = existsSync(run) ? run : join(cwd, ".codex", "config.toml");
   if (!existsSync(file)) return [];
-  let servers: unknown;
+  let config: Record<string, unknown>;
   try {
-    servers = parseToml(readFileSync(file, "utf8")).mcp_servers;
+    config = parseToml(readFileSync(file, "utf8"));
   } catch {
     // A broken synced file must not stop the run; the run just has no MCP servers.
     return [];
   }
-  if (!isRecord(servers)) return [];
-  return Object.entries(servers).flatMap(([name, server]) =>
-    isRecord(server) ? ["-c", `mcp_servers.${tomlKey(name)}=${inlineToml(server)}`] : [],
-  );
+  const servers = config.mcp_servers;
+  const args = isRecord(servers)
+    ? Object.entries(servers).flatMap(([name, server]) =>
+        isRecord(server) ? ["-c", `mcp_servers.${tomlKey(name)}=${inlineToml(server)}`] : [],
+      )
+    : [];
+  const skills = isRecord(config.skills) ? config.skills.config : undefined;
+  if (Array.isArray(skills) && skills.length > 0) {
+    args.push("-c", `skills.config=${inlineToml(skills)}`);
+  }
+  return args;
 }
 
 const BARE_KEY = /^[A-Za-z0-9_-]+$/;

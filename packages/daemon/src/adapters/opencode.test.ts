@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import type { AdapterEvent, AdapterRun, Task } from "@harnessd/shared";
 import {
+  configContent,
   createOpenCodeAdapter,
   OPENCODE_CAPABILITIES,
   OPENCODE_MODELS,
@@ -178,6 +179,27 @@ test("a task without readOnly keeps today's argv and sets no inline config", asy
   const rec = readRecord(record);
   assert.deepEqual(rec.argv, [...BASE, "--", "Say hi"]);
   assert.equal(rec.configContent, null);
+});
+
+test("the run's OpenCode file goes in inline, and readOnly denies still win (MET-286)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "harnessd-oc-run-"));
+  try {
+    assert.deepEqual(configContent(dir, false), {});
+    mkdirSync(join(dir, ".harnessd-run"));
+    const run = {
+      permission: { edit: "allow", skill: { "*": "allow", "code-review": "deny" } },
+      mcp: { docs: { type: "local", command: ["docs"], enabled: false } },
+    };
+    writeFileSync(join(dir, ".harnessd-run", "opencode.json"), JSON.stringify(run));
+    assert.deepEqual(JSON.parse(configContent(dir, false).OPENCODE_CONFIG_CONTENT ?? "{}"), run);
+    const ro = JSON.parse(configContent(dir, true).OPENCODE_CONFIG_CONTENT ?? "{}");
+    assert.equal(ro.permission.edit, "deny");
+    assert.equal(ro.permission.bash, "deny");
+    assert.deepEqual(ro.permission.skill, run.permission.skill);
+    assert.deepEqual(ro.mcp, run.mcp);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("openCodeArgs keeps a prompt that starts with a dash after --", () => {

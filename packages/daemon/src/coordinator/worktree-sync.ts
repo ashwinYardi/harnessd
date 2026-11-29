@@ -1,11 +1,12 @@
-// The native files an agent run sees (MET-55, docs/LOOP.md "What a run sees"). Before a
-// part or QA agent starts, the loop runs `harnessd sync` into its worktree: the global
-// layer, then the main repo's `.harnessd/`. The written files stay out of the agent's
-// commits: untracked ones through a per-run excludes file passed in the run's env, tracked
-// ones through `git update-index --skip-worktree` in that worktree only. The shared
-// `.git/info/exclude` and the repo config are never touched. A skill the run's role leaves
-// out is removed from the worktree, committed or not, and the removal is hidden the same
-// way (D-040).
+// The native files an agent run sees (MET-55, docs/LOOP.md "What an agent run sees"). Before
+// a part or QA agent starts, the loop runs `harnessd sync` into its worktree: the global
+// layer, then the main repo's `.harnessd/`. Sync never changes, deletes or flags a file the
+// worktree tracks (MET-286), so QA checks exactly the PR's code. It writes only untracked
+// files, and a per-run excludes file passed in the run's env keeps them out of the agent's
+// commits. The shared `.git/info/exclude` and the repo config are never touched. The run's
+// own harness config goes to the untracked `.harnessd-run/`, which each adapter reads. A skill
+// the run's role leaves out is turned off in each harness's own config; a committed folder
+// stays (D-040, D-064).
 import { execFile } from "node:child_process";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -13,8 +14,8 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { ResolvedAgentConfig } from "@harnessd/shared";
 import { globalStateDir } from "../control/files.ts";
-import { SKILL_ROOTS } from "../sync/generate.ts";
-import { syncRepo } from "../sync/sync.ts";
+import { RUN_DIR, SKILL_ROOTS, SYNC_OUTPUT_PATHS } from "../sync/generate.ts";
+import { assertWorkspaceLayer, type SyncOptions, syncRepo } from "../sync/sync.ts";
 import { excludesEnv } from "../worktrees/excludes.ts";
 
 const run = promisify(execFile);
@@ -38,13 +39,19 @@ export interface WorktreeSyncInput {
 }
 
 export interface WorktreeSyncResult {
-  /** Paths sync wrote this time, relative to the worktree. */
+  /** Paths sync wrote this time, relative to the worktree. Never a tracked file (MET-286). */
   changed: string[];
-  /** Skill folders this run removed from the worktree, relative to it (D-040). */
+  /**
+   * Untracked skill folders this run removed, relative to the worktree: a withheld skill an
+   * earlier run in the same worktree generated (D-040). A tracked folder is never removed.
+   */
   removed: string[];
   /** The run's excludes file. */
   excludesFile: string;
-  /** Merge into the run's env: points `core.excludesFile` at `excludesFile`. */
+  /**
+   * Merge into the run's env: points `core.excludesFile` at `excludesFile`, and sets each
+   * withheld skill's own off switch (`WITHHELD_SKILL_ENV`).
+   */
   env: Record<string, string>;
 }
 
@@ -109,7 +116,7 @@ export const SKILLS_WITHHELD_FROM_NON_COORDINATOR_READING = ["grill-with-docs"] 
 /** The reviewer reviews; every other role drops code-review (D-044, MET-222). */
 export const SKILLS_WITHHELD_FROM_NON_REVIEWER_RUNS = ["code-review"] as const;
 
-/** Every skill a worktree run can leave out, so a run that does not withhold it can put it back. */
+/** Every skill a worktree run can leave out. Builder and QA runs leave out all of them. */
 const RESTORABLE_SKILLS = [
   ...SKILLS_WITHHELD_FROM_NON_UI_RUNS,
   ...SKILLS_WITHHELD_FROM_NON_COORDINATOR_RUNS,
@@ -148,53 +155,63 @@ async function exists(path: string): Promise<boolean> {
   );
 }
 
-/** Every file git tracks under `folder`, so its removal can stay invisible. */
-async function trackedUnder(
-  worktree: string,
-  folder: string,
-  env: NodeJS.ProcessEnv,
-): Promise<string[]> {
-  const listed = await git(worktree, ["ls-files", "-z", "--", folder], env);
-  return listed.split("\0").filter(Boolean);
+/** Every path sync can write, as git pathspecs: the sync outputs and the run folder. */
+const OWNED_PATHSPECS = [
+  ...SYNC_OUTPUT_PATHS.map((p) => (p.endsWith("/") ? p.slice(0, -1) : p)),
+  RUN_DIR,
+];
+
+/**
+ * The env that turns off a withheld skill's hooks (MET-286). Claude Code adds hooks from every
+ * settings source and can only turn off all of them, so a committed hook of a withheld skill
+ * still runs. The skill's own switch stops it and leaves every other hook alone.
+ */
+export const WITHHELD_SKILL_ENV: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  // reference/hooks.md in the impeccable skill: the env var overrides `hook.enabled`.
+  impeccable: { IMPECCABLE_HOOK_DISABLED: "1" },
+};
+
+/** Every file the worktree tracks under the paths sync owns. */
+async function trackedOwned(worktree: string, env: NodeJS.ProcessEnv): Promise<Set<string>> {
+  const listed = await git(worktree, ["ls-files", "-z", "--", ...OWNED_PATHSPECS], env);
+  return new Set(listed.split("\0").filter(Boolean));
 }
 
 /**
- * Removes a withheld skill folder from the worktree, committed or not (D-040). A worktree
- * cut from `main` already holds the skill folders the repo commits, so leaving the skill
- * off the generated pack is not enough. The main checkout is never touched.
+ * Undoes what an older sync did (before MET-286): it marked the tracked files it generated or
+ * withheld skip-worktree, then rewrote or deleted them. Only those `paths` are cleared, so a
+ * flag the owner set elsewhere stays. Git never staged those edits, so putting the index copy
+ * back loses nothing the agent could commit.
  */
-async function withholdSkill(
+async function unhideTracked(
   worktree: string,
-  folder: string,
-  env: NodeJS.ProcessEnv,
-): Promise<string | undefined> {
-  if (!(await exists(join(worktree, folder)))) return undefined;
-  const tracked = await trackedUnder(worktree, folder, env);
-  if (tracked.length > 0) {
-    await git(worktree, ["update-index", "--skip-worktree", "--", ...tracked], env);
-  }
-  await rm(join(worktree, folder), { recursive: true, force: true });
-  return folder;
-}
-
-/**
- * Puts back a committed skill folder that an earlier withheld run removed, so a frontend
- * run that reuses the worktree gets the full pack again.
- */
-async function restoreSkill(
-  worktree: string,
-  folder: string,
+  paths: readonly string[],
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
-  if (await exists(join(worktree, folder))) return;
-  const tracked = await trackedUnder(worktree, folder, env);
-  if (tracked.length === 0) return;
-  // The files stay skip-worktree: they equal HEAD, so git sees no change either way.
-  await git(
-    worktree,
-    ["checkout-index", "-f", "--ignore-skip-worktree-bits", "--", ...tracked],
-    env,
-  );
+  if (paths.length === 0) return;
+  const listed = await git(worktree, ["ls-files", "-v", "-z", "--", ...paths], env);
+  const hidden = listed
+    .split("\0")
+    .filter((entry) => entry.startsWith("S ") || entry.startsWith("s "))
+    .map((entry) => entry.slice(2));
+  if (hidden.length === 0) return;
+  await git(worktree, ["update-index", "--no-skip-worktree", "--", ...hidden], env);
+  await git(worktree, ["checkout-index", "-f", "--", ...hidden], env);
+}
+
+/**
+ * Removes a withheld skill folder that holds no tracked file: an earlier run in this
+ * worktree generated it (D-040). A committed folder stays; the harness config turns it off.
+ */
+async function withholdUntracked(
+  worktree: string,
+  folder: string,
+  tracked: ReadonlySet<string>,
+): Promise<string | undefined> {
+  if (!(await exists(join(worktree, folder)))) return undefined;
+  for (const path of tracked) if (path.startsWith(`${folder}/`)) return undefined;
+  await rm(join(worktree, folder), { recursive: true, force: true });
+  return folder;
 }
 
 /** Builder roles get the OpenCode compaction and tool-output cap (D-045). */
@@ -211,39 +228,40 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
   // Read before the run's env exists, so this is the owner's own setting.
   const owner = await ownerExcludes(input.worktree, env);
   const withheld = withheldSkills(input.agent?.role);
-  // Before sync: a full-pack run may reuse a worktree that a withheld run cut down.
-  for (const name of RESTORABLE_SKILLS) {
-    if (withheld.includes(name)) continue;
-    for (const root of SKILL_ROOTS) await restoreSkill(input.worktree, `${root}/${name}`, env);
-  }
-  const { changed, paths } = await syncRepo({
+  const workspaceDir = join(input.repoDir, ".harnessd");
+  // A missing layer is the error the owner can act on; report it before any git call.
+  await assertWorkspaceLayer(workspaceDir);
+  // MET-286: sync writes no tracked file, so git sees no change to the PR's code.
+  const tracked = await trackedOwned(input.worktree, env);
+  const options: SyncOptions = {
     repoDir: input.worktree,
-    workspaceDir: join(input.repoDir, ".harnessd"),
+    workspaceDir,
     globalDir: input.globalDir,
     omitSkills: withheld,
+    skipPaths: tracked,
+    runFiles: true,
     memoryMcpOnly: true,
     ...(isBuilderRole(input.agent?.role) ? { builderLimits: true } : {}),
     ...(input.agent?.opencode_permission === undefined
       ? {}
       : { opencodePermission: input.agent.opencode_permission }),
-  });
-  // After sync: remove the folders that are already in the worktree, committed or generated.
+  };
+  // The paths an older sync could have flagged: the tracked files it generated, and the
+  // skill folders it withheld from any role.
+  const plan = await syncRepo({ ...options, dryRun: true });
+  const withheldFolders = RESTORABLE_SKILLS.flatMap((name) =>
+    SKILL_ROOTS.map((root) => `${root}/${name}`),
+  );
+  await unhideTracked(input.worktree, [...(plan.held ?? []), ...withheldFolders], env);
+  const { changed, paths } = await syncRepo(options);
   const removed: string[] = [];
   for (const name of withheld) {
     for (const root of SKILL_ROOTS) {
-      const folder = await withholdSkill(input.worktree, `${root}/${name}`, env);
+      const folder = await withholdUntracked(input.worktree, `${root}/${name}`, tracked);
       if (folder !== undefined) removed.push(folder);
     }
   }
-
-  const listed =
-    paths.length === 0 ? "" : await git(input.worktree, ["ls-files", "-z", "--", ...paths], env);
-  const tracked = new Set(listed.split("\0").filter(Boolean));
   const untracked = paths.filter((p) => !tracked.has(p));
-  const hide = changed.filter((p) => tracked.has(p));
-  if (hide.length > 0) {
-    await git(input.worktree, ["update-index", "--skip-worktree", "--", ...hide], env);
-  }
 
   const excludesFile = excludesFileFor(input.globalDir, input.runId);
   await mkdir(dirname(excludesFile), { recursive: true });
@@ -252,5 +270,11 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
     excludesFile,
     `${owner}# harnessd: files sync wrote into ${input.worktree}\n${lines.join("\n")}\n`,
   );
-  return { changed, removed, excludesFile, env: excludesEnv(excludesFile, env) };
+  const skillEnv = Object.assign({}, ...withheld.map((name) => WITHHELD_SKILL_ENV[name] ?? {}));
+  return {
+    changed,
+    removed,
+    excludesFile,
+    env: { ...excludesEnv(excludesFile, env), ...skillEnv },
+  };
 }

@@ -202,6 +202,35 @@ test("codexArgs passes the synced .codex/config.toml MCP servers as -c overrides
   ]);
 });
 
+test("codexArgs passes the synced skills.config entries that turn skills off (MET-286)", () => {
+  const dir = mkdtempSync(join(scratch, "skills-"));
+  mkdirSync(join(dir, ".codex"));
+  writeFileSync(
+    join(dir, ".codex", "config.toml"),
+    '[[skills.config]]\nname = "code-review"\nenabled = false\n',
+  );
+  const argv = codexArgs(task(), {}, dir);
+  const at = argv.indexOf("--");
+  assert.deepEqual(argv.slice(at - 2, at), [
+    "-c",
+    'skills.config=[{ name = "code-review", enabled = false }]',
+  ]);
+});
+
+test("codexArgs reads the run's Codex file over a committed .codex/config.toml (MET-286)", () => {
+  const dir = mkdtempSync(join(scratch, "run-codex-"));
+  mkdirSync(join(dir, ".codex"));
+  writeFileSync(join(dir, ".codex", "config.toml"), '[mcp_servers.docs]\ncommand = "docs"\n');
+  mkdirSync(join(dir, ".harnessd-run"));
+  writeFileSync(
+    join(dir, ".harnessd-run", "codex.toml"),
+    '[mcp_servers.harnessd-memory]\ncommand = "harnessd"\n',
+  );
+  const argv = codexArgs(task(), {}, dir);
+  assert.ok(argv.includes('mcp_servers.harnessd-memory={ command = "harnessd" }'));
+  assert.ok(!argv.some((a) => a.startsWith("mcp_servers.docs")));
+});
+
 test("a success run streams text and usage, and keeps the thread id", async () => {
   const { adapter, run: r, record } = run({ fixture: "success" });
   assert.equal(adapter.id, "codex");

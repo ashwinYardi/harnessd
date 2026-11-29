@@ -9,6 +9,7 @@ import {
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
+import { RUN_FILES } from "../sync/generate.ts";
 import {
   count,
   isRecord,
@@ -61,9 +62,21 @@ export const READ_ONLY_DISALLOWED_TOOLS =
   "Edit,Write,NotebookEdit,Bash,mcp__harnessd-memory__write_note";
 
 function isolationArgs(cwd: string | undefined): string[] {
-  const mcp =
-    cwd === undefined || existsSync(join(cwd, ".mcp.json")) ? ".mcp.json" : NO_MCP_SERVERS;
-  return ["--setting-sources", "project", "--strict-mcp-config", "--mcp-config", mcp];
+  // MET-286: a worktree run's own MCP file wins over a `.mcp.json` the repo may commit.
+  const has = (path: string) => cwd !== undefined && existsSync(join(cwd, path));
+  const mcp = cwd === undefined || has(".mcp.json") ? ".mcp.json" : NO_MCP_SERVERS;
+  const args = [
+    "--setting-sources",
+    "project",
+    "--strict-mcp-config",
+    "--mcp-config",
+    has(RUN_FILES.mcp) ? RUN_FILES.mcp : mcp,
+  ];
+  // MET-286: worktree sync writes the run's withheld skills to an untracked settings file.
+  if (cwd !== undefined && has(RUN_FILES.claudeSettings)) {
+    args.push("--settings", join(cwd, RUN_FILES.claudeSettings));
+  }
+  return args;
 }
 
 /** MET-278: what Claude Code can do, as the Team view reads it. */

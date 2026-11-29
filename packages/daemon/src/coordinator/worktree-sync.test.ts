@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { RUN_FILES } from "../sync/generate.ts";
 import { excludeLine, syncWorktree, withheldSkills } from "./worktree-sync.ts";
 
 const roots: string[] = [];
@@ -58,8 +59,9 @@ test("sync writes the pack into the worktree and git status stays clean", async 
     env: { ...process.env, GIT_CONFIG_COUNT: "0" },
   });
   assert.ok(changed.includes(".claude/skills/tdd/SKILL.md"));
-  assert.ok(changed.includes("AGENTS.md"));
-  assert.match(await readFile(join(f.worktree, "AGENTS.md"), "utf8"), /Workspace rules/);
+  // MET-286: the worktree tracks AGENTS.md, so sync leaves the committed file as it is.
+  assert.ok(!changed.includes("AGENTS.md"));
+  assert.equal(await readFile(join(f.worktree, "AGENTS.md"), "utf8"), "Committed by hand.\n");
   // Outside the worktree, under the global state folder.
   assert.ok(excludesFile.startsWith(join(f.globalDir, "state")));
   assert.equal(git(f.worktree, ["status", "--porcelain", "--untracked-files=all"], env), "");
@@ -85,7 +87,7 @@ test("nothing shared changes: not .git/info/exclude, not the repo config", async
   assert.equal(await readFile(join(f.repo, commonDir, "config"), "utf8"), config);
   // The main checkout still sees its own AGENTS.md as tracked and unflagged.
   assert.equal(git(f.repo, ["ls-files", "-v", "AGENTS.md"]), "H AGENTS.md\n");
-  assert.equal(git(f.worktree, ["ls-files", "-v", "AGENTS.md"]), "S AGENTS.md\n");
+  assert.equal(git(f.worktree, ["ls-files", "-v", "AGENTS.md"]), "H AGENTS.md\n");
 });
 
 test("a second sync of a resumed worktree still lists every generated path", async () => {
@@ -115,6 +117,8 @@ test("the env sets core.excludesFile after any git config the daemon already has
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_1: "core.excludesFile",
     GIT_CONFIG_VALUE_1: excludesFile,
+    // No role withholds every optional skill, impeccable included (MET-286).
+    IMPECCABLE_HOOK_DISABLED: "1",
   });
 });
 
@@ -210,66 +214,166 @@ test("a worktree run gets its role's skill set and only the memory MCP server", 
   assert.equal(await exists(skill("impeccable")), true, "the UI run gets the full pack");
 });
 
-test("a committed skill folder is withheld from a non-UI run and git stays clean", async () => {
-  // A worktree cut from main already holds the skills the repo commits, so omitting the
-  // skill from the generated pack is not enough (D-040).
+/** The hook a repo commits: it runs a script in a tracked skill folder, as impeccable's does. */
+const HOOK = ".claude/skills/impeccable/scripts/impeccable hook";
+
+/**
+ * MET-286: a repo that commits its skill pack, a hook that runs a tracked skill script, its
+ * Claude Code settings, its AGENTS.md and each harness's MCP file, each different from what
+ * sync would write, and a worktree of it.
+ */
+async function committedPack() {
   const root = await mkdtemp(join(tmpdir(), "harnessd-wtsync-committed-"));
   roots.push(root);
   const repo = join(root, "repo");
   const globalDir = join(root, "global");
   await mkdir(join(repo, ".harnessd"), { recursive: true });
   await writeFile(join(repo, ".harnessd", "AGENTS.md"), "Workspace rules.\n");
-  await mkdir(join(repo, ".claude", "skills", "impeccable"), { recursive: true });
-  await mkdir(join(repo, ".agents", "skills", "impeccable"), { recursive: true });
-  await mkdir(join(repo, ".claude", "skills", "tdd"), { recursive: true });
+  await writeFile(join(repo, "AGENTS.md"), "Committed rules.\n");
+  await mkdir(join(repo, ".claude"), { recursive: true });
+  // Not the format sync writes, and no enabledMcpjsonServers: a rewrite would show.
+  const hook = { hooks: { Stop: [{ hooks: [{ type: "command", command: HOOK }] }] } };
+  await writeFile(join(repo, ".claude", "settings.json"), `${JSON.stringify(hook)}\n`);
   const skill = "---\nname: x\n---\nBody.\n";
-  await writeFile(join(repo, ".claude", "skills", "impeccable", "SKILL.md"), skill);
-  await writeFile(join(repo, ".agents", "skills", "impeccable", "SKILL.md"), skill);
-  await writeFile(join(repo, ".claude", "skills", "tdd", "SKILL.md"), skill);
+  for (const root of [".claude/skills", ".agents/skills"]) {
+    for (const name of ["code-review", "impeccable", "grilling", "tdd"]) {
+      await mkdir(join(repo, root, name), { recursive: true });
+      await writeFile(join(repo, root, name, "SKILL.md"), skill);
+    }
+  }
+  await mkdir(join(repo, ".claude", "skills", "impeccable", "scripts"));
+  await writeFile(join(repo, ".claude", "skills", "impeccable", "scripts", "impeccable"), "");
+  // Each harness's MCP file, committed with a server a worktree run must not get.
+  const docs = { type: "local", command: ["docs"], enabled: true };
+  await writeFile(
+    join(repo, "opencode.json"),
+    `${JSON.stringify({ permission: { skill: "allow" }, mcp: { docs } })}\n`,
+  );
+  await writeFile(join(repo, ".mcp.json"), '{"mcpServers": {"docs": {"command": "docs"}}}\n');
+  await mkdir(join(repo, ".codex"));
+  await writeFile(join(repo, ".codex", "config.toml"), '[mcp_servers.docs]\ncommand = "docs"\n');
   await writeFile(join(repo, ".gitignore"), ".harnessd/\n");
   // Ignore the run's own excludes env: it can hide `.agents/` from `git add`.
   const cleanEnv = { ...process.env, GIT_CONFIG_COUNT: "0" };
   git(repo, ["init", "-q", "-b", "main"], cleanEnv);
   git(repo, ["add", "-A"], cleanEnv);
   git(repo, ["commit", "-q", "-m", "init"], cleanEnv);
-  await mkdir(join(globalDir, "skills", "tdd"), { recursive: true });
-  await writeFile(join(globalDir, "skills", "tdd", "SKILL.md"), skill);
+  for (const name of ["tdd", "research"]) {
+    await mkdir(join(globalDir, "skills", name), { recursive: true });
+    await writeFile(join(globalDir, "skills", name, "SKILL.md"), `---\nname: ${name}\n---\nB.\n`);
+  }
+  return { root, repo, globalDir, cleanEnv };
+}
 
-  const backend = join(root, "wt-backend");
-  git(repo, ["worktree", "add", "-q", "-b", "met-3", backend], cleanEnv);
-  const { env, removed } = await syncWorktree({
-    repoDir: repo,
-    globalDir,
-    worktree: backend,
-    runId: "backend-run",
-    agent: { role: "backend" },
-  });
-  assert.deepEqual(removed, [".claude/skills/impeccable", ".agents/skills/impeccable"]);
-  const exists = (path: string) =>
-    readFile(path, "utf8").then(
+/** Tracked files whose `git ls-files -v` tag is not plain `H`: skip-worktree or assume-unchanged. */
+function flagged(worktree: string, env: Record<string, string>): string[] {
+  return git(worktree, ["ls-files", "-v"], env)
+    .split("\n")
+    .filter((line) => line !== "" && !line.startsWith("H "));
+}
+
+const readJson = async (path: string) => JSON.parse(await readFile(path, "utf8"));
+
+for (const role of ["backend", "frontend", "reviewer", "qa", "coordinator"] as const) {
+  test(`a ${role} sync never changes, deletes or flags a tracked file (MET-286)`, async () => {
+    const f = await committedPack();
+    const worktree = join(f.root, `wt-${role}`);
+    git(f.repo, ["worktree", "add", "-q", "-b", `met-${role}`, worktree], f.cleanEnv);
+    const { env, removed } = await syncWorktree({
+      repoDir: f.repo,
+      globalDir: f.globalDir,
+      worktree,
+      runId: `${role}-run`,
+      agent: { role },
+    });
+    // No tracked file changed or went missing, even without the run's excludes.
+    assert.equal(git(worktree, ["status", "--porcelain", "--untracked-files=no"], f.cleanEnv), "");
+    assert.equal(git(worktree, ["status", "--porcelain", "--untracked-files=all"], env), "");
+    assert.deepEqual(flagged(worktree, f.cleanEnv), []);
+    assert.deepEqual(removed, []);
+    assert.equal(await readFile(join(worktree, "AGENTS.md"), "utf8"), "Committed rules.\n");
+    const withheld = withheldSkills(role);
+    // The withheld skills stay on disk; the harnesses are told not to load them.
+    const claude = await readJson(join(worktree, RUN_FILES.claudeSettings));
+    assert.deepEqual(claude.skillOverrides, Object.fromEntries(withheld.map((n) => [n, "off"])));
+    const codex = await readFile(join(worktree, RUN_FILES.codex), "utf8");
+    const opencode = await readJson(join(worktree, RUN_FILES.opencode));
+    for (const name of withheld) {
+      assert.match(codex, new RegExp(`name = "${name}"\nenabled = false`), name);
+      assert.equal(opencode.permission.skill[name], "deny", name);
+    }
+    assert.equal(opencode.permission.skill["*"], "allow");
+    // The run files give only the memory server, though the repo commits a docs server.
+    const mcp = await readJson(join(worktree, RUN_FILES.mcp));
+    assert.deepEqual(Object.keys(mcp.mcpServers), ["harnessd-memory"]);
+    assert.doesNotMatch(codex, /mcp_servers\.docs/);
+    assert.match(codex, /mcp_servers\.harnessd-memory/);
+    assert.equal(opencode.mcp.docs.enabled, false);
+    assert.equal(opencode.mcp["harnessd-memory"].enabled, true);
+    // D-045: only a builder run gets compaction.
+    const builder = role === "backend" || role === "frontend";
+    assert.equal(opencode.compaction !== undefined, builder);
+    // The committed impeccable hook runs only where the role keeps impeccable.
+    assert.equal(env.IMPECCABLE_HOOK_DISABLED, withheld.includes("impeccable") ? "1" : undefined);
+    // The untracked generated skill a role keeps is written; a withheld one is not.
+    const research = join(worktree, ".claude", "skills", "research", "SKILL.md");
+    const hasResearch = await readFile(research, "utf8").then(
       () => true,
       () => false,
     );
-  for (const dir of [".claude/skills", ".agents/skills"]) {
-    assert.equal(await exists(join(backend, dir, "impeccable", "SKILL.md")), false, dir);
-  }
-  assert.equal(await exists(join(backend, ".claude/skills/tdd/SKILL.md")), true);
-  assert.equal(git(backend, ["status", "--porcelain", "--untracked-files=all"], env), "");
-  git(backend, ["add", "-A"], env);
-  assert.equal(git(backend, ["diff", "--cached", "--name-only"], env), "");
-  // The main checkout keeps the committed folder.
-  assert.equal(await exists(join(repo, ".claude/skills/impeccable/SKILL.md")), true);
-
-  // A later frontend run in the same worktree gets the committed folder back.
-  await syncWorktree({
-    repoDir: repo,
-    globalDir,
-    worktree: backend,
-    runId: "frontend-again",
-    agent: { role: "frontend" },
+    assert.equal(hasResearch, !withheld.includes("research"));
   });
-  assert.equal(await exists(join(backend, ".claude/skills/impeccable/SKILL.md")), true);
-  assert.equal(git(backend, ["status", "--porcelain", "--untracked-files=all"], env), "");
+}
+
+test("the withheld-skill denies win over an agent's opencode_permission.skill (MET-286)", async () => {
+  const f = await committedPack();
+  const worktree = join(f.root, "wt-perm");
+  git(f.repo, ["worktree", "add", "-q", "-b", "met-perm", worktree], f.cleanEnv);
+  for (const skill of ["allow", { "*": "allow", "code-review": "allow" }] as const) {
+    await syncWorktree({
+      repoDir: f.repo,
+      globalDir: f.globalDir,
+      worktree,
+      runId: "qa-run",
+      agent: { role: "qa", opencode_permission: { skill } },
+    });
+    const opencode = await readJson(join(worktree, RUN_FILES.opencode));
+    assert.equal(opencode.permission.skill["code-review"], "deny");
+    assert.equal(opencode.permission.skill["*"], "allow");
+    // The deny comes after the catch-all, so OpenCode's last matching rule is the deny.
+    const keys = Object.keys(opencode.permission.skill);
+    assert.ok(keys.indexOf("code-review") > keys.indexOf("*"));
+  }
+});
+
+test("a sync clears the flags and restores the files an older sync hid (MET-286)", async () => {
+  const f = await committedPack();
+  const worktree = join(f.root, "wt-old");
+  git(f.repo, ["worktree", "add", "-q", "-b", "met-old", worktree], f.cleanEnv);
+  // What the old sync did: rewrite a tracked file and delete a tracked folder, then hide both.
+  const hidden = [".claude/settings.json", ".claude/skills/code-review/SKILL.md"];
+  git(worktree, ["update-index", "--skip-worktree", "--", ...hidden], f.cleanEnv);
+  await writeFile(join(worktree, ".claude", "settings.json"), "{}\n");
+  await rm(join(worktree, ".claude", "skills", "code-review"), { recursive: true });
+  // A flag the owner set on a path the old sync never generated or withheld stays.
+  git(
+    worktree,
+    ["update-index", "--skip-worktree", "--", ".claude/skills/tdd/SKILL.md"],
+    f.cleanEnv,
+  );
+  await syncWorktree({
+    repoDir: f.repo,
+    globalDir: f.globalDir,
+    worktree,
+    runId: "qa-run",
+    agent: { role: "qa" },
+  });
+  assert.deepEqual(flagged(worktree, f.cleanEnv), ["S .claude/skills/tdd/SKILL.md"]);
+  assert.equal(git(worktree, ["status", "--porcelain", "--untracked-files=no"], f.cleanEnv), "");
+  assert.match(
+    await readFile(join(worktree, ".claude", "skills", "code-review", "SKILL.md"), "utf8"),
+    /Body/,
+  );
 });
 
 test("each role gets only the skills its work needs (D-040, D-043, D-044, MET-222)", () => {
