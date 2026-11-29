@@ -4,7 +4,6 @@ import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { delimiter, join } from "node:path";
-import { isNetworkError } from "../net-error.ts";
 
 export interface ExecResult {
   code: number;
@@ -69,20 +68,25 @@ export function failedByTimeout(detail: string): boolean {
   return /timed out after \d+(?:\.\d+)? s/.test(detail);
 }
 
-/** Text of a failed `gh` or `git` call that says the network was down, not the setup wrong. */
-const NETWORK_DETAIL =
-  /error connecting|network is unreachable|no such host|dial tcp|tls handshake/i;
+/**
+ * Text of a failed `gh` or `git` call that says the transport broke, not the setup. Narrow on
+ * purpose: a config hint that only mentions "timeout" stays a real blocker.
+ */
+const TRANSPORT_DETAIL = [
+  /error connecting|network is unreachable|no such host|dial tcp/i,
+  /\bconnection (?:reset|refused)\b/i,
+  /\bECONNRESET\b|\bECONNREFUSED\b|\bETIMEDOUT\b|\bENOTFOUND\b|\bEAI_AGAIN\b/,
+  /could not resolve host/i,
+  /tls handshake/i,
+  /\bHTTP\s+(?:502|503|504)\b/i,
+];
 
 /**
- * True when a blocking check failed by timeout or network error, so a retry can pass.
+ * True when a blocking check failed by timeout or a transport error, so a retry can pass.
  * A check that was "not checked" only waits on another check and is no reason of its own.
  */
 export function failedTransiently(check: { detail: string }): boolean {
-  return (
-    failedByTimeout(check.detail) ||
-    isNetworkError(new Error(check.detail)) ||
-    NETWORK_DETAIL.test(check.detail)
-  );
+  return failedByTimeout(check.detail) || TRANSPORT_DETAIL.some((p) => p.test(check.detail));
 }
 
 /** The first non-empty line of a command's output, trimmed; "" when there is none. */

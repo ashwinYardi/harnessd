@@ -3290,14 +3290,18 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     };
     result = await tryApply();
+    let secondApplyRan = false;
+    let whyNoSecond = "";
     if (result.status === "stale") {
       // `main` moved after the check. Check again once and apply the new target.
       log(`self-update: ${span}: ${oneLine(result.reason)}; checking again`);
       let again: Awaited<ReturnType<SelfUpdater["checkForUpdate"]>> | undefined;
       try {
         again = await up.updater.checkForUpdate();
+        if (again === undefined) whyNoSecond = "the second check found no target";
       } catch (error) {
         log(`self-update: check failed: ${oneLine(message(error))}`);
+        whyNoSecond = "the second check failed";
       }
       if (again !== undefined) {
         u.from = again.from;
@@ -3305,18 +3309,24 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         u.at = clock.now().toISOString();
         await save();
         log(`self-update: ${shortSha(again.from)} -> ${shortSha(again.to)}: updating`);
+        secondApplyRan = true;
         result = await tryApply();
       }
     }
     if (result.status === "stale") {
       // `main` still moves. Keep the old build and do not pause: the next merge or safe point
-      // checks again.
+      // checks again. The trigger stays, so a later notice still reaches its issue.
+      const trigger = u.trigger;
       delete s.selfUpdate;
-      checkWanted ??= {};
+      checkWanted ??= trigger === undefined ? {} : { trigger };
       await save();
+      const what = secondApplyRan
+        ? `${oneLine(result.reason)} again`
+        : `${oneLine(result.reason)}; no second apply ran (${whyNoSecond})`;
+      // Runs the safe point stopped for this update are requeued, so the drop is logged.
       log(
-        `self-update: ${span}: ${oneLine(result.reason)} again; the old build keeps running, ` +
-          "no pause, the next check tries again",
+        `self-update: ${span}: ${what}; update dropped, runs stopped for it run again; ` +
+          "the old build keeps running, no pause, the next check tries again",
       );
       return;
     }

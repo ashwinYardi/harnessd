@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { createSecretStore } from "../secrets/store.ts";
 import { createWorktree } from "../worktrees/index.ts";
-import type { ExecOptions, ExecResult } from "./detect.ts";
+import { type ExecOptions, type ExecResult, failedTransiently } from "./detect.ts";
 import {
   type Check,
   CODEX_MIN_VERSION,
@@ -1193,4 +1193,16 @@ test("Codex in a sandboxed mode fails when the command exits ok but writes nothi
   assert.equal(result.state, "fail");
   assert.match(result.detail, /ENOENT|no such file/);
   assert.match(result.fix, /danger-full-access/);
+});
+
+test("failedTransiently ignores a config hint that only mentions a timeout", () => {
+  assert.equal(
+    failedTransiently({ detail: "set github.timeout to a higher value in harnessd.toml" }),
+    false,
+  );
+  assert.equal(failedTransiently({ detail: "request timeout is not configured" }), false);
+  assert.equal(failedTransiently({ detail: "fatal: read error: ECONNRESET" }), true);
+  assert.equal(failedTransiently({ detail: "Could not resolve host: github.com" }), true);
+  assert.equal(failedTransiently({ detail: "gh: HTTP 503 Service Unavailable" }), true);
+  assert.equal(failedTransiently({ detail: "x: timed out after 4.4 s" }), true);
 });

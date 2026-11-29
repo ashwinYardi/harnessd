@@ -22,8 +22,10 @@ import {
   createSelfUpdate,
   harnessAdapters,
   parseRunArgs,
+  RETRY_TIMEOUT_MS,
   runLoop,
   selfUpdateCheck,
+  startWhenChecksPass,
 } from "./loop.ts";
 
 const roots: string[] = [];
@@ -571,6 +573,100 @@ test("a start check that fails for a real reason is not retried and still blocks
   assert.equal(runs, 1);
   assert.deepEqual(waits, []);
   assert.match(s.out.join("\n"), /the loop never started/);
+});
+
+function fakeApp(over: { start: () => Promise<unknown>; loop?: () => unknown }) {
+  let built = false;
+  return {
+    options: { servingPort: false } as never,
+    loop: over.loop ?? (() => (built ? {} : undefined)),
+    start: async () => {
+      await over.start();
+      built = true;
+    },
+  } as never as Parameters<typeof startWhenChecksPass>[0];
+}
+
+test("startWhenChecksPass passes the retry limit and servingPort to the checks", async () => {
+  const seen: Array<{ t?: number | undefined; s?: boolean | undefined; f?: boolean | undefined }> =
+    [];
+  let started = 0;
+  const app = fakeApp({ start: async () => void started++ });
+  await startWhenChecksPass(
+    app,
+    async (o) => {
+      seen.push({ t: o.timeoutMs, s: o.servingPort, f: o.freshWorktreeWrite });
+      return [];
+    },
+    async () => undefined,
+    () => false,
+    () => undefined,
+  );
+  assert.deepEqual(seen, [{ t: RETRY_TIMEOUT_MS, s: true, f: false }]);
+  assert.equal(started, 1);
+});
+
+test("startWhenChecksPass keeps retrying when Start answers 409 for a transient blocker", async () => {
+  let calls = 0;
+  let runs = 0;
+  const lines: string[] = [];
+  const app = fakeApp({
+    start: async () => {
+      if (++calls === 1)
+        throw Object.assign(new Error("Fix these first: github.push."), { status: 409 });
+    },
+  });
+  await startWhenChecksPass(
+    app,
+    async () =>
+      ++runs === 2
+        ? [{ id: "github.push", state: "fail", detail: "timed out after 4 s", fix: "retry" }]
+        : [],
+    async () => undefined,
+    () => false,
+    (l) => lines.push(l),
+  );
+  assert.equal(calls, 2, "Start ran again after the transient 409");
+  assert.match(lines.join("\n"), /the loop started/);
+});
+
+test("startWhenChecksPass logs a real blocker from Start and stops", async () => {
+  let calls = 0;
+  const lines: string[] = [];
+  const app = fakeApp({
+    start: async () => {
+      calls++;
+      throw Object.assign(new Error("Fix these first: github.auth."), { status: 409 });
+    },
+  });
+  await startWhenChecksPass(
+    app,
+    async () => [],
+    async () => undefined,
+    () => false,
+    (l) => lines.push(l),
+  );
+  assert.equal(calls, 1);
+  assert.match(lines.join("\n"), /Fix these first: github\.auth/);
+});
+
+test("startWhenChecksPass does not start or log when the loop appeared during the checks", async () => {
+  let built = false;
+  let starts = 0;
+  const lines: string[] = [];
+  const app = fakeApp({ start: async () => void starts++, loop: () => (built ? {} : undefined) });
+  await startWhenChecksPass(
+    app,
+    async () => {
+      built = true;
+      return [];
+    },
+    async () => undefined,
+    () => false,
+    (l) => lines.push(l),
+  );
+  assert.equal(starts, 0);
+  assert.deepEqual(lines, []);
 });
 
 test("POST /api/start checks again and starts when a blocker was a one-time timeout", async () => {

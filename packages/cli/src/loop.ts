@@ -188,17 +188,35 @@ export async function startWhenChecksPass(
   for (let attempt = 0; !stopped() && !app.loop(); attempt++) {
     await sleep(START_RETRY_DELAYS_MS[attempt] ?? START_RETRY_EVERY_MS);
     if (stopped() || app.loop()) return;
-    const result = await checks({ ...app.options, freshWorktreeWrite: false });
+    const retryOptions = {
+      ...app.options,
+      servingPort: true,
+      timeoutMs: RETRY_TIMEOUT_MS,
+      freshWorktreeWrite: false,
+    };
+    const result = await checks(retryOptions);
     if (result.some(isBlocking) && !onlyTransientBlockers(result)) return;
     if (result.some(isBlocking)) continue;
+    // Another caller may have built the loop while the checks ran.
+    if (stopped() || app.loop()) return;
     try {
       await app.start();
-      log(`start checks passed on retry ${attempt + 1}; the loop started`);
-    } catch {
-      // A blocker Start found stays for the owner: Settings shows it.
+      if (app.loop()) log(`start checks passed on retry ${attempt + 1}; the loop started`);
+    } catch (error) {
+      if ((error as { status?: unknown }).status === 409) {
+        // Start checked again and met a blocker. A transient one clears by itself: retry.
+        const again = await checks(retryOptions);
+        if (again.some(isBlocking) && onlyTransientBlockers(again)) continue;
+      }
+      log(`start did not run the loop: ${errorLine(error)}`);
+      return;
     }
     return;
   }
+}
+
+function errorLine(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).split("\n")[0] ?? "";
 }
 
 /**
