@@ -17,8 +17,12 @@ export interface WriteJsonAtomicOptions {
  * Writes `value` as JSON: tmp file, fsync, rename, so readers see the old or the new
  * file, never half of one. The folder is created with a `.gitignore` of `*` unless
  * the caller turns it off.
+ *
+ * A named function expression, so the emitted declaration is a `const` with a
+ * function type: `writeJsonAtomic` is then the only name the build and the source
+ * mention, and the repo keeps one JSON atomic writer.
  */
-export async function writeJsonAtomic(
+export const writeJsonAtomic = async function writeJsonAtomic(
   file: string,
   value: unknown,
   options: WriteJsonAtomicOptions = {},
@@ -44,4 +48,4 @@ export async function writeJsonAtomic(
     await rm(tmp, { force: true });
     throw error;
   }
-}
+};

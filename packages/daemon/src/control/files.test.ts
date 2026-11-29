@@ -45,3 +45,13 @@ test("writeJsonAtomic keeps an existing .gitignore", async () => {
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { pid: 2 });
   assert.deepEqual((await readdir(join(dir, "nested"))).sort(), [".gitignore", "daemon.json"]);
 });
+
+test("the loop store and the worktree manifest keep no JSON write of their own", async () => {
+  const read = (path: string) => readFile(new URL(path, import.meta.url), "utf8");
+  const state = await read("../coordinator/state.ts");
+  const worktrees = await read("../worktrees/index.ts");
+
+  assert.match(state, /writeJsonAtomic\(file, state\)/);
+  assert.match(worktrees, /writeJsonAtomic\(manifestPath\(root\), manifest/);
+  for (const source of [state, worktrees]) assert.doesNotMatch(source, /rename\(tmp/);
+});
