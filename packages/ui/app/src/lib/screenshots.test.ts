@@ -5,8 +5,10 @@ import {
   browserLookup,
   SCREENSHOT_THEMES,
   SCREENSHOT_VIEWS,
+  SETTLE_TIMEOUT_MS,
   screenshotName,
   screenshotPaths,
+  viewReady,
 } from "./screenshots.ts";
 import { VIEWS } from "./views.ts";
 
@@ -39,6 +41,23 @@ test("a missing browser gives exit 1 with the fix line", () => {
   assert.match(result.message, /^no browser found/);
   assert.match(result.message, /install Google Chrome/);
   assert.match(result.message, /pnpm exec playwright install chromium/);
+});
+
+test("every capture waits out the placeholders, and only Settings waits for a card (review R1)", () => {
+  for (const view of SCREENSHOT_VIEWS) {
+    const ready = viewReady(view);
+    // No busy marker and no Skeleton placeholder may survive into a shot; every Skeleton
+    // renders the data-slot marker, so the views need no new aria-busy of their own.
+    assert.deepEqual(ready.none, ['main [aria-busy="true"]', 'main [data-slot="skeleton"]']);
+    // Settings fetches its harness cards apart from the loop read: its capture waits for a
+    // rendered card — the harness card's own Recheck button — before the shot.
+    assert.equal(
+      ready.atLeastOne,
+      view === "settings" ? 'main [data-slot="card"]:has(button:has-text("Recheck"))' : undefined,
+    );
+  }
+  // A shot never waits forever.
+  assert.ok(SETTLE_TIMEOUT_MS > 0);
 });
 
 test("this module stays free of the daemon package, so these tests run without a build (review R1)", () => {

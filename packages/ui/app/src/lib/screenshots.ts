@@ -20,6 +20,28 @@ export type ScreenshotTheme = (typeof SCREENSHOT_THEMES)[number];
 /** The folders that get the whole set, from the repo root. */
 export const SCREENSHOT_FOLDERS: readonly string[] = ["assets/readme", "docs/screenshots/app"];
 
+/** How long one capture may wait for its view to settle before the runner gives up. */
+export const SETTLE_TIMEOUT_MS = 15_000;
+
+/**
+ * What a capture waits for before its shot (review R1): the main pane must show no busy
+ * marker and no Skeleton placeholder, and a view that renders cards must have one. Settings
+ * fetches its harness cards separately from the loop read, so the stream's Fresh fact says
+ * nothing about them — a shot taken on the stream alone shows the card placeholders.
+ */
+export function viewReady(view: string): {
+  /** Selectors that must match nothing in the main pane. */
+  none: readonly string[];
+  /** A selector that must match at least one element in the main pane, or undefined. */
+  atLeastOne: string | undefined;
+} {
+  return {
+    none: ['main [aria-busy="true"]', 'main [data-slot="skeleton"]'],
+    atLeastOne:
+      view === "settings" ? 'main [data-slot="card"]:has(button:has-text("Recheck"))' : undefined,
+  };
+}
+
 /** `<view>-<light|dark>.png` — the name the README's and docs' picture elements keep. */
 export function screenshotName(view: string, theme: ScreenshotTheme): string {
   return `${view}-${theme}.png`;

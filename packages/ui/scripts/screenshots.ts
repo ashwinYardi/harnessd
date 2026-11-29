@@ -14,6 +14,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Locator } from "playwright-core";
 import { VIEWS } from "../app/src/lib/views.ts";
 
 /** How long the demo server may take to answer. */
@@ -30,6 +31,26 @@ const fail = (step: string, why: unknown): void => {
   console.error(`pnpm screenshots: ${step} failed: ${why}`);
   process.exitCode = 1;
 };
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Polls until the locator matches nothing, or throws when the deadline passes. */
+async function waitNone(locator: Locator, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while ((await locator.count()) > 0) {
+    if (Date.now() > deadline) throw new Error(`still on the page: ${locator}`);
+    await sleep(100);
+  }
+}
+
+/** Polls until the locator matches at least n elements, or throws when the deadline passes. */
+async function waitAtLeast(locator: Locator, n: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while ((await locator.count()) < n) {
+    if (Date.now() > deadline) throw new Error(`never rendered: ${locator}`);
+    await sleep(100);
+  }
+}
 
 /** Listens on 127.0.0.1 port 0 and returns the port it got. */
 function freePort(): Promise<number> {
@@ -194,7 +215,16 @@ async function main(): Promise<void> {
               const main = page.getByRole("main", { name: view.label, exact: true });
               await main.waitFor();
               await page.getByText("Fresh", { exact: true }).waitFor();
-              await page.locator('main [aria-busy="true"]').first().waitFor({ state: "hidden" });
+              // The view settles before the shot (review R1): no busy marker, no Skeleton
+              // placeholder, and for Settings at least one rendered harness card. Each
+              // wait is bounded; a timeout throws and the capture exits non-zero.
+              const ready = helpers.viewReady(view.id);
+              for (const selector of ready.none) {
+                await waitNone(page.locator(selector), helpers.SETTLE_TIMEOUT_MS);
+              }
+              if (ready.atLeastOne !== undefined) {
+                await waitAtLeast(page.locator(ready.atLeastOne), 1, helpers.SETTLE_TIMEOUT_MS);
+              }
               await page.evaluate("document.fonts.ready");
               const png = await page.screenshot();
               for (const path of helpers.screenshotPaths(view.id, theme)) {
