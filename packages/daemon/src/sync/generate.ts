@@ -22,6 +22,12 @@ export type SyncFile =
   /** A JSON settings file the user may also edit: sync merges `settings` into it. */
   | { path: string; settings: NativeSettings };
 
+/**
+ * MET-286: the untracked settings file a worktree run passes to Claude Code with `--settings`.
+ * It turns the run's withheld skills off, so sync never edits the tracked `.claude/settings.json`.
+ */
+export const CLAUDE_RUN_SETTINGS = ".claude/settings.harnessd-run.json";
+
 /** Where Claude Code reads project subagents. */
 export const CLAUDE_AGENTS_DIR = ".claude/agents";
 
@@ -70,6 +76,12 @@ export interface GenerateOptions {
    * Owner, QA and coordinator sync leave both keys alone.
    */
   builderLimits?: boolean;
+  /**
+   * Skills a worktree run must not load (D-040, MET-286). Each harness is told to skip them:
+   * Claude Code through `CLAUDE_RUN_SETTINGS`, Codex through `[[skills.config]]` and OpenCode
+   * through `permission.skill`. Their folders stay, so a committed skill is never deleted.
+   */
+  withheldSkills?: readonly string[];
 }
 
 function memoryServer(options: GenerateOptions): McpServerConfig {
@@ -203,9 +215,18 @@ export function opencodeSettings(
       enabled: true,
     };
   }
+  const withheld = options.withheldSkills ?? [];
+  const base: OpenCodePermission =
+    withheld.length === 0
+      ? OPENCODE_PERMISSION
+      : {
+          ...OPENCODE_PERMISSION,
+          // OpenCode hides a denied skill from the agent (MET-286).
+          skill: { "*": "allow", ...Object.fromEntries(withheld.map((n) => [n, "deny"])) },
+        };
   const keys: Record<string, unknown> = {
     $schema: "https://opencode.ai/config.json",
-    permission: deepMerge(OPENCODE_PERMISSION, options.opencodePermission),
+    permission: deepMerge(base, options.opencodePermission),
     websearch: { provider: "random" },
   };
   if (options.builderLimits === true) {
@@ -241,7 +262,10 @@ export function mcpJson(config: MergedConfig, options: GenerateOptions = {}): st
   return jsonFile({ mcpServers: mcpServers(config, options) });
 }
 
-/** `.codex/config.toml` with one `[mcp_servers.<name>]` table per server. */
+/**
+ * `.codex/config.toml` with one `[mcp_servers.<name>]` table per server, and one
+ * `[[skills.config]]` entry that turns off each withheld skill (MET-286).
+ */
 export function codexConfig(config: MergedConfig, options: GenerateOptions = {}): string {
   const lines = [`# ${GENERATED_NOTE}`];
   for (const [name, server] of Object.entries(syncedMcpServers(config, options))) {
@@ -251,6 +275,9 @@ export function codexConfig(config: MergedConfig, options: GenerateOptions = {})
       const pairs = Object.entries(server.env).map(([k, v]) => `${tomlKey(k)} = ${tomlString(v)}`);
       lines.push(`env = ${pairs.length === 0 ? "{}" : `{ ${pairs.join(", ")} }`}`);
     }
+  }
+  for (const name of options.withheldSkills ?? []) {
+    lines.push("", "[[skills.config]]", `name = ${tomlString(name)}`, "enabled = false");
   }
   return `${lines.join("\n")}\n`;
 }
@@ -302,6 +329,10 @@ export function generateSyncFiles(config: MergedConfig, options: GenerateOptions
   files.push({ path: ".mcp.json", content: mcpJson(config, options) });
   files.push({ path: ".codex/config.toml", content: codexConfig(config, options) });
   files.push({ path: "opencode.json", settings: opencodeSettings(config, options) });
+  if (options.withheldSkills !== undefined) {
+    const off = Object.fromEntries(options.withheldSkills.map((name) => [name, "off"]));
+    files.push({ path: CLAUDE_RUN_SETTINGS, content: jsonFile({ skillOverrides: off }) });
+  }
   const codexHooks = skillHooks(config, "codex");
   if (Object.keys(codexHooks).length > 0) {
     files.push({ path: ".codex/hooks.json", settings: { keys: {}, hooks: codexHooks } });

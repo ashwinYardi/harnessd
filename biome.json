@@ -7,7 +7,6 @@
       "!**/dist",
       "!**/node_modules",
       "!.claude/skills",
-      "!.claude/settings.json",
       "!**/*.md",
       "!**/test/fixtures/sync/*/expected"
     ]

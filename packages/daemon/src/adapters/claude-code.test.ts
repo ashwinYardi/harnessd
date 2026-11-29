@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -293,6 +294,18 @@ test("adds --max-turns and the bash output cap to every run", async () => {
   assert.deepEqual(argv.slice(-2), ["--max-turns", "80"]);
   assert.equal(bashMaxOutput, "20000");
   assert.equal(result.status, "ok");
+});
+
+test("a worktree with the run settings file passes it with --settings (MET-286)", () => {
+  const dir = mkdtempSync(join(scratch, "run-settings-"));
+  assert.ok(!claudeArgs(task(), {}, dir).includes("--settings"));
+  mkdirSync(join(dir, ".claude"));
+  writeFileSync(join(dir, ".claude", "settings.harnessd-run.json"), "{}\n");
+  const argv = claudeArgs(task(), {}, dir);
+  assert.equal(
+    argv[argv.indexOf("--settings") + 1],
+    join(dir, ".claude", "settings.harnessd-run.json"),
+  );
 });
 
 test("a readOnly task gets read-only tools and no skip-permissions or auto mode (MET-219)", () => {

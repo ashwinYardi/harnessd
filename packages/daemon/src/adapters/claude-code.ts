@@ -9,6 +9,7 @@ import {
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
+import { CLAUDE_RUN_SETTINGS } from "../sync/generate.ts";
 import {
   count,
   isRecord,
@@ -63,7 +64,11 @@ export const READ_ONLY_DISALLOWED_TOOLS =
 function isolationArgs(cwd: string | undefined): string[] {
   const mcp =
     cwd === undefined || existsSync(join(cwd, ".mcp.json")) ? ".mcp.json" : NO_MCP_SERVERS;
-  return ["--setting-sources", "project", "--strict-mcp-config", "--mcp-config", mcp];
+  const args = ["--setting-sources", "project", "--strict-mcp-config", "--mcp-config", mcp];
+  // MET-286: worktree sync writes the run's withheld skills to an untracked settings file.
+  const run = cwd === undefined ? undefined : join(cwd, CLAUDE_RUN_SETTINGS);
+  if (run !== undefined && existsSync(run)) args.push("--settings", run);
+  return args;
 }
 
 /** MET-278: what Claude Code can do, as the Team view reads it. */

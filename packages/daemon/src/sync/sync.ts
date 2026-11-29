@@ -29,9 +29,15 @@ export interface SyncOptions {
   opencodePermission?: OpenCodePermission;
   /**
    * Skill names to leave out of this sync, such as impeccable for a non-UI run (D-040).
-   * Sync only skips generating them; a worktree run also removes the folder (worktree-sync.ts).
+   * Sync does not generate them and tells each harness not to load them (MET-286). It never
+   * deletes a folder that is already there.
    */
   omitSkills?: readonly string[];
+  /**
+   * Repo-relative paths sync must not write, such as the files a worktree tracks (MET-286).
+   * They are left out of `changed` and `paths`.
+   */
+  skipPaths?: ReadonlySet<string>;
   /** Limit MCP servers to the built-in memory server, for a worktree run (D-040). */
   memoryMcpOnly?: boolean;
   /** Write OpenCode compaction and the tool-output cap, for a builder worktree run (D-045). */
@@ -127,10 +133,8 @@ async function dropForeign(repoDir: string, files: SyncFile[]) {
   return { files: kept, skipped };
 }
 
-/** Loads global + workspace config, generates every native file and writes what changed. */
-export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
-  const ownLayer = join(options.repoDir, ".harnessd");
-  const workspaceDir = options.workspaceDir ?? ownLayer;
+/** Throws the sync error for a missing workspace layer, before anything else runs. */
+export async function assertWorkspaceLayer(workspaceDir: string): Promise<void> {
   const isDir = await stat(workspaceDir).then(
     (s) => s.isDirectory(),
     () => false,
@@ -140,6 +144,13 @@ export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
       `harnessd sync: no .harnessd/ folder in ${dirname(workspaceDir)}. Create it (it may be empty) to let harnessd own AGENTS.md and the harness files here.`,
     );
   }
+}
+
+/** Loads global + workspace config, generates every native file and writes what changed. */
+export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
+  const ownLayer = join(options.repoDir, ".harnessd");
+  const workspaceDir = options.workspaceDir ?? ownLayer;
+  await assertWorkspaceLayer(workspaceDir);
   const config = await loadConfig({
     globalDir: options.globalDir,
     workspaceDir,
@@ -159,8 +170,13 @@ export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
       : { opencodePermission: options.opencodePermission }),
     ...(options.memoryMcpOnly === true ? { memoryMcpOnly: true } : {}),
     ...(options.builderLimits === true ? { builderLimits: true } : {}),
+    ...(options.omitSkills === undefined ? {} : { withheldSkills: options.omitSkills }),
   });
-  const { files, skipped } = await dropForeign(options.repoDir, generated);
+  const skip = options.skipPaths ?? new Set<string>();
+  const { files, skipped } = await dropForeign(
+    options.repoDir,
+    generated.filter((file) => !skip.has(file.path)),
+  );
   // Read every settings file before writing any, so a bad one stops sync with nothing written.
   const writable: WritableFile[] = [];
   for (const file of files) {
