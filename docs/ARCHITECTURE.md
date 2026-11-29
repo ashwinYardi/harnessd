@@ -107,9 +107,10 @@ The event bus is the next ticket (MET-264). It will add one typed stream with re
 
 ## Patterns from other agent products
 
-A study on 2026-11-28 read the source of T3 Code (MIT), OpenCode (MIT), OpenHands Agent Canvas
-(MIT) and Goose (Apache-2.0). harnessd takes these ideas only. No code, copy, screenshot or
-brand asset is copied. Each line names the product that showed the idea.
+The [MET-256 review](https://linear.app/meta-harness/issue/MET-256/the-app-has-a-dense-dark-first-control-plane-shell-and-one-command)
+and a study on 2026-11-28 read the source of T3 Code (MIT), OpenCode (MIT), OpenHands Agent
+Canvas (MIT) and Goose (Apache-2.0). harnessd takes these ideas only. No code, copy, screenshot
+or brand asset is copied. Each line names the product that showed the idea.
 
 1. A chat thread gives each event a sequence number and a schema version. The events go to one
    append-only JSONL file, not a database. (OpenHands Agent Canvas, MIT)
@@ -136,30 +137,3 @@ brand asset is copied. Each line names the product that showed the idea.
 harnessd does not copy these: a permission mode that the harness does not enforce, "Default"
 as a model id, external I/O inside a command decision, a missing row in a partial snapshot
 read as a deleted row, or a surface as large as T3 Code.
-
-### The source list
-
-The review of 2026-11-28 (MET-256) gave the list below. It is quoted here so that a reader can
-check the lines above without Linear. The review studied the source of T3 Code (MIT), OpenCode
-(MIT), OpenHands Agent Canvas (MIT) and Goose (Apache-2.0). It grouped the list by surface, not
-by product. Each line above names the product whose source showed that pattern.
-
-1. Chat events get a per-thread seq and a version, stored as append-only JSONL. No database
-   (SPEC: no DB in v1). (chat)
-2. On an SSE reconnect, replay from `Last-Event-ID`, or send `snapshot-required` and let the
-   client refetch. (shell, chat)
-3. Events are durable or ephemeral. Text deltas are ephemeral; final messages and tool calls are
-   durable. (chat)
-4. Each subscriber has a bounded queue, and a client that overflows is dropped. (shell)
-5. A tool card is a durable item `{callId, tool, args, status, result}`, and every exit path
-   settles open cards. (chat)
-6. Each Linear write is a command with an idempotency key and a receipt. The I/O runs after the
-   record is saved. The UI is optimistic and rolls back on error. (board)
-7. Adapters declare their capabilities, and the UI enables controls from those flags only, never
-   from harness names. (team view)
-8. A phase shows only from a real protocol signal, never a timer. Cancel only after "turn
-   started". (team view, chat)
-9. One reconnect owner in the UI, with jittered backoff and a keepalive watchdog. "Transport up"
-   and "data fresh" are separate states. (shell)
-10. Tests replay recorded harness transcripts through the real parser and wait on events, never
-    on sleeps. (all)

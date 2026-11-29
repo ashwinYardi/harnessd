@@ -254,22 +254,17 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const secrets = createSecretStore({ globalDir: deps.globalDir, env: deps.env });
   const options: StatusOptions = { ...deps.status, secrets };
   const github = deps.github ?? createGhCli({ cwd: deps.repoDir });
-  // Read on each request, so a key replaced in Settings is used on the next tick. `prepare`
-  // builds it eagerly after the self-update work, with the loop.
-  let linear: LinearClient | undefined;
-  const ensureLinear = (): LinearClient => {
-    linear ??=
-      deps.linear ??
-      new LinearClient({
-        apiKey: async () => {
-          const key = await secrets.value("linear.api_key");
-          if (key === undefined)
-            throw new Error("No Linear key. Save one in Settings, Connections.");
-          return key;
-        },
-      });
-    return linear;
-  };
+  // Read on each request, so a key replaced in Settings is used on the next tick. The client
+  // is built here, in setup too; the public accessor hides it until the loop starts.
+  const linear =
+    deps.linear ??
+    new LinearClient({
+      apiKey: async () => {
+        const key = await secrets.value("linear.api_key");
+        if (key === undefined) throw new Error("No Linear key. Save one in Settings, Connections.");
+        return key;
+      },
+    });
   /** The latest status checks, held for the loop's harness order (D-048). */
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
@@ -297,7 +292,6 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   async function buildLoop(ready: LoopReadiness): Promise<Built | LoopBlocker> {
     if (!ready.ready) return ready;
     const { config, teamId, team } = ready;
-    const client = ensureLinear();
     let loop: CoordinatorLoop | undefined;
     const visibility = createVisibility({
       webhookUrl: () => secrets.value("slack.webhook_url"),
@@ -311,7 +305,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     const adapters = harnessAdapters(config, deps.permissionMode);
     loop = createCoordinatorLoop({
       config,
-      linear: client,
+      linear,
       adapters,
       worktrees: createGitWorktrees({
         repoDir: deps.repoDir,
@@ -350,7 +344,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         }
       },
     });
-    return { loop, linear: client, adapters, team, teamId, config, visibility };
+    return { loop, linear, adapters, team, teamId, config, visibility };
   }
 
   /**

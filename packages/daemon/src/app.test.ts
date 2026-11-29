@@ -204,6 +204,29 @@ test("createApp passes the self-update runner and the stop signal through", asyn
   }
 });
 
+test("createApp uses the injected Linear client once the loop starts", async () => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    assert.equal(app.linear(), linear);
+  } finally {
+    app.close();
+  }
+});
+
+test("the Linear accessor is undefined before the loop starts", async () => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  try {
+    await app.prepare();
+    assert.equal(app.linear(), undefined);
+  } finally {
+    app.close();
+  }
+});
+
 test("createApp builds the loop at begin, and GET /api/loop keeps both states", async () => {
   const setup = await makeApp();
   await setup.app.prepare();
