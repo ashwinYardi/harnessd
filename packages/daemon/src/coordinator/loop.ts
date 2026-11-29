@@ -1747,6 +1747,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             ...(result.finalText ? { finalText: result.finalText } : {}),
             ...(env ? { env } : {}),
             allowedFiles: runFiles.get(entry.issueId) ?? [],
+            lastScopeNote: s.scopeNotes?.[entry.issueId] ?? [],
             github,
           });
         } catch (error) {
@@ -1764,6 +1765,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           };
           log(`${entry.issueKey}: ${shipped.created ? "opened" : "updated"} PR ${shipped.prUrl}`);
           const scope = shipped.outOfScope;
+          if (scope !== undefined && scope.unexplained.length > 0) {
+            // The PR body or a PR comment now names this set (MET-289).
+            s.scopeNotes ??= {};
+            s.scopeNotes[entry.issueId] = [...scope.unexplained];
+          }
           if (scope !== undefined) {
             const why =
               scope.unexplained.length === 0

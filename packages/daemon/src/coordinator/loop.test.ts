@@ -6533,6 +6533,39 @@ test("a part run ships with its Files list and logs an edit outside it, without 
   assert.equal(part.state, "In Review", "the flag does not fail the run");
 });
 
+test("the loop keeps the last scope note per part and passes it to the next ship (MET-289)", async () => {
+  const shipped: ShipInput[] = [];
+  const spy: ShipRun = async (input) => {
+    shipped.push(input);
+    return {
+      ok: true,
+      committed: true,
+      prUrl: "https://github.test/pr",
+      created: shipped.length === 1,
+      outOfScope: { files: ["biome.json"], unexplained: ["biome.json"] },
+    };
+  };
+  const t = setup({ extra: { ship: spy } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const part = t.linear.add({
+    title: "Cap the queue",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n\n**Files**\n- packages/daemon/src/a.ts\n\n**Size**: S`,
+  });
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish("ok", undefined, "Capped it.");
+  await t.loop.idle();
+  assert.deepEqual(shipped[0]?.lastScopeNote, []);
+  assert.deepEqual(t.memory.state.scopeNotes?.[part.id], ["biome.json"]);
+
+  // A send-back runs the part again; its ship sees the noted set.
+  part.state = "Ready";
+  await t.loop.tick();
+  t.adapter.pending.at(-1)?.finish("ok", undefined, "Fixed it.");
+  await t.loop.idle();
+  assert.deepEqual(shipped[1]?.lastScopeNote, ["biome.json"]);
+});
+
 test("QA, grill and plan runs never ship", async () => {
   const shipped: ShipInput[] = [];
   const spy: ShipRun = async (input) => {

@@ -428,3 +428,38 @@ test("a send-back to an open PR posts the scope note as a PR comment (MET-289)",
   });
   assert.deepEqual(quiet.comments, []);
 });
+
+test("a send-back posts the scope note only when the flagged files changed since the last note (MET-289)", async () => {
+  const r = await repo();
+  const pr: PullRequest = {
+    number: 7,
+    title: "MET-41: Ship it",
+    url: "https://github.test/o/r/pull/7",
+    headRefName: r.worktree.branch,
+    headRefOid: "sha7",
+    baseRefName: "main",
+    isDraft: false,
+  };
+  await writeFile(join(r.worktree.path, "biome.json"), "{}\n");
+  const ship = async (lastScopeNote: readonly string[]) => {
+    const fake = fakeGithub(pr);
+    await writeFile(join(r.worktree.path, "ship.ts"), `export const n = ${Math.random()};\n`);
+    const result = await shipPart({
+      worktree: r.worktree.path,
+      branch: r.worktree.branch,
+      issueKey: "MET-41",
+      title: "Ship it",
+      finalText: "Fix it.",
+      allowedFiles: ["ship.ts"],
+      lastScopeNote,
+      github: fake.github,
+    });
+    return { result, comments: fake.comments };
+  };
+
+  const same = await ship(["biome.json"]);
+  assert.equal(same.result.ok, true);
+  assert.deepEqual(same.comments, [], "the same set was already noted");
+  const changed = await ship(["other.json"]);
+  assert.equal(changed.comments.length, 1, "a changed set is noted again");
+});

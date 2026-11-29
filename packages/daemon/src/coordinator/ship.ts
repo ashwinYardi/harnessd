@@ -33,6 +33,8 @@ export interface ShipInput {
    * fails the run.
    */
   allowedFiles?: readonly string[];
+  /** The files the part's last scope note named; a send-back with the same set posts none. */
+  lastScopeNote?: readonly string[];
   github: GitHub;
   timeoutMs?: number;
 }
@@ -207,6 +209,13 @@ export function shipTitle(issueKey: string, title: string): string {
   return rest === "" ? issueKey : `${issueKey}: ${rest}`;
 }
 
+/** True when both lists hold the same files, in any order. */
+function sameFiles(a: readonly string[], b: readonly string[]): boolean {
+  const left = [...new Set(a)].sort();
+  const right = [...new Set(b)].sort();
+  return left.length === right.length && left.every((file, i) => file === right[i]);
+}
+
 /**
  * The staged tree's edits since the branch point that the Files list leaves out (MET-289). The index
  * holds the agent's commits and its staged work, so one diff covers both. A git error skips
@@ -305,6 +314,7 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
    */
   const commentScope = async (number: number): Promise<void> => {
     if (flag === undefined || flag.unexplained.length === 0) return;
+    if (sameFiles(flag.unexplained, input.lastScopeNote ?? [])) return;
     await input.github.commentPr(number, scopeNote(flag.unexplained)).catch(() => undefined);
   };
   try {

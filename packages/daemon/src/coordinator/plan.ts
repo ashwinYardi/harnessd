@@ -94,13 +94,12 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   qa_mode: "set qa to agent",
   unknown_runner:
     "take each Verify command from the repo's package.json scripts, and use the test runner it names",
-  brief_pointer:
-    "copy the required text into Goal, Done when and Steps; put a link only in Spec links",
+  brief_pointer: "copy the required text into Goal and Steps; put a link only in Spec links",
 };
 
-/** Verbs that send the reader somewhere else for the text. */
+/** Verbs and phrases that send the reader somewhere else for the text. Case is ignored. */
 const POINTER_VERB =
-  "(?:[Ss]ee|[Pp]er|[Rr]ead|[Ff]ollow|[Aa]ccording to|(?:[Aa]s\\s+)?(?:described|noted|stated|written|specified|explained|outlined|listed|discussed)\\s+in)";
+  "(?:see|per|read|follow|check|from|according to|(?:as\\s+)?(?:described|stated|noted|written|specified|explained|outlined|listed)\\s+in)";
 
 function escapeRegex(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -108,21 +107,32 @@ function escapeRegex(text: string): string {
 
 /**
  * Phrases that send the builder to a tracker comment or another issue for required text
- * (MET-289). A builder reads only its brief, so the text must be copied in. Only the
- * parent's own team key counts as an issue, so D-049, ISO-8601 or UTF-8 is no pointer. A code
- * comment ("doc comments in loop.ts", "update the comment above the helper") is no pointer.
+ * (MET-289). A builder reads only its brief, so the text must be copied in. Each pattern is a
+ * pointer verb, then a tracker reference:
+ * - "the comment above/below" at the end of its clause, never before a code name;
+ * - "the comment on <TEAM-n>", "<TEAM-n>'s comment" or "the owner's comment";
+ * - the issue "<TEAM-n>" itself.
+ * Only the parent's own team key counts, so D-049, ISO-8601 or UTF-8 is no pointer. A task
+ * about a comment ("add a Linear comment", "update the comment above loadState") is none.
  */
 function briefPointers(teamKey: string): RegExp[] {
   const key = `${escapeRegex(teamKey)}-\\d+\\b`;
+  // The key keeps its case; everything else ignores case.
+  const ci = (pattern: string): string =>
+    pattern.replace(/\\.|[a-z]/g, (c) => (c.length > 1 ? c : `[${c}${c.toUpperCase()}]`));
+  const verb = `\\b${ci(POINTER_VERB)}\\s+`;
+  const comment = ci("comments?");
+  const the = `(?:${ci("the")}\\s+)?`;
   return [
-    // "the comment above", "the owner's comment below", unless a code target follows.
-    /\bthe\s+(?:[\w-]+'s\s+)?comments?\s+(?:above|below)\b(?!\s+(?:the|a|an|this|that|each|every|its|their)\b)/i,
-    new RegExp(`\\b[Cc]omments?\\s+(?:on|in)\\s+(?:the\\s+)?(?:issue\\s+)?${key}`),
-    /\bLinear\s+comments?\b/i,
-    /\bcomment\s+threads?\b/i,
-    /\b(?:see|per|read|follow|according to)\s+the\s+(?:owner|coordinator|human|reviewer|grill|parent)'s\s+comments?\b/i,
-    // The verbs ignore case; the key does not.
-    new RegExp(`\\b${POINTER_VERB}\\s+(?:the\\s+)?(?:issue\\s+|ticket\\s+)?${key}`),
+    new RegExp(
+      `${verb}${ci("the")}\\s+${comment}\\s+${ci("(?:above|below)")}(?=\\s*(?:$|[.,;:!?)]|\\s${ci("for")}\\b))`,
+    ),
+    new RegExp(`${verb}${the}${comment}\\s+${ci("on")}\\s+${the}(?:${ci("issue")}\\s+)?${key}`),
+    new RegExp(`${verb}${key}'s\\s+${comment}`),
+    new RegExp(
+      `${verb}${ci("the")}\\s+${ci("(?:owner|coordinator|human|reviewer|parent)")}'s\\s+${comment}`,
+    ),
+    new RegExp(`${verb}${the}(?:${ci("issue")}\\s+|${ci("ticket")}\\s+)?${key}`),
   ];
 }
 
