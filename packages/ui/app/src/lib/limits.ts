@@ -106,3 +106,18 @@ export function applyLoopRead(store: LoopStore, read: LoopState, sentAt: number)
   }
   return { loop, live: store.live };
 }
+
+/**
+ * Apply a full loop snapshot from a `loop` event. Unlike a partial live update, it replaces
+ * every field. A snapshot that omits `selfUpdate` means the daemon has none, so a pending
+ * update does not stay on screen (MET-291, R3).
+ */
+export function applyLoopSnapshot(store: LoopStore, next: LoopState, seq: number): LoopStore {
+  const live: Stamped = { ...store.live };
+  for (const key of Object.keys(next) as (keyof LoopState)[]) {
+    Object.assign(live, { [key]: { seq, value: next[key] } });
+  }
+  // The snapshot is full even when it leaves selfUpdate out: stamp that absence too.
+  Object.assign(live, { selfUpdate: { seq, value: next.selfUpdate } });
+  return { loop: { ...next }, live };
+}

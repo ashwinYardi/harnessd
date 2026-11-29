@@ -1,9 +1,16 @@
 // The daemon's API (docs/API.md): reads on load, then live changes from /api/events.
-import type { AgentsSnapshot, BoardSnapshot, LogLine, LogSnapshot } from "@harnessd/shared";
+import type {
+  AgentsSnapshot,
+  BoardSnapshot,
+  LogLine,
+  LogSnapshot,
+  ServerEventPayloads,
+  ServerEventType,
+} from "@harnessd/shared";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { appendLines } from "./lib/log.ts";
 import type { PauseState } from "./lib/pause.ts";
-import type { HarnessLimit, LoopState } from "./lib/route.ts";
+import type { LoopState } from "./lib/route.ts";
 
 export type { PauseState };
 
@@ -60,14 +67,20 @@ export const post = <T>(path: string, body: unknown) =>
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
- * `onLoop` gets each live change to the loop state: a `loop` event, or the `limits` an
- * `agents` event carries (MET-70).
+ * `onLoop` gets each partial live change to the loop state, such as the `limits` an `agents`
+ * event carries (MET-70). `onLoopSnapshot` gets each full `loop` event, which replaces the
+ * state so an omitted selfUpdate clears (MET-291).
  */
-export function useHarnessd(onLoop?: (next: Partial<LoopState>) => void) {
-  // A ref, so a new callback does not reopen the event stream.
+export function useHarnessd(
+  onLoop?: (next: Partial<LoopState>) => void,
+  onLoopSnapshot?: (next: LoopState) => void,
+) {
+  // Refs, so new callbacks do not reopen the event stream.
   const loopRef = useRef(onLoop);
+  const snapshotRef = useRef(onLoopSnapshot);
   useEffect(() => {
     loopRef.current = onLoop;
+    snapshotRef.current = onLoopSnapshot;
   });
   const [board, setBoard] = useState<Load<BoardSnapshot>>({ status: "loading" });
   const [agents, setAgents] = useState<Load<AgentsSnapshot>>({ status: "loading" });
@@ -113,16 +126,18 @@ export function useHarnessd(onLoop?: (next: Partial<LoopState>) => void) {
     loadLogs();
     loadPause();
     const events = new EventSource("/api/events");
-    const on = <T>(name: string, apply: (data: T) => void) =>
-      events.addEventListener(name, (e) => apply(JSON.parse((e as MessageEvent<string>).data)));
-    on<PauseState>("pause", (data) => setPause({ status: "ready", data }));
-    on<AgentsSnapshot & { limits?: HarnessLimit[] }>("agents", ({ limits, ...data }) => {
+    const on = <T extends ServerEventType>(
+      name: T,
+      apply: (data: ServerEventPayloads[T]) => void,
+    ) => events.addEventListener(name, (e) => apply(JSON.parse((e as MessageEvent<string>).data)));
+    on("pause", (data) => setPause({ status: "ready", data }));
+    on("agents", ({ limits, ...data }) => {
       setAgents({ status: "ready", data });
       if (limits) loopRef.current?.({ limits });
     });
-    on<Partial<LoopState>>("loop", (data) => loopRef.current?.(data));
-    on<BoardSnapshot>("board", (data) => setBoard({ status: "ready", data }));
-    on<LogLine>("log", (line) =>
+    on("loop", (data) => snapshotRef.current?.(data));
+    on("board", (data) => setBoard({ status: "ready", data }));
+    on("log", (line) =>
       setLogs((l) => ({
         status: "ready",
         data: appendLines(l.status === "ready" ? l.data : [], [line]),

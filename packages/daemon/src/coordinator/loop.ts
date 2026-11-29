@@ -219,6 +219,12 @@ export interface CoordinatorLoopOptions {
   onAgentEvent?: (run: { issueKey: string; agent: string }, event: AdapterEvent) => void;
   /** Each harness hold that starts or ends, for the daily summary (MET-82). */
   onHold?: (event: HoldEvent) => void;
+  /**
+   * The loop's state changed: a run started, ended or reported a lastAction, a hold started
+   * or ended, a self-update changed, or start() left setup. The app publishes agents, loop
+   * and the loop's board marks from it (MET-291).
+   */
+  onChange?: () => void;
   /** Recorded as the owner of runs. Default this process. */
   pid?: number;
   /** Not set when `[daemon] self_update = false`: then the loop never updates itself. */
@@ -770,9 +776,24 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             if (seenToolIds.has(event.id)) continue;
             seenToolIds.add(event.id);
           }
-          l.lastAction = oneLine(`${event.name} ${event.summary}`);
-        } else if (event.type === "text") l.lastAction = oneLine(event.text).slice(0, 200);
-        else if (event.type === "usage") l.tokens = event.tokens.input + event.tokens.output;
+          const action = oneLine(`${event.name} ${event.summary}`);
+          if (l.lastAction !== action) {
+            l.lastAction = action;
+            options.onChange?.();
+          }
+        } else if (event.type === "text") {
+          const action = oneLine(event.text).slice(0, 200);
+          if (l.lastAction !== action) {
+            l.lastAction = action;
+            options.onChange?.();
+          }
+        } else if (event.type === "usage") {
+          const tokens = event.tokens.input + event.tokens.output;
+          if (l.tokens !== tokens) {
+            l.tokens = tokens;
+            options.onChange?.();
+          }
+        }
         options.onAgentEvent?.({ issueKey: l.key, agent: l.entry.agent }, event);
       }
     })().catch((error) => log(`${l.key}: could not read run events: ${message(error)}`));
@@ -797,6 +818,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         u.at = clock.now().toISOString();
         await save();
+        options.onChange?.();
       }
       return state;
     })();
@@ -859,6 +881,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (next === undefined) delete s.limits[harness];
       else s.limits[harness] = next;
     }
+    // A hold starts, moves or clears, so the agents and loop views change (D-034).
+    if (result.status === "limited" || prev !== undefined) options.onChange?.();
   }
 
   /** True while a limit holds the harness: nothing starts on it. */
@@ -1089,7 +1113,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       else s.limits[harness] = released.hold;
       log(limitAvailableLine(harness));
     }
-    if (changed) await save();
+    if (changed) {
+      await save();
+      options.onChange?.();
+    }
   }
 
   // --- re-queue -----------------------------------------------------------
@@ -1988,6 +2015,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // first three lines, so a tick cannot see half a finished run.
       live.delete(id);
       syncWatch();
+      options.onChange?.();
       if (drop) {
         s.inFlight = s.inFlight.filter((e) => e !== entry);
         await save();
@@ -2216,6 +2244,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     live.set(issue.id, l);
     follow(l, run);
     syncWatch();
+    options.onChange?.();
     // Paused while this run was starting: stop it like the others.
     if (pausedNow) void pauseRuns();
   }
@@ -2277,6 +2306,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     };
     live.set(issue.id, l);
     syncWatch();
+    options.onChange?.();
     l.done = (async () => {
       let result: QaRunResult;
       try {
@@ -2435,6 +2465,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     })().finally(() => {
       live.delete(issue.id);
       syncWatch();
+      options.onChange?.();
     });
     // Paused while this round was starting: stop it like the others.
     if (pausedNow) void pauseRuns();
@@ -3173,6 +3204,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       else delete l.entry.stopReason;
     }
     await save();
+    options.onChange?.();
     const keys = runs.map((l) => l.key).join(", ");
     log(
       why === "pause"
@@ -3239,6 +3271,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // Updated another way since: nothing is left to apply.
         delete s.selfUpdate;
         await save();
+        options.onChange?.();
       }
       return;
     }
@@ -3253,6 +3286,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (cause !== undefined) record.trigger = cause;
     s.selfUpdate = record;
     await save();
+    options.onChange?.();
     log(`self-update: ${shortSha(target.from)} -> ${shortSha(target.to)} waits for a safe point`);
   }
 
@@ -3280,6 +3314,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     delete u.error;
     // Saved first: the new process reads it and finishes the record.
     await save();
+    options.onChange?.();
     log(`self-update: ${span}: safe point, updating`);
     let result: SelfUpdateResult | { status: "error"; error: string };
     try {
@@ -3289,6 +3324,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     if (result.status === "applied") {
       restarting = true;
+      options.onChange?.();
       log(`self-update: ${span}: built, restarting`);
       return;
     }
@@ -3302,6 +3338,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     u.state = blocked ? "blocked" : "failed";
     u.error = detail;
     u.at = clock.now().toISOString();
+    options.onChange?.();
     pausedNow = true;
     pausedSeen = true;
     pauseInMemory = !(await safely("pause the loop", () => up.pause(reason)));
@@ -3480,6 +3517,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       return await pass();
     } finally {
       noteLinearTick();
+      options.onChange?.();
     }
   }
 
@@ -3499,6 +3537,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     },
     start() {
       if (timer !== undefined) return;
+      // The loop left setup: publish the running view before the first tick (MET-291).
+      options.onChange?.();
       timer = clock.setInterval(safeTick, intervalMs);
       safeTick();
     },
