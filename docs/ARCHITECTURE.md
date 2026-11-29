@@ -139,20 +139,27 @@ read as a deleted row, or a surface as large as T3 Code.
 
 ### The source list
 
-The review of 2026-11-28 (MET-256) listed these ten patterns. The lines above keep its order.
-The review named the products it read: T3 Code (MIT), OpenCode (MIT), OpenHands Agent Canvas
-(MIT) and Goose (Apache-2.0). It grouped the list by surface, not by product. Each line above
-names the product whose source showed that pattern. No code, copy or screenshot was taken.
+The review of 2026-11-28 (MET-256) gave the list below. It is quoted here so that a reader can
+check the lines above without Linear. The review studied the source of T3 Code (MIT), OpenCode
+(MIT), OpenHands Agent Canvas (MIT) and Goose (Apache-2.0). It grouped the list by surface, not
+by product. Each line above names the product whose source showed that pattern.
 
-1. Chat: a thread numbers each event and keeps the events in one append-only file.
-2. Shell and chat: a reconnect replays from the last event id, or asks for a new snapshot.
-3. Chat: events are durable or ephemeral. A text delta is ephemeral.
-4. Shell: each subscriber has a bounded queue, and the daemon drops a client that overflows it.
-5. Chat: a tool card is a durable item, and each exit path settles the open cards.
-6. Board: a Linear write is a command with an idempotency key and a receipt, saved before the
-   I/O runs.
-7. Team view: an adapter declares its capabilities, and the UI enables controls from those
-   flags.
-8. Team view and chat: a phase comes from a protocol signal, not a timer.
-9. Shell: one reconnect owner uses jittered backoff and a keepalive watchdog.
-10. All: a test replays a recorded transcript through the real parser.
+1. Chat events get a per-thread seq and a version, stored as append-only JSONL. No database
+   (SPEC: no DB in v1). (chat)
+2. On an SSE reconnect, replay from `Last-Event-ID`, or send `snapshot-required` and let the
+   client refetch. (shell, chat)
+3. Events are durable or ephemeral. Text deltas are ephemeral; final messages and tool calls are
+   durable. (chat)
+4. Each subscriber has a bounded queue, and a client that overflows is dropped. (shell)
+5. A tool card is a durable item `{callId, tool, args, status, result}`, and every exit path
+   settles open cards. (chat)
+6. Each Linear write is a command with an idempotency key and a receipt. The I/O runs after the
+   record is saved. The UI is optimistic and rolls back on error. (board)
+7. Adapters declare their capabilities, and the UI enables controls from those flags only, never
+   from harness names. (team view)
+8. A phase shows only from a real protocol signal, never a timer. Cancel only after "turn
+   started". (team view, chat)
+9. One reconnect owner in the UI, with jittered backoff and a keepalive watchdog. "Transport up"
+   and "data fresh" are separate states. (shell)
+10. Tests replay recorded harness transcripts through the real parser and wait on events, never
+    on sleeps. (all)
