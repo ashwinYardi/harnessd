@@ -65,6 +65,7 @@ import {
   switchWhy,
 } from "./limits.ts";
 import { advanceMerges, pendingMerge } from "./merge.ts";
+import { type MetricsRecorder, metricsRoleOf, withMetrics } from "./metrics.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
 import {
   MAX_PART_DONE_WHEN,
@@ -228,6 +229,8 @@ export interface CoordinatorLoopOptions {
    * Default `shipPart`; tests pass a fake or the real one over a temp repo.
    */
   ship?: ShipRun;
+  /** Per-ticket metrics (MET-288). Each call returns at once and never throws. */
+  metrics?: MetricsRecorder;
 }
 
 /** The run fields the worktree guard needs, from an in-flight or interrupted run. */
@@ -620,7 +623,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     linearNetworkThisTick = true;
   });
   const clock = options.clock ?? systemClock;
-  const notifier = options.notifier ?? new NullNotifier();
+  const { metrics } = options;
+  // Every notice the loop or its modules send is also a metrics event (MET-288).
+  const notifier = withMetrics(options.notifier ?? new NullNotifier(), metrics);
   const decisions = options.decisions ?? createFileDecisionSink(workspaceVaultDir(repoDir));
   const loadContext =
     options.context ?? (() => loadGrillContext(repoDir, { skillsDir: options.skillsDir }));
@@ -653,6 +658,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     turns?: number,
     usageUnknown?: boolean,
   ): void {
+    const role = metricsRoleOf(config.agents[agent]?.role);
+    if (role !== undefined) {
+      // runParents is in memory only: without it, the saved links resolve the run's key.
+      metrics?.record({
+        type: "run",
+        ...(parentId !== undefined ? { parentId } : { ref: key }),
+        role,
+        ...(usageUnknown === true ? {} : { tokens: tokenSumOf(tokens) }),
+      });
+    }
     if (usageUnknown === true) {
       // A killed Codex run sends no usage event: count nothing and say so (MET-188, D-043).
       const unknown = `${key}: ${agent} usage unknown`;
@@ -973,10 +988,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     maxTurnsFor,
     removeWithGuard,
     pauseRuns,
+    ...(metrics === undefined ? {} : { metrics }),
   });
 
   /** Remembers why this issue's next run must use the next harness (D-048). */
   function recordSwitch(s: LoopState, issueId: string, from: HarnessId, reason: string): void {
+    metrics?.record({ type: "switch", ref: runParents.get(issueId) ?? issueId, reason });
     s.harnessSwitch ??= {};
     s.harnessSwitch[issueId] = { from, reason, at: clock.now().toISOString() };
     if (reason === "is not signed in") {
@@ -1151,6 +1168,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         delete s.splits[id];
         // Done ends any harness switch for the parent (D-048).
         clearSwitch(id);
+        metrics?.record(
+          issue.state.toLowerCase() === "done"
+            ? { type: "done", parentId: id, key: record.key }
+            : { type: "canceled", parentId: id },
+        );
         changed = true;
       }
     }
@@ -1851,6 +1873,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (s.shipped !== undefined) delete s.shipped[issue.id];
     runTitles.set(issue.id, issue.title);
     runParents.set(issue.id, qa?.parent.id ?? issue.parentId ?? issue.id);
+    metrics?.record({
+      type: "link",
+      issueId: issue.id,
+      issueKey: issue.key,
+      parentId: qa?.parent.id ?? issue.parentId ?? issue.id,
+    });
     const fail = (error: unknown): Promise<void> =>
       finish(s, entry, {
         status: "error",
@@ -2157,6 +2185,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         s.reviewedHeads[r.part.id] = head;
       }
+      const judged = result.reviews.filter((r) => r.decision !== "error").length;
+      if (judged > 0) metrics?.record({ type: "qa", parentId: qa.parent.id, judged });
       const record: PendingQa = {
         parentId: qa.parent.id,
         qaKey: issue.key,
@@ -2357,6 +2387,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const switched = switchLine(issue.key, main, agent, choice.record, choice.why);
     if (switched !== undefined) log(switched);
     const adapter = tracked(harness);
+    // The first grill is the pick-up from Ready; the recorder keeps the first time (MET-288).
+    if (shouldGrill) metrics?.record({ type: "picked", parentId: issue.id, key: issue.key });
 
     // The children before this tick's grill. A marked child that was already here is an old
     // part, even when its marker matches the new plan (MET-216).

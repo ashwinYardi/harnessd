@@ -120,6 +120,7 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/status",
         "GET /api/loop",
         "POST /api/start",
+        "GET /api/metrics",
         "GET /api/harnesses",
         "GET /api/team",
         "POST /api/team",
@@ -299,5 +300,66 @@ test("a team removed after createApp is the blocker the app reports", async () =
     assert.equal(app.loop(), undefined);
   } finally {
     app.close();
+  }
+});
+
+test("GET /api/metrics serves the rows in metrics.json and the totals, in setup too", async () => {
+  const { app, repo } = await makeApp();
+  await mkdir(join(repo, ".harnessd", "state"), { recursive: true });
+  await writeFile(
+    join(repo, ".harnessd", "state", "metrics.json"),
+    JSON.stringify({
+      version: 1,
+      tickets: {
+        p1: {
+          parentId: "p1",
+          key: "MET-1",
+          pickedAt: "2026-11-20T10:00:00.000Z",
+          doneAt: "2026-11-20T10:20:00.000Z",
+          runs: { coordinator: 2, builder: 1, reviewer: 1, qa: 1 },
+          reviewRounds: 1,
+          qaRounds: 1,
+          prs: ["MET-2"],
+          needsInput: 0,
+          humanActions: 0,
+          stalls: 0,
+          stops: {},
+        },
+      },
+      links: {},
+    }),
+  );
+  await app.prepare();
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const res = await fetch(`${daemon.url}/api/metrics`);
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      tickets: Array<{ key: string; leadMinutes: number; zeroTouch: boolean }>;
+      totals: Record<string, unknown>;
+    };
+    assert.equal(body.tickets.length, 1);
+    assert.equal(body.tickets[0]?.key, "MET-1");
+    assert.equal(body.tickets[0]?.leadMinutes, 20);
+    assert.equal(body.tickets[0]?.zeroTouch, true);
+    assert.deepEqual(body.totals.leadMinutesMedian, {
+      value: 20,
+      target: 30,
+      goal: "at_most",
+      met: true,
+    });
+    assert.deepEqual(body.totals.runsPerPr, { value: 3, target: 3, goal: "at_most", met: true });
+    assert.equal(body.totals.tickets, 1);
+
+    const limited = (await (await fetch(`${daemon.url}/api/metrics?limit=1`)).json()) as {
+      tickets: unknown[];
+    };
+    assert.equal(limited.tickets.length, 1);
+    const bad = await fetch(`${daemon.url}/api/metrics?limit=0`);
+    assert.equal(bad.status, 400);
+    assert.equal(((await bad.json()) as { error: string }).error, "invalid_query");
+  } finally {
+    app.close();
+    await daemon.close();
   }
 });
