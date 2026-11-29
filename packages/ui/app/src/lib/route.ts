@@ -18,6 +18,9 @@ export type Route = { view: Exclude<View, "settings"> } | { view: "settings"; pa
 
 export const SETTINGS_PAGES: readonly SettingsPage[] = ["harnesses", "connections", "team"];
 
+/** The page a settings link opens when it names none (MET-28). */
+const DEFAULT_SETTINGS_PAGE: SettingsPage = SETTINGS_PAGES[0] ?? "harnesses";
+
 /**
  * What the outlet hands the active view (MET-301): the objects App builds once, and each
  * view reads only what it needs.
@@ -52,30 +55,55 @@ export interface RouteEntry {
   component: ComponentType<ShellContext>;
 }
 
-/** The views the hash can name: a table entry's path, or a Settings sub-page. */
+/** The path a hash names: without the "#/", a query string and trailing slashes. */
+function hashPath(hash: string): string {
+  const raw = hash.startsWith("#/") ? (hash.slice(2).split("?")[0] ?? "") : "";
+  return `/${raw}`.replace(/\/+$/, "");
+}
+
+/**
+ * The views the hash can name: a row's whole path, or the settings row's path followed by
+ * "/" and one of its pages (MET-28). The settings row is the one view with sub-pages; every
+ * path comes from the table, and a hash no row names falls back to the table's first row.
+ */
 export function parseRoute(
   hash: string,
   routes: ReadonlyArray<Pick<RouteEntry, "id" | "path">>,
 ): Route {
-  const [name, sub] = hash.startsWith("#/")
-    ? (hash.slice(2).split(/[?]/)[0]?.split("/") ?? [])
-    : [];
-  if (name === "settings") {
-    return { view: "settings", page: SETTINGS_PAGES.find((p) => p === sub) ?? "harnesses" };
+  const path = hashPath(hash);
+  const settings = routes.find((r) => r.id === "settings");
+  if (settings) {
+    let rest: string | undefined;
+    if (path === settings.path) rest = "";
+    else if (path.startsWith(`${settings.path}/`)) {
+      rest = path.slice(settings.path.length + 1).split("/")[0] ?? "";
+    }
+    if (rest !== undefined) {
+      return {
+        view: "settings",
+        page: SETTINGS_PAGES.find((p) => p === rest) ?? DEFAULT_SETTINGS_PAGE,
+      };
+    }
   }
-  const hit = routes.find((r) => r.id !== "settings" && r.path === `/${name}`);
-  // A table entry other than Settings is a top-level view by construction.
-  return hit ? { view: hit.id as Exclude<View, "settings"> } : { view: "board" };
+  const row = routes.find((r) => r.id !== "settings" && r.path === path) ?? routes[0];
+  if (row && row.id !== "settings") {
+    return { view: row.id as Exclude<View, "settings"> };
+  }
+  return { view: "board" };
 }
 
 export function hrefFor(
   route: Route | { view: View },
   routes: ReadonlyArray<Pick<RouteEntry, "id" | "path">>,
 ): string {
-  if (route.view === "settings") {
-    return `#/settings/${"page" in route ? route.page : "harnesses"}`;
+  const row = routes.find((r) => r.id === route.view);
+  if (!row) return "#/";
+  // The settings view's link names its page after the row's path.
+  if (row.id === "settings") {
+    const page = "page" in route ? route.page : DEFAULT_SETTINGS_PAGE;
+    return `#${row.path}/${page}`;
   }
-  return `#${routes.find((r) => r.id === route.view)?.path ?? `/${route.view}`}`;
+  return `#${row.path}`;
 }
 
 /**

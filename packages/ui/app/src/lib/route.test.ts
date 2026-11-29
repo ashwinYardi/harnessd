@@ -41,6 +41,32 @@ test("Settings has three pages, Harnesses by default", () => {
   assert.equal(hrefFor({ view: "settings", page: "team" }, ROUTES), "#/settings/team");
 });
 
+test("the settings row's own path drives links and parsing", () => {
+  const renamed = [
+    { id: "board", path: "/board" },
+    { id: "settings", path: "/preferences" },
+  ] as const satisfies ReadonlyArray<Pick<RouteEntry, "id" | "path">>;
+  assert.equal(hrefFor({ view: "settings", page: "team" }, renamed), "#/preferences/team");
+  assert.deepEqual(parseRoute("#/preferences/team", renamed), { view: "settings", page: "team" });
+  assert.deepEqual(parseRoute("#/preferences", renamed), { view: "settings", page: "harnesses" });
+  assert.deepEqual(parseRoute("#/preferences/nope", renamed), {
+    view: "settings",
+    page: "harnesses",
+  });
+  assert.equal(hrefFor({ view: "settings" }, renamed), "#/preferences/harnesses");
+  assert.equal(hrefFor({ view: "board" }, renamed), "#/board");
+});
+
+test("a nested row path opens that view, not the default", () => {
+  const nested = [
+    { id: "board", path: "/board" },
+    { id: "agents", path: "/tools/agents" },
+  ] as const satisfies ReadonlyArray<Pick<RouteEntry, "id" | "path">>;
+  assert.equal(hrefFor({ view: "agents" }, nested), "#/tools/agents");
+  assert.deepEqual(parseRoute("#/tools/agents", nested), { view: "agents" });
+  assert.deepEqual(parseRoute("#/nope", nested), { view: "board" });
+});
+
 test("firstRoute opens Settings → Harnesses on first launch while a required check blocks", () => {
   assert.deepEqual(firstRoute("", { state: "setup", blocking: ["harness.claude-code.cli"] }), {
     view: "settings",
