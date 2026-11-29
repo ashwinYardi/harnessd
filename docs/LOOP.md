@@ -2,6 +2,8 @@
 
 `harnessd run` polls Linear, splits Ready issues into sub-issues, runs one agent per sub-issue, has QA review every PR and merges what passes the gate (SPEC "Autonomy loop" steps 1 to 7, D-010, D-012, D-013, D-014). Code: `packages/daemon/src/coordinator/loop.ts`.
 
+Agents and the coordinator talk through typed messages: see docs/PROTOCOL.md (D-065, spec only, not yet in the loop).
+
 ## Running it
 ```sh
 harnessd run [dir] [--once] [--interval <seconds>] [--permission-mode <mode>]
