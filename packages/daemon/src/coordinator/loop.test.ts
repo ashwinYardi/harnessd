@@ -6717,7 +6717,7 @@ test("the QA run gets the shipped part's Evidence section (D-067)", async () => 
   await t.loop.idle();
 });
 
-test("a part Linear moves to In Review before its evidence fix goes back to Ready once (D-066)", async () => {
+test("a part moved before its evidence fix goes on to review; the loop never moves it back (D-069)", async () => {
   const { ship } = evidenceShip([["Has tests"]]);
   const t = setup({ extra: { ship } });
   const parent = t.linear.add({ title: "P", state: "In Progress" });
@@ -6725,26 +6725,32 @@ test("a part Linear moves to In Review before its evidence fix goes back to Read
   await t.loop.tick();
   t.adapter.pending[0]?.finish("ok", undefined, "Capped it.");
   await t.loop.idle();
+  assert.equal(part.state, "Ready");
 
-  // Linear's GitHub automation moves the part when its PR opens.
+  // Someone moves the part: a human, or Linear's GitHub automation. Neither is fought.
   part.state = "In Review";
+  const moves = t.linear.moves.length;
   await t.loop.tick();
+  assert.equal(part.state, "In Review");
+  assert.deepEqual(
+    t.linear.moves.slice(moves).filter((m) => m.key === part.key),
+    [],
+    "no move back to Ready",
+  );
+  assert.equal(t.memory.state.qaFeedback[part.id], undefined, "the fix is dropped");
   assert.ok(
-    t.logs.includes(
-      `${part.key}: Linear moved it to In Review before its evidence fix; back to Ready`,
-    ),
+    t.logs.includes(`${part.key}: moved to In Review before its evidence fix; on to review`),
     t.logs.join("\n"),
   );
-  assert.equal(t.memory.state.qaFeedback[part.id]?.reasserted, true);
-  assert.match(t.adapter.runs().at(-1)?.prompt ?? "", /## Evidence missing/, "the fix runs");
-  t.adapter.pending.at(-1)?.finish("ok", undefined, "Proved it.");
-  await t.loop.idle();
+  assert.equal(t.adapter.runs().length, 1, "no evidence fix run starts");
+  await t.loop.pause();
 });
 
-test("a second move before the evidence fix drops the fix and leaves the part for review (D-066)", async () => {
+test("a part moved to In Progress before its evidence fix goes to review, not back to Ready (D-069)", async () => {
   const t = setup();
   const parent = t.linear.add({ title: "P", state: "In Progress" });
-  const part = t.linear.add({ ...EVIDENCE_PART(parent.id), state: "In Review" });
+  const part = t.linear.add({ ...EVIDENCE_PART(parent.id), state: "In Progress" });
+  t.gh.open(part.key, 7);
   t.memory.state.shipped = {
     [part.id]: { key: part.key, branch: "b", prUrl: "https://github.test/o/r/pull/7", at: "t" },
   };
@@ -6752,18 +6758,18 @@ test("a second move before the evidence fix drops the fix and leaves the part fo
     source: "evidence",
     failing: ["2. Has tests"],
     evidence: ["2. Has tests"],
-    reasserted: true,
   };
   await t.loop.tick();
-  assert.equal(part.state, "In Review");
   assert.equal(t.memory.state.qaFeedback[part.id], undefined, "no stale evidence send-back");
+  assert.notEqual(part.state, "Ready");
   assert.ok(
-    t.logs.includes(`${part.key}: moved to In Review again before its evidence fix; on to review`),
+    t.logs.includes(`${part.key}: moved to In Progress before its evidence fix; on to review`),
     t.logs.join("\n"),
   );
+  await t.loop.pause();
 });
 
-test("an evidence send-back keeps a pending review send-back and adds the missing items (D-066)", async () => {
+test("an evidence send-back after a review fix carries only the evidence items, not the shipped findings (D-069)", async () => {
   const { ship } = evidenceShip([["Has tests"]]);
   const t = setup({ extra: { ship } });
   const parent = t.linear.add({ title: "P", state: "In Progress" });
@@ -6778,7 +6784,13 @@ test("an evidence send-back keeps a pending review send-back and adds the missin
   t.adapter.pending[0]?.finish("ok", undefined, "Fixed R1.");
   await t.loop.idle();
 
-  assert.deepEqual(t.memory.state.qaFeedback[part.id], { ...review, evidence: ["2. Has tests"] });
+  // The run just shipped the fix for R1: only the missing evidence is new work.
+  assert.deepEqual(t.memory.state.qaFeedback[part.id], {
+    source: "evidence",
+    prUrl: "https://github.test/o/r/pull/7",
+    failing: ["2. Has tests"],
+    evidence: ["2. Has tests"],
+  });
   assert.equal(part.state, "Ready");
 });
 

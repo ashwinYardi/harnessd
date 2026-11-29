@@ -497,7 +497,9 @@ async function writeVerifyApp(step: Step, args: InitArgs): Promise<boolean> {
     io.err(`harnessd init: cannot write ${dir}: ${(error as Error).message}`);
     return false;
   }
-  io.out(`verify-app: wrote ${join(dir, "SKILL.md")}; edit it for this app`);
+  io.out(
+    `verify-app: wrote ${join(dir, "SKILL.md")}; edit it for this app, then commit it so every checkout has it`,
+  );
   return true;
 }
 

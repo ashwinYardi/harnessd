@@ -170,7 +170,7 @@ test("prStatus reads one gh pr view with the gate's fields; the latest run of a 
     "view",
     "7",
     "--json",
-    "number,url,state,headRefOid,mergeable,statusCheckRollup,files,changedFiles",
+    "number,url,state,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,files,changedFiles",
   ]);
   assert.equal(status.state, "OPEN");
   assert.equal(status.headRefOid, "sha7");
@@ -189,6 +189,28 @@ test("prStatus reads one gh pr view with the gate's fields; the latest run of a 
     },
     { name: "CI / lint", state: "pending", detail: "IN_PROGRESS" },
     { name: "ci/legacy", state: "pass", detail: "SUCCESS", url: "https://ci.test/1" },
+  ]);
+  // The earlier `CI / test` run failed and the latest passed: flaky (D-069).
+  assert.deepEqual(status.flaky, ["CI / test"]);
+  assert.equal(status.mergeState, "BEHIND");
+});
+
+test("babysit calls: update the branch, rerun failed jobs, read open review threads (D-069)", async () => {
+  const { gh, calls } = await client();
+  await gh.updateBranch?.(7);
+  await gh.rerunFailed?.("42");
+  const threads = await gh.openReviewThreads?.(7);
+  const argv = (await calls()).map((c) => c.argv);
+  assert.deepEqual(argv.slice(0, 3), [
+    ["pr", "update-branch", "7"],
+    ["run", "rerun", "42", "--failed"],
+    ["pr", "view", "7", "--json", "id"],
+  ]);
+  assert.deepEqual(argv[3]?.slice(0, 2), ["api", "graphql"]);
+  assert.ok(argv[3]?.includes("id=PR_node7"));
+  // Resolved and outdated threads are left out.
+  assert.deepEqual(threads, [
+    { id: "t1", path: "src/a.ts", line: 3, body: "Handle the empty list." },
   ]);
 });
 

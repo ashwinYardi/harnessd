@@ -12,8 +12,14 @@
 //   <approved sha>`, part to Done.
 // Once every part is merged, the QA sub-issue and the parent move to Done.
 import type { Issue, LinkedIssue, MergeConfig } from "@harnessd/shared";
-import type { GitHub, PullRequestCheck, PullRequestStatus } from "../github/client.ts";
+import type {
+  GitHub,
+  PullRequestCheck,
+  PullRequestStatus,
+  ReviewThread,
+} from "../github/client.ts";
 import type { LinearClient } from "../linear/client.ts";
+import { babysitStep } from "./babysit.ts";
 import type { Notice, NoticeIssue, NoticePr, Notifier } from "./notifier.ts";
 import type { PrReview } from "./qa.ts";
 import { isCanceledState, isWorkPart } from "./split.ts";
@@ -97,10 +103,6 @@ export function ciVerdict(checks: PullRequestCheck[]): CiVerdict {
   return { state, failing, pending };
 }
 
-function describeCheck(c: PullRequestCheck): string {
-  return `CI: \`${c.name}\` ${c.detail.toLowerCase()}${c.url ? ` (${c.url})` : ""}`;
-}
-
 // --- recording an approval ----------------------------------------------------------
 
 /** The merge record of an approved QA round: each approved PR pinned to the head QA saw. */
@@ -138,7 +140,10 @@ export function pendingMerge(
 export type MergeLinear = Pick<LinearClient, "comment" | "moveTo" | "listChildren">;
 
 export interface MergeDeps {
-  github: Pick<GitHub, "prStatus" | "mergePr" | "addLabel">;
+  github: Pick<
+    GitHub,
+    "prStatus" | "mergePr" | "addLabel" | "updateBranch" | "rerunFailed" | "openReviewThreads"
+  >;
   linear: MergeLinear;
   notifier: Notifier;
   config: MergeConfig;
@@ -176,6 +181,7 @@ type GateState = Pick<
   | "sessions"
   | "reviewedHeads"
   | "reviewerHeads"
+  | "triage"
 >;
 
 /** Drops a part's saved cases, so its next QA after the gate runs a full round (D-056). */
@@ -502,17 +508,72 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         );
         continue;
       }
-      const ci = ciVerdict(status.checks);
-      const failing = ci.failing.map(describeCheck);
-      if (status.mergeable === "CONFLICTING") {
-        failing.push(
-          "The PR conflicts with its base branch: merge or rebase the base into the branch and push.",
-        );
+      // Babysit (D-069): conflicts, then open review threads, then CI. A check rerun green
+      // before is known-flaky, and a failure of only such checks gets one rerun.
+      if (status.flaky !== undefined) {
+        state.triage ??= {};
+        for (const name of status.flaky) {
+          state.triage.flakyChecks = { ...state.triage.flakyChecks, [name]: now().toISOString() };
+        }
       }
-      if (failing.length > 0) {
-        failures.push({ pr, failing });
+      let threads: ReviewThread[] = [];
+      if (status.mergeable !== "CONFLICTING" && deps.github.openReviewThreads !== undefined) {
+        try {
+          threads = await deps.github.openReviewThreads(pr.number);
+        } catch (error) {
+          log(
+            `${pr.partKey}: could not read the review threads of PR #${pr.number}: ${message(error)}`,
+          );
+        }
+      }
+      const rerun = state.triage?.ciReruns?.[pr.url];
+      const step = babysitStep({
+        status,
+        threads,
+        sentThreads: state.triage?.threads?.[pr.url] ?? [],
+        flakyChecks: state.triage?.flakyChecks ?? {},
+        ...(rerun === undefined ? {} : { rerun }),
+        canUpdateBranch: deps.github.updateBranch !== undefined,
+        canRerun: deps.github.rerunFailed !== undefined,
+      });
+      if (step.kind === "update_branch") {
+        const update = deps.github.updateBranch;
+        if (
+          update !== undefined &&
+          (await safely(`update PR #${pr.number}`, () => update(pr.number)))
+        ) {
+          log(`${pr.partKey}: PR #${pr.number} is behind its base, branch updated`);
+        }
         continue;
       }
+      if (step.kind === "rerun") {
+        const rerunFailed = deps.github.rerunFailed;
+        let ok = rerunFailed !== undefined;
+        for (const runId of step.runIds) {
+          if (rerunFailed === undefined) break;
+          ok = (await safely(`rerun run ${runId}`, () => rerunFailed(runId))) && ok;
+        }
+        if (ok) {
+          state.triage ??= {};
+          state.triage.ciReruns = {
+            ...state.triage.ciReruns,
+            [pr.url]: { head: status.headRefOid, checks: step.checks },
+          };
+          await deps.save();
+          log(`${pr.partKey}: PR #${pr.number} flaky CI (${step.checks.join(", ")}), one rerun`);
+        }
+        continue;
+      }
+      if (step.kind === "fix") {
+        if (step.threads !== undefined) {
+          state.triage ??= {};
+          const sent = state.triage.threads?.[pr.url] ?? [];
+          state.triage.threads = { ...state.triage.threads, [pr.url]: [...sent, ...step.threads] };
+        }
+        failures.push({ pr, failing: step.failing });
+        continue;
+      }
+      const ci = ciVerdict(status.checks);
       if (ci.state === "pending" || status.mergeable !== "MERGEABLE") {
         const why =
           ci.state !== "pending"

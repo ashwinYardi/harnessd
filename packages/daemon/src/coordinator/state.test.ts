@@ -1103,3 +1103,24 @@ test("the triage record and the harness streak load, and malformed entries drop 
   assert.equal(state.pendingQa?.q?.reviews[0]?.fixCases?.[0]?.id, "C1");
   assert.equal(parseLoopState(JSON.stringify(emptyLoopState())).triage, undefined);
 });
+
+test("the babysit record loads, and malformed entries drop (D-069)", () => {
+  const state = parseLoopState(
+    JSON.stringify({
+      ...emptyLoopState(),
+      triage: {
+        flakyChecks: { "CI / test": "2026-11-29T10:00:00.000Z", bad: "x" },
+        ciReruns: {
+          "https://github.test/pull/7": { head: "sha7", checks: ["CI / test"] },
+          bad: { head: "", checks: [] },
+        },
+        threads: { "https://github.test/pull/7": ["t1"], bad: [1] },
+      },
+    }),
+  );
+  assert.deepEqual(state.triage, {
+    flakyChecks: { "CI / test": "2026-11-29T10:00:00.000Z" },
+    ciReruns: { "https://github.test/pull/7": { head: "sha7", checks: ["CI / test"] } },
+    threads: { "https://github.test/pull/7": ["t1"] },
+  });
+});

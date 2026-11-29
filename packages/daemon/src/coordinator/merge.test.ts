@@ -310,3 +310,100 @@ test("a canceled part does not block Done: QA and the parent move to Done", asyn
   ]);
   assert.deepEqual(state.merges, []);
 });
+
+// --- babysit (fast loop F3, D-069) --------------------------------------------
+
+function babysit(status: Partial<PullRequestStatus>, state: LoopState) {
+  const t = deps(status, state);
+  const calls: string[] = [];
+  const logs: string[] = [];
+  t.d.log = (line) => logs.push(line);
+  t.d.github = {
+    ...t.d.github,
+    async updateBranch(number) {
+      calls.push(`update-branch ${number}`);
+    },
+    async rerunFailed(runId) {
+      calls.push(`rerun ${runId}`);
+    },
+    async openReviewThreads() {
+      return [];
+    },
+  };
+  return { ...t, calls, logs };
+}
+
+const flakyFail = {
+  name: "CI / test",
+  state: "fail" as const,
+  detail: "FAILURE",
+  url: "https://github.test/o/r/actions/runs/42/job/1",
+};
+
+test("babysit: a conflict sends the builder a fix; a branch behind its base is updated", async () => {
+  const conflicted = emptyLoopState();
+  const c = babysit({ mergeable: "CONFLICTING" }, conflicted);
+  assert.deepEqual((await advanceMerges(conflicted, c.d)).sentBack, ["MET-2"]);
+  assert.match(conflicted.qaFeedback.part?.failing[0] ?? "", /conflicts with its base branch/);
+  assert.deepEqual(c.calls, []);
+
+  const behind = emptyLoopState();
+  const b = babysit({ mergeState: "BEHIND" }, behind);
+  const report = await advanceMerges(behind, b.d);
+  assert.deepEqual(b.calls, ["update-branch 7"]);
+  assert.deepEqual(report.sentBack, []);
+  assert.deepEqual(b.merged, [], "the new head gets its review and QA first");
+  assert.equal(behind.merges.length, 1);
+  assert.ok(b.logs.includes("MET-2: PR #7 is behind its base, branch updated"), b.logs.join("\n"));
+});
+
+test("babysit: open review threads go to the builder once", async () => {
+  const state = emptyLoopState();
+  const t = babysit({}, state);
+  t.d.github.openReviewThreads = async () => [
+    { id: "t1", path: "src/a.ts", line: 3, body: "Handle the empty list." },
+  ];
+  assert.deepEqual((await advanceMerges(state, t.d)).sentBack, ["MET-2"]);
+  assert.deepEqual(state.qaFeedback.part?.failing, [
+    "Review thread on src/a.ts:3: Handle the empty list.",
+  ]);
+  assert.deepEqual(state.triage?.threads?.["https://github.test/pull/7"], ["t1"]);
+});
+
+test("babysit: a known-flaky CI failure gets one rerun, not a builder run; a second failure is code", async () => {
+  const state = emptyLoopState();
+  state.triage = { flakyChecks: { "CI / test": "2026-11-28T10:00:00.000Z" } };
+  const first = babysit({ checks: [flakyFail] }, state);
+  const report = await advanceMerges(state, first.d);
+  assert.deepEqual(first.calls, ["rerun 42"]);
+  assert.deepEqual(report.sentBack, [], "no builder run");
+  assert.deepEqual(state.qaFeedback, {});
+  assert.deepEqual(state.triage?.ciReruns?.["https://github.test/pull/7"], {
+    head: "sha7",
+    checks: ["CI / test"],
+  });
+  assert.ok(
+    first.logs.includes("MET-2: PR #7 flaky CI (CI / test), one rerun"),
+    first.logs.join("\n"),
+  );
+
+  const second = babysit({ checks: [flakyFail] }, state);
+  assert.deepEqual((await advanceMerges(state, second.d)).sentBack, ["MET-2"]);
+  assert.deepEqual(second.calls, [], "only one rerun per head");
+});
+
+test("babysit: a check that failed and then passed on a rerun becomes known-flaky", async () => {
+  const state = emptyLoopState();
+  const t = babysit({ flaky: ["CI / test"] }, state);
+  t.d.now = () => new Date("2026-11-29T10:00:00.000Z");
+  await advanceMerges(state, t.d);
+  assert.deepEqual(state.triage?.flakyChecks, { "CI / test": "2026-11-29T10:00:00.000Z" });
+  assert.deepEqual(t.merged, [7], "green CI still merges");
+});
+
+test("babysit: an unknown CI failure still goes to the builder (D-014)", async () => {
+  const state = emptyLoopState();
+  const t = babysit({ checks: [flakyFail] }, state);
+  assert.deepEqual((await advanceMerges(state, t.d)).sentBack, ["MET-2"]);
+  assert.deepEqual(t.calls, []);
+});

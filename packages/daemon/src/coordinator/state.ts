@@ -337,8 +337,20 @@ export interface TriageRerun {
   count: number;
 }
 
+/** The one CI rerun harnessd made for a PR head (D-069). */
+export interface CiRerun {
+  head: string;
+  checks: string[];
+}
+
 /** What triage keeps across ticks (D-068). Every key is optional, for old files. */
 export interface TriageState {
+  /** Check names that failed and then passed on a rerun, with when it was seen (D-069). */
+  flakyChecks?: Record<string, string>;
+  /** The CI rerun of each approved PR, by PR url (D-069). */
+  ciReruns?: Record<string, CiRerun>;
+  /** Review thread ids each PR already sent back, by PR url (D-069). */
+  threads?: Record<string, string[]>;
   flaky?: Record<string, FlakyRerun>;
   reruns?: Record<string, TriageRerun>;
   backoff?: Record<string, TriageBackoff>;
@@ -1201,6 +1213,25 @@ function triageState(value: unknown): TriageState | undefined {
     backoff[id] = { until: b.until, ms: b.ms };
   }
   if (Object.keys(backoff).length > 0) out.backoff = backoff;
+  const flakyChecks: Record<string, string> = {};
+  for (const [name, at] of Object.entries((raw.flakyChecks as Record<string, unknown>) ?? {})) {
+    if (name !== "" && isoString(at)) flakyChecks[name] = at;
+  }
+  if (Object.keys(flakyChecks).length > 0) out.flakyChecks = flakyChecks;
+  const ciReruns: Record<string, CiRerun> = {};
+  for (const [url, entry] of Object.entries((raw.ciReruns as Record<string, unknown>) ?? {})) {
+    const r = entry as Partial<CiRerun> | null;
+    if (typeof r !== "object" || r === null || typeof r.head !== "string" || r.head === "")
+      continue;
+    if (!Array.isArray(r.checks) || !r.checks.every((c) => typeof c === "string")) continue;
+    ciReruns[url] = { head: r.head, checks: [...r.checks] };
+  }
+  if (Object.keys(ciReruns).length > 0) out.ciReruns = ciReruns;
+  const threads: Record<string, string[]> = {};
+  for (const [url, ids] of Object.entries((raw.threads as Record<string, unknown>) ?? {})) {
+    if (Array.isArray(ids) && ids.every((id) => typeof id === "string")) threads[url] = [...ids];
+  }
+  if (Object.keys(threads).length > 0) out.threads = threads;
   const pause = raw.intakePause as Partial<IntakePause> | null | undefined;
   if (
     typeof pause === "object" &&

@@ -318,7 +318,9 @@ test("init writes a first verify-app skill into the harnessd folder a repo alrea
   assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
   assert.equal(f.files.get(VERIFY_APP), VERIFY_APP_SKILL);
   assert.ok(
-    f.out.includes(`verify-app: wrote ${VERIFY_APP}; edit it for this app`),
+    f.out.includes(
+      `verify-app: wrote ${VERIFY_APP}; edit it for this app, then commit it so every checkout has it`,
+    ),
     f.out.join("\n"),
   );
   for (const section of ["Launch", "Doctor", "Drive", "Evidence", "Cleanup"]) {
