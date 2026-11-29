@@ -38,6 +38,10 @@ export interface SyncOptions {
    * They are left out of `changed` and `paths`.
    */
   skipPaths?: ReadonlySet<string>;
+  /** Write the run files in `RUN_DIR` too, for a worktree run (MET-286). */
+  runFiles?: boolean;
+  /** Plan only: return the paths, write nothing. */
+  dryRun?: boolean;
   /** Limit MCP servers to the built-in memory server, for a worktree run (D-040). */
   memoryMcpOnly?: boolean;
   /** Write OpenCode compaction and the tool-output cap, for a builder worktree run (D-045). */
@@ -54,6 +58,8 @@ export interface SyncResult {
   skipped: string[];
   /** Every repo-relative path sync owns in `repoDir`, written or already up to date. */
   paths: string[];
+  /** Generated paths sync left alone because `skipPaths` has them, such as tracked files. */
+  held?: string[];
 }
 
 /** The skill folder a path belongs to, such as `.claude/skills/tdd`, or undefined. */
@@ -171,12 +177,14 @@ export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
     ...(options.memoryMcpOnly === true ? { memoryMcpOnly: true } : {}),
     ...(options.builderLimits === true ? { builderLimits: true } : {}),
     ...(options.omitSkills === undefined ? {} : { withheldSkills: options.omitSkills }),
+    ...(options.runFiles === true ? { runFiles: true } : {}),
   });
   const skip = options.skipPaths ?? new Set<string>();
-  const { files, skipped } = await dropForeign(
-    options.repoDir,
-    generated.filter((file) => !skip.has(file.path)),
-  );
+  const owned = await dropForeign(options.repoDir, generated);
+  const skipped = owned.skipped;
+  // Sync's own paths that `skipPaths` holds back, such as tracked files in a worktree.
+  const held = owned.files.filter((file) => skip.has(file.path)).map((file) => file.path);
+  const files = owned.files.filter((file) => !skip.has(file.path));
   // Read every settings file before writing any, so a bad one stops sync with nothing written.
   const writable: WritableFile[] = [];
   for (const file of files) {
@@ -184,9 +192,12 @@ export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
       writable.push(file);
       continue;
     }
-    const existing = await readOptional(join(options.repoDir, file.path));
-    writable.push({ path: file.path, content: mergeSettings(existing, file.settings, file.path) });
+    const source = file.base ?? file.path;
+    const existing = await readOptional(join(options.repoDir, source));
+    writable.push({ path: file.path, content: mergeSettings(existing, file.settings, source) });
   }
+  const paths = writable.map((f) => f.path);
+  if (options.dryRun === true) return { changed: [], skipped, paths, held };
   const changed = await writeSyncFiles(options.repoDir, writable);
-  return { changed, skipped, paths: writable.map((f) => f.path) };
+  return { changed, skipped, paths, held };
 }

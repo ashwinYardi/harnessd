@@ -296,16 +296,23 @@ test("adds --max-turns and the bash output cap to every run", async () => {
   assert.equal(result.status, "ok");
 });
 
-test("a worktree with the run settings file passes it with --settings (MET-286)", () => {
-  const dir = mkdtempSync(join(scratch, "run-settings-"));
-  assert.ok(!claudeArgs(task(), {}, dir).includes("--settings"));
-  mkdirSync(join(dir, ".claude"));
-  writeFileSync(join(dir, ".claude", "settings.harnessd-run.json"), "{}\n");
+test("a worktree's run files go in with --settings and --mcp-config (MET-286)", () => {
+  const dir = mkdtempSync(join(scratch, "run-files-"));
+  // A committed .mcp.json alone is what a run without sync reads.
+  writeFileSync(join(dir, ".mcp.json"), '{"mcpServers":{}}\n');
+  const before = claudeArgs(task(), {}, dir);
+  assert.ok(!before.includes("--settings"));
+  assert.equal(before[before.indexOf("--mcp-config") + 1], ".mcp.json");
+  mkdirSync(join(dir, ".harnessd-run"));
+  writeFileSync(join(dir, ".harnessd-run", "claude-settings.json"), "{}\n");
+  writeFileSync(join(dir, ".harnessd-run", "mcp.json"), '{"mcpServers":{}}\n');
   const argv = claudeArgs(task(), {}, dir);
   assert.equal(
     argv[argv.indexOf("--settings") + 1],
-    join(dir, ".claude", "settings.harnessd-run.json"),
+    join(dir, ".harnessd-run", "claude-settings.json"),
   );
+  assert.equal(argv[argv.indexOf("--mcp-config") + 1], ".harnessd-run/mcp.json");
+  assert.ok(argv.includes("--strict-mcp-config"));
 });
 
 test("a readOnly task gets read-only tools and no skip-permissions or auto mode (MET-219)", () => {

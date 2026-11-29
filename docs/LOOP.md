@@ -163,13 +163,18 @@ A worktree is cut from `origin/main`, or from `origin/<branch>` when that branch
 - **Sync failure.** A failed sync fails the run before the agent starts. The rule is the one for an error: a comment and one retry, then Needs input.
 - **Tracked files stay as committed (MET-286, D-064).** A worktree sync never changes, deletes or flags a file the worktree tracks. So `git status` shows only the agent's own changes, and QA checks exactly the PR's code.
   - Sync skips every generated path that the worktree tracks, such as a committed `AGENTS.md`, `.claude/settings.json` or skill file. The run reads the committed copy.
-  - Sync never sets `skip-worktree` or `assume-unchanged`. It clears a `skip-worktree` flag that an older sync set on a path it owns, and puts the committed copy back.
+  - Sync never sets `skip-worktree` or `assume-unchanged`. An older sync flagged the tracked files it generated or withheld. Sync clears a `skip-worktree` flag only on those paths: a tracked file it generates, or a file in the folder of a skill a role can withhold. It puts the committed copy back. A flag on any other path stays.
   - A role that must not see a skill or a setting gets that through an untracked file or the harness's own config flag, never by editing or deleting a tracked file (see "Role skill set").
+  - **Run files.** The run's own harness config goes to the untracked `.harnessd-run/` folder, so a committed harness file cannot change it. Each adapter reads its file there first:
+    - `claude-settings.json`: Claude Code `--settings`, with `skillOverrides`.
+    - `mcp.json`: Claude Code `--mcp-config`, with `--strict-mcp-config`. It holds only `harnessd-memory`.
+    - `codex.toml`: Codex `-c` overrides for the MCP servers and `skills.config`. Codex does not read the project's `.codex/config.toml` in an untrusted worktree.
+    - `opencode.json`: OpenCode `OPENCODE_CONFIG_CONTENT`. OpenCode applies it after the project `opencode.json`. It holds the permission table, the withheld-skill denies, the builder limits and `harnessd-memory`. Each other `mcp` entry of the project file gets `enabled: false`.
 - **Excluded files.** The generated files stay out of the agent's commits.
   - Each run gets an exclude file outside the worktree. The loop sets it as `core.excludesFile` through the `GIT_CONFIG_*` environment variables.
   - Sync writes only untracked files, so the exclude file covers all of them.
   - An issue that asks for these files adds them with `git add -f`.
-- **Isolation flags.** Claude Code runs with `--setting-sources project --strict-mcp-config --mcp-config .mcp.json` (docs/decisions/D-031-agent-run-isolation.md).
+- **Isolation flags.** Claude Code runs with `--setting-sources project --strict-mcp-config --mcp-config .mcp.json` (docs/decisions/D-031-agent-run-isolation.md). A worktree run passes `.harnessd-run/mcp.json` and `--settings .harnessd-run/claude-settings.json` instead (MET-286).
 - **What the owner's config no longer gives.** The run does not load the user-level Claude Code config:
   - the user permissions allowlist, user `env` and `apiKeyHelper`;
   - user plugins, the user CLAUDE.md, skills and hooks;
@@ -187,9 +192,10 @@ A worktree is cut from `origin/main`, or from `origin/<branch>` when that branch
 - **Memory.** The prompt has a Memory section. It names `search_notes`, `read_note` and `write_note`, and the two vaults: `<repo>/.harnessd/vault/` and `$HARNESSD_HOME/vault/` (docs/MEMORY.md). The worktree's `.mcp.json` runs `harnessd mcp memory --workspace <main repo>`, so notes outlive the worktree.
 - **Hand-vendored skills.** A skill folder that sync did not generate stays as it is (D-020). Sync prints `kept <folder>` and does not write into it. A worktree run still withholds the skill its role leaves out, even when the repo commits that folder. It turns the skill off in the harness config and keeps the folder (see the role skill set below).
 - **Role skill set (D-040, D-043, D-044, MET-222).** A worktree run gets the pack for its role. `frontend` keeps `impeccable` and `domain-modeling`, and drops `grilling`, `research`, `prototype`, `grill-with-docs` and `code-review`. `coordinator` keeps the grill, reading and domain-modeling skills, and drops `impeccable` and `code-review`. `backend` and `qa` drop those five and `impeccable`, because their work needs none of those bodies. `reviewer` keeps `code-review`, `codebase-design`, `tdd`, `diagnosing-bugs` and `domain-modeling`, and drops `impeccable`, `grilling`, `research`, `prototype` and `grill-with-docs`. The map is built in, not config: `enabled = false` still turns a skill off for everyone. A worktree cut from `main` already holds the skill folders the repo commits. Those folders stay (MET-286, D-064). Sync tells each harness not to load a withheld skill:
-  - Claude Code: sync writes the untracked `.claude/settings.harnessd-run.json` with `skillOverrides` set to `"off"` for each withheld skill. The adapter passes it with `--settings`.
-  - Codex: sync adds one `[[skills.config]]` entry with `enabled = false` per withheld skill to `.codex/config.toml`. The adapter passes them as `-c skills.config=[...]`.
-  - OpenCode: sync sets `permission.skill` in `opencode.json` to `"deny"` for each withheld skill. OpenCode hides a denied skill.
+  - Claude Code: `.harnessd-run/claude-settings.json` sets `skillOverrides` to `"off"` for each withheld skill. The adapter passes it with `--settings`.
+  - Codex: `.harnessd-run/codex.toml` has one `[[skills.config]]` entry with `enabled = false` per withheld skill. The adapter passes them as `-c skills.config=[...]`.
+  - OpenCode: `.harnessd-run/opencode.json` sets `permission.skill` to `"deny"` for each withheld skill. The denies come last and win over the agent's `opencode_permission`. OpenCode hides a denied skill.
+  - Hooks: Claude Code adds the hooks of every settings source, and it can only turn off all of them. So a committed hook of a withheld skill still starts. The run env sets the skill's own off switch: `IMPECCABLE_HOOK_DISABLED=1` when the role withholds impeccable. Every other hook stays.
   - A withheld skill folder that no file tracks came from an earlier run in the same worktree, so sync removes it.
 
   The D-028 hook stays for frontend runs.

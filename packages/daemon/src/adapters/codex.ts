@@ -13,6 +13,7 @@ import {
   type ToolCallStatus,
 } from "@harnessd/shared";
 import { parse as parseToml } from "smol-toml";
+import { RUN_FILES } from "../sync/generate.ts";
 import {
   count,
   isRecord,
@@ -102,12 +103,15 @@ export function createCodexAdapter(options: CodexOptions = {}): HarnessAdapter {
 }
 
 /**
- * One `-c mcp_servers.<name>={...}` per server in the worktree's `.codex/config.toml`, and one
+ * One `-c mcp_servers.<name>={...}` per server in the run's Codex file (`RUN_FILES.codex`, else
+ * the worktree's `.codex/config.toml`), and one
  * `-c skills.config=[...]` for its `[[skills.config]]` entries, which turn off withheld skills
  * (MET-286).
  */
 function mcpOverrides(cwd: string): string[] {
-  const file = join(cwd, ".codex", "config.toml");
+  // MET-286: a worktree run's own file wins over a `.codex/config.toml` the repo may commit.
+  const run = join(cwd, RUN_FILES.codex);
+  const file = existsSync(run) ? run : join(cwd, ".codex", "config.toml");
   if (!existsSync(file)) return [];
   let config: Record<string, unknown>;
   try {

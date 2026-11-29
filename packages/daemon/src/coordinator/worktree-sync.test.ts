@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { CLAUDE_RUN_SETTINGS, excludeLine, syncWorktree, withheldSkills } from "./worktree-sync.ts";
+import { RUN_FILES } from "../sync/generate.ts";
+import { excludeLine, syncWorktree, withheldSkills } from "./worktree-sync.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -116,6 +117,8 @@ test("the env sets core.excludesFile after any git config the daemon already has
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_1: "core.excludesFile",
     GIT_CONFIG_VALUE_1: excludesFile,
+    // No role withholds every optional skill, impeccable included (MET-286).
+    IMPECCABLE_HOOK_DISABLED: "1",
   });
 });
 
@@ -211,9 +214,13 @@ test("a worktree run gets its role's skill set and only the memory MCP server", 
   assert.equal(await exists(skill("impeccable")), true, "the UI run gets the full pack");
 });
 
+/** The hook a repo commits: it runs a script in a tracked skill folder, as impeccable's does. */
+const HOOK = ".claude/skills/impeccable/scripts/impeccable hook";
+
 /**
- * MET-286: a repo that commits its skill pack, its Claude Code settings and its AGENTS.md,
- * each different from what sync would write, and a worktree of it.
+ * MET-286: a repo that commits its skill pack, a hook that runs a tracked skill script, its
+ * Claude Code settings, its AGENTS.md and each harness's MCP file, each different from what
+ * sync would write, and a worktree of it.
  */
 async function committedPack() {
   const root = await mkdtemp(join(tmpdir(), "harnessd-wtsync-committed-"));
@@ -225,7 +232,8 @@ async function committedPack() {
   await writeFile(join(repo, "AGENTS.md"), "Committed rules.\n");
   await mkdir(join(repo, ".claude"), { recursive: true });
   // Not the format sync writes, and no enabledMcpjsonServers: a rewrite would show.
-  await writeFile(join(repo, ".claude", "settings.json"), '{"permissions": {"allow": []}}\n');
+  const hook = { hooks: { Stop: [{ hooks: [{ type: "command", command: HOOK }] }] } };
+  await writeFile(join(repo, ".claude", "settings.json"), `${JSON.stringify(hook)}\n`);
   const skill = "---\nname: x\n---\nBody.\n";
   for (const root of [".claude/skills", ".agents/skills"]) {
     for (const name of ["code-review", "impeccable", "grilling", "tdd"]) {
@@ -233,6 +241,17 @@ async function committedPack() {
       await writeFile(join(repo, root, name, "SKILL.md"), skill);
     }
   }
+  await mkdir(join(repo, ".claude", "skills", "impeccable", "scripts"));
+  await writeFile(join(repo, ".claude", "skills", "impeccable", "scripts", "impeccable"), "");
+  // Each harness's MCP file, committed with a server a worktree run must not get.
+  const docs = { type: "local", command: ["docs"], enabled: true };
+  await writeFile(
+    join(repo, "opencode.json"),
+    `${JSON.stringify({ permission: { skill: "allow" }, mcp: { docs } })}\n`,
+  );
+  await writeFile(join(repo, ".mcp.json"), '{"mcpServers": {"docs": {"command": "docs"}}}\n');
+  await mkdir(join(repo, ".codex"));
+  await writeFile(join(repo, ".codex", "config.toml"), '[mcp_servers.docs]\ncommand = "docs"\n');
   await writeFile(join(repo, ".gitignore"), ".harnessd/\n");
   // Ignore the run's own excludes env: it can hide `.agents/` from `git add`.
   const cleanEnv = { ...process.env, GIT_CONFIG_COUNT: "0" };
@@ -253,6 +272,8 @@ function flagged(worktree: string, env: Record<string, string>): string[] {
     .filter((line) => line !== "" && !line.startsWith("H "));
 }
 
+const readJson = async (path: string) => JSON.parse(await readFile(path, "utf8"));
+
 for (const role of ["backend", "frontend", "reviewer", "qa", "coordinator"] as const) {
   test(`a ${role} sync never changes, deletes or flags a tracked file (MET-286)`, async () => {
     const f = await committedPack();
@@ -271,31 +292,59 @@ for (const role of ["backend", "frontend", "reviewer", "qa", "coordinator"] as c
     assert.deepEqual(flagged(worktree, f.cleanEnv), []);
     assert.deepEqual(removed, []);
     assert.equal(await readFile(join(worktree, "AGENTS.md"), "utf8"), "Committed rules.\n");
+    const withheld = withheldSkills(role);
     // The withheld skills stay on disk; the harnesses are told not to load them.
-    const withheld = withheldSkills(role).filter((name) =>
-      ["code-review", "impeccable", "grilling", "research"].includes(name),
-    );
-    const claude = JSON.parse(await readFile(join(worktree, CLAUDE_RUN_SETTINGS), "utf8"));
-    assert.deepEqual(
-      claude.skillOverrides,
-      Object.fromEntries(withheldSkills(role).map((name) => [name, "off"])),
-    );
-    const codex = await readFile(join(worktree, ".codex", "config.toml"), "utf8");
-    const opencode = JSON.parse(await readFile(join(worktree, "opencode.json"), "utf8"));
+    const claude = await readJson(join(worktree, RUN_FILES.claudeSettings));
+    assert.deepEqual(claude.skillOverrides, Object.fromEntries(withheld.map((n) => [n, "off"])));
+    const codex = await readFile(join(worktree, RUN_FILES.codex), "utf8");
+    const opencode = await readJson(join(worktree, RUN_FILES.opencode));
     for (const name of withheld) {
       assert.match(codex, new RegExp(`name = "${name}"\nenabled = false`), name);
       assert.equal(opencode.permission.skill[name], "deny", name);
     }
     assert.equal(opencode.permission.skill["*"], "allow");
+    // The run files give only the memory server, though the repo commits a docs server.
+    const mcp = await readJson(join(worktree, RUN_FILES.mcp));
+    assert.deepEqual(Object.keys(mcp.mcpServers), ["harnessd-memory"]);
+    assert.doesNotMatch(codex, /mcp_servers\.docs/);
+    assert.match(codex, /mcp_servers\.harnessd-memory/);
+    assert.equal(opencode.mcp.docs.enabled, false);
+    assert.equal(opencode.mcp["harnessd-memory"].enabled, true);
+    // D-045: only a builder run gets compaction.
+    const builder = role === "backend" || role === "frontend";
+    assert.equal(opencode.compaction !== undefined, builder);
+    // The committed impeccable hook runs only where the role keeps impeccable.
+    assert.equal(env.IMPECCABLE_HOOK_DISABLED, withheld.includes("impeccable") ? "1" : undefined);
     // The untracked generated skill a role keeps is written; a withheld one is not.
     const research = join(worktree, ".claude", "skills", "research", "SKILL.md");
     const hasResearch = await readFile(research, "utf8").then(
       () => true,
       () => false,
     );
-    assert.equal(hasResearch, !withheldSkills(role).includes("research"));
+    assert.equal(hasResearch, !withheld.includes("research"));
   });
 }
+
+test("the withheld-skill denies win over an agent's opencode_permission.skill (MET-286)", async () => {
+  const f = await committedPack();
+  const worktree = join(f.root, "wt-perm");
+  git(f.repo, ["worktree", "add", "-q", "-b", "met-perm", worktree], f.cleanEnv);
+  for (const skill of ["allow", { "*": "allow", "code-review": "allow" }] as const) {
+    await syncWorktree({
+      repoDir: f.repo,
+      globalDir: f.globalDir,
+      worktree,
+      runId: "qa-run",
+      agent: { role: "qa", opencode_permission: { skill } },
+    });
+    const opencode = await readJson(join(worktree, RUN_FILES.opencode));
+    assert.equal(opencode.permission.skill["code-review"], "deny");
+    assert.equal(opencode.permission.skill["*"], "allow");
+    // The deny comes after the catch-all, so OpenCode's last matching rule is the deny.
+    const keys = Object.keys(opencode.permission.skill);
+    assert.ok(keys.indexOf("code-review") > keys.indexOf("*"));
+  }
+});
 
 test("a sync clears the flags and restores the files an older sync hid (MET-286)", async () => {
   const f = await committedPack();
@@ -306,6 +355,12 @@ test("a sync clears the flags and restores the files an older sync hid (MET-286)
   git(worktree, ["update-index", "--skip-worktree", "--", ...hidden], f.cleanEnv);
   await writeFile(join(worktree, ".claude", "settings.json"), "{}\n");
   await rm(join(worktree, ".claude", "skills", "code-review"), { recursive: true });
+  // A flag the owner set on a path the old sync never generated or withheld stays.
+  git(
+    worktree,
+    ["update-index", "--skip-worktree", "--", ".claude/skills/tdd/SKILL.md"],
+    f.cleanEnv,
+  );
   await syncWorktree({
     repoDir: f.repo,
     globalDir: f.globalDir,
@@ -313,7 +368,7 @@ test("a sync clears the flags and restores the files an older sync hid (MET-286)
     runId: "qa-run",
     agent: { role: "qa" },
   });
-  assert.deepEqual(flagged(worktree, f.cleanEnv), []);
+  assert.deepEqual(flagged(worktree, f.cleanEnv), ["S .claude/skills/tdd/SKILL.md"]);
   assert.equal(git(worktree, ["status", "--porcelain", "--untracked-files=no"], f.cleanEnv), "");
   assert.match(
     await readFile(join(worktree, ".claude", "skills", "code-review", "SKILL.md"), "utf8"),

@@ -19,14 +19,29 @@ export type SyncFile =
   | { path: string; content: string }
   | { path: string; symlinkTarget: string }
   | { path: string; copyFrom: string }
-  /** A JSON settings file the user may also edit: sync merges `settings` into it. */
-  | { path: string; settings: NativeSettings };
+  /**
+   * A JSON settings file the user may also edit: sync merges `settings` into it. With
+   * `base`, sync merges into that file's text instead and writes the result to `path`.
+   */
+  | { path: string; settings: NativeSettings; base?: string };
 
 /**
- * MET-286: the untracked settings file a worktree run passes to Claude Code with `--settings`.
- * It turns the run's withheld skills off, so sync never edits the tracked `.claude/settings.json`.
+ * MET-286: the untracked folder that holds a worktree run's own harness config. Each adapter
+ * reads its file from here when it exists, so sync never edits a tracked harness file.
  */
-export const CLAUDE_RUN_SETTINGS = ".claude/settings.harnessd-run.json";
+export const RUN_DIR = ".harnessd-run";
+
+/** The run files in `RUN_DIR`, one per harness need (MET-286). */
+export const RUN_FILES = {
+  /** Claude Code `--settings`: `skillOverrides` for the withheld skills. */
+  claudeSettings: `${RUN_DIR}/claude-settings.json`,
+  /** Claude Code `--mcp-config` with `--strict-mcp-config`: the run's MCP servers. */
+  mcp: `${RUN_DIR}/mcp.json`,
+  /** Codex: read by the adapter and passed as `-c` overrides. */
+  codex: `${RUN_DIR}/codex.toml`,
+  /** OpenCode: passed as `OPENCODE_CONFIG_CONTENT`, which OpenCode applies after the project file. */
+  opencode: `${RUN_DIR}/opencode.json`,
+} as const;
 
 /** Where Claude Code reads project subagents. */
 export const CLAUDE_AGENTS_DIR = ".claude/agents";
@@ -78,10 +93,12 @@ export interface GenerateOptions {
   builderLimits?: boolean;
   /**
    * Skills a worktree run must not load (D-040, MET-286). Each harness is told to skip them:
-   * Claude Code through `CLAUDE_RUN_SETTINGS`, Codex through `[[skills.config]]` and OpenCode
+   * Claude Code through `skillOverrides`, Codex through `[[skills.config]]` and OpenCode
    * through `permission.skill`. Their folders stay, so a committed skill is never deleted.
    */
   withheldSkills?: readonly string[];
+  /** Also write the run files in `RUN_DIR`, for a worktree run (MET-286). */
+  runFiles?: boolean;
 }
 
 function memoryServer(options: GenerateOptions): McpServerConfig {
@@ -215,18 +232,12 @@ export function opencodeSettings(
       enabled: true,
     };
   }
-  const withheld = options.withheldSkills ?? [];
-  const base: OpenCodePermission =
-    withheld.length === 0
-      ? OPENCODE_PERMISSION
-      : {
-          ...OPENCODE_PERMISSION,
-          // OpenCode hides a denied skill from the agent (MET-286).
-          skill: { "*": "allow", ...Object.fromEntries(withheld.map((n) => [n, "deny"])) },
-        };
   const keys: Record<string, unknown> = {
     $schema: "https://opencode.ai/config.json",
-    permission: deepMerge(base, options.opencodePermission),
+    permission: withholdOpenCodeSkills(
+      deepMerge(OPENCODE_PERMISSION, options.opencodePermission),
+      options.withheldSkills ?? [],
+    ),
     websearch: { provider: "random" },
   };
   if (options.builderLimits === true) {
@@ -234,7 +245,32 @@ export function opencodeSettings(
     keys.compaction = OPENCODE_COMPACTION;
     keys.tool_output = OPENCODE_TOOL_OUTPUT;
   }
-  return { keys, hooks: {}, entries: { mcp } };
+  return {
+    keys,
+    hooks: {},
+    entries: { mcp },
+    // A worktree run gets only the memory server, even when the repo commits other entries.
+    ...(options.memoryMcpOnly === true ? { disableOtherEntries: true } : {}),
+  };
+}
+
+/**
+ * Sets `permission.skill` to deny each withheld skill. The denies come last and always win,
+ * even over an agent's `opencode_permission.skill` (MET-286). OpenCode hides a denied skill.
+ */
+export function withholdOpenCodeSkills(
+  permission: OpenCodePermission,
+  withheld: readonly string[],
+): OpenCodePermission {
+  if (withheld.length === 0) return permission;
+  const current = permission.skill;
+  const rules: Record<string, Extract<OpenCodePermission[string], string>> = typeof current ===
+  "string"
+    ? { "*": current }
+    : { "*": "allow", ...current };
+  for (const name of withheld) delete rules[name];
+  for (const name of withheld) rules[name] = "deny";
+  return { ...permission, skill: rules };
 }
 
 /**
@@ -329,9 +365,16 @@ export function generateSyncFiles(config: MergedConfig, options: GenerateOptions
   files.push({ path: ".mcp.json", content: mcpJson(config, options) });
   files.push({ path: ".codex/config.toml", content: codexConfig(config, options) });
   files.push({ path: "opencode.json", settings: opencodeSettings(config, options) });
-  if (options.withheldSkills !== undefined) {
-    const off = Object.fromEntries(options.withheldSkills.map((name) => [name, "off"]));
-    files.push({ path: CLAUDE_RUN_SETTINGS, content: jsonFile({ skillOverrides: off }) });
+  if (options.runFiles === true) {
+    const off = Object.fromEntries((options.withheldSkills ?? []).map((name) => [name, "off"]));
+    files.push({ path: RUN_FILES.claudeSettings, content: jsonFile({ skillOverrides: off }) });
+    files.push({ path: RUN_FILES.mcp, content: mcpJson(config, options) });
+    files.push({ path: RUN_FILES.codex, content: codexConfig(config, options) });
+    files.push({
+      path: RUN_FILES.opencode,
+      settings: opencodeSettings(config, options),
+      base: "opencode.json",
+    });
   }
   const codexHooks = skillHooks(config, "codex");
   if (Object.keys(codexHooks).length > 0) {
