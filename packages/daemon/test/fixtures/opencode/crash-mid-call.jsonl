@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":1795246090100,"sessionID":"ses_fake3","part":{"id":"prt_crash1","sessionID":"ses_fake3","messageID":"msg_crash1","type":"step-start","snapshot":"0000000000000000000000000000000000000000"}}
+{"type":"tool_use","timestamp":1795246090200,"sessionID":"ses_fake3","part":{"partID":"prt_crash2","sessionID":"ses_fake3","messageID":"msg_crash1","type":"tool","id":"call_crash","tool":"bash","state":{"status":"running","input":{"command":"pnpm test","description":"Run the tests"},"title":"bash","time":{"start":1795246090100,"end":1795246090100}}}}
