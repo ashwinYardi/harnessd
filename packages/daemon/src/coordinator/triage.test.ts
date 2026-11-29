@@ -411,7 +411,7 @@ test("an unusable triage reply or a failed run falls back to code for every case
 test("runHeadChecks reruns each case command on a fresh checkout of the PR head, with a minimal env", async () => {
   const ran: Array<{ command: string; cwd: string; timeoutMs: number; env?: NodeJS.ProcessEnv }> =
     [];
-  const checkouts: Array<{ issueKey: string; branch: string; sha: string }> = [];
+  const checkouts: Array<{ issueKey: string; suffix?: string; branch: string; sha: string }> = [];
   const removed: string[] = [];
   const rerun = await runHeadChecks(
     {
@@ -423,7 +423,12 @@ test("runHeadChecks reruns each case command on a fresh checkout of the PR head,
     {
       worktrees: {
         async checkout(input) {
-          checkouts.push({ issueKey: input.issueKey, branch: input.branch, sha: input.sha });
+          checkouts.push({
+            issueKey: input.issueKey,
+            ...(input.suffix === undefined ? {} : { suffix: input.suffix }),
+            branch: input.branch,
+            sha: input.sha,
+          });
           return { path: "/wt/head", branch: input.branch, resumed: false };
         },
         async remove(path) {
@@ -444,7 +449,7 @@ test("runHeadChecks reruns each case command on a fresh checkout of the PR head,
     },
   );
   assert.deepEqual(checkouts, [
-    { issueKey: "MET-287-triage", branch: "met-287", sha: "abc1234567" },
+    { issueKey: "MET-287", suffix: "triage", branch: "met-287", sha: "abc1234567" },
   ]);
   assert.deepEqual(
     ran.map((r) => r.command),

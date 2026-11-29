@@ -138,6 +138,7 @@ export interface HeadCheckDeps {
     checkout(input: {
       issueKey: string;
       title: string;
+      suffix?: string;
       branch: string;
       sha: string;
     }): Promise<Worktree>;
@@ -184,8 +185,9 @@ export async function runHeadChecks(
   try {
     path = (
       await deps.worktrees.checkout({
-        issueKey: `${input.partKey}-triage`,
+        issueKey: input.partKey,
         title: "triage rerun",
+        suffix: "triage",
         branch: input.branch,
         sha: input.head,
       })

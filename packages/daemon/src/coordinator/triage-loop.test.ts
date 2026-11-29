@@ -82,7 +82,7 @@ test("a changes_requested QA verdict goes to one read-only coordinator triage ru
     prompt,
     /## Fresh rerun at sha7\n\n- T1: `pnpm test` passed \(exit 0\)\n- C1: no command to run/,
   );
-  assert.ok(t.wt.checkouts.some((c) => c.issueKey.endsWith("-triage") && c.sha === "sha7"));
+  assert.ok(t.wt.checkouts.some((c) => c.suffix === "triage" && c.sha === "sha7"));
   assert.ok(!t.wt.checkouts.some((c) => c.sha === "origin/main"), "no base-branch checkout");
 });
 

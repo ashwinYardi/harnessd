@@ -462,6 +462,40 @@ describe("worktrees", () => {
     assert.equal(existsSync(wt.path), false);
   });
 
+  test("checkout with a path suffix gets its own worktree, apart from the builder's", async () => {
+    const issueKey = nextKey();
+    const builder = await createWorktree({ repoDir, issueKey, title: "triage rerun", root });
+    const sha = git(repoDir, "rev-parse", "HEAD");
+    const wt = await checkoutWorktree({
+      repoDir,
+      issueKey,
+      title: "triage rerun",
+      suffix: "triage",
+      branch: "main",
+      sha,
+      root,
+    });
+    assert.notEqual(wt.path, builder.path);
+    assert.equal(wt.path, `${builder.path}-triage`);
+    assert.ok(existsSync(builder.path), "the builder worktree is untouched");
+    assert.equal(git(builder.path, "rev-parse", "--abbrev-ref", "HEAD"), builder.branch);
+    await removeWorktree({ repoDir, path: wt.path, root });
+    assert.equal(existsSync(wt.path), false);
+    assert.ok(existsSync(builder.path));
+    assert.ok(branches().includes(builder.branch), "the builder branch stays");
+    await assert.rejects(
+      checkoutWorktree({
+        repoDir,
+        issueKey: `${issueKey}-triage`,
+        title: "x",
+        branch: "main",
+        sha,
+        root,
+      }),
+      /invalid issue key/,
+    );
+  });
+
   test("create fails cleanly on an unknown base and leaves no entry", async () => {
     const issueKey = nextKey();
     await assert.rejects(

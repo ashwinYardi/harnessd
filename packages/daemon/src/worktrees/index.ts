@@ -388,6 +388,11 @@ export interface CheckoutWorktreeOptions {
   /** The task that reads the checkout, e.g. the QA sub-issue. Names the folder. */
   issueKey: string;
   title: string;
+  /**
+   * Added to the folder name (`<branchName>-<suffix>`), so a second reader of the same task,
+   * such as triage, gets its own worktree apart from the builder's. The key stays strict.
+   */
+  suffix?: string;
   /** Remote branch to fetch, e.g. a PR's head branch. */
   branch: string;
   /** Commit to check out (the PR head). It must be the branch's head or reachable locally. */
@@ -409,7 +414,9 @@ export interface CheckoutWorktreeOptions {
 export async function checkoutWorktree(options: CheckoutWorktreeOptions): Promise<Worktree> {
   const root = resolve(options.root ?? defaultWorktreesRoot());
   const { repoDir, name } = await resolveWorktreeRepo(options.repoDir);
-  const path = join(root, name, branchName(options.issueKey, options.title));
+  const suffix = options.suffix === undefined ? "" : slugify(options.suffix);
+  const folder = branchName(options.issueKey, options.title) + (suffix === "" ? "" : `-${suffix}`);
+  const path = join(root, name, folder);
   const remote = options.remote ?? "origin";
 
   let fetchError: unknown;
@@ -696,6 +703,7 @@ export interface TaskWorktrees {
   checkout(input: {
     issueKey: string;
     title: string;
+    suffix?: string;
     branch: string;
     sha: string;
   }): Promise<Worktree>;
