@@ -26,6 +26,7 @@ import type { Notifier } from "./notifier.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { cutDiff, MAX_PROMPT_DIFF, parseStrictJson, partItems } from "./qa.ts";
 import type { ReviewDecision, ReviewFixHint } from "./review-decision.ts";
+import { briefFiles, outOfScope } from "./scope.ts";
 import { extractSection } from "./split.ts";
 import type { LoopState, QaFeedback } from "./state.ts";
 
@@ -494,6 +495,25 @@ const RUBRIC = [
   ].join("\n"),
 ].join("\n\n");
 
+/**
+ * The scope check for the reviewer (MET-289): files the diff edits outside the part's Files
+ * list. The flag never fails the run; the reviewer judges each edit.
+ */
+function scopeSection(part: LinkedIssue, diff: string | undefined): string[] {
+  if (diff === undefined) return [];
+  const files = outOfScope([...diffFiles(diff)], briefFiles(part.description));
+  if (files.length === 0) return [];
+  return [
+    [
+      "## Files outside the part's Files list (MET-289)",
+      ...files.map((file) => `- \`${file}\``),
+      "",
+      "The builder's report in the PR body may give a reason on a `Scope:` line. " +
+        "Judge whether each edit belongs to this part. An edit that hides a problem, such as a loosened lint or test setup, is a blocking finding.",
+    ].join("\n"),
+  ];
+}
+
 /** The reviewer's prompt for one PR. */
 export function buildReviewPrompt(input: ReviewPromptInput): string {
   const { agent, part, parent, pr, diff, delta, earlierFindings, memory } = input;
@@ -509,6 +529,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     `## Parent issue ${parent.key}: ${parent.title}\n${parent.url}\n\n` +
       `${parent.description.trim() || "(none)"}`,
     `## Part brief\n${reviewBrief(part)}`,
+    ...scopeSection(part, delta ?? diff),
     ...(earlierBlocking.length > 0
       ? [
           `## Earlier blocking findings (${earlierBlocking.length})\n` +

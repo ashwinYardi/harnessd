@@ -1058,3 +1058,47 @@ test("the plan retry carries the repo's runner hint (MET-270)", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("checkPlan rejects a brief that points to a comment or another issue instead of copying it (MET-289)", () => {
+  const pointers = [
+    "see the comment above",
+    "Apply the fix per the comment on MET-123.",
+    "Build the table as described in MET-123.",
+    "Follow the owner's comment for the field names.",
+    "See MET-123 for the list.",
+  ];
+  for (const pointer of pointers) {
+    for (const field of ["goal", "steps"] as const) {
+      const value = field === "goal" ? pointer : [pointer];
+      const parsed = parsePlanReply(reply([brief({ [field]: value })]));
+      assert.equal(parsed.ok, true, pointer);
+      if (!parsed.ok) continue;
+      const errors = checkPlan(parsed.parts, issue()).filter((e) => e.rule === "brief_pointer");
+      assert.equal(errors.length, 1, `${field}: ${pointer}`);
+      assert.match(errors[0]?.text ?? "", new RegExp(`parts\\[0\\]\\.${field}`));
+      assert.match(errors[0]?.text ?? "", /copy the text into the brief/);
+    }
+  }
+  // A Done-when item the part covers is checked too.
+  const parsed = parsePlanReply(reply([brief()]));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    const parent = issue({ doneWhen: [{ text: "As described in MET-12", checked: false }] });
+    const errors = checkPlan(parsed.parts, parent).filter((e) => e.rule === "brief_pointer");
+    assert.equal(errors.length, 1, text(errors));
+    assert.match(errors[0]?.text ?? "", /parts\[0\]\.doneWhen\[0\]/);
+  }
+  assert.match(PLAN_RULE_FIXES.brief_pointer, /copy the required text/);
+});
+
+test("checkPlan keeps a brief that names an issue or a comment without pointing to it (MET-289)", () => {
+  for (const goal of [
+    "Add a comment above the helper that explains the cap.",
+    "Port the MET-123 parser to the daemon.",
+    "Strip the marker from the comment body.",
+  ]) {
+    const parsed = parsePlanReply(reply([brief({ goal })]));
+    assert.equal(parsed.ok, true, goal);
+    if (parsed.ok) assert.deepEqual(checkPlan(parsed.parts, issue()), [], goal);
+  }
+});

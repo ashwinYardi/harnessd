@@ -51,6 +51,7 @@ export const PLAN_RULES = [
   "uncovered_item",
   "qa_mode",
   "unknown_runner",
+  "brief_pointer",
 ] as const;
 export type PlanRule = (typeof PLAN_RULES)[number];
 
@@ -75,6 +76,7 @@ export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   uncovered_item: "D-049",
   qa_mode: "D-053",
   unknown_runner: "D-049",
+  brief_pointer: "D-049",
 };
 
 /** The coordinator's fixed fix line per rule (MET-253). */
@@ -92,7 +94,29 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   qa_mode: "set qa to agent",
   unknown_runner:
     "take each Verify command from the repo's package.json scripts, and use the test runner it names",
+  brief_pointer:
+    "copy the required text into Goal, Done when and Steps; put a link only in Spec links",
 };
+
+/**
+ * Phrases that send the builder to a comment or another issue for required text (MET-289).
+ * A builder reads only its brief, so the text must be copied in. Naming an issue or a
+ * comment as a subject ("port the MET-12 parser", "add a comment above") stays allowed.
+ */
+const BRIEF_POINTERS: readonly RegExp[] = [
+  /\b(?:see|per|read|follow|according to|(?:as\s+)?(?:described|noted|stated|written|specified|explained|outlined|listed|discussed)\s+in)\s+(?:the\s+)?(?:[\w'-]+\s+){0,2}comments?\b/i,
+  // The verbs ignore case; the issue key does not, so "per step-2" is no pointer.
+  /\b(?:[Ss]ee|[Pp]er|[Rr]ead|[Ff]ollow|[Aa]ccording to|(?:[Aa]s\s+)?(?:described|noted|stated|written|specified|explained|outlined|listed|discussed)\s+in)\s+(?:the\s+)?(?:issue\s+|ticket\s+)?[A-Z][A-Z0-9]*-\d+\b/,
+];
+
+/** The first phrase in the text that points away from the brief, if any (MET-289). */
+export function briefPointer(text: string): string | undefined {
+  for (const pattern of BRIEF_POINTERS) {
+    const match = pattern.exec(text);
+    if (match !== null) return match[0];
+  }
+  return undefined;
+}
 
 /** Paths of the frontend area: the UI app (MET-161). */
 export const FRONTEND_AREA_PREFIX = "packages/ui/app/";
@@ -569,6 +593,23 @@ export function checkPlan(
         }
       }
     }
+    // A builder reads only its brief: required text is copied in, not pointed to (MET-289).
+    const pointed: Array<[string, string]> = [
+      [`${path}.goal`, part.goal],
+      ...part.steps.map((step, j): [string, string] => [`${path}.steps[${j}]`, step]),
+      ...part.doneWhen.map((n, j): [string, string] => [
+        `${path}.doneWhen[${j}]`,
+        parent.doneWhen[n - 1]?.text ?? "",
+      ]),
+    ];
+    for (const [where, value] of pointed) {
+      const phrase = briefPointer(value);
+      if (phrase === undefined) continue;
+      fail(
+        "brief_pointer",
+        `${where}: "${phrase}" points the builder elsewhere; copy the text into the brief (MET-289)`,
+      );
+    }
     // QA from tests needs a runnable proof and no UI or live-app check (D-053).
     if (part.qa === "tests") {
       if (part.role === "frontend") {
@@ -669,6 +710,7 @@ export function buildPlanPrompt({
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
       '- Set "qa" to "tests" only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. In all other cases set "agent".',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',
+      'Copy every required text into the brief. Never tell the builder to read a comment or another issue ("see the comment above", "as described in MET-12"); the builder cannot read them (MET-289).',
       "You may read files in this repo; do not edit anything.",
     ].join("\n"),
     `Reply with strict JSON only, no prose and no code fence, in exactly this shape:\n${PLAN_REPLY_SHAPE}`,

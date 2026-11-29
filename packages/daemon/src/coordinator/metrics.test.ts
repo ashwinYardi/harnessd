@@ -10,6 +10,7 @@ import {
   createMetricsRecorder,
   formatTotalsLine,
   METRICS_KEEP_DAYS,
+  METRICS_MAX_HELD,
   METRICS_MAX_TICKETS,
   type MetricsState,
   type MetricsStore,
@@ -617,4 +618,49 @@ test("the loop records a canceled parent", async () => {
   assert.equal(row?.doneAt, undefined);
   for (const run of t.adapter.pending) run.finish("cancelled");
   await t.loop.idle();
+});
+
+test("held events stop at the cap: the oldest drop and one line logs it (MET-289)", async () => {
+  const store: MetricsStore = {
+    async load() {
+      throw new Error("EMFILE: too many open files");
+    },
+    async save() {
+      throw new Error("never saved");
+    },
+  };
+  const r = recorder(store);
+  const extra = 5;
+  for (let i = 0; i < METRICS_MAX_HELD + extra; i++) {
+    r.metrics.record({ type: "picked", parentId: `p${i}`, key: `MET-${i}` });
+  }
+  const view = await r.metrics.snapshot();
+  assert.equal(view.tickets.length, METRICS_MAX_HELD, "the queue holds at most the cap");
+  const ids = new Set(view.tickets.map((t) => t.parentId));
+  assert.ok(!ids.has("p0") && !ids.has(`p${extra - 1}`), "the oldest events dropped");
+  assert.ok(ids.has(`p${extra}`) && ids.has(`p${METRICS_MAX_HELD + extra - 1}`));
+  assert.equal(
+    r.logs.filter((line) => line.startsWith("metrics: over")).length,
+    1,
+    "the drop logs once",
+  );
+  assert.ok(
+    r.logs.includes(`metrics: over ${METRICS_MAX_HELD} held events, dropping the oldest`),
+    r.logs.find((line) => line.startsWith("metrics: over")),
+  );
+});
+
+test("a snapshot says whether the file loaded (MET-289)", async () => {
+  let fail = true;
+  const store: MetricsStore = {
+    async load() {
+      if (fail) throw new Error("EMFILE");
+      return { version: 1, tickets: {}, links: {} };
+    },
+    async save() {},
+  };
+  const r = recorder(store);
+  assert.equal((await r.metrics.snapshot()).loaded, false, "a view that never loaded");
+  fail = false;
+  assert.equal((await r.metrics.snapshot()).loaded, true);
 });

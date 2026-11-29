@@ -286,3 +286,58 @@ test("prBody has the final text and one issue line", () => {
   assert.equal(prBody("  ", undefined), "");
   assert.equal(MAX_COMMIT_BODY, 2_000);
 });
+
+test("an edit outside the Files list with no reason goes into the commit and the PR body (MET-289)", async () => {
+  const r = await repo();
+  const { github, created } = fakeGithub();
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+  await writeFile(join(r.worktree.path, "biome.json"), "{}\n");
+  // An agent commit counts too: the check compares the branch with base.
+  await mkdir(join(r.worktree.path, "packages"), { recursive: true });
+  await writeFile(join(r.worktree.path, "packages", "pack.test.ts"), "// hidden\n");
+  git(r.worktree.path, "add", "packages");
+  git(r.worktree.path, "commit", "-q", "-m", "agent commit");
+
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Add the ship step.",
+    allowedFiles: ["ship.ts"],
+    github,
+  });
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.outOfScope, {
+    files: ["biome.json", "packages/pack.test.ts"],
+    unexplained: ["biome.json", "packages/pack.test.ts"],
+  });
+  const body = created[0]?.body ?? "";
+  assert.match(body, /^Add the ship step\.\n\n\*\*Scope check\*\* \(MET-289\)/);
+  assert.match(body, /- `biome\.json`\n- `packages\/pack\.test\.ts`/);
+  assert.match(git(r.worktree.path, "log", "-1", "--format=%b"), /\*\*Scope check\*\*/);
+});
+
+test("an edit outside the Files list with a Scope reason is not flagged in the PR (MET-289)", async () => {
+  const r = await repo();
+  const { github, created } = fakeGithub();
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+  await writeFile(join(r.worktree.path, "biome.json"), "{}\n");
+
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Add the ship step.\n\nScope: biome.json: the new folder needs a lint ignore.",
+    allowedFiles: ["ship.ts"],
+    github,
+  });
+
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(result.outOfScope, { files: ["biome.json"], unexplained: [] });
+  assert.doesNotMatch(created[0]?.body ?? "", /Scope check/);
+});

@@ -93,6 +93,8 @@ function message(error: unknown): string {
 export const METRICS_KEEP_DAYS = 90;
 /** At most this many rows stay in the file: the most recently touched ones. */
 export const METRICS_MAX_TICKETS = 500;
+/** At most this many events wait in memory while the file cannot load (MET-289). */
+export const METRICS_MAX_HELD = 1_000;
 export const METRICS_SNAPSHOT_TIMEOUT_MS = 2_000;
 
 /** The metrics role of a config role: backend and frontend agents are builders. */
@@ -318,11 +320,17 @@ function newestFirst(a: TicketMetrics, b: TicketMetrics): number {
 }
 
 /** The view of GET /api/metrics. */
-export function metricsView(state: MetricsState, now: Date, limit?: number): MetricsView {
+export function metricsView(
+  state: MetricsState,
+  now: Date,
+  limit?: number,
+  loaded = true,
+): MetricsView {
   const tickets = Object.values(state.tickets);
   const sorted = [...tickets].sort(newestFirst);
   return {
     at: now.toISOString(),
+    loaded,
     tickets: (limit === undefined ? sorted : sorted.slice(0, limit)).map(row),
     totals: totals(tickets, now),
   };
@@ -362,6 +370,8 @@ export function createMetricsRecorder(options: MetricsRecorderOptions): MetricsR
   let loading: Promise<MetricsState | undefined> | undefined;
   /** Events recorded while the file could not load. They apply once it loads. */
   const held: Array<{ event: MetricsEvent; at: string }> = [];
+  /** Set once the held queue dropped an event, so the drop logs one line. */
+  let dropLogged = false;
   /** Every step runs in turn, so events apply in the order they were recorded. */
   let chain: Promise<unknown> = Promise.resolve();
 
@@ -401,6 +411,14 @@ export function createMetricsRecorder(options: MetricsRecorderOptions): MetricsR
           const s = await load();
           if (s === undefined) {
             held.push({ event, at });
+            // A file that never loads must not grow the queue without a limit (MET-289).
+            if (held.length > METRICS_MAX_HELD) {
+              held.splice(0, held.length - METRICS_MAX_HELD);
+              if (!dropLogged) {
+                dropLogged = true;
+                log(`metrics: over ${METRICS_MAX_HELD} held events, dropping the oldest`);
+              }
+            }
             return;
           }
           applyEvent(s, event, at);
@@ -424,7 +442,7 @@ export function createMetricsRecorder(options: MetricsRecorderOptions): MetricsR
       const settled = await Promise.race([chain.then(() => load()), late]);
       clearTimeout(timer);
       if (settled === "late") log("metrics: a write is slow, serving the view in memory");
-      return metricsView(inMemory(), now(), opts.limit);
+      return metricsView(inMemory(), now(), opts.limit, state !== undefined);
     },
   };
 }

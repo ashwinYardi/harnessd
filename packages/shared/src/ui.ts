@@ -196,6 +196,11 @@ export interface MetricsTotals {
 /** GET /api/metrics (MET-288). */
 export interface MetricsView {
   at: string;
+  /**
+   * False when the metrics file never loaded: the view shows only events held in memory, so
+   * the totals are not real (MET-289).
+   */
+  loaded: boolean;
   tickets: TicketMetricsRow[];
   totals: MetricsTotals;
 }

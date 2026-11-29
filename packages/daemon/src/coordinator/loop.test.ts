@@ -1061,6 +1061,94 @@ test("a split without a record does not reuse live children of an older plan (ME
   assert.equal(t.linear.comments.length, comments, "the old child gets no comment");
 });
 
+test("a part an interrupted split created but did not reuse never runs (MET-289, MET-275)", async () => {
+  const adapter = fakeAdapter({
+    plans: { "MET-100": plan(["backend", "S", "API"], ["frontend", "S", "UI"]) },
+  });
+  const t = setup({ adapter });
+  const parent = t.linear.add({ title: "Feature", labels: ["ui"], description: BODY("M") });
+  // An earlier split created this part in Ready and stopped before it wrote its record. The
+  // parent is still Ready, so its split never finished.
+  const orphan = t.linear.add({
+    title: "Orphan API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+
+  const first = await t.loop.tick();
+  assert.deepEqual(first.split, [parent.key], "the parent is grilled and split again");
+  const record = t.memory.state.splits?.[parent.id];
+  assert.ok(record, "the new split is recorded");
+  assert.ok(!record.parts.includes(orphan.id), "the split does not reuse the orphan");
+  assert.ok(!first.dispatched.includes(orphan.key), "the orphan does not run before the split");
+
+  // A restart and a resume: the orphan is still Ready and the record still leaves it out.
+  t.loop.resume();
+  for (let i = 0; i < 3; i++) {
+    const report = await t.loop.tick();
+    assert.ok(!report.dispatched.includes(orphan.key), "the orphan never runs");
+    for (const run of t.adapter.pending) run.finish("ok");
+    await t.loop.idle();
+  }
+  assert.ok(
+    t.adapter.runs().every((run) => !run.id.startsWith(orphan.key)),
+    "no agent run ever names the orphan",
+  );
+  assert.equal(orphan.state, "Ready", "the orphan keeps its place");
+});
+
+test("a pause never moves a Canceled part back to Ready (MET-289, MET-275)", async () => {
+  const t = setup();
+  const part = onePart(t.linear);
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  // A human cancels the part while it runs.
+  part.state = "Canceled";
+
+  await t.loop.pause();
+
+  assert.equal(part.state, "Canceled", "the pause leaves the Canceled part alone");
+  assert.deepEqual(
+    t.linear.moves.filter((m) => m.key === part.key && m.state === "Ready"),
+    [],
+    "no Ready move",
+  );
+  assert.deepEqual(t.memory.state.inFlight, [], "the run is no longer in flight");
+  t.loop.resume();
+  const resumed = await t.loop.tick();
+  assert.ok(!resumed.dispatched.includes(part.key), "the Canceled part does not run again");
+  assert.equal(part.state, "Canceled");
+});
+
+test("a paused startup re-queue never moves a Canceled part back to Ready (MET-289)", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  part.state = "Canceled";
+  const state = emptyLoopState();
+  state.inFlight.push({
+    issueId: part.id,
+    issueKey: part.key,
+    role: "backend",
+    agent: "backend",
+    worktree: "/wt/met-paused",
+    branch: "met-paused",
+    startedAt: "2026-11-29T00:00:00.000Z",
+    pid: 1,
+    pausedAt: "2026-11-29T00:00:01.000Z",
+  });
+  const store = memoryStore(state);
+  const t = setup({ linear, store });
+
+  await t.loop.tick();
+
+  assert.equal(part.state, "Canceled");
+  assert.deepEqual(
+    t.linear.moves.filter((m) => m.key === part.key && m.state === "Ready"),
+    [],
+    "no Ready move",
+  );
+  assert.deepEqual(store.state.inFlight, [], "the paused run is dropped");
+});
+
 test("a re-split keeps the record's first at and stays admitted ahead of a later parent", async () => {
   const time = manualClock("2026-11-26T10:00:00.000Z");
   const config = mergeLayers([
@@ -6328,6 +6416,39 @@ test("a synced file stays out of the daemon's commit", async () => {
   const tree = remoteGit(r.remote, "ls-tree", "-r", "--name-only", created.head);
   assert.match(tree, /ship\.ts/);
   assert.doesNotMatch(tree, /AGENTS\.md/);
+});
+
+test("a part run ships with its Files list and logs an edit outside it, without failing (MET-289)", async () => {
+  const shipped: ShipInput[] = [];
+  const spy: ShipRun = async (input) => {
+    shipped.push(input);
+    return {
+      ok: true,
+      committed: true,
+      prUrl: "https://github.test/pr",
+      created: true,
+      outOfScope: { files: ["biome.json"], unexplained: ["biome.json"] },
+    };
+  };
+  const t = setup({ extra: { ship: spy } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const part = t.linear.add({
+    title: "Cap the queue",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n\n**Goal**\nCap it.\n\n**Files**\n- packages/daemon/src/a.ts\n\n**Size**: S`,
+  });
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  t.adapter.pending[0]?.finish("ok", undefined, "Capped it.");
+  await t.loop.idle();
+
+  assert.deepEqual(shipped[0]?.allowedFiles, ["packages/daemon/src/a.ts"]);
+  assert.ok(
+    t.logs.includes(
+      `${part.key}: edited outside its Files list: biome.json (no reason for biome.json, flagged for review)`,
+    ),
+    t.logs.join("\n"),
+  );
+  assert.equal(part.state, "In Review", "the flag does not fail the run");
 });
 
 test("QA, grill and plan runs never ship", async () => {

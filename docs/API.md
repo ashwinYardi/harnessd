@@ -70,7 +70,7 @@ The types are `MetricsView`, `TicketMetricsRow`, `MetricsTotals` and `MetricTota
 
 | Method | Path | Response |
 |---|---|---|
-| GET | `/api/metrics` | `MetricsView`: `{ "at", "tickets": TicketMetricsRow[], "totals": MetricsTotals }`. Optional `?limit=<1-9999>` keeps the newest rows; the totals still use every kept row. Another value is 400 `invalid_query` |
+| GET | `/api/metrics` | `MetricsView`: `{ "at", "loaded", "tickets": TicketMetricsRow[], "totals": MetricsTotals }`. `loaded` is false while the metrics file has never loaded (MET-289). Optional `?limit=<1-9999>` keeps the newest rows; the totals still use every kept row. Another value is 400 `invalid_query` |
 
 - **TicketMetricsRow** is one parent issue, newest first: `{ parentId, key?, pickedAt?, doneAt?, canceledAt?, updatedAt?, runs: { coordinator, builder, reviewer, qa }, reviewRounds, qaRounds, prs: string[], needsInput, humanActions, stalls, stops: { "<class>": n }, tokens?, leadMinutes, zeroTouch }`. `leadMinutes` is null until both times are set. `zeroTouch` is true when `needsInput` and `humanActions` are 0.
 - **MetricsTotals** holds `tickets` (the rows with both times) and one `MetricTotal` per total: `{ value, target, goal, met }`. `goal` is `at_most` or `at_least`. With no ticket to count, `value` and `met` are null.

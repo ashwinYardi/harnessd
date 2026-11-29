@@ -103,6 +103,8 @@ function shipSteps(branch: string, what: string, review?: QaFeedback): string {
     `1. Make sure ${what} and the repo's checks pass. Run focused tests, not the full suite unless the change is global, and read file ranges rather than whole large files.`,
     "2. Do not run `git commit`, `git push` or `gh pr create`. harnessd ships the work after your run.",
     ship,
+    "If you edit a file outside the brief's Files list, add one line per file to your last message: `Scope: <file>: <why>`. " +
+      "harnessd flags an edit with no reason for the reviewer (MET-289).",
     "End with a last message: a summary of the change, and one line on how you checked it. " +
       "Do not merge. Do not touch protected paths (auth, payments, secrets, release config, merge-gate config).",
   ].join("\n");
