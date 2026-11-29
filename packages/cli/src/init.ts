@@ -25,7 +25,7 @@ import {
   tomlString,
 } from "@harnessd/daemon";
 import { ConfigError, type SkillSettings } from "@harnessd/shared";
-import { PACK_MANIFEST, type PackSkill } from "./pack.ts";
+import { PACK_MANIFEST, PACK_TEMPLATES, type PackSkill, VERIFY_APP_SKILL } from "./pack.ts";
 
 export const INIT_USAGE = "Usage: harnessd init [--yes] [--no-service] [--workspace <dir>]";
 
@@ -449,6 +449,58 @@ async function installSkills({ io, sys }: Step): Promise<boolean> {
   return true;
 }
 
+/** The skills roots a repo can hold verify-app in, in the order init prefers them. */
+const SKILL_ROOTS = [".harnessd/skills", ".claude/skills", ".agents/skills"] as const;
+
+/**
+ * Writes the first version of the workspace repo's `verify-app` skill (D-066). init never
+ * creates `.harnessd/`, because that folder opts a repo in. It writes into
+ * `.harnessd/skills/` when the repo has `.harnessd/`, else into an existing `.claude/skills/`
+ * or `.agents/skills/`, else it only says where the template goes. A repo with the skill in
+ * any of the three roots keeps it; a folder with no git is skipped.
+ */
+async function writeVerifyApp(step: Step, args: InitArgs): Promise<boolean> {
+  const { io, sys } = step;
+  const workspace = resolve(sys.cwd, args.workspace ?? ".");
+  if (!(await sys.fs.exists(join(workspace, ".git")))) {
+    io.out(`verify-app: skipped; ${workspace} is not a git repo`);
+    return true;
+  }
+  for (const root of SKILL_ROOTS) {
+    const existing = join(workspace, root, "verify-app");
+    if (await sys.fs.exists(existing)) {
+      io.out(`verify-app: kept ${existing}`);
+      return true;
+    }
+  }
+  let target: string | undefined;
+  if (await sys.fs.exists(join(workspace, ".harnessd"))) target = SKILL_ROOTS[0];
+  else {
+    for (const root of SKILL_ROOTS.slice(1)) {
+      if (await sys.fs.exists(join(workspace, root))) {
+        target = root;
+        break;
+      }
+    }
+  }
+  if (target === undefined) {
+    io.out(
+      `verify-app: no skills folder in ${workspace}; copy ${join(sys.packDir, PACK_TEMPLATES, "verify-app", "SKILL.md")} to .harnessd/skills/verify-app/SKILL.md when the repo uses harnessd`,
+    );
+    return true;
+  }
+  const dir = join(workspace, target, "verify-app");
+  try {
+    await sys.fs.mkdirp(dir);
+    await sys.fs.write(join(dir, "SKILL.md"), VERIFY_APP_SKILL);
+  } catch (error) {
+    io.err(`harnessd init: cannot write ${dir}: ${(error as Error).message}`);
+    return false;
+  }
+  io.out(`verify-app: wrote ${join(dir, "SKILL.md")}; edit it for this app`);
+  return true;
+}
+
 const BOOTSTRAP_ATTEMPTS = 3;
 
 /** Writes the plist and (re)loads it. false: launchctl failed. */
@@ -519,6 +571,7 @@ export async function runInit(
   let ok = await installMissing(step, args, found);
   await writeConfig(step);
   ok = (await installSkills(step)) && ok;
+  ok = (await writeVerifyApp(step, args)) && ok;
 
   if (!args.service) io.out("service: skipped (--no-service)");
   else if (sys.platform !== "darwin")

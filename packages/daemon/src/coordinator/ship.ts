@@ -35,8 +35,23 @@ export interface ShipInput {
   allowedFiles?: readonly string[];
   /** The files the part's last scope note named; a send-back with the same set posts none. */
   lastScopeNote?: readonly string[];
+  /** The Evidence section of the part's last ship; the same section is not posted again. */
+  lastEvidence?: string;
+  /**
+   * The part's Done-when items. When set, the report's Evidence section is checked for one
+   * numbered entry per item, and the result says which items it misses (D-066).
+   */
+  doneWhen?: readonly string[];
   github: GitHub;
   timeoutMs?: number;
+}
+
+/** What the ship step found in the report's Evidence section (D-066). */
+export interface EvidenceCheck {
+  /** The section's text, without its heading; undefined when the report has none. */
+  section?: string;
+  /** The Done-when items with no numbered entry, in brief order. */
+  missing: string[];
 }
 
 /** Files a run edited outside its Files list, and those its report gives no reason for. */
@@ -54,6 +69,8 @@ export interface Shipped {
   created: boolean;
   /** Set when the run edited files outside its Files list (MET-289). */
   outOfScope?: ScopeFlag;
+  /** Set when the input named Done-when items (D-066). */
+  evidence?: EvidenceCheck;
 }
 
 export interface ShipFailed {
@@ -209,6 +226,135 @@ export function shipTitle(issueKey: string, title: string): string {
   return rest === "" ? issueKey : `${issueKey}: ${rest}`;
 }
 
+/** A `#` heading: its level and its text. */
+const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+/** An Evidence heading: `## Evidence`, `## Evidence (…)` or `## Evidence:`, any case. */
+const EVIDENCE_HEADING = /^evidence\b/i;
+/** A bold Evidence line: `**Evidence**`, `**Evidence:**` or `**Evidence**:`, any case. */
+const EVIDENCE_BOLD = /^\s*\*\*\s*evidence\s*:?\s*\*\*\s*:?\s*$/i;
+/** A code fence opens or closes. */
+const FENCE = /^\s*(```|~~~)/;
+/** A list entry: a bullet, `1.`, `1)` or a bold number `**1.**`, with its indent. */
+const LIST_ENTRY = /^(\s*)(?:[-*+]\s+(?:\[[ xX]\]\s*)?|(\d+)[.)](?:\s+|$)|\*\*\s*(\d+)[.)]?)/;
+/** A table row, and the row under a table header. */
+const TABLE_ROW = /^\s*\|.*\|\s*$/;
+const TABLE_RULE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+
+/**
+ * The lines of the report's first Evidence section, from its heading to the next heading of
+ * the same or a higher level, outside code fences. A bold Evidence line ends at a level 1 or
+ * 2 heading. Undefined when the report has no such section (D-066).
+ */
+function evidenceLines(text: string | undefined): string[] | undefined {
+  const lines = (text ?? "").split(/\r?\n/);
+  let level: number | undefined;
+  let fenced = false;
+  let start = -1;
+  for (const [i, line] of lines.entries()) {
+    if (FENCE.test(line)) fenced = !fenced;
+    if (fenced) continue;
+    const heading = HEADING.exec(line);
+    if (heading?.[1] !== undefined && EVIDENCE_HEADING.test(heading[2] ?? "")) {
+      level = heading[1].length;
+    } else if (EVIDENCE_BOLD.test(line)) {
+      level = 2;
+    } else continue;
+    start = i;
+    break;
+  }
+  if (start === -1 || level === undefined) return undefined;
+  const out: string[] = [];
+  fenced = false;
+  for (const line of lines.slice(start + 1)) {
+    if (FENCE.test(line)) fenced = !fenced;
+    const heading = fenced ? null : HEADING.exec(line);
+    if (heading?.[1] !== undefined && heading[1].length <= level) break;
+    out.push(line);
+  }
+  return out;
+}
+
+/** The text of the report's first Evidence section, trimmed (D-066). */
+export function evidenceSection(text: string | undefined): string | undefined {
+  const lines = evidenceLines(text);
+  return lines === undefined ? undefined : lines.join("\n").trim();
+}
+
+/**
+ * The section's top-level entries, in order, each with the number it names if any: list
+ * items at the outer indent, sub-headings, and table rows under a header. Nested items and
+ * fenced lines are not entries. A section with text but no entry counts each paragraph.
+ */
+function evidenceEntries(lines: readonly string[]): Array<number | undefined> {
+  const entries: Array<{ indent: number; n: number | undefined }> = [];
+  let fenced = false;
+  let paragraphs = 0;
+  let inParagraph = false;
+  for (const [i, line] of lines.entries()) {
+    if (FENCE.test(line)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) continue;
+    if (line.trim() === "") {
+      inParagraph = false;
+      continue;
+    }
+    if (!inParagraph) paragraphs += 1;
+    inParagraph = true;
+    const heading = HEADING.exec(line);
+    if (heading !== null) {
+      const n = /^\**\s*(\d+)/.exec(heading[2] ?? "")?.[1];
+      entries.push({ indent: 0, n: n === undefined ? undefined : Number(n) });
+      continue;
+    }
+    if (TABLE_ROW.test(line)) {
+      if (TABLE_RULE.test(line) || TABLE_RULE.test(lines[i + 1] ?? "")) continue;
+      const n = /^\s*\|\s*(\d+)\s*\|/.exec(line)?.[1];
+      entries.push({ indent: 0, n: n === undefined ? undefined : Number(n) });
+      continue;
+    }
+    const match = LIST_ENTRY.exec(line);
+    if (match === null) continue;
+    const n = match[2] ?? match[3];
+    entries.push({ indent: (match[1] ?? "").length, n: n === undefined ? undefined : Number(n) });
+  }
+  if (entries.length === 0) return Array.from({ length: paragraphs }, () => undefined);
+  const outer = Math.min(...entries.map((entry) => entry.indent));
+  return entries.filter((entry) => entry.indent <= outer + 1).map((entry) => entry.n);
+}
+
+/**
+ * The Done-when items the report's Evidence section does not prove, in order. The check is
+ * lenient (D-066): the k-th top-level entry proves item k, an entry's own number proves that
+ * item, and an item whose text the section names counts too. A report with no section
+ * misses every item.
+ */
+export function missingEvidence(text: string | undefined, doneWhen: readonly string[]): string[] {
+  const lines = evidenceLines(text);
+  if (lines === undefined) return [...doneWhen];
+  const entries = evidenceEntries(lines);
+  const proved = new Set<number>();
+  for (const [i, n] of entries.entries()) {
+    proved.add(i + 1);
+    if (n !== undefined) proved.add(n);
+  }
+  const body = lines.join("\n").toLowerCase();
+  return doneWhen.filter(
+    (item, i) => !proved.has(i + 1) && !body.includes(item.trim().toLowerCase()),
+  );
+}
+
+/** The evidence check of a report, when the part names Done-when items (D-066). */
+function evidenceCheck(input: ShipInput): EvidenceCheck | undefined {
+  if (input.doneWhen === undefined || input.doneWhen.length === 0) return undefined;
+  const section = evidenceSection(input.finalText);
+  return {
+    ...(section === undefined ? {} : { section }),
+    missing: missingEvidence(input.finalText, input.doneWhen),
+  };
+}
+
 /** True when both lists hold the same files, in any order. */
 function sameFiles(a: readonly string[], b: readonly string[]): boolean {
   const left = [...new Set(a)].sort();
@@ -307,7 +453,11 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
     return { ok: false, error: `push failed: ${asError(error)}` };
   }
 
-  const scoped = flag === undefined ? {} : { outOfScope: flag };
+  const evidence = evidenceCheck(input);
+  const scoped = {
+    ...(flag === undefined ? {} : { outOfScope: flag }),
+    ...(evidence === undefined ? {} : { evidence }),
+  };
   /**
    * An open PR keeps its body, so a send-back posts the scope note as a PR comment. A failed
    * comment never fails the ship: the commit body and the review prompt still carry the flag.
@@ -317,10 +467,22 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
     if (sameFiles(flag.unexplained, input.lastScopeNote ?? [])) return;
     await input.github.commentPr(number, scopeNote(flag.unexplained)).catch(() => undefined);
   };
+  /**
+   * An open PR keeps its body, so a send-back posts its Evidence section as a PR comment
+   * (D-066): only when the check passed and the section changed since the last ship. A
+   * failed comment never fails the ship: the loop keeps the section for review.
+   */
+  const commentEvidence = async (number: number): Promise<void> => {
+    if (evidence?.section === undefined || evidence.section === "") return;
+    if (evidence.missing.length > 0) return;
+    if (evidence.section === input.lastEvidence?.trim()) return;
+    await input.github.commentPr(number, `## Evidence\n${evidence.section}`).catch(() => undefined);
+  };
   try {
     const open = await input.github.findPrByHead(input.branch);
     if (open !== undefined) {
       await commentScope(open.number);
+      await commentEvidence(open.number);
       return { ok: true, committed, prUrl: open.url, created: false, ...scoped };
     }
     const issuePr = await input.github.findPrForIssue(input.issueKey);
@@ -334,6 +496,7 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
           };
         }
         await commentScope(issuePr.number);
+        await commentEvidence(issuePr.number);
         return { ok: true, committed, prUrl: issuePr.url, created: false, ...scoped };
       }
       return {

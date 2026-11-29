@@ -3,7 +3,7 @@ import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { buildPack, PACK, PACK_FORMAT } from "./pack.ts";
+import { buildPack, PACK, PACK_FORMAT, VERIFY_APP_SKILL } from "./pack.ts";
 
 const REPO = join(import.meta.dirname, "../../..");
 const VENDORED = join(REPO, ".claude/skills");
@@ -89,4 +89,16 @@ test("impeccable ships its design hook and its Claude Code agents, as the repo i
   await assert.rejects(stat(join(out, "tdd", ".harnessd-native")));
   const marker = JSON.parse(await readFile(join(out, "tdd", ".harnessd-pack"), "utf8"));
   assert.equal(marker.format, PACK_FORMAT);
+});
+
+test("the pack ships the verify-app template outside the skill manifest (D-066)", async () => {
+  const out = await mkdtemp(join(tmpdir(), "harnessd-pack-"));
+  roots.push(out);
+  await buildPack(VENDORED, out);
+  assert.equal(
+    await readFile(join(out, "templates", "verify-app", "SKILL.md"), "utf8"),
+    VERIFY_APP_SKILL,
+  );
+  const manifest = JSON.parse(await readFile(join(out, "pack.json"), "utf8"));
+  assert.ok(!manifest.some((s: { name: string }) => s.name === "verify-app"));
 });

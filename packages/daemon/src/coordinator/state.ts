@@ -95,8 +95,11 @@ export interface QaCase {
 
 /** What QA or the reviewer asked a part to fix; its next run's prompt carries it. */
 export interface QaFeedback {
-  /** Who sent the part back: QA by default, `review` for a reviewer send-back (MET-225). */
-  source?: "qa" | "review";
+  /**
+   * Who sent the part back: QA by default, `review` for a reviewer send-back (MET-225), and
+   * `evidence` for a PR body that misses Done-when evidence (D-066).
+   */
+  source?: "qa" | "review" | "evidence";
   /** The part's PR, when one was found. */
   prUrl?: string;
   /** The request-changes review, when it was posted. */
@@ -109,6 +112,13 @@ export interface QaFeedback {
   cases?: QaCase[];
   /** The coordinator's fix hint per finding id, printed under its `R<n>` line (MET-243). */
   hints?: ReviewFixHint[];
+  /**
+   * The Done-when items the PR proves no evidence for, as `<n>. <item>`, while the one
+   * evidence fix is due (D-066). Set on an evidence send-back and on a send-back it joined.
+   */
+  evidence?: string[];
+  /** True once the state check moved the part back to Ready for its evidence fix (D-066). */
+  reasserted?: boolean;
 }
 
 /** A part run's session, so a QA send-back can resume it (MET-156). */
@@ -175,6 +185,8 @@ export interface ShippedPart {
   branch: string;
   prUrl: string;
   at: string;
+  /** The report's Evidence section at this ship, for the reviewer and QA (D-066). */
+  evidence?: string;
 }
 
 /** What QA decided about one part at one PR head (D-040). */
@@ -583,7 +595,9 @@ function feedback(value: unknown): Record<string, QaFeedback> {
     const f = raw as Partial<QaFeedback> | null;
     if (typeof f !== "object" || f === null || !Array.isArray(f.failing)) continue;
     const entry: QaFeedback = { failing: f.failing.filter((l) => typeof l === "string") };
-    if (f.source === "qa" || f.source === "review") entry.source = f.source;
+    if (f.source === "qa" || f.source === "review" || f.source === "evidence") {
+      entry.source = f.source;
+    }
     if (typeof f.prUrl === "string") entry.prUrl = f.prUrl;
     if (typeof f.reviewUrl === "string") entry.reviewUrl = f.reviewUrl;
     if (typeof f.testTail === "string") entry.testTail = f.testTail;
@@ -591,6 +605,10 @@ function feedback(value: unknown): Record<string, QaFeedback> {
     if (cases !== undefined) entry.cases = cases;
     const hints = f.hints === undefined ? undefined : reviewFixHints(f.hints);
     if (hints !== undefined) entry.hints = hints;
+    if (Array.isArray(f.evidence)) {
+      entry.evidence = f.evidence.filter((line) => typeof line === "string");
+    }
+    if (f.reasserted === true) entry.reasserted = true;
     out[id] = entry;
   }
   return out;
@@ -901,6 +919,7 @@ function shippedParts(value: unknown): Record<string, ShippedPart> {
       branch: p.branch,
       prUrl: typeof p.prUrl === "string" ? p.prUrl : "",
       at: typeof p.at === "string" ? p.at : "",
+      ...(typeof p.evidence === "string" ? { evidence: p.evidence } : {}),
     };
   }
   return out;

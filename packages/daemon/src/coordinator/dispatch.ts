@@ -9,7 +9,7 @@ import type {
   Size,
 } from "@harnessd/shared";
 import { type AgentMemory, memorySection } from "./prompt.ts";
-import { extractSection, sectionList, withoutSections } from "./split.ts";
+import { extractSection, sectionChecklist, sectionList, withoutSections } from "./split.ts";
 import type { QaCase, QaFeedback } from "./state.ts";
 
 /**
@@ -93,7 +93,45 @@ export function partBrief(description: string): string | undefined {
   return blocks.join("\n\n");
 }
 
-function shipSteps(branch: string, what: string, review?: QaFeedback): string {
+/** The part's own Done-when items, one line each; empty for a body with none (D-066). */
+export function briefDoneWhen(description: string): string[] {
+  return sectionChecklist(extractSection(description, "Done when")).map((item) =>
+    item.replace(/\s+/g, " ").trim(),
+  );
+}
+
+/** The Done-when items, numbered in brief order, as the Evidence entries number them. */
+function numberedItems(items: readonly string[]): string {
+  return items.map((item, i) => `${i + 1}. ${item}`).join("\n");
+}
+
+/** The resume prompt's Evidence line and the numbered list; empty with no items (D-066). */
+function evidenceStep(items: readonly string[]): string[] {
+  if (items.length === 0) return [];
+  return [
+    "- End your last message with the whole `## Evidence` section, one numbered entry per Done-when item, in this order:",
+    numberedItems(items),
+  ];
+}
+
+/** What the last message's Evidence section must hold; empty with no items (D-066). */
+function evidenceRule(items: readonly string[]): string {
+  if (items.length === 0) return "";
+  return (
+    "Your last message becomes the PR body. End it with an `## Evidence` section: " +
+    "one numbered entry per Done-when item, in this order, as `<n>. <item>: <proof>`. " +
+    "The proof is a command and its result, a screenshot path for a UI item, or a short note. " +
+    "harnessd checks the section before review, and a PR that misses an item goes back to you once (D-066).\n" +
+    numberedItems(items)
+  );
+}
+
+function shipSteps(
+  branch: string,
+  what: string,
+  review?: QaFeedback,
+  doneWhen: readonly string[] = [],
+): string {
   const ship = review?.prUrl
     ? `harnessd pushes your work to the open PR (${review.prUrl}) and updates it; do not open another.`
     : "harnessd pushes the branch and opens the PR after your run.";
@@ -107,7 +145,10 @@ function shipSteps(branch: string, what: string, review?: QaFeedback): string {
       "harnessd flags an edit with no reason for the reviewer (MET-289).",
     "End with a last message: a summary of the change, and one line on how you checked it. " +
       "Do not merge. Do not touch protected paths (auth, payments, secrets, release config, merge-gate config).",
-  ].join("\n");
+    evidenceRule(doneWhen),
+  ]
+    .filter((line) => line !== "")
+    .join("\n");
 }
 
 /** A numbered fix list: `1. C1 (<item>)`, then its repro, expected and actual (D-054). */
@@ -144,6 +185,7 @@ function reviewBlock(review: QaFeedback): string {
       "Fix only these cases, add one test per case, then run the part's Verify commands."
     );
   }
+  if (review.source === "evidence") return review.failing.map((f) => `- ${f}`).join("\n");
   if (review.source === "review") {
     return (
       `${reviewLines(review)}\n\n` +
@@ -171,16 +213,36 @@ export function buildPartPrompt({ agent, issue, branch, review, memory }: PartPr
     ].filter(Boolean);
     const hasCases = review.cases !== undefined && review.cases.length > 0;
     const fromReview = review.source === "review";
-    const intro = hasCases
-      ? "QA checked your PR and sent it back. Fix only these cases on this branch."
+    const fromEvidence = review.source === "evidence";
+    const intro = fromEvidence
+      ? "harnessd checked your PR body before review. It has no evidence for these Done-when items:"
+      : hasCases
+        ? "QA checked your PR and sent it back. Fix only these cases on this branch."
+        : fromReview
+          ? "The reviewer checked your PR and sent it back. Fix only these findings on this branch."
+          : "QA checked your PR and sent it back. Fix every item below on this branch.";
+    const title = fromEvidence
+      ? "Evidence missing"
       : fromReview
-        ? "The reviewer checked your PR and sent it back. Fix only these findings on this branch."
-        : "QA checked your PR and sent it back. Fix every item below on this branch.";
-    const title = fromReview ? "Review requested changes" : "QA requested changes";
+        ? "Review requested changes"
+        : "QA requested changes";
     parts.push(`## ${title}\n${intro}\n${where.join("\n")}\n\n${reviewBlock(review)}`);
+    if (!fromEvidence && review.evidence !== undefined && review.evidence.length > 0) {
+      parts.push(
+        "## Evidence missing\nharnessd checked your PR body before review. It has no evidence for these Done-when items:\n" +
+          review.evidence.map((f) => `- ${f}`).join("\n"),
+      );
+    }
   }
   if (memory) parts.push(memorySection(memory));
-  parts.push(shipSteps(branch, 'every "Done when" item in your brief is met, with tests,', review));
+  parts.push(
+    shipSteps(
+      branch,
+      'every "Done when" item in your brief is met, with tests,',
+      review,
+      briefDoneWhen(issue.description),
+    ),
+  );
   return `${parts.join("\n\n")}\n`;
 }
 
@@ -200,6 +262,7 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
     review.prUrl ? `PR: ${review.prUrl}` : "",
     review.reviewUrl ? `Review: ${review.reviewUrl}` : "",
   ].filter(Boolean);
+  if (review.source === "evidence") return evidenceResumePrompt(issue, review, where);
   const fromReview = review.source === "review";
   const title = fromReview ? "Review send-back" : "QA send-back";
   const parts = [`## ${title}\n${where.join("\n")}`];
@@ -210,6 +273,11 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
     parts.push(`Findings to fix:\n${reviewLines(review)}`);
   } else if (review.failing.length > 0) {
     parts.push(`Failing items:\n${review.failing.map((f) => `- ${f}`).join("\n")}`);
+  }
+  if (review.evidence !== undefined && review.evidence.length > 0) {
+    parts.push(
+      `No evidence for these Done-when items:\n${review.evidence.map((f) => `- ${f}`).join("\n")}`,
+    );
   }
   if (review.testTail !== undefined) {
     parts.push(`Last lines of the tests:\n\`\`\`text\n${review.testTail || "(no output)"}\n\`\`\``);
@@ -231,6 +299,7 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
           ? "- Fix only these cases, add one test per case, then run the part's Verify commands."
           : "- Fix only these findings, run focused tests and the part's Verify commands.",
         "- Run focused tests.",
+        ...evidenceStep(briefDoneWhen(issue.description)),
         "- Do not commit, push or open a PR: harnessd ships the work after your run (D-039).",
       ].join("\n"),
     );
@@ -240,9 +309,26 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
         "## What to do",
         "- Fix only these items.",
         "- Run focused tests.",
+        ...evidenceStep(briefDoneWhen(issue.description)),
         "- Do not commit, push or open a PR: harnessd ships the work after your run (D-039).",
       ].join("\n"),
     );
   }
   return `${parts.join("\n\n")}\n`;
+}
+
+/** A resumed evidence send-back: the unproven items and the whole list to prove (D-066). */
+function evidenceResumePrompt(issue: LinkedIssue, review: QaFeedback, where: string[]): string {
+  const items = briefDoneWhen(issue.description);
+  return `${[
+    `## Evidence send-back\n${where.join("\n")}`,
+    `No evidence for these Done-when items:\n${review.failing.map((f) => `- ${f}`).join("\n")}`,
+    [
+      "## What to do",
+      "- Prove each item: run its check, or add the test or the fix it needs.",
+      ...evidenceStep(items),
+      "- Each entry is `<n>. <item>: <proof>`: a command and its result, a screenshot path for a UI item, or a short note.",
+      "- Do not commit, push or open a PR: harnessd ships the work after your run (D-039).",
+    ].join("\n"),
+  ].join("\n\n")}\n`;
 }

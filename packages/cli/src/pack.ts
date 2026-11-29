@@ -90,6 +90,55 @@ export const PACK: readonly PackSkill[] = [
   },
 ];
 
+/** Where the pack keeps harnessd's own templates; not a skill folder, so init never installs it. */
+export const PACK_TEMPLATES = "templates";
+
+/**
+ * harnessd's first version of a repo's `verify-app` skill (D-066). `harnessd init` writes it
+ * into a workspace repo that has none. A builder uses it to prove each Done-when item.
+ */
+export const VERIFY_APP_SKILL = `---
+name: verify-app
+description: Launch this repo's app, check that it is healthy, drive the changed flow and record one proof per Done-when item. Use before you write the Evidence section of your last message.
+---
+
+# verify-app
+
+harnessd wrote this first version. Edit each section for this app, and keep the five sections.
+
+## Launch
+- Install and build: \`pnpm install && pnpm build\`.
+- Start the app on a free port: \`PORT=4000 pnpm start\`.
+- Wait until the health check below passes. Stop after 2 minutes.
+
+## Doctor
+- Health: \`curl -fsS http://127.0.0.1:4000/health\` exits 0.
+- If the app does not start, record the last 20 lines of its output and stop.
+
+## Drive
+- Run the tests for the changed code first: \`pnpm test\`.
+- Then drive the changed flow in the running app:
+  - a web app: open the changed screens at 1280x800 and 390x844, and save a screenshot of each;
+  - an API: send each changed request with curl and keep the response;
+  - a CLI: run each changed command and keep its output.
+
+## Evidence
+End your last message with an \`## Evidence\` section. Add one numbered entry per Done-when item, in the brief's order:
+
+\`\`\`text
+1. <item>: \`<command>\` → <result>
+2. <item>: screenshot <path>
+3. <item>: <short note>
+\`\`\`
+
+harnessd checks the section before review. A PR that misses an item goes back to you once.
+
+## Cleanup
+- Stop every process you started, with its whole process tree.
+- Delete temporary files and folders you made.
+- Leave the worktree with only the change and its tests.
+`;
+
 /**
  * Adds impeccable's hook and its Claude Code agents (`<vendoredDir>/../agents/impeccable-*.md`,
  * from the same upstream commit) to the skill's `.harnessd-native/` folder.
@@ -108,7 +157,7 @@ async function addImpeccableNative(vendoredDir: string, dest: string): Promise<v
 /**
  * Copies each pack skill's whole folder from `vendoredDir` to `outDir`, adds its
  * upstream licence as LICENSE where the folder has none, adds impeccable's harness
- * files, writes the marker, and writes the manifest. `outDir` is replaced.
+ * files, writes the marker, the verify-app template and the manifest. `outDir` is replaced.
  */
 export async function buildPack(vendoredDir: string, outDir: string): Promise<void> {
   await rm(outDir, { recursive: true, force: true });
@@ -123,5 +172,7 @@ export async function buildPack(vendoredDir: string, outDir: string): Promise<vo
     const marker = { upstream: skill.upstream, commit: skill.commit, format: PACK_FORMAT };
     await writeFile(join(dest, PACK_MARKER), `${JSON.stringify(marker)}\n`);
   }
+  await mkdir(join(outDir, PACK_TEMPLATES, "verify-app"), { recursive: true });
+  await writeFile(join(outDir, PACK_TEMPLATES, "verify-app", "SKILL.md"), VERIFY_APP_SKILL);
   await writeFile(join(outDir, PACK_MANIFEST), `${JSON.stringify(PACK, null, 2)}\n`);
 }
