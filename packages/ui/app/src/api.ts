@@ -86,6 +86,50 @@ export const refillLoader = <T>(
     throw e;
   });
 
+/**
+ * One view resource's writes (MET-293 review): the stream and the refill write the same
+ * state, and the newest write the resource saw stands. A stream write always applies and
+ * supersedes every read still in flight; a read captures the resource's version at its
+ * start, and its answer applies only when no newer write has landed since — so a delayed
+ * response of an older connection, or of a superseded refill, never reverts the newer
+ * stream state the view already shows. A late failure is dropped the same way: the
+ * rejection still reaches the refill's retry path, but the state it would clobber is
+ * newer than the read was.
+ */
+export interface GatedView<T> {
+  /** The stream event's write for this resource. */
+  stream: (data: T) => void;
+  /** Runs one read of the refill against this resource. */
+  load: (read: Promise<T>) => Promise<void>;
+}
+
+export const gatedView = <T>(
+  apply: (data: T) => void,
+  fail: (error: unknown) => void,
+): GatedView<T> => {
+  let version = 0;
+  return {
+    stream(data) {
+      version += 1;
+      apply(data);
+    },
+    load(read) {
+      const mine = ++version;
+      return refillLoader(
+        read,
+        (data) => {
+          if (version !== mine) return;
+          apply(data);
+        },
+        (error) => {
+          if (version !== mine) return;
+          fail(error);
+        },
+      );
+    },
+  };
+};
+
 /** A read the refill runs once and waits for. */
 export type Loader = () => Promise<void>;
 
@@ -137,24 +181,44 @@ export function useHarnessd(
   const [pause, setPause] = useState<Load<PauseState>>({ status: "loading" });
   const [status, setStatus] = useState<EventsStatus>({ connection: "connecting", fresh: true });
 
+  // Each resource's writes go through a gate (MET-293 review): the stream's write and the
+  // refill's answer land in the same state, and a delayed answer of an older connection is
+  // dropped instead of reverting the newer stream data the view already shows.
+  const boardView = useMemo(
+    () =>
+      gatedView<BoardSnapshot>(
+        (data) => setBoard({ status: "ready", data }),
+        (e) => setBoard({ status: "error", error: message(e) }),
+      ),
+    [],
+  );
+  const agentsView = useMemo(
+    () =>
+      gatedView<AgentsSnapshot>(
+        (data) => setAgents({ status: "ready", data }),
+        (e) => setAgents({ status: "error", error: message(e) }),
+      ),
+    [],
+  );
+  const pauseView = useMemo(
+    () =>
+      gatedView<PauseState>(
+        (data) => setPause({ status: "ready", data }),
+        (e) => setPause((p) => (p.status === "ready" ? p : { status: "error", error: message(e) })),
+      ),
+    [],
+  );
+
   // Each read runs the production loader: the view's state follows the answer, and a failed
   // read rejects, so the stream's refill goes to its retry path (MET-293).
   const loadBoard = useCallback((): Promise<void> => {
     setBoard((b) => (b.status === "ready" ? b : { status: "loading" }));
-    return refillLoader(
-      readBoard(),
-      (data) => setBoard({ status: "ready", data }),
-      (e) => setBoard({ status: "error", error: message(e) }),
-    );
-  }, []);
+    return boardView.load(readBoard());
+  }, [boardView]);
   const loadAgents = useCallback((): Promise<void> => {
     setAgents((a) => (a.status === "ready" ? a : { status: "loading" }));
-    return refillLoader(
-      readAgents(),
-      (data) => setAgents({ status: "ready", data }),
-      (e) => setAgents({ status: "error", error: message(e) }),
-    );
-  }, []);
+    return agentsView.load(readAgents());
+  }, [agentsView]);
   const loadLogs = useCallback((): Promise<void> => {
     setLogs((l) => (l.status === "ready" ? l : { status: "loading" }));
     return refillLoader(
@@ -168,12 +232,8 @@ export function useHarnessd(
     );
   }, []);
   const loadPause = useCallback((): Promise<void> => {
-    return refillLoader(
-      readPause(),
-      (data) => setPause({ status: "ready", data }),
-      (e) => setPause((p) => (p.status === "ready" ? p : { status: "error", error: message(e) })),
-    );
-  }, []);
+    return pauseView.load(readPause());
+  }, [pauseView]);
 
   const refetch = useMemo(
     () =>
@@ -198,13 +258,13 @@ export function useHarnessd(
       apply: (data: ServerEventPayloads[T]) => void,
     ) => events.subscribe(name, apply);
     const off = [
-      on("pause", (data) => setPause({ status: "ready", data })),
+      on("pause", pauseView.stream),
       on("agents", ({ limits, ...data }) => {
-        setAgents({ status: "ready", data });
+        agentsView.stream(data);
         if (limits) loopRef.current?.({ limits });
       }),
       on("loop", (data) => snapshotRef.current?.(data)),
-      on("board", (data) => setBoard({ status: "ready", data })),
+      on("board", boardView.stream),
       on("log", (line) =>
         setLogs((l) => ({
           status: "ready",
@@ -217,7 +277,7 @@ export function useHarnessd(
       for (const unsubscribe of off) unsubscribe();
       offStatus();
     };
-  }, [loadBoard, loadAgents, loadLogs, loadPause, refetch]);
+  }, [loadBoard, loadAgents, loadLogs, loadPause, refetch, boardView, agentsView, pauseView]);
 
   return {
     board,

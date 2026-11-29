@@ -2,8 +2,17 @@
 // source. Every wait resolves on an event or a status change, never on a sleep.
 import assert from "node:assert/strict";
 import { test as runTest } from "node:test";
-import type { JobView, LogLine, ServerEventType } from "@harnessd/shared";
-import { makeRefetch, readAgents, readBoard, readLogs, readPause, refillLoader } from "../api.ts";
+import type { BoardSnapshot, JobView, LogLine, ServerEventType } from "@harnessd/shared";
+import {
+  gatedView,
+  type Load,
+  makeRefetch,
+  readAgents,
+  readBoard,
+  readLogs,
+  readPause,
+  refillLoader,
+} from "../api.ts";
 import { type Job, registerHarnessRefill } from "../setupApi.ts";
 import { connectEvents, type EventsStatus, sharedEvents } from "./events.ts";
 
@@ -229,6 +238,24 @@ const log = (seq: number, text: string): LogLine => ({
 /** One SSE frame as the daemon writes it. */
 const frame = (event: ServerEventType, data: unknown, id?: string): string =>
   `${id === undefined ? "" : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
+/** A board answer whose `fetchedAt` names the write, so a test can tell them apart. */
+const jsonBoard = (fetchedAt: string): Response =>
+  ({ ok: true, status: 200, json: async () => ({ fetchedAt, issues: [] }) }) as Response;
+
+/**
+ * Stands in for one piece of the hook's state (api.ts's Load): the answer the view would
+ * show, and what a subscriber of the same gate would see last.
+ */
+const viewState = <T>() => {
+  const state: { current: Load<T> } = { current: { status: "loading" } };
+  return {
+    set: (next: Load<T>): void => {
+      state.current = next;
+    },
+    shown: (): T | undefined => (state.current.status === "ready" ? state.current.data : undefined),
+  };
+};
 
 const job = (id: string, state: JobView["state"]): JobView => ({
   id,
@@ -703,22 +730,154 @@ test("through the production reads: an older refill that settles after a newer r
     client.onStatus(statuses.listener);
     const first = server.respond();
     await statuses.next((s) => s.connection === "live");
-    first.push(frame("snapshot-required", { reason: "too-old" }));
-    await statuses.next((s) => !s.fresh);
     first.end();
     await statuses.next((s) => s.connection === "reconnecting");
     const second = server.respond();
     await timers.advance(timers.delays()[0] ?? 0);
     await statuses.next((s) => s.connection === "live");
+    // The reconnect's read is the log read, which the test holds back.
+    assert.equal(logWaiters.length, 1, "the reconnect read is pending");
+    second.end();
+    await statuses.next((s) => s.connection === "reconnecting");
+    const third = server.respond();
+    await timers.advance(timers.delays()[0] ?? 0);
+    await statuses.next((s) => s.connection === "live");
+    assert.equal(logWaiters.length, 2, "the newer connection reads again");
     // The older connection's read settles now: it belongs to a generation that is gone.
-    for (const waiter of logWaiters.splice(0)) {
-      waiter({ ok: true, status: 200, json: async () => ({ lines: [] }) } as Response);
-    }
+    logWaiters.shift()?.({ ok: true, status: 200, json: async () => ({ lines: [] }) } as Response);
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
     assert.equal(statuses.seen.at(-1)?.fresh, false, "a refill of an older connection is dropped");
-    second.push(": ping\n\n");
+    third.push(": ping\n\n");
     await statuses.next((s) => s.fresh);
+    client.close();
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("a snapshot-required survives a disconnect: the refill runs again, and only its success makes it fresh", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  // The board read is the one the test holds back, so the refill stays pending on it.
+  const boardReads: Array<(res: Response) => void> = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    if (String(input) === "/api/board") {
+      return new Promise<Response>((resolve) => boardReads.push(resolve));
+    }
+    return { ok: true, status: 200, json: async () => ({}) } as Response;
+  }) as typeof fetch;
+  try {
+    const client = connectEvents({
+      fetch: server.fetch,
+      timers,
+      refetch: makeRefetch(testLoaders()),
+    });
+    const statuses = recorder();
+    client.onStatus(statuses.listener);
+    const first = server.respond();
+    await statuses.next((s) => s.connection === "live");
+    first.push(frame("snapshot-required", { reason: "too-old" }));
+    await statuses.next((s) => !s.fresh);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(boardReads.length, 1, "the refill's board read is pending");
+    // A durable frame advances the cursor while the refill is still pending.
+    const during = nextEvent(client, "log");
+    first.push(frame("log", log(9, "during the gap"), "demo:9"));
+    await during;
+    // The connection drops with the refill pending: the requirement is the client's now.
+    first.end();
+    await statuses.next((s) => s.connection === "reconnecting");
+    const second = server.respond();
+    await timers.advance(timers.delays()[0] ?? 0);
+    await statuses.next((s) => s.connection === "live");
+    assert.equal(
+      server.requests[1]?.headers["last-event-id"],
+      "demo:9",
+      "the newer cursor is sent",
+    );
+    assert.equal(boardReads.length, 2, "the refill runs again on the new connection");
+    // The daemon accepts the cursor, and a keepalive proves the stream: neither makes the
+    // data fresh while the refill it asked for is still owed.
+    second.push(": ping\n\n");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(
+      statuses.seen.at(-1)?.fresh,
+      false,
+      "a keepalive does not mark it fresh while the refill is owed",
+    );
+    // The full refill resolves: now, and only now, the data is fresh.
+    for (const answer of boardReads.splice(0)) {
+      answer({ ok: true, status: 200, json: async () => ({}) } as Response);
+    }
+    await statuses.next((s) => s.fresh);
+    client.close();
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("a board response of an older connection lands after recovery and a newer stream board, and the view keeps the stream's", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  // The board resource wired as useHarnessd wires it (api.ts): one gate, the refill's read
+  // through it, and the stream event through the same gate. The holder stands in for the
+  // hook's state, so the assertion reads the data the view would show.
+  const board = viewState<BoardSnapshot>();
+  const boardView = gatedView<BoardSnapshot>(
+    (data) => board.set({ status: "ready", data }),
+    () => board.set({ status: "error", error: "the board read failed" }),
+  );
+  const boardReads: Array<(res: Response) => void> = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    if (String(input) === "/api/board") {
+      return new Promise<Response>((resolve) => boardReads.push(resolve));
+    }
+    return { ok: true, status: 200, json: async () => ({}) } as Response;
+  }) as typeof fetch;
+  try {
+    const client = connectEvents({
+      fetch: server.fetch,
+      timers,
+      refetch: makeRefetch({
+        board: () => boardView.load(readBoard()),
+        agents: () => Promise.resolve(),
+        logs: () => Promise.resolve(),
+        pause: () => Promise.resolve(),
+      }),
+    });
+    client.subscribe("board", boardView.stream);
+    const statuses = recorder();
+    client.onStatus(statuses.listener);
+    const first = server.respond();
+    await statuses.next((s) => s.connection === "live");
+    first.push(frame("snapshot-required", { reason: "too-old" }));
+    await statuses.next((s) => !s.fresh);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(boardReads.length, 1, "the old connection's board read is pending");
+    first.end();
+    await statuses.next((s) => s.connection === "reconnecting");
+    const second = server.respond();
+    await timers.advance(timers.delays()[0] ?? 0);
+    await statuses.next((s) => s.connection === "live");
+    assert.equal(boardReads.length, 2, "the carried refill reads the board again");
+    // The recovery refill completes: the view shows its board, and the data is fresh.
+    boardReads[1]?.(jsonBoard("second-refill"));
+    await statuses.next((s) => s.fresh);
+    assert.equal(board.shown()?.fetchedAt, "second-refill", "the recovery refill is shown");
+    // A newer stream board lands while the connection is live.
+    const streamed = nextEvent(client, "board");
+    second.push(frame("board", { fetchedAt: "stream", issues: [] }));
+    await streamed;
+    assert.equal(board.shown()?.fetchedAt, "stream", "the stream board is shown");
+    // The old connection's delayed response lands last: the gate drops it, so the view
+    // keeps the stream's board and stays fresh.
+    boardReads[0]?.(jsonBoard("first-connection"));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(board.shown()?.fetchedAt, "stream", "the stale board is dropped");
+    assert.equal(statuses.seen.at(-1)?.fresh, true, "the stale read changes no state");
     client.close();
   } finally {
     globalThis.fetch = original;

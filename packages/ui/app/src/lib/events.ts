@@ -11,7 +11,10 @@
 // and back to true only when the stream itself proves the connection current — a replayed
 // or live frame, or a keepalive, with no snapshot-required in front of it — or when the
 // snapshot refill the daemon asked for has completed and every loader succeeded. Each
-// connection has a generation, so a refill that outlives it never marks a newer one fresh.
+// connection has a generation, so a refill that outlives it never marks a newer one fresh;
+// and the snapshot requirement is the client's, not the connection's: a second disconnect
+// cancels the retry, so the requirement is carried to the next connection and the refill
+// runs again there, until a full refill of every read succeeds.
 import {
   type ServerEventPayloads,
   type ServerEventType,
@@ -104,9 +107,12 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
   // marking a newer connection fresh.
   let generation = 0;
   let refillId = 0;
-  // Per connection: a snapshot-required turns the refill into the only path back to fresh,
-  // and the connect's leading snapshot frames are not proof of anything yet.
-  let sawSnapshotRequired = false;
+  // The client's, not the connection's: a snapshot-required turns the full refill into the
+  // only path back to fresh, and the gap it names is not closed by connecting again — a
+  // second disconnect cancels the retry, so the requirement is carried to the next
+  // connection, where the refill runs again. Only a full refill that succeeds clears it.
+  // The connect's leading snapshot frames are not proof of anything yet.
+  let snapshotRequired = false;
   let nextSnapshotIndex = 0;
 
   const setStatus = (next: Partial<EventsStatus>): void => {
@@ -142,8 +148,10 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
         if (!current()) return;
         refetchAttempt = 0;
         // Only a snapshot refill for the current connection makes the data fresh: the
-        // reconnect log read never does, and a stale refill result is dropped.
+        // reconnect log read never does, and a stale refill result is dropped. Its success
+        // is also what clears the carried snapshot requirement.
         if (reason !== "snapshot-required") return;
+        snapshotRequired = false;
         setStatus({ fresh: true });
       },
       () => {
@@ -169,7 +177,9 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       return;
     }
     nextSnapshotIndex = SNAPSHOT_EVENT_TYPES.length;
-    if (!closed && !status.fresh && !sawSnapshotRequired) setStatus({ fresh: true });
+    // A carried snapshot-required keeps the stream's own proof from marking fresh: only the
+    // full refill does, whatever a keepalive or a durable frame says meanwhile.
+    if (!closed && !status.fresh && !snapshotRequired) setStatus({ fresh: true });
   };
 
   const handleFrame = (raw: string): void => {
@@ -204,8 +214,10 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
     for (const handler of handlers.get(type) ?? []) handler(parsed);
     if (type === "snapshot-required") {
       // The daemon refused the replay: the caller refills every read, and fresh returns
-      // when that refill completes. A failed read is retried; it reports its own error.
-      sawSnapshotRequired = true;
+      // when that refill completes. The requirement is the client's until then — a drop
+      // does not lift it, so the refill runs again on the next connection. A failed read
+      // is retried; it reports its own error.
+      snapshotRequired = true;
       setStatus({ fresh: false });
       runRefetch("snapshot-required");
       return;
@@ -261,7 +273,6 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       if (request.signal.aborted) return;
       if (!res.ok || res.body === null) throw new Error(`the event stream answered ${res.status}`);
       attempt = 0;
-      sawSnapshotRequired = false;
       nextSnapshotIndex = 0;
       const firstOpen = !opened;
       opened = true;
@@ -271,9 +282,11 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       if (!firstOpen) {
         // What was missed while the stream was down is replayed here and read again now;
         // the reads run beside the replay, so neither holds the other back. The read never
-        // marks fresh: the replay's frames, a live frame or a keepalive does.
+        // marks fresh: the replay's frames, a live frame or a keepalive does. A snapshot
+        // requirement carried over a disconnect runs the full refill again — the retry it
+        // had died with the last connection, and only its success makes the data fresh.
         setStatus({ fresh: false });
-        runRefetch("reconnect");
+        runRefetch(snapshotRequired ? "snapshot-required" : "reconnect");
         if (closed) return;
       }
       const reader = res.body.getReader();
