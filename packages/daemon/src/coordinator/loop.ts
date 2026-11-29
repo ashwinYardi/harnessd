@@ -726,9 +726,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /** Follows a run's events: its latest action and token use, and the UI's log. */
   function follow(l: LiveRun, run: AdapterRun): void {
     void (async () => {
+      const seenToolIds = new Set<string>();
       for await (const event of run.events) {
-        if (event.type === "tool") l.lastAction = oneLine(`${event.name} ${event.summary}`);
-        else if (event.type === "text") l.lastAction = oneLine(event.text).slice(0, 200);
+        if (event.type === "tool") {
+          if (event.id !== undefined) {
+            if (seenToolIds.has(event.id)) continue;
+            seenToolIds.add(event.id);
+          }
+          l.lastAction = oneLine(`${event.name} ${event.summary}`);
+        } else if (event.type === "text") l.lastAction = oneLine(event.text).slice(0, 200);
         else if (event.type === "usage") l.tokens = event.tokens.input + event.tokens.output;
         options.onAgentEvent?.({ issueKey: l.key, agent: l.entry.agent }, event);
       }

@@ -46,7 +46,14 @@ function fakeAdapter(replies: Reply[]) {
       else result.error = reply.error;
       const events: AdapterEvent[] = [
         { type: "start", taskId: task.id, pid: 1, argv: [], cwd: worktree },
-        { type: "tool", name: "Read", summary: "docs/SPEC.md" },
+        {
+          type: "tool",
+          id: "read-1",
+          name: "Read",
+          summary: "docs/SPEC.md",
+          input: { path: "docs/SPEC.md" },
+          status: "done",
+        },
         ...(typeof reply === "string" ? [{ type: "text" as const, text: reply }] : []),
         { type: "end", result },
       ];

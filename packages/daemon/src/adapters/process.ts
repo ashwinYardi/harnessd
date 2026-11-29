@@ -250,7 +250,7 @@ export function startProcessRun(options: ProcessRunOptions): AdapterRun {
   const events = new EventLog();
   const startedAt = performance.now();
 
-  const parser = options.parser((event) => pushEvent(event));
+  const toolCalls = new Map<string, Extract<AdapterEvent, { type: "tool" }>>();
   let stopReason: "timeout" | "cancelled" | "turn-cap" | "stall" | undefined;
   let hitTurnCap = false;
   let spawnError: string | undefined;
@@ -264,6 +264,7 @@ export function startProcessRun(options: ProcessRunOptions): AdapterRun {
     resolveResult = resolve;
   });
   const stallMs = options.stallMs ?? STALL_MS;
+  const parser = options.parser(pushEvent);
 
   let child: ChildProcess;
   try {
@@ -368,6 +369,7 @@ export function startProcessRun(options: ProcessRunOptions): AdapterRun {
 
   /** Every event resets the stall watchdog, stdout events and stderr lines included (D-048). */
   function pushEvent(event: AdapterEvent): void {
+    if (event.type === "tool" && event.id !== undefined) toolCalls.set(event.id, event);
     events.push(event);
     resetStall();
   }
@@ -428,6 +430,12 @@ export function startProcessRun(options: ProcessRunOptions): AdapterRun {
       run.reason = parsed.reason;
     }
     if (status === "limited" && parsed.resetAt !== undefined) run.resetAt = parsed.resetAt;
+    for (const [id, { status, name, summary, input }] of toolCalls) {
+      if (status === "running") {
+        pushEvent({ type: "tool", id, name, summary, input, status: "interrupted" });
+      }
+    }
+    toolCalls.clear();
     pushEvent({ type: "end", result: run });
     events.close();
     resolveResult(run);

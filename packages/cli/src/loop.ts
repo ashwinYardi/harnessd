@@ -416,7 +416,7 @@ async function buildLoop(deps: Deps): Promise<Built | Blocker> {
     // Each hold's start and end goes to the daily summary (MET-82).
     onHold: (event) => void visibility.hold(event),
     log,
-    // The UI's live log shows each tool call (MET-18); stdout stays one line per step.
+    // The coordinator forwards the first event of each tool call to the live log.
     onAgentEvent: (run, event) => {
       if (event.type === "tool") {
         logs.push(`${event.name} ${event.summary}`, {
