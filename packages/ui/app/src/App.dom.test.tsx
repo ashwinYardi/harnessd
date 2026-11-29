@@ -2,7 +2,8 @@
 // read routes, and an event stream that sends no frames. The tests check the shell's moving
 // parts (MET-303): the Board default, the routes-table sidebar links, the #/agents alias,
 // the Coordinator empty state, the loop-state block with its two separate stream facts, the
-// single pause control, and the detail pane that opens and closes on Esc. No network, no daemon.
+// single pause control, and the detail pane that opens and closes on Esc and puts focus back
+// on the opener's current node (review R2, R3). No network, no daemon.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -36,6 +37,7 @@ const READS: Record<string, unknown> = {
     maxConcurrent: 2,
   },
   "/api/board": { fetchedAt: null, issues: [] },
+  "/api/harnesses": { harnesses: [] },
   "/api/logs": { lines: [] },
   "/api/loop": { state: "running", blocking: [], repo: "harnessd" },
   "/api/pause": { paused: false },
@@ -217,4 +219,88 @@ test("Team lists a run under Recent runs as soon as it ends", async () => {
   });
   expect(document.querySelector('[aria-label="Current run"]')?.textContent).not.toContain("MET-41");
   expect(document.querySelector('[aria-label="Recent runs"]')?.textContent).toContain("MET-41");
+});
+
+test("setup keeps its label and blocker count while the daemon is paused (review R2)", async () => {
+  READS["/api/loop"] = { state: "setup", blocking: ["linear"], repo: "harnessd" };
+  READS["/api/pause"] = { paused: true, reason: "before the rebase" };
+  try {
+    await renderApp();
+
+    const sidebar = document.querySelector('aside[aria-label="Views"]');
+    expect(sidebar).not.toBeNull();
+    // A persisted pause does not override the Setup state (review R2): the blockers stay.
+    expect(sidebar?.textContent).toContain("Setup");
+    expect(sidebar?.textContent).toContain("1 to fix");
+    expect(sidebar?.textContent).not.toContain("Paused");
+    // The one pause control shows Resume, since the daemon is paused.
+    const controls = document.querySelectorAll("[data-pause-control]");
+    expect(controls.length).toBe(1);
+    expect(controls[0]?.getAttribute("aria-label")).toBe("Resume all agents");
+  } finally {
+    READS["/api/loop"] = { state: "running", blocking: [], repo: "harnessd" };
+    READS["/api/pause"] = { paused: false };
+  }
+});
+
+test("Esc restores focus to the rebuilt opener after a live update replaces its row (review R3)", async () => {
+  await renderApp();
+  await go("team");
+
+  const button = document.querySelector<HTMLButtonElement>('button[aria-label="Show ada\'s runs"]');
+  expect(button).not.toBeNull();
+  await act(async () => {
+    button?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).not.toBeNull();
+
+  // A live update ends the run, so the row's key changes and React rebuilds the opener.
+  await act(async () => {
+    const data = {
+      agents: [{ name: "ada", role: "frontend", harness: "claude-code", runs: [] }],
+      lastPollAt: null,
+      maxConcurrent: 2,
+    };
+    stream?.enqueue(new TextEncoder().encode(`event: agents\ndata: ${JSON.stringify(data)}\n\n`));
+  });
+  const rebuilt = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Show ada\'s runs"]',
+  );
+  expect(rebuilt).not.toBeNull();
+  expect(rebuilt).not.toBe(button);
+  expect(rebuilt?.isConnected).toBe(true);
+
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+  // Focus lands on the current opener, not on the node the row replaced.
+  expect(document.activeElement).toBe(rebuilt);
+});
+
+test("Esc with the opener's agent gone moves focus to the main pane (review R3)", async () => {
+  await renderApp();
+  await go("team");
+  const button = document.querySelector<HTMLButtonElement>('button[aria-label="Show ada\'s runs"]');
+  expect(button).not.toBeNull();
+  await act(async () => {
+    button?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  // The agent leaves the snapshot, so its opener is gone from the DOM entirely.
+  await act(async () => {
+    const data = { agents: [], lastPollAt: null, maxConcurrent: 2 };
+    stream?.enqueue(new TextEncoder().encode(`event: agents\ndata: ${JSON.stringify(data)}\n\n`));
+  });
+  expect(document.querySelector('button[aria-label="Show ada\'s runs"]')).toBeNull();
+
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  // No opener to restore: focus takes the stable main pane instead.
+  expect(document.activeElement).toBe(document.getElementById("main"));
 });

@@ -61,6 +61,16 @@ const rowKey = (row: AgentRow) => row.key;
 /** The agents' rows stack in one table, so a change above a pinned row holds too. */
 const STACKED = { stacked: true };
 
+/** An agent's opener button, found in the live DOM by its stable agent id (review R3):
+ *  a live update can rebuild the row that held the button, so the pane looks the opener
+ *  up when it closes instead of holding a node that may already be disconnected. */
+function findOpener(name: string): HTMLElement | null {
+  for (const button of document.querySelectorAll<HTMLElement>("[data-agent-opener]")) {
+    if (button.getAttribute("data-agent-opener") === name) return button;
+  }
+  return null;
+}
+
 function toGroups(agents: readonly AgentView[]): AgentGroup[] {
   return agents.map((agent) => ({
     id: agent.name,
@@ -81,7 +91,7 @@ function AgentName({
   agent: AgentView;
   rows: number;
   selected: boolean;
-  onSelect: (trigger: HTMLButtonElement) => void;
+  onSelect: () => void;
 }) {
   return (
     <th
@@ -96,7 +106,8 @@ function AgentName({
           "-mx-1 flex flex-col items-start gap-0.5 rounded-sm px-1 py-0.5 text-left outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
           selected && "bg-accent text-foreground",
         )}
-        onClick={(event) => onSelect(event.currentTarget)}
+        data-agent-opener={agent.name}
+        onClick={() => onSelect()}
         type="button"
       >
         <span className="flex items-center gap-1 text-sm">
@@ -129,7 +140,7 @@ function AgentRows({
   now: Date;
   rowProps: RowProps;
   selected: boolean;
-  onSelect: (trigger: HTMLButtonElement) => void;
+  onSelect: () => void;
 }) {
   const { agent } = group;
   // A pinned run that ended keeps its row; the agent is not also shown Idle below it. A pinned
@@ -294,10 +305,12 @@ export function Team({ api, holds, now }: ShellContext) {
   const live = useMemo(() => new Set(groups?.flatMap((g) => g.rows.map(rowKey))), [groups]);
   const running = snapshot?.agents.reduce((n, a) => n + a.runs.length, 0) ?? 0;
   const detail = useDetailPane();
-  const openAgent = (name: string, trigger: HTMLButtonElement) => {
+  const openAgent = (name: string) => {
     detail.open({
       id: name,
-      trigger,
+      // Resolved at close time, by agent id (review R3): the opener button can be replaced
+      // by a live update while the pane is open, so the pane never holds the node.
+      trigger: () => findOpener(name),
       render: (shell) => <AgentDetail agentName={name} shell={shell} />,
       title: name,
     });
@@ -372,7 +385,7 @@ export function Team({ api, holds, now }: ShellContext) {
                       limits={limits}
                       live={live}
                       now={now}
-                      onSelect={(trigger) => openAgent(group.agent.name, trigger)}
+                      onSelect={() => openAgent(group.agent.name)}
                       rowProps={rowProps}
                       selected={detail.id === group.agent.name}
                     />

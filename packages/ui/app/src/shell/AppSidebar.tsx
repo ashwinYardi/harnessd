@@ -68,13 +68,18 @@ export function AppSidebar({
   const paused = pause.shown.paused;
   const since = pause.confirmed.paused ? pause.confirmed.since : undefined;
   const reason = pause.confirmed.reason;
+  // Setup wins the state line (review R2): a daemon in setup can also carry a persisted
+  // pause, and hiding the blockers behind "Paused" would hide the work that unblocks it.
+  // The one pause control still shows Resume while the daemon is paused.
+  const inSetup = loopState === "setup";
+  const showPaused = paused && !inSetup;
   // One line that names the loop's state whole, for the rail dot and the title attribute.
-  const loopLine = paused
-    ? `Paused${since ? ` since ${clockTime(since)}` : ""}${reason ? `: ${reason}` : ""}`
-    : loopState === "setup"
-      ? `Setup: ${blockers} to fix`
+  const loopLine = inSetup
+    ? `Setup: ${blockers} to fix${paused ? `, paused${reason ? `: ${reason}` : ""}` : ""}`
+    : showPaused
+      ? `Paused${since ? ` since ${clockTime(since)}` : ""}${reason ? `: ${reason}` : ""}`
       : "Running";
-  const stateDot = paused ? "bg-warning" : loopState === "setup" ? "bg-destructive" : "bg-success";
+  const stateDot = showPaused ? "bg-warning" : inSetup ? "bg-destructive" : "bg-success";
   const badge: Partial<Record<View, React.ReactNode>> = {
     board: needsYou > 0 && (
       <Badge variant="destructive">
@@ -166,10 +171,10 @@ export function AppSidebar({
             <span
               className={cn(
                 "hidden truncate font-medium text-xs md:inline",
-                paused && "text-warning-foreground",
+                showPaused && "text-warning-foreground",
               )}
             >
-              {paused ? "Paused" : loopState === "setup" ? "Setup" : "Running"}
+              {showPaused ? "Paused" : inSetup ? "Setup" : "Running"}
             </span>
             <PauseButton
               onToggle={onTogglePause}
@@ -177,14 +182,14 @@ export function AppSidebar({
               status={`${loopLine}. Transport: ${TRANSPORT[connection]}. Data: ${fresh ? "Fresh" : "Catching up"}.`}
             />
           </div>
-          {paused && (since || reason) && (
+          {showPaused && (since || reason) && (
             <p className="hidden truncate px-0.5 text-muted-foreground text-xs md:block">
               {since ? `since ${clockTime(since)}` : ""}
               {since && reason ? " · " : ""}
               {reason ?? ""}
             </p>
           )}
-          {loopState === "setup" && !paused && (
+          {inSetup && (
             <p className="hidden px-0.5 text-destructive-foreground text-xs md:block">
               {blockers} to fix
             </p>

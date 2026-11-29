@@ -6,7 +6,15 @@
 // takes until it leaves (then the focus goes back where it came from).
 import { Dialog as DetailDialogPrimitive } from "@base-ui/react/dialog";
 import { XIcon } from "lucide-react";
-import { createContext, type ReactNode, useContext, useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "../components/ui/button.tsx";
 import { DIALOG_OVERLAY_CLASS } from "../components/ui/dialog.tsx";
 import { ScrollArea } from "../components/ui/scroll-area.tsx";
@@ -16,7 +24,12 @@ import type { ShellContext } from "../lib/route.ts";
 export interface Detail {
   id: string;
   title: string;
-  trigger: HTMLElement;
+  /**
+   * Finds the opener at close time (review R3): a live update can replace the row that
+   * held the opening button, so the pane resolves it instead of holding a node that may
+   * already be disconnected. Null sends focus to the main pane.
+   */
+  trigger: () => HTMLElement | null;
   /** Builds the pane's content at render time, on the shell's fresh data. */
   render: (shell: ShellContext) => ReactNode;
 }
@@ -81,8 +94,14 @@ export function DetailPane({
   useEffect(() => {
     if (open && !isSheet && detail) panel.current?.focus({ preventScroll: true });
   }, [detail, isSheet, open]);
+  /** Focus goes back to the opener's current node — or the main pane when it is gone. */
+  const restoreFocus = useCallback(() => {
+    const opener = detail?.trigger();
+    if (opener) opener.focus({ preventScroll: true });
+    else document.getElementById("main")?.focus({ preventScroll: true });
+  }, [detail]);
   const close = () => {
-    if (!isSheet) detail?.trigger.focus({ preventScroll: true });
+    if (!isSheet) restoreFocus();
     onClose();
     if (!isSheet) onClosed();
   };
@@ -95,13 +114,13 @@ export function DetailPane({
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (document.querySelector("[role=dialog], [role=menu], [role=listbox]")) return;
       e.preventDefault();
-      detail?.trigger.focus({ preventScroll: true });
+      restoreFocus();
       onClose();
       onClosed();
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [detail, open, isSheet, onClose, onClosed]);
+  }, [open, isSheet, restoreFocus, onClose, onClosed]);
 
   const pane = detail && (
     <>
@@ -145,7 +164,7 @@ export function DetailPane({
               "fixed inset-y-0 right-0 z-50 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 outline-none",
               SHEET_MOTION,
             )}
-            finalFocus={() => detail?.trigger ?? null}
+            finalFocus={() => detail?.trigger() ?? document.getElementById("main")}
             tabIndex={-1}
           >
             {pane}

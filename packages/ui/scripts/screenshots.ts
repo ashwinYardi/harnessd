@@ -3,6 +3,10 @@
 // browser the same way QA does (packages/daemon/src/coordinator/qa-app.ts): an installed
 // Google Chrome first, then an installed Playwright Chromium. It downloads nothing.
 //
+// The daemon resolves to its dist output (review R1), which a fresh checkout does not have,
+// so it and the screenshot helpers load inside main, only after the build below. views.ts
+// is in-repo source with no imports, so it may load statically.
+//
 // Usage: pnpm screenshots   (from the repo root)
 
 import { spawn } from "node:child_process";
@@ -10,15 +14,6 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { findBrowserExecutable } from "@harnessd/daemon";
-import {
-  browserLookup,
-  SCREENSHOT_FOLDERS,
-  SCREENSHOT_THEMES,
-  SCREENSHOT_VIEWS,
-  screenshotName,
-  screenshotPaths,
-} from "../app/src/lib/screenshots.ts";
 import { VIEWS } from "../app/src/lib/views.ts";
 
 /** How long the demo server may take to answer. */
@@ -143,8 +138,14 @@ async function main(): Promise<void> {
       });
     });
 
+    step = "load modules";
+    // Only after the build (review R1): @harnessd/daemon resolves to dist/index.js, which is
+    // missing until the step above, and lib/screenshots.ts reads the daemon's fix line.
+    const daemon = await import("@harnessd/daemon");
+    const helpers = await import("../app/src/lib/screenshots.ts");
+
     step = "browser lookup";
-    const browserPath = browserLookup(await findBrowserExecutable());
+    const browserPath = helpers.browserLookup(await daemon.findBrowserExecutable());
     if (!browserPath.ok) {
       fail(step, browserPath.message);
       process.exitCode = browserPath.exitCode;
@@ -165,7 +166,7 @@ async function main(): Promise<void> {
     try {
       await waitUntilAnswers(demo.url, demo);
       step = "prepare output folders";
-      for (const folder of SCREENSHOT_FOLDERS) {
+      for (const folder of helpers.SCREENSHOT_FOLDERS) {
         await mkdir(join(root, folder), { recursive: true });
       }
 
@@ -176,7 +177,7 @@ async function main(): Promise<void> {
         headless: true,
       });
       try {
-        for (const theme of SCREENSHOT_THEMES) {
+        for (const theme of helpers.SCREENSHOT_THEMES) {
           const context = await browser.newContext({
             deviceScaleFactor: 2,
             reducedMotion: "reduce",
@@ -186,7 +187,7 @@ async function main(): Promise<void> {
             // Prevent any saved appearance from masking the emulated system preference.
             await context.addInitScript(() => localStorage.clear());
             for (const view of VIEWS) {
-              step = `capture ${screenshotName(view.id, theme)}`;
+              step = `capture ${helpers.screenshotName(view.id, theme)}`;
               const page = await context.newPage();
               await page.emulateMedia({ colorScheme: theme });
               await page.goto(`${demo.url}/#${view.path}`, { waitUntil: "load" });
@@ -196,7 +197,7 @@ async function main(): Promise<void> {
               await page.locator('main [aria-busy="true"]').first().waitFor({ state: "hidden" });
               await page.evaluate("document.fonts.ready");
               const png = await page.screenshot();
-              for (const path of screenshotPaths(view.id, theme)) {
+              for (const path of helpers.screenshotPaths(view.id, theme)) {
                 await writeFile(join(root, path), png);
               }
               await page.close();
@@ -214,9 +215,9 @@ async function main(): Promise<void> {
     }
 
     console.log(
-      `pnpm screenshots: wrote ${SCREENSHOT_VIEWS.length * SCREENSHOT_THEMES.length} PNGs to each folder`,
+      `pnpm screenshots: wrote ${helpers.SCREENSHOT_VIEWS.length * helpers.SCREENSHOT_THEMES.length} PNGs to each folder`,
     );
-    for (const folder of SCREENSHOT_FOLDERS) console.log(`  ${folder}/`);
+    for (const folder of helpers.SCREENSHOT_FOLDERS) console.log(`  ${folder}/`);
   } catch (error) {
     fail(step, error instanceof Error ? error.message : String(error));
   }
