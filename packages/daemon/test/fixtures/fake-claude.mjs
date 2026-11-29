@@ -3,6 +3,8 @@
 // FAKE_CLAUDE_MODE: ok (default) | error | malformed | hang | hang-stubborn | silent | limit-result |
 // limit-stderr | limit-hang | rate-limit-ok | error-success | error-stderr |
 // rate-limit-then-error | max-turns
+// FAKE_CLAUDE_TRANSCRIPT: a stream-json file to print instead of a mode (MET-278 replay).
+// FAKE_CLAUDE_EXIT: the exit code with a transcript, default 0.
 // FAKE_CLAUDE_RECORD: file to write {argv, cwd, grandchildPid?, probe?, inspect?} into.
 // FAKE_CLAUDE_PROBE: copied into the record as `probe`, to see the child's environment.
 // FAKE_CLAUDE_INSPECT=1: also records what the run sees in its cwd: the skill folders in
@@ -12,6 +14,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const mode = process.env.FAKE_CLAUDE_MODE ?? "ok";
+const transcript = process.env.FAKE_CLAUDE_TRANSCRIPT;
 const recordPath = process.env.FAKE_CLAUDE_RECORD;
 const record = { argv: process.argv.slice(2), cwd: process.cwd() };
 if (process.env.FAKE_CLAUDE_PROBE !== undefined) record.probe = process.env.FAKE_CLAUDE_PROBE;
@@ -68,7 +71,12 @@ function result(fields) {
 
 save();
 
-if (mode === "ok" || mode === "malformed") {
+if (transcript !== undefined) {
+  // MET-278: replay a recorded or CLI-shaped transcript through the real parser.
+  process.stdout.write(readFileSync(transcript, "utf8"));
+  const exit = Number(process.env.FAKE_CLAUDE_EXIT ?? "0");
+  process.exitCode = Number.isInteger(exit) ? exit : 0;
+} else if (mode === "ok" || mode === "malformed") {
   init();
   if (mode === "malformed") {
     process.stdout.write("this is not json\n");

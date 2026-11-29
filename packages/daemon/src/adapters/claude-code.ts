@@ -2,8 +2,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   type AdapterEvent,
+  cutToolResult,
   emptyTokenUsage,
   type HarnessAdapter,
+  type HarnessCapabilities,
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
@@ -64,6 +66,15 @@ function isolationArgs(cwd: string | undefined): string[] {
   return ["--setting-sources", "project", "--strict-mcp-config", "--mcp-config", mcp];
 }
 
+/** MET-278: what Claude Code can do, as the Team view reads it. */
+export const CLAUDE_CODE_CAPABILITIES: HarnessCapabilities = {
+  resume: true,
+  interrupt: false,
+  readOnly: true,
+  streamingDeltas: true,
+  models: { kind: "none" },
+};
+
 /**
  * Builds the argv for `claude` print mode with stream-json output.
  * `cwd` is the run's directory; it decides how --mcp-config is passed.
@@ -75,6 +86,8 @@ export function claudeArgs(task: Task, options: ClaudeCodeOptions = {}, cwd?: st
     "--output-format",
     "stream-json",
     "--verbose",
+    // MET-278: stream text as it is written, so a chat can show a turn before it ends.
+    "--include-partial-messages",
     ...isolationArgs(cwd),
   ];
   // MET-156: a QA send-back resumes the part's own session; every flag above stays.
@@ -101,6 +114,7 @@ export function createClaudeCodeAdapter(options: ClaudeCodeOptions = {}): Harnes
   return {
     id: "claude-code",
     canResume: true,
+    capabilities: CLAUDE_CODE_CAPABILITIES,
     start: (task, worktree) =>
       startProcessRun({
         task,
@@ -133,6 +147,9 @@ class StreamJsonParser implements LineParser {
   #messageUsage = new Map<string, TokenUsage>();
   #resultUsage: TokenUsage | undefined;
   #anonymous = 0;
+  /** Tool calls of this run by id, so a tool_result can name the call it answers (MET-278). */
+  #tools = new Map<string, { name: string; summary: string; input: unknown }>();
+  #fallbackTools = 0;
 
   constructor(emit: (event: AdapterEvent) => void, maxTurns?: number) {
     this.#emit = emit;
@@ -160,11 +177,17 @@ class StreamJsonParser implements LineParser {
       case "assistant":
         this.#assistant(value.message);
         return;
+      case "user":
+        this.#user(value.message);
+        return;
+      case "stream_event":
+        this.#streamEvent(value.event);
+        return;
       case "result":
         this.#result(value);
         return;
       default:
-        // user (tool results), stream_event and future types carry nothing we report.
+        // Future types carry nothing we report.
         return;
     }
   }
@@ -244,7 +267,20 @@ class StreamJsonParser implements LineParser {
       if (block.type === "text" && typeof block.text === "string" && block.text !== "") {
         this.#emit({ type: "text", text: block.text });
       } else if (block.type === "tool_use" && typeof block.name === "string") {
-        this.#emit({ type: "tool", name: block.name, summary: summarizeInput(block.input) });
+        const id =
+          typeof block.id === "string" && block.id !== ""
+            ? block.id
+            : `claude-code-${++this.#fallbackTools}`;
+        const summary = summarizeInput(block.input);
+        this.#tools.set(id, { name: block.name, summary, input: block.input });
+        this.#emit({
+          type: "tool",
+          id,
+          name: block.name,
+          summary,
+          input: block.input,
+          status: "running",
+        });
       }
     }
     const usage = parseUsage(message.usage);
@@ -253,6 +289,36 @@ class StreamJsonParser implements LineParser {
     const previous = this.#messageUsage.get(id);
     this.#messageUsage.set(id, usage);
     if (!previous || !sameUsage(previous, usage)) this.#emitUsage();
+  }
+
+  /** MET-278: a tool_result block ends the call it names; a call this run never saw is silent. */
+  #user(message: unknown): void {
+    if (!isRecord(message)) return;
+    const content = Array.isArray(message.content) ? message.content : [];
+    for (const block of content) {
+      if (!isRecord(block) || block.type !== "tool_result") continue;
+      const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
+      const call = id === "" ? undefined : this.#tools.get(id);
+      if (call === undefined) continue;
+      this.#emit({
+        type: "tool",
+        id,
+        name: call.name,
+        summary: call.summary,
+        input: call.input,
+        status: block.is_error === true ? "error" : "done",
+        result: cutToolResult(toolResultText(block.content)),
+      });
+    }
+  }
+
+  /** MET-278: only a text delta is reported; every other stream_event stays silent. */
+  #streamEvent(event: unknown): void {
+    if (!isRecord(event) || event.type !== "content_block_delta") return;
+    const delta = event.delta;
+    if (!isRecord(delta) || delta.type !== "text_delta") return;
+    if (typeof delta.text !== "string" || delta.text === "") return;
+    this.#emit({ type: "text_delta", text: delta.text });
   }
 
   #result(value: Record<string, unknown>): void {
@@ -300,6 +366,19 @@ function sameUsage(a: TokenUsage, b: TokenUsage): boolean {
     a.cacheRead === b.cacheRead &&
     a.cacheWrite === b.cacheWrite
   );
+}
+
+/** A tool_result's text: its string content, or the text blocks joined by a newline. */
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (isRecord(block) && block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  return parts.join("\n");
 }
 
 const ERROR_MAX = 500;
