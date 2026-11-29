@@ -55,7 +55,7 @@ export interface ReviewFinding {
   item?: string;
   /** The new evidence that a carried saved finding is still not fixed (D-061). */
   evidence?: string;
-  /** Why a blocking finding blocks; a review blocking finding without one is a nit (D-067). */
+  /** Why a blocking finding blocks; one without it still blocks and is logged (D-067). */
   why?: ReviewBlockReason;
 }
 
@@ -203,9 +203,9 @@ function nonEmpty(value: unknown): value is string {
  * An approve with a blocking finding, or changes_requested with no blocking finding, is a
  * schema error. Invalid JSON after the backslash repair stays `not_json` (D-052).
  *
- * Then the one-pass rules (D-067): a blocking finding with no allowed `why`, or one outside
- * `deltaFiles` on a delta review, is kept as a nit with one log line. A changes_requested
- * verdict with no blocking finding left approves.
+ * Then the one-pass checks (D-067): a blocking finding with no allowed `why`, or one outside
+ * `deltaFiles` on a delta review, stays blocking and gets one log line. The parser never
+ * changes a severity or the decision: only the reviewer passes a PR.
  */
 export function parseReviewVerdict(
   text: string,
@@ -270,22 +270,18 @@ export function parseReviewVerdict(
       error: "decision: changes_requested needs at least one blocking finding",
     };
   }
+  // Fail closed (D-067): only the reviewer passes a PR, so no rule changes a severity or
+  // the decision. A rule breach is logged once per finding.
   const log = options.log ?? (() => {});
   for (const finding of blocking) {
     const where = `${finding.file}:${finding.line}`;
     if (finding.why === undefined) {
-      finding.severity = "nit";
-      log(`blocking finding ${where} has no allowed why, kept as a nit`);
+      log(`blocking finding ${where} has no allowed why, kept blocking`);
     } else if (options.deltaFiles !== undefined && !options.deltaFiles.has(finding.file)) {
-      finding.severity = "nit";
-      log(`blocking finding ${where} is outside the delta, kept as a nit`);
+      log(`blocking finding ${where} is outside the delta, kept blocking`);
     }
   }
-  let decision: ReviewVerdict["decision"] = value.decision;
-  if (decision === "changes_requested" && !findings.some((f) => f.severity === "blocking")) {
-    decision = "approve";
-    log("changes_requested had no blocking finding left, approved");
-  }
+  const decision = value.decision;
   return { ok: true, verdict: { decision, findings } };
 }
 
@@ -487,7 +483,7 @@ function proofSections(ci: PullRequestCheck[] | undefined, evidence: string | un
 /** What a review may block on; everything else is a nit (D-067). */
 const BLOCK_RULES = [
   "- Block only on correctness, security, scope, or a Done-when item that the change misses or the Evidence does not prove.",
-  "- Set `why` on each blocking finding: `correctness`, `security`, `scope` or `done_when`. harnessd keeps a blocking finding with no allowed `why` as a nit.",
+  "- Set `why` on each blocking finding: `correctness`, `security`, `scope` or `done_when`. A blocking finding with no allowed `why` still blocks, and harnessd logs it.",
   "- Everything else is a nit: style, naming, structure, the rubric's polish points. A nit never blocks. harnessd posts every nit in one comment.",
 ];
 
@@ -607,7 +603,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       ...(delta === undefined
         ? []
         : [
-            "- This is a delta review: a blocking finding must be in a file the delta changes. harnessd keeps any other blocking finding as a nit.",
+            "- This is a delta review: raise a blocking finding only in a file the delta changes. harnessd logs any other blocking finding.",
           ]),
       "- Approve only when there is no blocking finding.",
     ].join("\n"),
@@ -933,7 +929,7 @@ export async function runReview(
       log(`${part.key}: no review delta, full review`);
     }
     let deltaFiles: ReadonlySet<string> = new Set();
-    /** The delta's files on a delta review, so a blocking finding stays in the delta (D-067). */
+    /** The delta's files on a delta review, to log a blocking finding outside it (D-067). */
     let deltaReviewFiles: ReadonlySet<string> | undefined;
     if (since !== undefined && delta !== undefined) {
       const readFiles = deps.deltaFiles ?? gitDeltaFiles;

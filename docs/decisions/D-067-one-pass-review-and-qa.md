@@ -1,4 +1,4 @@
-# D-067 The reviewer blocks only on real defects, and a delta review blocks only in the delta
+# D-067 The reviewer blocks only on real defects, and the parser never passes a PR
 
 Status: accepted 2026-11-29. Fast loop step F2, part B. Amends D-060 (the review prompt and verdict) and D-044 (the QA prompt reads the builder's Evidence). Builds on D-066. D-061 (the re-review), D-062 (the coordinator route) and D-054 to D-056 (QA cases and the re-QA) do not change.
 
@@ -17,13 +17,16 @@ The prompt says: block only on correctness, security, scope, or a Done-when item
 
 ## The verdict
 
-A finding gains one optional key, `why`: `correctness`, `security`, `scope` or `done_when`. The parser enforces the rules after the D-060 schema checks:
+A finding gains one optional key, `why`: `correctness`, `security`, `scope` or `done_when`. The prompt requires it on every blocking finding. The parser checks it after the D-060 schema checks, and it fails closed:
 
-- a blocking finding with no `why`, or a `why` outside the four, is kept as a nit with one log line: `<key>: blocking finding <file>:<line> has no allowed why, kept as a nit`;
-- on a delta review, a blocking finding in a file the delta does not change is kept as a nit with one log line: `<key>: blocking finding <file>:<line> is outside the delta, kept as a nit`. When git cannot list the delta's files, the findings stay as given;
-- a `changes_requested` verdict with no blocking finding left becomes `approve`, with one log line.
+- a finding the reviewer marks `nit` never blocks;
+- a blocking finding with no `why`, or a `why` outside the four, stays blocking. The loop logs it once: `<key>: blocking finding <file>:<line> has no allowed why, kept blocking`;
+- on a delta review, a blocking finding in a file the delta does not change stays blocking. The loop logs it once: `<key>: blocking finding <file>:<line> is outside the delta, kept blocking`;
+- the code never changes a severity, and never turns a `changes_requested` verdict into an approve. Only the reviewer passes a PR.
 
-So a nit never causes `changes_requested`. An approve with a blocking finding, and a `changes_requested` verdict that the reviewer sent with no blocking finding, stay schema errors (D-060). `reviewerHeads` and the pending records keep `why` with each finding. An old `loop.json` loads unchanged.
+The D-061 re-review rules do not change.
+
+An approve with a blocking finding, and a `changes_requested` verdict with no blocking finding, stay schema errors (D-060). `reviewerHeads` and the pending records keep `why` with each finding. An old `loop.json` loads unchanged.
 
 ## QA
 
@@ -33,6 +36,6 @@ A re-QA already checks only the saved cases, the Verify commands and the repo te
 
 ## Why
 
-On 2026-11-27 and 2026-11-28, review and QA rounds each found one more, rarer fault in the same area, and several findings were polish. The owner's direction: the builder attaches the proof, and the reviewer and QA each take one pass with narrow re-checks. A deterministic parser rule makes "block only on a real defect" testable, the same way D-061 enforces the delta-only rule for a re-review.
+On 2026-11-27 and 2026-11-28, review and QA rounds each found one more, rarer fault in the same area, and several findings were polish. The owner's direction: the builder attaches the proof, and the reviewer and QA each take one pass with narrow re-checks. The prompt states the rule, and a deterministic log line shows each breach. The code does not override the reviewer.
 
-The trade-off: a real fault that the reviewer labels without an allowed `why` reaches QA as a nit. The prompt names the four reasons and the comment still lists the nit, so a human or QA can see it.
+The trade-off: the parser does not stop a blocking finding that breaks the rule, so a polish finding can still send the part back once. The log line shows the breach, and the coordinator decides the fix (D-062). The other choice, a parser that turns such a finding into a nit, would let code pass a PR that the reviewer did not pass.

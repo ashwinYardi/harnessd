@@ -1708,7 +1708,7 @@ test("the review prompt gives the CI result, the builder's Evidence and the bloc
   assert.ok(bare.includes("## CI\n(could not read the checks"));
 });
 
-test("a blocking finding with no allowed why becomes a nit, and a verdict with none left approves (D-067)", () => {
+test("a blocking finding with no allowed why stays blocking and is logged once; a nit never blocks (D-067)", () => {
   const logs: string[] = [];
   const finding = { file: "src/a.ts", line: 3, kind: "code", text: "Rename it." };
   const parsed = parseReviewVerdict(
@@ -1724,20 +1724,24 @@ test("a blocking finding with no allowed why becomes a nit, and a verdict with n
   );
   assert.equal(parsed.ok, true);
   if (!parsed.ok) return;
-  assert.equal(parsed.verdict.decision, "approve", "nits never cause changes_requested");
+  assert.equal(parsed.verdict.decision, "changes_requested", "only the reviewer passes a PR");
   assert.deepEqual(
     parsed.verdict.findings.map((f) => [f.line, f.severity]),
     [
-      [3, "nit"],
-      [4, "nit"],
+      [3, "blocking"],
+      [4, "blocking"],
       [5, "nit"],
     ],
   );
   assert.deepEqual(logs, [
-    "blocking finding src/a.ts:3 has no allowed why, kept as a nit",
-    "blocking finding src/a.ts:4 has no allowed why, kept as a nit",
-    "changes_requested had no blocking finding left, approved",
+    "blocking finding src/a.ts:3 has no allowed why, kept blocking",
+    "blocking finding src/a.ts:4 has no allowed why, kept blocking",
   ]);
+
+  const nits = parseReviewVerdict(
+    JSON.stringify({ decision: "approve", findings: [{ ...finding, severity: "nit" }] }),
+  );
+  assert.equal(nits.ok && nits.verdict.decision, "approve", "a nit never blocks");
 
   for (const why of ["correctness", "security", "scope", "done_when"]) {
     const kept = parseReviewVerdict(
@@ -1751,7 +1755,7 @@ test("a blocking finding with no allowed why becomes a nit, and a verdict with n
   }
 });
 
-test("runReview reads CI, passes the Evidence, and a delta review keeps blocking findings in the delta only (D-067)", async () => {
+test("runReview reads CI, passes the Evidence, and a delta review logs a blocking finding outside the delta and keeps it blocking (D-067)", async () => {
   const prompts: string[] = [];
   const logs: string[] = [];
   const blocking = (file: string) => ({
@@ -1815,11 +1819,11 @@ test("runReview reads CI, passes the Evidence, and a delta review keeps blocking
     result.verdict?.findings.map((f) => [f.file, f.severity]),
     [
       ["src/delta.ts", "blocking"],
-      ["src/old.ts", "nit"],
+      ["src/old.ts", "blocking"],
     ],
   );
   assert.ok(
-    logs.includes(`${part.key}: blocking finding src/old.ts:1 is outside the delta, kept as a nit`),
+    logs.includes(`${part.key}: blocking finding src/old.ts:1 is outside the delta, kept blocking`),
     logs.join("\n"),
   );
 });
