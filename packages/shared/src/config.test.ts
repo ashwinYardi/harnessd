@@ -133,8 +133,8 @@ test("limits.token_budget accepts S and M and rejects another key", () => {
   );
 });
 
-test("limits.max_turns defaults to S 80 and M 160, and rejects a bad value", () => {
-  assert.deepEqual(DEFAULT_SETTINGS.limits.max_turns, { S: 80, M: 160 });
+test("limits.max_turns has no default, and rejects a bad value", () => {
+  assert.deepEqual(DEFAULT_SETTINGS.limits.max_turns, {});
   assert.deepEqual(parseConfigFile({ limits: { max_turns: { S: 40, M: 90 } } }, FILE), {
     limits: { max_turns: { S: 40, M: 90 } },
   });

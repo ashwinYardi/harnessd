@@ -20,7 +20,7 @@ max_parents = 1   # parents in flight from grill to Done, Canceled or Needs inpu
 budget_minutes = { S = 30, M = 120 }   # L has no budget: split it (D-014)
 token_budget = { S = 3000000, M = 6000000 }   # weighted; an unknown size counts as M (D-043)
 cached_token_weight = 0.1   # a cached token counts this much of a new input token (D-043)
-max_turns = { S = 80, M = 160 }   # builder run turn cap; QA (S 40, M 80) and coordinator 50 are in code (D-045, D-047)
+# max_turns = { S = 80, M = 160 }   # optional builder turn cap per size; no default, so builders have no cap (D-070). QA (S 40, M 80) and coordinator 50 are in code (D-045, D-047)
 qa_max_failures = 2   # QA, the gate and a failed review run (D-014); not a review round (D-062)
 max_review_rounds = 6   # changes_requested reviews per part before the cap escalation (D-062)
 
@@ -108,16 +108,16 @@ The weighted sum is `input + output + round(cached × limits.cached_token_weight
 **The defaults fit one M ticket (D-043).** Two MET-128-sized builds (2 × 1,470,055), one QA round (335,000 weighted) and 540,000 raw grill and plan tokens total 3,815,110 of 6,000,000. S is half of M.
 
 ### Turn caps and tool output (D-045)
-`limits.max_turns` is the model turns one **builder** part run may take, keyed by size like `budget_minutes`: `S = 80`, `M = 160`. A value is a positive integer per size, and an unknown size counts as M. It is optional and merges per layer like the other `limits` keys. Zero, a negative number, a non-integer or a size key other than S or M is a config error. The loop reads the part's size before it starts the run.
+`limits.max_turns` is the model turns one **builder** part run may take, keyed by size like `budget_minutes`, for example `S = 80`, `M = 160`. It has **no default**: a builder run has no turn cap unless the config sets a value for its size (D-070). A value is a positive integer per size, and an unknown size counts as M. It is optional and merges per layer like the other `limits` keys. Zero, a negative number, a non-integer or a size key other than S or M is a config error. The loop reads the part's size before it starts the run.
 
 The other roles have caps in code, not in config: **QA S 40 and M 80** for the parent's size, and **coordinator grill and plan 50**. QA judges one PR against a checklist, and grill and plan write one reply. A QA cap of 40 for every size stopped the QA of a 17-file M PR twice with no verdict (D-047).
 
 A run at its cap ends `error` with `turn cap (<n> turns)` and no failure reason. It is not shipped; it follows the normal error rule: one attempt is counted, the worktree is kept when it holds unshipped work, and the next attempt resumes the same branch (D-039). A turn-capped QA run counts as a QA failure, as an agent error does. A turn-capped grill or plan run is an error run; the plan retries once, and a second bad plan moves the parent to Needs input (D-049).
 
-**The numbers come from MET-131 and D-043.**
+**Sizing, if you set a cap.** The numbers come from MET-131 and D-043.
 - A MET-128 build averaged about **22.6k weighted tokens per turn** (1,470,055 weighted tokens over about 65 turns). 80 turns is about **1.8M** weighted tokens, under the S budget of 3M. 160 turns is about **3.6M**, under the M budget of 6M.
 - A 65-turn MET-128 build fits S with room to spare. The 190-turn builds measured on 2026-11-22 are the runaway case that the cap stops.
-- The wall-clock budget and the token budget still apply. The first limit that a run hits stops it. A time-budget stop stays `timeout`; a turn-cap stop is `error`.
+- With no builder cap, the wall-clock budget, the token budget and the stall check stop a runaway builder. They still apply when a cap is set. The first limit that a run hits stops it. A time-budget stop stays `timeout`; a turn-cap stop is `error`.
 
 **The tool-output cap per harness.** Each cap keeps one tool result near 5k tokens (20,000 bytes is about 5k tokens). One 50 KiB result is about 12.8k tokens, and every later turn sends it again. These values were checked on the versions named here:
 - **Claude Code 2.1.329:** `BASH_MAX_OUTPUT_LENGTH=20000` in the child's environment, about 5k tokens of one Bash result. The default is 30,000 characters.

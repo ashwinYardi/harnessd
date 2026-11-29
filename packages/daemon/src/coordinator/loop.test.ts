@@ -1970,7 +1970,7 @@ test("a turn-capped part counts one attempt and is not shipped", async () => {
   });
 
   await t.loop.tick();
-  assert.equal(t.adapter.runs()[0]?.maxTurns, 80);
+  assert.equal(t.adapter.runs()[0]?.maxTurns, undefined, "a builder has no default turn cap");
   t.adapter.pending[0]?.finish("error", "turn cap (80 turns)");
   await t.loop.idle();
   assert.equal(part.state, "Ready");
