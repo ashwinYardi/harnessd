@@ -42,6 +42,8 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
 **Blocked**: an issue whose PR waits for a human at the merge gate (D-013), for example because it touches a protected path. An issue that only waits for another issue is not Blocked; it shows its blockers.
 
+**Split reason**: the plan's `reason` when the coordinator plans more than one part, for example work that will not fit one part of size M, or independent chunks. One part is the default and needs no split reason, only a `reason` (D-071). _Avoid_: size rule.
+
 **Budget used**: elapsed wall-clock time of a run over its size budget (S 30 min, M 2 h, D-014).
 
 **Reviewed head**: the PR head sha that QA read for one part, with its verdict (`approved` or `changes_requested`), kept per part in `loop.json`. A part whose PR head is still the approved sha gets no second QA run (D-040). _Avoid_: reviewed commit, last sha.

@@ -29,22 +29,16 @@ export type PartQa = (typeof PART_QA)[number];
 
 const SIZES: readonly Size[] = ["S", "M", "L"];
 
-/** At most this many parts per issue; more means the issue itself is wrong. */
+/**
+ * At most this many parts per issue; more means the issue itself is wrong. A part has no
+ * Done-when or file cap: the coordinator decides the split, and size M bounds a part (D-071).
+ */
 export const MAX_PLAN_PARTS = 6;
-
-/** A part covers at most this many parent Done-when items (MET-160). */
-export const MAX_PART_DONE_WHEN = 3;
-
-/** A part changes at most this many files (MET-160). */
-export const MAX_PART_FILES = 8;
 
 /** The plan rules a rejection names (MET-253). */
 export const PLAN_RULES = [
   "shape",
   "empty_field",
-  "max_done_when",
-  "max_files",
-  "wrong_area",
   "part_order",
   "docs_only_part",
   "done_when_range",
@@ -67,9 +61,6 @@ export interface PlanCheckError {
 export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   shape: "D-049",
   empty_field: "D-049",
-  max_done_when: "D-049",
-  max_files: "D-049",
-  wrong_area: "D-049",
   part_order: "D-049",
   docs_only_part: "D-049",
   done_when_range: "D-049",
@@ -84,9 +75,6 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   shape: "reply with strict JSON in the plan shape",
   empty_field:
     "fill every brief field: goal, files, steps, verify and outOfScope, and give the part a parent Done-when number when the parent has items",
-  max_done_when: "merge the parent Done-when items into at most 3 per part",
-  max_files: "split the part so it changes at most 8 files",
-  wrong_area: "move each file to a part of its own area",
   part_order: "plan the backend part before the frontend part",
   docs_only_part: "keep a docs-only ticket as one part",
   done_when_range: "use Done-when numbers from the parent list",
@@ -162,16 +150,6 @@ export const BACKEND_AREA_PREFIXES = [
   "packages/ui/src/",
 ] as const;
 
-/**
- * Paths a frontend part must not list. The daemon-side UI serving sits in the backend area
- * but is not on this list, so a frontend part may still change it (MET-161).
- */
-export const FRONTEND_FORBIDDEN_PREFIXES = [
-  "packages/daemon/",
-  "packages/shared/",
-  "packages/cli/",
-] as const;
-
 /** The area a repo path belongs to. Docs may sit in a part of either area (MET-161). */
 export type FileArea = "frontend" | "backend" | "docs" | "other";
 
@@ -186,12 +164,6 @@ export function fileArea(file: string): FileArea {
   if (path.startsWith(FRONTEND_AREA_PREFIX)) return "frontend";
   if (BACKEND_AREA_PREFIXES.some((prefix) => path.startsWith(prefix))) return "backend";
   return "other";
-}
-
-/** True when a frontend part may not change this path (MET-161). */
-export function isFrontendForbidden(file: string): boolean {
-  const path = repoPath(file);
-  return FRONTEND_FORBIDDEN_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
 
 /** One command a part runs to prove it works, and what the output must show. */
@@ -529,14 +501,15 @@ function parsePartCalls(
  * The content checks that follow a successful parse (MET-160, MET-161). Returns every
  * error with the plan rule it broke, not only the first, so one retry can fix them all:
  * - every brief field is non-empty, and the arrays hold at least one entry;
- * - a part covers at most 3 Done-when items and changes at most 8 files;
- * - a part lists no file in the other area, and no docs-only part joins a multi-part plan;
+ * - no docs-only part joins a multi-part plan;
  * - no frontend part comes before a backend part;
  * - every Done-when number points into the parent's parsed list;
  * - every parent Done-when item is in at least one part. The check is skipped when the
  *   parent has no parsed items: the part body then says "as written", like QA does;
  * - no Verify command names a test runner or binary the repo does not provide, when the
  *   caller passes the repo tools (MET-270).
+ * A part has no Done-when or file cap, and it may list backend and UI files: the coordinator
+ * decides the split and states its reason (D-071).
  */
 export function checkPlan(
   parts: readonly PlanPart[],
@@ -564,28 +537,10 @@ export function checkPlan(
     if (part.files.length === 0) {
       fail("empty_field", `${path}.files: expected at least one file`);
     }
-    if (part.files.length > MAX_PART_FILES) {
-      fail(
-        "max_files",
-        `${path}.files: expected at most ${MAX_PART_FILES} files, got ${part.files.length}`,
-      );
-    }
     const areas = part.files.map(fileArea);
     for (const [j, file] of part.files.entries()) {
       if (file.trim() === "") {
         fail("empty_field", `${path}.files[${j}]: expected a repo-relative path`);
-      }
-      if (part.role === "backend" && areas[j] === "frontend") {
-        fail(
-          "wrong_area",
-          `${path}.files[${j}]: a backend part lists the frontend file "${file}"; move it to a frontend part (MET-161)`,
-        );
-      }
-      if (part.role === "frontend" && isFrontendForbidden(file)) {
-        fail(
-          "wrong_area",
-          `${path}.files[${j}]: a frontend part lists the backend file "${file}"; move it to a backend part (MET-161)`,
-        );
       }
     }
     // Docs changes go in the part whose code they describe, never in a docs part.
@@ -650,12 +605,6 @@ export function checkPlan(
     if (part.outOfScope.trim() === "") {
       fail("empty_field", `${path}.outOfScope: expected what the part leaves out`);
     }
-    if (part.doneWhen.length > MAX_PART_DONE_WHEN) {
-      fail(
-        "max_done_when",
-        `${path}.doneWhen: expected at most ${MAX_PART_DONE_WHEN} items, got ${part.doneWhen.length}`,
-      );
-    }
     if (total > 0 && part.doneWhen.length === 0) {
       fail("empty_field", `${path}.doneWhen: expected at least one Done-when number`);
     }
@@ -719,22 +668,22 @@ export function buildPlanPrompt({
       ? "(none)"
       : context.decisions.map((d) => `### ${d.name}\n${d.text}`).join("\n\n");
   const parts = [
-    "You are the harnessd coordinator. Split this Linear issue into parts for the Backend and Frontend agents.",
+    "You are the harnessd coordinator. Plan the parts of this Linear issue for the Backend and Frontend agents.",
     [
       "Rules:",
-      '- A part has role "backend" (daemon, CLI, adapters, integrations, shared types, docs) or "frontend" (the UI in packages/ui/app/).',
-      "- Size rule: keep the issue as ONE part only when it is small: one area (backend or UI), about 3 Done-when items or fewer, and about 5 files or fewer. Otherwise split it. Every part is at most size M.",
-      "- Area split: backend and UI work go in separate parts. The backend part (shared types, API, daemon) comes first and blocks the frontend part, which builds against the merged contract.",
-      '- A part lists the repo paths it changes. A backend part lists no file under "packages/ui/app/". A frontend part lists no file in "packages/daemon/", "packages/shared/" or "packages/cli/". Docs, DESIGN.md and decision records may sit in either part.',
+      '- A part has role "backend" (daemon, CLI, adapters, integrations, shared types, docs) or "frontend" (the UI in packages/ui/app/). A part may change backend and UI files; pick the role by where most of its work is.',
+      "- Split rule: plan ONE part by default. The ticket already is the breakdown the owner and the coordinator made while planning. Split only for a reason you state: the work will not fit one part of size M, or it has independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost (cold builder start, PR, CI, review, QA, merge, restart), and parts run one after another. Every part is at most size M (D-071).",
+      "- When you split by area, the backend part (shared types, API, daemon) comes first and blocks the frontend part, which builds against the merged contract.",
+      "- A part lists the repo paths it changes.",
       "- Docs changes go in the part whose code they describe, never in a separate docs part.",
-      "A docs-only ticket stays one part with at most 3 parent Done-when items; when the filed list is longer, the coordinator has already normalized it.",
+      "A docs-only ticket stays one part.",
       "- Only plan parts with real work. An issue with no UI work gets no frontend part; one with only UI work gets no backend part.",
       "- Each part is size S (about 30 minutes) or M (about 2 hours). L is not allowed: split larger work into more parts (D-014).",
-      '- "reason" must say why the issue stayed one part or why it split, also for a one-part plan. A plan with no reason is invalid.',
+      '- "reason" must say why the issue stayed one part or why it split, also for a one-part plan. For a split, name why: the work does not fit size M, or it has independent chunks. A plan with no reason is invalid.',
       "- Do not plan QA; harnessd adds the QA part itself.",
       '- Each part lists the decision records it depends on in "decisions": [{ "id": "D-NNN", "line": "why it applies" }]. The builder reads only its brief and these records (D-044).',
       '- Each part lists the grill calls that apply to it in "calls": the call numbers below, or their question texts.',
-      '- Each part carries its brief: "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (the repo-relative paths it changes), "steps" (one action each), "verify" (each command and what its output must show) and "outOfScope". A part covers at most 3 Done-when items and changes at most 8 files.',
+      '- Each part carries its brief: "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (the repo-relative paths it changes), "steps" (one action each), "verify" (each command and what its output must show) and "outOfScope".',
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
       '- Set "qa" to "tests" only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. In all other cases set "agent".',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',

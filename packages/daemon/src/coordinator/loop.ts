@@ -69,8 +69,6 @@ import { advanceMerges, pendingMerge } from "./merge.ts";
 import { type MetricsRecorder, metricsRoleOf, withMetrics } from "./metrics.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
 import {
-  MAX_PART_DONE_WHEN,
-  MAX_PLAN_PARTS,
   PLAN_RULE_DECISIONS,
   PLAN_RULE_FIXES,
   type PlanCheckError,
@@ -528,8 +526,11 @@ function outcomeFor(reviews: readonly PrReview[]): QaRunResult["outcome"] {
   return "approved";
 }
 
-/** A Done-when list must fit the parts the plan check allows (D-063). */
-export const MAX_NORMALIZED_DONE_WHEN = MAX_PLAN_PARTS * MAX_PART_DONE_WHEN;
+/**
+ * The most items a normalized Done-when list may hold (D-063). A sanity cap only: since
+ * D-071 a part has no Done-when cap, so the plan check no longer sets this number.
+ */
+export const MAX_NORMALIZED_DONE_WHEN = 18;
 
 export interface NormalizedDoneWhenDecision {
   /** The accepted list to save on the parent. */

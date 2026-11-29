@@ -96,7 +96,7 @@ The prompt carries the method, the coordinator instructions, the issue (title, b
 
 `terms`, `precedents` and `normalizedDoneWhen` are optional; a reply without them is valid. `avoid` is optional. A precedent is a call that is hard to reverse, surprising without context and the result of a real trade-off (the domain-modeling decision-record test). It is also listed in `calls`.
 
-`normalizedDoneWhen` is set only when the ticket's Done-when list cannot pass the plan check: a docs-only ticket with more than 3 items, or more than 18 items (`MAX_PLAN_PARTS` x `MAX_PART_DONE_WHEN`). The list keeps every original requirement and fits the plan rules. The loop saves it on the parent's description with a comment that shows the old and new lists, then plans from it (D-063). An empty array or a blank entry is invalid. This is a reversible ticket clarification, not a D-011 trigger.
+`normalizedDoneWhen` is set only when the ticket's Done-when list cannot pass the plan check. No list may hold more than 18 items (`MAX_NORMALIZED_DONE_WHEN`, a fixed sanity cap since D-071). The list keeps every original requirement and fits the plan rules. The loop saves it on the parent's description with a comment that shows the old and new lists, then plans from it (D-063). An empty array or a blank entry is invalid. This is a reversible ticket clarification, not a D-011 trigger.
 
 `escalation` is `null` or `{ "trigger", "question", "why" }`. `trigger` is one of the D-011 categories (`ESCALATION_TRIGGERS`): `irreversible`, `money`, `secret_or_account`, `public_api_data_model_or_protected_path`, `taste_no_precedent`.
 
@@ -117,12 +117,12 @@ Term notes and drafts are never overwritten. A sink without `term` or `draft` sk
 
 On `proceed`, the issue's state is left alone; the loop goes on to split and assign the issue (docs/LOOP.md).
 
-## Split (D-049)
-After the grill, the coordinator plans the parts. `MAX_PLAN_PARTS` is 6.
+## Split (D-049, D-071)
+After the grill, the coordinator plans the parts. `MAX_PLAN_PARTS` is 6, a hard upper bound.
 
-**Size rule.** A ticket stays one part only when it is small: one area (backend or UI), about 3 Done-when items or fewer, and about 5 files or fewer. Otherwise it splits. A part is at most size M.
+**Split rule.** A ticket is one part by default: the ticket already is the planned breakdown. The coordinator splits only for a reason it states, for example work that will not fit one part of size M, or independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost, and parts run one after another. A part is at most size M (D-014).
 
-**Area split.** Backend work (shared types, API, daemon) comes first, in a backend part, and blocks the frontend part. The frontend part builds against the merged contract and runs on the frontend agent with its design checks. Docs changes go in the part whose code they describe; there is no separate docs part. Parts that list the same file are chained with `blocks`.
+**Roles and areas.** A part may change backend and UI files. Its role follows where most of its work is. When the coordinator splits by area, the backend part (shared types, API, daemon) comes first and blocks the frontend part, which builds against the merged contract. Docs changes go in the part whose code they describe; there is no separate docs part. Parts that list the same file are chained with `blocks`.
 
 **Brief shape.** Each part has these fields, and the part's Linear description shows them as sections in this order: the marker, **Goal**, **Done when** (the covered parent items, copied as text), **Files**, **Steps**, **Verify** (each command with what its output must show) and **Out of scope**. **Decisions**, **Grill calls**, **Why**, **Spec links** and **Size** follow. The part's own Done when replaces the parent's checklist. There is no free-text **Brief** section.
 
@@ -131,7 +131,7 @@ After the grill, the coordinator plans the parts. `MAX_PLAN_PARTS` is 6.
 - Each part also has an optional `calls` array of grill call numbers (1-based) or question texts. The split writes a **Decisions** section (`- D-031: …`) and a **Grill calls** section (question → answer) after the brief in the sub-issue body. The part prompt carries the body, so the builder and QA send-back runs see both.
 - The reply always states a `reason`: why the issue stayed one part, or why it split. A plan with no reason is invalid.
 
-**Plan check.** The loop rejects a plan where a part has an empty field, more than about 3 Done-when items or more than 8 files, or where one parent Done-when item is in no part. It also rejects a part that lists a file in the other area, a frontend part before a backend part, and a docs-only part in a multi-part plan. A rejected plan goes back to the coordinator once with every error. A second bad plan moves the parent to Needs input (MET-160).
+**Plan check.** The plan check holds sanity rules only, never a size trigger (D-071). The loop rejects a plan where a part has an empty field, or where one parent Done-when item is in no part. It also rejects a frontend part before a backend part, and a docs-only part in a multi-part plan. A part has no Done-when or file cap. A rejected plan goes back to the coordinator once with every error. A second bad plan moves the parent to Needs input (MET-160).
 
 **Split note.** The parent's split comment lists each part with its key, role, size, goal and files, and the QA sub-issue with its blockers. It always ends with `Reason: …`, for a split and for a one-part plan.
 

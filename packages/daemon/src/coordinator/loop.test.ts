@@ -7068,7 +7068,7 @@ test("a twice-rejected plan names the failing rule, its decision and the fix (ME
       "MET-100": JSON.stringify({
         parts: [
           {
-            ...briefPart("backend", "S", "Docs", [1, 2, 3, 4]),
+            ...briefPart("backend", "S", "Docs", [1, 2, 3]),
             files: ["docs/LOOP.md"],
           },
         ],
@@ -7087,14 +7087,11 @@ test("a twice-rejected plan names the failing rule, its decision and the fix (ME
   const comment =
     t.linear.comments.find((c) => c.key === parent.key && c.body.includes("rejected twice"))
       ?.body ?? "";
-  assert.match(
-    comment,
-    /`max_done_when` \(D-049\): merge the parent Done-when items into at most 3 per part/,
-  );
-  assert.equal(comment.match(/max_done_when/g)?.length, 1, "the comment names the rule once");
+  assert.match(comment, /`uncovered_item` \(D-049\): cover every parent Done-when item in a part/);
+  assert.equal(comment.match(/uncovered_item/g)?.length, 1, "the comment names the rule once");
   assert.match(
     t.pings[0] ?? "",
-    /max_done_when \(D-049\): merge the parent Done-when items into at most 3 per part/,
+    /uncovered_item \(D-049\): cover every parent Done-when item in a part/,
   );
   assert.equal(parent.state, "Needs input");
   assert.equal(t.pings.length, 1);

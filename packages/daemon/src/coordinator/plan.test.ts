@@ -14,9 +14,9 @@ import type {
 import {
   buildPlanPrompt,
   checkPlan,
-  MAX_PART_FILES,
   MAX_PLAN_PARTS,
   PLAN_RULE_FIXES,
+  PLAN_RULES,
   type PlanPart,
   parsePlanReply,
   planIssue,
@@ -406,7 +406,7 @@ test("the qa_mode fix says to set qa to agent, even with a Verify command (MET-2
   }
 });
 
-test("checkPlan caps a part at 3 Done-when items and 8 files", () => {
+test("checkPlan sets no per-part Done-when or file cap (D-071)", () => {
   const many = issue({
     doneWhen: [
       { text: "One", checked: false },
@@ -415,21 +415,41 @@ test("checkPlan caps a part at 3 Done-when items and 8 files", () => {
       { text: "Four", checked: false },
     ],
   });
-  const parsed = parsePlanReply(reply([brief({ doneWhen: [1, 2, 3, 4] })]));
+  const files = Array.from({ length: 12 }, (_, i) => `packages/daemon/src/f${i}.ts`);
+  const parsed = parsePlanReply(reply([brief({ doneWhen: [1, 2, 3, 4], files })]));
   assert.equal(parsed.ok, true);
-  if (parsed.ok) {
-    const errors = checkPlan(parsed.parts, many);
-    assert.match(text(errors), /doneWhen: expected at most 3 items, got 4/);
-    assert.equal(errors.filter((e) => /in no part/.test(e.text)).length, 0);
+  if (parsed.ok) assert.deepEqual(checkPlan(parsed.parts, many), []);
+  for (const rule of ["max_done_when", "max_files", "wrong_area"]) {
+    assert.ok(!(PLAN_RULES as readonly string[]).includes(rule), rule);
   }
-  const files = Array.from({ length: MAX_PART_FILES + 1 }, (_, i) => `src/f${i}.ts`);
-  const eight = parsePlanReply(reply([brief({ files })]));
-  assert.equal(eight.ok, true);
-  if (eight.ok) {
-    assert.match(text(checkPlan(eight.parts, issue())), /files: expected at most 8 files, got 9/);
+});
+
+test("a 6-item backend-plus-UI ticket passes the plan check as one part (D-071)", () => {
+  const six = issue({
+    doneWhen: [
+      { text: "API serves avatars", checked: false },
+      { text: "Shared type carries the avatar", checked: false },
+      { text: "CLI prints the avatar", checked: false },
+      { text: "Board shows avatars", checked: false },
+      { text: "Agent page shows avatars", checked: false },
+      { text: "Docs match", checked: false },
+    ],
+  });
+  const files = [
+    "packages/daemon/src/api.ts",
+    "packages/shared/src/types.ts",
+    "packages/cli/src/agents.ts",
+    "packages/ui/app/src/board.tsx",
+    "packages/ui/app/src/agent.tsx",
+    "docs/LOOP.md",
+  ];
+  for (const role of ["backend", "frontend"]) {
+    const one = parsePlanReply(
+      reply([brief({ role, size: "M", doneWhen: [1, 2, 3, 4, 5, 6], files })]),
+    );
+    assert.equal(one.ok, true);
+    if (one.ok) assert.deepEqual(checkPlan(one.parts, six), [], role);
   }
-  const ok = parsePlanReply(reply([brief({ files: files.slice(0, MAX_PART_FILES) })]));
-  if (ok.ok) assert.ok(MAX_PART_FILES === 8 && ok.parts[0]?.files.length === 8);
 });
 
 test("a small one-area plan stays one part (MET-161)", () => {
@@ -452,7 +472,7 @@ test("a small one-area plan stays one part (MET-161)", () => {
   if (one.ok) assert.deepEqual(checkPlan(one.parts, small), []);
 });
 
-test("checkPlan rejects a part that lists a file in the wrong area (MET-161)", () => {
+test("a part may list backend and UI files; its role names where most work is (D-071)", () => {
   const part = (fields: Partial<PlanPart>): PlanPart => ({
     role: "backend",
     title: "work",
@@ -465,62 +485,17 @@ test("checkPlan rejects a part that lists a file in the wrong area (MET-161)", (
     outOfScope: "Other parts.",
     ...fields,
   });
-  const backend = text(
-    checkPlan(
-      [part({ files: ["packages/daemon/src/a.ts", "packages/ui/app/src/x.tsx"] })],
-      issue(),
-    ),
-  );
-  assert.match(
-    backend,
-    /parts\[0\]\.files\[1\]: a backend part lists the frontend file "packages\/ui\/app\/src\/x\.tsx"/,
-  );
-  for (const file of [
+  const mixed = [
     "packages/daemon/src/a.ts",
     "packages/shared/src/a.ts",
     "packages/cli/src/a.ts",
-  ]) {
-    const errors = checkPlan(
-      [part({ role: "frontend", files: [file, "packages/ui/app/src/x.tsx"] })],
-      issue(),
-    );
-    assert.ok(
-      errors.some((error) =>
-        error.text.includes(`a frontend part lists the backend file "${file}"`),
-      ),
-      `${file}: ${text(errors)}`,
-    );
-  }
-  // Docs, DESIGN.md and the daemon-side UI serving sit in either area.
-  assert.deepEqual(
-    checkPlan(
-      [
-        part({
-          files: [
-            "packages/shared/src/a.ts",
-            "packages/cli/src/a.ts",
-            "packages/ui/src/serve.ts",
-            "docs/LOOP.md",
-            "DESIGN.md",
-          ],
-        }),
-      ],
-      issue(),
-    ),
-    [],
-  );
-  assert.deepEqual(
-    checkPlan(
-      [
-        part({
-          role: "frontend",
-          files: ["packages/ui/app/src/x.tsx", "packages/ui/src/serve.ts", "docs/LOOP.md"],
-        }),
-      ],
-      issue(),
-    ),
-    [],
-  );
+    "packages/ui/src/serve.ts",
+    "packages/ui/app/src/x.tsx",
+    "docs/LOOP.md",
+    "DESIGN.md",
+  ];
+  assert.deepEqual(checkPlan([part({ files: mixed })], issue()), []);
+  assert.deepEqual(checkPlan([part({ role: "frontend", files: mixed })], issue()), []);
 });
 
 test("checkPlan rejects a frontend part that comes before a backend part (MET-161)", () => {
@@ -622,21 +597,12 @@ test("checkPlan gives every error a plan rule id (MET-253)", () => {
     return parsed.ok ? parsed.parts : [];
   };
   const rules = (errors: readonly { rule: string }[]) => errors.map((error) => error.rule);
-  const four = issue({
-    doneWhen: [
-      { text: "One", checked: false },
-      { text: "Two", checked: false },
-      { text: "Three", checked: false },
-      { text: "Four", checked: false },
-    ],
-  });
   const two = issue({
     doneWhen: [
       { text: "One", checked: false },
       { text: "Two", checked: false },
     ],
   });
-  const nine = Array.from({ length: MAX_PART_FILES + 1 }, (_, i) => `src/f${i}.ts`);
   const front = "packages/ui/app/src/x.tsx";
   const base: PlanPart = {
     role: "backend",
@@ -653,9 +619,6 @@ test("checkPlan gives every error a plan rule id (MET-253)", () => {
 
   const cases: Array<[string, PlanPart[], Issue, string]> = [
     ["empty field", [{ ...base, goal: " " }], issue(), "empty_field"],
-    ["too many Done-when items", parts([brief({ doneWhen: [1, 2, 3, 4] })]), four, "max_done_when"],
-    ["too many files", parts([brief({ files: nine })]), issue(), "max_files"],
-    ["wrong area", parts([brief({ files: [front] })]), issue(), "wrong_area"],
     [
       "part order",
       parts([brief({ role: "frontend", files: [front] }), brief({ role: "backend" })]),
@@ -734,7 +697,7 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
   });
   for (const text of [
     "Reply with strict JSON only",
-    "Size rule: keep the issue as ONE part only when it is small",
+    "Split rule: plan ONE part by default.",
     '"reason" must say why the issue stayed one part or why it split',
     "L is not allowed",
     "Do not plan QA",
@@ -754,23 +717,30 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
   assert.ok(prompt.includes('"outOfScope"'), prompt);
 });
 
-test("the plan prompt states the size rule, the area split and the docs rule (MET-161)", () => {
+test("the plan prompt makes one part the default and asks for a stated split reason (D-071)", () => {
   const prompt = buildPlanPrompt({ issue: issue(), context: { spec: "", decisions: [] } });
-  assert.doesNotMatch(prompt, /Plan ONE part by default/);
-  assert.match(prompt, /one area \(backend or UI\), about 3 Done-when items or fewer/);
-  assert.match(prompt, /about 5 files or fewer/);
+  assert.match(prompt, /plan ONE part by default/);
+  assert.match(prompt, /The ticket already is the breakdown/);
+  assert.match(prompt, /Split only for a reason you state/);
+  assert.match(prompt, /will not fit one part of size M/);
+  assert.match(prompt, /independent chunks/);
+  assert.match(prompt, /about 10 to 15 minutes of fixed cost/);
+  assert.match(prompt, /parts run one after another/);
+  assert.match(prompt, /A part may change backend and UI files/);
+  assert.match(prompt, /pick the role by where most of its work is/);
   assert.match(prompt, /Every part is at most size M/);
-  assert.match(prompt, /backend and UI work go in separate parts/i);
-  assert.match(prompt, /The backend part .* comes first/);
+  assert.match(prompt, /When you split by area, the backend part .* comes first/);
   assert.match(prompt, /Docs changes go in the part whose code they describe/);
-  assert.ok(
-    prompt.includes(
-      "A docs-only ticket stays one part with at most 3 parent Done-when items; when the filed list is longer, the coordinator has already normalized it.",
-    ),
-  );
-  assert.match(prompt, /A backend part lists no file under "packages\/ui\/app\/"/);
-  assert.match(prompt, /A frontend part lists no file in "packages\/daemon\/"/);
+  assert.match(prompt, /A docs-only ticket stays one part\./);
   assert.match(prompt, /also for a one-part plan/i);
+  // The old size triggers are gone (D-071).
+  assert.doesNotMatch(prompt, /about 3 Done-when items or fewer/);
+  assert.doesNotMatch(prompt, /about 5 files or fewer/);
+  assert.doesNotMatch(prompt, /at most 3 Done-when items/);
+  assert.doesNotMatch(prompt, /at most 8 files/);
+  assert.doesNotMatch(prompt, /backend and UI work go in separate parts/i);
+  assert.doesNotMatch(prompt, /A backend part lists no file under/);
+  assert.doesNotMatch(prompt, /A frontend part lists no file in/);
   assert.match(
     prompt,
     /Set "qa" to "tests" only when every Done-when item names a Verify command that proves it by exit code/,

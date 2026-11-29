@@ -2,6 +2,8 @@
 
 Status: accepted 2026-11-28. Issue: MET-251 (parent MET-247). Amends D-049. Extends D-022 (the reply contract) and D-011 (a reversible clarification is no trigger). D-059 is unchanged.
 
+Amended by D-071 (2026-11-29): a part has no Done-when cap, so the docs-only 3-item trigger goes. `MAX_NORMALIZED_DONE_WHEN` stays 18 as a fixed sanity cap.
+
 On 2026-11-28, MET-246 was one docs file with a size S and 5 Done-when items, and it went to Needs input. The plan check allows at most 3 Done-when items per part and rejects a docs-only part in a multi-part plan, so no valid plan existed and the plan was rejected twice. The grill saw the problem and named the fix: consolidate the five parent items into three. It could not apply it, because the coordinator is read-only (D-059), so a human edited the ticket.
 
 ## The reply key
