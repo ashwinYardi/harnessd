@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import type { AdapterEvent, AdapterRun, Task } from "@harnessd/shared";
 import {
+  CLAUDE_CODE_CAPABILITIES,
   type ClaudeCodeOptions,
   classifyLimit,
   claudeArgs,
@@ -24,6 +25,7 @@ import {
 import { killAllLiveRuns } from "./process.ts";
 
 const FAKE = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
+const CLAUDE_FIXTURES = join(import.meta.dirname, "../../test/fixtures/claude");
 const scratch = mkdtempSync(join(tmpdir(), "harnessd-claude-"));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
@@ -31,14 +33,29 @@ function task(overrides: Partial<Task> = {}): Task {
   return { id: "MET-8", title: "Adapter", prompt: "Say hi", budgetMs: 10_000, ...overrides };
 }
 
-function run(mode: string, t: Task = task(), options: ClaudeCodeOptions = {}) {
-  const record = join(scratch, `${mode}-${Math.random().toString(36).slice(2)}.json`);
+function start(env: Record<string, string>, t: Task = task(), options: ClaudeCodeOptions = {}) {
+  const record = join(scratch, `record-${Math.random().toString(36).slice(2)}.json`);
   const adapter = createClaudeCodeAdapter({
     bin: FAKE,
     ...options,
-    env: { FAKE_CLAUDE_MODE: mode, FAKE_CLAUDE_RECORD: record, ...options.env },
+    env: { ...env, FAKE_CLAUDE_RECORD: record, ...options.env },
   });
   return { adapter, run: adapter.start(t, scratch), record };
+}
+
+function run(mode: string, t: Task = task(), options: ClaudeCodeOptions = {}) {
+  return start({ FAKE_CLAUDE_MODE: mode }, t, options);
+}
+
+/** Replays a transcript under test/fixtures/claude through the real parser (MET-278). */
+function replay(fixture: string, exitCode: number, t: Task = task()) {
+  return start(
+    {
+      FAKE_CLAUDE_TRANSCRIPT: join(CLAUDE_FIXTURES, `${fixture}.jsonl`),
+      FAKE_CLAUDE_EXIT: String(exitCode),
+    },
+    t,
+  );
 }
 
 async function collect(r: AdapterRun): Promise<AdapterEvent[]> {
@@ -203,12 +220,20 @@ test("ok run streams events in order and reports totals", async () => {
   const ordered = events.filter((e) => !(e.type === "log" && e.stream === "stderr"));
   assert.deepEqual(
     ordered.map((e) => e.type),
-    ["start", "text", "usage", "tool", "text", "usage", "usage", "end"],
+    ["start", "text", "usage", "tool", "tool", "text", "usage", "usage", "end"],
   );
   assert.deepEqual(ordered[1], { type: "text", text: "Reading the file." });
-  assert.deepEqual(ordered[3], { type: "tool", name: "Bash", summary: "ls -la src" });
+  const call = {
+    type: "tool",
+    id: "tu_1",
+    name: "Bash",
+    summary: "ls -la src",
+    input: { command: "ls -la\n  src" },
+  } as const;
+  assert.deepEqual(ordered[3], { ...call, status: "running" });
+  assert.deepEqual(ordered[4], { ...call, status: "done", result: "a b" });
   // Running totals count msg_1 once even though its usage repeats on each content block.
-  assert.deepEqual(ordered[5], {
+  assert.deepEqual(ordered[6], {
     type: "usage",
     tokens: { input: 13, output: 12, cacheRead: 300, cacheWrite: 20 },
   });
@@ -238,6 +263,7 @@ test("passes prompt, model, permissions and worktree cwd to the CLI", async () =
     "--output-format",
     "stream-json",
     "--verbose",
+    "--include-partial-messages",
     "--setting-sources",
     "project",
     "--strict-mcp-config",
@@ -316,6 +342,7 @@ test("a task without readOnly keeps today's argv and gains no tool limits", () =
     "--output-format",
     "stream-json",
     "--verbose",
+    "--include-partial-messages",
     "--setting-sources",
     "project",
     "--strict-mcp-config",
@@ -339,6 +366,158 @@ test("a resumed run adds --resume and keeps every isolation flag and the turn ca
   assert.equal(createClaudeCodeAdapter().canResume, true);
 });
 
+test("every argv form turns on partial messages and keeps the isolation flags (MET-278)", () => {
+  const forms = [
+    claudeArgs(task()),
+    claudeArgs(
+      task({ model: "sonnet" }),
+      { model: "opus", permissionMode: "auto", skipPermissions: true },
+      scratch,
+    ),
+    claudeArgs(task({ readOnly: true, maxTurns: 12 }), {}, scratch),
+    claudeArgs(task({ readOnly: true, role: "reviewer", maxTurns: 15 }), {}, scratch),
+    claudeArgs(task({ resumeSessionId: "sess-1", maxTurns: 80 }), {}, scratch),
+  ];
+  for (const argv of forms) {
+    assert.ok(argv.includes("--include-partial-messages"), argv.join(" "));
+    // D-031: the owner's user-level config stays out of every form.
+    for (const flag of ["--setting-sources", "--strict-mcp-config", "--mcp-config"]) {
+      assert.ok(argv.includes(flag), flag);
+    }
+  }
+});
+
+test("Claude Code declares its capabilities and resume matches canResume (MET-278)", () => {
+  const adapter = createClaudeCodeAdapter();
+  assert.deepEqual(CLAUDE_CODE_CAPABILITIES, {
+    resume: true,
+    interrupt: false,
+    readOnly: true,
+    streamingDeltas: true,
+    models: { kind: "none" },
+  });
+  assert.deepEqual(adapter.capabilities, CLAUDE_CODE_CAPABILITIES);
+  assert.equal(adapter.capabilities?.resume, adapter.canResume);
+});
+
+function toolEvents(events: AdapterEvent[]): Extract<AdapterEvent, { type: "tool" }>[] {
+  const calls: Extract<AdapterEvent, { type: "tool" }>[] = [];
+  for (const event of events) if (event.type === "tool") calls.push(event);
+  return calls;
+}
+
+// Fixtures under test/fixtures/claude are built from the CLI's stream-json shapes, not from a
+// user's recording: ids, paths and text are fixture values, never personal data.
+test("replays text deltas and still emits the finished block (MET-278)", async () => {
+  const { run: r } = replay("deltas", 0);
+  const events = await collect(r);
+  const result = await r.result;
+
+  const deltas: string[] = [];
+  for (const event of events) if (event.type === "text_delta") deltas.push(event.text);
+  assert.deepEqual(deltas, ["Reading ", "the file."]);
+  // The finished block still emits `text`, and only finished text reaches finalText.
+  assert.deepEqual(
+    events.filter((event) => event.type === "text"),
+    [{ type: "text", text: "Reading the file." }],
+  );
+  // message_start, content_block_start, content_block_stop and message_delta stayed silent.
+  assert.deepEqual(toolEvents(events), []);
+  assert.equal(result.status, "ok");
+  assert.equal(result.finalText, "Reading the file.");
+  assert.equal(result.turns, 1);
+  assert.deepEqual(result.tokens, { input: 12, output: 4, cacheRead: 100, cacheWrite: 20 });
+});
+
+test("replays a tool_use paired with done and error tool_results (MET-278)", async () => {
+  const { run: r } = replay("tool-pair", 0);
+  const events = await collect(r);
+  const result = await r.result;
+
+  const bash = {
+    type: "tool",
+    id: "tu_1",
+    name: "Bash",
+    summary: "cat notes.txt",
+    input: { command: "cat notes.txt" },
+  } as const;
+  const read = {
+    type: "tool",
+    id: "tu_2",
+    name: "Read",
+    summary: "/worktree/missing.ts",
+    input: { file_path: "/worktree/missing.ts" },
+  } as const;
+  assert.deepEqual(toolEvents(events), [
+    { ...bash, status: "running" },
+    { ...bash, status: "done", result: "line one\nline two" },
+    { ...read, status: "running" },
+    // A text-block result joins its blocks; is_error makes it an error result.
+    { ...read, status: "error", result: "File does not exist\n/worktree/missing.ts" },
+  ]);
+  assert.equal(result.status, "ok");
+  assert.equal(result.finalText, "One call failed.");
+});
+
+test("a crash mid-call settles the open tool call as interrupted before end (MET-278)", async () => {
+  const { run: r } = replay("crash-mid-call", 2);
+  const events = await collect(r);
+  const result = await r.result;
+
+  const call = {
+    type: "tool",
+    id: "tu_9",
+    name: "Bash",
+    summary: "pnpm test",
+    input: { command: "pnpm test" },
+  } as const;
+  assert.deepEqual(toolEvents(events), [
+    { ...call, status: "running" },
+    { ...call, status: "interrupted" },
+  ]);
+  const types = events.map((event) => event.type);
+  assert.ok(types.lastIndexOf("tool") < types.lastIndexOf("end"), "interrupted comes before end");
+  assert.equal(types.at(-1), "end");
+  assert.equal(result.status, "error");
+  assert.equal(result.exitCode, 2);
+});
+
+test("cuts a tool result at TOOL_RESULT_MAX and marks the cut (MET-278)", async () => {
+  // A CLI-shaped transcript written here, so no huge fixture sits in the repo.
+  const transcript = join(scratch, "long-tool-result.jsonl");
+  const long = "x".repeat(5_000);
+  writeFileSync(
+    transcript,
+    [
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "msg_1",
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "tu_long", name: "Bash", input: { command: "cat big" } },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu_long", content: long }],
+        },
+      }),
+      JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "" }),
+      "",
+    ].join("\n"),
+  );
+  const { run: r } = start({ FAKE_CLAUDE_TRANSCRIPT: transcript, FAKE_CLAUDE_EXIT: "0" });
+  const events = await collect(r);
+  const done = toolEvents(events).find((event) => event.status === "done");
+  assert.ok(done !== undefined);
+  assert.equal(done.result?.length, 4_000);
+  assert.ok(done.result?.endsWith("…"));
+});
+
 test("an error_max_turns result is an error with turn cap and reason turn_cap", async () => {
   const { run: r } = run("max-turns", task({ maxTurns: 80 }));
   const result = await r.result;
@@ -350,18 +529,22 @@ test("an error_max_turns result is an error with turn cap and reason turn_cap", 
 test("omits --model and permission flags when not configured", async () => {
   const { run: r, record } = run("ok");
   await r.result;
-  assert.deepEqual(readRecord(record).argv, [
+  const { argv } = readRecord(record);
+  assert.deepEqual(argv, [
     "-p",
     "Say hi",
     "--output-format",
     "stream-json",
     "--verbose",
+    "--include-partial-messages",
     "--setting-sources",
     "project",
     "--strict-mcp-config",
     "--mcp-config",
     NO_MCP_SERVERS,
   ]);
+  // No harness ever gets a made-up "Default" model (MET-278).
+  assert.ok(!argv.includes("--model"));
 });
 
 test("every run skips the owner's user-level config (D-031)", () => {
