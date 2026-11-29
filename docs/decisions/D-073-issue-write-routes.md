@@ -24,7 +24,7 @@ Status: draft. Issue: MET-307, part of MET-257. Amends D-024.
   the written copy while Linear returns an older `updatedAt`, so a stale read never
   undoes a write. A card absent from a poll that started before the write is kept;
   a poll that starts after the write and omits it removes it, and unmatched pending
-  copies expire after three board polls. A comment never rolls back a newer cached
+  copies expire after two board polls. A comment never rolls back a newer cached
   state or manual order. The 15 s poll stays for changes made outside harnessd, and
   the SSE transport stays as D-024 defines it. A write publishes one ephemeral
   `board` event with the full `BoardSnapshot`.

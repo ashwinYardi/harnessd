@@ -183,7 +183,7 @@ test("an upsert before the first read serves that issue as the cached board (MET
   assert.deepEqual(board.cached?.(), { fetchedAt: null, issues: [written] });
 });
 
-test("a create during an in-flight poll keeps the new card (MET-307 R2)", async () => {
+test("a create in the same millisecond as a poll start keeps the new card (MET-307 R2)", async () => {
   let now = 0;
   let release: (issues: BoardIssue[]) => void = () => {};
   const firstRead = new Promise<BoardIssue[]>((resolve) => {
@@ -197,10 +197,9 @@ test("a create during an in-flight poll keeps the new card (MET-307 R2)", async 
     now: () => new Date(Date.UTC(2026, 10, 20, 10) + now),
   });
   const first = board.read();
-  now = 1_000;
+  // The write and the poll's start share the same millisecond.
   const created = issue("MET-42", "Backlog", { updatedAt: "2026-11-20T10:00:01.000Z" });
   board.upsert(created);
-  now = 2_000;
   release([issue("MET-41", "Ready")]);
 
   const snapshot = await first;
