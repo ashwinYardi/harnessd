@@ -7,7 +7,8 @@ Status: accepted 2026-11-29 by the owner. Amends D-049 (the size rule, the area 
 - **One part by default.** The tickets already are the breakdown that the owner and the coordinator made while planning. The plan step does not force a second split by fixed rules.
 - **The coordinator splits only for a reason it states.** For example, the work will not fit one part of size M, or it has independent chunks. The plan's `reason` (MET-160) carries it, for a one-part plan and for a split.
 - **The cost of a split.** Each extra part adds about 10 to 15 minutes of fixed cost: a cold builder start, a PR, CI, review, QA, the merge and a restart. Parts run one after another (D-040), so the cost adds up.
-- **A part may touch backend and UI.** The coordinator picks the role, backend or frontend, by where most of the work is. When it does split by area, the backend part still comes first.
+- **A part may touch backend and UI.** A part that lists any UI file (`fileArea` is frontend, under `packages/ui/app/`) takes the frontend role. A frontend part may also change daemon, shared and CLI files. A part with no UI file takes the backend role. When the coordinator does split by area, the backend part still comes first.
+- **Why the role matters.** The QA area (browser QA for a frontend part, in `qa.ts`), the QA mode (`qa_mode`: a frontend part needs agent QA) and the skill set (impeccable is withheld from non-UI runs, in `worktree-sync.ts`) all follow the part role. A UI file in a backend part would get no browser QA, could use `qa: "tests"` and would lose impeccable.
 - **Size M is the upper size of one part.** The prompt still allows only S or M, and an L part still goes to Needs input (D-014).
 
 ## The plan check
@@ -19,6 +20,10 @@ These rules go, because they forced a split by size, not by correctness:
 - `wrong_area`: a backend part listed no UI file, and a frontend part listed no daemon, shared or CLI file. It forced every backend-plus-UI ticket into two parts.
 
 The prompt drops the "Size rule" line (one area, about 3 Done-when items, about 5 files), the "Area split" line, the per-area file lines and the "at most 3 Done-when items and 8 files" brief line.
+
+This rule is new. It guards correctness, not size:
+
+- `ui_part_role`: a part that lists a UI file has the frontend role. Fix: "a part with UI files takes the frontend role; it may also change daemon files". It never forces a split: the same part passes as one part with the frontend role.
 
 These rules stay, because each one guards correctness or shape, not size:
 
@@ -37,4 +42,4 @@ A twice-rejected plan still goes to Needs input with each failing rule, its deci
 
 The grill prompt no longer asks for a 3-item list on a docs-only ticket, because no per-part cap exists. `MAX_NORMALIZED_DONE_WHEN` stays 18, as a fixed sanity cap on a proposed list. It is no longer `MAX_PLAN_PARTS` x `MAX_PART_DONE_WHEN`.
 
-Why: the fixed rules split tickets that the owner had already sized. A 6-item ticket with a small API change and its UI became two or more parts, and each part paid the fixed cost again. The coordinator has the ticket, the code and the decisions, so it can judge the split better than a count. The trade-off: one part may now hold UI work on the backend agent, or backend work on the frontend agent. The role follows the larger share of the work, and the UI design checks still run in CI on `packages/ui/app/src`.
+Why: the fixed rules split tickets that the owner had already sized. A 6-item ticket with a small API change and its UI became two or more parts, and each part paid the fixed cost again. The coordinator has the ticket, the code and the decisions, so it can judge the split better than a count. The trade-off: one part with UI work now runs on the frontend agent, also for its backend share. `ui_part_role` keeps the browser QA, the agent QA mode and the impeccable skill on every part with UI files.

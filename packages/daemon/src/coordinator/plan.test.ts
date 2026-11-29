@@ -422,6 +422,7 @@ test("checkPlan sets no per-part Done-when or file cap (D-071)", () => {
   for (const rule of ["max_done_when", "max_files", "wrong_area"]) {
     assert.ok(!(PLAN_RULES as readonly string[]).includes(rule), rule);
   }
+  assert.ok((PLAN_RULES as readonly string[]).includes("ui_part_role"));
 });
 
 test("a 6-item backend-plus-UI ticket passes the plan check as one part (D-071)", () => {
@@ -443,12 +444,13 @@ test("a 6-item backend-plus-UI ticket passes the plan check as one part (D-071)"
     "packages/ui/app/src/agent.tsx",
     "docs/LOOP.md",
   ];
-  for (const role of ["backend", "frontend"]) {
-    const one = parsePlanReply(
-      reply([brief({ role, size: "M", doneWhen: [1, 2, 3, 4, 5, 6], files })]),
-    );
-    assert.equal(one.ok, true);
-    if (one.ok) assert.deepEqual(checkPlan(one.parts, six), [], role);
+  const one = parsePlanReply(
+    reply([brief({ role: "frontend", size: "M", doneWhen: [1, 2, 3, 4, 5, 6], files })]),
+  );
+  assert.equal(one.ok, true);
+  if (one.ok) {
+    assert.equal(one.parts.length, 1);
+    assert.deepEqual(checkPlan(one.parts, six), []);
   }
 });
 
@@ -494,8 +496,41 @@ test("a part may list backend and UI files; its role names where most work is (D
     "docs/LOOP.md",
     "DESIGN.md",
   ];
-  assert.deepEqual(checkPlan([part({ files: mixed })], issue()), []);
+  // A frontend part may change daemon, shared and CLI files too (D-071).
   assert.deepEqual(checkPlan([part({ role: "frontend", files: mixed })], issue()), []);
+  // A backend part with no UI file passes.
+  assert.deepEqual(
+    checkPlan([part({ files: mixed.filter((f) => !f.startsWith("packages/ui/app/")) })], issue()),
+    [],
+  );
+});
+
+test("a part with UI files must take the frontend role (ui_part_role, D-071)", () => {
+  const mixed = ["packages/daemon/src/a.ts", "packages/ui/app/src/x.tsx", "docs/LOOP.md"];
+  const backend = parsePlanReply(reply([brief({ role: "backend", files: mixed })]));
+  assert.equal(backend.ok, true);
+  if (backend.ok) {
+    const errors = checkPlan(backend.parts, issue());
+    assert.deepEqual(
+      errors.map((e) => e.rule),
+      ["ui_part_role"],
+      text(errors),
+    );
+    assert.match(
+      errors[0]?.text ?? "",
+      /parts\[0\]\.role: a part that lists the UI file "packages\/ui\/app\/src\/x\.tsx" takes the frontend role/,
+    );
+  }
+  assert.equal(
+    PLAN_RULE_FIXES.ui_part_role,
+    "a part with UI files takes the frontend role; it may also change daemon files",
+  );
+  const frontend = parsePlanReply(reply([brief({ role: "frontend", files: mixed })]));
+  assert.equal(frontend.ok, true);
+  if (frontend.ok) {
+    assert.equal(frontend.parts.length, 1);
+    assert.deepEqual(checkPlan(frontend.parts, issue()), []);
+  }
 });
 
 test("checkPlan rejects a frontend part that comes before a backend part (MET-161)", () => {
@@ -631,6 +666,7 @@ test("checkPlan gives every error a plan rule id (MET-253)", () => {
       issue(),
       "docs_only_part",
     ],
+    ["UI part role", parts([brief({ files: [front] })]), issue(), "ui_part_role"],
     ["Done-when range", parts([brief({ doneWhen: [2] })]), issue(), "done_when_range"],
     ["uncovered item", parts([brief({ doneWhen: [1] })]), two, "uncovered_item"],
     [
@@ -726,8 +762,11 @@ test("the plan prompt makes one part the default and asks for a stated split rea
   assert.match(prompt, /independent chunks/);
   assert.match(prompt, /about 10 to 15 minutes of fixed cost/);
   assert.match(prompt, /parts run one after another/);
-  assert.match(prompt, /A part may change backend and UI files/);
-  assert.match(prompt, /pick the role by where most of its work is/);
+  assert.match(prompt, /a frontend part may also change daemon, shared and CLI files/);
+  assert.match(
+    prompt,
+    /A part that lists any file under "packages\/ui\/app\/" takes the frontend role/,
+  );
   assert.match(prompt, /Every part is at most size M/);
   assert.match(prompt, /When you split by area, the backend part .* comes first/);
   assert.match(prompt, /Docs changes go in the part whose code they describe/);

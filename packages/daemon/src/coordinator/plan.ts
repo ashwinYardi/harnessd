@@ -39,6 +39,7 @@ export const MAX_PLAN_PARTS = 6;
 export const PLAN_RULES = [
   "shape",
   "empty_field",
+  "ui_part_role",
   "part_order",
   "docs_only_part",
   "done_when_range",
@@ -61,6 +62,7 @@ export interface PlanCheckError {
 export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   shape: "D-049",
   empty_field: "D-049",
+  ui_part_role: "D-071",
   part_order: "D-049",
   docs_only_part: "D-049",
   done_when_range: "D-049",
@@ -75,6 +77,7 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   shape: "reply with strict JSON in the plan shape",
   empty_field:
     "fill every brief field: goal, files, steps, verify and outOfScope, and give the part a parent Done-when number when the parent has items",
+  ui_part_role: "a part with UI files takes the frontend role; it may also change daemon files",
   part_order: "plan the backend part before the frontend part",
   docs_only_part: "keep a docs-only ticket as one part",
   done_when_range: "use Done-when numbers from the parent list",
@@ -501,6 +504,8 @@ function parsePartCalls(
  * The content checks that follow a successful parse (MET-160, MET-161). Returns every
  * error with the plan rule it broke, not only the first, so one retry can fix them all:
  * - every brief field is non-empty, and the arrays hold at least one entry;
+ * - a part that lists a UI file has the frontend role, so its QA area, QA mode and skills
+ *   follow the UI work (D-071); a frontend part may still list daemon files;
  * - no docs-only part joins a multi-part plan;
  * - no frontend part comes before a backend part;
  * - every Done-when number points into the parent's parsed list;
@@ -508,8 +513,8 @@ function parsePartCalls(
  *   parent has no parsed items: the part body then says "as written", like QA does;
  * - no Verify command names a test runner or binary the repo does not provide, when the
  *   caller passes the repo tools (MET-270).
- * A part has no Done-when or file cap, and it may list backend and UI files: the coordinator
- * decides the split and states its reason (D-071).
+ * A part has no Done-when or file cap, and a frontend part may list backend and UI files:
+ * the coordinator decides the split and states its reason (D-071).
  */
 export function checkPlan(
   parts: readonly PlanPart[],
@@ -542,6 +547,15 @@ export function checkPlan(
       if (file.trim() === "") {
         fail("empty_field", `${path}.files[${j}]: expected a repo-relative path`);
       }
+    }
+    // QA area, QA mode and the impeccable skill follow the role, so UI work needs the
+    // frontend role. A correctness rule, not a split trigger (D-071).
+    const uiFile = part.files.find((_, j) => areas[j] === "frontend");
+    if (part.role !== "frontend" && uiFile !== undefined) {
+      fail(
+        "ui_part_role",
+        `${path}.role: a part that lists the UI file "${uiFile}" takes the frontend role; it may also change daemon files (D-071)`,
+      );
     }
     // Docs changes go in the part whose code they describe, never in a docs part.
     if (parts.length > 1 && part.files.length > 0 && areas.every((area) => area === "docs")) {
@@ -671,7 +685,7 @@ export function buildPlanPrompt({
     "You are the harnessd coordinator. Plan the parts of this Linear issue for the Backend and Frontend agents.",
     [
       "Rules:",
-      '- A part has role "backend" (daemon, CLI, adapters, integrations, shared types, docs) or "frontend" (the UI in packages/ui/app/). A part may change backend and UI files; pick the role by where most of its work is.',
+      '- A part has role "backend" (daemon, CLI, adapters, integrations, shared types, docs) or "frontend" (the UI in packages/ui/app/). A part that lists any file under "packages/ui/app/" takes the frontend role; a frontend part may also change daemon, shared and CLI files.',
       "- Split rule: plan ONE part by default. The ticket already is the breakdown the owner and the coordinator made while planning. Split only for a reason you state: the work will not fit one part of size M, or it has independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost (cold builder start, PR, CI, review, QA, merge, restart), and parts run one after another. Every part is at most size M (D-071).",
       "- When you split by area, the backend part (shared types, API, daemon) comes first and blocks the frontend part, which builds against the merged contract.",
       "- A part lists the repo paths it changes.",

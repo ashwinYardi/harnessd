@@ -30,7 +30,7 @@ A coordinator plus three persistent agents (Backend, Frontend, QA) take Ready is
 Instruction layers merge in this order: global → workspace → agent (schema and merge rules: docs/CONFIG.md). Native files (`.claude/`, `.codex/`, `opencode.json`, `.cursor/rules`, …) are generated on `harnessd sync` (docs/SYNC.md).
 
 ## The team
-- **Coordinator**: always on. Pulls Ready issues, grills the issue against the spec and decisions, and only escalates when needed (see D-011). Splits issues into backend/frontend sub-issues plus a QA sub-issue that depends on them. Assigns them, watches budgets, keeps the board honest.
+- **Coordinator**: always on. Pulls Ready issues, grills the issue against the spec and decisions, and only escalates when needed (see D-011). Plans each issue as one backend or frontend sub-issue by default, and splits it only for a stated reason (D-071). A QA sub-issue depends on the parts. Assigns them, watches budgets, keeps the board honest.
 - **Backend, Frontend, Reviewer, QA**: persistent agents with a name, avatar, role and their own instructions. The reviewer defaults to Codex with `gpt-6.2-sol`. The other agents default to Claude Code. Harnesses are swappable per agent (D-060).
 
 ## Autonomy loop
