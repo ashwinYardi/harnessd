@@ -3282,10 +3282,43 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     await save();
     log(`self-update: ${span}: safe point, updating`);
     let result: SelfUpdateResult | { status: "error"; error: string };
-    try {
-      result = await up.updater.applyUpdate({ from: u.from, to: u.to });
-    } catch (error) {
-      result = { status: "error", error: message(error) };
+    const tryApply = async (): Promise<typeof result> => {
+      try {
+        return await up.updater.applyUpdate({ from: u.from, to: u.to });
+      } catch (error) {
+        return { status: "error", error: message(error) };
+      }
+    };
+    result = await tryApply();
+    if (result.status === "stale") {
+      // `main` moved after the check. Check again once and apply the new target.
+      log(`self-update: ${span}: ${oneLine(result.reason)}; checking again`);
+      let again: Awaited<ReturnType<SelfUpdater["checkForUpdate"]>> | undefined;
+      try {
+        again = await up.updater.checkForUpdate();
+      } catch (error) {
+        log(`self-update: check failed: ${oneLine(message(error))}`);
+      }
+      if (again !== undefined) {
+        u.from = again.from;
+        u.to = again.to;
+        u.at = clock.now().toISOString();
+        await save();
+        log(`self-update: ${shortSha(again.from)} -> ${shortSha(again.to)}: updating`);
+        result = await tryApply();
+      }
+    }
+    if (result.status === "stale") {
+      // `main` still moves. Keep the old build and do not pause: the next merge or safe point
+      // checks again.
+      delete s.selfUpdate;
+      checkWanted ??= {};
+      await save();
+      log(
+        `self-update: ${span}: ${oneLine(result.reason)} again; the old build keeps running, ` +
+          "no pause, the next check tries again",
+      );
+      return;
     }
     if (result.status === "applied") {
       restarting = true;

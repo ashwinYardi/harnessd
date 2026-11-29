@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { delimiter, join } from "node:path";
+import { isNetworkError } from "../net-error.ts";
 
 export interface ExecResult {
   code: number;
@@ -66,6 +67,22 @@ export function timedOut(ms: number): string {
  */
 export function failedByTimeout(detail: string): boolean {
   return /timed out after \d+(?:\.\d+)? s/.test(detail);
+}
+
+/** Text of a failed `gh` or `git` call that says the network was down, not the setup wrong. */
+const NETWORK_DETAIL =
+  /error connecting|network is unreachable|no such host|dial tcp|tls handshake/i;
+
+/**
+ * True when a blocking check failed by timeout or network error, so a retry can pass.
+ * A check that was "not checked" only waits on another check and is no reason of its own.
+ */
+export function failedTransiently(check: { detail: string }): boolean {
+  return (
+    failedByTimeout(check.detail) ||
+    isNetworkError(new Error(check.detail)) ||
+    NETWORK_DETAIL.test(check.detail)
+  );
 }
 
 /** The first non-empty line of a command's output, trimmed; "" when there is none. */

@@ -14,6 +14,7 @@ import {
   defaultGlobalDir,
   detectSelfUpdate,
   failedByTimeout,
+  failedTransiently,
   type GitHub,
   headCommit,
   isBlocking,
@@ -107,6 +108,8 @@ export interface LoopIO {
   cliUrl?: string;
   /** Runs the startup self-update checks. Default: the real machine. */
   selfUpdateRunner?: SelfUpdateRunner;
+  /** Waits between the start check retries. Default: a timer. Tests shorten it. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /** How often a due daily summary is looked for. */
@@ -152,6 +155,50 @@ export async function startChecksWithRetry(
     result = await checks({ ...options, timeoutMs: RETRY_TIMEOUT_MS, freshWorktreeWrite: false });
   }
   return result;
+}
+
+/** The waits before the first start check retries in setup; after these, every two minutes. */
+export const START_RETRY_DELAYS_MS: readonly number[] = [5_000, 15_000, 45_000];
+export const START_RETRY_EVERY_MS = 120_000;
+
+/**
+ * True when the only blockers are checks that timed out or met a network error (or wait on
+ * one), so a retry can clear them. A real reason, such as no sign-in or no remote, is not.
+ */
+export function onlyTransientBlockers(checks: readonly Check[]): boolean {
+  const blocking = checks.filter(isBlocking);
+  return (
+    blocking.some(failedTransiently) &&
+    blocking.every((check) => failedTransiently(check) || check.detail === "not checked")
+  );
+}
+
+/**
+ * Runs the start checks again with backoff while only transient failures block the loop.
+ * When every check passes, it starts the loop by itself with one log line. A real blocker
+ * ends the retries: the owner fixes it and presses Start.
+ */
+export async function startWhenChecksPass(
+  app: Pick<DaemonApp, "start" | "loop" | "options">,
+  checks: RunChecks,
+  sleep: (ms: number) => Promise<void>,
+  stopped: () => boolean,
+  log: (line: string) => void,
+): Promise<void> {
+  for (let attempt = 0; !stopped() && !app.loop(); attempt++) {
+    await sleep(START_RETRY_DELAYS_MS[attempt] ?? START_RETRY_EVERY_MS);
+    if (stopped() || app.loop()) return;
+    const result = await checks({ ...app.options, freshWorktreeWrite: false });
+    if (result.some(isBlocking) && !onlyTransientBlockers(result)) return;
+    if (result.some(isBlocking)) continue;
+    try {
+      await app.start();
+      log(`start checks passed on retry ${attempt + 1}; the loop started`);
+    } catch {
+      // A blocker Start found stays for the owner: Settings shows it.
+    }
+    return;
+  }
 }
 
 /**
@@ -372,10 +419,22 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
     io.out(`harnessd run: Finish setup at ${daemon.url}/#/settings, then press Start.`);
     // Wait for Start or the stop signal, whichever comes first.
     const stop = (app.stopSignal ?? untilSignal)();
+    let stopping = false;
+    if (readiness.ready && !parsed.once && onlyTransientBlockers(startChecks)) {
+      // A timeout or a network error is not a setup problem: retry, then start by itself.
+      const sleep =
+        io.sleep ??
+        ((ms: number) =>
+          new Promise<void>((done) => {
+            setTimeout(done, ms).unref();
+          }));
+      void startWhenChecksPass(app, checks, sleep, () => stopping, app.log).catch(() => undefined);
+    }
     const first = await Promise.race([
       stop.then((signal) => ({ stop: signal })),
       app.started.then(() => ({ stop: "" })),
     ]);
+    stopping = true;
     if (first.stop || !app.loop()) {
       io.out(`harnessd run: ${first.stop || "stopped"}, the loop never started`);
       return 0;

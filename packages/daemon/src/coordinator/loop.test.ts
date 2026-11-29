@@ -5387,6 +5387,51 @@ test("a failed build keeps the old build, pauses, comments and moves the trigger
   assert.equal(ready.state, "Ready");
 });
 
+test("a stale target is checked again once and the new target is applied", async () => {
+  const f = fakeUpdater();
+  const NEW = "ccccccc3333";
+  const results: SelfUpdateResult[] = [{ status: "stale", reason: "The origin commit changed." }];
+  f.u.target = { from: FROM, to: TO };
+  const t = setup({ extra: f.extra });
+  const updater = f.extra.selfUpdate.updater;
+  updater.applyUpdate = async (target) => {
+    f.u.applied.push(target);
+    return results.shift() ?? { status: "applied" };
+  };
+  const check = updater.checkForUpdate.bind(updater);
+  updater.checkForUpdate = async () => {
+    const found = await check();
+    // After the stale answer, main has moved.
+    if (f.u.applied.length > 0) return { from: FROM, to: NEW };
+    return found;
+  };
+  await t.loop.tick();
+  assert.deepEqual(f.u.applied, [
+    { from: FROM, to: TO },
+    { from: FROM, to: NEW },
+  ]);
+  assert.deepEqual(f.u.pauses, []);
+  assert.equal(t.memory.state.selfUpdate?.to, NEW);
+  assert.equal(t.memory.state.selfUpdate?.state, "applying");
+});
+
+test("a target that is stale twice keeps the old build, does not pause and tries again later", async () => {
+  const f = fakeUpdater({ status: "stale", reason: "The origin commit changed." });
+  f.u.target = { from: FROM, to: TO };
+  const t = setup({ extra: f.extra });
+  const report = await t.loop.tick();
+  assert.equal(f.u.applied.length, 2);
+  assert.deepEqual(f.u.pauses, []);
+  assert.equal(report.paused, false);
+  assert.equal(t.memory.state.selfUpdate, undefined);
+  assert.deepEqual(selfPings(t), []);
+  assert.ok(t.logs.some((l) => /again; the old build keeps running, no pause/.test(l)));
+  // The next tick checks again.
+  const before = f.u.checks;
+  await t.loop.tick();
+  assert.ok(f.u.checks > before);
+});
+
 test("a failure at daemon start pauses and sends one notice, with no Linear call", async () => {
   const f = fakeUpdater({ status: "failed", step: "install", error: "ERR_PNPM_OUTDATED_LOCKFILE" });
   f.u.target = { from: FROM, to: TO };

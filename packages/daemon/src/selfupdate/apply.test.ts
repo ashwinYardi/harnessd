@@ -21,6 +21,7 @@ async function fixture(
     corepack?: boolean;
     operationDuringStage?: boolean;
     useLoopAdapter?: boolean;
+    origin?: string;
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-apply-test-"));
@@ -50,7 +51,7 @@ async function fixture(
     if (args[0] === "rev-parse") {
       if (args.includes("refs/stash")) return ok(STASH);
       if (args.includes("--git-path")) return ok(join(root, args.at(-1) ?? ""));
-      return ok(args.at(-1)?.startsWith("HEAD") ? head : to);
+      return ok(args.at(-1)?.startsWith("HEAD") ? head : (options.origin ?? to));
     }
     if (args[0] === "worktree" && args[1] === "add") {
       staged = args[3];
@@ -253,6 +254,16 @@ test("a failed fast-forward does not build in place or restart the service", asy
   assert.equal(result.status === "failed" && result.step, "pull");
   assert.equal(head, from);
   assert.equal(calls.at(-1), `install: git merge --ff-only --no-overwrite-ignore ${to}`);
+});
+
+test("a moved origin commit is a stale target: nothing changes and the result is stale", async (t) => {
+  const { result, calls, head } = await fixture(t, { origin: "d".repeat(40) });
+  assert.deepEqual(result, {
+    status: "stale",
+    reason: "The origin commit changed after the update check.",
+  });
+  assert.equal(head, from);
+  assert.ok(calls.every((call) => !call.includes("kickstart") && !call.includes("merge --ff")));
 });
 
 test("a failed state write restores the old build and prevents a restart", async (t) => {

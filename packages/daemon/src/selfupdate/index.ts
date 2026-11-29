@@ -22,6 +22,8 @@ export type SelfUpdateResult =
   | { status: "applied" }
   /** Nothing was changed, e.g. the install clone has local changes. */
   | { status: "blocked"; reason: string }
+  /** `main` moved after the update check. Nothing was changed; check again for the new target. */
+  | { status: "stale"; reason: string }
   /** A step failed; the old build is kept and still runs. */
   | { status: "failed"; step: SelfUpdateStep; error: string };
 
