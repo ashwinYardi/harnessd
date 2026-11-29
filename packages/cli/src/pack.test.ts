@@ -1,41 +1,15 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { buildPack, PACK, PACK_FORMAT } from "./pack.ts";
-
-const REPO = join(import.meta.dirname, "../../..");
-const VENDORED_DIR = ".claude/skills";
-const VENDORED = join(REPO, VENDORED_DIR);
+import { PACK_SKIP, REPO_ROOT as REPO, VENDORED } from "./vendored.test-util.ts";
 
 const roots: string[] = [];
 after(async () => {
   for (const root of roots) await rm(root, { recursive: true, force: true });
 });
-
-/**
- * A synced agent worktree marks tracked harness files skip-worktree and can omit them. The
- * pack tests read those files, so they skip here and still fail on a real missing folder.
- */
-function omitted(path: string): boolean {
-  try {
-    const listing = execFileSync("git", ["ls-files", "-v", "--", path], {
-      cwd: REPO,
-      encoding: "utf8",
-    });
-    return listing.split("\n").some((line) => line.startsWith("S "));
-  } catch {
-    return false;
-  }
-}
-
-const MISSING = PACK.filter((skill) => !existsSync(join(VENDORED, skill.name)));
-const SPARSE =
-  MISSING.length > 0 && MISSING.every((skill) => omitted(join(VENDORED_DIR, skill.name)));
-const PACK_SKIP = SPARSE ? { skip: "this checkout omits the tracked skill folders" } : {};
 
 /** The skills and commits VENDORED.md lists: the human-kept source of truth. */
 async function vendoredTable(): Promise<Map<string, string>> {

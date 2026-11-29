@@ -17,6 +17,8 @@ const DEFAULT_KILL_GRACE_MS = 5_000;
 export const STALL_MS = 10 * 60_000;
 /** setTimeout overflows past this and fires at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/** A loaded machine can make `ps` slow. A timeout would miss a detached process group. */
+const PS_TIMEOUT_MS = 5_000;
 const SUMMARY_MAX = 120;
 
 /** What a harness reported once its process has exited. */
@@ -164,7 +166,7 @@ export function parseProcessTree(
 /** Lists the live descendants of `pid` through `ps`. A failed `ps` keeps the root group. */
 export function processTree(pid: number): Promise<ProcessTree> {
   return new Promise((resolve) => {
-    execFile("ps", ["-axo", "pid=,ppid=,pgid="], { timeout: 2_000 }, (error, stdout) => {
+    execFile("ps", ["-axo", "pid=,ppid=,pgid="], { timeout: PS_TIMEOUT_MS }, (error, stdout) => {
       resolve(error ? { pids: [], groups: [pid] } : parseProcessTree(stdout, pid));
     });
   });
@@ -233,7 +235,10 @@ export function stopTrackingProcess(pid: number | undefined): void {
 export function killAllLiveRuns(): void {
   let text = "";
   try {
-    text = execFileSync("ps", ["-axo", "pid=,ppid=,pgid="], { encoding: "utf8", timeout: 2_000 });
+    text = execFileSync("ps", ["-axo", "pid=,ppid=,pgid="], {
+      encoding: "utf8",
+      timeout: PS_TIMEOUT_MS,
+    });
   } catch {
     // No ps: the root groups still die below.
   }
