@@ -756,6 +756,64 @@ test("through the production reads: an older refill that settles after a newer r
   }
 });
 
+test("a replay delivered across chunks stays not fresh until a keepalive proves the stream drained", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const client = connectEvents({ fetch: server.fetch, timers });
+  const statuses = recorder();
+  client.onStatus(statuses.listener);
+  const seen: JobView[] = [];
+  client.subscribe("job", (data) => seen.push(data));
+  const first = server.respond();
+  await statuses.next((s) => s.connection === "live");
+  first.push(frame("job", job("j1", "running"), "demo:1"));
+  await new Promise<void>((resolve) => {
+    const check = () => {
+      if (seen.length === 1) resolve();
+      else setImmediate(check);
+    };
+    check();
+  });
+  first.end();
+  await statuses.next((s) => s.connection === "reconnecting");
+  const second = server.respond();
+  await timers.advance(timers.delays()[0] ?? 0);
+  await statuses.next((s) => s.connection === "live");
+  assert.equal(server.requests[1]?.headers["last-event-id"], "demo:1");
+  // The daemon replays two missed frames. The test delivers demo:2 and holds demo:3 in a
+  // separate chunk, as a response under backpressure does.
+  const replayed = new Promise<void>((resolve) => {
+    const check = () => {
+      if (seen.length === 2) resolve();
+      else setImmediate(check);
+    };
+    check();
+  });
+  second.push(frame("job", job("j2", "running"), "demo:2"));
+  await replayed;
+  assert.deepEqual(
+    statuses.seen.at(-1),
+    { connection: "live", fresh: false },
+    "a replayed frame proves nothing: the next one may still be missed",
+  );
+  // The last replayed frame arrives; still no proof the replay is over.
+  const caught = new Promise<void>((resolve) => {
+    const check = () => {
+      if (seen.length === 3) resolve();
+      else setImmediate(check);
+    };
+    check();
+  });
+  second.push(frame("job", job("j3", "running"), "demo:3"));
+  await caught;
+  assert.equal(statuses.seen.at(-1)?.fresh, false, "the replay has no end marker");
+  // The daemon writes a ping only once its response has drained, so it cannot get ahead
+  // of a replayed frame: it is the proof that what it owed is fully delivered.
+  second.push(": ping\n\n");
+  await statuses.next((s) => s.fresh);
+  client.close();
+});
+
 test("a snapshot-required survives a disconnect: the refill runs again, and only its success makes it fresh", async () => {
   const server = fakeFetch();
   const timers = fakeTimers();

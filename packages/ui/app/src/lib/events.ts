@@ -8,18 +8,16 @@
 // good open. A watchdog aborts a stream that sends no frame or `: ping` for 45 s (three
 // missed 15 s heartbeats) and lets the backoff take over. The status reports the transport
 // (`connection`) and the data (`fresh`): fresh turns false at a drop or a snapshot-required,
-// and back to true only when the stream itself proves the connection current — a replayed
-// or live frame, or a keepalive, with no snapshot-required in front of it — or when the
-// snapshot refill the daemon asked for has completed and every loader succeeded. Each
-// connection has a generation, so a refill that outlives it never marks a newer one fresh;
-// and the snapshot requirement is the client's, not the connection's: a second disconnect
-// cancels the retry, so the requirement is carried to the next connection and the refill
-// runs again there, until a full refill of every read succeeds.
-import {
-  type ServerEventPayloads,
-  type ServerEventType,
-  SNAPSHOT_EVENT_TYPES,
-} from "@harnessd/shared";
+// and back to true only when the stream proves what it owed is fully delivered — the
+// daemon writes a `: ping` only once its response has drained, so a ping cannot get ahead
+// of a replayed frame — or when the snapshot refill the daemon asked for has completed and
+// every loader succeeded. A replayed or live frame proves nothing on its own: the replay
+// has no end marker, so the next frame may still be a missed one. Each connection has a
+// generation, so a refill that outlives it never marks a newer one fresh; and the snapshot
+// requirement is the client's, not the connection's: a second disconnect cancels the
+// retry, so the requirement is carried to the next connection and the refill runs again
+// there, until a full refill of every read succeeds.
+import type { ServerEventPayloads, ServerEventType } from "@harnessd/shared";
 
 /** The transport's state: opening, open, or down and retrying. */
 export type Connection = "connecting" | "live" | "reconnecting";
@@ -111,9 +109,7 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
   // only path back to fresh, and the gap it names is not closed by connecting again — a
   // second disconnect cancels the retry, so the requirement is carried to the next
   // connection, where the refill runs again. Only a full refill that succeeds clears it.
-  // The connect's leading snapshot frames are not proof of anything yet.
   let snapshotRequired = false;
-  let nextSnapshotIndex = 0;
 
   const setStatus = (next: Partial<EventsStatus>): void => {
     status = { ...status, ...next };
@@ -168,17 +164,10 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
 
   // The parser: frames are fields ended by a blank line, split by "\n\n".
   let buffer = "";
-  // The daemon sends the initial snapshots in shared order, at most once each.
-  // The frame after that prefix proves the cursor was accepted unless a refill is required.
-  const markFreshFromStream = (type?: ServerEventType): void => {
-    const index = (SNAPSHOT_EVENT_TYPES as readonly string[]).indexOf(type ?? "");
-    if (index >= nextSnapshotIndex) {
-      nextSnapshotIndex = index + 1;
-      return;
-    }
-    nextSnapshotIndex = SNAPSHOT_EVENT_TYPES.length;
-    // A carried snapshot-required keeps the stream's own proof from marking fresh: only the
-    // full refill does, whatever a keepalive or a durable frame says meanwhile.
+  // A keepalive is the stream's proof that what it owed is fully delivered: the daemon
+  // writes one only once its response has drained, so a ping cannot get ahead of a
+  // replayed frame. A data frame never proves it — the replay has no end marker.
+  const markFreshFromStream = (): void => {
     if (!closed && !status.fresh && !snapshotRequired) setStatus({ fresh: true });
   };
 
@@ -199,7 +188,7 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       else if (field === "data") data = data === undefined ? value : `${data}\n${value}`;
     }
     if (data === undefined) {
-      // A keepalive is stream proof too, when no snapshot-required came first.
+      // A keepalive, or a bare id line: stream proof that what came before is delivered.
       if (id !== undefined || raw.split("\n").includes(": ping")) markFreshFromStream();
       return;
     }
@@ -222,7 +211,8 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       runRefetch("snapshot-required");
       return;
     }
-    markFreshFromStream(id === undefined ? type : undefined);
+    // A data frame never marks fresh: the replay has no end marker, so the next frame may
+    // still be a missed one. The keepalive after it, or the snapshot refill, does.
   };
 
   const feed = (chunk: string): void => {
@@ -273,7 +263,6 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       if (request.signal.aborted) return;
       if (!res.ok || res.body === null) throw new Error(`the event stream answered ${res.status}`);
       attempt = 0;
-      nextSnapshotIndex = 0;
       const firstOpen = !opened;
       opened = true;
       setStatus({ connection: "live" });
