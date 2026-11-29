@@ -3,12 +3,14 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import type { JobView } from "@harnessd/shared";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config/load.ts";
 import type { GitHub } from "./github/client.ts";
 import type { LinearClient } from "./linear/client.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
 import { startDaemon } from "./server/daemon.ts";
+import type { SetupRunner } from "./setup/routes.ts";
 import type { Check } from "./status/status.ts";
 
 const roots: string[] = [];
@@ -61,6 +63,7 @@ async function makeApp(
     selfUpdateRunner?: SelfUpdateRunner;
     stopSignal?: () => Promise<string>;
     linear?: LinearClient;
+    setupRunner?: SetupRunner;
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-app-"));
@@ -95,6 +98,7 @@ async function makeApp(
     ...(options.selfUpdateRunner ? { selfUpdateRunner: options.selfUpdateRunner } : {}),
     ...(options.stopSignal ? { stopSignal: options.stopSignal } : {}),
     ...(options.linear ? { linear: options.linear } : {}),
+    ...(options.setupRunner ? { setupRunner: options.setupRunner } : {}),
     intervalMs: 30_000,
     permissionMode: "auto",
     uiDir,
@@ -351,14 +355,140 @@ test("pause and resume routes publish the new pause flag", async () => {
   }
 });
 
+test("a setup job change goes out on /api/events and the deprecated setup stream", async () => {
+  let finish: (code: number) => void = () => {};
+  const setupRunner: SetupRunner = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  const { app } = await makeApp({ setupRunner });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const stream = await fetch(`${daemon.url}/api/events`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    const seen = readEvents(stream, (events) =>
+      events.some((e) => e.event === "job" && e.id !== undefined),
+    );
+    const legacy = await fetch(`${daemon.url}/api/setup/events`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    const seenLegacy = readEvents(legacy, (events) => events.some((e) => e.event === "job"));
+    const started = await fetch(`${daemon.url}/api/harnesses/codex/install`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(started.status, 200);
+    await started.json();
+    const running = (await seen).find((e) => e.event === "job" && e.id !== undefined);
+    assert.ok(running, "the job frame arrives on /api/events");
+    assert.ok(running.id, "the job frame carries a durable id");
+    assert.equal((running.data as JobView).state, "running");
+    const old = (await seenLegacy).find((e) => e.event === "job");
+    assert.ok(old, "the deprecated setup stream still carries the job");
+    assert.equal(old.id, undefined, "the old stream sends no bus id");
+    assert.equal((old.data as JobView).state, "running");
+  } finally {
+    finish(0);
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("a first connect gets the current setup job as state, without an id", async () => {
+  let finish: (code: number) => void = () => {};
+  const setupRunner: SetupRunner = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  const { app } = await makeApp({ setupRunner });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const started = await fetch(`${daemon.url}/api/harnesses/codex/install`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(started.status, 200);
+    await started.json();
+    const stream = await fetch(`${daemon.url}/api/events`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    const seen = await readEvents(stream, (events) =>
+      events.some((e) => e.event === "job" && e.id === undefined),
+    );
+    const current = seen.find((e) => e.event === "job" && e.id === undefined);
+    assert.ok(current, "the current job arrives on a first connect");
+    assert.equal((current.data as JobView).state, "running");
+  } finally {
+    finish(0);
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("a reconnect with an older Last-Event-ID replays the missed job frame", async () => {
+  let finish: (code: number) => void = () => {};
+  const setupRunner: SetupRunner = (_cmd, _args, onLine) => {
+    onLine("added 1 package");
+    return new Promise((resolve) => {
+      finish = resolve;
+    });
+  };
+  const { app } = await makeApp({ setupRunner });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const stream = await fetch(`${daemon.url}/api/events`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    const seen = readEvents(stream, (events) =>
+      events.some((e) => e.event === "job" && (e.data as JobView).state === "failed"),
+    );
+    const started = await fetch(`${daemon.url}/api/harnesses/codex/install`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(started.status, 200);
+    await started.json();
+    finish(1);
+    const events = await seen;
+    const running = events.find(
+      (e) => e.event === "job" && (e.data as JobView).state === "running",
+    );
+    const failed = events.find((e) => e.event === "job" && (e.data as JobView).state === "failed");
+    assert.ok(running?.id, "the running frame has a durable id");
+    assert.ok(failed?.id, "the failed frame has a durable id");
+
+    const replay = await fetch(`${daemon.url}/api/events`, {
+      headers: { "Last-Event-ID": running.id },
+      signal: AbortSignal.timeout(5_000),
+    });
+    const replayed = readEvents(replay, (list) =>
+      list.some((e) => e.event === "job" && (e.data as JobView).state === "failed"),
+    );
+    const missed = (await replayed).find(
+      (e) => e.event === "job" && (e.data as JobView).state === "failed",
+    );
+    assert.ok(missed, "the missed job frame is sent again");
+    assert.equal(missed.id, failed.id, "the replay keeps the frame's id");
+    assert.deepEqual((missed.data as JobView).lines, ["added 1 package"]);
+  } finally {
+    finish(0);
+    app.close();
+    await daemon.close();
+  }
+});
+
 /** Reads server-sent events until `until` holds. */
 async function readEvents(
   res: Response,
-  until: (events: Array<{ event: string; data: unknown }>) => boolean,
+  until: (events: Array<{ id?: string; event: string; data: unknown }>) => boolean,
 ) {
   const reader = (res.body as ReadableStream<Uint8Array>).getReader();
   const decoder = new TextDecoder();
-  const events: Array<{ event: string; data: unknown }> = [];
+  const events: Array<{ id?: string; event: string; data: unknown }> = [];
   let buffer = "";
   while (!until(events)) {
     const { value, done } = await reader.read();
@@ -368,9 +498,16 @@ async function readEvents(
     while (end !== -1) {
       const frame = buffer.slice(0, end);
       buffer = buffer.slice(end + 2);
+      const id = /^id: (.*)$/m.exec(frame)?.[1];
       const event = /^event: (.*)$/m.exec(frame)?.[1];
       const data = /^data: (.*)$/m.exec(frame)?.[1];
-      if (event && data) events.push({ event, data: JSON.parse(data) });
+      if (event && data) {
+        events.push(
+          id === undefined
+            ? { event, data: JSON.parse(data) }
+            : { id, event, data: JSON.parse(data) },
+        );
+      }
       end = buffer.indexOf("\n\n");
     }
   }
