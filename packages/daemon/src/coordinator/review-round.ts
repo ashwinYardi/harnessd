@@ -23,6 +23,7 @@ import { agentForRole, budgetMs } from "./dispatch.ts";
 import type { HarnessSkipReason } from "./limits.ts";
 import { switchWhy } from "./limits.ts";
 import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
+import type { MetricsRecorder } from "./metrics.ts";
 import type { Notifier } from "./notifier.ts";
 import type { AgentMemory } from "./prompt.ts";
 import type { ReviewFinding, ReviewRunResult, ReviewSettleInput } from "./review.ts";
@@ -155,6 +156,8 @@ export interface ReviewRoundDeps {
     options?: { force?: boolean; resumable?: boolean },
   ): Promise<void>;
   pauseRuns(): Promise<string[]>;
+  /** Per-ticket metrics (MET-288): one review event per judged head. */
+  metrics?: MetricsRecorder;
 }
 
 /** The loop-side review round. */
@@ -969,6 +972,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         };
         s.reviewerHeads ??= {};
         s.reviewerHeads[part.id] = head;
+        deps.metrics?.record({ type: "review", parentId: parent.id });
         s.pendingReview ??= {};
         s.pendingReview[part.id] = {
           partId: part.id,

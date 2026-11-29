@@ -1,7 +1,7 @@
 // Slack #harnessd for one `harnessd run` (D-015, D-021, D-030): the notifier the loop
 // uses and the daily summary. The webhook is looked up before each post, so one saved in
 // Settings works with no restart. Without one nothing is posted, and `status` says so.
-import type { SlackConfig } from "@harnessd/shared";
+import type { MetricsTotals, SlackConfig } from "@harnessd/shared";
 import type { HoldEvent } from "./limits.ts";
 import type { NoticeIssue, Notifier } from "./notifier.ts";
 import { createSlackNotifier, SLACK_WEBHOOK_ENV, type SlackFetch } from "./slack.ts";
@@ -17,6 +17,8 @@ export interface VisibilityOptions {
   inProgress: () => NoticeIssue[];
   /** Records hold expirations before the summary reads the hold history. */
   releaseExpiredHolds?: () => Promise<void> | undefined;
+  /** The loop metrics totals, for one summary line (MET-288). */
+  metrics?: () => Promise<MetricsTotals>;
   log: (line: string) => void;
   fetch?: SlackFetch;
   now?: () => Date;
@@ -64,6 +66,7 @@ export function createVisibility(options: VisibilityOptions): Visibility {
     time: slack.summary_time,
     post: (text) => poster.post(text),
     inProgress: options.inProgress,
+    ...(options.metrics ? { metrics: options.metrics } : {}),
     log,
   });
   return {

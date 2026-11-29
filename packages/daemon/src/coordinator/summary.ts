@@ -5,9 +5,10 @@
 // goes out once at the next start.
 import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
-import { type HarnessId, harnessName, isHarnessId } from "@harnessd/shared";
+import { type HarnessId, harnessName, isHarnessId, type MetricsTotals } from "@harnessd/shared";
 import { writeJsonAtomic } from "../control/files.ts";
 import type { HoldEvent } from "./limits.ts";
+import { formatTotalsLine } from "./metrics.ts";
 import {
   type Notice,
   type NoticeIssue,
@@ -46,6 +47,8 @@ export interface DailySummaryOptions {
   post: (text: string) => void;
   /** Work running now. */
   inProgress: () => NoticeIssue[];
+  /** The loop metrics totals (MET-288). A failed read leaves the line out. */
+  metrics?: () => Promise<MetricsTotals>;
   log?: (line: string) => void;
 }
 
@@ -159,6 +162,7 @@ export function formatSummary(
   notices: Notice[],
   inProgress: NoticeIssue[],
   limited: ReadonlyMap<HarnessId, number> = new Map(),
+  metrics?: MetricsTotals,
 ): string {
   const head = `*harnessd daily summary*${since ? ` since ${localLabel(since, timeZone)}` : ""} (${slackEscape(timeZone)})`;
   const section = (title: string, items: Notice[]): string[] =>
@@ -182,6 +186,7 @@ export function formatSummary(
     ...[...limited]
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([h, ms]) => `${harnessName(h)} limited ${formatDuration(ms)}`),
+    ...(metrics === undefined ? [] : [slackEscape(formatTotalsLine(metrics))]),
     running,
   ].join("\n");
 }
@@ -243,12 +248,19 @@ export function createDailySummary(options: DailySummaryOptions): DailySummary {
     if (slot.getTime() <= Date.parse(s.lastSentAt)) return false;
     const sentAt = at.toISOString();
     const limited = limitedTime(s.holdEvents ?? [], s.lastSentAt, sentAt);
+    let metrics: MetricsTotals | undefined;
+    try {
+      metrics = await options.metrics?.();
+    } catch (error) {
+      log(`summary: could not read the metrics: ${(error as Error).message}`);
+    }
     const text = formatSummary(
       s.lastSentAt,
       timeZone,
       s.notices.map((n) => n.notice),
       options.inProgress(),
       limited.held,
+      metrics,
     );
     // Recorded before it is sent: a crash loses one summary rather than repeating it.
     s.lastSentAt = sentAt;

@@ -524,3 +524,23 @@ daemon start and loop ticks ──┴─► check ─► pending ─► safe poi
 `pendingReviewSettle` is optional and keyed by part id. Each entry holds the settle inputs and the completed steps, so a network error can finish the writes on a later tick. An entry may also carry `escalation: { reasons }`, the not-judged escalation the loop already decided, `decision`, the coordinator's fix or escalate decision on a `changes_requested` verdict, or `roundCap: true`, the round cap decided before the first write. They are written before the first Linear write, so a restart replays them instead of counting the run again, asking the coordinator twice or reading a started cap escalation as a legacy one; a malformed key drops the record. Older files load without the keys (MET-232, MET-243, MET-244, D-052, D-058, D-062).
 
 Linear stays the source of truth. The file only records in-flight runs, paused runs, failure counts, the QA feedback a sent-back part gets in its prompt, the last session of each part run, the QA approvals waiting to merge, the needs-human notices already sent, the usage-limit holds and the parents the loop split. `sessions` is optional: a part run's last session, keyed by part id, with the harness, the worktree and branch it ran in, and the time. `qaFeedback.testTail` is optional: the last 3,000 characters of the tests when they failed. `qaFeedback.cases` is optional too: each failing case with its repro, for the numbered send-back list, and a malformed case drops the array, not the entry (D-054). `reviewedHeads`, `usage` and `usageBaseline` are additive and optional: a file from before D-040 still loads. A reviewed head's `cases` is optional too: the failing cases QA recorded at that head, kept for the re-QA after a send-back, and a malformed case drops the array, not the entry (D-054). `shipped` is optional too: a file from before MET-128 loads with no shipped parts. `splits` is optional: a file from before MET-154 loads with no split records. `harnessSwitch` is optional: keyed by issue id, `{ from, reason, at }`; a file from before D-048 loads, and a malformed entry is dropped. `qaLiveWarned` is optional: the time the first split note warned that the repo runs no live app (MET-180). A file from before it loads with no key, and the warning comes again only after the key is removed. An approval that cannot be read back whole is dropped rather than merged on a guess. If the file is unreadable, it is moved aside to `loop.json.corrupt-<ts>` and the loop starts empty.
+
+## Metrics (MET-288)
+The loop keeps one metrics row per parent issue in `<repo>/.harnessd/state/metrics.json`, beside `loop.json` and `summary.json`. It is written atomically after each event, so the rows survive a restart. Code: `packages/daemon/src/coordinator/metrics.ts`.
+
+| Field | Recorded when |
+|---|---|
+| `pickedAt` | the first grill of the parent starts: the pick-up from Ready |
+| `doneAt` | the split record check first sees the parent in Done, so within one tick of the move |
+| `runs` | each agent run ends, by role: `coordinator` (grill, plan, review decision), `builder` (backend, frontend), `reviewer`, `qa`. Cancelled and limited runs count too |
+| `tokens` | each run that reported usage adds its raw tokens (D-040) |
+| `reviewRounds` | the reviewer judges one PR head |
+| `qaRounds` | a QA round judges a part, one per judged part |
+| `prs` | a part's PR merges (the `merged` notice) |
+| `needsInput` | a `needs_input` notice names the parent or one of its parts |
+| `humanActions` | a `needs_human` notice: a PR waits for a human at the merge gate |
+| `stalls`, `stops` | a run ends so that its next run moves to another harness (D-048). A stall counts in `stalls`; the other classes are `timed_out`, `limited`, `signed_out` and `failed` |
+
+An event for an issue the recorder cannot tie to a parent is dropped. Recording never throws into the loop. A failed write logs one line, `metrics: could not save: …`, and the row stays in memory. An unreadable file is moved aside to `metrics.json.corrupt-<ts>`.
+
+GET /api/metrics returns the rows and the totals next to their targets (docs/API.md). The daily summary adds one line with the same totals.
