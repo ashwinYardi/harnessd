@@ -2,18 +2,17 @@
 import type {
   AgentsSnapshot,
   BoardSnapshot,
+  Check,
   LogLine,
   LogSnapshot,
+  LoopView,
+  PauseState,
   ServerEventPayloads,
   ServerEventType,
 } from "@harnessd/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type EventsStatus, sharedEvents } from "./lib/events.ts";
 import { appendLines } from "./lib/log.ts";
-import type { PauseState } from "./lib/pause.ts";
-import type { LoopState } from "./lib/route.ts";
-
-export type { PauseState };
 
 export type Load<T> =
   | { status: "loading" }
@@ -162,8 +161,8 @@ export const makeRefetch =
  * for the snapshot-required refill (MET-293).
  */
 export function useHarnessd(
-  onLoop?: (next: Partial<LoopState>) => void,
-  onLoopSnapshot?: (next: LoopState) => void,
+  onLoop?: (next: Partial<LoopView>) => void,
+  onLoopSnapshot?: (next: LoopView) => void,
   onLoopRefresh?: (strict: boolean) => Promise<void> | void,
 ) {
   // Refs, so new callbacks do not reopen the event stream.
@@ -303,10 +302,6 @@ export interface PauseResult extends PauseState {
 
 export const pauseAll = () => post<PauseResult>("/api/pause", {});
 export const resumeAll = () => post<PauseState>("/api/resume", {});
-
-import type { Check } from "./lib/checks.ts";
-
-export type { Check };
 
 export const readStatus = () => request<{ checks: Check[] }>("/api/status");
 

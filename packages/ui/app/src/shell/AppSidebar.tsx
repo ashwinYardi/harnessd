@@ -16,7 +16,7 @@ import {
 } from "../components/ui/sidebar.tsx";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip.tsx";
 import { hrefFor, type View } from "../lib/route.ts";
-import { NAV } from "./nav.ts";
+import { ROUTES } from "../routes.tsx";
 
 interface AppSidebarProps {
   view: View;
@@ -75,29 +75,32 @@ export function AppSidebar({
         <SidebarGroup>
           <nav aria-label="Main">
             <SidebarMenu>
-              {NAV.map(({ view: v, title, icon: Icon }) => (
-                <SidebarMenuItem key={v}>
+              {ROUTES.map(({ id, label, icon: Icon }) => (
+                <SidebarMenuItem key={id}>
                   <Tooltip>
                     <TooltipTrigger
                       render={
-                        <SidebarMenuButton href={hrefFor({ view: v })} isActive={view === v} />
+                        <SidebarMenuButton
+                          href={hrefFor({ view: id }, ROUTES)}
+                          isActive={view === id}
+                        />
                       }
                     >
                       <span className="relative inline-flex">
                         <Icon aria-hidden="true" className="size-4" />
-                        {dot[v] && (
+                        {dot[id] && (
                           <span
                             aria-hidden="true"
-                            className={`absolute -top-0.5 -right-0.5 size-1.5 rounded-full md:hidden ${dot[v]}`}
+                            className={`absolute -top-0.5 -right-0.5 size-1.5 rounded-full md:hidden ${dot[id]}`}
                           />
                         )}
                       </span>
-                      <span className="hidden md:inline">{title}</span>
-                      <span className="sr-only md:hidden">{title}</span>
-                      {badge[v] && <SidebarMenuBadge>{badge[v]}</SidebarMenuBadge>}
+                      <span className="hidden md:inline">{label}</span>
+                      <span className="sr-only md:hidden">{label}</span>
+                      {badge[id] && <SidebarMenuBadge>{badge[id]}</SidebarMenuBadge>}
                     </TooltipTrigger>
                     <TooltipContent side="right" className="md:hidden">
-                      {title}
+                      {label}
                     </TooltipContent>
                   </Tooltip>
                 </SidebarMenuItem>

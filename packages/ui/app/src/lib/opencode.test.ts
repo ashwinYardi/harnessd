@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Job, OpencodeProvider } from "../setupApi.ts";
+import type { Job } from "@harnessd/shared";
+import type { OpencodeProvider } from "../setupApi.ts";
 import { jobKey, modelField, providerList, providerRow } from "./opencode.ts";
 
 const provider = (over: Partial<OpencodeProvider> = {}): OpencodeProvider => ({

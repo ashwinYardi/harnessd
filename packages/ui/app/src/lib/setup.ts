@@ -1,6 +1,5 @@
 // Reads the status engine's checks into what the Settings cards show (MET-28).
-import type { Check } from "./checks.ts";
-import type { LoopState } from "./route.ts";
+import type { Check, LoopView } from "@harnessd/shared";
 
 const RANK: Record<Check["state"], number> = { ok: 0, warn: 1, missing: 2, fail: 3 };
 
@@ -130,7 +129,7 @@ export function blockingAreas(checks: readonly Check[]): string[] {
  */
 export function startState(
   checks: readonly Check[] | undefined,
-  loop: LoopState,
+  loop: LoopView,
 ): { ready: boolean; areas: string[]; loading: boolean } {
   if (checks === undefined) return { ready: false, areas: [], loading: true };
   const areas = blockingAreas(checks);

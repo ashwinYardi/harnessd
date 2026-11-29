@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { AgentView } from "@harnessd/shared";
+import type { AgentView, HarnessLimit, LoopView } from "@harnessd/shared";
 import {
   activeLimits,
   agentLimit,
@@ -8,11 +8,9 @@ import {
   applyLoopRead,
   applyLoopSnapshot,
   emptyLoop,
-  type HarnessLimit,
   limitParts,
   limitText,
 } from "./limits.ts";
-import type { LoopState } from "./route.ts";
 
 const now = new Date(2026, 10, 20, 17, 40);
 const at = (h: number, m: number) => new Date(2026, 10, 20, h, m).toISOString();
@@ -97,7 +95,7 @@ test("an agent that runs while its harness is held runs on its fallback: nothing
   assert.equal(agentLimit(agent("claude-code", 1), [claude]), undefined);
 });
 
-const running: LoopState = { state: "running", blocking: [], limits: [claude] };
+const running: LoopView = { state: "running", blocking: [], limits: [claude] };
 
 test("a live loop event with no limits removes the text", () => {
   const next = applyLiveLoop(applyLoopRead(emptyLoop, running, 0), { limits: [] }, 1).loop;

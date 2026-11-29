@@ -74,6 +74,8 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
 **Command palette**: the dialog that Cmd+K (Ctrl+K) opens. It lists every action in the app and runs the one you pick (D-025). _Avoid_: command menu, quick open.
 
+**Routes table**: the one table in the app (`routes.tsx`) that names the views: id, label, icon, hash path, go key and component (MET-301). The sidebar, the palette's go commands, the g-chord and the outlet read it, so adding a view is one entry. Settings keeps its own sub-pages. _Avoid_: NAV, view list.
+
 **Optimistic pause**: the pause control shows the new state on the click, before the daemon answers, and rolls back if the call fails (DESIGN.md).
 
 **Setup**: the state of `harnessd run` when the app is served but the loop has not started, because a check blocks or Start was not pressed (D-026). _Avoid_: onboarding mode, idle.

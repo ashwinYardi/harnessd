@@ -1,6 +1,6 @@
 // What the harness card shows during a sign-in job (MET-59, part of MET-48): the login link, the
 // device code, or the one command to copy. The browser opens only on the person's click.
-import type { Job } from "../setupApi.ts";
+import type { Job } from "@harnessd/shared";
 
 export interface LoginLink {
   href: string;

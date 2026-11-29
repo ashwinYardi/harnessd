@@ -1,9 +1,5 @@
-// The live log (MET-18). It follows the end, even under the pointer. When the reader scrolls
-// up, it keeps its lines and offers Jump to latest (MET-61). The rules live in lib/log.ts.
-import type { LogLine } from "@harnessd/shared";
 import { ArrowDownIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
-import type { Load } from "../api.ts";
 import { Badge } from "../components/ui/badge.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Card } from "../components/ui/card.tsx";
@@ -11,9 +7,11 @@ import { Skeleton } from "../components/ui/skeleton.tsx";
 import { cn } from "../lib/cn.ts";
 import { clockTime } from "../lib/format.ts";
 import { FOLLOW, isAtBottom, scrollTail, type Tail, tailView } from "../lib/log.ts";
+import type { ShellContext } from "../lib/route.ts";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
 
-export function Logs({ logs, retry }: { logs: Load<LogLine[]>; retry: () => void }) {
+export function Logs({ api }: ShellContext) {
+  const logs = api.logs;
   const body = useRef<HTMLDivElement>(null);
   const [tail, setTail] = useState<Tail>(FOLLOW);
   const lines = logs.status === "ready" ? logs.data : [];
@@ -51,7 +49,7 @@ export function Logs({ logs, retry }: { logs: Load<LogLine[]>; retry: () => void
         </div>
       )}
       {logs.status === "error" && (
-        <ErrorState onRetry={retry} text={`Could not load the log. ${logs.error}`} />
+        <ErrorState onRetry={api.retry.logs} text={`Could not load the log. ${logs.error}`} />
       )}
       {logs.status === "ready" && shown.length === 0 && (
         <EmptyState>No log lines yet. Each loop step and agent tool call shows here.</EmptyState>

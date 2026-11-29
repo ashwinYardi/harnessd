@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Check, isBlocking, sortChecks } from "./checks.ts";
+import type { Check } from "@harnessd/shared";
+import { isBlocking, sortChecks } from "./checks.ts";
 
 const c = (id: string, state: Check["state"]): Check => ({ id, state, detail: "", fix: "" });
 

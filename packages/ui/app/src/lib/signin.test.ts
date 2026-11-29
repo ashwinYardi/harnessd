@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Job } from "../setupApi.ts";
+import type { Job } from "@harnessd/shared";
 import { copyText, jobStream, loginLink, signinPanel } from "./signin.ts";
 
 const job = (over: Partial<Job> = {}): Job => ({

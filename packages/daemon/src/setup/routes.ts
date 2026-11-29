@@ -7,16 +7,21 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type AgentRole,
+  type Check,
   ConfigError,
   DEFAULT_AGENTS,
   type HarnessAction,
+  type HarnessCard,
   type HarnessId,
   harnessName,
   hasControlChar,
   type JobView,
   OPENCODE_PROVIDER,
   parseConfigFile,
+  SETUP_HARNESSES,
   type ServerEvent,
+  type SetupHarnessId,
+  type TeamAgent,
   type TeamRow,
   validateTeam,
 } from "@harnessd/shared";
@@ -37,7 +42,6 @@ import {
   requiredProviders,
 } from "../status/opencode.ts";
 import {
-  type Check,
   harnessSetupSpec,
   locateHarness,
   maskEnvSecrets,
@@ -45,14 +49,6 @@ import {
 } from "../status/status.ts";
 import { type SyncResult, syncRepo } from "../sync/sync.ts";
 import { parseLoginPrompt } from "./login-prompt.ts";
-
-/** The harnesses the Settings page shows a card for. */
-export const SETUP_HARNESSES = [
-  "claude-code",
-  "codex",
-  "opencode",
-] as const satisfies readonly HarnessId[];
-type SetupHarness = (typeof SETUP_HARNESSES)[number];
 
 export type { HarnessAction, JobView };
 
@@ -129,7 +125,7 @@ export const spawnRunner: SetupRunner = (cmd, args, onLine) =>
  * upgrade`. No other app is started or driven.
  */
 function commandFor(
-  harness: SetupHarness,
+  harness: SetupHarnessId,
   action: HarnessAction,
   bin: string | undefined,
 ): { cmd: string; args: string[]; text: string } {
@@ -149,13 +145,13 @@ function commandFor(
 }
 
 /** True when the action runs the harness's own binary, so the daemon must find it first. */
-function runsOwnBin(harness: SetupHarness, action: HarnessAction): boolean {
+function runsOwnBin(harness: SetupHarnessId, action: HarnessAction): boolean {
   const spec = harnessSetupSpec(harness);
   if (action === "signin") return true;
   return action === "update" && spec?.update.cmd === undefined;
 }
 
-function manualCommands(harness: SetupHarness): Record<HarnessAction, string> {
+function manualCommands(harness: SetupHarnessId): Record<HarnessAction, string> {
   const spec = harnessSetupSpec(harness);
   return {
     install: spec?.installText ?? "",
@@ -212,14 +208,6 @@ export function applyHarnessBin(text: string, harness: HarnessId, bin: string | 
   return applyTableKey(text, `harnesses.${harness}`, "bin", bin);
 }
 
-interface TeamAgentView {
-  name: string;
-  role: AgentRole;
-  harness: HarnessId;
-  model: string;
-  removable: boolean;
-}
-
 /**
  * One `job` frame as a snapshot. The live job keeps mutating in the map, so every frame
  * must copy it: a queued or replayed frame stays what it was when it was sent, not what
@@ -260,7 +248,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   const globalFile = join(options.globalDir, "config.toml");
   const exec = options.exec ?? execFile;
   const now = options.now ?? Date.now;
-  const jobs = new Map<SetupHarness, JobView>();
+  const jobs = new Map<SetupHarnessId, JobView>();
   let modelsCache: { at: number; models: string[] } | undefined;
   const queue = serial();
   // Each change is durable on the one bus: it gets a seq, becomes the SSE id and replays.
@@ -278,7 +266,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       throw e;
     });
 
-  async function harnesses() {
+  async function harnesses(): Promise<{ harnesses: HarnessCard[] }> {
     const [checks, config] = await Promise.all([
       options.checks({ harnessesOnly: SETUP_HARNESSES }),
       mergedConfig(),
@@ -289,20 +277,22 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       ),
     );
     return {
-      harnesses: SETUP_HARNESSES.map((id) => ({
-        id,
-        name: harnessName(id),
-        required: used.has(id),
-        bin: config?.harnesses[id]?.bin ?? null,
-        checks: checks.filter((c) => c.id.startsWith(`harness.${id}.`)),
-        commands: manualCommands(id),
-        job: jobs.get(id) ?? null,
-      })),
+      harnesses: SETUP_HARNESSES.map(
+        (id): HarnessCard => ({
+          id,
+          name: harnessName(id),
+          required: used.has(id),
+          bin: config?.harnesses[id]?.bin ?? null,
+          checks: checks.filter((c) => c.id.startsWith(`harness.${id}.`)),
+          commands: manualCommands(id),
+          job: jobs.get(id) ?? null,
+        }),
+      ),
     };
   }
 
   /** Sign-in runs the file the status engine checks: config bin, then HARNESSD_*_BIN, then PATH. */
-  async function loginBin(harness: SetupHarness): Promise<string> {
+  async function loginBin(harness: SetupHarnessId): Promise<string> {
     const found = await locateHarness(harness, {
       config: await mergedConfig(),
       env: options.env,
@@ -319,7 +309,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   }
 
   async function start(
-    harness: SetupHarness,
+    harness: SetupHarnessId,
     action: HarnessAction,
     provider?: string,
   ): Promise<JobView> {
@@ -465,7 +455,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return start("opencode", "signin", stored);
   }
 
-  async function setBin(harness: SetupHarness, body: unknown): Promise<{ bin: string | null }> {
+  async function setBin(harness: SetupHarnessId, body: unknown): Promise<{ bin: string | null }> {
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       throw new HttpError(
         400,
@@ -510,7 +500,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { bin };
   }
 
-  async function team(): Promise<{ agents: TeamAgentView[] }> {
+  async function team(): Promise<{ agents: TeamAgent[] }> {
     try {
       return await readTeam();
     } catch (e) {
@@ -519,7 +509,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     }
   }
 
-  async function readTeam(): Promise<{ agents: TeamAgentView[] }> {
+  async function readTeam(): Promise<{ agents: TeamAgent[] }> {
     const [merged, base, file] = await Promise.all([
       loadConfig({
         globalDir: options.globalDir,

@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { View } from "./route.ts";
 import { goToView, isPaletteShortcut, isTypingTarget } from "./shortcut.ts";
+
+/** The app's chord, as the routes table's go keys build it. */
+const CHORD: Record<string, View> = { b: "board", a: "agents", l: "logs", s: "settings" };
 
 const key = (
   k: string,
@@ -28,13 +32,13 @@ test("K alone, or with Shift or Alt, does not", () => {
 
 test("G then B, A, L or S goes to a view; other keys and stale sequences do not", () => {
   const plain = (k: string) => key(k);
-  assert.equal(goToView(plain("b"), "g"), "board");
-  assert.equal(goToView(plain("a"), "g"), "agents");
-  assert.equal(goToView(plain("l"), "g"), "logs");
-  assert.equal(goToView(plain("s"), "g"), "settings");
-  assert.equal(goToView(plain("x"), "g"), undefined);
-  assert.equal(goToView(plain("b"), undefined), undefined);
-  assert.equal(goToView(key("b", { metaKey: true }), "g"), undefined);
+  assert.equal(goToView(plain("b"), "g", CHORD), "board");
+  assert.equal(goToView(plain("a"), "g", CHORD), "agents");
+  assert.equal(goToView(plain("l"), "g", CHORD), "logs");
+  assert.equal(goToView(plain("s"), "g", CHORD), "settings");
+  assert.equal(goToView(plain("x"), "g", CHORD), undefined);
+  assert.equal(goToView(plain("b"), undefined, CHORD), undefined);
+  assert.equal(goToView(key("b", { metaKey: true }), "g", CHORD), undefined);
 });
 
 test("typing in a field never starts a shortcut", () => {

@@ -1,10 +1,8 @@
 // Harness holds (MET-70): a harness that hit its usage limit gets no dispatch until its
 // reset time. GET /api/loop and the event stream carry them as `limits`. The app shows each
 // one as a quiet status, "Claude Code limited until 18:37", in the header and on agent rows.
-import type { AgentView, HarnessId } from "@harnessd/shared";
-import type { HarnessLimit, LoopState } from "./route.ts";
-
-export type { HarnessLimit };
+// HarnessLimit is the shared wire type (MET-301).
+import type { AgentView, HarnessId, HarnessLimit, LoopView } from "@harnessd/shared";
 
 const NAMES: Record<HarnessId, string> = {
   "claude-code": "Claude Code",
@@ -65,7 +63,7 @@ export function agentLimit(
   return holds.find((l) => l.harness === agent.harness);
 }
 
-type Stamped = { [K in keyof LoopState]?: { seq: number; value: LoopState[K] } };
+type Stamped = { [K in keyof LoopView]?: { seq: number; value: LoopView[K] } };
 
 /**
  * The loop state, plus each live field with the stream sequence it arrived at. A read
@@ -74,7 +72,7 @@ type Stamped = { [K in keyof LoopState]?: { seq: number; value: LoopState[K] } }
  * stream must not be lost to a slower first read).
  */
 export interface LoopStore {
-  loop: LoopState | undefined;
+  loop: LoopView | undefined;
   live: Stamped;
 }
 
@@ -85,9 +83,9 @@ export const emptyLoop: LoopStore = { loop: undefined, live: {} };
  * before the first read never stands in for the setup state that opens Settings (MET-28);
  * the read applies it when it lands.
  */
-export function applyLiveLoop(store: LoopStore, next: Partial<LoopState>, seq: number): LoopStore {
+export function applyLiveLoop(store: LoopStore, next: Partial<LoopView>, seq: number): LoopStore {
   const live: Stamped = { ...store.live };
-  for (const key of Object.keys(next) as (keyof LoopState)[]) {
+  for (const key of Object.keys(next) as (keyof LoopView)[]) {
     Object.assign(live, { [key]: { seq, value: next[key] } });
   }
   const { loop } = store;
@@ -99,8 +97,8 @@ export function applyLiveLoop(store: LoopStore, next: Partial<LoopState>, seq: n
 }
 
 /** Apply a read that left at stream sequence `sentAt`. Live fields pushed after it win. */
-export function applyLoopRead(store: LoopStore, read: LoopState, sentAt: number): LoopStore {
-  const loop: LoopState = { ...read };
+export function applyLoopRead(store: LoopStore, read: LoopView, sentAt: number): LoopStore {
+  const loop: LoopView = { ...read };
   for (const [key, field] of Object.entries(store.live)) {
     if (field && field.seq > sentAt) Object.assign(loop, { [key]: field.value });
   }
@@ -112,9 +110,9 @@ export function applyLoopRead(store: LoopStore, read: LoopState, sentAt: number)
  * every field. A snapshot that omits `selfUpdate` means the daemon has none, so a pending
  * update does not stay on screen (MET-291, R3).
  */
-export function applyLoopSnapshot(store: LoopStore, next: LoopState, seq: number): LoopStore {
+export function applyLoopSnapshot(store: LoopStore, next: LoopView, seq: number): LoopStore {
   const live: Stamped = { ...store.live };
-  for (const key of Object.keys(next) as (keyof LoopState)[]) {
+  for (const key of Object.keys(next) as (keyof LoopView)[]) {
     Object.assign(live, { [key]: { seq, value: next[key] } });
   }
   // The snapshot is full even when it leaves selfUpdate out: stamp that absence too.

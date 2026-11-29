@@ -3,14 +3,9 @@
 // A durable event changes a log of what happened: it gets a bus seq, is kept for replay
 // and is written as the SSE `id:`. An ephemeral event is state: a newer one replaces it,
 // so it has no seq and is never replayed. A client gets the latest state first.
-import type {
-  AgentsSnapshot,
-  BoardSnapshot,
-  JobView,
-  LogLine,
-  LoopView,
-  PauseState,
-} from "./ui.ts";
+
+import type { JobView, LoopView, PauseState } from "./api.ts";
+import type { AgentsSnapshot, BoardSnapshot, LogLine } from "./ui.ts";
 
 /** Why the daemon asks a client to refetch everything instead of replaying. */
 export type SnapshotRequiredReason = "invalid-id" | "too-old" | "from-another-process";

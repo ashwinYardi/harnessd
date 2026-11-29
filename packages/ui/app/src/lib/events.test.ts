@@ -2,7 +2,7 @@
 // source. Every wait resolves on an event or a status change, never on a sleep.
 import assert from "node:assert/strict";
 import { test as runTest, type TestContext } from "node:test";
-import type { BoardSnapshot, JobView, LogLine, ServerEventType } from "@harnessd/shared";
+import type { BoardSnapshot, Job, JobView, LogLine, ServerEventType } from "@harnessd/shared";
 import {
   gatedView,
   type Load,
@@ -13,7 +13,7 @@ import {
   readPause,
   refillLoader,
 } from "../api.ts";
-import { type Job, registerHarnessRefill } from "../setupApi.ts";
+import { registerHarnessRefill } from "../setupApi.ts";
 import { connectEvents, type EventsStatus, sharedEvents } from "./events.ts";
 
 const test = (name: string, fn: (t: TestContext) => Promise<void>) =>

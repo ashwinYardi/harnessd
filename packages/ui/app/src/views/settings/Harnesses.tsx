@@ -2,6 +2,8 @@
 // shows what the status engine found and runs the fixed setup commands. During a sign-in it
 // shows the login link and device code, or the one command to copy (MET-59, part of MET-48).
 // OpenCode signs in per provider, so its card has one row per provider (MET-93).
+
+import type { HarnessAction, HarnessCard, Job } from "@harnessd/shared";
 import {
   CheckIcon,
   CopyIcon,
@@ -27,10 +29,8 @@ import { hrefFor } from "../../lib/route.ts";
 import { harnessService } from "../../lib/services.ts";
 import { harnessSummary } from "../../lib/setup.ts";
 import { copyText, jobStream, type LoginLink, signinPanel } from "../../lib/signin.ts";
+import { ROUTES } from "../../routes.tsx";
 import {
-  type HarnessAction,
-  type HarnessCard,
-  type Job,
   jobsFromHarnesses,
   type OpencodeProviders,
   readHarnesses,
@@ -354,7 +354,7 @@ function OpencodeProviderList({
             <code className="font-mono">deepseek/deepseek-chat</code> in{" "}
             <a
               className="rounded-sm text-foreground underline underline-offset-4 outline-ring focus-visible:outline-2"
-              href={hrefFor({ view: "settings", page: "team" })}
+              href={hrefFor({ view: "settings", page: "team" }, ROUTES)}
             >
               Team
             </a>
