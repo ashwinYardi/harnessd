@@ -5474,6 +5474,90 @@ test("a failed build keeps the old build, pauses, comments and moves the trigger
   assert.equal(ready.state, "Ready");
 });
 
+test("a stale target is checked again once and the new target is applied", async () => {
+  const f = fakeUpdater();
+  const NEW = "ccccccc3333";
+  const results: SelfUpdateResult[] = [{ status: "stale", reason: "The origin commit changed." }];
+  f.u.target = { from: FROM, to: TO };
+  const t = setup({ extra: f.extra });
+  const updater = f.extra.selfUpdate.updater;
+  updater.applyUpdate = async (target) => {
+    f.u.applied.push(target);
+    return results.shift() ?? { status: "applied" };
+  };
+  const check = updater.checkForUpdate.bind(updater);
+  updater.checkForUpdate = async () => {
+    const found = await check();
+    // After the stale answer, main has moved.
+    if (f.u.applied.length > 0) return { from: FROM, to: NEW };
+    return found;
+  };
+  await t.loop.tick();
+  assert.deepEqual(f.u.applied, [
+    { from: FROM, to: TO },
+    { from: FROM, to: NEW },
+  ]);
+  assert.deepEqual(f.u.pauses, []);
+  assert.equal(t.memory.state.selfUpdate?.to, NEW);
+  assert.equal(t.memory.state.selfUpdate?.state, "applying");
+});
+
+test("a target that is stale twice keeps the old build, does not pause and tries again later", async () => {
+  const f = fakeUpdater({ status: "stale", reason: "The origin commit changed." });
+  f.u.target = { from: FROM, to: TO };
+  const t = setup({ extra: f.extra });
+  const report = await t.loop.tick();
+  assert.equal(f.u.applied.length, 2);
+  assert.deepEqual(f.u.pauses, []);
+  assert.equal(report.paused, false);
+  assert.equal(t.memory.state.selfUpdate, undefined);
+  assert.deepEqual(selfPings(t), []);
+  assert.ok(t.logs.some((l) => /again; the old build keeps running, no pause/.test(l)));
+  // The next tick checks again.
+  const before = f.u.checks;
+  await t.loop.tick();
+  assert.ok(f.u.checks > before);
+});
+
+test("a stale target whose second check finds nothing logs what happened, not stale again", async () => {
+  const f = fakeUpdater({ status: "stale", reason: "The origin commit changed." });
+  f.u.target = { from: FROM, to: TO };
+  const t = setup({ extra: f.extra });
+  const updater = f.extra.selfUpdate.updater;
+  const check = updater.checkForUpdate.bind(updater);
+  updater.checkForUpdate = async () => {
+    const found = await check();
+    // The first check finds the target; the check after the stale answer finds none.
+    return f.u.applied.length > 0 ? undefined : found;
+  };
+  await t.loop.tick();
+  assert.equal(f.u.applied.length, 1, "no second apply ran");
+  const line = t.logs.find((l) => /update dropped/.test(l));
+  assert.ok(line, "the drop is logged");
+  assert.doesNotMatch(line, /changed\.? again/);
+  assert.match(line, /no second apply ran/);
+});
+
+test("a target that is stale twice keeps the trigger for the next check", async () => {
+  const f = fakeUpdater({ status: "stale", reason: "The origin commit changed." });
+  f.u.target = { from: FROM, to: TO };
+  const trigger = { id: "id-1", key: "MET-1" };
+  const store = memoryStore({
+    ...emptyLoopState(),
+    selfUpdate: { from: FROM, to: TO, at: "2026-11-21T08:00:00.000Z", state: "pending", trigger },
+  });
+  const t = setup({ store, extra: f.extra });
+  await t.loop.tick();
+  assert.equal(t.memory.state.selfUpdate, undefined, "the update is dropped");
+  // A blocked answer sends its notice to the issue that caused the update.
+  f.u.result = { status: "blocked", reason: "dirty" };
+  await t.loop.tick();
+  assert.ok(
+    t.logs.some((l) => /MET-1/.test(l) && /comment/.test(l)),
+    t.logs.join("\n"),
+  );
+});
+
 test("a failure at daemon start pauses and sends one notice, with no Linear call", async () => {
   const f = fakeUpdater({ status: "failed", step: "install", error: "ERR_PNPM_OUTDATED_LOCKFILE" });
   f.u.target = { from: FROM, to: TO };

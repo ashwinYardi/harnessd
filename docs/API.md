@@ -105,7 +105,7 @@ The Settings pages use these routes (code: `packages/daemon/src/setup/routes.ts`
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/api/loop` | | `LoopView`: `{ "state": "setup" \| "running", "blocking": string[], "limits"? }`; in setup, each read runs the checks again, so `blocking` lists the ids that block now. An optional `selfUpdate` is `{ from, to, at, state, error? }` for the last self-update (MET-63), with `state` `pending`, `done`, `failed` or `blocked`; the Settings banner shows its commits |
-| POST | `/api/start` | `{}` | the same, once the loop runs; 409 `setup_incomplete` names the blockers |
+| POST | `/api/start` | `{}` | the same, once the loop runs; 409 `setup_incomplete` names the blockers. Start runs the checks again, and again once more when one blocks, and names the blockers of that last run. The setup retry (docs/INSTALL.md) calls the same Start and stops on a 409 whose blockers are not transient |
 | GET | `/api/harnesses` | | `{ "harnesses": HarnessCard[] }` for `claude-code`, `codex` and `opencode` |
 | POST | `/api/harnesses/<id>/install` | `{}` | `Job`; for `opencode`, nothing runs: a `failed` job whose `manual` holds the installer to copy |
 | POST | `/api/harnesses/<id>/update` | `{}` | `Job`; for `opencode`, runs `opencode upgrade` |

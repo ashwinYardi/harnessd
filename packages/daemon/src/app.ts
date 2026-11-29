@@ -501,7 +501,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   const start = async (): Promise<LoopView> => {
     if (active) return currentLoopView();
-    const now = await currentBlocking(true);
+    let now = await currentBlocking(true);
+    // A blocker may be old or a one-time timeout. Run the checks once more and use that result.
+    if (now.blocking.length > 0) now = await currentBlocking(true);
     if (now.blocking.length > 0) {
       throw new HttpError(
         409,

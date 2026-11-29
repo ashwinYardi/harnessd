@@ -8,7 +8,15 @@ import { blockingLocalChanges } from "./detect.ts";
 type Target = { from: string; to: string };
 type Step = "pull" | "install" | "build" | "sync" | "restart";
 type Failure = { status: "failed"; step: Step; error: string };
-type ApplyResult = { status: "restarted" } | { status: "blocked"; reason: string } | Failure;
+type Stale = { status: "stale"; reason: string };
+type ApplyResult =
+  | { status: "restarted" }
+  | { status: "blocked"; reason: string }
+  | Stale
+  | Failure;
+
+/** `main` moved after the update check, so the target is old. Nothing was changed. */
+class StaleError extends Error {}
 
 /** The update went back to the old commit because a kept change conflicts with the target. */
 class BlockedError extends Error {}
@@ -137,7 +145,7 @@ export function createUpdateApplier(options: ApplyOptions) {
         `refs/remotes/origin/${defaultBranch}^{commit}`,
       );
       if (origin !== to) {
-        throw new Error("The origin commit changed after the update check.");
+        throw new StaleError("The origin commit changed after the update check.");
       }
       await git("merge-base", "--is-ancestor", from, to);
       return tracked;
@@ -281,6 +289,7 @@ export function createUpdateApplier(options: ApplyOptions) {
         return { status: "restarted" };
       } catch (error) {
         const blocked = error instanceof BlockedError;
+        const stale = error instanceof StaleError;
         let detail = blocked ? error.message : failed(step, error).error;
         if (advanced) {
           try {
@@ -318,6 +327,7 @@ export function createUpdateApplier(options: ApplyOptions) {
             detail += `\nRestore ${path}${copy ? ` from ${copy}` : ""}: ${failed("build", restoreError).error}`;
           }
         }
+        if (stale) return { status: "stale", reason: detail };
         return blocked
           ? { status: "blocked", reason: detail }
           : { status: "failed", step, error: detail };
@@ -325,6 +335,7 @@ export function createUpdateApplier(options: ApplyOptions) {
         if (!keepBackup) await rm(backup, { recursive: true, force: true }).catch(() => {});
       }
     } catch (error) {
+      if (error instanceof StaleError) return { status: "stale", reason: error.message };
       return failed(step, error);
     }
   };
@@ -344,7 +355,7 @@ export function createSelfUpdater(
     checkForUpdate: () => options.checkForUpdate(),
     async applyUpdate(
       target: Target,
-    ): Promise<{ status: "applied" } | { status: "blocked"; reason: string } | Failure> {
+    ): Promise<{ status: "applied" } | { status: "blocked"; reason: string } | Stale | Failure> {
       const result = await applyUpdate(target);
       return result.status === "restarted" ? { status: "applied" } : result;
     },

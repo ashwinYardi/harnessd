@@ -22,8 +22,10 @@ import {
   createSelfUpdate,
   harnessAdapters,
   parseRunArgs,
+  RETRY_TIMEOUT_MS,
   runLoop,
   selfUpdateCheck,
+  startWhenChecksPass,
 } from "./loop.ts";
 
 const roots: string[] = [];
@@ -507,6 +509,196 @@ test("a startup check that keeps timing out runs 3 times and waits in setup", as
   assert.match(s.out.join("\n"), /retry 2\/3 with 15 s/);
   assert.match(s.out.join("\n"), /retry 3\/3 with 15 s/);
   assert.match(s.out.join("\n"), /Finish setup/);
+});
+
+const TIMED_OUT: Check[] = [
+  {
+    id: "github.push",
+    state: "fail",
+    detail: "no GitHub repo for /r: timed out after 4.4 s",
+    fix: "Try again",
+  },
+  { id: "github.ci", state: "missing", detail: "not checked", fix: "Fix github.push first." },
+];
+
+async function untilRunning(home: string): Promise<string> {
+  const url = (await readDaemonInfo(home))?.url ?? "";
+  for (let i = 0; i < 200; i++) {
+    const body = (await (await fetch(`${url}/api/loop`)).json()) as { state: string };
+    if (body.state === "running") return "SIGTERM";
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return "gave up";
+}
+
+test("a start check that times out is retried with backoff and the loop starts by itself", async () => {
+  const s = await setup({ LINEAR_API_KEY: "k" }, PAUSED_CONFIG);
+  await createFilePauseStore(s.home).pause();
+  let runs = 0;
+  const waits: number[] = [];
+  const code = await runLoop([], {
+    ...s.io,
+    sleep: async (ms) => {
+      waits.push(ms);
+    },
+    // Three startup runs and three polls time out; the next run passes.
+    checks: async () => (++runs <= 6 ? TIMED_OUT : []),
+    stopSignal: () => untilRunning(s.home),
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(waits, [5_000, 15_000, 45_000, 120_000]);
+  assert.match(s.out.join("\n"), /start checks passed on retry 4; the loop started/);
+  assert.doesNotMatch(s.out.join("\n"), /the loop never started/);
+});
+
+test("a start check that fails for a real reason is not retried and still blocks", async () => {
+  const s = await setup({ LINEAR_API_KEY: "k" }, PAUSED_CONFIG);
+  let runs = 0;
+  const waits: number[] = [];
+  const code = await runLoop([], {
+    ...s.io,
+    sleep: async (ms) => {
+      waits.push(ms);
+    },
+    checks: async () => {
+      runs++;
+      return [{ id: "github.auth", state: "fail", detail: "not signed in", fix: "gh auth login" }];
+    },
+    stopSignal: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return "SIGTERM";
+    },
+  });
+  assert.equal(code, 0);
+  assert.equal(runs, 1);
+  assert.deepEqual(waits, []);
+  assert.match(s.out.join("\n"), /the loop never started/);
+});
+
+function fakeApp(over: { start: () => Promise<unknown>; loop?: () => unknown }) {
+  let built = false;
+  return {
+    options: { servingPort: false } as never,
+    loop: over.loop ?? (() => (built ? {} : undefined)),
+    start: async () => {
+      await over.start();
+      built = true;
+    },
+  } as never as Parameters<typeof startWhenChecksPass>[0];
+}
+
+test("startWhenChecksPass passes the retry limit and servingPort to the checks", async () => {
+  const seen: Array<{ t?: number | undefined; s?: boolean | undefined; f?: boolean | undefined }> =
+    [];
+  let started = 0;
+  const app = fakeApp({ start: async () => void started++ });
+  await startWhenChecksPass(
+    app,
+    async (o) => {
+      seen.push({ t: o.timeoutMs, s: o.servingPort, f: o.freshWorktreeWrite });
+      return [];
+    },
+    async () => undefined,
+    () => false,
+    () => undefined,
+  );
+  assert.deepEqual(seen, [{ t: RETRY_TIMEOUT_MS, s: true, f: false }]);
+  assert.equal(started, 1);
+});
+
+test("startWhenChecksPass keeps retrying when Start answers 409 for a transient blocker", async () => {
+  let calls = 0;
+  let runs = 0;
+  const lines: string[] = [];
+  const app = fakeApp({
+    start: async () => {
+      if (++calls === 1)
+        throw Object.assign(new Error("Fix these first: github.push."), { status: 409 });
+    },
+  });
+  await startWhenChecksPass(
+    app,
+    async () =>
+      ++runs === 2
+        ? [{ id: "github.push", state: "fail", detail: "timed out after 4 s", fix: "retry" }]
+        : [],
+    async () => undefined,
+    () => false,
+    (l) => lines.push(l),
+  );
+  assert.equal(calls, 2, "Start ran again after the transient 409");
+  assert.match(lines.join("\n"), /the loop started/);
+});
+
+test("startWhenChecksPass logs a real blocker from Start and stops", async () => {
+  let calls = 0;
+  const lines: string[] = [];
+  const app = fakeApp({
+    start: async () => {
+      calls++;
+      throw Object.assign(new Error("Fix these first: github.auth."), { status: 409 });
+    },
+  });
+  await startWhenChecksPass(
+    app,
+    async () => [],
+    async () => undefined,
+    () => false,
+    (l) => lines.push(l),
+  );
+  assert.equal(calls, 1);
+  assert.match(lines.join("\n"), /Fix these first: github\.auth/);
+});
+
+test("startWhenChecksPass does not start or log when the loop appeared during the checks", async () => {
+  let built = false;
+  let starts = 0;
+  const lines: string[] = [];
+  const app = fakeApp({ start: async () => void starts++, loop: () => (built ? {} : undefined) });
+  await startWhenChecksPass(
+    app,
+    async () => {
+      built = true;
+      return [];
+    },
+    async () => undefined,
+    () => false,
+    (l) => lines.push(l),
+  );
+  assert.equal(starts, 0);
+  assert.deepEqual(lines, []);
+});
+
+test("POST /api/start checks again and starts when a blocker was a one-time timeout", async () => {
+  const s = await setup({ LINEAR_API_KEY: "k" }, PAUSED_CONFIG);
+  await createFilePauseStore(s.home).pause();
+  let runs = 0;
+  let start: { status: number; body: unknown } | undefined;
+  const code = await runLoop([], {
+    ...s.io,
+    // The real blocker below keeps the retry task away: it needs a real failure at run time.
+    sleep: () => new Promise(() => undefined),
+    checks: async () => {
+      runs++;
+      // Startup (1 run, real failure), then Start: first run still fails, the rerun passes.
+      return runs <= 2
+        ? [{ id: "github.push", state: "fail", detail: "WRITE needed", fix: "Ask for access" }]
+        : [];
+    },
+    stopSignal: async () => {
+      const url = (await readDaemonInfo(s.home))?.url ?? "";
+      const res = await fetch(`${url}/api/start`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      });
+      start = { status: res.status, body: await res.json() };
+      return "SIGTERM";
+    },
+  });
+  assert.equal(code, 0);
+  assert.equal(start?.status, 200);
+  assert.deepEqual(start?.body, { state: "running", blocking: [], limits: [] });
 });
 
 test("--once retries a timed-out check and still exits 1 when it keeps timing out", async () => {

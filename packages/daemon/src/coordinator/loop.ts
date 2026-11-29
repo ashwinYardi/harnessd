@@ -3317,10 +3317,53 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     options.onChange?.();
     log(`self-update: ${span}: safe point, updating`);
     let result: SelfUpdateResult | { status: "error"; error: string };
-    try {
-      result = await up.updater.applyUpdate({ from: u.from, to: u.to });
-    } catch (error) {
-      result = { status: "error", error: message(error) };
+    const tryApply = async (): Promise<typeof result> => {
+      try {
+        return await up.updater.applyUpdate({ from: u.from, to: u.to });
+      } catch (error) {
+        return { status: "error", error: message(error) };
+      }
+    };
+    result = await tryApply();
+    let secondApplyRan = false;
+    let whyNoSecond = "";
+    if (result.status === "stale") {
+      // `main` moved after the check. Check again once and apply the new target.
+      log(`self-update: ${span}: ${oneLine(result.reason)}; checking again`);
+      let again: Awaited<ReturnType<SelfUpdater["checkForUpdate"]>> | undefined;
+      try {
+        again = await up.updater.checkForUpdate();
+        if (again === undefined) whyNoSecond = "the second check found no target";
+      } catch (error) {
+        log(`self-update: check failed: ${oneLine(message(error))}`);
+        whyNoSecond = "the second check failed";
+      }
+      if (again !== undefined) {
+        u.from = again.from;
+        u.to = again.to;
+        u.at = clock.now().toISOString();
+        await save();
+        log(`self-update: ${shortSha(again.from)} -> ${shortSha(again.to)}: updating`);
+        secondApplyRan = true;
+        result = await tryApply();
+      }
+    }
+    if (result.status === "stale") {
+      // `main` still moves. Keep the old build and do not pause: the next merge or safe point
+      // checks again. The trigger stays, so a later notice still reaches its issue.
+      const trigger = u.trigger;
+      delete s.selfUpdate;
+      checkWanted ??= trigger === undefined ? {} : { trigger };
+      await save();
+      const what = secondApplyRan
+        ? `${oneLine(result.reason)} again`
+        : `${oneLine(result.reason)}; no second apply ran (${whyNoSecond})`;
+      // Runs the safe point stopped for this update are requeued, so the drop is logged.
+      log(
+        `self-update: ${span}: ${what}; update dropped, runs stopped for it run again; ` +
+          "the old build keeps running, no pause, the next check tries again",
+      );
+      return;
     }
     if (result.status === "applied") {
       restarting = true;
