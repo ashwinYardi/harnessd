@@ -565,6 +565,42 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     ...(deps.setupRunner ? { runner: deps.setupRunner } : {}),
   });
 
+  /**
+   * A team save (MET-305): after the write, the running loop's agent table takes the merged
+   * config's harness and model per agent, and the new table goes out as an agents event. The
+   * next dispatch resolves it; a run in flight keeps its harness and model. The save waits
+   * for the refresh, so the views show the new table right after it; a failed merged read is
+   * logged, not a failed save.
+   */
+  const refreshLoopAgents = async (): Promise<void> => {
+    if (runningLoop() === undefined) return;
+    try {
+      const merged = await loadConfig({
+        globalDir: deps.globalDir,
+        workspaceDir: join(deps.repoDir, ".harnessd"),
+      });
+      if (runningLoop() === undefined) return;
+      runningLoop()?.refreshAgents(merged.agents);
+      if (active !== undefined) active.config = merged;
+      publishAgents();
+    } catch (e) {
+      log(`team save: the loop could not refresh its agents: ${(e as Error).message}`);
+    }
+  };
+
+  const setupRoutesWithTeamRefresh: Route[] = setup.routes.map((route) =>
+    route.method === "POST" && route.path === "/api/team"
+      ? {
+          ...route,
+          handler: async (request) => {
+            const saved = await route.handler(request);
+            await refreshLoopAgents();
+            return saved;
+          },
+        }
+      : route,
+  );
+
   const ui = createUiApi({
     bus: setup.bus,
     board: boardSource,
@@ -619,7 +655,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         ...ui.routes,
         ...status,
         ...loopRoutes,
-        ...setup.routes,
+        ...setupRoutesWithTeamRefresh,
         ...secretApi,
         ...(page ?? []),
       ];

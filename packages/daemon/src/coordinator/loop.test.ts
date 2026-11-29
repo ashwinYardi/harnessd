@@ -2729,6 +2729,55 @@ test("no fallback harness, or one with no adapter: a held agent waits as before"
   assert.equal(a.state, "Ready");
 });
 
+test("refreshAgents swaps the agent table, so the next dispatch runs on the new harness and model (MET-305)", async () => {
+  const time = manualClock();
+  const claude = fakeAdapter();
+  const codex = fakeAdapter({ id: "codex" });
+  const config = mergeLayers([
+    {
+      scope: "workspace",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 1 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const t = setup({
+    adapter: claude,
+    config,
+    extra: { clock: time.clock, adapters: { "claude-code": claude.adapter, codex: codex.adapter } },
+  });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+  const b = part(t, parent.id, "backend", "B");
+
+  // The first dispatch uses the table the loop was built with: Claude Code, harness default.
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  assert.equal(claude.runs().length, 1);
+  assert.equal(claude.runs()[0]?.model, undefined);
+  claude.pending[0]?.finish("ok");
+  await t.loop.idle();
+
+  // The save refreshes the running loop's agent table; the run in flight is already gone.
+  const backend = config.agents.backend;
+  assert.ok(backend, "the default team has a backend agent");
+  const agents: typeof config.agents = {
+    ...config.agents,
+    backend: { ...backend, harness: "codex", model: "gpt-5" },
+  };
+  t.loop.refreshAgents(agents);
+
+  // The next dispatch resolves the new harness and model.
+  assert.deepEqual((await t.loop.tick()).dispatched, [b.key]);
+  assert.equal(claude.runs().length, 1, "the old harness starts nothing more");
+  assert.equal(codex.runs()[0]?.model, "gpt-5");
+  codex.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
 test("a timeout moves the next try to the next harness; it counts an attempt only once no other harness is left (D-048, D-068)", async () => {
   const opencode = fakeAdapter({ id: "opencode" });
   const codex = fakeAdapter({ id: "codex" });

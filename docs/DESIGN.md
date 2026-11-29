@@ -37,7 +37,8 @@ A left sidebar, a main pane, and an optional detail pane on the right.
 - **Detail pane.** One slot, closed by default. A view opens it with content; Esc or the
   close button closes it. The view keeps its width — the pane overlays it: at 1024 px and up
   a quiet floating panel without a backdrop, below that an overlay sheet with one. Team opens
-  the selected agent's current runs and up to five runs observed finishing in this app session.
+  the selected teammate's activity: the current run's issue, its token use and its log lines,
+  plus up to five runs observed finishing in this app session.
 - **Themes.** Dark is the default: with no saved choice the app is dark unless the system
   asks for light. A saved light or dark choice always wins. Tokens and contrast are the same
   in both.
@@ -107,11 +108,14 @@ All figures are tabular. Monospace only for data, never as a costume.
 | base | 150 ms | Button, dialog, toast, select, tabs |
 | max | 200 ms | Switch, theme change |
 | view | 250–350 ms | A view transition, a shared-element move, card travel and the merge settle; spring or ease-out (D-072) |
+| breathe | 2 s loop | The working ring on a Team card's avatar: the one ambient loop, opacity only (D-072) |
 | ease | ease-out; drawer `cubic-bezier(0.32, 0.72, 0, 1)` | Sheets and drawers |
 | reduced | `prefers-reduced-motion` stops every transition and animation | Always |
 
 Interface motion stays at 200 ms or less; a view move — a transition, a shared element or
-card travel — takes at most 350 ms (D-072). `prefers-reduced-motion` stops them all.
+card travel — takes at most 350 ms (D-072). The one exception is the working ring's 2 s
+breathe: an ambient loop that marks live work, not feedback, and the only animation in the
+app that runs on its own. `prefers-reduced-motion` stops them all.
 
 ## The rules every later UI ticket follows
 
@@ -177,9 +181,18 @@ All five main views, light and dark, from the demo server. The same images live 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="screenshots/app/team-dark.png">
-    <img src="screenshots/app/team-light.png" alt="The Team view showing each agent and their current task, elapsed time, budget use and token count." width="720">
+    <img src="screenshots/app/team-light.png" alt="The Team view: one card per teammate, each with a generated avatar that carries its live state, and harness and model menus." width="720">
   </picture>
 </p>
+
+One card per teammate, in the agents snapshot's order. The avatar is an original portrait
+harnessd draws from a hash of the name (D-072): shapes only, from the zinc ramp, so the state
+colours stay theirs. The state lives on the avatar too — a soft emerald ring while working,
+a corner mark when waiting (amber) or limited (red), still when idle — and again as words
+next to a dot on the card. The harness shows with its one-colour logo, and the harness and
+model are menus: a harness is pickable only when its card carries capabilities, and a model
+menu lists what that harness's own route answers. Opening a menu never opens the pane; the
+card's name and avatar open it.
 
 ### Logs
 

@@ -96,6 +96,13 @@ export const signinOpencodeProvider = (provider: string) =>
 export const readTeam = () => request<{ agents: TeamAgent[] }>("/api/team");
 export const saveTeam = (agents: Array<Omit<TeamAgent, "removable">>) =>
   post<{ agents: TeamAgent[]; synced: string[]; syncError?: string }>("/api/team", { agents });
+/** One setup harness's own model ids (MET-305). A `reason` means the read failed. */
+export interface HarnessModels {
+  models: string[];
+  reason?: string;
+}
+export const readHarnessModels = (id: string) =>
+  request<HarnessModels>(`/api/harnesses/${id}/models`);
 export const readLoop = () => request<LoopView>("/api/loop");
 export const startLoop = () => post<LoopView>("/api/start", {});
 

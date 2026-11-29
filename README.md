@@ -46,7 +46,7 @@
       <td>
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/readme/team-dark.png">
-          <img src="assets/readme/team-light.png" alt="The team view: one table of agents with their current task, elapsed time, budget used and tokens." width="430">
+          <img src="assets/readme/team-light.png" alt="The Team view: one card per teammate with a generated avatar, its live state, and its harness and model menus." width="430">
         </picture>
       </td>
     </tr>
@@ -80,7 +80,7 @@
 - **Clean isolation.** Every task runs in its own git worktree and branch.
 - **Real QA, then a gate.** QA checks each PR against the issue's "Done when" list. Only approved, green PRs merge. See [Safety](#safety).
 - **One config.** `~/.harnessd` and `<repo>/.harnessd` generate each harness's native files with `harnessd sync`.
-- **A live control plane.** A local web UI: the board, the team, the logs and settings in one shell with the repo name, the loop state and the pause control in the sidebar, plus an optional detail pane. Setup takes a few clicks: harnesses, connections and the team.
+- **A live control plane.** A local web UI: the board, the team, the logs and settings in one shell with the repo name, the loop state and the pause control in the sidebar, plus an optional detail pane. The Team view is one card per teammate — a generated avatar with its live state, and its harness and model on menus. Setup takes a few clicks: harnesses, connections and the team.
 - **Your subscriptions.** harnessd drives each harness through its CLI. You keep your own plan and sign-in. No vendor SDK and no model API key.
 - **Memory and skills.** Markdown vaults reach Claude Code and Codex over a built-in MCP server. `init` installs a skill pack for TDD, code review, design and more.
 - **Slack, quietly.** One line per merge or block, and one summary a day.
@@ -183,7 +183,7 @@ Flags, paths, the service and uninstall: [docs/INSTALL.md](docs/INSTALL.md).
 5. **Open the app** at [http://127.0.0.1:4747](http://127.0.0.1:4747). If anything still blocks, it opens Settings:
    - **Harnesses:** install, update or sign in to each CLI.
    - **Connections:** each GitHub, Linear and Slack check, with its fix. Paste the Linear key and the Slack webhook here.
-   - **Team:** the role, harness and model of each agent.
+   - **Team:** the role, harness and model of each agent. The Team view shows the same teammates as cards, where you can retune a member's harness and model.
 
    When nothing blocks, press **Start**. Then move an issue to Ready in Linear and watch the board.
 

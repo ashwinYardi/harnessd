@@ -1,0 +1,568 @@
+// The Team view as teammate cards (MET-305): one card per agent with a generated avatar,
+// live state from events, harness and model menus that save through POST /api/team, and the
+// card opener that opens the member's activity in the detail pane. The daemon is stubbed
+// like App.dom.test.tsx: fixed JSON for the reads, a stream the tests push frames into.
+
+import type { TeamAgent } from "@harnessd/shared";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { App } from "../App.tsx";
+
+const minute = 60_000;
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+const ahead = (ms: number) => new Date(Date.now() + ms).toISOString();
+
+const AGENTS = {
+  agents: [
+    { name: "coordinator", role: "coordinator", harness: "claude-code", runs: [] },
+    {
+      name: "backend",
+      role: "backend",
+      harness: "opencode",
+      runs: [
+        {
+          issueKey: "MET-41",
+          title: "Board API reads open issues from Linear",
+          startedAt: ago(26 * minute),
+          budgetMs: 30 * minute,
+          tokens: 184_300,
+          lastAction: "Bash pnpm --filter @harnessd/daemon test",
+          stopping: false,
+          harness: "opencode",
+        },
+      ],
+    },
+    {
+      name: "frontend",
+      role: "frontend",
+      harness: "claude-code",
+      runs: [
+        {
+          issueKey: "MET-42",
+          title: "Agent list shows task, elapsed time and budget",
+          startedAt: ago(41 * minute),
+          budgetMs: 120 * minute,
+          tokens: 96_800,
+          stopping: true,
+          harness: "claude-code",
+        },
+      ],
+    },
+    { name: "qa", role: "qa", harness: "codex", runs: [] },
+    { name: "docs", role: "frontend", harness: "claude-code", runs: [] },
+  ],
+  lastPollAt: null,
+  maxConcurrent: 2,
+  limits: [{ harness: "codex", until: ahead(30 * minute), backoff: false }],
+};
+
+const TEAM = {
+  agents: [
+    { name: "coordinator", role: "coordinator", harness: "claude-code", model: "" },
+    { name: "backend", role: "backend", harness: "opencode", model: "opencode-go/glm-5.3-flash" },
+    { name: "frontend", role: "frontend", harness: "claude-code", model: "" },
+    { name: "qa", role: "qa", harness: "codex", model: "gpt-5" },
+    { name: "docs", role: "frontend", harness: "claude-code", model: "" },
+  ],
+};
+
+const capabilities = (over: Record<string, unknown> = {}) => ({
+  resume: true,
+  interrupt: false,
+  readOnly: true,
+  streamingDeltas: false,
+  models: { kind: "none" },
+  ...over,
+});
+
+const HARNESS_CARDS = {
+  harnesses: [
+    {
+      id: "claude-code",
+      name: "Claude Code",
+      required: true,
+      bin: null,
+      checks: [],
+      commands: { install: "", update: "", signin: "" },
+      job: null,
+      capabilities: capabilities({ streamingDeltas: true }),
+    },
+    {
+      id: "codex",
+      name: "Codex",
+      required: true,
+      bin: null,
+      checks: [],
+      commands: { install: "", update: "", signin: "" },
+      job: null,
+      // The fixture turns readOnly off, so the coordinator's menu must not enable Codex.
+      capabilities: capabilities({ readOnly: false }),
+    },
+    {
+      id: "opencode",
+      name: "OpenCode",
+      required: false,
+      bin: null,
+      checks: [],
+      commands: { install: "", update: "", signin: "" },
+      job: null,
+      capabilities: capabilities({ models: { kind: "cli", argv: ["models", "--standalone"] } }),
+    },
+  ],
+};
+
+const READS: Record<string, unknown> = {
+  "/api/agents": AGENTS,
+  "/api/team": TEAM,
+  "/api/harnesses": HARNESS_CARDS,
+  "/api/harnesses/claude-code/models": { models: [] },
+  "/api/harnesses/codex/models": { models: [] },
+  "/api/harnesses/opencode/models": {
+    models: ["opencode-go/glm-5.3-flash", "deepseek/deepseek-chat"],
+  },
+  "/api/logs": {
+    lines: [
+      {
+        seq: 1,
+        at: ago(20 * minute),
+        source: "backend",
+        issueKey: "MET-41",
+        level: "info",
+        text: "Bash pnpm --filter @harnessd/daemon test",
+      },
+      {
+        seq: 2,
+        at: ago(19 * minute),
+        source: "loop",
+        level: "info",
+        text: "MET-41: backend started",
+      },
+      {
+        seq: 3,
+        at: ago(18 * minute),
+        source: "backend",
+        issueKey: "MET-41",
+        level: "info",
+        text: "Edit packages/daemon/src/app.ts",
+      },
+      {
+        seq: 4,
+        at: ago(17 * minute),
+        source: "backend",
+        issueKey: "MET-99",
+        level: "info",
+        text: "another issue",
+      },
+    ],
+  },
+  "/api/board": { fetchedAt: null, issues: [] },
+  "/api/loop": {
+    state: "running",
+    blocking: [],
+    repo: "harnessd",
+    limits: [{ harness: "codex", until: ahead(30 * minute), backoff: false }],
+  },
+  "/api/pause": { paused: false },
+  "/api/status": { checks: [] },
+};
+
+interface PostAnswer {
+  status: number;
+  body: unknown;
+}
+const posts: Array<{ path: string; body: unknown }> = [];
+let readsAfterPost = 0;
+let savedRows: TeamAgent[] | undefined;
+let nextPost: PostAnswer | undefined;
+let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (url.includes("/api/events")) {
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream = controller;
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  }
+  if (init?.method === "POST" && url.includes("/api/team")) {
+    const body = JSON.parse(String(init.body)) as { agents: TeamAgent[] };
+    posts.push({ path: url, body });
+    // The route answers with the saved team; the stub echoes the posted rows.
+    const answer = nextPost ?? { status: 200, body: { agents: body.agents, synced: [] } };
+    if (answer.status === 200) savedRows = (answer.body as { agents: TeamAgent[] }).agents;
+    return new Response(JSON.stringify(answer.body), {
+      status: answer.status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  const path = url.replace(/^https?:\/\/[^/]+/, "");
+  if (path === "/api/team" && posts.length > 0) readsAfterPost++;
+  const read = path === "/api/team" && savedRows ? { agents: savedRows } : READS[path];
+  return new Response(JSON.stringify(read ?? {}), {
+    headers: { "content-type": "application/json" },
+  });
+};
+
+class EventSourceStub {
+  static CLOSED = 2;
+  static CONNECTING = 0;
+  static OPEN = 1;
+  readyState = 0;
+  close(): void {
+    this.readyState = 2;
+  }
+}
+
+let container: HTMLDivElement | undefined;
+let root: Root | undefined;
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  posts.length = 0;
+  readsAfterPost = 0;
+  savedRows = undefined;
+  nextPost = undefined;
+  // The stream client is a module singleton: its held controller from the first mount
+  // stays the one the tests push through, so it is not reset here.
+  vi.stubGlobal("EventSource", EventSourceStub);
+  vi.stubGlobal("fetch", fetchStub);
+  location.hash = "#/team";
+});
+
+afterEach(() => {
+  if (root) {
+    act(() => root?.unmount());
+    root = undefined;
+  }
+  container?.remove();
+  container = undefined;
+  vi.unstubAllGlobals();
+  location.hash = "";
+});
+
+async function renderTeam(): Promise<void> {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<App />);
+  });
+  await act(async () => {});
+  // The view's own reads (team rows, harness cards, model lists) land after the shell's.
+  await settle();
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+const cards = (): HTMLElement[] => [
+  ...(container?.querySelectorAll<HTMLElement>("[data-agent-card]") ?? []),
+];
+const card = (name: string): HTMLElement | undefined =>
+  cards().find((c) => c.getAttribute("data-agent-name") === name);
+const trigger = (scope: Element, label: string): HTMLButtonElement | null =>
+  scope.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+
+/** The select items of the one popup whose trigger is expanded, if any. */
+const openItems = (): HTMLElement[] => {
+  const t = document.querySelector<HTMLButtonElement>(
+    '[data-slot="select-trigger"][aria-expanded="true"]',
+  );
+  const popup = t?.getAttribute("aria-controls");
+  return popup
+    ? [
+        ...(document
+          .getElementById(popup)
+          ?.querySelectorAll<HTMLElement>('[data-slot="select-item"]') ?? []),
+      ]
+    : [];
+};
+
+/** Pushes one server-sent event frame through the held stream. */
+async function push(type: string, data: unknown): Promise<void> {
+  await act(async () => {
+    stream?.enqueue(new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+test("one card per agent, in the snapshot order, with avatar, name, role, harness and model", async () => {
+  await renderTeam();
+  expect(cards().map((c) => c.getAttribute("data-agent-name"))).toEqual([
+    "coordinator",
+    "backend",
+    "frontend",
+    "qa",
+    "docs",
+  ]);
+  expect(document.querySelectorAll('[data-slot="agent-avatar"]').length).toBe(5);
+  const backend = card("backend");
+  expect(backend?.querySelector("[data-agent-role]")?.textContent).toBe("backend");
+  expect(backend?.textContent).toContain("opencode");
+  expect(backend?.textContent).toContain("opencode-go/glm-5.3-flash");
+});
+
+test("the live state comes from the events: working, waiting, limited and idle", async () => {
+  await renderTeam();
+  expect(
+    card("backend")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("working");
+  expect(card("backend")?.textContent).toContain("Working on MET-41");
+  expect(
+    card("frontend")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("waiting");
+  expect(card("qa")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state")).toBe(
+    "limited",
+  );
+  expect(card("qa")?.textContent).toContain("limited until");
+  expect(
+    card("docs")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("idle");
+
+  // An agents event applies in place: the hold lifts, so qa turns idle without a reload.
+  await push("agents", { ...AGENTS, limits: [] });
+  expect(card("qa")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state")).toBe(
+    "idle",
+  );
+});
+
+test("the model menu lists the harness's own models, with Harness default first", async () => {
+  await renderTeam();
+  await settle();
+  const backendCard = card("backend");
+  expect(backendCard).not.toBeUndefined();
+  const modelTrigger = trigger(backendCard as HTMLElement, "Model of backend");
+  expect(modelTrigger?.getAttribute("aria-disabled")).not.toBe("true");
+  expect(modelTrigger?.textContent).toContain("opencode-go/glm-5.3-flash");
+
+  // Open the menu: Harness default first, then the harness's own ids.
+  await act(async () => {
+    modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const items = openItems();
+  expect(items[0]?.textContent).toContain("Harness default");
+  expect(items.map((el) => el.textContent)).toContain("deepseek/deepseek-chat");
+  // No "Default" id stands in for the harness default.
+  expect(items.map((el) => el.textContent)).not.toContain("Default");
+});
+
+test("the coordinator's harness menu enables only readOnly harnesses; qa's enables every carded one", async () => {
+  await renderTeam();
+  await settle();
+  const open = async (name: string, label: string) => {
+    // A mousedown outside any popup closes a menu left open by a previous step.
+    await act(async () => {
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const t = trigger(card(name) as HTMLElement, label);
+    await act(async () => {
+      t?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    return t;
+  };
+  const itemByText = (text: string) => openItems().find((el) => el.textContent?.includes(text));
+  // The coordinator runs read-only (D-059): Codex reports readOnly false, so its option is
+  // not pickable, and a cardless harness (Cursor) is out too. A click on them does nothing.
+  await open("coordinator", "Harness of coordinator");
+  expect(itemByText("codex")).toBeUndefined();
+  await act(async () => {
+    const codex = itemByText("codex");
+    codex?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    codex?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(posts.length).toBe(0);
+  expect(
+    trigger(card("coordinator") as HTMLElement, "Harness of coordinator")?.textContent,
+  ).toContain("claude-code");
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  // qa is a builder: its menu enables every harness whose card carries capabilities.
+  await open("qa", "Harness of qa");
+  await act(async () => {
+    const opencode = itemByText("opencode");
+    opencode?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    opencode?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(posts.length).toBe(1);
+  expect(readsAfterPost).toBeGreaterThan(0);
+  const sent = posts[0]?.body as { agents: Array<{ name: string; harness: string }> };
+  expect(sent.agents.find((a) => a.name === "qa")?.harness).toBe("opencode");
+});
+
+test("a model pick saves the whole team with only that member changed, and shows the saved state", async () => {
+  await renderTeam();
+  await settle();
+  const backendCard = card("backend") as HTMLElement;
+  const modelTrigger = trigger(backendCard, "Model of backend");
+  await act(async () => {
+    modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const item = openItems().find((el) => el.textContent?.includes("deepseek"));
+  expect(item).not.toBeUndefined();
+  await act(async () => {
+    item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    item?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(posts.length).toBe(1);
+  const sent = posts[0]?.body as {
+    agents: Array<{ name: string; harness: string; model: string }>;
+  };
+  expect(sent.agents.find((a) => a.name === "backend")?.model).toBe("deepseek/deepseek-chat");
+  expect(sent.agents.find((a) => a.name === "backend")?.harness).toBe("opencode");
+  // Every other row kept, every role kept.
+  expect(sent.agents.find((a) => a.name === "qa")).toEqual({
+    name: "qa",
+    role: "qa",
+    harness: "codex",
+    model: "gpt-5",
+  });
+  // The saved state reads in the toolbar, so a save never reflows the grid.
+  expect(document.querySelector('[aria-label="Team"]')?.textContent).toContain("Saved backend");
+});
+
+test("a harness pick resets the model to the harness default", async () => {
+  await renderTeam();
+  await settle();
+  const backendCard = card("backend") as HTMLElement;
+  const harnessTrigger = trigger(backendCard, "Harness of backend");
+  await act(async () => {
+    harnessTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const item = openItems().find((el) => el.textContent?.includes("claude-code"));
+  expect(item).not.toBeUndefined();
+  await act(async () => {
+    item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    item?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(posts.length).toBe(1);
+  const sent = posts[0]?.body as {
+    agents: Array<{ name: string; harness: string; model: string }>;
+  };
+  expect(sent.agents.find((a) => a.name === "backend")).toEqual({
+    name: "backend",
+    role: "backend",
+    harness: "claude-code",
+    model: "",
+  });
+  // The model menu now shows the harness default, not the old harness's model id.
+  expect(trigger(backendCard, "Model of backend")?.textContent).toContain("Harness default");
+});
+
+test("a 400 rolls the menus back and shows the field error inline", async () => {
+  await renderTeam();
+  await settle();
+  nextPost = {
+    status: 400,
+    body: {
+      error: "invalid_body",
+      message: "Use <provider>/<model>.",
+      fields: { "1.model": "Use <provider>/<model>." },
+    },
+  };
+  const backendCard = card("backend") as HTMLElement;
+  const modelTrigger = trigger(backendCard, "Model of backend");
+  await act(async () => {
+    modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const item = openItems().find((el) => el.textContent?.includes("deepseek"));
+  await act(async () => {
+    item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    item?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(posts.length).toBe(1);
+  // The card shows the field error and rolls back to the saved values.
+  expect(backendCard.textContent).toContain("Use <provider>/<model>.");
+  expect(trigger(backendCard, "Model of backend")?.textContent).toContain(
+    "opencode-go/glm-5.3-flash",
+  );
+});
+
+test("a failed models read disables the model menu, shows the reason and keeps the current model", async () => {
+  READS["/api/harnesses/opencode/models"] = {
+    models: [],
+    reason: "opencode models listed no models. Sign in a provider first.",
+  };
+  try {
+    await renderTeam();
+    await settle();
+    const backendCard = card("backend") as HTMLElement;
+    const modelTrigger = trigger(backendCard, "Model of backend");
+    expect(modelTrigger?.hasAttribute("disabled")).toBe(true);
+    // The current model stays shown, and the route's reason sits on one line.
+    expect(modelTrigger?.textContent).toContain("opencode-go/glm-5.3-flash");
+    expect(backendCard.textContent).toContain("opencode models listed no models");
+  } finally {
+    READS["/api/harnesses/opencode/models"] = {
+      models: ["opencode-go/glm-5.3-flash", "deepseek/deepseek-chat"],
+    };
+  }
+});
+
+test("the card opener opens the member's activity: issue, tokens, log lines; a menu click does not open it", async () => {
+  await renderTeam();
+  await settle();
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+
+  const opener = card("backend")?.querySelector<HTMLButtonElement>(
+    'button[data-agent-opener="backend"]',
+  );
+  expect(opener).not.toBeNull();
+  await act(async () => {
+    opener?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const pane = document.querySelector('aside[aria-labelledby="detail-pane-title"]');
+  expect(pane).not.toBeNull();
+  expect(opener?.getAttribute("aria-expanded")).toBe("true");
+  expect(pane?.textContent).toContain("MET-41");
+  expect(pane?.textContent).toContain("Board API reads open issues from Linear");
+  expect(pane?.textContent).toContain("184k");
+  // The run's log lines: source backend and issueKey MET-41 only, in order.
+  const log = pane?.querySelector('[aria-label="Log lines"]');
+  expect(log?.textContent).toContain("Bash pnpm --filter @harnessd/daemon test");
+  expect(log?.textContent).toContain("Edit packages/daemon/src/app.ts");
+  expect(log?.textContent).not.toContain("MET-41: backend started");
+  expect(log?.textContent).not.toContain("another issue");
+
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+  expect(document.activeElement).toBe(opener);
+
+  // The menus are siblings of the opener: opening one never opens the pane.
+  const modelTrigger = trigger(card("backend") as HTMLElement, "Model of backend");
+  await act(async () => {
+    modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+});

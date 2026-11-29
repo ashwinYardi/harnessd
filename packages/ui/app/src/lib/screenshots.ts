@@ -38,7 +38,11 @@ export function viewReady(view: string): {
   return {
     none: ['main [aria-busy="true"]', 'main [data-slot="skeleton"]'],
     atLeastOne:
-      view === "settings" ? 'main [data-slot="card"]:has(button:has-text("Recheck"))' : undefined,
+      view === "settings"
+        ? 'main [data-slot="card"]:has(button:has-text("Recheck"))'
+        : view === "team"
+          ? 'main [data-agent-card] button[aria-label="Model of backend"]:enabled'
+          : undefined,
   };
 }
 

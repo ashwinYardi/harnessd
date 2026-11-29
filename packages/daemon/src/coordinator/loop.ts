@@ -323,6 +323,11 @@ export interface CoordinatorLoop {
   /** Keys of the sub-issues running in this process. */
   running(): string[];
   /**
+   * Replaces the agent table (harness and model per agent) from a fresh merged config
+   * (MET-305). The next dispatch resolves it; a run in flight keeps its harness and model.
+   */
+  refreshAgents(agents: MergedConfig["agents"]): void;
+  /**
    * Stops dispatching and cancels every run in flight, coordinator runs included. Their
    * worktrees are kept. Resolves with the cancelled sub-issue keys once they have exited.
    */
@@ -636,7 +641,10 @@ function shippedEvidence(s: LoopState): Record<string, string> {
 }
 
 export function createCoordinatorLoop(options: CoordinatorLoopOptions): CoordinatorLoop {
-  const { config, adapters, worktrees, github, store, repoDir, team } = options;
+  const { adapters, worktrees, github, store, repoDir, team } = options;
+  // `let`, so a team save can refresh the agent table below (MET-305): the closures read
+  // this binding each dispatch, and a run in flight has already resolved its config.
+  let config: MergedConfig = options.config;
   const linearClient = options.linear;
   /** Linear runs can settle between ticks, so consume transport failures at the end of a tick. */
   let linearNetworkThisTick = false;
@@ -3576,6 +3584,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         ticking = undefined;
       });
       return ticking;
+    },
+    refreshAgents(agents) {
+      config = { ...config, agents };
     },
     async releaseExpiredHolds() {
       await releaseHolds(await init());

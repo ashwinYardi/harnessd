@@ -1,3 +1,4 @@
+import type { HarnessCapabilities } from "./api.ts";
 import type { AgentRole, HarnessId } from "./index.ts";
 
 /** A unit of work handed to a harness adapter. */
@@ -113,21 +114,11 @@ export type AdapterEvent =
 export type AdapterEventType = AdapterEvent["type"];
 
 /**
- * What a harness CLI can do, declared by its adapter (MET-265). The Team view turns its
- * controls on from these flags only, never from a harness name.
+ * What a harness CLI can do, declared by its adapter (MET-265). The type lives in the
+ * shared wire types (api.ts, MET-305), so GET /api/harnesses can carry it; this re-export
+ * keeps every adapter import path working.
  */
-export interface HarnessCapabilities {
-  /** Honors `Task.resumeSessionId` (MET-156). */
-  resume: boolean;
-  /** Can stop a live run on request. */
-  interrupt: boolean;
-  /** Can run with read-only tools only (MET-219). */
-  readOnly: boolean;
-  /** Streams text as `text_delta` events, not only finished blocks. */
-  streamingDeltas: boolean;
-  /** How to list models: none, or the CLI's own argv. Never send a "Default" model id. */
-  models: { kind: "none" } | { kind: "cli"; argv: readonly string[] };
-}
+export type { HarnessCapabilities } from "./api.ts";
 
 export interface AdapterRun {
   /** Every event of the run. Each iteration replays from the start and finishes after `end`. */
