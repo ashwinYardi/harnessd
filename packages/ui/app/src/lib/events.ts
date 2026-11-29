@@ -8,11 +8,12 @@
 // good open. A watchdog aborts a stream that sends no frame or `: ping` for 45 s (three
 // missed 15 s heartbeats) and lets the backoff take over. The status reports the transport
 // (`connection`) and the data (`fresh`): fresh turns false at a drop or a snapshot-required,
-// and back to true only when the stream proves what it owed is fully delivered — the
-// daemon writes a `: ping` only once its response has drained, so a ping cannot get ahead
-// of a replayed frame — or when the snapshot refill the daemon asked for has completed and
-// every loader succeeded. A replayed or live frame proves nothing on its own: the replay
-// has no end marker, so the next frame may still be a missed one. Each connection has a
+// and back to true only when the daemon's ordered `caught-up` marker arrives — the state
+// and any replay are then fully sent, and the frame is ordered through the same queue and
+// backpressure as they are — or when the snapshot refill the daemon asked for has
+// completed and every loader succeeded. A replayed or live frame proves nothing on its
+// own: the replay has no end marker, and the heartbeat is skipped while the response is
+// backed up, so a frame may always have another missed one behind it. Each connection has a
 // generation, so a refill that outlives it never marks a newer one fresh; and the snapshot
 // requirement is the client's, not the connection's: a second disconnect cancels the
 // retry, so the requirement is carried to the next connection and the refill runs again
@@ -164,12 +165,6 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
 
   // The parser: frames are fields ended by a blank line, split by "\n\n".
   let buffer = "";
-  // A keepalive is the stream's proof that what it owed is fully delivered: the daemon
-  // writes one only once its response has drained, so a ping cannot get ahead of a
-  // replayed frame. A data frame never proves it — the replay has no end marker.
-  const markFreshFromStream = (): void => {
-    if (!closed && !status.fresh && !snapshotRequired) setStatus({ fresh: true });
-  };
 
   const handleFrame = (raw: string): void => {
     // Any complete frame, `: ping` included, proves the transport lives.
@@ -187,11 +182,8 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       else if (field === "event") event = value;
       else if (field === "data") data = data === undefined ? value : `${data}\n${value}`;
     }
-    if (data === undefined) {
-      // A keepalive, or a bare id line: stream proof that what came before is delivered.
-      if (id !== undefined || raw.split("\n").includes(": ping")) markFreshFromStream();
-      return;
-    }
+    // A comment or a bare id line carries no state: it only keeps the watchdog fed.
+    if (data === undefined) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);
@@ -211,8 +203,15 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
       runRefetch("snapshot-required");
       return;
     }
-    // A data frame never marks fresh: the replay has no end marker, so the next frame may
-    // still be a missed one. The keepalive after it, or the snapshot refill, does.
+    if (type === "caught-up") {
+      // The daemon's ordered end-of-catch-up marker: the state and any replay are fully
+      // sent. This, or the snapshot refill, is the only path back to fresh — a replayed
+      // or live frame never proves it, and a carried snapshot-required holds fresh down
+      // until the refill it asked for has completed.
+      if (!closed && !status.fresh && !snapshotRequired) setStatus({ fresh: true });
+      return;
+    }
+    // Any other data frame keeps the watchdog armed and nothing more.
   };
 
   const feed = (chunk: string): void => {

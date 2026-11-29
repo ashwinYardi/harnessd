@@ -16,8 +16,9 @@ test("the durability map marks log and job durable, and pause, board, agents and
     loop: "ephemeral",
     log: "durable",
     job: "durable",
-    // A control frame the bus sends on subscribe: it is never numbered or replayed.
+    // Control frames the bus sends on subscribe: never numbered or replayed.
     "snapshot-required": "ephemeral",
+    "caught-up": "ephemeral",
     // Reserved for chat (MET-49), whose deltas must replay.
     chat: "durable",
   });

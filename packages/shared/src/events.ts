@@ -21,6 +21,14 @@ export interface SnapshotRequired {
 }
 
 /**
+ * Sent once per connection after the state and any replay are fully delivered (MET-293
+ * review): the ordered proof a client's fresh state waits for. The heartbeat cannot serve
+ * that, because the daemon skips it while the response is backed up. Not state, never
+ * replayed, and the bus refuses to publish it.
+ */
+export type CaughtUp = Record<string, never>;
+
+/**
  * Reserved for chat deltas and tool calls (MET-49). A later PR fills the payload; it is
  * durable because a client must see every delta in order.
  */
@@ -35,6 +43,7 @@ export interface ServerEventPayloads {
   log: LogLine;
   job: JobView;
   "snapshot-required": SnapshotRequired;
+  "caught-up": CaughtUp;
   chat: ChatEvent;
 }
 
@@ -55,7 +64,7 @@ export type Durability = "durable" | "ephemeral";
 
 /**
  * Which event types are durable, keyed by type. `log` and `job` replay; the four state
- * snapshots do not, and neither does the control frame the bus sends itself.
+ * snapshots do not, and neither do the control frames the bus sends itself.
  */
 export const SERVER_EVENT_DURABILITY = {
   pause: "ephemeral",
@@ -65,6 +74,7 @@ export const SERVER_EVENT_DURABILITY = {
   log: "durable",
   job: "durable",
   "snapshot-required": "ephemeral",
+  "caught-up": "ephemeral",
   chat: "durable",
 } as const satisfies Record<ServerEventType, Durability>;
 
