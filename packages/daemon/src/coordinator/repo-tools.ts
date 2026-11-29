@@ -4,6 +4,7 @@
 import { globSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { isRecord } from "@harnessd/shared";
 
 /** One package.json in the repo, with the commands its node_modules/.bin holds. */
 export interface RepoPackage {
@@ -44,15 +45,11 @@ export interface UnknownRunner {
 
 type Obj = Record<string, unknown>;
 
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /** A JSON object from a file, or an empty object when the file is missing or unusable. */
 async function readObject(path: string): Promise<Obj> {
   try {
     const value: unknown = JSON.parse(await readFile(path, "utf8"));
-    return isObj(value) ? value : {};
+    return isRecord(value) ? value : {};
   } catch {
     return {};
   }
@@ -61,7 +58,7 @@ async function readObject(path: string): Promise<Obj> {
 /** The string-valued entries of a package.json map such as `scripts`. */
 function stringMap(value: unknown): Record<string, string> {
   const out: Record<string, string> = {};
-  if (!isObj(value)) return out;
+  if (!isRecord(value)) return out;
   for (const [key, entry] of Object.entries(value)) {
     if (typeof entry === "string") out[key] = entry;
   }
@@ -183,7 +180,7 @@ async function readWorkspacePackages(root: string): Promise<string[]> {
 
 /** The `workspaces` list of a package.json: an array or `{ packages }`. */
 function packageWorkspaces(value: unknown): string[] {
-  const list = Array.isArray(value) ? value : isObj(value) ? value.packages : undefined;
+  const list = Array.isArray(value) ? value : isRecord(value) ? value.packages : undefined;
   if (!Array.isArray(list)) return [];
   return list.filter((entry): entry is string => typeof entry === "string" && entry.trim() !== "");
 }

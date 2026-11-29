@@ -11,6 +11,7 @@ import {
   emptyTokenUsage,
   type HarnessAdapter,
   isEscalationTrigger,
+  isRecord,
   type LinkedIssue,
   type ResolvedAgentConfig,
   type Task,
@@ -81,12 +82,6 @@ export const ESCALATE_DECISION_SHAPE = `{
   "recommendation": "string"
 }`;
 
-type Obj = Record<string, unknown>;
-
-function isObj(value: unknown): value is Obj {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function nonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
@@ -114,7 +109,7 @@ function parseFixHints(
   const hints: ReviewFixHint[] = [];
   for (const [i, entry] of raw.entries()) {
     const at = `${path}[${i}]`;
-    if (!isObj(entry)) return { error: `${at}: expected an object` };
+    if (!isRecord(entry)) return { error: `${at}: expected an object` };
     for (const key of Object.keys(entry)) {
       if (key !== "id" && key !== "hint") return { error: `${at}: unknown key "${key}"` };
     }
@@ -148,7 +143,7 @@ function keepHints(raw: unknown, openIds: readonly string[]): ReviewFixHint[] {
   const seen = new Set<string>();
   const hints: ReviewFixHint[] = [];
   for (const entry of raw) {
-    if (!isObj(entry) || !nonEmpty(entry.id) || !nonEmpty(entry.hint)) continue;
+    if (!isRecord(entry) || !nonEmpty(entry.id) || !nonEmpty(entry.hint)) continue;
     const id = entry.id.trim();
     if (!open.has(id) || seen.has(id)) continue;
     seen.add(id);
@@ -191,7 +186,7 @@ export function parseReviewDecision(
   } catch (error) {
     return { ok: false, error: `not JSON: ${(error as Error).message}`, kind: "not_json" };
   }
-  if (!isObj(value)) return { ok: false, error: "expected a JSON object" };
+  if (!isRecord(value)) return { ok: false, error: "expected a JSON object" };
   if (value.decision !== "fix" && value.decision !== "escalate") {
     return { ok: false, error: 'decision: expected "fix" or "escalate"' };
   }
