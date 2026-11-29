@@ -24,7 +24,7 @@ The prompt drops the "Size rule" line (one area, about 3 Done-when items, about 
 This rule is new. It guards correctness, not size:
 
 - `ui_part_role`: a part that lists a UI file has the frontend role. Fix: "a part with UI files takes the frontend role; it may also change daemon files". It never forces a split: the same part passes as one part with the frontend role.
-- `daemon_verify`: a frontend part that lists a file under `packages/daemon/` has a Verify command that runs the daemon tests (`pnpm --filter @harnessd/daemon test`, `pnpm -r test` or `pnpm test`). Fix: "a UI part that changes the daemon adds a Verify command that runs the daemon tests".
+- `daemon_verify`: a frontend part that lists a file under `packages/daemon/` has a Verify command that runs the daemon tests. A command counts when it says `test` and names `@harnessd/daemon` or `packages/daemon`, or when it is a whole-repo test run (`pnpm test`, `pnpm -r test`, `pnpm turbo test`). A grep of a daemon file is no test. Fix: "a UI part that changes the daemon adds a Verify command that runs the daemon tests".
 
 The limit: QA of a mixed part browses the demo app only, because the QA area follows the frontend role. The demo app does not run the daemon, so a broken daemon route does not show in QA. The daemon side of a mixed part is proved by its Verify tests and by CI.
 

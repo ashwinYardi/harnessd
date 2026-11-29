@@ -580,10 +580,26 @@ test("a UI part that changes the daemon runs the daemon tests (daemon_verify, D-
     PLAN_RULE_FIXES.daemon_verify,
     "a UI part that changes the daemon adds a Verify command that runs the daemon tests",
   );
-  for (const run of ["pnpm --filter @harnessd/daemon test", "pnpm -r test", "pnpm test"]) {
-    const ok = ui(run);
-    assert.equal(ok.ok, true);
-    if (ok.ok) assert.deepEqual(checkPlan(ok.parts, issue()), [], run);
+  const cases: Array<[string, boolean]> = [
+    ["pnpm --filter @harnessd/daemon test", true],
+    ['pnpm --filter "@harnessd/daemon" test', true],
+    ["pnpm -F @harnessd/daemon test", true],
+    ["pnpm --filter @harnessd/daemon exec node --test src/api.test.ts", true],
+    ["node --test packages/daemon/src/api.test.ts", true],
+    ["pnpm -r test", true],
+    ["pnpm test", true],
+    ["pnpm turbo test", true],
+    ["pnpm --filter @harnessd/ui test", false],
+    ["pnpm typecheck", false],
+    ["pnpm lint", false],
+    ["grep -n foo packages/daemon/src/api.ts", false],
+  ];
+  for (const [run, passes] of cases) {
+    const plan = ui(run);
+    assert.equal(plan.ok, true);
+    if (!plan.ok) continue;
+    const rules = checkPlan(plan.parts, issue()).map((e) => e.rule);
+    assert.deepEqual(rules, passes ? [] : ["daemon_verify"], run);
   }
   // A UI part with no daemon file needs no daemon tests.
   const plain = parsePlanReply(

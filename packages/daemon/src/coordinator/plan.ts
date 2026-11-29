@@ -156,12 +156,18 @@ export const BACKEND_AREA_PREFIXES = [
 /** Paths of the daemon; a UI part that changes one runs the daemon tests (D-071). */
 export const DAEMON_AREA_PREFIX = "packages/daemon/";
 
+/** A whole-repo test run: `pnpm test`, `pnpm -r test` or `pnpm turbo test` (D-071). */
+const WHOLE_REPO_TEST = /^pnpm\s+(?:-r\s+|turbo\s+)?(?:run\s+)?test(?:\s|$)/;
+
 /**
- * A Verify command that runs the daemon tests: the daemon filter, every package or the root
- * test script (D-071).
+ * True when a Verify command runs the daemon tests: it says `test` and names the daemon
+ * package or path, or it runs the whole repo's tests (D-071). A grep is not a test.
  */
-const DAEMON_TEST_COMMAND =
-  /\bpnpm\s+(?:--filter[=\s]+@harnessd\/daemon\s+(?:run\s+)?test|-r\s+(?:run\s+)?test|(?:run\s+)?test)(?=$|[\s;&|])/;
+export function runsDaemonTests(run: string): boolean {
+  const command = run.trim();
+  if (WHOLE_REPO_TEST.test(command)) return true;
+  return /\btest\b/.test(command) && /@harnessd\/daemon|packages\/daemon/.test(command);
+}
 
 /** The area a repo path belongs to. Docs may sit in a part of either area (MET-161). */
 export type FileArea = "frontend" | "backend" | "docs" | "other";
@@ -574,7 +580,7 @@ export function checkPlan(
     if (
       part.role === "frontend" &&
       daemonFile !== undefined &&
-      !part.verify.some((check) => DAEMON_TEST_COMMAND.test(check.run))
+      !part.verify.some((check) => runsDaemonTests(check.run))
     ) {
       fail(
         "daemon_verify",
