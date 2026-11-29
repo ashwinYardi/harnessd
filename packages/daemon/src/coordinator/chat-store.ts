@@ -1,7 +1,7 @@
 // The coordinator chat's thread store (MET-309, D-074): append-only JSONL plus a small
 // atomic meta file under the harnessd home. See docs/COORDINATOR.md "Chat".
 import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdir, readFile, truncate } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, truncate } from "node:fs/promises";
 import { basename, join } from "node:path";
 import {
   COORDINATOR_THREAD_VERSION,
@@ -102,6 +102,37 @@ async function readIfPresent(path: string): Promise<string | undefined> {
   }
 }
 
+async function readBufferIfPresent(path: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+/**
+ * A second guard for the repair path: if the file still does not end in a newline
+ * (a crash between the repair and the append, say), terminate the last line before
+ * appending. Without it, the new JSON object joins the old bytes (R1).
+ */
+async function endWithNewline(path: string): Promise<void> {
+  const handle = await open(path, "r").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (handle === undefined) return;
+  try {
+    const { size } = await handle.stat();
+    if (size === 0) return;
+    const last = Buffer.alloc(1);
+    await handle.read(last, 0, 1, size - 1);
+    if (last[0] !== 0x0a) await appendFile(path, "\n");
+  } finally {
+    await handle.close();
+  }
+}
+
 function parseMeta(text: string | undefined, cwd: string): ThreadMeta {
   const empty: ThreadMeta = {
     threadId: randomUUID(),
@@ -196,16 +227,18 @@ export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
         cwd: meta.cwd || cwd,
         contextTokens: meta.contextTokens ?? 0,
       };
-      const text = (await readIfPresent(threadPath)) ?? "";
+      const raw = await readBufferIfPresent(threadPath);
+      const text = raw?.toString("utf8") ?? "";
       const lines = text.split("\n");
       // A write that stopped between the line and its newline leaves a torn tail. Drop it
       // in memory *and* repair the file, so the next append cannot join its bytes (R2).
-      if (text !== "" && !text.endsWith("\n")) {
-        const lastNewline = text.lastIndexOf("\n");
-        const tailStart = lastNewline + 1;
-        const tail = text.slice(tailStart);
+      // The offset comes from the original bytes: re-encoding the decoded text would move
+      // the cut when an earlier malformed line held an invalid UTF-8 byte.
+      if (raw !== undefined && raw.length > 0 && raw[raw.length - 1] !== 0x0a) {
+        const tailStart = raw.lastIndexOf(0x0a) + 1;
+        const tail = raw.subarray(tailStart).toString("utf8");
         if (parseItem(tail) === undefined) {
-          await truncate(threadPath, Buffer.byteLength(text.slice(0, tailStart), "utf8"));
+          await truncate(threadPath, tailStart);
           lines.pop();
           options.log?.("coordinator chat: dropped a torn last thread line");
         } else {
@@ -231,6 +264,7 @@ export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
 
     async append(input) {
       if (!loaded) await this.load();
+      await endWithNewline(threadPath);
       const base = {
         ...input,
         seq: meta.nextSeq,

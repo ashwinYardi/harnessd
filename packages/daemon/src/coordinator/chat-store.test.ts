@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -152,6 +152,69 @@ test("a reload repairs a torn tail on disk so the next append keeps every messag
   assert.equal(raw.endsWith("\n"), true);
   assert.equal(raw.includes('"seq":3,"v":1'), true);
   assert.equal(raw.includes('{"seq":3,"v":1,"type":"user"'), false);
+});
+
+test("the torn-tail cut comes from the original bytes, not the decoded text", async () => {
+  const home = await temp();
+  const dir = join(home, "coordinator", coordinatorRepoId("/repo", "harnessd"));
+  await mkdir(dir, { recursive: true });
+  const line = (seq: number, text: string): string =>
+    `${JSON.stringify({
+      seq,
+      v: 1,
+      type: "user",
+      id: `id-${seq}`,
+      at: at().toISOString(),
+      turnId: "t1",
+      text,
+    })}\n`;
+  // The middle line holds an invalid UTF-8 byte. Decoding it expands to U+FFFD (three
+  // bytes), which would move a re-encoded truncate offset forward into the torn tail.
+  const malformed = Buffer.concat([Buffer.from('{"seq":2,"v":1,"text":"'), Buffer.from([0xff])]);
+  const torn = Buffer.from('{"seq":4,"v":1,"type":"user"');
+  await writeFile(
+    join(dir, THREAD_FILE),
+    Buffer.concat([
+      Buffer.from(line(1, "one")),
+      malformed,
+      Buffer.from("\n"),
+      Buffer.from(line(3, "three")),
+      torn,
+    ]),
+  );
+
+  const logs: string[] = [];
+  const first = openThreadStore({
+    home,
+    repoDir: "/repo",
+    repoName: "harnessd",
+    now: at,
+    log: (text) => logs.push(text),
+  });
+  await first.load();
+  assert.deepEqual(
+    first.items.map((item) => item.seq),
+    [1, 3],
+  );
+  assert.deepEqual(logs, [
+    "coordinator chat: dropped a torn last thread line",
+    "coordinator chat: skipped malformed thread line 2",
+  ]);
+
+  await first.append({ type: "user", turnId: "t2", text: "four" });
+  const again = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });
+  await again.load();
+  assert.deepEqual(
+    again.items.map((item) => [item.seq, (item as { text?: string }).text]),
+    [
+      [1, "one"],
+      [3, "three"],
+      [4, "four"],
+    ],
+  );
+  const raw = await readFile(again.threadPath);
+  assert.equal(raw[raw.length - 1], 0x0a);
+  assert.equal(raw.includes(torn), false);
 });
 
 test("the repo id is stable and uses the repo name plus a short path hash", () => {

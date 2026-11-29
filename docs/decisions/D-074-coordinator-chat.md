@@ -40,7 +40,9 @@ the loop. It never edits repo files, writes to git or changes the board or the l
 other way. The session env prepends a per-repo `harnessd` shim that runs the running
 daemon's own node and CLI `bin.js`, so `harnessd ctl` reaches this daemon through
 `daemon.json` even when the daemon was launched through an install wrapper. `HARNESSD_HOME`
-is passed through and no secret is added.
+is passed through and no secret is added. If the shim cannot be resolved or written, the
+message route answers 503 `ctl_unavailable` with the shim path and cause; it never falls
+back to the inherited PATH and starts no turn.
 
 **Permission.** Owner decision (2026-11-28): for this basic version, the coordinator chat
 has full permission over harnessd and the task source. It acts, then shows what it did.

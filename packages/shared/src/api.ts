@@ -259,3 +259,14 @@ export interface CoordinatorMessageAccepted {
 export interface CoordinatorStopRequest {
   turnId: string;
 }
+
+/** The error codes the coordinator chat routes can answer (docs/API.md). */
+export type CoordinatorChatErrorCode =
+  | "busy"
+  | "idempotency_conflict"
+  | "setup_incomplete"
+  | "no_harness"
+  | "harness_unsupported"
+  | "not_started"
+  | "not_running"
+  | "ctl_unavailable";

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -16,7 +16,7 @@ import { mergeLayers } from "../config/merge.ts";
 import { createEventBus, type EventBus } from "../server/events.ts";
 import { HttpError } from "../server/router.ts";
 import { CONTEXT_BUDGET, type CoordinatorChat, createCoordinatorChat } from "./chat.ts";
-import { openThreadStore } from "./chat-store.ts";
+import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -26,7 +26,12 @@ after(async () => {
 async function tempRoot(): Promise<{ home: string; repo: string }> {
   const root = await mkdtemp(join(tmpdir(), "harnessd-chat-"));
   roots.push(root);
-  return { home: join(root, "home"), repo: join(root, "repo") };
+  const home = join(root, "home");
+  const repo = join(root, "repo");
+  // Every chat test gets a real CLI bin.js, so the ctl shim can be written.
+  await mkdir(join(home, "cli"), { recursive: true });
+  await writeFile(join(home, "cli", "bin.js"), "#!/usr/bin/env node\n");
+  return { home, repo };
 }
 
 function tokens(input = 0): TokenUsage {
@@ -224,6 +229,8 @@ function makeChat(options: {
     bus,
     log: (line) => logs.push(line),
     ready: () => options.ready ?? true,
+    cliBin: join(options.home, "cli", "bin.js"),
+    nodePath: process.execPath,
     env: { HARNESSD_HOME: options.home, PATH: "/usr/bin" },
   });
   return { chat, fake, events, bus };
@@ -378,6 +385,26 @@ test("a message in setup answers 409 setup_incomplete", async () => {
   );
 });
 
+test("a chat whose ctl shim cannot be written rejects before spawn or history", async () => {
+  const { home, repo } = await tempRoot();
+  const dir = coordinatorThreadDir({ home, repoDir: repo, repoName: "harnessd" });
+  await mkdir(dir, { recursive: true });
+  // A file where the shim folder belongs leaves the thread folder writable.
+  await writeFile(join(dir, "bin"), "not a directory");
+  const h = makeChat({ home, repo });
+  try {
+    await h.chat.post({ text: "Hello.", idempotencyKey: "key-shim" });
+    assert.fail("expected ctl_unavailable");
+  } catch (error) {
+    assert.ok(error instanceof HttpError, String(error));
+    assert.equal(error.code, "ctl_unavailable");
+    assert.equal(error.status, 503);
+    assert.match(error.message, /harnessd|bin/);
+  }
+  assert.equal(h.fake.runs.length, 0, "no harness spawn");
+  assert.deepEqual((await h.chat.history()).items, [], "no history line");
+});
+
 test("a harness without a chat mode answers 409 harness_unsupported", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo, harness: "codex" });
@@ -500,6 +527,8 @@ test("a harness switch starts cold from the last summary", async () => {
     bus,
     log: () => {},
     ready: () => true,
+    cliBin: join(home, "cli", "bin.js"),
+    nodePath: process.execPath,
     env: { HARNESSD_HOME: home },
     store,
   });

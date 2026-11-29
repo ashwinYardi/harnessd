@@ -262,14 +262,10 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/** Writes the per-repo `harnessd` shim that runs this daemon's own node and bin.js. */
-function ensureCtlShim(input: {
-  home: string;
-  repoDir: string;
-  repoName?: string;
-  node: string;
-  bin: string;
-}): CtlCommand {
+function ctlShimPath(input: { home: string; repoDir: string; repoName?: string }): {
+  dir: string;
+  shim: string;
+} {
   const dir = join(
     coordinatorThreadDir({
       home: input.home,
@@ -278,7 +274,18 @@ function ensureCtlShim(input: {
     }),
     "bin",
   );
-  const shim = join(dir, "harnessd");
+  return { dir, shim: join(dir, "harnessd") };
+}
+
+/** Writes the per-repo `harnessd` shim that runs this daemon's own node and bin.js. */
+function ensureCtlShim(input: {
+  home: string;
+  repoDir: string;
+  repoName?: string;
+  node: string;
+  bin: string;
+}): CtlCommand {
+  const { dir, shim } = ctlShimPath(input);
   mkdirSync(dir, { recursive: true });
   const content = `#!/bin/sh\nexec ${shellQuote(input.node)} ${shellQuote(input.bin)} "$@"\n`;
   let current: string | undefined;
@@ -300,7 +307,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     ...(options.nodePath === undefined ? {} : { node: options.nodePath }),
   });
   let ctlCommand: CtlCommand | undefined;
-  if (resolved !== undefined) {
+  let shimError: string | undefined;
+  if (resolved === undefined) {
+    shimError = "the running daemon's CLI bin.js could not be resolved";
+  } else {
     try {
       ctlCommand = ensureCtlShim({
         home: options.globalDir,
@@ -309,7 +319,13 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         ...resolved,
       });
     } catch (error) {
-      options.log(`coordinator chat: could not write the ctl shim: ${(error as Error).message}`);
+      const { shim } = ctlShimPath({
+        home: options.globalDir,
+        repoDir: options.repoDir,
+        ...(options.repoName === undefined ? {} : { repoName: options.repoName }),
+      });
+      shimError = `could not write ${shim}: ${(error as Error).message}`;
+      options.log(`coordinator chat: the ctl shim is unavailable: ${shimError}`);
     }
   }
   let store: ThreadStore | undefined;
@@ -406,12 +422,16 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     throw new HttpError(409, "no_harness", `No harness can run the coordinator chat. ${message}`);
   }
 
-  /** PATH first has the per-repo `harnessd` shim, so `harnessd ctl` is this daemon. */
+  /**
+   * PATH first has the per-repo `harnessd` shim, so `harnessd ctl` is this daemon. Without
+   * that shim there is no PATH override: the inherited PATH is never a fallback (R2).
+   */
   function chatEnv(): Record<string, string> {
-    const path = [ctlCommand?.path, env.PATH]
+    const home = env.HARNESSD_HOME ?? options.globalDir;
+    if (ctlCommand === undefined) return { HARNESSD_HOME: home };
+    const path = [ctlCommand.path, env.PATH]
       .filter((value): value is string => value !== undefined && value !== "")
       .join(delimiter);
-    const home = env.HARNESSD_HOME ?? options.globalDir;
     return {
       HARNESSD_HOME: home,
       ...(path === "" ? {} : { PATH: path }),
@@ -753,6 +773,13 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     const text = input.text.trim();
     if (text.length === 0 || Buffer.byteLength(text, "utf8") > MAX_MESSAGE_BYTES) {
       throw new HttpError(400, "invalid_body", "the message text is invalid");
+    }
+    if (shimError !== undefined) {
+      throw new HttpError(
+        503,
+        "ctl_unavailable",
+        `The coordinator chat needs its own harnessd ctl command. ${shimError}`,
+      );
     }
     const hash = textHash(text);
     const previous = saved.get(input.idempotencyKey);

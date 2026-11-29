@@ -20,6 +20,7 @@
 | 415 | `unsupported_media_type` |
 | 500 | `internal_error` |
 | 502 | `linear_error` (a Linear failure other than `not_found`; the message comes from Linear) |
+| 503 | `ctl_unavailable` (the coordinator chat's own `harnessd` shim could not be written) |
 
 ## Routes
 | Method | Path | Body | Response |
@@ -154,6 +155,12 @@ Host check, the JSON content type and the 64 KiB body limit.
   plus a Bash allow of `harnessd ctl`). Codex and OpenCode answer 409 `harness_unsupported`.
   If no adapter is available the answer is 409 `no_harness`, with the reasons in the
   message. Neither answer hangs.
+- **The ctl command.** The session PATH starts with a per-repo `harnessd` shim that runs
+  the running daemon's own node and CLI `bin.js`, so `harnessd ctl` is this daemon even
+  when the install started it through a wrapper. If that shim cannot be resolved or
+  written, `POST /api/coordinator/messages` answers 503 `ctl_unavailable` with the shim
+  path and cause. It never falls back to the inherited PATH, so it cannot call another
+  installation, and it writes no history line and starts no harness run.
 - **Compaction.** After a turn whose last usage event is at or over 150,000 context tokens
   (input plus cache read plus cache write), the chat runs a summary turn, writes a
   `compaction` item and drops the session id. The next message starts cold with the base
