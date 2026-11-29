@@ -3985,7 +3985,7 @@ test("pending CI or no checks yet waits for a later tick", async () => {
   assert.equal(parent.state, "Done");
 });
 
-test("failed CI sends the part back with the failing checks; a babysit fix never escalates (D-069)", async () => {
+test("failed CI sends the part back with the failing checks; a babysit fix counts no gate failure (D-069)", async () => {
   const t = setup();
   const { parent, backend, qa } = await approved(t, true);
   const failed = {
@@ -4009,7 +4009,7 @@ test("failed CI sends the part back with the failing checks; a babysit fix never
   assert.deepEqual(t.memory.state.merges, []);
   assert.match(
     t.linear.comments.find((c) => c.key === backend.key)?.body ?? "",
-    /cannot merge \(babysit fix 1 of 3 at this head, D-069\).*\n\n- CI: `CI \/ test` failure \(https:\/\/github\.test\/run\/1\)/s,
+    /cannot merge \(babysit fix 1 of 3, D-069\).*\n\n- CI: `CI \/ test` failure \(https:\/\/github\.test\/run\/1\)/s,
   );
 
   // The part's agent gets the failing check and pushes to its open PR.

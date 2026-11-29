@@ -386,6 +386,7 @@ test("babysit: a known-flaky CI failure gets one rerun, not a builder run; a sec
   assert.deepEqual(state.triage?.ciReruns?.["https://github.test/pull/7"], {
     head: "sha7",
     checks: ["CI / test"],
+    runIds: ["42"],
   });
   assert.ok(
     first.logs.includes("MET-2: PR #7 flaky CI (CI / test), one rerun"),
@@ -414,7 +415,7 @@ test("babysit: an unknown CI failure still goes to the builder (D-014)", async (
   assert.deepEqual(t.calls, []);
 });
 
-test("babysit: at most 3 fixes per PR head, then one notice and the PR waits for a new head", async () => {
+test("babysit: at most 3 fixes per part across heads, then Needs input with one notice", async () => {
   const state = emptyLoopState();
   const failed = { checks: [{ name: "t", state: "fail" as const, detail: "FAILURE" }] };
   for (let n = 1; n <= 3; n++) {
@@ -423,35 +424,44 @@ test("babysit: at most 3 fixes per PR head, then one notice and the PR waits for
     assert.deepEqual(t.pings, []);
     state.merges = [];
   }
-  assert.deepEqual(state.triage?.babysitFixes?.["https://github.test/pull/7"], {
-    head: "sha7",
-    count: 3,
-  });
+  assert.equal(state.triage?.babysitFixes?.part, 3);
 
+  // A new head does not reset the count: it is per part.
   const fourth = babysit(failed, state);
   assert.deepEqual((await advanceMerges(state, fourth.d)).sentBack, [], "no fourth fix");
-  assert.equal(state.merges.length, 1, "the PR waits for its next head");
-  assert.equal(fourth.moves.length, 0, "nothing moves to Needs input");
+  assert.deepEqual(fourth.moves, [
+    ["qa", "Needs input"],
+    ["parent", "Needs input"],
+  ]);
+  assert.deepEqual(state.merges, [], "the approval is dropped");
   assert.equal(fourth.pings.length, 1);
-  assert.match(fourth.pings[0] ?? "", /stopped/);
-  assert.match(fourth.pings[0] ?? "", /3 babysit fixes at sha7/);
+  assert.match(fourth.pings[0] ?? "", /needs input \(babysit fixed MET-2 3 times\)/);
   assert.ok(
-    fourth.logs.includes("MET-2: PR #7 had 3 babysit fixes at sha7, waits for a new head"),
+    fourth.logs.includes("MET-1: babysit fixed MET-2 3 times, Needs input"),
     fourth.logs.join("\n"),
   );
+  assert.equal(state.triage?.babysitFixes?.part, undefined, "a human move starts it again");
+});
 
-  state.merges = [];
-  const fifth = babysit(failed, state);
-  await advanceMerges(state, fifth.d);
-  assert.deepEqual(fifth.pings, [], "one notice per head");
-
-  // A count from an older head does not hold the PR head.
-  state.merges = [];
-  const fresh = babysit(failed, state);
-  state.triage = {
-    ...state.triage,
-    babysitFixes: { "https://github.test/pull/7": { head: "sha6", count: 3 } },
+test("babysit: a refused rerun is recorded once and falls through to a fix", async () => {
+  const state = emptyLoopState();
+  state.triage = { flakyChecks: { "CI / test": "2026-11-28T10:00:00.000Z" } };
+  const t = babysit({ checks: [flakyFail] }, state);
+  t.d.github.rerunFailed = async (runId) => {
+    t.calls.push(`rerun ${runId}`);
+    throw new Error("HTTP 403: run is too old to rerun");
   };
-  assert.deepEqual((await advanceMerges(state, fresh.d)).sentBack, ["MET-2"]);
-  assert.equal(state.triage?.babysitFixes?.["https://github.test/pull/7"]?.count, 1);
+  assert.deepEqual((await advanceMerges(state, t.d)).sentBack, ["MET-2"]);
+  assert.deepEqual(t.calls, ["rerun 42"]);
+  assert.deepEqual(state.triage?.ciReruns?.["https://github.test/pull/7"], {
+    head: "sha7",
+    checks: ["CI / test"],
+    runIds: ["42"],
+  });
+  assert.match(state.qaFeedback.part?.failing[0] ?? "", /CI: `CI \/ test` failure/);
+
+  state.merges = [];
+  const again = babysit({ checks: [flakyFail] }, state);
+  await advanceMerges(state, again.d);
+  assert.deepEqual(again.calls, [], "never the same run twice");
 });

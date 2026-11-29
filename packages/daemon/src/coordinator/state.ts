@@ -342,17 +342,12 @@ export interface TriageRerun {
   count: number;
 }
 
-/** The one CI rerun harnessd made for a PR head (D-069). */
+/** The CI rerun harnessd tried for a PR (D-069), recorded even when GitHub refused it. */
 export interface CiRerun {
   head: string;
   checks: string[];
-}
-
-/** The babysit fixes one PR got at one head (D-069). `noticed` is set once the cap sent its notice. */
-export interface BabysitFixes {
-  head: string;
-  count: number;
-  noticed?: boolean;
+  /** Every Actions run id tried for this PR: each run gets one rerun at most. */
+  runIds?: string[];
 }
 
 /** What triage keeps across ticks (D-068). Every key is optional, for old files. */
@@ -363,8 +358,8 @@ export interface TriageState {
   ciReruns?: Record<string, CiRerun>;
   /** Review thread ids each PR already sent back, by PR url (D-069). */
   threads?: Record<string, string[]>;
-  /** Babysit fixes sent at one PR head, by PR url; at most 3 per head (D-069). */
-  babysitFixes?: Record<string, BabysitFixes>;
+  /** Babysit fixes sent to each part, by part id, across heads; at most 3 (D-069). */
+  babysitFixes?: Record<string, number>;
   flaky?: Record<string, FlakyRerun>;
   /** The cases of a part that already reran as setup, at one head (D-068). */
   setup?: Record<string, FlakyRerun>;
@@ -1248,7 +1243,14 @@ function triageState(value: unknown): TriageState | undefined {
     if (typeof r !== "object" || r === null || typeof r.head !== "string" || r.head === "")
       continue;
     if (!Array.isArray(r.checks) || !r.checks.every((c) => typeof c === "string")) continue;
-    ciReruns[url] = { head: r.head, checks: [...r.checks] };
+    const runIds = Array.isArray(r.runIds)
+      ? r.runIds.filter((id): id is string => typeof id === "string" && id !== "")
+      : [];
+    ciReruns[url] = {
+      head: r.head,
+      checks: [...r.checks],
+      ...(runIds.length > 0 ? { runIds } : {}),
+    };
   }
   if (Object.keys(ciReruns).length > 0) out.ciReruns = ciReruns;
   const threads: Record<string, string[]> = {};
@@ -1256,17 +1258,9 @@ function triageState(value: unknown): TriageState | undefined {
     if (Array.isArray(ids) && ids.every((id) => typeof id === "string")) threads[url] = [...ids];
   }
   if (Object.keys(threads).length > 0) out.threads = threads;
-  const babysitFixes: Record<string, BabysitFixes> = {};
-  for (const [url, entry] of Object.entries((raw.babysitFixes as Record<string, unknown>) ?? {})) {
-    const f = entry as Partial<BabysitFixes> | null;
-    if (typeof f !== "object" || f === null || typeof f.head !== "string" || f.head === "")
-      continue;
-    if (typeof f.count !== "number" || !Number.isInteger(f.count) || f.count < 1) continue;
-    babysitFixes[url] = {
-      head: f.head,
-      count: f.count,
-      ...(f.noticed === true ? { noticed: true } : {}),
-    };
+  const babysitFixes: Record<string, number> = {};
+  for (const [id, count] of Object.entries((raw.babysitFixes as Record<string, unknown>) ?? {})) {
+    if (typeof count === "number" && Number.isInteger(count) && count > 0) babysitFixes[id] = count;
   }
   if (Object.keys(babysitFixes).length > 0) out.babysitFixes = babysitFixes;
   const pause = raw.intakePause as Partial<IntakePause> | null | undefined;

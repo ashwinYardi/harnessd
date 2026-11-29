@@ -1111,22 +1111,21 @@ test("the babysit record loads, and malformed entries drop (D-069)", () => {
       triage: {
         flakyChecks: { "CI / test": "2026-11-29T10:00:00.000Z", bad: "x" },
         ciReruns: {
-          "https://github.test/pull/7": { head: "sha7", checks: ["CI / test"] },
+          "https://github.test/pull/7": { head: "sha7", checks: ["CI / test"], runIds: ["42", 1] },
           bad: { head: "", checks: [] },
         },
         threads: { "https://github.test/pull/7": ["t1"], bad: [1] },
-        babysitFixes: {
-          "https://github.test/pull/7": { head: "sha7", count: 3, noticed: true },
-          bad: { head: "sha7", count: 0 },
-        },
+        babysitFixes: { p1: 3, bad: 0 },
       },
     }),
   );
   assert.deepEqual(state.triage, {
     flakyChecks: { "CI / test": "2026-11-29T10:00:00.000Z" },
-    ciReruns: { "https://github.test/pull/7": { head: "sha7", checks: ["CI / test"] } },
+    ciReruns: {
+      "https://github.test/pull/7": { head: "sha7", checks: ["CI / test"], runIds: ["42"] },
+    },
     threads: { "https://github.test/pull/7": ["t1"] },
-    babysitFixes: { "https://github.test/pull/7": { head: "sha7", count: 3, noticed: true } },
+    babysitFixes: { p1: 3 },
   });
 });
 

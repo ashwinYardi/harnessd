@@ -35,7 +35,7 @@ export interface BabysitInput {
   canRerun: boolean;
 }
 
-/** Babysit fixes one PR head may get; then one notice, and the PR waits for a new head. */
+/** Babysit fixes one part may get, across heads; then the parent goes to Needs input. */
 export const BABYSIT_MAX_FIXES = 3;
 
 export const CONFLICT_LINE =
@@ -59,7 +59,8 @@ export function describeCheck(c: PullRequestCheck): string {
  * 1. a conflict goes to the builder; a branch only behind its base is updated when GitHub can;
  * 2. an open review thread not sent back before goes to the builder;
  * 3. a CI failure goes through triage: when every failing check is known-flaky, has an Actions
- *    run and was not rerun at this head yet, it gets one rerun; any other failure is code.
+ *    run that was never rerun, and was not rerun at this head yet, it gets one rerun; any other
+ *    failure is code.
  */
 export function babysitStep(input: BabysitInput): BabysitAction {
   const { status } = input;
@@ -85,12 +86,17 @@ export function babysitStep(input: BabysitInput): BabysitAction {
   const failing = status.checks.filter((c) => c.state === "fail");
   if (failing.length === 0) return { kind: "ready" };
   const rerunHere = input.rerun?.head === status.headRefOid ? input.rerun.checks : [];
-  const rerunnable = failing.every(
-    (c) =>
+  // One rerun per Actions run: a run tried before, even refused, is never rerun again.
+  const triedRuns = input.rerun?.runIds ?? [];
+  const rerunnable = failing.every((c) => {
+    const runId = runIdOf(c.url);
+    return (
       input.flakyChecks[c.name] !== undefined &&
-      runIdOf(c.url) !== undefined &&
-      !rerunHere.includes(c.name),
-  );
+      runId !== undefined &&
+      !triedRuns.includes(runId) &&
+      !rerunHere.includes(c.name)
+    );
+  });
   if (input.canRerun && rerunnable) {
     const runIds = [...new Set(failing.map((c) => runIdOf(c.url) as string))];
     return { kind: "rerun", runIds, checks: failing.map((c) => c.name) };

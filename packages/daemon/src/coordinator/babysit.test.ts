@@ -97,6 +97,15 @@ test("babysit: a known-flaky failing check gets one CI rerun, not a builder run"
     assert.deepEqual(again.failing, [`CI: \`CI / test\` failure (${failing.url})`]);
   }
 
+  // One rerun per Actions run: the same run is never rerun again, even at a new head.
+  const sameRun = babysitStep({
+    ...base,
+    flakyChecks,
+    rerun: { head: "sha6", checks: ["CI / test"], runIds: ["42"] },
+    status: status({ checks: [failing] }),
+  });
+  assert.equal(sameRun.kind, "fix");
+
   // A rerun on an older head does not count for a new one.
   const newHead = babysitStep({
     ...base,
