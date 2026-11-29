@@ -14,11 +14,12 @@
 | 400 | `invalid_query` (a query value the route rejects), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
 | 403 | `forbidden_host` |
 | 404 | `not_found` |
-| 409 | `busy`, `setup_incomplete` |
+| 409 | `busy`, `idempotency_conflict`, `setup_incomplete` |
 | 405 | `method_not_allowed`, with an `Allow` header |
 | 413 | `payload_too_large` |
 | 415 | `unsupported_media_type` |
 | 500 | `internal_error` |
+| 502 | `linear_error` (a Linear failure other than `not_found`; the message comes from Linear) |
 
 ## Routes
 | Method | Path | Body | Response |
@@ -77,6 +78,34 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
   data: {}
   ```
 - **The UI's files** are read once at start from `packages/ui/dist/app`, the Vite build. Each file is its own exact route, so no other path is served. The HTML carries a strict `content-security-policy` (only its own scripts, styles and connections; no framing). One inline style is allowed by its hash: the fixed scrollbar rule that Base UI renders (D-025). Hashed assets are cached for a year. If the UI is not built, `harnessd run` says so and serves the API alone.
+
+## Issue routes (MET-257)
+The board's write path (code: `packages/daemon/src/server/board-writer.ts`, D-073). Every route is loopback only; a POST needs `content-type: application/json`, and the 64 KiB body limit applies. While the daemon is in setup, all four routes answer 409 `setup_incomplete`; pause and resume keep working.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| POST | `/api/issues` | `{ "title", "description"?, "milestone"?, "priority"?, "state"?, "idempotencyKey" }` | `BoardIssue` |
+| POST | `/api/issues/<key>/move` | `{ "state", "after"?, "idempotencyKey" }` | `BoardIssue` |
+| POST | `/api/issues/<key>/comment` | `{ "body", "idempotencyKey" }` | `BoardIssue` |
+| GET | `/api/issues/<key>` | | `IssueDetail` |
+
+- **The key.** `<key>` must match `^[A-Z][A-Z0-9]*-\d+$`, or the route answers 400 `invalid_body` with a `key` field. An issue outside the configured `linear.team_id` and `linear.project` answers 404 `not_found`, so ctl cannot write to another team or project.
+- **Create.** `title` is required and 1 to 255 characters. `description` is optional markdown. `milestone` is a project milestone name, matched case-insensitively; its project comes from `linear.project`. `priority` is an integer 0 to 4, where 0 is none and 1 is urgent. `state` is a workflow state name and defaults to `Backlog`, so a new issue does not enter the loop's Ready queue unless the caller asks. An unknown state or milestone name is 400 `invalid_body` with a `fields` entry.
+- **Move.** `state` is required. With no `after`, only the state changes. With `after: null`, the issue goes to the top of the target column: its `sortOrder` becomes the lowest one there minus 1. With `after: "<key>"`, its `sortOrder` becomes the midpoint between that issue and the next one in the column, or that issue plus 1 when it is last. The state and `sortOrder` go in one update. An `after` issue outside the target state, an `after` issue that is the moved issue itself, or a key the board has not read yet is 400 `invalid_body` with an `after` field. Linear's manual order is `sortOrder`, ascending, top first (D-006, D-050).
+- **Busy.** A move answers 409 `busy` when the issue key is in `loop.running()`, the set the board's `agent` mark comes from. The check runs inside the serialized write, right before the Linear call. Create and comment never answer busy.
+- **Comment.** `body` is non-empty markdown. The route posts it on the issue and returns the issue's `BoardIssue`; it posts no extra Linear comment and sends no Slack notice.
+- **Idempotency.** All three writes require `idempotencyKey`, 8 to 128 characters. The writer keeps the body hash and the answer in memory for 24 hours, at most 1,000 entries. A repeat with the same key and the same body returns the saved answer and makes no Linear call. A repeat with a different body answers 409 `idempotency_conflict`. A failed write is not saved, so a retry with the same key tries again. The map does not survive a daemon restart, and `loop.json` gains no key for it.
+- **Errors.** A Linear `not_found` answers 404 `not_found`. Any other Linear failure (network, GraphQL, auth, rate limit) answers 502 `linear_error` with the Linear message. No secret value appears in a message. A write is never retried silently.
+- **The board event.** Each successful write publishes one ephemeral `board` event on `/api/events` with the full `BoardSnapshot`, after upserting the changed issue into the board cache. The next 15 s poll reads Linear as before; when the poll returns an older copy (by Linear's `updatedAt`) than the written issue, the source keeps the written copy for that round. A write whose card is absent from a poll that started before it was recorded stays; a poll that starts after the write and omits the card removes it. Unmatched pending copies expire after two board polls. A comment never moves the cached card backwards: its state and `sortOrder` stay when the cached copy is as new as the comment's Linear read. The write logs one line, such as `board: moved MET-12 to Ready after MET-9`.
+
+`IssueDetail` is `{ "issue": BoardIssue, "description": string, "doneWhen": [{ "text", "checked" }], "parts": BoardIssue[], "pr"?: string }`. `doneWhen` comes from the existing `parseDoneWhen`. `parts` are the issue's Linear children. `pr` is the PR url in the loop's `shipped` record for the issue, or the part PRs (joined with `, `) when it is a parent.
+
+```sh
+curl -s -X POST -H 'content-type: application/json' \
+  -d '{"title":"New issue","state":"Backlog","idempotencyKey":"6f1c2d3e-4a5b"}' \
+  http://127.0.0.1:4747/api/issues
+# {"id":"…","key":"MET-308","title":"New issue","state":"Backlog",…}
+```
 
 ## Metrics route (MET-288)
 The types are `MetricsView`, `TicketMetricsRow`, `MetricsTotals` and `MetricTotal` in `packages/shared/src/ui.ts`. The rows come from `<repo>/.harnessd/state/metrics.json` (docs/LOOP.md "Metrics"), so the route answers in setup too.

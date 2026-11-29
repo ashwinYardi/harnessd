@@ -336,6 +336,8 @@ export interface CoordinatorLoop {
   resume(): void;
   /** The runs in flight in this process and the PRs that wait for a human. */
   snapshot(): LoopSnapshot;
+  /** The PR url of each shipped part, keyed by issue id (MET-307). */
+  shippedPrs(): Record<string, string>;
 }
 
 function message(error: unknown): string {
@@ -3634,6 +3636,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     },
     running() {
       return [...live.values()].map((l) => l.key);
+    },
+    shippedPrs() {
+      const prs: Record<string, string> = {};
+      for (const [id, record] of Object.entries(state?.shipped ?? {})) prs[id] = record.prUrl;
+      return prs;
     },
     pause() {
       pausedNow = true;

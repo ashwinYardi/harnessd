@@ -338,6 +338,100 @@ test("createSubIssue refuses a label the parent does not carry", async () => {
   assert.equal(sent.length, 1);
 });
 
+test("findState and findMilestone match names case-insensitively", async () => {
+  const { linear, sent } = client([
+    { fixture: "team-states" },
+    {
+      body: {
+        data: { project: { projectMilestones: { nodes: [{ id: "m1", name: "v0.1 MVP" }] } } },
+      },
+    },
+  ]);
+  assert.equal(await linear.findState(TEAM_ID, "ready"), "0c7e1b2a-3d4f-4e5a-9b6c-000000000002");
+  assert.equal(await linear.findState(TEAM_ID, "Nope"), undefined);
+  assert.deepEqual(await linear.findMilestone("proj-1", "V0.1 mvp"), {
+    id: "m1",
+    name: "v0.1 MVP",
+  });
+  assert.match(sent[1]?.query ?? "", /query ProjectMilestones\(\$projectId: String!\)/);
+});
+
+test("createIssue creates in the team state with the milestone and priority", async () => {
+  const raw = rawChild(50, {
+    project: { id: "proj-1", name: "harnessd" },
+    sortOrder: 3,
+    updatedAt: "2026-11-30T10:00:00.000Z",
+  });
+  const { linear, sent } = client([
+    { fixture: "team-states" },
+    { body: { data: { issueCreate: { success: true, issue: raw } } } },
+  ]);
+  const board = await linear.createIssue({
+    teamId: TEAM_ID,
+    projectId: "proj-1",
+    title: "New",
+    description: "body",
+    milestoneId: "m1",
+    priority: 2,
+    state: "Ready",
+  });
+  assert.deepEqual(sent[1]?.variables, {
+    input: {
+      teamId: TEAM_ID,
+      title: "New",
+      stateId: "0c7e1b2a-3d4f-4e5a-9b6c-000000000002",
+      description: "body",
+      projectId: "proj-1",
+      projectMilestoneId: "m1",
+      priority: 2,
+    },
+  });
+  assert.equal(board.key, "MET-50");
+  assert.equal(board.sortOrder, 3);
+  assert.equal(board.updatedAt, "2026-11-30T10:00:00.000Z");
+});
+
+test("updateIssue sends the state id and sortOrder in one mutation and returns the board card", async () => {
+  const raw = rawChild(12, {
+    state: { name: "Ready" },
+    sortOrder: 7,
+    updatedAt: "2026-11-30T10:00:00.000Z",
+  });
+  const { linear, sent } = client([
+    { body: { data: { issueUpdate: { success: true, issue: raw } } } },
+  ]);
+  const board = await linear.updateIssue(MET12_ID, {
+    stateId: "0c7e1b2a-3d4f-4e5a-9b6c-000000000002",
+    sortOrder: 7,
+  });
+  assert.match(
+    sent[0]?.query ?? "",
+    /mutation IssueUpdate\(\$id: String!, \$input: IssueUpdateInput!\)/,
+  );
+  assert.deepEqual(sent[0]?.variables, {
+    id: MET12_ID,
+    input: { stateId: "0c7e1b2a-3d4f-4e5a-9b6c-000000000002", sortOrder: 7 },
+  });
+  assert.equal(board.key, "MET-12");
+  assert.equal(board.sortOrder, 7);
+});
+
+test("readIssue returns the description, card, team and project", async () => {
+  const raw = rawChild(12, {
+    project: { id: "proj-1", name: "harnessd" },
+    sortOrder: 4,
+    updatedAt: "2026-11-30T10:00:00.000Z",
+  });
+  const { linear } = client([{ body: { data: { issue: raw } } }]);
+  const record = await linear.readIssue("MET-12");
+  assert.equal(record.issue.description, raw.description);
+  assert.deepEqual(record.issue.doneWhen, []);
+  assert.equal(record.board.key, "MET-12");
+  assert.equal(record.board.sortOrder, 4);
+  assert.deepEqual(record.team, { id: TEAM_ID, key: "MET" });
+  assert.deepEqual(record.project, { id: "proj-1", name: "harnessd" });
+});
+
 test("createBlocksRelation posts a blocks relation from blocker to blocked", async () => {
   const { linear, sent } = client([{ body: { data: { issueRelationCreate: { success: true } } } }]);
   await linear.createBlocksRelation("child-41", "child-43");

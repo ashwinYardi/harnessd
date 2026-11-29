@@ -142,6 +142,99 @@ test("the board source caches Linear, keeps the last good read, and serves it wi
   assert.deepEqual(board.cached?.(), stale, "the cached board reports the error too");
 });
 
+test("a write upserts into the cache and survives a poll that is still older (MET-307)", async () => {
+  let now = 0;
+  const reads: BoardIssue[][] = [
+    [issue("MET-41", "In Progress")],
+    [issue("MET-41", "In Progress", { title: "Old title" })],
+    [issue("MET-41", "Ready", { title: "New title", updatedAt: "2026-11-20T10:02:00.000Z" })],
+  ];
+  const board = createBoardSource({
+    read: async () => reads.shift() ?? [],
+    loop: () => idle,
+    ttlMs: 15_000,
+    now: () => new Date(Date.UTC(2026, 10, 20, 10) + now),
+  });
+  await board.read();
+
+  const written = issue("MET-41", "Ready", {
+    title: "New title",
+    updatedAt: "2026-11-20T10:01:00.000Z",
+    sortOrder: 1,
+  });
+  board.upsert(written);
+  assert.deepEqual(board.cached?.()?.issues, [written], "the write shows at once");
+
+  now = 16_000;
+  const stale = await board.read();
+  assert.deepEqual(stale.issues, [written], "the older poll does not undo the write");
+
+  now = 32_000;
+  const fresh = await board.read();
+  assert.equal(fresh.issues[0]?.title, "New title", "Linear caught up");
+  assert.equal(fresh.issues[0]?.state, "Ready");
+});
+
+test("an upsert before the first read serves that issue as the cached board (MET-307)", () => {
+  const board = createBoardSource({ read: async () => [], loop: () => idle });
+  assert.equal(board.cached?.(), undefined);
+  const written = issue("MET-42", "Backlog");
+  board.upsert(written);
+  assert.deepEqual(board.cached?.(), { fetchedAt: null, issues: [written] });
+});
+
+test("a create in the same millisecond as a poll start keeps the new card (MET-307 R2)", async () => {
+  let now = 0;
+  let release: (issues: BoardIssue[]) => void = () => {};
+  const firstRead = new Promise<BoardIssue[]>((resolve) => {
+    release = resolve;
+  });
+  let next: () => Promise<BoardIssue[]> = () => firstRead;
+  const board = createBoardSource({
+    read: () => next(),
+    loop: () => idle,
+    ttlMs: 15_000,
+    now: () => new Date(Date.UTC(2026, 10, 20, 10) + now),
+  });
+  const first = board.read();
+  // The write and the poll's start share the same millisecond.
+  const created = issue("MET-42", "Backlog", { updatedAt: "2026-11-20T10:00:01.000Z" });
+  board.upsert(created);
+  release([issue("MET-41", "Ready")]);
+
+  const snapshot = await first;
+  assert.deepEqual(
+    snapshot.issues.map((item) => item.key),
+    ["MET-41", "MET-42"],
+    "the poll that started before the create keeps it",
+  );
+
+  now = 20_000;
+  next = async () => [];
+  const removed = await board.read();
+  assert.deepEqual(removed.issues, [], "a poll that started after the create removes it");
+});
+
+test("a pending write expires after a bounded age (MET-307 R2)", async () => {
+  let now = 0;
+  const old = issue("MET-42", "Backlog", { updatedAt: "2026-11-20T09:00:00.000Z" });
+  const board = createBoardSource({
+    read: async () => [old],
+    loop: () => idle,
+    ttlMs: 1_000,
+    pendingTtlMs: 5_000,
+    now: () => new Date(Date.UTC(2026, 10, 20, 10) + now),
+  });
+  await board.read();
+  now = 1_000;
+  board.upsert(issue("MET-42", "Ready", { updatedAt: "2026-11-20T10:00:00.000Z" }));
+  assert.equal(board.cached?.()?.issues[0]?.state, "Ready");
+
+  now = 7_000;
+  const snapshot = await board.read();
+  assert.equal(snapshot.issues[0]?.state, "Backlog", "the expired write no longer wins");
+});
+
 async function api(
   options: {
     loop?: () => LoopSnapshot;
@@ -154,6 +247,7 @@ async function api(
   const loop = options.loop ?? (() => running);
   const boardSource = {
     read: options.board ?? (async (): Promise<BoardSnapshot> => ({ fetchedAt: null, issues: [] })),
+    upsert: (): void => {},
   };
   const ui = createUiApi({
     bus,

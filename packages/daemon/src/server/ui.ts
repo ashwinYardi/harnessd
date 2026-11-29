@@ -72,8 +72,13 @@ export function agentsView(config: MergedConfig, loop: LoopSnapshot): AgentsSnap
 export interface BoardReader {
   read(): Promise<BoardSnapshot>;
   /**
+   * Replaces or adds one issue from a write, without a Linear list read (MET-307). The next
+   * poll keeps this copy while Linear still returns an older `updatedAt`.
+   */
+  upsert(issue: BoardIssue): void;
+  /**
    * The last cached board with the loop's marks applied right now, without a Linear read.
-   * Undefined before the first read. The loop's own marks republish through this.
+   * Undefined before the first read or write. The loop's own marks republish through this.
    */
   cached?(): BoardSnapshot | undefined;
 }
@@ -83,6 +88,8 @@ export interface BoardSourceOptions {
   read: () => Promise<BoardIssue[]>;
   loop: () => LoopSnapshot;
   ttlMs?: number;
+  /** How long a write stays pending when a poll never reaches it. Default two TTLs. */
+  pendingTtlMs?: number;
   now?: () => Date;
 }
 
@@ -92,17 +99,55 @@ export interface BoardSourceOptions {
  */
 export function createBoardSource(options: BoardSourceOptions): BoardReader {
   const ttl = options.ttlMs ?? BOARD_TTL_MS;
+  const pendingTtlMs = options.pendingTtlMs ?? ttl * 2;
   const now = options.now ?? (() => new Date());
   let issues: BoardIssue[] = [];
   let fetchedAt: string | null = null;
   let readAt = Number.NEGATIVE_INFINITY;
   let error: string | undefined;
   let reading: Promise<void> | undefined;
+  /** Copies a write returned, with its write time and place in the operation order. */
+  const pending = new Map<string, { issue: BoardIssue; recordedAt: number; sequence: number }>();
+  /** Orders polls and writes even when both happen in the same millisecond. */
+  let sequence = 0;
+
+  function prunePending(at: number): void {
+    for (const [id, entry] of pending) {
+      if (at - entry.recordedAt > pendingTtlMs) pending.delete(id);
+    }
+  }
+
+  /**
+   * A read plus the pending writes it cannot have seen. A poll that started before a write
+   * keeps that card even when it omitted it; a poll that started after and omits it is a
+   * real removal. A pending copy newer than the polled one overlays it (MET-307 R2, R3).
+   */
+  function merge(read: BoardIssue[], at: number, pollSequence: number): BoardIssue[] {
+    prunePending(at);
+    const seen = new Set<string>();
+    const out = read.map((item) => {
+      seen.add(item.id);
+      const entry = pending.get(item.id);
+      if (entry === undefined) return item;
+      const polledIsNewer = Date.parse(item.updatedAt) >= Date.parse(entry.issue.updatedAt);
+      const chosen = polledIsNewer ? item : entry.issue;
+      // A poll that started after the write is the truth now, whichever copy it carried.
+      if (entry.sequence <= pollSequence || polledIsNewer) pending.delete(item.id);
+      return chosen;
+    });
+    for (const [id, entry] of pending) {
+      if (seen.has(id)) continue;
+      if (entry.sequence > pollSequence) out.push(entry.issue);
+      else pending.delete(id);
+    }
+    return out;
+  }
 
   async function refresh(): Promise<void> {
+    const pollSequence = ++sequence;
     const at = now();
     try {
-      issues = await options.read();
+      issues = merge(await options.read(), at.getTime(), pollSequence);
       fetchedAt = at.toISOString();
       error = undefined;
     } catch (e) {
@@ -127,8 +172,15 @@ export function createBoardSource(options: BoardSourceOptions): BoardReader {
       }
       return snapshot();
     },
+    upsert(issue: BoardIssue) {
+      // The sequence decides which side of a poll this write is on; the time bounds retention.
+      pending.set(issue.id, { issue, recordedAt: now().getTime(), sequence: ++sequence });
+      const at = issues.findIndex((item) => item.id === issue.id);
+      if (at === -1) issues.push(issue);
+      else issues[at] = issue;
+    },
     cached() {
-      return readAt === Number.NEGATIVE_INFINITY ? undefined : snapshot();
+      return readAt === Number.NEGATIVE_INFINITY && pending.size === 0 ? undefined : snapshot();
     },
   };
 }

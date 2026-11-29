@@ -36,6 +36,7 @@ import { secretRoutes } from "./secrets/routes.ts";
 import { createSecretStore, SecretError, type SecretStore } from "./secrets/store.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
 import type { SelfUpdater } from "./selfupdate/index.ts";
+import { createBoardWriter, issueRoutes } from "./server/board-writer.ts";
 import { createEventBus } from "./server/events.ts";
 import { createLogBuffer, type LogBuffer } from "./server/logs.ts";
 import { HttpError, type Route } from "./server/router.ts";
@@ -554,6 +555,17 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
   });
 
+  // Every issue write goes through one serialized writer (MET-307, D-073).
+  const boardWriter = createBoardWriter({
+    linear: runningLinear,
+    team: runningTeam,
+    board: boardSource,
+    loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
+    shipped: () => runningLoop()?.shippedPrs() ?? {},
+    bus,
+    log,
+  });
+
   // Setup jobs publish on the same bus. Its first-connect job frames go before live events,
   // so the UI subscribes through the setup bus and gets the current cards at once.
   const setup = setupRoutes({
@@ -653,6 +665,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     get routes() {
       return [
         ...ui.routes,
+        ...issueRoutes(boardWriter),
         ...status,
         ...loopRoutes,
         ...setupRoutesWithTeamRefresh,
