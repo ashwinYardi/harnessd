@@ -2,7 +2,7 @@
 // JSON-RPC 2.0 with initialize, notifications/initialized, ping, tools/list and tools/call.
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { VERSION } from "@harnessd/shared";
+import { isRecord, VERSION } from "@harnessd/shared";
 import {
   type FrontmatterValue,
   readNote,
@@ -163,10 +163,6 @@ async function callTool(vaults: Vaults, name: string, args: Args): Promise<unkno
   }
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /**
  * Handles one decoded JSON-RPC message. Returns the response, or undefined for
  * notifications. Tool failures (bad path, missing note) come back as
@@ -176,9 +172,9 @@ export async function handleMessage(
   vaults: Vaults,
   message: unknown,
 ): Promise<JsonRpcResponse | undefined> {
-  if (!isObject(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
+  if (!isRecord(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
     const id =
-      isObject(message) && (typeof message.id === "string" || typeof message.id === "number")
+      isRecord(message) && (typeof message.id === "string" || typeof message.id === "number")
         ? message.id
         : null;
     return {
@@ -189,7 +185,7 @@ export async function handleMessage(
   }
   if (!("id" in message)) return undefined; // notification: initialized, cancelled, ...
   const id = message.id as Id;
-  const params = isObject(message.params) ? message.params : {};
+  const params = isRecord(message.params) ? message.params : {};
   const ok = (result: unknown): JsonRpcResponse => ({ jsonrpc: "2.0", id, result });
   const fail = (code: number, msg: string): JsonRpcResponse => ({
     jsonrpc: "2.0",
@@ -219,7 +215,7 @@ export async function handleMessage(
     case "tools/call": {
       const name = params.name;
       if (typeof name !== "string") return fail(INVALID_PARAMS, "tools/call needs a tool name");
-      const args = isObject(params.arguments) ? params.arguments : {};
+      const args = isRecord(params.arguments) ? params.arguments : {};
       try {
         const result = await callTool(vaults, name, args);
         return ok({ content: [{ type: "text", text: JSON.stringify(result, null, 2) }] });
@@ -257,7 +253,7 @@ export async function serveMemory(options: ServeOptions): Promise<void> {
       try {
         response = await handleMessage(options.vaults, message);
       } catch (e) {
-        const id = isObject(message) && "id" in message ? (message.id as Id) : null;
+        const id = isRecord(message) && "id" in message ? (message.id as Id) : null;
         const error = { code: INTERNAL_ERROR, message: (e as Error).message };
         response = { jsonrpc: "2.0", id, error };
       }
