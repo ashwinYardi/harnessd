@@ -96,6 +96,8 @@ test("turn caps are per size for builders, QA and the reviewer, and fixed for th
   assert.equal(maxTurns("coordinator", undefined, limits), 50);
   // The config key is read per size.
   const lower = { ...limits, max_turns: { S: 20, M: 30 } };
+  assert.equal(maxTurns("backend", "S", lower), 20);
+  assert.equal(maxTurns("backend", "M", lower), 30);
   // A missing or unknown size counts as M.
   assert.equal(maxTurns("backend", undefined, lower), 30);
   assert.equal(maxTurns("backend", "L", lower), 30);
@@ -103,8 +105,6 @@ test("turn caps are per size for builders, QA and the reviewer, and fixed for th
   const onlyS = { ...limits, max_turns: { S: 20 } };
   assert.equal(maxTurns("backend", "S", onlyS), 20);
   assert.equal(maxTurns("backend", "M", onlyS), undefined);
-  assert.equal(maxTurns("backend", "S", lower), 20);
-  assert.equal(maxTurns("backend", "M", lower), 30);
 });
 
 test("agentForRole prefers the agent named after the role", () => {

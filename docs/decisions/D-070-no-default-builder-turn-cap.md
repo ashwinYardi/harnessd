@@ -2,7 +2,7 @@
 
 Status: accepted 2026-11-29 by the owner. Amends D-045.
 
-D-045 gave builder part runs `limits.max_turns` defaults of S 80 and M 160. On 2026-11-29 two builders hit the cap while still working. The retry lost their context. The token budget (D-043), the wall-clock budget and the stall check already stop a runaway run. D-045 itself sized the cap to sit under the token budget, so the cap added no protection the budget does not give.
+D-045 gave builder part runs `limits.max_turns` defaults of S 80 and M 160. On 2026-11-29 two builders hit the cap while still working. The retry lost their context. The wall-clock budget and the stall check stop a runaway run while it runs. The token budget (D-043) gates the next start only. D-045 sized the cap to sit under the token budget, so a capped run could not outspend it.
 
 ## Decision
 
@@ -15,5 +15,12 @@ D-045 gave builder part runs `limits.max_turns` defaults of S 80 and M 160. On 2
 
 - QA 40 (S) and 80 (M) (D-047), reviewer 15 (S) and 30 (M), and coordinator grill and plan 50.
 - The weighted token budget, the wall-clock budget and the stall check.
+
+## Mid-run stops for an uncapped builder
+
+- The wall-clock budget (S 30 minutes, M 120 minutes) is the only mid-run limit on length of work.
+- The token budget gates the next start. `overTokenBudget` runs before a start, not during a run.
+- The stall check stops a silent run.
+- Open follow-up: a mid-run token stop. Until it exists, one uncapped builder can spend past the token budget before its time budget ends.
 - The tool-output caps and OpenCode compaction from D-045.
 - The turn-cap handling in D-045 for a run that does have a cap.

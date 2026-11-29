@@ -117,7 +117,7 @@ A run at its cap ends `error` with `turn cap (<n> turns)` and no failure reason.
 **Sizing, if you set a cap.** The numbers come from MET-131 and D-043.
 - A MET-128 build averaged about **22.6k weighted tokens per turn** (1,470,055 weighted tokens over about 65 turns). 80 turns is about **1.8M** weighted tokens, under the S budget of 3M. 160 turns is about **3.6M**, under the M budget of 6M.
 - A 65-turn MET-128 build fits S with room to spare. The 190-turn builds measured on 2026-11-22 are the runaway case that the cap stops.
-- With no builder cap, the wall-clock budget, the token budget and the stall check stop a runaway builder. They still apply when a cap is set. The first limit that a run hits stops it. A time-budget stop stays `timeout`; a turn-cap stop is `error`.
+- With no builder cap, the wall-clock budget (S 30 minutes, M 120 minutes) is the only mid-run stop on a running builder. The stall check stops a silent run. The token budget gates the next start, not the running one; a mid-run token stop is an open follow-up (D-070). These still apply when a cap is set. The first limit that a run hits stops it. A time-budget stop stays `timeout`; a turn-cap stop is `error`.
 
 **The tool-output cap per harness.** Each cap keeps one tool result near 5k tokens (20,000 bytes is about 5k tokens). One 50 KiB result is about 12.8k tokens, and every later turn sends it again. These values were checked on the versions named here:
 - **Claude Code 2.1.329:** `BASH_MAX_OUTPUT_LENGTH=20000` in the child's environment, about 5k tokens of one Bash result. The default is 30,000 characters.
