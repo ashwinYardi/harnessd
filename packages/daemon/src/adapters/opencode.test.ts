@@ -26,7 +26,16 @@ import {
 
 const FIXTURES = join(import.meta.dirname, "../../test/fixtures/opencode");
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "harnessd-opencode-")));
-after(() => rmSync(scratch, { recursive: true, force: true }));
+
+// A harnessd-managed OpenCode session — the agent that runs these tests — carries its own
+// inline config in the environment, and a child inherits it (process.env is merged first).
+// The "no inline config" assertions must see the adapter's choice, not the session's.
+const sessionConfig = process.env.OPENCODE_CONFIG_CONTENT;
+delete process.env.OPENCODE_CONFIG_CONTENT;
+after(() => {
+  rmSync(scratch, { recursive: true, force: true });
+  if (sessionConfig !== undefined) process.env.OPENCODE_CONFIG_CONTENT = sessionConfig;
+});
 
 // The fake opencode: records its argv, cwd and env, prints one fixture, writes stderr, exits.
 const FAKE = join(scratch, "opencode");
