@@ -177,7 +177,7 @@ export interface AppDeps {
 
 /** What `createApp` builds for one daemon. */
 export interface DaemonApp {
-  /** Every route the daemon serves, except the pause routes and /health. */
+  /** Every route, except the pause routes and /health. The pages join at `begin`. */
   routes: Route[];
   /** The running loop, or undefined in setup. */
   loop: () => CoordinatorLoop | undefined;
@@ -197,7 +197,7 @@ export interface DaemonApp {
   started: Promise<void>;
   /** The Start route: checks, then builds the loop or answers 409 (D-026). */
   start: () => Promise<LoopView>;
-  /** Saves the start checks and builds the loop when nothing blocks it. */
+  /** Reads the built UI, saves the start checks and builds the loop when nothing blocks it. */
   begin: (startChecks: readonly Check[], selfUpdater?: SelfUpdater) => Promise<void>;
   /** What the readiness read found at createApp time. */
   readiness: LoopReadiness;
@@ -211,7 +211,7 @@ export interface DaemonApp {
   log: (line: string) => void;
   /** The GitHub client: the injected one, or the `gh` CLI in the workspace. */
   github: GitHub;
-  /** True when staticRoutes found a built page. */
+  /** True when `begin` read at least one built page. */
   hasUi: boolean;
   /** Stops the UI polling. Open streams end when the daemon closes. */
   close: () => void;
@@ -264,6 +264,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
   let active: Built | undefined;
+  /** The built page routes. createApp reads no UI file before the `--once` refusals. */
+  let page: Route[] | undefined;
   let resolveStarted: () => void = () => undefined;
   const started = new Promise<void>((resolve) => {
     resolveStarted = resolve;
@@ -338,6 +340,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   // The CLI saves its checks here, then starts the server. It does not check here again.
   const begin = async (startChecks: readonly Check[], updater?: SelfUpdater): Promise<void> => {
+    // Read the built UI only after the `--once` refusals, so a UI error cannot hide one.
+    page ??= await staticRoutes(deps.uiDir);
     latestChecks = startChecks;
     if (updater) selfUpdater = updater;
     const initial = await buildLoop(readiness);
@@ -434,7 +438,6 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     { method: "POST", path: "/api/start", handler: start },
   ];
 
-  const page = await staticRoutes(deps.uiDir);
   // GET /api/status polls often, so it reuses the worktree-write result for ten minutes.
   const status = statusRoutes(() =>
     deps.checks({ ...options, servingPort: true, freshWorktreeWrite: false }),
@@ -453,7 +456,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   });
 
   return {
-    routes: [...ui.routes, ...status, ...loopRoutes, ...setup.routes, ...secretApi, ...page],
+    get routes() {
+      return [
+        ...ui.routes,
+        ...status,
+        ...loopRoutes,
+        ...setup.routes,
+        ...secretApi,
+        ...(page ?? []),
+      ];
+    },
     loop: runningLoop,
     linear: runningLinear,
     adapters: runningAdapters,
@@ -470,7 +482,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     logs,
     log,
     github,
-    hasUi: page.length > 0,
+    get hasUi() {
+      return (page?.length ?? 0) > 0;
+    },
     close: () => ui.close(),
   };
 }

@@ -333,12 +333,12 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
   for (const check of startChecks.filter((c) => c.state === "warn")) {
     io.err(`harnessd run: warn ${check.id}: ${check.detail}`);
   }
-  // The loop starts here when nothing blocks it; Start can still build it later (D-026).
-  await app.begin(startChecks, selfUpdater);
-
   // The local API (docs/API.md), so `harnessd pause` and the UI reach this loop at once.
   let daemon: Daemon;
   try {
+    // The loop starts here when nothing blocks it; Start can still build it later (D-026).
+    // The pages load here too, so a UI error is the API startup error it always was.
+    await app.begin(startChecks, selfUpdater);
     daemon = await startDaemon({ port, pause: app.pause, routes: app.routes });
   } catch (e) {
     const busy = (e as NodeJS.ErrnoException).code === "EADDRINUSE";

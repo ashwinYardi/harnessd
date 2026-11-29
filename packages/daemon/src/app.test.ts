@@ -74,6 +74,12 @@ async function makeApp(
 test("createApp holds every method and path of the routes runLoop served", async () => {
   const { app } = await makeApp();
   try {
+    assert.equal(
+      app.routes.some((route) => route.path === "/"),
+      false,
+      "createApp reads no page before the --once refusals",
+    );
+    await app.begin([]);
     assert.deepEqual(
       app.routes.map((route) => `${route.method} ${route.path}`),
       [
