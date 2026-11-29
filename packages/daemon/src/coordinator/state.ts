@@ -304,6 +304,45 @@ export interface HarnessSwitch {
   /** Why it moved, as the log says it: "timed out", "stalled", "hit its usage limit", … */
   reason: string;
   at: string;
+  /**
+   * Harness failures in a row for this issue, counting this one (D-068). While it is below the
+   * number of usable harnesses, a harness failure counts no run attempt. Optional for old files.
+   */
+  tries?: number;
+}
+
+/** A flaky QA rerun a part already had: the head and the items that failed (D-068). */
+export interface FlakyRerun {
+  head: string;
+  items: string[];
+}
+
+/** An issue that waits after an outside error, until `until` (D-068). */
+export interface TriageBackoff {
+  until: string;
+  /** The wait this time; the next one doubles it, up to the cap. */
+  ms: number;
+}
+
+/** Intake paused by a permanent outside error: no new parent is split until `until` (D-068). */
+export interface IntakePause {
+  reason: string;
+  at: string;
+  until: string;
+}
+
+/** Not-code QA reruns of a part at one head (D-068): the second one waits and sends a notice. */
+export interface TriageRerun {
+  head: string;
+  count: number;
+}
+
+/** What triage keeps across ticks (D-068). Every key is optional, for old files. */
+export interface TriageState {
+  flaky?: Record<string, FlakyRerun>;
+  reruns?: Record<string, TriageRerun>;
+  backoff?: Record<string, TriageBackoff>;
+  intakePause?: IntakePause;
 }
 
 /** One review of a QA round that a network error left to post (MET-213, D-058). */
@@ -313,6 +352,8 @@ export interface PendingQaReview {
   decision: "approve" | "request_changes" | "error";
   failing: string[];
   cases?: QaCase[];
+  /** The open code cases triage sends to the builder, when fewer than `cases` (D-068). */
+  fixCases?: QaCase[];
   /** The PR and the head the review names. Unset when the review had no PR. */
   prNumber?: number;
   prUrl?: string;
@@ -425,6 +466,8 @@ export interface LoopState {
    * file from before it loads; the warning comes again only when the key is removed.
    */
   qaLiveWarned?: string;
+  /** Flaky reruns, outside-error backoffs and the intake pause (D-068). Optional for old files. */
+  triage?: TriageState;
 }
 
 export function emptyLoopState(): LoopState {
@@ -960,6 +1003,9 @@ function harnessSwitches(value: unknown): Record<string, HarnessSwitch> {
     if (typeof s.reason !== "string" || s.reason === "") continue;
     if (typeof s.at !== "string" || s.at === "") continue;
     out[id] = { from: s.from, reason: s.reason, at: s.at };
+    if (typeof s.tries === "number" && Number.isInteger(s.tries) && s.tries > 0) {
+      out[id].tries = s.tries;
+    }
   }
   return out;
 }
@@ -977,6 +1023,7 @@ function pendingQaReview(value: unknown): PendingQaReview | undefined {
   }
   if (typeof r.done !== "boolean") return undefined;
   if (r.cases !== undefined && qaCases(r.cases) === undefined) return undefined;
+  if (r.fixCases !== undefined && qaCases(r.fixCases) === undefined) return undefined;
   const optionalEvent = (v: unknown): v is ReviewEvent | undefined =>
     v === undefined || v === "APPROVE" || v === "REQUEST_CHANGES" || v === "COMMENT";
   if (
@@ -1013,6 +1060,8 @@ function pendingQaReview(value: unknown): PendingQaReview | undefined {
   };
   const cases = qaCases(r.cases);
   if (cases !== undefined) out.cases = cases;
+  const fixCases = qaCases(r.fixCases);
+  if (fixCases !== undefined) out.fixCases = fixCases;
   if (r.prNumber !== undefined) out.prNumber = r.prNumber;
   if (r.prUrl !== undefined) out.prUrl = r.prUrl;
   if (r.head !== undefined) out.head = r.head;
@@ -1117,6 +1166,55 @@ function usageBaselines(value: unknown): Record<string, UsageBaseline> {
   return out;
 }
 
+function isoString(value: unknown): value is string {
+  return typeof value === "string" && value !== "" && !Number.isNaN(Date.parse(value));
+}
+
+/** The triage record, keeping only well-formed entries (D-068). Undefined when nothing is left. */
+function triageState(value: unknown): TriageState | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const raw = value as Record<string, unknown>;
+  const out: TriageState = {};
+  const flaky: Record<string, FlakyRerun> = {};
+  for (const [id, entry] of Object.entries((raw.flaky as Record<string, unknown>) ?? {})) {
+    const f = entry as Partial<FlakyRerun> | null;
+    if (typeof f !== "object" || f === null || typeof f.head !== "string" || f.head === "")
+      continue;
+    if (!Array.isArray(f.items) || !f.items.every((item) => typeof item === "string")) continue;
+    flaky[id] = { head: f.head, items: [...f.items] };
+  }
+  if (Object.keys(flaky).length > 0) out.flaky = flaky;
+  const reruns: Record<string, TriageRerun> = {};
+  for (const [id, entry] of Object.entries((raw.reruns as Record<string, unknown>) ?? {})) {
+    const r = entry as Partial<TriageRerun> | null;
+    if (typeof r !== "object" || r === null || typeof r.head !== "string" || r.head === "")
+      continue;
+    if (typeof r.count !== "number" || !Number.isInteger(r.count) || r.count <= 0) continue;
+    reruns[id] = { head: r.head, count: r.count };
+  }
+  if (Object.keys(reruns).length > 0) out.reruns = reruns;
+  const backoff: Record<string, TriageBackoff> = {};
+  for (const [id, entry] of Object.entries((raw.backoff as Record<string, unknown>) ?? {})) {
+    const b = entry as Partial<TriageBackoff> | null;
+    if (typeof b !== "object" || b === null || !isoString(b.until)) continue;
+    if (typeof b.ms !== "number" || !Number.isFinite(b.ms) || b.ms <= 0) continue;
+    backoff[id] = { until: b.until, ms: b.ms };
+  }
+  if (Object.keys(backoff).length > 0) out.backoff = backoff;
+  const pause = raw.intakePause as Partial<IntakePause> | null | undefined;
+  if (
+    typeof pause === "object" &&
+    pause !== null &&
+    typeof pause.reason === "string" &&
+    pause.reason !== "" &&
+    isoString(pause.at) &&
+    isoString(pause.until)
+  ) {
+    out.intakePause = { reason: pause.reason, at: pause.at, until: pause.until };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** Reads a state file's JSON, keeping only well-formed parts. Throws on anything unreadable. */
 export function parseLoopState(text: string): LoopState {
   const raw = JSON.parse(text) as Partial<LoopState> | null;
@@ -1154,6 +1252,7 @@ export function parseLoopState(text: string): LoopState {
   // An empty record drops the key, so a finished retry leaves no trace in the file.
   const pendingRequeue =
     requeues !== undefined && Object.keys(requeues).length > 0 ? requeues : undefined;
+  const triage = triageState(raw.triage);
   return {
     version: 1,
     lastPollAt: typeof raw.lastPollAt === "string" ? raw.lastPollAt : null,
@@ -1194,6 +1293,7 @@ export function parseLoopState(text: string): LoopState {
     ...(typeof raw.qaLiveWarned === "string" && raw.qaLiveWarned !== ""
       ? { qaLiveWarned: raw.qaLiveWarned }
       : {}),
+    ...(triage === undefined ? {} : { triage }),
   };
 }
 

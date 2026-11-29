@@ -231,6 +231,14 @@ export function fixDecisionReply(prompt: string): string {
   });
 }
 
+/** Every failing case the triage prompt lists is `code`: the QA send-back as before (D-068). */
+export function codeTriageReply(prompt: string): string {
+  const ids = [...new Set([...prompt.matchAll(/^- ([TC]\d+) \(/gm)].map((match) => match[1]))];
+  return JSON.stringify({
+    cases: ids.map((id) => ({ id, class: "code", evidence: `${id} is a code fault` })),
+  });
+}
+
 export interface PendingRun {
   task: Task;
   cwd: string;
@@ -269,6 +277,8 @@ export function fakeAdapter(
     canResume?: boolean;
     /** The coordinator's strict reply to a review decision (MET-243). */
     reviewDecision?: string;
+    /** The coordinator's reply to a QA triage (D-068); the default makes every case code. */
+    triageReply?: string | ((prompt: string) => string);
   } = {},
 ) {
   const tasks: Task[] = [];
@@ -332,6 +342,16 @@ export function fakeAdapter(
             undefined,
             undefined,
             options.planReason,
+          ),
+        );
+      } else if (task.id.startsWith("triage-")) {
+        const reply = options.triageReply;
+        promise = Promise.resolve(
+          result(
+            "ok",
+            typeof reply === "function"
+              ? reply(task.prompt)
+              : (reply ?? codeTriageReply(task.prompt)),
           ),
         );
       } else if (task.id.includes("-review-decision-r")) {

@@ -2498,7 +2498,13 @@ test("retrying a QA send-back keeps its cases and counts the verdict once", asyn
   assert.equal(t.memory.state.pendingQa, undefined);
   assert.equal(t.memory.state.qaFailures[parent.id], 1);
   assert.deepEqual(t.memory.state.qaFeedback[backend.id]?.cases, cases);
-  assert.equal(t.linear.comments.filter((c) => c.key === backend.key).length, 1);
+  // One triage comment (D-068) and one send-back comment, each posted once.
+  assert.deepEqual(
+    t.linear.comments
+      .filter((c) => c.key === backend.key)
+      .map((c) => (c.body.startsWith("**harnessd triage**") ? "triage" : "send-back")),
+    ["triage", "send-back"],
+  );
   assert.equal(t.gh.reviews.length, 1);
   assert.deepEqual(t.pings, []);
   (await nextRun(t.adapter, 2)).finish("ok");
@@ -2650,7 +2656,7 @@ test("no fallback harness, or one with no adapter: a held agent waits as before"
   assert.equal(a.state, "Ready");
 });
 
-test("a timeout moves the next try to the next harness and counts one attempt (D-048)", async () => {
+test("a timeout moves the next try to the next harness; it counts an attempt only once no other harness is left (D-048, D-068)", async () => {
   const opencode = fakeAdapter({ id: "opencode" });
   const codex = fakeAdapter({ id: "codex" });
   const t = setup({
@@ -2666,17 +2672,28 @@ test("a timeout moves the next try to the next harness and counts one attempt (D
   opencode.pending[0]?.finish("timeout", "budget of 1800000ms exceeded");
   await t.loop.idle();
   assert.equal(a.state, "Ready");
-  assert.equal(t.memory.state.attempts[a.id], 1);
+  assert.equal(t.memory.state.attempts[a.id], undefined, "Codex can still retry it (D-068)");
   assert.equal(t.memory.state.harnessSwitch?.[a.id]?.from, "opencode");
+  assert.match(
+    t.linear.comments.find((c) => c.key === a.key)?.body ?? "",
+    /^\*\*harnessd triage\*\*: MET-\d+ round 0 is `harness`\.\n\n- Evidence: the harness timed out\n- Action: Run again on the next harness \(D-048\); no attempt counted/,
+  );
 
   assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
   assert.equal(codex.runs().length, 1, "the retry runs on the next harness");
   assert.equal(opencode.runs().length, 1, "the timed-out harness does not retry");
   assert.ok(t.logs.includes(`${a.key}: OpenCode timed out, retrying on Codex`), t.logs.join("\n"));
 
+  // Each usable harness failed once in a row: now the failure counts (D-014).
   codex.pending.at(-1)?.finish("timeout", "budget of 1800000ms exceeded");
   await t.loop.idle();
-  assert.equal(a.state, "Needs input", "two failures still go to Needs input");
+  assert.equal(t.memory.state.attempts[a.id], 1);
+  assert.equal(a.state, "Ready");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  opencode.pending.at(-1)?.finish("timeout", "budget of 1800000ms exceeded");
+  await t.loop.idle();
+  assert.equal(a.state, "Needs input", "two counted failures still go to Needs input");
   assert.equal(t.memory.state.harnessSwitch?.[a.id], undefined);
   assert.equal(t.pings.length, 1);
 });
@@ -3501,7 +3518,8 @@ test("a failed QA sends the part back with the review; the second failure escala
   assert.equal(backend.state, "Ready");
   assert.equal(qa.state, "Ready");
   assert.match(
-    t.linear.comments.find((c) => c.key === backend.key)?.body ?? "",
+    t.linear.comments.find((c) => c.key === backend.key && /changes requested/.test(c.body))
+      ?.body ?? "",
     /changes requested on \[PR #7\].*review-1.*\n\n- Has tests: evidence 2/s,
   );
   assert.equal(t.memory.state.qaFailures[parent.id], 1);

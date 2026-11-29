@@ -1062,6 +1062,11 @@ export interface PrReview {
   failing: string[];
   /** Each failing item's case, or the daemon-built T1, for the send-back (D-054). */
   cases?: QaCase[];
+  /**
+   * The open code cases triage sends to the builder (D-068). `cases` keeps every case, so the
+   * re-QA checks them all again; the fix carries only these.
+   */
+  fixCases?: QaCase[];
   /** The checked per-case verdict of a re-QA round (D-054). */
   reQa?: ReQaVerdict;
   /** The last lines of the tests when they failed, for the send-back prompt (MET-156). */
@@ -2239,7 +2244,9 @@ export async function settleQa(
     if (r.pr) feedback.prUrl = r.pr.url;
     if (r.reviewUrl) feedback.reviewUrl = r.reviewUrl;
     if (r.testTail !== undefined) feedback.testTail = r.testTail;
-    if (r.cases !== undefined) feedback.cases = r.cases;
+    // Triage sends only the open code cases; the reviewed head keeps them all (D-068).
+    const fix = r.fixCases ?? r.cases;
+    if (fix !== undefined) feedback.cases = fix;
     feedbackEntries.push([feedback, r]);
     const role = readPartMarker(r.part.description)?.role ?? "part";
     const where = r.pr

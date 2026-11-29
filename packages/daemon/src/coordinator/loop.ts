@@ -118,6 +118,7 @@ import type {
   SelfUpdateRecord,
   SelfUpdateTrigger,
 } from "./state.ts";
+import { classifyRunFailure, createLoopTriage, waiting as stillWaiting } from "./triage.ts";
 import { excludesFileFor, syncWorktree } from "./worktree-sync.ts";
 
 /** The Linear calls the loop makes. A LinearClient satisfies it. */
@@ -459,6 +460,7 @@ function pendingQaReview(r: PrReview): PendingQaReview {
     done: r.pendingPost === undefined,
   };
   if (r.cases !== undefined) out.cases = r.cases;
+  if (r.fixCases !== undefined) out.fixCases = r.fixCases;
   if (r.pr !== undefined) {
     out.prNumber = r.pr.number;
     out.prUrl = r.pr.url;
@@ -501,6 +503,7 @@ function reviewFromPending(r: PendingQaReview, part: LinkedIssue): PrReview {
     decision: r.decision,
     failing: r.failing,
     ...(r.cases === undefined ? {} : { cases: r.cases }),
+    ...(r.fixCases === undefined ? {} : { fixCases: r.fixCases }),
     ...(r.setup === undefined ? {} : { setup: r.setup }),
     ...(r.stale === undefined ? {} : { stale: r.stale }),
     ...(r.notJudged === undefined ? {} : { notJudged: r.notJudged }),
@@ -1009,11 +1012,36 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     ...(metrics === undefined ? {} : { metrics }),
   });
 
+  // --- triage (D-068) -------------------------------------------------------
+
+  const triage = createLoopTriage({
+    config,
+    github,
+    worktrees,
+    linear,
+    notifier,
+    adapters,
+    clock,
+    repoDir,
+    ...(options.runCommand ? { runCommand: options.runCommand } : {}),
+    log,
+    safely,
+    orderFor,
+    chooseForRun,
+    recordUsage,
+    recordSwitch,
+    tracked,
+    escalate,
+    outcomeFor,
+  });
+
   /** Remembers why this issue's next run must use the next harness (D-048). */
   function recordSwitch(s: LoopState, issueId: string, from: HarnessId, reason: string): void {
     metrics?.record({ type: "switch", ref: runParents.get(issueId) ?? issueId, reason });
     s.harnessSwitch ??= {};
-    s.harnessSwitch[issueId] = { from, reason, at: clock.now().toISOString() };
+    // Harness failures in a row: a stall counts no attempt while another harness can retry (D-068).
+    const tries = (s.harnessSwitch[issueId]?.tries ?? 0) + 1;
+    s.harnessSwitch[issueId] = { from, reason, at: clock.now().toISOString(), tries };
     if (reason === "is not signed in") {
       const failed = authFailed.get(issueId) ?? new Set<HarnessId>();
       failed.add(from);
@@ -1890,6 +1918,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       } else if (outcome.status === "ok") {
         delete s.attempts[id];
         delete s.qaFeedback[id];
+        if (s.triage?.backoff !== undefined) delete s.triage.backoff[id];
         // An ok run ends the harness switch for this issue (D-048).
         clearSwitch(id);
         await safely(`move ${entry.issueKey} to In Review`, () => linear.moveTo(id, "In Review"));
@@ -1899,8 +1928,33 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         await requeueEntry();
         if (!deferred) log(`${entry.issueKey}: ${outcome.status}, re-queued`);
       } else {
-        const failures = (s.attempts[id] ?? 0) + 1;
         const why = `${outcome.status}${outcome.error ? `: ${oneLine(outcome.error)}` : ""}`;
+        // Triage the failure first (D-068): a harness failure that another harness can retry
+        // and an outside error count no attempt.
+        const failed = classifyRunFailure(result, outcome);
+        const noAttempt =
+          failed.class === "external" ||
+          (failed.class === "harness" && triage.canSwitchAgain(s, id, entry.agent));
+        if (noAttempt) {
+          await safely(`comment on ${entry.issueKey}`, () =>
+            linear.comment(
+              id,
+              triage.runFailureComment(entry.issueKey, s.attempts[id] ?? 0, failed),
+            ),
+          );
+          if (failed.class === "external") {
+            await triage.backOff(
+              s,
+              { id, key: entry.issueKey, ...(entry.issueUrl ? { url: entry.issueUrl } : {}) },
+              failed.evidence,
+              failed.permanent === true,
+            );
+          }
+          await requeueEntry();
+          log(`${entry.issueKey}: ${failed.class} failure (${why}), no attempt counted, re-queued`);
+          return;
+        }
+        const failures = (s.attempts[id] ?? 0) + 1;
         if (failures >= MAX_RUN_ATTEMPTS) {
           delete s.attempts[id];
           await escalate(
@@ -2291,6 +2345,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           if (why !== undefined) recordSwitch(s, issue.id, agent.harness, why);
         }
       }
+      // Each changes_requested verdict goes to the coordinator first (MET-287, D-068).
+      const triaged =
+        result.limited === true ? [] : await triage.triageQa(s, issue, qa, result, agent.harness);
+      const askOwner = () => triage.askOwner(issue, qa.parent, triaged);
       s.inFlight = s.inFlight.filter((e) => e !== entry);
       if (result.limited === true) {
         // The QA agent's harness hit a usage limit: no review, no QA failure (MET-70).
@@ -2332,6 +2390,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       s.pendingQa[issue.id] = record;
       if (record.reviews.some((review) => !review.done)) {
         log(`${issue.key}: QA ${result.outcome}, pending`);
+        await askOwner();
         await save();
         return;
       }
@@ -2351,6 +2410,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           },
         },
       });
+      await askOwner();
       if (settled === "pending") {
         log(`${issue.key}: QA ${result.outcome}, pending`);
         return;
@@ -2416,6 +2476,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     for (const issue of candidates) {
       if (pausedNow) break;
       if (s.inFlight.some((e) => e.issueId === issue.id)) continue;
+      // An outside error holds this issue until its backoff ends (D-068).
+      if (stillWaiting(s.triage?.backoff?.[issue.id], clock.now())) continue;
       // A review whose settlement is unfinished still owns the part: a Ready move may have
       // landed before a timeout, so do not start its builder without the findings (MET-230).
       if (
@@ -2940,7 +3002,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     log(`${key} waits, ${ordered.map((part) => `${part.key} review pending`).join(", ")}`);
   }
 
-  async function splitReady(report: TickReport, waiting: Set<string>): Promise<void> {
+  async function splitReady(report: TickReport, waits: Set<string>): Promise<void> {
+    // A permanent outside error pauses intake: no new parent is split until it ends (D-068).
+    const pause = state?.triage?.intakePause;
+    if (pause !== undefined) {
+      if (stillWaiting(pause, clock.now())) return;
+      if (state?.triage !== undefined) delete state.triage.intakePause;
+      log("intake resumed");
+      await save();
+    }
     const issues = (await linear.listReady(team)).filter(
       (i) => readPartMarker(i.description) === undefined,
     );
@@ -3014,7 +3084,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // The line names the parents that hold the slots, recomputed so a grill started in this
       // tick is in the set. A parent left waiting logs again only when that set changes (D-050).
       const now = admittedParents(await inFlightParents(state, ready));
-      for (const item of waitingParents) noteWait(item.id, item.key, now.parents, waiting);
+      for (const item of waitingParents) noteWait(item.id, item.key, now.parents, waits);
     }
   }
 
