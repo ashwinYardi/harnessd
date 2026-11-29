@@ -6593,7 +6593,7 @@ test("a part's scope note drops with its session (MET-289)", async () => {
   await t.loop.pause();
 });
 
-// --- builder evidence (D-065) ------------------------------------------------
+// --- builder evidence (D-066) ------------------------------------------------
 
 const EVIDENCE_PART = (parentId: string) => ({
   title: "Cap the queue",
@@ -6616,7 +6616,7 @@ function evidenceShip(missing: string[][]): { shipped: ShipInput[]; ship: ShipRu
   return { shipped, ship };
 }
 
-test("a PR body with no evidence for an item goes back to the builder once, before review (D-065)", async () => {
+test("a PR body with no evidence for an item goes back to the builder once, before review (D-066)", async () => {
   const { shipped, ship } = evidenceShip([["Has tests"], []]);
   const t = setup({ extra: { ship } });
   const parent = t.linear.add({ title: "P", state: "In Progress" });
@@ -6655,7 +6655,7 @@ test("a PR body with no evidence for an item goes back to the builder once, befo
   assert.equal(t.memory.state.shipped?.[part.id]?.evidence, "1. Works: ok", "review reads it");
 });
 
-test("a report that still misses evidence after its one fix goes on to review (D-065)", async () => {
+test("a report that still misses evidence after its one fix goes on to review (D-066)", async () => {
   const { ship } = evidenceShip([["Has tests"], ["Has tests"]]);
   const t = setup({ extra: { ship } });
   const parent = t.linear.add({ title: "P", state: "In Progress" });

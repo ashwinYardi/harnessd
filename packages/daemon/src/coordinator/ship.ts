@@ -37,14 +37,14 @@ export interface ShipInput {
   lastScopeNote?: readonly string[];
   /**
    * The part's Done-when items. When set, the report's Evidence section is checked for one
-   * numbered entry per item, and the result says which items it misses (D-065).
+   * numbered entry per item, and the result says which items it misses (D-066).
    */
   doneWhen?: readonly string[];
   github: GitHub;
   timeoutMs?: number;
 }
 
-/** What the ship step found in the report's Evidence section (D-065). */
+/** What the ship step found in the report's Evidence section (D-066). */
 export interface EvidenceCheck {
   /** The section's text, without its heading; undefined when the report has none. */
   section?: string;
@@ -67,7 +67,7 @@ export interface Shipped {
   created: boolean;
   /** Set when the run edited files outside its Files list (MET-289). */
   outOfScope?: ScopeFlag;
-  /** Set when the input named Done-when items (D-065). */
+  /** Set when the input named Done-when items (D-066). */
   evidence?: EvidenceCheck;
 }
 
@@ -233,7 +233,7 @@ const EVIDENCE_ENTRY = /^\s*(?:[-*]\s+)?(\d+)[.)]\s+\S/;
 
 /**
  * The text of the report's first Evidence section, from its heading to the next heading,
- * trimmed. Undefined when the report has no such section (D-065).
+ * trimmed. Undefined when the report has no such section (D-066).
  */
 export function evidenceSection(text: string | undefined): string | undefined {
   const lines = (text ?? "").split(/\r?\n/);
@@ -250,7 +250,7 @@ export function evidenceSection(text: string | undefined): string | undefined {
 /**
  * The Done-when items the report's Evidence section gives no numbered entry for, in order.
  * Entry `n.` proves item n; an entry with no text after its number proves nothing. A report
- * with no section misses every item (D-065).
+ * with no section misses every item (D-066).
  */
 export function missingEvidence(text: string | undefined, doneWhen: readonly string[]): string[] {
   const section = evidenceSection(text);
@@ -262,7 +262,7 @@ export function missingEvidence(text: string | undefined, doneWhen: readonly str
   return doneWhen.filter((_, i) => !proved.has(i + 1));
 }
 
-/** The evidence check of a report, when the part names Done-when items (D-065). */
+/** The evidence check of a report, when the part names Done-when items (D-066). */
 function evidenceCheck(input: ShipInput): EvidenceCheck | undefined {
   if (input.doneWhen === undefined || input.doneWhen.length === 0) return undefined;
   const section = evidenceSection(input.finalText);
@@ -386,7 +386,7 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
   };
   /**
    * An open PR keeps its body, so a send-back posts its Evidence section as a PR comment
-   * (D-065). A failed comment never fails the ship: the loop keeps the section for review.
+   * (D-066). A failed comment never fails the ship: the loop keeps the section for review.
    */
   const commentEvidence = async (number: number): Promise<void> => {
     if (evidence?.section === undefined || evidence.section === "") return;

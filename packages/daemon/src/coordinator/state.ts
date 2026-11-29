@@ -97,7 +97,7 @@ export interface QaCase {
 export interface QaFeedback {
   /**
    * Who sent the part back: QA by default, `review` for a reviewer send-back (MET-225), and
-   * `evidence` for a PR body that misses Done-when evidence (D-065).
+   * `evidence` for a PR body that misses Done-when evidence (D-066).
    */
   source?: "qa" | "review" | "evidence";
   /** The part's PR, when one was found. */
@@ -178,7 +178,7 @@ export interface ShippedPart {
   branch: string;
   prUrl: string;
   at: string;
-  /** The report's Evidence section at this ship, for the reviewer and QA (D-065). */
+  /** The report's Evidence section at this ship, for the reviewer and QA (D-066). */
   evidence?: string;
 }
 

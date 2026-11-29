@@ -1,4 +1,4 @@
-# D-065 A builder proves each Done-when item, and a PR with no proof goes back once before review
+# D-066 A builder proves each Done-when item, and a PR with no proof goes back once before review
 
 Status: accepted 2026-11-29. Fast loop step F2, part A. Amends D-039 (the ship step reads the report's Evidence section) and D-046 (a new send-back source, `evidence`). References D-014, D-049, D-060 and D-062.
 

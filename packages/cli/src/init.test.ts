@@ -311,7 +311,7 @@ test("a build without the pack, or a broken config.toml, fails the skills step",
 
 const VERIFY_APP = `${REPO}/.harnessd/skills/verify-app/SKILL.md`;
 
-test("init writes a first verify-app skill into a workspace repo that has none (D-065)", async () => {
+test("init writes a first verify-app skill into a workspace repo that has none (D-066)", async () => {
   const f = fake({ installed: ALL });
   assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
   assert.equal(f.files.get(VERIFY_APP), VERIFY_APP_SKILL);
@@ -325,7 +325,7 @@ test("init writes a first verify-app skill into a workspace repo that has none (
   assert.match(VERIFY_APP_SKILL, /^---\nname: verify-app\ndescription: /);
 });
 
-test("init keeps a verify-app skill the repo already has, and skips a folder with no git (D-065)", async () => {
+test("init keeps a verify-app skill the repo already has, and skips a folder with no git (D-066)", async () => {
   for (const path of [VERIFY_APP, `${REPO}/.claude/skills/verify-app/SKILL.md`]) {
     const f = fake({ installed: ALL, files: { [path]: "ours\n" } });
     assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);

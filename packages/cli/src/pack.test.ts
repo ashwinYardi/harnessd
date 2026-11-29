@@ -91,7 +91,7 @@ test("impeccable ships its design hook and its Claude Code agents, as the repo i
   assert.equal(marker.format, PACK_FORMAT);
 });
 
-test("the pack ships the verify-app template outside the skill manifest (D-065)", async () => {
+test("the pack ships the verify-app template outside the skill manifest (D-066)", async () => {
   const out = await mkdtemp(join(tmpdir(), "harnessd-pack-"));
   roots.push(out);
   await buildPack(VENDORED, out);

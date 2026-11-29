@@ -93,7 +93,7 @@ export function partBrief(description: string): string | undefined {
   return blocks.join("\n\n");
 }
 
-/** The part's own Done-when items, one line each; empty for a body with none (D-065). */
+/** The part's own Done-when items, one line each; empty for a body with none (D-066). */
 export function briefDoneWhen(description: string): string[] {
   return sectionChecklist(extractSection(description, "Done when")).map((item) =>
     item.replace(/\s+/g, " ").trim(),
@@ -105,7 +105,7 @@ function numberedItems(items: readonly string[]): string {
   return items.map((item, i) => `${i + 1}. ${item}`).join("\n");
 }
 
-/** The resume prompt's Evidence line and the numbered list; empty with no items (D-065). */
+/** The resume prompt's Evidence line and the numbered list; empty with no items (D-066). */
 function evidenceStep(items: readonly string[]): string[] {
   if (items.length === 0) return [];
   return [
@@ -114,14 +114,14 @@ function evidenceStep(items: readonly string[]): string[] {
   ];
 }
 
-/** What the last message's Evidence section must hold; empty with no items (D-065). */
+/** What the last message's Evidence section must hold; empty with no items (D-066). */
 function evidenceRule(items: readonly string[]): string {
   if (items.length === 0) return "";
   return (
     "Your last message becomes the PR body. End it with an `## Evidence` section: " +
     "one numbered entry per Done-when item, in this order, as `<n>. <item>: <proof>`. " +
     "The proof is a command and its result, a screenshot path for a UI item, or a short note. " +
-    "harnessd checks the section before review, and a PR that misses an item goes back to you once (D-065).\n" +
+    "harnessd checks the section before review, and a PR that misses an item goes back to you once (D-066).\n" +
     numberedItems(items)
   );
 }
@@ -306,7 +306,7 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
   return `${parts.join("\n\n")}\n`;
 }
 
-/** A resumed evidence send-back: the unproven items and the whole list to prove (D-065). */
+/** A resumed evidence send-back: the unproven items and the whole list to prove (D-066). */
 function evidenceResumePrompt(issue: LinkedIssue, review: QaFeedback, where: string[]): string {
   const items = briefDoneWhen(issue.description);
   return `${[
