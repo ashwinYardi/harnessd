@@ -31,10 +31,10 @@ One class decides the part's action, in this order: `code`, `d011`, `setup`, `fl
 | setup | QA runs again on a fresh worktree (QA never keeps a checkout, D-041), at most once per case and head. No QA failure counts and the round is not judged. |
 | flaky | QA runs again once per case and head, not judged. `loop.json` keeps `triage.flaky[part] = { head, items }`. |
 | harness | QA runs again on the next harness (the D-048 switch on the QA issue). No QA failure counts. |
-| external | The QA issue waits: `triage.backoff[issue]` starts at 15 minutes, doubles each time and stops at 2 hours. A `permanent` error also pauses intake (no new parent is split) with one `notice`, once per error signature such as `linear:401`. The pause has no end time; the same signature never pauses or notifies again; an ok part run (a call that succeeded) ends it. No QA failure counts. |
+| external | The QA issue waits: `triage.backoff[issue]` starts at 15 minutes, doubles each time and stops at 2 hours. A `permanent` error also pauses intake (no new parent is split) with one `notice`, once per error signature such as `linear:401`. The pause has no end time; the same signature never pauses or notifies again. Every 10 minutes the loop probes each failing service with one cheap read (Linear: `viewer`; GitHub: repo view). When every probe answers, the pause ends with one line, `intake resumed: <services> answered`; a failing probe sends nothing. An ok part run also ends it. So the pause needs no human once the service recovers. No QA failure counts. |
 | d011 | The parent and QA move to Needs input with one comment (trigger, question, options, recommendation) and one notice. |
 
-**Every retry class has a hard bound.** A not-code verdict makes the round not judged (`notJudged: "triage"`), so it counts in the D-052 not-judged count. A second not-judged round at the same head moves QA and the parent to Needs input with one notice (`QA not judged twice`), and no QA failure counts. A second `setup` or `flaky` verdict for the same case and head is `code` before that. A `code` or `d011` class clears the records. An honest stop beats an endless loop.
+**Every retry class has a hard bound.** A not-code verdict makes the round not judged (`notJudged: "triage"`), so it counts in the D-052 not-judged count. That count now lives in `loop.json` (`qaNotJudged[part] = { head, count, reasons }`), so a restart keeps the bound. A second not-judged round at the same head moves QA and the parent to Needs input with one notice (`QA not judged twice`), and no QA failure counts. A second `setup` or `flaky` verdict for the same case and head is `code` before that. A `code` or `d011` class clears the records. An honest stop beats an endless loop.
 
 Triage never records an approval and never turns a fail into a pass. Every class but `code` runs QA again; only QA and the reviewer pass a PR.
 
@@ -48,7 +48,7 @@ A part run that fails is triaged from its result, with no coordinator run:
 
 ## Records
 
-Each decision is one Linear comment on the part: the `triage` message (D-065) as readable text, with the class, the evidence and the action. `loop.json` gains the optional key `triage` (`flaky`, `setup`, `backoff`, `intakePause` with `signatures`; `reruns` only loads from old files), `harnessSwitch` entries gain `tries`, and a pending QA review keeps `fixCases`. An old file loads unchanged. Notices gain the kind `notice`, a stop that needs no human.
+Each decision is one Linear comment on the part: the `triage` message (D-065) as readable text, with the class, the evidence and the action. `loop.json` gains the optional key `triage` (`flaky`, `setup`, `backoff`, `intakePause` with `signatures` and `probedAt`; `reruns` only loads from old files), `harnessSwitch` entries gain `tries`, a pending QA review keeps `fixCases`, and the top-level `qaNotJudged` keeps the D-052 count. An old file loads unchanged. Notices gain the kind `notice`, a stop that needs no human.
 
 ## Why
 

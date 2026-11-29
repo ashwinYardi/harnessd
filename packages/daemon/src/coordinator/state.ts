@@ -334,6 +334,8 @@ export interface IntakePause {
   at: string;
   until?: string;
   signatures?: string[];
+  /** When the loop last probed the failing services; the next probe is 10 minutes later. */
+  probedAt?: string;
 }
 
 /** Not-code QA reruns of a part at one head (D-068): the second one waits and sends a notice. */
@@ -348,6 +350,13 @@ export interface CiRerun {
   checks: string[];
   /** Every Actions run id tried for this PR: each run gets one rerun at most. */
   runIds?: string[];
+}
+
+/** Not-judged QA rounds of a part at one head, and why (D-052). */
+export interface NotJudgedCount {
+  head: string;
+  count: number;
+  reasons: string[];
 }
 
 /** What triage keeps across ticks (D-068). Every key is optional, for old files. */
@@ -431,6 +440,11 @@ export interface LoopState {
   attempts: Record<string, number>;
   /** Failed QA rounds per parent issue id (D-014: the second one escalates). */
   qaFailures: Record<string, number>;
+  /**
+   * The D-052 not-judged rounds of each part at one head, by part id (D-068). It lives in the
+   * file, so a restart keeps the bound. Optional for old files.
+   */
+  qaNotJudged?: Record<string, NotJudgedCount>;
   /**
    * Changes_requested review rounds per part id, capped by `limits.max_review_rounds`
    * (D-062). Earlier versions also counted no-verdict runs here.
@@ -1280,6 +1294,7 @@ function triageState(value: unknown): TriageState | undefined {
       at: pause.at,
       ...(pause.until === undefined ? {} : { until: pause.until }),
       ...(signatures.length > 0 ? { signatures } : {}),
+      ...(isoString(pause.probedAt) ? { probedAt: pause.probedAt } : {}),
     };
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -1323,6 +1338,16 @@ export function parseLoopState(text: string): LoopState {
   const pendingRequeue =
     requeues !== undefined && Object.keys(requeues).length > 0 ? requeues : undefined;
   const triage = triageState(raw.triage);
+  const qaNotJudged: Record<string, NotJudgedCount> = {};
+  for (const [id, entry] of Object.entries((raw.qaNotJudged as Record<string, unknown>) ?? {})) {
+    const n = entry as Partial<NotJudgedCount> | null;
+    if (typeof n !== "object" || n === null || typeof n.head !== "string") continue;
+    if (typeof n.count !== "number" || !Number.isInteger(n.count) || n.count < 1) continue;
+    const reasons = Array.isArray(n.reasons)
+      ? n.reasons.filter((r): r is string => typeof r === "string")
+      : [];
+    qaNotJudged[id] = { head: n.head, count: n.count, reasons };
+  }
   return {
     version: 1,
     lastPollAt: typeof raw.lastPollAt === "string" ? raw.lastPollAt : null,
@@ -1364,6 +1389,7 @@ export function parseLoopState(text: string): LoopState {
       ? { qaLiveWarned: raw.qaLiveWarned }
       : {}),
     ...(triage === undefined ? {} : { triage }),
+    ...(Object.keys(qaNotJudged).length > 0 ? { qaNotJudged } : {}),
   };
 }
 

@@ -213,6 +213,9 @@ test("external backs off; a second not-code verdict at the same head goes to Nee
   assert.deepEqual(t.memory.state.qaFailures, {});
   assert.equal(t.memory.state.triage?.backoff?.[qa.id]?.ms, 15 * 60_000);
   assert.equal(t.memory.state.triage?.intakePause, undefined, "not permanent");
+  // The D-052 count lives in loop.json, so a restart keeps it.
+  assert.deepEqual(t.memory.state.qaNotJudged?.[backend.id]?.count, 1);
+  resetQaAppFailures();
   assert.deepEqual((await t.loop.tick()).dispatched, [], "QA waits out its backoff");
 
   // Every retry class has a hard bound: the second not-code verdict at one head is the
@@ -246,6 +249,7 @@ test("a revoked token pauses intake once per error signature, until a call succe
             },
     },
   });
+  t.linear.viewerFails = true;
   const parent = t.linear.add({ title: "P", state: "In Progress" });
   const a = t.linear.add({
     title: "A",
@@ -273,12 +277,63 @@ test("a revoked token pauses intake once per error signature, until a call succe
 
   // A call that succeeds ends the pause.
   revoked = false;
+  t.linear.viewerFails = false;
   time.advance(31 * 60_000);
   assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
   t.adapter.pending[2]?.finish("ok");
   await t.loop.idle();
   assert.equal(t.memory.state.triage?.intakePause, undefined);
-  assert.ok(t.logs.includes("intake resumed"), t.logs.join("\n"));
+  // The probe or the ok run ends it, whichever comes first.
+  assert.ok(
+    t.logs.some((line) => line.startsWith("intake resumed")),
+    t.logs.join("\n"),
+  );
+  await t.loop.pause();
+});
+
+test("a paused intake probes the failing service every 10 minutes and resumes when it answers", async () => {
+  const time = manualClock();
+  const t = setup({
+    extra: {
+      clock: time.clock,
+      ship: async () => ({ ok: false as const, error: "Linear API error: HTTP 401 Unauthorized" }),
+    },
+  });
+  t.linear.viewerFails = true;
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = t.linear.add({
+    title: "A",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+  assert.deepEqual(t.memory.state.triage?.intakePause?.signatures, ["linear:401"]);
+  assert.equal(t.pings.length, 1);
+
+  // Not before 10 minutes.
+  time.advance(5 * 60_000);
+  await t.loop.tick();
+  assert.equal(t.linear.viewerCalls, 0);
+
+  // A failing probe keeps the pause and sends nothing new.
+  time.advance(5 * 60_000);
+  await t.loop.tick();
+  assert.equal(t.linear.viewerCalls, 1);
+  assert.ok(t.memory.state.triage?.intakePause !== undefined);
+  assert.equal(t.pings.length, 1);
+  await t.loop.tick();
+  assert.equal(t.linear.viewerCalls, 1, "one probe per 10 minutes");
+
+  // The service recovers: the next probe ends the pause with one line, and no human acts.
+  t.linear.viewerFails = false;
+  time.advance(10 * 60_000);
+  await t.loop.tick();
+  assert.equal(t.linear.viewerCalls, 2);
+  assert.equal(t.memory.state.triage?.intakePause, undefined);
+  assert.ok(t.logs.includes("intake resumed: linear answered"), t.logs.join("\n"));
+  assert.equal(t.pings.length, 1);
   await t.loop.pause();
 });
 

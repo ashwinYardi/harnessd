@@ -377,6 +377,19 @@ export class LinearClient {
     return data.commentCreate.comment.id;
   }
 
+  /** The signed-in user's id: one cheap read, the intake probe after a revoked token (D-068). */
+  async viewer(): Promise<string> {
+    const data = await this.request<{ viewer?: { id?: unknown } }>(
+      "query Viewer { viewer { id } }",
+      {},
+    );
+    const id = data.viewer?.id;
+    if (typeof id !== "string" || id === "") {
+      throw new LinearError("graphql", "Linear did not return the viewer.");
+    }
+    return id;
+  }
+
   /** Sends one GraphQL operation. Retries once on rate limiting, honouring Retry-After. */
   async request<T>(query: string, variables: Record<string, unknown>): Promise<T> {
     const key = await this.#apiKey();

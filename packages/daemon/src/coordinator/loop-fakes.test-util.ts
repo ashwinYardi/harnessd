@@ -84,7 +84,16 @@ export class FakeLinear implements LoopLinear {
   descriptions: Array<{ key: string; description: string }> = [];
   moves: Array<{ key: string; state: WorkflowStateName }> = [];
   created: string[] = [];
+  /** The intake probe (D-068): set to make `viewer` fail like a revoked token. */
+  viewerFails = false;
+  viewerCalls = 0;
   #next = 100;
+
+  async viewer(): Promise<string> {
+    this.viewerCalls += 1;
+    if (this.viewerFails) throw new Error("Linear API error: HTTP 401 Unauthorized");
+    return "user-1";
+  }
 
   add(fields: Partial<FakeIssue> & { title: string }): FakeIssue {
     const n = this.#next++;
