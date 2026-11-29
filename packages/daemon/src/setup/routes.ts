@@ -9,9 +9,11 @@ import {
   type AgentRole,
   ConfigError,
   DEFAULT_AGENTS,
+  type HarnessAction,
   type HarnessId,
   harnessName,
   hasControlChar,
+  type JobView,
   OPENCODE_PROVIDER,
   parseConfigFile,
   type TeamRow,
@@ -50,7 +52,8 @@ export const SETUP_HARNESSES = [
 ] as const satisfies readonly HarnessId[];
 type SetupHarness = (typeof SETUP_HARNESSES)[number];
 
-export type HarnessAction = "install" | "update" | "signin";
+export type { HarnessAction, JobView };
+
 const ACTIONS: readonly HarnessAction[] = ["install", "update", "signin"];
 
 /** Runs one command without a shell and calls `onLine` for each output line. Resolves the exit code. */
@@ -73,29 +76,6 @@ export interface SetupOptions {
   exec?: Exec;
   /** Default Date.now; the models cache reads it. */
   now?: () => number;
-}
-
-export interface JobView {
-  id: string;
-  harness: SetupHarness;
-  action: HarnessAction;
-  /** The command as a person would type it. */
-  command: string;
-  state: "running" | "ok" | "failed";
-  exitCode?: number;
-  lines: string[];
-  startedAt: string;
-  /** Sign-in only: the first https URL in the output, for the app to open on a click. */
-  url?: string;
-  /** Sign-in only: the first device code in the output, for the person to copy. */
-  code?: string;
-  /** OpenCode sign-in only: the provider, from the daemon's own allowed set. */
-  provider?: string;
-  /**
-   * The one command to run in a terminal, when the daemon does not or could not run it:
-   * the OpenCode installer, or a provider sign-in that waits for a typed key (D-037).
-   */
-  manual?: string;
 }
 
 const MAX_LINES = 200;

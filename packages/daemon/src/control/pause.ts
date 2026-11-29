@@ -5,14 +5,10 @@
 // daemon is up, and every loop re-reads it, so a pause also survives a restart.
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
+import type { PauseState } from "@harnessd/shared";
 import { globalStateDir, writeJsonAtomic } from "./files.ts";
 
-export interface PauseState {
-  paused: boolean;
-  /** ISO time the pause started. Set when paused. */
-  since?: string;
-  reason?: string;
-}
+export type { PauseState };
 
 /** What a pause did: the new state and how many runs it cancelled. */
 export interface PauseResult extends PauseState {
