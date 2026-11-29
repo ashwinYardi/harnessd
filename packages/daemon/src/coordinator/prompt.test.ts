@@ -155,8 +155,9 @@ test("the grill prompt asks for normalizedDoneWhen when the filed list cannot pa
   assert.match(prompt, /"normalizedDoneWhen": \["string"\]/);
   assert.match(
     prompt,
-    /When the filed Done-when list cannot pass the plan rules, also set normalizedDoneWhen: a docs-only ticket gets at most 3 items, no ticket gets more than 18, every original requirement stays/,
+    /When the filed Done-when list cannot pass the plan rules, also set normalizedDoneWhen: no ticket gets more than 18 items, every original requirement stays/,
   );
+  assert.doesNotMatch(prompt, /a docs-only ticket gets at most 3 items/);
   assert.match(prompt, /Leave it out when the filed list already passes\./);
 });
 

@@ -141,7 +141,7 @@ const HEADLESS_RULES = [
   "- A new domain term goes in terms, not in GLOSSARY.md. Skip terms that a glossary below already defines.",
   "- A call that passes all three decision-record tests (hard to reverse, surprising, a real trade-off) also goes in precedents. Leave precedents empty when no call sets new precedent.",
   "- Only a D-011 trigger goes to the human, as the escalation.",
-  "- When the filed Done-when list cannot pass the plan rules, also set normalizedDoneWhen: a docs-only ticket gets at most 3 items, no ticket gets more than 18, every original requirement stays, and the rest of the list is unchanged. Leave it out when the filed list already passes.",
+  "- When the filed Done-when list cannot pass the plan rules, also set normalizedDoneWhen: no ticket gets more than 18 items, every original requirement stays, and the rest of the list is unchanged. Leave it out when the filed list already passes.",
 ].join("\n");
 
 function doneWhenList(issue: Issue): string {

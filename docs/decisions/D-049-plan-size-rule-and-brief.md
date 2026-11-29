@@ -2,6 +2,8 @@
 
 Status: accepted 2026-11-23. Issue: MET-162, part of MET-87. Amends D-040 (one part by default, the one-part fallback, a reason only for multi-part plans), D-044 (the fallback carries the grill calls) and D-045 (a turn-capped plan uses the fallback). Changes SPEC "Autonomy loop" step 4.
 
+Amended by D-071 (2026-11-29): the coordinator decides the split, and one part is the default. The size rule, the area split and the `max_done_when`, `max_files` and `wrong_area` plan checks go. Size M stays the upper size of one part.
+
 - **Size rule.** A ticket stays one part only when it is small: one area (backend or UI), about 3 Done-when items or fewer, and about 5 files or fewer. Otherwise it splits. A part is at most size M. `MAX_PLAN_PARTS` (6) stays the outer cap. The estimate-based part limit from the old MET-87 draft does not apply; D-040 superseded it.
 - **Area split.** A ticket with backend and UI work gets separate parts. The backend part holds the shared types, the API and the daemon; it comes first and blocks the frontend part. The frontend part builds against the merged contract and runs on the frontend agent with its design checks. Docs changes go in the part whose code they describe, not in a separate docs part.
 - **Shared files.** Parts that list the same file are chained with `blocks`, in plan order. Parts of one parent run one after another, so two open PRs never edit the same file.
