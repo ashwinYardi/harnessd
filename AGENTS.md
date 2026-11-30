@@ -4,6 +4,7 @@
 
 - **Reading by role.** The coordinator (grill, plan) reads `docs/SPEC.md` and every decision record in `docs/decisions/`. A builder or QA run reads only its brief and the decision records the brief names by ID. It reads another record only when the brief or the code points to it.
 - If a change contradicts a decision, add a new decision record (D-044). Don't silently diverge.
+- **Coordinator runs are read-only.** The coordinator plans and decides; it never edits code, commits or pushes, and sends a failed QA or review back to the part's builder (D-046, D-059).
 - Work only on Linear issues in **Ready** (team Meta Harness, project harnessd). One issue = one branch = one small PR. Put `MET-<n>` in the PR title.
 - Harness integration goes through CLIs only (D-002). Never add a vendor SDK.
 - UI: keyboard-first and fast to scan, with craft and character: teammates with identity, purposeful motion, depth and delight (D-072). The Studio prototype in docs/design/studio/ is the visual bar for every screen (D-075). No emoji, filler copy, gradient text or glass.
@@ -33,7 +34,7 @@ Never commit these:
 ## Skills (vendored in .claude/skills, see VENDORED.md)
 - **Coordinator: before you grill an issue,** read and follow `.claude/skills/grill-with-docs/SKILL.md` and the two skills it names. Run it on autopilot: answer each question yourself from the spec, decisions, code and vault. Ask the human only for a D-011 trigger. Write new terms to `GLOSSARY.md` and new precedent as a decision record.
 - **Builder: write code test-first** with `.claude/skills/tdd/`. Use `diagnosing-bugs` for a bug, and `codebase-design` before a new module.
-- **QA: before you approve a PR,** run `.claude/skills/code-review/` on the diff.
+- **Reviewer: before you approve a PR,** run `.claude/skills/code-review/` on the diff.
 - **Frontend: for any UI work,** use `.claude/skills/impeccable/` for real, never in a degraded mode without saying so in the PR. Read PRODUCT.md and DESIGN.md first, and read `impeccable/reference/craft-floor.md` before every UI edit.
   - Plan with `/impeccable shape`. Before the PR, run `/impeccable critique` and `/impeccable audit`, then `/impeccable polish`.
   - The design hook in `.claude/settings.json` scans each UI file you edit, and runs a deep pass when you stop. Fix its findings; do not silence them.
