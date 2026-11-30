@@ -150,13 +150,11 @@ export function AgentAvatar({ name, agentRole, size, state, className }: AgentAv
             r="21"
           />
           {state === "working" && (
-            <circle
-              className="fill-none stroke-2 stroke-round stroke-success [stroke-dasharray:34_66] [transform-origin:50%_50%] [vector-effect:non-scaling-stroke] animate-ring-run motion-reduce:animate-none"
-              cx="22"
-              cy="22"
+            <path
+              className="fill-none stroke-2 stroke-success [transform-origin:50%_50%] [vector-effect:non-scaling-stroke] animate-ring-run motion-reduce:animate-none"
+              d="M22 1 A21 21 0 0 1 39.73 33.25"
               data-slot="agent-arc"
-              pathLength={100}
-              r="21"
+              strokeLinecap="round"
             />
           )}
         </svg>
