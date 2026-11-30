@@ -29,6 +29,7 @@ import {
   runningTurn,
   type ThreadState,
   threadView,
+  unconfirmedAccepted,
 } from "../lib/coordinator.ts";
 import { sharedEvents } from "../lib/events.ts";
 import { newIdempotencyKey, type WriteFailure, writeFailure } from "../lib/issue-writes.ts";
@@ -169,16 +170,21 @@ export function useCoordinatorThread() {
     }).catch(() => {});
   }, []);
 
-  // A send the 202 accepted but whose durable message the thread does not hold yet: the
-  // echo may have been missed (a retry's cached 202 emits no new event), so one
-  // background read fills it in from just before the accepted seq (review R1). The read
-  // is quiet: a failure keeps the loaded thread, and the next bound change — the echo,
-  // the 10 s expiry, the stream — retries it.
-  const bound = state.pending.find((p) => p.messageId !== undefined && p.seq !== undefined);
+  // Reconciliation for every accepted send still waiting for its echo (review R1): one
+  // background read from the oldest bound seq covers the later ones too. A failed read
+  // is quiet; the effect re-runs on each accepted send, each durable stream event
+  // (lastSeq moves) and each 10 s expiry, so a stuck older entry never blocks a newer
+  // one and a later read confirms every owner message from history.
+  // Reconciliation for every accepted send still waiting for its echo (review R1): one
+  // background read from the oldest bound seq covers the later ones too. A failed read
+  // is quiet; the effect re-runs on each accepted send, each durable stream event and
+  // each 10 s expiry — anything that changes the chat's state — so a stuck older entry
+  // never blocks a newer one and a later read confirms every owner message from history.
   useEffect(() => {
-    if (bound === undefined) return;
-    void readFrom(Math.max(0, (bound.seq ?? 1) - 1), "background");
-  }, [bound, readFrom]);
+    const oldest = unconfirmedAccepted(state)[0];
+    if (oldest === undefined) return;
+    void readFrom(Math.max(0, (oldest.seq ?? 1) - 1), "background");
+  }, [state, readFrom]);
 
   useEffect(() => {
     let alive = true;

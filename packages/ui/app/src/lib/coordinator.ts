@@ -243,6 +243,18 @@ export function runningTurn(state: ThreadState): string | undefined {
   return undefined;
 }
 
+/**
+ * Every accepted send still waiting for its durable echo, oldest first (review R1): a
+ * timed-out entry keeps its binding and reconciles from history too, so a stuck older
+ * entry never blocks a later one. One history read from the oldest seq returns every
+ * later accepted message as well.
+ */
+export function unconfirmedAccepted(state: ThreadState): readonly PendingMessage[] {
+  return state.pending
+    .filter((p) => p.messageId !== undefined && p.seq !== undefined)
+    .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+}
+
 /** One thing the thread renders, in thread order. `key` is stable for React. */
 export type ChatEntry =
   | { kind: "message"; key: string; role: "user" | "assistant"; text: string; at: string }

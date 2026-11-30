@@ -506,6 +506,111 @@ test("a failed background history read keeps the thread and the streamed text vi
   expect(list?.textContent).toContain("Move MET-46");
 });
 
+test("two accepted sends whose echoes and early reads fail both confirm from history later", async () => {
+  vi.useFakeTimers();
+  try {
+    // The background history reads fail until the daemon recovers (review R1).
+    let historyWorks = false;
+    const userItem = (id: string, seq: number, text: string, turnId: string) => ({
+      type: "user" as const,
+      seq,
+      v: 1 as const,
+      id,
+      at: at(seq),
+      turnId,
+      text,
+    });
+    const read = fetchStub;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/api/coordinator/messages?after=")) {
+        if (!historyWorks) {
+          return new Response(JSON.stringify({ message: "the daemon hiccuped" }), { status: 500 });
+        }
+        // The recovered history holds both durable owner messages.
+        return new Response(
+          JSON.stringify({
+            threadId: "demo",
+            version: 1,
+            items: [
+              userItem("u9", 9, "First send", "t2"),
+              userItem("u10", 10, "Second send", "t3"),
+            ],
+          }),
+          { headers: { "content-type": "application/json" } },
+        );
+      }
+      return read(input, init);
+    });
+    await render(<CoordinatorThread />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const area = document.querySelector<HTMLTextAreaElement>(
+      'textarea[data-slot="coordinator-input"]',
+    );
+    if (area === null) throw new Error("the composer textarea is missing");
+    const send = async (text: string) => {
+      type(area, text);
+      await act(async () => {
+        area.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+        );
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+    };
+
+    // First send: accepted, echo missed, the background read fails.
+    postAnswer = { status: 202, body: { messageId: "u9", turnId: "t2", seq: 9 } };
+    await send("First send");
+    // Second send: accepted too, echo missed; the read fails again for both.
+    postAnswer = { status: 202, body: { messageId: "u10", turnId: "t3", seq: 10 } };
+    await send("Second send");
+    let list = document.querySelector('[data-slot="coordinator-thread-list"]');
+    expect(list?.textContent).toContain("First send");
+    expect(list?.textContent).toContain("Second send");
+
+    // The 10 s expiries fire; reconciliation retries and fails again.
+    await act(async () => {
+      vi.advanceTimersByTime(10_500);
+      await Promise.resolve();
+    });
+    postAnswer = undefined;
+
+    // History is available again; the next durable stream event re-runs the read, which
+    // returns both owner messages and confirms both sends.
+    historyWorks = true;
+    pushFrame("coordinator.turn", {
+      type: "turn",
+      seq: 20,
+      v: 1,
+      id: "turn20",
+      at: at(0),
+      turnId: "t9",
+      state: "ended",
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    list = document.querySelector('[data-slot="coordinator-thread-list"]');
+    expect(list?.textContent).toContain("First send");
+    expect(list?.textContent).toContain("Second send");
+    // Confirmed from history: no pending bubble, no retry link, no full error state.
+    expect(document.querySelector('[data-slot="coordinator-retry"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("Could not load the coordinator chat");
+    const owners = [...(list?.querySelectorAll('[data-owner="true"]') ?? [])];
+    const sent = owners.filter((o) => /First send|Second send/.test(o.textContent ?? ""));
+    expect(sent.length).toBe(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("a running turn shows Stop, and Stop posts the turn id; the echo confirms the bubble", async () => {
   const withLiveTurn: CoordinatorItem[] = [
     item({ seq: 1, type: "user", text: "Move MET-46" }),

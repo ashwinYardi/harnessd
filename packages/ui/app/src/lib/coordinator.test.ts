@@ -24,6 +24,7 @@ import {
   retryPending,
   runningTurn,
   threadView,
+  unconfirmedAccepted,
 } from "./coordinator.ts";
 
 const at = (s: number) => new Date(s * 1000).toISOString();
@@ -287,6 +288,29 @@ test("a 202 that arrives before the stream echo binds the send, and the echo set
   assert.equal(state.pending.length, 0);
   const messages = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
   assert.equal(messages.length, 1);
+});
+
+test("two accepted sends that miss their echoes both confirm when history is read", () => {
+  // Both sends miss their stream echoes; the first one's reads fail through its 10 s
+  // expiry, and a later history read returns both durable owner messages (review R1).
+  let state = addPending(newThreadState(), { text: "First", key: "k1", at: 1 });
+  state = markAccepted(state, "k1", { messageId: "u9", turnId: "t9", seq: 9 });
+  state = expirePending(state, "k1");
+  state = addPending(state, { text: "Second", key: "k2", at: 2 });
+  state = markAccepted(state, "k2", { messageId: "u10", turnId: "t10", seq: 10 });
+  // The reconcile set holds both, oldest first: one history read from the oldest seq
+  // covers both, so the stuck older entry never blocks the later one.
+  assert.deepEqual(
+    unconfirmedAccepted(state).map((p) => p.key),
+    ["k1", "k2"],
+  );
+  state = mergeItems(state, [user(9, "First", "t9"), user(10, "Second", "t10")]);
+  assert.equal(state.pending.length, 0);
+  const users = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
+  assert.equal(users.length, 2);
+  // Both confirmed entries keep their send's key, so the bubbles never re-animate.
+  assert.ok(users[0]?.kind === "message" && users[0].key === "k1");
+  assert.ok(users[1]?.kind === "message" && users[1].key === "k2");
 });
 
 test("a 202 for a message that is not yet in the thread leaves the send pending", () => {
