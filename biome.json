@@ -9,6 +9,7 @@
       "!.claude/skills",
       "!.agents",
       "!**/*.md",
+      "!docs/design/studio",
       "!**/test/fixtures/sync/*/expected"
     ]
   },
