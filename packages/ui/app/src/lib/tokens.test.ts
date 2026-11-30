@@ -101,3 +101,18 @@ test("fg, fg-2 and fg-3 on surface meet WCAG AA (4.5:1) in both themes", () => {
     }
   }
 });
+
+test("the scrollbar thumb reads fg-3 (fg-2 on hover) and keeps 3:1 on surface in both themes", () => {
+  assert.match(css, /--app-scrollbar-thumb: var\(--fg-3\);/);
+  assert.match(css, /--app-scrollbar-thumb-hover: var\(--fg-2\);/);
+  for (const { name, decls } of THEMES) {
+    const surface = luminance(...oklch(decls, "surface"));
+    for (const [fg, token] of [
+      ["fg-3", "thumb"],
+      ["fg-2", "hover"],
+    ] as const) {
+      const ratio = contrast(luminance(...oklch(decls, fg)), surface);
+      assert.ok(ratio >= 3, `${name} ${token}: ${ratio.toFixed(2)}:1`);
+    }
+  }
+});

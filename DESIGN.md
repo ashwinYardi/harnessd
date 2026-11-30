@@ -8,10 +8,11 @@ colors:
   hover: "oklch(0.28 0.011 70) dark, oklch(0.935 0.012 262) light"
   line: "oklch(0.3 0.01 70) dark, oklch(0.89 0.012 262) light; line-strong one step up"
   fg: "oklch(0.955 0.006 85) dark, oklch(0.22 0.03 262) light; fg-2 and fg-3 one and two steps down"
-  rail: "the blue desk sidebar: oklch(0.2 0.045 258) dark, oklch(0.935 0.022 258) light, with rail-raised, rail-hover, rail-line, rail-fg-2 and rail-fg-3"
+  rail: "the blue desk sidebar: oklch(0.2 0.045 258) dark, oklch(0.935 0.022 258) light; rail-raised oklch(0.245 0.05 258) dark, oklch(0.985 0.008 258) light; rail-hover oklch(0.27 0.052 258) dark, oklch(0.905 0.03 258) light; rail-line oklch(0.34 0.055 258) dark, oklch(0.84 0.035 258) light; rail-fg-2 oklch(0.84 0.035 258) dark, oklch(0.38 0.06 258) light; rail-fg-3 oklch(0.74 0.04 258) dark, oklch(0.45 0.06 258) light"
   lamp: "the one accent: oklch(0.91 0.075 85) tungsten dark, oklch(0.27 0.04 262) ink light"
   lamp-ink: "oklch(0.2 0.03 262) dark, oklch(0.98 0.005 262) light"
-  cue: "needs you and blocked only: cue-fill oklch(0.56 0.2 27) dark, oklch(0.53 0.2 27) light, white text"
+  focus: "the Studio focus token: oklch(0.91 0.075 85) dark, oklch(0.45 0.14 262) light"
+  cue: "needs you and blocked only: cue oklch(0.68 0.2 27) dark, oklch(0.58 0.21 27) light; cue-fill oklch(0.56 0.2 27) dark, oklch(0.53 0.2 27) light, white text; cue-text oklch(0.8 0.13 27) dark, oklch(0.5 0.19 27) light; cue-ground oklch(0.245 0.055 27) dark, oklch(0.965 0.025 27) light; cue-raised oklch(0.29 0.065 27) dark, oklch(0.99 0.01 27) light; cue-line oklch(0.45 0.13 27) dark, oklch(0.8 0.08 27) light"
   go: "working, merged, ok: oklch(0.79 0.16 152) dark, oklch(0.6 0.15 152) light"
   hold: "limited, held, paused, budget at 80 percent: oklch(0.83 0.15 78) dark, oklch(0.7 0.15 70) light"
   gels: "the role colours, the same in both themes: see Role gels"
@@ -102,9 +103,20 @@ One colour, one job. Cue red means "needs you" or "blocked", and nothing else is
 | `--hover` | `oklch(0.935 0.012 262)` | `oklch(0.28 0.011 70)` | Menu and item hover |
 | `--line`, `--line-strong` | `oklch(0.89 0.012 262)`, `oklch(0.8 0.016 262)` | `oklch(0.3 0.01 70)`, `oklch(0.4 0.012 70)` | The one hairline, and its hover state |
 | `--fg`, `--fg-2`, `--fg-3` | `oklch(0.22 0.03 262)`, `oklch(0.42 0.03 262)`, `oklch(0.5 0.025 262)` | `oklch(0.955 0.006 85)`, `oklch(0.79 0.012 80)`, `oklch(0.68 0.012 80)` | Text, meta text, faint text. All three pass AA on `--surface` |
-| `--rail`, `--rail-*` | `oklch(0.935 0.022 258)` family | `oklch(0.2 0.045 258)` family | The sidebar: the blue desk, with its own raised, hover, line and text steps |
+| `--rail` | `oklch(0.935 0.022 258)` | `oklch(0.2 0.045 258)` | The sidebar ground: the blue desk |
+| `--rail-raised` | `oklch(0.985 0.008 258)` | `oklch(0.245 0.05 258)` | The active rail row |
+| `--rail-hover` | `oklch(0.905 0.03 258)` | `oklch(0.27 0.052 258)` | A hovered rail row |
+| `--rail-line` | `oklch(0.84 0.035 258)` | `oklch(0.34 0.055 258)` | The rail's own hairline |
+| `--rail-fg-2` | `oklch(0.38 0.06 258)` | `oklch(0.84 0.035 258)` | Rail meta text, tinted from the rail hue |
+| `--rail-fg-3` | `oklch(0.45 0.06 258)` | `oklch(0.74 0.04 258)` | Faint rail text |
 | `--lamp`, `--lamp-ink` | `oklch(0.27 0.04 262)`, `oklch(0.98 0.005 262)` | `oklch(0.91 0.075 85)`, `oklch(0.2 0.03 262)` | The accent: primary fill, focus ring, selection, the done part of a track. Ink on it is `--lamp-ink` |
-| `--cue*` | `--cue-fill` `oklch(0.53 0.2 27)` | `--cue-fill` `oklch(0.56 0.2 27)` | Needs you and blocked only. `--cue-fill` is the button fill; white text passes AA |
+| `--focus` | `oklch(0.45 0.14 262)` | `oklch(0.91 0.075 85)` | The focus token the Studio ring reads |
+| `--cue` | `oklch(0.58 0.21 27)` | `oklch(0.68 0.2 27)` | Cue red, needs you and blocked only |
+| `--cue-fill` | `oklch(0.53 0.2 27)` | `oklch(0.56 0.2 27)` | The cue button fill; white text passes AA |
+| `--cue-text` | `oklch(0.5 0.19 27)` | `oklch(0.8 0.13 27)` | Words on cue grounds and tints |
+| `--cue-ground` | `oklch(0.965 0.025 27)` | `oklch(0.245 0.055 27)` | The Needs you column tint |
+| `--cue-raised` | `oklch(0.99 0.01 27)` | `oklch(0.29 0.065 27)` | A raised row on the cue ground |
+| `--cue-line` | `oklch(0.8 0.08 27)` | `oklch(0.45 0.13 27)` | The cue hairline |
 | `--go`, `--go-text` | `oklch(0.6 0.15 152)`, `oklch(0.45 0.12 152)` | `oklch(0.79 0.16 152)`, `oklch(0.82 0.13 152)` | Working, merged, ok |
 | `--hold`, `--hold-text`, `--hold-ground` | `oklch(0.7 0.15 70)`, `oklch(0.47 0.11 62)`, `oklch(0.96 0.04 85)` | `oklch(0.83 0.15 78)`, `oklch(0.85 0.12 78)`, `oklch(0.26 0.04 78)` | Limited, held, paused, budget at 80 percent |
 
@@ -200,6 +212,12 @@ on panels, `--shadow-2` marks hover and the Needs you panel, `--shadow-3` marks 
 float: the detail pane and a travelling card. In light mode `--shadow-1` has two layers, a
 1 px contact shadow and a 4/12 px ambient shadow, so resting panels lift off the paper.
 No glass, no backdrop blur.
+
+| Token | Dark layers | Light layers |
+|---|---|---|
+| `--shadow-1` | `0 1px 2px oklch(0 0 0 / 0.4), 0 1px 0 oklch(1 0 0 / 0.03) inset` | `0 1px 2px oklch(0.3 0.03 262 / 0.1), 0 4px 12px -6px oklch(0.3 0.03 262 / 0.12)` |
+| `--shadow-2` | `0 2px 4px oklch(0 0 0 / 0.3), 0 12px 24px -8px oklch(0 0 0 / 0.45)` | `0 1px 2px oklch(0.3 0.03 262 / 0.06), 0 10px 24px -10px oklch(0.3 0.03 262 / 0.18)` |
+| `--shadow-3` | `0 4px 8px oklch(0 0 0 / 0.3), 0 24px 48px -12px oklch(0 0 0 / 0.55)` | `0 2px 6px oklch(0.3 0.03 262 / 0.08), 0 24px 48px -16px oklch(0.3 0.03 262 / 0.25)` |
 
 ## Shapes
 

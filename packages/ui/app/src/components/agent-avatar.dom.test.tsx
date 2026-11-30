@@ -50,11 +50,14 @@ test("working shows the soft ring; idle stays still", () => {
   expect(draw("backend", "idle").querySelector(".animate-pulse")).toBeNull();
 });
 
-test("waiting and limited each show their corner mark", () => {
+test("waiting shows the cue lamp and limited the hold mark; cue red is never limited", () => {
   const waiting = draw("backend", "waiting");
   expect(waiting.getAttribute("data-state")).toBe("waiting");
-  expect(waiting.querySelector(".bg-warning")).not.toBeNull();
+  expect(waiting.querySelector(".bg-error")).not.toBeNull();
   const limited = draw("backend", "limited");
   expect(limited.getAttribute("data-state")).toBe("limited");
-  expect(limited.querySelector(".bg-error")).not.toBeNull();
+  expect(limited.querySelector(".bg-warning")).not.toBeNull();
+  // Cue red is needs you and blocked only (tokens.md): limited never renders the cue class.
+  expect(limited.querySelector(".bg-error")).toBeNull();
+  expect(limited.querySelector(".bg-destructive")).toBeNull();
 });

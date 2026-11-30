@@ -351,6 +351,15 @@ test("the live state comes from the events: working, waiting, limited and idle",
     card("docs")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("idle");
 
+  // Cue red is needs you and blocked only; limited is hold amber (tokens.md, D-075).
+  const dot = (name: string) => card(name)?.querySelector("[data-agent-state] > span");
+  expect(dot("backend")?.className).toContain("bg-success");
+  expect(dot("frontend")?.className).toContain("bg-error");
+  expect(dot("frontend")?.className).not.toContain("bg-warning");
+  expect(dot("qa")?.className).toContain("bg-warning");
+  expect(dot("qa")?.className).not.toContain("bg-error");
+  expect(dot("qa")?.className).not.toContain("bg-destructive");
+
   // An agents event applies in place: the hold lifts, so qa turns idle without a reload.
   await push("agents", { ...AGENTS, limits: [] });
   expect(card("qa")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state")).toBe(

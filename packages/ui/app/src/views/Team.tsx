@@ -72,11 +72,12 @@ interface Draft {
   model: string;
 }
 
-/** The state dot's colour. Red, amber and emerald each keep their one job; the accent never. */
+/** The state dot's colour. Cue red is needs you only, hold amber is limited, go green is
+ * working; the lamp never colours a state (tokens.md, D-075). */
 const STATE_DOT: Record<AgentAvatarState, string> = {
   working: "bg-success",
-  waiting: "bg-warning",
-  limited: "bg-error",
+  waiting: "bg-error",
+  limited: "bg-warning",
   idle: "bg-muted-foreground/50",
 };
 
@@ -135,7 +136,7 @@ function StateLine({
             aria-hidden="true"
             className={cn(
               "size-1.5 shrink-0 rounded-full",
-              waiting ? "bg-warning" : STATE_DOT[state],
+              waiting ? "bg-error" : STATE_DOT[state],
             )}
           />
           {waiting ? (

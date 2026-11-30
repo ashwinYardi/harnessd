@@ -134,7 +134,7 @@ export function AgentAvatar({ name, state, className }: AgentAvatarProps) {
           aria-hidden="true"
           className={cn(
             "absolute -end-1 -top-1 size-3 rounded-full border-2 border-card",
-            state === "waiting" ? "bg-warning" : "bg-error",
+            state === "waiting" ? "bg-error" : "bg-warning",
           )}
         />
       )}

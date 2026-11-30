@@ -234,9 +234,10 @@
   --sidebar-border: var(--rail-line);
 
   --control-radius: var(--radius-md);
-  /* The scrollbar reads the hairline steps, so it stays neutral in both themes. */
-  --app-scrollbar-thumb: color-mix(in srgb, var(--line-strong) 75%, var(--surface));
-  --app-scrollbar-thumb-hover: var(--line-strong);
+  /* The scrollbar reads the faint text steps, so the thumb stays visible in both themes
+     (at least 3:1 on its track) without a colour of its own. */
+  --app-scrollbar-thumb: var(--fg-3);
+  --app-scrollbar-thumb-hover: var(--fg-2);
 }
 
 /* Dark: backstage. The stage is warm black serge, never pure black; the desk rail glows
