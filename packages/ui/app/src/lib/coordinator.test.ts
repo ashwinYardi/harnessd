@@ -251,6 +251,44 @@ test("a missed echo is confirmed by the retry's cached 202 when the message is a
   assert.ok(echo?.kind === "message" && echo.key === "key-1");
 });
 
+test("a retry's cached 202 with no new event resolves once the read fills the message in", () => {
+  // The POST's answer was lost; the daemon made the message durable, but nothing is in
+  // the local state yet (review R1, reproduced). The retry returns the cached 202.
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  state = failPending(state, "key-1", { code: "network", message: "The daemon is not reachable." });
+  state = retryPending(state, "key-1", 200);
+  state = markAccepted(state, "key-1", { messageId: "u9", turnId: "t9", seq: 9 });
+  // The 202 alone cannot confirm: the hook now reads the thread from before seq 9, and
+  // the durable message it returns settles the entry by message id.
+  state = mergeItems(state, [user(9, "Move MET-46", "t9")]);
+  assert.equal(state.pending.length, 0);
+  const messages = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0]?.kind === "message" && messages[0].key === "key-1");
+});
+
+test("a 202 for a message already in state confirms at once, with one user message", () => {
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  // The refill's GET loaded the echo before the retry's cached 202 answered.
+  state = mergeItems(state, [user(9, "Move MET-46", "t9")]);
+  state = retryPending(state, "key-1", 200);
+  state = markAccepted(state, "key-1", { messageId: "u9", turnId: "t9", seq: 9 });
+  assert.equal(state.pending.length, 0);
+  const messages = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
+  assert.equal(messages.length, 1);
+});
+
+test("a 202 that arrives before the stream echo binds the send, and the echo settles it", () => {
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  state = markAccepted(state, "key-1", { messageId: "u9", turnId: "t9", seq: 9 });
+  assert.equal(state.pending.length, 1); // Waiting, bound to the accepted message.
+  // The stream echo arrives later: the send settles by message id.
+  state = mergeItems(state, [user(9, "Move MET-46", "t9")]);
+  assert.equal(state.pending.length, 0);
+  const messages = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
+  assert.equal(messages.length, 1);
+});
+
 test("a 202 for a message that is not yet in the thread leaves the send pending", () => {
   let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
   state = markAccepted(state, "key-1", { messageId: "u5", turnId: "t9", seq: 5 });

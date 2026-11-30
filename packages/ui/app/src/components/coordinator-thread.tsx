@@ -74,20 +74,27 @@ export function useCoordinatorThread() {
   const [sendError, setSendError] = useState<WriteFailure | undefined>(undefined);
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
-  const read = useCallback(async (): Promise<void> => {
+  /** One thread read, from `after` (0 reads the whole thread). Merges; never fails loud:
+   *  a failed read leaves the state as it is for the retry (a failed refill read rejects
+   *  for the stream's retry path through the callers that rethrow). */
+  const readFrom = useCallback(async (after: number, rethrow = false): Promise<void> => {
     try {
-      const last = stateRef.current.lastSeq;
       const view = await request<CoordinatorMessagesView>(
-        last > 0 ? `/api/coordinator/messages?after=${last}` : "/api/coordinator/messages",
+        after > 0 ? `/api/coordinator/messages?after=${after}` : "/api/coordinator/messages",
       );
-      // A failed read leaves the state as it is; the retry refills it. An older daemon
-      // that answers without a list is an empty thread.
+      // An older daemon that answers without a list is an empty thread.
       setState((s) => mergeItems(s, view.items ?? []));
       setStatus({ kind: "ready" });
     } catch (e) {
       setStatus({ kind: "error", error: message(e) });
+      if (rethrow) throw e;
     }
   }, []);
+
+  const read = useCallback(
+    (rethrow = false): Promise<void> => readFrom(stateRef.current.lastSeq, rethrow),
+    [readFrom],
+  );
 
   const stopTimer = useCallback((key: string) => {
     const timer = timers.current.get(key);
@@ -110,16 +117,28 @@ export function useCoordinatorThread() {
     [stopTimer],
   );
 
-  const postMessage = useCallback((key: string, text: string) => {
-    postMessageRequest(text, key).then(
-      (accepted) => setState((s) => markAccepted(s, key, accepted)),
-      (error: unknown) => {
-        const failure = writeFailure(error);
-        setState((s) => failPending(s, key, { code: failure.code, message: failure.message }));
-        setSendError(failure);
-      },
-    );
-  }, []);
+  const postMessage = useCallback(
+    (key: string, text: string) => {
+      postMessageRequest(text, key).then(
+        (accepted) => {
+          const next = markAccepted(stateRef.current, key, accepted);
+          setState(next);
+          // The echo may never come: a retry's cached 202 emits no new event (review
+          // R1). If the durable message is not in the thread yet, read it from just
+          // before the accepted seq and reconcile by message id.
+          if (!next.items.some((item) => item.id === accepted.messageId)) {
+            void readFrom(Math.max(0, accepted.seq - 1));
+          }
+        },
+        (error: unknown) => {
+          const failure = writeFailure(error);
+          setState((s) => failPending(s, key, { code: failure.code, message: failure.message }));
+          setSendError(failure);
+        },
+      );
+    },
+    [readFrom],
+  );
 
   const send = useCallback(
     (text: string) => {
@@ -172,8 +191,9 @@ export function useCoordinatorThread() {
       }),
     ];
     // The reconnect owner's refill: the thread read runs at every snapshot-required,
-    // beside the page's own reads, and never opens a second stream (D-024).
-    const offRefetch = events.addRefetch(() => read());
+    // beside the page's own reads, and never opens a second stream (D-024). A failed
+    // read rejects, so the refill goes to its retry path (MET-293).
+    const offRefetch = events.addRefetch(() => read(true));
     return () => {
       alive = false;
       for (const unsubscribe of off) unsubscribe();

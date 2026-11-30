@@ -189,8 +189,9 @@ export function markAccepted(
   key: string,
   accepted: CoordinatorMessageAccepted,
 ): ThreadState {
+  // A retry binds its failed entry too: the cached 202 is the same send's answer.
   const pending = state.pending.map((p) =>
-    p.key === key && p.state === "pending"
+    p.key === key
       ? { ...p, turnId: accepted.turnId, messageId: accepted.messageId, seq: accepted.seq }
       : p,
   );
