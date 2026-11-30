@@ -13,6 +13,7 @@ import type {
   JobView,
   LoopView,
   PauseState,
+  StudioSnapshot,
 } from "./api.ts";
 import type {
   CoordinatorAnswerItem,
@@ -53,6 +54,7 @@ export interface ServerEventPayloads {
   pause: PauseState;
   board: BoardSnapshot;
   agents: AgentsSnapshot;
+  studio: StudioSnapshot;
   loop: LoopView;
   log: LogLine;
   job: JobView;
@@ -102,6 +104,7 @@ export const SERVER_EVENT_DURABILITY = {
   pause: "ephemeral",
   board: "ephemeral",
   agents: "ephemeral",
+  studio: "ephemeral",
   loop: "ephemeral",
   log: "durable",
   job: "durable",
@@ -140,6 +143,7 @@ export const SNAPSHOT_EVENT_TYPES = [
   "agents",
   "board",
   "loop",
+  "studio",
   "coordinator.state",
 ] as const;
 

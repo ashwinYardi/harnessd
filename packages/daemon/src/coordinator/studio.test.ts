@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { BoardIssue } from "@harnessd/shared";
+import { emptyLoopState } from "./state.ts";
+import { deriveStudio, type StudioSignals } from "./studio.ts";
+
+const at = "2026-11-30T10:00:00.000Z";
+const earlier = "2026-11-30T09:00:00.000Z";
+const until = "2026-11-30T11:00:00.000Z";
+
+function issue(id: string, state: string): BoardIssue {
+  return {
+    id,
+    key: id,
+    title: id,
+    state,
+    priority: 0,
+    labels: [],
+    url: "",
+    blockedBy: [],
+    updatedAt: at,
+  };
+}
+
+function fixture(parentState = "In Progress", partState = "Ready"): StudioSignals {
+  const state = emptyLoopState();
+  state.splits = { parent: { key: "parent", parts: ["part", "next"], qa: "check", at } };
+  return {
+    state,
+    issues: [issue("parent", parentState), issue("part", partState), issue("next", "Ready")],
+    metrics: { tickets: {} },
+    runs: [],
+    heads: {},
+    now: new Date(at),
+  };
+}
+
+test("Plan begins with the grill and Ready parents without admission stay out", () => {
+  const input = fixture("Ready");
+  delete input.state.splits;
+  input.issues.push(issue("queued", "Ready"));
+  assert.deepEqual(deriveStudio(input).lanes, []);
+  input.runs = [{ issueKey: "parent", agent: "planner", role: "coordinator", startedAt: earlier }];
+  assert.deepEqual(deriveStudio(input).lanes, [
+    {
+      key: "parent",
+      title: "parent",
+      stop: "plan",
+      agent: "planner",
+      needsInput: false,
+      blocked: false,
+      stops: {},
+      admittedAt: earlier,
+    },
+  ]);
+});
+
+test("Build waits with no agent and takes the first unmerged part", () => {
+  const input = fixture("In Progress", "Done");
+  input.runs = [
+    { issueId: "next", issueKey: "next", agent: "builder", role: "backend", startedAt: at },
+  ];
+  assert.equal(deriveStudio(input).lanes[0]?.agent, "builder");
+  input.runs = [];
+  const lane = deriveStudio(input).lanes[0];
+  assert.equal(lane?.stop, "build");
+  assert.equal(lane?.agent, undefined);
+  assert.deepEqual(lane?.stops, {});
+});
+
+test("Review waits for approval at the current head and QA owns the same approved head", () => {
+  const input = fixture("In Progress", "In Review");
+  input.state.shipped = { part: { key: "part", branch: "branch", prUrl: "", at } };
+  input.heads = { part: "new" };
+  input.state.reviewerHeads = { part: { sha: "old", verdict: "approved", findings: [], at } };
+  assert.equal(deriveStudio(input).lanes[0]?.stop, "review");
+  input.state.reviewerHeads.part = { sha: "new", verdict: "approved", findings: [], at };
+  input.runs = [
+    { issueId: "check", issueKey: "check", agent: "tester", role: "qa", startedAt: at },
+  ];
+  assert.equal(deriveStudio(input).lanes[0]?.stop, "qa");
+  assert.equal(deriveStudio(input).lanes[0]?.agent, "tester");
+  input.runs = [];
+  input.state.reviewedHeads = { part: { sha: "new", verdict: "approved" } };
+  assert.equal(deriveStudio(input).lanes[0]?.stop, "qa");
+  assert.equal(deriveStudio(input).lanes[0]?.agent, undefined);
+});
+
+test("Needs input retains the lane and its last teammate, in admission order", () => {
+  const input = fixture("Needs input");
+  input.issues.push(issue("first", "In Progress"), issue("first-part", "Ready"));
+  input.state.splits = {
+    ...input.state.splits,
+    first: { key: "first", parts: ["first-part"], qa: "first-qa", at: earlier },
+  };
+  input.metrics.tickets.parent = { lastAgent: "builder", stops: { build: earlier } };
+  const lanes = deriveStudio(input).lanes;
+  assert.deepEqual(
+    lanes.map(({ key }) => key),
+    ["first", "parent"],
+  );
+  assert.equal(lanes[1]?.needsInput, true);
+  assert.equal(lanes[1]?.agent, "builder");
+  assert.deepEqual(lanes[1]?.stops, { build: earlier });
+});
+
+test("a harness hold carries its optional reset, and triage carries its own backoff", () => {
+  const input = fixture();
+  input.heldHarness = (id) => (id === "part" ? "codex" : undefined);
+  input.limits = [{ harness: "codex", until, backoff: false }];
+  assert.deepEqual(deriveStudio(input).lanes[0]?.hold, { kind: "harness", until });
+  input.limits = [{ harness: "codex", until, backoff: true }];
+  assert.deepEqual(deriveStudio(input).lanes[0]?.hold, { kind: "harness" });
+  input.state.triage = { backoff: { part: { until, ms: 60_000 } } };
+  assert.deepEqual(deriveStudio(input).lanes[0]?.hold, { kind: "backoff", until });
+  input.now = new Date(until);
+  assert.equal(deriveStudio(input).lanes[0]?.stop, "build");
+});
+
+test("Merged requires Done and all parts merged, and leaves with the board card", () => {
+  const input = fixture("Done", "Done");
+  assert.deepEqual(deriveStudio(input).lanes, []);
+  input.issues[2] = issue("next", "Done");
+  input.metrics.merges = [
+    {
+      parentId: "parent",
+      pr: 1,
+      key: "part",
+      title: "Part",
+      author: "builder",
+      roles: ["backend"],
+      mergedAt: earlier,
+    },
+    {
+      parentId: "parent",
+      pr: 2,
+      key: "next",
+      title: "Next",
+      author: "builder",
+      roles: ["backend", "reviewer", "qa"],
+      mergedAt: at,
+    },
+    {
+      parentId: "other",
+      pr: 3,
+      key: "old",
+      title: "Old",
+      author: "builder",
+      roles: [],
+      mergedAt: "2026-11-27T10:00:00.000Z",
+    },
+  ];
+  assert.equal(deriveStudio(input).lanes[0]?.stop, "merged");
+  assert.deepEqual(
+    deriveStudio(input).merges.map(({ pr }) => pr),
+    [2, 1],
+  );
+  input.issues.shift();
+  assert.deepEqual(deriveStudio(input).lanes, []);
+  assert.equal(deriveStudio(input).merges.length, 2);
+});

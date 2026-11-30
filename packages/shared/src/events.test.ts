@@ -13,6 +13,7 @@ test("the durability map marks log, job and stored chat items durable", () => {
     pause: "ephemeral",
     board: "ephemeral",
     agents: "ephemeral",
+    studio: "ephemeral",
     loop: "ephemeral",
     log: "durable",
     job: "durable",
@@ -49,7 +50,7 @@ test("isDurable names the replayable types", () => {
   ]);
 });
 
-test("isSnapshotEvent picks the five state channels and not the durable or control ones", () => {
+test("isSnapshotEvent picks the six state channels and not the durable or control ones", () => {
   const types = Object.keys(SERVER_EVENT_DURABILITY) as ServerEventType[];
   assert.deepEqual(types.filter(isSnapshotEvent).sort(), [
     "agents",
@@ -57,6 +58,7 @@ test("isSnapshotEvent picks the five state channels and not the durable or contr
     "coordinator.state",
     "loop",
     "pause",
+    "studio",
   ]);
 });
 
@@ -115,4 +117,13 @@ test("the coordinator state is accepted and stays ephemeral", () => {
   };
   assert.equal(isDurable(state.type), false);
   assert.equal(isSnapshotEvent(state.type), true);
+});
+
+test("Studio delivers the latest snapshot without a replay ID", () => {
+  const event: ServerEvent = {
+    type: "studio",
+    data: { at: "2026-11-30T10:00:00.000Z", lanes: [], merges: [] },
+  };
+  assert.equal(isSnapshotEvent(event.type), true);
+  assert.equal(isDurable(event.type), false);
 });

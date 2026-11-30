@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
-import type { JobView, LoopView } from "@harnessd/shared";
+import type { JobView, LoopView, StudioSnapshot } from "@harnessd/shared";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config/load.ts";
 import { resolveCtlCommand } from "./coordinator/chat.ts";
@@ -130,6 +131,7 @@ test("createApp holds every method and path of the routes runLoop served", async
       [
         "GET /api/board",
         "GET /api/agents",
+        "GET /api/studio",
         "GET /api/logs",
         "GET /api/events",
         "POST /api/issues",
@@ -935,5 +937,38 @@ test("GET /api/metrics serves the rows in metrics.json and the totals, in setup 
   } finally {
     app.close();
     await daemon.close();
+  }
+});
+
+test("GET /api/studio returns an empty snapshot during setup", async () => {
+  const { app } = await makeApp();
+  await app.prepare();
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const response = await fetch(`${daemon.url}/api/studio`);
+    assert.equal(response.status, 200);
+    const { at, ...studio } = (await response.json()) as StudioSnapshot;
+    assert.ok(Number.isFinite(Date.parse(at)));
+    assert.deepEqual(studio, { lanes: [], merges: [] });
+    const stream = await fetch(`${daemon.url}/api/events`, { signal: AbortSignal.timeout(5_000) });
+    const events = await readEvents(stream, (items) =>
+      items.some((item) => item.event === "studio"),
+    );
+    const frame = events.find((item) => item.event === "studio");
+    assert.equal(frame?.id, undefined);
+    assert.deepEqual(frame?.data, { ...studio, at });
+    // fetch cannot set Host, so a raw request checks the loopback rule.
+    const forbidden = await new Promise<number | undefined>((resolve, reject) => {
+      const req = request(`${daemon.url}/api/studio`, { headers: { host: "evil.test" } }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(forbidden, 403);
+  } finally {
+    await daemon.close();
+    await app.close();
   }
 });

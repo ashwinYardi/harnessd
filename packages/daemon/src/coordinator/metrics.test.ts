@@ -664,3 +664,55 @@ test("a snapshot says whether the file loaded (MET-289)", async () => {
   fail = false;
   assert.equal((await r.metrics.snapshot()).loaded, true);
 });
+
+test("Studio stop entry times are recorded once and survive reloading", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-studio-metrics-"));
+  roots.push(root);
+  const store = createFileMetricsStore(root);
+  let now = at(0);
+  const recorder = createMetricsRecorder({ store, now: () => now });
+  recorder.record({
+    type: "studio-stop",
+    parentId: "parent",
+    stop: "build",
+    at: now.toISOString(),
+  });
+  now = at(5);
+  recorder.record({
+    type: "studio-stop",
+    parentId: "parent",
+    stop: "build",
+    at: now.toISOString(),
+  });
+  recorder.record({
+    type: "studio-stop",
+    parentId: "parent",
+    stop: "review",
+    at: now.toISOString(),
+  });
+  await recorder.snapshot();
+  assert.deepEqual((await store.load()).tickets.parent?.studio?.stops, {
+    build: at(0).toISOString(),
+    review: at(5).toISOString(),
+  });
+});
+
+test("a malformed Studio stops map is dropped and legacy run-stop counters still load", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-studio-metrics-"));
+  roots.push(root);
+  await mkdir(join(root, ".harnessd", "state"), { recursive: true });
+  await writeFile(
+    metricsStatePath(root),
+    JSON.stringify({
+      tickets: {
+        old: { key: "MET-1", stops: { timeout: 3 } },
+        malformed: { key: "MET-2", studio: { stops: { build: "yesterday" } } },
+      },
+    }),
+  );
+  const { tickets } = await createFileMetricsStore(root).load();
+  assert.deepEqual(tickets.old?.stops, { timeout: 3 });
+  assert.equal(tickets.old?.studio, undefined);
+  assert.equal(tickets.malformed?.key, "MET-2");
+  assert.equal(tickets.malformed?.studio?.stops, undefined);
+});
