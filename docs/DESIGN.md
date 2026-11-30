@@ -1,8 +1,9 @@
 # Design: the harnessd control plane
 
 > **The bar is the Studio prototype (D-075).** Open `docs/design/studio/index.html` and its
-> screenshots before any UI edit. Its `tokens.md`, `motion.md` and `personas.md` win over the
-> older token values below until a frontend part ports them into `index.css` and this file.
+> screenshots before any UI edit. Its tokens, type scale, role gels, avatar ramp and state
+> treatments are ported into `packages/ui/app/src/index.css` and tabled below; the shell,
+> the teammate characters and the screenshots refresh in the later parts of MET-317.
 
 The human design brief (MET-303). The token reference the impeccable skill and its hooks read
 lives in the root [DESIGN.md](../DESIGN.md); both files take their values from
@@ -25,11 +26,12 @@ borders, quiet surfaces and the dark default — **not** from larger type: body 
 
 A left sidebar, a main pane, and an optional detail pane on the right.
 
-- **Sidebar (224 px; a 48 px icon rail below 768 px).** The header shows the brand mark and
+- **Sidebar (232 px; a 64 px icon rail below 768 px).** The header shows the brand mark and
   then the repo name (from GET /api/loop, no owner). Then the views: **Coordinator, Board,
   Team, Logs, Settings** — read from the one routes table, as are the command palette and the
   `G` chord. The footer holds the loop state and the one pause control, with the two stream
-  facts under it.
+  facts under it. The rail is the blue desk: it reads the `--rail` family, not the paper
+  tokens.
 - **Loop state.** Running; Paused (with the time and the reason); or Setup (with the number
   of blockers to fix). Next to it the pause control — the only one in the app. Under it, two
   separate facts, never folded into one "Live" dot: **Transport** (Connected or
@@ -37,7 +39,7 @@ A left sidebar, a main pane, and an optional detail pane on the right.
   icon button plus a status dot whose accessible name carries the whole line.
 - **Main pane.** The view. The header above it keeps the view title and the time-bound
   context: harness holds, the last poll, the Needs you count, and the Start actions. While
-  paused it is an amber band.
+  paused it takes the hold tint.
 - **Detail pane.** One slot, closed by default. A view opens it with content; Esc or the
   close button closes it. The view keeps its width — the pane overlays it: at 1024 px and up
   a quiet floating panel without a backdrop, below that an overlay sheet with one. The board
@@ -51,77 +53,133 @@ A left sidebar, a main pane, and an optional detail pane on the right.
 
 ## Tokens
 
-Values live in `packages/ui/app/src/index.css`. A PR that changes a token updates the root
-[DESIGN.md](../DESIGN.md) and this file.
+Values live in `packages/ui/app/src/index.css` (D-075: the Studio prototype in
+`docs/design/studio/` is the source; invent no new colours, sizes or curves). A PR that
+changes a token updates the root [DESIGN.md](../DESIGN.md) and this file. The dark values
+sit on `:root` and `.dark`, the light values on `:root:not(.dark)`; `public/theme.js` and
+`hooks/useTheme.ts` set the `.dark` class, and dark is the default.
 
 ### Colour
 
+One colour, one job. Cue red means "needs you" or "blocked", and nothing else is red.
+
 | Token | Light | Dark | Job |
 |---|---|---|---|
-| background | zinc-25 `oklch(99.2% 0 0)` | `#000` | The page and the main pane |
-| foreground | zinc-900 | neutral-100 | Text |
-| card, popover | white | neutral-950 mixed with 3% white | Cards and overlays |
-| brand (accent) | `oklch(0.508 0.09 178.6)` | `oklch(0.539 0.095 179.7)` | The one accent: primary fill, focus ring, switch. One `--brand` line swaps it |
-| muted-foreground | zinc-600 | neutral-400 | Meta text |
-| border / input | zinc-200 / zinc-300 | white 8% / white 14% | The few borders there are |
-| error / destructive | red-500 / red-600 | 90% red-500 and 10% white / red-600 | Needs you, Blocked, failures |
-| warning | amber-500 | amber-500 (text amber-400) | Budgets at 80%, stopping, paused |
-| success | emerald-500 | emerald-500 (text emerald-400) | Live dots, ok checks |
-| sidebar | zinc-50 | card | The rail |
+| ground | `oklch(0.972 0.006 262)` | `oklch(0.165 0.008 70)` | The page and the main pane. Warm serge in dark, never pure black |
+| surface | `oklch(1 0 0)` | `oklch(0.205 0.009 70)` | Panels, cards, rows |
+| raised, hover | `oklch(0.985 0.004 262)`, `oklch(0.935 0.012 262)` | `oklch(0.245 0.01 70)`, `oklch(0.28 0.011 70)` | Row hover and inputs; menu and item hover |
+| line, line-strong | `oklch(0.89 0.012 262)`, `oklch(0.8 0.016 262)` | `oklch(0.3 0.01 70)`, `oklch(0.4 0.012 70)` | The one hairline, and its hover state |
+| fg, fg-2, fg-3 | `oklch(0.22 0.03 262)`, `oklch(0.42 0.03 262)`, `oklch(0.5 0.025 262)` | `oklch(0.955 0.006 85)`, `oklch(0.79 0.012 80)`, `oklch(0.68 0.012 80)` | Text, meta, faint. All three pass AA on surface |
+| rail and its family | `oklch(0.935 0.022 258)`, rail-raised, rail-hover, rail-line, rail-fg-2, rail-fg-3 | `oklch(0.2 0.045 258)` and family | The sidebar: the blue desk. Inside the rail, the rail tokens replace surface, hover, line, fg-2 and fg-3, so text stays tinted from the rail hue |
+| lamp, lamp-ink | `oklch(0.27 0.04 262)`, `oklch(0.98 0.005 262)` | `oklch(0.91 0.075 85)`, `oklch(0.2 0.03 262)` | The accent: primary fill, focus ring, selection, the done part of a track. Tungsten in dark, ink in light; `--lamp-ink` is the text on it |
+| cue family | cue-fill `oklch(0.53 0.2 27)` | cue-fill `oklch(0.56 0.2 27)` | Needs you and Blocked only. cue-fill is the button fill, white text passes AA; cue-ground and cue-raised tint the Needs you column |
+| go, go-text | `oklch(0.6 0.15 152)`, `oklch(0.45 0.12 152)` | `oklch(0.79 0.16 152)`, `oklch(0.82 0.13 152)` | Working, merged, ok |
+| hold, hold-text, hold-ground | `oklch(0.7 0.15 70)`, `oklch(0.47 0.11 62)`, `oklch(0.96 0.04 85)` | `oklch(0.83 0.15 78)`, `oklch(0.85 0.12 78)`, `oklch(0.26 0.04 78)` | Limited, held, paused, budget at 80 percent |
 
-Text contrast meets WCAG AA in both themes; the computed pairs are tabled in the root
-DESIGN.md. Red, amber and emerald each do one job; the brand accent is never a state colour.
+The shadcn names the primitives read point at these tokens (tokens.md, "Map to the shadcn
+names"): `--background`→`--ground`, `--foreground`→`--fg`, `--card`/`--popover`→`--surface`,
+`--muted`→`--raised`, `--muted-foreground`→`--fg-2`, `--border`→`--line`,
+`--input`→`--line-strong`, `--primary`/`--ring`/`--brand`→`--lamp`,
+`--primary-foreground`/`--brand-foreground`→`--lamp-ink`, `--destructive`→`--cue-fill`,
+`--sidebar`→`--rail`; success, warning and error read `--go`, `--hold` and `--cue`.
+
+Text contrast meets WCAG AA in both themes, computed from the oklch values; the pairs are
+tabled in the root DESIGN.md, and `lib/tokens.test.ts` checks lamp-ink on lamp, white on
+cue-fill, gel-ink on every gel, and fg, fg-2 and fg-3 on surface in both themes.
+
+### Role gels
+
+The role colour is a theatre-gel pastel, the same in both themes: the avatar ground and the
+role chip, never a state. Mark and chip ink: `--gel-ink` `oklch(0.24 0.03 262)`, which
+passes AA on every gel.
+
+| Role | Token | oklch |
+|---|---|---|
+| Coordinator | `--gel-coordinator` | `oklch(0.84 0.085 62)` apricot |
+| Backend | `--gel-backend` | `oklch(0.81 0.075 265)` periwinkle |
+| Frontend | `--gel-frontend` | `oklch(0.83 0.075 355)` rose |
+| Reviewer | `--gel-reviewer` | `oklch(0.89 0.1 112)` citron |
+| QA | `--gel-qa` | `oklch(0.85 0.08 165)` mint |
 
 ### Type scale
 
-One system sans, weights before sizes for hierarchy.
+Three self-hosted faces (SIL OFL 1.1, `packages/ui/THIRD_PARTY_NOTICES.md`): Bricolage
+Grotesque for display, Schibsted Grotesk for the body — the base sans face — and IBM Plex
+Mono for data. Steps: 36 / 22 / 16 / 14 / 12. Each heading step is 1.3x or more.
 
-| Level | Size | Weight | Where |
-|---|---|---|---|
-| Body | 14 px | 400 | Anything a person reads |
-| Heading | 14 px | 600 | View titles, column heads |
-| Meta | 12 px | 400 | Status lines, hints, facts |
-| Tag | 11 px | 500 | Badges, keys |
-| Data | 12 px mono | 400 | Issue keys, log lines, tool actions, figures |
+| Level | Size | Face | Weight | Where |
+|---|---|---|---|---|
+| Display | 36 px | Bricolage Grotesque, stretch 82% | 700 | View title |
+| H2 | 22 px | Bricolage Grotesque, stretch 88% | 650 | Section title, teammate name. Board column heads use 16 px |
+| Station | 13 px | Bricolage Grotesque, stretch 84% | 650 | Running-order station labels, board rail names |
+| H3 | 16 px | Schibsted Grotesk | 600 | Card names |
+| Body | 14 px | Schibsted Grotesk | 400 to 550 | Anything a person reads |
+| Meta | 12 px | Schibsted Grotesk | 400 to 600 | Facts, hints, state words |
+| Data | 12 px | IBM Plex Mono | 400 to 500 | Issue keys, PR numbers, times, tokens, logs, commands, key hints |
 
-All figures are tabular. Monospace only for data, never as a costume.
+Use tabular numbers (`font-variant-numeric: tabular-nums`) only on figures. Do not turn it
+on for the whole body: Schibsted Grotesk then sets colons and commas at figure width.
 
-### Spacing
+### Spacing, size, radius
 
 | Token or use | Value |
 |---|---|
-| Base spacing step | 4 px |
-| View gutters | 16 px |
-| Control height | 32 px default, 28 px sm, 24 px xs |
-| Header height | 52 px |
-| Sidebar width | 224 px, 48 px below 768 px |
+| Base spacing step | 4 px. `--space-1` to `--space-10`: 4, 8, 12, 16, 20, 24, 32, 40 px |
+| `--space-px`, `--space-0h`, `--space-1h`, `--space-2h` | 1, 2, 6, 10 px. Optical fixes only: key padding, avatar overlap, board gap. Use a token, never a bare px value |
+| View gutter | 24 px (16 px below 768 px) |
+| Header height | 72 px (60 px below 768 px) |
+| Sidebar width | 232 px (64 px icon rail below 768 px; the rail shows the loop word under its lamp) |
+| Control height | 32 px, 28 px small |
+| `--radius-sm` | 4 px. Keys, tags |
+| `--radius-md` | 6 px. Buttons, selects |
+| `--radius-lg` | 10 px. Cards, rows |
+| `--radius-xl` | 14 px. Panels, board columns, the detail pane |
+| `--radius-full` | 999 px. Pills, counts, avatars |
 
-### Radius
+### Shadows
 
-| Token | Value | Where |
-|---|---|---|
-| sm | 4 px | Badges, dots |
-| md | 6 px | Small blocks |
-| lg (`--radius`, `--control-radius`) | 8 px | Controls, inputs, cards |
-| xl | 12 px | Cards, board columns |
-| 2xl | 16 px | Dialogs, the command palette |
+Neutral only, with an offset and a soft blur. No coloured glow. `--shadow-1` sits on resting
+panels, `--shadow-2` marks hover and the Needs you panel, `--shadow-3` marks things that
+float: the detail pane and a travelling card. In light mode `--shadow-1` has two layers, a
+1 px contact shadow and a 4/12 px ambient shadow, so resting panels lift off the paper.
 
 ### Motion
 
 | Token | Value | Where |
 |---|---|---|
-| fast | 100 ms | Hover, tooltip, sidebar row |
-| base | 150 ms | Button, dialog, toast, select, tabs |
-| max | 200 ms | Switch, theme change |
-| view | 250–350 ms | A view transition, a shared-element move, card travel and the merge settle; spring or ease-out (D-072) |
-| breathe | 2 s loop | The working ring on a Team card's avatar: the one ambient loop, opacity only (D-072) |
-| ease | ease-out; drawer `cubic-bezier(0.32, 0.72, 0, 1)` | Sheets and drawers |
-| reduced | `prefers-reduced-motion` stops every transition and animation | Always |
+| `--dur-press` | 100 ms | Press scale (0.97; cards 0.985) |
+| `--dur-hover` | 140 ms | Hover colour and border |
+| `--dur-base` | 180 ms | Theme change, pane fade |
+| `--dur-view` | 260 ms | View change, ring enter, pane slide |
+| `--dur-travel` | 340 ms | Card travel, lane grow, merge settle |
+| `--dur-ring` | 2400 ms | The working ring. The only loop |
+| `--ease-out` | `cubic-bezier(0.22, 1, 0.36, 1)` | All moves |
+| `--ease-settle` | `cubic-bezier(0.16, 1, 0.3, 1)` | The merge stop settle |
+| `--ease-in-out` | `cubic-bezier(0.65, 0, 0.35, 1)` | An actor leaving a station |
 
-Interface motion stays at 200 ms or less; a view move — a transition, a shared element or
-card travel — takes at most 350 ms (D-072). The one exception is the working ring's 2 s
-breathe: an ambient loop that marks live work, not feedback, and the only animation in the
-app that runs on its own. `prefers-reduced-motion` stops them all.
+Interface motion stays at 340 ms or less; hover and press stay at 100 to 150 ms. The one
+exception is the working ring's 2.4 s loop: an ambient arc that marks live work, not
+feedback, and the only animation that runs on its own. `prefers-reduced-motion` stops every
+animation and transition; the end state shows at once.
+
+### Avatars and state treatments
+
+Avatars come in 20, 24, 28, 32, 40, 56 and 72 px only. Size tells importance; colour does
+not. The role mark hides at 20 to 24 px. 72 px is the Team card; 56 px the coordinator chat
+header and the clean-day line; 32 px the current station on a running-order track; 28 px the
+coordinator's message gutter; 40 px a merged PR's author and the empty Needs you column.
+
+Every state has a shape on the avatar and a word next to a lamp. Colour is never the only
+signal (personas.md).
+
+| State | On the avatar | Word and lamp |
+|---|---|---|
+| Working | Green ring with a turning arc (2.4 s loop) | "Working", solid green lamp |
+| Idle | No ring. Slightly lower saturation | "Idle", hollow grey lamp |
+| Waiting on the owner | Red cue lamp, top right, steady | "Needs you", red lamp with a soft ring |
+| Limited | Dashed amber ring, still | "Limited until <time>", hollow amber lamp |
+| Blocked | Solid red ring and the red cue lamp | "Blocked" or the block reason, red lamp |
+| Shipped | No ring, no mark | The PR number and time, or the clean-day sentence |
 
 ## The rules every later UI ticket follows
 
@@ -131,9 +189,10 @@ app that runs on its own. `prefers-reduced-motion` stops them all.
    Check every change in both themes, at 1280×800 and 390×844.
 3. **Dense and calm.** Fewer borders, quiet surfaces, the dark default — never larger type.
    Body 14 px, meta 12 px, data mono 12 px.
-4. **Colour does one job each.** The brand accent is the only accent; red is Needs you,
-   Blocked and failures; amber is budgets, stopping and paused; emerald is live and ok. State
-   names are words next to dots, not colour alone.
+4. **Colour does one job each.** The lamp is the only accent; cue red is Needs you and
+   Blocked; go green is working, merged and ok; hold amber is budgets, stopping and paused.
+   The role gels mark roles, never states. State names are words next to lamps, not colour
+   alone.
 5. **No decoration without a job.** No gradient text, glass, backdrop blur, emoji, eyebrow
    labels or filler copy. Illustration is welcome where it has a job — identity, an empty
    state or a moment of delight — and it is always original, made for harnessd (D-072).
@@ -257,14 +316,15 @@ same Move to menu), **Open in Linear**, and a **Comment** box that posts to Line
   </picture>
 </p>
 
-One card per teammate, in the agents snapshot's order. The avatar is an original portrait
-harnessd draws from a hash of the name (D-072): shapes only, from the zinc ramp, so the state
-colours stay theirs. The state lives on the avatar too — a soft emerald ring while working,
-a corner mark when waiting (amber) or limited (red), still when idle — and again as words
-next to a dot on the card. The harness shows with its one-colour logo, and the harness and
-model are menus: a harness is pickable only when its card carries capabilities, and a model
-menu lists what that harness's own route answers. Opening a menu never opens the pane; the
-card's name and avatar open it.
+One card per teammate, in the agents snapshot's order. Each teammate is a character
+(personas.md): the avatar is an original Open Peeps portrait drawn from a hash of the name,
+sitting on the role gel disc, so the state colours stay theirs. The state lives on the
+avatar too, per the state treatments table above — the turning green ring while working, the
+red cue lamp when the issue needs the owner, a dashed amber ring while limited, still when
+idle — and again as words next to a lamp on the card. The harness shows with its one-colour
+logo, and the harness and model are menus: a harness is pickable only when its card carries
+capabilities, and a model menu lists what that harness's own route answers. Opening a menu
+never opens the pane; the card's name and avatar open it.
 
 ### Logs
 
