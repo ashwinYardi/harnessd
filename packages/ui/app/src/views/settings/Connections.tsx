@@ -19,7 +19,7 @@ import { type SecretId, type SecretState, secretFor } from "../../lib/secrets.ts
 import { connectionService } from "../../lib/services.ts";
 import { connectionCards } from "../../lib/setup.ts";
 import { readSecrets } from "../../setupApi.ts";
-import { ErrorState } from "../common.tsx";
+import { StudioEmptyState, StudioErrorState } from "../common.tsx";
 import { CheckLine, StateBadge } from "./parts.tsx";
 import { SecretField } from "./SecretField.tsx";
 
@@ -77,7 +77,12 @@ export function Connections({ status }: { status: Status }) {
     );
   }
   if (s.status === "error") {
-    return <ErrorState onRetry={status.retry} text={`Could not run the checks. ${s.error}`} />;
+    return (
+      <StudioErrorState onRetry={status.retry} text={`Could not run the checks. ${s.error}`} />
+    );
+  }
+  if (cards.length === 0) {
+    return <StudioEmptyState>No connection check has run yet.</StudioEmptyState>;
   }
   return (
     <div className="grid gap-3 sm:grid-cols-2">
@@ -87,10 +92,10 @@ export function Connections({ status }: { status: Status }) {
           const spec = secretFor(card.id);
           const logo = connectionService(card.id);
           return (
-            <Card key={card.id}>
+            <Card className="shadow-[var(--shadow-1)]" key={card.id}>
               <CardHeader className="pb-1">
                 <div className="min-w-0 flex-1">
-                  <CardTitle className="flex items-center gap-2">
+                  <CardTitle className="flex flex-wrap items-center gap-2 text-base">
                     {logo && <ServiceLogo service={logo} />}
                     {card.title}
                     <StateBadge state={card.state}>{LABEL[card.state]}</StateBadge>

@@ -53,15 +53,15 @@ export function CoordinatorQuestionCard({
 
   return (
     <div
-      className="animate-chat-entry flex max-w-[92%] flex-col gap-2 rounded-xl border bg-card px-3 py-2.5 outline-none focus:ring-2 focus:ring-ring/40"
+      className="flex min-w-0 flex-col overflow-hidden rounded-xl border bg-card shadow-[var(--shadow-2)] outline-none focus:ring-2 focus:ring-ring/40"
       data-question-card={question.id}
       tabIndex={-1}
     >
-      <header className="flex min-w-0 items-center gap-2">
+      <header className="flex min-w-0 items-center gap-2 px-4 pt-4 pb-2">
         <CircleHelpIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
         <button
           className={cn(
-            "shrink-0 rounded-sm font-mono text-xs whitespace-nowrap underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
+            "shrink-0 rounded-sm font-mono text-xs whitespace-nowrap underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
             HIT_COARSE,
           )}
           onClick={() => onOpenIssue(question.issueKey)}
@@ -72,187 +72,198 @@ export function CoordinatorQuestionCard({
         <span className="min-w-0 flex-1 truncate text-muted-foreground text-xs">
           {ESCALATION_TRIGGER_LABELS[question.trigger]}
         </span>
+        {!answered && (
+          // An open question waits on the owner: the steady cue lamp, never a pulse.
+          <span className="flex shrink-0 items-center gap-1.5 font-semibold text-error-foreground text-xs">
+            <span aria-hidden="true" className="size-2 rounded-full bg-error" />
+            Needs you
+          </span>
+        )}
       </header>
-      <p className="text-sm">{question.question}</p>
-
-      {outside ? (
-        <p className="flex items-center gap-1.5 text-muted-foreground text-xs" role="status">
-          <ClockIcon aria-hidden="true" className="size-3.5" />
-          Resolved outside the chat
-        </p>
-      ) : answered ? (
-        <div className="flex flex-col gap-1" data-slot="question-answered">
-          <p className="rounded-lg bg-accent px-2.5 py-1.5 text-sm whitespace-pre-wrap">
-            {answer.answer}
+      <p className="act-title px-4 pb-4 text-pretty">{question.question}</p>
+      {/* The act-card foot: the answer, or the ways to give one. */}
+      <div className="grid gap-3 border-t bg-muted px-4 py-3">
+        {outside ? (
+          <p className="flex items-center gap-1.5 text-muted-foreground text-xs" role="status">
+            <ClockIcon aria-hidden="true" className="size-3.5" />
+            Resolved outside the chat
           </p>
-          <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground text-xs">
-            <time dateTime={answer.at}>{clockTime(answer.at)}</time>
-            <span aria-hidden="true">·</span>
-            <button
-              className={cn(
-                "rounded-sm underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
-                HIT_COARSE,
-              )}
-              onClick={() => onOpenIssue(question.issueKey)}
-              type="button"
-            >
-              {question.issueKey}
-            </button>
-            {answer.commentUrl !== undefined && (
-              <>
-                <span aria-hidden="true">·</span>
-                <a
-                  className="rounded-sm underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                  href={answer.commentUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Linear comment
-                </a>
-              </>
-            )}
-          </p>
-        </div>
-      ) : progress !== undefined ? (
-        <div className="flex flex-col gap-1.5">
-          <p className="rounded-lg bg-accent px-2.5 py-1.5 wrap-anywhere text-sm whitespace-pre-wrap">
-            {progress.answer}
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <p
-              className={cn(
-                "flex min-w-0 flex-1 items-center gap-1.5 wrap-anywhere text-xs",
-                pending?.state === "failed"
-                  ? "text-destructive-foreground"
-                  : "text-muted-foreground",
-              )}
-              role={pending?.state === "failed" ? "alert" : "status"}
-            >
-              {pending?.state === "pending" && <Spinner className="size-3" />}
-              {pending?.state === "pending"
-                ? "Moving issues to Ready…"
-                : pending?.state === "failed"
-                  ? answerErrorText(pending.error)
-                  : "Ready move incomplete"}
+        ) : answered ? (
+          <div className="flex flex-col gap-1" data-slot="question-answered">
+            <p className="rounded-lg border bg-card px-3 py-2 text-sm whitespace-pre-wrap">
+              {answer.answer}
             </p>
-            <Button
-              aria-disabled={pending?.state === "pending"}
-              className={cn(HIT_COARSE, "aria-disabled:opacity-50")}
-              data-slot="question-retry"
-              onClick={() => {
-                if (pending?.state === "pending") return;
-                if (pending?.state === "failed") onRetry(question.id);
-                else
-                  submit(
-                    progress.option === undefined
-                      ? { answer: progress.answer }
-                      : { option: progress.option },
-                  );
-              }}
-              size="sm"
-              variant="outline"
-            >
-              Retry
-            </Button>
-          </div>
-        </div>
-      ) : (
-        <>
-          {hasOptions && (
-            <div className="flex flex-wrap gap-1.5" data-slot="question-options">
-              {question.options?.map((option) => {
-                const recommended = option === question.recommendation;
-                // The picked button carries the busy spinner, like the Team toolbar's
-                // saving state: the owner sees which answer is in flight.
-                const picked = pending?.option === option && pending.state === "pending";
-                return (
-                  <Button
-                    aria-label={recommended ? `${option} (recommended)` : option}
-                    className="justify-start text-sm"
-                    data-question-option={option}
-                    data-recommended={recommended || undefined}
-                    disabled={pending?.state === "pending"}
-                    key={option}
-                    onClick={() => submit({ option })}
-                    size="sm"
-                    variant={recommended ? "default" : "outline"}
-                  >
-                    {picked && <Spinner className="size-3" />}
-                    {option}
-                    {recommended && (
-                      <span
-                        className="ml-1 rounded-full bg-black/10 px-1.5 py-px text-xs leading-4"
-                        data-slot="recommended-mark"
-                      >
-                        Recommended
-                      </span>
-                    )}
-                  </Button>
-                );
-              })}
-            </div>
-          )}
-          <form
-            className="flex items-end gap-1.5"
-            data-slot="question-composer"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const text = draft.trim();
-              if (text === "") return;
-              submit({ answer: text });
-            }}
-          >
-            <textarea
-              aria-label={`Reply to the ${question.issueKey} question`}
-              className="max-h-40 min-h-12 flex-1 resize-none rounded-lg border border-input bg-background px-2 py-1.5 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-100 placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 dark:bg-input/32"
-              data-slot="question-reply"
-              disabled={pending?.state === "pending"}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={(event) => {
-                // Enter sends; Shift+Enter keeps the newline, like the chat composer.
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  const text = draft.trim();
-                  if (text === "") return;
-                  submit({ answer: text });
-                }
-              }}
-              placeholder="Reply in your own words…"
-              rows={2}
-              value={draft}
-            />
-            <Button
-              disabled={pending?.state === "pending" || draft.trim() === ""}
-              size="sm"
-              type="submit"
-            >
-              Send
-            </Button>
-          </form>
-          {pending?.state === "pending" && (
-            <p className="flex items-center gap-1.5 text-muted-foreground text-xs" role="status">
-              <Spinner className="size-3" />
-              Sending…
-            </p>
-          )}
-          {pending?.state === "failed" && (
-            <p className="flex items-center gap-2 text-xs" role="alert">
-              <span className="text-destructive-foreground">{answerErrorText(pending.error)}</span>
+            <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-muted-foreground text-xs">
+              <time dateTime={answer.at}>{clockTime(answer.at)}</time>
+              <span aria-hidden="true">·</span>
               <button
                 className={cn(
-                  "rounded-sm font-medium underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                  "rounded-sm underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
                   HIT_COARSE,
                 )}
-                data-slot="question-retry"
-                onClick={() => onRetry(question.id)}
+                onClick={() => onOpenIssue(question.issueKey)}
                 type="button"
               >
-                Retry
+                {question.issueKey}
               </button>
+              {answer.commentUrl !== undefined && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <a
+                    className="rounded-sm underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    href={answer.commentUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Linear comment
+                  </a>
+                </>
+              )}
             </p>
-          )}
-        </>
-      )}
+          </div>
+        ) : progress !== undefined ? (
+          <div className="flex flex-col gap-1.5">
+            <p className="wrap-anywhere rounded-lg border bg-card px-3 py-2 text-sm whitespace-pre-wrap">
+              {progress.answer}
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p
+                className={cn(
+                  "flex min-w-0 flex-1 items-center gap-1.5 wrap-anywhere text-xs",
+                  pending?.state === "failed"
+                    ? "text-destructive-foreground"
+                    : "text-muted-foreground",
+                )}
+                role={pending?.state === "failed" ? "alert" : "status"}
+              >
+                {pending?.state === "pending" && <Spinner className="size-3" />}
+                {pending?.state === "pending"
+                  ? "Moving issues to Ready…"
+                  : pending?.state === "failed"
+                    ? answerErrorText(pending.error)
+                    : "Ready move incomplete"}
+              </p>
+              <Button
+                aria-disabled={pending?.state === "pending"}
+                className={cn(HIT_COARSE, "aria-disabled:opacity-50")}
+                data-slot="question-retry"
+                onClick={() => {
+                  if (pending?.state === "pending") return;
+                  if (pending?.state === "failed") onRetry(question.id);
+                  else
+                    submit(
+                      progress.option === undefined
+                        ? { answer: progress.answer }
+                        : { option: progress.option },
+                    );
+                }}
+                size="sm"
+                variant="outline"
+              >
+                Retry
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {hasOptions && (
+              <div className="flex flex-wrap gap-1.5" data-slot="question-options">
+                {question.options?.map((option) => {
+                  const recommended = option === question.recommendation;
+                  // The picked button carries the busy spinner, like the Team toolbar's
+                  // saving state: the owner sees which answer is in flight.
+                  const picked = pending?.option === option && pending.state === "pending";
+                  return (
+                    <Button
+                      aria-label={recommended ? `${option} (recommended)` : option}
+                      className="justify-start text-sm"
+                      data-question-option={option}
+                      data-recommended={recommended || undefined}
+                      disabled={pending?.state === "pending"}
+                      key={option}
+                      onClick={() => submit({ option })}
+                      size="sm"
+                      variant={recommended ? "default" : "outline"}
+                    >
+                      {picked && <Spinner className="size-3" />}
+                      {option}
+                      {recommended && (
+                        <span
+                          className="ml-1 rounded-full border border-current/30 px-1.5 py-px text-xs leading-4"
+                          data-slot="recommended-mark"
+                        >
+                          Recommended
+                        </span>
+                      )}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
+            <form
+              className="flex items-end gap-1.5"
+              data-slot="question-composer"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const text = draft.trim();
+                if (text === "") return;
+                submit({ answer: text });
+              }}
+            >
+              <textarea
+                aria-label={`Reply to the ${question.issueKey} question`}
+                className="max-h-40 min-h-12 flex-1 resize-none rounded-lg border border-input bg-card px-3 py-2 text-foreground text-sm outline-none transition-[border-color] duration-(--dur-hover) ease-(--ease-out) placeholder:text-placeholder focus-visible:border-ring"
+                data-slot="question-reply"
+                disabled={pending?.state === "pending"}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  // Enter sends; Shift+Enter keeps the newline, like the chat composer.
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    const text = draft.trim();
+                    if (text === "") return;
+                    submit({ answer: text });
+                  }
+                }}
+                placeholder="Reply in your own words…"
+                rows={2}
+                value={draft}
+              />
+              <Button
+                disabled={pending?.state === "pending" || draft.trim() === ""}
+                size="sm"
+                type="submit"
+              >
+                Send
+              </Button>
+            </form>
+            {pending?.state === "pending" && (
+              <p className="flex items-center gap-1.5 text-muted-foreground text-xs" role="status">
+                <Spinner className="size-3" />
+                Sending…
+              </p>
+            )}
+            {pending?.state === "failed" && (
+              <p className="flex items-center gap-2 text-xs" role="alert">
+                <span className="text-destructive-foreground">
+                  {answerErrorText(pending.error)}
+                </span>
+                <button
+                  className={cn(
+                    "rounded-sm font-medium underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                    HIT_COARSE,
+                  )}
+                  data-slot="question-retry"
+                  onClick={() => onRetry(question.id)}
+                  type="button"
+                >
+                  Retry
+                </button>
+              </p>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

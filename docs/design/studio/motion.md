@@ -19,6 +19,8 @@ All values come from the motion tokens in tokens.md.
 | Card travel | An issue changes state on the board (drag, Move to menu, or a coordinator `harnessd ctl move`) | 340 ms | `--ease-out` | FLIP: the card starts at its old place, tilted 1.5 degrees at 102 percent scale, and travels to its new place. The cards under it in the new column slide down 300 ms | The card shows in its new column at once |
 | View change | The owner picks a view (G then a key, or the sidebar) | 260 ms | `--ease-out` | The view fades in and rises 6 px | The view shows at once |
 | Detail pane | The owner opens a card (click or Enter) or closes it (Esc) | 260 ms slide, 180 ms fade | `--ease-out` | The pane slides 16 px from the right and fades in | The pane shows at once |
+| New message | A coordinator item or a pending owner message arrives live (a `coordinator.*` stream event or a send). The first history read, a snapshot refill and each streaming delta show at once | 260 ms | `--ease-out` | The message, card or new group fades in and rises 6 px (the View change values). An item already on screen never starts it again | The item shows at once |
+| Card expand | The owner opens a tool card, the compaction summary or a plan card row (click, Enter or Space) | 260 ms | `--ease-out` | The body opens from grid rows 0fr to 1fr (the New run technique); the chevron turns 180 degrees. Collapsed, the body is inert | The body shows open at once |
 | Hover | Pointer over a row, card, button or select | 140 ms | `--ease-out` | Background and border colour; cards gain `--shadow-2` | No transition; the colour changes at once |
 | Press | Pointer down on a button or card | 100 ms | `--ease-out` | Scale to 0.97 (cards 0.985) | No scale |
 | Theme change | The owner presses T | 180 ms | `--ease-out` | Background and text colour | Changes at once |
@@ -37,3 +39,4 @@ All values come from the motion tokens in tokens.md.
 - New run: `motionRun()` and `.lane-wrap.is-new`, `.is-grown`, `@keyframes fill-grow`.
 - Merge: `motionMerge()`, `.stop.is-landing`, `@keyframes settle`, `@keyframes ripple`, `.win.is-new`.
 - Card travel: `motionMove()` (Web Animations API FLIP).
+- New message and card expand (the app, MET-332): `--animate-chat-entry` and `.coord-thread` in `packages/ui/app/src/index.css`; `useEntrances()` in `coordinator-thread.tsx` and `Expand` in `coordinator-tool-card.tsx`.

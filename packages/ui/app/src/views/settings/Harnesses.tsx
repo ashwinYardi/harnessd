@@ -41,7 +41,7 @@ import {
   setupJob,
   signinOpencodeProvider,
 } from "../../setupApi.ts";
-import { ErrorState } from "../common.tsx";
+import { StudioEmptyState, StudioErrorState } from "../common.tsx";
 import { StateBadge } from "./parts.tsx";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -454,10 +454,10 @@ function HarnessCardView({
         : undefined;
   const logo = harnessService(card.id);
   return (
-    <Card>
-      <CardHeader className="items-center">
+    <Card className="shadow-[var(--shadow-1)]">
+      <CardHeader className="flex-wrap items-center">
         <div className="min-w-0 flex-1">
-          <CardTitle className="flex items-center gap-2">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
             {logo && <ServiceLogo service={logo} />}
             {card.name}
             <StateBadge state={tone}>{status}</StateBadge>
@@ -712,11 +712,14 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
   }
   if (cards.status === "error") {
     return (
-      <ErrorState
+      <StudioErrorState
         onRetry={() => void load()}
         text={`Could not check the harnesses. ${cards.error}`}
       />
     );
+  }
+  if (cards.data.length === 0) {
+    return <StudioEmptyState>The daemon reported no harness CLIs.</StudioEmptyState>;
   }
   return (
     <div className="grid gap-3">

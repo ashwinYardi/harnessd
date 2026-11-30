@@ -280,6 +280,14 @@ async function main(): Promise<void> {
                 .locator(helpers.detailReady(extra))
                 .first()
                 .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              // The thread pins its newest turn (a plan and a merge, MET-332): the question
+              // capture scrolls the open question card into view.
+              if (extra === "coordinator-questions") {
+                await page
+                  .locator('main [data-question-card]:not(:has([data-slot="question-answered"]))')
+                  .first()
+                  .evaluate((card) => card.scrollIntoView({ block: "center" }));
+              }
               await page.evaluate("document.fonts.ready");
               const png = await page.screenshot();
               for (const path2 of helpers.screenshotPaths(extra, theme)) {

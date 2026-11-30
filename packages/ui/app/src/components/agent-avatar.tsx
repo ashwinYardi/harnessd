@@ -126,6 +126,8 @@ export interface AgentAvatarProps {
    *  85 percent or leaves to it, and the face and the cue lamp crossfade. The first render
    *  plays nothing, so `ringEnter` is ignored when this is on. */
   stateMotion?: boolean;
+  /** The role mark at 28 px and up. The chat gutter turns it off (MET-332). */
+  mark?: boolean;
   className?: string;
 }
 
@@ -311,6 +313,7 @@ export function AgentAvatar({
   state,
   ringEnter = true,
   stateMotion = false,
+  mark = true,
   className,
 }: AgentAvatarProps) {
   // One generation per name and state: the same pair gives the same URI.
@@ -375,7 +378,7 @@ export function AgentAvatar({
           ))
         : track !== undefined && <Ring enter={enterAtMount} motion={false} state={state} />}
       {/* personas.md: 20 and 24 px hide the mark; 28 px and up carry it. */}
-      {size >= 28 && state !== "won" && (
+      {mark && size >= 28 && state !== "won" && (
         <span
           className={cn(
             "absolute right-[-3px] bottom-[-3px] grid place-items-center rounded-full text-(--gel-ink) shadow-[0_0_0_2px_var(--surface)]",

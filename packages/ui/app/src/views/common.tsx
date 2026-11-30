@@ -42,3 +42,61 @@ export function EmptyState({ children }: { children: React.ReactNode }) {
     </p>
   );
 }
+
+/**
+ * The Studio error state (MET-332): a panel with the steady cue lamp, the failure in the
+ * product's words, and Retry. A failed read is one of the failures cue red may mark.
+ */
+export function StudioErrorState({
+  text,
+  onRetry,
+  className,
+}: {
+  text: string;
+  onRetry: () => void;
+  className?: string;
+}) {
+  return (
+    <div
+      className={cn(
+        "flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border bg-card px-4 py-3 shadow-[var(--shadow-1)]",
+        className,
+      )}
+      data-slot="studio-error"
+      role="alert"
+    >
+      <p className="flex min-w-0 flex-1 items-start gap-2 text-sm">
+        <span
+          aria-hidden="true"
+          className="mt-[calc((1lh-0.625rem)/2)] inline-block size-2.5 shrink-0 rounded-full bg-error"
+        />
+        <span className="min-w-0 break-words">{text}</span>
+      </p>
+      <Button onClick={onRetry} size="sm" variant="outline">
+        <RotateCwIcon aria-hidden="true" />
+        Retry
+      </Button>
+    </div>
+  );
+}
+
+/** The Studio empty state (MET-332): one plain sentence that says what fills the list. */
+export function StudioEmptyState({
+  children,
+  className,
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <p
+      className={cn(
+        "rounded-xl border bg-card px-6 py-8 text-center text-muted-foreground text-sm shadow-[var(--shadow-1)]",
+        className,
+      )}
+      data-slot="studio-empty"
+    >
+      {children}
+    </p>
+  );
+}

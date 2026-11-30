@@ -1,13 +1,13 @@
 // The chat composer (MET-313): Enter sends, Shift+Enter adds a line, and Enter during IME
-// composition does nothing. While a turn runs, Send is off and Stop asks the daemon to end
-// it. The harness and model menus are the Team view's pickers for [agents.coordinator]:
+// composition does nothing. While a turn runs, Send is off; Stop sits in the chat header
+// (MET-332). The harness and model menus are the Team view's pickers for [agents.coordinator]:
 // a harness is pickable only when its card says it can run read-only (D-059), the model
 // list comes from the harness capabilities' own route, and a save goes out with the
 // revision the read returned. A 409 the chat refuses shows inline, with the Team view link.
 
 import type { HarnessId } from "@harnessd/shared";
 import { HARNESSES } from "@harnessd/shared";
-import { SendHorizontalIcon, SquareIcon } from "lucide-react";
+import { SendHorizontalIcon } from "lucide-react";
 import { type FormEvent, type KeyboardEvent, useState } from "react";
 import { cn } from "../lib/cn.ts";
 import type { WriteFailure } from "../lib/issue-writes.ts";
@@ -15,6 +15,7 @@ import { hrefFor } from "../lib/route.ts";
 import { ROUTES } from "../routes.tsx";
 import { HarnessName } from "./service-logo.tsx";
 import { Button } from "./ui/button.tsx";
+import { Kbd, KbdGroup } from "./ui/kbd.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select.tsx";
 
 /** The Select value for "no model": the save sends an empty model, so the route drops the key. */
@@ -37,7 +38,6 @@ export interface ComposerProps {
   pickers: ComposerPickers;
   running: boolean;
   onSend: (text: string) => void;
-  onStop: () => void;
   /** A send the route refused, shown inline until the next send. */
   error?: WriteFailure | undefined;
 }
@@ -108,7 +108,7 @@ function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
   const { value, models, modelsReady, ready } = pickers;
   const options = [HARNESS_DEFAULT, ...models];
   return (
-    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
       {/* The harness select sizes to its label: a service name never ellipsizes on a
           primary control (finish review). */}
       <Select
@@ -141,7 +141,7 @@ function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
       >
         <SelectTrigger
           aria-label="Model of coordinator"
-          className="min-w-0! flex-1"
+          className="w-auto max-w-56 min-w-0"
           size="sm"
           title={value.model || "Harness default"}
         >
@@ -170,7 +170,7 @@ function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
   );
 }
 
-export function CoordinatorComposer({ pickers, running, onSend, onStop, error }: ComposerProps) {
+export function CoordinatorComposer({ pickers, running, onSend, error }: ComposerProps) {
   const [text, setText] = useState("");
   const sendNow = () => {
     const trimmed = text.trim();
@@ -180,53 +180,51 @@ export function CoordinatorComposer({ pickers, running, onSend, onStop, error }:
   };
   return (
     <form
-      className="flex shrink-0 flex-col gap-1.5 border-t px-3 py-2"
+      className="grid shrink-0 gap-2 rounded-xl border border-input bg-card p-3 shadow-[var(--shadow-2)] transition-[border-color] duration-(--dur-hover) ease-(--ease-out) focus-within:border-ring"
       data-slot="coordinator-composer"
       onSubmit={(event: FormEvent) => {
         event.preventDefault();
         sendNow();
       }}
     >
-      {/* Send lives in the textarea's corner, so the pickers row keeps its full width and
-          no primary label ever ellipsizes, even at the detail pane's 20rem (finish review). */}
-      <div className="relative">
-        <textarea
-          aria-label="Message the coordinator"
-          className="max-h-40 min-h-16 w-full resize-none rounded-lg border border-input bg-background px-2.5 py-2 pr-10 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-100 placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 dark:bg-input/32"
-          data-slot="coordinator-input"
-          onChange={(event) => setText(event.target.value)}
-          onKeyDown={(event) => {
-            composerSend(event, sendNow);
-          }}
-          placeholder="Message the coordinator. Enter sends, Shift+Enter adds a line."
-          rows={2}
-          value={text}
-        />
-        {running ? (
-          <Button
-            aria-label="Stop the coordinator's turn"
-            className="absolute right-1.5 bottom-1.5"
-            onClick={onStop}
-            size="sm"
-            type="button"
-            variant="outline"
-          >
-            <SquareIcon aria-hidden="true" />
-            Stop
-          </Button>
-        ) : (
+      {/* The card carries the focus border (focus-within), so the field itself draws none. */}
+      <textarea
+        aria-label="Message the coordinator"
+        className="max-h-40 min-h-11 w-full resize-none border-0 bg-transparent text-foreground text-sm leading-normal outline-none placeholder:text-placeholder"
+        data-slot="coordinator-input"
+        onChange={(event) => setText(event.target.value)}
+        onKeyDown={(event) => {
+          composerSend(event, sendNow);
+        }}
+        placeholder="Message the coordinator"
+        rows={2}
+        value={text}
+      />
+      <div className="flex flex-wrap items-center gap-2" data-slot="coordinator-composer-bar">
+        <PickerMenus pickers={pickers} />
+        <span className="ml-auto flex items-center gap-2">
+          <span className="whitespace-nowrap text-muted-foreground text-xs max-md:hidden pointer-coarse:hidden">
+            <span aria-hidden="true">⇧⏎</span>
+            <span className="sr-only">Shift and Enter add</span> new line
+          </span>
           <Button
             aria-label="Send"
-            className="absolute right-1.5 bottom-1.5"
             disabled={running || text.trim() === ""}
-            size="icon-sm"
+            size="sm"
+            title={running ? "The coordinator is working. Send when the turn ends." : undefined}
             type="submit"
           >
             <SendHorizontalIcon aria-hidden="true" />
+            Send
+            {/* The key on the lamp fill: lamp ink on a clear key (the prototype's .btn--primary kbd). */}
+            <KbdGroup aria-hidden="true" className="-mr-1 max-md:hidden pointer-coarse:hidden">
+              <Kbd className="border-[color-mix(in_oklch,var(--lamp-ink)_30%,transparent)] bg-transparent text-primary-foreground">
+                ⏎
+              </Kbd>
+            </KbdGroup>
           </Button>
-        )}
+        </span>
       </div>
-      <PickerMenus pickers={pickers} />
       {error !== undefined && <InlineError error={error} />}
     </form>
   );

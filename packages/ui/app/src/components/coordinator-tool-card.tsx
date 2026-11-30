@@ -5,7 +5,7 @@
 // renders only from durable items, so its spinner can never outlive the call.
 
 import type { ToolCallStatus } from "@harnessd/shared";
-import { CheckIcon, ChevronRightIcon, CircleXIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, CircleXIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { cn } from "../lib/cn.ts";
 import type { ChatEntry } from "../lib/coordinator.ts";
@@ -87,21 +87,77 @@ export function linkified(
 }
 
 /** The status mark at the card's left: the spinner only while the call truly runs. */
-function StatusMark({ status, live }: { status: ToolCallStatus; live: boolean }) {
+export function StatusMark({ status, live }: { status: ToolCallStatus; live: boolean }) {
   if (live) return <Spinner className="size-3.5 shrink-0 text-muted-foreground" />;
   if (status === "done")
-    return <CheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-success" />;
+    return <CheckIcon aria-hidden="true" className="size-3.5 shrink-0 text-success-foreground" />;
   return (
     <CircleXIcon
       aria-hidden="true"
       className={cn(
         "size-3.5 shrink-0",
-        status === "interrupted" ? "text-warning-foreground" : "text-destructive",
+        status === "interrupted" ? "text-warning-foreground" : "text-destructive-foreground",
       )}
     />
   );
 }
 
+/**
+ * The card expand (motion.md, "Card expand"): the body opens from grid rows 0fr to 1fr
+ * over 260 ms with --ease-out. Collapsed, the body is inert, so its links stay out of the
+ * tab order and off the pointer (review R3). Reduced motion shows the end state at once.
+ */
+export function Expand({ open, children }: { open: boolean; children: ReactNode }) {
+  return (
+    <div
+      className={cn(
+        "grid transition-[grid-template-rows] duration-(--dur-view) ease-(--ease-out) motion-reduce:transition-none",
+        open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
+      )}
+      data-slot="card-expand"
+    >
+      <div className="min-h-0 overflow-hidden" inert={!open}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** One call's args and result, with its issue keys and PR urls linked. */
+export function ToolCallDetails({
+  entry,
+  onOpenIssue,
+}: {
+  entry: Extract<ChatEntry, { kind: "tool" }>;
+  onOpenIssue: (key: string) => void;
+}) {
+  const argsText =
+    typeof entry.args === "string" ? entry.args : JSON.stringify(entry.args, null, 2);
+  const mark = entry.live ? "running" : entry.status;
+  return (
+    <div className="flex flex-col gap-3 border-t px-3 py-3">
+      <div className="flex flex-col gap-1">
+        <p className="font-medium text-muted-foreground text-xs">Args</p>
+        <pre className="overflow-x-auto rounded-sm border bg-muted px-2 py-1.5 font-mono text-xs text-foreground leading-relaxed">
+          <code>{linkified(argsText, onOpenIssue, "args")}</code>
+        </pre>
+      </div>
+      {entry.result !== undefined && (
+        <div className="flex flex-col gap-1">
+          <p className="font-medium text-muted-foreground text-xs">Result</p>
+          <p className="wrap-anywhere whitespace-pre-wrap font-mono text-xs text-foreground leading-relaxed">
+            {linkified(entry.result, onOpenIssue, "result")}
+          </p>
+        </div>
+      )}
+      {mark === "interrupted" && (
+        <p className="text-muted-foreground text-xs">The call did not finish.</p>
+      )}
+    </div>
+  );
+}
+
+/** The collapsed `.tool` row of the prototype: status mark, command, chevron. */
 export function CoordinatorToolCard({
   entry,
   onOpenIssue,
@@ -111,12 +167,10 @@ export function CoordinatorToolCard({
 }) {
   const [open, setOpen] = useState(false);
   const command = commandLine(entry.tool, entry.args);
-  const argsText =
-    typeof entry.args === "string" ? entry.args : JSON.stringify(entry.args, null, 2);
   const mark = entry.live ? "running" : entry.status;
   return (
     <div
-      className="animate-chat-entry overflow-hidden rounded-lg border bg-background transition-[border-color] duration-100"
+      className="min-w-0 overflow-hidden rounded-lg border bg-card transition-[border-color] duration-(--dur-hover) ease-(--ease-out) hover:border-input"
       data-call-id={entry.callId}
       data-slot="coordinator-tool-card"
       data-status={mark}
@@ -124,52 +178,25 @@ export function CoordinatorToolCard({
       <button
         aria-expanded={open}
         className={cn(
-          "flex min-h-7 w-full items-center gap-2 px-2 py-1 text-left text-xs outline-none transition-colors duration-100 hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring",
+          "flex min-h-8 w-full items-center gap-2 px-3 py-1.5 text-left font-mono text-xs text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
           HIT_COARSE,
         )}
         onClick={() => setOpen((o) => !o)}
         type="button"
       >
         <StatusMark live={entry.live} status={entry.status} />
-        <span className="min-w-0 flex-1 truncate font-mono">{command}</span>
-        <ChevronRightIcon
+        <span className="min-w-0 flex-1 truncate">{command}</span>
+        <ChevronDownIcon
           aria-hidden="true"
           className={cn(
-            "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 ease-out motion-reduce:transition-none",
-            open && "rotate-90",
+            "size-3.5 shrink-0 text-placeholder transition-transform duration-(--dur-view) ease-(--ease-out) motion-reduce:transition-none",
+            open && "rotate-180",
           )}
         />
       </button>
-      <div
-        className={cn(
-          "grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none",
-          open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
-        )}
-      >
-        {/* Collapsed: the args and result stay out of the tab order and off the pointer
-            (review R3) — the row track hides them, `inert` makes that real. */}
-        <div className="min-h-0 overflow-hidden" inert={!open}>
-          <div className="flex flex-col gap-2 border-t px-2 py-2">
-            <div className="flex flex-col gap-1">
-              <p className="font-medium text-muted-foreground text-[0.7rem]">Args</p>
-              <pre className="overflow-x-auto rounded-md border bg-muted/40 px-2 py-1.5 font-mono text-[0.7rem] leading-relaxed">
-                <code>{linkified(argsText, onOpenIssue, "args")}</code>
-              </pre>
-            </div>
-            {entry.result !== undefined && (
-              <div className="flex flex-col gap-1">
-                <p className="font-medium text-muted-foreground text-[0.7rem]">Result</p>
-                <p className="font-mono text-[0.7rem] leading-relaxed break-words whitespace-pre-wrap">
-                  {linkified(entry.result, onOpenIssue, "result")}
-                </p>
-              </div>
-            )}
-            {mark === "interrupted" && (
-              <p className="text-muted-foreground text-xs">The call did not finish.</p>
-            )}
-          </div>
-        </div>
-      </div>
+      <Expand open={open}>
+        <ToolCallDetails entry={entry} onOpenIssue={onOpenIssue} />
+      </Expand>
     </div>
   );
 }
