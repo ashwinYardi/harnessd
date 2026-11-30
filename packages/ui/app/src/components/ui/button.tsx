@@ -1,12 +1,13 @@
 // From shadcn/ui, base-nova registry (MIT; see packages/ui/THIRD_PARTY_NOTICES.md).
 // harnessd changes: a solid destructive fill for Needs you, the warning-outline and ghost-muted
-// variants, a 2 px focus ring, a 0.97 press, 150 ms motion and a 44 px hit area on touch.
+// variants, a 2 px focus ring, a 0.97 press, the Studio motion tokens (140 ms hover colours,
+// 100 ms press, --ease-out) and a 44 px hit area on touch.
 import { Button as ButtonPrimitive } from "@base-ui/react/button";
 import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "../../lib/cn.ts";
 
 const buttonVariants = cva(
-  "relative inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--control-radius)] border border-transparent bg-clip-padding font-medium text-sm outline-none select-none transition-[background-color,border-color,color,box-shadow,scale] duration-150 ease-out focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background [&:active:not([aria-haspopup]):not(:disabled):not([aria-disabled=true])]:scale-[0.97] disabled:pointer-events-none disabled:opacity-64 aria-disabled:cursor-not-allowed aria-disabled:opacity-64 aria-invalid:border-destructive pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-1/2 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+  "relative inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-[var(--control-radius)] border border-transparent bg-clip-padding font-medium text-sm outline-none select-none [transition:background-color_var(--dur-hover)_var(--ease-out),border-color_var(--dur-hover)_var(--ease-out),color_var(--dur-hover)_var(--ease-out),box-shadow_var(--dur-hover)_var(--ease-out),scale_var(--dur-press)_var(--ease-out)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background [&:active:not([aria-haspopup]):not(:disabled):not([aria-disabled=true])]:scale-[0.97] disabled:pointer-events-none disabled:opacity-64 aria-disabled:cursor-not-allowed aria-disabled:opacity-64 aria-invalid:border-destructive pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-1/2 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   {
     variants: {
       variant: {

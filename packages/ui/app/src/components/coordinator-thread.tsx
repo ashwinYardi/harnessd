@@ -516,7 +516,12 @@ const ThreadSkeleton = () => (
 function ThreadHeader({ running, row }: { running: boolean; row: TeamAgent | undefined }) {
   return (
     <header className="flex h-13 shrink-0 items-center gap-2.5 border-b px-3">
-      <AgentAvatar className="size-8" name="coordinator" state={running ? "working" : "idle"} />
+      <AgentAvatar
+        agentRole="coordinator"
+        name="coordinator"
+        size={28}
+        state={running ? "working" : "idle"}
+      />
       <div className="flex min-w-0 flex-col">
         <span className="flex items-center gap-1 truncate font-medium text-sm">
           <BotIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />

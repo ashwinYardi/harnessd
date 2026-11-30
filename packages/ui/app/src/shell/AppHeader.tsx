@@ -1,7 +1,10 @@
-// The header across the content: the view title and the live context. The one pause control
-// lives in the sidebar's loop-state block (MET-303); while paused, this header is still an
-// amber band, so the state shows from across the room.
-// A harness held by its usage limit shows as quiet text next to the loop state (MET-70).
+// The header across the content (D-075): 72 px tall (60 px below 768 px), the view title
+// in the display face, the live context in the head facts — the holds with their hollow
+// amber lamp, the last poll — and the "need you" pill with the Needs you count, cue red
+// with a word, hidden while nothing waits. While paused the band takes the hold tint, so
+// the state shows from across the room. The one pause control lives in the sidebar's
+// loop panel (MET-303).
+//
 
 import type { HarnessLimit } from "@harnessd/shared";
 import { PlayIcon } from "lucide-react";
@@ -48,13 +51,16 @@ export function AppHeader({
   return (
     <header
       className={cn(
-        "flex h-13 shrink-0 items-center gap-3 border-b px-4 transition-colors duration-150",
+        "flex h-15 shrink-0 items-center gap-3 px-4 transition-colors duration-(--dur-base) ease-(--ease-out) md:h-18 md:gap-5 md:px-6",
+        "border-b",
         paused && "border-warning/50 bg-warning/16 dark:bg-warning/20",
       )}
       data-paused={paused || undefined}
     >
-      <h1 className="font-semibold text-sm">{title}</h1>
-      <div className="flex min-w-0 flex-1 items-center gap-3 text-muted-foreground text-xs">
+      <h1 className="truncate font-display text-[1.75rem] leading-none font-bold tracking-[-0.02em] [font-stretch:82%] md:text-display">
+        {title}
+      </h1>
+      <div className="flex min-w-0 flex-1 items-center gap-3 text-muted-foreground text-xs md:gap-4">
         <p className="min-w-0 truncate" role="status" aria-live="polite">
           {paused && (
             <span className="font-medium text-warning-foreground">
@@ -66,8 +72,9 @@ export function AppHeader({
           )}
         </p>
         {/* Always in the tree, so a screen reader hears a hold start and end. Empty, it
-            gives back its flex gap, so the header does not move. */}
-        <p className="flex min-w-0 items-center gap-2 empty:-ml-3 lg:gap-3" role="status">
+            gives back its flex gap, so the header does not move. A hold reads its hollow
+            amber lamp with its words, never colour alone (personas.md). */}
+        <p className="flex min-w-0 items-center gap-2 empty:-ml-2 lg:gap-4" role="status">
           {limits.map((h) => {
             const service = harnessService(h.harness);
             const text = limitText(h);
@@ -78,13 +85,17 @@ export function AppHeader({
             return (
               <span
                 className={cn(
-                  "inline-flex min-w-0 shrink-0 items-center gap-1.5 whitespace-nowrap lg:shrink",
+                  "inline-flex min-w-0 shrink-0 items-center gap-2 whitespace-nowrap lg:shrink",
                   paused && "text-warning-foreground",
                 )}
                 key={h.harness}
                 // A narrow header cuts the text; the pointer gets it whole.
                 title={text}
               >
+                <span
+                  aria-hidden="true"
+                  className="inline-block size-2.5 shrink-0 rounded-full border-2 border-warning bg-transparent"
+                />
                 {service && <ServiceLogo className="size-3.5" service={service} />}
                 <span className="truncate">
                   <span className={narrow}>{parts.name}</span>
@@ -107,17 +118,25 @@ export function AppHeader({
           Board not read
         </Badge>
       )}
+      {/* The needs-you pill (the prototype's .needs-pill): the count and its word on the
+          cue ground, a lit lamp beside them, hidden while nothing waits. It opens the
+          board's Needs you column. The press scales at the press token beside the hover's
+          140 ms colours (motion.md, Press and Hover). */}
       {needsYou > 0 && (
-        <Button
+        <button
           aria-label={`${needsYou} ${needsYou === 1 ? "issue needs" : "issues need"} you`}
-          className="whitespace-nowrap"
+          className="inline-flex h-8 shrink-0 items-center gap-2 rounded-full border border-(--cue-line) bg-error-surface ps-2 pe-3 font-medium text-error-foreground text-sm outline-none [transition:background-color_var(--dur-hover)_var(--ease-out),scale_var(--dur-press)_var(--ease-out)] hover:bg-(--cue-raised) focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background active:scale-[0.97]"
+          data-needs-pill
           onClick={onShowNeedsYou}
-          size="sm"
-          variant="destructive"
+          type="button"
         >
+          <span
+            aria-hidden="true"
+            className="inline-block size-2.5 rounded-full bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]"
+          />
           <span className="tabular-nums">{needsYou}</span>
           <span className="hidden sm:inline">{needsYou === 1 ? "needs you" : "need you"}</span>
-        </Button>
+        </button>
       )}
       {setup && (
         <>

@@ -1,143 +1,250 @@
-// The teammate's avatar (MET-305, D-072): an original portrait harnessd draws itself, from a
-// hash of the agent's name — so a name always draws the same teammate, and two names rarely
-// draw the same one. Shapes only, from the zinc ramp; state colour lives on the marks, never
-// on the portrait. It is decorative: the agent's name sits next to it, so the SVG is hidden
-// from assistive tech. The state shows on the avatar too: a soft ring while working, still
-// when idle, a corner mark when waiting or limited. Reduced motion stops the ring.
+// The teammate's character (D-075, docs/design/studio/personas.md): an Open Peeps face
+// drawn by DiceBear in the browser — @dicebear/core 9.x, MIT, by Florian Körner
+// (https://github.com/dicebear/dicebear), over the Open Peeps collection, CC0 1.0, by
+// Pablo Stanley (https://github.com/dicebear/dicebear/tree/main/packages/collection-open-peeps).
+// The seed is the agent's name, so a teammate keeps its character and a rename makes a new
+// one on purpose. The state picks the expression; glasses only, so the eyes stay visible;
+// no mask. The role colour is the theatre-gel disc behind the face, never a state, and the
+// role mark sits on a small disc at the bottom right (40 px and up). Every state shows a
+// shape on the character — the working ring (the only loop), a dashed amber ring for
+// limited, the steady cue lamp for needs you and blocked, a hollow hold lamp for paused —
+// and the word next to it comes from lib/agentState.ts. Reduced motion stops the ring.
+// The character is decorative: the agent's name sits next to it, so the avatar stays
+// aria-hidden, and it renders as an <img> with a data URI, so copies never share ids.
+
+import { createAvatar } from "@dicebear/core";
+import * as openPeeps from "@dicebear/open-peeps";
+import type { AgentRole } from "@harnessd/shared";
+import {
+  AppWindowIcon,
+  CompassIcon,
+  FlaskConicalIcon,
+  ScanEyeIcon,
+  ServerIcon,
+} from "lucide-react";
+import { useMemo } from "react";
+import { type AgentCardState, agentStateWord } from "../lib/agentState.ts";
 import { cn } from "../lib/cn.ts";
 
-/** The live states a card derives from real events (lib/agentState.ts). */
-export type AgentAvatarState = "idle" | "working" | "waiting" | "limited";
+/** The character's states, the same union the card derives (lib/agentState.ts). */
+export type AgentAvatarState = AgentCardState;
 
-/** FNV-1a, one 32-bit word from the name: stable across renders, processes and themes. */
-export function hashName(name: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < name.length; i++) {
-    h ^= name.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return h >>> 0;
+/** The fixed size ramp (personas.md): size tells importance, colour never does. */
+export type AgentAvatarSize = 20 | 24 | 28 | 32 | 40 | 56 | 72;
+
+/** The expression each state draws on the face (personas.md, "State treatments"). */
+const FACE = {
+  working: "driven",
+  idle: "calm",
+  needs_you: "concerned",
+  limited: "tired",
+  blocked: "solemn",
+  // A paused loop is a held state, not a worried one: the calm face carries it.
+  paused: "calm",
+} as const;
+
+/** Glasses only: no sunglasses, so the eyes stay visible (personas.md, "Seed rule"). */
+const ACCESSORIES = ["glasses", "glasses2", "glasses3", "glasses4", "glasses5"] as const;
+
+/**
+ * The character as a data URI: the same name and state always give the same bytes, so the
+ * avatar is stable across renders, processes and themes.
+ */
+export function avatarDataUri(name: string, state: AgentCardState): string {
+  return createAvatar(openPeeps, {
+    seed: name,
+    face: [FACE[state]],
+    accessories: [...ACCESSORIES],
+    maskProbability: 0,
+    size: 128,
+  }).toDataUri();
 }
 
-/** The traits a hash picks. Kept wide on purpose: six teammates must not read as two faces. */
-export function traitsOf(seed: number) {
-  return {
-    round: (seed & 1) === 0,
-    wide: (seed & 2) === 0,
-    style: (seed >>> 2) % 6,
-    glasses: (seed & 32) === 0,
-    beard: (seed & 64) !== 0,
-    ears: (seed & 128) !== 0,
-    tilt: ((seed >>> 8) % 3) - 1,
-  };
-}
+/** The ramp as classes, so every size is one of the seven fixed steps. */
+const AV_SIZE: Record<AgentAvatarSize, string> = {
+  20: "size-5",
+  24: "size-6",
+  28: "size-7",
+  32: "size-8",
+  40: "size-10",
+  56: "size-14",
+  72: "size-18",
+};
+
+/** The role's theatre gel (tokens.md, "Role gels"), the same in both themes. */
+const GEL: Record<AgentRole, string> = {
+  coordinator: "bg-(--gel-coordinator)",
+  backend: "bg-(--gel-backend)",
+  frontend: "bg-(--gel-frontend)",
+  reviewer: "bg-(--gel-reviewer)",
+  qa: "bg-(--gel-qa)",
+};
+
+/** The role's mark, one lucide icon per role (personas.md, "Role colours and marks"). */
+const MARK: Record<AgentRole, typeof CompassIcon> = {
+  coordinator: CompassIcon,
+  backend: ServerIcon,
+  frontend: AppWindowIcon,
+  reviewer: ScanEyeIcon,
+  qa: FlaskConicalIcon,
+};
+
+/** The ring states: working turns, limited and blocked hold still. */
+const RING_TRACK: Partial<Record<AgentCardState, string>> = {
+  working: "stroke-success/30",
+  limited: "stroke-warning [stroke-dasharray:3_5]",
+  blocked: "stroke-error",
+};
 
 export interface AgentAvatarProps {
+  /** The agent's name: the seed, so the name draws the character. */
   name: string;
+  /** The agent's role: its gel is the disc and its mark sits on the character. */
+  agentRole: AgentRole;
+  /** One of the seven fixed sizes. */
+  size: AgentAvatarSize;
+  /** The live state (lib/agentState.ts): it picks the face and the shape. */
   state: AgentAvatarState;
   className?: string;
 }
 
-export function AgentAvatar({ name, state, className }: AgentAvatarProps) {
-  const { round, wide, style, glasses, beard, ears, tilt } = traitsOf(hashName(name));
+export function AgentAvatar({ name, agentRole, size, state, className }: AgentAvatarProps) {
+  // One generation per name and state: the same pair gives the same URI.
+  const uri = useMemo(() => avatarDataUri(name, state), [name, state]);
+  const track = RING_TRACK[state];
+  const Mark = MARK[agentRole];
+  // The lamp scales down with the character; below 40 px the mark gives way to it.
+  const small = size < 40;
   return (
     <span
-      className={cn("relative inline-flex size-11 shrink-0 rounded-xl bg-accent", className)}
+      aria-hidden="true"
+      className={cn("relative inline-flex shrink-0 rounded-full", AV_SIZE[size], className)}
       data-state={state}
       data-slot="agent-avatar"
     >
-      <svg
-        aria-hidden="true"
-        className="size-full"
-        focusable="false"
-        viewBox="0 0 48 48"
-        xmlns="http://www.w3.org/2000/svg"
-      >
-        <g transform={tilt === 0 ? undefined : `rotate(${tilt * 5} 24 24)`}>
-          {/* Shoulders, then the head: a bust drawn from a few primitives. */}
-          <path
-            className="fill-zinc-400 dark:fill-zinc-500"
-            d={wide ? "M7 46c0-9 7.5-14 17-14s17 5 17 14z" : "M10 46c0-8 6-13 14-13s14 5 14 13z"}
+      <span className={cn("absolute inset-0 overflow-hidden rounded-full", GEL[agentRole])}>
+        <img
+          alt=""
+          className={cn(
+            "block size-full translate-y-[4%] scale-[1.04]",
+            state === "idle" && "[filter:saturate(0.8)]",
+          )}
+          decoding="async"
+          height={size}
+          src={uri}
+          width={size}
+        />
+      </span>
+      {track !== undefined && (
+        <svg
+          aria-hidden="true"
+          className="pointer-events-none absolute -inset-1 overflow-visible animate-ring-enter"
+          data-slot="agent-ring"
+          viewBox="0 0 44 44"
+        >
+          <circle
+            className={cn("fill-none stroke-2 [vector-effect:non-scaling-stroke]", track)}
+            cx="22"
+            cy="22"
+            data-slot="agent-ring-track"
+            r="21"
           />
-          {round ? (
-            <circle className="fill-zinc-200 dark:fill-zinc-600" cx="24" cy="18" r="11" />
-          ) : (
-            <rect
-              className="fill-zinc-200 dark:fill-zinc-600"
-              height="22"
-              rx="8"
-              width="22"
-              x="13"
-              y="7"
+          {state === "working" && (
+            <circle
+              className="fill-none stroke-2 stroke-round stroke-success [stroke-dasharray:34_66] [transform-origin:50%_50%] [vector-effect:non-scaling-stroke] animate-ring-run motion-reduce:animate-none"
+              cx="22"
+              cy="22"
+              data-slot="agent-arc"
+              pathLength={100}
+              r="21"
             />
           )}
-          {/* Ears read at card size and widen the silhouette. */}
-          {ears && (
-            <g className="fill-zinc-200 dark:fill-zinc-600">
-              <circle cx="12.5" cy="20" r="2.4" />
-              <circle cx="35.5" cy="20" r="2.4" />
-            </g>
-          )}
-          {/* Hair and headwear: one of six caps, from a bowl cut to a topknot. */}
-          {style === 0 && (
-            <path className="fill-zinc-500 dark:fill-zinc-300" d="M13 18a11 11 0 0 1 22 0z" />
-          )}
-          {style === 1 && (
-            <path className="fill-zinc-500 dark:fill-zinc-300" d="M17 15a7 7 0 0 1 14 0z" />
-          )}
-          {style === 2 && (
-            <path
-              className="fill-zinc-500 dark:fill-zinc-300"
-              d="M13 18a11 11 0 0 1 22 0c0-6.5-4.5-9.5-11-9.5S13 11.5 13 18z"
-            />
-          )}
-          {style === 3 && (
-            <path
-              className="fill-zinc-500 dark:fill-zinc-300"
-              d="M13 18a11 11 0 0 1 22 0z"
-              transform="rotate(-14 24 18)"
-            />
-          )}
-          {style === 4 && (
-            <path
-              className="fill-zinc-500 dark:fill-zinc-300"
-              d="M13 18a11 11 0 0 1 22 0z"
-              transform="rotate(14 24 18)"
-            />
-          )}
-          {style === 5 && (
-            <g className="fill-zinc-500 dark:fill-zinc-300">
-              <circle cx="24" cy="7.5" r="3" />
-              <path d="M15 19a9 9 0 0 1 18 0z" />
-            </g>
-          )}
-          {beard && (
-            <path className="fill-zinc-400 dark:fill-zinc-500" d="M16 22a8 8 0 0 0 16 0z" />
-          )}
-          {glasses && (
-            <g className="stroke-zinc-500 dark:stroke-zinc-300" fill="none" strokeWidth="1.6">
-              <circle cx="19.5" cy="20" r="3.2" />
-              <circle cx="28.5" cy="20" r="3.2" />
-              <path d="M22.7 20h2.6" />
-            </g>
-          )}
-        </g>
-      </svg>
-      {state === "working" && (
+        </svg>
+      )}
+      {size >= 40 && (
         <span
-          aria-hidden="true"
-          className="pointer-events-none absolute -inset-0.5 animate-pulse rounded-[inherit] ring-2 ring-success motion-reduce:animate-none"
+          className={cn(
+            "absolute right-[-3px] bottom-[-3px] grid place-items-center rounded-full text-(--gel-ink) shadow-[0_0_0_2px_var(--surface)]",
+            GEL[agentRole],
+            size >= 56 ? "size-5.5" : "size-4",
+          )}
+          data-slot="agent-mark"
+        >
+          <Mark className="size-[62%] stroke-[2.25]" />
+        </span>
+      )}
+      {(state === "needs_you" || state === "blocked") && (
+        <span
+          className={cn(
+            "absolute top-[-2px] right-[-2px] rounded-full bg-error shadow-[0_0_0_2px_var(--surface)]",
+            small ? "size-2.5" : "size-3",
+          )}
+          data-slot="agent-lamp"
         />
       )}
-      {/* A plain wait and a limit are both held states, so the mark reads hold amber. Cue red
-          is the coordinator's needs-you cue lamp, which lands with the state treatments
-          (personas.md, the next part). */}
-      {(state === "waiting" || state === "limited") && (
+      {state === "paused" && (
         <span
-          aria-hidden="true"
-          className="absolute -end-1 -top-1 size-3 rounded-full border-2 border-card bg-warning"
+          className={cn(
+            "absolute top-[-2px] right-[-2px] rounded-full border-2 border-warning bg-transparent shadow-[0_0_0_2px_var(--surface)]",
+            small ? "size-2.5" : "size-3",
+          )}
+          data-slot="agent-lamp"
         />
       )}
+    </span>
+  );
+}
+
+/** The lamp shapes (personas.md): solid go, cue with its soft ring, hollow hold and grey. */
+const LAMP_SHAPE: Record<AgentCardState, string> = {
+  working: "bg-success",
+  needs_you: "bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]",
+  blocked: "bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]",
+  limited: "border-2 border-warning bg-transparent",
+  paused: "border-2 border-warning bg-transparent",
+  idle: "border-2 border-placeholder bg-transparent",
+};
+
+/** The word's tint follows its lamp; the cue words read at the comp's signal weight. */
+const LAMP_WORD: Record<AgentCardState, string> = {
+  working: "text-success-foreground",
+  needs_you: "font-semibold text-error-foreground",
+  blocked: "font-semibold text-error-foreground",
+  limited: "text-warning-foreground",
+  paused: "text-warning-foreground",
+  idle: "text-muted-foreground",
+};
+
+/**
+ * The state's lamp and word (personas.md): every state says itself in a shape and a word,
+ * never colour alone. The word defaults to the state's one word; a caller with richer
+ * facts (the issue key, the reset time) passes them as the text.
+ */
+export function AgentStateLamp({
+  state,
+  text,
+  className,
+}: {
+  state: AgentCardState;
+  text?: string;
+  className?: string;
+}) {
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-2 text-meta text-muted-foreground",
+        LAMP_WORD[state],
+        className,
+      )}
+      data-state={state}
+      data-slot="agent-state"
+    >
+      <span
+        aria-hidden="true"
+        className={cn("inline-block size-2.5 shrink-0 rounded-full", LAMP_SHAPE[state])}
+        data-slot="agent-state-lamp"
+      />
+      {text ?? agentStateWord(state)}
     </span>
   );
 }

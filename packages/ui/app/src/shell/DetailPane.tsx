@@ -77,7 +77,7 @@ function useMatches(query: string): boolean {
 }
 
 const SHEET_MOTION =
-  "transition-[translate,opacity] duration-150 ease-out data-ending-style:translate-x-2 data-ending-style:opacity-0 data-starting-style:translate-x-2 data-starting-style:opacity-0";
+  "transition-[translate,opacity] duration-(--dur-base) ease-(--ease-out) data-ending-style:translate-x-2 data-ending-style:opacity-0 data-starting-style:translate-x-2 data-starting-style:opacity-0";
 
 export function DetailPane({
   detail,
@@ -186,7 +186,7 @@ export function DetailPane({
   return (
     <aside
       aria-labelledby={titleId}
-      className="fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 lg:top-13 lg:z-10 lg:shadow-lg/10"
+      className="fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 animate-pane-in lg:top-18 lg:z-10 lg:shadow-lg/10"
       ref={panel}
       tabIndex={-1}
     >

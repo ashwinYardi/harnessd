@@ -90,7 +90,7 @@ One colour, one job. Cue red means "needs you" or "blocked", and nothing else is
 The shadcn names the primitives read point at these tokens (tokens.md, "Map to the shadcn
 names"): `--background`→`--ground`, `--foreground`→`--fg`, `--card`/`--popover`→`--surface`,
 `--muted`→`--raised`, `--muted-foreground`→`--fg-2`, `--border`→`--line`,
-`--input`→`--line-strong`, `--primary`/`--ring`/`--brand`→`--lamp`,
+`--input`→`--line-strong`, `--primary`/`--brand`→`--lamp`, `--ring`→`--focus`,
 `--primary-foreground`/`--brand-foreground`→`--lamp-ink`, `--destructive`→`--cue-fill`,
 `--sidebar`→`--rail`; success, warning and error read `--go`, `--hold` and `--cue`.
 

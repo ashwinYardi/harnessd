@@ -21,7 +21,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/board-dark.png">
-    <img src="assets/readme/board-light.png" alt="The harnessd board with demo data: issues in Needs you, Backlog, Ready, In Progress, In Review and Done, the sidebar with the repo name and loop state, and the pause control in the footer." width="880">
+    <img src="assets/readme/board-light.png" alt="The harnessd board with demo data: issues in Needs you, Backlog, Ready, In Progress, In Review and Done; the blue rail with the repo name, key hints and the loop lamp, and the need-you pill in the header." width="880">
   </picture>
   <br><sub>The board, with demo data.</sub>
 </p>
@@ -54,7 +54,7 @@
       <td>
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/readme/team-dark.png">
-          <img src="assets/readme/team-light.png" alt="The Team view: one card per teammate with a generated avatar, its live state, and its harness and model menus." width="430">
+          <img src="assets/readme/team-light.png" alt="The Team view: one card per teammate with its Open Peeps character on the role colour — the working ring, the needs-you lamp, the blocked ring — its live state as a word, and its harness and model menus." width="430">
         </picture>
       </td>
     </tr>
@@ -94,6 +94,24 @@
         </picture>
       </td>
     </tr>
+    <tr>
+      <th>The team, on the phone</th>
+      <th>The board, on the phone</th>
+    </tr>
+    <tr>
+      <td>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/readme/team-dark-mobile.png">
+          <img src="assets/readme/team-light-mobile.png" alt="The Team view at 390 px: the 64 px icon rail with the loop word under its lamp, the 60 px header with the need-you pill, and the teammate cards with their characters." width="200">
+        </picture>
+      </td>
+      <td>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/readme/board-dark-mobile.png">
+          <img src="assets/readme/board-light-mobile.png" alt="The board at 390 px: the columns scroll sideways inside the shell, and the rail keeps the loop lamp, the pause control and the view icons." width="200">
+        </picture>
+      </td>
+    </tr>
   </table>
 </p>
 
@@ -106,7 +124,7 @@
 - **Clean isolation.** Every task runs in its own git worktree and branch.
 - **Real QA, then a gate.** QA checks each PR against the issue's "Done when" list. Only approved, green PRs merge. See [Safety](#safety).
 - **One config.** `~/.harnessd` and `<repo>/.harnessd` generate each harness's native files with `harnessd sync`.
-- **A live control plane.** A local web UI: the board, the team, the logs and settings in one shell with the repo name, the loop state and the pause control in the sidebar, plus an optional detail pane. The board is where you steer: drag a card to another column or to a new place in Ready, or move it from the card's menu — the move applies at once and rolls back with a toast on an error. A card opens a detail pane with the description, the Done-when list, the parts, the PR, the issue's log lines, a comment box and the Move to menu. **New issue** files a ticket straight into Backlog. The Team view is one card per teammate — a generated avatar with its live state, and its harness and model on menus. Setup takes a few clicks: harnesses, connections and the team.
+- **A live control plane.** A local web UI: the board, the team, the logs and settings in one shell with the repo name, the loop state and the pause control in the sidebar, plus an optional detail pane. The board is where you steer: drag a card to another column or to a new place in Ready, or move it from the card's menu — the move applies at once and rolls back with a toast on an error. A card opens a detail pane with the description, the Done-when list, the parts, the PR, the issue's log lines, a comment box and the Move to menu. **New issue** files a ticket straight into Backlog. The Team view is one card per teammate — its Open Peeps character on the role colour, with its live state on the character and as a word, and its harness and model on menus. Setup takes a few clicks: harnesses, connections and the team.
 - **A chat with the coordinator.** The Coordinator view is the coordinator's thread: your messages and its replies, which stream in as markdown, and every `harnessd ctl` call as a collapsed card you can expand to the args and the result. **Enter** sends, **Shift+Enter** adds a line, and while a turn runs **Stop** ends it. The same chat opens beside the board — from the Board header or the palette's **Open coordinator panel** (⌘K) — and a change the coordinator makes shows on the board at once. Its harness and model are the same menus the Team view has. When a D-011 escalation needs you, the question shows in the chat as a card — its options as buttons, the recommended one marked, and a free-text reply — and your answer unblocks the loop and is saved under **Owner answers** in the Linear issue. If a Ready move fails, the card keeps your answer and offers **Retry** even after you reload. The sidebar and the Team page show what the coordinator is doing right now, and **Waiting on you** links straight to the open question.
 - **Your subscriptions.** harnessd drives each harness through its CLI. You keep your own plan and sign-in. No vendor SDK and no model API key.
 - **Memory and skills.** Markdown vaults reach Claude Code and Codex over a built-in MCP server. `init` installs a skill pack for TDD, code review, design and more.

@@ -39,5 +39,9 @@
     "tailwindcss": "^4.3.5",
     "vite": "^8.3.8",
     "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "@dicebear/core": "^9.4.3",
+    "@dicebear/open-peeps": "^9.4.2"
   }
 }
