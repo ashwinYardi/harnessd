@@ -327,6 +327,10 @@ test("Need you lists each Needs input or Blocked issue, oldest first, with teamm
   ]);
   expect(hints(rows[1])).toEqual(["⇧A", "⇧O"]);
   expect(hints(rows[2])).toEqual(["", ""]);
+  // The cue-filled action keeps white text at 12 px (AA on --cue-fill; CI's contrast scan).
+  const primary = rows[0]?.querySelector<HTMLButtonElement>('[data-action="answer"]');
+  expect(primary?.className).toContain("text-white");
+  expect(primary?.className).toContain("text-xs");
 });
 
 test("Answer with a question card focuses it in the Coordinator chat; the A key does the same", async () => {

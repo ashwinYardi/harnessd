@@ -128,7 +128,7 @@ function NeedYouItem({
               aria-keyshortcuts={keys?.[0]?.replace("⇧", "Shift+")}
               data-action={action.id}
               key={action.id}
-              className="text-meta"
+              className="text-xs"
               size="sm"
               variant={primary ? "destructive" : "outline"}
               onClick={action.run}
