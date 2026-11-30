@@ -74,25 +74,30 @@ export function useCoordinatorThread() {
   const [sendError, setSendError] = useState<WriteFailure | undefined>(undefined);
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
-  /** One thread read, from `after` (0 reads the whole thread). Merges; never fails loud:
-   *  a failed read leaves the state as it is for the retry (a failed refill read rejects
-   *  for the stream's retry path through the callers that rethrow). */
-  const readFrom = useCallback(async (after: number, rethrow = false): Promise<void> => {
-    try {
-      const view = await request<CoordinatorMessagesView>(
-        after > 0 ? `/api/coordinator/messages?after=${after}` : "/api/coordinator/messages",
-      );
-      // An older daemon that answers without a list is an empty thread.
-      setState((s) => mergeItems(s, view.items ?? []));
-      setStatus({ kind: "ready" });
-    } catch (e) {
-      setStatus({ kind: "error", error: message(e) });
-      if (rethrow) throw e;
-    }
-  }, []);
+  /** One thread read, from `after` (0 reads the whole thread). `background` leaves the
+   *  loaded thread and its status alone when it fails (review R1): the stream and the
+   *  next send retry it; `refill` rethrows so a failed snapshot read reaches the stream's
+   *  retry path (MET-293). */
+  const readFrom = useCallback(
+    async (after: number, mode: "load" | "refill" | "background" = "load"): Promise<void> => {
+      try {
+        const view = await request<CoordinatorMessagesView>(
+          after > 0 ? `/api/coordinator/messages?after=${after}` : "/api/coordinator/messages",
+        );
+        // An older daemon that answers without a list is an empty thread.
+        setState((s) => mergeItems(s, view.items ?? []));
+        if (mode !== "background") setStatus({ kind: "ready" });
+      } catch (e) {
+        if (mode === "background") return;
+        setStatus({ kind: "error", error: message(e) });
+        if (mode === "refill") throw e;
+      }
+    },
+    [],
+  );
 
   const read = useCallback(
-    (rethrow = false): Promise<void> => readFrom(stateRef.current.lastSeq, rethrow),
+    (mode: "load" | "refill" = "load"): Promise<void> => readFrom(stateRef.current.lastSeq, mode),
     [readFrom],
   );
 
@@ -117,28 +122,18 @@ export function useCoordinatorThread() {
     [stopTimer],
   );
 
-  const postMessage = useCallback(
-    (key: string, text: string) => {
-      postMessageRequest(text, key).then(
-        (accepted) => {
-          const next = markAccepted(stateRef.current, key, accepted);
-          setState(next);
-          // The echo may never come: a retry's cached 202 emits no new event (review
-          // R1). If the durable message is not in the thread yet, read it from just
-          // before the accepted seq and reconcile by message id.
-          if (!next.items.some((item) => item.id === accepted.messageId)) {
-            void readFrom(Math.max(0, accepted.seq - 1));
-          }
-        },
-        (error: unknown) => {
-          const failure = writeFailure(error);
-          setState((s) => failPending(s, key, { code: failure.code, message: failure.message }));
-          setSendError(failure);
-        },
-      );
-    },
-    [readFrom],
-  );
+  const postMessage = useCallback((key: string, text: string) => {
+    postMessageRequest(text, key).then(
+      // A functional update: a stream delta queued before this handler runs stays in
+      // state, because history can never restore a live buffer (review R2).
+      (accepted) => setState((s) => markAccepted(s, key, accepted)),
+      (error: unknown) => {
+        const failure = writeFailure(error);
+        setState((s) => failPending(s, key, { code: failure.code, message: failure.message }));
+        setSendError(failure);
+      },
+    );
+  }, []);
 
   const send = useCallback(
     (text: string) => {
@@ -174,6 +169,17 @@ export function useCoordinatorThread() {
     }).catch(() => {});
   }, []);
 
+  // A send the 202 accepted but whose durable message the thread does not hold yet: the
+  // echo may have been missed (a retry's cached 202 emits no new event), so one
+  // background read fills it in from just before the accepted seq (review R1). The read
+  // is quiet: a failure keeps the loaded thread, and the next bound change — the echo,
+  // the 10 s expiry, the stream — retries it.
+  const bound = state.pending.find((p) => p.messageId !== undefined && p.seq !== undefined);
+  useEffect(() => {
+    if (bound === undefined) return;
+    void readFrom(Math.max(0, (bound.seq ?? 1) - 1), "background");
+  }, [bound, readFrom]);
+
   useEffect(() => {
     let alive = true;
     void read();
@@ -193,7 +199,7 @@ export function useCoordinatorThread() {
     // The reconnect owner's refill: the thread read runs at every snapshot-required,
     // beside the page's own reads, and never opens a second stream (D-024). A failed
     // read rejects, so the refill goes to its retry path (MET-293).
-    const offRefetch = events.addRefetch(() => read(true));
+    const offRefetch = events.addRefetch(() => read("refill"));
     return () => {
       alive = false;
       for (const unsubscribe of off) unsubscribe();

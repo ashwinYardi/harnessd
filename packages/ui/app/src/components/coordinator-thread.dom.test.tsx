@@ -107,6 +107,8 @@ const READS: Record<string, unknown> = {
 
 let posts: Array<{ url: string; body: unknown }> = [];
 let postAnswer: { status: number; body: unknown } | undefined;
+/** When set, POST answers are held until the test releases them (review R2's race). */
+let postGate: Promise<void> | undefined;
 let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
 
 const pushFrame = (type: string, data: unknown): void => {
@@ -135,10 +137,12 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
     const body = JSON.parse(String(init.body ?? "{}"));
     posts.push({ url, body });
     const answer = postAnswer ?? { status: 202, body: { messageId: "m1", turnId: "t2", seq: 99 } };
-    return new Response(JSON.stringify(answer.body), {
-      status: answer.status,
-      headers: { "content-type": "application/json" },
-    });
+    const respond = () =>
+      new Response(JSON.stringify(answer.body), {
+        status: answer.status,
+        headers: { "content-type": "application/json" },
+      });
+    return postGate === undefined ? Promise.resolve(respond()) : postGate.then(respond, respond);
   }
   const thread = url.includes("/api/coordinator/messages")
     ? { threadId: "demo", version: 1, items: THREAD }
@@ -168,6 +172,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchStub);
   posts = [];
   postAnswer = undefined;
+  postGate = undefined;
 });
 
 afterEach(() => {
@@ -424,6 +429,81 @@ test("a sent message shows at once, fails on a refused POST, and Retry resends t
   expect(secondSend === undefined ? undefined : (secondSend.body as { text?: string }).text).toBe(
     "Move MET-46",
   );
+});
+
+test("a delta dispatched before the 202 handler runs survives markAccepted (review R2)", async () => {
+  // The POST answer is held; a stream delta lands in the same tick window before it.
+  let release!: () => void;
+  postGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await render(<CoordinatorThread />);
+  await flush();
+
+  const area = document.querySelector<HTMLTextAreaElement>(
+    'textarea[data-slot="coordinator-input"]',
+  );
+  if (area === null) throw new Error("the composer textarea is missing");
+  type(area, "Move MET-46");
+  await act(async () => {
+    area.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(posts.length).toBe(1);
+
+  // The delta for the accepted turn arrives while the POST is still in flight.
+  pushFrame("coordinator.delta", { turnId: "t2", text: "Working on it." });
+  await flush();
+  expect(document.querySelector('[data-slot="coordinator-thread-list"]')?.textContent).toContain(
+    "Working on it.",
+  );
+
+  // The 202 resolves now: the functional update keeps the buffered delta.
+  await act(async () => {
+    release();
+  });
+  await flush();
+  expect(document.querySelector('[data-slot="coordinator-thread-list"]')?.textContent).toContain(
+    "Working on it.",
+  );
+  // The send still went out bound to its accepted message, and nothing is pending.
+  expect(document.querySelector('[data-slot="coordinator-retry"]')).toBeNull();
+});
+
+test("a failed background history read keeps the thread and the streamed text visible (review R1)", async () => {
+  // The initial read loads the thread; the background read after the 202 fails.
+  const read = fetchStub;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/coordinator/messages?after=")) {
+      return new Response(JSON.stringify({ message: "the daemon hiccuped" }), { status: 500 });
+    }
+    return read(input, init);
+  });
+  await render(<CoordinatorThread />);
+  await flush();
+
+  const area = document.querySelector<HTMLTextAreaElement>(
+    'textarea[data-slot="coordinator-input"]',
+  );
+  if (area === null) throw new Error("the composer textarea is missing");
+  type(area, "Move MET-46");
+  await act(async () => {
+    area.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  await flush();
+  // The background read failed, yet the thread stays and the streamed text shows.
+  expect(document.body.textContent).not.toContain("Could not load the coordinator chat");
+  pushFrame("coordinator.delta", { turnId: "t2", text: "Streaming anyway." });
+  await flush();
+  const list = document.querySelector('[data-slot="coordinator-thread-list"]');
+  expect(list).not.toBeNull();
+  expect(list?.textContent).toContain("Streaming anyway.");
+  // The sent message is still there, and the failed read is not a full error state.
+  expect(list?.textContent).toContain("Move MET-46");
 });
 
 test("a running turn shows Stop, and Stop posts the turn id; the echo confirms the bubble", async () => {
