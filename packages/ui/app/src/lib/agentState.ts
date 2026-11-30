@@ -67,11 +67,7 @@ export function agentStateText(
     const hold = agentLimit(agent, holds);
     return hold ? limitText(hold) : "Limited";
   }
-  if (state === "paused") {
-    const stopping = agent.runs.some((run) => run.stopping);
-    return stopping ? "Stopping for pause" : "Paused";
-  }
-  return "Idle";
+  return agentStateWord(state);
 }
 
 /** The one word every state lamp pairs with (personas.md): the shape-plus-word rule. */

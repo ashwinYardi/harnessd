@@ -79,7 +79,12 @@ test("a blocked issue that sits in Needs input is needs you, not blocked", () =>
 test("a run stopping for the pause is paused, even while a hold sits on the harness", () => {
   const a = agent([{ stopping: true }]);
   assert.equal(agentCardState(a, [LIMIT], RUNNING, []), "paused");
-  assert.equal(agentStateText(a, [LIMIT], "paused", []), "Stopping for pause");
+});
+
+test("the teammate lamp reads Paused while its run is stopping for pause", () => {
+  const a = agent([{ stopping: true }]);
+  const state = agentCardState(a, [], RUNNING, []);
+  assert.equal(agentStateText(a, [], state, []), "Paused");
 });
 
 test("no run and a hold on the agent's harness is limited, with the reset time", () => {
