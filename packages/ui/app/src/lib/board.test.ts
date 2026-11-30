@@ -6,10 +6,14 @@ import {
   type Column,
   compareBoardOrder,
   confirmPendingMoves,
+  type DropRect,
+  dropIndex,
   dropMove,
+  dropPendingMove,
   groupBoard,
   moveConfirmed,
   type PendingMove,
+  readyMenuMoves,
   tokenCount,
   tokenTooltip,
 } from "./board.ts";
@@ -157,27 +161,74 @@ test("a pending card a snapshot lacks stays on screen from the stored copy", () 
   );
 });
 
-test("moveConfirmed wants a snapshot with a newer updatedAt, and keeps a missing card", () => {
+test("a move in flight never confirms, an unrelated edit cannot snap it back (R2)", () => {
   const move = moved("MET-1", "Ready", null);
-  const same = issue("MET-1", "Backlog", { updatedAt: "2026-11-20T09:00:00.000Z" });
-  const written = issue("MET-1", "Ready", { updatedAt: "2026-11-20T09:05:00.000Z" });
-  assert.equal(moveConfirmed(move, [same]), false);
-  assert.equal(moveConfirmed(move, [written]), true);
-  assert.equal(moveConfirmed(move, []), false);
+  // The snapshot already carries a newer timestamp, but the POST is still in flight.
+  const newer = issue("MET-1", "Backlog", { updatedAt: "2026-11-20T09:05:00.000Z" });
+  assert.equal(moveConfirmed(move, [newer]), false);
+  assert.equal(confirmPendingMoves(new Map([["MET-1", move]]), [newer]).size, 1);
+  // And the card still sits in its old column in that snapshot: the overlay holds there too.
+  const columns = applyPendingMoves(groupBoard([newer, issue("MET-2", "Ready")]), [move]);
+  assert.deepEqual(
+    columns.find((c) => c.id === "ready")?.issues.map((i) => i.key),
+    ["MET-1", "MET-2"],
+  );
 });
 
-test("confirmPendingMoves drops answered moves and keeps the rest", () => {
+test("a confirming snapshot clears a sent move: state, and the position for a reorder", () => {
+  const sent = (key: string, state: string, after: string | null | undefined): PendingMove => ({
+    ...moved(key, state, after),
+    sent: true,
+  });
+  // State-only move: the target state is enough.
+  assert.equal(
+    moveConfirmed(sent("MET-2", "In Progress", undefined), [issue("MET-2", "In Progress")]),
+    true,
+  );
+  // Reorder to the top: the card must be first in Ready.
+  const board = [
+    issue("MET-1", "Ready", { sortOrder: 1 }),
+    issue("MET-2", "Ready", { sortOrder: 2 }),
+  ];
+  assert.equal(moveConfirmed(sent("MET-1", "Ready", null), board), true);
+  assert.equal(moveConfirmed(sent("MET-2", "Ready", null), board), false);
+  // Reorder after a key: the card must sit right after it.
+  assert.equal(moveConfirmed(sent("MET-2", "Ready", "MET-1"), board), true);
+  assert.equal(moveConfirmed(sent("MET-1", "Ready", "MET-2"), board), false);
+  // The after card missing from the snapshot keeps the overlay.
+  assert.equal(moveConfirmed(sent("MET-2", "Ready", "MET-9"), board), false);
+  assert.equal(moveConfirmed(sent("MET-1", "Ready", null), []), false);
+  // An unsent reorder is never confirmed by position alone.
+  assert.equal(moveConfirmed(moved("MET-1", "Ready", null), board), false);
+});
+
+test("confirmPendingMoves drops a sent move a snapshot has confirmed", () => {
+  const a = { ...moved("MET-1", "Ready", null), sent: true };
+  const b = moved("MET-2", "In Progress", undefined);
+  const pending = new Map([
+    ["MET-1", a],
+    ["MET-2", b],
+  ]);
+  const kept = confirmPendingMoves(pending, [issue("MET-1", "Ready", { sortOrder: 1 })]);
+  assert.deepEqual([...kept.keys()], ["MET-2"]);
+  // Nothing sent, nothing dropped.
+  const onlyB = new Map([["MET-2", b]]);
+  assert.equal(confirmPendingMoves(onlyB, [issue("MET-2", "In Progress")]), onlyB);
+});
+
+test("dropPendingMove rolls one move back and keeps the rest", () => {
   const a = moved("MET-1", "Ready", null);
   const b = moved("MET-2", "In Progress", undefined);
   const pending = new Map([
     ["MET-1", a],
     ["MET-2", b],
   ]);
-  const kept = confirmPendingMoves(pending, [
-    issue("MET-1", "Ready", { updatedAt: "2026-11-20T09:05:00.000Z" }),
-  ]);
-  assert.deepEqual([...kept.keys()], ["MET-2"]);
-  assert.equal(confirmPendingMoves(pending, [issue("MET-1", "Backlog")]), pending);
+  const next = dropPendingMove(pending, "MET-1", a);
+  assert.deepEqual([...next.keys()], ["MET-2"]);
+  // A newer move already replaced the entry: nothing drops.
+  const replaced = new Map(pending).set("MET-1", moved("MET-1", "Done", undefined));
+  assert.equal(dropPendingMove(replaced, "MET-1", a), replaced);
+  assert.equal(dropPendingMove(new Map(), "MET-1", a).size, 0);
 });
 
 const readyColumn = (...keys: string[]): Column[] => [
@@ -203,6 +254,28 @@ test("dropMove moves a Ready card within its column, or sends nothing at its own
   assert.equal(dropMove(columns, "MET-3", "ready", 1), undefined);
 });
 
+test("dropIndex never counts the dragged card's own row (R1), so both halves of it are a no-op", () => {
+  const rows: DropRect[] = [
+    { key: "MET-1", top: 0, height: 10 },
+    { key: "MET-2", top: 12, height: 10 },
+    { key: "MET-3", top: 24, height: 10 },
+  ];
+  const columns = readyColumn("MET-1", "MET-2", "MET-3");
+  // Dropping MET-2 on either half of its own row: the index it computes (1) is its own
+  // place, and dropMove sends nothing.
+  assert.equal(dropIndex(rows, "MET-2", 14), 1); // Upper half of MET-2.
+  assert.equal(dropIndex(rows, "MET-2", 20), 1); // Lower half of MET-2.
+  assert.equal(dropMove(columns, "MET-2", "ready", dropIndex(rows, "MET-2", 20)), undefined);
+  // Dropping MET-2 below MET-3 lands after MET-3.
+  assert.equal(dropIndex(rows, "MET-2", 40), 2);
+  assert.deepEqual(dropMove(columns, "MET-2", "ready", dropIndex(rows, "MET-2", 40)), {
+    state: "Ready",
+    after: "MET-3",
+  });
+  // A cross-column drag counts every row: the dragged card is not in the column.
+  assert.equal(dropIndex(rows, "MET-9", 40), 3);
+});
+
 test("dropMove sends only the state to the other columns", () => {
   const columns: Column[] = [
     { id: "backlog", title: "Backlog", issues: [issue("MET-1", "Backlog")] },
@@ -221,4 +294,25 @@ test("dropMove sends only the state to the other columns", () => {
     ),
     undefined,
   );
+});
+
+const others = (...keys: string[]): BoardIssue[] => keys.map((k) => issue(k, "Ready"));
+
+test("readyMenuMoves sends the move that changes the place (R3)", () => {
+  const list = others("MET-1", "MET-2", "MET-3");
+  // Move up on the second card goes to the top: after null.
+  assert.deepEqual(readyMenuMoves(list, "MET-2").up, { state: "Ready", after: null });
+  // Move up on a later card skips two places above: after the first.
+  assert.deepEqual(readyMenuMoves(list, "MET-3").up, { state: "Ready", after: "MET-1" });
+  // Move up on the first card has nowhere to go.
+  assert.equal(readyMenuMoves(list, "MET-1").up, undefined);
+  // Move down sends the next card's key; the last card has nowhere to go.
+  assert.deepEqual(readyMenuMoves(list, "MET-1").down, { state: "Ready", after: "MET-2" });
+  assert.deepEqual(readyMenuMoves(list, "MET-2").down, { state: "Ready", after: "MET-3" });
+  assert.equal(readyMenuMoves(list, "MET-3").down, undefined);
+  // Move to top is always after null.
+  assert.deepEqual(readyMenuMoves(list, "MET-3").top, { state: "Ready", after: null });
+  // A card the column does not hold gets no reorder moves.
+  const moves = readyMenuMoves(list, "MET-9");
+  assert.deepEqual(moves, { top: { state: "Ready", after: null } });
 });

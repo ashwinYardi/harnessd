@@ -38,7 +38,10 @@ import {
   type Column,
   type ColumnId,
   confirmPendingMoves,
+  type DropRect,
+  dropIndex,
   dropMove,
+  dropPendingMove,
   groupBoard,
   type PendingMove,
 } from "../lib/board.ts";
@@ -71,14 +74,14 @@ interface DropHint {
   beforeKey: string | null;
 }
 
-/** The index a drop takes in the column's rendered rows, from the pointer's height. */
-function insertIndex(list: HTMLElement, clientY: number): number {
-  let index = 0;
+/** The rendered cards of one column's list, for the drop index (board.ts dropIndex). */
+function dropRects(list: HTMLElement): DropRect[] {
+  const out: DropRect[] = [];
   for (const row of list.querySelectorAll<HTMLElement>("[data-issue-key]")) {
     const rect = row.getBoundingClientRect();
-    if (rect.height > 0 && clientY > rect.top + rect.height / 2) index += 1;
+    out.push({ key: row.dataset.issueKey ?? "", top: rect.top, height: rect.height });
   }
-  return index;
+  return out;
 }
 
 /** The card a drop would land before: the one at that index, or null at the end. */
@@ -347,7 +350,12 @@ export function Board({ api, now, pause }: ShellContext) {
         lanes
           ?.find((column) => column.id === columnId)
           ?.rows.filter((issue) => issue.key !== draggingRef.current) ?? [];
-      const index = list === null ? rows.length : insertIndex(list, event.clientY);
+      // The index excludes the dragged card's own row (R1), so the hint and the request
+      // read the same list.
+      const index =
+        list === null
+          ? rows.length
+          : dropIndex(dropRects(list), draggingRef.current, event.clientY);
       const beforeKey = beforeKeyOf(rows, index);
       setHint((prev) =>
         prev?.columnId === columnId && prev.beforeKey === beforeKey
@@ -374,14 +382,15 @@ export function Board({ api, now, pause }: ShellContext) {
       setTravel((prev) => new Set(prev).add(key));
       try {
         await moveIssue(key, input, keys);
-      } catch (error) {
-        const failure = writeFailure(error);
+        // The route answered 2xx: from here a confirming snapshot may retire the overlay
+        // (board.ts moveConfirmed); while it waited, no snapshot could.
         setPending((prev) => {
           if (prev.get(key) !== entry) return prev; // A newer move replaced this one.
-          const next = new Map(prev);
-          next.delete(key);
-          return next;
+          return new Map(prev).set(key, { ...entry, sent: true });
         });
+      } catch (error) {
+        const failure = writeFailure(error);
+        setPending((prev) => dropPendingMove(prev, key, entry));
         setTravel((prev) => new Set(prev).add(key));
         toast.add({
           type: failure.code === "busy" ? "warning" : "error",
@@ -401,11 +410,13 @@ export function Board({ api, now, pause }: ShellContext) {
       const key = draggingRef.current;
       if (key === null || columnId === "needs-you") return;
       event.preventDefault();
+      // The rows and the index both exclude the dragged card (R1), so a drop on either
+      // half of its own row computes the card's own place and sends nothing.
       const rows =
         baseColumns
           ?.find((column) => column.id === columnId)
           ?.issues.filter((issue) => issue.key !== key) ?? [];
-      const index = list === null ? rows.length : insertIndex(list, event.clientY);
+      const index = list === null ? rows.length : dropIndex(dropRects(list), key, event.clientY);
       const body = dropMove(baseColumns ?? [], key, columnId, index);
       onCardDragEnd();
       if (body !== undefined) void performMove(key, body);

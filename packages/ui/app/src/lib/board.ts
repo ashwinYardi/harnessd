@@ -57,8 +57,9 @@ const keyNumber = (key: string): number => Number(key.slice(key.lastIndexOf("-")
 
 /**
  * One card's optimistic move (MET-311, D-073). The overlay it feeds wins over every board
- * snapshot until the route answers: on 2xx it stays until a snapshot carries the write
- * (a newer `updatedAt`), on any error the board drops it and the card goes back.
+ * snapshot while the POST is in flight; after a 2xx it stays until a snapshot shows the
+ * returned state and, for a reorder, the new position. On any error the board drops it
+ * and the card goes back.
  */
 export interface PendingMove {
   /** The issue key. */
@@ -69,17 +70,29 @@ export interface PendingMove {
   after?: string | null;
   /** The card at drag time. A snapshot that lacks the card still shows this copy. */
   card: BoardIssue;
+  /** True once the route answered 2xx; until then the overlay never confirms. */
+  sent?: boolean;
 }
 
 /**
- * True when a snapshot shows the write: the card is there with a newer `updatedAt` than
- * the move started from (the write bumps it, D-073). A card the snapshot lacks keeps its
+ * True when a snapshot confirms the move (R2). While the POST is in flight it is never
+ * true, so an unrelated edit or a stale poll cannot snap the card back. After a 2xx, the
+ * snapshot must show the card in the target state and — when the move carried a Ready
+ * position — right after the requested `after` key. A card the snapshot lacks keeps its
  * overlay, so a partial snapshot never drops a pending card.
  */
 export function moveConfirmed(pending: PendingMove, issues: readonly BoardIssue[]): boolean {
-  const card = issues.find((issue) => issue.id === pending.card.id);
-  if (card === undefined) return false;
-  return Date.parse(card.updatedAt) > Date.parse(pending.card.updatedAt);
+  if (pending.sent !== true) return false;
+  const column = issues
+    .filter((issue) => issue.state.toLowerCase() === pending.state.toLowerCase())
+    .slice()
+    .sort(compareBoardOrder);
+  const at = column.findIndex((issue) => issue.key === pending.key);
+  if (at === -1) return false;
+  if (pending.after === undefined) return true;
+  if (pending.after === null) return at === 0;
+  const above = column.findIndex((issue) => issue.key === pending.after);
+  return above !== -1 && above + 1 === at;
 }
 
 /** Drops the pending moves a snapshot has answered; returns the input when none dropped. */
@@ -92,6 +105,77 @@ export function confirmPendingMoves(
   const next = new Map(pending);
   for (const [key] of confirmed) next.delete(key);
   return next;
+}
+
+/** The rollback (R2): drops one pending move, unless a newer move already replaced it. */
+export function dropPendingMove(
+  pending: ReadonlyMap<string, PendingMove>,
+  key: string,
+  entry: PendingMove,
+): ReadonlyMap<string, PendingMove> {
+  if (pending.get(key) !== entry) return pending;
+  const next = new Map(pending);
+  next.delete(key);
+  return next;
+}
+
+/** One rendered card's rectangle, for the drop index. */
+export interface DropRect {
+  key: string;
+  top: number;
+  height: number;
+}
+
+/**
+ * The index a drop takes (R1): the number of rendered cards whose midpoint the pointer is
+ * below. The dragged card's own row never counts, so a drop on either half of the card's
+ * own row stays where the card is, and the index fits the list the dragged card is
+ * already removed from — the same list the hint and the move request use.
+ */
+export function dropIndex(
+  rows: readonly DropRect[],
+  draggedKey: string | null,
+  clientY: number,
+): number {
+  let index = 0;
+  for (const row of rows) {
+    if (row.key === draggedKey) continue;
+    if (row.height > 0 && clientY > row.top + row.height / 2) index += 1;
+  }
+  return index;
+}
+
+/** One move body a Ready card's menu sends: the state, and the `after` position. */
+export interface ReadyMove {
+  state: string;
+  after?: string | null;
+}
+
+/**
+ * The reorder moves a Ready card's menu offers (R3), from the Ready column without the
+ * card: Move to top is `after: null`; Move up is `after: null` for the second card and
+ * the key two places above later ones (undefined for the first); Move down is the next
+ * card's key (undefined for the last).
+ */
+export function readyMenuMoves(
+  others: readonly BoardIssue[],
+  key: string,
+  state = "Ready",
+): { top: ReadyMove; up?: ReadyMove; down?: ReadyMove } {
+  const at = others.findIndex((issue) => issue.key === key);
+  let up: ReadyMove | undefined;
+  if (at === 1) up = { state, after: null };
+  else if (at > 1) {
+    const above = others[at - 2];
+    if (above !== undefined) up = { state, after: above.key };
+  }
+  const next = at === -1 ? undefined : others[at + 1];
+  const down = next === undefined ? undefined : { state, after: next.key };
+  return {
+    top: { state, after: null },
+    ...(up === undefined ? {} : { up }),
+    ...(down === undefined ? {} : { down }),
+  };
 }
 
 /**

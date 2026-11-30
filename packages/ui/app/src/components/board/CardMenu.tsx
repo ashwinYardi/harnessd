@@ -5,6 +5,7 @@
 
 import type { BoardIssue } from "@harnessd/shared";
 import { EllipsisIcon, ExternalLinkIcon } from "lucide-react";
+import { readyMenuMoves } from "../../lib/board.ts";
 import { cn } from "../../lib/cn.ts";
 import type { MoveInput } from "../../lib/issue-writes.ts";
 import {
@@ -41,9 +42,9 @@ export function CardMenu({
   const state = issue.state.toLowerCase();
   const inReady = state === "ready";
   const targets = MOVE_TARGETS.filter((target) => target.toLowerCase() !== state);
-  const at = readyOthers.findIndex((card) => card.key === issue.key);
-  const atTop = at <= 0;
-  const atEnd = at === -1 || at >= readyOthers.length - 1;
+  // The reorder bodies come from board.ts readyMenuMoves: Move to top and Move up land
+  // one place higher (after null for the second card), Move down one lower.
+  const moves = readyMenuMoves(readyOthers, issue.key);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
@@ -70,21 +71,16 @@ export function CardMenu({
         {inReady && (
           <>
             <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={() => onMove(moves.top)}>Move to top</DropdownMenuItem>
             <DropdownMenuItem
-              disabled={atTop}
-              onClick={() => onMove({ state: "Ready", after: null })}
-            >
-              Move to top
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              disabled={atTop}
-              onClick={() => onMove({ state: "Ready", after: readyOthers[at - 1]?.key ?? null })}
+              disabled={moves.up === undefined}
+              onClick={() => moves.up && onMove(moves.up)}
             >
               Move up
             </DropdownMenuItem>
             <DropdownMenuItem
-              disabled={atEnd}
-              onClick={() => onMove({ state: "Ready", after: readyOthers[at + 1]?.key ?? null })}
+              disabled={moves.down === undefined}
+              onClick={() => moves.down && onMove(moves.down)}
             >
               Move down
             </DropdownMenuItem>
