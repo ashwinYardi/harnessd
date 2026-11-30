@@ -400,6 +400,27 @@ test("the board's marks cue the card: an issue in Needs input is needs you", asy
   expect(card("backend")?.textContent).toContain("Needs you on MET-16");
 });
 
+test("each card keeps the teammate's name and its state line together (review R1)", async () => {
+  await renderTeam();
+  for (const name of ["coordinator", "backend", "frontend", "qa", "docs"]) {
+    const el = card(name);
+    expect(el).not.toBeUndefined();
+    // The name renders in full beside its 72 px character.
+    const nameSpan = el?.querySelector<HTMLElement>("button span.truncate.font-medium");
+    expect(nameSpan?.textContent).toBe(name);
+    // The state line reflows under the name, in the name's own grid column (review R1),
+    // so it never competes with the name for the row: it sits outside the opener, which
+    // keeps the coordinator's waiting link valid interactive markup.
+    const line = el?.querySelector<HTMLElement>('[data-slot="agent-state"], [data-agent-state]');
+    expect(line).not.toBeNull();
+    expect(line?.className).toContain("col-start-2");
+    expect(line?.textContent?.length).toBeGreaterThan(0);
+    if (line?.getAttribute("data-slot") === "agent-state") {
+      expect(line.querySelector('[data-slot="agent-state-lamp"]')).not.toBeNull();
+    }
+  }
+});
+
 test("the model menu lists the harness's own models, with Harness default first", async () => {
   await renderTeam();
   await settle();

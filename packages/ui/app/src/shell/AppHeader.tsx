@@ -74,7 +74,13 @@ export function AppHeader({
         {/* Always in the tree, so a screen reader hears a hold start and end. Empty, it
             gives back its flex gap, so the header does not move. A hold reads its hollow
             amber lamp with its words, never colour alone (personas.md). */}
-        <p className="flex min-w-0 items-center gap-2 empty:-ml-2 lg:gap-4" role="status">
+        <p
+          className={cn(
+            "flex min-w-0 items-center gap-2 empty:-ml-2 lg:gap-4",
+            needsYou > 0 && "max-md:sr-only",
+          )}
+          role="status"
+        >
           {limits.map((h) => {
             const service = harnessService(h.harness);
             const text = limitText(h);
@@ -125,7 +131,7 @@ export function AppHeader({
       {needsYou > 0 && (
         <button
           aria-label={`${needsYou} ${needsYou === 1 ? "issue needs" : "issues need"} you`}
-          className="inline-flex h-8 shrink-0 items-center gap-2 rounded-full border border-(--cue-line) bg-error-surface ps-2 pe-3 font-medium text-error-foreground text-sm outline-none [transition:background-color_var(--dur-hover)_var(--ease-out),scale_var(--dur-press)_var(--ease-out)] hover:bg-(--cue-raised) focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background active:scale-[0.97]"
+          className="inline-flex h-8 shrink-0 items-center gap-2 rounded-full border border-(--cue-line) bg-error-surface ps-2 pe-3 font-medium text-error-foreground text-sm outline-none [transition:background-color_var(--dur-hover)_var(--ease-out),scale_var(--dur-press)_var(--ease-out)] hover:bg-(--cue-raised) focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background motion-safe:active:scale-[0.97]"
           data-needs-pill
           onClick={onShowNeedsYou}
           type="button"
@@ -135,7 +141,7 @@ export function AppHeader({
             className="inline-block size-2.5 rounded-full bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]"
           />
           <span className="tabular-nums">{needsYou}</span>
-          <span className="hidden sm:inline">{needsYou === 1 ? "needs you" : "need you"}</span>
+          <span>{needsYou === 1 ? "needs you" : "need you"}</span>
         </button>
       )}
       {setup && (

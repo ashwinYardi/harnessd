@@ -179,6 +179,53 @@ test("screenshots cover each app route in sidebar order", () => {
   expect(VIEWS.map((view) => view.id)).toEqual(ROUTES.map((route) => route.id));
 });
 
+test("the need-you pill says its count and its word, and its press scale is motion-safe (review R2, R3)", async () => {
+  const board = { fetchedAt: new Date().toISOString(), issues: [] as unknown[] };
+  // One issue in Needs input, one blocked: the board's Needs you column (lib/board.ts).
+  board.issues.push(
+    {
+      id: "demo-16",
+      key: "MET-16",
+      title: "Slack pings go to #harnessd with the run link",
+      state: "Needs input",
+      priority: 3,
+      labels: [],
+      url: "https://linear.app/demo/issue/MET-16",
+      blockedBy: [],
+      updatedAt: new Date().toISOString(),
+    },
+    {
+      id: "demo-52",
+      key: "MET-52",
+      title: "Merge gate reads code owners from the repo",
+      state: "In Review",
+      priority: 3,
+      labels: [],
+      url: "https://linear.app/demo/issue/MET-52",
+      blockedBy: [],
+      updatedAt: new Date().toISOString(),
+      blocked: "touches protected paths",
+    },
+  );
+  READS["/api/board"] = board;
+  await renderApp();
+
+  const pill = document.querySelector<HTMLButtonElement>("[data-needs-pill]");
+  expect(pill).not.toBeNull();
+  expect(pill?.textContent).toContain("2");
+  // The word never hides (review R2): the pill reads "2 need you" at 390 px too, like the
+  // prototype's; the label span carries no `hidden` utility.
+  expect(pill?.textContent).toContain("need you");
+  const word = pill?.querySelector<HTMLElement>("span:last-of-type");
+  expect(word?.className).not.toContain("hidden");
+  // The press scale applies only when motion is allowed (review R3, motion.md: reduced
+  // motion means no scale), never as a bare active: utility.
+  expect(pill?.className).toContain("motion-safe:active:scale-[0.97]");
+  expect(pill?.className).not.toMatch(/(?:^| )active:scale-\[/);
+
+  READS["/api/board"] = { fetchedAt: null, issues: [] };
+});
+
 test("the detail pane opens with the selected agent's runs, and Esc closes it", async () => {
   await renderApp();
   await go("team");

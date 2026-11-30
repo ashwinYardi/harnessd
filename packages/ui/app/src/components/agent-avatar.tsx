@@ -232,7 +232,7 @@ export function AgentStateLamp({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-2 text-meta text-muted-foreground",
+        "inline-flex min-w-0 items-center gap-2 text-meta text-muted-foreground",
         LAMP_WORD[state],
         className,
       )}
@@ -244,7 +244,7 @@ export function AgentStateLamp({
         className={cn("inline-block size-2.5 shrink-0 rounded-full", LAMP_SHAPE[state])}
         data-slot="agent-state-lamp"
       />
-      {text ?? agentStateWord(state)}
+      <span className="min-w-0 break-words">{text ?? agentStateWord(state)}</span>
     </span>
   );
 }

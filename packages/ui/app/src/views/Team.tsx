@@ -99,6 +99,7 @@ function coordinatorAvatarState(coordinator: CoordinatorStateView | undefined): 
 
 function StateLine({
   agent,
+  className,
   holds,
   issues,
   paused,
@@ -106,6 +107,7 @@ function StateLine({
   coordinator,
 }: {
   agent: AgentView;
+  className: string;
   holds: readonly HarnessLimit[];
   /** The board snapshot: it carries the needs-you and blocked marks (D-075). */
   issues: readonly BoardIssue[];
@@ -124,10 +126,10 @@ function StateLine({
     const also = coordinatorAlsoText(coordinator);
     return (
       <span
-        className="flex shrink-0 flex-col items-end gap-0.5"
+        className={cn("flex min-w-0 flex-col items-start gap-0.5", className)}
         data-agent-state={coordinator.state}
       >
-        <span className="flex shrink-0 items-center gap-2 text-meta">
+        <span className="flex min-w-0 items-center gap-2 text-meta">
           <span
             aria-hidden="true"
             className={cn(
@@ -139,7 +141,7 @@ function StateLine({
           />
           {waiting ? (
             <a
-              className="truncate rounded-sm font-semibold text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-w-0 break-words rounded-sm font-semibold text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
               data-slot="coordinator-waiting-link"
               href={hrefFor({ view: "coordinator" }, ROUTES)}
               title={`${text} — open it in the Coordinator chat`}
@@ -152,13 +154,13 @@ function StateLine({
               <span className="sr-only"> — open it in the Coordinator chat</span>
             </a>
           ) : (
-            <span className="truncate" data-slot="coordinator-state">
+            <span className="min-w-0 break-words" data-slot="coordinator-state">
               {text}
             </span>
           )}
         </span>
         {also !== undefined && (
-          <span className="truncate" data-slot="coordinator-also">
+          <span className="min-w-0 break-words" data-slot="coordinator-also">
             {also}
           </span>
         )}
@@ -167,7 +169,7 @@ function StateLine({
   }
   return (
     <AgentStateLamp
-      className="shrink-0"
+      className={className}
       state={state}
       text={agentStateText(agent, holds, state, issues)}
     />
@@ -697,11 +699,12 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                     pin.onBlur(event);
                   }}
                 >
-                  <div className="flex items-start gap-2">
+                  {/* Keep the coordinator’s waiting link outside the activity button. */}
+                  <div className="grid grid-cols-[72px_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1">
                     <button
                       aria-expanded={detail.id === agent.name}
                       aria-label={`Show ${agent.name}'s activity`}
-                      className="-m-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-lg p-1 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                      className="col-span-full -m-1 flex min-w-0 items-center gap-2.5 rounded-lg p-1 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
                       data-agent-opener={agent.name}
                       onClick={() => openAgent(agent.name)}
                       type="button"
@@ -716,7 +719,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                             : agentCardState(agent, holds, { paused, setup }, issues)
                         }
                       />
-                      <span className="flex min-w-0 flex-col">
+                      <span className="flex min-w-0 flex-1 flex-col">
                         <span className="flex items-center gap-1 text-sm">
                           <span className="truncate font-medium">{agent.name}</span>
                           <ChevronRightIcon
@@ -731,6 +734,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                     </button>
                     <StateLine
                       agent={agent}
+                      className="col-start-2 min-w-0"
                       coordinator={agent.role === "coordinator" ? coordinator : undefined}
                       holds={holds}
                       issues={issues}
