@@ -45,6 +45,11 @@ const THREAD: CoordinatorItem[] = [
     text: "**MET-46** sits in Ready with no blockers.",
   }),
   item({ seq: 5, type: "turn", state: "ended" }),
+  item({
+    seq: 6,
+    type: "compaction",
+    summary: "Earlier: the owner asked about [MET-46](https://linear.app/demo/issue/MET-46).",
+  }),
 ];
 
 const READS: Record<string, unknown> = {
@@ -306,6 +311,39 @@ test("the thread renders the exchange: markdown, tool card, compaction divider",
 
   // The finished exchange is no live call: no spinner.
   expect(document.querySelector('[data-slot="spinner"]')).toBeNull();
+});
+
+test("a collapsed card and a collapsed summary keep their links out of the tab order (review R3)", async () => {
+  await render(<CoordinatorThread />);
+
+  // The tool card: the details (with their issue buttons and PR links) are inert while
+  // the card is collapsed, and focusable once it expands.
+  const card = document.querySelector('[data-slot="coordinator-tool-card"]');
+  const details = card?.querySelector("[inert]");
+  expect(details).not.toBeNull();
+  expect(details?.querySelector('a[target="_blank"]')).not.toBeNull();
+  await act(async () => {
+    card?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
+  });
+  const expanded = document.querySelector('[data-slot="coordinator-tool-card"]');
+  expect(expanded?.querySelector("[inert]")).toBeNull();
+  const pr = expanded?.querySelector<HTMLAnchorElement>('a[target="_blank"]');
+  expect(pr).not.toBeNull();
+  await act(async () => {
+    pr?.focus();
+  });
+  expect(document.activeElement).toBe(pr);
+
+  // The compaction divider: same rule for the summary's markdown links.
+  const compaction = document.querySelector('[data-slot="coordinator-compaction"]');
+  const collapsedSummary = compaction?.querySelector("[inert]");
+  expect(collapsedSummary).not.toBeNull();
+  expect(collapsedSummary?.querySelector("a")).not.toBeNull();
+  await act(async () => {
+    compaction?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
+  });
+  const openedSummary = document.querySelector('[data-slot="coordinator-compaction"]');
+  expect(openedSummary?.querySelector("[inert]")).toBeNull();
 });
 
 test("a tool card links each MET key to the issue detail and each PR url to a new tab", async () => {

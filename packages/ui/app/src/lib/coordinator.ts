@@ -32,6 +32,9 @@ export interface PendingMessage {
   state: "pending" | "failed";
   /** The turn the 202 named, when it answered. */
   turnId?: string;
+  /** The accepted message's id and seq, when the 202 answered (review R1). */
+  messageId?: string;
+  seq?: number;
   error?: PendingError;
 }
 
@@ -80,8 +83,9 @@ export const turnEnded = (turn: CoordinatorTurnItem | undefined): boolean =>
 /**
  * Merges durable items (a GET answer, a replayed event, a live event) into the state: seq
  * order, one copy each, the highest applied seq kept. A user item confirms the pending
- * send it echoes — by the 202's turnId when it named one, else by its text — and an
- * assistant item retires its turn's buffer.
+ * send it echoes — by the 202's message id first, then the 202's turn id, then the text —
+ * and an assistant item retires its turn's buffer. Turn records keep the highest seq, so
+ * an older record from an in-flight read never backs out a newer one from the stream.
  */
 export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]): ThreadState {
   // One copy per id, not a seq gate: a live event can land before the GET answer that
@@ -99,7 +103,11 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
   for (const item of fresh) {
     switch (item.type) {
       case "turn": {
-        turns.set(item.turnId, item);
+        // The record with the highest seq is the truth (review R2): an older 'started'
+        // from an in-flight GET must never replace a newer terminal record the stream
+        // already delivered, or Stop, the live ring and the tool spinners go stale.
+        const kept = turns.get(item.turnId);
+        if (kept === undefined || item.seq > kept.seq) turns.set(item.turnId, item);
         // A turn that ends with no assistant item drops its buffer: nothing was said.
         if (TERMINAL_TURN.has(item.state) && !assistantTurns.has(item.turnId)) {
           buffers.delete(item.turnId);
@@ -113,9 +121,15 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
         break;
       }
       case "user": {
+        // The echo confirms the send it belongs to (review R1): by the 202's message id
+        // first, then the 202's turn id — the 202 sets both, and the turn's user item
+        // carries the same turn id — then the text for a send whose 202 never answered.
+        // A failed send matches too: its message may be durable though the answer was
+        // lost, and the retry's cached 202 confirms it (markAccepted).
         const matched = pending.find((p) => {
-          if (p.state !== "pending") return false;
-          return p.turnId !== undefined ? p.turnId === item.turnId : p.text === item.text;
+          if (p.messageId !== undefined && p.messageId === item.id) return true;
+          if (p.turnId !== undefined) return p.turnId === item.turnId;
+          return p.state === "pending" && p.text === item.text;
         });
         if (matched !== undefined) {
           // The echo keeps the send's key, so the bubble is one element end to end.
@@ -167,18 +181,29 @@ export function addPending(
   };
 }
 
-/** The 202 answered: the send has its turn now, still waiting for the durable echo. */
+/** The 202 answered: the send has its message, turn and first seq, still waiting for the
+ *  durable echo — unless that echo is already in the thread (a retry's cached 202 after a
+ *  GET loaded the message, review R1): then the send is done and leaves the list. */
 export function markAccepted(
   state: ThreadState,
   key: string,
   accepted: CoordinatorMessageAccepted,
 ): ThreadState {
-  return {
-    ...state,
-    pending: state.pending.map((p) =>
-      p.key === key && p.state === "pending" ? { ...p, turnId: accepted.turnId } : p,
-    ),
-  };
+  const pending = state.pending.map((p) =>
+    p.key === key && p.state === "pending"
+      ? { ...p, turnId: accepted.turnId, messageId: accepted.messageId, seq: accepted.seq }
+      : p,
+  );
+  const echoed = pending.find((p) => p.key === key && p.messageId !== undefined);
+  if (echoed !== undefined && state.items.some((item) => item.id === echoed.messageId)) {
+    // The message is durable and no echo event is coming: the send is confirmed.
+    return {
+      ...state,
+      echoKeys: new Map(state.echoKeys).set(accepted.messageId, key),
+      pending: pending.filter((p) => p !== echoed),
+    };
+  }
+  return { ...state, pending };
 }
 
 export function failPending(state: ThreadState, key: string, error: PendingError): ThreadState {

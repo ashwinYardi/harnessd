@@ -233,6 +233,44 @@ test("a sent message is pending, confirmed by its durable echo, and never twice"
   assert.equal(again.pending.length, 0);
 });
 
+test("a missed echo is confirmed by the retry's cached 202 when the message is already loaded", () => {
+  // The POST's answer was lost: the bubble fails, but the daemon made the message
+  // durable and the refill's GET loaded it (review R1).
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  state = failPending(state, "key-1", { code: "network", message: "The daemon is not reachable." });
+  state = mergeItems(state, [user(9, "Move MET-46", "t9")]);
+  assert.equal(state.pending.length, 1); // The failed bubble stays until the owner retries.
+
+  // The retry: the same key returns the cached 202 for the same message id, and no new
+  // event is coming — the 202 itself confirms the send.
+  state = retryPending(state, "key-1", 200);
+  state = markAccepted(state, "key-1", { messageId: "u9", turnId: "t9", seq: 9 });
+  assert.equal(state.pending.length, 0);
+  // The durable message keeps the send's key, so the bubble is one element.
+  const echo = threadView(state).find((e) => e.kind === "message" && e.role === "user");
+  assert.ok(echo?.kind === "message" && echo.key === "key-1");
+});
+
+test("a 202 for a message that is not yet in the thread leaves the send pending", () => {
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  state = markAccepted(state, "key-1", { messageId: "u5", turnId: "t9", seq: 5 });
+  assert.equal(state.pending.length, 1);
+  const waiting = state.pending[0];
+  assert.ok(waiting && waiting.messageId === "u5" && waiting.turnId === "t9");
+});
+
+test("an older started record from a GET never backs out a newer ended record from the stream", () => {
+  // The stream delivered the turn's end; an in-flight read still carries its start
+  // (review R2): the kept record decides, so the turn stays ended.
+  let state = mergeItems(newThreadState(), [tool(3, "call-1", "running"), turn(5, "ended", "t1")]);
+  state = mergeItems(state, [turn(2, "started", "t1")]);
+  assert.equal(runningTurn(state), undefined);
+  const card = threadView(state).find((e) => e.kind === "tool");
+  assert.ok(card?.kind === "tool");
+  assert.equal(card.status, "interrupted");
+  assert.equal(card.live, false);
+});
+
 test("a pending message fails on a POST error and on the 10 s timeout, and retry keeps the key", () => {
   let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
   state = failPending(state, "key-1", { code: "busy", message: "A turn is running." });

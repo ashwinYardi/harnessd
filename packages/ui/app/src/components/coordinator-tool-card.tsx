@@ -146,7 +146,9 @@ export function CoordinatorToolCard({
           open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
         )}
       >
-        <div className="min-h-0 overflow-hidden">
+        {/* Collapsed: the args and result stay out of the tab order and off the pointer
+            (review R3) — the row track hides them, `inert` makes that real. */}
+        <div className="min-h-0 overflow-hidden" inert={!open}>
           <div className="flex flex-col gap-2 border-t px-2 py-2">
             <div className="flex flex-col gap-1">
               <p className="font-medium text-muted-foreground text-[0.7rem]">Args</p>

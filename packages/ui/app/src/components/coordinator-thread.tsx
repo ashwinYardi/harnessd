@@ -446,14 +446,15 @@ function CompactionDivider({ summary }: { summary: string }) {
       >
         Earlier messages summarized
       </button>
-      {/* The same 0fr→1fr ease the tool card expands with: one motion for one kind. */}
+      {/* The same 0fr→1fr ease the tool card expands with: one motion for one kind.
+          Collapsed: the summary's links stay out of the tab order too (review R3). */}
       <div
         className={cn(
           "grid w-full transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none",
           open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
         )}
       >
-        <div className="min-h-0 overflow-hidden">
+        <div className="min-h-0 overflow-hidden" inert={!open}>
           <div className="rounded-lg border bg-muted/40 px-2.5 py-2 text-xs">
             {renderMarkdown(summary)}
           </div>
