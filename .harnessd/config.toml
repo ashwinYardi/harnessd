@@ -36,7 +36,7 @@ fallback_model = "gpt-6.2-sol"
 [agents.frontend]
 role = "frontend"
 harness = "opencode"
-model = "opencode-go/glm-5.3-flash"
+model = "opencode-go/glm-5.3"
 # Owner 2026-11-22: only the coordinator on Claude; the rest on OpenCode. Codex only as a fallback on a limit.
 fallback_harness = "codex"
 fallback_model = "gpt-6.2-sol"
