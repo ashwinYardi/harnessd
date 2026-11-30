@@ -1,5 +1,6 @@
 // A service's logo, drawn in the current text color (D-029). Monochrome is allowed by every
 // brand here, keeps the text contrast in both themes, and leaves color to the state roles.
+import { harnessName, isHarnessId } from "@harnessd/shared";
 import type * as React from "react";
 import { cn } from "../lib/cn.ts";
 import { harnessService, SERVICES, type ServiceId } from "../lib/services.ts";
@@ -33,7 +34,12 @@ export function ServiceLogo({ service, named = false, className, ...props }: Ser
   );
 }
 
-/** A harness id with its maker's logo in front, when harnessd has one. */
+/** The harness's display name ("Claude Code"); an id harnessd does not know shows as is. */
+export function harnessLabel(harness: string): string {
+  return isHarnessId(harness) ? harnessName(harness) : harness;
+}
+
+/** A harness's full name with its maker's logo in front, when harnessd has one (D-029). */
 export function HarnessName({ harness, className }: { harness: string; className?: string }) {
   const service = harnessService(harness);
   return (
@@ -44,7 +50,7 @@ export function HarnessName({ harness, className }: { harness: string; className
       ) : (
         <span aria-hidden="true" className="size-3.5 shrink-0" />
       )}
-      <span className="truncate">{harness}</span>
+      <span className="truncate">{harnessLabel(harness)}</span>
     </span>
   );
 }

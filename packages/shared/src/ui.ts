@@ -80,6 +80,12 @@ export interface RunView {
   harness?: HarnessId;
   /** Why the run is on a harness other than the agent's, as the log says it (D-048). */
   switchReason?: string;
+  /**
+   * The run's parent against its token budget (D-040, D-043): `used` is the weighted sum
+   * since the last budget escalation, `limit` the budget for the parent's size. Sent only
+   * when a split record names the parent; an older daemon sends none.
+   */
+  budget?: { used: number; limit: number };
 }
 
 export interface AgentView {

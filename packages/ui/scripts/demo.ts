@@ -321,6 +321,8 @@ const SNAPSHOT: LoopSnapshot = {
       tokens: 184_300,
       lastAction: "Bash pnpm --filter @harnessd/daemon test",
       stopping: false,
+      // The parent's budget meter (MET-330): an M parent at half its weighted budget.
+      parent: { id: "demo-40", size: "M" },
     },
     {
       issueId: "demo-42",
@@ -335,6 +337,7 @@ const SNAPSHOT: LoopSnapshot = {
       lastAction: "Edit packages/ui/app/src/views/Team.tsx",
       // A run a pause is stopping: the teammate card shows Waiting (MET-305).
       stopping: true,
+      parent: { id: "demo-45", size: "S" },
     },
     {
       issueId: "demo-52",
@@ -348,6 +351,8 @@ const SNAPSHOT: LoopSnapshot = {
       tokens: 41_200,
       lastAction: "Read packages/daemon/src/coordinator/merge-gate.ts",
       stopping: false,
+      // An S parent past 90 percent of its budget: the meter turns hold amber (MET-330).
+      parent: { id: "demo-50", size: "S" },
     },
   ],
   blocked: [
@@ -361,7 +366,9 @@ const SNAPSHOT: LoopSnapshot = {
   // Codex is on hold, so qa (no run) shows Limited with its reset time (MET-305).
   limits: [{ harness: "codex", until: ahead(45), backoff: false }],
   usage: {
-    "demo-50": { input: 1_250_000, cached: 5_990_000, output: 160_000 },
+    "demo-40": { input: 1_900_000, cached: 9_000_000, output: 210_000 },
+    "demo-45": { input: 520_000, cached: 1_600_000, output: 40_000 },
+    "demo-50": { input: 2_350_000, cached: 3_100_000, output: 150_000 },
     "demo-16": { input: 180_000, cached: 340_000, output: 12_000 },
   },
 };
@@ -664,8 +671,8 @@ const setupApi = setupRoutes({
   },
 });
 /**
- * The Studio read model (MET-326): four parents on four stops with one held lane, and three
- * merges today. Need you comes from the board above: MET-16 in Needs input and MET-52
+ * The Studio read model (MET-326): four parents on four stops with one held lane, and four
+ * merges today, with authors and roles, so each Team card shows its wins (MET-330). Need you comes from the board above: MET-16 in Needs input and MET-52
  * blocked at the merge gate. The times are fixed at start, so every capture shows the same.
  */
 const studioFixture = (): StudioSnapshot =>
@@ -717,6 +724,14 @@ const studioFixture = (): StudioSnapshot =>
           },
         ],
         merges: [
+          {
+            pr: 36,
+            key: "MET-36",
+            title: "Team cards show who is working and on what",
+            mergedAt: ago(12),
+            author: "frontend",
+            roles: ["coordinator", "frontend", "reviewer"],
+          },
           {
             pr: 35,
             key: "MET-35",

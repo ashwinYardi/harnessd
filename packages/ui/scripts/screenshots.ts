@@ -258,6 +258,15 @@ async function main(): Promise<void> {
                     : "board";
               await page.goto(`${demo.url}/#/${path}`, { waitUntil: "load" });
               await page.getByText("Fresh", { exact: true }).waitFor();
+              // The extra waits for its base view to settle too (MET-330): the team
+              // capture once each model list has loaded, so no picker shows disabled.
+              const base = helpers.viewReady(path);
+              for (const selector of base.none) {
+                await waitNone(page.locator(selector), helpers.SETTLE_TIMEOUT_MS);
+              }
+              if (base.atLeastOne !== undefined) {
+                await waitAtLeast(page.locator(base.atLeastOne), 1, helpers.SETTLE_TIMEOUT_MS);
+              }
               if (extra === "board-coordinator-panel") {
                 await page
                   .locator("main button[data-coordinator-opener]")

@@ -92,6 +92,9 @@
      (180 ms): two animations, one entrance. */
   --animate-ring-run: ring-run 2400ms linear infinite;
   --animate-ring-enter: ring-enter 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  /* A corner lamp that enters with its ring at mount fades in over 180 ms (MET-330). The Team
+     card's state changes move by transition and Web Animations (agent-avatar.tsx). */
+  --animate-crossfade: crossfade 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
   --animate-pane-in:
     pane-slide 260ms cubic-bezier(0.22, 1, 0.36, 1) both,
     pane-fade 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -173,6 +176,12 @@
     from {
       opacity: 0;
       transform: scale(0.85);
+    }
+  }
+
+  @keyframes crossfade {
+    from {
+      opacity: 0;
     }
   }
 
@@ -420,6 +429,12 @@
    the moving parts with data attributes for one render; the first render and a reconnect
    snapshot set none. Reduced motion (the rule above) shows every end state at once. */
 @layer components {
+  /* The teammate's name on its Team card (MET-330): 22 px display, as the comp sets it. */
+  .team-name {
+    font: 700 1.375rem / 1.1 var(--font-display);
+    font-stretch: 86%;
+    letter-spacing: -0.01em;
+  }
   /* H2 (tokens.md, "Type scale"): section titles and the clean-day heading. */
   .studio-h2 {
     font: 650 var(--text-h2) / 1.15 var(--font-display);

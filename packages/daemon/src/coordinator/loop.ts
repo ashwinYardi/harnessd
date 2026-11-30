@@ -294,6 +294,11 @@ export interface RunActivity {
   lastAction?: string;
   /** True while a pause stops the run. */
   stopping: boolean;
+  /**
+   * The parent whose token budget the run counts against (D-040), when a split record names
+   * it. The size is the parent's as the loop last read it; unset counts as M.
+   */
+  parent?: { id: string; size?: Issue["size"] };
 }
 
 /** A part whose PR waits for a human at the merge gate. */
@@ -315,6 +320,8 @@ export interface LoopSnapshot {
   limits: HarnessLimit[];
   /** Tokens used per parent issue id, for the board and the budget (D-040). */
   usage: Record<string, TokenSum>;
+  /** Each parent's sum at its last budget escalation; the budget counts from it (D-043). */
+  usageBaseline?: Record<string, TokenSum>;
 }
 
 export interface TickReport {
@@ -473,7 +480,7 @@ function addSums(a: TokenSum, b: TokenSum): TokenSum {
   return { input: a.input + b.input, cached: a.cached + b.cached, output: a.output + b.output };
 }
 
-function subtractSums(a: TokenSum, b: TokenSum): TokenSum {
+export function subtractSums(a: TokenSum, b: TokenSum): TokenSum {
   return {
     input: Math.max(0, a.input - b.input),
     cached: Math.max(0, a.cached - b.cached),
@@ -763,6 +770,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runLastEvidence = new Map<string, string>();
   /** The parent issue id per sub-issue id, for the token sum (D-040). */
   const runParents = new Map<string, string>();
+  /** The parent's size as the dispatch last read it, for the UI's budget meter (MET-330). */
+  const parentSizes = new Map<string, Issue["size"]>();
   /** The harness a part run started on, so its session is stored with the right one (MET-156). */
   const runHarnesses = new Map<string, HarnessId>();
   const memory: AgentMemory | undefined =
@@ -2237,6 +2246,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${issue.key}: could not read the parent for the token budget: ${message(error)}`);
       }
     }
+    if (parentIssue !== undefined) parentSizes.set(parentIssue.id, parentIssue.size);
     if (parentIssue !== undefined && (await overTokenBudget(s, parentIssue))) return;
     // The next harness in the fixed role order (D-048). With none left, the issue stays Ready.
     const choice = chooseForRun(s, issue.id, main);
@@ -4018,6 +4028,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         };
         if (l.switchReason !== undefined) a.switchReason = l.switchReason;
         if (l.lastAction !== undefined) a.lastAction = l.lastAction;
+        // The budget's parent comes from the split record only (MET-330): no record, no meter.
+        const parentId = Object.entries(state?.splits ?? {}).find(
+          ([, split]) => split.parts.includes(l.entry.issueId) || split.qa === l.entry.issueId,
+        )?.[0];
+        if (parentId !== undefined) {
+          const size = parentSizes.get(parentId);
+          a.parent = size === undefined ? { id: parentId } : { id: parentId, size };
+        }
         return a;
       });
       const blocked = (state?.merges ?? []).flatMap((m) =>
@@ -4038,6 +4056,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         limits,
         usage: state?.usage ?? {},
       };
+      if (state?.usageBaseline !== undefined) {
+        out.usageBaseline = Object.fromEntries(
+          Object.entries(state.usageBaseline).map(([id, b]) => [
+            id,
+            { input: b.input, cached: b.cached, output: b.output },
+          ]),
+        );
+      }
       const u = state?.selfUpdate;
       if (u !== undefined) {
         out.selfUpdate = { from: u.from, to: u.to, at: u.at, state: u.state };

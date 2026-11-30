@@ -513,3 +513,54 @@ test("GET /api/events replays durable frames after the current snapshots", async
     await daemon.close();
   }
 });
+
+const budgetRun = (parent?: { id: string; size?: "S" | "M" }): LoopSnapshot["runs"][number] => ({
+  issueId: "id-MET-42",
+  issueKey: "MET-42",
+  title: "Agent list",
+  agent: "backend",
+  role: "backend",
+  startedAt: "2026-11-20T09:50:00.000Z",
+  budgetMs: 1_800_000,
+  tokens: 1500,
+  harness: "claude-code",
+  stopping: false,
+  ...(parent !== undefined ? { parent } : {}),
+});
+
+test("agentsView fills the run budget with the parent's weighted sum and its size limit (MET-330)", () => {
+  const config = mergeLayers([]);
+  const weight = config.limits.cached_token_weight;
+  const view = agentsView(config, {
+    ...idle,
+    runs: [budgetRun({ id: "id-MET-40", size: "S" })],
+    usage: { "id-MET-40": { input: 1000, cached: 10_000, output: 500 } },
+    usageBaseline: { "id-MET-40": { input: 100, cached: 1000, output: 50 } },
+  });
+  const run = view.agents.find((a) => a.name === "backend")?.runs[0];
+  assert.deepEqual(run?.budget, {
+    used: 900 + 450 + Math.round(9000 * weight),
+    limit: config.limits.token_budget.S,
+  });
+});
+
+test("agentsView counts an unknown parent size against the M budget (MET-330, D-040)", () => {
+  const config = mergeLayers([]);
+  const view = agentsView(config, {
+    ...idle,
+    runs: [budgetRun({ id: "id-MET-40" })],
+    usage: {},
+  });
+  const run = view.agents.find((a) => a.name === "backend")?.runs[0];
+  assert.deepEqual(run?.budget, { used: 0, limit: config.limits.token_budget.M });
+});
+
+test("agentsView omits the run budget without a split record (MET-330)", () => {
+  const view = agentsView(mergeLayers([]), {
+    ...idle,
+    runs: [budgetRun()],
+    usage: { "id-MET-42": { input: 1, cached: 1, output: 1 } },
+  });
+  const run = view.agents.find((a) => a.name === "backend")?.runs[0];
+  assert.equal(run !== undefined && "budget" in run, false);
+});

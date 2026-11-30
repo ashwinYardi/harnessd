@@ -9,8 +9,10 @@ import {
   type RunView,
   type ServerEvent,
   type StudioSnapshot,
+  type TokenSum,
+  weightedTokens,
 } from "@harnessd/shared";
-import type { LoopSnapshot } from "../coordinator/loop.ts";
+import { type LoopSnapshot, subtractSums, tokenBudgetFor } from "../coordinator/loop.ts";
 import type { EventBus, SendServerEvent } from "./events.ts";
 import type { LogBuffer } from "./logs.ts";
 import { EventStream, type Route } from "./router.ts";
@@ -32,6 +34,26 @@ export function buildBoard(issues: readonly BoardIssue[], loop: LoopSnapshot): B
     if (tokens !== undefined) out.tokens = tokens;
     return out;
   });
+}
+
+/**
+ * The run's parent against its token budget (D-040, D-043): the same weighted sum since the
+ * last escalation that the loop compares, and the budget for the parent's size (unknown is M).
+ * Undefined when no split record names the parent.
+ */
+function runBudget(
+  config: MergedConfig,
+  loop: LoopSnapshot,
+  run: LoopSnapshot["runs"][number],
+): RunView["budget"] {
+  if (run.parent === undefined) return undefined;
+  const total: TokenSum = loop.usage[run.parent.id] ?? { input: 0, cached: 0, output: 0 };
+  const base = loop.usageBaseline?.[run.parent.id];
+  const since = base === undefined ? total : subtractSums(total, base);
+  return {
+    used: weightedTokens(since, config.limits.cached_token_weight),
+    limit: tokenBudgetFor(run.parent.size, config.limits),
+  };
 }
 
 /** Every configured agent, in role order (coordinator, builders, QA, reviewer), with its runs. */
@@ -57,6 +79,8 @@ export function agentsView(config: MergedConfig, loop: LoopSnapshot): AgentsSnap
             };
             if (r.switchReason !== undefined) run.switchReason = r.switchReason;
             if (r.lastAction !== undefined) run.lastAction = r.lastAction;
+            const budget = runBudget(config, loop, r);
+            if (budget !== undefined) run.budget = budget;
             return run;
           }),
       }),

@@ -352,7 +352,7 @@ same Move to menu), **Open in Linear**, and a **Comment** box that posts to Line
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="screenshots/app/team-dark.png">
-    <img src="screenshots/app/team-light.png" alt="The Team view: one card per teammate, each with a generated avatar that carries its live state, and harness and model menus." width="720">
+    <img src="screenshots/app/team-light.png" alt="The Team view: one card per teammate, each with its character at 72 px carrying its live state, the role chip and state word, the current run with its elapsed time and token budget meter, today's wins, and harness and model menus." width="720">
   </picture>
 </p>
 
@@ -365,6 +365,18 @@ idle — and again as words next to a lamp on the card. The harness shows with i
 logo, and the harness and model are menus: a harness is pickable only when its card carries
 capabilities, and a model menu lists what that harness's own route answers. Opening a menu
 never opens the pane; the card's name and avatar open it.
+
+The card follows the Studio comp (MET-330) in three parts. The head holds the character at
+72 px, the name in the display face, the role chip (gel fill, gel ink, lucide mark) and the
+state lamp with its word. The run slot shows the newest run: its key, its elapsed time in the
+mono face, its title, and a meter of the parent's weighted tokens against its size budget
+(D-043). The meter ends at the budget, pins at 100 percent, and turns hold amber from 90
+percent; it is never red. An older daemon sends no budget, so the slot shows the raw count.
+Under it sit up to three issues the teammate helped merge today, from the Studio read model.
+The slot keeps its height, so the grid never jumps. The foot holds the pickers with each
+harness's full name; on a phone the model menu wraps to its own row rather than truncate.
+A state change from the stream moves the character: the ring enters from 85 percent (260 ms)
+or leaves to it (180 ms), and the face and the cue lamp crossfade (180 ms). Lamps never pulse.
 
 ### Logs
 
