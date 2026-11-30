@@ -237,8 +237,31 @@ signal (personas.md).
 
 ## The views
 
-All five main views, light and dark, from the demo server. The same images live in
+All six main views, light and dark, from the demo server. The same images live in
 `assets/readme/` for the README; `pnpm screenshots` refreshes both folders.
+
+### Studio
+
+The home view (MET-326, D-075): an empty or unknown hash opens it, and `G` then `S` goes
+to it (Settings moved to `G` then `,`). Need you lists every Needs input or Blocked issue,
+oldest first, with its teammate, its reason and its actions; row 1 takes `A` and `O`, row 2
+`Shift+A` and `Shift+O`. With nothing open it shows the clean day: two happy faces and one
+sentence from real counts. In flight is the running order from `GET /api/studio`; Team
+and Merged today sit on the side, and below 1180 px the panels stack in one column.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/app/studio-dark.png">
+    <img src="screenshots/app/studio-light.png" alt="The Studio home view: the Need you panel, the In flight running order with teammates on their stops and one held lane, the Team panel and Merged today." width="720">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/app/studio-dark-mobile.png">
+    <img src="screenshots/app/studio-light-mobile.png" alt="The Studio at 390 px: one column, Need you first, then the running order with five stops on every lane." width="240">
+  </picture>
+</p>
 
 ### Coordinator
 

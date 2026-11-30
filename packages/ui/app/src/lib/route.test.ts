@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { firstRoute, hrefFor, parseRoute, type RouteEntry } from "./route.ts";
+import { VIEWS } from "./views.ts";
 
 /** The routes table's id and path columns, as routes.tsx builds them (MET-303). */
 const ROUTES = [
+  { id: "studio", path: "/studio" },
   { id: "coordinator", path: "/coordinator" },
   { id: "board", path: "/board" },
   { id: "team", path: "/team" },
@@ -11,18 +13,38 @@ const ROUTES = [
   { id: "settings", path: "/settings" },
 ] as const satisfies ReadonlyArray<Pick<RouteEntry, "id" | "path">>;
 
-test("parseRoute reads the view from the hash, and Board is the default though Coordinator is first", () => {
-  assert.deepEqual(parseRoute("", ROUTES), { view: "board" });
-  assert.deepEqual(parseRoute("#/", ROUTES), { view: "board" });
+test("parseRoute reads the view from the hash, and Studio is the default view (MET-326)", () => {
+  assert.deepEqual(parseRoute("", ROUTES), { view: "studio" });
+  assert.deepEqual(parseRoute("#", ROUTES), { view: "studio" });
+  assert.deepEqual(parseRoute("#/", ROUTES), { view: "studio" });
+  assert.deepEqual(parseRoute("#/studio", ROUTES), { view: "studio" });
+  assert.deepEqual(parseRoute("#/board", ROUTES), { view: "board" });
   assert.deepEqual(parseRoute("#/coordinator", ROUTES), { view: "coordinator" });
   assert.deepEqual(parseRoute("#/team", ROUTES), { view: "team" });
   assert.deepEqual(parseRoute("#/logs", ROUTES), { view: "logs" });
   assert.deepEqual(parseRoute("#/settings", ROUTES), { view: "settings", page: "harnesses" });
 });
 
-test("parseRoute sends an unknown hash to Board", () => {
-  assert.deepEqual(parseRoute("#/nope", ROUTES), { view: "board" });
-  assert.deepEqual(parseRoute("#agents-title", ROUTES), { view: "board" });
+test("parseRoute sends an unknown hash to Studio", () => {
+  assert.deepEqual(parseRoute("#/nope", ROUTES), { view: "studio" });
+  assert.deepEqual(parseRoute("#agents-title", ROUTES), { view: "studio" });
+});
+
+test("Studio is the first row of VIEWS, and every go key is unique (MET-326)", () => {
+  assert.equal(VIEWS[0]?.id, "studio");
+  assert.equal(VIEWS[0]?.path, "/studio");
+  assert.equal(VIEWS[0]?.go, "s");
+  assert.equal(VIEWS.find((v) => v.id === "settings")?.go, ",");
+  const keys = VIEWS.map((v) => v.go);
+  assert.equal(new Set(keys).size, keys.length, `duplicate go key in ${keys.join(" ")}`);
+});
+
+test("the real table's old hashes keep working", () => {
+  for (const view of VIEWS) {
+    const route = parseRoute(`#${view.path}`, VIEWS);
+    assert.equal(route.view, view.id);
+  }
+  assert.deepEqual(parseRoute("#/agents", VIEWS), { view: "team" });
 });
 
 test("the old #/agents hash resolves to Team, and links name the live path (MET-303)", () => {

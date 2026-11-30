@@ -1,0 +1,575 @@
+// The Studio home view (MET-326): Need you with its keys and the Answer paths, the clean
+// day, the running order with and without a teammate on the stop, a held lane, loading,
+// empty and error states, and the motion marks that only a settled live snapshot sets.
+// The daemon is stubbed like App.dom.test.tsx: fixed JSON for the reads, and a stream the
+// tests push frames into.
+
+import { readFileSync } from "node:fs";
+import type { StudioSnapshot } from "@harnessd/shared";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { App } from "../App.tsx";
+import { QUESTION_FOCUS_EVENT, takeQuestionFocus } from "../lib/coordinator.ts";
+
+const css = readFileSync(`${process.cwd()}/app/src/index.css`, "utf8");
+const minute = 60_000;
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+const ahead = (ms: number) => new Date(Date.now() + ms).toISOString();
+
+const AGENTS = {
+  agents: [
+    { name: "coordinator", role: "coordinator", harness: "claude-code", runs: [] },
+    {
+      name: "backend",
+      role: "backend",
+      harness: "opencode",
+      runs: [
+        {
+          issueKey: "MET-41",
+          title: "Board API reads open issues",
+          startedAt: ago(14 * minute),
+          budgetMs: 30 * minute,
+          tokens: 412_000,
+          stopping: false,
+        },
+      ],
+    },
+    { name: "frontend", role: "frontend", harness: "claude-code", runs: [] },
+    { name: "reviewer", role: "reviewer", harness: "codex", runs: [] },
+    { name: "qa", role: "qa", harness: "codex", runs: [] },
+  ],
+  lastPollAt: null,
+  maxConcurrent: 3,
+  limits: [{ harness: "codex", until: ahead(45 * minute), backoff: false }],
+};
+
+const issue = (key: string, state: string, extra: Record<string, unknown> = {}) => ({
+  id: `id-${key}`,
+  key,
+  title: `Issue ${key}`,
+  state,
+  priority: 3,
+  labels: [],
+  url: `https://linear.app/demo/issue/${key}`,
+  blockedBy: [],
+  updatedAt: ago(10 * minute),
+  ...extra,
+});
+
+const NEED_BOARD = {
+  fetchedAt: ago(0),
+  issues: [
+    issue("MET-16", "Needs input", { updatedAt: ago(21 * minute) }),
+    issue("MET-52", "In Review", {
+      parentKey: "MET-50",
+      blocked: "touches protected paths",
+      updatedAt: ago(12 * minute),
+    }),
+    issue("MET-60", "Needs input", { updatedAt: ago(2 * minute) }),
+    issue("MET-44", "Ready"),
+    issue("MET-45", "Ready"),
+  ],
+};
+
+const CLEAN_BOARD = { fetchedAt: ago(0), issues: [issue("MET-44", "Ready")] };
+
+const STUDIO: StudioSnapshot = {
+  at: ago(0),
+  lanes: [
+    {
+      key: "MET-50",
+      title: "Board shows issues, agents and logs",
+      stop: "qa",
+      agent: "qa",
+      needsInput: false,
+      blocked: false,
+      hold: { kind: "harness", until: new Date(2026, 10, 30, 9, 50).toISOString() },
+      stops: { plan: ago(80 * minute), build: ago(75 * minute), review: ago(27 * minute) },
+      admittedAt: ago(80 * minute),
+    },
+    {
+      key: "MET-40",
+      title: "Board API reads open issues from Linear",
+      stop: "build",
+      agent: "backend",
+      needsInput: false,
+      blocked: false,
+      stops: { plan: ago(17 * minute), build: ago(14 * minute) },
+      admittedAt: ago(17 * minute),
+    },
+    {
+      key: "MET-38",
+      title: "Pause keeps worktrees for resume",
+      stop: "qa",
+      needsInput: false,
+      blocked: false,
+      stops: {},
+      admittedAt: ago(90 * minute),
+    },
+    {
+      key: "MET-36",
+      title: "Backoff waits",
+      stop: "review",
+      needsInput: false,
+      blocked: false,
+      hold: { kind: "backoff" },
+      stops: {},
+      admittedAt: ago(90 * minute),
+    },
+  ],
+  merges: [
+    {
+      pr: 163,
+      key: "MET-33",
+      title: "Board drag and Ready reorder",
+      mergedAt: ago(1 * minute),
+      author: "frontend",
+      roles: ["coordinator", "frontend", "reviewer", "qa"],
+    },
+    {
+      pr: 162,
+      key: "MET-32",
+      title: "Coordinator session per repo",
+      mergedAt: ago(2 * minute),
+      author: "backend",
+      roles: ["coordinator", "backend"],
+    },
+  ],
+};
+
+const QUESTIONS = {
+  threadId: "t",
+  version: 1,
+  items: [
+    {
+      seq: 1,
+      v: 1,
+      id: "q-16",
+      at: ago(21 * minute),
+      type: "question",
+      issueKey: "MET-16",
+      issueId: "id-MET-16",
+      trigger: "money",
+      question: "Which channel gets failure pings?",
+      source: "grill",
+      movedIssueIds: ["id-MET-16"],
+    },
+  ],
+};
+
+let reads: Record<string, unknown>;
+/** A read path the stub never answers, so its view stays loading. */
+let hang: Set<string>;
+/** A read path the stub answers 503. */
+let failing: Set<string>;
+let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (url.includes("/api/events")) {
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream = controller;
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  }
+  const path = url.replace(/^https?:\/\/[^/]+/, "");
+  if (hang.has(path)) return new Promise<Response>(() => {});
+  if (failing.has(path)) return json({ message: "the daemon is restarting" }, 503);
+  return json(reads[path] ?? {});
+};
+
+class EventSourceStub {
+  static CLOSED = 2;
+  static CONNECTING = 0;
+  static OPEN = 1;
+  readyState = 0;
+  close(): void {
+    this.readyState = 2;
+  }
+}
+
+let container: HTMLDivElement | undefined;
+let root: Root | undefined;
+let opened: string[];
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  reads = {
+    "/api/agents": AGENTS,
+    "/api/board": NEED_BOARD,
+    "/api/studio": STUDIO,
+    "/api/coordinator/messages": QUESTIONS,
+    "/api/coordinator/state": { state: "idle", openCount: 0 },
+    "/api/issues/MET-52": {
+      issue: NEED_BOARD.issues[1],
+      description: "",
+      doneWhen: [],
+      parts: [],
+      pr: "https://github.com/demo/harnessd/pull/52",
+    },
+    "/api/logs": { lines: [] },
+    "/api/harnesses": { harnesses: [] },
+    "/api/loop": {
+      state: "running",
+      blocking: [],
+      repo: "harnessd",
+      limits: [{ harness: "codex", until: ahead(45 * minute), backoff: false }],
+    },
+    "/api/pause": { paused: false },
+    "/api/status": { checks: [] },
+  };
+  hang = new Set();
+  failing = new Set();
+  opened = [];
+  vi.stubGlobal("EventSource", EventSourceStub);
+  vi.stubGlobal("fetch", fetchStub);
+  vi.stubGlobal("open", (url: string) => {
+    opened.push(url);
+    return null;
+  });
+  location.hash = "";
+});
+
+afterEach(() => {
+  if (root) {
+    act(() => root?.unmount());
+    root = undefined;
+  }
+  container?.remove();
+  container = undefined;
+  vi.unstubAllGlobals();
+  takeQuestionFocus();
+  location.hash = "";
+});
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+async function renderStudio(): Promise<void> {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<App />);
+  });
+  await settle();
+  await settle();
+}
+
+async function push(type: string, data: unknown): Promise<void> {
+  await act(async () => {
+    stream?.enqueue(new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+async function key(k: string, shiftKey = false): Promise<void> {
+  await act(async () => {
+    dispatchEvent(new KeyboardEvent("keydown", { key: k, shiftKey, bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+const q = <T extends Element = HTMLElement>(sel: string) =>
+  container?.querySelector<T & HTMLElement>(sel) ?? null;
+const qa = (sel: string) => [...(container?.querySelectorAll<HTMLElement>(sel) ?? [])];
+const needRows = () => qa('[data-slot="studio-need-row"]');
+const lane = (k: string) => q(`[data-lane="${k}"]`);
+const hints = (row: HTMLElement | undefined) =>
+  [...(row?.querySelectorAll("button") ?? [])].map(
+    (b) => b.querySelector('[data-slot="kbd-group"]')?.textContent ?? "",
+  );
+
+test("Studio is the home view: the empty hash opens it, with its sidebar item", async () => {
+  await renderStudio();
+  expect(q('section[aria-label="Studio"]')).not.toBeNull();
+  const link = q<HTMLAnchorElement>('a[href="#/studio"]');
+  expect(link?.textContent).toContain("Studio");
+  expect(link?.textContent).toContain("GS");
+  expect(
+    q('a[href="#/settings/harnesses"]')?.textContent ?? q('a[href^="#/settings"]')?.textContent,
+  ).toContain("G,");
+});
+
+test("Need you lists each Needs input or Blocked issue, oldest first, with teammate, reason and key hints", async () => {
+  await renderStudio();
+  const rows = needRows();
+  expect(rows.map((r) => r.getAttribute("data-issue"))).toEqual(["MET-16", "MET-52", "MET-60"]);
+  expect(q("#studio-needs-h")?.textContent).toBe("3 need you");
+  expect(q('[data-slot="studio-need-you"]')?.textContent).toContain("oldest waits 21m");
+  expect(rows[0]?.textContent).toContain("Needs input: Which channel gets failure pings?");
+  expect(rows[0]?.textContent).toContain("held by coordinator");
+  expect(rows[0]?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state")).toBe(
+    "needs_you",
+  );
+  expect(rows[1]?.textContent).toContain("Blocked: touches protected paths");
+  expect(rows[1]?.textContent).toContain("held by reviewer");
+  // Row 1 takes A and O, row 2 Shift+A and Shift+O; row 3 has no single-key hint.
+  expect([...(rows[0]?.querySelectorAll("button") ?? [])].map((b) => b.dataset.action)).toEqual([
+    "answer",
+    "open-linear",
+  ]);
+  expect(hints(rows[0])).toEqual(["A", "O"]);
+  expect([...(rows[1]?.querySelectorAll("button") ?? [])].map((b) => b.dataset.action)).toEqual([
+    "open-pr",
+    "open-linear",
+  ]);
+  expect(hints(rows[1])).toEqual(["⇧A", "⇧O"]);
+  expect(hints(rows[2])).toEqual(["", ""]);
+  // The cue-filled action keeps white text at 12 px (AA on --cue-fill; CI's contrast scan).
+  const primary = rows[0]?.querySelector<HTMLButtonElement>('[data-action="answer"]');
+  expect(primary?.className).toContain("text-white");
+  expect(primary?.className).toContain("text-xs");
+});
+
+test("Answer with a question card focuses it in the Coordinator chat; the A key does the same", async () => {
+  await renderStudio();
+  const asked: string[] = [];
+  const onFocus = () => asked.push("focus");
+  addEventListener(QUESTION_FOCUS_EVENT, onFocus);
+  await act(async () => {
+    needRows()[0]?.querySelector<HTMLButtonElement>('[data-action="answer"]')?.click();
+  });
+  await settle();
+  removeEventListener(QUESTION_FOCUS_EVENT, onFocus);
+  expect(asked).toEqual(["focus"]);
+  expect(location.hash).toBe("#/coordinator");
+  expect(opened).toEqual([]);
+
+  location.hash = "#/studio";
+  await settle();
+  await key("a");
+  expect(location.hash).toBe("#/coordinator");
+});
+
+test("Answer with no question card opens the issue in Linear; Shift+O and O open Linear", async () => {
+  reads["/api/coordinator/messages"] = { threadId: "t", version: 1, items: [] };
+  await renderStudio();
+  await key("a");
+  expect(opened).toEqual(["https://linear.app/demo/issue/MET-16"]);
+  expect(location.hash).toBe("");
+  await key("O", true);
+  expect(opened.at(-1)).toBe("https://linear.app/demo/issue/MET-52");
+  await key("A", true);
+  expect(opened.at(-1)).toBe("https://github.com/demo/harnessd/pull/52");
+});
+
+test("the Need you keys never fire while a text field has focus", async () => {
+  await renderStudio();
+  const input = document.createElement("input");
+  document.body.appendChild(input);
+  input.focus();
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "o", bubbles: true }));
+  });
+  input.remove();
+  expect(opened).toEqual([]);
+});
+
+test("the clean day shows two happy faces and one true sentence from real counts", async () => {
+  reads["/api/board"] = CLEAN_BOARD;
+  await renderStudio();
+  expect(needRows()).toEqual([]);
+  const calm = q('[data-slot="studio-clean-day"]');
+  expect(calm?.textContent).toContain("Nothing needs you");
+  const faces = [...(calm?.querySelectorAll('[data-slot="agent-avatar"]') ?? [])];
+  expect(faces.map((f) => f.getAttribute("data-state"))).toEqual(["won", "won"]);
+  expect(q('[data-slot="studio-clean-sentence"]')?.textContent).toBe(
+    "The team merged 2 pull requests today, and 4 issues are moving without you.",
+  );
+});
+
+test("each lane stands on its stop: a teammate when a run holds it, the pending mark when none does", async () => {
+  await renderStudio();
+  expect(qa('[data-slot="studio-lane"]').map((l) => l.getAttribute("data-lane"))).toEqual([
+    "MET-50",
+    "MET-40",
+    "MET-38",
+    "MET-36",
+  ]);
+  const building = lane("MET-40");
+  expect(building?.getAttribute("data-stop")).toBe("build");
+  expect(building?.querySelector('[data-slot="studio-actor"]')).not.toBeNull();
+  expect(building?.querySelector('[data-stop="plan"]')?.getAttribute("data-state")).toBe("done");
+  expect(building?.querySelector('[data-stop="plan"]')?.textContent).toContain("3m");
+  expect(building?.textContent).toContain("14m · 412k tok");
+  const waiting = lane("MET-38");
+  expect(waiting?.querySelector('[data-slot="studio-actor"]')).toBeNull();
+  expect(waiting?.querySelector('[data-slot="studio-pending"]')).not.toBeNull();
+  // A stop with no recorded entry shows no time.
+  expect(waiting?.querySelector('[data-stop="plan"]')?.textContent).toBe("");
+});
+
+test("a held lane shows when it resumes, with the hold lamp and a word", async () => {
+  await renderStudio();
+  const word = lane("MET-50")?.querySelector('[data-slot="studio-lane-word"]');
+  expect(word?.textContent).toBe("Held until 09:50");
+  expect(word?.querySelector('[aria-hidden="true"]')?.className).toContain("border-warning");
+  expect(
+    lane("MET-50")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("limited");
+  expect(lane("MET-36")?.querySelector('[data-slot="studio-lane-word"]')?.textContent).toBe(
+    "Held, backoff",
+  );
+});
+
+test("Team lists each teammate with its live state, and Merged today puts the author's face on the newest", async () => {
+  await renderStudio();
+  expect(q("#studio-team-h")?.nextElementSibling?.textContent).toBe("1 of 5 working");
+  const backend = q('[data-mate="backend"]');
+  expect(backend?.getAttribute("data-state")).toBe("working");
+  expect(backend?.textContent).toContain("MET-41 · 14m · 412k tok");
+  expect(q('[data-mate="qa"]')?.textContent).toMatch(/Limited\s*until \d\d:\d\d/);
+  const wins = qa('[data-slot="studio-win"]');
+  expect(wins).toHaveLength(2);
+  expect(wins[0]?.textContent).toContain("#163");
+  expect(
+    wins[0]?.querySelector(':scope > [data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("won");
+  expect(wins[1]?.querySelector('[data-slot="studio-merge-badge"]')).not.toBeNull();
+  expect(q("#studio-wins-h")?.nextElementSibling?.textContent).toBe("2");
+});
+
+test("loading shows a skeleton per panel and no spinner", async () => {
+  hang = new Set(["/api/board", "/api/studio", "/api/agents"]);
+  await renderStudio();
+  const view = q('section[aria-label="Studio"]');
+  expect(view?.getAttribute("aria-busy")).toBe("true");
+  expect(qa('[data-slot="skeleton"]').length).toBeGreaterThan(4);
+  expect(q('[data-slot="spinner"]')).toBeNull();
+});
+
+test("the empty states: nothing in flight with the Ready count, and no merges yet today", async () => {
+  reads["/api/studio"] = { at: ago(0), lanes: [], merges: [] };
+  await renderStudio();
+  const flight = q('[data-slot="studio-in-flight"]');
+  expect(flight?.textContent).toContain("Nothing in flight");
+  expect(flight?.textContent).toContain("2 issues wait in Ready.");
+  expect(flight?.querySelector('a[href="#/board"]')?.textContent).toContain("GB");
+  expect(q('[data-slot="studio-merged"]')?.textContent).toContain("No merges yet today");
+});
+
+test("a failed read names the failure with a retry, and the board error keeps the last good rows", async () => {
+  failing = new Set(["/api/studio"]);
+  reads["/api/board"] = { ...NEED_BOARD, error: "Linear answered 401" };
+  await renderStudio();
+  const faults = qa('[data-slot="studio-fault"]').map((f) => f.textContent ?? "");
+  expect(faults.some((t) => t.includes("The Linear read failed: Linear answered 401."))).toBe(true);
+  expect(faults.some((t) => t.includes("Last good read"))).toBe(true);
+  expect(faults.some((t) => t.includes("The running order read failed"))).toBe(true);
+  expect(faults.every((t) => t.includes("Retry"))).toBe(true);
+  // The board's last good rows stay in view.
+  expect(needRows()).toHaveLength(3);
+
+  // A retry that succeeds clears the line and shows the lanes.
+  failing = new Set();
+  await act(async () => {
+    [...qa('[data-slot="studio-fault"]')]
+      .find((f) => f.textContent?.includes("running order"))
+      ?.querySelector("button")
+      ?.click();
+  });
+  await settle();
+  expect(qa('[data-slot="studio-lane"]')).toHaveLength(4);
+});
+
+test("only a settled live snapshot moves: the connect snapshot plays nothing, the next grows, advances and lands", async () => {
+  await renderStudio();
+  // The connection's first studio event is its connect snapshot: no motion.
+  await push("studio", STUDIO);
+  expect(qa("[data-grow]")).toHaveLength(0);
+  expect(qa("[data-advance], [data-landing], [data-new]")).toHaveLength(0);
+
+  const { agent: _gone, ...first } = STUDIO.lanes[0] as StudioSnapshot["lanes"][number];
+  const next: StudioSnapshot = {
+    ...STUDIO,
+    lanes: [
+      { ...first, stop: "merged" },
+      { ...(STUDIO.lanes[1] as StudioSnapshot["lanes"][number]), stop: "review" },
+      ...STUDIO.lanes.slice(2),
+      {
+        key: "MET-46",
+        title: "Vault search ranks recent notes first",
+        stop: "build",
+        agent: "frontend",
+        needsInput: false,
+        blocked: false,
+        stops: {},
+        admittedAt: ago(0),
+      },
+    ],
+    merges: [
+      {
+        pr: 164,
+        key: "MET-51",
+        title: "Pause keeps worktrees",
+        mergedAt: ago(0),
+        author: "backend",
+        roles: ["backend"],
+      },
+      ...STUDIO.merges,
+    ],
+  };
+  await push("studio", next);
+  expect(lane("MET-46")?.hasAttribute("data-grow")).toBe(true);
+  expect(lane("MET-40")?.hasAttribute("data-grow")).toBe(false);
+  expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(true);
+  expect(lane("MET-38")?.hasAttribute("data-advance")).toBe(false);
+  // The actor stands on the new stop; the CSS transition carries it there.
+  expect(lane("MET-40")?.querySelector<HTMLElement>('[data-slot="studio-actor"]')?.style.left).toBe(
+    "calc(10% + 2 * 20%)",
+  );
+  const merged = lane("MET-50")?.querySelector('[data-stop="merged"]');
+  expect(merged?.getAttribute("data-state")).toBe("merged");
+  expect(merged?.hasAttribute("data-landing")).toBe(true);
+  // The qa teammate leaves from the QA stop where it stood, not from Merged.
+  const leaving = lane("MET-50")?.querySelector<HTMLElement>('[data-slot="studio-leaving"]');
+  expect(leaving?.style.left).toBe("calc(10% + 3 * 20%)");
+  expect(leaving?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+  const top = qa('[data-slot="studio-win"]')[0];
+  expect(top?.textContent).toContain("#164");
+  expect(top?.hasAttribute("data-new")).toBe(true);
+
+  // A later snapshot that only starts a run elsewhere keeps every motion that still plays.
+  await push("studio", {
+    ...next,
+    lanes: next.lanes.map((l) => (l.key === "MET-38" ? { ...l, agent: "qa" } : l)),
+  });
+  expect(lane("MET-46")?.hasAttribute("data-grow")).toBe(true);
+  expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(true);
+  expect(lane("MET-50")?.querySelector('[data-stop="merged"]')?.hasAttribute("data-landing")).toBe(
+    true,
+  );
+  expect(qa('[data-slot="studio-win"]')[0]?.hasAttribute("data-new")).toBe(true);
+
+  // A lane sent back moves at once: its advance mark drops in the same render.
+  await push("studio", {
+    ...next,
+    lanes: next.lanes.map((l) => (l.key === "MET-40" ? { ...l, stop: "build" } : l)),
+  });
+  expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(false);
+});
+
+test("reduced motion shows each end state at once: the page rule stops every animation and transition", async () => {
+  // happy-dom draws no frames, so the check is the stylesheet's own rule plus the end state
+  // the markup already holds: a landing lane is merged, a new win already tops the list.
+  const block = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
+  expect(block).toContain("animation-duration: 0.01ms !important");
+  expect(block).toContain("transition-duration: 0.01ms !important");
+  expect(block).toContain("animation-delay: 0s !important");
+  expect(block).toContain("transition-delay: 0s !important");
+  // The leaving mark ends hidden and the lane ends open, so the end states hold at 0.01 ms.
+  expect(css).toMatch(/\.studio-leaving\s*{\s*animation:[^;]*forwards/);
+  expect(css).toMatch(/studio-lane-grow[^}]*from[^}]*0fr[^}]*}[^}]*to[^}]*1fr/);
+});

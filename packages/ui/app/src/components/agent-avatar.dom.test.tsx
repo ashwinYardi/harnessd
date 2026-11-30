@@ -84,11 +84,11 @@ test("the size comes from the fixed ramp; a size off the ramp fails to type-chec
   ).toBeDefined();
 });
 
-test("the role mark reads at 40 px and up, and hides at the small sizes", () => {
-  for (const size of [20, 24, 28, 32] as const) {
+test("the role mark reads at 28 px and up, and hides at 20 and 24 px (personas.md)", () => {
+  for (const size of [20, 24] as const) {
     expect(draw("backend", "idle", size).querySelector('[data-slot="agent-mark"]')).toBeNull();
   }
-  for (const size of [40, 56, 72] as const) {
+  for (const size of [28, 32, 40, 56, 72] as const) {
     expect(draw("backend", "idle", size).querySelector('[data-slot="agent-mark"]')).not.toBeNull();
   }
 });
@@ -129,13 +129,22 @@ test("every state shows its shape; the working ring is the only loop", () => {
   expect(idle.querySelector("img")?.className).toContain("saturate(0.8)");
 });
 
+test("the won face smiles with no ring, no mark and no lamp (MET-326)", () => {
+  const won = draw("backend", "won");
+  expect(won.getAttribute("data-state")).toBe("won");
+  expect(won.querySelector('[data-slot="agent-ring"]')).toBeNull();
+  expect(won.querySelector('[data-slot="agent-mark"]')).toBeNull();
+  expect(won.querySelector('[data-slot="agent-lamp"]')).toBeNull();
+  expect(won.querySelector("img")?.getAttribute("src")).toBe(avatarDataUri("backend", "won"));
+});
+
 test("reduced motion stops the ring: the arc carries the stop utility", () => {
   const arc = draw("backend", "working").querySelector<HTMLElement>('[data-slot="agent-arc"]');
   expect(arc?.className).toContain("motion-reduce:animate-none");
 });
 
 test("every state pairs its lamp with a word, never colour alone", () => {
-  const words: Record<AgentAvatarState, string> = {
+  const words: Record<Exclude<AgentAvatarState, "won">, string> = {
     working: "Working",
     idle: "Idle",
     needs_you: "Needs you",
@@ -143,7 +152,7 @@ test("every state pairs its lamp with a word, never colour alone", () => {
     blocked: "Blocked",
     paused: "Paused",
   };
-  for (const state of Object.keys(words) as AgentAvatarState[]) {
+  for (const state of Object.keys(words) as Array<keyof typeof words>) {
     act(() => {
       root?.render(<AgentStateLamp state={state} />);
     });

@@ -47,6 +47,7 @@ import type {
   CoordinatorMessageAccepted,
   CoordinatorStateView,
   LoopView,
+  StudioSnapshot,
 } from "@harnessd/shared";
 
 const UI_DIR = fileURLToPath(new URL("../dist/app/", import.meta.url));
@@ -662,11 +663,100 @@ const setupApi = setupRoutes({
     return 0;
   },
 });
+/**
+ * The Studio read model (MET-326): four parents on four stops with one held lane, and three
+ * merges today. Need you comes from the board above: MET-16 in Needs input and MET-52
+ * blocked at the merge gate. The times are fixed at start, so every capture shows the same.
+ */
+const studioFixture = (): StudioSnapshot =>
+  empty
+    ? { lanes: [], merges: [], at: nowIso() }
+    : {
+        at: nowIso(),
+        lanes: [
+          {
+            key: "MET-50",
+            title: "Board shows issues, agents and logs",
+            stop: "review",
+            agent: "reviewer",
+            needsInput: false,
+            blocked: true,
+            stops: { plan: ago(84), build: ago(80), review: ago(49) },
+            admittedAt: ago(84),
+          },
+          {
+            key: "MET-40",
+            title: "Board API reads open issues from Linear",
+            stop: "build",
+            agent: "backend",
+            needsInput: false,
+            blocked: false,
+            stops: { plan: ago(29), build: ago(26) },
+            admittedAt: ago(29),
+          },
+          {
+            key: "MET-47",
+            title: "Worktree cleanup after a crash",
+            stop: "qa",
+            agent: "qa",
+            needsInput: false,
+            blocked: false,
+            hold: { kind: "harness", until: ahead(45) },
+            stops: { plan: ago(130), build: ago(125), review: ago(77), qa: ago(65) },
+            admittedAt: ago(130),
+          },
+          {
+            key: "MET-44",
+            title: "Budget warning at 80 percent posts a comment",
+            stop: "plan",
+            agent: "coordinator",
+            needsInput: false,
+            blocked: false,
+            stops: { plan: ago(2) },
+            admittedAt: ago(2),
+          },
+        ],
+        merges: [
+          {
+            pr: 35,
+            key: "MET-35",
+            title: "harnessd pause stops all agents within 10 seconds",
+            mergedAt: ago(38),
+            author: "backend",
+            roles: ["coordinator", "backend", "reviewer", "qa"],
+          },
+          {
+            pr: 34,
+            key: "MET-34",
+            title: "Auto-merge when CI is green and QA approved",
+            mergedAt: ago(64),
+            author: "backend",
+            roles: ["coordinator", "backend", "reviewer"],
+          },
+          {
+            pr: 33,
+            key: "MET-33",
+            title: "One-line install sets up harnessd on a fresh Mac",
+            mergedAt: ago(131),
+            author: "docs",
+            roles: ["coordinator", "frontend", "qa"],
+          },
+        ],
+      };
+let studioSnapshot: StudioSnapshot | undefined;
 const ui = createUiApi({
   bus: setupApi.bus,
   board,
   agents: () => agentsView(config, snapshot()),
   logs,
+  // One fixed snapshot, published once, so the stream's connect snapshot carries it too.
+  studio: async () => {
+    if (studioSnapshot === undefined) {
+      studioSnapshot = studioFixture();
+      setupApi.bus.publish({ type: "studio", data: studioSnapshot });
+    }
+    return studioSnapshot;
+  },
 });
 let started = !setup;
 const selfUpdateState = args.includes("--self-update")

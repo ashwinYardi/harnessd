@@ -52,3 +52,42 @@ export const OPEN_COORDINATOR_PANEL: Command = {
   group: "Board",
   keywords: ["coordinator", "chat", "panel", "board"],
 };
+
+/** A command a view adds to the palette while it is shown, with its action (MET-326). */
+export interface ViewCommand extends Command {
+  run: () => void;
+}
+
+/** One Need you row's actions, as the Studio lists them (MET-326, call 11). */
+export interface NeedYouCommandRow {
+  issueKey: string;
+  actions: ReadonlyArray<{ id: string; label: string; key: "A" | "O"; run: () => void }>;
+}
+
+/**
+ * The Studio's Need you actions in the palette: one command per row action, such as
+ * "Answer MET-16". Row 1 shows its key (A, O), row 2 the Shift key; later rows have none.
+ */
+export function needYouCommands(rows: readonly NeedYouCommandRow[]): ViewCommand[] {
+  return rows.flatMap((row, index) =>
+    row.actions.map(
+      (action): ViewCommand => ({
+        id: `need-you-${action.id}-${row.issueKey}`,
+        title:
+          action.id === "open-linear"
+            ? `Open ${row.issueKey} in Linear`
+            : action.id === "open-pr"
+              ? `Open the PR of ${row.issueKey}`
+              : `${action.label} ${row.issueKey}`,
+        group: "Need you",
+        keywords: ["needs you", "blocked", "needs input", row.issueKey.toLowerCase()],
+        ...(index === 0
+          ? { shortcut: action.key }
+          : index === 1
+            ? { shortcut: `Shift ${action.key}` }
+            : {}),
+        run: action.run,
+      }),
+    ),
+  );
+}

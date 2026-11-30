@@ -20,7 +20,7 @@ import { useRoute } from "./hooks/useRoute.ts";
 import { useStatus } from "./hooks/useStatus.ts";
 import { type Theme, useTheme } from "./hooks/useTheme.ts";
 import { needsYou } from "./lib/board.ts";
-import { type Command, OPEN_COORDINATOR_PANEL } from "./lib/commands.ts";
+import { type Command, OPEN_COORDINATOR_PANEL, type ViewCommand } from "./lib/commands.ts";
 import { activeLimits } from "./lib/limits.ts";
 import { firstRoute, type SettingsPage, type ShellContext, type View } from "./lib/route.ts";
 import { blockingAreas, startState } from "./lib/setup.ts";
@@ -72,6 +72,10 @@ export function App() {
     if (checks.status === "ready") void refreshLoop();
   }, [checks, refreshLoop]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  // The active view's own palette commands (MET-326): a view change drops them.
+  const [viewCommands, setViewCommands] = useState<readonly ViewCommand[]>([]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: clears on each view change by design
+  useEffect(() => setViewCommands([]), [route.view]);
   const { recheck } = status;
 
   const waiting = api.board.status === "ready" ? api.board.data.issues.filter(needsYou).length : 0;
@@ -89,7 +93,7 @@ export function App() {
   const failingChecks =
     status.status.status === "ready" ? blockingAreas(status.status.data).length : 0;
 
-  const title = ROUTES.find((r) => r.id === route.view)?.label ?? "Board";
+  const title = ROUTES.find((r) => r.id === route.view)?.label ?? "Studio";
   useEffect(() => {
     document.title = `${waiting > 0 ? `(${waiting}) ` : ""}${title} · harnessd`;
   }, [waiting, title]);
@@ -121,8 +125,8 @@ export function App() {
       ) {
         return;
       }
-      // "G then B" within a second goes to Board; likewise C, T, L and S. The chord is the
-      // routes table's go keys.
+      // "G then B" within a second goes to Board; likewise S, C, T, L and the comma. The
+      // chord is the routes table's go keys.
       const fresh = prev && Date.now() - prev.at < 1000 ? prev.key : undefined;
       const view = goToView(e, fresh, GO_CHORD);
       prev = { key: e.key.toLowerCase(), at: Date.now() };
@@ -190,6 +194,7 @@ export function App() {
           run: () => goTo(id),
         }),
       ),
+      ...viewCommands,
       ...(["harnesses", "connections", "team"] as const).map(
         (page): AppCommand => ({
           id: `settings-${page}`,
@@ -216,7 +221,7 @@ export function App() {
         title: "Show what needs you",
         group: "Go to",
         keywords: ["blocked", "needs input"],
-        run: () => goTo("board"),
+        run: () => goTo("studio"),
       },
       {
         id: "new-issue",
@@ -289,6 +294,7 @@ export function App() {
     recheck,
     api.retry,
     openCoordinatorPanel,
+    viewCommands,
   ]);
 
   const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;
@@ -333,6 +339,7 @@ export function App() {
     route,
     status,
     coordinator,
+    setViewCommands,
   };
   const Active = ROUTES.find((r) => r.id === route.view)?.component;
   const [detail, setDetail] = useState<Detail | undefined>(undefined);
@@ -383,7 +390,7 @@ export function App() {
             limits={holds}
             needsYou={waiting}
             now={now}
-            onShowNeedsYou={() => goTo("board")}
+            onShowNeedsYou={() => goTo("studio")}
             pause={pause.view}
             pauseUnknown={pause.unknown}
             setup={
