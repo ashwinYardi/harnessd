@@ -237,6 +237,54 @@ test("a new owner answer stays above the next description section", () => {
   );
 });
 
+test("an answer lands after a fenced shell example, never inside it (PR review R1)", () => {
+  const example = "```sh\n# Setup\npnpm install\n```";
+  const description = `### Owner answers\n\n- Prior reply\n\n${example}\n\n### Done when\n- Existing criterion`;
+  const result = withOwnerAnswer(description, "Ship it?", "Yes");
+  // The fenced example survives byte for byte: its `# Setup` comment stays a comment.
+  assert.equal(result.includes(example), true);
+  // The answer follows the closing fence, outside any code block, above the next section.
+  assert.equal(
+    result,
+    `### Owner answers\n\n- Prior reply\n\n${example}\n- Ship it? → Yes\n\n### Done when\n- Existing criterion`,
+  );
+});
+
+test("a tilde fence holds the section open past a `#` comment (PR review R1)", () => {
+  const example = "~~~bash\n# Setup\npnpm install\n~~~";
+  const description = `### Owner answers\n\n${example}\n\n### Done when\n- Existing criterion`;
+  assert.equal(
+    withOwnerAnswer(description, "Ship it?", "Yes"),
+    `### Owner answers\n\n${example}\n- Ship it? → Yes\n\n### Done when\n- Existing criterion`,
+  );
+});
+
+test("a fenced example at the section's end keeps the answer outside the block (PR review R1)", () => {
+  const example = "```sh\n# Setup\npnpm install\n```";
+  const description = `### Owner answers\n\n- Prior reply\n\n${example}`;
+  assert.equal(
+    withOwnerAnswer(description, "Ship it?", "Yes"),
+    `### Owner answers\n\n- Prior reply\n\n${example}\n- Ship it? → Yes\n`,
+  );
+});
+
+test("an Owner answers heading inside a fenced example is not the section (PR review R1)", () => {
+  const example = "```md\n### Owner answers\n- example → example\n```";
+  const result = withOwnerAnswer(`The brief.\n\n${example}\n`, "Ship it?", "Yes");
+  // The example stands untouched and the answer starts a real section after it.
+  assert.equal(result.includes(example), true);
+  assert.equal(result.endsWith("### Owner answers\n\n- Ship it? → Yes\n"), true);
+});
+
+test("a CRLF description keeps its line endings around the answer (PR review R1)", () => {
+  const description =
+    "### Owner answers\r\n- Prior reply\r\n\r\n### Done when\r\n- Existing criterion";
+  assert.equal(
+    withOwnerAnswer(description, "Ship it?", "Yes"),
+    "### Owner answers\r\n- Prior reply\r\n- Ship it? → Yes\r\n\r\n### Done when\r\n- Existing criterion",
+  );
+});
+
 test("an idempotent replay returns the saved answer with no second write", async () => {
   const h = await harness();
   const question = await seedGrillQuestion(h);

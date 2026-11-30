@@ -257,23 +257,92 @@ export function commentBody(question: string, answer: string): string {
   return `**Owner answer to** ${question}: ${answer}\n`;
 }
 
+/** An ATX heading line outside a fenced code block: 1-6 hashes, at most three spaces in. */
+const HEADING_LINE = /^ {0,3}#{1,6}(?:[ \t]|$)/;
+/** The `### Owner answers` heading, exactly as this flow writes it (D-063). */
+const OWNER_ANSWERS_LINE = /^ {0,3}###[ \t]+Owner answers(?:[ \t]+#+)?[ \t]*$/;
+/** A fenced code block's opening or closing run: three or more backticks or tildes. */
+const FENCE_RUN = /^ {0,3}(`{3,}|~{3,})/;
+
+/**
+ * The fence a line opens, when it opens one (PR review R1): three or more backticks or
+ * tildes, at most three spaces in. A backtick fence's info string cannot hold a backtick,
+ * so a stray fence in prose stays prose.
+ */
+function openedFence(body: string): { char: string; length: number } | undefined {
+  const run = FENCE_RUN.exec(body);
+  const marks = run?.[1];
+  if (run === null || marks === undefined) return undefined;
+  // A backtick fence's info string cannot hold a backtick, or the line is plain content.
+  if (marks.charAt(0) === "`" && body.slice(run[0].length).includes("`")) return undefined;
+  return { char: marks.charAt(0), length: marks.length };
+}
+
+/**
+ * Whether a line closes an open fence (PR review R1): the same character as the opening
+ * run, at least as long, and nothing after it but whitespace — so a `# Setup` comment or a
+ * nested example inside the block cannot end it.
+ */
+function closesFence(body: string, open: { char: string; length: number }): boolean {
+  const run = FENCE_RUN.exec(body);
+  const marks = run?.[1];
+  if (run === null || marks === undefined) return false;
+  if (marks.charAt(0) !== open.char || marks.length < open.length) return false;
+  return /^[ \t]*$/.test(body.slice(run[0].length));
+}
+
+/**
+ * Where the `### Owner answers` section runs (PR review R1): from its heading line to the
+ * next heading line, both outside fenced code blocks — a `# Setup` comment in a shell
+ * example is content, not a boundary, so the answer lands after the closing fence, never
+ * inside it. `sectionEnd` is null when no heading follows; undefined when no heading sits
+ * outside a fence, so the answer starts a fresh section instead of landing in an example.
+ */
+function ownerAnswersSection(
+  base: string,
+): { headingEnd: number; sectionEnd: number | null } | undefined {
+  let inFence: { char: string; length: number } | undefined;
+  let headingEnd: number | undefined;
+  let lineStart = 0;
+  while (lineStart < base.length) {
+    const lineEnd = base.indexOf("\n", lineStart);
+    const stop = lineEnd === -1 ? base.length : lineEnd;
+    const raw = base.slice(lineStart, stop);
+    const body = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (inFence === undefined) {
+      const fence = openedFence(body);
+      if (fence !== undefined) {
+        inFence = fence;
+      } else if (headingEnd === undefined) {
+        const owner = OWNER_ANSWERS_LINE.exec(body);
+        if (owner !== null) headingEnd = lineStart + owner[0].length;
+      } else if (HEADING_LINE.test(body)) {
+        return { headingEnd, sectionEnd: lineStart };
+      }
+    } else if (closesFence(body, inFence)) {
+      inFence = undefined;
+    }
+    if (lineEnd === -1) break;
+    lineStart = lineEnd + 1;
+  }
+  return headingEnd === undefined ? undefined : { headingEnd, sectionEnd: null };
+}
+
 /** The parent description with the answer appended under its own section (D-063). */
 export function withOwnerAnswer(description: string, question: string, answer: string): string {
   const line = `- ${question} → ${answer}`;
   const heading = "### Owner answers";
   const base = description.trimEnd();
-  const ownerHeading = /^ {0,3}###[ \t]+Owner answers(?:[ \t]+#+)?[ \t]*(?=\r?$)/m.exec(base);
-  if (ownerHeading !== null) {
-    const headingEnd = ownerHeading.index + ownerHeading[0].length;
-    const nextHeading = base.slice(headingEnd).search(/^ {0,3}#{1,6}(?:[ \t]|\r?$)/m);
-    if (nextHeading === -1) return `${base}\n${line}\n`;
-
-    const sectionEnd = headingEnd + nextHeading;
-    const before = description.slice(0, sectionEnd).trimEnd();
-    const newline = base.startsWith("\r\n", headingEnd) ? "\r\n" : "\n";
-    return `${before}${newline}${line}${description.slice(before.length)}`;
+  const section = ownerAnswersSection(base);
+  if (section === undefined) {
+    return `${base === "" ? "" : `${base}\n\n`}${heading}\n\n${line}\n`;
   }
-  return `${base === "" ? "" : `${base}\n\n`}${heading}\n\n${line}\n`;
+  if (section.sectionEnd === null) {
+    return `${base}\n${line}\n`;
+  }
+  const before = description.slice(0, section.sectionEnd).trimEnd();
+  const newline = base.startsWith("\r\n", section.headingEnd) ? "\r\n" : "\n";
+  return `${before}${newline}${line}${description.slice(before.length)}`;
 }
 
 export function createQuestionAnswerer(options: QuestionAnswererOptions) {
