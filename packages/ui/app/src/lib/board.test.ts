@@ -100,11 +100,17 @@ test("the card shows one compact token count and a tooltip that splits it", () =
   assert.equal(tokenCount({ input: 0, cached: 0, output: 0 }), "0 tok");
 });
 
-const moved = (key: string, state: string, after: string | null | undefined): PendingMove => ({
+const moved = (
+  key: string,
+  state: string,
+  after: string | null | undefined,
+  sequence = 1,
+): PendingMove => ({
   key,
   state,
   ...(after === undefined ? {} : { after }),
   card: issue(key, "Backlog", { updatedAt: "2026-11-20T09:00:00.000Z" }),
+  sequence,
 });
 
 test("applyPendingMoves moves the card at once, to the top of Ready with after null", () => {
@@ -143,11 +149,26 @@ test("applyPendingMoves leaves a card without a position at the end of the targe
 test("applyPendingMoves pulls a card out of Needs you", () => {
   const loud = issue("MET-1", "Needs input");
   const columns = groupBoard([loud, issue("MET-2", "Backlog")]);
-  const out = applyPendingMoves(columns, [{ key: "MET-1", state: "Backlog", card: loud }]);
+  const out = applyPendingMoves(columns, [
+    { key: "MET-1", state: "Backlog", card: loud, sequence: 1 },
+  ]);
   assert.equal(out.find((c) => c.id === "needs-you")?.issues.length, 0);
   assert.deepEqual(
     out.find((c) => c.id === "backlog")?.issues.map((i) => i.key),
     ["MET-2", "MET-1"],
+  );
+});
+
+test("applyPendingMoves applies in move order, so the latest reorder wins (R1)", () => {
+  const columns = groupBoard([issue("MET-2", "Ready"), issue("MET-3", "Ready")]);
+  // An older entry listed after a newer one still applies first.
+  const out = applyPendingMoves(columns, [
+    { ...moved("MET-3", "Ready", null, 1), key: "MET-3" },
+    moved("MET-2", "Ready", null, 2),
+  ]);
+  assert.deepEqual(
+    out.find((c) => c.id === "ready")?.issues.map((i) => i.key),
+    ["MET-2", "MET-3"],
   );
 });
 
@@ -175,35 +196,78 @@ test("a move in flight never confirms, an unrelated edit cannot snap it back (R2
   );
 });
 
-test("a confirming snapshot clears a sent move: state, and the position for a reorder", () => {
-  const sent = (key: string, state: string, after: string | null | undefined): PendingMove => ({
+test("a confirming snapshot shows the persisted write result (R1, R2)", () => {
+  const sent = (
+    key: string,
+    state: string,
+    after: string | null | undefined,
+    sortOrder?: number,
+  ): PendingMove => ({
     ...moved(key, state, after),
     sent: true,
+    result: issue(key, state, ...(sortOrder === undefined ? [] : ([{ sortOrder }] as const))),
   });
-  // State-only move: the target state is enough.
+  // State-only move: the snapshot's state matching the returned one confirms it.
   assert.equal(
     moveConfirmed(sent("MET-2", "In Progress", undefined), [issue("MET-2", "In Progress")]),
     true,
   );
-  // Reorder to the top: the card must be first in Ready.
+  // A reorder confirms at the persisted sortOrder, whatever later moves may intend.
   const board = [
     issue("MET-1", "Ready", { sortOrder: 1 }),
-    issue("MET-2", "Ready", { sortOrder: 2 }),
+    issue("MET-2", "Ready", { sortOrder: 0.5 }),
   ];
-  assert.equal(moveConfirmed(sent("MET-1", "Ready", null), board), true);
-  assert.equal(moveConfirmed(sent("MET-2", "Ready", null), board), false);
-  // Reorder after a key: the card must sit right after it.
-  assert.equal(moveConfirmed(sent("MET-2", "Ready", "MET-1"), board), true);
-  assert.equal(moveConfirmed(sent("MET-1", "Ready", "MET-2"), board), false);
-  // The after card missing from the snapshot keeps the overlay.
-  assert.equal(moveConfirmed(sent("MET-2", "Ready", "MET-9"), board), false);
-  assert.equal(moveConfirmed(sent("MET-1", "Ready", null), []), false);
-  // An unsent reorder is never confirmed by position alone.
-  assert.equal(moveConfirmed(moved("MET-1", "Ready", null), board), false);
+  assert.equal(moveConfirmed(sent("MET-2", "Ready", null, 0.5), board), true);
+  assert.equal(moveConfirmed(sent("MET-2", "Ready", null, 2), board), false);
+  // A card the snapshot lacks keeps its overlay, and an unsent one never confirms.
+  assert.equal(moveConfirmed(sent("MET-2", "Ready", null, 0.5), []), false);
+  assert.equal(moveConfirmed(moved("MET-2", "Ready", null), board), false);
 });
 
-test("confirmPendingMoves drops a sent move a snapshot has confirmed", () => {
-  const a = { ...moved("MET-1", "Ready", null), sent: true };
+test("two successful reorders confirm from their persisted results: C, B, A clears both (R1)", () => {
+  // Ready order A, B, C: move B to the top, then C to the top. Both POSTs succeed; the
+  // first snapshot checked after that is C, B, A.
+  const bTop = {
+    ...moved("MET-2", "Ready", null, 1),
+    sent: true,
+    result: issue("MET-2", "Ready", { sortOrder: 0 }),
+  };
+  const cTop = {
+    ...moved("MET-3", "Ready", null, 2),
+    sent: true,
+    result: issue("MET-3", "Ready", { sortOrder: -1 }),
+  };
+  const pending = new Map([
+    ["MET-2", bTop],
+    ["MET-3", cTop],
+  ]);
+  const snapshot = [
+    issue("MET-3", "Ready", { sortOrder: -1 }),
+    issue("MET-2", "Ready", { sortOrder: 0 }),
+    issue("MET-1", "Ready", { sortOrder: 1 }),
+  ];
+  // A newer successful move into the same column also supersedes the older overlay.
+  const kept = confirmPendingMoves(pending, snapshot);
+  assert.equal(kept.size, 0);
+  const columns = applyPendingMoves(groupBoard(snapshot), kept.values());
+  assert.deepEqual(
+    columns.find((col) => col.id === "ready")?.issues.map((i) => i.key),
+    ["MET-3", "MET-2", "MET-1"],
+  );
+  // And an unsent older overlay survives the supersede: its POST is still in flight.
+  const inFlight = new Map([
+    ["MET-2", moved("MET-2", "Ready", null, 1)],
+    ["MET-3", cTop],
+  ]);
+  assert.deepEqual([...confirmPendingMoves(inFlight, snapshot).keys()], ["MET-2"]);
+});
+
+test("confirmPendingMoves drops a sent move its snapshot has confirmed", () => {
+  const a = {
+    ...moved("MET-1", "Ready", null),
+    sent: true,
+    result: issue("MET-1", "Ready", { sortOrder: 1 }),
+  };
   const b = moved("MET-2", "In Progress", undefined);
   const pending = new Map([
     ["MET-1", a],

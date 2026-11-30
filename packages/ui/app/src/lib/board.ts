@@ -58,8 +58,7 @@ const keyNumber = (key: string): number => Number(key.slice(key.lastIndexOf("-")
 /**
  * One card's optimistic move (MET-311, D-073). The overlay it feeds wins over every board
  * snapshot while the POST is in flight; after a 2xx it stays until a snapshot shows the
- * returned state and, for a reorder, the new position. On any error the board drops it
- * and the card goes back.
+ * persisted write result. On any error the board drops it and the card goes back.
  */
 export interface PendingMove {
   /** The issue key. */
@@ -70,40 +69,60 @@ export interface PendingMove {
   after?: string | null;
   /** The card at drag time. A snapshot that lacks the card still shows this copy. */
   card: BoardIssue;
+  /** The action's order, so a later successful move supersedes this one and applies last. */
+  sequence: number;
   /** True once the route answered 2xx; until then the overlay never confirms. */
   sent?: boolean;
+  /** The issue the route returned: its persisted state and sortOrder decide the confirm. */
+  result?: BoardIssue;
 }
 
 /**
- * True when a snapshot confirms the move (R2). While the POST is in flight it is never
- * true, so an unrelated edit or a stale poll cannot snap the card back. After a 2xx, the
- * snapshot must show the card in the target state and — when the move carried a Ready
- * position — right after the requested `after` key. A card the snapshot lacks keeps its
- * overlay, so a partial snapshot never drops a pending card.
+ * True when a snapshot shows the persisted write result (R1, R2). While the POST is in
+ * flight it is never true, so an unrelated edit or a stale poll cannot snap the card
+ * back. After a 2xx the overlay holds the returned issue, and the snapshot confirms the
+ * move when the card sits at that state and that `sortOrder` — the value the server
+ * persisted. A later reorder may legally put the card somewhere else; that newer move's
+ * overlay supersedes this one (confirmPendingMoves), so the position check only has to
+ * match the write this overlay sent. A card the snapshot lacks keeps its overlay, so a
+ * partial snapshot never drops a pending card.
  */
 export function moveConfirmed(pending: PendingMove, issues: readonly BoardIssue[]): boolean {
-  if (pending.sent !== true) return false;
-  const column = issues
-    .filter((issue) => issue.state.toLowerCase() === pending.state.toLowerCase())
-    .slice()
-    .sort(compareBoardOrder);
-  const at = column.findIndex((issue) => issue.key === pending.key);
-  if (at === -1) return false;
-  if (pending.after === undefined) return true;
-  if (pending.after === null) return at === 0;
-  const above = column.findIndex((issue) => issue.key === pending.after);
-  return above !== -1 && above + 1 === at;
+  if (pending.sent !== true || pending.result === undefined) return false;
+  const card = issues.find((issue) => issue.key === pending.key);
+  if (card === undefined) return false;
+  return (
+    card.state.toLowerCase() === pending.result.state.toLowerCase() &&
+    card.sortOrder === pending.result.sortOrder
+  );
 }
 
-/** Drops the pending moves a snapshot has answered; returns the input when none dropped. */
+/**
+ * Drops the pending moves a snapshot has settled (R1): a move whose snapshot carries its
+ * persisted result, and a successful move a newer successful move into the same column
+ * has superseded — the server order then decides, so the old overlay would only fight
+ * the newer one. Returns the input when nothing dropped.
+ */
 export function confirmPendingMoves(
   pending: ReadonlyMap<string, PendingMove>,
   issues: readonly BoardIssue[],
 ): ReadonlyMap<string, PendingMove> {
-  const confirmed = [...pending].filter(([, move]) => moveConfirmed(move, issues));
-  if (confirmed.length === 0) return pending;
+  const moves = [...pending.values()];
+  const settled = moves.filter(
+    (move) =>
+      moveConfirmed(move, issues) ||
+      (move.sent === true &&
+        moves.some(
+          (other) =>
+            other !== move &&
+            other.sent === true &&
+            other.sequence > move.sequence &&
+            other.state.toLowerCase() === move.state.toLowerCase(),
+        )),
+  );
+  if (settled.length === 0) return pending;
   const next = new Map(pending);
-  for (const [key] of confirmed) next.delete(key);
+  for (const move of settled) next.delete(move.key);
   return next;
 }
 
@@ -189,7 +208,9 @@ export function applyPendingMoves(
   pending: Iterable<PendingMove>,
 ): Column[] {
   const out = columns.map((column) => ({ ...column, issues: [...column.issues] }));
-  for (const move of pending) {
+  // In move order, so the latest reorder wins when several are still unconfirmed.
+  const ordered = [...pending].sort((a, b) => a.sequence - b.sequence);
+  for (const move of ordered) {
     let card: BoardIssue | undefined;
     for (const column of out) {
       const at = column.issues.findIndex((issue) => issue.id === move.card.id);

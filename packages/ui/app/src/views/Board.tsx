@@ -284,6 +284,8 @@ export function Board({ api, now, pause }: ShellContext) {
   // The drag in flight: the card, and where it hovers. The drag moves the card even under
   // the pointer, so the pin never holds it (MET-311).
   const draggingRef = useRef<string | null>(null);
+  // Each user action's order, so the overlays apply and supersede in move order (R1).
+  const moveSequence = useRef(0);
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const droppedAt = useRef(0);
   const [hint, setHint] = useState<DropHint | undefined>(undefined);
@@ -372,21 +374,24 @@ export function Board({ api, now, pause }: ShellContext) {
       const card =
         snapshot?.issues.find((issue) => issue.key === key) ?? pending.get(key)?.card ?? undefined;
       if (card === undefined) return;
+      moveSequence.current += 1;
       const entry: PendingMove = {
         key,
         state: input.state,
         ...(input.after === undefined ? {} : { after: input.after }),
         card,
+        sequence: moveSequence.current,
       };
       setPending((prev) => new Map(prev).set(key, entry));
       setTravel((prev) => new Set(prev).add(key));
       try {
-        await moveIssue(key, input, keys);
-        // The route answered 2xx: from here a confirming snapshot may retire the overlay
-        // (board.ts moveConfirmed); while it waited, no snapshot could.
+        const written = await moveIssue(key, input, keys);
+        // The route answered 2xx: the overlay keeps the persisted result, and a snapshot
+        // that shows it retires the overlay (board.ts moveConfirmed). While the POST was
+        // in flight, no snapshot could.
         setPending((prev) => {
           if (prev.get(key) !== entry) return prev; // A newer move replaced this one.
-          return new Map(prev).set(key, { ...entry, sent: true });
+          return new Map(prev).set(key, { ...entry, sent: true, result: written });
         });
       } catch (error) {
         const failure = writeFailure(error);

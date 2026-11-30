@@ -71,14 +71,15 @@ export async function moveIssue(
   key: string,
   input: MoveInput,
   keys: IdempotencyKeys,
-): Promise<void> {
+): Promise<BoardIssue> {
   const fingerprint = moveFingerprint(key, input);
-  await post(`/api/issues/${encodeURIComponent(key)}/move`, {
+  const issue = await post<BoardIssue>(`/api/issues/${encodeURIComponent(key)}/move`, {
     state: input.state,
     ...(input.after === undefined ? {} : { after: input.after }),
     idempotencyKey: keys.take(fingerprint),
   });
   keys.done(fingerprint);
+  return issue;
 }
 
 export interface CreateInput {
