@@ -52,11 +52,14 @@ function oklch(decls: string, name: string): [number, number, number] {
   return m.slice(1, 4).map(Number) as [number, number, number];
 }
 
-test("the accent is the lamp, and primary, ring and brand read it", () => {
+test("the accent is the lamp, and the focus ring reads the focus token", () => {
   assert.equal([...css.matchAll(/--lamp:/g)].length, 2, "the lamp is set once per theme");
   assert.match(css, /--brand: var\(--lamp\);/);
   assert.match(css, /--primary: var\(--lamp\);/);
-  assert.match(css, /--ring: var\(--lamp\);/);
+  // The Studio focus token (tokens.md) drives every control's visible focus, through the
+  // shadcn --ring name: tungsten in dark, blue ink in light.
+  assert.match(css, /--ring: var\(--focus\);/);
+  assert.equal([...css.matchAll(/--focus:/g)].length, 2, "the focus token is set once per theme");
   assert.equal([...css.matchAll(/--primary:/g)].length, 1, "no theme overrides --primary");
   assert.match(css, /--brand-foreground: var\(--lamp-ink\);/);
   assert.match(css, /--primary-foreground: var\(--lamp-ink\);/);
@@ -66,6 +69,14 @@ test("the accent is the lamp, and primary, ring and brand read it", () => {
   // The dark ground is warm serge, never pure black, and no light-dark() values remain.
   assert.doesNotMatch(css, /#000\b/);
   assert.doesNotMatch(css, /light-dark\(/);
+});
+
+test("the focus ring keeps 3:1 on the ground in both themes (non-text contrast)", () => {
+  for (const { name, decls } of THEMES) {
+    const ground = luminance(...oklch(decls, "ground"));
+    const ratio = contrast(luminance(...oklch(decls, "focus")), ground);
+    assert.ok(ratio >= 3, `${name}: ${ratio.toFixed(2)}:1`);
+  }
 });
 
 test("lamp-ink on the lamp meets WCAG AA (4.5:1) in both themes", () => {

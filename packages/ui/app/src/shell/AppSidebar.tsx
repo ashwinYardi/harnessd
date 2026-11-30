@@ -1,5 +1,6 @@
-// The left rail (MET-303): the brand mark and repo name, the views with the counts that need
-// attention, and the loop state with the one pause control in the footer, above the two
+// The left rail (MET-303, D-075): the Studio desk — a 232 px blue rail (a 64 px icon rail
+// below 768 px) with one key hint per view from the routes table's go keys, and the loop
+// lamp that says its state in a shape and a word, with the one pause control above the two
 // separate stream facts — Transport and Data, never folded into one "Live" dot.
 
 import type { CoordinatorStateView } from "@harnessd/shared";
@@ -59,6 +60,14 @@ const TRANSPORT: Record<Connection, string> = {
   reconnecting: "Reconnecting",
 };
 
+/** The loop lamp (personas.md): a shape per state, still, never a pulsing dot. */
+const LOOP_LAMP = {
+  running: "bg-success",
+  paused: "border-2 border-warning bg-transparent",
+  // Setup needs the owner: the checks that block the start are a needs-you fact.
+  setup: "bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]",
+} as const;
+
 export function AppSidebar({
   view,
   needsYou,
@@ -83,13 +92,14 @@ export function AppSidebar({
   // The one pause control still shows Resume while the daemon is paused.
   const inSetup = loopState === "setup";
   const showPaused = paused && !inSetup;
-  // One line that names the loop's state whole, for the rail dot and the title attribute.
+  const loopKind = inSetup ? "setup" : showPaused ? "paused" : "running";
+  // One line that names the loop's state whole, for the lamp's title attribute.
   const loopLine = inSetup
     ? `Setup: ${blockers} to fix${paused ? `, paused${reason ? `: ${reason}` : ""}` : ""}`
     : showPaused
       ? `Paused${since ? ` since ${clockTime(since)}` : ""}${reason ? `: ${reason}` : ""}`
       : "Running";
-  const stateDot = showPaused ? "bg-warning" : inSetup ? "bg-destructive" : "bg-success";
+  const loopWord = inSetup ? "Setup" : showPaused ? "Paused" : "Running";
   // The coordinator's waiting fact drives both the badge and the rail dot below it.
   const coordinatorWaiting =
     coordinator?.state === "waiting" && coordinator.firstQuestionId !== undefined;
@@ -114,11 +124,12 @@ export function AppSidebar({
     ),
   };
   const dot: Partial<Record<View, string>> = {
-    board: needsYou > 0 ? "bg-destructive" : "",
-    settings: failingChecks > 0 ? "bg-destructive" : "",
-    // The rail keeps the waiting state visible below 768px: the amber dot on the
+    // The icon rail's corner dots read the cue lamp colour, like every needs-you lamp.
+    board: needsYou > 0 ? "bg-error" : "",
+    settings: failingChecks > 0 ? "bg-error" : "",
+    // The rail keeps the waiting state visible below 768px: the cue dot on the
     // Coordinator row, named for the screen reader (MET-315, finish review).
-    coordinator: coordinatorWaiting ? "bg-warning" : "",
+    coordinator: coordinatorWaiting ? "bg-error" : "",
   };
   const dotName: Partial<Record<View, string>> = {
     coordinator: coordinatorWaiting ? `Coordinator: ${coordinatorStateText(coordinator)}` : "",
@@ -129,7 +140,8 @@ export function AppSidebar({
   const coordinatorLabel = coordinatorStateText(coordinator);
   const coordinatorAlso = coordinatorAlsoText(coordinator);
   return (
-    <Sidebar aria-label="Views">
+    // The Studio rail (tokens.md): 232 px at md and up, a 64 px icon rail below.
+    <Sidebar aria-label="Views" className="w-16 md:w-[232px]">
       <SidebarHeader className="h-13 justify-center border-sidebar-border border-b px-2 md:px-4">
         <span className="hidden min-w-0 items-center gap-2 md:flex">
           <BrandMark className="size-4 shrink-0" />
@@ -144,12 +156,13 @@ export function AppSidebar({
         <SidebarGroup>
           <nav aria-label="Main">
             <SidebarMenu>
-              {ROUTES.map(({ id, label, icon: Icon }) => (
+              {ROUTES.map(({ id, label, icon: Icon, go }) => (
                 <SidebarMenuItem key={id}>
                   <Tooltip>
                     <TooltipTrigger
                       render={
                         <SidebarMenuButton
+                          className="group/nav-item transition-colors duration-(--dur-hover) ease-(--ease-out)"
                           href={hrefFor({ view: id }, ROUTES)}
                           isActive={view === id}
                         />
@@ -172,7 +185,31 @@ export function AppSidebar({
                       </span>
                       <span className="hidden md:inline">{label}</span>
                       <span className="sr-only md:hidden">{label}</span>
-                      {badge[id] && <SidebarMenuBadge>{badge[id]}</SidebarMenuBadge>}
+                      {badge[id] && (
+                        <SidebarMenuBadge
+                          className={cn(
+                            "group-hover/nav-item:hidden group-focus-visible/nav-item:hidden",
+                            view === id && "hidden",
+                          )}
+                        >
+                          {badge[id]}
+                        </SidebarMenuBadge>
+                      )}
+                      {/* The row's own key hint (the routes table's go key): it shows when
+                          the row is hovered, focused or current, and never on a coarse
+                          pointer, where a keyboard hint is noise. Below md the icon rail
+                          never shows it. */}
+                      <KbdGroup
+                        className={cn(
+                          "ms-auto hidden max-md:hidden pointer-coarse:hidden!",
+                          view === id
+                            ? "md:inline-flex"
+                            : "group-hover/nav-item:inline-flex group-focus-visible/nav-item:inline-flex",
+                        )}
+                      >
+                        <Kbd>G</Kbd>
+                        <Kbd>{go.toUpperCase()}</Kbd>
+                      </KbdGroup>
                     </TooltipTrigger>
                     <TooltipContent side="right" className="md:hidden">
                       {label}
@@ -187,18 +224,22 @@ export function AppSidebar({
       <SidebarFooter className="border-sidebar-border border-t">
         {coordinator !== undefined && (
           <div className="flex flex-col gap-0.5 px-0.5 md:p-1" title={coordinatorLabel}>
-            <p className="hidden items-center gap-1.5 text-xs md:flex">
+            <p className="hidden items-center gap-2 text-meta md:flex">
               <span
                 aria-hidden="true"
                 className={cn(
-                  "size-1.5 shrink-0 rounded-full",
-                  coordinatorWaiting ? "bg-warning" : "bg-muted-foreground/50",
+                  "inline-block size-2.5 shrink-0 rounded-full",
+                  coordinatorWaiting
+                    ? // Waiting on the owner is cue red (tokens.md): the same cue lamp
+                      // the Team card shows.
+                      "bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]"
+                    : "bg-muted-foreground/50",
                 )}
               />
               <span className="text-muted-foreground">Coordinator</span>
               {coordinatorWaiting ? (
                 <a
-                  className="rounded-sm truncate font-medium text-warning-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                  className="truncate rounded-sm font-medium text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
                   data-slot="coordinator-waiting-link"
                   href={hrefFor({ view: "coordinator" }, ROUTES)}
                   title={`${coordinatorLabel} — open it in the Coordinator chat`}
@@ -223,26 +264,31 @@ export function AppSidebar({
             )}
           </div>
         )}
-        <div className="flex flex-col gap-1 p-0 md:p-1" title={loopLine}>
-          <div className="relative flex items-center justify-center gap-2 md:justify-between">
-            {/* The rail's status dot sits on the pause button's corner, like the nav dots;
-                the whole loop line is its accessible name. At md the word says it instead. */}
+        {/* The loop panel (the prototype's .loop): the lamp and its word, then the one
+            pause control. On the icon rail the chrome falls away and the word sits under
+            its lamp, so the loop still says itself in 64 px. */}
+        <div
+          className={cn(
+            "grid gap-1 rounded-lg p-1",
+            "md:gap-3 md:border md:border-sidebar-border md:bg-sidebar-row-active md:p-3 md:shadow-(--shadow-1)",
+          )}
+          title={loopLine}
+        >
+          <div className="flex flex-col items-center gap-1 md:flex-row md:justify-between">
             <span
-              aria-label={loopLine}
               className={cn(
-                "pointer-events-none absolute -top-1 -right-1 size-2 rounded-full md:hidden",
-                stateDot,
+                "inline-flex flex-col items-center gap-1 font-[650] text-meta",
+                "md:flex-row md:gap-2",
+                loopKind === "paused" && "text-warning-foreground",
+                loopKind === "setup" && "text-error-foreground",
               )}
-              role="img"
               title={loopLine}
-            />
-            <span
-              className={cn(
-                "hidden truncate font-medium text-xs md:inline",
-                showPaused && "text-warning-foreground",
-              )}
             >
-              {showPaused ? "Paused" : inSetup ? "Setup" : "Running"}
+              <span
+                aria-hidden="true"
+                className={cn("inline-block size-2.5 shrink-0 rounded-full", LOOP_LAMP[loopKind])}
+              />
+              {loopWord}
             </span>
             <PauseButton
               onToggle={onTogglePause}
@@ -258,7 +304,7 @@ export function AppSidebar({
             </p>
           )}
           {inSetup && (
-            <p className="hidden px-0.5 text-destructive-foreground text-xs md:block">
+            <p className="hidden px-0.5 text-error-foreground text-xs md:block">
               {blockers} to fix
             </p>
           )}

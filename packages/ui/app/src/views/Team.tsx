@@ -7,6 +7,7 @@
 // changed (review R1).
 import type {
   AgentView,
+  BoardIssue,
   CoordinatorStateView,
   HarnessCard,
   HarnessId,
@@ -19,7 +20,7 @@ import { HARNESSES } from "@harnessd/shared";
 import { ChevronRightIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api.ts";
-import { AgentAvatar, type AgentAvatarState } from "../components/agent-avatar.tsx";
+import { AgentAvatar, type AgentAvatarState, AgentStateLamp } from "../components/agent-avatar.tsx";
 import { HarnessName } from "../components/service-logo.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Card } from "../components/ui/card.tsx";
@@ -72,16 +73,6 @@ interface Draft {
   model: string;
 }
 
-/** The state dot's colour. A plain wait (a stopping run, pause or setup) and a limit are
- * both held states, so both read hold amber; working reads go green. Cue red shows only
- * on the coordinator's explicit Waiting on you dot below (tokens.md, D-075). */
-const STATE_DOT: Record<AgentAvatarState, string> = {
-  working: "bg-success",
-  waiting: "bg-warning",
-  limited: "bg-warning",
-  idle: "bg-muted-foreground/50",
-};
-
 /** An agent's opener button, found in the live DOM by its stable agent id (review R3):
  *  a live update can rebuild the card that held the button, so the pane looks the opener
  *  up when it closes instead of holding a node that may already be disconnected. */
@@ -92,11 +83,12 @@ function findOpener(name: string): HTMLElement | null {
   return null;
 }
 
-/** The avatar's state for the coordinator, from its live state (MET-315). */
+/** The avatar's state for the coordinator, from its live state (MET-315, D-075). */
 function coordinatorAvatarState(coordinator: CoordinatorStateView | undefined): AgentAvatarState {
   switch (coordinator?.state) {
+    // The coordinator's 'waiting' is waiting on the owner: the cue state, cue red.
     case "waiting":
-      return "waiting";
+      return "needs_you";
     case "working":
     case "chatting":
       return "working";
@@ -107,19 +99,24 @@ function coordinatorAvatarState(coordinator: CoordinatorStateView | undefined): 
 
 function StateLine({
   agent,
+  className,
   holds,
+  issues,
   paused,
   setup,
   coordinator,
 }: {
   agent: AgentView;
+  className: string;
   holds: readonly HarnessLimit[];
+  /** The board snapshot: it carries the needs-you and blocked marks (D-075). */
+  issues: readonly BoardIssue[];
   paused: boolean;
   setup: boolean;
   /** The coordinator's live state, shown on the coordinator's card only (MET-315). */
   coordinator: CoordinatorStateView | undefined;
 }) {
-  const state = agentCardState(agent, holds, { paused, setup });
+  const state = agentCardState(agent, holds, { paused, setup }, issues);
   // The coordinator's own state line: what it is doing right now, in place of the
   // generic run count. Until the first state lands it keeps the generic line. 'waiting
   // on you' is a link to the open question card.
@@ -129,20 +126,22 @@ function StateLine({
     const also = coordinatorAlsoText(coordinator);
     return (
       <span
-        className="flex shrink-0 flex-col items-end gap-0.5 text-muted-foreground text-xs"
+        className={cn("flex min-w-0 flex-col items-start gap-0.5", className)}
         data-agent-state={coordinator.state}
       >
-        <span className="flex shrink-0 items-center gap-1.5">
+        <span className="flex min-w-0 items-center gap-2 text-meta">
           <span
             aria-hidden="true"
             className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              waiting ? "bg-error" : STATE_DOT[state],
+              "inline-block size-2.5 shrink-0 rounded-full",
+              waiting
+                ? "bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]"
+                : "bg-success",
             )}
           />
           {waiting ? (
             <a
-              className="truncate rounded-sm font-medium text-warning-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-w-0 break-words rounded-sm font-semibold text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
               data-slot="coordinator-waiting-link"
               href={hrefFor({ view: "coordinator" }, ROUTES)}
               title={`${text} — open it in the Coordinator chat`}
@@ -155,13 +154,13 @@ function StateLine({
               <span className="sr-only"> — open it in the Coordinator chat</span>
             </a>
           ) : (
-            <span className="truncate" data-slot="coordinator-state">
+            <span className="min-w-0 break-words" data-slot="coordinator-state">
               {text}
             </span>
           )}
         </span>
         {also !== undefined && (
-          <span className="truncate" data-slot="coordinator-also">
+          <span className="min-w-0 break-words" data-slot="coordinator-also">
             {also}
           </span>
         )}
@@ -169,13 +168,11 @@ function StateLine({
     );
   }
   return (
-    <span
-      className="flex shrink-0 items-center gap-1.5 text-muted-foreground text-xs"
-      data-agent-state={state}
-    >
-      <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", STATE_DOT[state])} />
-      <span className="truncate">{agentStateText(agent, holds, state)}</span>
-    </span>
+    <AgentStateLamp
+      className={className}
+      state={state}
+      text={agentStateText(agent, holds, state, issues)}
+    />
   );
 }
 
@@ -398,6 +395,9 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
   const snapshot = agents.status === "ready" ? agents.data : undefined;
   const paused = pause.shown.paused;
   const setup = (loop.loop?.state ?? "running") === "setup";
+  // The board's marks drive the cue states (D-075): an issue the agent holds in Needs
+  // input is needs you; one with a block reason is blocked.
+  const issues = api.board.status === "ready" ? api.board.data.issues : [];
 
   // The team rows (GET /api/team) name each member's model; the agents event carries no
   // model. The list is read again after each save.
@@ -699,24 +699,27 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                     pin.onBlur(event);
                   }}
                 >
-                  <div className="flex items-start gap-2">
+                  {/* Keep the coordinator’s waiting link outside the activity button. */}
+                  <div className="grid grid-cols-[72px_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1">
                     <button
                       aria-expanded={detail.id === agent.name}
                       aria-label={`Show ${agent.name}'s activity`}
-                      className="-m-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-lg p-1 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                      className="col-span-full -m-1 flex min-w-0 items-center gap-2.5 rounded-lg p-1 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
                       data-agent-opener={agent.name}
                       onClick={() => openAgent(agent.name)}
                       type="button"
                     >
                       <AgentAvatar
+                        agentRole={agent.role}
                         name={agent.name}
+                        size={72}
                         state={
                           agent.role === "coordinator" && coordinator !== undefined
                             ? coordinatorAvatarState(coordinator)
-                            : agentCardState(agent, holds, { paused, setup })
+                            : agentCardState(agent, holds, { paused, setup }, issues)
                         }
                       />
-                      <span className="flex min-w-0 flex-col">
+                      <span className="flex min-w-0 flex-1 flex-col">
                         <span className="flex items-center gap-1 text-sm">
                           <span className="truncate font-medium">{agent.name}</span>
                           <ChevronRightIcon
@@ -731,8 +734,10 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                     </button>
                     <StateLine
                       agent={agent}
+                      className="col-start-2 min-w-0"
                       coordinator={agent.role === "coordinator" ? coordinator : undefined}
                       holds={holds}
+                      issues={issues}
                       paused={paused}
                       setup={setup}
                     />

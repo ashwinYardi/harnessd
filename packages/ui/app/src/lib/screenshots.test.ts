@@ -5,6 +5,8 @@ import {
   browserLookup,
   DETAIL_VIEWS,
   detailReady,
+  MOBILE_HEIGHT,
+  MOBILE_WIDTH,
   SCREENSHOT_THEMES,
   SCREENSHOT_VIEWS,
   SETTLE_TIMEOUT_MS,
@@ -22,18 +24,30 @@ test("the screenshot views are the routes table's ids, in order", () => {
   assert.deepEqual([...SCREENSHOT_VIEWS], ["coordinator", "board", "team", "logs", "settings"]);
 });
 
-test("each view and theme has one PNG in each folder", () => {
+test("each view and theme has one PNG per viewport in each folder", () => {
   for (const view of SCREENSHOT_VIEWS) {
     for (const theme of SCREENSHOT_THEMES) {
       assert.deepEqual(screenshotPaths(view, theme), [
         `assets/readme/${view}-${theme}.png`,
         `docs/screenshots/app/${view}-${theme}.png`,
       ]);
+      // The phone pass (D-075): the icon rail at 390x844, beside the prototype's own
+      // mobile screens.
+      assert.deepEqual(screenshotPaths(view, theme, true), [
+        `assets/readme/${view}-${theme}-mobile.png`,
+        `docs/screenshots/app/${view}-${theme}-mobile.png`,
+      ]);
     }
   }
   // The names the README's Board hero picture element keeps (MET-303).
   assert.equal(screenshotName("board", "light"), "board-light.png");
   assert.equal(screenshotName("board", "dark"), "board-dark.png");
+  assert.equal(screenshotName("team", "dark", true), "team-dark-mobile.png");
+});
+
+test("the phone pass captures the prototype's mobile width", () => {
+  assert.equal(MOBILE_WIDTH, 390);
+  assert.equal(MOBILE_HEIGHT, 844);
 });
 
 test("a missing browser gives exit 1 with the fix line", () => {

@@ -197,6 +197,37 @@ async function main(): Promise<void> {
         executablePath: browserPath.executable,
         headless: true,
       });
+      /** One view at one viewport: the waits every capture shares (review R1), then the
+       *  PNG written to both folders. The phone pass (D-075) reuses it at 390x844. */
+      const shoot = async (
+        page: import("playwright-core").Page,
+        view: (typeof VIEWS)[number],
+        theme: (typeof helpers.SCREENSHOT_THEMES)[number],
+        mobile: boolean,
+      ): Promise<void> => {
+        step = `capture ${helpers.screenshotName(view.id, theme, mobile)}`;
+        await page.emulateMedia({ colorScheme: theme });
+        await page.goto(`${demo.url}/#${view.path}`, { waitUntil: "load" });
+        const main = page.getByRole("main", { name: view.label, exact: true });
+        await main.waitFor();
+        await page.getByText("Fresh", { exact: true }).waitFor();
+        // The view settles before the shot (review R1): no busy marker, no Skeleton
+        // placeholder, and for Settings at least one rendered harness card. Each
+        // wait is bounded; a timeout throws and the capture exits non-zero.
+        const ready = helpers.viewReady(view.id);
+        for (const selector of ready.none) {
+          await waitNone(page.locator(selector), helpers.SETTLE_TIMEOUT_MS);
+        }
+        if (ready.atLeastOne !== undefined) {
+          await waitAtLeast(page.locator(ready.atLeastOne), 1, helpers.SETTLE_TIMEOUT_MS);
+        }
+        await page.evaluate("document.fonts.ready");
+        const png = await page.screenshot();
+        for (const path of helpers.screenshotPaths(view.id, theme, mobile)) {
+          await writeFile(join(root, path), png);
+        }
+        await page.close();
+      };
       try {
         for (const theme of helpers.SCREENSHOT_THEMES) {
           const context = await browser.newContext({
@@ -208,29 +239,8 @@ async function main(): Promise<void> {
             // Prevent any saved appearance from masking the emulated system preference.
             await context.addInitScript(() => localStorage.clear());
             for (const view of VIEWS) {
-              step = `capture ${helpers.screenshotName(view.id, theme)}`;
               const page = await context.newPage();
-              await page.emulateMedia({ colorScheme: theme });
-              await page.goto(`${demo.url}/#${view.path}`, { waitUntil: "load" });
-              const main = page.getByRole("main", { name: view.label, exact: true });
-              await main.waitFor();
-              await page.getByText("Fresh", { exact: true }).waitFor();
-              // The view settles before the shot (review R1): no busy marker, no Skeleton
-              // placeholder, and for Settings at least one rendered harness card. Each
-              // wait is bounded; a timeout throws and the capture exits non-zero.
-              const ready = helpers.viewReady(view.id);
-              for (const selector of ready.none) {
-                await waitNone(page.locator(selector), helpers.SETTLE_TIMEOUT_MS);
-              }
-              if (ready.atLeastOne !== undefined) {
-                await waitAtLeast(page.locator(ready.atLeastOne), 1, helpers.SETTLE_TIMEOUT_MS);
-              }
-              await page.evaluate("document.fonts.ready");
-              const png = await page.screenshot();
-              for (const path of helpers.screenshotPaths(view.id, theme)) {
-                await writeFile(join(root, path), png);
-              }
-              await page.close();
+              await shoot(page, view, theme, false);
             }
             // The extra captures: each opens its own view, then waits for its content
             // (review R1). board-detail clicks one card open; board-coordinator-panel
@@ -271,6 +281,22 @@ async function main(): Promise<void> {
           } finally {
             await context.close();
           }
+          // The phone pass (D-075): the same views at 390x844, where the shell is the
+          // 64 px icon rail — the captures that sit beside the prototype's mobile screens.
+          const mobile = await browser.newContext({
+            deviceScaleFactor: 2,
+            reducedMotion: "reduce",
+            viewport: { width: helpers.MOBILE_WIDTH, height: helpers.MOBILE_HEIGHT },
+          });
+          try {
+            await mobile.addInitScript(() => localStorage.clear());
+            for (const view of VIEWS) {
+              const page = await mobile.newPage();
+              await shoot(page, view, theme, true);
+            }
+          } finally {
+            await mobile.close();
+          }
         }
       } finally {
         await browser.close();
@@ -280,9 +306,10 @@ async function main(): Promise<void> {
       for (const signal of signals) process.removeListener(signal, interrupt);
     }
 
-    console.log(
-      `pnpm screenshots: wrote ${(helpers.SCREENSHOT_VIEWS.length + helpers.DETAIL_VIEWS.length) * helpers.SCREENSHOT_THEMES.length} PNGs to each folder`,
-    );
+    const count =
+      (helpers.SCREENSHOT_VIEWS.length * 2 + helpers.DETAIL_VIEWS.length) *
+      helpers.SCREENSHOT_THEMES.length;
+    console.log(`pnpm screenshots: wrote ${count} PNGs to each folder`);
     for (const folder of helpers.SCREENSHOT_FOLDERS) console.log(`  ${folder}/`);
   } catch (error) {
     fail(step, error instanceof Error ? error.message : String(error));

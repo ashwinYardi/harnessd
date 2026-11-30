@@ -11,7 +11,8 @@ import { VIEWS } from "./views.ts";
 const BROWSER_FIX =
   "install Google Chrome, or a Playwright Chromium with `pnpm exec playwright install chromium`";
 
-/** The main views, in routes order: one PNG per theme for each. */
+/** The main views, in routes order: one PNG per theme for each — at the desktop size,
+ *  and again at 390x844 for the icon rail (D-075). */
 export const SCREENSHOT_VIEWS: readonly string[] = VIEWS.map((v) => v.id);
 
 /**
@@ -38,6 +39,10 @@ export const SCREENSHOT_FOLDERS: readonly string[] = ["assets/readme", "docs/scr
 /** How long one capture may wait for its view to settle before the runner gives up. */
 export const SETTLE_TIMEOUT_MS = 15_000;
 
+/** The phone pass (D-075): 390x844, the width the prototype's own mobile screens use. */
+export const MOBILE_WIDTH = 390;
+export const MOBILE_HEIGHT = 844;
+
 /**
  * What a capture waits for before its shot (review R1): the main pane must show no busy
  * marker and no Skeleton placeholder, and a view that renders cards must have one. Settings
@@ -63,14 +68,15 @@ export function viewReady(view: string): {
   };
 }
 
-/** `<view>-<light|dark>.png` — the name the README's and docs' picture elements keep. */
-export function screenshotName(view: string, theme: ScreenshotTheme): string {
-  return `${view}-${theme}.png`;
+/** `<view>-<light|dark>.png`, or `…-mobile.png` for the 390x844 pass — the names the
+ *  README's and docs' picture elements keep. */
+export function screenshotName(view: string, theme: ScreenshotTheme, mobile = false): string {
+  return `${view}-${theme}${mobile ? "-mobile" : ""}.png`;
 }
 
 /** Repo-relative output paths for one capture. */
-export function screenshotPaths(view: string, theme: ScreenshotTheme): string[] {
-  return SCREENSHOT_FOLDERS.map((folder) => `${folder}/${screenshotName(view, theme)}`);
+export function screenshotPaths(view: string, theme: ScreenshotTheme, mobile = false): string[] {
+  return SCREENSHOT_FOLDERS.map((folder) => `${folder}/${screenshotName(view, theme, mobile)}`);
 }
 
 export function browserLookup(executable: string | undefined) {

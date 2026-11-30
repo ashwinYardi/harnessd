@@ -92,7 +92,7 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
 **Service logo**: the one-color logo of a service harnessd works with (GitHub, Linear, Slack, Claude, OpenAI, git), always next to its name (D-029). _Avoid_: brand icon, provider icon.
 
-**Brand token**: the `--brand` line in `index.css` that holds the accent for light and dark. Primary and ring read it (D-029). _Avoid_: theme color.
+**Brand token**: the `--brand` line in `index.css` that holds the accent for light and dark. Primary and brand read it; the visible focus ring reads the Studio `--focus` token (D-029, D-075). _Avoid_: theme color.
 
 **Failure reason**: the `reason` of a run that ended in `limited` due to `usage_limit` or in `error` due to `auth` (the harness is not signed in). Other errors have no failure reason. _Avoid_: error type, error code.
 

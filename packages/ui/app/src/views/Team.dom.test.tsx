@@ -334,7 +334,7 @@ test("one card per agent, in the snapshot order, with avatar, name, role, harnes
   expect(backend?.textContent).toContain("opencode-go/glm-5.3-flash");
 });
 
-test("the live state comes from the events: working, waiting, limited and idle", async () => {
+test("the live state comes from the events: working, paused, limited and idle", async () => {
   await renderTeam();
   expect(
     card("backend")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
@@ -342,7 +342,7 @@ test("the live state comes from the events: working, waiting, limited and idle",
   expect(card("backend")?.textContent).toContain("Working on MET-41");
   expect(
     card("frontend")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
-  ).toBe("waiting");
+  ).toBe("paused");
   expect(card("qa")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state")).toBe(
     "limited",
   );
@@ -351,22 +351,74 @@ test("the live state comes from the events: working, waiting, limited and idle",
     card("docs")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("idle");
 
-  // A plain wait (this frontend run is stopping for the pause) is a held state, so it reads
-  // hold amber, never cue red; limited is hold amber too (tokens.md, D-075).
-  const dot = (name: string) => card(name)?.querySelector("[data-agent-state] > span");
-  expect(dot("backend")?.className).toContain("bg-success");
-  expect(dot("frontend")?.className).toContain("bg-warning");
-  expect(dot("frontend")?.className).not.toContain("bg-error");
-  expect(dot("frontend")?.className).not.toContain("bg-destructive");
-  expect(dot("qa")?.className).toContain("bg-warning");
-  expect(dot("qa")?.className).not.toContain("bg-error");
-  expect(dot("qa")?.className).not.toContain("bg-destructive");
+  // A plain wait (this frontend run is stopping for the pause) is a held state, so its
+  // lamp is a hollow hold ring and never cue red; limited's is the same hollow hold
+  // (tokens.md, D-075). Working's lamp is solid go.
+  const lamp = (name: string) =>
+    card(name)?.querySelector<HTMLElement>('[data-slot="agent-state-lamp"]');
+  expect(lamp("backend")?.className).toContain("bg-success");
+  expect(lamp("frontend")?.className).toContain("border-warning");
+  expect(lamp("frontend")?.className).not.toContain("bg-error");
+  expect(lamp("frontend")?.className).not.toContain("bg-destructive");
+  expect(lamp("qa")?.className).toContain("border-warning");
+  expect(lamp("qa")?.className).not.toContain("bg-error");
+  expect(lamp("qa")?.className).not.toContain("bg-destructive");
 
   // An agents event applies in place: the hold lifts, so qa turns idle without a reload.
   await push("agents", { ...AGENTS, limits: [] });
   expect(card("qa")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state")).toBe(
     "idle",
   );
+});
+
+test("the board's marks cue the card: an issue in Needs input is needs you", async () => {
+  await renderTeam();
+  // The board marks an issue backend holds as Needs input, so the card turns cue red —
+  // even while its run is live, because the owner's action is the louder fact (D-075) —
+  // and it says so in a word, never colour alone.
+  await push("board", {
+    fetchedAt: ago(0),
+    issues: [
+      {
+        id: "demo-16",
+        key: "MET-16",
+        title: "Slack pings go to #harnessd with the run link",
+        state: "Needs input",
+        priority: 3,
+        labels: [],
+        url: "https://linear.app/demo/issue/MET-16",
+        blockedBy: [],
+        updatedAt: ago(0),
+        agent: "backend",
+      },
+    ],
+  });
+  expect(
+    card("backend")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("needs_you");
+  expect(card("backend")?.querySelector('[data-slot="agent-lamp"]')).not.toBeNull();
+  expect(card("backend")?.textContent).toContain("Needs you on MET-16");
+});
+
+test("each card keeps the teammate's name and its state line together (review R1)", async () => {
+  await renderTeam();
+  for (const name of ["coordinator", "backend", "frontend", "qa", "docs"]) {
+    const el = card(name);
+    expect(el).not.toBeUndefined();
+    // The name renders in full beside its 72 px character.
+    const nameSpan = el?.querySelector<HTMLElement>("button span.truncate.font-medium");
+    expect(nameSpan?.textContent).toBe(name);
+    // The state line reflows under the name, in the name's own grid column (review R1),
+    // so it never competes with the name for the row: it sits outside the opener, which
+    // keeps the coordinator's waiting link valid interactive markup.
+    const line = el?.querySelector<HTMLElement>('[data-slot="agent-state"], [data-agent-state]');
+    expect(line).not.toBeNull();
+    expect(line?.className).toContain("col-start-2");
+    expect(line?.textContent?.length).toBeGreaterThan(0);
+    if (line?.getAttribute("data-slot") === "agent-state") {
+      expect(line.querySelector('[data-slot="agent-state-lamp"]')).not.toBeNull();
+    }
+  }
 });
 
 test("the model menu lists the harness's own models, with Harness default first", async () => {

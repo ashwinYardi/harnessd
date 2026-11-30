@@ -123,8 +123,9 @@ One colour, one job. Cue red means "needs you" or "blocked", and nothing else is
 The shadcn names the primitives read point at these tokens: `--background` → `--ground`,
 `--foreground` → `--fg`, `--card`/`--popover` → `--surface`, `--muted` → `--raised`,
 `--muted-foreground` → `--fg-2`, `--border` → `--line`, `--input` → `--line-strong`,
-`--primary`, `--ring` and `--brand` → `--lamp`, `--primary-foreground` and
-`--brand-foreground` → `--lamp-ink`, `--destructive` → `--cue-fill`, `--sidebar` → `--rail`;
+`--primary` and `--brand` → `--lamp`, `--primary-foreground` and
+`--brand-foreground` → `--lamp-ink`, `--ring` → `--focus` (the Studio focus token),
+`--destructive` → `--cue-fill`, `--sidebar` → `--rail`;
 success, warning and error read `--go`, `--hold` and `--cue`.
 
 - **Service logos**: GitHub, Linear, Slack, Claude, OpenAI, OpenCode and git, in the current text color. Never in an accent or state color, so the state colors keep their meaning.

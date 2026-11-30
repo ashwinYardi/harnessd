@@ -85,6 +85,17 @@
      moment for the thread's arrivals. The page's reduced-motion rule stops it. */
   --animate-chat-entry: chat-entry 200ms cubic-bezier(0, 0, 0.2, 1) both;
 
+  /* The teammate's working ring (motion.md): a 34 percent arc turns around the avatar,
+     2.4 s linear — the page's only ambient loop. The arc carries motion-reduce:animate-none
+     itself, beside the reduced-motion rule below. The ring fades in from 85 percent when
+     the state enters working, and the detail pane slides 16 px in (260 ms) while it fades
+     (180 ms): two animations, one entrance. */
+  --animate-ring-run: ring-run 2400ms linear infinite;
+  --animate-ring-enter: ring-enter 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-pane-in:
+    pane-slide 260ms cubic-bezier(0.22, 1, 0.36, 1) both,
+    pane-fade 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -149,6 +160,31 @@
     to {
       opacity: 1;
       translate: none;
+    }
+  }
+
+  @keyframes ring-run {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @keyframes ring-enter {
+    from {
+      opacity: 0;
+      transform: scale(0.85);
+    }
+  }
+
+  @keyframes pane-slide {
+    from {
+      translate: 16px 0;
+    }
+  }
+
+  @keyframes pane-fade {
+    from {
+      opacity: 0;
     }
   }
 }
@@ -225,7 +261,9 @@
   --info-foreground: var(--fg-2);
   --border: var(--line);
   --input: var(--line-strong);
-  --ring: var(--lamp);
+  /* The focus token (tokens.md): tungsten in dark, blue ink in light. Every control's
+     visible focus reads it, through the shadcn --ring name. */
+  --ring: var(--focus);
   --sidebar: var(--rail);
   --sidebar-foreground: var(--fg);
   --sidebar-muted-foreground: var(--rail-fg-2);
@@ -340,9 +378,16 @@
     font-size: var(--text-body);
     line-height: 1.4;
     -webkit-font-smoothing: antialiased;
+    /* The theme change (motion.md): the ground and the text cross at the base duration.
+       Reduced motion changes them at once. */
+    transition:
+      background-color var(--dur-base) var(--ease-out),
+      color var(--dur-base) var(--ease-out);
   }
+  /* Text selection is the lamp's job (tokens.md): solid --lamp with --lamp-ink on it. */
   ::selection {
-    background: color-mix(in srgb, var(--color-primary) 22%, transparent);
+    background: var(--lamp);
+    color: var(--lamp-ink);
   }
   :focus-visible {
     outline-color: var(--color-ring);
