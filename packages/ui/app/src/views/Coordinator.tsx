@@ -8,7 +8,7 @@ import type { ShellContext } from "../lib/route.ts";
 export function Coordinator(_props: ShellContext) {
   return (
     <section aria-label="Coordinator" className="flex min-h-0 flex-1 flex-col">
-      <CoordinatorThread />
+      <CoordinatorThread variant="view" />
     </section>
   );
 }

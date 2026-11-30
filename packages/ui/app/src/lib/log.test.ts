@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { LogLine } from "@harnessd/shared";
-import { appendLines, FOLLOW, isAtBottom, scrollTail, tailView } from "./log.ts";
+import { appendLines, FOLLOW, isAtBottom, logCharacter, scrollTail, tailView } from "./log.ts";
 
 const line = (seq: number): LogLine => ({
   seq,
@@ -48,4 +48,17 @@ test("a scroll back to the end, or Jump to latest, follows again and shows all l
     lines: lines(1, 2, 3),
   });
   assert.deepEqual(tailView(FOLLOW, lines(1, 2, 3)).follow, true, "Jump to latest sets FOLLOW");
+});
+
+test("logCharacter: loop is the coordinator, a teammate is itself, an unknown source is none", () => {
+  const roster = [
+    { name: "lead", role: "coordinator" as const },
+    { name: "backend", role: "backend" as const },
+    { name: "docs", role: "frontend" as const },
+  ];
+  assert.deepEqual(logCharacter("loop", roster), { name: "lead", role: "coordinator" });
+  assert.deepEqual(logCharacter("docs", roster), { name: "docs", role: "frontend" });
+  assert.equal(logCharacter("someone", roster), undefined);
+  // Before the roster loads, the loop still shows the coordinator.
+  assert.deepEqual(logCharacter("loop", []), { name: "coordinator", role: "coordinator" });
 });

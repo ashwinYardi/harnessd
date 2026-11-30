@@ -6,6 +6,7 @@ import { HARNESSES, validateTeam } from "@harnessd/shared";
 import { PlusIcon, Trash2Icon } from "lucide-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApiError, type Load } from "../../api.ts";
+import { AgentAvatar, RoleChip } from "../../components/agent-avatar.tsx";
 import { HarnessName } from "../../components/service-logo.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import { Card, CardFooter } from "../../components/ui/card.tsx";
@@ -23,7 +24,7 @@ import { toast } from "../../components/ui/toast.tsx";
 import { cn } from "../../lib/cn.ts";
 import { modelField } from "../../lib/opencode.ts";
 import { type OpencodeModels, readOpencodeModels, readTeam, saveTeam } from "../../setupApi.ts";
-import { ErrorState } from "../common.tsx";
+import { StudioErrorState } from "../common.tsx";
 import { byRoleOrder, ROLE_OPTIONS } from "./team.ts";
 
 interface Row extends TeamAgent {
@@ -218,7 +219,10 @@ export function Team() {
   }
   if (saved.status === "error") {
     return (
-      <ErrorState onRetry={() => void load()} text={`Could not read the team. ${saved.error}`} />
+      <StudioErrorState
+        onRetry={() => void load()}
+        text={`Could not read the team. ${saved.error}`}
+      />
     );
   }
 
@@ -229,13 +233,13 @@ export function Team() {
         void save();
       }}
     >
-      <Card>
+      <Card className="shadow-[var(--shadow-1)]">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[40rem] table-fixed border-collapse text-sm">
             <colgroup>
-              <col className="w-[24%]" />
-              <col className="w-[20%]" />
-              <col className="w-[26%]" />
+              <col className="w-[32%]" />
+              <col className="w-[18%]" />
+              <col className="w-[22%]" />
               <col />
               <col className="w-12" />
             </colgroup>
@@ -259,6 +263,13 @@ export function Team() {
               </tr>
             </thead>
             <tbody>
+              {rows.length === 0 && (
+                <tr className="border-t">
+                  <td className="px-4 py-6 text-center text-muted-foreground text-sm" colSpan={5}>
+                    No agents yet. Add one, then save.
+                  </td>
+                </tr>
+              )}
               {rows.map((row, i) => {
                 const err = (f: string) => errors[`${i}.${f}`];
                 const eid = (f: string) => (err(f) ? `${base}-${i}-${f}-error` : undefined);
@@ -267,23 +278,41 @@ export function Team() {
                 return (
                   <tr className="border-t align-top" key={row.key}>
                     <td className="px-4 py-2">
-                      {row.isNew ? (
-                        <Field error={err("name")} id={`${base}-${i}-name-error`}>
-                          <Input
-                            aria-describedby={eid("name")}
-                            aria-invalid={err("name") ? true : undefined}
-                            aria-label="Agent name"
-                            id={`${base}-${i}-name`}
-                            onChange={(e) => update(i, { name: e.target.value })}
-                            placeholder="docs-writer"
-                            size="sm"
-                            spellCheck={false}
-                            value={row.name}
-                          />
-                        </Field>
-                      ) : (
-                        <span className="block py-1 font-medium">{row.name}</span>
-                      )}
+                      <div className="flex min-w-0 items-start gap-3">
+                        {/* The teammate's character (28 px) and role chip: the name seeds the
+                          face, so a new row draws one once it has a name. */}
+                        <span className="inline-flex size-7 shrink-0" data-slot="team-row-avatar">
+                          {row.name.trim() !== "" && (
+                            <AgentAvatar
+                              agentRole={row.role}
+                              name={row.name}
+                              ringEnter={false}
+                              size={28}
+                              state="idle"
+                            />
+                          )}
+                        </span>
+                        <div className="grid min-w-0 flex-1 gap-1">
+                          {row.isNew ? (
+                            <Field error={err("name")} id={`${base}-${i}-name-error`}>
+                              <Input
+                                aria-describedby={eid("name")}
+                                aria-invalid={err("name") ? true : undefined}
+                                aria-label="Agent name"
+                                id={`${base}-${i}-name`}
+                                onChange={(e) => update(i, { name: e.target.value })}
+                                placeholder="docs-writer"
+                                size="sm"
+                                spellCheck={false}
+                                value={row.name}
+                              />
+                            </Field>
+                          ) : (
+                            <span className="block truncate pt-0.5 font-semibold">{row.name}</span>
+                          )}
+                          <RoleChip agentRole={row.role} className="justify-self-start" />
+                        </div>
+                      </div>
                     </td>
                     <td className="px-2 py-2">
                       <Field error={err("role")} id={`${base}-${i}-role-error`}>

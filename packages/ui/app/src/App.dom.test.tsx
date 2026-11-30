@@ -151,7 +151,7 @@ test("the Coordinator view is the chat, with the teammate header and the compose
   expect(view).not.toBeNull();
   // The thread header shows the coordinator as a teammate.
   expect(view?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
-  expect(view?.querySelector("[data-coordinator-role]")?.textContent).toContain("coordinator");
+  expect(view?.querySelector('[data-slot="role-chip"]')?.textContent).toContain("Coordinator");
   // The composer sends on Enter, with the harness and model menus next to it.
   expect(view?.querySelector('textarea[aria-label="Message the coordinator"]')).not.toBeNull();
   expect(view?.querySelector('button[aria-label="Harness of coordinator"]')).not.toBeNull();

@@ -10,17 +10,29 @@ import type {
   CoordinatorMessageAccepted,
   CoordinatorMessagesView,
   CoordinatorStateView,
+  StudioMerge,
+  StudioSnapshot,
   TeamAgent,
 } from "@harnessd/shared";
 
-import { BotIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  GitMergeIcon,
+  ListTreeIcon,
+  RotateCwIcon,
+  SquareIcon,
+} from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, request } from "../api.ts";
+import { ApiError, readStudio, request } from "../api.ts";
+import { arrivalKey, chatRows, type GroupItem, type PlanPart } from "../lib/chatCards.ts";
 import { cn } from "../lib/cn.ts";
 import {
   addPending,
   addPendingAnswer,
   applyDelta,
+  type ChatEntry,
+  coordinatorAlsoText,
+  coordinatorStateText,
   expirePending,
   expirePendingAnswer,
   failPending,
@@ -43,15 +55,23 @@ import {
 import { sharedEvents } from "../lib/events.ts";
 import { newIdempotencyKey, type WriteFailure, writeFailure } from "../lib/issue-writes.ts";
 import { renderMarkdown } from "../lib/markdown.tsx";
+import { coordinatorCardState, localClock, mergesToday } from "../lib/studio.ts";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
-import { AgentAvatar } from "./agent-avatar.tsx";
+import { AgentAvatar, type AgentAvatarState, AgentStateLamp, RoleChip } from "./agent-avatar.tsx";
 import {
   type ComposerPickers,
   CoordinatorComposer,
   coordinatorHarnessOptions,
 } from "./coordinator-composer.tsx";
 import { CoordinatorQuestionCard } from "./coordinator-question-card.tsx";
-import { CoordinatorToolCard, HIT_COARSE } from "./coordinator-tool-card.tsx";
+import {
+  CoordinatorToolCard,
+  Expand,
+  HIT_COARSE,
+  StatusMark,
+  ToolCallDetails,
+} from "./coordinator-tool-card.tsx";
+import { KeyHint } from "./studio/panel.tsx";
 import { Button } from "./ui/button.tsx";
 import { Skeleton } from "./ui/skeleton.tsx";
 
@@ -84,6 +104,9 @@ export function useCoordinatorThread() {
   const [status, setStatus] = useState<ChatStatus>({ kind: "loading" });
   const [sendError, setSendError] = useState<WriteFailure | undefined>(undefined);
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  /** The render keys of entries that arrived live: a stream item or a new send. A history
+   *  read, a snapshot refill and a streaming delta never add one, so they show at once. */
+  const live = useRef(new Set<string>());
 
   /** One thread read, from `after` (0 reads the whole thread). `background` leaves the
    *  loaded thread and its status alone when it fails (review R1): the stream and the
@@ -208,6 +231,7 @@ export function useCoordinatorThread() {
     (text: string) => {
       const key = newIdempotencyKey();
       setSendError(undefined);
+      live.current.add(key);
       setState((s) => addPending(s, { text, key, at: Date.now() }));
       armSendTimer(key);
       postMessage(key, text);
@@ -259,7 +283,10 @@ export function useCoordinatorThread() {
     void read();
     const events = sharedEvents();
     const merge = (item: CoordinatorItem) => {
-      if (alive) setState((s) => mergeItems(s, [item]));
+      if (!alive) return;
+      const key = liveKey(item);
+      if (key !== undefined) live.current.add(key);
+      setState((s) => mergeItems(s, [item]));
     };
     const off = [
       events.subscribe("coordinator.message", merge),
@@ -301,7 +328,45 @@ export function useCoordinatorThread() {
     reload: read,
     answer,
     retryAnswer,
+    live: live.current as ReadonlySet<string>,
   };
+}
+
+/** The render key a live item enters under (lib/coordinator.ts threadView's keys). */
+function liveKey(item: CoordinatorItem): string | undefined {
+  switch (item.type) {
+    case "assistant":
+      return `turn-${item.turnId}`;
+    case "tool":
+      return `${item.turnId}:${item.callId}`;
+    case "user":
+    case "compaction":
+    case "question":
+      return item.id;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Today's merges from the Studio read model (GET /api/studio and the studio event), for the
+ * thread's merge cards. A failed read shows no merge card; the thread itself never waits.
+ */
+function useMergedToday(): readonly StudioMerge[] {
+  const [merges, setMerges] = useState<readonly StudioMerge[]>([]);
+  useEffect(() => {
+    let alive = true;
+    const take = (snapshot: StudioSnapshot | undefined) => {
+      if (alive && Array.isArray(snapshot?.merges)) setMerges(snapshot.merges);
+    };
+    readStudio().then(take, () => undefined);
+    const off = sharedEvents().subscribe("studio", take);
+    return () => {
+      alive = false;
+      off();
+    };
+  }, []);
+  return mergesToday(merges, new Date());
 }
 
 /** POST /api/coordinator/messages: the 202 names the message, the turn and its first seq. */
@@ -500,86 +565,148 @@ export function useCoordinatorPickers() {
   return { row, pickers, error, teamError, reloadTeam: loadTeam };
 }
 
+/** Where the chat sits: the Coordinator view's column, or a narrower pane (the Board's). */
+export type ThreadVariant = "view" | "panel";
+
 const ThreadSkeleton = () => (
   <div
     aria-hidden="true"
-    className="flex flex-1 flex-col gap-3 p-3"
+    className="grid min-h-0 flex-1 content-start gap-5 pt-6"
     data-slot="coordinator-skeleton"
   >
-    <Skeleton className="h-12 w-3/4 self-end" shape="card" />
-    <Skeleton className="h-16 w-5/6" shape="card" />
-    <Skeleton className="h-8 w-2/3 self-end" shape="card" />
+    <Skeleton className="h-11 w-2/5 justify-self-end" shape="card" />
+    <div className="grid grid-cols-[28px_minmax(0,1fr)] gap-3">
+      <Skeleton className="size-7 rounded-full" />
+      <div className="grid gap-3">
+        <Skeleton className="h-8 w-3/4" shape="card" />
+        <Skeleton className="h-28" shape="card" />
+        <Skeleton className="h-4 w-2/3" />
+      </div>
+    </div>
   </div>
 );
 
-/** The thread header: the coordinator as a teammate — avatar, name, role. */
-function ThreadHeader({ running, row }: { running: boolean; row: TeamAgent | undefined }) {
+/** The coordinator's lamp state and line: a running turn reads as working at once. */
+function headState(running: boolean, view: CoordinatorStateView | undefined) {
+  const state = coordinatorCardState(view);
+  if (running && state !== "working") return { state: "working" as const, text: "Working" };
+  return { state, text: coordinatorStateText(view) };
+}
+
+/** The .coord-head of the prototype: the coordinator as a teammate, its state, and Stop. */
+function ThreadHeader({
+  running,
+  row,
+  view,
+  variant,
+  onStop,
+}: {
+  running: boolean;
+  row: TeamAgent | undefined;
+  view: CoordinatorStateView | undefined;
+  variant: ThreadVariant;
+  onStop: () => void;
+}) {
+  const { state, text } = headState(running, view);
+  const also = coordinatorAlsoText(view);
+  const wide = variant === "view";
   return (
-    <header className="flex h-13 shrink-0 items-center gap-2.5 border-b px-3">
+    <header
+      className={cn("flex shrink-0 items-center border-b", wide ? "gap-4 pb-4" : "gap-3 px-3 py-3")}
+      data-slot="coordinator-head"
+    >
       <AgentAvatar
         agentRole="coordinator"
-        name="coordinator"
-        size={28}
-        state={running ? "working" : "idle"}
+        name={row?.name ?? "coordinator"}
+        ringEnter={false}
+        size={wide ? 56 : 28}
+        state={state}
+        stateMotion
       />
-      <div className="flex min-w-0 flex-col">
-        <span className="flex items-center gap-1 truncate font-medium text-sm">
-          <BotIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+      <div className="flex min-w-0 flex-col gap-1">
+        <span
+          className={cn("truncate", wide ? "team-name" : "font-semibold text-sm")}
+          data-coordinator-name=""
+        >
           {row?.name ?? "coordinator"}
         </span>
-        <span className="truncate text-muted-foreground text-xs" data-coordinator-role="">
-          {row?.role ?? "coordinator"}
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+          <RoleChip agentRole="coordinator" />
+          <span aria-live="polite" className="min-w-0">
+            <AgentStateLamp state={state} text={text} />
+          </span>
+          {also !== undefined && (
+            <span className="text-muted-foreground text-xs max-md:hidden">
+              <span aria-hidden="true">· </span>
+              {also}
+            </span>
+          )}
         </span>
       </div>
       {running && (
-        <span className="ml-auto shrink-0 text-muted-foreground text-xs" aria-live="polite">
-          Working…
-        </span>
+        <Button
+          aria-keyshortcuts="Meta+. Control+."
+          aria-label="Stop the coordinator's turn"
+          className="ml-auto"
+          onClick={onStop}
+          size="sm"
+          variant="outline"
+        >
+          <SquareIcon aria-hidden="true" />
+          Stop
+          <KeyHint keys={["⌘."]} />
+        </Button>
       )}
     </header>
   );
 }
 
-/** One owner or coordinator message. The owner's text is its own; replies are markdown. */
-function Bubble({
+/** An owner message: a right-aligned bubble on the raised surface, with no character. */
+function OwnerBubble({
   children,
+  enter,
   failed,
-  owner,
 }: {
   children: ReactNode;
+  enter: boolean;
   failed?: boolean;
-  owner: boolean;
 }) {
   return (
     <div
       className={cn(
-        "animate-chat-entry max-w-[88%] rounded-xl px-2.5 py-1.5",
-        owner ? "self-end bg-accent" : "border bg-card",
+        "max-w-[72%] justify-self-end rounded-xl rounded-br-sm border bg-muted px-4 py-3",
         failed && "border-destructive/40 bg-error-surface",
+        enter && ENTER,
       )}
-      data-owner={owner || undefined}
+      data-enter={enter ? "" : undefined}
+      data-owner="true"
     >
       {children}
     </div>
   );
 }
 
+/** The new-message motion (motion.md): fade in and rise 6 px over 260 ms, --ease-out. */
+const ENTER = "animate-chat-entry motion-reduce:animate-none";
+
 function PendingBubble({
   message,
+  enter,
   onRetry,
 }: {
   message: ThreadState["pending"][number];
+  enter: boolean;
   onRetry: (key: string) => void;
 }) {
   if (message.state === "pending") {
     return (
-      <Bubble owner>
-        <p className="whitespace-pre-wrap text-sm opacity-80">{message.text}</p>
-      </Bubble>
+      <OwnerBubble enter={enter}>
+        <p className="whitespace-pre-wrap text-muted-foreground text-sm">{message.text}</p>
+      </OwnerBubble>
     );
   }
   return (
-    <Bubble failed owner>
+    <OwnerBubble enter={enter} failed>
       <p className="whitespace-pre-wrap text-sm">{message.text}</p>
       <p className="mt-1 flex items-center gap-2 text-xs">
         <span className="text-destructive-foreground" role="alert">
@@ -587,7 +714,7 @@ function PendingBubble({
         </span>
         <button
           className={cn(
-            "rounded-sm font-medium underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
+            "rounded-sm font-medium underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
             HIT_COARSE,
           )}
           data-slot="coordinator-retry"
@@ -597,59 +724,260 @@ function PendingBubble({
           Retry
         </button>
       </p>
-    </Bubble>
+    </OwnerBubble>
   );
 }
 
-/** The compaction divider: quiet, expandable, with the replaced items still above it. */
+/** The compaction divider: a hairline across the column, the summary behind one toggle. */
 function CompactionDivider({ summary }: { summary: string }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="flex flex-col items-center gap-1 py-1" data-slot="coordinator-compaction">
-      <button
-        aria-expanded={open}
-        className={cn(
-          "flex items-center gap-1.5 rounded-full border border-dashed px-2.5 py-0.5 text-muted-foreground text-xs outline-none transition-colors duration-100 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
-          HIT_COARSE,
-        )}
-        onClick={() => setOpen((o) => !o)}
-        type="button"
-      >
-        Earlier messages summarized
-      </button>
-      {/* The same 0fr→1fr ease the tool card expands with: one motion for one kind.
-          Collapsed: the summary's links stay out of the tab order too (review R3). */}
-      <div
-        className={cn(
-          "grid w-full transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none",
-          open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
-        )}
-      >
-        <div className="min-h-0 overflow-hidden" inert={!open}>
-          <div className="rounded-lg border bg-muted/40 px-2.5 py-2 text-xs">
-            {renderMarkdown(summary)}
-          </div>
-        </div>
+    <div className="grid gap-2" data-slot="coordinator-compaction">
+      <div className="flex items-center gap-3">
+        <span aria-hidden="true" className="h-px flex-1 bg-border" />
+        <button
+          aria-expanded={open}
+          className={cn(
+            "flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-muted-foreground text-xs outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:border-input hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+            HIT_COARSE,
+          )}
+          onClick={() => setOpen((o) => !o)}
+          type="button"
+        >
+          Earlier messages summarized
+          <ChevronDownIcon
+            aria-hidden="true"
+            className={cn(
+              "size-3 transition-transform duration-(--dur-view) ease-(--ease-out) motion-reduce:transition-none",
+              open && "rotate-180",
+            )}
+          />
+        </button>
+        <span aria-hidden="true" className="h-px flex-1 bg-border" />
       </div>
+      <Expand open={open}>
+        <div className="chat-prose rounded-lg border bg-muted px-4 py-3 text-sm">
+          {renderMarkdown(summary)}
+        </div>
+      </Expand>
     </div>
   );
+}
+
+/** The act-card shell (prototype .act-card): surface, hairline, 14 px radius, second shadow. */
+const ACT_CARD = "min-w-0 overflow-hidden rounded-xl border bg-card shadow-[var(--shadow-2)]";
+
+/** One created issue in the plan card: its key, its title, and the call behind it. */
+function PlanRow({ part, onOpenIssue }: { part: PlanPart; onOpenIssue: (key: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const { call } = part;
+  return (
+    <li
+      className="border-t"
+      data-issue-key={part.key}
+      data-slot="coordinator-plan-row"
+      data-status={call.live ? "running" : call.status}
+    >
+      <div className="flex min-w-0 items-center gap-3 px-2 py-1">
+        {part.key === undefined ? (
+          <span className="grid w-14 shrink-0 place-items-start">
+            <StatusMark live={call.live} status={call.status} />
+          </span>
+        ) : (
+          <button
+            className={cn(
+              "w-14 shrink-0 rounded-sm text-left font-mono text-muted-foreground text-xs underline decoration-transparent underline-offset-2 outline-none transition-colors duration-(--dur-hover) hover:text-foreground hover:decoration-border focus-visible:ring-2 focus-visible:ring-ring",
+              HIT_COARSE,
+            )}
+            onClick={() => onOpenIssue(part.key as string)}
+            type="button"
+          >
+            {part.key}
+          </button>
+        )}
+        <button
+          aria-expanded={open}
+          className={cn(
+            "flex min-h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-1 text-left text-sm outline-none transition-colors duration-(--dur-hover) hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
+            HIT_COARSE,
+          )}
+          onClick={() => setOpen((o) => !o)}
+          type="button"
+        >
+          <span className="line-clamp-2 min-w-0 flex-1 py-1">{part.title}</span>
+          <ChevronDownIcon
+            aria-hidden="true"
+            className={cn(
+              "size-3.5 shrink-0 text-placeholder transition-transform duration-(--dur-view) ease-(--ease-out) motion-reduce:transition-none",
+              open && "rotate-180",
+            )}
+          />
+        </button>
+      </div>
+      <Expand open={open}>
+        <ToolCallDetails entry={call} onOpenIssue={onOpenIssue} />
+      </Expand>
+    </li>
+  );
+}
+
+/** The plan card: one turn's created issues, from its `harnessd ctl issue create` calls. */
+function PlanCard({
+  item,
+  onOpenIssue,
+}: {
+  item: Extract<GroupItem, { kind: "plan" }>;
+  onOpenIssue: (key: string) => void;
+}) {
+  const made = item.parts.filter((p) => p.key !== undefined).length;
+  const total = item.parts.length;
+  return (
+    <article aria-label="Plan" className={ACT_CARD} data-slot="coordinator-plan">
+      <div className="flex items-center gap-3 px-4 pt-4 pb-3">
+        <ListTreeIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+        <h3 className="act-title">Plan</h3>
+        <span className="ml-auto text-muted-foreground text-xs tabular-nums">
+          {made === total
+            ? `${total} ${total === 1 ? "issue" : "issues"} created`
+            : `${made} of ${total} created`}
+        </span>
+      </div>
+      <ul className="px-2">
+        {item.parts.map((part) => (
+          <PlanRow key={part.call.key} onOpenIssue={onOpenIssue} part={part} />
+        ))}
+      </ul>
+      <div className="border-t bg-muted px-4 py-3 text-muted-foreground text-xs">
+        {item.state === undefined
+          ? "Created in Linear by harnessd ctl."
+          : `Created in ${item.state} by harnessd ctl.`}
+      </div>
+    </article>
+  );
+}
+
+/** The merge card (prototype .merge-card): a PR the Studio read lists as merged today. */
+function MergeCard({
+  merge,
+  onOpenIssue,
+}: {
+  merge: StudioMerge;
+  onOpenIssue: (key: string) => void;
+}) {
+  return (
+    <div
+      className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 rounded-xl border bg-card px-4 py-3"
+      data-pr={merge.pr}
+      data-slot="coordinator-merge"
+    >
+      <span
+        aria-hidden="true"
+        className="grid size-9 place-items-center rounded-full bg-success text-(--gel-ink)"
+      >
+        <GitMergeIcon className="size-4.5 stroke-[2.25]" />
+      </span>
+      <div className="min-w-0">
+        <p className="whitespace-nowrap font-semibold text-sm">PR #{merge.pr} merged</p>
+        <p className="line-clamp-2 text-muted-foreground text-xs">
+          <span className="font-mono">{merge.key}</span> · {merge.title} ·{" "}
+          <time className="tabular-nums" dateTime={merge.mergedAt}>
+            {localClock(merge.mergedAt)}
+          </time>
+        </p>
+      </div>
+      <Button
+        aria-label={`Open ${merge.key}`}
+        data-slot="coordinator-merge-open"
+        onClick={() => onOpenIssue(merge.key)}
+        size="sm"
+        variant="ghost"
+      >
+        Open
+      </Button>
+    </div>
+  );
+}
+
+/** One coordinator entry inside its group. */
+function GroupEntry({
+  entry,
+  onOpenIssue,
+  onAnswer,
+  onRetryAnswer,
+}: {
+  entry: ChatEntry;
+  onOpenIssue: (key: string) => void;
+  onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
+  onRetryAnswer: (questionId: string) => void;
+}) {
+  switch (entry.kind) {
+    case "message":
+      return <div className="chat-prose min-w-0">{renderMarkdown(entry.text)}</div>;
+    case "streaming":
+      return (
+        <div className="chat-prose min-w-0 text-muted-foreground" data-slot="coordinator-streaming">
+          {renderMarkdown(entry.text)}
+        </div>
+      );
+    case "tool":
+      return <CoordinatorToolCard entry={entry} onOpenIssue={onOpenIssue} />;
+    case "question":
+      return (
+        <CoordinatorQuestionCard
+          answer={entry.answer}
+          onAnswer={onAnswer}
+          onOpenIssue={onOpenIssue}
+          onRetry={onRetryAnswer}
+          pending={entry.pending}
+          progress={entry.progress}
+          question={entry.question}
+        />
+      );
+    default:
+      return null;
+  }
+}
+
+/**
+ * Which rendered keys play the entrance. A key decides once, on its first render: it enters
+ * only if it arrived live. A key already on screen never starts the motion later, so a
+ * streamed reply that turns durable, or a pending bubble the echo confirms, stays still.
+ */
+function useEntrances(live: ReadonlySet<string>) {
+  const decided = useRef(new Map<string, boolean>());
+  return (key: string, arrival: string = key): boolean => {
+    const known = decided.current.get(key);
+    if (known !== undefined) return known;
+    const enter = live.has(arrival);
+    decided.current.set(key, enter);
+    return enter;
+  };
 }
 
 /** The scrollable thread: every entry in order, newest at the bottom, kept there. */
 function ThreadList({
   state,
+  live,
+  merges,
+  liveState,
+  variant,
   onOpenIssue,
   onRetry,
   onAnswer,
   onRetryAnswer,
 }: {
   state: ThreadState;
+  live: ReadonlySet<string>;
+  merges: readonly StudioMerge[];
+  liveState: AgentAvatarState;
+  variant: ThreadVariant;
   onOpenIssue: (key: string) => void;
   onRetry: (key: string) => void;
   onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
   onRetryAnswer: (questionId: string) => void;
 }) {
-  const entries = threadView(state);
+  const rows = chatRows(threadView(state), merges);
+  const enters = useEntrances(live);
   const scroller = useRef<HTMLDivElement | null>(null);
   const pinned = useRef(true);
   const onScroll = () => {
@@ -662,80 +990,126 @@ function ThreadList({
     if (el === null || !pinned.current) return;
     el.scrollTop = el.scrollHeight;
   });
-  if (entries.length === 0) {
+  if (rows.length === 0) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-4">
-        <p
-          className="max-w-xs text-center text-muted-foreground text-sm"
-          data-slot="coordinator-empty"
-        >
+      <div
+        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center"
+        data-slot="coordinator-empty"
+      >
+        <AgentAvatar
+          agentRole="coordinator"
+          name="coordinator"
+          ringEnter={false}
+          size={56}
+          state="idle"
+        />
+        <p className="max-w-xs text-muted-foreground text-sm">
           No messages yet. Ask the coordinator to grill an issue, move a card or check the loop.
         </p>
       </div>
     );
   }
+  const lastGroup = rows.findLastIndex((row) => row.kind === "group");
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-3"
+      className={cn("coord-thread min-h-0 flex-1", variant === "panel" && "px-3")}
       data-slot="coordinator-thread-list"
       onScroll={onScroll}
+      ref={scroller}
+      role="log"
+      aria-label="Conversation"
     >
-      {entries.map((entry) => {
-        switch (entry.kind) {
-          case "message":
-            return entry.role === "user" ? (
-              <Bubble key={entry.key} owner>
-                <p className="whitespace-pre-wrap text-sm">{entry.text}</p>
-              </Bubble>
-            ) : (
-              <div className="animate-chat-entry" key={entry.key}>
-                {renderMarkdown(entry.text)}
-              </div>
-            );
-          case "tool":
-            return <CoordinatorToolCard entry={entry} key={entry.key} onOpenIssue={onOpenIssue} />;
-          case "compaction":
-            return <CompactionDivider key={entry.key} summary={entry.summary} />;
-          case "streaming":
-            return (
-              <div className="animate-chat-entry text-muted-foreground" key={entry.key}>
-                {renderMarkdown(entry.text)}
-              </div>
-            );
-          case "pending":
-            return <PendingBubble key={entry.key} message={entry.message} onRetry={onRetry} />;
-          case "question":
-            return (
-              <CoordinatorQuestionCard
-                answer={entry.answer}
-                key={entry.key}
-                onAnswer={onAnswer}
-                onOpenIssue={onOpenIssue}
-                onRetry={onRetryAnswer}
-                pending={entry.pending}
-                progress={entry.progress}
-                question={entry.question}
-              />
-            );
-          default:
-            return null;
+      {rows.map((row, index) => {
+        if (row.kind === "divider") {
+          const entry = row.entry as Extract<ChatEntry, { kind: "compaction" }>;
+          return <CompactionDivider key={row.key} summary={entry.summary} />;
         }
+        if (row.kind === "owner") {
+          const enter = enters(row.key);
+          return row.entry.kind === "pending" ? (
+            <PendingBubble
+              enter={enter}
+              key={row.key}
+              message={row.entry.message}
+              onRetry={onRetry}
+            />
+          ) : (
+            <OwnerBubble enter={enter} key={row.key}>
+              <p className="whitespace-pre-wrap text-sm">
+                {row.entry.kind === "message" ? row.entry.text : ""}
+              </p>
+            </OwnerBubble>
+          );
+        }
+        const first = row.items[0];
+        // A new group enters whole, its character with it; inside it nothing moves twice.
+        const groupEnters = first !== undefined && enters(row.key, arrivalKey(first));
+        if (groupEnters) for (const item of row.items) enters(item.key, "");
+        return (
+          <div
+            className={cn("grid grid-cols-[28px_minmax(0,1fr)] gap-3", groupEnters && ENTER)}
+            data-enter={groupEnters ? "" : undefined}
+            data-slot="coordinator-group"
+            key={row.key}
+          >
+            <span className="sticky top-6 self-start" data-slot="coordinator-gutter">
+              <AgentAvatar
+                agentRole="coordinator"
+                mark={false}
+                name="coordinator"
+                ringEnter={false}
+                size={28}
+                state={index === lastGroup ? liveState : "idle"}
+              />
+            </span>
+            <div className="grid min-w-0 gap-3">
+              {row.items.map((item) => {
+                const enter = enters(item.key, arrivalKey(item));
+                return (
+                  <div
+                    className={cn("min-w-0", enter && ENTER)}
+                    data-enter={enter ? "" : undefined}
+                    key={item.key}
+                  >
+                    {item.kind === "plan" ? (
+                      <PlanCard item={item} onOpenIssue={onOpenIssue} />
+                    ) : item.kind === "merge" ? (
+                      <MergeCard merge={item.merge} onOpenIssue={onOpenIssue} />
+                    ) : (
+                      <GroupEntry
+                        entry={item.entry}
+                        onAnswer={onAnswer}
+                        onOpenIssue={onOpenIssue}
+                        onRetryAnswer={onRetryAnswer}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
       })}
     </div>
   );
 }
 
 /**
- * The whole chat: header, thread and composer. It fills its container (the view's main
- * pane, or the detail pane with `fill`), so the thread scrolls and the composer stays.
+ * The whole chat: header, thread and composer. The Coordinator view centres it in an
+ * 820 px column (`variant="view"`); the Board's pane fills its narrower width with the
+ * 28 px header avatar. The thread scrolls and the composer stays.
  */
 export function CoordinatorThread({
   onOpenIssue = signalOpenIssue,
+  variant = "panel",
 }: {
   onOpenIssue?: (key: string) => void;
+  variant?: ThreadVariant;
 }) {
   const chat = useCoordinatorThread();
   const pickers = useCoordinatorPickers();
+  const coordinator = useCoordinatorState();
+  const merges = useMergedToday();
   // A 'waiting on you' link asks for one question card: keep the ask until the card is
   // rendered, then scroll to it and put the focus in it (MET-315).
   const [focusQuestion, setFocusQuestion] = useState<string | undefined>(undefined);
@@ -762,36 +1136,75 @@ export function CoordinatorThread({
     // The status flip is what renders the card: the read fills the thread before it
     // reports ready, so the effect runs again exactly once the card can exist.
   }, [focusQuestion, chat.status.kind]);
+  // Stop's key (the prototype's ⌘.): Cmd or Ctrl and the period, only while a turn runs.
+  const { running, stop } = chat;
+  useEffect(() => {
+    if (!running) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "." || !(event.metaKey || event.ctrlKey)) return;
+      event.preventDefault();
+      stop();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [running, stop]);
+  const wide = variant === "view";
   return (
-    <div className="flex min-h-0 flex-1 flex-col" data-slot="coordinator-thread">
-      <ThreadHeader row={pickers.row} running={chat.running} />
+    <div
+      className={cn(
+        "flex min-h-0 flex-1 flex-col",
+        wide && "mx-auto w-full max-w-[820px] px-6 pt-4 pb-6 max-md:px-4 max-md:pb-4",
+      )}
+      data-slot="coordinator-thread"
+      data-variant={variant}
+    >
+      <ThreadHeader
+        onStop={chat.stop}
+        row={pickers.row}
+        running={chat.running}
+        variant={variant}
+        view={coordinator}
+      />
       {chat.status.kind === "loading" && <ThreadSkeleton />}
       {chat.status.kind === "error" && (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-4">
-          <p className="max-w-xs text-center text-muted-foreground text-sm" role="alert">
-            Could not load the coordinator chat. {chat.status.error}
+        <div
+          className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center"
+          role="alert"
+        >
+          <p className="flex max-w-sm items-start gap-2 text-left text-sm">
+            <span
+              aria-hidden="true"
+              className="mt-[calc((1lh-0.625rem)/2)] inline-block size-2.5 shrink-0 rounded-full bg-error"
+            />
+            <span>Could not load the coordinator chat. {chat.status.error}</span>
           </p>
-          <Button className="mt-3" onClick={() => void chat.reload()} size="sm" variant="outline">
+          <Button onClick={() => void chat.reload()} size="sm" variant="outline">
+            <RotateCwIcon aria-hidden="true" />
             Retry
           </Button>
         </div>
       )}
       {chat.status.kind === "ready" && (
         <ThreadList
+          live={chat.live}
+          liveState={headState(chat.running, coordinator).state}
+          merges={merges}
           onAnswer={chat.answer}
           onOpenIssue={onOpenIssue}
           onRetry={chat.retry}
           onRetryAnswer={chat.retryAnswer}
           state={chat.state}
+          variant={variant}
         />
       )}
-      <CoordinatorComposer
-        error={chat.sendError ?? pickers.error}
-        onSend={chat.send}
-        onStop={chat.stop}
-        pickers={pickers.pickers}
-        running={chat.running}
-      />
+      <div className={cn("mt-4", !wide && "mx-3 mb-3")}>
+        <CoordinatorComposer
+          error={chat.sendError ?? pickers.error}
+          onSend={chat.send}
+          pickers={pickers.pickers}
+          running={chat.running}
+        />
+      </div>
     </div>
   );
 }

@@ -415,6 +415,14 @@ if (!empty) {
   }
   logs.push("Read packages/daemon/src/linear/client.ts", { source: "backend", issueKey: "MET-41" });
   logs.push("Edit packages/ui/app/src/views/Team.tsx", { source: "frontend", issueKey: "MET-42" });
+  // Lines from more of the team (MET-332), so the log shows each teammate's character.
+  logs.push("Grep removeWorktree packages/daemon/src", { source: "qa", issueKey: "MET-48" });
+  logs.push("Read packages/daemon/src/coordinator/merge-gate.ts", {
+    source: "reviewer",
+    issueKey: "MET-52",
+  });
+  logs.push("Edit docs/install.md", { source: "docs", issueKey: "MET-33" });
+  logs.push("MET-36: merged PR #36 (Team cards show who is working and on what)");
 }
 const ACTIONS: Array<[string, string, string]> = [
   ["backend", "MET-41", "Bash pnpm --filter @harnessd/daemon test"],
@@ -986,6 +994,57 @@ if (!empty) {
     commentUrl: "https://linear.app/demo/issue/MET-52/runner#comment-demo-c2",
     movedIssueIds: ["demo-52"],
   });
+
+  // One plan turn (MET-332): three `harnessd ctl issue create` calls, which the thread folds
+  // into one plan card, each result the created issue as the ctl prints it.
+  pushChat({
+    type: "user",
+    turnId: "demo-plan",
+    text: "Worktrees pile up after a failed run. Plan a fix, and keep it small.",
+  });
+  pushChat({ type: "turn", turnId: "demo-plan", state: "started" });
+  const parts: Array<[string, string]> = [
+    ["MET-61", "Remove the worktree when a run fails"],
+    ["MET-62", "Log shows the cleanup with the run link"],
+    ["MET-63", "QA: force a failure, check the folder is gone"],
+  ];
+  for (const [key, title] of parts) {
+    pushChat({
+      type: "tool",
+      turnId: "demo-plan",
+      callId: `demo-plan-${key}`,
+      tool: "Bash",
+      args: { command: `harnessd ctl issue create --title "${title}" --state Backlog` },
+      status: "done",
+      result: JSON.stringify({ key, title, state: "Backlog" }, null, 2),
+    });
+  }
+  pushChat({
+    type: "assistant",
+    turnId: "demo-plan",
+    text: "I split the fix into three parts. The backend part removes a worktree when its run fails. The frontend part shows the cleanup in the log. QA checks both on a forced failure.",
+  });
+  pushChat({ type: "turn", turnId: "demo-plan", state: "ended" });
+
+  // One merge (MET-332): the reply names PR #36, which the Studio fixture lists as merged
+  // today, so the thread shows the merge card before it.
+  pushChat({ type: "user", turnId: "demo-merge", text: "Did MET-36 land?" });
+  pushChat({ type: "turn", turnId: "demo-merge", state: "started" });
+  pushChat({
+    type: "tool",
+    turnId: "demo-merge",
+    callId: "demo-merge-show",
+    tool: "Bash",
+    args: { command: "harnessd ctl issue show MET-36" },
+    status: "done",
+    result: "MET-36: Team cards show who is working and on what. Done, merged in PR #36.",
+  });
+  pushChat({
+    type: "assistant",
+    turnId: "demo-merge",
+    text: "Yes. PR #36 merged after QA passed on both themes. MET-61 is next, and backend picks it up when it moves to Ready.",
+  });
+  pushChat({ type: "turn", turnId: "demo-merge", state: "ended" });
 }
 
 /** The scripted reply's live turn, for the stop route and the one-at-a-time rule. */

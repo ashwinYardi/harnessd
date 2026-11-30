@@ -237,14 +237,7 @@ test("Enter sends the trimmed text, Shift+Enter adds a line, IME never sends", a
     onHarness,
     onModel: () => undefined,
   };
-  await render(
-    <CoordinatorComposer
-      onSend={onSend}
-      onStop={() => undefined}
-      pickers={pickers}
-      running={false}
-    />,
-  );
+  await render(<CoordinatorComposer onSend={onSend} pickers={pickers} running={false} />);
 
   const area = document.querySelector<HTMLTextAreaElement>(
     'textarea[data-slot="coordinator-input"]',
@@ -325,9 +318,11 @@ test("the same callId in two different turns renders two cards (QA C1)", async (
 test("the thread renders the exchange: markdown, tool card, compaction divider", async () => {
   await render(<CoordinatorThread />);
 
-  // The header is the teammate: avatar, name, role.
-  expect(document.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
-  expect(document.querySelector("[data-coordinator-role]")?.textContent).toBe("coordinator");
+  // The header is the teammate: avatar, name, role chip (MET-332: .coord-head).
+  const head = document.querySelector('[data-slot="coordinator-head"]');
+  expect(head?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+  expect(head?.querySelector("[data-coordinator-name]")?.textContent).toBe("coordinator");
+  expect(head?.querySelector('[data-slot="role-chip"]')?.textContent).toBe("Coordinator");
 
   // The owner's message and the coordinator's markdown reply.
   const list = document.querySelector('[data-slot="coordinator-thread-list"]');
@@ -665,10 +660,12 @@ test("a running turn shows Stop, and Stop posts the turn id; the echo confirms t
   await render(<CoordinatorThread />);
   await flush();
 
-  // A turn with no end record runs: Send is off, Stop shows, the avatar rings.
-  expect(document.querySelector('button[aria-label="Send"]')).toBeNull();
+  // A turn with no end record runs: Send is off, Stop shows in the header, the avatar rings.
+  expect(document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')?.disabled).toBe(
+    true,
+  );
   const stop = document.querySelector<HTMLButtonElement>(
-    'button[aria-label="Stop the coordinator\'s turn"]',
+    '[data-slot="coordinator-head"] button[aria-label="Stop the coordinator\'s turn"]',
   );
   expect(stop).not.toBeNull();
   expect(document.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state")).toBe(
@@ -684,6 +681,14 @@ test("a running turn shows Stop, and Stop posts the turn id; the echo confirms t
         (p.body as { turnId?: string }).turnId === "t1" && p.url.includes("/api/coordinator/stop"),
     ),
   ).toBe(true);
+
+  // Stop's key: Cmd or Ctrl and the period post the same stop.
+  const before = posts.filter((p) => p.url.includes("/api/coordinator/stop")).length;
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: ".", metaKey: true, bubbles: true }));
+  });
+  await flush();
+  expect(posts.filter((p) => p.url.includes("/api/coordinator/stop")).length).toBe(before + 1);
 });
 
 test("a coordinator.delta streams into the buffer and a durable message replaces it", async () => {
@@ -975,4 +980,222 @@ test("a mounted thread takes question and answer events live, behind its history
   // One copy each: the refill's GET answer never duplicates the merged items.
   expect(document.querySelectorAll('[data-question-card="q1"]').length).toBe(1);
   expect(document.querySelectorAll('[data-slot="question-answered"]').length).toBe(1);
+});
+
+// --- the Studio look (MET-332) ---------------------------------------------
+
+const createCall = (seq: number, callId: string, title: string, key: string): CoordinatorItem =>
+  item({
+    seq,
+    type: "tool",
+    turnId: "t3",
+    callId,
+    tool: "Bash",
+    args: { command: `harnessd ctl issue create --title "${title}" --state Ready` },
+    status: "done",
+    result: JSON.stringify({ key, title, state: "Ready" }, null, 2),
+  });
+
+const PLAN_TURN: CoordinatorItem[] = [
+  item({ seq: 1, type: "user", turnId: "t3", text: "Plan the worktree cleanup." }),
+  createCall(2, "c1", "Remove the worktree when a run fails", "MET-48"),
+  createCall(3, "c2", "Log shows the cleanup with the run link", "MET-49"),
+  item({ seq: 4, type: "assistant", turnId: "t3", text: "I made MET-48 and MET-49." }),
+  item({ seq: 5, type: "turn", turnId: "t3", state: "ended" }),
+];
+
+test("each coordinator group carries the 28 px gutter avatar; owner messages carry none", async () => {
+  serveThread(THREAD);
+  await render(<CoordinatorThread />);
+  await flush();
+  const groups = [...document.querySelectorAll('[data-slot="coordinator-group"]')];
+  expect(groups.length).toBeGreaterThan(0);
+  for (const group of groups) {
+    const gutter = group.querySelector(':scope > [data-slot="coordinator-gutter"]');
+    const avatar = gutter?.querySelector('[data-slot="agent-avatar"]');
+    expect(avatar?.className).toContain("size-7");
+    // The gutter character carries no role mark.
+    expect(avatar?.querySelector('[data-slot="agent-mark"]')).toBeNull();
+  }
+  const owners = [...document.querySelectorAll('[data-owner="true"]')];
+  expect(owners.length).toBeGreaterThan(0);
+  for (const owner of owners) {
+    expect(owner.closest('[data-slot="coordinator-group"]')).toBeNull();
+    expect(owner.querySelector('[data-slot="agent-avatar"]')).toBeNull();
+  }
+});
+
+test("the create calls of one turn render as one plan card with each created key and title", async () => {
+  serveThread(PLAN_TURN);
+  await render(<CoordinatorThread />);
+  await flush();
+  const plan = document.querySelector('[data-slot="coordinator-plan"]');
+  expect(plan).not.toBeNull();
+  const rows = [...(plan?.querySelectorAll('[data-slot="coordinator-plan-row"]') ?? [])];
+  expect(rows.map((row) => row.getAttribute("data-issue-key"))).toEqual(["MET-48", "MET-49"]);
+  expect(rows[0]?.textContent).toContain("Remove the worktree when a run fails");
+  expect(rows[1]?.textContent).toContain("Log shows the cleanup with the run link");
+  // The plan card holds the calls: no separate tool card repeats them.
+  expect(document.querySelectorAll('[data-slot="coordinator-tool-card"]').length).toBe(0);
+  // No button without a route: the prototype's Approve plan and Edit are left out.
+  expect(plan?.textContent).not.toContain("Approve");
+  // A row opens to its call, from 0fr to 1fr.
+  const toggle = rows[0]?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+  expect(toggle?.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => {
+    toggle?.click();
+  });
+  expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+});
+
+test("a PR the Studio read lists as merged today renders as a merge card", async () => {
+  serveThread([
+    item({ seq: 1, type: "user", text: "Did MET-311 land?" }),
+    item({ seq: 2, type: "assistant", text: "Yes. PR #163 merged. PR #12 is older." }),
+    item({ seq: 3, type: "turn", state: "ended" }),
+  ]);
+  READS["/api/studio"] = {
+    lanes: [],
+    merges: [
+      {
+        pr: 163,
+        key: "MET-311",
+        title: "Board drag, Move to menu and Ready reorder",
+        mergedAt: new Date().toISOString(),
+        author: "frontend",
+        roles: ["frontend"],
+      },
+      {
+        pr: 12,
+        key: "MET-12",
+        title: "An old merge",
+        mergedAt: "2020-01-01T00:00:00.000Z",
+        author: "backend",
+        roles: ["backend"],
+      },
+    ],
+    at: new Date().toISOString(),
+  };
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    const cards = [...document.querySelectorAll('[data-slot="coordinator-merge"]')];
+    expect(cards.length).toBe(1);
+    expect(cards[0]?.textContent).toContain("PR #163 merged");
+    expect(cards[0]?.textContent).toContain("MET-311");
+    expect(cards[0]?.textContent).toContain("Board drag, Move to menu and Ready reorder");
+    // Open goes to the issue's detail, the route that exists today.
+    const opened: string[] = [];
+    const onOpen = (event: Event) =>
+      opened.push((event as CustomEvent<{ key: string }>).detail.key);
+    window.addEventListener(OPEN_ISSUE_EVENT, onOpen);
+    await act(async () => {
+      cards[0]?.querySelector<HTMLButtonElement>('[data-slot="coordinator-merge-open"]')?.click();
+    });
+    window.removeEventListener(OPEN_ISSUE_EVENT, onOpen);
+    expect(opened).toEqual(["MET-311"]);
+  } finally {
+    delete READS["/api/studio"];
+  }
+});
+
+test("only live arrivals animate: never a history read, a refill or a streaming delta", async () => {
+  serveThread(THREAD);
+  await render(<CoordinatorThread />);
+  await flush();
+  // The first history read shows at once.
+  expect(document.querySelectorAll("[data-enter]").length).toBe(0);
+
+  // A streaming delta shows at once too.
+  pushFrame("coordinator.delta", { turnId: "t9", text: "Thinking about " });
+  await flush();
+  expect(document.querySelectorAll("[data-enter]").length).toBe(0);
+
+  // A durable item that arrives live fades in and rises.
+  pushFrame("coordinator.question", questionItem({ id: "q9" }));
+  await flush();
+  const entered = [...document.querySelectorAll("[data-enter]")];
+  expect(entered.length).toBe(1);
+  expect(entered[0]?.querySelector('[data-question-card="q9"]')).not.toBeNull();
+
+  // A snapshot refill brings an item the stream missed: it shows at once.
+  serveThread([...THREAD, item({ seq: 50, type: "assistant", turnId: "t5", text: "Refilled." })]);
+  pushFrame("snapshot-required", { reason: "too-old" });
+  await flush();
+  await flush();
+  expect(document.body.textContent).toContain("Refilled.");
+  expect(document.querySelectorAll("[data-enter]").length).toBe(1);
+});
+
+test("a pending owner message animates in as a live arrival", async () => {
+  serveThread(THREAD);
+  await render(<CoordinatorThread />);
+  await flush();
+  const area = document.querySelector<HTMLTextAreaElement>(
+    'textarea[data-slot="coordinator-input"]',
+  );
+  if (area === null) throw new Error("the composer textarea is missing");
+  type(area, "Ship it");
+  await act(async () => {
+    area.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  const entered = [...document.querySelectorAll("[data-enter]")];
+  expect(entered.some((el) => el.textContent?.includes("Ship it"))).toBe(true);
+});
+
+test("an item on screen never enters again: a tool joins a streaming turn, the stream turns durable", async () => {
+  serveThread(THREAD);
+  await render(<CoordinatorThread />);
+  await flush();
+  const streamed = () =>
+    [...document.querySelectorAll('[data-slot="coordinator-group"]')].find((g) =>
+      g.textContent?.includes("Checking the board"),
+    );
+
+  // (a) A delta starts a reply after an owner message, then the turn's tool call lands:
+  // the tool sorts ahead of the buffer, yet the group with the text stays mounted and still.
+  pushFrame("coordinator.message", item({ seq: 20, type: "user", turnId: "t9", text: "Check" }));
+  await flush();
+  pushFrame("coordinator.delta", { turnId: "t9", text: "Checking the board" });
+  await flush();
+  const group = streamed();
+  expect(group?.hasAttribute("data-enter")).toBe(false);
+  pushFrame("coordinator.tool", {
+    type: "tool",
+    seq: 21,
+    v: 1,
+    id: "tool21",
+    at: at(0),
+    turnId: "t9",
+    callId: "c9",
+    tool: "Bash",
+    args: { command: "harnessd ctl board" },
+    status: "running",
+  });
+  await flush();
+  expect(streamed()).toBe(group);
+  expect(group?.hasAttribute("data-enter")).toBe(false);
+  // Only the tool card itself enters.
+  const toolWrap = group?.querySelector('[data-call-id="c9"]')?.closest("[data-enter]");
+  expect(toolWrap).not.toBeNull();
+
+  // (b) The streamed reply turns durable: the same element, with no entrance.
+  const text = [...(group?.querySelectorAll('[data-slot="coordinator-streaming"]') ?? [])][0]
+    ?.parentElement;
+  expect(text?.hasAttribute("data-enter")).toBe(false);
+  pushFrame("coordinator.message", {
+    type: "assistant",
+    seq: 22,
+    v: 1,
+    id: "a22",
+    at: at(0),
+    turnId: "t9",
+    text: "Checking the board",
+  });
+  await flush();
+  const settled = streamed()?.querySelector(".chat-prose")?.parentElement;
+  expect(settled?.hasAttribute("data-enter")).toBe(false);
+  expect(streamed()).toBe(group);
 });

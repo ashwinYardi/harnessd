@@ -2,7 +2,7 @@
 // While the loop is in setup, a banner says what blocks it, or offers Start.
 // After a self-update (MET-63), one quiet line names the old and new commit.
 import type { Check } from "@harnessd/shared";
-import { CircleAlertIcon, PlayIcon } from "lucide-react";
+import { PlayIcon } from "lucide-react";
 import { Button } from "../../components/ui/button.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import type { Loop } from "../../hooks/useLoop.ts";
@@ -62,17 +62,21 @@ function StartBanner({ loop, checks }: { loop: Loop; checks: readonly Check[] | 
   return (
     <div
       className={cn(
-        "mb-4 flex items-center gap-3 rounded-xl border px-4 py-3",
-        ready ? "border-success/40 bg-success/8" : "border-destructive/30 bg-error-surface",
+        "mb-6 flex flex-wrap items-center gap-3 rounded-xl border px-4 py-3 shadow-[var(--shadow-1)]",
+        ready ? "bg-card" : "border-destructive/40 bg-error-surface",
       )}
+      data-slot="setup-banner"
       role="status"
     >
-      {!ready && (
-        <CircleAlertIcon
-          aria-hidden="true"
-          className="size-4 shrink-0 text-destructive-foreground"
-        />
-      )}
+      {/* A still lamp says the state before the words: go when Start can run, cue while a
+          required check blocks the loop. */}
+      <span
+        aria-hidden="true"
+        className={cn(
+          "inline-block size-2.5 shrink-0 rounded-full",
+          loading ? "border-2 border-placeholder" : ready ? "bg-success" : "bg-error",
+        )}
+      />
       <div className="min-w-0 flex-1">
         <p className="text-sm">
           {loading
@@ -108,21 +112,21 @@ export function Settings({ loop, status, route }: ShellContext) {
   const current = PAGES.find((p) => p.page === page) ?? PAGES[0];
   return (
     <section aria-label="Settings" className="flex min-h-0 flex-1 overflow-hidden">
-      <nav aria-label="Settings pages" className="hidden w-52 shrink-0 border-r p-2 md:block">
-        <ul className="flex flex-col gap-0.5">
+      <nav aria-label="Settings pages" className="hidden w-56 shrink-0 border-r px-3 py-4 md:block">
+        <ul className="flex flex-col gap-1">
           {PAGES.map((p) => (
             <li key={p.page}>
               <a
                 aria-current={p.page === page ? "page" : undefined}
-                className="flex h-8 items-center gap-2 rounded-[var(--control-radius)] px-2.5 font-medium text-muted-foreground text-sm outline-none transition-colors duration-100 hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-[current=page]:bg-accent aria-[current=page]:text-foreground"
+                className="flex h-9 items-center gap-2 rounded-lg border border-transparent px-3 font-medium text-muted-foreground text-sm outline-none transition-[background-color,border-color,color] duration-(--dur-hover) ease-(--ease-out) hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=page]:border-border aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:shadow-[var(--shadow-1)]"
                 href={hrefFor({ view: "settings", page: p.page }, ROUTES)}
               >
                 {p.title}
                 {stateOf[p.page] && stateOf[p.page] !== "ok" && (
                   <span
                     className={cn(
-                      "ms-auto size-1.5 rounded-full",
-                      stateOf[p.page] === "warn" ? "bg-warning" : "bg-destructive",
+                      "ms-auto size-2 rounded-full",
+                      stateOf[p.page] === "warn" ? "border-2 border-warning" : "bg-error",
                     )}
                   >
                     <span className="sr-only">
@@ -136,12 +140,12 @@ export function Settings({ loop, status, route }: ShellContext) {
         </ul>
       </nav>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl px-4 py-4">
-          <nav aria-label="Settings pages" className="mb-3 flex gap-1 md:hidden">
+        <div className="mx-auto max-w-3xl px-6 pt-6 pb-8 max-md:px-4 max-md:pt-4">
+          <nav aria-label="Settings pages" className="mb-4 flex gap-1 md:hidden">
             {PAGES.map((p) => (
               <a
                 aria-current={p.page === page ? "page" : undefined}
-                className="rounded-md px-2.5 py-1 font-medium text-muted-foreground text-sm aria-[current=page]:bg-accent aria-[current=page]:text-foreground"
+                className="inline-flex min-h-9 items-center rounded-lg border border-transparent px-3 font-medium text-muted-foreground text-sm outline-none transition-[background-color,border-color,color] duration-(--dur-hover) ease-(--ease-out) focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:border-border aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:shadow-[var(--shadow-1)]"
                 href={hrefFor({ view: "settings", page: p.page }, ROUTES)}
                 key={p.page}
               >
@@ -153,8 +157,8 @@ export function Settings({ loop, status, route }: ShellContext) {
             checks={status.status.status === "ready" ? status.status.data : undefined}
             loop={loop}
           />
-          <header className="mb-3">
-            <h2 className="font-semibold text-base">{current?.title}</h2>
+          <header className="mb-4 grid gap-1">
+            <h2 className="studio-h2">{current?.title}</h2>
             <p className="text-muted-foreground text-sm">{current?.about}</p>
           </header>
           {page === "harnesses" && <Harnesses onChecksChanged={status.retry} />}

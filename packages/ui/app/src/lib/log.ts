@@ -1,5 +1,5 @@
 // The live log: lines arrive by stream and by refetch, so they are merged by sequence.
-import type { LogLine } from "@harnessd/shared";
+import type { AgentRole, LogLine } from "@harnessd/shared";
 
 /** Lines kept in the pane. */
 export const LOG_CAP = 1000;
@@ -49,4 +49,27 @@ export function tailView(
   lines: readonly LogLine[],
 ): { follow: boolean; lines: readonly LogLine[] } {
   return tail.frozen ? { follow: false, lines: tail.frozen } : { follow: true, lines };
+}
+
+/** The teammate a log line's source draws (MET-332): its name seeds the character. */
+export interface LogCharacter {
+  name: string;
+  role: AgentRole;
+}
+
+/**
+ * The character before a log line's source. 'loop' is the coordinator's work, so it shows
+ * the coordinator; an agent name shows that teammate with its role from the loaded roster;
+ * a source the roster does not name shows none, and the line keeps an empty slot.
+ */
+export function logCharacter(
+  source: string,
+  agents: ReadonlyArray<{ name: string; role: AgentRole }>,
+): LogCharacter | undefined {
+  if (source === "loop") {
+    const coordinator = agents.find((a) => a.role === "coordinator");
+    return { name: coordinator?.name ?? "coordinator", role: "coordinator" };
+  }
+  const agent = agents.find((a) => a.name === source);
+  return agent === undefined ? undefined : { name: agent.name, role: agent.role };
 }
