@@ -1,156 +1,195 @@
-// The board (MET-18 behaviour, rebuilt on the primitives): Needs you first and loudest, then
-// each state in flow order. Live changes apply in place; the card under the pointer or focus
-// keeps its column and its place until both leave it (MET-61).
+// The board (MET-18 behaviour, MET-311 writes): Needs you first and loudest, then each
+// state in flow order in the loop's queue order (D-050). A card drags to another column or
+// to a new place in Ready — the move applies at once through the pending overlay and rolls
+// back with a toast on an error — and the card menu moves it by keyboard. A card click
+// opens the shell's detail pane. Live changes apply in place; the card under the pointer
+// or focus keeps its column and its place until both leave it (MET-61), but the card the
+// owner is dragging always takes its move at once.
 import type { BoardIssue } from "@harnessd/shared";
-import { CircleAlertIcon, ExternalLinkIcon } from "lucide-react";
-import { useMemo } from "react";
+import { CircleAlertIcon, PlusIcon } from "lucide-react";
+import {
+  type DragEvent,
+  Fragment,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { BoardCard } from "../components/board/BoardCard.tsx";
+import { CardMenu } from "../components/board/CardMenu.tsx";
+import { IssueDetailPane } from "../components/board/IssueDetailPane.tsx";
+import { NewIssueDialog } from "../components/board/NewIssueDialog.tsx";
+import {
+  MOVE_ISSUE_EVENT,
+  type MoveIssueSignal,
+  NEW_ISSUE_EVENT,
+} from "../components/board/signals.ts";
 import { Badge } from "../components/ui/badge.tsx";
+import { Button } from "../components/ui/button.tsx";
 import { ScrollArea } from "../components/ui/scroll-area.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
-import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip.tsx";
+import { toast } from "../components/ui/toast.tsx";
 import { type RowProps, usePin } from "../hooks/usePin.ts";
 import {
+  applyPendingMoves,
   type Column,
   type ColumnId,
+  confirmPendingMoves,
+  dropMove,
   groupBoard,
-  needsYou,
-  tokenCount,
-  tokenTooltip,
+  type PendingMove,
 } from "../lib/board.ts";
 import { cn } from "../lib/cn.ts";
 import { sinceText } from "../lib/format.ts";
+import { IdempotencyKeys, type MoveInput, moveIssue, writeFailure } from "../lib/issue-writes.ts";
 import type { PinOptions } from "../lib/pin.ts";
 import type { ShellContext } from "../lib/route.ts";
+import { useDetailPane } from "../shell/DetailPane.tsx";
 import { ErrorState, ViewToolbar } from "./common.tsx";
 
 const EMPTY: Record<ColumnId, string> = {
   "needs-you": "Nothing needs you.",
-  backlog: "No issues in Backlog.",
-  ready: "No Ready issues. Move one to Ready in Linear to start work.",
+  backlog: "No issues in Backlog. Use New issue to add one.",
+  ready: "No Ready issues. Move one to Ready to start work.",
   "in-progress": "Nothing in progress.",
   "in-review": "No PRs waiting for QA or the merge gate.",
   done: "Nothing done in the last 7 days.",
 };
 
-const PRIORITY: Record<number, string> = { 1: "Urgent", 2: "High" };
-
 /** A column with its cards as the rows that pin. */
 type Lane = Omit<Column, "issues"> & { rows: BoardIssue[] };
 
 const issueKey = (issue: BoardIssue) => issue.key;
-// Cards change height, so the cards above a pinned card keep their contents (lib/pin.ts).
-const PIN: PinOptions = { holdSizes: true };
+const cardSelector = (key: string) => `[data-opener="${key}"]`;
 
-function IssueRow({
-  issue,
-  paused,
-  rowProps,
-}: {
-  issue: BoardIssue;
-  paused: boolean;
-  rowProps: RowProps;
-}) {
-  const loud = needsYou(issue);
-  return (
-    <li {...rowProps(issue.key)}>
-      <a
-        className={cn(
-          "group flex flex-col gap-1 rounded-lg border bg-card px-2.5 py-2 text-sm shadow-xs/5 outline-none transition-colors duration-100 not-dark:bg-clip-padding hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring dark:hover:bg-accent",
-          loud && "border-destructive/40",
-        )}
-        href={issue.url}
-        rel="noreferrer"
-        target="_blank"
-      >
-        <span className="flex flex-wrap items-center gap-1.5 text-muted-foreground text-xs">
-          <span className="shrink-0 whitespace-nowrap font-mono">{issue.key}</span>
-          {PRIORITY[issue.priority] && (
-            <Badge
-              size="sm"
-              variant={issue.priority === 1 ? "outline" : "secondary"}
-              className={issue.priority === 1 ? "font-semibold" : undefined}
-            >
-              {PRIORITY[issue.priority]}
-            </Badge>
-          )}
-          {issue.size && (
-            <Badge size="sm" variant="secondary">
-              {issue.size}
-            </Badge>
-          )}
-          {issue.tokens && (
-            <Tooltip>
-              <TooltipTrigger
-                render={<span className="shrink-0 tabular-nums" />}
-                aria-label={`Tokens: ${tokenTooltip(issue.tokens)}`}
-              >
-                {tokenCount(issue.tokens)}
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{tokenTooltip(issue.tokens)}</TooltipContent>
-            </Tooltip>
-          )}
-          <ExternalLinkIcon
-            aria-hidden="true"
-            className="ms-auto size-3 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
-          />
-        </span>
-        <span className="line-clamp-2 text-foreground leading-snug">{issue.title}</span>
-        {issue.agent && (
-          <span className="flex min-w-0 items-center gap-1.5 text-xs">
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                paused ? "bg-muted-foreground" : "bg-success",
-              )}
-            />
-            <span className={cn("truncate", paused && "text-muted-foreground")}>
-              <span className="sr-only">{paused ? "Stopped by pause: " : "Run by "}</span>
-              {issue.agent}
-            </span>
-          </span>
-        )}
-        {loud && (
-          <span className="flex items-start gap-1 font-medium text-destructive-foreground text-xs">
-            <CircleAlertIcon aria-hidden="true" className="mt-px size-3 shrink-0" />
-            {issue.blocked ? `Blocked: ${issue.blocked}` : "Needs input: answer in Linear"}
-          </span>
-        )}
-        {!loud && issue.blockedBy.length > 0 && (
-          <span className="text-muted-foreground text-xs">
-            Waits on {issue.blockedBy.join(", ")}
-          </span>
-        )}
-        {!loud && issue.parentKey && issue.blockedBy.length === 0 && (
-          <span className="text-muted-foreground text-xs">Part of {issue.parentKey}</span>
-        )}
-        <span className="sr-only">, opens in Linear</span>
-      </a>
-    </li>
-  );
+/** Where a drag hovers: the column and the card the drop would land before (null = end). */
+interface DropHint {
+  columnId: ColumnId;
+  beforeKey: string | null;
+}
+
+/** The index a drop takes in the column's rendered rows, from the pointer's height. */
+function insertIndex(list: HTMLElement, clientY: number): number {
+  let index = 0;
+  for (const row of list.querySelectorAll<HTMLElement>("[data-issue-key]")) {
+    const rect = row.getBoundingClientRect();
+    if (rect.height > 0 && clientY > rect.top + rect.height / 2) index += 1;
+  }
+  return index;
+}
+
+/** The card a drop would land before: the one at that index, or null at the end. */
+function beforeKeyOf(rows: readonly BoardIssue[], index: number): string | null {
+  return rows[index]?.key ?? null;
+}
+
+/**
+ * Card travel (D-072): when a moved card lands in its new place, it plays the distance it
+ * travelled, at most 350 ms, ease-out. `prefers-reduced-motion` keeps it still. The board
+ * clears the travel set once the move has played, so a later live change does not re-run it.
+ */
+function useCardTravel(
+  root: RefObject<HTMLElement | null>,
+  travel: ReadonlySet<string>,
+  clearTravel: () => void,
+): void {
+  const rects = useRef(new Map<string, DOMRect>());
+  useLayoutEffect(() => {
+    const node = root.current;
+    if (node === null) return;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const next = new Map<string, DOMRect>();
+    for (const el of node.querySelectorAll<HTMLElement>("[data-issue-key]")) {
+      const key = el.dataset.issueKey ?? "";
+      const rect = el.getBoundingClientRect();
+      const prev = rects.current.get(key);
+      next.set(key, rect);
+      if (prev !== undefined && travel.has(key) && !reduced) {
+        const dx = prev.left - rect.left;
+        const dy = prev.top - rect.top;
+        if (dx !== 0 || dy !== 0) {
+          el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], {
+            duration: 350,
+            easing: "cubic-bezier(0, 0, 0.2, 1)",
+          });
+        }
+      }
+    }
+    rects.current = next;
+  });
+  useEffect(() => {
+    if (travel.size === 0) return;
+    const timer = setTimeout(clearTravel, 500);
+    return () => clearTimeout(timer);
+  }, [travel, clearTravel]);
+}
+
+function DropMarker() {
+  return <li aria-hidden="true" className="mx-1 h-0.5 shrink-0 rounded-full bg-primary" />;
 }
 
 function BoardColumn({
   column,
   paused,
   rowProps,
+  draggingKey,
+  hint,
+  onDragOverColumn,
+  onDropColumn,
+  onCardDragStart,
+  onCardDragEnd,
+  openDetail,
+  performMove,
 }: {
   column: Lane;
   paused: boolean;
   rowProps: RowProps;
+  draggingKey: string | null;
+  hint: DropHint | undefined;
+  onDragOverColumn: (
+    event: DragEvent<HTMLElement>,
+    columnId: ColumnId,
+    list: HTMLElement | null,
+  ) => void;
+  onDropColumn: (
+    event: DragEvent<HTMLElement>,
+    columnId: ColumnId,
+    list: HTMLElement | null,
+  ) => void;
+  onCardDragStart: (event: DragEvent<HTMLElement>, issue: BoardIssue) => void;
+  onCardDragEnd: () => void;
+  openDetail: (issue: BoardIssue) => void;
+  performMove: (key: string, input: MoveInput) => void;
 }) {
   const id = `col-${column.id}`;
   const loud = column.id === "needs-you";
   const hasIssues = column.rows.length > 0;
   const alarm = loud && hasIssues;
+  // Needs you is a view of Needs input and Blocked, not a state: it takes no drop, but its
+  // cards drag out into any state column (MET-311).
+  const accepts = draggingKey !== null && column.id !== "needs-you";
+  const hovered = accepts && hint?.columnId === column.id;
+  const list = useRef<HTMLUListElement | null>(null);
+  const readyOthers = column.id === "ready" ? column.rows.filter((i) => i.key !== draggingKey) : [];
   return (
     <section
       aria-labelledby={id}
       className={cn(
-        "flex max-h-full min-w-44 flex-1 basis-0 flex-col self-start rounded-xl border bg-muted/50 dark:bg-card",
+        "flex max-h-full min-w-44 flex-1 basis-0 flex-col self-start rounded-xl border bg-muted/50 transition-[border-color,background-color] duration-100 dark:bg-card",
         alarm && "border-destructive/40 bg-error-surface dark:bg-error-surface",
+        hovered && "border-ring bg-accent/40 dark:bg-input/24",
       )}
       data-col={column.id}
+      onDragLeave={(event) => {
+        // Only leaving the column for good clears its hint; moving between cards stays.
+        if (!accepts || event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        onDragOverColumn(event, column.id, null);
+      }}
+      onDragOver={(event) => onDragOverColumn(event, column.id, list.current)}
+      onDrop={(event) => onDropColumn(event, column.id, list.current)}
     >
       <h2
         className={cn(
@@ -166,13 +205,35 @@ function BoardColumn({
         </Badge>
       </h2>
       {hasIssues ? (
-        <ul className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto px-2 pb-2">
+        <ul className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto px-2 pb-2" ref={list}>
           {column.rows.map((issue) => (
-            <IssueRow issue={issue} key={issue.id} paused={paused} rowProps={rowProps} />
+            <Fragment key={issue.key}>
+              {hint?.columnId === column.id && hint.beforeKey === issue.key && <DropMarker />}
+              <BoardCard
+                dragging={draggingKey === issue.key}
+                issue={issue}
+                menu={
+                  <CardMenu
+                    issue={issue}
+                    onMove={(input) => performMove(issue.key, input)}
+                    readyOthers={readyOthers}
+                  />
+                }
+                onDragEnd={onCardDragEnd}
+                onDragStart={(event) => onCardDragStart(event, issue)}
+                onOpen={() => openDetail(issue)}
+                paused={paused}
+                rowProps={rowProps(issue.key)}
+              />
+            </Fragment>
           ))}
+          {hint?.columnId === column.id && hint.beforeKey === null && <DropMarker />}
         </ul>
       ) : (
-        <p className="px-3 pb-3 text-muted-foreground text-xs">{EMPTY[column.id]}</p>
+        <p className="px-3 pb-3 text-muted-foreground text-xs">
+          {hint?.columnId === column.id && <DropMarker />}
+          {EMPTY[column.id]}
+        </p>
       )}
     </section>
   );
@@ -208,13 +269,184 @@ function BoardSkeleton() {
 export function Board({ api, now, pause }: ShellContext) {
   const board = api.board;
   const snapshot = board.status === "ready" ? board.data : undefined;
-  const lanes = useMemo(
+
+  // The optimistic moves (D-073): the overlay wins over every snapshot until the route
+  // answers; on 2xx it stays until a snapshot carries the write, on an error it drops and
+  // the card goes back.
+  const [pending, setPending] = useState<ReadonlyMap<string, PendingMove>>(() => new Map());
+  const [travel, setTravel] = useState<ReadonlySet<string>>(() => new Set());
+  const keys = useRef(new IdempotencyKeys()).current;
+  const clearTravel = useCallback(() => setTravel(new Set()), []);
+
+  // The drag in flight: the card, and where it hovers. The drag moves the card even under
+  // the pointer, so the pin never holds it (MET-311).
+  const draggingRef = useRef<string | null>(null);
+  const [draggingKey, setDraggingKey] = useState<string | null>(null);
+  const droppedAt = useRef(0);
+  const [hint, setHint] = useState<DropHint | undefined>(undefined);
+  const [newIssueOpen, setNewIssueOpen] = useState(false);
+  const detail = useDetailPane();
+  const boardRef = useRef<HTMLElement | null>(null);
+
+  const baseColumns = useMemo(
     () =>
       snapshot &&
-      groupBoard(snapshot.issues).map(({ issues, ...c }): Lane => ({ ...c, rows: issues })),
-    [snapshot],
+      (pending.size === 0
+        ? groupBoard(snapshot.issues)
+        : applyPendingMoves(groupBoard(snapshot.issues), pending.values())),
+    [snapshot, pending],
+  );
+  const lanes = useMemo(
+    () => baseColumns?.map(({ issues, ...c }: Column): Lane => ({ ...c, rows: issues })),
+    [baseColumns],
+  );
+
+  // The owner's own action is not a live update (MET-61, MET-311): the dragged card and
+  // any card with a pending move never pin, so the move applies at once even under the
+  // pointer or focus.
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+  const PIN = useMemo<PinOptions>(
+    () => ({
+      holdSizes: true,
+      free: (key: string) => key === draggingRef.current || pendingRef.current.has(key),
+    }),
+    [],
   );
   const { shown: columns, rowProps } = usePin(lanes, issueKey, PIN);
+
+  useCardTravel(boardRef, travel, clearTravel);
+
+  // A snapshot that carries a move's write (a newer updatedAt) retires its overlay. A card
+  // the snapshot lacks keeps its overlay, so a partial snapshot never drops a pending card.
+  useEffect(() => {
+    if (snapshot === undefined) return;
+    setPending((prev) => confirmPendingMoves(prev, snapshot.issues));
+  }, [snapshot]);
+
+  const onCardDragStart = useCallback((event: DragEvent<HTMLElement>, issue: BoardIssue) => {
+    draggingRef.current = issue.key;
+    setDraggingKey(issue.key);
+    event.dataTransfer.setData("text/plain", issue.key);
+    event.dataTransfer.effectAllowed = "move";
+  }, []);
+
+  const onCardDragEnd = useCallback(() => {
+    draggingRef.current = null;
+    setDraggingKey(null);
+    setHint(undefined);
+    droppedAt.current = Date.now();
+  }, []);
+
+  const onDragOverColumn = useCallback(
+    (event: DragEvent<HTMLElement>, columnId: ColumnId, list: HTMLElement | null): void => {
+      if (draggingRef.current === null || columnId === "needs-you") return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      const rows =
+        lanes
+          ?.find((column) => column.id === columnId)
+          ?.rows.filter((issue) => issue.key !== draggingRef.current) ?? [];
+      const index = list === null ? rows.length : insertIndex(list, event.clientY);
+      const beforeKey = beforeKeyOf(rows, index);
+      setHint((prev) =>
+        prev?.columnId === columnId && prev.beforeKey === beforeKey
+          ? prev
+          : { columnId, beforeKey },
+      );
+    },
+    [lanes],
+  );
+
+  const performMove = useCallback(
+    async (key: string, input: MoveInput): Promise<void> => {
+      // The card at move time: the snapshot's copy, or the pending copy it already has.
+      const card =
+        snapshot?.issues.find((issue) => issue.key === key) ?? pending.get(key)?.card ?? undefined;
+      if (card === undefined) return;
+      const entry: PendingMove = {
+        key,
+        state: input.state,
+        ...(input.after === undefined ? {} : { after: input.after }),
+        card,
+      };
+      setPending((prev) => new Map(prev).set(key, entry));
+      setTravel((prev) => new Set(prev).add(key));
+      try {
+        await moveIssue(key, input, keys);
+      } catch (error) {
+        const failure = writeFailure(error);
+        setPending((prev) => {
+          if (prev.get(key) !== entry) return prev; // A newer move replaced this one.
+          const next = new Map(prev);
+          next.delete(key);
+          return next;
+        });
+        setTravel((prev) => new Set(prev).add(key));
+        toast.add({
+          type: failure.code === "busy" ? "warning" : "error",
+          title: failure.code === "busy" ? `${key} is running` : `${key}: move rolled back`,
+          description:
+            failure.code === "busy"
+              ? "The issue is running. Try again after its run ends."
+              : `${failure.code}: ${failure.message}`,
+        });
+      }
+    },
+    [snapshot, pending, keys],
+  );
+
+  const onDropColumn = useCallback(
+    (event: DragEvent<HTMLElement>, columnId: ColumnId, list: HTMLElement | null): void => {
+      const key = draggingRef.current;
+      if (key === null || columnId === "needs-you") return;
+      event.preventDefault();
+      const rows =
+        baseColumns
+          ?.find((column) => column.id === columnId)
+          ?.issues.filter((issue) => issue.key !== key) ?? [];
+      const index = list === null ? rows.length : insertIndex(list, event.clientY);
+      const body = dropMove(baseColumns ?? [], key, columnId, index);
+      onCardDragEnd();
+      if (body !== undefined) void performMove(key, body);
+    },
+    [baseColumns, onCardDragEnd, performMove],
+  );
+
+  // The detail pane's Move to menu acts through the board, so the overlay moves with it.
+  useEffect(() => {
+    const onSignal = (event: Event) => {
+      const { key, state, after } = (event as CustomEvent<MoveIssueSignal>).detail;
+      void performMove(key, { state, ...(after === undefined ? {} : { after }) });
+    };
+    addEventListener(MOVE_ISSUE_EVENT, onSignal);
+    return () => removeEventListener(MOVE_ISSUE_EVENT, onSignal);
+  }, [performMove]);
+
+  // The palette's New issue command opens the same dialog the toolbar's button opens.
+  useEffect(() => {
+    const onNew = () => setNewIssueOpen(true);
+    addEventListener(NEW_ISSUE_EVENT, onNew);
+    return () => removeEventListener(NEW_ISSUE_EVENT, onNew);
+  }, []);
+
+  const openDetail = useCallback(
+    (issue: BoardIssue) => {
+      // A drag that just ended must not open the pane: the click lands on the same card.
+      if (Date.now() - droppedAt.current < 200) return;
+      detail.open({
+        id: issue.key,
+        title: issue.title,
+        // Resolved at close time by key: a live update can replace the card element.
+        trigger: () =>
+          boardRef.current?.querySelector<HTMLElement>(cardSelector(issue.key)) ??
+          document.querySelector<HTMLElement>(cardSelector(issue.key)),
+        render: (shell) => <IssueDetailPane issueKey={issue.key} shell={shell} />,
+      });
+    },
+    [detail],
+  );
+
   // No good read of Linear yet: an empty board would claim nothing needs you.
   const neverRead = snapshot?.fetchedAt === null && snapshot.error !== undefined;
   const paused = pause.shown.paused;
@@ -224,8 +456,18 @@ export function Board({ api, now, pause }: ShellContext) {
       aria-busy={board.status === "loading"}
       aria-label="Board"
       className="flex min-h-0 flex-1 flex-col"
+      ref={boardRef}
     >
       <ViewToolbar>
+        <Button
+          onClick={() => setNewIssueOpen(true)}
+          size="sm"
+          className="mr-auto"
+          variant="outline"
+        >
+          <PlusIcon aria-hidden="true" />
+          New issue
+        </Button>
         {snapshot && (
           <span>
             {snapshot.fetchedAt
@@ -250,11 +492,25 @@ export function Board({ api, now, pause }: ShellContext) {
         <ScrollArea className="min-h-0 flex-1">
           <div className="flex h-full items-start gap-3 px-4 pb-4">
             {columns?.map((column) => (
-              <BoardColumn column={column} key={column.id} paused={paused} rowProps={rowProps} />
+              <BoardColumn
+                column={column}
+                draggingKey={draggingKey}
+                hint={hint}
+                key={column.id}
+                onCardDragEnd={onCardDragEnd}
+                onCardDragStart={onCardDragStart}
+                onDragOverColumn={onDragOverColumn}
+                onDropColumn={onDropColumn}
+                openDetail={openDetail}
+                paused={paused}
+                performMove={performMove}
+                rowProps={rowProps}
+              />
             ))}
           </div>
         </ScrollArea>
       )}
+      <NewIssueDialog onOpenChange={setNewIssueOpen} open={newIssueOpen} />
     </section>
   );
 }

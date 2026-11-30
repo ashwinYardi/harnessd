@@ -27,6 +27,14 @@
 </p>
 
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/board-detail-dark.png">
+    <img src="assets/readme/board-detail-light.png" alt="The board with a card's detail pane open: the description as markdown, the Done-when checklist, the parts with their states, the shipped PR, the issue's log lines, and the Move and Comment actions." width="880">
+  </picture>
+  <br><sub>A card opens its detail pane. Drag moves cards; the Move to menu does it by keyboard.</sub>
+</p>
+
+<p align="center">
   <sub>The rest of the control plane — each view in light and dark, from <code>pnpm screenshots</code>:</sub>
 </p>
 
@@ -80,7 +88,7 @@
 - **Clean isolation.** Every task runs in its own git worktree and branch.
 - **Real QA, then a gate.** QA checks each PR against the issue's "Done when" list. Only approved, green PRs merge. See [Safety](#safety).
 - **One config.** `~/.harnessd` and `<repo>/.harnessd` generate each harness's native files with `harnessd sync`.
-- **A live control plane.** A local web UI: the board, the team, the logs and settings in one shell with the repo name, the loop state and the pause control in the sidebar, plus an optional detail pane. The Team view is one card per teammate — a generated avatar with its live state, and its harness and model on menus. Setup takes a few clicks: harnesses, connections and the team.
+- **A live control plane.** A local web UI: the board, the team, the logs and settings in one shell with the repo name, the loop state and the pause control in the sidebar, plus an optional detail pane. The board is where you steer: drag a card to another column or to a new place in Ready, or move it from the card's menu — the move applies at once and rolls back with a toast on an error. A card opens a detail pane with the description, the Done-when list, the parts, the PR, the issue's log lines, a comment box and the Move to menu. **New issue** files a ticket straight into Backlog. The Team view is one card per teammate — a generated avatar with its live state, and its harness and model on menus. Setup takes a few clicks: harnesses, connections and the team.
 - **Your subscriptions.** harnessd drives each harness through its CLI. You keep your own plan and sign-in. No vendor SDK and no model API key.
 - **Memory and skills.** Markdown vaults reach Claude Code and Codex over a built-in MCP server. `init` installs a skill pack for TDD, code review, design and more.
 - **Slack, quietly.** One line per merge or block, and one summary a day.

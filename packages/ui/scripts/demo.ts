@@ -5,6 +5,8 @@
 // --setup makes the harness checks fail, as on a fresh machine.
 // --self-update <pending|done|failed|blocked> adds the last self-update to GET /api/loop (MET-67).
 // --limited holds Claude Code until an hour from now and Codex on a backoff (MET-70).
+// --busy makes one Ready issue report as running, so a move of it answers 409 busy and the
+// board shows the rollback toast (MET-311). The three In Progress issues always answer busy.
 // --static serves no live event stream. The page's client retries with backoff, with waits
 // that grow from 1 s to a jittered 30 s at most, and a page scanner such as
 // `impeccable detect <url>` sees a page that loads its data once and shows the stream as
@@ -18,11 +20,15 @@ import {
   agentsView,
   type Check,
   createBoardSource,
+  createBoardWriter,
   createEventBus,
   createLogBuffer,
   createSecretStore,
   createUiApi,
   HttpError,
+  issueRoutes,
+  type LinearClient,
+  LinearError,
   type LoopSnapshot,
   mergeLayers,
   type PauseControl,
@@ -50,55 +56,247 @@ const staticMode = flag("static");
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 const ahead = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const busy = flag("busy");
 
-const issue = (
+/**
+ * The fake Linear the demo's write path writes to (MET-311): an in-memory store the real
+ * issueRoutes(createBoardWriter(...)) goes through, so the demo follows the D-073
+ * contract. A write mutates the store, and the board's next read shows it.
+ */
+interface DemoRecord {
+  id: string;
+  key: string;
+  title: string;
+  description: string;
+  priority: number;
+  state: string;
+  labels: string[];
+  size: "S" | "M" | "L" | undefined;
+  /** Linear's manual position; a lower value sits higher in the column (D-073). */
+  sortOrder: number | undefined;
+  /** The parent's issue id, when this is a sub-issue. */
+  parent: string | undefined;
+  blockedBy: string[];
+  doneWhen: { text: string; checked: boolean }[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+const record = (
   n: number,
   state: string,
   title: string,
-  extra: Partial<BoardIssue> = {},
-): BoardIssue => ({
+  extra: Partial<DemoRecord> = {},
+): DemoRecord => ({
   id: `demo-${n}`,
   key: `MET-${n}`,
   title,
-  state,
+  description: "",
   priority: 3,
+  state,
   labels: [],
   size: "S",
-  url: `https://linear.app/demo/issue/MET-${n}`,
+  sortOrder: undefined,
+  parent: undefined,
   blockedBy: [],
+  doneWhen: [],
+  createdAt: ago(n * 600),
   updatedAt: ago(n),
   ...extra,
 });
 
-const ISSUES: BoardIssue[] = [
-  issue(16, "Needs input", "Slack pings go to #harnessd with one line per merge or block", {
-    priority: 2,
-    size: "M",
-  }),
-  issue(50, "In Progress", "Board shows issues, agents and logs", { size: "M", priority: 2 }),
-  issue(52, "In Review", "Merge gate reads code owners from the repo", {
-    parentKey: "MET-50",
-  }),
-  issue(27, "Backlog", "Codex adapter runs tasks headless", { size: "M" }),
-  issue(29, "Backlog", "Linux install script sets up a systemd unit"),
-  issue(30, "Backlog", "Team canvas shows personas and avatars"),
-  issue(44, "Ready", "Budget warning at 80 percent posts a comment", { priority: 2 }),
-  issue(45, "Ready", "QA: Budget warning at 80 percent", { blockedBy: ["MET-44"] }),
-  issue(46, "Ready", "Vault search ranks recent decisions first"),
-  issue(41, "In Progress", "Board API reads open issues from Linear", {
-    priority: 1,
-    parentKey: "MET-40",
-  }),
-  issue(42, "In Progress", "Agent list shows task, elapsed time and budget", {
-    parentKey: "MET-40",
-    size: "M",
-  }),
-  issue(48, "In Progress", "QA: Worktree cleanup after a crash", { parentKey: "MET-47" }),
-  issue(39, "In Review", "Pause keeps worktrees for inspection", { parentKey: "MET-38" }),
-  issue(35, "Done", "harnessd pause stops all agents within 10 seconds"),
-  issue(34, "Done", "Auto-merge when CI is green and QA approved"),
-  issue(33, "Done", "One-line install sets up harnessd on a fresh Mac"),
-];
+const DESCRIPTION_50 = [
+  "The board shows **issues, agents and logs** in one shell.",
+  "",
+  "- cards travel between columns",
+  "- the detail pane reads `GET /api/issues/:key`",
+  "",
+  "Read the [loop rules](https://linear.app/demo) first.",
+].join("\n");
+
+const STORE: DemoRecord[] = empty
+  ? []
+  : [
+      record(16, "Needs input", "Slack pings go to #harnessd with one line per merge or block", {
+        priority: 2,
+        size: "M",
+        description:
+          "Escalated by the merge gate.\n\nAnswer it in Linear, then move it back to Ready.",
+        doneWhen: [{ text: "The escalation is answered", checked: false }],
+      }),
+      record(50, "In Progress", "Board shows issues, agents and logs", {
+        size: "M",
+        priority: 2,
+        sortOrder: 10,
+        description: DESCRIPTION_50,
+        doneWhen: [
+          { text: "Cards move between columns", checked: true },
+          { text: "The detail pane reads one issue", checked: false },
+        ],
+      }),
+      record(52, "In Review", "Merge gate reads code owners from the repo", {
+        parent: "demo-50",
+        sortOrder: 11,
+        description: "Reads `CODEOWNERS` and answers 409 on protected paths.",
+        doneWhen: [{ text: "A protected-path PR waits for a human", checked: true }],
+      }),
+      record(27, "Backlog", "Codex adapter runs tasks headless", { size: "M" }),
+      record(29, "Backlog", "Linux install script sets up a systemd unit"),
+      record(30, "Backlog", "Team canvas shows personas and avatars"),
+      record(44, "Ready", "Budget warning at 80 percent posts a comment", {
+        priority: 2,
+        sortOrder: 10,
+        description: "One comment per ticket, at the first read past 80 percent.",
+        doneWhen: [
+          { text: "The comment lands once", checked: false },
+          { text: "A repeat costs nothing", checked: false },
+        ],
+      }),
+      record(45, "Ready", "QA: Budget warning at 80 percent", {
+        parent: "demo-44",
+        sortOrder: 11,
+        blockedBy: ["MET-44"],
+      }),
+      record(46, "Ready", "Vault search ranks recent decisions first", { sortOrder: 12 }),
+      record(41, "In Progress", "Board API reads open issues from Linear", {
+        priority: 1,
+        parent: "demo-40",
+        sortOrder: 12,
+      }),
+      record(42, "In Progress", "Agent list shows task, elapsed time and budget", {
+        parent: "demo-40",
+        size: "M",
+        sortOrder: 13,
+      }),
+      record(48, "In Progress", "QA: Worktree cleanup after a crash", { parent: "demo-47" }),
+      record(39, "In Review", "Pause keeps worktrees for inspection", { parent: "demo-38" }),
+      record(35, "Done", "harnessd pause stops all agents within 10 seconds"),
+      record(34, "Done", "Auto-merge when CI is green and QA approved"),
+      record(33, "Done", "One-line install sets up harnessd on a fresh Mac"),
+    ];
+
+/** A store record as the board shows it. */
+const toBoard = (r: DemoRecord): BoardIssue => ({
+  id: r.id,
+  key: r.key,
+  title: r.title,
+  state: r.state,
+  priority: r.priority as BoardIssue["priority"],
+  labels: r.labels,
+  ...(r.size === undefined ? {} : { size: r.size }),
+  ...(r.sortOrder === undefined ? {} : { sortOrder: r.sortOrder }),
+  ...(r.parent === undefined
+    ? {}
+    : {
+        parentKey: STORE.find((p) => p.id === r.parent)?.key ?? r.parent.replace("demo-", "MET-"),
+      }),
+  url: `https://linear.app/demo/issue/${r.key}`,
+  blockedBy: r.blockedBy,
+  updatedAt: r.updatedAt,
+});
+
+/** A store record as a Linear read returns it, with the parsed body fields. */
+const toIssue = (r: DemoRecord) => ({
+  id: r.id,
+  key: r.key,
+  title: r.title,
+  description: r.description,
+  priority: r.priority as BoardIssue["priority"],
+  ...(r.sortOrder === undefined ? {} : { sortOrder: r.sortOrder }),
+  state: r.state,
+  labels: r.labels,
+  size: r.size,
+  doneWhen: r.doneWhen,
+  url: `https://linear.app/demo/issue/${r.key}`,
+  blockedBy: r.blockedBy,
+});
+
+const TEAM = { id: "team-demo", key: "MET" };
+const PROJECT = { id: "proj-demo", name: "harnessd" };
+const STATES = ["Backlog", "Ready", "In Progress", "In Review", "Done", "Needs input"];
+const MILESTONES = ["v0.1", "v1"];
+const SHIPPED: Record<string, string> = {
+  "demo-52": "https://github.com/demo/harnessd/pull/52",
+  "demo-39": "https://github.com/demo/harnessd/pull/39",
+};
+const findRecord = (keyOrId: string) => STORE.find((r) => r.key === keyOrId || r.id === keyOrId);
+
+const fakeLinear = {
+  async readIssue(keyOrId: string) {
+    const r = findRecord(keyOrId);
+    if (r === undefined) {
+      throw new LinearError("not_found", `Linear issue ${keyOrId} not found.`);
+    }
+    return { issue: toIssue(r), board: toBoard(r), team: TEAM, project: PROJECT };
+  },
+  async findState(_teamId: string, name: string) {
+    return STATES.find((s) => s.toLowerCase() === name.toLowerCase());
+  },
+  async findMilestone(_projectId: string, name: string) {
+    const milestone = MILESTONES.find((m) => m.toLowerCase() === name.toLowerCase());
+    return milestone === undefined ? undefined : { id: `ms-${milestone}`, name: milestone };
+  },
+  async findProject(idOrName: string) {
+    return idOrName.toLowerCase() === PROJECT.name.toLowerCase() ? PROJECT : undefined;
+  },
+  async createIssue(input: {
+    title: string;
+    description?: string;
+    priority?: number;
+    state: string;
+  }) {
+    const n = STORE.reduce((max, r) => Math.max(max, Number(r.key.slice(4)) || 0), 0) + 1;
+    const created = record(n, input.state, input.title, {
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      ...(input.description === undefined ? {} : { description: input.description }),
+      ...(input.priority === undefined ? {} : { priority: input.priority }),
+    });
+    STORE.push(created);
+    return toBoard(created);
+  },
+  async updateIssue(id: string, input: { stateId?: string; sortOrder?: number }) {
+    const r = STORE.find((item) => item.id === id);
+    if (r === undefined) throw new LinearError("not_found", `Linear issue ${id} not found.`);
+    if (input.stateId !== undefined) r.state = input.stateId;
+    if (input.sortOrder !== undefined) r.sortOrder = input.sortOrder;
+    r.updatedAt = new Date().toISOString();
+    return toBoard(r);
+  },
+  async comment() {},
+  async listBoardChildren(parentId: string) {
+    return STORE.filter((r) => r.parent === parentId)
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+      .map(toBoard);
+  },
+};
+
+/** The loop the writer reads: with --busy, the first Ready issue answers 409 busy too. */
+const writerLoop = (): LoopSnapshot => {
+  const snap = snapshot();
+  if (!busy) return snap;
+  const ready = STORE.find((r) => r.state === "Ready");
+  if (ready === undefined) return snap;
+  return {
+    ...snap,
+    runs: [
+      ...snap.runs,
+      {
+        issueId: ready.id,
+        issueKey: ready.key,
+        title: ready.title,
+        agent: "backend",
+        role: "backend",
+        harness: "opencode",
+        startedAt: ago(3),
+        budgetMs: 30 * 60_000,
+        tokens: 0,
+        lastAction: "Read packages/daemon/src/coordinator/loop.ts",
+        stopping: false,
+      },
+    ],
+  };
+};
 
 const SNAPSHOT: LoopSnapshot = {
   lastPollAt: ago(0.2),
@@ -249,10 +447,23 @@ const board = createBoardSource({
   async read() {
     if (slow) await sleep(60_000);
     if (broken) throw new Error("Linear answered 401: the API key is not valid.");
-    return empty ? [] : ISSUES;
+    return STORE.map(toBoard);
   },
   loop: snapshot,
 });
+// The board's write path (MET-311, D-073): the real routes over the fake Linear. In setup
+// they answer 409 setup_incomplete; with --busy one Ready issue answers 409 busy.
+const issueWrites = issueRoutes(
+  createBoardWriter({
+    linear: () => (started ? (fakeLinear as unknown as LinearClient) : undefined),
+    team: () => (started ? { teamId: TEAM.key, projectName: PROJECT.name } : undefined),
+    board,
+    loop: writerLoop,
+    shipped: () => SHIPPED,
+    bus,
+    log: (line) => logs.push(line),
+  }),
+);
 const ok = (id: string, detail: string): Check => ({ id, state: "ok", detail, fix: "" });
 // --setup starts with Claude Code missing and Codex signed out; Install fixes the first.
 let claudeInstalled = !setup;
@@ -546,6 +757,7 @@ const daemon = await startDaemon({
       },
     }),
     ...loopRoutes,
+    ...issueWrites,
     ...(await staticRoutes(UI_DIR)),
   ],
 });

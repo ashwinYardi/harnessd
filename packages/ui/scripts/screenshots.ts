@@ -232,6 +232,27 @@ async function main(): Promise<void> {
               }
               await page.close();
             }
+            // The board's detail pane (MET-311): one card clicked open, so the shot shows
+            // the markdown body, the Done-when list, the parts and the actions.
+            for (const extra of helpers.DETAIL_VIEWS) {
+              step = `capture ${helpers.screenshotName(extra, theme)}`;
+              const page = await context.newPage();
+              await page.emulateMedia({ colorScheme: theme });
+              await page.goto(`${demo.url}/#/board`, { waitUntil: "load" });
+              await page.getByText("Fresh", { exact: true }).waitFor();
+              const card = page.locator('main [data-opener="MET-50"]');
+              await card.waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              await card.click();
+              await page
+                .locator('aside [data-slot="issue-detail"] [data-slot="done-when"]')
+                .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              await page.evaluate("document.fonts.ready");
+              const png = await page.screenshot();
+              for (const path of helpers.screenshotPaths(extra, theme)) {
+                await writeFile(join(root, path), png);
+              }
+              await page.close();
+            }
           } finally {
             await context.close();
           }
@@ -245,7 +266,7 @@ async function main(): Promise<void> {
     }
 
     console.log(
-      `pnpm screenshots: wrote ${helpers.SCREENSHOT_VIEWS.length * helpers.SCREENSHOT_THEMES.length} PNGs to each folder`,
+      `pnpm screenshots: wrote ${(helpers.SCREENSHOT_VIEWS.length + helpers.DETAIL_VIEWS.length) * helpers.SCREENSHOT_THEMES.length} PNGs to each folder`,
     );
     for (const folder of helpers.SCREENSHOT_FOLDERS) console.log(`  ${folder}/`);
   } catch (error) {

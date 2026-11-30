@@ -5,6 +5,7 @@
 import type { AgentView, RunView } from "@harnessd/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHarnessd } from "./api.ts";
+import { signalNewIssue } from "./components/board/signals.ts";
 import { CommandPalette } from "./components/ui/command.tsx";
 import { SidebarInset } from "./components/ui/sidebar.tsx";
 import { useLoop } from "./hooks/useLoop.ts";
@@ -177,6 +178,13 @@ export function App() {
         keywords: ["blocked", "needs input"],
         run: () => goTo("board"),
       },
+      {
+        id: "new-issue",
+        title: "New issue",
+        group: "Board",
+        keywords: ["create", "add", "ticket"],
+        run: signalNewIssue,
+      },
       pause.view.shown.paused
         ? {
             id: "resume",
@@ -286,12 +294,13 @@ export function App() {
   }, [detail]);
   const finishClosing = useCallback(() => setClosingDetail(undefined), []);
   const detailPane = { id: detail?.id, open: setDetail };
+  // The team view and the board fill the pane; a view change closes it.
+  const panedView = route.view === "team" || route.view === "board";
   useEffect(() => {
-    if (route.view !== "team") {
-      setDetail(undefined);
-      setClosingDetail(undefined);
-    }
-  }, [route.view]);
+    if (panedView) return;
+    setDetail(undefined);
+    setClosingDetail(undefined);
+  }, [panedView]);
 
   return (
     <DetailPaneProvider value={detailPane}>
@@ -352,7 +361,7 @@ export function App() {
             {Active ? <Active {...shell} /> : null}
           </main>
         </SidebarInset>
-        {route.view === "team" && (
+        {panedView && (
           <DetailPane
             detail={detail ?? closingDetail}
             open={detail !== undefined}

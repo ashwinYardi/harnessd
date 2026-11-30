@@ -22,9 +22,13 @@ export function usePin<T, G extends Group<T>>(
   const [inside, setInside] = useState<Inside>(OUTSIDE);
   // With no rows on screen, no row can hold the pointer or focus (no leave or blur fires).
   if ((!next || next.length === 0) && (inside.pointer || inside.focus)) setInside(OUTSIDE);
+  const free = options.free;
   const pinned = useMemo(
-    () => [inside.pointer, inside.focus].filter((k) => k !== null),
-    [inside.pointer, inside.focus],
+    () =>
+      [inside.pointer, inside.focus].flatMap((k): string[] =>
+        k !== null && free?.(k) !== true ? [k] : [],
+      ),
+    [inside.pointer, inside.focus, free],
   );
 
   // Derived from the last render, so a pinned row keeps the slot it had on screen.
