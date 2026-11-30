@@ -15,11 +15,12 @@ const BROWSER_FIX =
 export const SCREENSHOT_VIEWS: readonly string[] = VIEWS.map((v) => v.id);
 
 /**
- * The extra capture (MET-311): the board with one card's detail pane open — the
- * description as markdown, the Done-when list, the parts and the actions. One PNG per
- * theme, named like a view (`board-detail-<theme>.png`).
+ * The extra captures: the board with one card's detail pane open (MET-311) — the
+ * description as markdown, the Done-when list, the parts and the actions — and the board
+ * with the coordinator chat open in the detail pane (MET-313). One PNG per theme, named
+ * like a view (`board-detail-<theme>.png`).
  */
-export const DETAIL_VIEWS: readonly string[] = ["board-detail"];
+export const DETAIL_VIEWS: readonly string[] = ["board-detail", "board-coordinator-panel"];
 
 export const SCREENSHOT_THEMES = ["light", "dark"] as const;
 export type ScreenshotTheme = (typeof SCREENSHOT_THEMES)[number];
@@ -49,7 +50,9 @@ export function viewReady(view: string): {
         ? 'main [data-slot="card"]:has(button:has-text("Recheck"))'
         : view === "team"
           ? 'main [data-agent-card] button[aria-label="Model of backend"]:enabled'
-          : undefined,
+          : view === "coordinator"
+            ? 'main [data-slot="coordinator-thread-list"]'
+            : undefined,
   };
 }
 
@@ -67,4 +70,16 @@ export function browserLookup(executable: string | undefined) {
   return executable
     ? { ok: true as const, executable }
     : { ok: false as const, exitCode: 1, message: `no browser found; ${BROWSER_FIX}` };
+}
+
+/**
+ * What each extra capture waits for in the aside, beyond `viewReady`'s main-pane waits
+ * (MET-313): the board detail waits for the issue's Done-when list; the coordinator panel
+ * waits for the seeded thread's cards.
+ */
+export function detailReady(view: string): string {
+  if (view === "board-coordinator-panel") {
+    return 'aside [data-slot="coordinator-thread-list"] [data-slot="coordinator-tool-card"]';
+  }
+  return 'aside [data-slot="issue-detail"] [data-slot="done-when"]';
 }

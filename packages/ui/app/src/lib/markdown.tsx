@@ -148,7 +148,10 @@ export function renderMarkdown(source: string): ReactNode {
       const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
       blocks.push(
         <Tag
-          className={cn(level <= 2 ? "font-semibold" : "font-medium", "text-sm leading-snug")}
+          className={cn(
+            level <= 2 ? "font-semibold" : "font-medium",
+            "text-sm leading-snug text-pretty",
+          )}
           key={key++}
         >
           {inline(heading[2] ?? "", `h${key}`)}
@@ -225,7 +228,7 @@ export function renderMarkdown(source: string): ReactNode {
       i += 1;
     }
     blocks.push(
-      <p className="leading-relaxed" key={key++}>
+      <p className="text-pretty leading-relaxed" key={key++}>
         {inline(paragraph.join(" "), `p${key}`)}
       </p>,
     );

@@ -40,3 +40,15 @@ export function nextEnabled(commands: readonly Command[], from: number, step: 1 
   }
   return -1;
 }
+
+/**
+ * The palette command that opens the coordinator chat in the Board's detail pane
+ * (MET-313). The shell's command list carries the `run`; the metadata lives here so the
+ * palette's own matcher is testable without the shell.
+ */
+export const OPEN_COORDINATOR_PANEL: Command = {
+  id: "open-coordinator-panel",
+  title: "Open coordinator panel",
+  group: "Board",
+  keywords: ["coordinator", "chat", "panel", "board"],
+};

@@ -232,19 +232,27 @@ async function main(): Promise<void> {
               }
               await page.close();
             }
-            // The board's detail pane (MET-311): one card clicked open, so the shot shows
-            // the markdown body, the Done-when list, the parts and the actions.
+            // The extra captures: each opens what it shows on the board, then waits for
+            // its own aside content (review R1). board-detail clicks one card open;
+            // board-coordinator-panel opens the chat from the header button (MET-313).
             for (const extra of helpers.DETAIL_VIEWS) {
               step = `capture ${helpers.screenshotName(extra, theme)}`;
               const page = await context.newPage();
               await page.emulateMedia({ colorScheme: theme });
               await page.goto(`${demo.url}/#/board`, { waitUntil: "load" });
               await page.getByText("Fresh", { exact: true }).waitFor();
-              const card = page.locator('main [data-opener="MET-50"]');
-              await card.waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
-              await card.click();
+              if (extra === "board-coordinator-panel") {
+                await page
+                  .locator("main button[data-coordinator-opener]")
+                  .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              } else {
+                const card = page.locator('main [data-opener="MET-50"]');
+                await card.waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+                await card.click();
+              }
               await page
-                .locator('aside [data-slot="issue-detail"] [data-slot="done-when"]')
+                .locator(helpers.detailReady(extra))
+                .first()
                 .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
               await page.evaluate("document.fonts.ready");
               const png = await page.screenshot();

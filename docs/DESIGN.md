@@ -165,9 +165,43 @@ All five main views, light and dark, from the demo server. The same images live 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="screenshots/app/coordinator-dark.png">
-    <img src="screenshots/app/coordinator-light.png" alt="The Coordinator view with a message about the upcoming chat and links to the Board and Logs." width="720">
+    <img src="screenshots/app/coordinator-light.png" alt="The Coordinator view: a chat with the coordinator — the owner's message, a collapsed harnessd ctl tool card, the coordinator's markdown reply, and a composer with harness and model menus." width="720">
   </picture>
 </p>
+
+The coordinator chat (MET-313). The header is the coordinator as a teammate: the generated
+avatar with its live ring while a turn runs, the name and the role. The thread keeps every
+item in order: the owner's messages as quiet right-hand bubbles, the coordinator's replies
+as markdown that streams in over the one event stream, and every `harnessd ctl` call as a
+collapsed card — a status mark and the command line — that expands to the args and the
+result. Each MET-<n> key in a card links to that issue's detail, and each GitHub pull-request
+url opens in a new tab. A compaction shows as one quiet divider, "Earlier messages
+summarized", that expands to the summary; the replaced messages stay above it. A send
+shows at once as a pending bubble; if the daemon refuses it or no echo arrives within
+10 seconds, the bubble turns to an error with a **Retry** link that sends the same text
+under the same idempotency key.
+
+**Enter** sends, **Shift+Enter** adds a line, and Enter during IME composition does
+nothing. While a turn runs, Send is off and **Stop** asks the daemon to end it. The
+composer's harness and model menus are the Team view's pickers for `[agents.coordinator]`:
+model options come from the harness capabilities' own route, a harness is pickable only
+when its card says it can run read-only, and a 409 `harness_unsupported` on the next send
+shows inline with a link to the Team view.
+
+The same thread opens beside the board, as the shell's detail pane — from the Board header
+button or the palette's **Open coordinator panel** (⌘K):
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/app/board-coordinator-panel-dark.png">
+    <img src="screenshots/app/board-coordinator-panel-light.png" alt="The board with the coordinator chat open in the detail pane, and the board card the coordinator just moved already in its new column." width="720">
+  </picture>
+</p>
+
+The pane holds one detail at a time, so an issue's detail replaces the chat panel and the
+reverse; at 390 px the pane takes the full width. A change the coordinator makes shows on
+the board at once: each `harnessd ctl` write publishes one board event with the full
+snapshot, so the card moves with no extra fetch.
 
 ### Board
 

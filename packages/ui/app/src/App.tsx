@@ -5,7 +5,9 @@
 import type { AgentView, RunView } from "@harnessd/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHarnessd } from "./api.ts";
+import { IssueDetailPane } from "./components/board/IssueDetailPane.tsx";
 import { signalNewIssue } from "./components/board/signals.ts";
+import { CoordinatorThread, OPEN_ISSUE_EVENT } from "./components/coordinator-thread.tsx";
 import { CommandPalette } from "./components/ui/command.tsx";
 import { SidebarInset } from "./components/ui/sidebar.tsx";
 import { useLoop } from "./hooks/useLoop.ts";
@@ -14,7 +16,7 @@ import { useRoute } from "./hooks/useRoute.ts";
 import { useStatus } from "./hooks/useStatus.ts";
 import { type Theme, useTheme } from "./hooks/useTheme.ts";
 import { needsYou } from "./lib/board.ts";
-import type { Command } from "./lib/commands.ts";
+import { type Command, OPEN_COORDINATOR_PANEL } from "./lib/commands.ts";
 import { activeLimits } from "./lib/limits.ts";
 import { firstRoute, type SettingsPage, type ShellContext, type View } from "./lib/route.ts";
 import { blockingAreas, startState } from "./lib/setup.ts";
@@ -130,6 +132,40 @@ export function App() {
     return () => removeEventListener("keydown", onKey);
   }, [goTo]);
 
+  // The coordinator chat over the board (MET-313): the pane the palette command and the
+  // Board header button open. The pane holds one detail, so an issue detail replaces it
+  // and the reverse.
+  const openCoordinatorPanel = useCallback(() => {
+    if (route.view !== "board") go({ view: "board" });
+    setDetail({
+      fill: true,
+      id: "coordinator",
+      title: "Coordinator",
+      trigger: () => null,
+      render: () => <CoordinatorThread />,
+    });
+  }, [route.view, go]);
+
+  // A thread's MET-<n> link opens the issue's detail over the board, from any view.
+  useEffect(() => {
+    const onOpenIssue = (event: Event) => {
+      const key = (event as CustomEvent<{ key: string }>).detail.key;
+      const issue =
+        api.board.status === "ready"
+          ? api.board.data.issues.find((item) => item.key === key)
+          : undefined;
+      if (route.view !== "board") go({ view: "board" });
+      setDetail({
+        id: key,
+        title: issue?.title ?? key,
+        trigger: () => null,
+        render: (shell) => <IssueDetailPane issueKey={key} shell={shell} />,
+      });
+    };
+    addEventListener(OPEN_ISSUE_EVENT, onOpenIssue);
+    return () => removeEventListener(OPEN_ISSUE_EVENT, onOpenIssue);
+  }, [api.board, go, route.view]);
+
   const commands = useMemo<AppCommand[]>(() => {
     const themeCmd = (t: Theme, title: string): AppCommand => ({
       id: `theme-${t}`,
@@ -184,6 +220,10 @@ export function App() {
         group: "Board",
         keywords: ["create", "add", "ticket"],
         run: signalNewIssue,
+      },
+      {
+        ...OPEN_COORDINATOR_PANEL,
+        run: openCoordinatorPanel,
       },
       pause.view.shown.paused
         ? {
@@ -244,6 +284,7 @@ export function App() {
     setTheme,
     recheck,
     api.retry,
+    openCoordinatorPanel,
   ]);
 
   const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;

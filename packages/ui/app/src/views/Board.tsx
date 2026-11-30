@@ -6,7 +6,7 @@
 // or focus keeps its column and its place until both leave it (MET-61), but the card the
 // owner is dragging always takes its move at once.
 import type { BoardIssue } from "@harnessd/shared";
-import { CircleAlertIcon, PlusIcon } from "lucide-react";
+import { BotIcon, CircleAlertIcon, PlusIcon } from "lucide-react";
 import {
   type DragEvent,
   Fragment,
@@ -27,6 +27,7 @@ import {
   type MoveIssueSignal,
   NEW_ISSUE_EVENT,
 } from "../components/board/signals.ts";
+import { CoordinatorThread } from "../components/coordinator-thread.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { ScrollArea } from "../components/ui/scroll-area.tsx";
@@ -463,6 +464,19 @@ export function Board({ api, now, pause }: ShellContext) {
     [detail],
   );
 
+  // The chat beside the board (MET-313): the same thread component the Coordinator view
+  // shows, filling the pane. It replaces the issue detail and is replaced by it.
+  const openCoordinator = useCallback(() => {
+    detail.open({
+      fill: true,
+      id: "coordinator",
+      title: "Coordinator",
+      trigger: () =>
+        boardRef.current?.querySelector<HTMLElement>("[data-coordinator-opener]") ?? null,
+      render: () => <CoordinatorThread />,
+    });
+  }, [detail]);
+
   // No good read of Linear yet: an empty board would claim nothing needs you.
   const neverRead = snapshot?.fetchedAt === null && snapshot.error !== undefined;
   const paused = pause.shown.paused;
@@ -483,6 +497,10 @@ export function Board({ api, now, pause }: ShellContext) {
         >
           <PlusIcon aria-hidden="true" />
           New issue
+        </Button>
+        <Button data-coordinator-opener="" onClick={openCoordinator} size="sm" variant="outline">
+          <BotIcon aria-hidden="true" />
+          Coordinator
         </Button>
         {snapshot && (
           <span>

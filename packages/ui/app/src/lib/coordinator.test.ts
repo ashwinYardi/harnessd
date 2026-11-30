@@ -1,0 +1,424 @@
+// The coordinator chat reducer's tests (MET-313): pure state, no DOM and no network.
+// Each test builds items the way the daemon writes them — the shared types, seq order —
+// and asserts the merged state and the render list.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type {
+  CoordinatorAssistantItem,
+  CoordinatorCompactionItem,
+  CoordinatorDelta,
+  CoordinatorItem,
+  CoordinatorToolItem,
+  CoordinatorTurnItem,
+  CoordinatorUserItem,
+} from "@harnessd/shared";
+import {
+  addPending,
+  applyDelta,
+  expirePending,
+  failPending,
+  markAccepted,
+  mergeItems,
+  newThreadState,
+  PENDING_TIMEOUT_MS,
+  retryPending,
+  runningTurn,
+  threadView,
+  unconfirmedAccepted,
+} from "./coordinator.ts";
+
+const at = (s: number) => new Date(s * 1000).toISOString();
+
+const user = (seq: number, text: string, turnId = "t1"): CoordinatorUserItem => ({
+  type: "user",
+  seq,
+  v: 1,
+  id: `u${seq}`,
+  at: at(seq),
+  turnId,
+  text,
+});
+
+const assistant = (seq: number, text: string, turnId = "t1"): CoordinatorAssistantItem => ({
+  type: "assistant",
+  seq,
+  v: 1,
+  id: `a${seq}`,
+  at: at(seq),
+  turnId,
+  text,
+});
+
+const tool = (
+  seq: number,
+  callId: string,
+  status: CoordinatorToolItem["status"],
+  turnId = "t1",
+  extra: Partial<CoordinatorToolItem> = {},
+): CoordinatorToolItem => ({
+  type: "tool",
+  seq,
+  v: 1,
+  id: `tool-${callId}-${status}-${seq}`,
+  at: at(seq),
+  turnId,
+  callId,
+  tool: "Bash",
+  args: { command: "harnessd ctl issue move MET-12 --state Ready" },
+  status,
+  ...extra,
+});
+const turn = (
+  seq: number,
+  state: CoordinatorTurnItem["state"],
+  turnId = "t1",
+): CoordinatorTurnItem => ({
+  type: "turn",
+  seq,
+  v: 1,
+  id: `turn-${turnId}-${state}-${seq}`,
+  at: at(seq),
+  turnId,
+  state,
+});
+
+const compaction = (seq: number, summary: string): CoordinatorCompactionItem => ({
+  type: "compaction",
+  seq,
+  v: 1,
+  id: `c${seq}`,
+  at: at(seq),
+  turnId: "t0",
+  summary,
+  replaces: ["u1", "a2"],
+});
+
+const delta = (turnId: string, text: string): CoordinatorDelta => ({ turnId, text });
+
+test("mergeItems keeps items in seq order, drops duplicates and tracks the highest seq", () => {
+  let state = mergeItems(newThreadState(), [user(3, "third"), user(1, "first")]);
+  state = mergeItems(state, [user(2, "second"), user(1, "first")]);
+  assert.deepEqual(
+    state.items.map((i) => i.seq),
+    [1, 2, 3],
+  );
+  assert.equal(state.lastSeq, 3);
+  // A merge with nothing new changes nothing.
+  assert.equal(mergeItems(state, [user(3, "third")]).items.length, 3);
+});
+
+test("applyDelta buffers per turn and the durable assistant message replaces the buffer", () => {
+  let state = mergeItems(newThreadState(), [turn(1, "started", "t1")]);
+  state = applyDelta(state, delta("t1", "Hello "));
+  state = applyDelta(state, delta("t1", "there."));
+  const streaming = threadView(state).find((e) => e.kind === "streaming");
+  assert.equal(streaming?.kind === "streaming" && streaming.text, "Hello there.");
+
+  // The durable assistant message becomes the record; the buffer is gone.
+  state = mergeItems(state, [assistant(2, "Hello there.", "t1")]);
+  assert.equal(
+    threadView(state).some((e) => e.kind === "streaming"),
+    false,
+  );
+  const reply = threadView(state).find((e) => e.kind === "message" && e.role === "assistant");
+  assert.equal(reply?.kind === "message" && reply.text, "Hello there.");
+});
+
+test("a turn that ends with no assistant item drops its buffer, and a delta never lands in items", () => {
+  let state = mergeItems(newThreadState(), [turn(1, "started", "t1")]);
+  state = applyDelta(state, delta("t1", "partial reply"));
+  state = mergeItems(state, [turn(2, "stopped", "t1")]);
+  assert.equal(
+    threadView(state).some((e) => e.kind === "streaming"),
+    false,
+  );
+  assert.equal(
+    state.items.some((i) => i.type === "assistant"),
+    false,
+  );
+  // A late delta for an ended turn is dropped too.
+  state = applyDelta(state, delta("t1", "more"));
+  assert.equal(
+    threadView(state).some((e) => e.kind === "streaming"),
+    false,
+  );
+  // The thread never stores delta text: the items are only durable ones.
+  assert.equal(
+    state.items.every((i) => i.type !== "assistant"),
+    true,
+  );
+});
+
+test("the pending bubble and its confirmed echo are one element: the key carries across", () => {
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  const pendingView = threadView(state).find((e) => e.kind === "pending");
+  assert.ok(pendingView?.kind === "pending");
+  // The durable echo arrives: the user message keeps the send's key, so React keeps the
+  // element and the entrance never replays (motion review).
+  state = mergeItems(state, [user(5, "Move MET-46", "t9")]);
+  const echo = threadView(state).find((e) => e.kind === "message" && e.role === "user");
+  assert.ok(echo?.kind === "message");
+  assert.equal(echo.key, pendingView.key);
+  // A user item that echoes nothing keeps its own item id.
+  const plain = threadView(mergeItems(newThreadState(), [user(1, "hello")])).find(
+    (e) => e.kind === "message",
+  );
+  assert.ok(plain?.kind === "message" && plain.key === "u1");
+});
+
+test("the streaming buffer and the durable reply are one element: the key carries across", () => {
+  let state = applyDelta(newThreadState(), delta("t1", "Working."));
+  const streaming = threadView(state).find((e) => e.kind === "streaming");
+  assert.ok(streaming?.kind === "streaming");
+  state = mergeItems(state, [assistant(2, "Working.", "t1")]);
+  const reply = threadView(state).find((e) => e.kind === "message" && e.role === "assistant");
+  assert.ok(reply?.kind === "message");
+  assert.equal(reply.key, streaming.key);
+});
+
+test("tool items group by callId and the latest status wins", () => {
+  const state = mergeItems(newThreadState(), [
+    tool(1, "call-1", "running"),
+    tool(2, "call-1", "done", "t1", { result: "Moved MET-12 to Ready" }),
+    tool(3, "call-2", "running"),
+  ]);
+  const tools = threadView(state).filter((e) => e.kind === "tool");
+  assert.equal(tools.length, 2);
+  const first = tools[0];
+  assert.ok(first?.kind === "tool");
+  assert.equal(first.status, "done");
+  assert.equal(first.result, "Moved MET-12 to Ready");
+  // The card keeps the first occurrence's place (seq 1 group), latest content inside.
+  const second = tools[1];
+  assert.ok(second?.kind === "tool");
+  assert.equal(second.status, "running");
+  assert.equal(second.live, true);
+});
+
+test("the same callId in two different turns is two cards, not one (QA C1)", () => {
+  // The demo's scripted turns reused demo-ctl-call; a harness may reuse an id across
+  // turns too. Grouping is scoped to the turn, so each completed ctl call keeps its card.
+  const state = mergeItems(newThreadState(), [
+    tool(1, "call-1", "running"),
+    tool(2, "call-1", "done", "t1", { result: "First move done" }),
+    tool(3, "call-1", "running", "t2"),
+    tool(4, "call-1", "done", "t2", { result: "Second move done" }),
+  ]);
+  const tools = threadView(state).filter((e) => e.kind === "tool");
+  assert.equal(tools.length, 2);
+  assert.ok(tools[0]?.kind === "tool" && tools[0].result === "First move done");
+  assert.ok(tools[1]?.kind === "tool" && tools[1].result === "Second move done");
+  assert.ok(tools[0].key !== tools[1].key);
+});
+
+test("a running call whose turn has an end record shows as interrupted", () => {
+  let state = mergeItems(newThreadState(), [
+    turn(1, "started", "t1"),
+    tool(2, "call-1", "running"),
+  ]);
+  const before = threadView(state).find((e) => e.kind === "tool");
+  assert.ok(before?.kind === "tool" && before.status === "running" && before.live);
+  state = mergeItems(state, [turn(3, "failed", "t1")]);
+  const after = threadView(state).find((e) => e.kind === "tool");
+  assert.ok(after?.kind === "tool");
+  assert.equal(after.status, "interrupted");
+  assert.equal(after.live, false);
+});
+
+test("runningTurn names the turn whose record started with no end, and none after it ends", () => {
+  let state = mergeItems(newThreadState(), [turn(1, "started", "t1")]);
+  assert.equal(runningTurn(state), "t1");
+  state = mergeItems(state, [turn(2, "ended", "t1")]);
+  assert.equal(runningTurn(state), undefined);
+});
+
+test("a sent message is pending, confirmed by its durable echo, and never twice", () => {
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  assert.equal(state.pending.length, 1);
+  const entry = threadView(state).find((e) => e.kind === "pending");
+  assert.ok(entry?.kind === "pending" && entry.message.state === "pending");
+
+  // The 202 names the turn; the echo confirms by turnId first, text second.
+  state = markAccepted(state, "key-1", { messageId: "u1", turnId: "t9", seq: 5 });
+  state = mergeItems(state, [user(5, "Move MET-46", "t9")]);
+  assert.equal(state.pending.length, 0);
+
+  // A second pending with the same text confirms by text when the 202 was missed.
+  let again = addPending(newThreadState(), { text: "Move MET-46", key: "key-2", at: 100 });
+  again = mergeItems(again, [user(6, "Move MET-46", "t2")]);
+  assert.equal(again.pending.length, 0);
+});
+
+test("a missed echo is confirmed by the retry's cached 202 when the message is already loaded", () => {
+  // The POST's answer was lost: the bubble fails, but the daemon made the message
+  // durable and the refill's GET loaded it (review R1).
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  state = failPending(state, "key-1", { code: "network", message: "The daemon is not reachable." });
+  state = mergeItems(state, [user(9, "Move MET-46", "t9")]);
+  assert.equal(state.pending.length, 1); // The failed bubble stays until the owner retries.
+
+  // The retry: the same key returns the cached 202 for the same message id, and no new
+  // event is coming — the 202 itself confirms the send.
+  state = retryPending(state, "key-1", 200);
+  state = markAccepted(state, "key-1", { messageId: "u9", turnId: "t9", seq: 9 });
+  assert.equal(state.pending.length, 0);
+  // The durable message keeps the send's key, so the bubble is one element.
+  const echo = threadView(state).find((e) => e.kind === "message" && e.role === "user");
+  assert.ok(echo?.kind === "message" && echo.key === "key-1");
+});
+
+test("a retry's cached 202 with no new event resolves once the read fills the message in", () => {
+  // The POST's answer was lost; the daemon made the message durable, but nothing is in
+  // the local state yet (review R1, reproduced). The retry returns the cached 202.
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  state = failPending(state, "key-1", { code: "network", message: "The daemon is not reachable." });
+  state = retryPending(state, "key-1", 200);
+  state = markAccepted(state, "key-1", { messageId: "u9", turnId: "t9", seq: 9 });
+  // The 202 alone cannot confirm: the hook now reads the thread from before seq 9, and
+  // the durable message it returns settles the entry by message id.
+  state = mergeItems(state, [user(9, "Move MET-46", "t9")]);
+  assert.equal(state.pending.length, 0);
+  const messages = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0]?.kind === "message" && messages[0].key === "key-1");
+});
+
+test("a 202 for a message already in state confirms at once, with one user message", () => {
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  // The refill's GET loaded the echo before the retry's cached 202 answered.
+  state = mergeItems(state, [user(9, "Move MET-46", "t9")]);
+  state = retryPending(state, "key-1", 200);
+  state = markAccepted(state, "key-1", { messageId: "u9", turnId: "t9", seq: 9 });
+  assert.equal(state.pending.length, 0);
+  const messages = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
+  assert.equal(messages.length, 1);
+});
+
+test("a 202 that arrives before the stream echo binds the send, and the echo settles it", () => {
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  state = markAccepted(state, "key-1", { messageId: "u9", turnId: "t9", seq: 9 });
+  assert.equal(state.pending.length, 1); // Waiting, bound to the accepted message.
+  // The stream echo arrives later: the send settles by message id.
+  state = mergeItems(state, [user(9, "Move MET-46", "t9")]);
+  assert.equal(state.pending.length, 0);
+  const messages = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
+  assert.equal(messages.length, 1);
+});
+
+test("two accepted sends that miss their echoes both confirm when history is read", () => {
+  // Both sends miss their stream echoes; the first one's reads fail through its 10 s
+  // expiry, and a later history read returns both durable owner messages (review R1).
+  let state = addPending(newThreadState(), { text: "First", key: "k1", at: 1 });
+  state = markAccepted(state, "k1", { messageId: "u9", turnId: "t9", seq: 9 });
+  state = expirePending(state, "k1");
+  state = addPending(state, { text: "Second", key: "k2", at: 2 });
+  state = markAccepted(state, "k2", { messageId: "u10", turnId: "t10", seq: 10 });
+  // The reconcile set holds both, oldest first: one history read from the oldest seq
+  // covers both, so the stuck older entry never blocks the later one.
+  assert.deepEqual(
+    unconfirmedAccepted(state).map((p) => p.key),
+    ["k1", "k2"],
+  );
+  state = mergeItems(state, [user(9, "First", "t9"), user(10, "Second", "t10")]);
+  assert.equal(state.pending.length, 0);
+  const users = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
+  assert.equal(users.length, 2);
+  // Both confirmed entries keep their send's key, so the bubbles never re-animate.
+  assert.ok(users[0]?.kind === "message" && users[0].key === "k1");
+  assert.ok(users[1]?.kind === "message" && users[1].key === "k2");
+});
+
+test("a 202 for a message that is not yet in the thread leaves the send pending", () => {
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  state = markAccepted(state, "key-1", { messageId: "u5", turnId: "t9", seq: 5 });
+  assert.equal(state.pending.length, 1);
+  const waiting = state.pending[0];
+  assert.ok(waiting && waiting.messageId === "u5" && waiting.turnId === "t9");
+});
+
+test("an older started record from a GET never backs out a newer ended record from the stream", () => {
+  // The stream delivered the turn's end; an in-flight read still carries its start
+  // (review R2): the kept record decides, so the turn stays ended.
+  let state = mergeItems(newThreadState(), [tool(3, "call-1", "running"), turn(5, "ended", "t1")]);
+  state = mergeItems(state, [turn(2, "started", "t1")]);
+  assert.equal(runningTurn(state), undefined);
+  const card = threadView(state).find((e) => e.kind === "tool");
+  assert.ok(card?.kind === "tool");
+  assert.equal(card.status, "interrupted");
+  assert.equal(card.live, false);
+});
+
+test("a pending message fails on a POST error and on the 10 s timeout, and retry keeps the key", () => {
+  let state = addPending(newThreadState(), { text: "Move MET-46", key: "key-1", at: 100 });
+  state = failPending(state, "key-1", { code: "busy", message: "A turn is running." });
+  const failed = threadView(state).find((e) => e.kind === "pending");
+  assert.ok(failed?.kind === "pending" && failed.message.state === "failed");
+  assert.equal(failed.message.error?.code, "busy");
+
+  // Retry resets to pending and keeps the same text and key.
+  state = retryPending(state, "key-1", 200);
+  const retried = threadView(state).find((e) => e.kind === "pending");
+  assert.ok(retried?.kind === "pending" && retried.message.state === "pending");
+  assert.equal(retried.message.key, "key-1");
+  assert.equal(retried.message.text, "Move MET-46");
+
+  // The timeout: at most PENDING_TIMEOUT_MS after the send, the bubble fails.
+  const waiting = addPending(newThreadState(), { text: "hi", key: "key-2", at: 100 });
+  const failedByTimeout = expirePending(waiting, "key-2");
+  const timedOut = failedByTimeout.pending[0];
+  assert.ok(timedOut && timedOut.state === "failed" && timedOut.error?.code === undefined);
+  assert.equal(PENDING_TIMEOUT_MS, 10_000);
+});
+
+test("a compaction record is one divider entry and the replaced items stay visible", () => {
+  const state = mergeItems(newThreadState(), [
+    user(1, "earlier question"),
+    assistant(2, "earlier answer"),
+    compaction(3, "The owner asked about MET-46 and the coordinator moved it."),
+    user(4, "next question"),
+  ]);
+  const entries = threadView(state);
+  const compactionEntry = entries.find((e) => e.kind === "compaction");
+  assert.ok(compactionEntry?.kind === "compaction");
+  assert.match(compactionEntry.summary, /MET-46/);
+  // The replaced items are still in the list, above the divider.
+  const earlier = entries.findIndex((e) => e.kind === "message" && e.text === "earlier answer");
+  const divider = entries.findIndex((e) => e.kind === "compaction");
+  assert.ok(earlier !== -1 && divider !== -1 && earlier < divider);
+});
+
+test("pending entries sort after the thread and a failed pending shows its code's message", () => {
+  let state = mergeItems(newThreadState(), [user(1, "one"), assistant(2, "two")]);
+  state = addPending(state, { text: "three", key: "k", at: 1 });
+  state = failPending(state, "k", {
+    code: "harness_unsupported",
+    message: "The coordinator chat cannot run on opencode.",
+  });
+  const entries = threadView(state);
+  assert.equal(entries[entries.length - 1]?.kind, "pending");
+});
+
+test("tool args and results carry through to the card entry for links", () => {
+  const state = mergeItems(newThreadState(), [
+    tool(1, "call-1", "done", "t1", {
+      args: { command: "harnessd ctl issue move MET-46 --state 'In Progress'" },
+      result: "Moved MET-46 to In Progress. PR: https://github.com/demo/harnessd/pull/7",
+    }),
+  ]);
+  const entry = threadView(state).find((e) => e.kind === "tool");
+  assert.ok(entry?.kind === "tool");
+  const argsCommand = (entry.args as { command?: string } | null)?.command ?? "";
+  assert.match(argsCommand, /MET-46/);
+  assert.match(entry.result ?? "", /github\.com/);
+});
+
+test("an out-of-order durable replay merges without reordering confirmed state", () => {
+  // A reconnect's replay can repeat old items: the merge must keep one copy each.
+  const thread: CoordinatorItem[] = [user(1, "one"), assistant(2, "two"), turn(3, "ended", "t1")];
+  let state = mergeItems(newThreadState(), thread);
+  state = mergeItems(state, [...thread, assistant(4, "three", "t2")]);
+  assert.deepEqual(
+    state.items.map((i) => i.seq),
+    [1, 2, 3, 4],
+  );
+});

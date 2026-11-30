@@ -32,6 +32,11 @@ export interface Detail {
   trigger: () => HTMLElement | null;
   /** Builds the pane's content at render time, on the shell's fresh data. */
   render: (shell: ShellContext) => ReactNode;
+  /**
+   * Fills the pane with its own layout instead of the scrolling padded wrapper (MET-313):
+   * the coordinator chat fixes its header and composer and scrolls only the thread.
+   */
+  fill?: boolean;
 }
 
 interface DetailPaneApi {
@@ -138,9 +143,13 @@ export function DetailPane({
           <XIcon aria-hidden="true" />
         </Button>
       </header>
-      <ScrollArea className="min-h-0 flex-1">
-        <div className="px-4 py-3">{detail.render(shell)}</div>
-      </ScrollArea>
+      {detail.fill ? (
+        <div className="flex min-h-0 flex-1 flex-col">{detail.render(shell)}</div>
+      ) : (
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="px-4 py-3">{detail.render(shell)}</div>
+        </ScrollArea>
+      )}
     </>
   );
 
@@ -161,7 +170,7 @@ export function DetailPane({
           <DetailDialogPrimitive.Popup
             aria-labelledby={titleId}
             className={cn(
-              "fixed inset-y-0 right-0 z-50 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 outline-none",
+              "fixed inset-y-0 right-0 z-50 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 outline-none max-sm:w-full max-sm:max-w-none",
               SHEET_MOTION,
             )}
             finalFocus={() => detail?.trigger() ?? document.getElementById("main")}
