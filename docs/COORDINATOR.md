@@ -155,8 +155,8 @@ question raised before this shipped is never backfilled; the Linear path still w
   `{ answer, option?, idempotencyKey }` (docs/API.md) makes the same three writes a
   Linear reply makes today, in this order, through the BoardWriter (D-073):
   1. one comment on the parent, `**Owner answer to** <question>: <answer>`;
-  2. the answer appended to the parent's description under `### Owner answers`, so the
-     next grill reads it (D-063 — a reversible ticket write);
+  2. the answer appended under `### Owner answers` in the parent's description, before
+     any following heading, so the next grill reads it (D-063);
   3. every issue the escalation moved to Needs input, back to Ready.
   Only after all three succeed does the route append an `answer` item with the Linear
   comment url and publish a durable `coordinator.answer` event. The loop code that picks

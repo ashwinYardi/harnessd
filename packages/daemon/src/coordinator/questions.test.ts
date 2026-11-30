@@ -226,6 +226,17 @@ test("the answer appends under the Owner answers section the next grill reads", 
   assert.match(description, /- Spend on the paid API\? → Yes/);
 });
 
+test("a new owner answer stays above the next description section", () => {
+  assert.equal(
+    withOwnerAnswer(
+      "### Owner answers\n- Prior reply\n\n### Done when\n- Existing criterion",
+      "Ship it?",
+      "Yes",
+    ),
+    "### Owner answers\n- Prior reply\n- Ship it? → Yes\n\n### Done when\n- Existing criterion",
+  );
+});
+
 test("an idempotent replay returns the saved answer with no second write", async () => {
   const h = await harness();
   const question = await seedGrillQuestion(h);

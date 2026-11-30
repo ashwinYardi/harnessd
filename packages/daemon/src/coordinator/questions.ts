@@ -262,8 +262,16 @@ export function withOwnerAnswer(description: string, question: string, answer: s
   const line = `- ${question} → ${answer}`;
   const heading = "### Owner answers";
   const base = description.trimEnd();
-  if (base.includes(heading)) {
-    return `${base}\n${line}\n`;
+  const ownerHeading = /^ {0,3}###[ \t]+Owner answers(?:[ \t]+#+)?[ \t]*(?=\r?$)/m.exec(base);
+  if (ownerHeading !== null) {
+    const headingEnd = ownerHeading.index + ownerHeading[0].length;
+    const nextHeading = base.slice(headingEnd).search(/^ {0,3}#{1,6}(?:[ \t]|\r?$)/m);
+    if (nextHeading === -1) return `${base}\n${line}\n`;
+
+    const sectionEnd = headingEnd + nextHeading;
+    const before = description.slice(0, sectionEnd).trimEnd();
+    const newline = base.startsWith("\r\n", headingEnd) ? "\r\n" : "\n";
+    return `${before}${newline}${line}${description.slice(before.length)}`;
   }
   return `${base === "" ? "" : `${base}\n\n`}${heading}\n\n${line}\n`;
 }
