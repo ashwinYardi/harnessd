@@ -13,6 +13,16 @@ const minute = 60_000;
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 const ahead = (ms: number) => new Date(Date.now() + ms).toISOString();
 
+// Seconds, not minutes, so the merges stay in today's local day unless a run straddles 00:00.
+const merge = (n: number, secondsAgo: number, author: string, roles: string[]) => ({
+  pr: 100 + n,
+  key: `MET-${n}`,
+  title: `Merged ${n}`,
+  mergedAt: ago(secondsAgo * 1000),
+  author,
+  roles,
+});
+
 const AGENTS = {
   agents: [
     { name: "coordinator", role: "coordinator", harness: "claude-code", runs: [] },
@@ -30,6 +40,8 @@ const AGENTS = {
           lastAction: "Bash pnpm --filter @harnessd/daemon test",
           stopping: false,
           harness: "opencode",
+          // The parent's weighted sum against its M budget (MET-330): 93 percent.
+          budget: { used: 5_580_000, limit: 6_000_000 },
         },
       ],
     },
@@ -158,6 +170,19 @@ const READS: Record<string, unknown> = {
     ],
   },
   "/api/board": { fetchedAt: null, issues: [] },
+  // Today's merges (MET-330): four by backend, one by an outside author with the qa and
+  // frontend roles. qa's role is unique, so it counts; frontend's is shared with docs.
+  "/api/studio": {
+    lanes: [],
+    at: ago(0),
+    merges: [
+      merge(30, 1, "backend", ["backend"]),
+      merge(31, 2, "backend", ["backend"]),
+      merge(32, 3, "backend", ["backend", "reviewer"]),
+      merge(33, 4, "backend", ["backend"]),
+      merge(34, 5, "someone", ["qa", "frontend"]),
+    ],
+  },
   "/api/loop": {
     state: "running",
     blocking: [],
@@ -329,7 +354,8 @@ test("one card per agent, in the snapshot order, with avatar, name, role, harnes
   ]);
   expect(document.querySelectorAll('[data-slot="agent-avatar"]').length).toBe(5);
   const backend = card("backend");
-  expect(backend?.querySelector("[data-agent-role]")?.textContent).toBe("backend");
+  // The role chip names the role as the comp does (MET-330).
+  expect(backend?.querySelector("[data-agent-role]")?.textContent).toBe("Backend");
   expect(backend?.textContent).toContain("opencode");
   expect(backend?.textContent).toContain("opencode-go/glm-5.3-flash");
 });
@@ -339,7 +365,8 @@ test("the live state comes from the events: working, paused, limited and idle", 
   expect(
     card("backend")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("working");
-  expect(card("backend")?.textContent).toContain("Working on MET-41");
+  expect(card("backend")?.querySelector('[data-slot="team-run-key"]')?.textContent).toBe("MET-41");
+  expect(card("backend")?.textContent).toContain("Working");
   expect(
     card("frontend")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("paused");
@@ -405,15 +432,16 @@ test("each card keeps the teammate's name and its state line together (review R1
   for (const name of ["coordinator", "backend", "frontend", "qa", "docs"]) {
     const el = card(name);
     expect(el).not.toBeUndefined();
-    // The name renders in full beside its 72 px character.
-    const nameSpan = el?.querySelector<HTMLElement>("button span.truncate.font-medium");
+    // The name renders in full beside its 72 px character, inside the opener.
+    const nameSpan = el?.querySelector<HTMLElement>('button [data-slot="team-name"]');
     expect(nameSpan?.textContent).toBe(name);
     // The state line reflows under the name, in the name's own grid column (review R1),
     // so it never competes with the name for the row: it sits outside the opener, which
     // keeps the coordinator's waiting link valid interactive markup.
     const line = el?.querySelector<HTMLElement>('[data-slot="agent-state"], [data-agent-state]');
     expect(line).not.toBeNull();
-    expect(line?.className).toContain("col-start-2");
+    expect(line?.closest("button")).toBeNull();
+    expect(line?.closest('[data-slot="team-meta"]')?.className).toContain("col-start-2");
     expect(line?.textContent?.length).toBeGreaterThan(0);
     if (line?.getAttribute("data-slot") === "agent-state") {
       expect(line.querySelector('[data-slot="agent-state-lamp"]')).not.toBeNull();
@@ -462,9 +490,9 @@ test("the coordinator's harness menu enables only readOnly harnesses; qa's enabl
   // The coordinator runs read-only (D-059): Codex reports readOnly false, so its option is
   // not pickable, and a cardless harness (Cursor) is out too. A click on them does nothing.
   await open("coordinator", "Harness of coordinator");
-  expect(itemByText("codex")).toBeUndefined();
+  expect(itemByText("Codex")).toBeUndefined();
   await act(async () => {
-    const codex = itemByText("codex");
+    const codex = itemByText("Codex");
     codex?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     codex?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -473,7 +501,7 @@ test("the coordinator's harness menu enables only readOnly harnesses; qa's enabl
   expect(posts.length).toBe(0);
   expect(
     trigger(card("coordinator") as HTMLElement, "Harness of coordinator")?.textContent,
-  ).toContain("claude-code");
+  ).toContain("Claude Code");
   await act(async () => {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -482,7 +510,7 @@ test("the coordinator's harness menu enables only readOnly harnesses; qa's enabl
   // qa is a builder: its menu enables every harness whose card carries capabilities.
   await open("qa", "Harness of qa");
   await act(async () => {
-    const opencode = itemByText("opencode");
+    const opencode = itemByText("OpenCode");
     opencode?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     opencode?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -537,7 +565,7 @@ test("a harness pick resets the model to the harness default", async () => {
     harnessTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
-  const item = openItems().find((el) => el.textContent?.includes("claude-code"));
+  const item = openItems().find((el) => el.textContent?.includes("Claude Code"));
   expect(item).not.toBeUndefined();
   await act(async () => {
     item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
@@ -947,4 +975,149 @@ test("the coordinator's waiting state is a link with the also line; the click op
   });
   window.removeEventListener("harnessd:focus-question", listener);
   expect(focused).toBe("asked");
+});
+
+// --- the Studio card: run slot, budget meter and recent wins (MET-330) -----------------
+
+const slot = (name: string, part: string): HTMLElement | null | undefined =>
+  card(name)?.querySelector<HTMLElement>(`[data-slot="${part}"]`);
+
+test("the run slot shows the newest run's key, title and elapsed time", async () => {
+  await renderTeam();
+  const run = slot("backend", "team-run");
+  expect(run?.querySelector('[data-slot="team-run-key"]')?.textContent).toBe("MET-41");
+  expect(run?.textContent).toContain("Board API reads open issues from Linear");
+  expect(run?.querySelector('[data-slot="team-run-elapsed"]')?.textContent).toBe("26m");
+
+  // Two runs in flight: the card shows the newest by startedAt.
+  const backend = AGENTS.agents[1] as (typeof AGENTS.agents)[number];
+  await push("agents", {
+    ...AGENTS,
+    agents: AGENTS.agents.map((a) =>
+      a.name === "backend"
+        ? {
+            ...a,
+            runs: [
+              ...backend.runs,
+              {
+                ...backend.runs[0],
+                issueKey: "MET-44",
+                title: "Newer run",
+                startedAt: ago(minute),
+              },
+            ],
+          }
+        : a,
+    ),
+  });
+  expect(slot("backend", "team-run-key")?.textContent).toBe("MET-44");
+});
+
+test("the meter reads used of limit with a percent, ends at the budget and turns amber at 90", async () => {
+  await renderTeam();
+  const meter = slot("backend", "team-meter");
+  expect(meter?.textContent).toContain("5.6M of 6.0M tokens");
+  expect(meter?.textContent).toContain("93%");
+  const fill = meter?.querySelector<HTMLElement>('[data-slot="team-meter-fill"]');
+  expect(fill?.style.width).toBe("93%");
+  expect(fill?.className).toContain("bg-warning");
+  expect(fill?.className).not.toContain("bg-error");
+
+  // A sum over the budget pins at 100 percent.
+  const backend = AGENTS.agents[1] as (typeof AGENTS.agents)[number];
+  await push("agents", {
+    ...AGENTS,
+    agents: AGENTS.agents.map((a) =>
+      a.name === "backend"
+        ? { ...a, runs: [{ ...backend.runs[0], budget: { used: 7_000_000, limit: 6_000_000 } }] }
+        : a,
+    ),
+  });
+  const over = slot("backend", "team-meter");
+  expect(over?.textContent).toContain("100%");
+  expect(over?.querySelector<HTMLElement>('[data-slot="team-meter-fill"]')?.style.width).toBe(
+    "100%",
+  );
+  expect(over?.querySelector("meter")?.getAttribute("value")).toBe("100");
+
+  // Amber follows the shown percent: 89.6 percent reads "90%", so the fill is amber.
+  await push("agents", {
+    ...AGENTS,
+    agents: AGENTS.agents.map((a) =>
+      a.name === "backend"
+        ? { ...a, runs: [{ ...backend.runs[0], budget: { used: 5_376_000, limit: 6_000_000 } }] }
+        : a,
+    ),
+  });
+  const edge = slot("backend", "team-meter");
+  expect(edge?.textContent).toContain("90%");
+  expect(edge?.querySelector('[data-slot="team-meter-fill"]')?.className).toContain("bg-warning");
+});
+
+test("a run without a budget shows the raw token count and no meter", async () => {
+  await renderTeam();
+  expect(slot("frontend", "team-meter")).toBeNull();
+  expect(slot("frontend", "team-run")?.textContent).toContain("97k tokens");
+});
+
+test("recent wins: at most 3, newest first, by author or by a role no other agent shares", async () => {
+  await renderTeam();
+  await settle();
+  const keys = (name: string) =>
+    [...(card(name)?.querySelectorAll('[data-slot="team-win"]') ?? [])].map((el) => el.textContent);
+  expect(keys("backend")).toEqual(["MET-30", "MET-31", "MET-32"]);
+  expect(keys("qa")).toEqual(["MET-34"]);
+  // frontend's role is shared with docs, so a role match alone counts for neither.
+  expect(slot("frontend", "team-wins")).toBeNull();
+  expect(slot("docs", "team-wins")).toBeNull();
+  // The reviewer role sits on MET-32, but no agent has it here: nothing more shows.
+  expect(card("coordinator")?.querySelector('[data-slot="team-win"]')).toBeNull();
+});
+
+test("an agent with no run shows the plain no-run line", async () => {
+  await renderTeam();
+  expect(slot("docs", "team-run")?.textContent).toContain(
+    "No run. The loop gives docs the next Frontend issue in Ready.",
+  );
+  // A held teammate says when its next run can start, not the head's hold line again.
+  const qa = slot("qa", "team-run")?.textContent ?? "";
+  expect(qa).toMatch(
+    /^No run until \d\d:\d\d\. Then the loop gives qa the next QA issue in Ready\./,
+  );
+  expect(qa).not.toContain("limited");
+  // The coordinator takes no issue from Ready.
+  expect(slot("coordinator", "team-run")?.textContent).toContain("No run in flight.");
+});
+
+test("the pickers show the full harness names, never the raw ids", async () => {
+  await renderTeam();
+  await settle();
+  const shown = (name: string) =>
+    trigger(card(name) as HTMLElement, `Harness of ${name}`)?.querySelector(
+      '[data-slot="select-value"]',
+    )?.textContent;
+  expect(shown("backend")).toBe("OpenCode");
+  expect(shown("qa")).toBe("Codex");
+  expect(shown("docs")).toBe("Claude Code");
+});
+
+test("the state word follows the snapshot, and the toolbar counts who is working", async () => {
+  await renderTeam();
+  const word = () => slot("docs", "agent-state")?.textContent;
+  expect(word()).toBe("Idle");
+  expect(document.querySelector('[data-slot="team-working"]')?.textContent).toBe("1 of 5 working");
+  const backend = AGENTS.agents[1] as (typeof AGENTS.agents)[number];
+  await push("agents", {
+    ...AGENTS,
+    agents: AGENTS.agents.map((a) =>
+      a.name === "docs"
+        ? { ...a, runs: [{ ...backend.runs[0], issueKey: "MET-60", title: "Docs run" }] }
+        : a,
+    ),
+  });
+  expect(word()).toBe("Working");
+  expect(
+    card("docs")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("working");
+  expect(document.querySelector('[data-slot="team-working"]')?.textContent).toBe("2 of 5 working");
 });

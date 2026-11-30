@@ -5,6 +5,12 @@
 // grid's visual order for the card under the pointer or focus (MET-61). The harness and model
 // menus save through POST /api/team: the server's current roster, with only that member
 // changed (review R1).
+//
+// The Studio card (MET-330, D-075): the character at 72 px with its role chip and state
+// lamp; the run slot with the newest run's key, title and elapsed time, the parent's token
+// budget meter (D-043) and the issues the teammate helped merge today; then the pickers,
+// with each harness's full name and logo (D-029). A state change moves the character
+// (motion.md) from the live snapshot, never from a timer.
 import type {
   AgentView,
   BoardIssue,
@@ -14,15 +20,22 @@ import type {
   HarnessLimit,
   LogLine,
   RunView,
+  StudioMerge,
   TeamAgent,
 } from "@harnessd/shared";
 import { HARNESSES } from "@harnessd/shared";
-import { ChevronRightIcon } from "lucide-react";
+import { CheckIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api.ts";
-import { AgentAvatar, type AgentAvatarState, AgentStateLamp } from "../components/agent-avatar.tsx";
+import {
+  AgentAvatar,
+  type AgentAvatarState,
+  AgentStateLamp,
+  ROLE_LABEL,
+  RoleChip,
+} from "../components/agent-avatar.tsx";
+import { IssueDetailPane } from "../components/board/IssueDetailPane.tsx";
 import { HarnessName } from "../components/service-logo.tsx";
-import { Badge } from "../components/ui/badge.tsx";
 import { Card } from "../components/ui/card.tsx";
 import { ScrollArea } from "../components/ui/scroll-area.tsx";
 import {
@@ -43,12 +56,17 @@ import {
   requestQuestionFocus,
 } from "../lib/coordinator.ts";
 import { clockTime, duration, tokens } from "../lib/format.ts";
-import { agentLimit, limitText } from "../lib/limits.ts";
+import { agentLimit, limitParts, limitText } from "../lib/limits.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
+import { mergesToday } from "../lib/studio.ts";
 import { ROUTES } from "../routes.tsx";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
+
+/** The card grid: one column on a phone, two on a tablet, three from 1280 px (the comp).
+ *  Each card spans three rows on a subgrid, so head, run and foot line up across a row. */
+const GRID = "grid grid-cols-1 gap-4 px-4 pb-4 sm:grid-cols-2 xl:grid-cols-3";
 
 /** The Select value for "no model": the route saves an empty model, so POST drops the key. */
 const HARNESS_DEFAULT = "__harness-default__";
@@ -126,14 +144,18 @@ function StateLine({
     const also = coordinatorAlsoText(coordinator);
     return (
       <span
-        className={cn("flex min-w-0 flex-col items-start gap-0.5", className)}
+        className={cn(
+          "flex min-w-0 flex-col items-start gap-0.5 text-muted-foreground text-xs",
+          className,
+        )}
         data-agent-state={coordinator.state}
       >
         <span className="flex min-w-0 items-center gap-2 text-meta">
           <span
             aria-hidden="true"
             className={cn(
-              "inline-block size-2.5 shrink-0 rounded-full",
+              // The lamp crosses its colour like AgentStateLamp: 180 ms, never a pulse.
+              "inline-block size-2.5 shrink-0 rounded-full transition-[background-color,box-shadow] duration-(--dur-base) ease-(--ease-out)",
               waiting
                 ? "bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]"
                 : "bg-success",
@@ -171,7 +193,8 @@ function StateLine({
     <AgentStateLamp
       className={className}
       state={state}
-      text={agentStateText(agent, holds, state, issues)}
+      // The run slot names the run's key, so the card says only "Working" (personas.md).
+      {...(state === "working" ? {} : { text: agentStateText(agent, holds, state, issues) })}
     />
   );
 }
@@ -214,8 +237,10 @@ function CardPicks({
     return options;
   }, [cap, list, model]);
 
+  // The model menu keeps room for "Harness default" (8.5rem); with less room beside the
+  // harness it wraps to its own row instead of cutting the label (MET-330).
   return (
-    <div className="flex min-w-0 items-center gap-2">
+    <div className="flex min-w-0 flex-wrap items-center gap-2">
       <Select
         disabled={!teamReady}
         onValueChange={(v) => {
@@ -226,12 +251,18 @@ function CardPicks({
       >
         <SelectTrigger
           aria-label={`Harness of ${agent.name}`}
-          className="min-w-0! flex-1 text-xs"
+          className="w-auto min-w-0! shrink-0 text-xs"
           size="sm"
         >
-          <SelectValue>{(v: string) => <HarnessName harness={v} />}</SelectValue>
+          {/* The full name never truncates (MET-330): the harness column sizes to it. */}
+          <SelectValue>
+            {(v: string) => <HarnessName className="[&>span]:overflow-visible" harness={v} />}
+          </SelectValue>
         </SelectTrigger>
-        <SelectContent data-agent-menu={agent.name}>
+        <SelectContent
+          className="w-max max-w-[calc(100vw-2rem)] min-w-(--anchor-width)"
+          data-agent-menu={agent.name}
+        >
           {HARNESSES.map((id) => {
             const cardCap = cards.get(id)?.capabilities;
             // A harness is pickable only when its card says what it can do (MET-305); a
@@ -256,7 +287,7 @@ function CardPicks({
       >
         <SelectTrigger
           aria-label={`Model of ${agent.name}`}
-          className="min-w-0! flex-1"
+          className="min-w-34! flex-1 basis-34"
           size="sm"
           title={model || "Harness default"}
         >
@@ -389,7 +420,211 @@ function AgentDetail({ agentName, shell }: { agentName: string; shell: ShellCont
   );
 }
 
-export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
+/** The run the card shows: the newest by startedAt. The detail pane lists every run. */
+export function newestRun(runs: readonly RunView[]): RunView | undefined {
+  let newest: RunView | undefined;
+  for (const run of runs) {
+    if (newest === undefined || Date.parse(run.startedAt) > Date.parse(newest.startedAt)) {
+      newest = run;
+    }
+  }
+  return newest;
+}
+
+/**
+ * The merges a teammate helped land today, newest first, at most three: its own as the
+ * author, or any merge whose roles name its role when no other teammate shares that role.
+ */
+export function winsFor(
+  agent: AgentView,
+  agents: readonly AgentView[],
+  merges: readonly StudioMerge[],
+): StudioMerge[] {
+  const roleIsUnique = agents.filter((a) => a.role === agent.role).length === 1;
+  return merges
+    .filter((m) => m.author === agent.name || (roleIsUnique && m.roles.includes(agent.role)))
+    .slice(0, 3);
+}
+
+/** The meter's warning line: at 90 percent or more the fill turns hold amber, never red. */
+const METER_WARN = 0.9;
+
+/** The parent's weighted tokens against its budget (D-043). The fill ends at the budget. */
+function TokenMeter({ used, limit }: { used: number; limit: number }) {
+  const ratio = limit > 0 ? used / limit : 1;
+  const pct = Math.min(100, Math.round(ratio * 100));
+  // Amber follows the percent the label shows, so "90%" is never grey.
+  const label = `${tokens(used)} of ${tokens(limit)} tokens`;
+  return (
+    <div className="grid gap-1.5" data-slot="team-meter">
+      {/* The meter below says the same for a screen reader, so this row is read once. */}
+      <div
+        aria-hidden="true"
+        className="flex items-baseline justify-between gap-2 text-meta text-muted-foreground"
+      >
+        <span>{label}</span>
+        <span className="font-mono tabular-nums">{pct}%</span>
+      </div>
+      {/* The native meter carries the value for assistive tech; the drawn bar is its face. */}
+      <meter
+        aria-label="Token budget used"
+        aria-valuetext={`${label}, ${pct} percent`}
+        className="sr-only"
+        max={100}
+        min={0}
+        value={pct}
+      >
+        {pct}%
+      </meter>
+      <div aria-hidden="true" className="h-1.5 overflow-hidden rounded-full border bg-muted">
+        <div
+          className={cn(
+            "h-full rounded-full",
+            pct >= METER_WARN * 100 ? "bg-warning" : "bg-muted-foreground",
+          )}
+          data-slot="team-meter-fill"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/** The run slot's one line with no run: what happens next, never a repeat of the head. */
+function noRunText(agent: AgentView, hold: HarnessLimit | undefined): string {
+  // The coordinator takes no issue from Ready; its live state line says what it does.
+  if (agent.role === "coordinator") return "No run in flight.";
+  const next = `the loop gives ${agent.name} the next ${ROLE_LABEL[agent.role]} issue in Ready.`;
+  if (hold) return `No run ${limitParts(hold).until}. Then ${next}`;
+  return `No run. ${next.charAt(0).toUpperCase()}${next.slice(1)}`;
+}
+
+/** The run slot: the newest run, its budget and today's wins. It keeps its height. */
+/**
+ * The run slot's elapsed time at minute precision, like the reference ("14m", "1h 04m").
+ * A card counter that ticks each second is a second ambient loop (motion.md allows one).
+ */
+function runElapsed(ms: number): string {
+  return duration(Math.floor(Math.max(0, ms) / 60_000) * 60_000)
+    .replace(/ 00s$/, "")
+    .replace(/^0s$/, "0m");
+}
+
+function RunSlot({
+  agent,
+  hold,
+  now,
+  wins,
+  issueUrl,
+  onIssue,
+}: {
+  agent: AgentView;
+  hold: HarnessLimit | undefined;
+  now: Date;
+  wins: readonly StudioMerge[];
+  issueUrl: (key: string) => string | undefined;
+  onIssue: (key: string) => void;
+}) {
+  const run = newestRun(agent.runs);
+  return (
+    <div className="grid content-start gap-2 border-t px-5 py-4 sm:min-h-36" data-slot="team-run">
+      {run ? (
+        <>
+          <p className="flex items-baseline justify-between gap-2 font-mono text-data text-muted-foreground">
+            <span data-slot="team-run-key">{run.issueKey}</span>
+            <span className="tabular-nums" data-slot="team-run-elapsed">
+              {runElapsed(now.getTime() - Date.parse(run.startedAt))}
+            </span>
+          </p>
+          <p className="truncate font-[550]" title={run.title}>
+            {run.title}
+          </p>
+          {run.budget ? (
+            <TokenMeter limit={run.budget.limit} used={run.budget.used} />
+          ) : (
+            // An older daemon sends no budget: the raw count, and no meter (D-024).
+            <p className="text-meta text-muted-foreground">{tokens(run.tokens)} tokens</p>
+          )}
+        </>
+      ) : (
+        <p className="text-meta text-muted-foreground">{noRunText(agent, hold)}</p>
+      )}
+      {wins.length > 0 && (
+        <ul
+          aria-label={`Merged today with ${agent.name}`}
+          className="flex flex-wrap gap-x-3 gap-y-1"
+          data-slot="team-wins"
+        >
+          {wins.map((win) => {
+            const url = issueUrl(win.key);
+            const body = (
+              <>
+                <CheckIcon aria-hidden="true" className="size-3 text-success-foreground" />
+                {win.key}
+              </>
+            );
+            const style =
+              "inline-flex items-center gap-1 rounded-sm font-medium font-mono text-data text-muted-foreground underline decoration-transparent underline-offset-2 outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:text-foreground hover:decoration-current focus-visible:ring-2 focus-visible:ring-ring";
+            return (
+              <li key={win.pr}>
+                {url ? (
+                  <a
+                    className={style}
+                    data-slot="team-win"
+                    href={url}
+                    rel="noreferrer"
+                    target="_blank"
+                    title={`${win.key} ${win.title}, merged today. Open it in Linear.`}
+                  >
+                    {body}
+                  </a>
+                ) : (
+                  <button
+                    className={style}
+                    data-issue-key={win.key}
+                    data-slot="team-win"
+                    onClick={() => onIssue(win.key)}
+                    title={`${win.key} ${win.title}, merged today. Open the issue.`}
+                    type="button"
+                  >
+                    {body}
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** One card's skeleton, in the card's own three parts, so the grid keeps its final height. */
+function CardSkeleton() {
+  return (
+    <Card className="gap-0 rounded-xl p-0 shadow-(--shadow-1)">
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-4 px-5 pt-5 pb-4">
+        <Skeleton className="size-18" shape="pill" />
+        <div className="grid gap-2">
+          <Skeleton className="h-6 w-28" />
+          <Skeleton className="h-4 w-40" />
+        </div>
+      </div>
+      <div className="grid content-start gap-2 border-t px-5 py-4 sm:min-h-36">
+        <Skeleton className="h-3 w-16" />
+        <Skeleton className="h-4 w-4/5" />
+        <Skeleton className="h-3 w-1/2" />
+        <Skeleton className="h-1.5 w-full" shape="pill" />
+      </div>
+      <div className="grid grid-cols-[auto_minmax(0,1fr)] gap-2 border-t px-5 pt-3 pb-4">
+        <Skeleton className="h-7 w-28" shape="card" />
+        <Skeleton className="h-7" shape="card" />
+      </div>
+    </Card>
+  );
+}
+
+export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext) {
   const agents = api.agents;
   const retry = api.retry.agents;
   const snapshot = agents.status === "ready" ? agents.data : undefined;
@@ -594,7 +829,32 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
     }
   }, []);
 
-  const running = snapshot?.agents.reduce((n, a) => n + a.runs.length, 0) ?? 0;
+  // Each card's state, once per render: the character, the lamp and the toolbar count agree.
+  const stateOf = (agent: AgentView): AgentAvatarState =>
+    agent.role === "coordinator" && coordinator !== undefined
+      ? coordinatorAvatarState(coordinator)
+      : agentCardState(agent, holds, { paused, setup }, issues);
+  const working = snapshot?.agents.filter((a) => stateOf(a) === "working").length ?? 0;
+
+  // Today's merges from the Studio read model (GET /api/studio and the studio event). A
+  // failed read hides only the wins row.
+  const studio = api.studio;
+  const merges =
+    studio.error === undefined && studio.snapshot !== undefined
+      ? mergesToday(studio.snapshot.merges, now)
+      : [];
+  const issueUrl = (key: string) => issues.find((issue) => issue.key === key)?.url;
+  const openIssue = (key: string) => {
+    // Focus goes back to the win that opened the pane, found again by key at close time.
+    detail.open({
+      id: `issue:${key}`,
+      trigger: () =>
+        document.querySelector<HTMLElement>(`[data-slot="team-win"][data-issue-key="${key}"]`),
+      render: (shell) => <IssueDetailPane issueKey={key} shell={shell} />,
+      title: key,
+    });
+  };
+
   // The save feedback reads in the toolbar's stable height, so a save never reflows the grid.
   const saveStatus = useMemo(() => {
     if (latestSaveName === undefined) return undefined;
@@ -619,9 +879,9 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
     >
       <ViewToolbar>
         {snapshot && (
-          <Badge variant={running > 0 ? "success" : "secondary"}>
-            {running} of {snapshot.maxConcurrent} running
-          </Badge>
+          <span className="tabular-nums" data-slot="team-working">
+            {working} of {snapshot.agents.length} working
+          </span>
         )}
         {saveStatus && (
           <span aria-live="polite" className="flex items-center gap-1.5 text-xs">
@@ -643,12 +903,9 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
         )}
       </ViewToolbar>
       {agents.status === "loading" && !snapshot && (
-        <div
-          aria-hidden="true"
-          className="grid grid-cols-1 gap-3 px-4 pb-4 sm:grid-cols-2 xl:grid-cols-3"
-        >
-          {[0, 1, 2, 3].map((i) => (
-            <Skeleton className="h-28" key={i} shape="card" />
+        <div aria-hidden="true" className={GRID}>
+          {[0, 1, 2].map((i) => (
+            <CardSkeleton key={i} />
           ))}
         </div>
       )}
@@ -674,7 +931,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
       )}
       {snapshot && snapshot.agents.length > 0 && (
         <ScrollArea className="min-h-0 flex-1">
-          <div className="grid grid-cols-1 gap-3 px-4 pb-4 sm:grid-cols-2 xl:grid-cols-3">
+          <div className={GRID}>
             {grid?.map((agent) => {
               if (agent === undefined) return null;
               const save = saves[agent.name];
@@ -683,7 +940,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
               const list = models[value.harness];
               return (
                 <Card
-                  className="flex min-w-0 flex-col gap-3 p-3"
+                  className="row-span-3 grid min-w-0 grid-rows-subgrid gap-0 rounded-xl p-0 shadow-(--shadow-1) transition-[box-shadow,border-color] duration-(--dur-hover) ease-(--ease-out) hover:border-input hover:shadow-(--shadow-2)"
                   data-agent-card=""
                   data-agent-name={agent.name}
                   key={agent.name}
@@ -699,70 +956,76 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                     pin.onBlur(event);
                   }}
                 >
-                  {/* Keep the coordinator’s waiting link outside the activity button. */}
-                  <div className="grid grid-cols-[72px_minmax(0,1fr)] items-start gap-x-2.5 gap-y-1">
+                  {/* The opener stretches over the whole head; the coordinator's waiting
+                      link sits above it, so it stays its own valid link. */}
+                  <div className="relative grid grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_1fr] items-start gap-x-4 gap-y-1.5 px-5 pt-5 pb-4">
+                    <AgentAvatar
+                      agentRole={agent.role}
+                      className="row-span-2"
+                      name={agent.name}
+                      size={72}
+                      state={stateOf(agent)}
+                      stateMotion
+                    />
                     <button
                       aria-expanded={detail.id === agent.name}
                       aria-label={`Show ${agent.name}'s activity`}
-                      className="col-span-full -m-1 flex min-w-0 items-center gap-2.5 rounded-lg p-1 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+                      className="min-w-0 self-start pt-1.5 text-left outline-none after:absolute after:inset-0 after:rounded-t-xl after:transition-colors after:duration-(--dur-hover) after:ease-(--ease-out) hover:after:bg-accent/40 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset"
                       data-agent-opener={agent.name}
                       onClick={() => openAgent(agent.name)}
                       type="button"
                     >
-                      <AgentAvatar
-                        agentRole={agent.role}
-                        name={agent.name}
-                        size={72}
-                        state={
-                          agent.role === "coordinator" && coordinator !== undefined
-                            ? coordinatorAvatarState(coordinator)
-                            : agentCardState(agent, holds, { paused, setup }, issues)
-                        }
-                      />
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="flex items-center gap-1 text-sm">
-                          <span className="truncate font-medium">{agent.name}</span>
-                          <ChevronRightIcon
-                            aria-hidden="true"
-                            className="size-3 shrink-0 text-muted-foreground"
-                          />
-                        </span>
-                        <span className="truncate text-muted-foreground text-xs" data-agent-role="">
-                          {agent.role}
-                        </span>
+                      <span className="team-name block truncate" data-slot="team-name">
+                        {agent.name}
                       </span>
                     </button>
-                    <StateLine
-                      agent={agent}
-                      className="col-start-2 min-w-0"
-                      coordinator={agent.role === "coordinator" ? coordinator : undefined}
-                      holds={holds}
-                      issues={issues}
-                      paused={paused}
-                      setup={setup}
-                    />
+                    <div
+                      className="col-start-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 self-start"
+                      data-slot="team-meta"
+                    >
+                      <RoleChip agentRole={agent.role} />
+                      <StateLine
+                        agent={agent}
+                        className="min-w-0"
+                        coordinator={agent.role === "coordinator" ? coordinator : undefined}
+                        holds={holds}
+                        issues={issues}
+                        paused={paused}
+                        setup={setup}
+                      />
+                    </div>
                   </div>
-                  <CardPicks
+                  <RunSlot
                     agent={agent}
-                    cards={cards}
-                    models={models}
-                    onHarness={(harness) => void saveCard(agent, { harness, model: "" })}
-                    onModel={(model) => void saveCard(agent, { ...memberDraft(agent), model })}
-                    readOnlyOnly={agent.role === "coordinator"}
-                    teamReady={!savePending && rowOf(agent.name) !== undefined}
-                    value={value}
+                    hold={agentLimit(agent, holds)}
+                    issueUrl={issueUrl}
+                    now={now}
+                    onIssue={openIssue}
+                    wins={winsFor(agent, snapshot.agents, merges)}
                   />
-                  {/* Only a failure grows the card; saving and saved read in the toolbar. */}
-                  {save?.kind === "error" && (
-                    <p className="wrap-anywhere text-destructive-foreground text-xs" role="alert">
-                      {save.text}
-                    </p>
-                  )}
-                  {list?.state === "failed" && (
-                    <p className="truncate text-muted-foreground text-xs" title={list.reason}>
-                      {list.reason}
-                    </p>
-                  )}
+                  <div className="grid gap-2 border-t px-5 pt-3 pb-4">
+                    <CardPicks
+                      agent={agent}
+                      cards={cards}
+                      models={models}
+                      onHarness={(harness) => void saveCard(agent, { harness, model: "" })}
+                      onModel={(model) => void saveCard(agent, { ...memberDraft(agent), model })}
+                      readOnlyOnly={agent.role === "coordinator"}
+                      teamReady={!savePending && rowOf(agent.name) !== undefined}
+                      value={value}
+                    />
+                    {/* Only a failure grows the card; saving and saved read in the toolbar. */}
+                    {save?.kind === "error" && (
+                      <p className="wrap-anywhere text-destructive-foreground text-xs" role="alert">
+                        {save.text}
+                      </p>
+                    )}
+                    {list?.state === "failed" && (
+                      <p className="truncate text-muted-foreground text-xs" title={list.reason}>
+                        {list.reason}
+                      </p>
+                    )}
+                  </div>
                 </Card>
               );
             })}
