@@ -277,6 +277,10 @@ const COLUMN_X: Record<string, number> = {
  *  that are not cards get a zero rect, so the grid and the rails sit at the origin. */
 const rectOf = (el: Element): DOMRect => {
   const key = (el as HTMLElement).dataset?.issueKey;
+  // A rail sits at its column's x; the ghost shows where it landed, on the Backlog rail.
+  const railId = (el as HTMLElement).dataset?.rail;
+  if (railId !== undefined) return new DOMRect(COLUMN_X[railId] ?? -1, 0, 56, 600);
+  if (el.hasAttribute("data-ghost")) return new DOMRect(COLUMN_X.backlog ?? -1, 0, 280, 80);
   if (key === undefined) return new DOMRect(0, 0, 0, 0);
   // A flight clone in the air shows half way between Ready and In Progress.
   if (el.hasAttribute("data-flight")) return new DOMRect(600, 40, 280, 80);
@@ -804,6 +808,80 @@ test("a card dropped on a closed rail travels to the rail and then leaves the li
       await new Promise((resolve) => setTimeout(resolve, 480));
     });
     expect(q("[data-ghost]")).toBeNull();
+  } finally {
+    animate.mockRestore();
+    restoreRects();
+  }
+});
+
+test("the rail ghost lands on the rail when the board is scrolled sideways (motion review)", async () => {
+  const restoreRects = stubRects();
+  const animate = spyAnimate();
+  try {
+    await renderBoard();
+    // At 390 px the board scrolls on the x axis: the ghost must still land on the rail.
+    const grid = board();
+    if (grid !== null) {
+      grid.scrollLeft = 120;
+      grid.scrollTop = 30;
+    }
+    expect(grid?.scrollLeft).toBe(120);
+    await act(async () => {
+      dispatchEvent(
+        new CustomEvent(MOVE_ISSUE_EVENT, { detail: { key: "MET-41", state: "Backlog" } }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
+    const ghostFlight = animate.mock.calls.find((_: unknown[], i: number) =>
+      (animate.mock.contexts[i] as HTMLElement | undefined)?.hasAttribute("data-ghost"),
+    ) as [Array<{ transform?: string }>] | undefined;
+    // From In Progress (x 720, y 40) to the Backlog rail (x 240, y 0), the scroll aside.
+    expect(ghostFlight?.[0][1]?.transform).toBe("translate(-480px, -40px)");
+  } finally {
+    animate.mockRestore();
+    restoreRects();
+  }
+});
+
+test("a failed move into a closed rail plays the travel back from the rail to the old place", async () => {
+  const restoreRects = stubRects();
+  const animate = spyAnimate();
+  try {
+    await renderBoard();
+    let release: ((response: Response) => void) | undefined;
+    moveGate = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    await act(async () => {
+      dispatchEvent(
+        new CustomEvent(MOVE_ISSUE_EVENT, { detail: { key: "MET-41", state: "Backlog" } }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
+    // The card left the list for the closed rail, and the ghost flies there.
+    expect(q('[data-col="in-progress"] li[data-issue-key="MET-41"]')).toBeNull();
+    expect(q("[data-ghost]")).not.toBeNull();
+    expect(flightsOf(animate, "MET-41")).toHaveLength(0);
+
+    // The route refuses: the card flies back from where the ghost shows (the rail).
+    release?.(json({ message: "The issue is running.", error: "busy" }, 409));
+    await settle();
+    await settle();
+
+    expect(q("[data-ghost]")).toBeNull();
+    expect(q('[data-col="in-progress"] li[data-issue-key="MET-41"]')).not.toBeNull();
+    const back = flightsOf(animate, "MET-41") as Array<
+      [Array<{ transform?: string }>, { duration?: number; easing?: string }]
+    >;
+    expect(back).toHaveLength(1);
+    const [frames, options] = back[0] ?? [[], {}];
+    expect(options.duration).toBe(340);
+    expect(options.easing).toBe("cubic-bezier(0.22, 1, 0.36, 1)");
+    expect(frames[0]?.transform).toContain("rotate(-1.5deg)");
+    // From the rail (x 240) back to In Progress (x 720): it starts 480 px to the left.
+    expect(frames[0]?.transform).toContain("translate(-480px");
   } finally {
     animate.mockRestore();
     restoreRects();

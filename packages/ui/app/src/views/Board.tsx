@@ -114,9 +114,14 @@ const reducedMotion = (): boolean => matchMedia("(prefers-reduced-motion: reduce
  * Positions are measured relative to the grid and each card's own list, so scrolling
  * never reads as a move. A render the caller marks quiet (a rail toggle, a resize, the
  * fonts settling) records its places without playing, and reduced motion shows each end
- * state at once.
+ * state at once. A card that comes back from a closed rail (a failed rail move) has no
+ * place in the list, so the caller names where it shows in `returns`, and it flies from there.
  */
-function useCardFlip(root: RefObject<HTMLElement | null>, quiet: RefObject<number>): void {
+function useCardFlip(
+  root: RefObject<HTMLElement | null>,
+  quiet: RefObject<number>,
+  returns: RefObject<Map<string, { left: number; top: number }>>,
+): void {
   type Place = { left: number; top: number; vtop: number; col: string };
   const places = useRef(new Map<string, Place>());
   // The flights in the air: an overlay clone in the grid, so no list clips the card while
@@ -167,7 +172,13 @@ function useCardFlip(root: RefObject<HTMLElement | null>, quiet: RefObject<numbe
         vtop: rect.top - gridRect.top,
         col: el.closest("[data-col]")?.getAttribute("data-col") ?? "",
       };
-      const prev = places.current.get(key);
+      let prev = places.current.get(key);
+      const back = returns.current.get(key);
+      if (prev === undefined && back !== undefined) {
+        // Back from a closed rail: it flies from where the ghost or the rail shows.
+        prev = { ...place, col: "rail" };
+        live = new DOMRect(back.left, back.top, rect.width, rect.height);
+      }
       next.set(key, place);
       if (skip || reduced || prev === undefined) continue;
       if (typeof el.animate !== "function") continue;
@@ -252,6 +263,7 @@ function useCardFlip(root: RefObject<HTMLElement | null>, quiet: RefObject<numbe
     // A card that left the board lands its flight at once.
     for (const [key, { flight }] of flights.current) if (!next.has(key)) flight.cancel();
     places.current = next;
+    returns.current.clear();
   });
   // A resize or the fonts settling changes every place at once: the next render records
   // the new places without playing them.
@@ -597,7 +609,9 @@ export function Board({ api, holds, now, setViewCommands }: ShellContext) {
   );
   const { shown: columns, rowProps } = usePin(lanes, issueKey, PIN);
 
-  useCardFlip(gridRef, quietFlip);
+  // Where a card that a failed rail move brings back starts its flight (motion.md).
+  const returnFrom = useRef(new Map<string, { left: number; top: number }>());
+  useCardFlip(gridRef, quietFlip, returnFrom);
 
   // A snapshot that carries a move's write (a newer updatedAt) retires its overlay. A card
   // the snapshot lacks keeps its overlay, so a partial snapshot never drops a pending card.
@@ -659,7 +673,8 @@ export function Board({ api, holds, now, setViewCommands }: ShellContext) {
           : input.state.toLowerCase() === "done"
             ? "done"
             : undefined;
-      if (rail !== undefined && !rails[rail] && !reducedMotion()) {
+      const toRail = rail !== undefined && !rails[rail] && !reducedMotion() ? rail : undefined;
+      if (toRail !== undefined) {
         const grid = gridRef.current;
         const el = grid?.querySelector<HTMLElement>(`[data-issue-key="${key}"]`);
         if (grid !== null && el !== null && el !== undefined) {
@@ -667,10 +682,10 @@ export function Board({ api, holds, now, setViewCommands }: ShellContext) {
           const gridRect = grid.getBoundingClientRect();
           setGhost({
             card,
-            rail,
+            rail: toRail,
             from: {
               left: rect.left - gridRect.left + grid.scrollLeft,
-              top: rect.top - gridRect.top,
+              top: rect.top - gridRect.top + grid.scrollTop,
               width: rect.width,
             },
           });
@@ -696,6 +711,16 @@ export function Board({ api, holds, now, setViewCommands }: ShellContext) {
         });
       } catch (error) {
         const failure = writeFailure(error);
+        // A card that flew into a closed rail flies back from where the ghost shows, or
+        // from the rail once the ghost has gone: the same travel, reversed (D-073).
+        if (toRail !== undefined) {
+          const from =
+            ghostRef.current?.getBoundingClientRect() ??
+            gridRef.current
+              ?.querySelector<HTMLElement>(`[data-rail="${toRail}"]`)
+              ?.getBoundingClientRect();
+          if (from !== undefined) returnFrom.current.set(key, { left: from.left, top: from.top });
+        }
         setPending((prev) => dropPendingMove(prev, key, entry));
         setGhost(null);
         toast.add({
@@ -754,17 +779,18 @@ export function Board({ api, holds, now, setViewCommands }: ShellContext) {
       setGhost(null);
       return;
     }
+    // The rail's place in the grid's scrolled content, as the ghost's start is.
     const gridRect = grid.getBoundingClientRect();
     const railRect = flight.getBoundingClientRect();
+    const railLeft = railRect.left - gridRect.left + grid.scrollLeft;
+    const railTop = railRect.top - gridRect.top + grid.scrollTop;
     const el = ghostRef.current;
     if (el !== null && typeof el.animate === "function") {
       el.animate(
         [
           { transform: "none", opacity: 1 },
           {
-            transform: `translate(${railRect.left - gridRect.left - ghost.from.left}px, ${
-              railRect.top - gridRect.top - ghost.from.top
-            }px)`,
+            transform: `translate(${railLeft - ghost.from.left}px, ${railTop - ghost.from.top}px)`,
             opacity: 0,
           },
         ],
