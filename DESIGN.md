@@ -94,6 +94,10 @@ components:
   command-palette: "components/ui/command.tsx"
 ---
 
+> The visual bar is the Studio prototype in `docs/design/studio/` (D-075). Its tokens replace
+> the values in this file when a frontend part ports them.
+
+
 ## Overview
 
 The human design brief — the vision, the numbered rules each later UI ticket follows and the
