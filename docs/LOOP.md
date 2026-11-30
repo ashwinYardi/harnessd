@@ -635,6 +635,20 @@ An event for an issue the recorder cannot tie to a parent is dropped. Recording 
 
 GET /api/metrics returns the rows and the totals next to their targets (docs/API.md). The daily summary adds one line with the same totals. The view carries `loaded`: false while the file has never loaded, so its totals are not real. The daily summary then leaves the line out and logs `summary: the metrics file has not loaded; line left out` (MET-289).
 
+## Studio stops (MET-325)
+The loop derives each parent's Studio stop from its own state and the board, never from a timer. Code: `packages/daemon/src/coordinator/studio.ts`. The current part is the first part that has not merged (D-040).
+
+| Stop | When |
+|---|---|
+| `plan` | the parent is in flight and grilling or planning, with no split record yet |
+| `build` | the current part is Ready or In Progress, or a builder run is in flight |
+| `review` | the current part is shipped and In Review, with no reviewer approval at its head |
+| `qa` | the reviewer approved the head, and QA has not approved it or is running |
+| `merged` | every part merged and the parent is Done; the lane leaves at the next board read without it |
+
+- **Stop times.** The loop records the first time a parent enters each stop in the parent's metrics row, as `studio.stops` (stop name to ISO time). The key is `studio.stops`, because `stops` already holds the run-stop counts. Each stop is recorded once. An old row with no map loads unchanged. A malformed map is dropped, not the row.
+- **Merges.** Each part PR the loop merges is recorded in `studioMerges` in the metrics file: PR number, part key, title, merge time, author and roles. The file keeps 48 hours of merges, so a restart keeps them.
+
 ## Every repeated failure becomes a check
 A failure the loop log shows more than once becomes a check or a test, not a prose rule in a prompt. A check fails the same way every time, and a test keeps the fix from coming back. Each check names the MET issue that added it.
 

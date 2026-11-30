@@ -9,6 +9,7 @@ import { join } from "node:path";
 import {
   type AdapterEvent,
   type AdapterRun,
+  type BoardSnapshot,
   type Call,
   type EscalationTrigger,
   emptyTokenUsage,
@@ -24,9 +25,12 @@ import {
   type ResolvedAgentConfig,
   type RunResult,
   type SelfUpdateView,
+  type StudioSnapshot,
+  type StudioStop,
   type Task,
   type TokenSum,
   type TokenUsage,
+  type WorkflowStateName,
   weightedTokens,
 } from "@harnessd/shared";
 import { resolveAgentConfig } from "../config/merge.ts";
@@ -119,6 +123,7 @@ import type {
   SelfUpdateRecord,
   SelfUpdateTrigger,
 } from "./state.ts";
+import { deriveStudio, type StudioRun } from "./studio.ts";
 import { classifyRunFailure, createLoopTriage, waiting as stillWaiting } from "./triage.ts";
 import { excludesFileFor, syncWorktree } from "./worktree-sync.ts";
 
@@ -248,6 +253,8 @@ export interface CoordinatorLoopOptions {
   ship?: ShipRun;
   /** Per-ticket metrics (MET-288). Each call returns at once and never throws. */
   metrics?: MetricsRecorder;
+  studioBoard?: () => Promise<BoardSnapshot>;
+  onStudio?: () => Promise<unknown>;
   /**
    * The Needs input question feed (MET-315, D-074). When set, the three D-011 escalations
    * that carry a question also append a question item to the coordinator chat, and each
@@ -351,6 +358,7 @@ export interface CoordinatorLoop {
   resume(): void;
   /** The runs in flight in this process and the PRs that wait for a human. */
   snapshot(): LoopSnapshot;
+  studio(board: BoardSnapshot): Promise<StudioSnapshot>;
   /** The PR url of each shipped part, keyed by issue id (MET-307). */
   shippedPrs(): Record<string, string>;
   /**
@@ -631,10 +639,25 @@ export function formatNormalizedDoneWhenComment(
  * Wraps the Linear calls so the loop can count a tick whose transport failed (MET-213, D-058).
  * The error still reaches the caller; `safely` swallows it as before.
  */
-function trackLinearErrors(target: LoopLinear, onError: () => void): LoopLinear {
+function trackLinearErrors(
+  target: LoopLinear,
+  onError: () => void,
+  onMove: (id: string, state: WorkflowStateName) => void,
+): LoopLinear {
   return new Proxy(target, {
     get(object, prop) {
       const value = Reflect.get(object, prop);
+      if (prop === "moveTo") {
+        return async (id: string, state: WorkflowStateName) => {
+          try {
+            await object.moveTo(id, state);
+          } catch (error) {
+            if (isNetworkError(error)) onError();
+            throw error;
+          }
+          onMove(id, state);
+        };
+      }
       if (typeof value !== "function" || prop === "resetConnections") return value;
       const call = value as (...args: unknown[]) => unknown;
       return (...args: unknown[]) => {
@@ -667,7 +690,30 @@ function shippedEvidence(s: LoopState): Record<string, string> {
 }
 
 export function createCoordinatorLoop(options: CoordinatorLoopOptions): CoordinatorLoop {
-  const { adapters, worktrees, github, store, repoDir, team } = options;
+  const { adapters, worktrees, store, repoDir, team } = options;
+  const headsByKey = new Map<string, string>();
+  const headsByBranch = new Map<string, string>();
+  const studioMoves = new Map<string, { state: WorkflowStateName; at: number }>();
+  const github: GitHub =
+    options.studioBoard === undefined
+      ? options.github
+      : {
+          ...options.github,
+          async findPrForIssue(key) {
+            const pr = await options.github.findPrForIssue(key);
+            if (pr !== undefined) {
+              headsByBranch.set(pr.headRefName, pr.headRefOid);
+              headsByKey.set(key, pr.headRefOid);
+            } else headsByKey.delete(key);
+            return pr;
+          },
+          async findPrByHead(branch) {
+            const pr = await options.github.findPrByHead(branch);
+            if (pr !== undefined) headsByBranch.set(branch, pr.headRefOid);
+            else headsByBranch.delete(branch);
+            return pr;
+          },
+        };
   // `let`, so a team save can refresh the agent table below (MET-305): the closures read
   // this binding each dispatch, and a run in flight has already resolved its config.
   let config: MergedConfig = options.config;
@@ -676,9 +722,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let linearNetworkThisTick = false;
   /** Ticks in a row with a Linear network error; the pool resets at 3 (MET-213). */
   let linearFailedTicks = 0;
-  const linear = trackLinearErrors(linearClient, () => {
-    linearNetworkThisTick = true;
-  });
+  const linear = trackLinearErrors(
+    linearClient,
+    () => {
+      linearNetworkThisTick = true;
+    },
+    (id, next) => {
+      if (options.studioBoard === undefined) return;
+      studioMoves.set(id, { state: next, at: clock.now().getTime() });
+      if (next === "In Review" && state?.shipped?.[id] !== undefined) {
+        const parentId = Object.entries(state.splits ?? {}).find(([, split]) =>
+          split.parts.includes(id),
+        )?.[0];
+        if (parentId !== undefined) recordStudioStop(parentId, "review");
+      }
+    },
+  );
   const clock = options.clock ?? systemClock;
   const { metrics } = options;
   // Every notice the loop or its modules send is also a metrics event (MET-288).
@@ -728,6 +787,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         type: "run",
         ...(parentId !== undefined ? { parentId } : { ref: key }),
         role,
+        agent,
         ...(usageUnknown === true ? {} : { tokens: tokenSumOf(tokens) }),
       });
     }
@@ -788,6 +848,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const unsavedReady = new Set<string>();
   /** Grill and plan runs in flight; a pause cancels them too. */
   const coordinatorRuns = new Set<AdapterRun>();
+  const studioPlans = new Map<string, StudioRun>();
+  const studioStops = new Map<string, StudioStop>();
+  const studioRoles = new Map<string, SubIssueRole>();
+
+  function recordStudioStop(parentId: string, stop: StudioStop): void {
+    metrics?.record({ type: "studio-stop", parentId, stop, at: clock.now().toISOString() });
+  }
   /**
    * The coordinator-role runs in flight, by run, with what they do (MET-315): the source
    * of the live state's `working` line. A reviewer run or a chat turn is not one.
@@ -1977,6 +2044,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           // The part is recorded as shipped before the move, so a Linear automation that moves
           // it back to In Progress is repaired on the next tick, and a failed move too (MET-128).
           // An evidence send-back keeps the record too: the state check holds it at Ready.
+          const parentId = runParents.get(entry.issueId);
+          if (parentId !== undefined) {
+            metrics?.record({
+              type: "studio-ship",
+              parentId,
+              partId: id,
+              author: entry.agent,
+              title,
+              role: entry.role,
+            });
+          }
+          headsByBranch.delete(entry.branch);
+          headsByKey.delete(entry.issueKey);
           s.shipped ??= {};
           s.shipped[entry.issueId] = {
             key: entry.issueKey,
@@ -2615,6 +2695,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     for (const issue of candidates) {
       if (pausedNow) break;
       if (s.inFlight.some((e) => e.issueId === issue.id)) continue;
+      const marker = readPartMarker(issue.description);
+      if (options.studioBoard !== undefined && marker !== undefined)
+        studioRoles.set(issue.id, marker.role);
       // An outside error holds this issue until its backoff ends (D-068).
       if (stillWaiting(s.triage?.backoff?.[issue.id], clock.now())) continue;
       // A review whose settlement is unfinished still owns the part: a Ready move may have
@@ -2631,7 +2714,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         )
       )
         continue;
-      const marker = readPartMarker(issue.description);
       if (marker === undefined || (marker.role !== "qa" && s.inFlight.length >= max)) continue;
       const parentRecord = issue.parentId === undefined ? undefined : s.splits?.[issue.parentId];
       // A child the parent's split record does not list belongs to an older plan: leave it
@@ -2762,7 +2844,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (switched !== undefined) log(switched);
     const adapter = tracked(harness);
     // The first grill is the pick-up from Ready; the recorder keeps the first time (MET-288).
-    if (shouldGrill) metrics?.record({ type: "picked", parentId: issue.id, key: issue.key });
+    if (shouldGrill) {
+      metrics?.record({ type: "picked", parentId: issue.id, key: issue.key });
+      recordStudioStop(issue.id, "plan");
+    }
 
     // The children before this tick's grill. A marked child that was already here is an old
     // part, even when its marker matches the new plan (MET-216).
@@ -3033,6 +3118,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         qa: result.qa.id,
         at,
       };
+      if (result.parts.some((part) => part.state === "Ready" || part.state === "In Progress")) {
+        recordStudioStop(issue.id, "build");
+      }
       // Saved now, not at the end of the tick: the next tick must see the split even if this
       // process stops right after the move to In Progress (MET-154).
       await save();
@@ -3294,6 +3382,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         const work = coordinatorRunOf(task.id);
         if (work !== undefined) {
           coordinatorWork.set(run, work);
+          const agent = agentForRole(config, "coordinator");
+          if (agent !== undefined && (work.kind === "grilling" || work.kind === "planning")) {
+            studioPlans.set(work.issueKey, {
+              issueKey: work.issueKey,
+              agent,
+              role: "coordinator",
+              startedAt: clock.now().toISOString(),
+            });
+          }
           options.onChange?.();
         }
         syncWatch();
@@ -3307,6 +3404,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           )
           .finally(() => {
             coordinatorRuns.delete(run);
+            if (work !== undefined && (work.kind === "grilling" || work.kind === "planning")) {
+              studioPlans.delete(work.issueKey);
+            }
             if (coordinatorWork.delete(run)) options.onChange?.();
             syncWatch();
           });
@@ -3586,6 +3686,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   async function pass(): Promise<TickReport> {
     const s = await init();
+    studioBoard = await options.studioBoard?.();
     const report: TickReport = {
       paused: false,
       requeued: [],
@@ -3654,12 +3755,32 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       return report;
     }
     if (s.merges.length > 0) {
+      const studioMetrics = await metrics?.studio?.();
       const merges = await advanceMerges(s, {
         github,
         linear,
         notifier,
         config: config.merge,
         maxFailures: config.limits.qa_max_failures,
+        onMerged(entry, pr, at) {
+          // Use the ship observation, which is persisted separately from the transient run.
+          const ship = studioMetrics?.tickets[entry.parentId]?.ships?.[pr.partId];
+          const part = studioBoard?.issues.find((issue) => issue.id === pr.partId);
+          const role = ship?.role ?? partRole(pr.partId);
+          metrics?.record({
+            type: "studio-merge",
+            merge: {
+              parentId: entry.parentId,
+              partId: pr.partId,
+              pr: pr.number,
+              key: pr.partKey,
+              title: ship?.title ?? part?.title ?? pr.partKey,
+              mergedAt: at,
+              author: ship?.author ?? "",
+              roles: role === undefined ? ["reviewer", "qa"] : [role, "reviewer", "qa"],
+            },
+          });
+        },
         // Re-read before every merge, so a pause stops merges too (MET-15).
         paused: readPaused,
         save,
@@ -3667,6 +3788,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log,
       });
       report.merged = merges.merged;
+      for (const key of merges.done) {
+        const parent = Object.entries(s.splits ?? {}).find(([, split]) => split.key === key);
+        if (
+          parent !== undefined &&
+          studioMoves.get(parent[0])?.state === "Done" &&
+          parent[1].parts.every(
+            (id) =>
+              studioMoves.get(id)?.state === "Done" ||
+              studioBoard?.issues.some(
+                (issue) => issue.id === id && issue.state.toLowerCase() === "done",
+              ),
+          )
+        ) {
+          recordStudioStop(parent[0], "merged");
+        }
+      }
       // A merge to the default branch, by harnessd or a human, may change harnessd itself.
       // Remembered first, so a pause in the same pass does not lose it.
       const landed = merges.landed.at(-1);
@@ -3728,7 +3865,91 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // The tick's Linear reads are over: the live state leaves `polling` (MET-315).
       pollingNow = false;
       options.onChange?.();
+      if (options.onStudio !== undefined) {
+        await safely("publish Studio", options.onStudio);
+      }
     }
+  }
+
+  let studioBoard: BoardSnapshot | undefined;
+
+  function partRole(id: string): SubIssueRole | undefined {
+    return studioRoles.get(id);
+  }
+
+  async function studio(board: BoardSnapshot): Promise<StudioSnapshot> {
+    studioBoard = board;
+    const studioMetrics = await metrics?.studio?.();
+    const now = clock.now();
+    const s = state;
+    if (s === undefined) return { lanes: [], merges: [], at: now.toISOString() };
+    const coordinator = agentForRole(config, "coordinator");
+    const limits = activeLimits(s.limits, now);
+    // Loop writes succeed before the cached board sees them. A later board read supersedes them.
+    const fetchedAt = Date.parse(board.fetchedAt ?? "");
+    for (const [id, move] of studioMoves) {
+      if (fetchedAt > move.at) studioMoves.delete(id);
+    }
+    const issues = board.issues.map((issue) => {
+      const move = studioMoves.get(issue.id);
+      return move === undefined ? issue : { ...issue, state: move.state };
+    });
+    const heads: Record<string, string> = {};
+    for (const issue of issues) {
+      const shipped = s.shipped?.[issue.id];
+      const head =
+        (shipped === undefined ? undefined : headsByBranch.get(shipped.branch)) ??
+        headsByKey.get(issue.key);
+      if (head !== undefined) heads[issue.id] = head;
+    }
+    const snapshot = deriveStudio({
+      state: s,
+      issues,
+      metrics: studioMetrics ?? { tickets: {} },
+      heads,
+      now,
+      runs: [...studioPlans.values(), ...[...live.values()].map(({ entry }) => entry)],
+      ...(coordinator === undefined ? {} : { coordinator }),
+      limits,
+      heldHarness(id, stop) {
+        const role =
+          stop === "plan"
+            ? "coordinator"
+            : stop === "qa"
+              ? "qa"
+              : stop === "review"
+                ? "reviewer"
+                : partRole(id);
+        const name = role === undefined ? undefined : agentForRole(config, role);
+        if (name === undefined) return undefined;
+        const main = resolveAgentConfig(config, name);
+        if (chooseForRun(s, id, main).agent !== undefined) return undefined;
+        const available = availability(id);
+        const next = pickHarness(
+          harnessForRun(main, { ...available, held: () => false }),
+          s.harnessSwitch?.[id]?.from,
+        );
+        return next?.harness;
+      },
+    });
+    const ids = new Map(issues.map(({ key, id }) => [key, id]));
+    const previousStops = new Map(studioStops);
+    studioStops.clear();
+    for (const lane of snapshot.lanes) {
+      const previous = previousStops.get(lane.key);
+      const id = ids.get(lane.key);
+      if (
+        id !== undefined &&
+        previous !== undefined &&
+        previous !== lane.stop &&
+        lane.stops[lane.stop] === undefined
+      ) {
+        metrics?.record({ type: "studio-stop", parentId: id, stop: lane.stop, at: snapshot.at });
+        lane.stops[lane.stop] = snapshot.at;
+      }
+      studioStops.set(lane.key, lane.stop);
+    }
+    return snapshot;
   }
 
   const safeTick = (): void => {
@@ -3780,6 +4001,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       pausedNow = true;
       return pauseRuns();
     },
+    studio,
     snapshot() {
       const runs = [...live.values()].map((l): RunActivity => {
         const a: RunActivity = {

@@ -3,6 +3,7 @@
 import { basename, join } from "node:path";
 import {
   type AgentsSnapshot,
+  type BoardSnapshot,
   ConfigError,
   type CoordinatorStateView,
   type HarnessAdapter,
@@ -10,6 +11,7 @@ import {
   type LoopView,
   type MergedConfig,
   type MetricsView,
+  type StudioSnapshot,
 } from "@harnessd/shared";
 import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
 import { createCodexAdapter } from "./adapters/codex.ts";
@@ -434,6 +436,54 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const publishLoop = (): void => {
     bus.publish({ type: "loop", data: currentLoopView() });
   };
+  let studioSnapshot: StudioSnapshot | undefined;
+  let publishingStudio: Promise<StudioSnapshot> | undefined;
+  function publishStudio(board?: BoardSnapshot): Promise<StudioSnapshot> {
+    // Queue observations so concurrent board reads and loop callbacks cannot publish out of order.
+    const previous = publishingStudio;
+    const next = (async () => {
+      await previous?.catch(() => undefined);
+      const current = runningLoop();
+      const source = boardSource.cached?.() ?? board ?? { fetchedAt: null, issues: [] };
+      const data = (await current?.studio(source)) ?? {
+        lanes: [],
+        merges: [],
+        at: new Date().toISOString(),
+      };
+      if (
+        studioSnapshot !== undefined &&
+        JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges]) ===
+          JSON.stringify([data.lanes, data.merges])
+      ) {
+        return studioSnapshot;
+      }
+      studioSnapshot = data;
+      bus.publish({ type: "studio", data });
+      return data;
+    })();
+    publishingStudio = next;
+    return next;
+  }
+
+  let studioRequested = false;
+  let observingStudio = false;
+  function requestStudio(): void {
+    studioRequested = true;
+    if (observingStudio) return;
+    observingStudio = true;
+    void (async () => {
+      while (studioRequested) {
+        studioRequested = false;
+        await publishStudio();
+      }
+    })()
+      .catch((error: unknown) => log(`Studio: ${String(error)}`))
+      .finally(() => {
+        observingStudio = false;
+        if (studioRequested) requestStudio();
+      });
+  }
+
   /**
    * The loop changed: publish the agents and loop views, and the board from the cache. The
    * loop's own marks (agent, blocked, tokens) change the board without a Linear read (D-024).
@@ -489,6 +539,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         : {}),
       notifier: visibility.notifier,
       metrics,
+      studioBoard: () => boardSource.read(),
+      onStudio: async () => {
+        await boardSource.read();
+        await publishStudio();
+      },
       // A harness whose start check failed is skipped in the role order (D-048).
       harnessChecks: () => latestChecks,
       // Each hold's start and end goes to the daily summary (MET-82).
@@ -496,6 +551,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       // A run start or end, a lastAction, a hold or a self-update publishes the views.
       onChange: () => {
         publishOnChange();
+        // Tool-action changes can be frequent. Let the outstanding read finish first.
+        requestStudio();
         coordinatorState.refresh();
       },
       log,
@@ -764,6 +821,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     bus: setup.bus,
     board: boardSource,
     agents: agentsSnapshot,
+    studio: publishStudio,
     logs,
   });
 

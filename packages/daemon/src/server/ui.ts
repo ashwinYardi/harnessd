@@ -8,6 +8,7 @@ import {
   type MergedConfig,
   type RunView,
   type ServerEvent,
+  type StudioSnapshot,
 } from "@harnessd/shared";
 import type { LoopSnapshot } from "../coordinator/loop.ts";
 import type { EventBus, SendServerEvent } from "./events.ts";
@@ -190,6 +191,7 @@ export interface UiApiOptions {
   bus: EventBus;
   board: BoardReader;
   agents: () => AgentsSnapshot;
+  studio?: (board: BoardSnapshot) => Promise<StudioSnapshot>;
   logs: LogBuffer;
   /** Default BOARD_TTL_MS. Linear has no change signal, so the board keeps a poll (D-024). */
   boardPollMs?: number;
@@ -219,6 +221,7 @@ export function createUiApi(options: UiApiOptions): UiApi {
   async function readBoard(): Promise<BoardSnapshot> {
     const board = await options.board.read();
     bus.publish({ type: "board", data: board });
+    await options.studio?.(board);
     return board;
   }
 
@@ -275,6 +278,20 @@ export function createUiApi(options: UiApiOptions): UiApi {
     routes: [
       { method: "GET", path: "/api/board", handler: readBoard },
       { method: "GET", path: "/api/agents", handler: () => options.agents() },
+      {
+        method: "GET",
+        path: "/api/studio",
+        handler: async () => {
+          const board = await options.board.read();
+          return (
+            (await options.studio?.(board)) ?? {
+              lanes: [],
+              merges: [],
+              at: new Date().toISOString(),
+            }
+          );
+        },
+      },
       { method: "GET", path: "/api/logs", handler: () => ({ lines: options.logs.tail() }) },
       {
         method: "GET",

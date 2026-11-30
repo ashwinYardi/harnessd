@@ -287,3 +287,34 @@ export interface CoordinatorAnswerRequest {
  * carries; the first load reads it, the stream keeps it current.
  */
 export type CoordinatorState = CoordinatorStateView;
+
+export type StudioStop = "plan" | "build" | "review" | "qa" | "merged";
+
+export interface StudioLane {
+  key: string;
+  title: string;
+  stop: StudioStop;
+  agent?: string;
+  needsInput: boolean;
+  blocked: boolean;
+  hold?: { kind: "harness" | "backoff"; until?: string };
+  /** The first recorded entry into each stop, as ISO timestamps. */
+  stops: Partial<Record<StudioStop, string>>;
+  /** Admission time as an ISO timestamp. */
+  admittedAt: string;
+}
+
+export interface StudioMerge {
+  pr: number;
+  key: string;
+  title: string;
+  mergedAt: string;
+  author: string;
+  roles: string[];
+}
+
+export interface StudioSnapshot {
+  lanes: StudioLane[];
+  merges: StudioMerge[];
+  at: string;
+}

@@ -13,12 +13,15 @@ import {
   type MetricsTotals,
   type MetricsView,
   type MetricTotal,
+  type StudioMerge,
+  type StudioStop,
   type TicketMetrics,
   type TicketMetricsRow,
   type TokenSum,
 } from "@harnessd/shared";
 import { writeJsonAtomic } from "../control/files.ts";
 import type { Notice, Notifier } from "./notifier.ts";
+import { STUDIO_MERGE_KEEP_MS } from "./studio.ts";
 
 /**
  * One thing the loop saw. `parentId` names the parent issue. `ref` is an issue id or key
@@ -26,6 +29,17 @@ import type { Notice, Notifier } from "./notifier.ts";
  * is dropped.
  */
 export type MetricsEvent =
+  | { type: "studio-stop"; parentId: string; stop: StudioStop; at: string }
+  | {
+      type: "studio-ship";
+      parentId: string;
+      partId: string;
+      author: string;
+      title: string;
+      role: AgentRole;
+    }
+  | { type: "studio-merge"; merge: StoredStudioMerge }
+
   /** The loop picked the parent up from Ready: its grill starts. The first one counts. */
   | { type: "picked"; parentId: string; key: string }
   /** A sub-issue run starts: its id and key now resolve to the parent. */
@@ -34,7 +48,7 @@ export type MetricsEvent =
    * An agent run finished. `tokens` is unset when the run reported no usage. Without a
    * `parentId`, the run's issue key or id in `ref` resolves through the saved links.
    */
-  | ({ type: "run"; role: MetricsRole; tokens?: TokenSum } & (
+  | ({ type: "run"; role: MetricsRole; tokens?: TokenSum; agent?: string } & (
       | { parentId: string; ref?: undefined }
       | { parentId?: undefined; ref: string }
     ))
@@ -51,10 +65,31 @@ export type MetricsEvent =
   /** The loop saw the parent canceled: its links drop, and its row keeps the time. */
   | { type: "canceled"; parentId: string };
 
+interface StudioTicket {
+  stops?: Partial<Record<StudioStop, string>>;
+  lastAgent?: string;
+  ships?: Record<string, { author: string; title: string; role?: string }>;
+}
+
+interface StoredStudioMerge extends StudioMerge {
+  parentId: string;
+  partId?: string;
+}
+
+export interface StudioMetrics {
+  tickets: Record<string, StudioTicket & Pick<TicketMetrics, "pickedAt" | "doneAt" | "canceledAt">>;
+  merges?: StoredStudioMerge[];
+}
+
+interface StoredTicket extends TicketMetrics {
+  studio?: StudioTicket;
+}
+
 export interface MetricsState {
   version: 1;
   /** One row per parent issue id. */
-  tickets: Record<string, TicketMetrics>;
+  tickets: Record<string, StoredTicket>;
+  studioMerges?: StoredStudioMerge[];
   /** Issue id or key to parent id, for the events that name a part. Pruned at Done and cancel. */
   links: Record<string, string>;
 }
@@ -73,6 +108,7 @@ export interface MetricsRecorder {
    * timeout gives the view in memory instead.
    */
   snapshot(options?: { limit?: number }): Promise<MetricsView>;
+  studio?(): Promise<StudioMetrics>;
 }
 
 export interface MetricsRecorderOptions {
@@ -132,13 +168,13 @@ function emptyState(): MetricsState {
 
 /** Applies one event to the state. Pure apart from the state it changes. */
 export function applyEvent(state: MetricsState, event: MetricsEvent, at: string): void {
-  const row = (parentId: string): TicketMetrics => {
+  const row = (parentId: string): StoredTicket => {
     state.tickets[parentId] ??= emptyTicket(parentId);
     const t = state.tickets[parentId];
     t.updatedAt = at;
     return t;
   };
-  const resolve = (ref: string): TicketMetrics | undefined => {
+  const resolve = (ref: string): StoredTicket | undefined => {
     const t = state.tickets[state.links[ref] ?? ref];
     if (t !== undefined) t.updatedAt = at;
     return t;
@@ -149,6 +185,26 @@ export function applyEvent(state: MetricsState, event: MetricsEvent, at: string)
     }
   };
   switch (event.type) {
+    case "studio-stop": {
+      const t = row(event.parentId);
+      t.studio ??= {};
+      t.studio.stops ??= {};
+      t.studio.stops[event.stop] ??= event.at;
+      return;
+    }
+    case "studio-ship": {
+      const t = row(event.parentId);
+      t.studio ??= {};
+      t.studio.ships ??= {};
+      t.studio.ships[event.partId] = { author: event.author, title: event.title, role: event.role };
+      return;
+    }
+    case "studio-merge":
+      state.studioMerges ??= [];
+      if (!state.studioMerges.some((merge) => merge.pr === event.merge.pr)) {
+        state.studioMerges.push(event.merge);
+      }
+      return;
     case "picked": {
       const t = row(event.parentId);
       t.key = event.key;
@@ -164,6 +220,10 @@ export function applyEvent(state: MetricsState, event: MetricsEvent, at: string)
       const t = event.parentId !== undefined ? row(event.parentId) : resolve(event.ref);
       if (t === undefined) return;
       t.runs[event.role] += 1;
+      if (event.agent !== undefined) {
+        t.studio ??= {};
+        t.studio.lastAgent = event.agent;
+      }
       if (event.tokens !== undefined) {
         const sum = t.tokens ?? { input: 0, cached: 0, output: 0 };
         t.tokens = {
@@ -223,6 +283,11 @@ export function applyEvent(state: MetricsState, event: MetricsEvent, at: string)
  * METRICS_MAX_TICKETS most recently touched, and the links of every dropped row.
  */
 export function pruneState(state: MetricsState, now: Date): void {
+  if (state.studioMerges !== undefined) {
+    state.studioMerges = state.studioMerges.filter(
+      (merge) => Date.parse(merge.mergedAt) >= now.getTime() - STUDIO_MERGE_KEEP_MS,
+    );
+  }
   const touched = (t: TicketMetrics): string =>
     t.updatedAt ?? t.doneAt ?? t.canceledAt ?? t.pickedAt ?? now.toISOString();
   const cutoff = now.getTime() - METRICS_KEEP_DAYS * DAY_MS;
@@ -309,8 +374,9 @@ export function totals(tickets: readonly TicketMetrics[], now: Date): MetricsTot
   };
 }
 
-function row(t: TicketMetrics): TicketMetricsRow {
-  return { ...structuredClone(t), leadMinutes: leadMinutes(t), zeroTouch: isZeroTouch(t) };
+function row(t: StoredTicket): TicketMetricsRow {
+  const { studio: _studio, ...ticket } = t;
+  return { ...structuredClone(ticket), leadMinutes: leadMinutes(t), zeroTouch: isZeroTouch(t) };
 }
 
 /** Newest first: by Done time, else by pick-up time. */
@@ -402,6 +468,17 @@ export function createMetricsRecorder(options: MetricsRecorderOptions): MetricsR
     return s;
   }
 
+  async function settle(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"late">((resolve) => {
+      timer = setTimeout(() => resolve("late"), timeoutMs);
+      timer.unref?.();
+    });
+    const settled = await Promise.race([chain.then(() => load()), late]);
+    clearTimeout(timer);
+    if (settled === "late") log("metrics: a write is slow, serving the view in memory");
+  }
+
   return {
     record(event) {
       // The time is read now, not when the step runs.
@@ -434,15 +511,26 @@ export function createMetricsRecorder(options: MetricsRecorderOptions): MetricsR
         });
     },
     async snapshot(opts = {}) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const late = new Promise<"late">((resolve) => {
-        timer = setTimeout(() => resolve("late"), timeoutMs);
-        timer.unref?.();
-      });
-      const settled = await Promise.race([chain.then(() => load()), late]);
-      clearTimeout(timer);
-      if (settled === "late") log("metrics: a write is slow, serving the view in memory");
+      await settle();
       return metricsView(inMemory(), now(), opts.limit, state !== undefined);
+    },
+    async studio() {
+      await settle();
+      const { tickets, studioMerges } = inMemory();
+      return structuredClone({
+        tickets: Object.fromEntries(
+          Object.entries(tickets).map(([id, ticket]) => [
+            id,
+            {
+              ...ticket.studio,
+              ...(ticket.pickedAt === undefined ? {} : { pickedAt: ticket.pickedAt }),
+              ...(ticket.doneAt === undefined ? {} : { doneAt: ticket.doneAt }),
+              ...(ticket.canceledAt === undefined ? {} : { canceledAt: ticket.canceledAt }),
+            },
+          ]),
+        ),
+        ...(studioMerges === undefined ? {} : { merges: studioMerges }),
+      });
     },
   };
 }
@@ -473,10 +561,10 @@ const iso = (v: unknown): string | undefined =>
   typeof v === "string" && !Number.isNaN(Date.parse(v)) ? v : undefined;
 
 /** One row from the file, with every count defaulted. Undefined when it is not a row. */
-function parseTicket(id: string, value: unknown): TicketMetrics | undefined {
+function parseTicket(id: string, value: unknown): StoredTicket | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const v = value as Partial<Record<keyof TicketMetrics, unknown>>;
-  const t = emptyTicket(id);
+  const v = value as Partial<Record<keyof StoredTicket, unknown>>;
+  const t: StoredTicket = emptyTicket(id);
   if (typeof v.key === "string") t.key = v.key;
   const picked = iso(v.pickedAt);
   if (picked !== undefined) t.pickedAt = picked;
@@ -504,7 +592,52 @@ function parseTicket(id: string, value: unknown): TicketMetrics | undefined {
     const k = v.tokens as Partial<Record<keyof TokenSum, unknown>>;
     t.tokens = { input: count(k.input), cached: count(k.cached), output: count(k.output) };
   }
+  const studio = parseStudioTicket(v.studio);
+  if (studio !== undefined) t.studio = studio;
   return t;
+}
+
+function parseStudioTicket(value: unknown): StudioTicket | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { stops, lastAgent, ships } = value as Partial<Record<keyof StudioTicket, unknown>>;
+  const out: StudioTicket = {};
+  if (typeof lastAgent === "string") out.lastAgent = lastAgent;
+  if (typeof stops === "object" && stops !== null && !Array.isArray(stops)) {
+    const entries = Object.entries(stops);
+    const names = new Set(["plan", "build", "review", "qa", "merged"]);
+    if (entries.every(([name, time]) => names.has(name) && iso(time) !== undefined)) {
+      out.stops = Object.fromEntries(entries);
+    }
+  }
+  if (typeof ships === "object" && ships !== null && !Array.isArray(ships)) {
+    out.ships = {};
+    for (const [id, ship] of Object.entries(ships)) {
+      if (typeof ship?.author === "string" && typeof ship?.title === "string") {
+        out.ships[id] = {
+          author: ship.author,
+          title: ship.title,
+          ...(typeof ship.role === "string" ? { role: ship.role } : {}),
+        };
+      }
+    }
+  }
+  return out;
+}
+
+function isStudioMerge(value: unknown): value is StoredStudioMerge {
+  if (typeof value !== "object" || value === null) return false;
+  const m = value as Partial<StoredStudioMerge>;
+  return (
+    Number.isInteger(m.pr) &&
+    typeof m.parentId === "string" &&
+    (m.partId === undefined || typeof m.partId === "string") &&
+    typeof m.key === "string" &&
+    typeof m.title === "string" &&
+    typeof m.author === "string" &&
+    iso(m.mergedAt) !== undefined &&
+    Array.isArray(m.roles) &&
+    m.roles.every((role) => typeof role === "string")
+  );
 }
 
 /** `<repo>/.harnessd/state/metrics.json`. A missing file is empty; an unreadable one is moved aside. */
@@ -534,6 +667,8 @@ export function createFileMetricsStore(repoDir: string): MetricsStore {
             if (typeof parent === "string") out.links[ref] = parent;
           }
         }
+        if (Array.isArray(raw.studioMerges))
+          out.studioMerges = raw.studioMerges.filter(isStudioMerge);
         return out;
       } catch {
         await rename(file, `${file}.corrupt-${Date.now()}`);

@@ -153,6 +153,7 @@ export interface MergeDeps {
   paused: () => boolean | Promise<boolean>;
   /** Persists the state; called before anything irreversible is reported. */
   save: () => Promise<void>;
+  onMerged?: (entry: PendingMerge, pr: MergePr, at: string) => void;
   now?: () => Date;
   log?: (line: string) => void;
 }
@@ -309,6 +310,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     by: "harnessd" | "a human",
   ): Promise<void> {
     pr.mergedAt = now().toISOString();
+    if (by === "harnessd") deps.onMerged?.(entry, pr, pr.mergedAt);
     // A merged part needs no more babysitting.
     if (state.triage?.babysitFixes !== undefined) delete state.triage.babysitFixes[pr.partId];
     await deps.save();
