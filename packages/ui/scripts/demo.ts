@@ -27,6 +27,7 @@ import {
   createUiApi,
   HttpError,
   issueRoutes,
+  JsonResult,
   type LinearClient,
   LinearError,
   type LoopSnapshot,
@@ -40,7 +41,12 @@ import {
   staticRoutes,
   statusRoutes,
 } from "@harnessd/daemon";
-import type { BoardIssue, LoopView } from "@harnessd/shared";
+import type {
+  BoardIssue,
+  CoordinatorItem,
+  CoordinatorMessageAccepted,
+  LoopView,
+} from "@harnessd/shared";
 
 const UI_DIR = fileURLToPath(new URL("../dist/app/", import.meta.url));
 const args = process.argv.slice(2);
@@ -728,6 +734,227 @@ const loopRoutes: Route[] = [
   },
 ];
 
+// --- Coordinator chat (MET-313, D-074): an in-memory thread with the MET-309 contract. ---
+
+/** The thread's items, in seq order. Deltas are ephemeral and never land here. */
+const chatItems: CoordinatorItem[] = [];
+let chatSeq = 0;
+const nowIso = () => new Date().toISOString();
+
+type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
+
+type NewChatItem = DistributiveOmit<CoordinatorItem, "seq" | "v" | "id" | "at"> & { at?: string };
+
+/** Appends one durable item, publishes its event and returns it. */
+const pushChat = (item: NewChatItem): CoordinatorItem => {
+  chatSeq += 1;
+  const stored = {
+    seq: chatSeq,
+    v: 1 as const,
+    id: `demo-item-${chatSeq}`,
+    at: item.at ?? nowIso(),
+    ...item,
+  } as CoordinatorItem;
+  chatItems.push(stored);
+  switch (stored.type) {
+    case "user":
+    case "assistant":
+      bus.publish({ type: "coordinator.message", data: stored });
+      break;
+    case "tool":
+      bus.publish({ type: "coordinator.tool", data: stored });
+      break;
+    case "turn":
+      bus.publish({ type: "coordinator.turn", data: stored });
+      break;
+    case "compaction":
+      bus.publish({ type: "coordinator.compaction", data: stored });
+      break;
+  }
+  return stored;
+};
+
+// One finished exchange, so screenshots show a thread with no typing. Its ctl call was a
+// read, so the seeded board keeps its fixture.
+if (!empty) {
+  pushChat({ type: "user", turnId: "demo-seed", text: "What is MET-46 waiting on?" });
+  pushChat({ type: "turn", turnId: "demo-seed", state: "started" });
+  pushChat({
+    type: "tool",
+    turnId: "demo-seed",
+    callId: "demo-seed-call",
+    tool: "Bash",
+    args: { command: "harnessd ctl issue show MET-46" },
+    status: "done",
+    result: "MET-46 — Vault search ranks recent decisions first. Ready, no blockers, no parts.",
+  });
+  pushChat({
+    type: "assistant",
+    turnId: "demo-seed",
+    text: "**MET-46** sits in Ready with no blockers and no parts — it is next in the loop's queue. See [MET-46](https://linear.app/demo/issue/MET-46).",
+  });
+  pushChat({ type: "turn", turnId: "demo-seed", state: "ended" });
+}
+
+/** The scripted reply's live turn, for the stop route and the one-at-a-time rule. */
+let liveTurn: { turnId: string; cancelled: boolean } | undefined;
+let chatBusy = false;
+const savedSends = new Map<string, { text: string; answer: CoordinatorMessageAccepted }>();
+
+const ctlMoveArgs = { command: "harnessd ctl issue move MET-46 --state 'In Progress'" };
+
+/** Streams the scripted reply: deltas, one ctl card (running, then done), the reply, end. */
+const scriptedReply = async (turnId: string): Promise<void> => {
+  const turn = { turnId, cancelled: false };
+  liveTurn = turn;
+  const cancelled = () => turn.cancelled;
+  try {
+    pushChat({ type: "turn", turnId, state: "started" });
+    for (const piece of [
+      "Moving it now.\n\n",
+      "Running `harnessd ctl issue move MET-46 --state 'In Progress'` — ",
+      "the card lands in In Progress and the board shows it at once.",
+    ]) {
+      if (cancelled()) break;
+      await sleep(500);
+      bus.publish({ type: "coordinator.delta", data: { turnId, text: piece } });
+    }
+    if (cancelled()) {
+      pushChat({ type: "turn", turnId, state: "stopped" });
+      return;
+    }
+    pushChat({
+      type: "tool",
+      turnId,
+      callId: "demo-ctl-call",
+      tool: "Bash",
+      args: ctlMoveArgs,
+      status: "running",
+    });
+    await sleep(900);
+    if (cancelled()) {
+      pushChat({
+        type: "tool",
+        turnId,
+        callId: "demo-ctl-call",
+        tool: "Bash",
+        args: ctlMoveArgs,
+        status: "interrupted",
+      });
+      pushChat({ type: "turn", turnId, state: "stopped" });
+      return;
+    }
+    // The ctl write goes through the board's own path (D-073): one upsert, one board
+    // event with the full snapshot, so the board updates with no extra fetch.
+    let result = "Moved MET-46 to In Progress.";
+    const record = STORE.find((r) => r.key === "MET-46");
+    if (record !== undefined && started) {
+      record.state = "In Progress";
+      record.updatedAt = nowIso();
+      board.upsert(toBoard(record));
+      bus.publish({ type: "board", data: board.cached?.() ?? { fetchedAt: null, issues: [] } });
+      result = `Moved MET-46 to In Progress. The board card is already there. PR: https://github.com/demo/harnessd/pull/46`;
+    }
+    pushChat({
+      type: "tool",
+      turnId,
+      callId: "demo-ctl-call",
+      tool: "Bash",
+      args: ctlMoveArgs,
+      status: "done",
+      result,
+    });
+    await sleep(300);
+    pushChat({
+      type: "assistant",
+      turnId,
+      text: "Done — **MET-46** is in **In Progress**.\n\n- `harnessd ctl issue move MET-46 --state 'In Progress'` ran, and the board card moved with it.\n- Nothing else touched the issue. See [MET-46](https://linear.app/demo/issue/MET-46).",
+    });
+    pushChat({ type: "turn", turnId, state: "ended" });
+  } finally {
+    liveTurn = undefined;
+    chatBusy = false;
+  }
+};
+
+const chatRoutes: Route[] = [
+  {
+    method: "GET",
+    path: "/api/coordinator/messages",
+    handler: ({ query }) => {
+      const raw = query?.get("after");
+      const after = raw === null || raw === "" || raw === undefined ? 0 : Number(raw);
+      return {
+        threadId: "demo-thread",
+        version: 1,
+        items: chatItems.filter((item) => item.seq > after),
+      };
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/messages",
+    handler: ({ body }) => {
+      const text = String((body as { text?: unknown } | undefined)?.text ?? "").trim();
+      if (text === "") {
+        throw new HttpError(400, "invalid_body", "the request body is invalid", {
+          text: "Must not be empty.",
+        });
+      }
+      const key = String((body as { idempotencyKey?: unknown } | undefined)?.idempotencyKey ?? "");
+      if (key.length < 8) {
+        throw new HttpError(400, "invalid_body", "the request body is invalid", {
+          idempotencyKey: "Must be at least 8 characters.",
+        });
+      }
+      if (!started) {
+        throw new HttpError(
+          409,
+          "setup_incomplete",
+          "The loop has not started. Finish setup in Settings.",
+        );
+      }
+      const saved = savedSends.get(key);
+      if (saved !== undefined) {
+        if (saved.text !== text) {
+          throw new HttpError(
+            409,
+            "idempotency_conflict",
+            "This idempotency key was already used with a different message.",
+          );
+        }
+        return new JsonResult(202, saved.answer);
+      }
+      if (chatBusy) {
+        throw new HttpError(
+          409,
+          "busy",
+          "A coordinator chat turn is running. Send again when it ends.",
+        );
+      }
+      chatBusy = true;
+      const turnId = `demo-turn-${chatSeq + 1}`;
+      const user = pushChat({ type: "user", turnId, text });
+      const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
+      savedSends.set(key, { text, answer });
+      void scriptedReply(turnId);
+      return new JsonResult(202, answer);
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/stop",
+    handler: ({ body }) => {
+      const turnId = String((body as { turnId?: unknown } | undefined)?.turnId ?? "");
+      if (liveTurn === undefined || liveTurn.turnId !== turnId) {
+        throw new HttpError(409, "not_running", "That coordinator chat turn is not running.");
+      }
+      liveTurn.cancelled = true;
+      return { turnId, stopped: true };
+    },
+  },
+];
+
 const daemon = await startDaemon({
   port,
   pause,
@@ -758,6 +985,7 @@ const daemon = await startDaemon({
     }),
     ...loopRoutes,
     ...issueWrites,
+    ...chatRoutes,
     ...(await staticRoutes(UI_DIR)),
   ],
 });

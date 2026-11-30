@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Command, matchCommands, nextEnabled } from "./commands.ts";
+import { type Command, matchCommands, nextEnabled, OPEN_COORDINATOR_PANEL } from "./commands.ts";
 
 const cmd = (id: string, title: string, keywords: string[] = []): Command => ({
   id,
@@ -63,4 +63,17 @@ test("nextEnabled skips disabled commands and wraps", () => {
   assert.equal(nextEnabled(list, 2, 1), 0);
   assert.equal(nextEnabled(list, 0, -1), 2);
   assert.equal(nextEnabled([{ ...cmd("x", "X"), disabled: true }], 0, 1), -1);
+});
+
+test("the palette finds the Open coordinator panel command (MET-313)", () => {
+  assert.equal(OPEN_COORDINATOR_PANEL.id, "open-coordinator-panel");
+  assert.deepEqual(
+    matchCommands([OPEN_COORDINATOR_PANEL], "coordinator panel").map((c) => c.id),
+    ["open-coordinator-panel"],
+  );
+  assert.deepEqual(
+    matchCommands([OPEN_COORDINATOR_PANEL], "chat").map((c) => c.id),
+    ["open-coordinator-panel"],
+  );
+  assert.deepEqual(matchCommands([OPEN_COORDINATOR_PANEL], "team"), []);
 });

@@ -1,0 +1,507 @@
+// The coordinator chat's DOM tests (MET-313): the composer's key rule, the thread's
+// rendering (markdown, tool cards, compaction, pending), the issue and PR links, and the
+// Stop and Retry paths. The daemon is stubbed like App.dom.test.tsx: fixed JSON for the
+// reads, a stream the tests push frames into, and bodies captured for the writes.
+import type { CoordinatorItem } from "@harnessd/shared";
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { CoordinatorComposer, coordinatorHarnessOptions } from "./coordinator-composer.tsx";
+import { CoordinatorThread, OPEN_ISSUE_EVENT } from "./coordinator-thread.tsx";
+
+const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+const item = (over: Partial<CoordinatorItem> & { seq: number; type: CoordinatorItem["type"] }) =>
+  ({
+    v: 1,
+    id: `i${over.seq}`,
+    at: at(over.seq),
+    turnId: "t1",
+    ...over,
+  }) as CoordinatorItem;
+
+const THREAD: CoordinatorItem[] = [
+  item({ seq: 1, type: "user", text: "What is MET-46 waiting on?" }),
+  item({
+    seq: 2,
+    type: "tool",
+    callId: "call-1",
+    tool: "Bash",
+    args: { command: "harnessd ctl issue show MET-46" },
+    status: "running",
+  }),
+  item({
+    seq: 3,
+    type: "tool",
+    callId: "call-1",
+    tool: "Bash",
+    args: { command: "harnessd ctl issue show MET-46" },
+    status: "done",
+    result: "MET-46 sits in Ready. PR: https://github.com/demo/harnessd/pull/46",
+  }),
+  item({
+    seq: 4,
+    type: "assistant",
+    text: "**MET-46** sits in Ready with no blockers.",
+  }),
+  item({ seq: 5, type: "turn", state: "ended" }),
+];
+
+const READS: Record<string, unknown> = {
+  "/api/agents": {
+    agents: [{ name: "coordinator", role: "coordinator", harness: "claude-code", runs: [] }],
+    lastPollAt: null,
+    maxConcurrent: 2,
+  },
+  "/api/board": { fetchedAt: null, issues: [] },
+  "/api/harnesses": {
+    harnesses: [
+      {
+        id: "claude-code",
+        name: "Claude Code",
+        required: true,
+        bin: null,
+        checks: [],
+        commands: { install: "", update: "", signin: "" },
+        job: null,
+        capabilities: {
+          resume: true,
+          interrupt: true,
+          readOnly: true,
+          streamingDeltas: true,
+          models: { kind: "cli", argv: ["models"] },
+        },
+      },
+      {
+        id: "codex",
+        name: "Codex",
+        required: true,
+        bin: null,
+        checks: [],
+        commands: { install: "", update: "", signin: "" },
+        job: null,
+        capabilities: {
+          resume: true,
+          interrupt: true,
+          readOnly: false,
+          streamingDeltas: false,
+          models: { kind: "none" },
+        },
+      },
+    ],
+  },
+  "/api/logs": { lines: [] },
+  "/api/loop": { state: "running", blocking: [], repo: "harnessd" },
+  "/api/pause": { paused: false },
+  "/api/status": { checks: [] },
+  "/api/team": {
+    agents: [{ name: "coordinator", role: "coordinator", harness: "claude-code", model: "" }],
+  },
+  "/api/harnesses/claude-code/models": { models: ["claude-sonnet-4-5"] },
+};
+
+let posts: Array<{ url: string; body: unknown }> = [];
+let postAnswer: { status: number; body: unknown } | undefined;
+let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+const pushFrame = (type: string, data: unknown): void => {
+  stream?.enqueue(new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`));
+};
+
+const flush = async (): Promise<void> => {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+};
+
+const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (url.includes("/api/events")) {
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          stream = controller;
+        },
+      }),
+      { headers: { "content-type": "text/event-stream" } },
+    );
+  }
+  if (init?.method === "POST") {
+    const body = JSON.parse(String(init.body ?? "{}"));
+    posts.push({ url, body });
+    const answer = postAnswer ?? { status: 202, body: { messageId: "m1", turnId: "t2", seq: 99 } };
+    return new Response(JSON.stringify(answer.body), {
+      status: answer.status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  const thread = url.includes("/api/coordinator/messages")
+    ? { threadId: "demo", version: 1, items: THREAD }
+    : READS[url];
+  return new Response(JSON.stringify(thread ?? {}), {
+    headers: { "content-type": "application/json" },
+  });
+};
+
+/** The shell never opens one (lib/events.ts streams over fetch), so any stub does. */
+class EventSourceStub {
+  static CLOSED = 2;
+  static CONNECTING = 0;
+  static OPEN = 1;
+  readyState = 0;
+  close(): void {
+    this.readyState = 2;
+  }
+}
+
+let container: HTMLDivElement | undefined;
+let root: Root | undefined;
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  vi.stubGlobal("EventSource", EventSourceStub);
+  vi.stubGlobal("fetch", fetchStub);
+  posts = [];
+  postAnswer = undefined;
+});
+
+afterEach(() => {
+  if (root) {
+    act(() => root?.unmount());
+    root = undefined;
+  }
+  container?.remove();
+  container = undefined;
+  vi.unstubAllGlobals();
+});
+
+async function render(ui: ReactNode): Promise<void> {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(ui);
+  });
+  await act(async () => {});
+}
+
+/** Sets a controlled textarea's value the way a user's typing lands in React. */
+const type = (area: HTMLTextAreaElement, value: string): void => {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+  setter?.call(area, value);
+  area.dispatchEvent(new Event("input", { bubbles: true }));
+};
+
+test("Enter sends the trimmed text, Shift+Enter adds a line, IME never sends", async () => {
+  const sent: string[] = [];
+  const onSend = (text: string) => sent.push(text);
+  const onHarness = () => undefined;
+  const pickers = {
+    value: { harness: "claude-code" as const, model: "" },
+    harnesses: ["claude-code"] as const,
+    ready: true,
+    models: [] as const,
+    modelsReady: true,
+    onHarness,
+    onModel: () => undefined,
+  };
+  await render(
+    <CoordinatorComposer
+      onSend={onSend}
+      onStop={() => undefined}
+      pickers={pickers}
+      running={false}
+    />,
+  );
+
+  const area = document.querySelector<HTMLTextAreaElement>(
+    'textarea[data-slot="coordinator-input"]',
+  );
+  if (area === null) throw new Error("the composer textarea is missing");
+
+  // Enter with text sends and clears.
+  type(area, "Move MET-46  ");
+  await act(async () => {
+    area.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(sent).toEqual(["Move MET-46"]);
+  expect(area.value).toBe("");
+
+  // Shift+Enter adds a line and sends nothing.
+  type(area, "line one");
+  await act(async () => {
+    area.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  expect(sent).toEqual(["Move MET-46"]);
+  expect(area.value).toBe("line one");
+
+  // IME composition: Enter picks the candidate, it never sends.
+  await act(async () => {
+    area.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Enter",
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  expect(sent).toEqual(["Move MET-46"]);
+
+  // Empty and whitespace-only text never send.
+  type(area, "   ");
+  await act(async () => {
+    area.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(sent).toEqual(["Move MET-46"]);
+});
+
+test("the coordinator may run only the read-only harnesses its cards name (D-059)", () => {
+  const capabilities = new Map([
+    ["claude-code", { readOnly: true }],
+    ["codex", { readOnly: false }],
+    ["opencode", { readOnly: true }],
+  ]);
+  expect(coordinatorHarnessOptions(capabilities)).toEqual(["claude-code", "opencode"]);
+});
+
+test("the thread renders the exchange: markdown, tool card, compaction divider", async () => {
+  await render(<CoordinatorThread />);
+
+  // The header is the teammate: avatar, name, role.
+  expect(document.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+  expect(document.querySelector("[data-coordinator-role]")?.textContent).toBe("coordinator");
+
+  // The owner's message and the coordinator's markdown reply.
+  const list = document.querySelector('[data-slot="coordinator-thread-list"]');
+  expect(list?.textContent).toContain("What is MET-46 waiting on?");
+  expect(list?.querySelector("strong")?.textContent).toBe("MET-46");
+
+  // The tool card is collapsed by default: the toggle reads closed.
+  const card = document.querySelector('[data-slot="coordinator-tool-card"]');
+  expect(card?.getAttribute("data-status")).toBe("done");
+  expect(card?.textContent).toContain("harnessd ctl issue show MET-46");
+  const open = card?.querySelector<HTMLButtonElement>("button[aria-expanded]");
+  expect(open?.getAttribute("aria-expanded")).toBe("false");
+  await act(async () => {
+    open?.click();
+  });
+  const expanded = document.querySelector('[data-slot="coordinator-tool-card"]');
+  expect(expanded?.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe(
+    "true",
+  );
+  expect(expanded?.textContent).toContain("PR: https://github.com/demo/harnessd/pull/46");
+  expect(expanded?.textContent).toContain('"command"');
+
+  // The finished exchange is no live call: no spinner.
+  expect(document.querySelector('[data-slot="spinner"]')).toBeNull();
+});
+
+test("a tool card links each MET key to the issue detail and each PR url to a new tab", async () => {
+  await render(<CoordinatorThread />);
+  const opened: string[] = [];
+  const onSignal = (event: Event) => {
+    opened.push((event as CustomEvent<{ key: string }>).detail.key);
+  };
+  addEventListener(OPEN_ISSUE_EVENT, onSignal);
+  try {
+    const card = document.querySelector('[data-slot="coordinator-tool-card"]');
+    await act(async () => {
+      card?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
+    });
+    // The MET key in the result is a button that signals the issue key.
+    const keys = [...(card?.querySelectorAll("button") ?? [])].filter((b) =>
+      /^MET-\d+$/.test(b.textContent ?? ""),
+    );
+    expect(keys.length).toBeGreaterThan(0);
+    await act(async () => {
+      keys[0]?.click();
+    });
+    expect(opened).toEqual(["MET-46"]);
+    // The PR url opens in a new tab, never in the pane.
+    const pr = card?.querySelector<HTMLAnchorElement>('a[target="_blank"]');
+    expect(pr?.getAttribute("rel")).toBe("noreferrer");
+    expect(pr?.href).toContain("github.com/demo/harnessd/pull/46");
+  } finally {
+    removeEventListener(OPEN_ISSUE_EVENT, onSignal);
+  }
+});
+
+test("a sent message shows at once, fails on a refused POST, and Retry resends the same key", async () => {
+  postAnswer = {
+    status: 409,
+    body: { error: "busy", message: "A coordinator chat turn is running." },
+  };
+  await render(<CoordinatorThread />);
+  await flush();
+
+  const area = document.querySelector<HTMLTextAreaElement>(
+    'textarea[data-slot="coordinator-input"]',
+  );
+  if (area === null) throw new Error("the composer textarea is missing");
+  type(area, "Move MET-46");
+  await act(async () => {
+    area.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  await flush();
+  expect(posts.length).toBe(1);
+
+  // The failed bubble names the code's recovery, with the Retry link.
+  const retry = document.querySelector<HTMLButtonElement>('[data-slot="coordinator-retry"]');
+  expect(retry).not.toBeNull();
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+    "turn is already running",
+  );
+
+  // Retry sends the same text with the same idempotencyKey, so the daemon never runs it twice.
+  const firstSend = posts[0];
+  const firstKey =
+    firstSend !== undefined
+      ? (firstSend.body as { idempotencyKey?: string }).idempotencyKey
+      : undefined;
+  await act(async () => {
+    retry?.click();
+  });
+  await flush();
+  expect(posts.length).toBe(2);
+  const secondSend = posts[1];
+  expect(
+    secondSend === undefined
+      ? undefined
+      : (secondSend.body as { idempotencyKey?: string }).idempotencyKey,
+  ).toBe(firstKey);
+  expect(secondSend === undefined ? undefined : (secondSend.body as { text?: string }).text).toBe(
+    "Move MET-46",
+  );
+});
+
+test("a running turn shows Stop, and Stop posts the turn id; the echo confirms the bubble", async () => {
+  const withLiveTurn: CoordinatorItem[] = [
+    item({ seq: 1, type: "user", text: "Move MET-46" }),
+    item({ seq: 2, type: "turn", state: "started" }),
+  ];
+  const read = fetchStub;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/coordinator/messages") && init?.method === undefined) {
+      return new Response(JSON.stringify({ threadId: "demo", version: 1, items: withLiveTurn }), {
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return read(input, init);
+  });
+  await render(<CoordinatorThread />);
+  await flush();
+
+  // A turn with no end record runs: Send is off, Stop shows, the avatar rings.
+  expect(document.querySelector('button[aria-label="Send"]')).toBeNull();
+  const stop = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Stop the coordinator\'s turn"]',
+  );
+  expect(stop).not.toBeNull();
+  expect(document.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state")).toBe(
+    "working",
+  );
+  await act(async () => {
+    stop?.click();
+  });
+  await flush();
+  expect(
+    posts.some(
+      (p) =>
+        (p.body as { turnId?: string }).turnId === "t1" && p.url.includes("/api/coordinator/stop"),
+    ),
+  ).toBe(true);
+});
+
+test("a coordinator.delta streams into the buffer and a durable message replaces it", async () => {
+  await render(<CoordinatorThread />);
+  await flush();
+  expect(document.querySelector('[data-slot="coordinator-thread-list"]')).not.toBeNull();
+
+  pushFrame("coordinator.delta", { turnId: "t2", text: "Working on " });
+  await flush();
+  pushFrame("coordinator.delta", { turnId: "t2", text: "MET-46." });
+  await flush();
+  let list = document.querySelector('[data-slot="coordinator-thread-list"]');
+  expect(list?.textContent).toContain("Working on MET-46.");
+
+  // The durable assistant message is the record; the buffer is gone.
+  pushFrame("coordinator.message", {
+    type: "assistant",
+    seq: 9,
+    v: 1,
+    id: "a9",
+    at: at(0),
+    turnId: "t2",
+    text: "Working on MET-46.",
+  });
+  await flush();
+  pushFrame("coordinator.turn", {
+    type: "turn",
+    seq: 10,
+    v: 1,
+    id: "turn10",
+    at: at(0),
+    turnId: "t2",
+    state: "ended",
+  });
+  await flush();
+  list = document.querySelector('[data-slot="coordinator-thread-list"]');
+  expect(list?.textContent).toContain("Working on MET-46.");
+  // The turn ended, so nothing is running and the Send button is back.
+  expect(document.querySelector('button[aria-label="Send"]')).not.toBeNull();
+});
+
+test("a tool call streams as a live card and settles when the turn ends", async () => {
+  await render(<CoordinatorThread />);
+  await flush();
+  pushFrame("coordinator.tool", {
+    type: "tool",
+    seq: 11,
+    v: 1,
+    id: "tool11",
+    at: at(0),
+    turnId: "t2",
+    callId: "call-2",
+    tool: "Bash",
+    args: { command: "harnessd ctl issue move MET-46 --state 'In Progress'" },
+    status: "running",
+  });
+  await flush();
+  let card = [...document.querySelectorAll('[data-slot="coordinator-tool-card"]')].find(
+    (c) => c.getAttribute("data-call-id") === "call-2",
+  );
+  expect(card?.getAttribute("data-status")).toBe("running");
+  expect(card?.querySelector('[data-slot="spinner"]')).not.toBeNull();
+
+  // The turn ends with no settle: the card reads interrupted, never spinning.
+  pushFrame("coordinator.turn", {
+    type: "turn",
+    seq: 12,
+    v: 1,
+    id: "turn12",
+    at: at(0),
+    turnId: "t2",
+    state: "stopped",
+  });
+  await flush();
+  card = [...document.querySelectorAll('[data-slot="coordinator-tool-card"]')].find(
+    (c) => c.getAttribute("data-call-id") === "call-2",
+  );
+  expect(card?.getAttribute("data-status")).toBe("interrupted");
+  expect(card?.querySelector('[data-slot="spinner"]')).toBeNull();
+});

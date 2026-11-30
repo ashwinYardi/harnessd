@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   browserLookup,
+  DETAIL_VIEWS,
+  detailReady,
   SCREENSHOT_THEMES,
   SCREENSHOT_VIEWS,
   SETTLE_TIMEOUT_MS,
@@ -59,11 +61,34 @@ test("every capture waits out the placeholders, and only Settings waits for a ca
         ? 'main [data-slot="card"]:has(button:has-text("Recheck"))'
         : view === "team"
           ? 'main [data-agent-card] button[aria-label="Model of backend"]:enabled'
-          : undefined,
+          : view === "coordinator"
+            ? 'main [data-slot="coordinator-thread-list"]'
+            : undefined,
     );
   }
   // A shot never waits forever.
   assert.ok(SETTLE_TIMEOUT_MS > 0);
+});
+
+test("the extra captures name what their aside must show before the shot (MET-313)", () => {
+  // The board detail waits for the issue's Done-when list; the coordinator panel waits
+  // for the seeded thread's cards (MET-311, MET-313).
+  assert.deepEqual(DETAIL_VIEWS, ["board-detail", "board-coordinator-panel"]);
+  assert.equal(
+    detailReady("board-detail"),
+    'aside [data-slot="issue-detail"] [data-slot="done-when"]',
+  );
+  assert.equal(
+    detailReady("board-coordinator-panel"),
+    'aside [data-slot="coordinator-thread-list"] [data-slot="coordinator-tool-card"]',
+  );
+  // Every extra capture gets one PNG per theme in each folder, named like a view.
+  for (const extra of DETAIL_VIEWS) {
+    assert.deepEqual(screenshotPaths(extra, "dark"), [
+      `assets/readme/${extra}-dark.png`,
+      `docs/screenshots/app/${extra}-dark.png`,
+    ]);
+  }
 });
 
 test("this module stays free of the daemon package, so these tests run without a build (review R1)", () => {

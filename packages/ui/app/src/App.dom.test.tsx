@@ -42,6 +42,7 @@ const READS: Record<string, unknown> = {
   "/api/loop": { state: "running", blocking: [], repo: "harnessd" },
   "/api/pause": { paused: false },
   "/api/status": { checks: [] },
+  "/api/coordinator/messages": { threadId: "demo", version: 1, items: [] },
 };
 
 let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -139,16 +140,19 @@ test("the old #/agents hash still opens the team view (MET-303)", async () => {
   expect(document.querySelector('section[aria-label="Team"]')).not.toBeNull();
 });
 
-test("the Coordinator view is the plain coming-soon empty state (MET-303)", async () => {
+test("the Coordinator view is the chat, with the teammate header and the composer (MET-313)", async () => {
   await renderApp();
   await go("coordinator");
 
   const view = document.querySelector('section[aria-label="Coordinator"]');
   expect(view).not.toBeNull();
-  expect(view?.textContent).toContain("The coordinator chat is not built yet.");
-  // Its links go to the two views that follow the loop today.
-  expect(view?.querySelector('a[href="#/board"]')).not.toBeNull();
-  expect(view?.querySelector('a[href="#/logs"]')).not.toBeNull();
+  // The thread header shows the coordinator as a teammate.
+  expect(view?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+  expect(view?.querySelector("[data-coordinator-role]")?.textContent).toContain("coordinator");
+  // The composer sends on Enter, with the harness and model menus next to it.
+  expect(view?.querySelector('textarea[aria-label="Message the coordinator"]')).not.toBeNull();
+  expect(view?.querySelector('button[aria-label="Harness of coordinator"]')).not.toBeNull();
+  expect(view?.querySelector('button[aria-label="Model of coordinator"]')).not.toBeNull();
 });
 
 test("the sidebar footer holds the loop state, the two stream facts and the one pause control", async () => {
