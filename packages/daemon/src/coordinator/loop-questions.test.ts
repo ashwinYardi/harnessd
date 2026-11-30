@@ -211,6 +211,13 @@ test("a triage d011 escalation appends a question for the parent and the QA issu
   const t = setup({ adapter, extra: { questions: qs.feed } });
   const { parent, backend, qa } = qaFixture(t);
   t.gh.open(backend.key, 7);
+  const moveTo = t.linear.moveTo.bind(t.linear);
+  t.linear.moveTo = async (issueId, state) => {
+    if (state === "Needs input") {
+      assert.deepEqual(questionItems(qs), [], "the card is unavailable before the move");
+    }
+    return moveTo(issueId, state);
+  };
 
   assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
   (await nextRun(t.adapter)).finish("ok", undefined, verdict(true, false));
@@ -236,7 +243,54 @@ test("a triage d011 escalation appends a question for the parent and the QA issu
   await qs.dispose();
 });
 
-test("a triage d011 records no card when the QA move to Needs input fails (review R3)", async () => {
+test("a triage d011 records no card when the parent's move to Needs input fails (review R2)", async () => {
+  const qs = await questions();
+  const adapter = fakeAdapter({
+    triageReply: (prompt) => {
+      const reply = JSON.parse(codeTriageReply(prompt)) as {
+        cases: Array<{ id: string; class: string; evidence: string }>;
+      };
+      for (const c of reply.cases) c.class = "d011";
+      return JSON.stringify({
+        ...reply,
+        escalation: {
+          trigger: "money",
+          question: "Buy the paid plan for the API?",
+          options: ["yes", "no"],
+          recommendation: "no",
+        },
+      });
+    },
+  });
+  const t = setup({ adapter, extra: { questions: qs.feed } });
+  const { parent, backend, qa } = qaFixture(t);
+  t.gh.open(backend.key, 7);
+  // The QA issue moves, but the parent's move fails: the card would be unanswerable
+  // (its parent never reached Needs input), so no card is published.
+  const originalMoveTo = t.linear.moveTo.bind(t.linear);
+  t.linear.moveTo = async (issueId, state) => {
+    if (issueId === parent.id && state === "Needs input") {
+      throw new Error("Linear refused the parent move");
+    }
+    return originalMoveTo(issueId, state);
+  };
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
+  (await nextRun(t.adapter)).finish("ok", undefined, verdict(true, false));
+  await t.loop.idle();
+
+  assert.equal(qa.state, "Needs input", "the QA move landed first");
+  assert.equal(parent.state, "In Progress", "the parent never reached Needs input");
+  assert.deepEqual(questionItems(qs), [], "no card when the parent move fails");
+  assert.deepEqual(
+    qs.events.filter((event) => event.type === "coordinator.question"),
+    [],
+    "no question event",
+  );
+  await qs.dispose();
+});
+
+test("a triage d011 records no card when the QA move to Needs input fails", async () => {
   const qs = await questions();
   const adapter = fakeAdapter({
     triageReply: (prompt) => {

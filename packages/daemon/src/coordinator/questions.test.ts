@@ -568,13 +568,23 @@ test("a failed Ready move resumes by stage: one comment, one answer line, both R
   assert.equal(h.store.items.filter((item) => item.type === "answer").length, 0);
 
   // The retry continues from the recorded progress: no second comment, no second answer
-  // line under the section, no idempotency_conflict, and only the owed move runs.
+  // line under the section, no idempotency_conflict, and only the owed move runs. A
+  // sweep runs in the window first (review R1): the failed attempt's own move already
+  // put the parent in Ready, and the held claim must keep the card open so the retry
+  // is not refused as already answered.
   h.linear.setFailedMove(undefined);
+  await sweepResolvedOutside({ feed: h.feed, linear: h.linear, log: () => {} });
+  assert.deepEqual(
+    h.feed.openQuestions().map((q) => q.id),
+    [question.id],
+    "a sweep between the failure and the retry cannot close the card",
+  );
   const answered = await h.route.answer(question.id, {
     option: "Yes",
     idempotencyKey: "key-resume-1",
   });
   assert.equal(answered.option, "Yes");
+  assert.equal(answered.resolvedOutside, undefined, "the retry's answer, not a sweep's");
   assert.equal(h.linear.calls.comments.length, 1, "the comment posted once");
   const parent = h.issues["issue-12"];
   assert.ok(parent, "the parent issue is in the fake Linear");
@@ -613,7 +623,7 @@ test("a retry whose parent already moved does not fail the Needs input precondit
   assert.equal(h.linear.calls.comments.length, 1);
 });
 
-test("the sweep leaves a card alone while its answer is in flight (review R2)", async () => {
+test("the sweep leaves a card alone while its answer is in flight (review R1)", async () => {
   const h = await writerHarness(["issue-12"]);
   const open = h.feed.openQuestions()[0];
   assert.ok(open);

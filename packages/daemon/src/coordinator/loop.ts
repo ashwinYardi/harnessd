@@ -1619,8 +1619,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     comment: string,
     /**
      * The D-011 question the escalation asks, when it asks one (MET-315): a triage d011
-     * passes it, and the question card is recorded after the escalation's writes. The
-     * other escalations — stops that ask no question — leave it unset.
+     * passes it, and the question card is recorded after the escalation's writes, and
+     * only when the move to Needs input landed (review R2). The other escalations —
+     * stops that ask no question — leave it unset.
      */
     question?: {
       trigger: EscalationTrigger;
@@ -1632,14 +1633,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Needs input ends the harness switch for this issue (D-048).
     clearSwitch(target.id);
     await safely(`comment on ${target.key}`, () => linear.comment(target.id, comment));
-    await safely(`move ${target.key} to Needs input`, () =>
+    const moved = await safely(`move ${target.key} to Needs input`, () =>
       linear.moveTo(target.id, "Needs input"),
     );
     const issue = target.url ? { key: target.key, url: target.url } : { key: target.key };
     await safely("send the notice", () =>
       notifier.notify({ kind: "needs_input", issue, prs: [], reason, detail: summary }),
     );
-    if (question !== undefined && options.questions !== undefined) {
+    if (question !== undefined && moved && options.questions !== undefined) {
       const feed = options.questions;
       await safely("record the question in the coordinator chat", () =>
         feed.record({

@@ -60,12 +60,13 @@ export interface QuestionFeed {
   /** The answer of a question, when one exists. */
   answerOf(questionId: string): CoordinatorAnswerItem | undefined;
   /**
-   * Marks one question as being answered in this process (review R2). The sweep leaves
-   * it alone while the claim holds, so a card whose issue our own writes already moved
-   * is never closed as resolved outside under the in-flight answer.
+   * Marks one question as being answered in this process (review R1). The sweep leaves
+   * it alone while the claim holds: during an attempt, and after a partial failure left
+   * recorded progress, so the card is never closed as resolved outside under writes the
+   * attempt itself made and the same-key retry still owes.
    */
   beginAnswer(questionId: string): void;
-  /** Releases the claim `beginAnswer` took, once the answer landed or failed. */
+  /** Releases the claim `beginAnswer` took, once the answer landed or nothing was written. */
   endAnswer(questionId: string): void;
   /** True while a claim is held for the question. */
   isAnswerInFlight(questionId: string): boolean;
@@ -82,7 +83,7 @@ export interface QuestionFeedOptions {
 
 export function createQuestionFeed(options: QuestionFeedOptions): QuestionFeed {
   const { bus, log } = options;
-  /** Question ids this process is answering right now (review R2). */
+  /** Questions with an active or partially completed answer attempt. */
   const inFlight = new Set<string>();
 
   async function ready(): Promise<ThreadStore> {
@@ -340,9 +341,7 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
           throw new HttpError(409, "resolved", `${question.issueKey} is no longer in Needs input.`);
         }
       }
-      const claim = (): void => feed.beginAnswer(questionId);
-      const release = (): void => feed.endAnswer(questionId);
-      claim();
+      feed.beginAnswer(questionId);
       try {
         // (1) One comment on the parent. A repeat with the same key is the writer's own
         // cached no-op, so a retry never posts it twice.
@@ -415,7 +414,9 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
         progressOf.delete(progressKey);
         return item;
       } finally {
-        release();
+        // Keep the claim across partial failures. The parent may already be Ready
+        // while other issues still need to move on retry.
+        if (!progressOf.has(progressKey)) feed.endAnswer(questionId);
       }
     },
   };
@@ -432,8 +433,9 @@ export interface SweepOptions {
 /**
  * Appends a `resolvedOutside` answer for every open question whose parent has left Needs
  * input with no chat answer, so the card closes and the Linear path keeps working. A
- * question this process is answering stays open: its own writes may have moved the issue
- * already, and the in-flight answer owns the card until it lands (review R2). One read
+ * question this process is answering stays open — while an attempt runs and after a
+ * partial failure left recorded progress — because its own writes may have moved the
+ * issue already, and closing the card then would strand the retry (review R1). One read
  * per open question, through the loop's `safely` at the call site.
  */
 export async function sweepResolvedOutside(options: SweepOptions): Promise<void> {
