@@ -1,12 +1,18 @@
-// The board (MET-18 behaviour, MET-311 writes): Needs you first and loudest, then each
-// state in flow order in the loop's queue order (D-050). A card drags to another column or
-// to a new place in Ready — the move applies at once through the pending overlay and rolls
-// back with a toast on an error — and the card menu moves it by keyboard. A card click
-// opens the shell's detail pane. Live changes apply in place; the card under the pointer
-// or focus keeps its column and its place until both leave it (MET-61), but the card the
-// owner is dragging always takes its move at once.
-import type { BoardIssue } from "@harnessd/shared";
-import { BotIcon, CircleAlertIcon, PlusIcon } from "lucide-react";
+// The board (MET-18 behaviour, MET-311 writes, MET-328 look): Needs you first and loudest,
+// then each state in flow order in the loop's queue order (D-050), as the Studio prototype
+// draws it (D-075) — heads with hairlines instead of boxes, Backlog and Done collapsed to
+// rails that [ and ] expand, the Studio cards, and the prototype empty states. A card
+// drags to another column, to a new place in Ready or onto a rail — the move applies at
+// once through the pending overlay and rolls back with a toast on an error — and the card
+// menu moves it by keyboard. A card click opens the shell's detail pane. Live changes
+// apply in place; the card under the pointer or focus keeps its column and its place until
+// both leave it (MET-61), but the card the owner is dragging always takes its move at once.
+// A state change in the board data starts the card travel (motion.md): the moved card
+// FLIPs from its old place to its new one and the cards under it slide, and a move into a
+// closed rail flies to the rail and then leaves the list. Reduced motion shows every end
+// state at once.
+import type { AgentRole, BoardIssue } from "@harnessd/shared";
+import { BotIcon, PlusIcon } from "lucide-react";
 import {
   type DragEvent,
   Fragment,
@@ -18,6 +24,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { AgentAvatar } from "../components/agent-avatar.tsx";
 import { BoardCard } from "../components/board/BoardCard.tsx";
 import { CardMenu } from "../components/board/CardMenu.tsx";
 import { IssueDetailPane } from "../components/board/IssueDetailPane.tsx";
@@ -28,16 +35,17 @@ import {
   NEW_ISSUE_EVENT,
 } from "../components/board/signals.ts";
 import { CoordinatorThread } from "../components/coordinator-thread.tsx";
-import { Badge } from "../components/ui/badge.tsx";
 import { Button } from "../components/ui/button.tsx";
-import { ScrollArea } from "../components/ui/scroll-area.tsx";
+import { Kbd } from "../components/ui/kbd.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
 import { toast } from "../components/ui/toast.tsx";
 import { type RowProps, usePin } from "../hooks/usePin.ts";
 import {
   applyPendingMoves,
+  type CardFoot,
   type Column,
   type ColumnId,
+  cardFoot,
   confirmPendingMoves,
   type DropRect,
   dropIndex,
@@ -45,23 +53,18 @@ import {
   dropPendingMove,
   groupBoard,
   type PendingMove,
+  railVariant,
 } from "../lib/board.ts";
 import { cn } from "../lib/cn.ts";
+import { railCommands } from "../lib/commands.ts";
 import { sinceText } from "../lib/format.ts";
 import { IdempotencyKeys, type MoveInput, moveIssue, writeFailure } from "../lib/issue-writes.ts";
 import type { PinOptions } from "../lib/pin.ts";
 import type { ShellContext } from "../lib/route.ts";
+import { isTypingTarget } from "../lib/shortcut.ts";
+import { mergesToday } from "../lib/studio.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
 import { ErrorState, ViewToolbar } from "./common.tsx";
-
-const EMPTY: Record<ColumnId, string> = {
-  "needs-you": "Nothing needs you.",
-  backlog: "No issues in Backlog. Use New issue to add one.",
-  ready: "No Ready issues. Move one to Ready to start work.",
-  "in-progress": "Nothing in progress.",
-  "in-review": "No PRs waiting for QA or the merge gate.",
-  done: "Nothing done in the last 7 days.",
-};
 
 /** A column with its cards as the rows that pin. */
 type Lane = Omit<Column, "issues"> & { rows: BoardIssue[] };
@@ -69,10 +72,20 @@ type Lane = Omit<Column, "issues"> & { rows: BoardIssue[] };
 const issueKey = (issue: BoardIssue) => issue.key;
 const cardSelector = (key: string) => `[data-opener="${key}"]`;
 
+/** The rail keys, as the prototype's rails name them (MET-328, call 4). */
+const RAIL_KEY: Record<"backlog" | "done", string> = { backlog: "[", done: "]" };
+
 /** Where a drag hovers: the column and the card the drop would land before (null = end). */
 interface DropHint {
   columnId: ColumnId;
   beforeKey: string | null;
+}
+
+/** One card's flight into a closed rail: the card's last place and the rail it flies to. */
+interface RailGhost {
+  card: BoardIssue;
+  rail: "backlog" | "done";
+  from: { left: number; top: number; width: number };
 }
 
 /** The rendered cards of one column's list, for the drop index (board.ts dropIndex). */
@@ -90,57 +103,194 @@ function beforeKeyOf(rows: readonly BoardIssue[], index: number): string | null 
   return rows[index]?.key ?? null;
 }
 
+/** True when the viewer asked for stillness (motion.md: reduced motion stops every move). */
+const reducedMotion = (): boolean => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
 /**
- * Card travel (D-072): when a moved card lands in its new place, it plays the distance it
- * travelled, at most 350 ms, ease-out. `prefers-reduced-motion` keeps it still. The board
- * clears the travel set once the move has played, so a later live change does not re-run it.
+ * The card travel (MET-328, motion.md "Card travel"): a FLIP on every render, so any
+ * state change in the board data — a drag, the Move to menu, a coordinator ctl move, or a
+ * rollback — plays the distance it travelled. A card whose column changed flies 340 ms on
+ * ease-out, tilted 1.5 degrees at 102 percent scale; the cards under it slide 300 ms.
+ * Positions are measured relative to the grid and each card's own list, so scrolling
+ * never reads as a move. A render the caller marks quiet (a rail toggle, a resize, the
+ * fonts settling) records its places without playing, and reduced motion shows each end
+ * state at once.
  */
-function useCardTravel(
-  root: RefObject<HTMLElement | null>,
-  travel: ReadonlySet<string>,
-  clearTravel: () => void,
-): void {
-  const rects = useRef(new Map<string, DOMRect>());
+function useCardFlip(root: RefObject<HTMLElement | null>, quiet: RefObject<number>): void {
+  type Place = { left: number; top: number; vtop: number; col: string };
+  const places = useRef(new Map<string, Place>());
+  // The flights in the air: an overlay clone in the grid, so no list clips the card while
+  // it crosses columns, and its real card stays hidden until it lands.
+  const flights = useRef(
+    new Map<string, { flight: Animation; clone: HTMLElement; left: number; top: number }>(),
+  );
   useLayoutEffect(() => {
-    const node = root.current;
-    if (node === null) return;
-    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const next = new Map<string, DOMRect>();
-    for (const el of node.querySelectorAll<HTMLElement>("[data-issue-key]")) {
+    const grid = root.current;
+    if (grid === null) return;
+    const reduced = reducedMotion();
+    const skip = quiet.current > 0;
+    if (skip) quiet.current = 0;
+    const gridRect = grid.getBoundingClientRect();
+    const next = new Map<string, Place>();
+    for (const el of grid.querySelectorAll<HTMLElement>("[data-issue-key]")) {
+      // A ghost or a flight clone is a copy in the air, not a card in a list.
+      if (el.closest("[data-ghost], [data-flight]") !== null) continue;
       const key = el.dataset.issueKey ?? "";
-      const rect = el.getBoundingClientRect();
-      const prev = rects.current.get(key);
-      next.set(key, rect);
-      if (prev !== undefined && travel.has(key) && !reduced) {
-        const dx = prev.left - rect.left;
-        const dy = prev.top - rect.top;
-        if (dx !== 0 || dy !== 0) {
-          el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], {
-            duration: 350,
-            easing: "cubic-bezier(0, 0, 0.2, 1)",
-          });
+      // Where the card shows now: a flight's clone, or the card mid-slide. A re-render
+      // during a move then starts from that place, and never jumps.
+      let live: DOMRect | undefined;
+      const rect0 = el.getBoundingClientRect();
+      const inAir = flights.current.get(key);
+      if (inAir !== undefined) {
+        // The same landing place: the flight flies on, untouched.
+        const left = rect0.left - gridRect.left + grid.scrollLeft;
+        const top = rect0.top - gridRect.top + grid.scrollTop;
+        if (Math.abs(inAir.left - left) < 1 && Math.abs(inAir.top - top) < 1) {
+          const kept = places.current.get(key);
+          if (kept !== undefined) next.set(key, kept);
+          el.style.visibility = "hidden";
+          continue;
         }
+        live = inAir.clone.getBoundingClientRect();
+        inAir.flight.cancel();
+      }
+      const running = typeof el.getAnimations === "function" ? el.getAnimations() : [];
+      if (running.length > 0) {
+        live ??= el.getBoundingClientRect();
+        for (const anim of running) anim.cancel();
+      }
+      const list = el.closest("[data-cards]");
+      const rect = el.getBoundingClientRect();
+      const place: Place = {
+        left: rect.left - gridRect.left + grid.scrollLeft,
+        top: rect.top - gridRect.top + (list instanceof HTMLElement ? list.scrollTop : 0),
+        vtop: rect.top - gridRect.top,
+        col: el.closest("[data-col]")?.getAttribute("data-col") ?? "",
+      };
+      const prev = places.current.get(key);
+      next.set(key, place);
+      if (skip || reduced || prev === undefined) continue;
+      if (typeof el.animate !== "function") continue;
+      const centre = (r: DOMRect) => [r.left + r.width / 2, r.top + r.height / 2] as const;
+      if (prev.col !== place.col || inAir !== undefined) {
+        // The visual distance, so a list scrolled in either column still reads true.
+        let fx = prev.left - place.left;
+        let fy = prev.vtop - place.vtop;
+        if (live !== undefined) {
+          const [lx, ly] = centre(live);
+          const [rx, ry] = centre(rect);
+          fx = lx - rx;
+          fy = ly - ry;
+        }
+        if (fx === 0 && fy === 0) continue;
+        const clone = el.cloneNode(true) as HTMLElement;
+        clone.setAttribute("data-flight", "");
+        clone.setAttribute("aria-hidden", "true");
+        clone.inert = true;
+        clone.classList.add("is-traveling");
+        Object.assign(clone.style, {
+          position: "absolute",
+          margin: "0",
+          pointerEvents: "none",
+          left: `${place.left}px`,
+          top: `${rect.top - gridRect.top + grid.scrollTop}px`,
+          width: `${rect.width}px`,
+          listStyle: "none",
+        });
+        grid.append(clone);
+        const flight = clone.animate(
+          [
+            { transform: `translate(${fx}px, ${fy}px) rotate(-1.5deg) scale(1.02)` },
+            { transform: "translate(0, 0) rotate(0deg) scale(1)" },
+          ],
+          { duration: 340, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        );
+        if (!flight) {
+          clone.remove();
+          continue;
+        }
+        // The lift settles with the card, so the landing swaps no shadow in one frame.
+        clone
+          .querySelector<HTMLElement>(":scope > button")
+          ?.animate([{ boxShadow: "var(--shadow-3)" }, { boxShadow: "var(--shadow-1)" }], {
+            duration: 340,
+            easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            fill: "forwards",
+          });
+        el.style.visibility = "hidden";
+        const land = () => {
+          clone.remove();
+          // A later flight of the same card owns the card's visibility now.
+          if (flights.current.get(key)?.flight !== flight) return;
+          flights.current.delete(key);
+          el.style.visibility = "";
+        };
+        flight.onfinish = land;
+        flight.oncancel = land;
+        flights.current.set(key, {
+          flight,
+          clone,
+          left: place.left,
+          top: rect.top - gridRect.top + grid.scrollTop,
+        });
+      } else {
+        let dx = prev.left - place.left;
+        let dy = prev.top - place.top;
+        if (live !== undefined) {
+          const [lx, ly] = centre(live);
+          const [rx, ry] = centre(rect);
+          dx = lx - rx;
+          dy = ly - ry;
+        }
+        if (dx === 0 && dy === 0) continue;
+        el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], {
+          duration: 300,
+          easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+        });
       }
     }
-    rects.current = next;
+    // A card that left the board lands its flight at once.
+    for (const [key, { flight }] of flights.current) if (!next.has(key)) flight.cancel();
+    places.current = next;
   });
+  // A resize or the fonts settling changes every place at once: the next render records
+  // the new places without playing them.
   useEffect(() => {
-    if (travel.size === 0) return;
-    const timer = setTimeout(clearTravel, 500);
-    return () => clearTimeout(timer);
-  }, [travel, clearTravel]);
+    const mark = () => {
+      quiet.current = 1;
+    };
+    addEventListener("resize", mark);
+    document.fonts?.ready.then(mark).catch(() => undefined);
+    return () => removeEventListener("resize", mark);
+  }, [quiet]);
 }
 
 function DropMarker() {
   return <li aria-hidden="true" className="mx-1 h-0.5 shrink-0 rounded-full bg-primary" />;
 }
 
+/** The prototype's empty Needs you (board-clean-*.png): the reviewer's won face and the
+ *  two lines. */
+function WonEmpty({ reviewer }: { reviewer: string }) {
+  return (
+    <li
+      className="grid justify-items-start gap-2 px-2 py-3 text-muted-foreground text-xs"
+      data-slot="board-won"
+    >
+      <AgentAvatar agentRole="reviewer" name={reviewer} ringEnter={false} size={40} state="won" />
+      <b className="board-col-title text-foreground">Nothing waits on you</b>
+      <span>New blocks and questions land here first.</span>
+    </li>
+  );
+}
+
 function BoardColumn({
   column,
-  paused,
-  rowProps,
   draggingKey,
   hint,
+  feet,
+  wonReviewer,
+  rowProps,
   onDragOverColumn,
   onDropColumn,
   onCardDragStart,
@@ -149,10 +299,13 @@ function BoardColumn({
   performMove,
 }: {
   column: Lane;
-  paused: boolean;
-  rowProps: RowProps;
   draggingKey: string | null;
   hint: DropHint | undefined;
+  /** The avatar row's facts per card, from lib/board.ts cardFoot. */
+  feet: ReadonlyMap<string, CardFoot>;
+  /** The reviewer's name, for the empty Needs you column's won face. */
+  wonReviewer: string;
+  rowProps: RowProps;
   onDragOverColumn: (
     event: DragEvent<HTMLElement>,
     columnId: ColumnId,
@@ -171,7 +324,6 @@ function BoardColumn({
   const id = `col-${column.id}`;
   const loud = column.id === "needs-you";
   const hasIssues = column.rows.length > 0;
-  const alarm = loud && hasIssues;
   // Needs you is a view of Needs input and Blocked, not a state: it takes no drop, but its
   // cards drag out into any state column (MET-311).
   const accepts = draggingKey !== null && column.id !== "needs-you";
@@ -182,9 +334,9 @@ function BoardColumn({
     <section
       aria-labelledby={id}
       className={cn(
-        "flex max-h-full min-w-44 flex-1 basis-0 flex-col self-start rounded-xl border bg-muted/50 transition-[border-color,background-color] duration-100 dark:bg-card",
-        alarm && "border-destructive/40 bg-error-surface dark:bg-error-surface",
-        hovered && "border-ring bg-accent/40 dark:bg-input/24",
+        "flex max-h-full min-w-0 flex-col self-start rounded-lg px-1 pb-2",
+        loud && "bg-(--cue-ground) px-2",
+        hovered && "bg-accent/40",
       )}
       data-col={column.id}
       onDragLeave={(event) => {
@@ -197,49 +349,140 @@ function BoardColumn({
     >
       <h2
         className={cn(
-          "flex h-9 shrink-0 items-center gap-2 px-3 font-semibold text-sm",
-          alarm && "text-destructive-foreground",
+          "board-col-title mb-3 flex h-10 shrink-0 items-center gap-2 border-b py-2 pr-1 pl-1",
+          loud && "border-b-(--cue-line) text-(--cue-text)",
         )}
         id={id}
       >
-        {alarm && <CircleAlertIcon aria-hidden="true" className="size-4" />}
-        <span>{column.title}</span>
-        <Badge size="sm" variant={alarm ? "destructive" : "secondary"}>
+        {loud && (
+          <span
+            aria-hidden="true"
+            className="inline-block size-2.5 rounded-full bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]"
+            data-slot="cue-lamp"
+          />
+        )}
+        {column.title}
+        <span
+          className="ml-auto font-mono text-muted-foreground text-xs tabular-nums"
+          data-slot="col-count"
+        >
           {column.rows.length}
-        </Badge>
+        </span>
       </h2>
-      {hasIssues ? (
-        <ul className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto px-2 pb-2" ref={list}>
-          {column.rows.map((issue) => (
-            <Fragment key={issue.key}>
-              {hint?.columnId === column.id && hint.beforeKey === issue.key && <DropMarker />}
-              <BoardCard
-                dragging={draggingKey === issue.key}
-                issue={issue}
-                menu={
-                  <CardMenu
-                    issue={issue}
-                    onMove={(input) => performMove(issue.key, input)}
-                    readyOthers={readyOthers}
-                  />
-                }
-                onDragEnd={onCardDragEnd}
-                onDragStart={(event) => onCardDragStart(event, issue)}
-                onOpen={() => openDetail(issue)}
-                paused={paused}
-                rowProps={rowProps(issue.key)}
-              />
-            </Fragment>
-          ))}
-          {hint?.columnId === column.id && hint.beforeKey === null && <DropMarker />}
-        </ul>
-      ) : (
-        <p className="px-3 pb-3 text-muted-foreground text-xs">
-          {hint?.columnId === column.id && <DropMarker />}
-          {EMPTY[column.id]}
-        </p>
-      )}
+      <ul
+        className="grid min-h-10 flex-1 content-start gap-2 overflow-y-auto pb-1"
+        data-cards=""
+        ref={list}
+      >
+        {hasIssues ? (
+          <>
+            {column.rows.map((issue) => (
+              <Fragment key={issue.key}>
+                {hint?.columnId === column.id && hint.beforeKey === issue.key && <DropMarker />}
+                <BoardCard
+                  dragging={draggingKey === issue.key}
+                  foot={feet.get(issue.key)}
+                  issue={issue}
+                  menu={
+                    <CardMenu
+                      issue={issue}
+                      onMove={(input) => performMove(issue.key, input)}
+                      readyOthers={readyOthers}
+                    />
+                  }
+                  onDragEnd={onCardDragEnd}
+                  onDragStart={(event) => onCardDragStart(event, issue)}
+                  onOpen={() => openDetail(issue)}
+                  rowProps={rowProps(issue.key)}
+                />
+              </Fragment>
+            ))}
+            {hint?.columnId === column.id && hint.beforeKey === null && <DropMarker />}
+          </>
+        ) : (
+          <>
+            {hint?.columnId === column.id && <DropMarker />}
+            {loud ? (
+              <WonEmpty reviewer={wonReviewer} />
+            ) : (
+              <li className="grid justify-items-start gap-2 px-2 py-3 text-muted-foreground text-xs">
+                No issues here.
+              </li>
+            )}
+          </>
+        )}
+      </ul>
     </section>
+  );
+}
+
+/** One collapsed rail (MET-328): a button with the name, the count and the Done stack of
+ *  faces, and a drop target that moves a card into the column's state with no `after`. */
+function BoardRail({
+  column,
+  stack,
+  onToggle,
+  onDropRail,
+}: {
+  column: Lane;
+  /** The Done rail's stack: today's merge authors, newest first (personas.md, "Shipped"). */
+  stack: ReadonlyArray<{ name: string; role: AgentRole }>;
+  onToggle: () => void;
+  onDropRail: (event: DragEvent<HTMLElement>, columnId: ColumnId) => void;
+}) {
+  const key = RAIL_KEY[column.id as "backlog" | "done"];
+  const [over, setOver] = useState(false);
+  return (
+    <button
+      aria-expanded={false}
+      aria-keyshortcuts={key}
+      aria-label={`${column.title}, ${column.rows.length} issues. Expand (${key})`}
+      className={cn(
+        "grid w-full cursor-pointer justify-items-center gap-3 rounded-lg border border-transparent bg-transparent px-0 py-2 text-center text-foreground outline-none transition-colors [transition-duration:var(--dur-hover)]",
+        "hover:border-border hover:bg-secondary focus-visible:ring-2 focus-visible:ring-ring",
+        over && "border-border bg-secondary",
+      )}
+      data-rail={column.id}
+      title={`Expand ${column.title} (${key})`}
+      type="button"
+      onClick={onToggle}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        setOver(false);
+      }}
+      onDragOver={(event) => {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        setOver(true);
+      }}
+      onDrop={(event) => {
+        setOver(false);
+        onDropRail(event, column.id);
+      }}
+    >
+      <span className="board-rail-name w-full border-b pb-2 text-muted-foreground">
+        {column.title}
+      </span>
+      <span className="board-rail-count" data-slot="rail-count">
+        {column.rows.length}
+      </span>
+      {stack.length > 0 && (
+        <span className="flex flex-col">
+          {stack.map((mate, index) => (
+            <span className={index > 0 ? "-mt-1.5" : undefined} key={mate.name}>
+              <AgentAvatar
+                agentRole={mate.role}
+                name={mate.name}
+                ringEnter={false}
+                size={24}
+                state="won"
+              />
+            </span>
+          ))}
+        </span>
+      )}
+      <Kbd>{key}</Kbd>
+    </button>
   );
 }
 
@@ -254,13 +497,10 @@ const SKELETON = [
 
 function BoardSkeleton() {
   return (
-    <div className="flex gap-3 p-4 pt-0" aria-hidden="true">
+    <div className="grid grid-cols-6 items-start gap-2.5 px-4 pb-4 pt-0" aria-hidden="true">
       {SKELETON.map((col) => (
-        <div
-          className="flex min-w-44 flex-1 basis-0 flex-col gap-1.5 rounded-xl border bg-muted/50 p-2"
-          key={col.id}
-        >
-          <Skeleton className="m-1 h-4 w-24" />
+        <div className="grid gap-2 px-1 pb-2" key={col.id}>
+          <Skeleton className="h-5 w-24" />
           {col.rows.map((row) => (
             <Skeleton className="h-16" shape="card" key={row} />
           ))}
@@ -270,17 +510,29 @@ function BoardSkeleton() {
   );
 }
 
-export function Board({ api, now, pause }: ShellContext) {
+export function Board({ api, holds, now, setViewCommands }: ShellContext) {
   const board = api.board;
   const snapshot = board.status === "ready" ? board.data : undefined;
+  const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;
 
   // The optimistic moves (D-073): the overlay wins over every snapshot until the route
   // answers; on 2xx it stays until a snapshot carries the write, on an error it drops and
   // the card goes back.
   const [pending, setPending] = useState<ReadonlyMap<string, PendingMove>>(() => new Map());
-  const [travel, setTravel] = useState<ReadonlySet<string>>(() => new Set());
   const keys = useRef(new IdempotencyKeys()).current;
-  const clearTravel = useCallback(() => setTravel(new Set()), []);
+
+  // The rails (MET-328): component state only, closed on each load (call 6). A toggle is
+  // not a board-data change, so it marks the FLIP quiet: the columns resize, the cards do
+  // not travel.
+  const [rails, setRails] = useState({ backlog: false, done: false });
+  const quietFlip = useRef(0);
+  const toggleRail = useCallback((which: "backlog" | "done") => {
+    quietFlip.current = 1;
+    setRails((prev) => ({ ...prev, [which]: !prev[which] }));
+  }, []);
+
+  // A card's flight into a closed rail (motion.md): the ghost the drop leaves behind.
+  const [ghost, setGhost] = useState<RailGhost | null>(null);
 
   // The drag in flight: the card, and where it hovers. The drag moves the card even under
   // the pointer, so the pin never holds it (MET-311).
@@ -293,6 +545,8 @@ export function Board({ api, now, pause }: ShellContext) {
   const [newIssueOpen, setNewIssueOpen] = useState(false);
   const detail = useDetailPane();
   const boardRef = useRef<HTMLElement | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const ghostRef = useRef<HTMLDivElement | null>(null);
 
   const baseColumns = useMemo(
     () =>
@@ -306,6 +560,28 @@ export function Board({ api, now, pause }: ShellContext) {
     () => baseColumns?.map(({ issues, ...c }: Column): Lane => ({ ...c, rows: issues })),
     [baseColumns],
   );
+
+  // The avatar row's facts (MET-328, call 9), joined from the agents stream: the card's
+  // agent, its state treatment, and the held or elapsed time. The shown rows read the map
+  // by key, so a pinned row keeps the foot it had (MET-61).
+  const feet = useMemo(() => {
+    const map = new Map<string, CardFoot>();
+    if (agents === undefined) return map;
+    for (const issue of snapshot?.issues ?? []) {
+      const foot = cardFoot(issue, agents, holds, now);
+      if (foot !== undefined) map.set(issue.key, foot);
+    }
+    return map;
+  }, [agents, snapshot, holds, now]);
+
+  // The Done rail's stack: today's merge authors (personas.md, "Shipped").
+  const wonStack = useMemo(() => {
+    const today = mergesToday(api.studio.snapshot?.merges ?? [], now);
+    return [...new Set(today.map((merge) => merge.author))].slice(0, 5).flatMap((name) => {
+      const agent = agents?.find((a) => a.name === name);
+      return agent === undefined ? [] : [{ name, role: agent.role }];
+    });
+  }, [api.studio.snapshot, agents, now]);
 
   // The owner's own action is not a live update (MET-61, MET-311): the dragged card and
   // any card with a pending move never pin, so the move applies at once even under the
@@ -321,7 +597,7 @@ export function Board({ api, now, pause }: ShellContext) {
   );
   const { shown: columns, rowProps } = usePin(lanes, issueKey, PIN);
 
-  useCardTravel(boardRef, travel, clearTravel);
+  useCardFlip(gridRef, quietFlip);
 
   // A snapshot that carries a move's write (a newer updatedAt) retires its overlay. A card
   // the snapshot lacks keeps its overlay, so a partial snapshot never drops a pending card.
@@ -375,6 +651,31 @@ export function Board({ api, now, pause }: ShellContext) {
       const card =
         snapshot?.issues.find((issue) => issue.key === key) ?? pending.get(key)?.card ?? undefined;
       if (card === undefined) return;
+      // A move into a closed rail takes the card out of the list: catch where it stands,
+      // so it can fly to the rail and leave (motion.md). Reduced motion skips the ghost.
+      const rail =
+        input.state.toLowerCase() === "backlog"
+          ? "backlog"
+          : input.state.toLowerCase() === "done"
+            ? "done"
+            : undefined;
+      if (rail !== undefined && !rails[rail] && !reducedMotion()) {
+        const grid = gridRef.current;
+        const el = grid?.querySelector<HTMLElement>(`[data-issue-key="${key}"]`);
+        if (grid !== null && el !== null && el !== undefined) {
+          const rect = el.getBoundingClientRect();
+          const gridRect = grid.getBoundingClientRect();
+          setGhost({
+            card,
+            rail,
+            from: {
+              left: rect.left - gridRect.left + grid.scrollLeft,
+              top: rect.top - gridRect.top,
+              width: rect.width,
+            },
+          });
+        }
+      }
       moveSequence.current += 1;
       const entry: PendingMove = {
         key,
@@ -384,7 +685,6 @@ export function Board({ api, now, pause }: ShellContext) {
         sequence: moveSequence.current,
       };
       setPending((prev) => new Map(prev).set(key, entry));
-      setTravel((prev) => new Set(prev).add(key));
       try {
         const written = await moveIssue(key, input, keys);
         // The route answered 2xx: the overlay keeps the persisted result, and a snapshot
@@ -397,7 +697,7 @@ export function Board({ api, now, pause }: ShellContext) {
       } catch (error) {
         const failure = writeFailure(error);
         setPending((prev) => dropPendingMove(prev, key, entry));
-        setTravel((prev) => new Set(prev).add(key));
+        setGhost(null);
         toast.add({
           type: failure.code === "busy" ? "warning" : "error",
           title: failure.code === "busy" ? `${key} is running` : `${key}: move rolled back`,
@@ -408,7 +708,7 @@ export function Board({ api, now, pause }: ShellContext) {
         });
       }
     },
-    [snapshot, pending, keys],
+    [snapshot, pending, keys, rails],
   );
 
   const onDropColumn = useCallback(
@@ -429,6 +729,81 @@ export function Board({ api, now, pause }: ShellContext) {
     },
     [baseColumns, onCardDragEnd, performMove],
   );
+
+  // A drop on a collapsed rail sets only the state, with no `after` (D-073): the move
+  // route already reads a body without one.
+  const onDropRail = useCallback(
+    (event: DragEvent<HTMLElement>, columnId: ColumnId): void => {
+      const key = draggingRef.current;
+      if (key === null) return;
+      event.preventDefault();
+      const body = dropMove(baseColumns ?? [], key, columnId, 0);
+      onCardDragEnd();
+      if (body !== undefined) void performMove(key, body);
+    },
+    [baseColumns, onCardDragEnd, performMove],
+  );
+
+  // The ghost's flight to the rail it entered: 340 ms on ease-out, then it leaves the
+  // list. Reduced motion never mounts it, and a missing rail drops it at once.
+  useLayoutEffect(() => {
+    if (ghost === null) return;
+    const grid = gridRef.current;
+    const flight = grid?.querySelector<HTMLElement>(`[data-rail="${ghost.rail}"]`);
+    if (grid === null || grid === undefined || flight === null || flight === undefined) {
+      setGhost(null);
+      return;
+    }
+    const gridRect = grid.getBoundingClientRect();
+    const railRect = flight.getBoundingClientRect();
+    const el = ghostRef.current;
+    if (el !== null && typeof el.animate === "function") {
+      el.animate(
+        [
+          { transform: "none", opacity: 1 },
+          {
+            transform: `translate(${railRect.left - gridRect.left - ghost.from.left}px, ${
+              railRect.top - gridRect.top - ghost.from.top
+            }px)`,
+            opacity: 0,
+          },
+        ],
+        { duration: 340, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+      );
+    }
+    const timer = setTimeout(() => setGhost(null), 400);
+    return () => clearTimeout(timer);
+  }, [ghost]);
+
+  // [ and ] toggle the rails, only while the Board is the view (MET-328, call 4): the
+  // keys do nothing while a text field has focus, a dialog or the palette is open, or a
+  // modifier is held.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+      if (isTypingTarget(event.target as HTMLElement | null)) return;
+      if (document.querySelector("[role=dialog]") !== null) return;
+      if (event.key === "[") {
+        event.preventDefault();
+        toggleRail("backlog");
+      } else if (event.key === "]") {
+        event.preventDefault();
+        toggleRail("done");
+      }
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [toggleRail]);
+
+  // The palette carries both rail toggles (MET-328, call 4).
+  useEffect(() => {
+    setViewCommands?.(
+      railCommands(
+        () => toggleRail("backlog"),
+        () => toggleRail("done"),
+      ),
+    );
+  }, [setViewCommands, toggleRail]);
 
   // The detail pane's Move to menu acts through the board, so the overlay moves with it.
   useEffect(() => {
@@ -479,7 +854,28 @@ export function Board({ api, now, pause }: ShellContext) {
 
   // No good read of Linear yet: an empty board would claim nothing needs you.
   const neverRead = snapshot?.fetchedAt === null && snapshot.error !== undefined;
-  const paused = pause.shown.paused;
+
+  const laneOf = (id: ColumnId): Lane | undefined => columns?.find((c) => c.id === id);
+  const needsColumn = laneOf("needs-you");
+  const backlogColumn = laneOf("backlog");
+  const readyColumn = laneOf("ready");
+  const progressColumn = laneOf("in-progress");
+  const reviewColumn = laneOf("in-review");
+  const doneColumn = laneOf("done");
+  const reviewer = agents?.find((a) => a.role === "reviewer")?.name ?? "reviewer";
+  const columnProps = {
+    draggingKey,
+    feet,
+    hint,
+    onCardDragEnd,
+    onCardDragStart,
+    onDragOverColumn,
+    onDropColumn,
+    openDetail,
+    performMove,
+    rowProps,
+    wonReviewer: reviewer,
+  };
 
   return (
     <section
@@ -493,22 +889,22 @@ export function Board({ api, now, pause }: ShellContext) {
           onClick={() => setNewIssueOpen(true)}
           size="sm"
           className="mr-auto"
-          variant="outline"
+          variant="default"
         >
           <PlusIcon aria-hidden="true" />
           New issue
         </Button>
-        <Button data-coordinator-opener="" onClick={openCoordinator} size="sm" variant="outline">
-          <BotIcon aria-hidden="true" />
-          Coordinator
-        </Button>
         {snapshot && (
-          <span>
+          <span className="max-md:hidden">
             {snapshot.fetchedAt
               ? `Linear, read ${sinceText(snapshot.fetchedAt, now)}`
               : "Not read from Linear yet"}
           </span>
         )}
+        <Button data-coordinator-opener="" onClick={openCoordinator} size="sm" variant="outline">
+          <BotIcon aria-hidden="true" />
+          <span className="max-md:sr-only">Coordinator</span>
+        </Button>
         {snapshot?.error && !neverRead && (
           <span className="text-warning-foreground">
             Last read failed: {snapshot.error}. Showing the last good read.
@@ -522,27 +918,71 @@ export function Board({ api, now, pause }: ShellContext) {
           text={`Could not read the board from Linear. ${board.status === "error" ? board.error : (snapshot?.error ?? "")}`}
         />
       )}
-      {snapshot && !neverRead && (
-        <ScrollArea className="min-h-0 flex-1">
-          <div className="flex h-full items-start gap-3 px-4 pb-4">
-            {columns?.map((column) => (
-              <BoardColumn
-                column={column}
-                draggingKey={draggingKey}
-                hint={hint}
-                key={column.id}
-                onCardDragEnd={onCardDragEnd}
-                onCardDragStart={onCardDragStart}
-                onDragOverColumn={onDragOverColumn}
-                onDropColumn={onDropColumn}
-                openDetail={openDetail}
-                paused={paused}
-                performMove={performMove}
-                rowProps={rowProps}
+      {snapshot && !neverRead && columns !== undefined && (
+        <div
+          className="board-grid relative h-full"
+          data-rails={railVariant(rails.backlog, rails.done)}
+          data-slot="board"
+          ref={gridRef}
+        >
+          {needsColumn !== undefined && <BoardColumn column={needsColumn} {...columnProps} />}
+          {rails.backlog && backlogColumn !== undefined ? (
+            <BoardColumn column={backlogColumn} {...columnProps} />
+          ) : (
+            backlogColumn !== undefined && (
+              <BoardRail
+                column={backlogColumn}
+                stack={[]}
+                onDropRail={onDropRail}
+                onToggle={() => toggleRail("backlog")}
               />
-            ))}
-          </div>
-        </ScrollArea>
+            )
+          )}
+          {readyColumn !== undefined && <BoardColumn column={readyColumn} {...columnProps} />}
+          {progressColumn !== undefined && <BoardColumn column={progressColumn} {...columnProps} />}
+          {reviewColumn !== undefined && <BoardColumn column={reviewColumn} {...columnProps} />}
+          {rails.done && doneColumn !== undefined ? (
+            <BoardColumn column={doneColumn} {...columnProps} />
+          ) : (
+            doneColumn !== undefined && (
+              <BoardRail
+                column={doneColumn}
+                stack={wonStack}
+                onDropRail={onDropRail}
+                onToggle={() => toggleRail("done")}
+              />
+            )
+          )}
+          {ghost !== null && (
+            <div
+              aria-hidden="true"
+              className="is-traveling pointer-events-none absolute"
+              data-ghost=""
+              ref={ghostRef}
+              style={{
+                left: ghost.from.left,
+                top: ghost.from.top,
+                width: ghost.from.width,
+              }}
+            >
+              <BoardCard
+                dragging={false}
+                foot={feet.get(ghost.card.key)}
+                issue={ghost.card}
+                menu={undefined}
+                onDragEnd={() => undefined}
+                onDragStart={() => undefined}
+                onOpen={() => undefined}
+                rowProps={{
+                  onPointerEnter: () => undefined,
+                  onPointerLeave: () => undefined,
+                  onFocus: () => undefined,
+                  onBlur: () => undefined,
+                }}
+              />
+            </div>
+          )}
+        </div>
       )}
       <NewIssueDialog onOpenChange={setNewIssueOpen} open={newIssueOpen} />
     </section>

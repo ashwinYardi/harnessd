@@ -517,3 +517,102 @@
     }
   }
 }
+
+/* ---------- Board (MET-328, D-075): heads and hairlines, rails and cards ----------
+   The look is the prototype's board (docs/design/studio/index.html "Board"): columns
+   carry no border box and no fill, only a 40 px head with a hairline under it, and
+   Backlog and Done collapse to 56 px rails. The values here are the prototype's own, on
+   the tokens above; no token is new. The card travel (motion.md) runs from
+   useCardFlip in the Board, so the stylesheet only carries the traveling treatment. */
+@layer components {
+  /* The grid's four templates: closed keeps the four live columns at 210 px; one open
+     rail shrinks them to 190; both open share six 160 px columns. */
+  .board-grid {
+    display: grid;
+    align-items: start;
+    gap: var(--space-2h);
+    grid-template-columns: minmax(210px, 1fr) 56px repeat(3, minmax(210px, 1fr)) 56px;
+    /* Columns never shrink below their floor, so a narrow window scrolls sideways
+       (DESIGN.md, "Layout") rather than squeezing a column. The gutters live here, not
+       in a utility, so the mobile rule below can replace them: a Tailwind utility would
+       outrank this layer and the mobile padding would never apply. */
+    overflow-x: auto;
+    padding: 0 var(--space-4) var(--space-4);
+  }
+  .board-grid[data-rails="backlog"] {
+    grid-template-columns: minmax(190px, 1fr) minmax(190px, 1fr) repeat(3, minmax(190px, 1fr)) 56px;
+  }
+  .board-grid[data-rails="done"] {
+    grid-template-columns: minmax(190px, 1fr) 56px repeat(3, minmax(190px, 1fr)) minmax(190px, 1fr);
+  }
+  .board-grid[data-rails="both"] {
+    grid-template-columns: repeat(6, minmax(160px, 1fr));
+  }
+  /* The prototype's mobile rule (its "Responsive" block): at 390 px the columns are
+     252 px, the rails stay 56 px, and the board scrolls sideways with scroll-snap. A
+     column never narrows below 210 px: an open rail keeps its own 252 px track, so the
+     same rail state that draws a template on the desktop draws one here. */
+  @media (max-width: 767.98px) {
+    .board-grid {
+      overflow-x: auto;
+      scroll-snap-type: x mandatory;
+      padding: var(--space-1) var(--space-2) var(--space-3);
+      margin: 0 calc(-1 * var(--space-2));
+      scroll-padding-inline: var(--space-2);
+      grid-template-columns: 252px 56px 252px 252px 252px 56px;
+    }
+    .board-grid[data-rails="backlog"] {
+      grid-template-columns: 252px 252px 252px 252px 252px 56px;
+    }
+    .board-grid[data-rails="done"] {
+      grid-template-columns: 252px 56px 252px 252px 252px 252px;
+    }
+    .board-grid[data-rails="both"] {
+      grid-template-columns: repeat(6, 252px);
+    }
+    .board-grid > :not([data-flight]) {
+      scroll-snap-align: start;
+    }
+  }
+  /* A travelling card floats over its column (motion.md, "Card travel"): the moved
+     card gains is-traveling for the flight, and the ghost that flies to a closed rail
+     carries it too. */
+  .board-grid .is-traveling {
+    position: relative;
+    z-index: 5;
+  }
+  /* The column head's name (tokens.md, "Type scale"): board column heads use 16 px of
+     the display face. The rail's count is the prototype's 24 px display figure, and its
+     name the 13 px station label. */
+  .board-col-title {
+    font: 650 1rem / 1.2 var(--font-display);
+    font-stretch: 90%;
+  }
+  .board-rail-name {
+    font: 650 0.8125rem / 1 var(--font-display);
+    font-stretch: 84%;
+  }
+  .board-rail-count {
+    font: 700 1.5rem / 1 var(--font-display);
+    font-stretch: 80%;
+    font-variant-numeric: tabular-nums;
+  }
+  /* The prototype's priority mark: three bars, 4, 7 and 10 px tall, in the text colour.
+     High keeps its third bar dimmed (index.html, `.prio--high`). */
+  [data-slot="prio-bars"] {
+    display: inline-flex;
+    gap: var(--space-px);
+    align-items: end;
+    height: 10px;
+  }
+  .prio--high [data-slot="prio-bars"] > b:nth-child(3) {
+    opacity: 0.3;
+  }
+}
+
+/* The lift of a travelling card (motion.md, "Card travel"). It sits outside every layer,
+   so it beats the card's own shadow utility for the length of the flight. */
+.board-grid .is-traveling > button,
+.board-grid [data-ghost] > li > button {
+  box-shadow: var(--shadow-3);
+}

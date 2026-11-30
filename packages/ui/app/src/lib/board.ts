@@ -2,8 +2,11 @@
 // optimistic write path: the overlay wins over every snapshot until the route answers
 // (D-073), and the column order is the daemon's queue order so the screen matches what the
 // loop picks next (D-006, D-050).
-import type { BoardIssue, TokenSum } from "@harnessd/shared";
+import type { AgentRole, AgentView, BoardIssue, HarnessLimit, TokenSum } from "@harnessd/shared";
+import type { AgentCardState } from "./agentState.ts";
 import { tokens } from "./format.ts";
+import { activeLimits } from "./limits.ts";
+import { localClock, span } from "./studio.ts";
 
 export type ColumnId = "needs-you" | "backlog" | "ready" | "in-progress" | "in-review" | "done";
 
@@ -22,7 +25,7 @@ const STATE_COLUMNS: ReadonlyArray<[ColumnId, string]> = [
 ];
 
 /** True for issues a human must act on: Needs input, or Blocked at the merge gate. */
-export function needsYou(issue: BoardIssue): boolean {
+export function needsYou(issue: Pick<BoardIssue, "blocked" | "state">): boolean {
   return issue.blocked !== undefined || issue.state.toLowerCase() === "needs input";
 }
 
@@ -283,4 +286,74 @@ export function groupBoard(issues: readonly BoardIssue[]): Column[] {
   }
   for (const column of columns) column.issues.sort(compareBoardOrder);
   return columns;
+}
+
+/** The board grid's variant (MET-328, docs/design/studio/index.html `.board`): each rail
+ *  state draws one of the prototype's four column templates — closed keeps the four live
+ *  columns at 210 px, one open rail shrinks them to 190, and both open share six 160 px
+ *  columns. The mobile rule in index.css overrides all four with its fixed 252 px tracks. */
+export type RailVariant = "closed" | "backlog" | "done" | "both";
+
+/** The grid variant the rails' open state picks, so the CSS and the tests name it once. */
+export function railVariant(backlogOpen: boolean, doneOpen: boolean): RailVariant {
+  if (backlogOpen && doneOpen) return "both";
+  if (backlogOpen) return "backlog";
+  if (doneOpen) return "done";
+  return "closed";
+}
+
+/** One card foot's facts (MET-328): the teammate on the card, its state treatment, and the
+ *  held or elapsed time. A card with no agent — or one the roster does not name — has no
+ *  avatar row at all. */
+export interface CardFoot {
+  /** The teammate's name: the avatar's seed. */
+  name: string;
+  /** The teammate's role: its gel is the avatar disc. */
+  role: AgentRole;
+  /** The avatar's state treatment (personas.md): cue states win, then a hold, then the run. */
+  state: AgentCardState;
+  /** "Held until 09:50" while a hold is on the run's harness, the run's elapsed time while
+   *  it is live, and undefined when neither shows. */
+  time: string | undefined;
+}
+
+/**
+ * The card foot (MET-328, call 9): the Studio avatar row joined from the agents stream the
+ * UI already gets. A needs-you card shows the teammate waiting and no time text — the why
+ * line carries the words. Otherwise a hold in force on the harness this run uses (its own,
+ * or the agent's configured one, MET-81) shows the resume time and the limited face, and a
+ * live run shows its elapsed time. Cue states beat everything (personas.md).
+ */
+export function cardFoot(
+  issue: Pick<BoardIssue, "key" | "agent" | "blocked" | "state">,
+  agents: readonly AgentView[],
+  holds: readonly HarnessLimit[],
+  now: Date,
+): CardFoot | undefined {
+  const name = issue.agent;
+  if (name === undefined) return undefined;
+  const agent = agents.find((a) => a.name === name);
+  if (agent === undefined) return undefined;
+  const waiting = { name, role: agent.role, time: undefined } satisfies Omit<CardFoot, "state"> & {
+    time: undefined;
+  };
+  if (needsYou(issue)) {
+    return {
+      ...waiting,
+      state: issue.state.toLowerCase() === "needs input" ? "needs_you" : "blocked",
+    };
+  }
+  const run = agent.runs.find((r) => r.issueKey === issue.key);
+  const hold = activeLimits(holds, now).find((l) => l.harness === (run?.harness ?? agent.harness));
+  if (hold !== undefined) {
+    return { ...waiting, state: "limited", time: `Held until ${localClock(hold.until)}` };
+  }
+  if (run !== undefined) {
+    return {
+      ...waiting,
+      state: run.stopping ? "paused" : "working",
+      time: span(now.getTime() - Date.parse(run.startedAt)),
+    };
+  }
+  return { ...waiting, state: "idle" };
 }
