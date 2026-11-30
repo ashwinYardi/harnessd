@@ -898,3 +898,38 @@ test("a question card and its answer replay through the thread read after a reco
   await flush();
   expect(document.querySelectorAll('[data-slot="question-answered"]').length).toBe(1);
 });
+
+test("a mounted thread takes question and answer events live, behind its history cursor (review R1)", async () => {
+  // The thread starts empty: the question arrives only as a live event.
+  serveThread([]);
+  await render(<CoordinatorThread />);
+  await flush();
+  expect(document.querySelector('[data-question-card="q1"]')).toBeNull();
+
+  // The loop raises the question: the card renders without a reload.
+  pushFrame("coordinator.question", questionItem());
+  await flush();
+  const card = document.querySelector<HTMLElement>('[data-question-card="q1"]');
+  expect(card).not.toBeNull();
+  expect(card?.textContent).toContain("Spend on the paid API?");
+  expect(document.querySelectorAll("[data-question-option]").length).toBe(2);
+
+  // Another tab answers: the same card collapses to the answered view.
+  pushFrame("coordinator.answer", answeredItem());
+  await flush();
+  expect(document.querySelector('[data-slot="question-answered"]')).not.toBeNull();
+  expect(document.querySelectorAll("[data-question-option]").length).toBe(0);
+
+  // A later chat event lands and a refill reads history from the advanced cursor:
+  // the question and its answer stay, because both were merged by id.
+  pushFrame("coordinator.message", item({ seq: 99, type: "assistant", text: "Noted." }));
+  await flush();
+  pushFrame("snapshot-required", { reason: "too-old" });
+  await flush();
+  await flush();
+  expect(document.querySelector('[data-question-card="q1"]')).not.toBeNull();
+  expect(document.querySelector('[data-slot="question-answered"]')).not.toBeNull();
+  // One copy each: the refill's GET answer never duplicates the merged items.
+  expect(document.querySelectorAll('[data-question-card="q1"]').length).toBe(1);
+  expect(document.querySelectorAll('[data-slot="question-answered"]').length).toBe(1);
+});

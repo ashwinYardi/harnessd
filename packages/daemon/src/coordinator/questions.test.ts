@@ -1,12 +1,15 @@
 // The question feed and the answer flow (MET-315): a fake BoardWriter and Linear record
 // every write, so the tests check the three writes' order, the item and event each side
-// publishes, and the error contract of the answer route.
+// publishes, and the error contract of the answer route. The resumable-retry cases run
+// against the real BoardWriter and its idempotency map (review R2).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { CoordinatorQuestionItem, ServerEvent } from "@harnessd/shared";
-import type { BoardWriter } from "../server/board-writer.ts";
+import type { BoardIssue, CoordinatorQuestionItem, ServerEvent } from "@harnessd/shared";
+import type { LinearClient } from "../linear/client.ts";
+import { type BoardWriter, createBoardWriter } from "../server/board-writer.ts";
 import { createEventBus } from "../server/events.ts";
 import { HttpError } from "../server/router.ts";
+import type { BoardReader } from "../server/ui.ts";
 import { openThreadStore } from "./chat-store.ts";
 import {
   commentBody,
@@ -391,4 +394,245 @@ test("the feed's openQuestions skips an answered question and keeps the oldest f
     h.feed.openQuestions().map((question) => question.id),
     [second.id],
   );
+});
+
+// --- the answer is resumable by stage, with the real BoardWriter (review R2) ------
+
+interface DemoIssue {
+  id: string;
+  key: string;
+  description: string;
+  state: string;
+}
+
+/**
+ * A fake Linear that satisfies the BoardWriter's own calls, with a failure switch on the
+ * Ready move of one issue id, so the retry path runs against the writer's real
+ * idempotency behavior instead of a stubbed writer.
+ */
+function writerLinear(issues: Record<string, DemoIssue>) {
+  const calls = { comments: [] as string[], updates: [] as Array<Record<string, unknown>> };
+  let failMoveOf: string | undefined;
+  const toBoard = (issue: DemoIssue) => ({
+    id: issue.id,
+    key: issue.key,
+    title: `Title ${issue.key}`,
+    state: issue.state,
+    priority: 3,
+    labels: [],
+    blockedBy: [],
+    updatedAt: new Date().toISOString(),
+    url: `https://linear.app/t/issue/${issue.key}/x`,
+  });
+  const linear = {
+    calls,
+    setFailedMove(issueId: string | undefined): void {
+      failMoveOf = issueId;
+    },
+    async readIssue(key: string) {
+      const issue = Object.values(issues).find((i) => i.key === key);
+      if (issue === undefined) throw new Error(`unknown issue ${key}`);
+      return {
+        issue: { id: issue.id, description: issue.description, key: issue.key },
+        team: { id: "team-1", key: "MET" },
+        project: null,
+        board: toBoard(issue),
+      };
+    },
+    async comment(issueId: string, body: string) {
+      const issue = issues[issueId];
+      if (issue === undefined) throw new Error(`unknown issue ${issueId}`);
+      calls.comments.push(body);
+      return `comment-${calls.comments.length}`;
+    },
+    async updateIssue(issueId: string, input: Record<string, unknown>) {
+      const issue = issues[issueId];
+      if (issue === undefined) throw new Error(`unknown issue ${issueId}`);
+      if (input.stateId !== undefined && issueId === failMoveOf) {
+        throw new Error("Linear refused the move");
+      }
+      if (input.stateId !== undefined) issue.state = "Ready";
+      if (typeof input.description === "string") issue.description = input.description;
+      calls.updates.push({ issueId, ...input });
+      return toBoard(issue);
+    },
+    async findState(_teamId: string, state: string) {
+      return state === "Ready" ? "state-ready" : `state-${state}`;
+    },
+    async listBoardChildren() {
+      return [];
+    },
+    async getIssue(issueId: string) {
+      const issue = issues[issueId];
+      if (issue === undefined) throw new Error(`unknown issue ${issueId}`);
+      return { key: issue.key, state: issue.state, url: toBoard(issue).url };
+    },
+  };
+  return linear;
+}
+
+/** A board the real writer can upsert into, with the loop's empty snapshot. */
+function writerBoard(): BoardReader {
+  let issues: BoardIssue[] = [];
+  const snapshot = () => ({
+    fetchedAt: new Date().toISOString(),
+    issues: [...issues],
+  });
+  return {
+    async read() {
+      return snapshot();
+    },
+    upsert(issue) {
+      issues = issues.filter((i) => i.id !== issue.id).concat(issue);
+    },
+    cached: () => snapshot(),
+  };
+}
+
+interface WriterHarness {
+  feed: ReturnType<typeof createQuestionFeed>;
+  route: ReturnType<typeof createQuestionAnswerer>;
+  linear: ReturnType<typeof writerLinear>;
+  issues: Record<string, DemoIssue>;
+  store: ReturnType<typeof openThreadStore>;
+}
+
+async function writerHarness(movedIssueIds: string[]): Promise<WriterHarness> {
+  const { mkdtemp } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-questions-writer-"));
+  const store = openThreadStore({ home: dir, repoDir: "/repo", repoName: "harnessd", now: at });
+  await store.load();
+  const bus = createEventBus({ instanceId: "test" });
+  const feed = createQuestionFeed({ thread: store, bus, log: () => {} });
+  const issues: Record<string, DemoIssue> = {
+    "issue-12": {
+      id: "issue-12",
+      key: "MET-12",
+      description: "The brief.",
+      state: "Needs input",
+    },
+    "issue-13": {
+      id: "issue-13",
+      key: "MET-13",
+      description: "The part.",
+      state: "Needs input",
+    },
+  };
+  const linear = writerLinear(issues);
+  const writer = createBoardWriter({
+    linear: () => linear as unknown as LinearClient,
+    team: () => ({ teamId: "MET" }),
+    board: writerBoard(),
+    loop: () => ({ lastPollAt: null, runs: [], blocked: [], limits: [], usage: {} }),
+    shipped: () => ({}),
+    bus,
+    log: () => {},
+    now: at,
+  });
+  const question = await feed.record({
+    source: "review",
+    trigger: "money",
+    question: "Spend on the paid API?",
+    options: ["Yes", "No"],
+    recommendation: "Yes",
+    issueKey: "MET-12",
+    issueId: "issue-12",
+    movedIssueIds,
+  });
+  void question;
+  const route = createQuestionAnswerer({
+    feed,
+    writer: writer as unknown as Parameters<typeof createQuestionAnswerer>[0]["writer"],
+    linear: () => linear,
+    ready: () => true,
+    log: () => {},
+    now: at,
+  });
+  return { feed, route, linear, issues, store };
+}
+
+test("a failed Ready move resumes by stage: one comment, one answer line, both Ready (review R2)", async () => {
+  const h = await writerHarness(["issue-12", "issue-13"]);
+  const question = h.feed.openQuestions()[0];
+  assert.ok(question, "the seeded question is open");
+  // The part's Ready move fails: the comment, the description and the parent move stand.
+  h.linear.setFailedMove("issue-13");
+  await assert.rejects(
+    h.route.answer(question.id, { option: "Yes", idempotencyKey: "key-resume-1" }),
+    /Linear refused the move/,
+  );
+  assert.equal(h.issues["issue-12"]?.state, "Ready", "the parent move landed");
+  assert.equal(h.issues["issue-13"]?.state, "Needs input", "the part move failed");
+  assert.equal(h.store.items.filter((item) => item.type === "answer").length, 0);
+
+  // The retry continues from the recorded progress: no second comment, no second answer
+  // line under the section, no idempotency_conflict, and only the owed move runs.
+  h.linear.setFailedMove(undefined);
+  const answered = await h.route.answer(question.id, {
+    option: "Yes",
+    idempotencyKey: "key-resume-1",
+  });
+  assert.equal(answered.option, "Yes");
+  assert.equal(h.linear.calls.comments.length, 1, "the comment posted once");
+  const parent = h.issues["issue-12"];
+  assert.ok(parent, "the parent issue is in the fake Linear");
+  assert.equal(
+    [...parent.description.matchAll(/### Owner answers/g)].length,
+    1,
+    "one answer line in the description",
+  );
+  assert.match(parent.description, /- Spend on the paid API\? → Yes\n$/);
+  assert.equal(parent.state, "Ready");
+  assert.equal(h.issues["issue-13"]?.state, "Ready");
+  assert.deepEqual(h.feed.openQuestions(), [], "the card is answered");
+  assert.ok(h.feed.answerOf(question.id), "the answer item landed");
+});
+
+test("a retry whose parent already moved does not fail the Needs input precondition (review R2)", async () => {
+  const h = await writerHarness(["issue-12", "issue-13"]);
+  const question = h.feed.openQuestions()[0];
+  assert.ok(question);
+  // The parent move succeeds and the part move fails: on the retry the parent is in
+  // Ready, so the first-attempt precondition would answer 409 resolved without the
+  // recorded progress.
+  h.linear.setFailedMove("issue-13");
+  await assert.rejects(
+    h.route.answer(question.id, { option: "Yes", idempotencyKey: "key-resume-2" }),
+    /Linear refused the move/,
+  );
+  assert.equal(h.issues["issue-12"]?.state, "Ready");
+  h.linear.setFailedMove(undefined);
+  const answered = await h.route.answer(question.id, {
+    option: "Yes",
+    idempotencyKey: "key-resume-2",
+  });
+  assert.equal(answered.option, "Yes");
+  assert.equal(h.issues["issue-13"]?.state, "Ready");
+  assert.equal(h.linear.calls.comments.length, 1);
+});
+
+test("the sweep leaves a card alone while its answer is in flight (review R2)", async () => {
+  const h = await writerHarness(["issue-12"]);
+  const open = h.feed.openQuestions()[0];
+  assert.ok(open);
+  // The answer route claimed the question and moved the parent: a tick's sweep in that
+  // window must not close the card as resolved outside.
+  const parent = h.issues["issue-12"];
+  assert.ok(parent, "the parent issue is in the fake Linear");
+  h.feed.beginAnswer(open.id);
+  parent.state = "Ready";
+  await sweepResolvedOutside({ feed: h.feed, linear: h.linear, log: () => {} });
+  assert.deepEqual(
+    h.feed.openQuestions().map((q) => q.id),
+    [open.id],
+    "the claim holds the card open",
+  );
+  // The claim released, the sweep closes it.
+  h.feed.endAnswer(open.id);
+  await sweepResolvedOutside({ feed: h.feed, linear: h.linear, log: () => {} });
+  assert.deepEqual(h.feed.openQuestions(), [], "the card closed once the claim lifted");
+  const answer = h.feed.answerOf(open.id);
+  assert.equal(answer?.resolvedOutside, true);
 });

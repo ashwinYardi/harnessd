@@ -59,6 +59,16 @@ export interface QuestionFeed {
   question(questionId: string): CoordinatorQuestionItem | undefined;
   /** The answer of a question, when one exists. */
   answerOf(questionId: string): CoordinatorAnswerItem | undefined;
+  /**
+   * Marks one question as being answered in this process (review R2). The sweep leaves
+   * it alone while the claim holds, so a card whose issue our own writes already moved
+   * is never closed as resolved outside under the in-flight answer.
+   */
+  beginAnswer(questionId: string): void;
+  /** Releases the claim `beginAnswer` took, once the answer landed or failed. */
+  endAnswer(questionId: string): void;
+  /** True while a claim is held for the question. */
+  isAnswerInFlight(questionId: string): boolean;
 }
 
 export interface QuestionFeedOptions {
@@ -72,6 +82,8 @@ export interface QuestionFeedOptions {
 
 export function createQuestionFeed(options: QuestionFeedOptions): QuestionFeed {
   const { bus, log } = options;
+  /** Question ids this process is answering right now (review R2). */
+  const inFlight = new Set<string>();
 
   async function ready(): Promise<ThreadStore> {
     await options.thread.load();
@@ -149,6 +161,18 @@ export function createQuestionFeed(options: QuestionFeedOptions): QuestionFeed {
       );
       return found && found.type === "answer" ? found : undefined;
     },
+
+    beginAnswer(questionId) {
+      inFlight.add(questionId);
+    },
+
+    endAnswer(questionId) {
+      inFlight.delete(questionId);
+    },
+
+    isAnswerInFlight(questionId) {
+      return inFlight.has(questionId);
+    },
   };
 }
 
@@ -188,6 +212,21 @@ interface SavedAnswer {
   expiresAt: number;
 }
 
+/**
+ * What one answer attempt already wrote (review R2): the exact description body it
+ * computed, whether that write landed, and which moved issues are already back in
+ * Ready. A same-key retry continues from here, so it sends the BoardWriter the same
+ * bodies it already saw and never writes anything twice. In memory, like the
+ * idempotency map: a restart forgets it and the Linear path takes over.
+ */
+interface AnswerProgress {
+  /** The description body computed from the pre-edit description, before it was sent. */
+  description?: string;
+  descriptionWritten: boolean;
+  /** Issue ids the attempt already moved back to Ready. */
+  moved: Set<string>;
+}
+
 /** The state a question's parent must sit in for the chat answer to be allowed. */
 const NEEDS_INPUT = "needs input";
 
@@ -213,6 +252,11 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
   const maxEntries = options.maxEntries ?? ANSWER_MAX_ENTRIES;
   /** In memory only: a restart forgets it, and a retry with the same key re-runs (MET-315). */
   const saved = new Map<string, SavedAnswer>();
+  /**
+   * The stage progress of each in-flight or failed answer attempt, by question and key
+   * (review R2). In memory only, like the idempotency answers beside it.
+   */
+  const progressOf = new Map<string, AnswerProgress>();
 
   function prune(at: number): void {
     for (const [key, entry] of saved) {
@@ -227,9 +271,11 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
 
   return {
     /**
-     * The chat answer (MET-315): three writes in order through the BoardWriter, then the
-     * answer item. A partial failure throws before any item lands, and a retry with the
-     * same key runs the writes again.
+     * The chat answer (MET-315): three writes in order through the BoardWriter — comment,
+     * description append, the moved issues back to Ready — then the answer item. A
+     * partial failure throws before any item lands and keeps its stage progress, so a
+     * retry with the same key continues from the writes that succeeded instead of
+     * repeating them (review R2).
      */
     async answer(questionId: string, input: AnswerInput): Promise<CoordinatorAnswerItem> {
       if (!options.ready()) {
@@ -280,57 +326,97 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
           option: "Not one of this question's options.",
         });
       }
-      const parent = await options.writer.detail(question.issueKey);
-      if (parent.issue.state.toLowerCase() !== NEEDS_INPUT) {
-        throw new HttpError(409, "resolved", `${question.issueKey} is no longer in Needs input.`);
+      // The writes are resumable by stage (review R2): progress recorded after each
+      // success lets a same-key retry continue where the failure stopped it, so the
+      // BoardWriter sees the same bodies it already saw and nothing lands twice. The
+      // claim keeps the loop's sweep from closing the card while our own writes hold it.
+      const progressKey = `${questionId}:${input.idempotencyKey}`;
+      let progress = progressOf.get(progressKey);
+      // A first attempt requires the parent in Needs input; a retry continues from the
+      // recorded progress, whose own writes may already have moved it back to Ready.
+      if (progress === undefined) {
+        const parent = await options.writer.detail(question.issueKey);
+        if (parent.issue.state.toLowerCase() !== NEEDS_INPUT) {
+          throw new HttpError(409, "resolved", `${question.issueKey} is no longer in Needs input.`);
+        }
       }
+      const claim = (): void => feed.beginAnswer(questionId);
+      const release = (): void => feed.endAnswer(questionId);
+      claim();
+      try {
+        // (1) One comment on the parent. A repeat with the same key is the writer's own
+        // cached no-op, so a retry never posts it twice.
+        const comment: CommentIssueBody = {
+          body: commentBody(question.question, text),
+          idempotencyKey: `${input.idempotencyKey}:comment`,
+        };
+        const { issue, commentId } = await options.writer.commentRef(question.issueKey, comment);
 
-      // (1) One comment on the parent.
-      const comment: CommentIssueBody = {
-        body: commentBody(question.question, text),
-        idempotencyKey: `${input.idempotencyKey}:comment`,
-      };
-      const { issue, commentId } = await options.writer.commentRef(question.issueKey, comment);
+        // (2) The answer appended to the parent description, so the next grill sees it
+        // (D-063). The body is computed once from the pre-edit description and kept
+        // before it is sent, so a retry edits with the identical body instead of
+        // appending the answer twice under the section.
+        if (progress === undefined) {
+          progress = { descriptionWritten: false, moved: new Set() };
+          progressOf.set(progressKey, progress);
+        }
+        if (!progress.descriptionWritten) {
+          if (progress.description === undefined) {
+            const current = await options.writer.detail(question.issueKey);
+            progress.description = withOwnerAnswer(
+              current.description ?? "",
+              question.question,
+              text,
+            );
+            progressOf.set(progressKey, progress);
+          }
+          await options.writer.edit(question.issueKey, {
+            description: progress.description,
+            idempotencyKey: `${input.idempotencyKey}:description`,
+          });
+          progress.descriptionWritten = true;
+          progressOf.set(progressKey, progress);
+        }
 
-      // (2) The answer appended to the parent description, so the next grill sees it (D-063).
-      const current = await options.writer.detail(question.issueKey);
-      const description = withOwnerAnswer(current.description ?? "", question.question, text);
-      await options.writer.edit(question.issueKey, {
-        description,
-        idempotencyKey: `${input.idempotencyKey}:description`,
-      });
+        // (3) Every issue the escalation moved to Needs input goes back to Ready — only
+        // the ones this attempt has not moved yet.
+        const linear = options.linear();
+        if (linear === undefined) {
+          throw new HttpError(
+            409,
+            "setup_incomplete",
+            "The loop has not started. Finish setup in Settings.",
+          );
+        }
+        for (const movedId of question.movedIssueIds) {
+          if (progress.moved.has(movedId)) continue;
+          const moved = await linear.getIssue(movedId);
+          await options.writer.move(moved.key, {
+            state: "Ready",
+            idempotencyKey: `${input.idempotencyKey}:move:${movedId}`,
+          });
+          progress.moved.add(movedId);
+          progressOf.set(progressKey, progress);
+          options.log(`coordinator chat: ${moved.key} back to Ready (question answered)`);
+        }
 
-      // (3) Every issue the escalation moved to Needs input goes back to Ready.
-      const linear = options.linear();
-      if (linear === undefined) {
-        throw new HttpError(
-          409,
-          "setup_incomplete",
-          "The loop has not started. Finish setup in Settings.",
-        );
-      }
-      for (const movedId of question.movedIssueIds) {
-        const moved = await linear.getIssue(movedId);
-        await options.writer.move(moved.key, {
-          state: "Ready",
-          idempotencyKey: `${input.idempotencyKey}:move:${movedId}`,
+        const item = await feed.appendAnswer({
+          questionId,
+          answer: text,
+          ...(input.option === undefined ? {} : { option: input.option }),
+          commentUrl: `${issue.url}#comment-${commentId}`,
         });
-        options.log(`coordinator chat: ${moved.key} back to Ready (question answered)`);
+        saved.set(cacheKey, {
+          hash: bodyHashValue,
+          answer: item,
+          expiresAt: now().getTime() + ttlMs,
+        });
+        prune(now().getTime());
+        progressOf.delete(progressKey);
+        return item;
+      } finally {
+        release();
       }
-
-      const item = await feed.appendAnswer({
-        questionId,
-        answer: text,
-        ...(input.option === undefined ? {} : { option: input.option }),
-        commentUrl: `${issue.url}#comment-${commentId}`,
-      });
-      saved.set(cacheKey, {
-        hash: bodyHashValue,
-        answer: item,
-        expiresAt: now().getTime() + ttlMs,
-      });
-      prune(now().getTime());
-      return item;
     },
   };
 }
@@ -345,11 +431,14 @@ export interface SweepOptions {
 
 /**
  * Appends a `resolvedOutside` answer for every open question whose parent has left Needs
- * input with no chat answer, so the card closes and the Linear path keeps working. One
- * read per open question, through the loop's `safely` at the call site.
+ * input with no chat answer, so the card closes and the Linear path keeps working. A
+ * question this process is answering stays open: its own writes may have moved the issue
+ * already, and the in-flight answer owns the card until it lands (review R2). One read
+ * per open question, through the loop's `safely` at the call site.
  */
 export async function sweepResolvedOutside(options: SweepOptions): Promise<void> {
   for (const question of options.feed.openQuestions()) {
+    if (options.feed.isAnswerInFlight(question.id)) continue;
     const issue = await options.linear.getIssue(question.issueId);
     if (issue.state.toLowerCase() === NEEDS_INPUT) continue;
     await options.feed.appendAnswer({

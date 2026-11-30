@@ -1284,6 +1284,14 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
         }
         const e = o.triage.escalation;
         if (o.triage.class !== "d011" || e === undefined) continue;
+        // The QA issue moves first (review R3): the card becomes answerable only once
+        // both issues sit in Needs input, so an answer in that window cannot move QA
+        // back to Ready and close the card while this write still owes it Needs input.
+        // A failed move leaves no card and escalates nothing; the next tick asks again.
+        const qaMoved = await safely(`move ${qaIssue.key} to Needs input`, () =>
+          deps.linear.moveTo(qaIssue.id, "Needs input"),
+        );
+        if (!qaMoved) continue;
         await deps.escalate(
           parent,
           e.trigger,
@@ -1297,17 +1305,14 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
             `- Evidence: ${o.triage.evidence}`,
             "",
           ].join("\n"),
-          // The escalation's question becomes a card in the coordinator chat (MET-315):
-          // the parent and the QA issue both moved to Needs input.
+          // The escalation's question becomes a card in the coordinator chat (MET-315),
+          // recorded only after both Linear moves succeeded.
           {
             trigger: e.trigger,
             options: [...e.options],
             recommendation: e.recommendation,
             movedIssueIds: [parent.id, qaIssue.id],
           },
-        );
-        await safely(`move ${qaIssue.key} to Needs input`, () =>
-          deps.linear.moveTo(qaIssue.id, "Needs input"),
         );
       }
     },

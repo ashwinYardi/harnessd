@@ -266,6 +266,11 @@ export function useCoordinatorThread() {
       events.subscribe("coordinator.tool", merge),
       events.subscribe("coordinator.turn", merge),
       events.subscribe("coordinator.compaction", merge),
+      // The thread owns the question cards too (MET-315): a question the loop raised,
+      // an answer another tab sent and a Linear-side resolution all merge live, so an
+      // already-open chat never misses one behind its history cursor.
+      events.subscribe("coordinator.question", merge),
+      events.subscribe("coordinator.answer", merge),
       events.subscribe("coordinator.delta", (delta) => {
         if (alive) setState((s) => applyDelta(s, delta));
       }),

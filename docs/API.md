@@ -195,9 +195,11 @@ run and no chat turn; it never answers 409 `busy`.
 | 409 | `idempotency_conflict` | the same key with a different body |
 | 502 | `linear_error` | a Linear write failed after the validation |
 
-A partial failure (the comment posted, the description refused, say) saves no answer item;
-a retry with the same key runs the writes again. Like the chat's own map, the answer
-idempotency map is in memory and does not survive a restart.
+A partial failure (the comment posted, the Ready move refused, say) saves no answer item
+and keeps its stage progress; a retry with the same key continues from the writes that
+succeeded, so the BoardWriter sees the same bodies it already saw and nothing lands
+twice. Like the chat's own map, the answer idempotency map is in memory and does not
+survive a restart.
 
 `GET /api/coordinator/state` serves the coordinator's live state, `CoordinatorStateView`:
 `{ state, kind?, issueKey?, also?, openCount, firstQuestionId? }` with `state` one of

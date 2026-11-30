@@ -226,6 +226,60 @@ test("a triage d011 escalation appends a question for the parent and the QA issu
   assert.equal(question.recommendation, "no");
   assert.deepEqual(question.movedIssueIds, [parent.id, qa.id]);
   assert.ok(qs.events.some((event) => event.type === "coordinator.question"));
+  // The card is recorded only after both issues sit in Needs input (review R3): the QA
+  // issue's move lands before the parent's.
+  const moves = t.linear.moves.map((move) => `${move.key}:${move.state}`);
+  const qaMoved = moves.indexOf(`${qa.key}:Needs input`);
+  const parentMoved = moves.indexOf(`${parent.key}:Needs input`);
+  assert.ok(qaMoved !== -1 && parentMoved !== -1, moves.join(", "));
+  assert.ok(qaMoved < parentMoved, "the QA issue moved first");
+  await qs.dispose();
+});
+
+test("a triage d011 records no card when the QA move to Needs input fails (review R3)", async () => {
+  const qs = await questions();
+  const adapter = fakeAdapter({
+    triageReply: (prompt) => {
+      const reply = JSON.parse(codeTriageReply(prompt)) as {
+        cases: Array<{ id: string; class: string; evidence: string }>;
+      };
+      for (const c of reply.cases) c.class = "d011";
+      return JSON.stringify({
+        ...reply,
+        escalation: {
+          trigger: "money",
+          question: "Buy the paid plan for the API?",
+          options: ["yes", "no"],
+          recommendation: "no",
+        },
+      });
+    },
+  });
+  const t = setup({ adapter, extra: { questions: qs.feed } });
+  const { parent, backend, qa } = qaFixture(t);
+  t.gh.open(backend.key, 7);
+  // The QA issue's move to Needs input fails: no escalation and no card, so an answer
+  // can never move the QA issue back while the triage still owes it Needs input.
+  const originalMoveTo = t.linear.moveTo.bind(t.linear);
+  t.linear.moveTo = async (issueId, state) => {
+    if (issueId === qa.id && state === "Needs input") {
+      throw new Error("Linear refused the QA move");
+    }
+    return originalMoveTo(issueId, state);
+  };
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
+  (await nextRun(t.adapter)).finish("ok", undefined, verdict(true, false));
+  await t.loop.idle();
+
+  assert.deepEqual(questionItems(qs), [], "no card when the QA move fails");
+  assert.deepEqual(
+    qs.events.filter((event) => event.type === "coordinator.question"),
+    [],
+    "no question event",
+  );
+  assert.equal(parent.state, "In Progress", "the parent escalation never ran");
+  assert.equal(t.pings.length, 0, "no notice");
   await qs.dispose();
 });
 
