@@ -1,5 +1,9 @@
 # Design: the harnessd control plane
 
+> **The bar is the Studio prototype (D-075).** Open `docs/design/studio/index.html` and its
+> screenshots before any UI edit. Its `tokens.md`, `motion.md` and `personas.md` win over the
+> older token values below until a frontend part ports them into `index.css` and this file.
+
 The human design brief (MET-303). The token reference the impeccable skill and its hooks read
 lives in the root [DESIGN.md](../DESIGN.md); both files take their values from
 `packages/ui/app/src/index.css`, and **a PR that changes a token updates both files**.
