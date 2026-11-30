@@ -1,7 +1,7 @@
 // The app's views live in the hash, so the daemon serves one page and Back works.
 // One routes table (routes.tsx) names the views: this module types it, reads it, and keeps
 // the settings sub-pages, whose routing stays here (MET-301).
-import type { HarnessLimit, LoopView, RunView } from "@harnessd/shared";
+import type { CoordinatorStateView, HarnessLimit, LoopView, RunView } from "@harnessd/shared";
 import type { LucideIcon } from "lucide-react";
 import type { ComponentType } from "react";
 import type { useHarnessd } from "../api.ts";
@@ -49,6 +49,8 @@ export interface ShellContext {
   pause: PauseView;
   /** Harness holds in force (MET-70). */
   holds: readonly HarnessLimit[];
+  /** The coordinator's live state (MET-315). Undefined until the first read lands. */
+  coordinator: CoordinatorStateView | undefined;
 }
 
 /** One row of the routes table (routes.tsx): adding a view is one entry. */

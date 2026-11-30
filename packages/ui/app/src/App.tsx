@@ -7,7 +7,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHarnessd } from "./api.ts";
 import { IssueDetailPane } from "./components/board/IssueDetailPane.tsx";
 import { signalNewIssue } from "./components/board/signals.ts";
-import { CoordinatorThread, OPEN_ISSUE_EVENT } from "./components/coordinator-thread.tsx";
+import {
+  CoordinatorThread,
+  OPEN_ISSUE_EVENT,
+  useCoordinatorState,
+} from "./components/coordinator-thread.tsx";
 import { CommandPalette } from "./components/ui/command.tsx";
 import { SidebarInset } from "./components/ui/sidebar.tsx";
 import { useLoop } from "./hooks/useLoop.ts";
@@ -288,6 +292,9 @@ export function App() {
   ]);
 
   const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;
+  // The coordinator's live state, read once and kept by the stream (MET-315). The sidebar
+  // and the Team card both show it; the open question is one click away from either.
+  const coordinator = useCoordinatorState();
   const previousAgents = useRef<AgentView[]>([]);
   const [recentRuns, setRecentRuns] = useState<ReadonlyMap<string, readonly RunView[]>>(
     () => new Map(),
@@ -325,6 +332,7 @@ export function App() {
     recentRuns,
     route,
     status,
+    coordinator,
   };
   const Active = ROUTES.find((r) => r.id === route.view)?.component;
   const [detail, setDetail] = useState<Detail | undefined>(undefined);
@@ -355,6 +363,7 @@ export function App() {
         <AppSidebar
           blockers={loop.loop?.blocking.length ?? 0}
           connection={api.connection}
+          coordinator={coordinator}
           failingChecks={failingChecks}
           fresh={api.fresh}
           loopState={loop.loop?.state ?? "running"}

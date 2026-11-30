@@ -14,6 +14,12 @@ import type {
   LoopView,
   PauseState,
 } from "./api.ts";
+import type {
+  CoordinatorAnswerItem,
+  CoordinatorAnswerProgressItem,
+  CoordinatorQuestionItem,
+  CoordinatorStateView,
+} from "./coordinator.ts";
 import type { AgentsSnapshot, BoardSnapshot, LogLine } from "./ui.ts";
 
 /** Why the daemon asks a client to refetch everything instead of replaying. */
@@ -62,6 +68,13 @@ export interface ServerEventPayloads {
   "coordinator.compaction": CoordinatorCompactionItem;
   /** Ephemeral streamed reply text. Never stored, never replayed. */
   "coordinator.delta": CoordinatorDelta;
+  /** A D-011 escalation the loop turned into a question card (MET-315). */
+  "coordinator.question": CoordinatorQuestionItem;
+  /** The owner's answer, from the chat or from Linear (MET-315). */
+  "coordinator.answer": CoordinatorAnswerItem;
+  "coordinator.answer_progress": CoordinatorAnswerProgressItem;
+  /** The coordinator's live state, on each change (MET-315). */
+  "coordinator.state": CoordinatorStateView;
 }
 
 export type ServerEventType = keyof ServerEventPayloads;
@@ -80,9 +93,10 @@ export type ServerEvent = {
 export type Durability = "durable" | "ephemeral";
 
 /**
- * Which event types are durable, keyed by type. `log`, `job` and the stored coordinator
- * chat items replay; the four state snapshots and streamed chat text do not, and neither
- * do the control frames the bus sends itself.
+ * Which event types are durable, keyed by type. `log`, `job`, the stored coordinator chat
+ * items and the question/answer items replay; the four state snapshots, streamed chat text
+ * and the coordinator's live state do not, and neither do the control frames the bus sends
+ * itself.
  */
 export const SERVER_EVENT_DURABILITY = {
   pause: "ephemeral",
@@ -98,6 +112,10 @@ export const SERVER_EVENT_DURABILITY = {
   "coordinator.turn": "durable",
   "coordinator.compaction": "durable",
   "coordinator.delta": "ephemeral",
+  "coordinator.question": "durable",
+  "coordinator.answer": "durable",
+  "coordinator.answer_progress": "durable",
+  "coordinator.state": "ephemeral",
 } as const satisfies Record<ServerEventType, Durability>;
 
 export type DurableEventType = {
@@ -113,9 +131,17 @@ export function isDurable(type: ServerEventType): boolean {
 
 /**
  * The state snapshots, in the order a new client gets them: the kill switch first, then
- * the agents, the board and the loop state. Snapshot-required is ephemeral but not state.
+ * the agents, the board and the loop state, then the coordinator's live state. The bus
+ * keeps each one's newest payload and sends it again on every connect, so a reconnect
+ * shows the current state before the replay. Snapshot-required is ephemeral but not state.
  */
-export const SNAPSHOT_EVENT_TYPES = ["pause", "agents", "board", "loop"] as const;
+export const SNAPSHOT_EVENT_TYPES = [
+  "pause",
+  "agents",
+  "board",
+  "loop",
+  "coordinator.state",
+] as const;
 
 export type SnapshotEventType = (typeof SNAPSHOT_EVENT_TYPES)[number];
 

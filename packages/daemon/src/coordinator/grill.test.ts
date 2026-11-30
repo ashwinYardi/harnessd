@@ -495,6 +495,43 @@ test("parseGrillReply validates terms and precedents", () => {
   );
 });
 
+test("parseGrillReply reads the escalation's optional options (MET-315)", () => {
+  const ok = parseGrillReply(
+    '{"calls":[],"escalation":{"trigger":"money","question":"Spend?","why":"budget","options":["Yes","No"]}}',
+  );
+  if (!ok.ok) throw new Error(ok.error);
+  assert.deepEqual(ok.escalation?.options, ["Yes", "No"]);
+  // A reply without the key stays valid, the same way `terms` and `precedents` did (D-022).
+  assert.equal(
+    parseGrillReply(
+      '{"calls":[],"escalation":{"trigger":"money","question":"Spend?","why":"budget"}}',
+    ).ok,
+    true,
+  );
+  const bad = (text: string) => {
+    const r = parseGrillReply(text);
+    assert.equal(r.ok, false, text);
+    return r.ok ? "" : r.error;
+  };
+  // An empty array or a blank entry is a shape error, as `terms` already is.
+  assert.match(
+    bad('{"calls":[],"escalation":{"trigger":"money","question":"Spend?","why":"b","options":[]}}'),
+    /escalation\.options: expected a non-empty array/,
+  );
+  assert.match(
+    bad(
+      '{"calls":[],"escalation":{"trigger":"money","question":"Spend?","why":"b","options":["Yes"," "]}}',
+    ),
+    /escalation\.options: expected an array of non-empty strings/,
+  );
+  assert.match(
+    bad(
+      '{"calls":[],"escalation":{"trigger":"money","question":"Spend?","why":"b","options":"Yes"}}',
+    ),
+    /escalation\.options: expected a non-empty array/,
+  );
+});
+
 test("parseGrillReply reads an optional normalizedDoneWhen list", () => {
   const items = ["One requirement", "Two requirements", "Three requirements"];
   const ok = parseGrillReply(

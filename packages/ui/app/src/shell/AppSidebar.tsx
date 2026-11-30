@@ -1,6 +1,8 @@
 // The left rail (MET-303): the brand mark and repo name, the views with the counts that need
 // attention, and the loop state with the one pause control in the footer, above the two
 // separate stream facts — Transport and Data, never folded into one "Live" dot.
+
+import type { CoordinatorStateView } from "@harnessd/shared";
 import { SearchIcon } from "lucide-react";
 import { BrandMark } from "../components/brand-mark.tsx";
 import { Badge } from "../components/ui/badge.tsx";
@@ -18,6 +20,11 @@ import {
 } from "../components/ui/sidebar.tsx";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip.tsx";
 import { cn } from "../lib/cn.ts";
+import {
+  coordinatorAlsoText,
+  coordinatorStateText,
+  requestQuestionFocus,
+} from "../lib/coordinator.ts";
 import type { Connection } from "../lib/events.ts";
 import { clockTime } from "../lib/format.ts";
 import type { PauseView } from "../lib/pause.ts";
@@ -42,6 +49,8 @@ interface AppSidebarProps {
   onTogglePause: () => void;
   connection: Connection;
   fresh: boolean;
+  /** The coordinator's live state, next to the loop's (MET-315). */
+  coordinator: CoordinatorStateView | undefined;
 }
 
 const TRANSPORT: Record<Connection, string> = {
@@ -64,6 +73,7 @@ export function AppSidebar({
   onTogglePause,
   connection,
   fresh,
+  coordinator,
 }: AppSidebarProps) {
   const paused = pause.shown.paused;
   const since = pause.confirmed.paused ? pause.confirmed.since : undefined;
@@ -80,6 +90,9 @@ export function AppSidebar({
       ? `Paused${since ? ` since ${clockTime(since)}` : ""}${reason ? `: ${reason}` : ""}`
       : "Running";
   const stateDot = showPaused ? "bg-warning" : inSetup ? "bg-destructive" : "bg-success";
+  // The coordinator's waiting fact drives both the badge and the rail dot below it.
+  const coordinatorWaiting =
+    coordinator?.state === "waiting" && coordinator.firstQuestionId !== undefined;
   const badge: Partial<Record<View, React.ReactNode>> = {
     board: needsYou > 0 && (
       <Badge variant="destructive">
@@ -103,7 +116,18 @@ export function AppSidebar({
   const dot: Partial<Record<View, string>> = {
     board: needsYou > 0 ? "bg-destructive" : "",
     settings: failingChecks > 0 ? "bg-destructive" : "",
+    // The rail keeps the waiting state visible below 768px: the amber dot on the
+    // Coordinator row, named for the screen reader (MET-315, finish review).
+    coordinator: coordinatorWaiting ? "bg-warning" : "",
   };
+  const dotName: Partial<Record<View, string>> = {
+    coordinator: coordinatorWaiting ? `Coordinator: ${coordinatorStateText(coordinator)}` : "",
+  };
+  // The coordinator's one line, next to the loop's state line (MET-315). Under
+  // 'waiting on you', another state that also holds shows as a second line, and the
+  // waiting line is a link to the open question card in the Coordinator chat.
+  const coordinatorLabel = coordinatorStateText(coordinator);
+  const coordinatorAlso = coordinatorAlsoText(coordinator);
   return (
     <Sidebar aria-label="Views">
       <SidebarHeader className="h-13 justify-center border-sidebar-border border-b px-2 md:px-4">
@@ -135,8 +159,14 @@ export function AppSidebar({
                         <Icon aria-hidden="true" className="size-4" />
                         {dot[id] && (
                           <span
-                            aria-hidden="true"
                             className={`absolute -top-0.5 -right-0.5 size-1.5 rounded-full md:hidden ${dot[id]}`}
+                            {...(dotName[id] === undefined
+                              ? { "aria-hidden": "true" as const }
+                              : {
+                                  role: "img" as const,
+                                  "aria-label": dotName[id],
+                                  title: dotName[id],
+                                })}
                           />
                         )}
                       </span>
@@ -155,6 +185,44 @@ export function AppSidebar({
         </SidebarGroup>
       </SidebarContent>
       <SidebarFooter className="border-sidebar-border border-t">
+        {coordinator !== undefined && (
+          <div className="flex flex-col gap-0.5 px-0.5 md:p-1" title={coordinatorLabel}>
+            <p className="hidden items-center gap-1.5 text-xs md:flex">
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  coordinatorWaiting ? "bg-warning" : "bg-muted-foreground/50",
+                )}
+              />
+              <span className="text-muted-foreground">Coordinator</span>
+              {coordinatorWaiting ? (
+                <a
+                  className="rounded-sm truncate font-medium text-warning-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                  data-slot="coordinator-waiting-link"
+                  href={hrefFor({ view: "coordinator" }, ROUTES)}
+                  title={`${coordinatorLabel} — open it in the Coordinator chat`}
+                  onClick={() => {
+                    const id = coordinator.firstQuestionId;
+                    if (id !== undefined) requestQuestionFocus(id);
+                  }}
+                >
+                  {coordinatorLabel}
+                  <span className="sr-only"> — open it in the Coordinator chat</span>
+                </a>
+              ) : (
+                <span className="truncate" data-slot="coordinator-state">
+                  {coordinatorLabel}
+                </span>
+              )}
+            </p>
+            {coordinatorAlso !== undefined && (
+              <p className="hidden truncate px-0.5 text-muted-foreground text-xs md:block">
+                {coordinatorAlso}
+              </p>
+            )}
+          </div>
+        )}
         <div className="flex flex-col gap-1 p-0 md:p-1" title={loopLine}>
           <div className="relative flex items-center justify-center gap-2 md:justify-between">
             {/* The rail's status dot sits on the pause button's corner, like the nav dots;

@@ -56,9 +56,9 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
 - **Board.** Every issue of the team and project that is not canceled. Done shows the last 7 days. Linear is read at most once per 15 s; concurrent reads share one call. A failed read keeps the last good issues and sets `error`; before the first good read, `fetchedAt` is null. The loop adds `agent` to an issue it runs, `blocked` (the reason) to a part whose PR waits for a human at the merge gate, and `tokens` (`{ input, cached, output }`) to a parent that has used any tokens (D-040).
 - **Agents.** Every configured agent, coordinator first. Each run has its `startedAt`, its size budget `budgetMs`, the `tokens` used so far (input plus output) and its `lastAction` (the latest tool call or message). `stopping` is true while a pause stops it. `limits` lists the harness holds in force, the same as on `/api/loop`. A hold that starts or ends publishes the event when it changes.
 - **Logs.** Each loop log line and each agent tool call, with a `seq` that grows by one. The first `seq` is the daemon start time in ms, so a restarted daemon never reuses one. `level` is `warn` for failures, timeouts and escalations. Each line is a durable `log` event, so it has an SSE `id:` and replays after a reconnect.
-- **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and the coordinator chat's stored `coordinator.message`, `coordinator.tool`, `coordinator.turn` and `coordinator.compaction`) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`, and the chat's streamed `coordinator.delta`) is state: it has no `id:`, is never replayed, and each new one replaces the old. A chat delta is live only: the durable assistant message at the turn's end is the record.
+- **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and the coordinator chat's stored `coordinator.message`, `coordinator.tool`, `coordinator.turn`, `coordinator.compaction`, `coordinator.question` and `coordinator.answer`) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`, `coordinator.state`, and the chat's streamed `coordinator.delta`) is state: it has no `id:`, is never replayed, and each new one replaces the old. A chat delta is live only: the durable assistant message at the turn's end is the record. `coordinator.question` and `coordinator.answer` are the thread's question and answer items (MET-315); `coordinator.state` is the coordinator's live state, and a new client gets its latest value first on connect.
 
-  On every connect, with or without `Last-Event-ID`, the stream first sends the current snapshots in this order: `pause`, `agents`, `board`, `loop`. The board is refreshed through its 15 s cache before the snapshots go out, so a reconnect gets the current board before the replay; a failed read keeps the last good one. A first connect (no `Last-Event-ID`) then sends every current setup job as `job` state, without an `id:`. Otherwise it replays the durable events after `Last-Event-ID`. Once the state and any replay are fully sent, the stream sends one ephemeral `caught-up` frame, ordered before any live event, so a client can tell the catch-up from what follows it: the 15 s heartbeat comment is skipped while the response is backed up, so it proves nothing (MET-293). When the id is unusable, comes from another daemon process, is in the future, or is older than the 1,000-event ring, the stream sends `snapshot-required` with `reason` `invalid-id`, `from-another-process` or `too-old` in place of replay. Clients can use that signal to refetch the read routes. The job frames join the same ordered queue as the snapshots, so a stalled write holds them and waits for drain like any other frame.
+  On every connect, with or without `Last-Event-ID`, the stream first sends the current snapshots in this order: `pause`, `agents`, `board`, `loop`, `coordinator.state`. The board is refreshed through its 15 s cache before the snapshots go out, so a reconnect gets the current board before the replay; a failed read keeps the last good one. A first connect (no `Last-Event-ID`) then sends every current setup job as `job` state, without an `id:`. Otherwise it replays the durable events after `Last-Event-ID`. Once the state and any replay are fully sent, the stream sends one ephemeral `caught-up` frame, ordered before any live event, so a client can tell the catch-up from what follows it: the 15 s heartbeat comment is skipped while the response is backed up, so it proves nothing (MET-293). When the id is unusable, comes from another daemon process, is in the future, or is older than the 1,000-event ring, the stream sends `snapshot-required` with `reason` `invalid-id`, `from-another-process` or `too-old` in place of replay. Clients can use that signal to refetch the read routes. The job frames join the same ordered queue as the snapshots, so a stalled write holds them and waits for drain like any other frame.
 
   A client that stops reading keeps at most 256 live frames. Past that the daemon drops the response, and its reconnect replays or asks for a snapshot. The board alone keeps a poll at 15 s (`BOARD_TTL_MS`), because Linear gives no change signal (D-024); every other event is published when it changes. A comment line goes out every 15 s, so idle connections stay open.
 
@@ -132,6 +132,8 @@ Host check, the JSON content type and the 64 KiB body limit.
 | POST | `/api/coordinator/messages` | `{ "text", "idempotencyKey" }` | 202 `{ "messageId", "turnId", "seq" }` |
 | GET | `/api/coordinator/messages?after=<seq>` | | `{ "threadId", "version", "items": CoordinatorItem[] }` |
 | POST | `/api/coordinator/stop` | `{ "turnId" }` | `{ "turnId", "stopped": true }` |
+| POST | `/api/coordinator/questions/:id/answer` | `{ "answer"?, "option"?, "idempotencyKey" }` | 200 `CoordinatorAnswerItem` |
+| GET | `/api/coordinator/state` | | `CoordinatorStateView` |
 
 - **POST messages.** `text` is 1 to 32 KiB after trimming; `idempotencyKey` is 8 to 128
   characters. The answer comes once the user message is durable and the turn is queued;
@@ -172,6 +174,41 @@ curl -s -X POST -H 'content-type: application/json' \
   http://127.0.0.1:4747/api/coordinator/messages
 # 202 {"messageId":"…","turnId":"…","seq":1}
 ```
+
+### Question routes (MET-315, D-073)
+
+A D-011 escalation that carries a question appends a `question` item to the thread and
+publishes a durable `coordinator.question` event (docs/COORDINATOR.md "Questions in the
+chat"). `:id` is the question item's id, a uuid. The answer makes the same three writes a
+Linear reply makes — comment, description append, the moved issues back to Ready — then
+appends the `answer` item and publishes `coordinator.answer`. The route starts no harness
+run and no chat turn; it never answers 409 `busy`.
+
+| Status | Code | When |
+|---|---|---|
+| 200 | — | the answer item, after all three writes succeeded |
+| 400 | `invalid_body` | a bad body, an unknown option, or a new answer missing both `answer` and `option` |
+| 404 | `not_found` | no question with that id in the thread |
+| 409 | `already_answered` | the question already has an answer item |
+| 409 | `resolved` | the parent issue is no longer in Needs input (answered in Linear first) |
+| 409 | `setup_incomplete` | the loop has not started |
+| 409 | `idempotency_conflict` | the same key with a different body |
+| 502 | `linear_error` | a Linear write failed after the validation |
+
+If a Ready move fails after the description edit, the thread stores an
+`answer_progress` item linked to the question and publishes the durable
+`coordinator.answer_progress` event. The item records the original answer, optional
+choice, comment URL, write key and completed moves. The question stays open until
+the remaining moves succeed. A retry can send just a fresh `idempotencyKey`. The
+route resumes with the stored answer and write key and returns the final `answer`
+item on success. Successful response caching remains in memory.
+
+`GET /api/coordinator/state` serves the coordinator's live state, `CoordinatorStateView`:
+`{ state, kind?, issueKey?, also?, openCount, firstQuestionId? }` with `state` one of
+`idle`, `polling`, `working`, `chatting`, `waiting`. The winner order is waiting, working,
+chatting, polling, idle; under `waiting`, the highest other state that also holds is in
+`also`. The same shape goes out as the ephemeral `coordinator.state` event on each change,
+and a new client gets the latest one first on connect.
 
 ## Metrics route (MET-288)
 The types are `MetricsView`, `TicketMetricsRow`, `MetricsTotals` and `MetricTotal` in `packages/shared/src/ui.ts`. The rows come from `<repo>/.harnessd/state/metrics.json` (docs/LOOP.md "Metrics"), so the route answers in setup too.

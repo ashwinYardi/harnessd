@@ -98,7 +98,7 @@ The prompt carries the method, the coordinator instructions, the issue (title, b
 
 `normalizedDoneWhen` is set only when the ticket's Done-when list cannot pass the plan check. No list may hold more than 18 items (`MAX_NORMALIZED_DONE_WHEN`, a fixed sanity cap since D-071). The list keeps every original requirement and fits the plan rules. The loop saves it on the parent's description with a comment that shows the old and new lists, then plans from it (D-063). An empty array or a blank entry is invalid. This is a reversible ticket clarification, not a D-011 trigger.
 
-`escalation` is `null` or `{ "trigger", "question", "why" }`. `trigger` is one of the D-011 categories (`ESCALATION_TRIGGERS`): `irreversible`, `money`, `secret_or_account`, `public_api_data_model_or_protected_path`, `taste_no_precedent`.
+`escalation` is `null` or `{ "trigger", "question", "why", "options"? }`. `trigger` is one of the D-011 categories (`ESCALATION_TRIGGERS`): `irreversible`, `money`, `secret_or_account`, `public_api_data_model_or_protected_path`, `taste_no_precedent`. `options` is optional: the choices the question card offers (MET-315). A reply without it stays valid; an empty array or a blank entry is a shape error.
 
 - The final assistant text is parsed. A ```` ```json ```` fence is tolerated. Unknown keys and empty strings are rejected.
 - If the reply is invalid or the run fails, the grill retries once with the error. If the retry also fails, the outcome is `error`. Nothing is written: no comment, no note, no state change and no ping.
@@ -136,6 +136,58 @@ After the grill, the coordinator plans the parts. `MAX_PLAN_PARTS` is 6, a hard 
 **Split note.** The parent's split comment lists each part with its key, role, size, goal and files, and the QA sub-issue with its blockers. It always ends with `Reason: …`, for a split and for a one-part plan.
 
 Parts of a split issue run one after another (docs/LOOP.md "Dispatch"). Each part blocks the next, so only one PR of the parent is open at a time. An L part is refused: the issue goes to Needs input (D-014).
+
+## Questions in the chat (MET-315, D-074, D-073)
+A D-011 escalation that carries a question also opens a question card in the Coordinator
+chat, so the owner answers without leaving harnessd. Only the three escalations that ask
+a question get a card: a grill escalation, a review-decision escalate (D-062) and a triage
+d011 (D-068). Stops that ask no question — two QA failures, the token budget, the review
+round cap, the babysit cap, the self-update block — stay notices and get no card. A
+question raised before this shipped is never backfilled; the Linear path still works for it.
+
+- **Card.** When the escalation's writes are done, the loop appends a `question` item to
+  the thread — issue key, trigger, question, the escalation's `options` and
+  `recommendation`, the source (`grill`, `review` or `triage`) and the issue ids the
+  escalation moved to Needs input — and publishes a durable `coordinator.question` event.
+  The grill reply contract gained an optional `options` key (D-022): a reply without it
+  stays valid; an empty array or a blank entry is a shape error.
+- **Answer route.** `POST /api/coordinator/questions/:id/answer` with
+  `{ answer, option?, idempotencyKey }` (docs/API.md) makes the same three writes a
+  Linear reply makes today, in this order, through the BoardWriter (D-073):
+  1. one comment on the parent, `**Owner answer to** <question>: <answer>`;
+  2. the answer appended under `### Owner answers` in the parent's description, before
+     any following heading, so the next grill reads it (D-063);
+  3. every issue the escalation moved to Needs input, back to Ready.
+  Only after all three succeed does the route append an `answer` item with the Linear
+  comment url and publish a durable `coordinator.answer` event. The loop code that picks
+  the issue up again does not change. The route starts no harness run and no chat turn,
+  never answers 409 `busy`, and counts toward no loop accounting. The writes are
+  resumable by stage. If a Ready move fails after the comment and description are
+  written, the thread saves the answer and the completed moves. The card shows that
+  answer and **Retry** after a reload. Retry finishes only the remaining moves with
+  the original write keys. A triage d011 publishes the card after both the QA issue
+  and its parent have reached Needs input.
+- **Linear-side path.** Answering in Linear keeps working: on each tick the loop closes
+  every open question whose issue has left Needs input without a chat answer in progress, by appending
+  an answer item marked `resolvedOutside`. The card then shows "Resolved outside the chat"
+  and no buttons. A question this process is answering holds a claim for the attempt's
+  length, so the sweep never closes the card as resolved outside under an in-flight
+  answer whose own writes moved the issue.
+- **Card UI.** The card shows the issue key, the D-011 trigger and the question; one
+  button per option, only when options exist, with the recommended one marked; and always
+  a free-text reply. The pending answer shows at once and turns to an error with a Retry
+  on a route failure; the durable answer collapses the buttons and the composer and shows
+  the answer, the time, and links to the issue and the Linear comment.
+- **Live state.** The coordinator's state is served from `GET /api/coordinator/state` and
+  the ephemeral `coordinator.state` event, in the winner order: `waiting` (open question
+  cards, with the count and the first question's id), `working` (a coordinator-role loop
+  run: grilling, planning, deciding a review or triaging `MET-n`), `chatting` (a running
+  chat turn, D-074), `polling` (a tick reading Linear with no coordinator run in flight),
+  `idle` (which also covers setup and pause). Under `waiting`, the highest other state
+  that also holds goes into `also`, shown as a second line. The sidebar shows the state on
+  one coordinator line next to the loop's; the Team page shows it on the coordinator's
+  teammate card. 'Waiting on you' is a link that opens the Coordinator chat, scrolls to
+  the first open question card and focuses it.
 
 ## Chat (MET-309, D-074)
 The owner chats with the coordinator through the local API. The chat is one long-lived
@@ -186,4 +238,4 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts` and `chat-promp
 
 The chat amends D-059; D-059 still holds for every loop run (grill, plan, review decision,
 triage). A change the chat causes under a D-011 protected path still goes through the merge
-gate (D-013). The chat UI and a "needs input in the chat" flow are later work.
+gate (D-013). The question cards and the live state are "Questions in the chat" above.

@@ -6,6 +6,7 @@
 import {
   type AdapterRun,
   type AgentRole,
+  type EscalationTrigger,
   emptyTokenUsage,
   type HarnessAdapter,
   type HarnessId,
@@ -143,7 +144,26 @@ export interface ReviewRoundDeps {
     reason: string,
     summary: string,
     comment: string,
+    question?: {
+      trigger: EscalationTrigger;
+      options?: string[];
+      recommendation?: string;
+      movedIssueIds: string[];
+    },
   ): Promise<void>;
+  /**
+   * Records the review escalate decision's question as a card in the coordinator chat
+   * (MET-315). Passed down to the settle; the loop wires it to the question feed.
+   */
+  onQuestion?: (input: {
+    trigger: EscalationTrigger;
+    question: string;
+    options: string[];
+    recommendation: string;
+    parentKey: string;
+    parentId: string;
+    movedIssueIds: string[];
+  }) => Promise<void>;
   maxTurnsFor(
     role: AgentRole,
     size: Issue["size"] | undefined,
@@ -226,6 +246,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     maxTurnsFor,
     removeWithGuard,
     pauseRuns,
+    onQuestion,
   } = deps;
 
   /** Posts a saved verdict, leaving failed writes for the next tick (D-058). */
@@ -581,6 +602,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         maxFailures: config.limits.qa_max_failures,
         maxReviewRounds: config.limits.max_review_rounds,
         log,
+        ...(onQuestion === undefined ? {} : { onQuestion }),
         steps: {
           done: record.done,
           async mark(step: string) {

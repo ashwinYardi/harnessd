@@ -7,6 +7,7 @@
 // changed (review R1).
 import type {
   AgentView,
+  CoordinatorStateView,
   HarnessCard,
   HarnessId,
   HarnessLimit,
@@ -35,9 +36,15 @@ import { Spinner } from "../components/ui/spinner.tsx";
 import { usePin } from "../hooks/usePin.ts";
 import { agentCardState, agentStateText } from "../lib/agentState.ts";
 import { cn } from "../lib/cn.ts";
+import {
+  coordinatorAlsoText,
+  coordinatorStateText,
+  requestQuestionFocus,
+} from "../lib/coordinator.ts";
 import { clockTime, duration, tokens } from "../lib/format.ts";
 import { agentLimit, limitText } from "../lib/limits.ts";
-import type { ShellContext } from "../lib/route.ts";
+import { hrefFor, type ShellContext } from "../lib/route.ts";
+import { ROUTES } from "../routes.tsx";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
@@ -83,18 +90,82 @@ function findOpener(name: string): HTMLElement | null {
   return null;
 }
 
+/** The avatar's state for the coordinator, from its live state (MET-315). */
+function coordinatorAvatarState(coordinator: CoordinatorStateView | undefined): AgentAvatarState {
+  switch (coordinator?.state) {
+    case "waiting":
+      return "waiting";
+    case "working":
+    case "chatting":
+      return "working";
+    default:
+      return "idle";
+  }
+}
+
 function StateLine({
   agent,
   holds,
   paused,
   setup,
+  coordinator,
 }: {
   agent: AgentView;
   holds: readonly HarnessLimit[];
   paused: boolean;
   setup: boolean;
+  /** The coordinator's live state, shown on the coordinator's card only (MET-315). */
+  coordinator: CoordinatorStateView | undefined;
 }) {
   const state = agentCardState(agent, holds, { paused, setup });
+  // The coordinator's own state line: what it is doing right now, in place of the
+  // generic run count. Until the first state lands it keeps the generic line. 'waiting
+  // on you' is a link to the open question card.
+  if (agent.role === "coordinator" && coordinator !== undefined) {
+    const waiting = coordinator?.state === "waiting" && coordinator.firstQuestionId !== undefined;
+    const text = coordinatorStateText(coordinator);
+    const also = coordinatorAlsoText(coordinator);
+    return (
+      <span
+        className="flex shrink-0 flex-col items-end gap-0.5 text-muted-foreground text-xs"
+        data-agent-state={coordinator.state}
+      >
+        <span className="flex shrink-0 items-center gap-1.5">
+          <span
+            aria-hidden="true"
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              waiting ? "bg-warning" : STATE_DOT[state],
+            )}
+          />
+          {waiting ? (
+            <a
+              className="truncate rounded-sm font-medium text-warning-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              data-slot="coordinator-waiting-link"
+              href={hrefFor({ view: "coordinator" }, ROUTES)}
+              title={`${text} — open it in the Coordinator chat`}
+              onClick={() => {
+                const id = coordinator?.firstQuestionId;
+                if (id !== undefined) requestQuestionFocus(id);
+              }}
+            >
+              {text}
+              <span className="sr-only"> — open it in the Coordinator chat</span>
+            </a>
+          ) : (
+            <span className="truncate" data-slot="coordinator-state">
+              {text}
+            </span>
+          )}
+        </span>
+        {also !== undefined && (
+          <span className="truncate" data-slot="coordinator-also">
+            {also}
+          </span>
+        )}
+      </span>
+    );
+  }
   return (
     <span
       className="flex shrink-0 items-center gap-1.5 text-muted-foreground text-xs"
@@ -319,7 +390,7 @@ function AgentDetail({ agentName, shell }: { agentName: string; shell: ShellCont
   );
 }
 
-export function Team({ api, holds, loop, pause }: ShellContext) {
+export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
   const agents = api.agents;
   const retry = api.retry.agents;
   const snapshot = agents.status === "ready" ? agents.data : undefined;
@@ -637,7 +708,11 @@ export function Team({ api, holds, loop, pause }: ShellContext) {
                     >
                       <AgentAvatar
                         name={agent.name}
-                        state={agentCardState(agent, holds, { paused, setup })}
+                        state={
+                          agent.role === "coordinator" && coordinator !== undefined
+                            ? coordinatorAvatarState(coordinator)
+                            : agentCardState(agent, holds, { paused, setup })
+                        }
                       />
                       <span className="flex min-w-0 flex-col">
                         <span className="flex items-center gap-1 text-sm">
@@ -652,7 +727,13 @@ export function Team({ api, holds, loop, pause }: ShellContext) {
                         </span>
                       </span>
                     </button>
-                    <StateLine agent={agent} holds={holds} paused={paused} setup={setup} />
+                    <StateLine
+                      agent={agent}
+                      coordinator={agent.role === "coordinator" ? coordinator : undefined}
+                      holds={holds}
+                      paused={paused}
+                      setup={setup}
+                    />
                   </div>
                   <CardPicks
                     agent={agent}

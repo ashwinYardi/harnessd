@@ -2,7 +2,7 @@
 // rendering (markdown, tool cards, compaction, pending), the issue and PR links, and the
 // Stop and Retry paths. The daemon is stubbed like App.dom.test.tsx: fixed JSON for the
 // reads, a stream the tests push frames into, and bodies captured for the writes.
-import type { CoordinatorItem } from "@harnessd/shared";
+import type { CoordinatorAnswerItem, CoordinatorItem } from "@harnessd/shared";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
@@ -118,6 +118,7 @@ const READS: Record<string, unknown> = {
   "/api/loop": { state: "running", blocking: [], repo: "harnessd" },
   "/api/pause": { paused: false },
   "/api/status": { checks: [] },
+  "/api/coordinator/state": { state: "idle", openCount: 0 },
   "/api/team": {
     agents: [{ name: "coordinator", role: "coordinator", harness: "claude-code", model: "" }],
   },
@@ -164,7 +165,9 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
     return postGate === undefined ? Promise.resolve(respond()) : postGate.then(respond, respond);
   }
   const thread = url.includes("/api/coordinator/messages")
-    ? { threadId: "demo", version: 1, items: THREAD }
+    ? ((READS["/api/coordinator/messages"] as
+        | { threadId: string; version: number; items: CoordinatorItem[] }
+        | undefined) ?? { threadId: "demo", version: 1, items: THREAD })
     : READS[url];
   return new Response(JSON.stringify(thread ?? {}), {
     headers: { "content-type": "application/json" },
@@ -760,4 +763,216 @@ test("a tool call streams as a live card and settles when the turn ends", async 
   );
   expect(card?.getAttribute("data-status")).toBe("interrupted");
   expect(card?.querySelector('[data-slot="spinner"]')).toBeNull();
+});
+
+// --- question cards (MET-315) ----------------------------------------------
+
+const questionItem = (over: Partial<CoordinatorItem> = {}): CoordinatorItem =>
+  ({
+    v: 1,
+    id: "q1",
+    at: at(5),
+    type: "question",
+    issueKey: "MET-12",
+    issueId: "issue-12",
+    trigger: "money",
+    question: "Spend on the paid API?",
+    options: ["Buy the plan", "Stay free"],
+    recommendation: "Buy the plan",
+    source: "grill",
+    movedIssueIds: ["issue-12"],
+    ...over,
+  }) as CoordinatorItem;
+
+const answeredItem = (over: Partial<CoordinatorItem> = {}): CoordinatorItem =>
+  ({
+    v: 1,
+    id: "an1",
+    at: at(4),
+    type: "answer",
+    questionId: "q1",
+    answer: "Buy the plan",
+    option: "Buy the plan",
+    commentUrl: "https://linear.app/demo/issue/MET-12/x#comment-c1",
+    ...over,
+  }) as CoordinatorItem;
+
+/** Replaces the thread the fetch stub serves with the given items. */
+function serveThread(items: CoordinatorItem[]): void {
+  READS["/api/coordinator/messages"] = { threadId: "demo", version: 1, items };
+}
+
+test("a question renders as a card with its option buttons; the pick posts the answer", async () => {
+  serveThread([questionItem()]);
+  postAnswer = {
+    status: 200,
+    body: answeredItem(),
+  };
+  await render(<CoordinatorThread />);
+  await flush();
+  const card = document.querySelector<HTMLElement>('[data-question-card="q1"]');
+  expect(card).not.toBeNull();
+  expect(card?.textContent).toContain("Spend on the paid API?");
+  expect(card?.textContent).toContain("MET-12");
+  expect(document.querySelectorAll("[data-question-option]").length).toBe(2);
+  expect(document.querySelector('[data-recommended="true"]')?.textContent).toContain(
+    "Buy the plan",
+  );
+
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>('[data-question-option="Stay free"]')?.click();
+  });
+  await flush();
+  const answerPost = posts.find((post) => post.url.includes("/api/coordinator/questions/"));
+  if (answerPost === undefined) throw new Error("the answer POST is missing");
+  expect(answerPost.url).toBe("/api/coordinator/questions/q1/answer");
+  expect((answerPost.body as { option?: string }).option).toBe("Stay free");
+  // The 200's item collapses the card: no buttons, no composer, the answer shows.
+  expect(document.querySelectorAll("[data-question-option]").length).toBe(0);
+  expect(document.querySelector('[data-slot="question-composer"]')).toBeNull();
+  expect(document.querySelector('[data-slot="question-answered"]')?.textContent).toContain(
+    "Buy the plan",
+  );
+  expect(document.querySelector('a[href$="#comment-c1"]')).not.toBeNull();
+});
+
+test("a refused answer shows the route's error and Retry resends the same key", async () => {
+  serveThread([questionItem()]);
+  postAnswer = {
+    status: 409,
+    body: { error: "resolved", message: "MET-12 is no longer in Needs input." },
+  };
+  await render(<CoordinatorThread />);
+  await flush();
+  const area = document.querySelector<HTMLTextAreaElement>('[data-slot="question-reply"]');
+  expect(area).not.toBeNull();
+  type(area as HTMLTextAreaElement, "Keep it free");
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>('[data-slot="question-composer"] button')?.click();
+  });
+  await flush();
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+    "no longer in Needs input",
+  );
+  const first = posts.find((post) => post.url.includes("/questions/"));
+  if (first === undefined) throw new Error("the first answer POST is missing");
+  const firstKey = (first.body as { idempotencyKey?: string }).idempotencyKey;
+
+  postAnswer = { status: 200, body: answeredItem({ answer: "Keep it free" }) };
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>('[data-slot="question-retry"]')?.click();
+  });
+  await flush();
+  const sends = posts.filter((post) => post.url.includes("/questions/"));
+  expect(sends).toHaveLength(2);
+  const retried = sends[1];
+  if (retried === undefined) throw new Error("the retry POST is missing");
+  expect((retried.body as { idempotencyKey?: string }).idempotencyKey).toBe(firstKey);
+  expect((retried.body as { answer?: string }).answer).toBe("Keep it free");
+});
+
+test("a fresh thread can retry a saved answer and show the final answer", async () => {
+  serveThread([
+    questionItem({ seq: 1 }),
+    {
+      seq: 2,
+      v: 1,
+      id: "progress-1",
+      at: at(4),
+      type: "answer_progress",
+      questionId: "q1",
+      answer: "Buy the plan",
+      option: "Buy the plan",
+      commentUrl: "https://linear.app/demo/issue/MET-12/x#comment-c1",
+      idempotencyKey: "original-key",
+      movedIssueIds: ["issue-12"],
+    },
+  ]);
+  postAnswer = { status: 502, body: { error: "linear_error", message: "Linear refused the move" } };
+  await render(<CoordinatorThread />);
+  await flush();
+
+  const button = document.querySelector<HTMLButtonElement>('[data-slot="question-retry"]');
+  expect(button).not.toBeNull();
+  await act(async () => button?.click());
+  await flush();
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Check the connection");
+  const first = posts.find((post) => post.url.includes("/questions/"));
+  expect(first?.body).toMatchObject({
+    option: "Buy the plan",
+    idempotencyKey: expect.stringMatching(/^(?!original-key$).+/),
+  });
+  postAnswer = { status: 200, body: answeredItem({ seq: 3 }) };
+  await act(async () => button?.click());
+  await flush();
+  expect(posts.filter((post) => post.url.includes("/questions/")).at(-1)?.body).toEqual(
+    first?.body,
+  );
+  expect(document.querySelector('[data-slot="question-answered"]')?.textContent).toContain(
+    "Buy the plan",
+  );
+  expect(document.querySelector('[data-slot="question-retry"]')).toBeNull();
+});
+
+test("a resolved-outside answer shows the line, with no buttons and no composer", async () => {
+  serveThread([
+    questionItem(),
+    (() => {
+      const answered = answeredItem() as CoordinatorAnswerItem;
+      const { option: _o, commentUrl: _c, ...outside } = answered;
+      return { ...outside, resolvedOutside: true } as CoordinatorItem;
+    })(),
+  ]);
+  await render(<CoordinatorThread />);
+  await flush();
+  const card = document.querySelector<HTMLElement>('[data-question-card="q1"]');
+  expect(card?.textContent).toContain("Resolved outside the chat");
+  expect(document.querySelectorAll("[data-question-option]").length).toBe(0);
+  expect(document.querySelector('[data-slot="question-composer"]')).toBeNull();
+});
+
+test("a question card and its answer replay through the thread read after a reconnect", async () => {
+  serveThread([questionItem(), answeredItem()]);
+  await render(<CoordinatorThread />);
+  await flush();
+  expect(document.querySelector('[data-slot="question-answered"]')).not.toBeNull();
+  // A pushed duplicate answer never renders twice: the merge is one copy per id.
+  pushFrame("coordinator.answer", answeredItem());
+  await flush();
+  expect(document.querySelectorAll('[data-slot="question-answered"]').length).toBe(1);
+});
+
+test("a mounted thread takes question and answer events live, behind its history cursor (review R1)", async () => {
+  // The thread starts empty: the question arrives only as a live event.
+  serveThread([]);
+  await render(<CoordinatorThread />);
+  await flush();
+  expect(document.querySelector('[data-question-card="q1"]')).toBeNull();
+
+  // The loop raises the question: the card renders without a reload.
+  pushFrame("coordinator.question", questionItem());
+  await flush();
+  const card = document.querySelector<HTMLElement>('[data-question-card="q1"]');
+  expect(card).not.toBeNull();
+  expect(card?.textContent).toContain("Spend on the paid API?");
+  expect(document.querySelectorAll("[data-question-option]").length).toBe(2);
+
+  // Another tab answers: the same card collapses to the answered view.
+  pushFrame("coordinator.answer", answeredItem());
+  await flush();
+  expect(document.querySelector('[data-slot="question-answered"]')).not.toBeNull();
+  expect(document.querySelectorAll("[data-question-option]").length).toBe(0);
+
+  // A later chat event lands and a refill reads history from the advanced cursor:
+  // the question and its answer stay, because both were merged by id.
+  pushFrame("coordinator.message", item({ seq: 99, type: "assistant", text: "Noted." }));
+  await flush();
+  pushFrame("snapshot-required", { reason: "too-old" });
+  await flush();
+  await flush();
+  expect(document.querySelector('[data-question-card="q1"]')).not.toBeNull();
+  expect(document.querySelector('[data-slot="question-answered"]')).not.toBeNull();
+  // One copy each: the refill's GET answer never duplicates the merged items.
+  expect(document.querySelectorAll('[data-question-card="q1"]').length).toBe(1);
+  expect(document.querySelectorAll('[data-slot="question-answered"]').length).toBe(1);
 });

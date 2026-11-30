@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ESCALATION_TRIGGER_LABELS, ESCALATION_TRIGGERS, isEscalationTrigger } from "./index.ts";
+import {
+  type CoordinatorAnswerItem,
+  type CoordinatorQuestionItem,
+  type CoordinatorStateView,
+  ESCALATION_TRIGGER_LABELS,
+  ESCALATION_TRIGGERS,
+  isEscalationTrigger,
+} from "./index.ts";
 
 test("isEscalationTrigger accepts the D-011 categories only", () => {
   assert.equal(ESCALATION_TRIGGERS.length, 5);
@@ -10,4 +17,80 @@ test("isEscalationTrigger accepts the D-011 categories only", () => {
   }
   assert.equal(isEscalationTrigger("unclear"), false);
   assert.equal(isEscalationTrigger("Money"), false);
+});
+
+test("a question item carries the escalation's card fields (MET-315)", () => {
+  const item: CoordinatorQuestionItem = {
+    seq: 7,
+    v: 1,
+    id: "q-1",
+    at: "2026-01-01T00:00:00.000Z",
+    type: "question",
+    issueKey: "MET-12",
+    issueId: "issue-12",
+    trigger: "money",
+    question: "Spend on the paid API?",
+    options: ["Yes", "No"],
+    recommendation: "Yes",
+    source: "grill",
+    movedIssueIds: ["issue-12"],
+  };
+  assert.equal(item.type, "question");
+  assert.equal(item.options?.length, 2);
+  // The optional keys stay optional: a grill escalation carries no options.
+  const bare: CoordinatorQuestionItem = {
+    seq: 8,
+    v: 1,
+    id: "q-2",
+    at: "2026-01-01T00:00:00.000Z",
+    type: "question",
+    issueKey: "MET-13",
+    issueId: "issue-13",
+    trigger: "taste_no_precedent",
+    question: "Which wording?",
+    source: "review",
+    movedIssueIds: ["issue-13", "issue-14"],
+  };
+  assert.equal(bare.options, undefined);
+  assert.equal(bare.recommendation, undefined);
+});
+
+test("an answer item names its question and may mark a Linear-side answer", () => {
+  const item: CoordinatorAnswerItem = {
+    seq: 9,
+    v: 1,
+    id: "a-1",
+    at: "2026-01-01T00:01:00.000Z",
+    type: "answer",
+    questionId: "q-1",
+    answer: "Yes",
+    option: "Yes",
+    commentUrl: "https://linear.app/team/issue/MET-12/title#comment-abc",
+  };
+  assert.equal(item.resolvedOutside, undefined);
+  const outside: CoordinatorAnswerItem = {
+    seq: 10,
+    v: 1,
+    id: "a-2",
+    at: "2026-01-01T00:02:00.000Z",
+    type: "answer",
+    questionId: "q-1",
+    answer: "",
+    resolvedOutside: true,
+  };
+  assert.equal(outside.resolvedOutside, true);
+  assert.equal(outside.commentUrl, undefined);
+});
+
+test("the state view carries the winner, the also line and the open question", () => {
+  const waiting: CoordinatorStateView = {
+    state: "waiting",
+    also: { state: "working", kind: "grilling", issueKey: "MET-7" },
+    openCount: 2,
+    firstQuestionId: "q-1",
+  };
+  assert.equal(waiting.state, "waiting");
+  assert.equal(waiting.also?.kind, "grilling");
+  const idle: CoordinatorStateView = { state: "idle", openCount: 0 };
+  assert.equal(idle.firstQuestionId, undefined);
 });

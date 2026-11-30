@@ -5,9 +5,11 @@
 // shows at once as pending under its idempotencyKey, confirmed by the durable echo or
 // failed after 10 s with a Retry link; Stop asks the daemon to end the running turn.
 import type {
+  CoordinatorAnswerItem,
   CoordinatorItem,
   CoordinatorMessageAccepted,
   CoordinatorMessagesView,
+  CoordinatorStateView,
   TeamAgent,
 } from "@harnessd/shared";
 
@@ -17,17 +19,24 @@ import { ApiError, request } from "../api.ts";
 import { cn } from "../lib/cn.ts";
 import {
   addPending,
+  addPendingAnswer,
   applyDelta,
   expirePending,
+  expirePendingAnswer,
   failPending,
+  failPendingAnswer,
   markAccepted,
+  mergeAnswerItem,
   mergeItems,
   newThreadState,
   PENDING_TIMEOUT_MS,
   pendingErrorText,
+  QUESTION_FOCUS_EVENT,
   retryPending,
+  retryPendingAnswer,
   runningTurn,
   type ThreadState,
+  takeQuestionFocus,
   threadView,
   unconfirmedAccepted,
 } from "../lib/coordinator.ts";
@@ -41,6 +50,7 @@ import {
   CoordinatorComposer,
   coordinatorHarnessOptions,
 } from "./coordinator-composer.tsx";
+import { CoordinatorQuestionCard } from "./coordinator-question-card.tsx";
 import { CoordinatorToolCard, HIT_COARSE } from "./coordinator-tool-card.tsx";
 import { Button } from "./ui/button.tsx";
 import { Skeleton } from "./ui/skeleton.tsx";
@@ -109,18 +119,25 @@ export function useCoordinatorThread() {
       timers.current.delete(key);
     }
   }, []);
+  /** One 10 s timer per send: message keys and question ids share the same map. */
   const armTimer = useCallback(
-    (key: string) => {
+    (key: string, expire: (s: ThreadState, key: string) => ThreadState) => {
       stopTimer(key);
       timers.current.set(
         key,
         setTimeout(() => {
           timers.current.delete(key);
-          setState((s) => expirePending(s, key));
+          setState((s) => expire(s, key));
         }, PENDING_TIMEOUT_MS),
       );
     },
     [stopTimer],
+  );
+  /** A message's timer expires the pending bubble; a question's expires its answer. */
+  const armSendTimer = useCallback((key: string) => armTimer(key, expirePending), [armTimer]);
+  const armAnswerTimer = useCallback(
+    (questionId: string) => armTimer(questionId, expirePendingAnswer),
+    [armTimer],
   );
 
   const postMessage = useCallback((key: string, text: string) => {
@@ -136,15 +153,66 @@ export function useCoordinatorThread() {
     );
   }, []);
 
+  /** POST /api/coordinator/questions/:id/answer: the 200 carries the answer item. */
+  const postAnswer = useCallback(
+    (questionId: string, key: string, input: { option?: string; answer?: string }) => {
+      answerRequest(questionId, key, input).then(
+        (item) => setState((s) => mergeAnswerItem(s, item as CoordinatorAnswerItem)),
+        (error: unknown) => {
+          const failure = writeFailure(error);
+          setState((s) =>
+            failPendingAnswer(s, questionId, { code: failure.code, message: failure.message }),
+          );
+        },
+      );
+    },
+    [],
+  );
+
+  const answer = useCallback(
+    (questionId: string, input: { option?: string; answer?: string }) => {
+      const key = newIdempotencyKey();
+      setState((s) =>
+        addPendingAnswer(s, {
+          questionId,
+          ...(input.option === undefined ? {} : { option: input.option }),
+          ...(input.answer === undefined ? {} : { answer: input.answer }),
+          key,
+          at: Date.now(),
+        }),
+      );
+      armAnswerTimer(questionId);
+      postAnswer(questionId, key, input);
+    },
+    [armAnswerTimer, postAnswer],
+  );
+
+  const retryAnswer = useCallback(
+    (questionId: string) => {
+      const pending = stateRef.current.pendingAnswers.find((p) => p.questionId === questionId);
+      if (pending === undefined) return;
+      setState((s) => retryPendingAnswer(s, questionId, Date.now()));
+      armAnswerTimer(questionId);
+      postAnswer(
+        questionId,
+        pending.key,
+        pending.option === undefined
+          ? { answer: pending.answer ?? "" }
+          : { option: pending.option },
+      );
+    },
+    [armAnswerTimer, postAnswer],
+  );
+
   const send = useCallback(
     (text: string) => {
       const key = newIdempotencyKey();
       setSendError(undefined);
       setState((s) => addPending(s, { text, key, at: Date.now() }));
-      armTimer(key);
+      armSendTimer(key);
       postMessage(key, text);
     },
-    [armTimer, postMessage],
+    [armSendTimer, postMessage],
   );
 
   const retry = useCallback(
@@ -153,10 +221,10 @@ export function useCoordinatorThread() {
       if (pending === undefined) return;
       setSendError(undefined);
       setState((s) => retryPending(s, key, Date.now()));
-      armTimer(key);
+      armSendTimer(key);
       postMessage(key, pending.text);
     },
-    [armTimer, postMessage],
+    [armSendTimer, postMessage],
   );
 
   const stop = useCallback(() => {
@@ -198,6 +266,12 @@ export function useCoordinatorThread() {
       events.subscribe("coordinator.tool", merge),
       events.subscribe("coordinator.turn", merge),
       events.subscribe("coordinator.compaction", merge),
+      // The thread owns the question cards too (MET-315): a question the loop raised,
+      // an answer another tab sent and a Linear-side resolution all merge live, so an
+      // already-open chat never misses one behind its history cursor.
+      events.subscribe("coordinator.question", merge),
+      events.subscribe("coordinator.answer", merge),
+      events.subscribe("coordinator.answer_progress", merge),
       events.subscribe("coordinator.delta", (delta) => {
         if (alive) setState((s) => applyDelta(s, delta));
       }),
@@ -216,7 +290,18 @@ export function useCoordinatorThread() {
   }, [read]);
 
   const running = runningTurn(state) !== undefined;
-  return { state, status, running, send, retry, stop, sendError, reload: read };
+  return {
+    state,
+    status,
+    running,
+    send,
+    retry,
+    stop,
+    sendError,
+    reload: read,
+    answer,
+    retryAnswer,
+  };
 }
 
 /** POST /api/coordinator/messages: the 202 names the message, the turn and its first seq. */
@@ -226,6 +311,55 @@ const postMessageRequest = (text: string, idempotencyKey: string) =>
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ text, idempotencyKey }),
   });
+
+/** POST /api/coordinator/questions/:id/answer: 200 with the durable answer item (MET-315). */
+const answerRequest = (
+  questionId: string,
+  idempotencyKey: string,
+  input: { option?: string; answer?: string },
+) =>
+  request<CoordinatorAnswerItem>(`/api/coordinator/questions/${questionId}/answer`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ ...input, idempotencyKey }),
+  });
+
+/**
+ * The coordinator's live state (MET-315): the first load reads GET /api/coordinator/state
+ * and the stream's `coordinator.state` events keep it current. Only a stream event or that
+ * first read changes the shown state, never a UI timer. The sidebar and the Team card read
+ * it here; the chat thread owns no copy. An older daemon answers without a state: the line
+ * keeps reading as Idle until the first event lands.
+ */
+function isCoordinatorStateView(value: unknown): value is CoordinatorStateView {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { state?: unknown }).state === "string"
+  );
+}
+
+export function useCoordinatorState(): CoordinatorStateView | undefined {
+  const [state, setState] = useState<CoordinatorStateView | undefined>(undefined);
+  useEffect(() => {
+    let alive = true;
+    void request<CoordinatorStateView>("/api/coordinator/state").then(
+      (view) => {
+        if (alive && isCoordinatorStateView(view)) setState(view);
+      },
+      () => undefined,
+    );
+    const events = sharedEvents();
+    const off = events.subscribe("coordinator.state", (view) => {
+      if (alive && isCoordinatorStateView(view)) setState(view);
+    });
+    return () => {
+      alive = false;
+      off();
+    };
+  }, []);
+  return state;
+}
 
 /**
  * The coordinator's harness and model menus: the Team view's pickers and write path for
@@ -501,10 +635,14 @@ function ThreadList({
   state,
   onOpenIssue,
   onRetry,
+  onAnswer,
+  onRetryAnswer,
 }: {
   state: ThreadState;
   onOpenIssue: (key: string) => void;
   onRetry: (key: string) => void;
+  onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
+  onRetryAnswer: (questionId: string) => void;
 }) {
   const entries = threadView(state);
   const scroller = useRef<HTMLDivElement | null>(null);
@@ -561,6 +699,19 @@ function ThreadList({
             );
           case "pending":
             return <PendingBubble key={entry.key} message={entry.message} onRetry={onRetry} />;
+          case "question":
+            return (
+              <CoordinatorQuestionCard
+                answer={entry.answer}
+                key={entry.key}
+                onAnswer={onAnswer}
+                onOpenIssue={onOpenIssue}
+                onRetry={onRetryAnswer}
+                pending={entry.pending}
+                progress={entry.progress}
+                question={entry.question}
+              />
+            );
           default:
             return null;
         }
@@ -580,6 +731,32 @@ export function CoordinatorThread({
 }) {
   const chat = useCoordinatorThread();
   const pickers = useCoordinatorPickers();
+  // A 'waiting on you' link asks for one question card: keep the ask until the card is
+  // rendered, then scroll to it and put the focus in it (MET-315).
+  const [focusQuestion, setFocusQuestion] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    const want = takeQuestionFocus();
+    if (want !== undefined) setFocusQuestion(want);
+    const onFocus = () => {
+      const next = takeQuestionFocus();
+      if (next !== undefined) setFocusQuestion(next);
+    };
+    window.addEventListener(QUESTION_FOCUS_EVENT, onFocus);
+    return () => window.removeEventListener(QUESTION_FOCUS_EVENT, onFocus);
+  }, []);
+  useEffect(() => {
+    if (focusQuestion === undefined || chat.status.kind !== "ready") return;
+    const card = document.querySelector<HTMLElement>(`[data-question-card="${focusQuestion}"]`);
+    if (card === null) return;
+    // Reduced motion stops the scroll too (DESIGN.md): ask the media query, since an
+    // explicit behavior here would override the CSS scroll-behavior rule (motion review).
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    card.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+    card.focus({ preventScroll: true });
+    setFocusQuestion(undefined);
+    // The status flip is what renders the card: the read fills the thread before it
+    // reports ready, so the effect runs again exactly once the card can exist.
+  }, [focusQuestion, chat.status.kind]);
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-slot="coordinator-thread">
       <ThreadHeader row={pickers.row} running={chat.running} />
@@ -595,7 +772,13 @@ export function CoordinatorThread({
         </div>
       )}
       {chat.status.kind === "ready" && (
-        <ThreadList onOpenIssue={onOpenIssue} onRetry={chat.retry} state={chat.state} />
+        <ThreadList
+          onAnswer={chat.answer}
+          onOpenIssue={onOpenIssue}
+          onRetry={chat.retry}
+          onRetryAnswer={chat.retryAnswer}
+          state={chat.state}
+        />
       )}
       <CoordinatorComposer
         error={chat.sendError ?? pickers.error}

@@ -76,6 +76,24 @@
         </picture>
       </td>
     </tr>
+    <tr>
+      <th>Needs input, in the chat</th>
+      <th>The team, waiting on you</th>
+    </tr>
+    <tr>
+      <td>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/readme/coordinator-questions-dark.png">
+          <img src="assets/readme/coordinator-questions-light.png" alt="The Coordinator chat with a Needs input question card: the issue key, the D-011 trigger, the question, option buttons with the recommended one marked, a free-text reply, a card the owner already answered with a Linear comment link, and a saved answer with a Retry button." width="430">
+        </picture>
+      </td>
+      <td>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/readme/team-waiting-dark.png">
+          <img src="assets/readme/team-waiting-light.png" alt="The Team view with the coordinator's card showing 'Waiting on you (2)' linked to the open question, the polling state as a second line, and the same state in the sidebar's coordinator line." width="430">
+        </picture>
+      </td>
+    </tr>
   </table>
 </p>
 
@@ -89,7 +107,7 @@
 - **Real QA, then a gate.** QA checks each PR against the issue's "Done when" list. Only approved, green PRs merge. See [Safety](#safety).
 - **One config.** `~/.harnessd` and `<repo>/.harnessd` generate each harness's native files with `harnessd sync`.
 - **A live control plane.** A local web UI: the board, the team, the logs and settings in one shell with the repo name, the loop state and the pause control in the sidebar, plus an optional detail pane. The board is where you steer: drag a card to another column or to a new place in Ready, or move it from the card's menu — the move applies at once and rolls back with a toast on an error. A card opens a detail pane with the description, the Done-when list, the parts, the PR, the issue's log lines, a comment box and the Move to menu. **New issue** files a ticket straight into Backlog. The Team view is one card per teammate — a generated avatar with its live state, and its harness and model on menus. Setup takes a few clicks: harnesses, connections and the team.
-- **A chat with the coordinator.** The Coordinator view is the coordinator's thread: your messages and its replies, which stream in as markdown, and every `harnessd ctl` call as a collapsed card you can expand to the args and the result. **Enter** sends, **Shift+Enter** adds a line, and while a turn runs **Stop** ends it. The same chat opens beside the board — from the Board header or the palette's **Open coordinator panel** (⌘K) — and a change the coordinator makes shows on the board at once. Its harness and model are the same menus the Team view has.
+- **A chat with the coordinator.** The Coordinator view is the coordinator's thread: your messages and its replies, which stream in as markdown, and every `harnessd ctl` call as a collapsed card you can expand to the args and the result. **Enter** sends, **Shift+Enter** adds a line, and while a turn runs **Stop** ends it. The same chat opens beside the board — from the Board header or the palette's **Open coordinator panel** (⌘K) — and a change the coordinator makes shows on the board at once. Its harness and model are the same menus the Team view has. When a D-011 escalation needs you, the question shows in the chat as a card — its options as buttons, the recommended one marked, and a free-text reply — and your answer unblocks the loop and is saved under **Owner answers** in the Linear issue. If a Ready move fails, the card keeps your answer and offers **Retry** even after you reload. The sidebar and the Team page show what the coordinator is doing right now, and **Waiting on you** links straight to the open question.
 - **Your subscriptions.** harnessd drives each harness through its CLI. You keep your own plan and sign-in. No vendor SDK and no model API key.
 - **Memory and skills.** Markdown vaults reach Claude Code and Codex over a built-in MCP server. `init` installs a skill pack for TDD, code review, design and more.
 - **Slack, quietly.** One line per merge or block, and one summary a day.

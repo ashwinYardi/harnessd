@@ -2,14 +2,22 @@
 // (D-074). The thread is the durable items, merged by seq with duplicates dropped; the
 // streamed reply is a live buffer that never lands in the thread; tool calls group by
 // callId with the latest status winning; the owner's own sends are pending until their
-// durable echo confirms them. No network and no React here, so both the view and the
-// detail-pane panel run the same state and its tests cover both.
+// durable echo confirms them. Question cards and their answers (MET-315) and the live
+// state hook live here too; the reducer itself stays pure. No network and no React in
+// the reducer, so both the view and the detail-pane panel run the same state and its
+// tests cover both.
 import type {
+  CoordinatorAnswerItem,
+  CoordinatorAnswerProgressItem,
   CoordinatorDelta,
   CoordinatorItem,
   CoordinatorMessageAccepted,
+  CoordinatorQuestionItem,
+  CoordinatorStateLine,
+  CoordinatorStateView,
   CoordinatorToolItem,
   CoordinatorTurnItem,
+  CoordinatorWorkingKind,
   ToolCallStatus,
 } from "@harnessd/shared";
 
@@ -38,6 +46,21 @@ export interface PendingMessage {
   error?: PendingError;
 }
 
+/** The owner's answer to one question card, until the route's 200 confirms it (MET-315). */
+export interface PendingAnswer {
+  /** The question item's id. */
+  questionId: string;
+  /** The picked option, when the owner answered with a button. */
+  option?: string;
+  /** The free text, when the owner typed it. */
+  answer?: string;
+  /** The client's idempotencyKey: a retry sends the same answer with the same key. */
+  key: string;
+  sentAt: number;
+  state: "pending" | "failed";
+  error?: PendingError;
+}
+
 /** The chat's whole state: durable items, live buffers, turn records and pending sends. */
 export interface ThreadState {
   /** Durable items in seq order, one copy each. */
@@ -57,6 +80,10 @@ export interface ThreadState {
    * element and its entrance does not replay (motion review, MET-313).
    */
   echoKeys: ReadonlyMap<string, string>;
+  /** Each question's answer item, by question id (MET-315). */
+  answers: ReadonlyMap<string, CoordinatorAnswerItem>;
+  /** The owner's answers still waiting for the route's 200, oldest first. */
+  pendingAnswers: readonly PendingAnswer[];
 }
 
 export function newThreadState(): ThreadState {
@@ -68,6 +95,8 @@ export function newThreadState(): ThreadState {
     assistantTurns: new Set(),
     pending: [],
     echoKeys: new Map(),
+    answers: new Map(),
+    pendingAnswers: [],
   };
 }
 
@@ -99,7 +128,9 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
   const assistantTurns = new Set(state.assistantTurns);
   const buffers = new Map(state.buffers);
   const echoKeys = new Map(state.echoKeys);
+  const answers = new Map(state.answers);
   let pending = state.pending;
+  let pendingAnswers = state.pendingAnswers;
   for (const item of fresh) {
     switch (item.type) {
       case "turn": {
@@ -142,6 +173,14 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
         break;
     }
   }
+  // The answer items retire their question's pending send and the card collapses; the
+  // question items themselves carry no other state change.
+  for (const item of fresh) {
+    if (item.type === "answer") {
+      answers.set(item.questionId, item);
+      pendingAnswers = pendingAnswers.filter((entry) => entry.questionId !== item.questionId);
+    }
+  }
   return {
     ...state,
     items: nextItems,
@@ -150,7 +189,9 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
     assistantTurns,
     buffers,
     echoKeys,
+    answers,
     pending,
+    pendingAnswers,
   };
 }
 
@@ -235,6 +276,75 @@ export function retryPending(state: ThreadState, key: string, at: number): Threa
   };
 }
 
+// --- question answers (MET-315) -------------------------------------------
+
+/** The card shows the answer at once: pending first, error with a retry on a failure.
+ *  One pending answer per card: a new submit or retry replaces the older entry, so the
+ *  card renders the newest in-flight answer and a retry resends it, not a stale one. */
+export function addPendingAnswer(
+  state: ThreadState,
+  input: { questionId: string; option?: string; answer?: string; key: string; at: number },
+): ThreadState {
+  return {
+    ...state,
+    pendingAnswers: [
+      ...state.pendingAnswers.filter((entry) => entry.questionId !== input.questionId),
+      {
+        questionId: input.questionId,
+        ...(input.option === undefined ? {} : { option: input.option }),
+        ...(input.answer === undefined ? {} : { answer: input.answer }),
+        key: input.key,
+        sentAt: input.at,
+        state: "pending",
+      },
+    ],
+  };
+}
+
+/** The route's 200 carried the answer item: merge it and retire the pending send. */
+export function mergeAnswerItem(state: ThreadState, item: CoordinatorAnswerItem): ThreadState {
+  if (state.answers.has(item.questionId)) return state;
+  return mergeItems(state, [item]);
+}
+
+export function failPendingAnswer(
+  state: ThreadState,
+  questionId: string,
+  error: PendingError,
+): ThreadState {
+  return {
+    ...state,
+    pendingAnswers: state.pendingAnswers.map((entry) =>
+      entry.questionId === questionId && entry.state === "pending"
+        ? { ...entry, state: "failed", error }
+        : entry,
+    ),
+  };
+}
+
+/** No answer arrived within PENDING_TIMEOUT_MS: the card fails with no route code. */
+export function expirePendingAnswer(state: ThreadState, questionId: string): ThreadState {
+  return failPendingAnswer(state, questionId, {
+    message: "The answer did not send. Check the connection and retry.",
+  });
+}
+
+/** Retry: the same answer goes out again with the same idempotencyKey. */
+export function retryPendingAnswer(
+  state: ThreadState,
+  questionId: string,
+  at: number,
+): ThreadState {
+  return {
+    ...state,
+    pendingAnswers: state.pendingAnswers.map((entry) => {
+      if (entry.questionId !== questionId || entry.state !== "failed") return entry;
+      const { error: _drop, ...rest } = entry;
+      return { ...rest, state: "pending" as const, sentAt: at };
+    }),
+  };
+}
+
 /** The turn that is running right now, for the composer's Stop and the header's ring. */
 export function runningTurn(state: ThreadState): string | undefined {
   for (const [turnId, turn] of state.turns) {
@@ -272,7 +382,17 @@ export type ChatEntry =
     }
   | { kind: "compaction"; key: string; summary: string }
   | { kind: "streaming"; key: string; turnId: string; text: string }
-  | { kind: "pending"; key: string; message: PendingMessage };
+  | { kind: "pending"; key: string; message: PendingMessage }
+  | {
+      kind: "question";
+      key: string;
+      question: CoordinatorQuestionItem;
+      /** The durable answer, when one arrived. */
+      answer?: CoordinatorAnswerItem;
+      progress?: CoordinatorAnswerProgressItem;
+      /** The owner's answer still waiting for the route's 200, or its failure. */
+      pending?: PendingAnswer;
+    };
 
 /** The running call whose turn has an end record reads as interrupted, never spinning. */
 const shownStatus = (item: CoordinatorToolItem, ended: boolean): ToolCallStatus =>
@@ -286,6 +406,10 @@ const shownStatus = (item: CoordinatorToolItem, ended: boolean): ToolCallStatus 
 export function threadView(state: ThreadState): ChatEntry[] {
   const out: ChatEntry[] = [];
   const toolAt = new Map<string, number>();
+  const answerProgress = new Map<string, CoordinatorAnswerProgressItem>();
+  for (const item of state.items) {
+    if (item.type === "answer_progress") answerProgress.set(item.questionId, item);
+  }
   for (const item of state.items) {
     switch (item.type) {
       case "user":
@@ -340,6 +464,27 @@ export function threadView(state: ThreadState): ChatEntry[] {
       }
       case "turn":
         break;
+      case "question": {
+        const pending = state.pendingAnswers.find(
+          (entry) => entry.questionId === item.id && state.answers.get(item.id) === undefined,
+        );
+        const progress = answerProgress.get(item.id);
+        out.push({
+          kind: "question",
+          key: item.id,
+          question: item,
+          ...(state.answers.get(item.id) === undefined
+            ? {}
+            : { answer: state.answers.get(item.id) as CoordinatorAnswerItem }),
+          ...(pending === undefined ? {} : { pending }),
+          ...(progress === undefined ? {} : { progress }),
+        });
+        break;
+      }
+      case "answer_progress":
+      case "answer":
+        // The answer renders inside its question's card.
+        break;
     }
   }
   for (const [turnId, text] of state.buffers) {
@@ -374,4 +519,86 @@ export function pendingErrorText(error: PendingError | undefined): string {
     default:
       return error.message;
   }
+}
+
+/** The error text a failed question answer shows (MET-315). */
+export function answerErrorText(error: PendingError | undefined): string {
+  if (error === undefined) return "The answer did not send.";
+  switch (error.code) {
+    case "already_answered":
+      return "That question already has an answer. Reload the chat.";
+    case "resolved":
+      return "The issue is no longer in Needs input. Reload the chat.";
+    case "setup_incomplete":
+      return "Finish setup in Settings, then answer again.";
+    case "linear_error":
+      return "Linear refused the writes. Check the connection and retry.";
+    case "idempotency_conflict":
+      return "This answer is already in the thread.";
+    case "invalid_body":
+      return error.message;
+    default:
+      return error.message;
+  }
+}
+
+// --- the coordinator's live state (MET-315) --------------------------------
+
+/** The one line a state reads as: the sidebar's and Team card's label. */
+export function coordinatorStateText(view: CoordinatorStateView | undefined): string {
+  if (view === undefined || view.state === undefined) return "Idle";
+  switch (view.state) {
+    case "idle":
+      return "Idle";
+    case "polling":
+      return "Polling Linear";
+    case "chatting":
+      return "Chatting";
+    case "working":
+      return view.kind === undefined
+        ? "Working"
+        : `${kindText(view.kind)}${view.issueKey === undefined ? "" : ` ${view.issueKey}`}`;
+    case "waiting":
+      return `Waiting on you (${view.openCount})`;
+  }
+}
+
+function kindText(kind: CoordinatorWorkingKind): string {
+  switch (kind) {
+    case "grilling":
+      return "Grilling";
+    case "planning":
+      return "Planning";
+    case "deciding a review":
+      return "Deciding a review";
+    case "triaging":
+      return "Triaging";
+  }
+}
+
+/** The second line under `waiting on you`, when another state also holds (MET-315). */
+export function coordinatorAlsoText(view: CoordinatorStateView | undefined): string | undefined {
+  if (view === undefined || view.state !== "waiting" || view.also === undefined) return undefined;
+  const line: CoordinatorStateLine = view.also;
+  return coordinatorStateText({ ...line, openCount: 0 });
+}
+
+// --- the open-question link (MET-315) --------------------------------------
+
+/** The window signal a 'waiting on you' link sends; the chat scrolls to the card. */
+export const QUESTION_FOCUS_EVENT = "harnessd:focus-question";
+
+let pendingQuestionFocus: string | undefined;
+
+/** Asks the Coordinator chat to scroll to and focus one open question card. */
+export function requestQuestionFocus(questionId: string): void {
+  pendingQuestionFocus = questionId;
+  window.dispatchEvent(new CustomEvent(QUESTION_FOCUS_EVENT));
+}
+
+/** The focus the last link asked for, once. The chat reads it on mount and on the signal. */
+export function takeQuestionFocus(): string | undefined {
+  const id = pendingQuestionFocus;
+  pendingQuestionFocus = undefined;
+  return id;
 }

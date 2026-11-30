@@ -114,6 +114,7 @@ const HARNESS_CARDS = {
 
 const READS: Record<string, unknown> = {
   "/api/agents": AGENTS,
+  "/api/coordinator/state": { state: "idle", openCount: 0 },
   "/api/team": TEAM,
   "/api/harnesses": HARNESS_CARDS,
   "/api/harnesses/claude-code/models": { models: [] },
@@ -748,28 +749,23 @@ test("a run start above an open picker updates that card's live state at once (r
   });
   expect(openItems().length).toBeGreaterThan(0);
 
-  // The coordinator, a card above the picker, starts a run...
-  const coordinatorRun = {
+  // The coordinator, a card above the picker, starts a grill run...
+  await push("coordinator.state", {
+    state: "working",
+    kind: "grilling",
     issueKey: "MET-77",
-    title: "Split the grill",
-    startedAt: ago(1 * minute),
-    budgetMs: 30 * minute,
-    tokens: 1_200,
-    stopping: false,
-    harness: "claude-code",
-  };
-  await push("agents", {
-    ...AGENTS,
-    agents: [{ ...AGENTS.agents[0], runs: [coordinatorRun] }, ...AGENTS.agents.slice(1)],
+    openCount: 0,
   });
   // ...and its card shows the new state at once, without waiting for the release.
   expect(
     card("coordinator")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("working");
-  expect(card("coordinator")?.textContent).toContain("Working on MET-77");
+  expect(card("coordinator")?.querySelector('[data-slot="coordinator-state"]')?.textContent).toBe(
+    "Grilling MET-77",
+  );
 
   // The run ends: idle at once, with the picker still open.
-  await push("agents", AGENTS);
+  await push("coordinator.state", { state: "idle", openCount: 0 });
   expect(
     card("coordinator")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("idle");
@@ -816,4 +812,70 @@ test("the card opener opens the member's activity: issue, tokens, log lines; a m
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+});
+
+// --- the coordinator's live state on its card (MET-315) ---------------------
+
+test("the coordinator's card shows the coordinator's live state, not the generic agent state", async () => {
+  READS["/api/coordinator/state"] = { state: "polling", openCount: 0 };
+  await renderTeam();
+  await settle();
+  expect(
+    card("coordinator")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("idle");
+  expect(card("coordinator")?.querySelector('[data-slot="coordinator-state"]')?.textContent).toBe(
+    "Polling Linear",
+  );
+
+  await push("coordinator.state", {
+    state: "working",
+    kind: "grilling",
+    issueKey: "MET-7",
+    openCount: 0,
+  });
+  expect(
+    card("coordinator")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
+  ).toBe("working");
+  expect(card("coordinator")?.querySelector('[data-slot="coordinator-state"]')?.textContent).toBe(
+    "Grilling MET-7",
+  );
+
+  await push("coordinator.state", { state: "chatting", openCount: 0 });
+  expect(card("coordinator")?.querySelector('[data-slot="coordinator-state"]')?.textContent).toBe(
+    "Chatting",
+  );
+  // The generic line stays on the other cards: they never show the coordinator's state.
+  expect(card("backend")?.querySelector('[data-slot="coordinator-state"]')).toBeNull();
+});
+
+test("the coordinator's waiting state is a link with the also line; the click opens the chat", async () => {
+  READS["/api/coordinator/state"] = {
+    state: "waiting",
+    also: { state: "chatting" },
+    openCount: 2,
+    firstQuestionId: "q-1",
+  };
+  await renderTeam();
+  await settle();
+  const link = card("coordinator")?.querySelector<HTMLAnchorElement>(
+    '[data-slot="coordinator-waiting-link"]',
+  );
+  expect(link?.textContent).toContain("Waiting on you (2)");
+  expect(link?.getAttribute("href")).toBe("#/coordinator");
+  // The runner-up shows as the second line under the card's state.
+  expect(card("coordinator")?.textContent).toContain("Chatting");
+
+  // The click asks the chat for the open question card.
+  let focused: string | undefined;
+  const listener = (event: Event): void => {
+    focused = "asked";
+    event.preventDefault?.();
+  };
+  window.addEventListener("harnessd:focus-question", listener);
+  await act(async () => {
+    link?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  window.removeEventListener("harnessd:focus-question", listener);
+  expect(focused).toBe("asked");
 });
