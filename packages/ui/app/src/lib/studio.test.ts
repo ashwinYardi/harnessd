@@ -9,6 +9,7 @@ import type {
   StudioSnapshot,
 } from "@harnessd/shared";
 import {
+  carryMotion,
   cleanDaySentence,
   emptyStudio,
   holdText,
@@ -258,6 +259,31 @@ test("laneMotion: a new parent grows in, a higher stop advances, a reached Merge
   assert.equal(none.grown.size + none.advanced.size + none.landed.size, 0);
   const back = laneMotion([lane({ key: "A", stop: "qa" })], [lane({ key: "A", stop: "build" })]);
   assert.equal(back.advanced.size, 0);
+});
+
+test("carryMotion keeps a mark while its lane holds the same stop, and the new diff wins", () => {
+  const first = [lane({ key: "A", stop: "build" }), lane({ key: "B", stop: "qa" })];
+  const second = [
+    lane({ key: "A", stop: "review" }),
+    lane({ key: "B", stop: "merged" }),
+    lane({ key: "C", stop: "build" }),
+  ];
+  const marks = laneMotion(first, second);
+  // A later snapshot changes only lane C's agent: every running mark stays.
+  const third = [second[0], second[1], lane({ key: "C", stop: "build", agent: "backend" })].map(
+    (l) => l as StudioLane,
+  );
+  const kept = carryMotion(marks, second, third, laneMotion(second, third));
+  assert.deepEqual([...kept.advanced].sort(), ["A", "B"]);
+  assert.deepEqual([...kept.grown], ["C"]);
+  assert.deepEqual([...kept.landed], ["B"]);
+  assert.equal(kept.from.get("B")?.stop, "qa");
+  // A lane sent back drops its advance at once; a lane that left drops every mark.
+  const fourth = [lane({ key: "A", stop: "build" }), lane({ key: "C", stop: "build" })];
+  const after = carryMotion(kept, third, fourth, laneMotion(third, fourth));
+  assert.deepEqual([...after.advanced], []);
+  assert.deepEqual([...after.landed], []);
+  assert.deepEqual([...after.grown], ["C"]);
 });
 
 test("newTopMerge names a merge that tops the list and was not there before", () => {

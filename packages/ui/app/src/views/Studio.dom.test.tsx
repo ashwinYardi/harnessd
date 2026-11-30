@@ -485,7 +485,7 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
   // The connection's first studio event is its connect snapshot: no motion.
   await push("studio", STUDIO);
   expect(qa("[data-grow]")).toHaveLength(0);
-  expect(q('[data-slot="studio-flight"]')?.getAttribute("data-motion")).toBe("off");
+  expect(qa("[data-advance], [data-landing], [data-new]")).toHaveLength(0);
 
   const { agent: _gone, ...first } = STUDIO.lanes[0] as StudioSnapshot["lanes"][number];
   const next: StudioSnapshot = {
@@ -518,7 +518,6 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
     ],
   };
   await push("studio", next);
-  expect(q('[data-slot="studio-flight"]')?.getAttribute("data-motion")).toBe("on");
   expect(lane("MET-46")?.hasAttribute("data-grow")).toBe(true);
   expect(lane("MET-40")?.hasAttribute("data-grow")).toBe(false);
   expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(true);
@@ -537,6 +536,25 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
   const top = qa('[data-slot="studio-win"]')[0];
   expect(top?.textContent).toContain("#164");
   expect(top?.hasAttribute("data-new")).toBe(true);
+
+  // A later snapshot that only starts a run elsewhere keeps every motion that still plays.
+  await push("studio", {
+    ...next,
+    lanes: next.lanes.map((l) => (l.key === "MET-38" ? { ...l, agent: "qa" } : l)),
+  });
+  expect(lane("MET-46")?.hasAttribute("data-grow")).toBe(true);
+  expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(true);
+  expect(lane("MET-50")?.querySelector('[data-stop="merged"]')?.hasAttribute("data-landing")).toBe(
+    true,
+  );
+  expect(qa('[data-slot="studio-win"]')[0]?.hasAttribute("data-new")).toBe(true);
+
+  // A lane sent back moves at once: its advance mark drops in the same render.
+  await push("studio", {
+    ...next,
+    lanes: next.lanes.map((l) => (l.key === "MET-40" ? { ...l, stop: "build" } : l)),
+  });
+  expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(false);
 });
 
 test("reduced motion shows each end state at once: the page rule stops every animation and transition", async () => {

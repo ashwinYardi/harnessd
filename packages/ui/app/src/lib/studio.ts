@@ -310,6 +310,32 @@ export function laneMotion(
   return motion;
 }
 
+/**
+ * The marks to show on the next snapshot: the new diff, plus each earlier mark whose lane
+ * still holds the same stop (review R1). A later snapshot that changes something else,
+ * such as a run start, then does not cut a motion that is still playing. A lane that moved
+ * or left drops its old marks in the same render, so a lane sent back moves at once.
+ */
+export function carryMotion(
+  last: LaneMotion,
+  prev: readonly StudioLane[] | undefined,
+  next: readonly StudioLane[],
+  fresh: LaneMotion,
+): LaneMotion {
+  const before = new Map((prev ?? []).map((l) => [l.key, l.stop]));
+  const same = new Set(next.filter((l) => before.get(l.key) === l.stop).map((l) => l.key));
+  const keep = (old: Set<string>, now: Set<string>) =>
+    new Set([...now, ...[...old].filter((k) => same.has(k))]);
+  const from = new Map(fresh.from);
+  for (const [key, lane] of last.from) if (same.has(key) && !from.has(key)) from.set(key, lane);
+  return {
+    grown: keep(last.grown, fresh.grown),
+    advanced: keep(last.advanced, fresh.advanced),
+    landed: keep(last.landed, fresh.landed),
+    from,
+  };
+}
+
 /** The PR number of a new merge that tops Merged today, or undefined. */
 export function newTopMerge(
   prev: readonly StudioMerge[] | undefined,

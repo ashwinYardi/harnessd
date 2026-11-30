@@ -26,6 +26,7 @@ import { readIssueDetail } from "../lib/issue-writes.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
 import {
+  carryMotion,
   cleanDaySentence,
   type LaneMotion,
   laneMotion,
@@ -100,22 +101,36 @@ const NO_MOTION: LaneMotion = {
   from: new Map(),
 };
 
+interface StudioMotion {
+  lanes: LaneMotion;
+  newPr: number | undefined;
+}
+
 /**
  * What moves on this snapshot (call 17): the diff against the snapshot shown before it.
  * Only a settled live snapshot animates; the first render and a reconnect snapshot do not.
+ * A mark stays while its lane holds the same stop, and the new win's mark stays while it
+ * tops the list, so a later snapshot does not cut a motion that still plays (review R1).
  */
-function useStudioMotion(snapshot: StudioSnapshot | undefined, animate: boolean) {
+function useStudioMotion(snapshot: StudioSnapshot | undefined, animate: boolean): StudioMotion {
   const prev = useRef<StudioSnapshot | undefined>(undefined);
-  const motion = useMemo(() => {
+  const last = useRef<StudioMotion>({ lanes: NO_MOTION, newPr: undefined });
+  const motion = useMemo((): StudioMotion => {
     if (!snapshot || !animate) return { lanes: NO_MOTION, newPr: undefined };
+    const before = prev.current;
+    const fresh = laneMotion(before?.lanes, snapshot.lanes);
+    const top = snapshot.merges[0]?.pr;
     return {
-      lanes: laneMotion(prev.current?.lanes, snapshot.lanes),
-      newPr: newTopMerge(prev.current?.merges, snapshot.merges),
+      lanes: carryMotion(last.current.lanes, before?.lanes, snapshot.lanes, fresh),
+      newPr:
+        newTopMerge(before?.merges, snapshot.merges) ??
+        (last.current.newPr === top ? last.current.newPr : undefined),
     };
   }, [snapshot, animate]);
   useEffect(() => {
     prev.current = snapshot;
-  }, [snapshot]);
+    last.current = motion;
+  }, [snapshot, motion]);
   return motion;
 }
 
@@ -281,7 +296,6 @@ export function Studio({
           </div>
           <InFlightPanel
             agents={roster}
-            animate={studio.animate}
             issues={issues ?? []}
             fault={
               studioFault && (

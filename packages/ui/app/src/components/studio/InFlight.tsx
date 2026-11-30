@@ -93,7 +93,6 @@ export function InFlightPanel({
   issues,
   now,
   motion,
-  animate,
   readyCount,
   fault,
 }: {
@@ -103,7 +102,6 @@ export function InFlightPanel({
   issues: readonly BoardIssue[];
   now: Date;
   motion: LaneMotion;
-  animate: boolean;
   readyCount: number | undefined;
   fault?: ReactNode;
 }) {
@@ -152,11 +150,7 @@ export function InFlightPanel({
           )}
         </Panel>
       ) : (
-        <Panel
-          className="studio-flight overflow-hidden"
-          data-motion={animate ? "on" : "off"}
-          data-slot="studio-flight"
-        >
+        <Panel className="studio-flight overflow-hidden" data-slot="studio-flight">
           <div
             aria-hidden="true"
             className="grid h-10 grid-cols-[minmax(240px,1.2fr)_minmax(0,1.5fr)] items-center gap-4 border-b px-4 max-md:h-8 max-md:grid-cols-1 max-md:px-3"
