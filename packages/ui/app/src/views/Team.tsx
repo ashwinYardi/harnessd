@@ -72,11 +72,13 @@ interface Draft {
   model: string;
 }
 
-/** The state dot's colour. Red, amber and emerald each keep their one job; the accent never. */
+/** The state dot's colour. A plain wait (a stopping run, pause or setup) and a limit are
+ * both held states, so both read hold amber; working reads go green. Cue red shows only
+ * on the coordinator's explicit Waiting on you dot below (tokens.md, D-075). */
 const STATE_DOT: Record<AgentAvatarState, string> = {
   working: "bg-success",
   waiting: "bg-warning",
-  limited: "bg-error",
+  limited: "bg-warning",
   idle: "bg-muted-foreground/50",
 };
 
@@ -135,7 +137,7 @@ function StateLine({
             aria-hidden="true"
             className={cn(
               "size-1.5 shrink-0 rounded-full",
-              waiting ? "bg-warning" : STATE_DOT[state],
+              waiting ? "bg-error" : STATE_DOT[state],
             )}
           />
           {waiting ? (

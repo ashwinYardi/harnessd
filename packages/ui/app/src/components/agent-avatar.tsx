@@ -129,13 +129,13 @@ export function AgentAvatar({ name, state, className }: AgentAvatarProps) {
           className="pointer-events-none absolute -inset-0.5 animate-pulse rounded-[inherit] ring-2 ring-success motion-reduce:animate-none"
         />
       )}
+      {/* A plain wait and a limit are both held states, so the mark reads hold amber. Cue red
+          is the coordinator's needs-you cue lamp, which lands with the state treatments
+          (personas.md, the next part). */}
       {(state === "waiting" || state === "limited") && (
         <span
           aria-hidden="true"
-          className={cn(
-            "absolute -end-1 -top-1 size-3 rounded-full border-2 border-card",
-            state === "waiting" ? "bg-warning" : "bg-error",
-          )}
+          className="absolute -end-1 -top-1 size-3 rounded-full border-2 border-card bg-warning"
         />
       )}
     </span>
