@@ -50,10 +50,13 @@ test("working shows the soft ring; idle stays still", () => {
   expect(draw("backend", "idle").querySelector(".animate-pulse")).toBeNull();
 });
 
-test("waiting shows the cue lamp and limited the hold mark; cue red is never limited", () => {
+test("waiting and limited show the hold mark; neither is cue red", () => {
   const waiting = draw("backend", "waiting");
   expect(waiting.getAttribute("data-state")).toBe("waiting");
-  expect(waiting.querySelector(".bg-error")).not.toBeNull();
+  expect(waiting.querySelector(".bg-warning")).not.toBeNull();
+  // A plain wait (a stopping run, pause, setup) is a held state, not "needs you".
+  expect(waiting.querySelector(".bg-error")).toBeNull();
+  expect(waiting.querySelector(".bg-destructive")).toBeNull();
   const limited = draw("backend", "limited");
   expect(limited.getAttribute("data-state")).toBe("limited");
   expect(limited.querySelector(".bg-warning")).not.toBeNull();

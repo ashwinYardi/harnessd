@@ -351,11 +351,13 @@ test("the live state comes from the events: working, waiting, limited and idle",
     card("docs")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("idle");
 
-  // Cue red is needs you and blocked only; limited is hold amber (tokens.md, D-075).
+  // A plain wait (this frontend run is stopping for the pause) is a held state, so it reads
+  // hold amber, never cue red; limited is hold amber too (tokens.md, D-075).
   const dot = (name: string) => card(name)?.querySelector("[data-agent-state] > span");
   expect(dot("backend")?.className).toContain("bg-success");
-  expect(dot("frontend")?.className).toContain("bg-error");
-  expect(dot("frontend")?.className).not.toContain("bg-warning");
+  expect(dot("frontend")?.className).toContain("bg-warning");
+  expect(dot("frontend")?.className).not.toContain("bg-error");
+  expect(dot("frontend")?.className).not.toContain("bg-destructive");
   expect(dot("qa")?.className).toContain("bg-warning");
   expect(dot("qa")?.className).not.toContain("bg-error");
   expect(dot("qa")?.className).not.toContain("bg-destructive");
@@ -873,6 +875,12 @@ test("the coordinator's waiting state is a link with the also line; the click op
   expect(link?.getAttribute("href")).toBe("#/coordinator");
   // The runner-up shows as the second line under the card's state.
   expect(card("coordinator")?.textContent).toContain("Chatting");
+  // Cue red shows only here: the coordinator's explicit Waiting on you dot. Every generic
+  // wait on the member cards stays on the hold token, never the cue.
+  expect(card("coordinator")?.querySelector(".bg-error")).not.toBeNull();
+  for (const name of ["backend", "frontend", "qa", "docs"]) {
+    expect(card(name)?.querySelector(".bg-error")).toBeNull();
+  }
 
   // The click asks the chat for the open question card.
   let focused: string | undefined;
