@@ -91,3 +91,29 @@ export function needYouCommands(rows: readonly NeedYouCommandRow[]): ViewCommand
     ),
   );
 }
+
+/**
+ * The Board's rail toggles in the palette (MET-328): "Toggle Backlog" and "Toggle Done",
+ * each carrying its own key hint, `[` and `]`, as the rails themselves do. The Board view
+ * registers them while it is shown, so they never act on another view.
+ */
+export function railCommands(toggleBacklog: () => void, toggleDone: () => void): ViewCommand[] {
+  return [
+    {
+      id: "toggle-backlog",
+      title: "Toggle Backlog",
+      group: "Board",
+      keywords: ["backlog", "rail", "expand", "collapse", "left"],
+      shortcut: "[",
+      run: toggleBacklog,
+    },
+    {
+      id: "toggle-done",
+      title: "Toggle Done",
+      group: "Board",
+      keywords: ["done", "rail", "expand", "collapse", "right"],
+      shortcut: "]",
+      run: toggleDone,
+    },
+  ];
+}

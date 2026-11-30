@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { BoardIssue } from "@harnessd/shared";
+import type { AgentView, BoardIssue, HarnessLimit } from "@harnessd/shared";
 import {
   applyPendingMoves,
   type Column,
+  cardFoot,
   compareBoardOrder,
   confirmPendingMoves,
   type DropRect,
@@ -13,6 +14,7 @@ import {
   groupBoard,
   moveConfirmed,
   type PendingMove,
+  railVariant,
   readyMenuMoves,
   tokenCount,
   tokenTooltip,
@@ -379,4 +381,117 @@ test("readyMenuMoves sends the move that changes the place (R3)", () => {
   // A card the column does not hold gets no reorder moves.
   const moves = readyMenuMoves(list, "MET-9");
   assert.deepEqual(moves, { top: { state: "Ready", after: null } });
+});
+
+// --- the rail variants and the card foot (MET-328) -----------------------------
+
+test("railVariant names the board grid each rail state draws (MET-328)", () => {
+  assert.equal(railVariant(false, false), "closed");
+  assert.equal(railVariant(true, false), "backlog");
+  assert.equal(railVariant(false, true), "done");
+  assert.equal(railVariant(true, true), "both");
+});
+
+const NOW = new Date(2026, 10, 30, 9, 30);
+const AHEAD = new Date(2026, 10, 30, 9, 50).toISOString();
+const AGO = (m: number) => new Date(2026, 10, 30, 9, 30 - m).toISOString();
+
+const view = (over: Partial<AgentView>): AgentView => ({
+  name: "backend",
+  role: "backend",
+  harness: "opencode",
+  runs: [],
+  ...over,
+});
+
+const run = (over: Record<string, unknown> = {}) => ({
+  issueKey: "MET-41",
+  title: "Board API reads open issues from Linear",
+  startedAt: AGO(14),
+  budgetMs: 30 * 60_000,
+  tokens: 412_000,
+  stopping: false,
+  ...over,
+});
+
+const hold = (harness: HarnessLimit["harness"]): HarnessLimit[] => [
+  { harness, until: AHEAD, backoff: false },
+];
+
+test("cardFoot gives a card with no agent, or one the roster lacks, no avatar row", () => {
+  assert.equal(cardFoot(issue("MET-1", "Ready"), [view({})], [], NOW), undefined);
+  const offRoster = issue("MET-1", "Ready", { agent: "ghost" });
+  assert.equal(cardFoot(offRoster, [view({})], [], NOW), undefined);
+});
+
+test("cardFoot shows the teammate waiting on a Needs you card, with no time text", () => {
+  const asking = issue("MET-16", "Needs input", { agent: "backend" });
+  assert.deepEqual(cardFoot(asking, [view({})], [], NOW), {
+    name: "backend",
+    role: "backend",
+    state: "needs_you",
+    time: undefined,
+  });
+  const blocked = issue("MET-52", "In Review", { agent: "reviewer", blocked: "protected paths" });
+  assert.deepEqual(cardFoot(blocked, [view({ name: "reviewer", role: "reviewer" })], [], NOW), {
+    name: "reviewer",
+    role: "reviewer",
+    state: "blocked",
+    time: undefined,
+  });
+});
+
+test("cardFoot reads a live run as the elapsed time of that issue's run", () => {
+  const working = issue("MET-41", "In Progress", { agent: "backend" });
+  assert.deepEqual(cardFoot(working, [view({ runs: [run()] })], [], NOW), {
+    name: "backend",
+    role: "backend",
+    state: "working",
+    time: "14m",
+  });
+  // A run a pause is stopping keeps its elapsed clock and shows the held face.
+  const stopping = cardFoot(working, [view({ runs: [run({ stopping: true })] })], [], NOW);
+  assert.equal(stopping?.state, "paused");
+  assert.equal(stopping?.time, "14m");
+  // A run on another issue does not count: the agent is idle on this card.
+  const elsewhere = cardFoot(working, [view({ runs: [run({ issueKey: "MET-42" })] })], [], NOW);
+  assert.deepEqual(elsewhere, { name: "backend", role: "backend", state: "idle", time: undefined });
+});
+
+test("cardFoot says Held until the reset time when a hold is on the run's harness", () => {
+  const held = issue("MET-50", "In Review", { agent: "qa" });
+  const qa = view({ name: "qa", role: "qa", harness: "codex", runs: [run()] });
+  assert.deepEqual(cardFoot(held, [qa], hold("codex"), NOW), {
+    name: "qa",
+    role: "qa",
+    state: "limited",
+    time: "Held until 09:50",
+  });
+  // A hold on the agent's harness, with no live run on the issue, holds the card too.
+  const noRun = view({ name: "qa", role: "qa", harness: "codex", runs: [] });
+  assert.deepEqual(cardFoot(held, [noRun], hold("codex"), NOW), {
+    name: "qa",
+    role: "qa",
+    state: "limited",
+    time: "Held until 09:50",
+  });
+  // A run on a fallback harness is not held by the harness it left (MET-81).
+  const fallback = view({
+    name: "qa",
+    role: "qa",
+    harness: "codex",
+    runs: [run({ issueKey: "MET-50", harness: "claude-code" })],
+  });
+  assert.deepEqual(cardFoot(held, [fallback], hold("codex"), NOW), {
+    name: "qa",
+    role: "qa",
+    state: "working",
+    time: "14m",
+  });
+  // An expired hold shows nothing (lib/limits.ts activeLimits).
+  const past = new Date(2026, 10, 30, 9, 0).toISOString();
+  assert.deepEqual(
+    cardFoot(held, [noRun], [{ harness: "codex", until: past, backoff: false }], NOW)?.state,
+    "idle",
+  );
 });

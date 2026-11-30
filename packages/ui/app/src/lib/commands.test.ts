@@ -6,6 +6,7 @@ import {
   needYouCommands,
   nextEnabled,
   OPEN_COORDINATOR_PANEL,
+  railCommands,
 } from "./commands.ts";
 
 const cmd = (id: string, title: string, keywords: string[] = []): Command => ({
@@ -125,4 +126,35 @@ test("the Need you actions are palette commands with their keys (MET-326)", () =
   );
   cmds[0]?.run();
   assert.deepEqual(ran, ["answer MET-16"]);
+});
+
+test("the rail toggles are palette commands with their keys (MET-328)", () => {
+  const ran: string[] = [];
+  const cmds = railCommands(
+    () => ran.push("backlog"),
+    () => ran.push("done"),
+  );
+  assert.deepEqual(
+    cmds.map((c) => [c.id, c.title, c.group, c.shortcut]),
+    [
+      ["toggle-backlog", "Toggle Backlog", "Board", "["],
+      ["toggle-done", "Toggle Done", "Board", "]"],
+    ],
+  );
+  // The palette finds each by its own words, and each run toggles its own rail.
+  assert.deepEqual(
+    matchCommands(cmds, "backlog").map((c) => c.id),
+    ["toggle-backlog"],
+  );
+  assert.deepEqual(
+    matchCommands(cmds, "done rail").map((c) => c.id),
+    ["toggle-done"],
+  );
+  assert.deepEqual(
+    matchCommands(cmds, "toggle").map((c) => c.id),
+    ["toggle-backlog", "toggle-done"],
+  );
+  cmds[0]?.run();
+  cmds[1]?.run();
+  assert.deepEqual(ran, ["backlog", "done"]);
 });

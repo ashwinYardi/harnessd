@@ -42,6 +42,8 @@ function useNow(ms = 1000): Date {
 
 type AppCommand = Command & { run: () => void };
 
+const NO_COMMANDS: readonly ViewCommand[] = [];
+
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 export function App() {
@@ -72,10 +74,18 @@ export function App() {
     if (checks.status === "ready") void refreshLoop();
   }, [checks, refreshLoop]);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  // The active view's own palette commands (MET-326): a view change drops them.
-  const [viewCommands, setViewCommands] = useState<readonly ViewCommand[]>([]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: clears on each view change by design
-  useEffect(() => setViewCommands([]), [route.view]);
+  // The active view's own palette commands (MET-326). They are keyed to the view that set
+  // them, so a view change drops stale ones with no effect-order race (MET-328): a child's
+  // effect runs before its parent's, so a parent clear would wipe the new view's commands.
+  const [ownCommands, setOwnCommands] = useState<{
+    view: View;
+    commands: readonly ViewCommand[];
+  }>(() => ({ view: route.view, commands: [] }));
+  const setViewCommands = useCallback(
+    (commands: readonly ViewCommand[]) => setOwnCommands({ view: route.view, commands }),
+    [route.view],
+  );
+  const viewCommands = ownCommands.view === route.view ? ownCommands.commands : NO_COMMANDS;
   const { recheck } = status;
 
   const waiting = api.board.status === "ready" ? api.board.data.issues.filter(needsYou).length : 0;

@@ -463,3 +463,62 @@ test("the waiting link focuses the open question card in the Coordinator chat", 
   expect(card).not.toBeNull();
   expect(document.activeElement).toBe(card);
 });
+
+/** Opens the palette with Cmd+K and returns the titles it lists. */
+async function paletteTitles(): Promise<string[]> {
+  await act(async () => {
+    dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const titles = [...document.querySelectorAll('[aria-label="Commands"] [role="option"]')].map(
+    (el) => el.textContent ?? "",
+  );
+  await act(async () => {
+    dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  return titles;
+}
+
+test("the palette lists the Board rail toggles on the Board, after a switch away and back, and no Studio command leaks (review R1)", async () => {
+  const board = READS["/api/board"];
+  READS["/api/board"] = {
+    fetchedAt: new Date().toISOString(),
+    issues: [
+      {
+        id: "id-MET-16",
+        key: "MET-16",
+        title: "Issue MET-16",
+        state: "Needs input",
+        priority: 3,
+        labels: [],
+        url: "https://linear.app/demo/issue/MET-16",
+        blockedBy: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ],
+  };
+  try {
+    location.hash = "#/board";
+    await renderApp();
+    const has = (titles: string[], title: string) => titles.some((t) => t.includes(title));
+
+    let titles = await paletteTitles();
+    expect(has(titles, "Toggle Backlog")).toBe(true);
+    expect(has(titles, "Toggle Done")).toBe(true);
+    expect(has(titles, "MET-16 in Linear")).toBe(false);
+
+    await go("studio");
+    titles = await paletteTitles();
+    expect(has(titles, "MET-16 in Linear")).toBe(true);
+    expect(has(titles, "Toggle Backlog")).toBe(false);
+
+    await go("board");
+    titles = await paletteTitles();
+    expect(has(titles, "Toggle Backlog")).toBe(true);
+    expect(has(titles, "Toggle Done")).toBe(true);
+    expect(has(titles, "MET-16 in Linear")).toBe(false);
+  } finally {
+    READS["/api/board"] = board;
+  }
+});
