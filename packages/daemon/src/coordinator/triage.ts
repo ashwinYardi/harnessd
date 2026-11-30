@@ -1022,6 +1022,16 @@ export interface LoopTriageDeps {
     reason: string,
     summary: string,
     comment: string,
+    /**
+     * The D-011 question a d011 escalation asks (MET-315): the loop records it as a
+     * question card after the escalation's writes. Other escalations leave it unset.
+     */
+    question?: {
+      trigger: EscalationTrigger;
+      options?: string[];
+      recommendation?: string;
+      movedIssueIds: string[];
+    },
   ): Promise<void>;
   /** The round's outcome from its reviews' decisions. */
   outcomeFor(reviews: readonly PrReview[]): QaRunResult["outcome"];
@@ -1287,6 +1297,14 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
             `- Evidence: ${o.triage.evidence}`,
             "",
           ].join("\n"),
+          // The escalation's question becomes a card in the coordinator chat (MET-315):
+          // the parent and the QA issue both moved to Needs input.
+          {
+            trigger: e.trigger,
+            options: [...e.options],
+            recommendation: e.recommendation,
+            movedIssueIds: [parent.id, qaIssue.id],
+          },
         );
         await safely(`move ${qaIssue.key} to Needs input`, () =>
           deps.linear.moveTo(qaIssue.id, "Needs input"),

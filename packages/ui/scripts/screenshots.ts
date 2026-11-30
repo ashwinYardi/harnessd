@@ -232,20 +232,27 @@ async function main(): Promise<void> {
               }
               await page.close();
             }
-            // The extra captures: each opens what it shows on the board, then waits for
-            // its own aside content (review R1). board-detail clicks one card open;
-            // board-coordinator-panel opens the chat from the header button (MET-313).
+            // The extra captures: each opens its own view, then waits for its content
+            // (review R1). board-detail clicks one card open; board-coordinator-panel
+            // opens the chat from the header button (MET-313); the question-card
+            // captures open their own view, whose fixtures the demo seeds (MET-315).
             for (const extra of helpers.DETAIL_VIEWS) {
               step = `capture ${helpers.screenshotName(extra, theme)}`;
               const page = await context.newPage();
               await page.emulateMedia({ colorScheme: theme });
-              await page.goto(`${demo.url}/#/board`, { waitUntil: "load" });
+              const path =
+                extra === "coordinator-questions"
+                  ? "coordinator"
+                  : extra === "team-waiting"
+                    ? "team"
+                    : "board";
+              await page.goto(`${demo.url}/#/${path}`, { waitUntil: "load" });
               await page.getByText("Fresh", { exact: true }).waitFor();
               if (extra === "board-coordinator-panel") {
                 await page
                   .locator("main button[data-coordinator-opener]")
                   .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
-              } else {
+              } else if (extra === "board-detail") {
                 const card = page.locator('main [data-opener="MET-50"]');
                 await card.waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
                 await card.click();
@@ -256,8 +263,8 @@ async function main(): Promise<void> {
                 .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
               await page.evaluate("document.fonts.ready");
               const png = await page.screenshot();
-              for (const path of helpers.screenshotPaths(extra, theme)) {
-                await writeFile(join(root, path), png);
+              for (const path2 of helpers.screenshotPaths(extra, theme)) {
+                await writeFile(join(root, path2), png);
               }
               await page.close();
             }

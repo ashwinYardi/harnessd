@@ -99,6 +99,11 @@ export interface CoordinatorChatOptions {
   now?: () => Date;
   /** Tests inject a store; the default opens the home's thread folder. */
   store?: ThreadStore;
+  /**
+   * A turn started or ended (MET-315): the source of the live state's `chatting`.
+   * Called at most once per change, after the turn's state moved.
+   */
+  onTurnChange?: (running: boolean) => void;
 }
 
 export interface CoordinatorChat {
@@ -521,6 +526,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       done,
       finish: () => {
         current = undefined;
+        options.onTurnChange?.(false);
         finish();
       },
     };
@@ -844,6 +850,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       saved.set(input.idempotencyKey, { hash, answer });
       const live = liveTurn(turnId, user.id, chosen);
       current = live;
+      options.onTurnChange?.(true);
       resolveAnswer(answer);
       void runTurn(t, live, text);
       return answer;
@@ -924,6 +931,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     turnId: () => current?.turnId,
     close: () => {
       current = undefined;
+      options.onTurnChange?.(false);
     },
   };
 }

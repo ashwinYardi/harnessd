@@ -5,9 +5,11 @@ import { appendFile, mkdir, open, readFile, truncate } from "node:fs/promises";
 import { basename, join } from "node:path";
 import {
   COORDINATOR_THREAD_VERSION,
+  type CoordinatorAnswerItem,
   type CoordinatorAssistantItem,
   type CoordinatorCompactionItem,
   type CoordinatorItem,
+  type CoordinatorQuestionItem,
   type CoordinatorToolItem,
   type CoordinatorTurnItem,
   type CoordinatorUserItem,
@@ -40,7 +42,11 @@ export type NewCoordinatorItem =
   | (Omit<CoordinatorAssistantItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
   | (Omit<CoordinatorToolItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
   | (Omit<CoordinatorTurnItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
-  | (Omit<CoordinatorCompactionItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string });
+  | (Omit<CoordinatorCompactionItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
+  // The question and answer items the loop and the answer route append (MET-315). They
+  // belong to no chat turn: they carry no turnId.
+  | (Omit<CoordinatorQuestionItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
+  | (Omit<CoordinatorAnswerItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string });
 
 export interface ThreadStoreOptions {
   /** The harnessd home. */
@@ -71,7 +77,9 @@ export interface ThreadStore {
   updateMeta(patch: Partial<ThreadMeta>): Promise<ThreadMeta>;
 }
 
-const ITEM_TYPES = new Set(["user", "assistant", "tool", "turn", "compaction"]);
+const TURN_ITEM_TYPES = new Set(["user", "assistant", "tool", "turn", "compaction"]);
+const QUESTION_ITEM_TYPES = new Set(["question", "answer"]);
+const ALL_ITEM_TYPES = new Set([...TURN_ITEM_TYPES, ...QUESTION_ITEM_TYPES]);
 
 /** A stable folder name: the repo name, then a short hash of its path. */
 export function coordinatorRepoId(repoDir: string, repoName = basename(repoDir)): string {
@@ -162,27 +170,48 @@ function parseMeta(text: string | undefined, cwd: string): ThreadMeta {
   }
 }
 
-/** A line that is safe to use: an object of this format with the required strings. */
-function parseItem(line: string): CoordinatorItem | undefined {
+/** A line's parse result: a usable item, an unknown type, or malformed. */
+type ParsedLine =
+  | { kind: "item"; item: CoordinatorItem }
+  | { kind: "unknown" }
+  | { kind: "malformed" };
+
+/**
+ * Reads one thread line. A well-formed envelope of an item type this reader does not know
+ * (a newer format, say) is `unknown`: it is skipped without a log line, the way an older
+ * reader skips the question and answer items (MET-315). Anything else is malformed.
+ */
+function parseLine(line: string): ParsedLine {
   let value: unknown;
   try {
     value = JSON.parse(line);
   } catch {
-    return undefined;
+    return { kind: "malformed" };
   }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return { kind: "malformed" };
+  }
   const item = value as Record<string, unknown>;
-  if (typeof item.seq !== "number" || !Number.isSafeInteger(item.seq) || item.seq < 1) {
-    return undefined;
+  const envelopeOk =
+    typeof item.seq === "number" &&
+    Number.isSafeInteger(item.seq) &&
+    item.seq >= 1 &&
+    item.v === 1 &&
+    typeof item.id === "string" &&
+    item.id !== "" &&
+    typeof item.at === "string" &&
+    item.at !== "";
+  if (!envelopeOk) return { kind: "malformed" };
+  if (typeof item.type !== "string" || !ALL_ITEM_TYPES.has(item.type)) return { kind: "unknown" };
+  // The chat-turn items carry the turn they belong to; the question and answer items the
+  // loop and the answer route append belong to no turn (MET-315).
+  if (TURN_ITEM_TYPES.has(item.type)) {
+    if (typeof item.turnId !== "string" || item.turnId === "") return { kind: "malformed" };
   }
-  if (item.v !== 1) return undefined;
-  if (typeof item.type !== "string" || !ITEM_TYPES.has(item.type)) return undefined;
-  if (typeof item.id !== "string" || item.id === "") return undefined;
-  if (typeof item.at !== "string" || item.at === "") return undefined;
-  if (typeof item.turnId !== "string" || item.turnId === "") return undefined;
-  return item as unknown as CoordinatorItem;
+  return { kind: "item", item: item as unknown as CoordinatorItem };
 }
 
+/** A line that is safe to use: an object of this format with the required strings. */
 /** Opens the thread at `<home>/coordinator/<repo id>/`. Reads it on `load`. */
 export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
   const now = options.now ?? (() => new Date());
@@ -237,7 +266,7 @@ export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
       if (raw !== undefined && raw.length > 0 && raw[raw.length - 1] !== 0x0a) {
         const tailStart = raw.lastIndexOf(0x0a) + 1;
         const tail = raw.subarray(tailStart).toString("utf8");
-        if (parseItem(tail) === undefined) {
+        if (parseLine(tail).kind === "malformed") {
           await truncate(threadPath, tailStart);
           lines.pop();
           options.log?.("coordinator chat: dropped a torn last thread line");
@@ -249,12 +278,13 @@ export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
       const read: CoordinatorItem[] = [];
       for (const [index, line] of lines.entries()) {
         if (line.trim() === "") continue;
-        const item = parseItem(line);
-        if (item === undefined) {
+        const parsed = parseLine(line);
+        if (parsed.kind === "unknown") continue;
+        if (parsed.kind === "malformed") {
           options.log?.(`coordinator chat: skipped malformed thread line ${index + 1}`);
           continue;
         }
-        read.push(item);
+        read.push(parsed.item);
       }
       items = read;
       const last = read.at(-1)?.seq ?? 0;

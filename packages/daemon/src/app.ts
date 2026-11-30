@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import {
   type AgentsSnapshot,
   ConfigError,
+  type CoordinatorStateView,
   type HarnessAdapter,
   type HarnessId,
   type LoopView,
@@ -26,12 +27,22 @@ import {
   coordinatorRoutes,
   createCoordinatorChat,
 } from "./coordinator/chat.ts";
+import { openThreadStore } from "./coordinator/chat-store.ts";
+import {
+  type CoordinatorStatePublisher,
+  createCoordinatorStatePublisher,
+} from "./coordinator/coordinator-state.ts";
 import {
   type CoordinatorLoop,
   createCoordinatorLoop,
   type LoopSnapshot,
 } from "./coordinator/loop.ts";
 import { createFileMetricsStore, createMetricsRecorder } from "./coordinator/metrics.ts";
+import {
+  createQuestionAnswerer,
+  createQuestionFeed,
+  type QuestionFeed,
+} from "./coordinator/questions.ts";
 import type { SlackFetch } from "./coordinator/slack.ts";
 import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
@@ -41,10 +52,11 @@ import { secretRoutes } from "./secrets/routes.ts";
 import { createSecretStore, SecretError, type SecretStore } from "./secrets/store.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
 import type { SelfUpdater } from "./selfupdate/index.ts";
-import { createBoardWriter, issueRoutes } from "./server/board-writer.ts";
+import { createBoardWriter, issueRoutes, withLinearErrors } from "./server/board-writer.ts";
+import { type BodySpec, parseBody } from "./server/body.ts";
 import { createEventBus } from "./server/events.ts";
 import { createLogBuffer, type LogBuffer } from "./server/logs.ts";
-import { HttpError, type Route } from "./server/router.ts";
+import { HttpError, JsonResult, type Route } from "./server/router.ts";
 import { staticRoutes } from "./server/static.ts";
 import { agentsView, type BoardReader, createBoardSource, createUiApi } from "./server/ui.ts";
 import { type SetupRunner, setupRoutes } from "./setup/routes.ts";
@@ -260,6 +272,41 @@ interface Built {
 
 const isBlocker = (value: Built | LoopBlocker): value is LoopBlocker => !("loop" in value);
 
+/** The question the answer route writes to: the thread's own id, a uuid (MET-315). */
+const QUESTION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The `:id` path parameter, or the route's 400 invalid_body. */
+function parseQuestionId(params: Record<string, string> | undefined): string {
+  const id = params?.id;
+  if (id === undefined || !QUESTION_ID.test(id)) {
+    throw new HttpError(400, "invalid_body", "the question id is invalid", {
+      id: "Use the question card's own id.",
+    });
+  }
+  return id;
+}
+
+const ANSWER_BODY: BodySpec = {
+  answer: { type: "string", max: 65_535 },
+  option: { type: "string", nonEmpty: true, max: 255 },
+  idempotencyKey: { type: "string", required: true, min: 8, max: 128 },
+};
+
+/** POST /api/coordinator/questions/:id/answer's body: an option or a free-text answer. */
+function parseAnswerBody(body: unknown): {
+  answer?: string;
+  option?: string;
+  idempotencyKey: string;
+} {
+  const value = parseBody(body, ANSWER_BODY);
+  const out: { answer?: string; option?: string; idempotencyKey: string } = {
+    idempotencyKey: value.idempotencyKey as string,
+  };
+  if (value.answer !== undefined) out.answer = value.answer as string;
+  if (value.option !== undefined) out.option = value.option as string;
+  return out;
+}
+
 /** Builds every object and every route of one daemon. */
 export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   // One bus for every published event: pause, agents, loop, board and log (D-024, MET-264).
@@ -447,7 +494,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       // Each hold's start and end goes to the daily summary (MET-82).
       onHold: (event) => void visibility.hold(event),
       // A run start or end, a lastAction, a hold or a self-update publishes the views.
-      onChange: () => publishOnChange(),
+      onChange: () => {
+        publishOnChange();
+        coordinatorState.refresh();
+      },
       log,
       // The coordinator forwards the first event of each tool call to the live log.
       onAgentEvent: (run, event) => {
@@ -460,6 +510,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       },
       // D-033: a self-update waits for a running chat turn as it waits for runs.
       chatRunning: () => chat?.running() === true,
+      // The D-011 escalations also open a question card in the coordinator chat (MET-315).
+      questions: questionFeed,
     });
     return { loop, linear, adapters, team, teamId, config, visibility };
   }
@@ -579,6 +631,33 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     log,
   });
 
+  // One coordinator thread per repo (MET-309), shared by the chat and the question feed:
+  // the loop appends the question items, the answer route appends the answers (MET-315).
+  const threadStore = openThreadStore({
+    home: deps.globalDir,
+    repoDir: deps.repoDir,
+    repoName,
+    cwd: deps.repoDir,
+    log,
+  });
+  /** The live state, read on each refresh; built before the feed, which signals it. */
+  const coordinatorState: CoordinatorStatePublisher = createCoordinatorStatePublisher({
+    bus,
+    signals: () => ({
+      openQuestions: questionFeed.openQuestions(),
+      coordinatorRun: runningLoop()?.coordinatorRun(),
+      chatRunning: coordinatorChat.running(),
+      polling: runningLoop()?.polling() ?? false,
+    }),
+  });
+  let questionFeed!: QuestionFeed;
+  questionFeed = createQuestionFeed({
+    thread: threadStore,
+    bus,
+    log,
+    onChange: () => coordinatorState.refresh(),
+  });
+
   // One long-lived coordinator chat thread per repo, resumed for each message (MET-309).
   const coordinatorChat = createCoordinatorChat({
     repoDir: deps.repoDir,
@@ -595,11 +674,44 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         (limit) => limit.harness === harness && Date.parse(limit.until) > Date.now(),
       ),
     env: deps.env,
+    // The shared thread, so the question items land in the same thread.jsonl (MET-315).
+    store: threadStore,
+    // A turn starting or ending is one of the live state's sources (MET-315).
+    onTurnChange: () => coordinatorState.refresh(),
     ...(deps.cliBin === undefined ? {} : { cliBin: deps.cliBin }),
   });
   chat = coordinatorChat;
   // A turn the previous daemon left open is settled before any message is accepted.
   await coordinatorChat.recover();
+
+  // The answer route's three board writes go through the same writer (MET-315, D-073).
+  const questionAnswerer = createQuestionAnswerer({
+    feed: questionFeed,
+    writer: boardWriter,
+    linear: runningLinear,
+    ready: () => active !== undefined,
+    log,
+  });
+
+  const questionRoutes: Route[] = [
+    {
+      method: "POST",
+      path: "/api/coordinator/questions/:id/answer",
+      handler: ({ body, params }) =>
+        withLinearErrors(
+          async () =>
+            new JsonResult(
+              200,
+              await questionAnswerer.answer(parseQuestionId(params), parseAnswerBody(body)),
+            ),
+        ),
+    },
+    {
+      method: "GET",
+      path: "/api/coordinator/state",
+      handler: (): CoordinatorStateView => coordinatorState.view(),
+    },
+  ];
 
   // Setup jobs publish on the same bus. Its first-connect job frames go before live events,
   // so the UI subscribes through the setup bus and gets the current cards at once.
@@ -702,6 +814,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         ...ui.routes,
         ...issueRoutes(boardWriter),
         ...coordinatorRoutes(coordinatorChat),
+        ...questionRoutes,
         ...status,
         ...loopRoutes,
         ...setupRoutesWithTeamRefresh,

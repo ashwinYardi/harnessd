@@ -43,6 +43,7 @@ const READS: Record<string, unknown> = {
   "/api/pause": { paused: false },
   "/api/status": { checks: [] },
   "/api/coordinator/messages": { threadId: "demo", version: 1, items: [] },
+  "/api/coordinator/state": { state: "idle", openCount: 0 },
 };
 
 let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -318,4 +319,98 @@ test("Esc with the opener's agent gone moves focus to the main pane (review R3)"
   });
   // No opener to restore: focus takes the stable main pane instead.
   expect(document.activeElement).toBe(document.getElementById("main"));
+});
+
+// --- the coordinator's live state in the sidebar (MET-315) ------------------
+
+/** Pushes one server-sent event frame through the held stream, inside act. */
+async function pushFrame(type: string, data: unknown): Promise<void> {
+  await act(async () => {
+    stream?.enqueue(new TextEncoder().encode(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+test("the sidebar shows the coordinator's state next to the loop state, and each state reads its label", async () => {
+  // The state event's data is the same shape; start with polling from the first read.
+  READS["/api/coordinator/state"] = { state: "polling", openCount: 0 };
+  await renderApp();
+  const line = () => document.querySelector('[data-slot="coordinator-state"]');
+  expect(line()?.textContent).toBe("Polling Linear");
+
+  await pushFrame("coordinator.state", {
+    state: "working",
+    kind: "grilling",
+    issueKey: "MET-7",
+    openCount: 0,
+  });
+  expect(line()?.textContent).toBe("Grilling MET-7");
+
+  await pushFrame("coordinator.state", { state: "chatting", openCount: 0 });
+  expect(line()?.textContent).toBe("Chatting");
+
+  await pushFrame("coordinator.state", { state: "idle", openCount: 0 });
+  expect(line()?.textContent).toBe("Idle");
+});
+
+test("a waiting state links to the Coordinator chat and carries the also line", async () => {
+  READS["/api/coordinator/state"] = {
+    state: "waiting",
+    also: { state: "working", kind: "planning", issueKey: "MET-8" },
+    openCount: 2,
+    firstQuestionId: "q-1",
+  };
+  await renderApp();
+  const link = document.querySelector<HTMLAnchorElement>('[data-slot="coordinator-waiting-link"]');
+  expect(link?.textContent).toContain("Waiting on you (2)");
+  expect(link?.getAttribute("href")).toBe("#/coordinator");
+  // The link names its action, not just its state.
+  expect(link?.getAttribute("title")).toBe("Waiting on you (2) — open it in the Coordinator chat");
+  // The runner-up shows as the second line.
+  expect(document.body.textContent).toContain("Planning MET-8");
+
+  // The click asks the chat for that question card; on the chat route the view is there.
+  location.hash = "#/coordinator";
+  await act(async () => {
+    link?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('section[aria-label="Coordinator"]')).not.toBeNull();
+});
+
+test("the waiting link focuses the open question card in the Coordinator chat", async () => {
+  READS["/api/coordinator/state"] = {
+    state: "waiting",
+    openCount: 1,
+    firstQuestionId: "q-1",
+  };
+  READS["/api/coordinator/messages"] = {
+    threadId: "demo",
+    version: 1,
+    items: [
+      {
+        v: 1,
+        id: "q-1",
+        at: new Date().toISOString(),
+        type: "question",
+        issueKey: "MET-12",
+        issueId: "issue-12",
+        trigger: "money",
+        question: "Spend on the paid API?",
+        options: ["Yes", "No"],
+        source: "grill",
+        movedIssueIds: ["issue-12"],
+      },
+    ],
+  };
+  await renderApp();
+  const link = document.querySelector<HTMLAnchorElement>('[data-slot="coordinator-waiting-link"]');
+  location.hash = "#/coordinator";
+  await act(async () => {
+    link?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const card = document.querySelector<HTMLElement>('[data-question-card="q-1"]');
+  expect(card).not.toBeNull();
+  expect(document.activeElement).toBe(card);
 });

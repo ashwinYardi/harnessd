@@ -3,6 +3,11 @@
 // "UI routes" and "Settings routes" name the routes each view feeds.
 import type { ToolCallStatus } from "./adapter.ts";
 import type { AgentRole } from "./config.ts";
+import type {
+  CoordinatorAnswerItem,
+  CoordinatorQuestionItem,
+  CoordinatorStateView,
+} from "./coordinator.ts";
 import type { HarnessId } from "./index.ts";
 
 /** Where a self-update stands (MET-63, docs/LOOP.md "Self-update"). */
@@ -232,7 +237,9 @@ export type CoordinatorItem =
   | CoordinatorAssistantItem
   | CoordinatorToolItem
   | CoordinatorTurnItem
-  | CoordinatorCompactionItem;
+  | CoordinatorCompactionItem
+  | CoordinatorQuestionItem
+  | CoordinatorAnswerItem;
 
 /** GET /api/coordinator/messages?after=<seq>. */
 export interface CoordinatorMessagesView {
@@ -270,3 +277,18 @@ export type CoordinatorChatErrorCode =
   | "not_started"
   | "not_running"
   | "ctl_unavailable";
+
+/** POST /api/coordinator/questions/:id/answer (MET-315, D-073). */
+export interface CoordinatorAnswerRequest {
+  /** The free text, when the owner typed it. Required with no `option`. */
+  answer?: string;
+  /** The picked option, when the owner answered with a button. */
+  option?: string;
+  idempotencyKey: string;
+}
+
+/**
+ * GET /api/coordinator/state (MET-315). The same shape the `coordinator.state` event
+ * carries; the first load reads it, the stream keeps it current.
+ */
+export type CoordinatorState = CoordinatorStateView;

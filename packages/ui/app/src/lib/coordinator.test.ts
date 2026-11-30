@@ -4,24 +4,35 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type {
+  CoordinatorAnswerItem,
   CoordinatorAssistantItem,
   CoordinatorCompactionItem,
   CoordinatorDelta,
   CoordinatorItem,
+  CoordinatorQuestionItem,
+  CoordinatorStateView,
   CoordinatorToolItem,
   CoordinatorTurnItem,
   CoordinatorUserItem,
 } from "@harnessd/shared";
 import {
   addPending,
+  addPendingAnswer,
+  answerErrorText,
   applyDelta,
+  coordinatorAlsoText,
+  coordinatorStateText,
   expirePending,
+  expirePendingAnswer,
   failPending,
+  failPendingAnswer,
   markAccepted,
+  mergeAnswerItem,
   mergeItems,
   newThreadState,
   PENDING_TIMEOUT_MS,
   retryPending,
+  retryPendingAnswer,
   runningTurn,
   threadView,
   unconfirmedAccepted,
@@ -421,4 +432,128 @@ test("an out-of-order durable replay merges without reordering confirmed state",
     state.items.map((i) => i.seq),
     [1, 2, 3, 4],
   );
+});
+
+// --- question cards and answers (MET-315) ----------------------------------
+
+const questionItem = (seq: number, id = "q1"): CoordinatorQuestionItem => ({
+  type: "question",
+  seq,
+  v: 1,
+  id,
+  at: at(seq),
+  issueKey: "MET-12",
+  issueId: "issue-12",
+  trigger: "money",
+  question: "Spend on the paid API?",
+  options: ["Yes", "No"],
+  recommendation: "Yes",
+  source: "grill",
+  movedIssueIds: ["issue-12"],
+});
+
+const answerItem = (seq: number, questionId = "q1", option?: string): CoordinatorAnswerItem => ({
+  type: "answer",
+  seq,
+  v: 1,
+  id: `an${seq}`,
+  at: at(seq),
+  questionId,
+  answer: option ?? "In our own words",
+  ...(option === undefined ? {} : { option }),
+});
+
+test("a question item renders a question entry that carries its answer when one exists", () => {
+  let state = mergeItems(newThreadState(), [questionItem(1)]);
+  const open = threadView(state).find((entry) => entry.kind === "question");
+  assert.ok(open?.kind === "question");
+  assert.equal(open.question.question, "Spend on the paid API?");
+  assert.equal(open.answer, undefined);
+
+  state = mergeItems(state, [answerItem(2, "q1", "Yes")]);
+  const answered = threadView(state).find((entry) => entry.kind === "question");
+  assert.ok(answered?.kind === "question");
+  assert.equal(answered.answer?.option, "Yes");
+});
+
+test("a pending answer shows at once and retires when the answer item arrives", () => {
+  let state = mergeItems(newThreadState(), [questionItem(1)]);
+  state = addPendingAnswer(state, { questionId: "q1", option: "Yes", key: "k1", at: 100 });
+  let entry = threadView(state).find((entry) => entry.kind === "question");
+  assert.ok(entry?.kind === "question");
+  assert.equal(entry.pending?.state, "pending");
+
+  state = failPendingAnswer(state, "q1", { code: "linear_error", message: "refused" });
+  entry = threadView(state).find((entry) => entry.kind === "question");
+  assert.ok(entry?.kind === "question");
+  assert.equal(entry.pending?.state, "failed");
+
+  state = retryPendingAnswer(state, "q1", 200);
+  entry = threadView(state).find((entry) => entry.kind === "question");
+  assert.ok(entry?.kind === "question");
+  assert.equal(entry.pending?.state, "pending");
+
+  // The route's 200 merges the item, and the pending send leaves.
+  state = mergeAnswerItem(state, answerItem(2, "q1", "Yes"));
+  entry = threadView(state).find((entry) => entry.kind === "question");
+  assert.ok(entry?.kind === "question");
+  assert.equal(entry.pending, undefined);
+  assert.equal(entry.answer?.option, "Yes");
+});
+
+test("an answer item that arrives on the stream retires a pending answer too", () => {
+  let state = mergeItems(newThreadState(), [questionItem(1)]);
+  state = addPendingAnswer(state, { questionId: "q1", answer: "typed", key: "k1", at: 100 });
+  state = mergeItems(state, [answerItem(2)]);
+  const entry = threadView(state).find((entry) => entry.kind === "question");
+  assert.ok(entry?.kind === "question");
+  assert.equal(entry.pending, undefined);
+  assert.deepEqual(state.pendingAnswers, []);
+});
+
+test("a missed answer echo expires like a message does", () => {
+  let state = mergeItems(newThreadState(), [questionItem(1)]);
+  state = addPendingAnswer(state, { questionId: "q1", option: "No", key: "k1", at: 100 });
+  state = expirePendingAnswer(state, "q1");
+  const entry = threadView(state).find((entry) => entry.kind === "question");
+  assert.ok(entry?.kind === "question");
+  assert.equal(entry.pending?.state, "failed");
+});
+
+test("the live state reads one line, with the also line under waiting", () => {
+  assert.equal(coordinatorStateText(undefined), "Idle");
+  assert.equal(coordinatorStateText({ state: "idle", openCount: 0 }), "Idle");
+  assert.equal(coordinatorStateText({ state: "polling", openCount: 0 }), "Polling Linear");
+  assert.equal(coordinatorStateText({ state: "chatting", openCount: 0 }), "Chatting");
+  assert.equal(
+    coordinatorStateText({ state: "working", kind: "grilling", issueKey: "MET-7", openCount: 0 }),
+    "Grilling MET-7",
+  );
+  assert.equal(
+    coordinatorStateText({
+      state: "working",
+      kind: "deciding a review",
+      issueKey: "MET-9",
+      openCount: 0,
+    }),
+    "Deciding a review MET-9",
+  );
+  const waiting: CoordinatorStateView = {
+    state: "waiting",
+    also: { state: "chatting" },
+    openCount: 2,
+    firstQuestionId: "q1",
+  };
+  assert.equal(coordinatorStateText(waiting), "Waiting on you (2)");
+  assert.equal(coordinatorAlsoText(waiting), "Chatting");
+  assert.equal(coordinatorAlsoText({ state: "waiting", openCount: 1 }), undefined);
+  assert.equal(coordinatorAlsoText(undefined), undefined);
+});
+
+test("answerErrorText names each route error's recovery", () => {
+  assert.equal(answerErrorText(undefined), "The answer did not send.");
+  assert.match(answerErrorText({ code: "already_answered", message: "" }), /already has an answer/);
+  assert.match(answerErrorText({ code: "resolved", message: "" }), /no longer in Needs input/);
+  assert.match(answerErrorText({ code: "linear_error", message: "" }), /Linear refused/);
+  assert.equal(answerErrorText({ code: "invalid_body", message: "bad" }), "bad");
 });

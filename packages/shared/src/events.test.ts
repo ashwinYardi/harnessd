@@ -25,14 +25,21 @@ test("the durability map marks log, job and stored chat items durable", () => {
     "coordinator.turn": "durable",
     "coordinator.compaction": "durable",
     "coordinator.delta": "ephemeral",
+    // The question and answer items are stored in the thread and replay (MET-315).
+    "coordinator.question": "durable",
+    "coordinator.answer": "durable",
+    // The coordinator's live state is state: newest wins, never replayed.
+    "coordinator.state": "ephemeral",
   });
 });
 
 test("isDurable names the replayable types", () => {
   const types = Object.keys(SERVER_EVENT_DURABILITY) as ServerEventType[];
   assert.deepEqual(types.filter(isDurable).sort(), [
+    "coordinator.answer",
     "coordinator.compaction",
     "coordinator.message",
+    "coordinator.question",
     "coordinator.tool",
     "coordinator.turn",
     "job",
@@ -40,9 +47,15 @@ test("isDurable names the replayable types", () => {
   ]);
 });
 
-test("isSnapshotEvent picks the four state channels and not the durable or control ones", () => {
+test("isSnapshotEvent picks the five state channels and not the durable or control ones", () => {
   const types = Object.keys(SERVER_EVENT_DURABILITY) as ServerEventType[];
-  assert.deepEqual(types.filter(isSnapshotEvent).sort(), ["agents", "board", "loop", "pause"]);
+  assert.deepEqual(types.filter(isSnapshotEvent).sort(), [
+    "agents",
+    "board",
+    "coordinator.state",
+    "loop",
+    "pause",
+  ]);
 });
 
 test("a coordinator delta is accepted and stays ephemeral", () => {
@@ -52,4 +65,52 @@ test("a coordinator delta is accepted and stays ephemeral", () => {
   };
   assert.equal(delta.type, "coordinator.delta");
   assert.equal(isDurable(delta.type), false);
+});
+
+test("a question and an answer are accepted and replay (MET-315)", () => {
+  const question: ServerEvent = {
+    type: "coordinator.question",
+    data: {
+      seq: 3,
+      v: 1,
+      id: "q1",
+      at: "2026-01-01T00:00:00.000Z",
+      type: "question",
+      issueKey: "MET-12",
+      issueId: "issue-1",
+      trigger: "money",
+      question: "Buy the API key?",
+      source: "grill",
+      movedIssueIds: ["issue-1"],
+    },
+  };
+  assert.equal(isDurable(question.type), true);
+  const answer: ServerEvent = {
+    type: "coordinator.answer",
+    data: {
+      seq: 4,
+      v: 1,
+      id: "a1",
+      at: "2026-01-01T00:01:00.000Z",
+      type: "answer",
+      questionId: "q1",
+      answer: "Yes",
+      option: "Yes",
+    },
+  };
+  assert.equal(isDurable(answer.type), true);
+});
+
+test("the coordinator state is accepted and stays ephemeral", () => {
+  const state: ServerEvent = {
+    type: "coordinator.state",
+    data: {
+      state: "waiting",
+      also: { state: "polling" },
+      openCount: 1,
+      firstQuestionId: "q1",
+    },
+  };
+  assert.equal(isDurable(state.type), false);
+  assert.equal(isSnapshotEvent(state.type), true);
 });

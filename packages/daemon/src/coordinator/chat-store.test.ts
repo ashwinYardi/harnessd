@@ -111,6 +111,77 @@ test("a torn tail drops only the incomplete line", async () => {
   assert.deepEqual(logs, ["coordinator chat: dropped a torn last thread line"]);
 });
 
+test("the store appends and replays question and answer items (MET-315)", async () => {
+  const home = await temp();
+  const store = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });
+  await store.load();
+  const question = await store.append({
+    type: "question",
+    id: "q-1",
+    issueKey: "MET-12",
+    issueId: "issue-12",
+    trigger: "money",
+    question: "Spend on the paid API?",
+    options: ["Yes", "No"],
+    recommendation: "Yes",
+    source: "grill",
+    movedIssueIds: ["issue-12"],
+  });
+  const answer = await store.append({
+    type: "answer",
+    id: "a-1",
+    questionId: "q-1",
+    answer: "Yes",
+    option: "Yes",
+    commentUrl: "https://linear.app/t/issue/MET-12/x#comment-c1",
+  });
+  assert.equal(question.seq, 1);
+  assert.equal(answer.seq, 2);
+  const reloaded = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });
+  await reloaded.load();
+  assert.deepEqual(
+    reloaded.items.map((item) => item.type),
+    ["question", "answer"],
+  );
+  const read = reloaded.items[0];
+  assert.ok(read?.type === "question");
+  assert.deepEqual(read.options, ["Yes", "No"]);
+  assert.deepEqual(read.movedIssueIds, ["issue-12"]);
+  // A question item carries no turnId: it belongs to no chat turn.
+  assert.equal("turnId" in read, false);
+});
+
+test("an unknown item type is skipped without a log line", async () => {
+  const home = await temp();
+  const store = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });
+  await store.load();
+  await store.append({ type: "user", turnId: "t1", text: "kept" });
+  // A well-formed envelope of a type this reader does not know: newer than this reader.
+  const newer = JSON.stringify({
+    seq: 2,
+    v: 1,
+    type: "poll",
+    id: "p-1",
+    at: at().toISOString(),
+    text: "future",
+  });
+  await appendFile(store.threadPath, `${newer}\n`);
+  const logs: string[] = [];
+  const reloaded = openThreadStore({
+    home,
+    repoDir: "/repo",
+    repoName: "harnessd",
+    now: at,
+    log: (line) => logs.push(line),
+  });
+  await reloaded.load();
+  assert.deepEqual(
+    reloaded.items.map((item) => item.seq),
+    [1],
+  );
+  assert.deepEqual(logs, [], "an unknown type is skipped in silence");
+});
+
 test("a reload repairs a torn tail on disk so the next append keeps every message", async () => {
   const home = await temp();
   const first = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });

@@ -7,6 +7,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   ESCALATION_TRIGGER_LABELS,
+  type EscalationTrigger,
   emptyTokenUsage,
   type HarnessAdapter,
   type Issue,
@@ -1144,6 +1145,19 @@ export interface ReviewSettleDeps {
    * A retry skips a done step and a network error leaves the rest for the next tick.
    */
   steps?: ReviewSettleSteps;
+  /**
+   * Records the escalate decision's question as a card in the coordinator chat (MET-315).
+   * Called once, after the escalation's writes; a retry whose record kept the step skips it.
+   */
+  onQuestion?: (input: {
+    trigger: EscalationTrigger;
+    question: string;
+    options: string[];
+    recommendation: string;
+    parentKey: string;
+    parentId: string;
+    movedIssueIds: string[];
+  }) => Promise<void>;
 }
 
 /**
@@ -1271,6 +1285,12 @@ export async function settleReview(
     reason: string,
     detail: string,
     comment: string,
+    question?: {
+      trigger: EscalationTrigger;
+      question: string;
+      options: string[];
+      recommendation: string;
+    },
   ): Promise<ReviewSettlement> => {
     await safely(`comment on ${parent.key}`, () =>
       deps.linear.comment(parent.id, `**harnessd review**: ${comment}\n`),
@@ -1291,6 +1311,24 @@ export async function settleReview(
       }),
     );
     if (stopped) return "pending";
+    // The escalate decision's question becomes a card in the coordinator chat (MET-315,
+    // D-062). It runs once per settle: the step is marked, so a retry never records two.
+    if (question !== undefined && !done.has("record the question")) {
+      try {
+        await deps.onQuestion?.({
+          trigger: question.trigger,
+          question: question.question,
+          options: [...question.options],
+          recommendation: question.recommendation,
+          parentKey: parent.key,
+          parentId: parent.id,
+          movedIssueIds: [parent.id, part.id],
+        });
+      } catch (error) {
+        log(`could not record the question in the coordinator chat: ${message(error)}`);
+      }
+      await mark("record the question");
+    }
     delete state.reviewFailures[part.id];
     if (state.reviewRunFailures !== undefined) delete state.reviewRunFailures[part.id];
     delete state.qaFeedback[part.id];
@@ -1426,6 +1464,12 @@ export async function settleReview(
         ...decision.options.map((option) => `- ${option}`),
         `Recommendation: ${decision.recommendation}`,
       ].join("\n"),
+      {
+        trigger: decision.trigger,
+        question: decision.question,
+        options: [...decision.options],
+        recommendation: decision.recommendation,
+      },
     );
   }
 

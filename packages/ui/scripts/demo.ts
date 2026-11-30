@@ -45,6 +45,7 @@ import type {
   BoardIssue,
   CoordinatorItem,
   CoordinatorMessageAccepted,
+  CoordinatorStateView,
   LoopView,
 } from "@harnessd/shared";
 
@@ -745,6 +746,31 @@ type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K>
 
 type NewChatItem = DistributiveOmit<CoordinatorItem, "seq" | "v" | "id" | "at"> & { at?: string };
 
+/**
+ * The coordinator's live state (MET-315): derived from the seeded thread's open question
+ * cards, with the winner order waiting, working, chatting, polling, idle. The answer
+ * route and the state route both read it.
+ */
+const coordinatorState = (): CoordinatorStateView => {
+  const answered = new Set(
+    chatItems.filter((item) => item.type === "answer").map((item) => item.questionId),
+  );
+  const open = chatItems.filter(
+    (item): item is Extract<CoordinatorItem, { type: "question" }> =>
+      item.type === "question" && !answered.has(item.id),
+  );
+  if (open.length > 0) {
+    const first = open[0];
+    return {
+      state: "waiting",
+      also: { state: "polling" },
+      openCount: open.length,
+      ...(first === undefined ? {} : { firstQuestionId: first.id }),
+    };
+  }
+  return { state: "polling", openCount: 0 };
+};
+
 /** Appends one durable item, publishes its event and returns it. */
 const pushChat = (item: NewChatItem): CoordinatorItem => {
   chatSeq += 1;
@@ -770,7 +796,15 @@ const pushChat = (item: NewChatItem): CoordinatorItem => {
     case "compaction":
       bus.publish({ type: "coordinator.compaction", data: stored });
       break;
+    case "question":
+      bus.publish({ type: "coordinator.question", data: stored });
+      break;
+    case "answer":
+      bus.publish({ type: "coordinator.answer", data: stored });
+      break;
   }
+  // The state changed: republish the snapshot, so open clients see the new state too.
+  bus.publish({ type: "coordinator.state", data: coordinatorState() });
   return stored;
 };
 
@@ -794,6 +828,37 @@ if (!empty) {
     text: "**MET-46** sits in Ready with no blockers and no parts — it is next in the loop's queue. See [MET-46](https://linear.app/demo/issue/MET-46).",
   });
   pushChat({ type: "turn", turnId: "demo-seed", state: "ended" });
+
+  // The Needs input question cards (MET-315): one the owner answered, one still open.
+  pushChat({
+    type: "question",
+    issueKey: "MET-44",
+    issueId: "demo-44",
+    trigger: "money",
+    question: "MET-44's next run needs a paid model tier. Buy it?",
+    options: ["Buy the paid tier", "Stay on the free tier"],
+    recommendation: "Buy the paid tier",
+    source: "grill",
+    movedIssueIds: ["demo-44"],
+  });
+  pushChat({
+    type: "answer",
+    questionId: "demo-item-6",
+    answer: "Buy the paid tier",
+    option: "Buy the paid tier",
+    commentUrl: "https://linear.app/demo/issue/MET-44/paid-tier#comment-demo-c1",
+  });
+  pushChat({
+    type: "question",
+    issueKey: "MET-50",
+    issueId: "demo-50",
+    trigger: "taste_no_precedent",
+    question: "MET-50's card layout has no precedent in DESIGN.md. Ship the denser variant?",
+    options: ["Ship the denser variant", "Keep the current layout", "Ask design"],
+    recommendation: "Ship the denser variant",
+    source: "review",
+    movedIssueIds: ["demo-50", "demo-51"],
+  });
 }
 
 /** The scripted reply's live turn, for the stop route and the one-at-a-time rule. */
@@ -951,6 +1016,56 @@ const chatRoutes: Route[] = [
       }
       liveTurn.cancelled = true;
       return { turnId, stopped: true };
+    },
+  },
+  {
+    method: "GET",
+    path: "/api/coordinator/state",
+    handler: () => coordinatorState(),
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/questions/:id/answer",
+    handler: ({ body, params }) => {
+      const questionId = String(params?.id ?? "");
+      if (!/^[\w-]+$/.test(questionId)) {
+        throw new HttpError(400, "invalid_body", "the question id is invalid", {
+          id: "Use the question card's own id.",
+        });
+      }
+      const question = chatItems.find((item) => item.type === "question" && item.id === questionId);
+      if (question === undefined || question.type !== "question") {
+        throw new HttpError(404, "not_found", `No question ${questionId} in the chat.`);
+      }
+      const already = chatItems.some(
+        (item) => item.type === "answer" && item.questionId === questionId,
+      );
+      if (already) {
+        throw new HttpError(409, "already_answered", "That question already has an answer.");
+      }
+      if (!started) {
+        throw new HttpError(
+          409,
+          "setup_incomplete",
+          "The loop has not started. Finish setup in Settings.",
+        );
+      }
+      const option = String((body as { option?: unknown } | undefined)?.option ?? "");
+      const free = String((body as { answer?: unknown } | undefined)?.answer ?? "");
+      const text = option !== "" ? option : free;
+      if (text.trim() === "") {
+        throw new HttpError(400, "invalid_body", "the request body is invalid", {
+          answer: "Give an option or a free-text answer.",
+        });
+      }
+      const stored = pushChat({
+        type: "answer",
+        questionId,
+        answer: text,
+        ...(option === "" ? {} : { option }),
+        commentUrl: `https://linear.app/demo/issue/${question.issueKey}/demo#comment-demo-answer`,
+      });
+      return stored;
     },
   },
 ];

@@ -51,6 +51,8 @@ export interface ProposedEscalation {
   trigger: string;
   question: string;
   why: string;
+  /** The choices the owner may pick from, when the reply carries them (MET-315). */
+  options?: string[];
 }
 
 export type ParsedGrillReply =
@@ -150,13 +152,28 @@ export function parseGrillReply(text: string): ParsedGrillReply {
   const raw = value.escalation;
   if (raw !== null) {
     if (!isRecord(raw)) return { ok: false, error: "escalation: expected null or an object" };
-    const problem = checkKeys(raw, ["trigger", "question", "why"], "escalation");
+    const problem = checkKeys(raw, ["trigger", "question", "why"], "escalation", ["options"]);
     if (problem) return { ok: false, error: problem };
     escalation = {
       trigger: (raw.trigger as string).trim(),
       question: (raw.question as string).trim(),
       why: (raw.why as string).trim(),
     };
+    // The optional choices (MET-315): like `terms`, a reply without them stays valid; an
+    // empty array or a blank entry is a shape error, because a card cannot offer nothing.
+    if ("options" in raw) {
+      const options = raw.options;
+      if (!Array.isArray(options) || options.length === 0) {
+        return { ok: false, error: "escalation.options: expected a non-empty array" };
+      }
+      if (!options.every((option) => typeof option === "string" && option.trim() !== "")) {
+        return {
+          ok: false,
+          error: "escalation.options: expected an array of non-empty strings",
+        };
+      }
+      escalation.options = (options as string[]).map((option) => option.trim());
+    }
   }
   const parsed: ParsedGrillReply = { ok: true, calls, escalation };
 
@@ -274,6 +291,13 @@ export function formatGrillComment(
       `**Question for the human:** ${oneLine(escalation.question)}`,
       `D-011 trigger: \`${escalation.trigger}\` (${ESCALATION_TRIGGER_LABELS[escalation.trigger]}). ${oneLine(escalation.why)}`,
     );
+    if (escalation.options !== undefined && escalation.options.length > 0) {
+      lines.push("Options:");
+      for (const option of escalation.options) lines.push(`- ${oneLine(option)}`);
+    }
+    if (escalation.recommendation !== undefined && escalation.recommendation.trim() !== "") {
+      lines.push(`Recommendation: ${oneLine(escalation.recommendation)}`);
+    }
   }
   return `${lines.join("\n")}\n`;
 }
@@ -488,7 +512,12 @@ export async function grillIssue(issue: Issue, deps: GrillDeps): Promise<GrillRe
   let escalation: Escalation | null = null;
   const proposed = parsed.escalation;
   if (proposed && isEscalationTrigger(proposed.trigger)) {
-    escalation = { trigger: proposed.trigger, question: proposed.question, why: proposed.why };
+    escalation = {
+      trigger: proposed.trigger,
+      question: proposed.question,
+      why: proposed.why,
+      ...(proposed.options === undefined ? {} : { options: proposed.options }),
+    };
   } else if (proposed) {
     calls.push({
       question: proposed.question,

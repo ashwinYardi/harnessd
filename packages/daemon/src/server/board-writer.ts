@@ -153,6 +153,15 @@ export interface BoardWriter {
   edit(key: string, input: EditIssueBody): Promise<BoardIssue>;
   move(key: string, input: MoveIssueBody): Promise<BoardIssue>;
   comment(key: string, input: CommentIssueBody): Promise<BoardIssue>;
+  /**
+   * The same comment write, with the Linear comment id in the answer: the question route
+   * builds the answer's Linear-comment link from it (MET-315). Additive; the plain
+   * `comment` keeps its pinned shape.
+   */
+  commentRef(
+    key: string,
+    input: CommentIssueBody,
+  ): Promise<{ issue: BoardIssue; commentId: string }>;
   detail(key: string): Promise<IssueDetail>;
 }
 
@@ -236,6 +245,48 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
     const at = now().getTime();
     saved.set(`${route}:${key}`, { hash, answer, expiresAt: at + ttlMs });
     prune(at);
+  }
+
+  /** The saved answers of the comment writes that also carry the Linear comment id. */
+  const savedRefs = new Map<string, SavedRef>();
+
+  interface SavedRef {
+    hash: string;
+    answer: { issue: BoardIssue; commentId: string };
+    expiresAt: number;
+  }
+
+  function saveRef(
+    route: string,
+    key: string,
+    hash: string,
+    answer: { issue: BoardIssue; commentId: string },
+  ): void {
+    const at = now().getTime();
+    savedRefs.set(`${route}:${key}`, { hash, answer, expiresAt: at + ttlMs });
+    prune(at);
+  }
+
+  /** A repeat returns the saved answer; a changed body is a 409 idempotency_conflict. */
+  function repeatRef(
+    route: string,
+    key: string,
+    hash: string,
+  ): { issue: BoardIssue; commentId: string } | undefined {
+    const entry = savedRefs.get(`${route}:${key}`);
+    if (entry === undefined) return undefined;
+    if (entry.expiresAt <= now().getTime()) {
+      savedRefs.delete(`${route}:${key}`);
+      return undefined;
+    }
+    if (entry.hash !== hash) {
+      throw new HttpError(
+        409,
+        "idempotency_conflict",
+        "This idempotency key was already used with a different body.",
+      );
+    }
+    return entry.answer;
   }
 
   /** A repeat returns the saved answer; a changed body is a 409 idempotency_conflict. */
@@ -439,11 +490,11 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
     context: Context,
     key: string,
     input: CommentIssueBody,
-  ): Promise<BoardIssue> {
+  ): Promise<{ issue: BoardIssue; commentId: string }> {
     const record = await readInScope(context, key);
-    await context.linear.comment(record.issue.id, input.body);
+    const commentId = await context.linear.comment(record.issue.id, input.body);
     options.log(`board: commented ${key} (${oneLine(input.body).slice(0, 40)})`);
-    return publish(record.board, "cached");
+    return { issue: publish(record.board, "cached"), commentId };
   }
 
   return {
@@ -493,7 +544,20 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         const previous = repeat(route, input.idempotencyKey, hash);
         if (previous !== undefined) return previous;
         const answer = await writeComment(context, key, input);
-        save(route, input.idempotencyKey, hash, answer);
+        save(route, input.idempotencyKey, hash, answer.issue);
+        return answer.issue;
+      });
+    },
+
+    commentRef(key, input) {
+      const hash = bodyHash(input);
+      const route = `comment:${key}`;
+      return enqueue(async () => {
+        const context = contextOrSetup();
+        const previous = repeatRef(route, input.idempotencyKey, hash);
+        if (previous !== undefined) return previous;
+        const answer = await writeComment(context, key, input);
+        saveRef(route, input.idempotencyKey, hash, answer);
         return answer;
       });
     },

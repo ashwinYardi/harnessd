@@ -10,6 +10,7 @@ import {
   type AdapterEvent,
   type AdapterRun,
   type Call,
+  type EscalationTrigger,
   emptyTokenUsage,
   type HarnessAdapter,
   type HarnessId,
@@ -40,6 +41,7 @@ import {
   shortSha,
 } from "../selfupdate/index.ts";
 import type { TaskWorktrees, WorktreeKeepReason } from "../worktrees/index.ts";
+import { coordinatorRunOf } from "./coordinator-state.ts";
 import { createFileDecisionSink, type DecisionSink, workspaceVaultDir } from "./decisions.ts";
 import {
   agentForRole,
@@ -85,6 +87,7 @@ import {
   runQa,
   settleQa,
 } from "./qa.ts";
+import { type QuestionFeed, sweepResolvedOutside } from "./questions.ts";
 import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
 import { briefFiles } from "./scope.ts";
 import { type ShipResult, type ShipRun, shipPart } from "./ship.ts";
@@ -245,6 +248,13 @@ export interface CoordinatorLoopOptions {
   ship?: ShipRun;
   /** Per-ticket metrics (MET-288). Each call returns at once and never throws. */
   metrics?: MetricsRecorder;
+  /**
+   * The Needs input question feed (MET-315, D-074). When set, the three D-011 escalations
+   * that carry a question also append a question item to the coordinator chat, and each
+   * tick closes the open questions whose issue left Needs input without a chat answer.
+   * Unset: the Linear path only, as before.
+   */
+  questions?: QuestionFeed;
 }
 
 /** The run fields the worktree guard needs, from an in-flight or interrupted run. */
@@ -343,6 +353,15 @@ export interface CoordinatorLoop {
   snapshot(): LoopSnapshot;
   /** The PR url of each shipped part, keyed by issue id (MET-307). */
   shippedPrs(): Record<string, string>;
+  /**
+   * The coordinator-role loop run in flight (grill, plan, review decision or triage),
+   * with the issue it runs on, for the coordinator's live state (MET-315).
+   */
+  coordinatorRun():
+    | { kind: "grilling" | "planning" | "deciding a review" | "triaging"; issueKey?: string }
+    | undefined;
+  /** True while this tick is reading Linear and no coordinator run is in flight (MET-315). */
+  polling(): boolean;
 }
 
 function message(error: unknown): string {
@@ -769,6 +788,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const unsavedReady = new Set<string>();
   /** Grill and plan runs in flight; a pause cancels them too. */
   const coordinatorRuns = new Set<AdapterRun>();
+  /**
+   * The coordinator-role runs in flight, by run, with what they do (MET-315): the source
+   * of the live state's `working` line. A reviewer run or a chat turn is not one.
+   */
+  const coordinatorWork = new Map<
+    AdapterRun,
+    { kind: "grilling" | "planning" | "deciding a review" | "triaging"; issueKey: string }
+  >();
   /** The last known pause flag. */
   let pausedNow = false;
   /** A failed self-update pause write needs an explicit resume. */
@@ -779,6 +806,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let checkWanted: { trigger?: SelfUpdateTrigger } | undefined = {};
   /** True once a tick saw the pause flag; the first tick after it checks again. */
   let pausedSeen = false;
+  /** True from the tick's first Linear read to its end, for the live state (MET-315). */
+  let pollingNow = false;
   /** applyUpdate built the new version and the restart is under way: dispatch nothing. */
   let restarting = false;
 
@@ -1061,6 +1090,32 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     maxTurnsFor,
     removeWithGuard,
     pauseRuns,
+    // The review escalate decision's question becomes a card (MET-315, D-062): the parent
+    // and the part both moved to Needs input, and the parent holds the question.
+    ...(options.questions === undefined
+      ? {}
+      : {
+          onQuestion: async (input: {
+            trigger: EscalationTrigger;
+            question: string;
+            options: string[];
+            recommendation: string;
+            parentKey: string;
+            parentId: string;
+            movedIssueIds: string[];
+          }): Promise<void> => {
+            await options.questions?.record({
+              source: "review",
+              trigger: input.trigger,
+              question: input.question,
+              options: input.options,
+              recommendation: input.recommendation,
+              issueKey: input.parentKey,
+              issueId: input.parentId,
+              movedIssueIds: input.movedIssueIds,
+            });
+          },
+        }),
     ...(metrics === undefined ? {} : { metrics }),
   });
 
@@ -1562,6 +1617,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     reason: string,
     summary: string,
     comment: string,
+    /**
+     * The D-011 question the escalation asks, when it asks one (MET-315): a triage d011
+     * passes it, and the question card is recorded after the escalation's writes. The
+     * other escalations — stops that ask no question — leave it unset.
+     */
+    question?: {
+      trigger: EscalationTrigger;
+      options?: string[];
+      recommendation?: string;
+      movedIssueIds: string[];
+    },
   ): Promise<void> {
     // Needs input ends the harness switch for this issue (D-048).
     clearSwitch(target.id);
@@ -1573,6 +1639,23 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     await safely("send the notice", () =>
       notifier.notify({ kind: "needs_input", issue, prs: [], reason, detail: summary }),
     );
+    if (question !== undefined && options.questions !== undefined) {
+      const feed = options.questions;
+      await safely("record the question in the coordinator chat", () =>
+        feed.record({
+          source: "triage",
+          trigger: question.trigger,
+          question: summary,
+          ...(question.options === undefined ? {} : { options: [...question.options] }),
+          ...(question.recommendation === undefined
+            ? {}
+            : { recommendation: question.recommendation }),
+          issueKey: target.key,
+          issueId: target.id,
+          movedIssueIds: [...question.movedIssueIds],
+        }),
+      );
+    }
   }
 
   /**
@@ -2749,6 +2832,26 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         report.escalated.push(issue.key);
         clearSwitch(issue.id);
+        // The escalation's question becomes a card in the coordinator chat (MET-315):
+        // recorded after the escalation's own writes, which grillIssue already made.
+        const escalated = grill.escalation;
+        const feed = options.questions;
+        if (feed !== undefined && escalated !== null) {
+          await safely("record the question in the coordinator chat", () =>
+            feed.record({
+              source: "grill",
+              trigger: escalated.trigger,
+              question: escalated.question,
+              ...(escalated.options === undefined ? {} : { options: [...escalated.options] }),
+              ...(escalated.recommendation === undefined
+                ? {}
+                : { recommendation: escalated.recommendation }),
+              issueKey: issue.key,
+              issueId: issue.id,
+              movedIssueIds: [issue.id],
+            }),
+          );
+        }
         log(`${issue.key}: grill escalated, Needs input`);
         return;
       }
@@ -3185,6 +3288,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         if (deferred !== undefined) return deferred;
         const run = adapter.start(task, cwd);
         coordinatorRuns.add(run);
+        // A grill, plan, review-decision or triage run is the coordinator's `working`
+        // state (MET-315). Its task id names both.
+        const work = coordinatorRunOf(task.id);
+        if (work !== undefined) {
+          coordinatorWork.set(run, work);
+          options.onChange?.();
+        }
         syncWatch();
         void run.result
           .then(
@@ -3196,6 +3306,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           )
           .finally(() => {
             coordinatorRuns.delete(run);
+            if (coordinatorWork.delete(run)) options.onChange?.();
             syncWatch();
           });
         if (pausedNow) void run.cancel();
@@ -3492,9 +3603,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       return report;
     }
     s.lastPollAt = clock.now().toISOString();
+    // The tick reads Linear from here to its end: the live state's `polling` source
+    // (MET-315). A coordinator run in flight outranks it, and the state republishes on
+    // the change either way.
+    pollingNow = true;
+    options.onChange?.();
     // A Ready move a network error blocked finishes before dispatch, so the part is Ready this
     // tick and no human move is fought (MET-267, D-058).
     await retryPendingRequeue(s);
+    // An open question whose issue left Needs input with no chat answer closes here, so
+    // the Linear reply path keeps working (MET-315). It runs while a self-update waits.
+    if (options.questions !== undefined) {
+      const feed = options.questions;
+      await safely("sweep the resolved-outside questions", () =>
+        sweepResolvedOutside({ feed, linear, log }),
+      );
+    }
     // Before dispatch, so the retried verdict can still merge or send back this tick (D-058).
     await retryPendingQa(s);
     // A review comment a failed post left behind goes out before any new run starts (MET-224).
@@ -3600,6 +3724,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       return await pass();
     } finally {
       noteLinearTick();
+      // The tick's Linear reads are over: the live state leaves `polling` (MET-315).
+      pollingNow = false;
       options.onChange?.();
     }
   }
@@ -3702,6 +3828,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (timer === undefined) return;
       // A tick already under way may have stopped at the pause check: tick again after it.
       void (ticking ?? Promise.resolve()).catch(() => undefined).then(safeTick);
+    },
+    coordinatorRun() {
+      for (const work of coordinatorWork.values()) return work;
+      return undefined;
+    },
+    polling() {
+      return pollingNow;
     },
   };
   return loop;

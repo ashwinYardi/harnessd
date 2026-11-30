@@ -72,8 +72,14 @@ test("every capture waits out the placeholders, and only Settings waits for a ca
 
 test("the extra captures name what their aside must show before the shot (MET-313)", () => {
   // The board detail waits for the issue's Done-when list; the coordinator panel waits
-  // for the seeded thread's cards (MET-311, MET-313).
-  assert.deepEqual(DETAIL_VIEWS, ["board-detail", "board-coordinator-panel"]);
+  // for the seeded thread's cards (MET-311, MET-313); the question-card captures wait
+  // for their own cards (MET-315).
+  assert.deepEqual(DETAIL_VIEWS, [
+    "board-detail",
+    "board-coordinator-panel",
+    "coordinator-questions",
+    "team-waiting",
+  ]);
   assert.equal(
     detailReady("board-detail"),
     'aside [data-slot="issue-detail"] [data-slot="done-when"]',
@@ -81,6 +87,14 @@ test("the extra captures name what their aside must show before the shot (MET-31
   assert.equal(
     detailReady("board-coordinator-panel"),
     'aside [data-slot="coordinator-thread-list"] [data-slot="coordinator-tool-card"]',
+  );
+  assert.equal(
+    detailReady("coordinator-questions"),
+    'main [data-slot="coordinator-thread-list"] [data-question-card]',
+  );
+  assert.equal(
+    detailReady("team-waiting"),
+    'main [data-agent-card] [data-slot="coordinator-waiting-link"]',
   );
   // Every extra capture gets one PNG per theme in each folder, named like a view.
   for (const extra of DETAIL_VIEWS) {

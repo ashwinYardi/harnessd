@@ -140,6 +140,8 @@ test("createApp holds every method and path of the routes runLoop served", async
         "POST /api/coordinator/messages",
         "GET /api/coordinator/messages",
         "POST /api/coordinator/stop",
+        "POST /api/coordinator/questions/:id/answer",
+        "GET /api/coordinator/state",
         "GET /api/status",
         "GET /api/loop",
         "POST /api/start",
@@ -202,6 +204,47 @@ test("the coordinator routes answer in setup: an empty thread, a 409 POST and a 
     });
     assert.equal(stopped.status, 409);
     assert.equal(((await stopped.json()) as { error: string }).error, "not_running");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("the question routes answer in setup and hold the D-073 contract (MET-315)", async () => {
+  const { app } = await makeApp();
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    // The live state in setup is idle: setup and pause both read as idle.
+    const state = await fetch(`${daemon.url}/api/coordinator/state`);
+    assert.equal(state.status, 200);
+    assert.deepEqual((await state.json()) as Record<string, unknown>, {
+      state: "idle",
+      openCount: 0,
+    });
+
+    // The answer route needs the loop: in setup it is 409 setup_incomplete.
+    const answer = await fetch(
+      `${daemon.url}/api/coordinator/questions/00000000-0000-4000-8000-000000000001/answer`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          answer: "Yes",
+          idempotencyKey: "key-answer-app",
+        }),
+      },
+    );
+    assert.equal(answer.status, 409);
+    assert.equal(((await answer.json()) as { error: string }).error, "setup_incomplete");
+
+    // A malformed question id is 400, not 404 or 500.
+    const bad = await fetch(`${daemon.url}/api/coordinator/questions/not-a-uuid/answer`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ answer: "Yes", idempotencyKey: "key-answer-app" }),
+    });
+    assert.equal(bad.status, 400);
+    assert.equal(((await bad.json()) as { error: string }).error, "invalid_body");
   } finally {
     await daemon.close();
     app.close();

@@ -40,6 +40,14 @@ export interface Escalation {
   trigger: EscalationTrigger;
   question: string;
   why: string;
+  /**
+   * The choices the owner may pick from, when the escalation carries any (MET-315). The
+   * grill's escalation gains them through the reply contract's optional `options` key; a
+   * reply without them stays valid. Review and triage escalations always carry some.
+   */
+  options?: string[];
+  /** The choice the coordinator would pick, when the escalation names one (MET-315). */
+  recommendation?: string;
 }
 
 /** A new domain term the grill found. It goes to the workspace glossary, never GLOSSARY.md. */
@@ -101,4 +109,91 @@ export interface DecisionNote {
   question: string;
   decision: string;
   basis: string;
+}
+
+/**
+ * Where a question in the Coordinator chat came from (MET-315). A grill escalation, a
+ * review-decision escalate (D-062) and a triage d011 (D-068) each ask the owner one.
+ */
+export type QuestionSource = "grill" | "review" | "triage";
+
+/**
+ * A D-011 escalation as a thread item (MET-315, D-074). The loop appends it when the
+ * escalation moves its issues to Needs input, so the chat shows the question card.
+ */
+export interface CoordinatorQuestionItem {
+  seq: number;
+  v: 1;
+  id: string;
+  /** ISO time the loop escalated. */
+  at: string;
+  type: "question";
+  /** The parent issue the escalation comments on. */
+  issueKey: string;
+  issueId: string;
+  trigger: EscalationTrigger;
+  question: string;
+  /** The choices the card shows as buttons, when the escalation carries any. */
+  options?: string[];
+  /** The choice the coordinator would pick, when the escalation names one. */
+  recommendation?: string;
+  source: QuestionSource;
+  /** The issue ids the escalation moved to Needs input; the answer moves them back. */
+  movedIssueIds: string[];
+}
+
+/**
+ * The owner's reply to a question, as a thread item (MET-315, D-074). The chat route appends
+ * it after its three board writes; the loop appends one with `resolvedOutside` when the
+ * issue left Needs input with no chat answer, so the Linear path keeps working.
+ */
+export interface CoordinatorAnswerItem {
+  seq: number;
+  v: 1;
+  id: string;
+  at: string;
+  type: "answer";
+  /** The question item's id. */
+  questionId: string;
+  /** The free text when the owner typed it; the chosen option's line otherwise. */
+  answer: string;
+  /** The picked option, when the owner answered with a button. */
+  option?: string;
+  /** The Linear comment the answer posted, as the issue's url with the comment anchor. */
+  commentUrl?: string;
+  /** True when the owner answered in Linear instead of the chat. */
+  resolvedOutside?: boolean;
+}
+
+/** A question or answer item of the coordinator thread. */
+export type CoordinatorQuestionThreadItem = CoordinatorQuestionItem | CoordinatorAnswerItem;
+
+/** How the coordinator's live work reads in one line (MET-315). */
+export type CoordinatorStateKind = "idle" | "polling" | "working" | "chatting" | "waiting";
+
+/** What a `working` coordinator is doing, with the issue it runs on. */
+export type CoordinatorWorkingKind = "grilling" | "planning" | "deciding a review" | "triaging";
+
+/** One state line: the winner, or the runner-up a `waiting` state keeps as `also`. */
+export interface CoordinatorStateLine {
+  state: Exclude<CoordinatorStateKind, "waiting">;
+  kind?: CoordinatorWorkingKind;
+  issueKey?: string;
+}
+
+/**
+ * The coordinator's live state (MET-315): served from GET /api/coordinator/state and
+ * published as the ephemeral `coordinator.state` event on each change. The winner order is
+ * waiting, working, chatting, polling, idle. Under `waiting`, another state that also holds
+ * goes into `also`, shown as a second line.
+ */
+export interface CoordinatorStateView {
+  state: CoordinatorStateKind;
+  kind?: CoordinatorWorkingKind;
+  issueKey?: string;
+  also?: CoordinatorStateLine;
+  /** How many question cards are open. Zero unless the state is `waiting`. */
+  openCount: number;
+  /** The first open question's id, when the state is `waiting`. */
+  firstQuestionId?: string;
 }

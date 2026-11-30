@@ -18,9 +18,16 @@ export const SCREENSHOT_VIEWS: readonly string[] = VIEWS.map((v) => v.id);
  * The extra captures: the board with one card's detail pane open (MET-311) — the
  * description as markdown, the Done-when list, the parts and the actions — and the board
  * with the coordinator chat open in the detail pane (MET-313). One PNG per theme, named
- * like a view (`board-detail-<theme>.png`).
+ * like a view (`board-detail-<theme>.png`). The question-card captures (MET-315) are
+ * full views: the Coordinator chat with the open and the answered card, and the Team
+ * page with the 'waiting on you' state on the coordinator's card.
  */
-export const DETAIL_VIEWS: readonly string[] = ["board-detail", "board-coordinator-panel"];
+export const DETAIL_VIEWS: readonly string[] = [
+  "board-detail",
+  "board-coordinator-panel",
+  "coordinator-questions",
+  "team-waiting",
+];
 
 export const SCREENSHOT_THEMES = ["light", "dark"] as const;
 export type ScreenshotTheme = (typeof SCREENSHOT_THEMES)[number];
@@ -75,11 +82,18 @@ export function browserLookup(executable: string | undefined) {
 /**
  * What each extra capture waits for in the aside, beyond `viewReady`'s main-pane waits
  * (MET-313): the board detail waits for the issue's Done-when list; the coordinator panel
- * waits for the seeded thread's cards.
+ * waits for the seeded thread's cards; the question-card captures wait for their cards
+ * (MET-315).
  */
 export function detailReady(view: string): string {
   if (view === "board-coordinator-panel") {
     return 'aside [data-slot="coordinator-thread-list"] [data-slot="coordinator-tool-card"]';
+  }
+  if (view === "coordinator-questions") {
+    return 'main [data-slot="coordinator-thread-list"] [data-question-card]';
+  }
+  if (view === "team-waiting") {
+    return 'main [data-agent-card] [data-slot="coordinator-waiting-link"]';
   }
   return 'aside [data-slot="issue-detail"] [data-slot="done-when"]';
 }
