@@ -68,7 +68,6 @@ const tool = (
   status,
   ...extra,
 });
-
 const turn = (
   seq: number,
   state: CoordinatorTurnItem["state"],
@@ -194,6 +193,22 @@ test("tool items group by callId and the latest status wins", () => {
   assert.ok(second?.kind === "tool");
   assert.equal(second.status, "running");
   assert.equal(second.live, true);
+});
+
+test("the same callId in two different turns is two cards, not one (QA C1)", () => {
+  // The demo's scripted turns reused demo-ctl-call; a harness may reuse an id across
+  // turns too. Grouping is scoped to the turn, so each completed ctl call keeps its card.
+  const state = mergeItems(newThreadState(), [
+    tool(1, "call-1", "running"),
+    tool(2, "call-1", "done", "t1", { result: "First move done" }),
+    tool(3, "call-1", "running", "t2"),
+    tool(4, "call-1", "done", "t2", { result: "Second move done" }),
+  ]);
+  const tools = threadView(state).filter((e) => e.kind === "tool");
+  assert.equal(tools.length, 2);
+  assert.ok(tools[0]?.kind === "tool" && tools[0].result === "First move done");
+  assert.ok(tools[1]?.kind === "tool" && tools[1].result === "Second move done");
+  assert.ok(tools[0].key !== tools[1].key);
 });
 
 test("a running call whose turn has an end record shows as interrupted", () => {

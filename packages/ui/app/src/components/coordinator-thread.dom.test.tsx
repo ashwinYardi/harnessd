@@ -50,6 +50,25 @@ const THREAD: CoordinatorItem[] = [
     type: "compaction",
     summary: "Earlier: the owner asked about [MET-46](https://linear.app/demo/issue/MET-46).",
   }),
+  item({
+    seq: 7,
+    type: "tool",
+    turnId: "t2",
+    callId: "call-1",
+    tool: "Bash",
+    args: { command: "harnessd ctl issue move MET-46 --state 'In Progress'" },
+    status: "running",
+  }),
+  item({
+    seq: 8,
+    type: "tool",
+    turnId: "t2",
+    callId: "call-1",
+    tool: "Bash",
+    args: { command: "harnessd ctl issue move MET-46 --state 'In Progress'" },
+    status: "done",
+    result: "Moved MET-46 to In Progress.",
+  }),
 ];
 
 const READS: Record<string, unknown> = {
@@ -284,6 +303,20 @@ test("the coordinator may run only the read-only harnesses its cards name (D-059
     ["opencode", { readOnly: true }],
   ]);
   expect(coordinatorHarnessOptions(capabilities)).toEqual(["claude-code", "opencode"]);
+});
+
+test("the same callId in two different turns renders two cards (QA C1)", async () => {
+  await render(<CoordinatorThread />);
+  // The seeded card (turn t1) and the second turn's move with the reused call id stay
+  // two distinct completed ctl calls, each with its own result.
+  const cards = document.querySelectorAll('[data-slot="coordinator-tool-card"]');
+  expect(cards.length).toBe(2);
+  const first = cards[0];
+  const second = cards[1];
+  expect(first?.getAttribute("data-call-id")).toBe("call-1");
+  expect(second?.getAttribute("data-call-id")).toBe("call-1");
+  expect(first?.textContent).toContain("harnessd ctl issue show MET-46");
+  expect(second?.textContent).toContain("harnessd ctl issue move MET-46");
 });
 
 test("the thread renders the exchange: markdown, tool card, compaction divider", async () => {

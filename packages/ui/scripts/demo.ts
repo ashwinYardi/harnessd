@@ -826,7 +826,7 @@ const scriptedReply = async (turnId: string): Promise<void> => {
     pushChat({
       type: "tool",
       turnId,
-      callId: "demo-ctl-call",
+      callId: `demo-ctl-call-${turnId}`,
       tool: "Bash",
       args: ctlMoveArgs,
       status: "running",
@@ -836,7 +836,7 @@ const scriptedReply = async (turnId: string): Promise<void> => {
       pushChat({
         type: "tool",
         turnId,
-        callId: "demo-ctl-call",
+        callId: `demo-ctl-call-${turnId}`,
         tool: "Bash",
         args: ctlMoveArgs,
         status: "interrupted",
@@ -858,7 +858,7 @@ const scriptedReply = async (turnId: string): Promise<void> => {
     pushChat({
       type: "tool",
       turnId,
-      callId: "demo-ctl-call",
+      callId: `demo-ctl-call-${turnId}`,
       tool: "Bash",
       args: ctlMoveArgs,
       status: "done",

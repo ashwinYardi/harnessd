@@ -313,11 +313,14 @@ export function threadView(state: ThreadState): ChatEntry[] {
         out.push({ kind: "compaction", key: item.id, summary: item.summary });
         break;
       case "tool": {
+        // One card per call, scoped to its turn: a harness may reuse a call id across
+        // turns (QA C1), and two calls with the same id in different turns are two calls.
+        const groupKey = `${item.turnId}:${item.callId}`;
         const ended = turnEnded(state.turns.get(item.turnId));
-        const existing = toolAt.get(item.callId);
+        const existing = toolAt.get(groupKey);
         const entry: ChatEntry = {
           kind: "tool",
-          key: item.callId,
+          key: groupKey,
           callId: item.callId,
           tool: item.tool,
           args: item.args,
@@ -327,7 +330,7 @@ export function threadView(state: ThreadState): ChatEntry[] {
           live: item.status === "running" && !ended,
         };
         if (existing === undefined) {
-          toolAt.set(item.callId, out.length);
+          toolAt.set(groupKey, out.length);
           out.push(entry);
         } else {
           // A later item for the same call replaces the card's content in place.
