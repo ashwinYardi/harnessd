@@ -799,6 +799,9 @@ const pushChat = (item: NewChatItem): CoordinatorItem => {
     case "question":
       bus.publish({ type: "coordinator.question", data: stored });
       break;
+    case "answer_progress":
+      bus.publish({ type: "coordinator.answer_progress", data: stored });
+      break;
     case "answer":
       bus.publish({ type: "coordinator.answer", data: stored });
       break;
@@ -858,6 +861,25 @@ if (!empty) {
     recommendation: "Ship the denser variant",
     source: "review",
     movedIssueIds: ["demo-50", "demo-51"],
+  });
+  const retryQuestion = pushChat({
+    type: "question",
+    issueKey: "MET-52",
+    issueId: "demo-52",
+    trigger: "money",
+    question: "Renew the hosted test runner for another month?",
+    options: ["Renew for one month", "Let it expire"],
+    source: "triage",
+    movedIssueIds: ["demo-52", "demo-53"],
+  });
+  pushChat({
+    type: "answer_progress",
+    questionId: retryQuestion.id,
+    answer: "Renew for one month",
+    option: "Renew for one month",
+    idempotencyKey: "demo-retry-answer",
+    commentUrl: "https://linear.app/demo/issue/MET-52/runner#comment-demo-c2",
+    movedIssueIds: ["demo-52"],
   });
 }
 

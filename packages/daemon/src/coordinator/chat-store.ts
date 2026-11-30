@@ -6,6 +6,7 @@ import { basename, join } from "node:path";
 import {
   COORDINATOR_THREAD_VERSION,
   type CoordinatorAnswerItem,
+  type CoordinatorAnswerProgressItem,
   type CoordinatorAssistantItem,
   type CoordinatorCompactionItem,
   type CoordinatorItem,
@@ -46,7 +47,11 @@ export type NewCoordinatorItem =
   // The question and answer items the loop and the answer route append (MET-315). They
   // belong to no chat turn: they carry no turnId.
   | (Omit<CoordinatorQuestionItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
-  | (Omit<CoordinatorAnswerItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string });
+  | (Omit<CoordinatorAnswerItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
+  | (Omit<CoordinatorAnswerProgressItem, "seq" | "v" | "id" | "at"> & {
+      id?: string;
+      at?: string;
+    });
 
 export interface ThreadStoreOptions {
   /** The harnessd home. */
@@ -78,7 +83,7 @@ export interface ThreadStore {
 }
 
 const TURN_ITEM_TYPES = new Set(["user", "assistant", "tool", "turn", "compaction"]);
-const QUESTION_ITEM_TYPES = new Set(["question", "answer"]);
+const QUESTION_ITEM_TYPES = new Set(["question", "answer", "answer_progress"]);
 const ALL_ITEM_TYPES = new Set([...TURN_ITEM_TYPES, ...QUESTION_ITEM_TYPES]);
 
 /** A stable folder name: the repo name, then a short hash of its path. */

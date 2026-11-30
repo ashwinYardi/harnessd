@@ -271,6 +271,7 @@ export function useCoordinatorThread() {
       // already-open chat never misses one behind its history cursor.
       events.subscribe("coordinator.question", merge),
       events.subscribe("coordinator.answer", merge),
+      events.subscribe("coordinator.answer_progress", merge),
       events.subscribe("coordinator.delta", (delta) => {
         if (alive) setState((s) => applyDelta(s, delta));
       }),
@@ -707,6 +708,7 @@ function ThreadList({
                 onOpenIssue={onOpenIssue}
                 onRetry={onRetryAnswer}
                 pending={entry.pending}
+                progress={entry.progress}
                 question={entry.question}
               />
             );

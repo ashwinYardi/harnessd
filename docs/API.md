@@ -187,7 +187,7 @@ run and no chat turn; it never answers 409 `busy`.
 | Status | Code | When |
 |---|---|---|
 | 200 | — | the answer item, after all three writes succeeded |
-| 400 | `invalid_body` | a bad body, an unknown option, or neither `answer` nor `option` |
+| 400 | `invalid_body` | a bad body, an unknown option, or a new answer missing both `answer` and `option` |
 | 404 | `not_found` | no question with that id in the thread |
 | 409 | `already_answered` | the question already has an answer item |
 | 409 | `resolved` | the parent issue is no longer in Needs input (answered in Linear first) |
@@ -195,11 +195,13 @@ run and no chat turn; it never answers 409 `busy`.
 | 409 | `idempotency_conflict` | the same key with a different body |
 | 502 | `linear_error` | a Linear write failed after the validation |
 
-A partial failure (the comment posted, the Ready move refused, say) saves no answer item
-and keeps its stage progress; a retry with the same key continues from the writes that
-succeeded, so the BoardWriter sees the same bodies it already saw and nothing lands
-twice. Like the chat's own map, the answer idempotency map is in memory and does not
-survive a restart.
+If a Ready move fails after the description edit, the thread stores an
+`answer_progress` item linked to the question and publishes the durable
+`coordinator.answer_progress` event. The item records the original answer, optional
+choice, comment URL, write key and completed moves. The question stays open until
+the remaining moves succeed. A retry can send just a fresh `idempotencyKey`. The
+route resumes with the stored answer and write key and returns the final `answer`
+item on success. Successful response caching remains in memory.
 
 `GET /api/coordinator/state` serves the coordinator's live state, `CoordinatorStateView`:
 `{ state, kind?, issueKey?, also?, openCount, firstQuestionId? }` with `state` one of

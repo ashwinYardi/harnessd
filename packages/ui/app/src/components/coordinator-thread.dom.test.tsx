@@ -871,6 +871,49 @@ test("a refused answer shows the route's error and Retry resends the same key", 
   expect((retried.body as { answer?: string }).answer).toBe("Keep it free");
 });
 
+test("a fresh thread can retry a saved answer and show the final answer", async () => {
+  serveThread([
+    questionItem({ seq: 1 }),
+    {
+      seq: 2,
+      v: 1,
+      id: "progress-1",
+      at: at(4),
+      type: "answer_progress",
+      questionId: "q1",
+      answer: "Buy the plan",
+      option: "Buy the plan",
+      commentUrl: "https://linear.app/demo/issue/MET-12/x#comment-c1",
+      idempotencyKey: "original-key",
+      movedIssueIds: ["issue-12"],
+    },
+  ]);
+  postAnswer = { status: 502, body: { error: "linear_error", message: "Linear refused the move" } };
+  await render(<CoordinatorThread />);
+  await flush();
+
+  const button = document.querySelector<HTMLButtonElement>('[data-slot="question-retry"]');
+  expect(button).not.toBeNull();
+  await act(async () => button?.click());
+  await flush();
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Check the connection");
+  const first = posts.find((post) => post.url.includes("/questions/"));
+  expect(first?.body).toMatchObject({
+    option: "Buy the plan",
+    idempotencyKey: expect.stringMatching(/^(?!original-key$).+/),
+  });
+  postAnswer = { status: 200, body: answeredItem({ seq: 3 }) };
+  await act(async () => button?.click());
+  await flush();
+  expect(posts.filter((post) => post.url.includes("/questions/")).at(-1)?.body).toEqual(
+    first?.body,
+  );
+  expect(document.querySelector('[data-slot="question-answered"]')?.textContent).toContain(
+    "Buy the plan",
+  );
+  expect(document.querySelector('[data-slot="question-retry"]')).toBeNull();
+});
+
 test("a resolved-outside answer shows the line, with no buttons and no composer", async () => {
   serveThread([
     questionItem(),

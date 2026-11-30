@@ -6,7 +6,11 @@
 // Linear-side answer shows 'Resolved outside the chat' with no buttons. Every control
 // works from the keyboard with a visible focus ring.
 
-import type { CoordinatorAnswerItem, CoordinatorQuestionItem } from "@harnessd/shared";
+import type {
+  CoordinatorAnswerItem,
+  CoordinatorAnswerProgressItem,
+  CoordinatorQuestionItem,
+} from "@harnessd/shared";
 import { ESCALATION_TRIGGER_LABELS } from "@harnessd/shared";
 import { CircleHelpIcon, ClockIcon } from "lucide-react";
 import { useState } from "react";
@@ -22,6 +26,7 @@ export interface CoordinatorQuestionCardProps {
   question: CoordinatorQuestionItem;
   answer?: CoordinatorAnswerItem | undefined;
   pending?: PendingAnswer | undefined;
+  progress?: CoordinatorAnswerProgressItem | undefined;
   onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
   onRetry: (questionId: string) => void;
   onOpenIssue: (key: string) => void;
@@ -32,6 +37,7 @@ export function CoordinatorQuestionCard({
   question,
   answer,
   pending,
+  progress,
   onAnswer,
   onRetry,
   onOpenIssue,
@@ -106,6 +112,49 @@ export function CoordinatorQuestionCard({
               </>
             )}
           </p>
+        </div>
+      ) : progress !== undefined ? (
+        <div className="flex flex-col gap-1.5">
+          <p className="rounded-lg bg-accent px-2.5 py-1.5 wrap-anywhere text-sm whitespace-pre-wrap">
+            {progress.answer}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p
+              className={cn(
+                "flex min-w-0 flex-1 items-center gap-1.5 wrap-anywhere text-xs",
+                pending?.state === "failed"
+                  ? "text-destructive-foreground"
+                  : "text-muted-foreground",
+              )}
+              role={pending?.state === "failed" ? "alert" : "status"}
+            >
+              {pending?.state === "pending" && <Spinner className="size-3" />}
+              {pending?.state === "pending"
+                ? "Moving issues to Ready…"
+                : pending?.state === "failed"
+                  ? answerErrorText(pending.error)
+                  : "Ready move incomplete"}
+            </p>
+            <Button
+              aria-disabled={pending?.state === "pending"}
+              className={cn(HIT_COARSE, "aria-disabled:opacity-50")}
+              data-slot="question-retry"
+              onClick={() => {
+                if (pending?.state === "pending") return;
+                if (pending?.state === "failed") onRetry(question.id);
+                else
+                  submit(
+                    progress.option === undefined
+                      ? { answer: progress.answer }
+                      : { option: progress.option },
+                  );
+              }}
+              size="sm"
+              variant="outline"
+            >
+              Retry
+            </Button>
+          </div>
         </div>
       ) : (
         <>

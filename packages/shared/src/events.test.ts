@@ -28,6 +28,7 @@ test("the durability map marks log, job and stored chat items durable", () => {
     // The question and answer items are stored in the thread and replay (MET-315).
     "coordinator.question": "durable",
     "coordinator.answer": "durable",
+    "coordinator.answer_progress": "durable",
     // The coordinator's live state is state: newest wins, never replayed.
     "coordinator.state": "ephemeral",
   });
@@ -37,6 +38,7 @@ test("isDurable names the replayable types", () => {
   const types = Object.keys(SERVER_EVENT_DURABILITY) as ServerEventType[];
   assert.deepEqual(types.filter(isDurable).sort(), [
     "coordinator.answer",
+    "coordinator.answer_progress",
     "coordinator.compaction",
     "coordinator.message",
     "coordinator.question",

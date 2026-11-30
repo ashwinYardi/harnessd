@@ -162,15 +162,13 @@ question raised before this shipped is never backfilled; the Linear path still w
   comment url and publish a durable `coordinator.answer` event. The loop code that picks
   the issue up again does not change. The route starts no harness run and no chat turn,
   never answers 409 `busy`, and counts toward no loop accounting. The writes are
-  resumable by stage: a partial failure records what already landed, so a retry with
-  the same key continues from the writes that succeeded — the comment repeats as the
-  writer's own cached no-op, the description edit is skipped, and only the Ready moves
-  still owed run — and the Needs input precondition is not re-checked against an issue
-  the attempt itself moved. A triage d011 moves the QA issue to Needs input before the
-  card is recorded, so an answer in that window can never move the QA issue back while
-  the triage still owes it Needs input.
+  resumable by stage. If a Ready move fails after the comment and description are
+  written, the thread saves the answer and the completed moves. The card shows that
+  answer and **Retry** after a reload. Retry finishes only the remaining moves with
+  the original write keys. A triage d011 publishes the card after both the QA issue
+  and its parent have reached Needs input.
 - **Linear-side path.** Answering in Linear keeps working: on each tick the loop closes
-  every open question whose issue has left Needs input with no chat answer, by appending
+  every open question whose issue has left Needs input without a chat answer in progress, by appending
   an answer item marked `resolvedOutside`. The card then shows "Resolved outside the chat"
   and no buttons. A question this process is answering holds a claim for the attempt's
   length, so the sweep never closes the card as resolved outside under an in-flight

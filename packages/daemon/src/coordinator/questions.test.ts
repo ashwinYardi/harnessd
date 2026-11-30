@@ -495,6 +495,7 @@ interface WriterHarness {
   linear: ReturnType<typeof writerLinear>;
   issues: Record<string, DemoIssue>;
   store: ReturnType<typeof openThreadStore>;
+  reload: () => Promise<ReturnType<typeof openThreadStore>>;
 }
 
 async function writerHarness(movedIssueIds: string[]): Promise<WriterHarness> {
@@ -502,8 +503,12 @@ async function writerHarness(movedIssueIds: string[]): Promise<WriterHarness> {
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const dir = await mkdtemp(join(tmpdir(), "harnessd-questions-writer-"));
-  const store = openThreadStore({ home: dir, repoDir: "/repo", repoName: "harnessd", now: at });
-  await store.load();
+  const reload = async () => {
+    const thread = openThreadStore({ home: dir, repoDir: "/repo", repoName: "harnessd", now: at });
+    await thread.load();
+    return thread;
+  };
+  const store = await reload();
   const bus = createEventBus({ instanceId: "test" });
   const feed = createQuestionFeed({ thread: store, bus, log: () => {} });
   const issues: Record<string, DemoIssue> = {
@@ -550,10 +555,10 @@ async function writerHarness(movedIssueIds: string[]): Promise<WriterHarness> {
     log: () => {},
     now: at,
   });
-  return { feed, route, linear, issues, store };
+  return { feed, route, linear, issues, store, reload };
 }
 
-test("a failed Ready move resumes by stage: one comment, one answer line, both Ready (review R2)", async () => {
+test("a reloaded chat retries a saved answer with a new key and finishes both Ready moves", async () => {
   const h = await writerHarness(["issue-12", "issue-13"]);
   const question = h.feed.openQuestions()[0];
   assert.ok(question, "the seeded question is open");
@@ -567,11 +572,8 @@ test("a failed Ready move resumes by stage: one comment, one answer line, both R
   assert.equal(h.issues["issue-13"]?.state, "Needs input", "the part move failed");
   assert.equal(h.store.items.filter((item) => item.type === "answer").length, 0);
 
-  // The retry continues from the recorded progress: no second comment, no second answer
-  // line under the section, no idempotency_conflict, and only the owed move runs. A
-  // sweep runs in the window first (review R1): the failed attempt's own move already
-  // put the parent in Ready, and the held claim must keep the card open so the retry
-  // is not refused as already answered.
+  // A sweep runs before the reload. The saved progress keeps the card open even
+  // though the parent has left Needs input.
   h.linear.setFailedMove(undefined);
   await sweepResolvedOutside({ feed: h.feed, linear: h.linear, log: () => {} });
   assert.deepEqual(
@@ -579,11 +581,19 @@ test("a failed Ready move resumes by stage: one comment, one answer line, both R
     [question.id],
     "a sweep between the failure and the retry cannot close the card",
   );
-  const answered = await h.route.answer(question.id, {
-    option: "Yes",
-    idempotencyKey: "key-resume-1",
-  });
+  const reloaded = await h.reload();
+  const checkpoint = reloaded.items.findLast((item) => item.type === "answer_progress");
+  assert.equal(checkpoint?.answer, "Yes", "a fresh client can read the original answer");
+  assert.deepEqual(checkpoint?.movedIssueIds, ["issue-12"]);
+  assert.equal(h.feed.isAnswerInFlight(question.id), false, "the saved answer owns the card");
+  const answered = await h.route.answer(question.id, { idempotencyKey: "fresh-client-key" });
+  assert.equal(h.feed.isAnswerInFlight(question.id), false, "the retry releases the claim");
   assert.equal(answered.option, "Yes");
+  assert.deepEqual(
+    await h.route.answer(question.id, { option: "Yes", idempotencyKey: "key-resume-1" }),
+    answered,
+    "the original client can replay its request",
+  );
   assert.equal(answered.resolvedOutside, undefined, "the retry's answer, not a sweep's");
   assert.equal(h.linear.calls.comments.length, 1, "the comment posted once");
   const parent = h.issues["issue-12"];

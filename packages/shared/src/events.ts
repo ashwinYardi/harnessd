@@ -16,6 +16,7 @@ import type {
 } from "./api.ts";
 import type {
   CoordinatorAnswerItem,
+  CoordinatorAnswerProgressItem,
   CoordinatorQuestionItem,
   CoordinatorStateView,
 } from "./coordinator.ts";
@@ -71,6 +72,7 @@ export interface ServerEventPayloads {
   "coordinator.question": CoordinatorQuestionItem;
   /** The owner's answer, from the chat or from Linear (MET-315). */
   "coordinator.answer": CoordinatorAnswerItem;
+  "coordinator.answer_progress": CoordinatorAnswerProgressItem;
   /** The coordinator's live state, on each change (MET-315). */
   "coordinator.state": CoordinatorStateView;
 }
@@ -112,6 +114,7 @@ export const SERVER_EVENT_DURABILITY = {
   "coordinator.delta": "ephemeral",
   "coordinator.question": "durable",
   "coordinator.answer": "durable",
+  "coordinator.answer_progress": "durable",
   "coordinator.state": "ephemeral",
 } as const satisfies Record<ServerEventType, Durability>;
 

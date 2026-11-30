@@ -165,8 +165,26 @@ export interface CoordinatorAnswerItem {
   resolvedOutside?: boolean;
 }
 
+/** A saved owner answer whose remaining Ready moves can be retried. */
+export interface CoordinatorAnswerProgressItem {
+  seq: number;
+  v: 1;
+  id: string;
+  at: string;
+  type: "answer_progress";
+  questionId: string;
+  answer: string;
+  option?: string;
+  commentUrl: string;
+  idempotencyKey: string;
+  movedIssueIds: string[];
+}
+
 /** A question or answer item of the coordinator thread. */
-export type CoordinatorQuestionThreadItem = CoordinatorQuestionItem | CoordinatorAnswerItem;
+export type CoordinatorQuestionThreadItem =
+  | CoordinatorQuestionItem
+  | CoordinatorAnswerItem
+  | CoordinatorAnswerProgressItem;
 
 /** How the coordinator's live work reads in one line (MET-315). */
 export type CoordinatorStateKind = "idle" | "polling" | "working" | "chatting" | "waiting";

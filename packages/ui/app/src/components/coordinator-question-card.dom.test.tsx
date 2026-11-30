@@ -1,7 +1,11 @@
 // The question card's DOM tests (MET-315): the option buttons and the recommended mark,
 // no buttons without options, the free-text reply, the pending and failed-with-retry
 // path, the answered view, and the resolved-outside view.
-import type { CoordinatorAnswerItem, CoordinatorQuestionItem } from "@harnessd/shared";
+import type {
+  CoordinatorAnswerItem,
+  CoordinatorAnswerProgressItem,
+  CoordinatorQuestionItem,
+} from "@harnessd/shared";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test } from "vitest";
@@ -62,6 +66,7 @@ afterEach(() => {
 interface RenderOptions {
   question: CoordinatorQuestionItem;
   answer?: CoordinatorAnswerItem;
+  progress?: CoordinatorAnswerProgressItem;
   pending?: {
     questionId: string;
     option?: string;
@@ -86,6 +91,7 @@ async function renderCard(options: RenderOptions): Promise<void> {
         onOpenIssue={(key) => opened.push(key)}
         onRetry={(questionId) => retries.push(questionId)}
         pending={pending as never}
+        progress={options.progress}
         question={q}
       />,
     );
@@ -207,4 +213,30 @@ test("a resolved-outside answer shows the line and no buttons", async () => {
   expect(card()?.textContent).toContain("Resolved outside the chat");
   expect(container?.querySelectorAll("[data-question-option]").length).toBe(0);
   expect(container?.querySelector('[data-slot="question-composer"]')).toBeNull();
+});
+
+test("a reloaded partial answer shows its saved choice and a Retry action", async () => {
+  await renderCard({
+    question,
+    progress: {
+      seq: 2,
+      id: "progress-1",
+      at: at(9),
+      v: 1,
+      type: "answer_progress",
+      questionId: question.id,
+      answer: "Buy the plan",
+      option: "Buy the plan",
+      commentUrl: "https://linear.app/demo/issue/MET-12/x#comment-c1",
+      idempotencyKey: "original-key",
+      movedIssueIds: [question.issueId],
+    },
+  });
+  expect(card()?.textContent).toContain("Buy the plan");
+  expect(card()?.querySelector("[data-slot=question-options]")).toBeNull();
+  expect(card()?.querySelector("textarea")).toBeNull();
+  const retry = need<HTMLButtonElement>("[data-slot=question-retry]");
+  expect(retry.textContent).toBe("Retry");
+  await act(async () => retry.click());
+  expect(answers).toEqual([{ questionId: question.id, input: { option: "Buy the plan" } }]);
 });

@@ -8,6 +8,7 @@
 // tests cover both.
 import type {
   CoordinatorAnswerItem,
+  CoordinatorAnswerProgressItem,
   CoordinatorDelta,
   CoordinatorItem,
   CoordinatorMessageAccepted,
@@ -388,6 +389,7 @@ export type ChatEntry =
       question: CoordinatorQuestionItem;
       /** The durable answer, when one arrived. */
       answer?: CoordinatorAnswerItem;
+      progress?: CoordinatorAnswerProgressItem;
       /** The owner's answer still waiting for the route's 200, or its failure. */
       pending?: PendingAnswer;
     };
@@ -404,6 +406,10 @@ const shownStatus = (item: CoordinatorToolItem, ended: boolean): ToolCallStatus 
 export function threadView(state: ThreadState): ChatEntry[] {
   const out: ChatEntry[] = [];
   const toolAt = new Map<string, number>();
+  const answerProgress = new Map<string, CoordinatorAnswerProgressItem>();
+  for (const item of state.items) {
+    if (item.type === "answer_progress") answerProgress.set(item.questionId, item);
+  }
   for (const item of state.items) {
     switch (item.type) {
       case "user":
@@ -462,6 +468,7 @@ export function threadView(state: ThreadState): ChatEntry[] {
         const pending = state.pendingAnswers.find(
           (entry) => entry.questionId === item.id && state.answers.get(item.id) === undefined,
         );
+        const progress = answerProgress.get(item.id);
         out.push({
           kind: "question",
           key: item.id,
@@ -470,9 +477,11 @@ export function threadView(state: ThreadState): ChatEntry[] {
             ? {}
             : { answer: state.answers.get(item.id) as CoordinatorAnswerItem }),
           ...(pending === undefined ? {} : { pending }),
+          ...(progress === undefined ? {} : { progress }),
         });
         break;
       }
+      case "answer_progress":
       case "answer":
         // The answer renders inside its question's card.
         break;
