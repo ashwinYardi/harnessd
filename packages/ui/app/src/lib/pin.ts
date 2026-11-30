@@ -21,6 +21,11 @@ export interface PinOptions {
    * new contents apply at release. The pinned row itself always shows its new contents.
    */
   holdSizes?: boolean;
+  /**
+   * Rows this returns true for never pin, even under the pointer or focus (MET-311): the
+   * card the owner is dragging carries the pending move, and the move applies at once.
+   */
+  free?: (row: string) => boolean;
 }
 
 /**
@@ -39,7 +44,10 @@ export function pin<T, G extends Group<T>>(
   pinned: readonly string[],
   options: PinOptions = {},
 ): G[] {
-  const spots = pinned.map((k) => find(shown, key, k)).filter((at) => at !== undefined);
+  const spots = pinned
+    .filter((k) => options.free?.(k) !== true)
+    .map((k) => find(shown, key, k))
+    .filter((at) => at !== undefined);
   if (spots.length === 0) return [...next];
 
   // For each shown group: how many of its first rows hold, and if new rows may join it.

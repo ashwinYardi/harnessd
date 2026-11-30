@@ -14,6 +14,13 @@ const BROWSER_FIX =
 /** The main views, in routes order: one PNG per theme for each. */
 export const SCREENSHOT_VIEWS: readonly string[] = VIEWS.map((v) => v.id);
 
+/**
+ * The extra capture (MET-311): the board with one card's detail pane open — the
+ * description as markdown, the Done-when list, the parts and the actions. One PNG per
+ * theme, named like a view (`board-detail-<theme>.png`).
+ */
+export const DETAIL_VIEWS: readonly string[] = ["board-detail"];
+
 export const SCREENSHOT_THEMES = ["light", "dark"] as const;
 export type ScreenshotTheme = (typeof SCREENSHOT_THEMES)[number];
 

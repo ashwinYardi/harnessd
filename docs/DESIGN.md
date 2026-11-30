@@ -36,7 +36,9 @@ A left sidebar, a main pane, and an optional detail pane on the right.
   paused it is an amber band.
 - **Detail pane.** One slot, closed by default. A view opens it with content; Esc or the
   close button closes it. The view keeps its width — the pane overlays it: at 1024 px and up
-  a quiet floating panel without a backdrop, below that an overlay sheet with one. Team opens
+  a quiet floating panel without a backdrop, below that an overlay sheet with one. The board
+  opens the clicked card's issue: the description as markdown, the Done-when list, the
+  parts, the PR, the issue's log lines, and Move and Comment actions. Team opens
   the selected teammate's activity: the current run's issue, its token use and its log lines,
   plus up to five runs observed finishing in this app session.
 - **Themes.** Dark is the default: with no saved choice the app is dark unless the system
@@ -175,6 +177,38 @@ All five main views, light and dark, from the demo server. The same images live 
     <img src="screenshots/app/board-light.png" alt="The board with demo data: issues in Needs you, Backlog, Ready, In Progress, In Review and Done, the sidebar with the repo name and loop state, and the pause control in the footer." width="720">
   </picture>
 </p>
+
+Needs you first and loudest, then the five state columns in flow order. Within a column the
+cards sit in the loop's queue order — Linear's manual order, then priority, then age (D-050) —
+so the screen shows what the loop picks next.
+
+A card moves three ways. Drag it to another column, or within Ready to change its place: the
+card moves at once, and if the daemon answers an error (409 busy while a run holds the issue,
+or setup not finished) it goes back and a toast names the error. The card's menu lists **Move
+to** with the five states minus the card's own, and in Ready also **Move to top**, **Move up**
+and **Move down** — the keyboard path for every move; touch has no drag, so the menu moves
+cards on mobile too. A drop in Ready sends the new position (`after`), a drop in another
+column only the state. A moving card travels to its column, at most 350 ms, ease-out; under
+`prefers-reduced-motion` it does not animate.
+
+**New issue** (in the toolbar and the command palette) opens a form: title, description,
+milestone and priority. It sends no state, so the issue starts in Backlog and stays out of the
+Ready queue. A field the daemon rejects shows its error inline.
+
+A card click opens the detail pane:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/app/board-detail-dark.png">
+    <img src="screenshots/app/board-detail-light.png" alt="The board with a card's detail pane open: the description as markdown, the Done-when checklist, the parts with their states, the shipped PR, the issue's log lines, and the Move and Comment actions." width="720">
+  </picture>
+</p>
+
+The pane reads the one issue from the daemon and refetches when a board event changes it: the
+description as markdown, the Done-when checklist, the parts with their state badges, the
+shipped PR when there is one, the issue's newest 20 log lines, and the actions — **Move** (the
+same Move to menu), **Open in Linear**, and a **Comment** box that posts to Linear with
+⌘Enter. Below 1024 px the pane is the overlay sheet.
 
 ### Team
 

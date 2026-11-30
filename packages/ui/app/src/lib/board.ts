@@ -1,4 +1,7 @@
-// Groups board issues into the columns the UI shows.
+// Groups board issues into the columns the UI shows, and applies the pending moves of the
+// optimistic write path: the overlay wins over every snapshot until the route answers
+// (D-073), and the column order is the daemon's queue order so the screen matches what the
+// loop picks next (D-006, D-050).
 import type { BoardIssue, TokenSum } from "@harnessd/shared";
 import { tokens } from "./format.ts";
 
@@ -34,8 +37,239 @@ export function tokenTooltip(sum: TokenSum): string {
 }
 
 /**
+ * The daemon's queue order, on the board (D-050): Linear's manual order first, then
+ * urgent before no priority, then the older card first, then the key's number. A card
+ * with no `sortOrder` sorts after the rest, so the screen order equals the loop's pick
+ * order. Age is the board's `updatedAt`; the board has no `createdAt`.
+ */
+export function compareBoardOrder(a: BoardIssue, b: BoardIssue): number {
+  const order = (issue: BoardIssue) => issue.sortOrder ?? Number.POSITIVE_INFINITY;
+  const rank = (priority: number) => (priority === 0 ? 5 : priority);
+  return (
+    order(a) - order(b) ||
+    rank(a.priority) - rank(b.priority) ||
+    Date.parse(a.updatedAt) - Date.parse(b.updatedAt) ||
+    keyNumber(a.key) - keyNumber(b.key)
+  );
+}
+
+const keyNumber = (key: string): number => Number(key.slice(key.lastIndexOf("-") + 1)) || 0;
+
+/**
+ * One card's optimistic move (MET-311, D-073). The overlay it feeds wins over every board
+ * snapshot while the POST is in flight; after a 2xx it stays until a snapshot shows the
+ * persisted write result. On any error the board drops it and the card goes back.
+ */
+export interface PendingMove {
+  /** The issue key. */
+  key: string;
+  /** The target state name, as the board names it ("Ready"). */
+  state: string;
+  /** The Ready position: null puts the card at the top, a key right after that card. */
+  after?: string | null;
+  /** The card at drag time. A snapshot that lacks the card still shows this copy. */
+  card: BoardIssue;
+  /** The action's order, so a later successful move supersedes this one and applies last. */
+  sequence: number;
+  /** True once the route answered 2xx; until then the overlay never confirms. */
+  sent?: boolean;
+  /** The issue the route returned: its persisted state and sortOrder decide the confirm. */
+  result?: BoardIssue;
+}
+
+/**
+ * True when a snapshot shows the persisted write result (R1, R2). While the POST is in
+ * flight it is never true, so an unrelated edit or a stale poll cannot snap the card
+ * back. After a 2xx the overlay holds the returned issue, and the snapshot confirms the
+ * move when the card sits at that state and that `sortOrder` — the value the server
+ * persisted. A later reorder may legally put the card somewhere else; that newer move's
+ * overlay supersedes this one (confirmPendingMoves), so the position check only has to
+ * match the write this overlay sent. A card the snapshot lacks keeps its overlay, so a
+ * partial snapshot never drops a pending card.
+ */
+export function moveConfirmed(pending: PendingMove, issues: readonly BoardIssue[]): boolean {
+  if (pending.sent !== true || pending.result === undefined) return false;
+  const card = issues.find((issue) => issue.key === pending.key);
+  if (card === undefined) return false;
+  return (
+    card.state.toLowerCase() === pending.result.state.toLowerCase() &&
+    card.sortOrder === pending.result.sortOrder
+  );
+}
+
+/**
+ * Drops the pending moves a snapshot has settled (R1): a move whose snapshot carries its
+ * persisted result, and a successful move a newer successful move into the same column
+ * has superseded — the server order then decides, so the old overlay would only fight
+ * the newer one. Returns the input when nothing dropped.
+ */
+export function confirmPendingMoves(
+  pending: ReadonlyMap<string, PendingMove>,
+  issues: readonly BoardIssue[],
+): ReadonlyMap<string, PendingMove> {
+  const moves = [...pending.values()];
+  const settled = moves.filter(
+    (move) =>
+      moveConfirmed(move, issues) ||
+      (move.sent === true &&
+        moves.some(
+          (other) =>
+            other !== move &&
+            other.sent === true &&
+            other.sequence > move.sequence &&
+            other.state.toLowerCase() === move.state.toLowerCase(),
+        )),
+  );
+  if (settled.length === 0) return pending;
+  const next = new Map(pending);
+  for (const move of settled) next.delete(move.key);
+  return next;
+}
+
+/** The rollback (R2): drops one pending move, unless a newer move already replaced it. */
+export function dropPendingMove(
+  pending: ReadonlyMap<string, PendingMove>,
+  key: string,
+  entry: PendingMove,
+): ReadonlyMap<string, PendingMove> {
+  if (pending.get(key) !== entry) return pending;
+  const next = new Map(pending);
+  next.delete(key);
+  return next;
+}
+
+/** One rendered card's rectangle, for the drop index. */
+export interface DropRect {
+  key: string;
+  top: number;
+  height: number;
+}
+
+/**
+ * The index a drop takes (R1): the number of rendered cards whose midpoint the pointer is
+ * below. The dragged card's own row never counts, so a drop on either half of the card's
+ * own row stays where the card is, and the index fits the list the dragged card is
+ * already removed from — the same list the hint and the move request use.
+ */
+export function dropIndex(
+  rows: readonly DropRect[],
+  draggedKey: string | null,
+  clientY: number,
+): number {
+  let index = 0;
+  for (const row of rows) {
+    if (row.key === draggedKey) continue;
+    if (row.height > 0 && clientY > row.top + row.height / 2) index += 1;
+  }
+  return index;
+}
+
+/** One move body a Ready card's menu sends: the state, and the `after` position. */
+export interface ReadyMove {
+  state: string;
+  after?: string | null;
+}
+
+/**
+ * The reorder moves a Ready card's menu offers (R3), from the Ready column without the
+ * card: Move to top is `after: null`; Move up is `after: null` for the second card and
+ * the key two places above later ones (undefined for the first); Move down is the next
+ * card's key (undefined for the last).
+ */
+export function readyMenuMoves(
+  others: readonly BoardIssue[],
+  key: string,
+  state = "Ready",
+): { top: ReadyMove; up?: ReadyMove; down?: ReadyMove } {
+  const at = others.findIndex((issue) => issue.key === key);
+  let up: ReadyMove | undefined;
+  if (at === 1) up = { state, after: null };
+  else if (at > 1) {
+    const above = others[at - 2];
+    if (above !== undefined) up = { state, after: above.key };
+  }
+  const next = at === -1 ? undefined : others[at + 1];
+  const down = next === undefined ? undefined : { state, after: next.key };
+  return {
+    top: { state, after: null },
+    ...(up === undefined ? {} : { up }),
+    ...(down === undefined ? {} : { down }),
+  };
+}
+
+/**
+ * Lays the pending moves over the grouped columns: the card leaves wherever it is —
+ * including Needs you — and takes its target place at once, even under the pointer.
+ * A card no column holds any more comes back from the stored copy. Other columns take
+ * the card at the end; Ready takes it at the position `after` names.
+ */
+export function applyPendingMoves(
+  columns: readonly Column[],
+  pending: Iterable<PendingMove>,
+): Column[] {
+  const out = columns.map((column) => ({ ...column, issues: [...column.issues] }));
+  // In move order, so the latest reorder wins when several are still unconfirmed.
+  const ordered = [...pending].sort((a, b) => a.sequence - b.sequence);
+  for (const move of ordered) {
+    let card: BoardIssue | undefined;
+    for (const column of out) {
+      const at = column.issues.findIndex((issue) => issue.id === move.card.id);
+      if (at !== -1) {
+        card = column.issues[at];
+        column.issues.splice(at, 1);
+        break;
+      }
+    }
+    if (card === undefined) card = move.card;
+    const target = out.find(
+      (column) =>
+        column.id !== "needs-you" && column.title.toLowerCase() === move.state.toLowerCase(),
+    );
+    if (target === undefined) continue;
+    if (target.id === "ready" && move.after !== undefined) {
+      const at =
+        move.after === null ? 0 : target.issues.findIndex((issue) => issue.key === move.after) + 1;
+      target.issues.splice(at, 0, card);
+    } else {
+      target.issues.push(card);
+    }
+  }
+  return out;
+}
+
+/**
+ * The move body a drop sends (MET-311): a drop in Ready sets the Ready position —
+ * `after: null` at the top, otherwise the key of the card that ends up above; a drop into
+ * Ready from another column sends the position for the drop point too. A drop in another
+ * column sends only the state. A drop at the card's own place sends nothing. Only Ready
+ * takes a position; the other columns take the card at the end.
+ */
+export function dropMove(
+  columns: readonly Column[],
+  key: string,
+  targetId: ColumnId,
+  index: number,
+): { state: string; after?: string | null } | undefined {
+  const target = columns.find((column) => column.id === targetId);
+  if (target === undefined || target.id === "needs-you") return undefined;
+  if (target.id !== "ready") {
+    const card = target.issues.find((issue) => issue.key === key);
+    // Already in this state (or it is a custom state this column shows): nothing to send.
+    return card === undefined ? { state: target.title } : undefined;
+  }
+  const list = target.issues.filter((issue) => issue.key !== key);
+  const place = Math.max(0, Math.min(index, list.length));
+  const card = target.issues.find((issue) => issue.key === key);
+  if (card !== undefined) {
+    const own = target.issues.findIndex((issue) => issue.key === key);
+    if (own === place) return undefined; // The card's own place in Ready.
+  }
+  return { state: target.title, after: place === 0 ? null : (list[place - 1]?.key ?? null) };
+}
+
+/**
  * Needs you first, then Backlog to Done. A state the board does not know (a custom one,
- * such as Triage) goes to Backlog. The order within a column is the order given.
+ * such as Triage) goes to Backlog. Within a column the queue order holds (D-050).
  */
 export function groupBoard(issues: readonly BoardIssue[]): Column[] {
   const columns: Column[] = [
@@ -47,5 +281,6 @@ export function groupBoard(issues: readonly BoardIssue[]): Column[] {
     const index = needsYou(issue) ? 0 : (byState.get(issue.state.toLowerCase()) ?? 1);
     columns[index]?.issues.push(issue);
   }
+  for (const column of columns) column.issues.sort(compareBoardOrder);
   return columns;
 }

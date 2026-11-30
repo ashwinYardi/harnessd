@@ -1,0 +1,321 @@
+// The issue detail pane (MET-311): what a board card opens. It reads GET /api/issues/<key>
+// once and again when a board event changes the issue's updatedAt (D-024), shows the
+// description as markdown, the Done-when checklist, the parts, the shipped PR, the issue's
+// log lines, and the Move to and Comment actions. Open in Linear stays a link.
+import type { BoardIssue, IssueDetail, LogLine } from "@harnessd/shared";
+import { CircleAlertIcon, ExternalLinkIcon, RotateCwIcon } from "lucide-react";
+import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { cn } from "../../lib/cn.ts";
+import {
+  commentIssue,
+  IdempotencyKeys,
+  readIssueDetail,
+  type WriteFailure,
+  writeFailure,
+} from "../../lib/issue-writes.ts";
+import { renderMarkdown, TaskCheck } from "../../lib/markdown.tsx";
+import type { ShellContext } from "../../lib/route.ts";
+import { Badge } from "../ui/badge.tsx";
+import { Button } from "../ui/button.tsx";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "../ui/dropdown-menu.tsx";
+import { Kbd } from "../ui/kbd.tsx";
+import { Skeleton } from "../ui/skeleton.tsx";
+import { toast } from "../ui/toast.tsx";
+import { MOVE_TARGETS } from "./CardMenu.tsx";
+import { signalMoveIssue } from "./signals.ts";
+
+type Detail =
+  | { status: "loading" }
+  | { status: "error"; error: WriteFailure }
+  | { status: "ready"; data: IssueDetail };
+
+/** The state badges a part card carries, as the board's columns name them. */
+function StateBadge({ issue }: { issue: BoardIssue }) {
+  const loud = issue.blocked !== undefined || issue.state.toLowerCase() === "needs input";
+  return (
+    <Badge size="sm" variant={loud ? "error" : "secondary"}>
+      {issue.state}
+    </Badge>
+  );
+}
+
+function DetailSkeleton() {
+  return (
+    <div className="flex flex-col gap-3" data-slot="issue-detail-skeleton">
+      <Skeleton className="h-4 w-40" />
+      <Skeleton className="h-3 w-full" />
+      <Skeleton className="h-3 w-4/5" />
+      <Skeleton className="h-3 w-3/5" />
+      <Skeleton className="mt-2 h-16 w-full" shape="card" />
+    </div>
+  );
+}
+
+function DetailError({ error, onRetry }: { error: WriteFailure; onRetry: () => void }) {
+  return (
+    <div
+      className="flex items-start gap-3 rounded-lg border border-destructive/30 bg-error-surface p-3"
+      role="alert"
+    >
+      <CircleAlertIcon
+        aria-hidden="true"
+        className="mt-0.5 size-4 shrink-0 text-destructive-foreground"
+      />
+      <p className="flex-1 text-xs">
+        Could not read {error.code === "not_found" ? "the issue" : "the issue from Linear"}.{" "}
+        <span className="text-muted-foreground">
+          {error.code}: {error.message}
+        </span>
+      </p>
+      <Button size="sm" variant="outline" onClick={onRetry}>
+        <RotateCwIcon aria-hidden="true" />
+        Retry
+      </Button>
+    </div>
+  );
+}
+
+/** The issue's log lines: the shell's own log, filtered, newest 20, oldest first. */
+function IssueLogs({ logs, issue }: { logs: readonly LogLine[]; issue: IssueDetail }) {
+  const keys = new Set([issue.issue.key, ...issue.parts.map((part) => part.key)]);
+  const lines = logs.filter((line) => line.issueKey !== undefined && keys.has(line.issueKey));
+  const shown = lines.slice(-20);
+  if (shown.length === 0) {
+    return <p className="text-muted-foreground text-xs">No log lines for this issue yet.</p>;
+  }
+  return (
+    <ul className="flex flex-col gap-1 font-mono text-xs" data-slot="issue-log-lines">
+      {shown.map((line) => (
+        <li className="flex gap-2 leading-relaxed" key={line.seq}>
+          <span className="shrink-0 text-muted-foreground">{line.at.slice(11, 19)}</span>
+          <span className="shrink-0 text-muted-foreground">{line.source}</span>
+          <span className="min-w-0 break-words">{line.text}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="flex flex-col gap-1.5">
+      <h3 className="font-semibold text-muted-foreground text-xs">{title}</h3>
+      {children}
+    </section>
+  );
+}
+
+export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: ShellContext }) {
+  const [detail, setDetail] = useState<Detail>({ status: "loading" });
+  const [tick, setTick] = useState(0);
+  const keys = useRef(new IdempotencyKeys()).current;
+  const [text, setText] = useState("");
+  const [sending, setSending] = useState(false);
+
+  const load = useCallback((): (() => void) => {
+    let alive = true;
+    readIssueDetail(issueKey).then(
+      (data) => {
+        if (alive) setDetail({ status: "ready", data });
+      },
+      (error: unknown) => {
+        if (alive) setDetail({ status: "error", error: writeFailure(error) });
+      },
+    );
+    return () => {
+      alive = false;
+    };
+  }, [issueKey]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tick is the manual retry
+  useEffect(() => load(), [load, tick]);
+
+  // A board event that changes the issue refetches the detail (D-024). The newest state
+  // stands; a reload keeps the shown content until the answer lands.
+  const boardIssue =
+    shell.api.board.status === "ready"
+      ? shell.api.board.data.issues.find((issue) => issue.key === issueKey)
+      : undefined;
+  const lastUpdated = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (boardIssue?.updatedAt === lastUpdated.current) return;
+    lastUpdated.current = boardIssue?.updatedAt;
+    setTick((t) => t + 1);
+  }, [boardIssue?.updatedAt]);
+
+  const post = async (event?: FormEvent) => {
+    event?.preventDefault();
+    const body = text.trim();
+    if (body === "" || sending) return;
+    setSending(true);
+    try {
+      await commentIssue(issueKey, body, keys);
+      setText("");
+      toast.add({
+        type: "success",
+        title: "Comment posted",
+        description: `${issueKey} · visible in Linear`,
+      });
+    } catch (error) {
+      const failure = writeFailure(error);
+      toast.add({
+        type: "error",
+        title: "The comment did not post",
+        description: `${failure.code}: ${failure.message}`,
+      });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const logs = shell.api.logs.status === "ready" ? shell.api.logs.data : [];
+  return (
+    <div className="flex flex-col gap-4" data-issue-key={issueKey} data-slot="issue-detail">
+      {detail.status === "loading" && <DetailSkeleton />}
+      {detail.status === "error" && (
+        <DetailError error={detail.error} onRetry={() => setTick((t) => t + 1)} />
+      )}
+      {detail.status === "ready" && (
+        <>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-mono text-xs">{detail.data.issue.key}</span>
+              <StateBadge issue={detail.data.issue} />
+              {detail.data.issue.priority === 1 && (
+                <Badge size="sm" variant="outline" className="font-semibold">
+                  Urgent
+                </Badge>
+              )}
+            </div>
+          </div>
+          <Section title="Description">
+            {detail.data.description.trim() === "" ? (
+              <p className="text-muted-foreground text-sm">No description.</p>
+            ) : (
+              renderMarkdown(detail.data.description)
+            )}
+          </Section>
+          {detail.data.doneWhen.length > 0 && (
+            <Section title="Done when">
+              <ul className="flex flex-col gap-1 text-sm" data-slot="done-when">
+                {detail.data.doneWhen.map((item) => (
+                  <li className="flex items-start gap-1.5 leading-relaxed" key={item.text}>
+                    <TaskCheck checked={item.checked} />
+                    <span>{item.text}</span>
+                  </li>
+                ))}
+              </ul>
+            </Section>
+          )}
+          {detail.data.parts.length > 0 && (
+            <Section title="Parts">
+              <ul className="flex flex-col gap-1" data-slot="issue-parts">
+                {detail.data.parts.map((part) => (
+                  <li className="flex items-center gap-2 text-xs" key={part.key}>
+                    <span className="shrink-0 font-mono">{part.key}</span>
+                    <span className="min-w-0 flex-1 truncate">{part.title}</span>
+                    <StateBadge issue={part} />
+                  </li>
+                ))}
+              </ul>
+            </Section>
+          )}
+          {detail.data.pr !== undefined && (
+            <Section title="Pull request">
+              <ul className="flex min-w-0 flex-col gap-1 text-sm">
+                {detail.data.pr.split(", ").map((url) => (
+                  <li className="min-w-0" key={url}>
+                    <a
+                      className="inline-flex max-w-full min-w-0 items-center gap-1.5 text-foreground underline underline-offset-4 hover:text-primary"
+                      href={url}
+                      rel="noreferrer"
+                      target="_blank"
+                    >
+                      <ExternalLinkIcon aria-hidden="true" className="size-3.5 shrink-0" />
+                      <span className="min-w-0 truncate font-mono text-xs">{url}</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </Section>
+          )}
+          <Section title="Log lines">
+            <IssueLogs logs={logs} issue={detail.data} />
+          </Section>
+          <div className="flex items-center gap-2">
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={<Button size="sm" variant="outline" aria-label={`Move ${issueKey}`} />}
+              >
+                Move
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start">
+                <DropdownMenuLabel>Move to</DropdownMenuLabel>
+                {MOVE_TARGETS.filter(
+                  (target) => target.toLowerCase() !== detail.data.issue.state.toLowerCase(),
+                ).map((target) => (
+                  <DropdownMenuItem
+                    key={target}
+                    onClick={() => signalMoveIssue({ key: issueKey, state: target })}
+                  >
+                    {target}
+                  </DropdownMenuItem>
+                ))}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onClick={() => {
+                    open(detail.data.issue.url, "_blank", "noreferrer");
+                  }}
+                >
+                  <ExternalLinkIcon aria-hidden="true" />
+                  Open in Linear
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <Button
+              render={<a href={detail.data.issue.url} rel="noreferrer" target="_blank" />}
+              size="sm"
+              variant="ghost"
+            >
+              <ExternalLinkIcon aria-hidden="true" />
+              Open in Linear
+            </Button>
+          </div>
+          <Section title="Comment">
+            <form className="flex flex-col gap-2" onSubmit={post}>
+              <textarea
+                aria-label={`Comment on ${issueKey}`}
+                className={cn(
+                  "min-h-16 w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-150 placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 dark:bg-input/32",
+                )}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                    event.preventDefault();
+                    void post();
+                  }
+                }}
+                onChange={(event) => setText(event.target.value)}
+                placeholder="Write a comment for Linear. Markdown works."
+                value={text}
+              />
+              <div className="flex items-center gap-2">
+                <Button disabled={sending || text.trim() === ""} size="sm" type="submit">
+                  Post
+                </Button>
+                <span className="text-muted-foreground text-xs">
+                  <Kbd>⌘</Kbd> Enter to post
+                </span>
+              </div>
+            </form>
+          </Section>
+        </>
+      )}
+    </div>
+  );
+}
