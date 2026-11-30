@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Command, matchCommands, nextEnabled, OPEN_COORDINATOR_PANEL } from "./commands.ts";
+import {
+  type Command,
+  matchCommands,
+  needYouCommands,
+  nextEnabled,
+  OPEN_COORDINATOR_PANEL,
+} from "./commands.ts";
 
 const cmd = (id: string, title: string, keywords: string[] = []): Command => ({
   id,
@@ -76,4 +82,47 @@ test("the palette finds the Open coordinator panel command (MET-313)", () => {
     ["open-coordinator-panel"],
   );
   assert.deepEqual(matchCommands([OPEN_COORDINATOR_PANEL], "team"), []);
+});
+
+test("the Need you actions are palette commands with their keys (MET-326)", () => {
+  const ran: string[] = [];
+  const row = (
+    issueKey: string,
+    ids: Array<["answer" | "open-pr" | "open-linear", "A" | "O"]>,
+  ) => ({
+    issueKey,
+    actions: ids.map(([id, key]) => ({
+      id,
+      label: id === "answer" ? "Answer" : id,
+      key,
+      run: () => ran.push(`${id} ${issueKey}`),
+    })),
+  });
+  const cmds = needYouCommands([
+    row("MET-16", [
+      ["answer", "A"],
+      ["open-linear", "O"],
+    ]),
+    row("MET-52", [
+      ["open-pr", "A"],
+      ["open-linear", "O"],
+    ]),
+    row("MET-60", [["open-linear", "O"]]),
+  ]);
+  assert.deepEqual(
+    cmds.map((c) => [c.title, c.shortcut]),
+    [
+      ["Answer MET-16", "A"],
+      ["Open MET-16 in Linear", "O"],
+      ["Open the PR of MET-52", "Shift A"],
+      ["Open MET-52 in Linear", "Shift O"],
+      ["Open MET-60 in Linear", undefined],
+    ],
+  );
+  assert.deepEqual(
+    matchCommands(cmds, "answer").map((c) => c.title),
+    ["Answer MET-16"],
+  );
+  cmds[0]?.run();
+  assert.deepEqual(ran, ["answer MET-16"]);
 });

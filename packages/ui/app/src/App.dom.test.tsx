@@ -1,6 +1,6 @@
 // Renders the app shell into happy-dom with the daemon stubbed (MET-301): fixed JSON for the
 // read routes, and an event stream that sends no frames. The tests check the shell's moving
-// parts (MET-303): the Board default, the routes-table sidebar links, the #/agents alias,
+// parts (MET-303): the Studio default (MET-326), the routes-table sidebar links, the #/agents alias,
 // the Coordinator empty state, the loop-state block with its two separate stream facts, the
 // single pause control, and the detail pane that opens and closes on Esc and puts focus back
 // on the opener's current node (review R2, R3). No network, no daemon.
@@ -120,10 +120,12 @@ async function go(view: string): Promise<void> {
   });
 }
 
-test("the shell renders Board by default, and a sidebar link from the routes table switches the view", async () => {
+test("the shell renders Studio by default, and a sidebar link from the routes table switches the view", async () => {
   await renderApp();
 
-  // Board is the default view, though the sidebar lists Coordinator first (MET-303).
+  // Studio is the first row and the default view (MET-326).
+  expect(document.querySelector('section[aria-label="Studio"]')).not.toBeNull();
+  await go("board");
   expect(document.querySelector('section[aria-label="Board"]')).not.toBeNull();
 
   await go("team");

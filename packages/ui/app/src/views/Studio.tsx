@@ -1,0 +1,334 @@
+// The Studio (MET-326, D-075): the home view. What needs the owner, the In flight running
+// order, the team with its live state, and today's merges, from GET /api/studio, the board,
+// the agents event and the coordinator's state. Two columns at 1280 (Need you and In flight
+// on the main side, Team and Merged today on the side), one column on a phone in the order
+// Need you, In flight, Team, Merged today. The Need you keys (A, O, Shift+A, Shift+O) work
+// only here and never while a text field has focus; each is in the palette too.
+import type { CoordinatorItem, IssueDetail, StudioSnapshot } from "@harnessd/shared";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { request } from "../api.ts";
+import { InFlightPanel } from "../components/studio/InFlight.tsx";
+import { MergedTodayPanel } from "../components/studio/MergedToday.tsx";
+import {
+  CleanDay,
+  type NeedYouAction,
+  NeedYouFault,
+  NeedYouPanel,
+  NeedYouSkeleton,
+  rowActions,
+} from "../components/studio/NeedYou.tsx";
+import { PanelFault } from "../components/studio/panel.tsx";
+import { TeamPanel, teamRows } from "../components/studio/TeamPanel.tsx";
+import { needYouCommands } from "../lib/commands.ts";
+import { requestQuestionFocus } from "../lib/coordinator.ts";
+import { sharedEvents } from "../lib/events.ts";
+import { readIssueDetail } from "../lib/issue-writes.ts";
+import { hrefFor, type ShellContext } from "../lib/route.ts";
+import { isTypingTarget } from "../lib/shortcut.ts";
+import {
+  cleanDaySentence,
+  type LaneMotion,
+  laneMotion,
+  mergesToday,
+  type NeedYouRow,
+  needYouRows,
+  newTopMerge,
+  oldestWait,
+  openQuestions,
+  type Teammate,
+} from "../lib/studio.ts";
+import { VIEWS } from "../lib/views.ts";
+
+/** The coordinator thread's open question cards: one read, then the stream keeps them. */
+function useOpenQuestions() {
+  const [items, setItems] = useState<CoordinatorItem[]>([]);
+  useEffect(() => {
+    let alive = true;
+    void request<{ items?: CoordinatorItem[] }>("/api/coordinator/messages").then(
+      (view) => {
+        if (alive) setItems((now) => mergeById(view.items ?? [], now));
+      },
+      () => undefined,
+    );
+    const events = sharedEvents();
+    const add = (item: CoordinatorItem) => {
+      if (alive) setItems((now) => mergeById(now, [item]));
+    };
+    const off = [
+      events.subscribe("coordinator.question", add),
+      events.subscribe("coordinator.answer", add),
+    ];
+    return () => {
+      alive = false;
+      for (const unsubscribe of off) unsubscribe();
+    };
+  }, []);
+  return useMemo(() => openQuestions(items), [items]);
+}
+
+const mergeById = (a: readonly CoordinatorItem[], b: readonly CoordinatorItem[]) => {
+  const seen = new Set(a.map((item) => item.id));
+  return [...a, ...b.filter((item) => !seen.has(item.id))];
+};
+
+/** The shipped PR of each blocked row, read once per key from GET /api/issues/:key. */
+function usePrUrls(keys: readonly string[]): ReadonlyMap<string, string> {
+  const [urls, setUrls] = useState<ReadonlyMap<string, string>>(new Map());
+  const asked = useRef(new Set<string>());
+  const wanted = keys.join(",");
+  useEffect(() => {
+    for (const key of wanted.split(",")) {
+      if (key === "" || asked.current.has(key)) continue;
+      asked.current.add(key);
+      readIssueDetail(key).then(
+        (detail: IssueDetail) => {
+          const pr = detail.pr;
+          if (pr) setUrls((m) => new Map(m).set(key, pr));
+        },
+        // No PR link: the row keeps Open in Linear.
+        () => undefined,
+      );
+    }
+  }, [wanted]);
+  return urls;
+}
+
+const NO_MOTION: LaneMotion = {
+  grown: new Set(),
+  advanced: new Set(),
+  landed: new Set(),
+  from: new Map(),
+};
+
+/**
+ * What moves on this snapshot (call 17): the diff against the snapshot shown before it.
+ * Only a settled live snapshot animates; the first render and a reconnect snapshot do not.
+ */
+function useStudioMotion(snapshot: StudioSnapshot | undefined, animate: boolean) {
+  const prev = useRef<StudioSnapshot | undefined>(undefined);
+  const motion = useMemo(() => {
+    if (!snapshot || !animate) return { lanes: NO_MOTION, newPr: undefined };
+    return {
+      lanes: laneMotion(prev.current?.lanes, snapshot.lanes),
+      newPr: newTopMerge(prev.current?.merges, snapshot.merges),
+    };
+  }, [snapshot, animate]);
+  useEffect(() => {
+    prev.current = snapshot;
+  }, [snapshot]);
+  return motion;
+}
+
+const openUrl = (url: string) => {
+  window.open(url, "_blank", "noopener,noreferrer");
+};
+
+export function Studio({
+  api,
+  coordinator,
+  holds,
+  loop,
+  now,
+  pause,
+  setViewCommands,
+}: ShellContext) {
+  const board = api.board.status === "ready" ? api.board.data : undefined;
+  const issues = board?.issues;
+  const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;
+  const roster = useMemo(() => agents ?? [], [agents]);
+  const studio = api.studio;
+  const snapshot = studio.snapshot;
+  const questions = useOpenQuestions();
+
+  const rows = useMemo(
+    () => (issues ? needYouRows(issues, roster, questions) : undefined),
+    [issues, roster, questions],
+  );
+  const prUrls = usePrUrls(
+    (rows ?? []).filter((r) => r.kind === "blocked").map((r) => r.issue.key),
+  );
+
+  // Answer opens the question card in the Coordinator chat, as the sidebar's link does;
+  // with no card for the issue, it opens the issue in Linear (call 12).
+  const answer = useCallback((row: NeedYouRow) => {
+    if (row.questionId !== undefined) {
+      requestQuestionFocus(row.questionId);
+      location.hash = hrefFor({ view: "coordinator" }, VIEWS);
+      return;
+    }
+    openUrl(row.issue.url);
+  }, []);
+  const actionsOf = useCallback(
+    (row: NeedYouRow): NeedYouAction[] =>
+      rowActions(row, prUrls.get(row.issue.key), { answer, openUrl }),
+    [prUrls, answer],
+  );
+
+  // The palette carries every row action (call 11).
+  useEffect(() => {
+    setViewCommands?.(
+      needYouCommands(
+        (rows ?? []).map((row) => ({ issueKey: row.issue.key, actions: actionsOf(row) })),
+      ),
+    );
+  }, [rows, actionsOf, setViewCommands]);
+
+  // A and O act on row 1, Shift+A and Shift+O on row 2: only on Studio, never while a text
+  // field has focus or a dialog is open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+      if (isTypingTarget(e.target as HTMLElement | null)) return;
+      if (document.querySelector("[role=dialog]")) return;
+      const key = e.key.toUpperCase();
+      if (key !== "A" && key !== "O") return;
+      const row = rows?.[e.shiftKey ? 1 : 0];
+      const action = row ? actionsOf(row).find((a) => a.key === key) : undefined;
+      if (!action) return;
+      e.preventDefault();
+      action.run();
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [rows, actionsOf]);
+
+  const motion = useStudioMotion(snapshot, studio.animate);
+  // The local day turns over on the shared clock; a new snapshot also refilters.
+  const day = now.toDateString();
+  const today = useMemo(
+    () => (snapshot ? mergesToday(snapshot.merges, new Date(day)) : undefined),
+    [snapshot, day],
+  );
+  const inFlight = snapshot?.lanes.filter((l) => l.stop !== "merged").length ?? 0;
+  const mates = useMemo(
+    () =>
+      agents
+        ? teamRows(
+            agents,
+            holds,
+            { paused: pause.shown.paused, setup: loop.loop?.state === "setup" },
+            issues ?? [],
+            coordinator,
+            now,
+          )
+        : undefined,
+    [agents, holds, pause.shown.paused, loop.loop?.state, issues, coordinator, now],
+  );
+  const pair: Teammate[] = (["backend", "frontend"] as const).map((role) => ({
+    name: roster.find((a) => a.role === role)?.name ?? role,
+    role,
+  }));
+
+  // The faults (call 18): each panel keeps its last good data and names its failure.
+  const boardFault =
+    api.board.status === "error"
+      ? { text: `The board read failed: ${api.board.error}`, at: undefined }
+      : board?.error
+        ? {
+            text: `The Linear read failed: ${board.error}`,
+            at: board.fetchedAt ?? undefined,
+          }
+        : undefined;
+  const studioFault = studio.error
+    ? { text: `The running order read failed: ${studio.error}`, at: studio.lastGoodAt }
+    : undefined;
+  const agentsFault =
+    api.agents.status === "error"
+      ? { text: `The team read failed: ${api.agents.error}`, at: undefined }
+      : undefined;
+  const retryAll = () => {
+    api.retry.board();
+    api.retry.agents();
+    api.retry.studio();
+  };
+
+  const readyCount = issues?.filter((i) => i.state.toLowerCase() === "ready").length;
+
+  return (
+    <section
+      aria-busy={api.board.status === "loading" || studio.status === "loading"}
+      aria-label="Studio"
+      className="min-h-0 flex-1 overflow-y-auto"
+      data-slot="studio"
+    >
+      <div className="grid items-start gap-6 p-6 max-md:gap-5 max-md:p-4 min-[1180px]:grid-cols-[minmax(0,1fr)_300px]">
+        {api.connection === "reconnecting" && (
+          <PanelFault
+            className="min-[1180px]:col-span-2"
+            lastGoodAt={studio.lastGoodAt}
+            text="Live updates are reconnecting"
+            onRetry={retryAll}
+          />
+        )}
+        <div className="grid min-w-0 gap-6 max-md:gap-5">
+          <div className="grid gap-2">
+            {boardFault && (
+              <NeedYouFault
+                lastGoodAt={boardFault.at}
+                text={boardFault.text}
+                onRetry={api.retry.board}
+              />
+            )}
+            {rows === undefined ? (
+              api.board.status === "loading" ? (
+                <NeedYouSkeleton />
+              ) : null
+            ) : rows.length > 0 ? (
+              <NeedYouPanel actions={actionsOf} rows={rows} waited={oldestWait(rows, now)} />
+            ) : (
+              <CleanDay pair={pair} sentence={cleanDaySentence(today?.length ?? 0, inFlight)} />
+            )}
+          </div>
+          <InFlightPanel
+            agents={roster}
+            animate={studio.animate}
+            issues={issues ?? []}
+            fault={
+              studioFault && (
+                <PanelFault
+                  className="mb-2"
+                  lastGoodAt={studioFault.at}
+                  text={studioFault.text}
+                  onRetry={api.retry.studio}
+                />
+              )
+            }
+            lanes={snapshot?.lanes}
+            motion={motion.lanes}
+            now={now}
+            readyCount={readyCount}
+          />
+        </div>
+        <div className="grid min-w-0 content-start gap-4">
+          <TeamPanel
+            fault={
+              agentsFault && (
+                <PanelFault
+                  lastGoodAt={agentsFault.at}
+                  text={agentsFault.text}
+                  onRetry={api.retry.agents}
+                />
+              )
+            }
+            mates={mates}
+          />
+          <MergedTodayPanel
+            agents={roster}
+            fault={
+              studioFault && (
+                <PanelFault
+                  lastGoodAt={studioFault.at}
+                  text={studioFault.text}
+                  onRetry={api.retry.studio}
+                />
+              )
+            }
+            merges={today}
+            newPr={motion.newPr}
+            now={now}
+          />
+        </div>
+      </div>
+    </section>
+  );
+}

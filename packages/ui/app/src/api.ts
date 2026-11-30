@@ -9,10 +9,18 @@ import type {
   PauseState,
   ServerEventPayloads,
   ServerEventType,
+  StudioSnapshot,
 } from "@harnessd/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type EventsStatus, sharedEvents } from "./lib/events.ts";
 import { appendLines } from "./lib/log.ts";
+import {
+  emptyStudio,
+  type StudioState,
+  studioFailed,
+  studioLive,
+  studioRead,
+} from "./lib/studio.ts";
 
 export type Load<T> =
   | { status: "loading" }
@@ -72,6 +80,8 @@ export const readBoard = (): Promise<BoardSnapshot> => request<BoardSnapshot>("/
 export const readAgents = (): Promise<AgentsSnapshot> => request<AgentsSnapshot>("/api/agents");
 export const readLogs = (): Promise<LogSnapshot> => request<LogSnapshot>("/api/logs");
 export const readPause = (): Promise<PauseState> => request<PauseState>("/api/pause");
+/** The Studio read model (MET-325): the running order and the merges of the last 48 h. */
+export const readStudio = (): Promise<StudioSnapshot> => request<StudioSnapshot>("/api/studio");
 
 /** One read of the stream's refill: the view's state follows the answer, and a failed read
     rejects after the state is set, so the refill goes to the retry path (MET-293). */
@@ -141,6 +151,7 @@ export const makeRefetch =
     agents: Loader;
     logs: Loader;
     pause: Loader;
+    studio?: Loader;
     loop?: () => Promise<unknown>;
   }) =>
   (reason: "reconnect" | "snapshot-required"): Promise<unknown> =>
@@ -151,6 +162,7 @@ export const makeRefetch =
           views.agents(),
           views.logs(),
           views.pause(),
+          views.studio?.() ?? Promise.resolve(),
           views.loop?.() ?? Promise.resolve(),
         ]);
 
@@ -179,6 +191,13 @@ export function useHarnessd(
   const [logs, setLogs] = useState<Load<LogLine[]>>({ status: "loading" });
   const [pause, setPause] = useState<Load<PauseState>>({ status: "loading" });
   const [status, setStatus] = useState<EventsStatus>({ connection: "connecting", fresh: true });
+  // The Studio read model (MET-326). A failed read keeps the last good snapshot. The first
+  // `studio` event of each connection is its connect snapshot, so it plays no motion; the
+  // status listener below marks it, and a stream that is not caught up never animates.
+  const [studio, setStudio] = useState<StudioState>(emptyStudio);
+  const studioVersion = useRef(0);
+  const connectSnapshot = useRef(true);
+  const streamFresh = useRef(true);
 
   // Each resource's writes go through a gate (MET-293 review): the stream's write and the
   // refill's answer land in the same state, and a delayed answer of an older connection is
@@ -233,6 +252,20 @@ export function useHarnessd(
   const loadPause = useCallback((): Promise<void> => {
     return pauseView.load(readPause());
   }, [pauseView]);
+  // The same gate as the other reads: a read applies only when no newer write landed.
+  const loadStudio = useCallback((): Promise<void> => {
+    const mine = ++studioVersion.current;
+    return refillLoader(
+      readStudio(),
+      (data) => {
+        if (mine === studioVersion.current)
+          setStudio((s) => studioRead(s, data, new Date().toISOString()));
+      },
+      (e) => {
+        if (mine === studioVersion.current) setStudio((s) => studioFailed(s, message(e)));
+      },
+    );
+  }, []);
 
   const refetch = useMemo(
     () =>
@@ -241,9 +274,10 @@ export function useHarnessd(
         agents: loadAgents,
         logs: loadLogs,
         pause: loadPause,
+        studio: loadStudio,
         loop: () => loopRefreshRef.current?.(true) ?? Promise.resolve(),
       }),
-    [loadBoard, loadAgents, loadLogs, loadPause],
+    [loadBoard, loadAgents, loadLogs, loadPause, loadStudio],
   );
 
   useEffect(() => {
@@ -251,6 +285,7 @@ export function useHarnessd(
     loadAgents().catch(() => {});
     loadLogs().catch(() => {});
     loadPause().catch(() => {});
+    loadStudio().catch(() => {});
     const events = sharedEvents({ refetch });
     const on = <T extends ServerEventType>(
       name: T,
@@ -264,6 +299,12 @@ export function useHarnessd(
       }),
       on("loop", (data) => snapshotRef.current?.(data)),
       on("board", boardView.stream),
+      on("studio", (data) => {
+        studioVersion.current += 1;
+        const settled = !connectSnapshot.current && streamFresh.current;
+        connectSnapshot.current = false;
+        setStudio((s) => studioLive(s, data, new Date().toISOString(), settled));
+      }),
       on("log", (line) =>
         setLogs((l) => ({
           status: "ready",
@@ -271,18 +312,36 @@ export function useHarnessd(
         })),
       ),
     ];
-    const offStatus = events.onStatus(setStatus);
+    let connection: EventsStatus["connection"] | undefined;
+    const offStatus = events.onStatus((next) => {
+      // Each new connection sends its snapshots first: the next studio event is one.
+      if (next.connection === "live" && connection !== "live") connectSnapshot.current = true;
+      connection = next.connection;
+      streamFresh.current = next.fresh;
+      setStatus(next);
+    });
     return () => {
       for (const unsubscribe of off) unsubscribe();
       offStatus();
     };
-  }, [loadBoard, loadAgents, loadLogs, loadPause, refetch, boardView, agentsView, pauseView]);
+  }, [
+    loadBoard,
+    loadAgents,
+    loadLogs,
+    loadPause,
+    loadStudio,
+    refetch,
+    boardView,
+    agentsView,
+    pauseView,
+  ]);
 
   return {
     board,
     agents,
     logs,
     pause,
+    studio,
     connection: status.connection,
     fresh: status.fresh,
     setPause,
@@ -292,6 +351,7 @@ export function useHarnessd(
       board: () => loadBoard().catch(() => {}),
       agents: () => loadAgents().catch(() => {}),
       logs: () => loadLogs().catch(() => {}),
+      studio: () => loadStudio().catch(() => {}),
     },
   };
 }

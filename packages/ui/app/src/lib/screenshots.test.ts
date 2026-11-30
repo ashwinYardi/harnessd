@@ -21,7 +21,10 @@ test("the screenshot views are the routes table's ids, in order", () => {
     SCREENSHOT_VIEWS,
     VIEWS.map((v) => v.id),
   );
-  assert.deepEqual([...SCREENSHOT_VIEWS], ["coordinator", "board", "team", "logs", "settings"]);
+  assert.deepEqual(
+    [...SCREENSHOT_VIEWS],
+    ["studio", "coordinator", "board", "team", "logs", "settings"],
+  );
 });
 
 test("each view and theme has one PNG per viewport in each folder", () => {

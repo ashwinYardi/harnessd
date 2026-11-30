@@ -7,6 +7,7 @@ import type { ComponentType } from "react";
 import type { useHarnessd } from "../api.ts";
 import type { Loop } from "../hooks/useLoop.ts";
 import type { Status } from "../hooks/useStatus.ts";
+import type { ViewCommand } from "./commands.ts";
 import type { PauseView } from "./pause.ts";
 
 export type { View } from "./views.ts";
@@ -22,11 +23,8 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = ["harnesses", "connection
 /** The page a settings link opens when it names none (MET-28). */
 const DEFAULT_SETTINGS_PAGE: SettingsPage = SETTINGS_PAGES[0] ?? "harnesses";
 
-/**
- * The view an empty or unknown hash shows (MET-303). The sidebar lists Coordinator first,
- * but the board is the live work, so it stays the default.
- */
-const DEFAULT_VIEW: Exclude<View, "settings"> = "board";
+/** The view an empty or unknown hash shows: Studio, the home view (MET-326, D-075). */
+const DEFAULT_VIEW: Exclude<View, "settings"> = "studio";
 
 /**
  * What the outlet hands the active view (MET-301): the objects App builds once, and each
@@ -51,6 +49,8 @@ export interface ShellContext {
   holds: readonly HarnessLimit[];
   /** The coordinator's live state (MET-315). Undefined until the first read lands. */
   coordinator: CoordinatorStateView | undefined;
+  /** Puts the active view's own commands in the palette, such as Studio's Need you keys. */
+  setViewCommands?: (commands: readonly ViewCommand[]) => void;
 }
 
 /** One row of the routes table (routes.tsx): adding a view is one entry. */
@@ -109,7 +109,7 @@ export function parseRoute(
       };
     }
   }
-  const row = routes.find((r) => r.id === DEFAULT_VIEW);
+  const row = routes.find((r) => r.id === DEFAULT_VIEW) ?? routes.find((r) => r.id !== "settings");
   if (row) {
     return { view: row.id as Exclude<View, "settings"> };
   }

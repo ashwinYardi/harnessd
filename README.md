@@ -20,10 +20,18 @@
 
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/studio-dark.png">
+    <img src="assets/readme/studio-light.png" alt="The Studio home view with demo data: the red Need you panel with a blocked PR and a Needs input question, each with its teammate and key hints; the In flight running order with each issue on the Plan, Build, Review, QA, Merged track and its teammate standing on its stop, one lane held until its reset time; the Team panel with each teammate's live state; and Merged today with the newest merge's author smiling." width="880">
+  </picture>
+  <br><sub>Studio, the home view, with demo data: what needs you, the running order, the team and today's merges.</sub>
+</p>
+
+<p align="center">
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/board-dark.png">
     <img src="assets/readme/board-light.png" alt="The harnessd board with demo data: issues in Needs you, Backlog, Ready, In Progress, In Review and Done; the blue rail with the repo name, key hints and the loop lamp, and the need-you pill in the header." width="880">
   </picture>
-  <br><sub>The board, with demo data.</sub>
+  <br><sub>The board. <kbd>G</kbd> then a key opens each view: S Studio, C Coordinator, B Board, T Team, L Logs, comma Settings.</sub>
 </p>
 
 <p align="center">
@@ -95,22 +103,35 @@
       </td>
     </tr>
     <tr>
+      <th>Studio, on the phone</th>
       <th>The team, on the phone</th>
-      <th>The board, on the phone</th>
     </tr>
     <tr>
+      <td>
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/readme/studio-dark-mobile.png">
+          <img src="assets/readme/studio-light-mobile.png" alt="The Studio at 390 px: one column with Need you first, its actions under each row, then the In flight running order with five stops on every lane." width="200">
+        </picture>
+      </td>
       <td>
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/readme/team-dark-mobile.png">
           <img src="assets/readme/team-light-mobile.png" alt="The Team view at 390 px: the 64 px icon rail with the loop word under its lamp, the 60 px header with the need-you pill, and the teammate cards with their characters." width="200">
         </picture>
       </td>
+    </tr>
+    <tr>
+      <th>The board, on the phone</th>
+      <th></th>
+    </tr>
+    <tr>
       <td>
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/readme/board-dark-mobile.png">
           <img src="assets/readme/board-light-mobile.png" alt="The board at 390 px: the columns scroll sideways inside the shell, and the rail keeps the loop lamp, the pause control and the view icons." width="200">
         </picture>
       </td>
+      <td></td>
     </tr>
   </table>
 </p>

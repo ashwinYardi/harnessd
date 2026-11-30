@@ -26,8 +26,11 @@ import { useMemo } from "react";
 import { type AgentCardState, agentStateWord } from "../lib/agentState.ts";
 import { cn } from "../lib/cn.ts";
 
-/** The character's states, the same union the card derives (lib/agentState.ts). */
-export type AgentAvatarState = AgentCardState;
+/**
+ * The character's states: the card's live states (lib/agentState.ts), plus `won`, the
+ * shipped face that merged work shows (personas.md, "Shipped"): a smile, no ring, no mark.
+ */
+export type AgentAvatarState = AgentCardState | "won";
 
 /** The fixed size ramp (personas.md): size tells importance, colour never does. */
 export type AgentAvatarSize = 20 | 24 | 28 | 32 | 40 | 56 | 72;
@@ -41,6 +44,7 @@ const FACE = {
   blocked: "solemn",
   // A paused loop is a held state, not a worried one: the calm face carries it.
   paused: "calm",
+  won: "smile",
 } as const;
 
 /** Glasses only: no sunglasses, so the eyes stay visible (personas.md, "Seed rule"). */
@@ -50,7 +54,7 @@ const ACCESSORIES = ["glasses", "glasses2", "glasses3", "glasses4", "glasses5"] 
  * The character as a data URI: the same name and state always give the same bytes, so the
  * avatar is stable across renders, processes and themes.
  */
-export function avatarDataUri(name: string, state: AgentCardState): string {
+export function avatarDataUri(name: string, state: AgentAvatarState): string {
   return createAvatar(openPeeps, {
     seed: name,
     face: [FACE[state]],
@@ -90,7 +94,7 @@ const MARK: Record<AgentRole, typeof CompassIcon> = {
 };
 
 /** The ring states: working turns, limited and blocked hold still. */
-const RING_TRACK: Partial<Record<AgentCardState, string>> = {
+const RING_TRACK: Partial<Record<AgentAvatarState, string>> = {
   working: "stroke-success/30",
   limited: "stroke-warning [stroke-dasharray:3_5]",
   blocked: "stroke-error",
@@ -105,10 +109,20 @@ export interface AgentAvatarProps {
   size: AgentAvatarSize;
   /** The live state (lib/agentState.ts): it picks the face and the shape. */
   state: AgentAvatarState;
+  /** The ring fades in on mount (motion.md, "Ring enter"). A view that shows a snapshot,
+   *  not a change, turns it off, so its first render plays no motion. */
+  ringEnter?: boolean;
   className?: string;
 }
 
-export function AgentAvatar({ name, agentRole, size, state, className }: AgentAvatarProps) {
+export function AgentAvatar({
+  name,
+  agentRole,
+  size,
+  state,
+  ringEnter = true,
+  className,
+}: AgentAvatarProps) {
   // One generation per name and state: the same pair gives the same URI.
   const uri = useMemo(() => avatarDataUri(name, state), [name, state]);
   const track = RING_TRACK[state];
@@ -138,7 +152,10 @@ export function AgentAvatar({ name, agentRole, size, state, className }: AgentAv
       {track !== undefined && (
         <svg
           aria-hidden="true"
-          className="pointer-events-none absolute -inset-1 overflow-visible animate-ring-enter"
+          className={cn(
+            "pointer-events-none absolute -inset-1 overflow-visible",
+            ringEnter && "animate-ring-enter",
+          )}
           data-slot="agent-ring"
           viewBox="0 0 44 44"
         >
@@ -159,12 +176,13 @@ export function AgentAvatar({ name, agentRole, size, state, className }: AgentAv
           )}
         </svg>
       )}
-      {size >= 40 && (
+      {/* personas.md: 20 and 24 px hide the mark; 28 px and up carry it. */}
+      {size >= 28 && state !== "won" && (
         <span
           className={cn(
             "absolute right-[-3px] bottom-[-3px] grid place-items-center rounded-full text-(--gel-ink) shadow-[0_0_0_2px_var(--surface)]",
             GEL[agentRole],
-            size >= 56 ? "size-5.5" : "size-4",
+            size >= 56 ? "size-5.5" : size >= 40 ? "size-4" : "size-3.5",
           )}
           data-slot="agent-mark"
         >

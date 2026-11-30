@@ -5,11 +5,12 @@ import { goToView, isPaletteShortcut, isTypingTarget } from "./shortcut.ts";
 
 /** The app's chord, as the routes table's go keys build it (MET-303). */
 const CHORD: Record<string, View> = {
+  s: "studio",
   c: "coordinator",
   b: "board",
   t: "team",
   l: "logs",
-  s: "settings",
+  ",": "settings",
 };
 
 const key = (
@@ -36,13 +37,14 @@ test("K alone, or with Shift or Alt, does not", () => {
   assert.equal(isPaletteShortcut(key("j", { metaKey: true })), false);
 });
 
-test("G then C, B, T, L or S goes to a view; other keys and stale sequences do not", () => {
+test("G then S, C, B, T, L or comma goes to a view; other keys and stale sequences do not", () => {
   const plain = (k: string) => key(k);
   assert.equal(goToView(plain("c"), "g", CHORD), "coordinator");
   assert.equal(goToView(plain("b"), "g", CHORD), "board");
   assert.equal(goToView(plain("t"), "g", CHORD), "team");
   assert.equal(goToView(plain("l"), "g", CHORD), "logs");
-  assert.equal(goToView(plain("s"), "g", CHORD), "settings");
+  assert.equal(goToView(plain("s"), "g", CHORD), "studio");
+  assert.equal(goToView(plain(","), "g", CHORD), "settings");
   assert.equal(goToView(plain("x"), "g", CHORD), undefined);
   assert.equal(goToView(plain("b"), undefined, CHORD), undefined);
   assert.equal(goToView(key("b", { metaKey: true }), "g", CHORD), undefined);
