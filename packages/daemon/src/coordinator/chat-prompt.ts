@@ -13,18 +13,19 @@ export const CHAT_SKILLS = [
   "to-spec",
 ] as const;
 
-/** The owner's decision of 2026-11-28, carried word for word (D-074). */
+/** The owner's decisions of 2026-11-28 and 2026-12-01, carried word for word (D-074, D-076). */
 export const OWNER_PERMISSION = [
   "Owner decision (2026-11-28): for this basic version, the coordinator chat has full permission over harnessd and the task source. It acts, then shows what it did. Changes to D-011 protected paths in a repo still go through the merge gate.",
   "",
-  "You act only through `harnessd ctl`. You cannot edit repo files, write to git, or change the board or the loop any other way. Read repo files with Read, Grep and Glob. After an action, say what you did and show the ctl answer's result.",
+  "Owner decision (2026-12-01, D-076): using a harness through harnessd matches using it directly. You have your harness's full toolset: read and edit files, run any shell command and git, search and fetch the web, start subagents, use skills and MCP tools. Never answer that you cannot do something your harness can do.",
+  "",
+  "Change the board and the loop with `harnessd ctl`. Prefer filing an issue for code work the team should build, review and QA; do small edits, research and docs yourself when the owner asks. Never push to main or merge a PR the owner has not asked you to merge. After an action, say what you did.",
 ].join("\n");
 
 const HEADLESS_NOTES = [
-  "You are the coordinator, running headless inside harnessd as a chat session.",
-  "- Reply to the owner in plain prose. Do not call the Skill tool.",
-  "- Do not edit, write or delete any repo file, and do not run git commands.",
-  "- Read the repo with Read, Grep and Glob; change the board and the loop only with `harnessd ctl`.",
+  "You are the coordinator, running headless inside harnessd as a chat session in the owner's checkout of the repo.",
+  "- Reply to the owner in plain prose.",
+  "- Read and change the board and the loop with `harnessd ctl`.",
 ].join("\n");
 
 async function readIfPresent(path: string): Promise<string | undefined> {

@@ -1,5 +1,5 @@
 // The coordinator chat (MET-309, D-074): one long-lived harness session per repo, resumed
-// for each message, acting only through `harnessd ctl`. See docs/COORDINATOR.md "Chat".
+// for each message, with its harness's full toolset (D-076). See docs/COORDINATOR.md "Chat".
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
@@ -38,7 +38,7 @@ import {
 /** After a turn at or over this context size, the thread compacts (D-074). No config key. */
 export const CONTEXT_BUDGET = 150_000;
 
-/** The harnesses that can limit a shell to `harnessd ctl` today (D-074). */
+/** The harnesses the chat runs on today (D-074, D-076); Codex and OpenCode come with MET-335. */
 export const CHAT_HARNESSES: readonly HarnessId[] = ["claude-code"];
 
 /** One chat turn's wall-clock budget. A session stays open across turns. */
@@ -49,12 +49,12 @@ export const CHAT_SUMMARY_BUDGET_MS = 5 * 60_000;
 
 const MAX_MESSAGE_BYTES = 32 * 1024;
 
-/** True when the chat can run on this harness without giving it wider rights. */
+/** True when the chat can run on this harness. */
 export function isChatHarness(harness: HarnessId): boolean {
   return CHAT_HARNESSES.includes(harness);
 }
 
-/** Why a harness cannot run the chat. Never a reason to widen its rights (D-074). */
+/** Why a harness cannot run the chat yet. */
 export function chatHarnessRejection(harness: HarnessId): string {
   if (harness === "codex") {
     return "Codex's read-only sandbox blocks network, so it cannot reach harnessd ctl.";

@@ -189,12 +189,14 @@ question raised before this shipped is never backfilled; the Linear path still w
   teammate card. 'Waiting on you' is a link that opens the Coordinator chat, scrolls to
   the first open question card and focuses it.
 
-## Chat (MET-309, D-074)
+## Chat (MET-309, D-074, D-076)
 The owner chats with the coordinator through the local API. The chat is one long-lived
 harness session per repo, on the coordinator agent's harness and model, resumed for each
-message. It acts only through `harnessd ctl` (docs/CTL.md), so it can read the board and
-its issues, file, edit, move, reorder and comment on issues, and pause or resume the loop.
-It cannot edit repo files, write to git, or change the board or the loop any other way.
+message. It has its harness's full toolset, as if the owner used the harness directly
+(D-076): it reads and edits files, runs shell commands and git, searches the web and starts
+subagents. It changes the board and the loop through `harnessd ctl` (docs/CTL.md): it reads
+the board and its issues, files, edits, moves, reorders and comments on issues, and pauses
+or resumes the loop.
 The session env prepends a per-repo `harnessd` shim that runs the running daemon's own node
 and CLI `bin.js`, so `harnessd ctl` reaches this daemon even when the daemon was launched
 through an install wrapper. `HARNESSD_HOME` is passed through and no secret is added. If
@@ -209,11 +211,11 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts` and `chat-promp
   to-spec), the ctl usage and the owner permission rule. `fallback_harness` applies only
   while a hold is on the main harness (D-035) and only if it passes the permission rule. A
   harness switch starts a new session from a summary (D-046).
-- **Harness.** Claude Code is the only harness the chat runs on. Its task is read-only plus
-  `--allowedTools 'Bash(harnessd ctl:*)'`; the edit and vault-write tools stay disallowed,
-  and it gets no auto approval mode (D-074). Codex (its read-only sandbox blocks network)
-  and OpenCode (no proven Bash pattern allow) answer 409 `harness_unsupported`. No harness
-  is given wider rights. No usable harness is 409 `no_harness`, with the reasons.
+- **Harness.** Claude Code is the only harness the chat runs on. Its task has the full
+  Claude Code toolset (edits, any shell command and git, web, subagents, skills, MCP) and the
+  daemon's permission mode, like a builder run (D-076). The D-031 isolation flags stay.
+  Codex and OpenCode answer 409 `harness_unsupported` until their chat is built (MET-335).
+  No usable harness is 409 `no_harness`, with the reasons.
 - **One turn at a time.** A second message while a turn runs is 409 `busy`; the client
   resends when the turn ends. `POST /api/coordinator/stop` kills the turn's process tree
   (D-048) and keeps the session id. In setup the message route is 409 `setup_incomplete`.
