@@ -231,7 +231,7 @@ function RunDetail({
         <span className="shrink-0 font-mono text-muted-foreground text-xs">{run.issueKey}</span>
         <span className="min-w-0 break-words">{run.title}</span>
       </p>
-      <p className="flex min-w-0 items-center gap-1.5 font-mono text-muted-foreground text-xs">
+      <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-muted-foreground text-xs">
         <RunSetup agentHarness={agentHarness} run={run} />
         <span className="truncate tabular-nums">
           {recent ? "" : `${duration(now.getTime() - Date.parse(run.startedAt))} · `}
@@ -258,7 +258,7 @@ function RunLog({ agentName, lines, run }: { agentName: string; lines: LogLine[]
       {shown.map((line) => (
         <li className="flex gap-2 font-mono text-muted-foreground text-xs" key={line.seq}>
           <span className="shrink-0 tabular-nums">{clockTime(line.at)}</span>
-          <span className="min-w-0 break-words">{line.text}</span>
+          <span className="min-w-0 wrap-anywhere">{line.text}</span>
         </li>
       ))}
     </ol>

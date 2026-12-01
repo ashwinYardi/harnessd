@@ -104,6 +104,10 @@ export function DetailPane({
   // Below 1024 px the pane is a sheet (a modal dialog); at 1024 px and up, a panel.
   const isSheet = useMatches("(max-width: 1023.5px)");
   const panel = useRef<HTMLElement>(null);
+  const [entered, setEntered] = useState(false);
+  useEffect(() => {
+    if (!open) setEntered(false);
+  }, [open]);
   useEffect(() => {
     if (open && !isSheet && detail) panel.current?.focus({ preventScroll: true });
   }, [detail, isSheet, open]);
@@ -200,9 +204,15 @@ export function DetailPane({
     <aside
       aria-labelledby={titleId}
       className={cn(
-        "fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 animate-pane-in lg:top-18 lg:z-10 lg:shadow-lg/10",
+        "fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 lg:top-18 lg:z-10 lg:shadow-lg/10",
+        // The entrance plays once per open, not again when a breakpoint swap remounts the pane.
+        entered ? "" : "animate-pane-in",
         detail?.wide && "lg:w-[30rem]",
       )}
+      onAnimationEnd={(e) => {
+        // The slide ends last; a child's animation never ends the entrance.
+        if (e.target === e.currentTarget && e.animationName === "pane-slide") setEntered(true);
+      }}
       ref={panel}
       tabIndex={-1}
     >

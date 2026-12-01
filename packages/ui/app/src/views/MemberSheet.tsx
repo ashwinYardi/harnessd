@@ -31,6 +31,7 @@ import {
 import { ApiError } from "../api.ts";
 import { AgentAvatar, RoleChip } from "../components/agent-avatar.tsx";
 import { listsModels, type ModelList, modelListFrom } from "../components/model-menus.tsx";
+import { HarnessName } from "../components/service-logo.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Input } from "../components/ui/input.tsx";
 import { Kbd } from "../components/ui/kbd.tsx";
@@ -49,6 +50,10 @@ import {
   type TeamLayer,
 } from "../setupApi.ts";
 import { CardPicks, type Draft, modelsReasonId } from "./CardPicks.tsx";
+
+/** The modifier the platform shows for Cmd+S or Ctrl+S. */
+const MOD_KEY =
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -586,7 +591,15 @@ export function MemberSheet({
         />
       )}
       <div className="flex min-w-0 flex-col gap-1">
+        <span className="team-name block truncate" data-slot="sheet-name">
+          {agentName}
+        </span>
         {agentView && <RoleChip agentRole={agentView.role} />}
+        {agentView && (
+          <span className="flex items-center gap-1 text-muted-foreground text-xs">
+            <HarnessName harness={agentView.harness} />
+          </span>
+        )}
       </div>
     </div>
   );
@@ -725,7 +738,7 @@ export function MemberSheet({
       <Section
         hint={
           <span className="inline-flex items-center gap-1">
-            Save <Kbd className="pointer-coarse:hidden">⌘S</Kbd>
+            Save <Kbd className="pointer-coarse:hidden">{MOD_KEY}S</Kbd>
           </span>
         }
         title="Instructions"
@@ -852,10 +865,14 @@ export function MemberSheet({
                 const bad = budgetValue(text) === undefined;
                 return (
                   <div className="flex min-w-0 flex-col gap-1 text-xs" key={size}>
-                    <span className="text-muted-foreground">Size {size}, weighted tokens</span>
+                    <label className="text-muted-foreground" htmlFor={`${textId}-budget-${size}`}>
+                      Size {size}, weighted tokens
+                    </label>
                     <Input
+                      aria-describedby={`${textId}-budget-${size}-hint`}
                       aria-invalid={bad}
                       aria-label={`Token budget for size ${size}`}
+                      id={`${textId}-budget-${size}`}
                       disabled={busy}
                       font="mono"
                       inputMode="numeric"
@@ -867,6 +884,7 @@ export function MemberSheet({
                         "text-meta",
                         bad ? "text-destructive-foreground" : "text-muted-foreground",
                       )}
+                      id={`${textId}-budget-${size}-hint`}
                     >
                       {bad
                         ? "Use a whole number above 0"
