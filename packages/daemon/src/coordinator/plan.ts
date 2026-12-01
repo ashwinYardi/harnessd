@@ -2,6 +2,7 @@
 // See docs/LOOP.md.
 import {
   type Call,
+  ESCALATION_TRIGGERS,
   type HarnessAdapter,
   type Issue,
   isRecord,
@@ -12,6 +13,7 @@ import {
 } from "@harnessd/shared";
 import { COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { coordinatorTask, extractJson, type RunReply, runForReply } from "./grill.ts";
+import { type OwnerGate, parseOwnerGate } from "./owner-gate.ts";
 import type { GrillContext } from "./prompt.ts";
 import { loadRepoTools, type RepoTools, unknownRunners } from "./repo-tools.ts";
 
@@ -217,6 +219,7 @@ export interface PlanPart {
   verify: PlanVerify[];
   /** How QA judges the part; absent means agent QA (D-053). */
   qa?: PartQa;
+  ownerGate?: OwnerGate;
   /** What this part leaves to another part or to a later ticket. */
   outOfScope: string;
   /** The records this part reads; the builder reads only these and its brief (D-044). */
@@ -273,6 +276,7 @@ export const PLAN_REPLY_SHAPE = `{
     "steps": ["one action"],
     "verify": [{ "run": "command", "expect": "what its output must show" }],
     "qa": "tests" | "agent",
+    "ownerGate": { "question": "string", "trigger": "${ESCALATION_TRIGGERS.join(" | ")}", "options": ["string"], "recommendation": "string" },
     "outOfScope": "what this part leaves to another part",
     "decisions": [{ "id": "D-NNN", "line": "why it applies to this part" }],
     "calls": [1, "a grill question this part follows"]
@@ -303,6 +307,7 @@ const PART_KEYS = [
   "steps",
   "verify",
   "qa",
+  "ownerGate",
   "outOfScope",
   "decisions",
   "calls",
@@ -397,6 +402,14 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
     };
     if (decisions.value.length > 0) part.decisions = decisions.value;
     if (calls.value.length > 0) part.calls = calls.value;
+    if (raw.ownerGate !== undefined) {
+      const gate = parseOwnerGate(raw.ownerGate);
+      if (gate === undefined)
+        return shapeError(
+          `${path}.ownerGate: expected a question, valid trigger and non-empty optional options and recommendation`,
+        );
+      part.ownerGate = gate;
+    }
     parts.push(part);
   }
   return { ok: true, parts, reason };
@@ -728,6 +741,8 @@ export function buildPlanPrompt({
       '- Each part lists the decision records it depends on in "decisions": [{ "id": "D-NNN", "line": "why it applies" }]. The builder reads only its brief and these records (D-044).',
       '- Each part lists the grill calls that apply to it in "calls": the call numbers below, or their question texts.',
       '- Each part carries its brief: "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (the repo-relative paths it changes), "steps" (one action each), "verify" (each command and what its output must show) and "outOfScope".',
+      'Set the optional "ownerGate" only when the part brief depends on an owner choice the grill could not settle. The loop will ask its non-empty "question" after the part’s blockers merge. Use one listed "trigger". Omit "options" and "recommendation" when absent. If supplied, options must list at least one non-empty choice and recommendation must be non-empty.',
+      'Never write "if no pick, change nothing" or a similar instruction into a part brief.',
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
       '- Set "qa" to "tests" only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. In all other cases set "agent".',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',

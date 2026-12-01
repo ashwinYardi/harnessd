@@ -6780,6 +6780,7 @@ test("a run with no changes fails as no changes and does not go to In Review", a
   assert.ok(!t.linear.moves.some((m) => m.key === part.key && m.state === "In Review"));
   assert.equal(t.gh.createdPrs.length, 0);
   assert.match(t.linear.comments.at(-1)?.body ?? "", /no changes/);
+  assert.equal(t.memory.state.attempts[part.id], 1);
 });
 
 test("a rejected push fails as push failed and does not go to In Review", async () => {
@@ -7996,4 +7997,68 @@ test("limitMessageLine joins lines with spaces and keeps a short message whole",
     limitMessageLine("MET-1", "codex", "Rate limit\r\n  reached", {}),
     "MET-1: Codex limit message: Rate limit reached",
   );
+});
+
+test("a builder's no changes report parks the part without an attempt on each run", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  const t = setup({
+    linear,
+    extra: {
+      env: { TEST_TOKEN: "sample-secret-value" },
+      ship: async () => ({ ok: false, error: "no changes" }),
+    },
+  });
+  for (let run = 1; run <= 2; run++) {
+    part.state = "Ready";
+    await t.loop.tick();
+    (await nextRun(t.adapter, run)).finish(
+      "ok",
+      undefined,
+      `  NO CHANGES: Waiting for the pick. sample-secret-value ${"A".repeat(400)} end-marker`,
+    );
+    await t.loop.idle();
+    assert.equal(part.state, "Needs input");
+    assert.equal(t.memory.state.attempts[part.id], undefined);
+    assert.equal(t.pings.length, run);
+    assert.match(t.pings.at(-1) ?? "", /Waiting for the pick/);
+    assert.equal(linear.comments.length, run);
+    const comment = linear.comments.at(-1)?.body ?? "";
+    const notice = t.pings.at(-1) ?? "";
+    assert.match(comment, /Waiting for the pick\. \*\*\*/);
+    assert.match(notice, /Waiting for the pick\. \*\*\*/);
+    assert.doesNotMatch(comment + notice, /sample-secret-value|end-marker/);
+    const log = t.logs.findLast((line) => line.includes("builder reports no changes")) ?? "";
+    assert.equal(log.match(/no changes \((.*)\), Needs input/)?.[1]?.length, 300);
+  }
+  assert.equal(t.wt.removed.length, 2);
+});
+
+test("a no changes report cannot stop shipping work or excuse a blank reason", async () => {
+  const linear = new FakeLinear();
+  const part = onePart(linear);
+  let shipped = false;
+  const t = setup({
+    linear,
+    extra: {
+      ship: async () =>
+        shipped
+          ? { ok: true, committed: true, created: true, prUrl: "https://github.test/o/r/pull/1" }
+          : { ok: false, error: "no changes" },
+    },
+  });
+
+  await t.loop.tick();
+  (await nextRun(t.adapter)).finish("ok", undefined, "no changes: ");
+  await t.loop.idle();
+  assert.equal(part.state, "Ready");
+  assert.equal(t.memory.state.attempts[part.id], 1);
+
+  shipped = true;
+  await t.loop.tick();
+  (await nextRun(t.adapter, 2)).finish("ok", undefined, "no changes: A stale report.");
+  await t.loop.idle();
+  assert.equal(part.state, "In Review");
+  assert.equal(t.memory.state.attempts[part.id], undefined);
+  assert.deepEqual(t.pings, []);
 });

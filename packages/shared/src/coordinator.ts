@@ -115,7 +115,7 @@ export interface DecisionNote {
  * Where a question in the Coordinator chat came from (MET-315). A grill escalation, a
  * review-decision escalate (D-062) and a triage d011 (D-068) each ask the owner one.
  */
-export type QuestionSource = "grill" | "review" | "triage";
+export type QuestionSource = "grill" | "review" | "triage" | "plan";
 
 /**
  * A D-011 escalation as a thread item (MET-315, D-074). The loop appends it when the

@@ -8,6 +8,7 @@ import {
   type QaConfig,
 } from "@harnessd/shared";
 import type { LinearClient } from "../linear/client.ts";
+import { formatOwnerGate } from "./owner-gate.ts";
 import type { PartQa, PartRole, PlanPart } from "./plan.ts";
 
 /** Roles of a sub-issue: a planned part, or the QA part harnessd adds. */
@@ -177,6 +178,7 @@ export function formatPartDescription(
     "",
     `**QA**: ${qa}`,
     "",
+    ...(part.ownerGate === undefined ? [] : [formatOwnerGate(part.ownerGate), ""]),
     "**Out of scope**",
     part.outOfScope,
     "",

@@ -508,3 +508,9 @@ test("the cold part prompt and the resume prompt both carry the docs rule (MET-3
     assert.ok(resume.includes(rule), JSON.stringify(review.source ?? "qa"));
   }
 });
+
+test("the builder prompt reserves a no changes report for conditions stated in the brief", () => {
+  const prompt = buildPartPrompt({ agent, issue: briefIssue, branch: "met-41" });
+  assert.match(prompt, /no changes: <reason>.*only when the brief says to change nothing/);
+  assert.match(prompt, /For this outcome, give the reason and omit the Evidence section/);
+});

@@ -40,6 +40,7 @@ interface QuestionsHarness {
   feed: ReturnType<typeof createQuestionFeed>;
   store: ReturnType<typeof openThreadStore>;
   events: { type: string; data: unknown }[];
+  reload: () => QuestionsHarness["feed"];
   dispose: () => Promise<void>;
 }
 
@@ -59,6 +60,12 @@ async function questions(): Promise<QuestionsHarness> {
     feed,
     store,
     events,
+    reload: () =>
+      createQuestionFeed({
+        thread: openThreadStore({ home: dir, repoDir: "/repo", repoName: "harnessd" }),
+        bus,
+        log: () => {},
+      }),
     dispose: () => rm(dir, { recursive: true, force: true }),
   };
 }
@@ -408,4 +415,87 @@ test("each tick closes an open question whose issue left Needs input without a c
   assert.equal(answer.questionId, questionId);
   assert.ok(qs.events.some((event) => event.type === "coordinator.answer"));
   await qs.dispose();
+});
+
+test("a planned gate asks once after its blocker merges and a manual Ready move preserves the card", async (testContext) => {
+  const qs = await questions();
+  testContext.after(qs.dispose);
+  const t = setup({ extra: { questions: qs.feed } });
+  const parent = t.linear.add({ title: "Parent", state: "In Progress" });
+  const blocker = t.linear.add({ title: "Sheet", state: "In Progress", parentId: parent.id });
+  const part = t.linear.add({
+    title: "Ship the mark",
+    parentId: parent.id,
+    description:
+      partMarker("backend") +
+      '\n**Owner gate**\n\nQuestion: "Which mark?"\nTrigger: taste_no_precedent\nOptions: ["Round","Square"]\nRecommendation: "Round"\n\n**Out of scope**\nThe sheet.',
+  });
+  await t.linear.createBlocksRelation(blocker.id, part.id);
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(part.state, "Ready");
+  assert.equal(t.linear.comments.length, 0);
+  blocker.state = "Done";
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(part.state, "Needs input");
+  assert.equal(parent.state, "In Progress");
+  const [question] = questionItems(qs);
+  assert.equal(question?.source, "plan");
+  assert.deepEqual(question?.movedIssueIds, [part.id]);
+  assert.deepEqual(question?.options, ["Round", "Square"]);
+  assert.equal(t.linear.comments.length, 1);
+  assert.match(t.linear.comments[0]?.body ?? "", /Which mark\?/);
+  assert.equal(t.pings.length, 1);
+
+  part.state = "Ready";
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(part.state, "Ready");
+  assert.equal(questionItems(qs).length, 1);
+  assert.equal(t.logs.filter((line) => line === `${part.key} waits for an owner answer`).length, 1);
+
+  const restarted = setup({ linear: t.linear, extra: { questions: qs.reload() } });
+  assert.deepEqual((await restarted.loop.tick()).dispatched, []);
+  assert.equal(questionItems(qs).length, 1);
+  assert.equal(t.linear.comments.length, 1);
+  assert.equal(restarted.pings.length, 0);
+
+  parent.description += "\n\n### Owner answers\n\n- Which mark? → Round\n";
+  part.state = "Needs input";
+  const afterAnswer = setup({ linear: t.linear, extra: { questions: qs.reload() } });
+  assert.deepEqual((await afterAnswer.loop.tick()).dispatched, [part.key]);
+  assert.match(part.description, /### Owner answers\n\n- Which mark\? → Round/);
+  assert.match(afterAnswer.adapter.runs()[0]?.prompt ?? "", /Which mark\? → Round/);
+  (await nextRun(afterAnswer.adapter)).finish("ok");
+  await afterAnswer.loop.idle();
+
+  part.description = part.description.split("### Owner answers")[0] ?? "";
+  parent.description = "";
+  part.state = "Ready";
+  const afterClosed = setup({ linear: t.linear, extra: { questions: qs.reload() } });
+  assert.deepEqual((await afterClosed.loop.tick()).dispatched, []);
+  assert.equal(part.state, "Ready");
+  assert.equal(t.linear.comments.length, 2);
+  assert.equal(t.linear.comments[1]?.key, parent.key);
+  assert.match(t.linear.comments[1]?.body ?? "", /Owner answer to.*Which mark\?: Round/);
+  assert.equal(afterClosed.pings.length, 0);
+});
+
+test("a builder no-change stop sends no chat question", async (testContext) => {
+  const qs = await questions();
+  testContext.after(qs.dispose);
+  const t = setup({
+    extra: { questions: qs.feed, ship: async () => ({ ok: false, error: "no changes" }) },
+  });
+  const parent = t.linear.add({ title: "Parent", state: "In Progress" });
+  const part = t.linear.add({
+    title: "Part",
+    parentId: parent.id,
+    description: partMarker("backend"),
+  });
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("ok", undefined, "No changes: The brief condition holds.");
+  await t.loop.idle();
+  assert.equal(part.state, "Needs input");
+  assert.equal(t.pings.length, 1);
+  assert.deepEqual(qs.store.items, []);
 });

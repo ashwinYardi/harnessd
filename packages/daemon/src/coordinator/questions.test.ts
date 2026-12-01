@@ -715,3 +715,37 @@ test("the sweep leaves a card alone while its answer is in flight (review R1)", 
   const answer = h.feed.answerOf(open.id);
   assert.equal(answer?.resolvedOutside, true);
 });
+
+test("a plan answer writes the gated part before returning it to Ready", async () => {
+  const h = await harness({
+    "issue-12": { key: "MET-12", state: "In Progress" },
+    "part-13": { key: "MET-13", state: "Needs input" },
+  });
+  const question = await h.feed.record({
+    source: "plan",
+    trigger: "taste_no_precedent",
+    question: "Which mark?",
+    issueKey: "MET-12",
+    issueId: "issue-12",
+    movedIssueIds: ["part-13"],
+  });
+  const detail = h.fake.detail.bind(h.fake);
+  h.fake.detail = async (key) => {
+    const record = await detail(key);
+    if (key === "MET-13") return { ...record, description: "Part brief" };
+    return { ...record, issue: { ...record.issue, state: "In Progress" } };
+  };
+  const route = answerer(h);
+  const item = await route.answer(question.id, { answer: "Round", idempotencyKey: "pick" });
+  assert.equal(item.answer, "Round");
+  assert.deepEqual(
+    h.fake.writes.map(({ kind, key }) => [kind, key]),
+    [
+      ["comment", "MET-12"],
+      ["description", "MET-12"],
+      ["description", "MET-13"],
+      ["move", "MET-13"],
+    ],
+  );
+  assert.match(h.fake.writes[2]?.description ?? "", /### Owner answers\n\n- Which mark\? → Round/);
+});

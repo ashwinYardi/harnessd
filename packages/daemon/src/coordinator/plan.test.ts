@@ -1225,3 +1225,28 @@ test("checkPlan keeps a brief that names an issue, a decision or a code comment 
     if (parsed.ok) assert.deepEqual(checkPlan(parsed.parts, issue()), [], goal);
   }
 });
+
+test("a plan parses an owner gate and rejects malformed gates as shape errors", () => {
+  const ownerGate = {
+    question: "Which mark?",
+    trigger: "taste_no_precedent",
+    options: ["Round", "Square"],
+    recommendation: "Round",
+  };
+  const parsed = parsePlanReply(reply([brief({ ownerGate })]));
+  assert.ok(parsed.ok);
+  assert.deepEqual(parsed.parts[0]?.ownerGate, ownerGate);
+  for (const invalid of [
+    null,
+    { ...ownerGate, question: " " },
+    { ...ownerGate, trigger: "unknown" },
+    { ...ownerGate, options: [] },
+    { ...ownerGate, options: [" "] },
+    { ...ownerGate, recommendation: "" },
+  ]) {
+    const rejected = parsePlanReply(reply([brief({ ownerGate: invalid })]));
+    assert.ok(!rejected.ok);
+    assert.equal(rejected.rule, "shape");
+    assert.match(rejected.error, /ownerGate/);
+  }
+});
