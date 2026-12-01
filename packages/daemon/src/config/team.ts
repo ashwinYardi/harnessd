@@ -16,6 +16,15 @@ export interface TeamEntry {
   effort?: string;
   skills?: string[];
   instructions?: string;
+  /** The fallback list (D-085). Missing: kept. An array (empty too) is written and the
+   *  legacy keys are removed. `null` removes the list and the legacy keys. */
+  fallbacks?: readonly TeamFallback[] | null;
+}
+
+/** One step of a written fallback list. An empty or missing model is the harness default. */
+export interface TeamFallback {
+  harness: HarnessId;
+  model?: string;
 }
 
 export interface TeamChange {
@@ -70,16 +79,44 @@ function tomlMultiline(value: string): string {
   return `${TRIPLE_DOUBLE}\n${body}${TRIPLE_DOUBLE}`;
 }
 
-type KeyValue = string | readonly string[];
+type KeyValue = string | readonly string[] | readonly TeamFallback[];
+
+/** An inline-table array: `[{ harness = "codex", model = "gpt-5" }, { harness = "claude-code" }]`. */
+function fallbacksText(steps: readonly TeamFallback[]): string {
+  const item = (s: TeamFallback) =>
+    s.model === undefined || s.model === ""
+      ? `{ harness = ${tomlString(s.harness)} }`
+      : `{ harness = ${tomlString(s.harness)}, model = ${tomlString(s.model)} }`;
+  return `[${steps.map(item).join(", ")}]`;
+}
+
+/** Bracket depth change of one line, ignoring strings and a trailing comment. */
+function depthChange(line: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"') i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "#") break;
+    else if (ch === "[" || ch === "{") depth++;
+    else if (ch === "]" || ch === "}") depth--;
+  }
+  return depth;
+}
 
 /** The TOML text of one edited key's value, possibly several lines. */
 function valueText(key: string, value: KeyValue): string {
+  if (key === "fallbacks") return fallbacksText(value as readonly TeamFallback[]);
+  value = value as string | readonly string[];
   if (typeof value !== "string") return `[${value.map(tomlString).join(", ")}]`;
   return key === "instructions" ? tomlMultiline(value) : tomlString(value);
 }
 
 /** An empty kept key is removed, not written. */
-const isEmpty = (value: KeyValue) => value.length === 0;
+const isEmpty = (value: string | readonly string[]) => value.length === 0;
 
 function unquote(name: string): string {
   const m = /^"(.*)"$/.exec(name) ?? /^'(.*)'$/.exec(name);
@@ -92,6 +129,9 @@ function scan(lines: readonly string[]): { blocks: Block[] } {
   let open: typeof TRIPLE_DOUBLE | typeof TRIPLE_SINGLE | null = null;
   /** The key whose multi-line string is open, so its span ends where the string closes. */
   let openKey: { start: number; end: number } | undefined;
+  /** Open brackets of a multi-line array value, and the key that holds it. */
+  let arrayDepth = 0;
+  let arrayKey: { start: number; end: number } | undefined;
   let current: Block | undefined;
   let rootKeys = true;
   for (let i = 0; i < lines.length; i++) {
@@ -102,6 +142,11 @@ function scan(lines: readonly string[]): { blocks: Block[] } {
         open = null;
         openKey = undefined;
       }
+      continue;
+    }
+    if (arrayDepth > 0) {
+      if (arrayKey) arrayKey.end = i;
+      arrayDepth += depthChange(line);
       continue;
     }
     const header = HEADER.exec(line.trimEnd());
@@ -144,6 +189,11 @@ function scan(lines: readonly string[]): { blocks: Block[] } {
       const span = { start: i, end: i };
       if (current) current.keys.set(key[1] ?? "", span);
       const rest = line.slice(line.indexOf("=") + 1);
+      const depth = depthChange(rest);
+      if (depth > 0 && !rest.includes(TRIPLE_DOUBLE) && !rest.includes(TRIPLE_SINGLE)) {
+        arrayDepth = depth;
+        arrayKey = span;
+      }
       for (const q of [TRIPLE_DOUBLE, TRIPLE_SINGLE] as const) {
         const at = rest.indexOf(q);
         if (at !== -1 && rest.indexOf(q, at + 3) === -1) {
@@ -258,6 +308,7 @@ function tableText(name: string, entry: TeamEntry): string[] {
     const value = entry[key];
     if (value !== undefined && !isEmpty(value)) out.push(`${key} = ${valueText(key, value)}`);
   }
+  if (entry.fallbacks) out.push(`fallbacks = ${fallbacksText(entry.fallbacks)}`);
   return out;
 }
 
@@ -293,6 +344,12 @@ export function applyTeam(text: string, change: TeamChange): string {
       const value = entry[key];
       if (value === undefined || (key === "character" && block.keys.has(key))) continue;
       edit(key, isEmpty(value) ? undefined : value);
+    }
+    // D-085: a list leaves one form in the table; null returns the agent to the role order.
+    if (entry.fallbacks !== undefined) {
+      edit("fallbacks", entry.fallbacks === null ? undefined : entry.fallbacks);
+      edit("fallback_harness", undefined);
+      edit("fallback_model", undefined);
     }
     if (missing.length > 0) {
       // A new key goes right after the table's existing keys, past a multi-line value.

@@ -170,6 +170,16 @@ export function harnessAdapters(
 }
 
 /** The empty loop view a page reads in setup. */
+/** The harness cli and auth check states, as one string to compare two check sets. */
+function harnessCheckStates(checks: readonly Check[] | undefined): string {
+  return JSON.stringify(
+    (checks ?? [])
+      .filter((c) => /^harness\.[^.]+\.(cli|auth)$/.test(c.id))
+      .map((c) => [c.id, c.state])
+      .sort(),
+  );
+}
+
 const EMPTY_SNAPSHOT: LoopSnapshot = {
   lastPollAt: null,
   runs: [],
@@ -448,7 +458,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ?.replace(/\.git$/i, "") || basename(deps.repoDir);
 
   const agentsSnapshot = (): AgentsSnapshot =>
-    agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT);
+    agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT, {
+      checks: latestChecks,
+      adapters:
+        active === undefined ? undefined : new Set(Object.keys(active.adapters) as HarnessId[]),
+    });
 
   /** The loop state as GET /api/loop shows it, without running the checks again. */
   const currentLoopView = (): LoopView => {
@@ -673,7 +687,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     fresh = false,
   ): Promise<{ blocking: string[]; blocker?: LoopBlocker }> => {
     const now = await deps.checks({ ...options, servingPort: true, freshWorktreeWrite: fresh });
+    const before = harnessCheckStates(latestChecks);
     latestChecks = now;
+    // MET-384: a harness check that changed moves the chain, so the agents event is published.
+    if (before !== harnessCheckStates(now)) publishAgents();
     const ready = await findLoopBlocker({
       repoDir: deps.repoDir,
       globalDir: deps.globalDir,

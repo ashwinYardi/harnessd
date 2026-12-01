@@ -564,3 +564,61 @@ test("agentsView omits the run budget without a split record (MET-330)", () => {
   const run = view.agents.find((a) => a.name === "backend")?.runs[0];
   assert.equal(run !== undefined && "budget" in run, false);
 });
+
+test("agentsView gives the chain, the next step and skip reasons with until (D-085)", () => {
+  const config = mergeLayers([
+    {
+      scope: "workspace",
+      dir: "/w",
+      settings: {},
+      agents: {
+        backend: {
+          label: "x",
+          keyPrefix: "agents.backend",
+          fallbacks: [{ harness: "codex", model: "gpt-6.2-sol" }, { harness: "opencode" }],
+        },
+      },
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const limits = [
+    { harness: "claude-code" as const, until: "2026-11-20T12:00:00.000Z", backoff: false },
+  ];
+  const view = agentsView(
+    config,
+    { ...idle, limits },
+    {
+      checks: [{ id: "harness.codex.auth", state: "fail" }],
+      adapters: new Set(["claude-code", "codex"] as const),
+    },
+  );
+  const backend = view.agents.find((a) => a.name === "backend");
+  assert.deepEqual(backend?.chain, [
+    {
+      harness: "claude-code",
+      model: "",
+      source: "main",
+      skip: "limited",
+      until: "2026-11-20T12:00:00.000Z",
+    },
+    { harness: "codex", model: "gpt-6.2-sol", source: "fallback", skip: "not_signed_in" },
+    { harness: "opencode", model: "", source: "fallback", skip: "no_adapter" },
+  ]);
+  assert.equal(backend?.next, undefined, "no usable step: no next");
+
+  const open = agentsView(config, idle).agents.find((a) => a.name === "backend");
+  assert.equal(open?.next, 0);
+  assert.deepEqual(
+    open?.chain?.map((s) => s.skip),
+    [undefined, undefined, undefined],
+  );
+  // No fallbacks list: the role order follows, marked as such.
+  const qa = agentsView(config, idle).agents.find((a) => a.name === "qa");
+  assert.deepEqual(
+    qa?.chain?.map((s) => s.source),
+    ["main", "role"],
+  );
+});

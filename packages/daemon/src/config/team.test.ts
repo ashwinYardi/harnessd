@@ -278,3 +278,79 @@ for (const [form, declaration] of [
     assert.equal((await stat(path)).mtimeMs, before.mtimeMs);
   });
 }
+
+const ROW = { role: "backend" as const, harness: "codex" as const, model: "gpt-5" };
+
+test("applyTeam writes fallbacks as an array of inline tables and drops the legacy keys (D-085)", () => {
+  const text = `[agents.backend]
+role = "backend"
+harness = "codex"
+fallback_harness = "claude-code" # old
+fallback_model = "opus"
+character = "ada"
+
+[agents.docs]
+role = "frontend"
+harness = "claude-code"
+`;
+  const out = applyTeam(text, {
+    set: {
+      backend: {
+        ...ROW,
+        fallbacks: [
+          { harness: "claude-code", model: "opus" },
+          { harness: "opencode", model: "" },
+        ],
+      },
+    },
+    remove: [],
+  });
+  assert.equal(
+    out,
+    `[agents.backend]
+role = "backend"
+harness = "codex"
+character = "ada"
+model = "gpt-5"
+fallbacks = [{ harness = "claude-code", model = "opus" }, { harness = "opencode" }]
+
+[agents.docs]
+role = "frontend"
+harness = "claude-code"
+`,
+  );
+  const agent = parseConfigFile(parse(out), "x").agents?.backend;
+  assert.deepEqual(agent?.fallbacks, [
+    { harness: "claude-code", model: "opus" },
+    { harness: "opencode" },
+  ]);
+});
+
+test("applyTeam replaces a multi-line fallbacks value, writes [] and removes all three keys on null (D-085)", () => {
+  const text = `[agents.backend]
+role = "backend"
+harness = "codex"
+fallbacks = [
+  { harness = "claude-code" }, # first
+  { harness = "opencode" },
+]
+character = "ada"
+`;
+  const empty = applyTeam(text, { set: { backend: { ...ROW, fallbacks: [] } }, remove: [] });
+  assert.match(empty, /model = "gpt-5"\ncharacter = "ada"\nfallbacks = \[\]\n$|fallbacks = \[\]\n/);
+  assert.doesNotMatch(empty, /first|opencode/);
+  assert.equal(parseConfigFile(parse(empty), "x").agents?.backend?.fallbacks?.length, 0);
+
+  const kept = applyTeam(text, { set: { backend: ROW }, remove: [] });
+  assert.match(kept, /# first/, "a missing key keeps the list");
+
+  const legacy = `[agents.backend]
+role = "backend"
+harness = "codex"
+fallback_harness = "claude-code"
+fallback_model = "opus"
+`;
+  const gone = applyTeam(legacy, { set: { backend: { ...ROW, fallbacks: null } }, remove: [] });
+  assert.doesNotMatch(gone, /fallback/);
+  assert.equal(parseConfigFile(parse(gone), "x").agents?.backend?.fallback_harness, undefined);
+});

@@ -8,6 +8,7 @@ import type {
   RunResult,
 } from "@harnessd/shared";
 import type { LimitVerdict } from "../adapters/limit-read.ts";
+import { resolveFallbacks } from "../config/merge.ts";
 import type { HarnessHold } from "./state.ts";
 
 /** The wait after the first limited run that gave no reset time. */
@@ -110,8 +111,8 @@ export function releaseExpired(
 
 /**
  * The fixed harness order of each role (D-048). The agent's configured harness comes first,
- * then `fallback_harness`, then this order. It lives in code, not config: Settings → Team
- * is v0.2.
+ * then its fallbacks, then this order, unless the agent sets a `fallbacks` list (D-085), which
+ * replaces it.
  */
 export const HARNESS_ORDER: Record<AgentRole, readonly HarnessId[]> = {
   coordinator: ["claude-code", "codex"],
@@ -140,13 +141,43 @@ export interface HarnessAvailability {
   signedIn(harness: HarnessId): boolean;
 }
 
+/** One step of the order a run may use, and where it comes from (D-085). */
+export interface HarnessStep {
+  harness: HarnessId;
+  /** The step's own model; empty or missing: the harness default applies. */
+  model?: string;
+  source: "main" | "fallback" | "role";
+}
+
+/**
+ * The steps one run may use, in order, before any is dropped (D-048, D-085). The main
+ * harness comes first. An explicit `fallbacks` list follows, with no role order: `[]` is
+ * main only. The legacy pair and an agent with neither form get the role order after.
+ */
+export function harnessSteps(agent: ResolvedAgentConfig): HarnessStep[] {
+  const { steps, source } = resolveFallbacks(agent);
+  const out: HarnessStep[] = [{ harness: agent.harness, source: "main" }];
+  const seen = new Set<HarnessId>([agent.harness]);
+  for (const step of steps) {
+    if (seen.has(step.harness)) continue;
+    seen.add(step.harness);
+    const entry: HarnessStep = { harness: step.harness, source: "fallback" };
+    if (step.model !== undefined) entry.model = step.model;
+    out.push(entry);
+  }
+  if (source !== "list") {
+    for (const harness of HARNESS_ORDER[agent.role]) {
+      if (seen.has(harness)) continue;
+      seen.add(harness);
+      out.push({ harness, source: "role" });
+    }
+  }
+  return out;
+}
+
 /** The harness ids one run may use, in order, before any is dropped (D-048). */
 export function harnessCandidates(agent: ResolvedAgentConfig): HarnessId[] {
-  const ids = [agent.harness];
-  const fallback = agent.fallback_harness;
-  if (fallback !== undefined && fallback !== agent.harness) ids.push(fallback);
-  ids.push(...HARNESS_ORDER[agent.role]);
-  return [...new Set(ids)];
+  return harnessSteps(agent).map((step) => step.harness);
 }
 
 /** Why this harness cannot take the run now, or undefined when it can. */
@@ -166,7 +197,7 @@ export function configOnHarness(
   agent: ResolvedAgentConfig,
   harness: HarnessId,
 ): ResolvedAgentConfig {
-  const { model, effort, fallback_harness, fallback_model, ...rest } = agent;
+  const { model, effort, fallback_harness: _h, fallback_model: _m, fallbacks: _f, ...rest } = agent;
   const out: ResolvedAgentConfig = { ...rest, harness };
   if (harness === agent.harness) {
     if (model !== undefined) out.model = model;
@@ -175,8 +206,9 @@ export function configOnHarness(
   }
   // MET-343: another harness runs its own default model and effort, if the config sets one.
   const defaults = agent.harness_defaults?.[harness];
-  const other =
-    harness === fallback_harness && fallback_model !== undefined ? fallback_model : defaults?.model;
+  // D-085: the step's own model first, an empty one meaning the harness default.
+  const own = harnessSteps(agent).find((step) => step.harness === harness)?.model;
+  const other = own !== undefined && own !== "" ? own : defaults?.model;
   if (other !== undefined) out.model = other;
   if (defaults?.effort !== undefined) out.effort = defaults.effort;
   return out;
@@ -184,7 +216,7 @@ export function configOnHarness(
 
 /**
  * The agent configs a run may start on, in order (D-048). The configured harness comes
- * first, then `fallback_harness`, then the role order. A harness is dropped when it has no
+ * first, then its fallbacks and the role order (D-085). A harness is dropped when it has no
  * adapter, is not installed or signed in, or is held (D-034). The first item is the run's
  * first try. An empty list means no harness is left: the issue stays Ready.
  */

@@ -230,6 +230,19 @@ fallback_harness = "codex"   # while Claude Code is limited
 fallback_model = "gpt-5"
 ```
 
+**Fallback list (D-085).** `fallbacks` is an ordered array of inline tables on `[agents.<name>]`. Each step has a required `harness` (a harness id) and an optional `model` (a string). With no model, a step runs the harness default (`[harnesses.<id>] model`), then the CLI's own pick. A step takes the `[harnesses.<id>] effort` default; it has no `effort` key.
+- A set `fallbacks` replaces the fixed role order (D-048). A run uses the agent's own `harness` with its model and effort, then each step in order. The role order is not added.
+- `fallbacks = []` means the main harness only. An agent with no `fallbacks` and no legacy pair keeps the role order. The two are different.
+- `fallback_harness` and `fallback_model` still work. They are a one-item list that the role order follows, as before.
+- One `[agents.<name>]` table that sets `fallbacks` and `fallback_harness` or `fallback_model` is an error.
+- A harness twice in one list is an error. An unknown key in a step, a missing or unknown `harness`, and a `model` that is not a string are errors. A step equal to the agent's own `harness` (it can come from another layer) is dropped with no error.
+- Layers: the highest layer that sets either form wins as a whole. Lists are never joined. A workspace `fallbacks` overrides a global `fallback_harness`, and a workspace `fallback_harness` overrides a global `fallbacks`.
+```toml
+[agents.backend]
+harness = "claude-code"
+fallbacks = [{ harness = "codex", model = "gpt-6.2-sol" }, { harness = "opencode" }]
+```
+
 ### Effort, skills and harness defaults (MET-343)
 
 **Effort list.** Each harness has an effort list. A run passes the agent's `effort` to the
@@ -357,7 +370,7 @@ They are part of the skill folder, so the pin covers them. Sync merges the hooks
 ## Merge rules
 Order: defaults, then global, then workspace, then the agent.
 - Scalars override. Arrays (such as `protected_paths`) replace. Tables deep-merge.
-- Agent fields (`role`, `harness`, `model`, `effort`, `skills`, `fallback_harness`, `fallback_model`, `avatar`, `character`) override per layer. An empty `model` or `effort` clears a lower layer's value. A layer that changes `harness` without `effort` drops the inherited effort, as for `model`.
+- Agent fields (`role`, `harness`, `model`, `effort`, `skills`, `fallback_harness`, `fallback_model`, `fallbacks`, `avatar`, `character`) override per layer. An empty `model` or `effort` clears a lower layer's value. A layer that changes `harness` without `effort` drops the inherited effort, as for `model`.
 - Rules, skills and MCP servers merge by name; the workspace wins. A skill with `enabled = false` in the last layer that sets `enabled` is dropped. An `[mcp.<name>]` table is replaced whole, not deep-merged.
 - An agent's instruction text is global AGENTS.md, workspace AGENTS.md, then the agent's own instructions from global and then workspace, joined by blank lines.
 

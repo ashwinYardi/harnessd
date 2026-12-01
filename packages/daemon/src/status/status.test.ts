@@ -1298,3 +1298,36 @@ test("GET /api/status reuses a limit read up to 5 minutes old; doctor and Settin
   await runStatus({ ...w.options, limits });
   assert.equal(calls, 2);
 });
+
+test("requiredProviders reads the model of each opencode step of the fallback list (D-085, D-037)", async () => {
+  const { mergeLayers } = await import("../config/merge.ts");
+  const { requiredProviders } = await import("./opencode.ts");
+  const layer = (agents: Record<string, object>) =>
+    mergeLayers([
+      {
+        scope: "workspace",
+        dir: "/w",
+        settings: {},
+        agents: Object.fromEntries(
+          Object.entries(agents).map(([name, a]) => [
+            name,
+            { label: "x", keyPrefix: `agents.${name}`, ...a },
+          ]),
+        ),
+        rules: [],
+        skills: [],
+        mcp: {},
+        skillSettings: {},
+      },
+    ]);
+  const config = layer({
+    backend: {
+      fallbacks: [
+        { harness: "codex", model: "gpt-5" },
+        { harness: "opencode", model: "opencode-go/glm-5.3-flash" },
+      ],
+    },
+    frontend: { fallback_harness: "opencode", fallback_model: "zen/big" },
+  });
+  assert.deepEqual(requiredProviders(config), ["opencode-go", "zen"]);
+});

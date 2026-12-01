@@ -2,6 +2,7 @@
 // OpenCode 2.x reaches many model providers; each provider has its own sign-in. harnessd
 // reads only provider ids from `opencode auth list`, never a credential field.
 import { type MergedConfig, OPENCODE_PROVIDER, opencodeProvider } from "@harnessd/shared";
+import { resolveFallbacks } from "../config/merge.ts";
 
 /** The oldest OpenCode harnessd is tested with. Below it, harness.opencode.version warns. */
 export const OPENCODE_MIN_VERSION = "2.0.20";
@@ -52,14 +53,14 @@ export function parseAuthProviders(stdout: string): string[] | undefined {
 
 /**
  * The providers that opencode agents name: `model` when `harness = "opencode"`, and
- * `fallback_model` when `fallback_harness = "opencode"`. Sorted, without repeats.
+ * the model of each opencode step in the resolved fallback list (D-085). Sorted, without repeats.
  */
 export function requiredProviders(config: MergedConfig | undefined): string[] {
   const out = new Set<string>();
   for (const agent of Object.values(config?.agents ?? {})) {
     const models = [
       agent.harness === "opencode" ? agent.model : undefined,
-      agent.fallback_harness === "opencode" ? agent.fallback_model : undefined,
+      ...resolveFallbacks(agent).steps.map((s) => (s.harness === "opencode" ? s.model : undefined)),
     ];
     for (const model of models) {
       const provider = model === undefined ? undefined : opencodeProvider(model.trim());

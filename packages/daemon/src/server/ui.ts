@@ -5,6 +5,8 @@ import {
   type AgentView,
   type BoardIssue,
   type BoardSnapshot,
+  type ChainStep,
+  type HarnessId,
   type MergedConfig,
   type RunView,
   type ServerEvent,
@@ -12,6 +14,14 @@ import {
   type TokenSum,
   weightedTokens,
 } from "@harnessd/shared";
+import { resolveAgentConfig } from "../config/merge.ts";
+import {
+  configOnHarness,
+  type HarnessAvailability,
+  type HarnessSkipReason,
+  harnessSkip,
+  harnessSteps,
+} from "../coordinator/limits.ts";
 import { type LoopSnapshot, subtractSums, tokenBudgetFor } from "../coordinator/loop.ts";
 import type { EventBus, SendServerEvent } from "./events.ts";
 import type { LogBuffer } from "./logs.ts";
@@ -56,8 +66,68 @@ function runBudget(
   };
 }
 
+/** What the chain needs beyond the config: the latest harness checks and the loop's adapters. */
+export interface ChainContext {
+  /** The latest status checks. None: every harness counts as installed and signed in (D-048). */
+  checks?: readonly { id: string; state: string }[] | undefined;
+  /** The harnesses the running loop has an adapter for. Undefined (setup): all of them. */
+  adapters?: ReadonlySet<HarnessId> | undefined;
+}
+
+const SKIP: Record<HarnessSkipReason, NonNullable<ChainStep["skip"]>> = {
+  "has no adapter": "no_adapter",
+  "is not installed": "not_installed",
+  "is not signed in": "not_signed_in",
+  "is limited": "limited",
+};
+
+/**
+ * The harness order of one agent's next run, with each step's skip reason, and the index of
+ * the first usable step (D-085). It uses `harnessSteps` and `harnessSkip`, the code
+ * `harnessForRun` uses. A per-issue harness switch is not read.
+ */
+export function chainView(
+  config: MergedConfig,
+  name: string,
+  loop: LoopSnapshot,
+  context: ChainContext = {},
+): { chain: ChainStep[]; next?: number } {
+  const agent = resolveAgentConfig(config, name);
+  const checkOk = (harness: HarnessId, suffix: "cli" | "auth") => {
+    const check = context.checks?.find((c) => c.id === `harness.${harness}.${suffix}`);
+    return check === undefined || (check.state !== "fail" && check.state !== "missing");
+  };
+  const holds = new Map(loop.limits.map((limit) => [limit.harness, limit.until]));
+  const availability: HarnessAvailability = {
+    held: (h) => holds.has(h),
+    hasAdapter: (h) => context.adapters === undefined || context.adapters.has(h),
+    installed: (h) => checkOk(h, "cli"),
+    signedIn: (h) => checkOk(h, "auth"),
+  };
+  const chain = harnessSteps(agent).map((step): ChainStep => {
+    const out: ChainStep = {
+      harness: step.harness,
+      model: configOnHarness(agent, step.harness).model ?? "",
+      source: step.source,
+    };
+    const why = harnessSkip(step.harness, availability);
+    if (why !== undefined) {
+      out.skip = SKIP[why];
+      const until = holds.get(step.harness);
+      if (why === "is limited" && until !== undefined) out.until = until;
+    }
+    return out;
+  });
+  const next = chain.findIndex((step) => step.skip === undefined);
+  return next === -1 ? { chain } : { chain, next };
+}
+
 /** Every configured agent, in role order (coordinator, builders, QA, reviewer), with its runs. */
-export function agentsView(config: MergedConfig, loop: LoopSnapshot): AgentsSnapshot {
+export function agentsView(
+  config: MergedConfig,
+  loop: LoopSnapshot,
+  context: ChainContext = {},
+): AgentsSnapshot {
   const order = (role: string) => (AGENT_ROLES as readonly string[]).indexOf(role);
   const agents = Object.entries(config.agents)
     .map(
@@ -66,6 +136,7 @@ export function agentsView(config: MergedConfig, loop: LoopSnapshot): AgentsSnap
         role: agent.role,
         harness: agent.harness,
         ...(agent.character === undefined ? {} : { character: agent.character }),
+        ...chainView(config, name, loop, context),
         ...(loop.failed?.[name] === undefined ? {} : { failed: loop.failed[name] }),
         runs: loop.runs
           .filter((r) => r.agent === name)

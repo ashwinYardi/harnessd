@@ -24,7 +24,7 @@ import type {
 } from "@harnessd/shared";
 import { emptyTokenUsage } from "@harnessd/shared";
 import { killProcessTree } from "../adapters/process.ts";
-import { resolveAgentConfig } from "../config/merge.ts";
+import { resolveAgentConfig, resolveFallbacks } from "../config/merge.ts";
 import { type BodySpec, parseBody } from "../server/body.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, JsonResult, type Route } from "../server/router.ts";
@@ -412,11 +412,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     const candidates: HarnessId[] = [];
     // D-035: while a hold is on the configured harness, only the fallback applies.
     if (options.held?.(agent.harness) === true) {
-      if (agent.fallback_harness === undefined) {
-        reasons.push(`${agent.harness}: held`);
-      } else {
-        candidates.push(agent.fallback_harness);
-      }
+      // D-085: each step of the resolved list, in order. Never the role order (D-074).
+      const { steps } = resolveFallbacks(agent);
+      if (steps.length === 0) reasons.push(`${agent.harness}: held`);
+      for (const step of steps) candidates.push(step.harness);
     } else {
       candidates.push(agent.harness);
     }
