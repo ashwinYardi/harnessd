@@ -585,6 +585,7 @@ export function briefPart(role: string, size: string, title: string, doneWhen: n
     steps: [`Do ${title}.`],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The other parts.",
+    scopeReason: "Code with a review and repo QA.",
   };
 }
 

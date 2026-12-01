@@ -78,11 +78,12 @@ import {
   releaseExpired,
   switchWhy,
 } from "./limits.ts";
-import { advanceMerges, pendingMerge } from "./merge.ts";
+import { advanceMerges, pendingMerge, pendingMergeWithoutQa } from "./merge.ts";
 import { type MetricsRecorder, metricsRoleOf, withMetrics } from "./metrics.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
 import { OWNER_GATE_HEADING, type OwnerGate, readOwnerGate } from "./owner-gate.ts";
 import {
+  type PartQa,
   PLAN_RULE_DECISIONS,
   PLAN_RULE_FIXES,
   type PlanCheckError,
@@ -102,6 +103,7 @@ import {
 import { type QuestionFeed, sweepResolvedOutside } from "./questions.ts";
 import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
 import { briefFiles } from "./scope.ts";
+import { type EffectiveScope, effectiveScope, readScopeLabels } from "./scope-labels.ts";
 import { type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import {
   formatSplitComment,
@@ -291,6 +293,8 @@ interface QaContext {
   parent: Issue;
   parts: LinkedIssue[];
   approvedHeads: Record<string, string>;
+  /** The effective QA scope per part id (D-084). */
+  scopes: Record<string, PartQa>;
 }
 
 /** A sub-issue run as the UI shows it (MET-18). */
@@ -1222,6 +1226,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /** The loop-side review round, built once; `live` and `noHarness` are shared by reference. */
   const reviewRound = createReviewRound({
     config,
+    scopeOf,
     linear,
     github,
     worktrees,
@@ -1584,7 +1589,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // after the first tick is swept too.
     const candidates = new Set<string>();
     for (const record of Object.values(s.splits ?? {})) {
-      for (const id of [...record.parts, record.qa]) candidates.add(id);
+      for (const id of [...record.parts, ...(record.qa === undefined ? [] : [record.qa])]) {
+        candidates.add(id);
+      }
     }
     for (const id of candidates) {
       if (s.inFlight.some((entry) => entry.issueId === id)) continue;
@@ -2622,6 +2629,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             parent: qa.parent,
             parts: qa.parts,
             approvedHeads: qa.approvedHeads,
+            scopes: qa.scopes,
             budgetMs: budget,
             maxTurns: maxTurnsFor("qa", qa.parent.size, config.limits),
             round: (s.qaFailures[qa.parent.id] ?? 0) + 1,
@@ -2775,6 +2783,112 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     });
     // Paused while this round was starting: stop it like the others.
     if (pausedNow) void pauseRuns();
+  }
+
+  /** Scope notes already logged, so each line logs once (D-084). */
+  const scopeNotes = new Set<string>();
+
+  /**
+   * The effective review and QA scope of a part: the plan's choice in its body, the parent's
+   * labels as read now, and the protected-path floor (D-084).
+   */
+  function scopeOf(
+    part: { key: string; description: string; parentKey?: string | undefined },
+    labels: readonly string[],
+  ): EffectiveScope {
+    const scope = effectiveScope({
+      body: part.description,
+      labels,
+      protectedPaths: config.merge.protected_paths,
+    });
+    for (const note of scope.notes) {
+      const who = note.startsWith("conflicting") ? (part.parentKey ?? part.key) : part.key;
+      const line = `${who}: ${note}`;
+      if (scopeNotes.has(line)) continue;
+      scopeNotes.add(line);
+      log(line);
+    }
+    return scope;
+  }
+
+  /**
+   * A part with QA none gets no QA round. Once it is In Review at a head its reviewer approved
+   * (or with review no), it goes straight to the merge gate. Also cancels a QA sub-issue that
+   * covers no part that still needs QA, after a `qa:none` label (D-084).
+   */
+  async function advanceUnqaParts(s: LoopState): Promise<void> {
+    for (const [parentId, record] of Object.entries(s.splits ?? {})) {
+      const shipped = record.parts.filter((id) => s.shipped?.[id] !== undefined);
+      if (shipped.length === 0 && record.qa === undefined) continue;
+      let parent: Issue;
+      try {
+        parent = await linear.getIssue(parentId);
+      } catch (error) {
+        log(`${record.key}: could not read the parent for the QA scope: ${message(error)}`);
+        continue;
+      }
+      if (parent.state.toLowerCase() !== "in progress") continue;
+      if (shipped.length === 0 && readScopeLabels(parent.labels).qa !== "none") continue;
+      let children: LinkedIssue[];
+      try {
+        children = await linear.listChildren(parentId);
+      } catch (error) {
+        log(`${record.key}: could not read the children for the QA scope: ${message(error)}`);
+        continue;
+      }
+      const parts = children.filter((child) => record.parts.includes(child.id));
+      for (const part of parts) {
+        const info = s.shipped?.[part.id];
+        if (info === undefined || part.state.toLowerCase() !== "in review") continue;
+        const scope = scopeOf(part, parent.labels);
+        if (scope.qa !== "none") continue;
+        const existing = s.merges.find((m) => m.prs.some((p) => p.partId === part.id));
+        let pr: PullRequest | undefined;
+        try {
+          pr = await github.findPrByHead(info.branch);
+        } catch (error) {
+          log(`${part.key}: could not read its PR for the merge: ${message(error)}`);
+          continue;
+        }
+        if (pr === undefined) continue;
+        if (existing?.prs.some((p) => p.partId === part.id && p.sha === pr.headRefOid)) continue;
+        if (existing !== undefined && existing.qaId !== "") continue;
+        if (scope.review === "yes") {
+          const reviewer = s.reviewerHeads?.[part.id];
+          if (reviewer?.verdict !== "approved" || reviewer.sha !== pr.headRefOid) continue;
+        }
+        s.merges = s.merges.filter((m) => !m.prs.some((p) => p.partId === part.id));
+        s.merges.push(pendingMergeWithoutQa(part, parent, pr, clock.now()));
+        log(`${part.key}: QA none, queued for the merge gate`);
+        await save();
+      }
+      // A qa:none label added after the split: the QA sub-issue may cover nothing now.
+      const qaChild = children.find((child) => child.id === record.qa);
+      const live = parts.filter(
+        (part) => part.state.toLowerCase() !== "done" && !isCanceledState(part.state),
+      );
+      if (
+        qaChild !== undefined &&
+        live.length > 0 &&
+        ["ready", "backlog", "todo"].includes(qaChild.state.toLowerCase()) &&
+        !s.inFlight.some((entry) => entry.issueId === qaChild.id) &&
+        s.pendingQa?.[qaChild.id] === undefined &&
+        !s.merges.some((m) => m.qaId === qaChild.id) &&
+        live.every((part) => scopeOf(part, parent.labels).qa === "none")
+      ) {
+        try {
+          await linear.comment(
+            qaChild.id,
+            "**harnessd QA**: canceled. Every remaining part of this parent has QA none (D-084). Move it back to Ready to run QA again.\n",
+          );
+          // Canceled is no filing-rule state; the client matches the team's state by name.
+          await linear.moveTo(qaChild.id, "Canceled" as WorkflowStateName);
+          log(`${qaChild.key}: canceled, no part needs QA`);
+        } catch (error) {
+          log(`could not cancel ${qaChild.key}: ${message(error)}`);
+        }
+      }
+    }
   }
 
   /** Parents whose read failed and was logged, so a lasting error logs one line. */
@@ -2973,8 +3087,20 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         const pendingReview: LinkedIssue[] = [];
         const pendingPrs = new Map<string, PullRequest>();
         const approvedHeads: Record<string, string> = {};
+        const scopes: Record<string, PartQa> = {};
+        // The parent's labels are read again on every tick (D-084).
+        let labels: readonly string[] = [];
+        try {
+          labels = (await linear.getIssue(issue.parentId)).labels;
+        } catch (error) {
+          log(`${issue.key}: could not read the parent, retrying next tick: ${message(error)}`);
+          continue;
+        }
         for (const part of children) {
           if (part.state.toLowerCase() !== "in review") continue;
+          const scope = scopeOf(part, labels);
+          // A part with QA none gets no QA round; the merge path takes it (D-084).
+          if (scope.qa === "none") continue;
           let pr: PullRequest | undefined;
           try {
             pr = await github.findPrForIssue(part.key);
@@ -2986,10 +3112,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           // part whose head QA already approved, but which no reviewer has judged, must get
           // its review instead of being skipped (MET-233).
           const reviewer = s.reviewerHeads?.[part.id];
+          // A part with review no needs no reviewer approval at its head (D-084).
           if (
             pr === undefined ||
-            reviewer?.verdict !== "approved" ||
-            reviewer.sha !== pr.headRefOid
+            (scope.review === "yes" &&
+              (reviewer?.verdict !== "approved" || reviewer.sha !== pr.headRefOid))
           ) {
             pendingReview.push(part);
             if (pr !== undefined) pendingPrs.set(part.id, pr);
@@ -3002,6 +3129,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           if (reviewed?.verdict === "approved" && reviewed.sha === pr.headRefOid) continue;
           parts.push(part);
           approvedHeads[part.id] = pr.headRefOid;
+          scopes[part.id] = scope.qa;
         }
         if (pendingReview.length > 0) {
           // A part the normal review dispatch cannot see still gets its review (MET-226).
@@ -3017,7 +3145,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           log(`${issue.key}: could not read the parent, retrying next tick: ${message(error)}`);
           continue;
         }
-        qa = { parent, parts, approvedHeads };
+        qa = { parent, parts, approvedHeads, scopes };
       }
       await dispatch(s, issue, marker.role, qa, report);
     }
@@ -3236,6 +3364,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         calls: grill.calls,
         log,
         maxTurns: maxTurnsFor("coordinator", issue.size, config.limits),
+        protectedPaths: config.merge.protected_paths,
       });
       if (state !== undefined) {
         recordUsage(
@@ -3304,9 +3433,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (record !== undefined) {
       // The record's own order is the plan order the split was built with (D-049).
       const byId = new Map(fresh.map((child) => [child.id, child]));
-      reuse = [...record.parts.map((id) => byId.get(id)), byId.get(record.qa)].filter(
-        (child): child is LinkedIssue => child !== undefined,
-      );
+      reuse = [
+        ...record.parts.map((id) => byId.get(id)),
+        ...(record.qa === undefined ? [] : [byId.get(record.qa)]),
+      ].filter((child): child is LinkedIssue => child !== undefined);
     } else {
       const markers = new Set(partIds(plan.parts));
       reuse = fresh.filter((child) => {
@@ -3315,7 +3445,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         return marker !== undefined && marker.role !== "qa" && markers.has(marker.id);
       });
     }
-    const result = await splitIssue(issue, plan.parts, linear, reuse, grillCalls);
+    const result = await splitIssue(issue, plan.parts, linear, reuse, grillCalls, {
+      protectedPaths: config.merge.protected_paths,
+    });
     if (state !== undefined) {
       state.splits ??= {};
       // A re-split keeps the record's first time: admission is oldest first (D-050). Only a
@@ -3324,7 +3456,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       state.splits[issue.id] = {
         key: issue.key,
         parts: result.parts.map((part) => part.id),
-        qa: result.qa.id,
+        ...(result.qa === undefined ? {} : { qa: result.qa.id }),
         at,
       };
       if (result.parts.some((part) => part.state === "Ready" || part.state === "In Progress")) {
@@ -3337,8 +3469,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (result.created.length > 0) {
       // The first split note warns once per repo that QA runs no live app (MET-180). The key
       // is written only after the note is posted, so a failed comment can still warn later.
-      const warning = noLiveQaWarning(config.qa, state?.qaLiveWarned, clock.now().toISOString());
-      await linear.comment(issue.id, formatSplitComment(result, plan.reason, warning?.line));
+      // Only a part with repo QA runs the agent, so only it can run "not live" (D-084).
+      const warning = result.scopes.some((scope) => scope.qa === "repo")
+        ? noLiveQaWarning(config.qa, state?.qaLiveWarned, clock.now().toISOString())
+        : undefined;
+      await linear.comment(
+        issue.id,
+        formatSplitComment(result, plan.reason, warning?.line, { plan: plan.parts }),
+      );
       if (warning !== undefined && state !== undefined) {
         state.qaLiveWarned = warning.warnedAt;
         await save();
@@ -3349,7 +3487,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     clearSwitch(issue.id);
     report.split.push(issue.key);
     log(
-      `${issue.key}: split into ${result.parts.map((p) => p.key).join(", ")} and QA ${result.qa.key}`,
+      `${issue.key}: split into ${result.parts.map((p) => p.key).join(", ")}${
+        result.qa === undefined ? ", no QA sub-issue" : ` and QA ${result.qa.key}`
+      }`,
     );
   }
 
@@ -3523,7 +3663,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       }
       const ids = new Set(children.map((child) => child.id));
-      if (![...record.parts, record.qa].every((id) => ids.has(id))) {
+      if (
+        ![...record.parts, ...(record.qa === undefined ? [] : [record.qa])].every((id) =>
+          ids.has(id),
+        )
+      ) {
         // The read lags the split: grilling again would split the parent twice (MET-154).
         log(`${issue.key}: already split at ${record.at}, Linear read is stale; skipped`);
         continue;
@@ -3968,6 +4112,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       report.paused = pausedNow;
       return report;
     }
+    await advanceUnqaParts(s);
     if (s.merges.length > 0) {
       const studioMetrics = await metrics?.studio?.();
       const merges = await advanceMerges(s, {
@@ -3975,6 +4120,34 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         linear,
         notifier,
         config: config.merge,
+        async reviewRequired(pr, entry) {
+          // The labels are read at the gate, so one added after the split applies (D-084).
+          try {
+            const [part, parent] = await Promise.all([
+              linear.getIssue(pr.partId),
+              linear.getIssue(entry.parentId),
+            ]);
+            return scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels).review === "yes";
+          } catch (error) {
+            log(
+              `${pr.partKey}: could not read the review scope, requiring a review: ${message(error)}`,
+            );
+            return true;
+          }
+        },
+        async qaRequired(pr, entry) {
+          // A qa label added after the entry was queued applies at the gate (D-084).
+          try {
+            const [part, parent] = await Promise.all([
+              linear.getIssue(pr.partId),
+              linear.getIssue(entry.parentId),
+            ]);
+            return scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels).qa !== "none";
+          } catch (error) {
+            log(`${pr.partKey}: could not read the QA scope, keeping the entry: ${message(error)}`);
+            return false;
+          }
+        },
         maxFailures: config.limits.qa_max_failures,
         onMerged(entry, pr, at) {
           // Use the ship observation, which is persisted separately from the transient run.

@@ -126,8 +126,9 @@ export async function buildChatPrompt(options: ChatPromptOptions): Promise<strin
   sections.push(
     "## harnessd ctl",
     "`harnessd` on this session's PATH is the running daemon's own CLI shim, so every `harnessd ctl` command reaches this daemon.",
+    "When the owner overrides the review or QA scope of a ticket in chat, apply it as a label on the parent issue with `ctl edit <parent-key> --add-label <label>`: `review:yes` or `review:no`, and `qa:none`, `qa:verify` or `qa:repo`. Remove a label that disagrees with `--remove-label`. The label is the only record of the override; write it nowhere else (D-084).",
     ctl ??
-      "Run `harnessd ctl help`. Every command prints one JSON object; use `ctl show`, `ctl board` and `ctl team` to read, and `ctl create`, `ctl edit`, `ctl move`, `ctl cancel`, `ctl comment`, `ctl team set`, `ctl team remove`, `ctl pause` and `ctl resume` to act. Change the team only with `ctl team`, never by editing config.toml by hand.",
+      "Run `harnessd ctl help`. Every command prints one JSON object; use `ctl show`, `ctl board` and `ctl team` to read, and `ctl create`, `ctl edit`, `ctl move`, `ctl cancel`, `ctl comment`, `ctl team set`, `ctl team remove`, `ctl pause` and `ctl resume` to act. Change the team only with `ctl team`, never by editing config.toml by hand. `ctl edit <key> --add-label <name>` and `--remove-label <name>` add and remove a label; both are safe to repeat.",
   );
   return `${sections.join("\n\n")}\n`;
 }

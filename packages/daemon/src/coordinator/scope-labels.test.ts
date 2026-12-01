@@ -1,0 +1,153 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  effectiveScope,
+  isNoCodePart,
+  readPartFiles,
+  readPartQa,
+  readPartReview,
+  readScopeLabels,
+} from "./scope-labels.ts";
+
+const PROTECTED = ["docs/decisions/**", ".github/workflows/**"];
+
+function body(lines: { qa?: string; review?: string; files?: string[]; role?: string }): string {
+  return [
+    "harnessd part: backend",
+    `Part of [MET-1](https://x): T. Role: ${lines.role ?? "backend"}.`,
+    "",
+    "**Files**",
+    ...(lines.files ?? ["packages/daemon/src/a.ts"]).map((f) => `- ${f}`),
+    "",
+    "**Verify**",
+    "- `pnpm test` → passes",
+    "",
+    ...(lines.qa === undefined ? [] : [`**QA**: ${lines.qa}`]),
+    ...(lines.review === undefined ? [] : [`**Review**: ${lines.review}`]),
+    "",
+    "**Out of scope**",
+    "Nothing.",
+  ].join("\n");
+}
+
+test("each of the five labels is read, ignoring case and whitespace", () => {
+  assert.deepEqual(readScopeLabels(["review:yes"]), { review: "yes", conflicts: [] });
+  assert.deepEqual(readScopeLabels([" Review:No "]), { review: "no", conflicts: [] });
+  assert.deepEqual(readScopeLabels(["qa:none"]), { qa: "none", conflicts: [] });
+  assert.deepEqual(readScopeLabels(["QA:Verify"]), { qa: "verify", conflicts: [] });
+  assert.deepEqual(readScopeLabels(["  qa:repo\t"]), { qa: "repo", conflicts: [] });
+  assert.deepEqual(readScopeLabels(["ui", "p1", "qa: repo", "review"]), { conflicts: [] });
+});
+
+test("two labels of one group that disagree cancel; the same label twice does not", () => {
+  assert.deepEqual(readScopeLabels(["qa:none", "qa:repo"]), { conflicts: ["qa"] });
+  assert.deepEqual(readScopeLabels(["review:yes", "review:no"]), { conflicts: ["review"] });
+  assert.deepEqual(readScopeLabels(["qa:none", "QA:NONE"]), { qa: "none", conflicts: [] });
+  assert.deepEqual(readScopeLabels(["qa:none", "qa:repo", "review:no"]), {
+    review: "no",
+    conflicts: ["qa"],
+  });
+});
+
+test("the body readers map tests and agent, and default a missing line", () => {
+  assert.equal(readPartQa("**QA**: none"), "none");
+  assert.equal(readPartQa("**QA**: verify"), "verify");
+  assert.equal(readPartQa("**QA**: repo"), "repo");
+  assert.equal(readPartQa("**QA**: tests"), "verify");
+  assert.equal(readPartQa("**QA**: agent"), "repo");
+  assert.equal(readPartQa("no line"), "repo");
+  assert.equal(readPartReview("**Review**: no"), "no");
+  assert.equal(readPartReview("**Review**: yes"), "yes");
+  assert.equal(readPartReview("no line"), "yes");
+  assert.deepEqual(readPartFiles(body({ files: ["a.md", "`b.ts`"] })), ["a.md", "b.ts"]);
+});
+
+test("isNoCodePart: only .md and .mdx files that match no protected path", () => {
+  assert.equal(isNoCodePart(["docs/a.md", "docs/b.mdx"], PROTECTED), true);
+  assert.equal(isNoCodePart(["docs/a.md", "src/a.ts"], PROTECTED), false);
+  assert.equal(isNoCodePart(["docs/decisions/D-1.md"], PROTECTED), false);
+  assert.equal(isNoCodePart([], PROTECTED), false);
+});
+
+test("with no label the plan's choice stands", () => {
+  const scope = effectiveScope({
+    body: body({ qa: "verify", review: "no", files: ["docs/a.md"] }),
+    labels: [],
+    protectedPaths: PROTECTED,
+  });
+  assert.equal(scope.qa, "verify");
+  assert.equal(scope.review, "no");
+  assert.deepEqual(scope.notes, []);
+});
+
+test("each label wins over the plan", () => {
+  const input = (labels: string[]) =>
+    effectiveScope({
+      body: body({ qa: "repo", review: "yes" }),
+      labels,
+      protectedPaths: PROTECTED,
+    });
+  assert.equal(input(["qa:none"]).qa, "none");
+  assert.equal(input(["qa:verify"]).qa, "verify");
+  assert.equal(input(["qa:verify"]).qaLabel, "qa:verify");
+  assert.equal(input(["qa:verify"]).planQa, "repo");
+  assert.equal(input(["review:no"]).review, "no");
+  assert.equal(input(["review:no"]).planReview, "yes");
+  assert.equal(
+    effectiveScope({
+      body: body({ qa: "none", review: "no" }),
+      labels: ["review:yes", "qa:repo"],
+      protectedPaths: PROTECTED,
+    }).review,
+    "yes",
+  );
+});
+
+test("a conflicting pair keeps the plan choice and notes it", () => {
+  const scope = effectiveScope({
+    body: body({ qa: "repo" }),
+    labels: ["qa:none", "qa:verify", "review:yes", "review:no"],
+    protectedPaths: PROTECTED,
+  });
+  assert.equal(scope.qa, "repo");
+  assert.equal(scope.review, "yes");
+  assert.deepEqual(scope.notes, [
+    "conflicting review labels, plan choice kept",
+    "conflicting qa labels, plan choice kept",
+  ]);
+});
+
+test("a label beats the qa_mode rule for a frontend part, with one note", () => {
+  const scope = effectiveScope({
+    body: body({ qa: "repo", role: "frontend", files: ["packages/ui/app/src/x.tsx"] }),
+    labels: ["qa:verify"],
+    protectedPaths: PROTECTED,
+  });
+  assert.equal(scope.qa, "verify");
+  assert.deepEqual(scope.notes, ["label qa:verify overrides the frontend QA rule"]);
+});
+
+test("review:no beats the code floor but never the protected-path floor", () => {
+  const code = effectiveScope({
+    body: body({ review: "yes", files: ["packages/daemon/src/a.ts"] }),
+    labels: ["review:no"],
+    protectedPaths: PROTECTED,
+  });
+  assert.equal(code.review, "no");
+  const guarded = effectiveScope({
+    body: body({ review: "yes", files: ["docs/decisions/D-084-x.md"] }),
+    labels: ["review:no"],
+    protectedPaths: PROTECTED,
+  });
+  assert.equal(guarded.review, "yes");
+  assert.deepEqual(guarded.notes, [
+    "label review:no ignored: touches a protected path, review kept",
+  ]);
+  // A body that says review no on a protected path is held to the floor too.
+  const body2 = effectiveScope({
+    body: body({ review: "no", files: [".github/workflows/ci.yml"] }),
+    labels: [],
+    protectedPaths: PROTECTED,
+  });
+  assert.equal(body2.review, "yes");
+});

@@ -916,3 +916,64 @@ test("viewer reads the signed-in user's id with one cheap query (D-068 probe)", 
   assert.equal(await linear.viewer(), "user-1");
   assert.match(sent[0]?.query ?? "", /query Viewer \{ viewer \{ id \} \}/);
 });
+
+test("labelIdsAfter adds a team label by name and is a no-op when the issue has it (D-084)", async () => {
+  const issueLabels = (names: Array<[string, string]>) => ({
+    body: {
+      data: {
+        issue: {
+          id: MET12_ID,
+          team: { id: TEAM_ID },
+          labels: { nodes: names.map(([id, name]) => ({ id, name })) },
+        },
+      },
+    },
+  });
+  const teamLabels = {
+    body: {
+      data: {
+        team: {
+          id: TEAM_ID,
+          labels: {
+            nodes: [
+              { id: "l-none", name: "qa:none" },
+              { id: "l-repo", name: "qa:repo" },
+            ],
+          },
+        },
+      },
+    },
+  };
+  const add = client([issueLabels([["l-ui", "ui"]]), teamLabels]);
+  assert.deepEqual(await add.linear.labelIdsAfter(MET12_ID, { add: "QA:None" }), [
+    "l-ui",
+    "l-none",
+  ]);
+
+  const again = client([issueLabels([["l-none", "qa:none"]])]);
+  assert.deepEqual(await again.linear.labelIdsAfter(MET12_ID, { add: "qa:none" }), ["l-none"]);
+  assert.equal(again.sent.length, 1, "a label already present needs no team lookup");
+
+  const remove = client([
+    issueLabels([
+      ["l-none", "qa:none"],
+      ["l-ui", "ui"],
+    ]),
+  ]);
+  assert.deepEqual(await remove.linear.labelIdsAfter(MET12_ID, { remove: "QA:none" }), ["l-ui"]);
+
+  const absent = client([issueLabels([["l-ui", "ui"]])]);
+  assert.deepEqual(await absent.linear.labelIdsAfter(MET12_ID, { remove: "qa:repo" }), ["l-ui"]);
+
+  const unknown = client([issueLabels([]), teamLabels]);
+  await assert.rejects(unknown.linear.labelIdsAfter(MET12_ID, { add: "nope" }), /no label "nope"/);
+});
+
+test("updateIssue sends the full label list (D-084)", async () => {
+  const raw = rawChild(12, { updatedAt: "2026-11-30T10:00:00.000Z" });
+  const { linear, sent } = client([
+    { body: { data: { issueUpdate: { success: true, issue: raw } } } },
+  ]);
+  await linear.updateIssue(MET12_ID, { labelIds: ["l-1", "l-2"] });
+  assert.deepEqual(sent[0]?.variables, { id: MET12_ID, input: { labelIds: ["l-1", "l-2"] } });
+});

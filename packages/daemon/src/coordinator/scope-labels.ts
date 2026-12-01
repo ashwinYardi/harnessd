@@ -1,0 +1,150 @@
+// The review and QA scope of a part: the plan's choice, the parent's override labels and the
+// protected-path floor (D-084). See docs/LOOP.md "Split".
+import { protectedFiles } from "./merge.ts";
+import type { PartQa, PartReview } from "./plan.ts";
+
+const REVIEW_LABELS: Record<string, PartReview> = { "review:yes": "yes", "review:no": "no" };
+const QA_LABELS: Record<string, PartQa> = {
+  "qa:none": "none",
+  "qa:verify": "verify",
+  "qa:repo": "repo",
+};
+
+/** The override labels of a parent. A group whose labels disagree is listed in `conflicts`. */
+export interface ScopeLabels {
+  review?: PartReview;
+  qa?: PartQa;
+  conflicts: Array<"review" | "qa">;
+}
+
+/**
+ * Reads the five override labels, ignoring case and surrounding whitespace. Two labels of one
+ * group that disagree cancel each other: the group is unset and named in `conflicts`.
+ */
+export function readScopeLabels(labels: readonly string[]): ScopeLabels {
+  const review = new Set<PartReview>();
+  const qa = new Set<PartQa>();
+  for (const label of labels) {
+    const name = label.trim().toLowerCase();
+    const r = REVIEW_LABELS[name];
+    if (r !== undefined) review.add(r);
+    const q = QA_LABELS[name];
+    if (q !== undefined) qa.add(q);
+  }
+  const out: ScopeLabels = { conflicts: [] };
+  const [onlyReview] = [...review];
+  const [onlyQa] = [...qa];
+  if (review.size === 1 && onlyReview !== undefined) out.review = onlyReview;
+  else if (review.size > 1) out.conflicts.push("review");
+  if (qa.size === 1 && onlyQa !== undefined) out.qa = onlyQa;
+  else if (qa.size > 1) out.conflicts.push("qa");
+  return out;
+}
+
+const QA_LINE = /^\s*\*\*QA\*\*\s*:\s*(none|verify|repo|tests|agent)\s*$/im;
+const REVIEW_LINE = /^\s*\*\*Review\*\*\s*:\s*(yes|no)\s*$/im;
+
+/** The QA scope a part body names. `tests` reads as verify, `agent` and a missing line as repo. */
+export function readPartQa(body: string): PartQa {
+  const word = QA_LINE.exec(body)?.[1]?.toLowerCase();
+  if (word === "none" || word === "verify") return word;
+  if (word === "tests") return "verify";
+  return "repo";
+}
+
+/** The review a part body names. A missing line reads as yes. */
+export function readPartReview(body: string): PartReview {
+  return REVIEW_LINE.exec(body)?.[1]?.toLowerCase() === "no" ? "no" : "yes";
+}
+
+/** The repo paths under a part body's `**Files**` header. */
+export function readPartFiles(body: string): string[] {
+  const out: string[] = [];
+  let inFiles = false;
+  for (const line of body.split(/\r?\n/)) {
+    if (/^\s*\*\*Files\*\*\s*:?\s*$/i.test(line)) {
+      inFiles = true;
+      continue;
+    }
+    if (inFiles && /^\s*(?:#{1,6}\s|\*\*[^*]+\*\*)/.test(line)) break;
+    if (!inFiles) continue;
+    const match = /^\s*[-*]\s+(.+?)\s*$/.exec(line);
+    if (match?.[1]) out.push(match[1].replace(/^`|`$/g, ""));
+  }
+  return out;
+}
+
+/** True when the part lists a Frontend role in its first lines. */
+function isFrontendBody(body: string): boolean {
+  return /\bRole:\s*frontend\b/i.test(body.split(/\r?\n/).slice(0, 3).join("\n"));
+}
+
+/** A part has no code when every file it lists is .md or .mdx and none is a protected path. */
+export function isNoCodePart(files: readonly string[], protectedPaths: readonly string[]): boolean {
+  if (files.length === 0) return false;
+  if (!files.every((file) => /\.mdx?$/i.test(file.trim()))) return false;
+  return protectedFiles([...files], [...protectedPaths]).length === 0;
+}
+
+/** The scope the loop runs for one part, and where each choice came from. */
+export interface EffectiveScope {
+  review: PartReview;
+  qa: PartQa;
+  /** The plan's choice, read from the body. */
+  planReview: PartReview;
+  planQa: PartQa;
+  /** The label that set the review or QA scope, when one did. */
+  reviewLabel?: string;
+  qaLabel?: string;
+  /** Log lines (without the issue key) for the caller to log once. */
+  notes: string[];
+}
+
+export interface ScopeInput {
+  /** The part's body. */
+  body: string;
+  /** The parent issue's labels. */
+  labels: readonly string[];
+  /** `merge.protected_paths`. */
+  protectedPaths: readonly string[];
+}
+
+/**
+ * The effective review and QA scope of a part: the body's choice, then the parent's labels,
+ * then the protected-path floor. A label wins over the plan and over the qa_mode rules.
+ * `review:no` beats the code floor but never the protected-path floor (D-011, D-084).
+ */
+export function effectiveScope({ body, labels, protectedPaths }: ScopeInput): EffectiveScope {
+  const planReview = readPartReview(body);
+  const planQa = readPartQa(body);
+  const found = readScopeLabels(labels);
+  const notes: string[] = [];
+  for (const group of found.conflicts) {
+    notes.push(`conflicting ${group} labels, plan choice kept`);
+  }
+  let review = planReview;
+  let qa = planQa;
+  const out: EffectiveScope = { review, qa, planReview, planQa, notes };
+  if (found.qa !== undefined) {
+    qa = found.qa;
+    out.qaLabel = `qa:${found.qa}`;
+    if (isFrontendBody(body) && (qa === "none" || qa === "verify")) {
+      notes.push(`label qa:${qa} overrides the frontend QA rule`);
+    }
+  }
+  if (found.review !== undefined) {
+    review = found.review;
+    out.reviewLabel = `review:${found.review}`;
+  }
+  if (review === "no" && protectedFiles(readPartFiles(body), [...protectedPaths]).length > 0) {
+    review = "yes";
+    notes.push(
+      out.reviewLabel === undefined
+        ? "touches a protected path, review kept"
+        : `label ${out.reviewLabel} ignored: touches a protected path, review kept`,
+    );
+  }
+  out.review = review;
+  out.qa = qa;
+  return out;
+}

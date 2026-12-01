@@ -90,10 +90,14 @@ harnessd ctl create --title "Record the pick" --description-file brief.md --stat
 Exit 0 on the new issue; exit 1 on a Linear failure, an unknown state or milestone, or no
 daemon. Exit 2 on a missing title, both description forms, or a priority outside 0 to 4.
 
-## `edit <key> [--title <text>] [--description <text> | --description-file <path>] [--priority 0-4] [--idempotency-key <key>]`
+## `edit <key> [--title <text>] [--description <text> | --description-file <path>] [--priority 0-4] [--add-label <name>] [--remove-label <name>] [--idempotency-key <key>]`
 
-Arguments: an issue key and at least one of `--title`, `--description`, `--description-file`
-or `--priority`. Give the body as text or as a file, not both. Calls
+Arguments: an issue key and at least one of `--title`, `--description`, `--description-file`,
+`--priority`, `--add-label` or `--remove-label`. Give the body as text or as a file, not
+both. Both label flags take one label name of the issue's team. They are additive and
+idempotent: adding a label the issue has, or removing one it lacks, succeeds and changes
+nothing. An unknown label to add is an error. To override a ticket's review or QA scope, add
+`review:yes`, `review:no`, `qa:none`, `qa:verify` or `qa:repo` to the parent (D-084). Calls
 `POST /api/issues/<key>/edit`.
 
 ```sh

@@ -180,6 +180,14 @@ export interface ReviewRoundDeps {
   pauseRuns(): Promise<string[]>;
   /** Per-ticket metrics (MET-288): one review event per judged head. */
   metrics?: MetricsRecorder;
+  /**
+   * The effective review scope of a part, with the parent's labels read now (D-084). Absent
+   * means every part gets a review.
+   */
+  scopeOf?: (
+    part: { key: string; description: string; parentKey?: string | undefined },
+    labels: readonly string[],
+  ) => { review: "yes" | "no" };
 }
 
 /** The loop-side review round. */
@@ -781,6 +789,8 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     pr: PullRequest,
     main: ResolvedAgentConfig,
   ): Promise<boolean> {
+    // A part with review no starts no review run, posts no comment and records no head (D-084).
+    if (deps.scopeOf?.(part, parent.labels).review === "no") return false;
     const budget = budgetMs(part.size, config.limits);
     if (budget === undefined) return false;
     if (await overTokenBudget(s, parent)) return false;

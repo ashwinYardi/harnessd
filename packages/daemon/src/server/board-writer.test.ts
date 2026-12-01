@@ -103,6 +103,10 @@ function fakeLinear(
         updatedAt: stamp(),
       });
     },
+    labelIdsAfter: async (_id: string, change: { add?: string; remove?: string }) => {
+      sent.push({ key: "labels", input: change });
+      return [`label-${change.add ?? "none"}`];
+    },
     updateIssue: async (id: string, input: unknown) => {
       sent.push({ key: id, input });
       if (overrides.updateIssue) return overrides.updateIssue(id, input);
@@ -380,6 +384,34 @@ test("POST /api/issues/:key/edit changes title, description and priority once", 
   assert.equal(events.filter((event) => event.type === "board").length, 1);
 });
 
+test("POST /api/issues/:key/edit adds and removes a label through the Linear client (D-084)", async () => {
+  const { client, sent } = fakeLinear();
+  const { writer } = makeWriter({ linear: client, team: scope });
+  const daemon = await serve(writer);
+  const added = await post(daemon.url, "/api/issues/MET-12/edit", {
+    addLabel: "qa:none",
+    idempotencyKey: "label-add-key1",
+  });
+  assert.equal(added.status, 200);
+  assert.deepEqual(sent[0]?.input, { add: "qa:none" });
+  assert.deepEqual(sent[1]?.input, { labelIds: ["label-qa:none"] });
+
+  const removed = await post(daemon.url, "/api/issues/MET-12/edit", {
+    removeLabel: "qa:repo",
+    idempotencyKey: "label-remove-key1",
+  });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(sent[2]?.input, { remove: "qa:repo" });
+
+  // The same key answers from the saved result: no second Linear write.
+  const before = sent.length;
+  await post(daemon.url, "/api/issues/MET-12/edit", {
+    addLabel: "qa:none",
+    idempotencyKey: "label-add-key1",
+  });
+  assert.equal(sent.length, before);
+});
+
 test("an edit with no field is 400 invalid_body", async () => {
   const { client } = fakeLinear();
   const { writer } = makeWriter({ linear: client, team: scope });
@@ -389,7 +421,7 @@ test("an edit with no field is 400 invalid_body", async () => {
   });
   assert.equal(res.status, 400);
   assert.deepEqual(((await res.json()) as { fields: unknown }).fields, {
-    edit: "Give a title, a description or a priority.",
+    edit: "Give a title, a description, a priority, addLabel or removeLabel.",
   });
 });
 

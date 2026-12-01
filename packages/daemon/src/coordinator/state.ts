@@ -290,8 +290,8 @@ export interface SplitRecord {
   key: string;
   /** The work-part ids this split created or reused. */
   parts: string[];
-  /** The QA sub-issue id. */
-  qa: string;
+  /** The QA sub-issue id. Absent when every part has QA none (D-084). */
+  qa?: string;
   at: string;
 }
 
@@ -1030,9 +1030,14 @@ function splitRecords(value: unknown): Record<string, SplitRecord> {
     if (typeof s.key !== "string" || s.key === "") continue;
     if (!Array.isArray(s.parts) || s.parts.length === 0) continue;
     if (!s.parts.every((p) => typeof p === "string" && p !== "")) continue;
-    if (typeof s.qa !== "string" || s.qa === "") continue;
+    if (s.qa !== undefined && (typeof s.qa !== "string" || s.qa === "")) continue;
     if (typeof s.at !== "string" || s.at === "") continue;
-    out[id] = { key: s.key, parts: s.parts, qa: s.qa, at: s.at };
+    out[id] = {
+      key: s.key,
+      parts: s.parts,
+      ...(s.qa === undefined ? {} : { qa: s.qa }),
+      at: s.at,
+    };
   }
   return out;
 }
