@@ -17,6 +17,38 @@ export function isHarnessId(value: string): value is HarnessId {
   return (HARNESSES as readonly string[]).includes(value);
 }
 
+/** The levels `claude --effort <level>` takes, from the CLI help of Claude Code 2.1.329 (MET-343). */
+export const CLAUDE_CODE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+
+/**
+ * The levels `codex -c model_reasoning_effort=<level>` takes on Codex 0.171.0 (MET-343). A
+ * model's own list from `model/list` wins over this one in a menu.
+ */
+export const CODEX_EFFORTS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+] as const;
+
+/**
+ * Each harness's effort list (glossary "Effort list"). A harness that is not here has no
+ * separate effort; OpenCode picks it with the model's `#variant` suffix (D-036).
+ */
+export const HARNESS_EFFORTS: Readonly<Partial<Record<HarnessId, readonly string[]>>> = {
+  "claude-code": CLAUDE_CODE_EFFORTS,
+  codex: CODEX_EFFORTS,
+};
+
+/** The effort levels a harness takes; empty when it has no separate effort. */
+export function effortsOf(harness: HarnessId): readonly string[] {
+  return HARNESS_EFFORTS[harness] ?? [];
+}
+
 export * from "./adapter.ts";
 export * from "./api.ts";
 export * from "./config.ts";

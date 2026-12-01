@@ -12,7 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import type { AdapterEvent, AdapterRun, Task } from "@harnessd/shared";
+import {
+  type AdapterEvent,
+  type AdapterRun,
+  CLAUDE_CODE_EFFORTS,
+  type Task,
+} from "@harnessd/shared";
 import {
   CLAUDE_CODE_CAPABILITIES,
   type ClaudeCodeOptions,
@@ -20,6 +25,7 @@ import {
   claudeArgs,
   createClaudeCodeAdapter,
   NO_MCP_SERVERS,
+  parseClaudeHelp,
   parseResetAt,
   summarizeInput,
 } from "./claude-code.ts";
@@ -501,7 +507,8 @@ test("Claude Code declares its capabilities and resume matches canResume (MET-27
     interrupt: false,
     readOnly: true,
     streamingDeltas: true,
-    models: { kind: "none" },
+    models: { kind: "claude-help", argv: ["--help"] },
+    effort: CLAUDE_CODE_EFFORTS,
   });
   assert.deepEqual(adapter.capabilities, CLAUDE_CODE_CAPABILITIES);
   assert.equal(adapter.capabilities?.resume, adapter.canResume);
@@ -994,4 +1001,35 @@ test("no failed run reports 'success' or 'error: success' as its reason", async 
     assertRealReason(result.error);
     assert.doesNotMatch(`${result.status}: ${result.error}`, /^error: success$/, mode);
   }
+});
+
+test("claudeArgs passes --effort after --model, and omits it when unset (MET-343)", () => {
+  const t = { id: "t", title: "t", prompt: "p", budgetMs: 1_000 };
+  const argv = claudeArgs({ ...t, model: "opus", effort: "xhigh" });
+  const at = argv.indexOf("--effort");
+  assert.deepEqual(argv.slice(at - 2, at + 2), ["--model", "opus", "--effort", "xhigh"]);
+  assert.ok(!claudeArgs(t).includes("--effort"));
+});
+
+// The shape of `claude --help` on 2.1.329: option, then wrapped description lines.
+const HELP = [
+  "Usage: claude [options] [command] [prompt]",
+  "",
+  "Options:",
+  "  --effort <level>             Effort for the session",
+  "                               (low, medium, high, xhigh, max)",
+  "  --fallback-model <model>     Models to try when the main one is busy,",
+  "                               such as 'haiku'",
+  "  --model <model>              The session's model. An alias (e.g.",
+  "                               'fable', 'opus', or 'sonnet') or a full",
+  "                               model name.",
+  "  -n, --name <name>            A display name ('ignored')",
+].join("\n");
+
+test("parseClaudeHelp reads the model aliases and effort levels the CLI names (MET-343)", () => {
+  assert.deepEqual(parseClaudeHelp(HELP), {
+    models: ["fable", "opus", "sonnet"],
+    effort: ["low", "medium", "high", "xhigh", "max"],
+  });
+  assert.deepEqual(parseClaudeHelp("Usage: claude\n"), { models: [], effort: [] });
 });

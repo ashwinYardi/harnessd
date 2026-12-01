@@ -1,8 +1,10 @@
 // The Codex CLI adapter: `codex exec --json` in the worktree (D-002, D-032).
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   type AdapterEvent,
+  CODEX_EFFORTS,
   cutToolResult,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -70,6 +72,8 @@ export function codexArgs(task: Task, options: CodexOptions = {}, cwd?: string):
     "tool_output_token_limit=5000",
   ];
   if (cwd !== undefined) args.push(...mcpOverrides(cwd));
+  // MET-343: the effort goes with the other -c options, before the `--` that ends them.
+  if (task.effort) args.push("-c", `model_reasoning_effort=${task.effort}`);
   const model = task.model ?? options.model;
   if (model) args.push("--model", model);
   args.push("--", task.prompt);
@@ -82,8 +86,118 @@ export const CODEX_CAPABILITIES: HarnessCapabilities = {
   interrupt: false,
   readOnly: true,
   streamingDeltas: false,
-  models: { kind: "none" },
+  models: { kind: "codex-app-server", argv: ["app-server"] },
+  effort: CODEX_EFFORTS,
 };
+
+/** MET-343: the one-shot model query. A CLI call, not the run transport (D-032, D-002). */
+export const CODEX_MODEL_LIST_ARGV = ["app-server"] as const;
+
+/** The JSON-RPC lines the model query sends: the handshake, then one `model/list`. */
+const MODEL_LIST_REQUEST = [
+  { id: 0, method: "initialize", params: { clientInfo: { name: "harnessd", version: "0" } } },
+  { method: "initialized" },
+  { id: 1, method: "model/list", params: {} },
+];
+
+/** The visible model ids and each model's effort levels from a `model/list` answer. */
+export interface CodexModelList {
+  models: string[];
+  modelEffort: Record<string, string[]>;
+}
+
+/**
+ * Reads the `model/list` answer (id 1) out of app-server output. Undefined when the output
+ * holds no answer or an error. A hidden model is left out.
+ */
+export function parseCodexModelList(stdout: string): CodexModelList | undefined {
+  for (const line of stdout.split(/\r?\n/)) {
+    let msg: unknown;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRecord(msg) || msg.id !== 1) continue;
+    const result = msg.result;
+    if (!isRecord(result) || !Array.isArray(result.data)) return undefined;
+    const out: CodexModelList = { models: [], modelEffort: {} };
+    for (const model of result.data) {
+      if (!isRecord(model) || typeof model.id !== "string" || model.hidden === true) continue;
+      out.models.push(model.id);
+      const levels = Array.isArray(model.supportedReasoningEfforts)
+        ? model.supportedReasoningEfforts.flatMap((e) =>
+            isRecord(e) && typeof e.reasoningEffort === "string" ? [e.reasoningEffort] : [],
+          )
+        : [];
+      if (levels.length > 0) out.modelEffort[model.id] = levels;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+/**
+ * MET-343: starts `codex app-server` once, sends `model/list` on stdin and reads the answer.
+ * Stdin stays open until the answer comes, because the server exits on its end; then stdin
+ * closes and the process exits. Its error output is never shown: it could hold a secret.
+ */
+export function codexModelList(
+  bin: string,
+  options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
+): Promise<CodexModelList | { reason: string }> {
+  return new Promise((done) => {
+    const child = spawn(bin, [...CODEX_MODEL_LIST_ARGV], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "ignore"],
+    });
+    let stdout = "";
+    let answer: CodexModelList | { reason: string } | undefined;
+    let kill: NodeJS.Timeout | undefined;
+    // The answer is kept; the promise settles when the process has exited.
+    const settle = (value: CodexModelList | { reason: string }) => {
+      if (answer !== undefined) return;
+      answer = value;
+      clearTimeout(timer);
+      // The server exits on stdin's end; a stuck one is killed shortly after.
+      child.stdin.end();
+      kill = setTimeout(() => child.kill("SIGKILL"), 2_000);
+    };
+    const timer = setTimeout(() => {
+      settle({ reason: `codex app-server timed out after ${options.timeoutMs / 1000} s` });
+      child.kill("SIGKILL");
+    }, options.timeoutMs);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+      // Wait for the whole answer line.
+      const whole = stdout.split("\n").slice(0, -1);
+      if (!whole.some((l) => /"id"\s*:\s*1\b/.test(l))) return;
+      settle(
+        parseCodexModelList(stdout) ?? {
+          reason: "codex app-server answered model/list with an error",
+        },
+      );
+    });
+    let started = true;
+    child.on("error", (e) => {
+      started = false;
+      settle({ reason: `codex app-server could not start: ${e.message}` });
+      clearTimeout(kill);
+      done(answer ?? { reason: e.message });
+    });
+    child.on("close", (code) => {
+      if (!started) return;
+      clearTimeout(kill);
+      settle({ reason: `codex app-server exited ${code ?? 1} before it listed models` });
+      done(answer ?? { reason: "codex app-server listed no models" });
+    });
+    // A server that exits at once must not break the write.
+    child.stdin.on("error", () => undefined);
+    child.stdin.write(`${MODEL_LIST_REQUEST.map((m) => JSON.stringify(m)).join("\n")}\n`);
+  });
+}
 
 export function createCodexAdapter(options: CodexOptions = {}): HarnessAdapter {
   return {

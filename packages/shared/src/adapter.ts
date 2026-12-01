@@ -16,6 +16,11 @@ export interface Task {
   maxTurns?: number;
   /** Harness model name or alias. Omitted means the harness default. */
   model?: string;
+  /**
+   * The effort level, from the harness's effort list (MET-343). Claude Code passes
+   * `--effort`, Codex `-c model_reasoning_effort`. Omitted means the harness default.
+   */
+  effort?: string;
   /** Continue the part's earlier session on a QA send-back (MET-156). */
   resumeSessionId?: string;
   /**

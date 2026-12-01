@@ -113,3 +113,109 @@ test("applyTeam refuses agents written in a form it cannot edit safely", () => {
     TeamEditError,
   );
 });
+
+test("applyTeam keeps instructions, effort and skills that a change does not name (MET-343)", () => {
+  const out = applyTeam(FILE, {
+    set: { backend: { role: "backend", harness: "codex", model: "gpt-5" } },
+    remove: [],
+  });
+  assert.equal(out, FILE);
+});
+
+test("applyTeam replaces multi-line instructions whole, and writes effort and skills (MET-343)", () => {
+  const out = applyTeam(FILE, {
+    set: {
+      backend: {
+        role: "backend",
+        harness: "codex",
+        model: "gpt-5",
+        effort: "high",
+        skills: ["tdd", "codebase-design"],
+        instructions: 'Use "quotes", a \\ backslash and """ triple quotes.\nSecond line.\n',
+      },
+    },
+    remove: [],
+  });
+  assert.doesNotMatch(out, /role = "not a key"/, "the old body is gone");
+  assert.match(out, /^effort = "high"$/m);
+  assert.match(out, /^skills = \["tdd", "codebase-design"\]$/m);
+  assert.match(out, /^instructions = """$/m, "a TOML multi-line basic string");
+  assert.match(out, /\[slack\]\nsummary_time = "21:00"/);
+  const parsed = parseConfigFile(parse(out), "config.toml");
+  assert.deepEqual(parsed.agents?.backend, {
+    role: "backend",
+    harness: "codex",
+    model: "gpt-5",
+    effort: "high",
+    skills: ["tdd", "codebase-design"],
+    instructions: 'Use "quotes", a \\ backslash and """ triple quotes.\nSecond line.\n',
+  });
+  assert.deepEqual(parsed.agents?.docs, { role: "frontend", harness: "claude-code" });
+});
+
+test("applyTeam removes instructions, effort and skills given as empty values (MET-343)", () => {
+  const withKeys = applyTeam(FILE, {
+    set: {
+      backend: {
+        role: "backend",
+        harness: "codex",
+        model: "gpt-5",
+        effort: "low",
+        skills: ["tdd"],
+      },
+    },
+    remove: [],
+  });
+  const out = applyTeam(withKeys, {
+    set: {
+      backend: {
+        role: "backend",
+        harness: "codex",
+        model: "gpt-5",
+        effort: "",
+        skills: [],
+        instructions: "",
+      },
+    },
+    remove: [],
+  });
+  assert.doesNotMatch(out, /effort|skills|instructions|not a key|"""/);
+  const parsed = parseConfigFile(parse(out), "config.toml");
+  assert.deepEqual(parsed.agents?.backend, { role: "backend", harness: "codex", model: "gpt-5" });
+});
+
+test("applyTeam writes a new agent with instructions, effort and skills (MET-343)", () => {
+  const out = applyTeam("", {
+    set: {
+      docs: {
+        role: "frontend",
+        harness: "claude-code",
+        model: "",
+        effort: "max",
+        skills: ["impeccable"],
+        instructions: "Write docs in STE.",
+      },
+    },
+    remove: [],
+  });
+  assert.equal(
+    out,
+    '[agents.docs]\nrole = "frontend"\nharness = "claude-code"\nmodel = ""\neffort = "max"\nskills = ["impeccable"]\ninstructions = """\nWrite docs in STE."""\n',
+  );
+  assert.equal(parseConfigFile(parse(out), "c").agents?.docs?.instructions, "Write docs in STE.");
+});
+
+test("a new key in the last agent table stays above a new table (MET-343)", () => {
+  const text = '[agents.docs]\nrole = "frontend"\nharness = "claude-code"\n';
+  const out = applyTeam(text, {
+    set: {
+      docs: { role: "frontend", harness: "claude-code", model: "" },
+      qa: { role: "qa", harness: "codex", model: "o3" },
+    },
+    remove: [],
+  });
+  assert.equal(
+    out,
+    '[agents.docs]\nrole = "frontend"\nharness = "claude-code"\nmodel = ""\n\n[agents.qa]\nrole = "qa"\nharness = "codex"\nmodel = "o3"\n',
+  );
+});

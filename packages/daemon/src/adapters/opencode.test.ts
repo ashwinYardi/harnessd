@@ -483,6 +483,7 @@ test("OpenCode declares its capabilities and resume matches canResume (MET-279)"
     readOnly: true,
     streamingDeltas: false,
     models: { kind: "cli", argv: OPENCODE_MODELS },
+    effort: [],
   });
   assert.deepEqual(adapter.capabilities, OPENCODE_CAPABILITIES);
   assert.equal(adapter.capabilities?.resume, adapter.canResume);

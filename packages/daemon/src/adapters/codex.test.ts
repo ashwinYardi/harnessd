@@ -13,7 +13,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { AdapterEvent, AdapterRun, Task } from "@harnessd/shared";
-import { CODEX_CAPABILITIES, type CodexOptions, codexArgs, createCodexAdapter } from "./codex.ts";
+import { CODEX_EFFORTS } from "@harnessd/shared";
+import {
+  CODEX_CAPABILITIES,
+  CODEX_MODEL_LIST_ARGV,
+  type CodexOptions,
+  codexArgs,
+  codexModelList,
+  createCodexAdapter,
+  parseCodexModelList,
+} from "./codex.ts";
 
 const FIXTURES = join(import.meta.dirname, "../../test/fixtures/codex");
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), "harnessd-codex-")));
@@ -598,7 +607,8 @@ test("Codex declares its capabilities and resume matches canResume (MET-279)", (
     interrupt: false,
     readOnly: true,
     streamingDeltas: false,
-    models: { kind: "none" },
+    models: { kind: "codex-app-server", argv: ["app-server"] },
+    effort: CODEX_EFFORTS,
   });
   assert.deepEqual(adapter.capabilities, CODEX_CAPABILITIES);
   assert.equal(adapter.capabilities?.resume, adapter.canResume);
@@ -802,4 +812,100 @@ test("a missing binary is an error, not a throw", async () => {
   const result = await r.result;
   assert.equal(result.status, "error");
   assert.match(result.error ?? "", /ENOENT/);
+});
+
+test("codexArgs passes the effort as -c model_reasoning_effort, with the other -c options before -- (MET-343)", () => {
+  const tail = (argv: string[]) => argv.slice(BASE.length);
+  assert.deepEqual(tail(codexArgs(task({ model: "gpt-6.2-sol", effort: "ultra" }), {}, repo)), [
+    "-c",
+    "model_reasoning_effort=ultra",
+    "--model",
+    "gpt-6.2-sol",
+    "--",
+    "Say hi",
+  ]);
+  const resumed = codexArgs(task({ effort: "low", resumeSessionId: "s-1" }), {}, repo);
+  assert.ok(resumed.indexOf("model_reasoning_effort=low") < resumed.indexOf("--"));
+  assert.ok(!codexArgs(task(), {}, repo).some((a) => a.startsWith("model_reasoning_effort")));
+});
+
+const MODEL_LIST = readFileSync(join(FIXTURES, "model-list.jsonl"), "utf8");
+
+test("parseCodexModelList reads the model ids and each model's effort levels (MET-343)", () => {
+  assert.deepEqual(parseCodexModelList(MODEL_LIST), {
+    models: ["gpt-6.2-sol", "gpt-6-luna"],
+    modelEffort: {
+      "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "gpt-6-luna": ["low", "medium", "high"],
+    },
+  });
+  assert.equal(parseCodexModelList('{"id":1,"error":{"message":"not signed in"}}\n'), undefined);
+  assert.equal(parseCodexModelList("not json\n"), undefined);
+});
+
+// A fake app server: answers initialize and model/list from stdin, then exits on stdin's end.
+const APP_SERVER = join(scratch, "codex-app-server");
+writeFileSync(
+  APP_SERVER,
+  `#!/usr/bin/env node
+const fs = require("node:fs");
+const seen = [];
+let rest = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  const lines = (rest + chunk).split("\\n");
+  rest = lines.pop();
+  for (const line of lines) {
+    if (line.trim() === "") continue;
+    const msg = JSON.parse(line);
+    seen.push(msg.method);
+    if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
+    if (msg.method === "model/list") {
+      const answer = fs.readFileSync(process.env.FAKE_LIST, "utf8").split("\\n")[2];
+      process.stdout.write(answer + "\\n");
+    }
+  }
+});
+process.stdin.on("end", () => {
+  fs.writeFileSync(process.env.FAKE_RECORD, JSON.stringify({ argv: process.argv.slice(2), seen }));
+  process.exit(0);
+});
+`,
+);
+chmodSync(APP_SERVER, 0o755);
+
+test("codexModelList starts the app server once, sends model/list on stdin and lets it exit (MET-343)", async () => {
+  const record = join(scratch, "app-server-record.json");
+  const read = await codexModelList(APP_SERVER, {
+    env: { ...process.env, FAKE_LIST: join(FIXTURES, "model-list.jsonl"), FAKE_RECORD: record },
+    cwd: repo,
+    timeoutMs: 10_000,
+  });
+  assert.deepEqual(read, {
+    models: ["gpt-6.2-sol", "gpt-6-luna"],
+    modelEffort: {
+      "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+      "gpt-6-luna": ["low", "medium", "high"],
+    },
+  });
+  const seen = JSON.parse(readFileSync(record, "utf8"));
+  assert.deepEqual(seen, {
+    argv: [...CODEX_MODEL_LIST_ARGV],
+    seen: ["initialize", "initialized", "model/list"],
+  });
+});
+
+test("codexModelList answers a reason when the app server fails or hangs (MET-343)", async () => {
+  const failed = await codexModelList(FAKE, {
+    env: { ...process.env, FAKE_CODEX_EXIT: "3" },
+    cwd: repo,
+    timeoutMs: 5_000,
+  });
+  assert.deepEqual(failed, { reason: "codex app-server exited 3 before it listed models" });
+  const hung = await codexModelList(FAKE, {
+    env: { ...process.env, FAKE_CODEX_HANG: "1" },
+    cwd: repo,
+    timeoutMs: 300,
+  });
+  assert.deepEqual(hung, { reason: "codex app-server timed out after 0.3 s" });
 });

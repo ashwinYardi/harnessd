@@ -33,7 +33,7 @@ export interface WorktreeSyncInput {
   /** Names the excludes file, e.g. the task id. */
   runId: string;
   /** The agent assigned to this run. */
-  agent?: Pick<ResolvedAgentConfig, "opencode_permission" | "role">;
+  agent?: Pick<ResolvedAgentConfig, "opencode_permission" | "role" | "skill_names">;
   /** The daemon's environment. Default process.env. */
   env?: NodeJS.ProcessEnv;
 }
@@ -227,7 +227,7 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
   const env = input.env ?? process.env;
   // Read before the run's env exists, so this is the owner's own setting.
   const owner = await ownerExcludes(input.worktree, env);
-  const withheld = withheldSkills(input.agent?.role);
+  const byRole = withheldSkills(input.agent?.role);
   const workspaceDir = join(input.repoDir, ".harnessd");
   // A missing layer is the error the owner can act on; report it before any git call.
   await assertWorkspaceLayer(workspaceDir);
@@ -237,7 +237,9 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
     repoDir: input.worktree,
     workspaceDir,
     globalDir: input.globalDir,
-    omitSkills: withheld,
+    omitSkills: byRole,
+    // MET-343: the agent's skills key narrows the role set; it never widens it.
+    ...(input.agent?.skill_names === undefined ? {} : { keepSkills: input.agent.skill_names }),
     skipPaths: tracked,
     runFiles: true,
     memoryMcpOnly: true,
@@ -249,7 +251,8 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
   // The paths an older sync could have flagged: the tracked files it generated, and the
   // skill folders it withheld from any role.
   const plan = await syncRepo({ ...options, dryRun: true });
-  const withheldFolders = RESTORABLE_SKILLS.flatMap((name) =>
+  const withheld = [...new Set([...byRole, ...(plan.omitted ?? [])])];
+  const withheldFolders = [...new Set([...RESTORABLE_SKILLS, ...withheld])].flatMap((name) =>
     SKILL_ROOTS.map((root) => `${root}/${name}`),
   );
   await unhideTracked(input.worktree, [...(plan.held ?? []), ...withheldFolders], env);

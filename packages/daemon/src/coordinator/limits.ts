@@ -123,18 +123,24 @@ export function harnessSkip(
   return undefined;
 }
 
-/** The agent config for one harness: the main model, the fallback model, or the CLI default. */
+/** The agent config for one harness: the main model, the fallback model, the harness default, or the CLI default. */
 export function configOnHarness(
   agent: ResolvedAgentConfig,
   harness: HarnessId,
 ): ResolvedAgentConfig {
-  const { model, fallback_harness, fallback_model, ...rest } = agent;
+  const { model, effort, fallback_harness, fallback_model, ...rest } = agent;
   const out: ResolvedAgentConfig = { ...rest, harness };
   if (harness === agent.harness) {
     if (model !== undefined) out.model = model;
-  } else if (harness === fallback_harness && fallback_model !== undefined) {
-    out.model = fallback_model;
+    if (effort !== undefined) out.effort = effort;
+    return out;
   }
+  // MET-343: another harness runs its own default model and effort, if the config sets one.
+  const defaults = agent.harness_defaults?.[harness];
+  const other =
+    harness === fallback_harness && fallback_model !== undefined ? fallback_model : defaults?.model;
+  if (other !== undefined) out.model = other;
+  if (defaults?.effort !== undefined) out.effort = defaults.effort;
   return out;
 }
 

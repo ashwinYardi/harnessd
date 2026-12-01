@@ -4,9 +4,11 @@ import {
   type AgentRole,
   ConfigError,
   type ConfigLayer,
+  checkEffort,
   DEFAULT_AGENTS,
   DEFAULT_SETTINGS,
   type DeepPartial,
+  type HarnessId,
   type InstructionBlock,
   type McpServerConfig,
   type MergedConfig,
@@ -41,7 +43,11 @@ interface AgentDraft extends Omit<Agent, "role"> {
   role?: AgentRole;
   label?: string;
   keyPrefix?: string;
+  /** Where the effort was set, for the error when the merged harness does not take it. */
+  effortFrom?: { label: string; key: string };
 }
+
+const keyOf = (prefix: string, key: string) => (prefix === "" ? key : `${prefix}.${key}`);
 
 /**
  * Merges layers in order (global, then workspace) over the defaults.
@@ -72,6 +78,8 @@ export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
         // harness without a model, the model the built-in roster or a lower layer set
         // for the old harness must not reach the new one. 'Harness default' wins.
         if (entry.harness !== draft.harness && entry.model === undefined) delete draft.model;
+        // The same for effort: a level belongs to one harness's effort list (MET-343).
+        if (entry.harness !== draft.harness && entry.effort === undefined) delete draft.effort;
         draft.harness = entry.harness;
       }
       if (entry.model !== undefined) {
@@ -89,6 +97,15 @@ export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
         );
       }
       if (entry.avatar !== undefined) draft.avatar = entry.avatar;
+      if (entry.effort !== undefined) {
+        // An empty effort is the harness default, as an empty model is.
+        if (entry.effort === "") delete draft.effort;
+        else {
+          draft.effort = entry.effort;
+          draft.effortFrom = { label: entry.label, key: keyOf(entry.keyPrefix, "effort") };
+        }
+      }
+      if (entry.skills !== undefined) draft.skills = [...entry.skills];
       if (entry.instructions !== undefined) draft.instructions.push(entry.instructions);
       draft.label ??= entry.label;
       draft.keyPrefix ??= entry.keyPrefix;
@@ -96,7 +113,16 @@ export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
   }
 
   const agents: Record<string, Agent> = {};
-  for (const { label, keyPrefix, role, ...rest } of drafts.values()) {
+  for (const { label, keyPrefix, role, effortFrom, ...rest } of drafts.values()) {
+    // MET-343: the effort must be in the merged harness's effort list.
+    if (rest.effort !== undefined) {
+      checkEffort(
+        rest.harness,
+        rest.effort,
+        effortFrom?.label ?? label ?? rest.name,
+        effortFrom?.key ?? "effort",
+      );
+    }
     if (role === undefined) {
       const key = keyPrefix ? `${keyPrefix}.role` : "role";
       throw new ConfigError(
@@ -159,13 +185,41 @@ export function resolveAgentConfig(merged: MergedConfig, agentName: string): Res
       .filter((t) => t !== "")
       .join("\n\n"),
     rules: merged.rules,
-    skills: merged.skills,
+    // MET-343: the agent's skills key narrows the set; it never adds a skill.
+    skills:
+      agent.skills === undefined
+        ? merged.skills
+        : merged.skills.filter((s) => agent.skills?.includes(s.name)),
   };
-  if (agent.model !== undefined) resolved.model = agent.model;
+  // MET-343: an agent with no model or effort runs its harness's default (glossary).
+  const own = merged.harnesses[agent.harness];
+  const model = agent.model ?? own?.model;
+  if (model !== undefined && model !== "") resolved.model = model;
+  const effort = agent.effort ?? own?.effort;
+  if (effort !== undefined && effort !== "") resolved.effort = effort;
+  if (agent.skills !== undefined) resolved.skill_names = [...agent.skills];
+  const defaults = harnessDefaults(merged);
+  if (Object.keys(defaults).length > 0) resolved.harness_defaults = defaults;
   if (agent.fallback_harness !== undefined) resolved.fallback_harness = agent.fallback_harness;
   if (agent.fallback_model !== undefined) resolved.fallback_model = agent.fallback_model;
   if (agent.opencode_permission !== undefined)
     resolved.opencode_permission = agent.opencode_permission;
   if (agent.avatar !== undefined) resolved.avatar = agent.avatar;
   return resolved;
+}
+
+/** Each harness's default model and effort, only where the config sets one (MET-343). */
+function harnessDefaults(
+  merged: MergedConfig,
+): NonNullable<ResolvedAgentConfig["harness_defaults"]> {
+  const out: NonNullable<ResolvedAgentConfig["harness_defaults"]> = {};
+  for (const [id, h] of Object.entries(merged.harnesses) as Array<
+    [HarnessId, { model?: string; effort?: string } | undefined]
+  >) {
+    const entry: { model?: string; effort?: string } = {};
+    if (h?.model) entry.model = h.model;
+    if (h?.effort) entry.effort = h.effort;
+    if (Object.keys(entry).length > 0) out[id] = entry;
+  }
+  return out;
 }

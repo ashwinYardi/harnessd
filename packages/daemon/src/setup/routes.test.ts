@@ -3,7 +3,13 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import type { JobView, ServerEvent } from "@harnessd/shared";
+import {
+  CLAUDE_CODE_EFFORTS,
+  CODEX_EFFORTS,
+  type JobView,
+  type ServerEvent,
+  type TeamAgent,
+} from "@harnessd/shared";
 import { CLAUDE_CODE_CAPABILITIES } from "../adapters/claude-code.ts";
 import { CODEX_CAPABILITIES } from "../adapters/codex.ts";
 import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
@@ -904,6 +910,136 @@ test("an invalid team writes nothing and names each bad field", async () => {
   }
 });
 
+async function withSkill(globalDir: string, name: string) {
+  await mkdir(join(globalDir, "skills", name), { recursive: true });
+  await writeFile(join(globalDir, "skills", name, "SKILL.md"), `---\nname: ${name}\n---\nBody.\n`);
+}
+
+test("POST /api/team writes a member's effort, skills and instructions, and GET lists them (MET-343)", async () => {
+  const s = await serve();
+  try {
+    await withSkill(s.globalDir, "tdd");
+    await withSkill(s.globalDir, "codebase-design");
+    const docs = {
+      name: "docs",
+      role: "frontend",
+      harness: "claude-code",
+      model: "opus",
+      effort: "high",
+      skills: ["tdd"],
+      instructions: 'Write docs in STE.\nQuote "sources".\n',
+    };
+    const res = await s.post("/api/team", { agents: [...TEAM, docs] });
+    assert.equal(res.status, 200);
+    const file = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.match(
+      file,
+      /\[agents\.docs\]\nrole = "frontend"\nharness = "claude-code"\nmodel = "opus"\neffort = "high"\nskills = \["tdd"\]\ninstructions = """\n/,
+    );
+    const listed = (await s.get("/api/team")) as { agents: TeamAgent[] };
+    const row = listed.agents.find((a) => a.name === "docs");
+    assert.equal(row?.effort, "high");
+    assert.deepEqual(row?.skills, ["tdd"]);
+    assert.equal(row?.instructions, 'Write docs in STE.\nQuote "sources".');
+    // A save that does not name the keys keeps them.
+    const again = await s.post("/api/team", {
+      agents: [
+        ...TEAM,
+        { name: "docs", role: "frontend", harness: "claude-code", model: "sonnet" },
+      ],
+    });
+    assert.equal(again.status, 200);
+    const kept = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.match(kept, /model = "sonnet"\neffort = "high"\nskills = \["tdd"\]\ninstructions = """/);
+    // Empty values remove them.
+    const cleared = await s.post("/api/team", {
+      agents: [...TEAM, { ...docs, effort: "", skills: [], instructions: "" }],
+    });
+    assert.equal(cleared.status, 200);
+    const gone = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.doesNotMatch(gone, /effort|skills|instructions/);
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST /api/team checks effort against the harness and skills against the installed pack (MET-343)", async () => {
+  const s = await serve();
+  try {
+    await withSkill(s.globalDir, "tdd");
+    const docs = { name: "docs", role: "frontend", harness: "claude-code" };
+    const badEffort = await s.post("/api/team", {
+      agents: [...TEAM, { ...docs, effort: "ultra" }],
+    });
+    assert.equal(badEffort.status, 400);
+    assert.deepEqual(((await badEffort.json()) as { fields: unknown }).fields, {
+      "5.effort": "Pick an effort: low, medium, high, xhigh, max.",
+    });
+    const badSkill = await s.post("/api/team", {
+      agents: [...TEAM, { ...docs, skills: ["tdd", "nope"] }],
+    });
+    assert.equal(badSkill.status, 400);
+    assert.match(
+      ((await badSkill.json()) as { fields: Record<string, string> }).fields["5.skills"] ?? "",
+      /No installed skill is named nope/,
+    );
+    assert.equal(await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"), WORKSPACE);
+    assert.deepEqual(s.syncs, []);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a harness change that keeps the effort drops it, as a level belongs to one harness (MET-343)", async () => {
+  const s = await serve({}, `${WORKSPACE}effort = "max"\n`);
+  try {
+    const res = await s.post("/api/team", {
+      agents: [...TEAM, { name: "docs", role: "frontend", harness: "opencode", model: "" }],
+    });
+    assert.equal(res.status, 200);
+    const file = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.doesNotMatch(file, /effort/);
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST /api/team removes a default agent's workspace table, and says it is still in the team (MET-343, D-010)", async () => {
+  const s = await serve(
+    {},
+    `${WORKSPACE}\n[agents.backend]\nrole = "backend"\nharness = "codex"\nmodel = "gpt-5"\n`,
+  );
+  try {
+    const current = (await s.get("/api/team")) as { agents: TeamAgent[] };
+    const rows = current.agents
+      .filter((a) => a.name !== "backend")
+      .map(({ name, role, harness, model }) => ({ name, role, harness, model }));
+    const res = await s.post("/api/team", { agents: rows });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { agents: TeamAgent[]; stillInTeam?: string[] };
+    assert.deepEqual(body.stillInTeam, ["backend"]);
+    assert.equal(body.agents.find((a) => a.name === "backend")?.harness, "claude-code");
+    const file = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.doesNotMatch(file, /agents\.backend/);
+    // A default with no workspace table still cannot be removed here.
+    const noTable = await s.post("/api/team", {
+      agents: rows.filter((r) => r.name !== "frontend"),
+    });
+    assert.equal(noTable.status, 400);
+    // The one coordinator is never removed.
+    const noCoordinator = await s.post("/api/team", {
+      agents: rows.filter((r) => r.name !== "coordinator"),
+    });
+    assert.equal(noCoordinator.status, 400);
+    assert.match(
+      ((await noCoordinator.json()) as { message: string }).message,
+      /exactly one coordinator/,
+    );
+  } finally {
+    await s.close();
+  }
+});
+
 test("the binary path must name the harness's own CLI", async () => {
   const s = await serve({ isExecutable: async () => true });
   try {
@@ -1088,15 +1224,17 @@ test("GET /api/harnesses/opencode/models shares the setup models read and its ca
         "openrouter/qwen/qwen3-coder:free",
       ],
     };
-    assert.deepEqual(await s.get("/api/harnesses/opencode/models"), want);
+    // OpenCode has no separate effort list: the #variant picks it (D-036).
+    const withEffort = { ...want, effort: [] };
+    assert.deepEqual(await s.get("/api/harnesses/opencode/models"), withEffort);
     // The same read and cache as /api/setup/opencode/models: no second command.
     assert.deepEqual(await s.get("/api/setup/opencode/models"), want);
     assert.deepEqual(await s.fake.calls(), ["models --standalone"]);
     s.tick(MODELS_CACHE_MS - 1);
-    assert.deepEqual(await s.get("/api/harnesses/opencode/models"), want);
+    assert.deepEqual(await s.get("/api/harnesses/opencode/models"), withEffort);
     assert.deepEqual(await s.fake.calls(), ["models --standalone"]);
     s.tick(1);
-    assert.deepEqual(await s.get("/api/harnesses/opencode/models"), want);
+    assert.deepEqual(await s.get("/api/harnesses/opencode/models"), withEffort);
     assert.deepEqual(await s.fake.calls(), ["models --standalone", "models --standalone"]);
     // No request text reaches a command line, and no setup job runs.
     assert.deepEqual(s.runs, []);
@@ -1105,21 +1243,92 @@ test("GET /api/harnesses/opencode/models shares the setup models read and its ca
   }
 });
 
-test("GET /api/harnesses/<id>/models runs nothing when the harness lists no models (MET-305)", async () => {
-  let execCalls = 0;
+// The shape of `claude --help` on 2.1.329, in our own words.
+const CLAUDE_HELP = [
+  "Options:",
+  "  --effort <level>             Effort for the session",
+  "                               (low, medium, high, xhigh, max)",
+  "  --model <model>              The model. An alias (e.g. 'fable', 'opus', or",
+  "                               'sonnet') or a full name.",
+  "  -n, --name <name>            A name",
+].join("\n");
+
+test("GET /api/harnesses/claude-code/models lists the aliases and effort levels its help names (MET-343)", async () => {
+  const calls: string[] = [];
   const s = await serve({
-    exec: async () => {
-      execCalls += 1;
-      return { code: 0, stdout: "should never run", stderr: "" };
+    env: { HARNESSD_CLAUDE_BIN: "/opt/bin/claude" },
+    exec: async (cmd, args) => {
+      calls.push([cmd, ...args].join(" "));
+      return { code: 0, stdout: CLAUDE_HELP, stderr: "" };
     },
   });
   try {
-    assert.deepEqual(await s.get("/api/harnesses/claude-code/models"), { models: [] });
-    assert.deepEqual(await s.get("/api/harnesses/codex/models"), { models: [] });
-    assert.equal(execCalls, 0);
+    assert.deepEqual(await s.get("/api/harnesses/claude-code/models"), {
+      models: ["fable", "opus", "sonnet"],
+      effort: ["low", "medium", "high", "xhigh", "max"],
+    });
+    assert.deepEqual(calls, ["/opt/bin/claude --help"]);
     assert.deepEqual(s.runs, []);
   } finally {
     await s.close();
+  }
+});
+
+test("GET /api/harnesses/codex/models answers model/list's ids and each model's effort (MET-343)", async () => {
+  const bins: string[] = [];
+  const s = await serve({
+    env: { HARNESSD_CODEX_BIN: "/opt/bin/codex" },
+    isExecutable: async (p) => p === "/opt/bin/codex",
+    codexModels: async (bin) => {
+      bins.push(bin);
+      return {
+        models: ["gpt-6.2-sol", "gpt-6-luna"],
+        modelEffort: { "gpt-6-luna": ["low", "medium", "high"] },
+      };
+    },
+  });
+  try {
+    assert.deepEqual(await s.get("/api/harnesses/codex/models"), {
+      models: ["gpt-6.2-sol", "gpt-6-luna"],
+      effort: [...CODEX_EFFORTS],
+      modelEffort: { "gpt-6-luna": ["low", "medium", "high"] },
+    });
+    // The list is cached like OpenCode's: a second read starts no second app server.
+    await s.get("/api/harnesses/codex/models");
+    assert.deepEqual(bins, ["/opt/bin/codex"]);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a failed Claude Code or Codex list answers the reason, an empty list and the effort list (MET-343)", async () => {
+  const s = await serve({
+    env: { HARNESSD_CLAUDE_BIN: "/opt/bin/claude", HARNESSD_CODEX_BIN: "/opt/bin/codex" },
+    isExecutable: async (p) => p === "/opt/bin/claude" || p === "/opt/bin/codex",
+    exec: async () => ({ code: 2, stdout: "", stderr: "token sk-secret" }),
+    codexModels: async () => ({ reason: "codex app-server exited 1 before it listed models" }),
+  });
+  try {
+    const claude = await s.get("/api/harnesses/claude-code/models");
+    assert.deepEqual(claude, {
+      models: [],
+      effort: [...CLAUDE_CODE_EFFORTS],
+      reason: "claude-code --help exited 2",
+    });
+    assert.deepEqual(await s.get("/api/harnesses/codex/models"), {
+      models: [],
+      effort: [...CODEX_EFFORTS],
+      reason: "codex app-server exited 1 before it listed models",
+    });
+  } finally {
+    await s.close();
+  }
+  const absent = await serve({ isExecutable: async () => false });
+  try {
+    const body = (await absent.get("/api/harnesses/codex/models")) as { reason: string };
+    assert.match(body.reason, /Install Codex first/);
+  } finally {
+    await absent.close();
   }
 });
 

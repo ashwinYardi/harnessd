@@ -42,6 +42,8 @@ bin = "/opt/homebrew/bin/claude"   # absolute path; wins over HARNESSD_CLAUDE_BI
 
 [harnesses.codex]
 bin = "/opt/homebrew/bin/codex"    # absolute path; wins over HARNESSD_CODEX_BIN and PATH
+model = "gpt-6.2-sol"       # optional: the harness default model (MET-343)
+effort = "high"             # optional: the harness default effort, from the effort list
 
 [secrets.linear]            # ~/.harnessd/config.toml only; a reference, never a value (D-030)
 api_key = "op://Private/Linear/credential"   # or "env:MY_LINEAR_KEY"
@@ -65,6 +67,8 @@ test_command = "pnpm test"   # a failure means changes requested, whatever the a
 role = "backend"            # coordinator | backend | frontend | qa | reviewer
 harness = "claude-code"     # claude-code | codex | antigravity | opencode | cursor | grok
 model = "opus"              # optional, passed to the harness
+effort = "high"             # optional: a level from the harness's effort list (MET-343)
+skills = ["tdd", "codebase-design"]  # optional: narrows the role skill set
 avatar = "avatars/backend.png"  # optional: path in this .harnessd/ folder, or a URL
 instructions = "..."        # optional
 
@@ -225,7 +229,36 @@ fallback_harness = "codex"   # while Claude Code is limited
 fallback_model = "gpt-5"
 ```
 
-Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team edits the `[agents.<name>]` tables of the workspace file and nothing else; comments and other tables stay (D-026). It can change a default agent but not remove it. The agent's name is its table key or file name; without an `avatar` the UI shows the name's initial. Any other agent name must set `role`. MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
+### Effort, skills and harness defaults (MET-343)
+
+**Effort list.** Each harness has an effort list. A run passes the agent's `effort` to the
+harness CLI:
+
+| Harness | Levels | Flag |
+|---|---|---|
+| `claude-code` | low, medium, high, xhigh, max | `--effort <level>` |
+| `codex` | none, minimal, low, medium, high, xhigh, max, ultra | `-c model_reasoning_effort=<level>` |
+| `opencode` | none | the model's `#variant` suffix (D-036) |
+
+An `effort` outside the harness's list is a config error. The error names the file and the
+key. A Codex model can take fewer levels. `GET /api/harnesses/codex/models` names the levels
+of each model (docs/API.md).
+
+**Harness default.** `[harnesses.<id>] model` and `effort` set the harness default. An agent
+on that harness with no `model` (or `model = ""`) runs the default model. An agent with no
+`effort` runs the default effort. A run on the fallback harness takes `fallback_model`, else
+that harness's default model, and that harness's default effort. Without a harness default,
+the harness CLI picks.
+
+**Skills.** `skills` is a list of skill names. It narrows the role skill set (D-044) for this
+agent: a worktree run gets only the skills in both. It never adds a skill that the role
+leaves out. `enabled = false` in `[skills.<name>]` still turns a skill off for everyone. No
+`skills` key means the whole role set. Settings → Team and `harnessd ctl team set` check the
+names against the installed pack.
+
+**Old configs.** All three keys are optional. A config without them loads as before.
+
+Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the workspace file and nothing else; comments and other tables stay (D-026). They write `role`, `harness`, `model`, `effort`, `skills` and `instructions`. Instructions go in as a TOML multi-line string. They can remove the workspace table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name; without an `avatar` the UI shows the name's initial. Any other agent name must set `role`. MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
 
 **Reviewer.** The reviewer role reads a PR's code like a senior developer. Its default is Codex on `gpt-6.2-sol`. Each `[agents.<name>]` layer can override `harness`, `model`, `fallback_harness` and `fallback_model`, as for every role (D-035). The role's harness order is `codex`, then `claude-code` (D-048). `gpt-6.2-sol` goes only to Codex; another harness gets no `--model`.
 ```toml
@@ -238,7 +271,7 @@ fallback_model = "opus"            # optional
 A reviewer worktree keeps `code-review`, `codebase-design`, `tdd`, `diagnosing-bugs` and `domain-modeling` from the pack. It withholds `impeccable`, `grilling`, `research`, `prototype` and `grill-with-docs`. QA no longer keeps `code-review`; its worktree withholds it too (MET-222). The map is built in, not config: `enabled = false` still turns a skill off for everyone.
 
 ## agents/<name>.md
-Optional frontmatter with `role`, `harness`, `model`, `fallback_harness`, `fallback_model` and `avatar`; the body is the agent's instructions.
+Optional frontmatter with `role`, `harness`, `model`, `fallback_harness`, `fallback_model`, `avatar`, `effort` and `skills`; the body is the agent's instructions.
 ```markdown
 ---
 harness: codex
@@ -321,7 +354,7 @@ They are part of the skill folder, so the pin covers them. Sync merges the hooks
 ## Merge rules
 Order: defaults, then global, then workspace, then the agent.
 - Scalars override. Arrays (such as `protected_paths`) replace. Tables deep-merge.
-- Agent fields (`role`, `harness`, `model`, `fallback_harness`, `fallback_model`, `avatar`) override per layer.
+- Agent fields (`role`, `harness`, `model`, `effort`, `skills`, `fallback_harness`, `fallback_model`, `avatar`) override per layer. An empty `model` or `effort` clears a lower layer's value. A layer that changes `harness` without `effort` drops the inherited effort, as for `model`.
 - Rules, skills and MCP servers merge by name; the workspace wins. A skill with `enabled = false` in the last layer that sets `enabled` is dropped. An `[mcp.<name>]` table is replaced whole, not deep-merged.
 - An agent's instruction text is global AGENTS.md, workspace AGENTS.md, then the agent's own instructions from global and then workspace, joined by blank lines.
 

@@ -700,6 +700,8 @@ export interface ReviewTaskInput {
   budgetMs: number;
   maxTurns?: number;
   model?: string;
+  /** The effort level (MET-343). */
+  effort?: string;
 }
 
 /**
@@ -717,6 +719,7 @@ export function buildReviewTask(input: ReviewTaskInput): Task {
   };
   if (input.maxTurns !== undefined) task.maxTurns = input.maxTurns;
   if (input.model !== undefined) task.model = input.model;
+  if (input.effort !== undefined) task.effort = input.effort;
   return task;
 }
 
@@ -989,6 +992,7 @@ export async function runReview(
       budgetMs: input.budgetMs,
       ...(input.maxTurns === undefined ? {} : { maxTurns: input.maxTurns }),
       ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.effort ? { effort: agent.effort } : {}),
     });
     if (env !== undefined) task.env = env;
     if (cancelled()) return { pr, tokens, cancelled: true };
