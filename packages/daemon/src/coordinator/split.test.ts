@@ -46,6 +46,7 @@ const plan: PlanPart[] = [
     steps: ["Add the avatar field.", "Return it in the issue payload."],
     verify: [{ run: "pnpm test", expect: "the API tests pass" }],
     outOfScope: "The board UI.",
+    scopeReason: "Daemon code: review and repo QA.",
   },
   {
     role: "frontend",
@@ -57,6 +58,7 @@ const plan: PlanPart[] = [
     steps: ["Render the avatar."],
     verify: [{ run: "pnpm test", expect: "the UI tests pass" }],
     outOfScope: "The API field.",
+    scopeReason: "UI part: review and repo QA.",
   },
 ];
 
@@ -211,12 +213,14 @@ test("splitIssue creates the parts and a QA sub-issue that every part blocks", a
   assert.ok(qa.description.includes("**Size**: M"));
 
   assert.equal(
-    formatSplitComment(result, "The UI needs the API first."),
+    formatSplitComment(result, "The UI needs the API first.", undefined, { plan }),
     "**Coordinator split**: 3 sub-issues.\n\n" +
       "- MET-51 backend (S): Serve the avatar field from the API.\n" +
       "  Files: packages/daemon/src/api.ts\n" +
+      "  Scope: review: yes, QA: repo — Daemon code: review and repo QA.\n" +
       "- MET-52 frontend (M): Render the avatar on each agent card.\n" +
       "  Files: packages/ui/src/board.tsx\n" +
+      "  Scope: review: yes, QA: repo — UI part: review and repo QA.\n" +
       "- MET-53 qa (M): blocked by MET-51, MET-52\n" +
       "\nReason: The UI needs the API first.\n",
   );
@@ -225,7 +229,14 @@ test("splitIssue creates the parts and a QA sub-issue that every part blocks", a
 test("a one-part split note lists its goal and files and ends with the reason (MET-162)", () => {
   const one = child("MET-51", formatPartDescription(parent, plan[0] as PlanPart, "backend"));
   const note = formatSplitComment(
-    { parts: [one], qa: child("MET-53", `${partMarker("qa")}`, "QA"), created: [], related: 0 },
+    {
+      parts: [one],
+      scopes: [],
+      qa: child("MET-53", `${partMarker("qa")}`, "QA"),
+      qaParts: [one],
+      created: [],
+      related: 0,
+    },
     "One area fits one part.",
   );
   assert.ok(
@@ -242,7 +253,9 @@ test("the split note warns once that the repo runs no live app (MET-180)", () =>
   const one = child("MET-51", formatPartDescription(parent, plan[0] as PlanPart, "backend"));
   const result = {
     parts: [one],
+    scopes: [],
     qa: child("MET-53", partMarker("qa"), "QA"),
+    qaParts: [one],
     created: [],
     related: 0,
   };
@@ -297,17 +310,17 @@ test("the part body carries its QA line right after the Verify section", () => {
   const backend = plan[0] as PlanPart;
   const expected =
     "**Verify**\n- `pnpm test` → the API tests pass\n\n" +
-    "**QA**: tests\n\n**Out of scope**\nThe board UI.";
+    "**QA**: verify\n**Review**: yes\n\n**Out of scope**\nThe board UI.";
 
-  const tests = formatPartDescription(parent, { ...backend, qa: "tests" }, "backend");
+  const tests = formatPartDescription(parent, { ...backend, qa: "verify" }, "backend");
   assert.ok(tests.includes(expected), tests);
 
-  const agent = formatPartDescription(parent, { ...backend, qa: "agent" }, "backend");
-  assert.ok(agent.includes("**QA**: agent"), agent);
+  const agent = formatPartDescription(parent, { ...backend, qa: "repo" }, "backend");
+  assert.ok(agent.includes("**QA**: repo"), agent);
 
   // A part from a plan before the field existed, or from a hand-made plan, gets agent QA.
   const missing = formatPartDescription(parent, backend, "backend");
-  assert.ok(missing.includes("**QA**: agent"), missing);
+  assert.ok(missing.includes("**QA**: repo"), missing);
 
   for (const body of [tests, agent, missing]) {
     assert.ok(body.indexOf("**Verify**") < body.indexOf("**QA**"), body);
@@ -334,7 +347,7 @@ test("splitIssue reuses children by marker and only adds what is missing", async
     ],
     "MET-41 already blocks QA; the new part is serial after it",
   );
-  assert.equal(result.qa.key, "MET-42");
+  assert.equal(result.qa?.key, "MET-42");
 
   const again = fakeLinear([backend, qa, child("MET-51", `${partMarker("frontend")}`, "x", [])]);
   const second = await splitIssue(parent, [], again.linear);
@@ -365,7 +378,7 @@ test("splitIssue never reuses a canceled or done child, even when it is in the r
     result.parts.map((part) => part.key),
     ["MET-51", "MET-52"],
   );
-  assert.equal(result.qa.key, "MET-53");
+  assert.equal(result.qa?.key, "MET-53");
   assert.ok(
     result.parts.every((part) => part.id !== canceled.id && part.id !== done.id),
     "the closed children stay out of the split",
@@ -399,8 +412,8 @@ test("splitIssue does not reuse an old QA child outside the reuse set; it create
     ["MET-41", "MET-51"],
     "the planned child in the reuse set is kept",
   );
-  assert.equal(result.qa.key, "MET-52", "a new QA sub-issue is created");
-  assert.notEqual(result.qa.id, oldQa.id, "the old QA child is left alone");
+  assert.equal(result.qa?.key, "MET-52", "a new QA sub-issue is created");
+  assert.notEqual(result.qa?.id, oldQa.id, "the old QA child is left alone");
 });
 
 test("a part body lists its decision IDs and the grill calls it follows (D-044)", async () => {
@@ -453,4 +466,108 @@ test("the part body stores its owner gate before Out of scope", () => {
     /\*\*Owner gate\*\*[\s\S]+Which mark\?[\s\S]+taste_no_precedent[\s\S]+Round[\s\S]+Square[\s\S]+Round[\s\S]+\*\*Out of scope\*\*/,
   );
   assert.doesNotMatch(formatPartDescription(parent, part, "backend"), /\*\*Owner gate\*\*/);
+});
+
+// --- review and QA scope per part (D-084) -----------------------------------------------
+
+const scoped = (fields: Partial<PlanPart>[]): PlanPart[] =>
+  fields.map((f, i) => ({ ...(plan[i % 2] as PlanPart), ...f }));
+
+test("the part body carries Review and QA lines after Verify and before Out of scope", () => {
+  const backend = plan[0] as PlanPart;
+  const body = formatPartDescription(parent, { ...backend, qa: "none", review: "no" }, "backend");
+  assert.ok(
+    body.includes(
+      "**Verify**\n- `pnpm test` → the API tests pass\n\n**QA**: none\n**Review**: no\n\n**Out of scope**",
+    ),
+    body,
+  );
+  const defaults = formatPartDescription(parent, backend, "backend");
+  assert.ok(defaults.includes("**QA**: repo\n**Review**: yes"), defaults);
+});
+
+test("the split note shows each part's review and QA with its reason", async () => {
+  const { linear } = fakeLinear();
+  const parts = scoped([
+    { qa: "verify", review: "yes", scopeReason: "Daemon code proved by its tests." },
+    { qa: "repo", review: "yes", scopeReason: "UI needs the running app." },
+  ]);
+  const result = await splitIssue(parent, parts, linear);
+  const note = formatSplitComment(result, "Two areas.", undefined, { plan: parts });
+  assert.ok(
+    note.includes("  Scope: review: yes, QA: verify — Daemon code proved by its tests.\n"),
+    note,
+  );
+  assert.ok(note.includes("  Scope: review: yes, QA: repo — UI needs the running app.\n"), note);
+  assert.ok(note.endsWith("Reason: Two areas.\n"), note);
+});
+
+test("a label override reads 'QA: verify (label qa:verify; plan: repo)' in the note", async () => {
+  const { linear } = fakeLinear();
+  const parts = scoped([
+    { qa: "repo", review: "yes", scopeReason: "Why." },
+    { qa: "repo", review: "yes", scopeReason: "Why." },
+  ]);
+  const result = await splitIssue(
+    { ...parent, labels: [...parent.labels, "qa:verify", "review:no"] },
+    parts,
+    linear,
+  );
+  const note = formatSplitComment(result, "Two areas.", undefined, { plan: parts });
+  assert.ok(
+    note.includes(
+      "review: no (label review:no; plan: yes), QA: verify (label qa:verify; plan: repo) — Why.",
+    ),
+    note,
+  );
+});
+
+test("no QA sub-issue when every part has QA none, and the note says so", async () => {
+  const { linear, creates } = fakeLinear();
+  const parts = scoped([
+    { qa: "none", review: "yes", scopeReason: "Docs." },
+    { qa: "none", review: "yes", scopeReason: "Docs." },
+  ]);
+  const result = await splitIssue(parent, parts, linear);
+  assert.equal(result.qa, undefined);
+  assert.equal(creates.length, 2, "only the two parts are created");
+  assert.ok(creates.every((c) => !c.title.startsWith("QA:")));
+  assert.deepEqual(result.qaParts, []);
+  const note = formatSplitComment(result, "r", undefined, { plan: parts });
+  assert.ok(note.includes("- QA: none for every part, no QA sub-issue\n"), note);
+  assert.ok(note.startsWith("**Coordinator split**: 2 sub-issues."), note);
+});
+
+test("the QA sub-issue is blocked by and lists only the parts that have QA", async () => {
+  const { linear, creates, relations } = fakeLinear();
+  const parts = scoped([
+    { qa: "none", review: "yes", scopeReason: "Why." },
+    { qa: "repo", review: "yes", scopeReason: "Why." },
+  ]);
+  const result = await splitIssue(parent, parts, linear);
+  assert.ok(result.qa);
+  assert.deepEqual(
+    result.qaParts.map((p) => p.key),
+    ["MET-52"],
+  );
+  const qaBody = creates.at(-1)?.description ?? "";
+  assert.ok(qaBody.includes("Blocked by MET-52."), qaBody);
+  assert.ok(!qaBody.includes("MET-51"), qaBody);
+  const toQa = relations.filter(([, blocked]) => blocked === result.qa?.id);
+  assert.deepEqual(toQa, [["id-MET-52", "id-MET-53"]]);
+});
+
+test("a qa:none label on the parent creates no QA sub-issue", async () => {
+  const { linear, creates } = fakeLinear();
+  const parts = scoped([
+    { qa: "repo", review: "yes", scopeReason: "Why." },
+    { qa: "verify", review: "yes", scopeReason: "Why." },
+  ]);
+  const result = await splitIssue(
+    { ...parent, labels: [...parent.labels, "QA:None "] },
+    parts,
+    linear,
+  );
+  assert.equal(result.qa, undefined);
+  assert.equal(creates.length, 2);
 });

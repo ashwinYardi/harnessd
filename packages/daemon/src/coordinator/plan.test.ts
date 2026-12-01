@@ -68,6 +68,7 @@ function brief(fields: Record<string, unknown> = {}): Record<string, unknown> {
     steps: ["Add the field."],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The UI.",
+    scopeReason: "Daemon code: review and repo QA.",
     ...fields,
   };
 }
@@ -157,7 +158,9 @@ test("parsePlanReply accepts a part with the fixed brief fields and a reason", (
         steps: ["Add the field."],
         verify: [{ run: "pnpm test", expect: "passes" }],
         outOfScope: "The UI.",
-        qa: "agent",
+        qa: "repo",
+        review: "yes",
+        scopeReason: "Daemon code: review and repo QA.",
       },
     ],
     reason: "The UI and the API are separate parts.",
@@ -166,20 +169,26 @@ test("parsePlanReply accepts a part with the fixed brief fields and a reason", (
   assert.equal(parsePlanReply(`Here:\n\`\`\`json\n${reply([brief()])}\n\`\`\``).ok, true);
 });
 
-test("parsePlanReply parses qa, and a missing qa means agent", () => {
-  for (const qa of ["tests", "agent"] as const) {
+test("parsePlanReply parses qa, and a missing qa means repo", () => {
+  for (const [qa, want] of [
+    ["none", "none"],
+    ["verify", "verify"],
+    ["repo", "repo"],
+    ["tests", "verify"],
+    ["agent", "repo"],
+  ] as const) {
     const parsed = parsePlanReply(reply([brief({ qa })]));
     assert.equal(parsed.ok, true, qa);
-    if (parsed.ok) assert.equal(parsed.parts[0]?.qa, qa);
+    if (parsed.ok) assert.equal(parsed.parts[0]?.qa, want);
   }
   const missing = parsePlanReply(reply([brief()]));
   assert.equal(missing.ok, true);
-  if (missing.ok) assert.equal(missing.parts[0]?.qa, "agent");
+  if (missing.ok) assert.equal(missing.parts[0]?.qa, "repo");
 
   for (const qa of ["test", "human", "", 5, null, true]) {
     const parsed = parsePlanReply(reply([brief({ qa })]));
     assert.equal(parsed.ok, false, JSON.stringify(qa));
-    if (!parsed.ok) assert.match(parsed.error, /parts\[0\]\.qa: expected tests or agent/);
+    if (!parsed.ok) assert.match(parsed.error, /parts\[0\]\.qa: expected none, verify or repo/);
   }
 });
 
@@ -346,53 +355,70 @@ test("the empty_field fix names the Done-when number a part must carry (MET-253,
   }
 });
 
-test("checkPlan rejects qa tests on a frontend part or a part with no Verify command", () => {
+test("checkPlan rejects qa verify on a frontend part or a part with no Verify command", () => {
   const frontend = parsePlanReply(
-    reply([brief({ role: "frontend", qa: "tests", files: ["packages/ui/app/src/x.tsx"] })]),
+    reply([brief({ role: "frontend", qa: "verify", files: ["packages/ui/app/src/x.tsx"] })]),
   );
   assert.equal(frontend.ok, true);
   if (frontend.ok) {
     assert.match(
       text(checkPlan(frontend.parts, issue())),
-      /parts\[0\]\.qa: a frontend part needs agent QA/,
+      /parts\[0\]\.qa: a frontend part needs repo QA/,
     );
   }
 
   for (const verify of [[], [{ run: " ", expect: "passes" }]]) {
-    const noVerify = parsePlanReply(reply([brief({ qa: "tests", verify })]));
+    const noVerify = parsePlanReply(reply([brief({ qa: "verify", verify })]));
     assert.equal(noVerify.ok, true);
     if (noVerify.ok) {
       assert.match(
         text(checkPlan(noVerify.parts, issue())),
-        /parts\[0\]\.qa: a part with no Verify command needs agent QA/,
+        /parts\[0\]\.qa: a part with no Verify command needs repo QA/,
       );
     }
   }
 
-  // Tests QA passes on a backend part whose Verify command proves it.
-  const ok = parsePlanReply(reply([brief({ qa: "tests" })]));
+  // Verify QA passes on a backend part whose Verify command proves it.
+  const ok = parsePlanReply(reply([brief({ qa: "verify" })]));
   assert.equal(ok.ok, true);
   if (ok.ok) assert.deepEqual(checkPlan(ok.parts, issue()), []);
-  // Agent QA is allowed on a frontend part and on a part with no Verify command.
-  const agent = parsePlanReply(
+  // Repo QA is allowed on a frontend part and on a part with no Verify command.
+  const repo = parsePlanReply(
     reply([
-      brief({ role: "frontend", qa: "agent", files: ["packages/ui/app/src/x.tsx"] }),
-      brief({ role: "backend", qa: "agent", verify: [], files: ["packages/daemon/src/a.ts"] }),
+      brief({ role: "frontend", qa: "repo", files: ["packages/ui/app/src/x.tsx"] }),
+      brief({ role: "backend", qa: "repo", verify: [], files: ["packages/daemon/src/a.ts"] }),
     ]),
   );
-  assert.equal(agent.ok, true);
-  if (agent.ok) {
-    const errors = text(checkPlan(agent.parts, issue()));
+  assert.equal(repo.ok, true);
+  if (repo.ok) {
+    const errors = text(checkPlan(repo.parts, issue()));
     assert.doesNotMatch(errors, /\.qa:/);
   }
 });
 
-test("the qa_mode fix says to set qa to agent, even with a Verify command (MET-253, R1)", () => {
+test("checkPlan rejects qa none on a frontend part and allows it on backend and docs parts (D-084)", () => {
+  const frontend = parsePlanReply(
+    reply([brief({ role: "frontend", qa: "none", files: ["packages/ui/app/src/x.tsx"] })]),
+  );
+  assert.equal(frontend.ok, true);
+  if (frontend.ok) {
+    const qa = checkPlan(frontend.parts, issue()).filter((error) => error.rule === "qa_mode");
+    assert.equal(qa.length, 1, text(qa));
+    assert.match(text(qa), /frontend part needs QA of the running product/);
+  }
+  for (const files of [["packages/daemon/src/a.ts"], ["docs/LOOP.md"]]) {
+    const ok = parsePlanReply(reply([brief({ qa: "none", files })]));
+    assert.equal(ok.ok, true);
+    if (ok.ok) assert.deepEqual(checkPlan(ok.parts, issue()), []);
+  }
+});
+
+test("the qa_mode fix says to set qa to repo, even with a Verify command (MET-253, R1)", () => {
   const frontend = parsePlanReply(
     reply([
       brief({
         role: "frontend",
-        qa: "tests",
+        qa: "verify",
         files: ["packages/ui/app/src/x.tsx"],
         verify: [{ run: "pnpm test", expect: "passes" }],
       }),
@@ -402,9 +428,63 @@ test("the qa_mode fix says to set qa to agent, even with a Verify command (MET-2
   if (frontend.ok) {
     const qa = checkPlan(frontend.parts, issue()).filter((error) => error.rule === "qa_mode");
     assert.equal(qa.length, 1, text(qa));
-    assert.match(PLAN_RULE_FIXES.qa_mode, /set qa to agent/);
+    assert.match(PLAN_RULE_FIXES.qa_mode, /set qa to repo/);
     assert.doesNotMatch(PLAN_RULE_FIXES.qa_mode, /Verify command/);
   }
+});
+
+test("parsePlanReply parses review and qa, with their defaults and aliases (D-084)", () => {
+  const parse = (fields: Record<string, unknown>) => {
+    const parsed = parsePlanReply(reply([brief(fields)]));
+    assert.equal(parsed.ok, true);
+    return parsed.ok ? parsed.parts[0] : undefined;
+  };
+  for (const qa of ["none", "verify", "repo"]) assert.equal(parse({ qa })?.qa, qa);
+  for (const review of ["yes", "no"]) assert.equal(parse({ review })?.review, review);
+  assert.equal(parse({})?.qa, "repo");
+  assert.equal(parse({})?.review, "yes");
+  assert.equal(parse({ qa: "tests" })?.qa, "verify");
+  assert.equal(parse({ qa: "agent" })?.qa, "repo");
+  assert.equal(parse({})?.scopeReason, "Daemon code: review and repo QA.");
+  for (const bad of [{ qa: "full" }, { review: "maybe" }, { review: true }, { scopeReason: 3 }]) {
+    const parsed = parsePlanReply(reply([brief(bad)]));
+    assert.equal(parsed.ok, false, JSON.stringify(bad));
+    if (!parsed.ok) assert.equal(parsed.rule, "shape");
+  }
+});
+
+test("checkPlan rejects a missing or blank scopeReason as an empty field (D-084)", () => {
+  for (const scopeReason of [undefined, "", "   "]) {
+    const parsed = parsePlanReply(reply([brief({ scopeReason })]));
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) continue;
+    const errors = checkPlan(parsed.parts, issue());
+    assert.ok(
+      errors.some((e) => e.rule === "empty_field" && /scopeReason/.test(e.text)),
+      text(errors),
+    );
+  }
+});
+
+test("review_mode: review no is only for a part with no code and no protected path (D-084)", () => {
+  const protectedPaths = ["docs/decisions/**", ".github/workflows/**"];
+  const check = (fields: Record<string, unknown>) => {
+    const parsed = parsePlanReply(reply([brief({ review: "no", qa: "none", ...fields })]));
+    assert.equal(parsed.ok, true);
+    return parsed.ok ? checkPlan(parsed.parts, issue(), undefined, protectedPaths) : [];
+  };
+  assert.deepEqual(check({ files: ["docs/LOOP.md", "README.mdx"] }), []);
+  for (const files of [
+    ["packages/daemon/src/a.ts"],
+    ["docs/LOOP.md", "packages/daemon/src/a.ts"],
+    ["docs/decisions/D-001-x.md"],
+  ]) {
+    const errors = check({ files }).filter((e) => e.rule === "review_mode");
+    assert.equal(errors.length, 1, files.join());
+    assert.match(errors[0]?.text ?? "", /review is yes for code and for a protected path/);
+  }
+  assert.equal(PLAN_RULE_FIXES.review_mode, "review is yes for code and for a protected path");
+  assert.equal(check({ review: "yes", files: ["packages/daemon/src/a.ts"] }).length, 0);
 });
 
 test("checkPlan sets no per-part Done-when or file cap (D-071)", () => {
@@ -487,6 +567,7 @@ test("a part may list backend and UI files; its role names where most work is (D
     steps: ["Do it."],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "Other parts.",
+    scopeReason: "Code: review and repo QA.",
     ...fields,
   });
   const mixed = [
@@ -731,7 +812,8 @@ test("checkPlan gives every error a plan rule id (MET-253)", () => {
     steps: ["Do it."],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The rest.",
-    qa: "agent",
+    qa: "repo",
+    scopeReason: "Code that needs a QA agent.",
   };
 
   const cases: Array<[string, PlanPart[], Issue, string]> = [
@@ -818,7 +900,7 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
     "Split rule: plan ONE part by default.",
     '"reason" must say why the issue stayed one part or why it split',
     "L is not allowed",
-    "Do not plan QA",
+    "harnessd adds the QA sub-issue itself",
     "## Coordinator instructions\nKeep parts small.",
     "## Issue MET-40: Agents show avatars",
     "- [ ] Avatars show",
@@ -831,7 +913,9 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
   assert.ok(prompt.includes('"goal": "one sentence"'), prompt);
   assert.ok(prompt.includes('"doneWhen": [1, 2]'), prompt);
   assert.ok(prompt.includes('"verify": [{ "run"'), prompt);
-  assert.ok(prompt.includes('"qa": "tests" | "agent"'), prompt);
+  assert.ok(prompt.includes('"qa": "none" | "verify" | "repo"'), prompt);
+  assert.ok(prompt.includes('"review": "yes" | "no"'), prompt);
+  assert.ok(prompt.includes('"scopeReason"'), prompt);
   assert.ok(prompt.includes('"outOfScope"'), prompt);
 });
 
@@ -865,10 +949,10 @@ test("the plan prompt makes one part the default and asks for a stated split rea
   assert.doesNotMatch(prompt, /A frontend part lists no file in/);
   assert.match(
     prompt,
-    /Set "qa" to "tests" only when every Done-when item names a Verify command that proves it by exit code/,
+    /"verify": the daemon runs the Verify commands and no QA agent runs; use it only when every Done-when item names a Verify command that proves it by exit code/,
   );
   assert.match(prompt, /no UI work and no item that needs a running app, a browser or a viewport/);
-  assert.match(prompt, /In all other cases set "agent"/);
+  assert.match(prompt, /A frontend part is always "repo"/);
 });
 
 test("the plan prompt asks for decision IDs and forbids the read-everything line (D-044)", () => {

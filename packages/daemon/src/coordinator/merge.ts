@@ -134,6 +134,29 @@ export function pendingMerge(
   };
 }
 
+/**
+ * The merge record of a part with QA none: no QA sub-issue approved it, so `qaId` and `qaKey`
+ * are empty and the gate skips every QA write for it (D-084).
+ */
+export function pendingMergeWithoutQa(
+  part: LinkedIssue,
+  parent: Issue,
+  pr: { number: number; url: string; headRefOid: string },
+  now: Date,
+): PendingMerge {
+  return {
+    qaId: "",
+    qaKey: "",
+    parentId: parent.id,
+    parentKey: parent.key,
+    parentUrl: parent.url,
+    approvedAt: now.toISOString(),
+    prs: [
+      { partId: part.id, partKey: part.key, number: pr.number, url: pr.url, sha: pr.headRefOid },
+    ],
+  };
+}
+
 // --- one pass -------------------------------------------------------------------------
 
 /** The Linear calls the gate makes. A LinearClient satisfies it. */
@@ -147,6 +170,11 @@ export interface MergeDeps {
   linear: MergeLinear;
   notifier: Notifier;
   config: MergeConfig;
+  /**
+   * True when the part needs a reviewer approval at its head before it merges. Called each
+   * pass, so a label added later applies. Absent means every part needs one (D-013, D-084).
+   */
+  reviewRequired?: (pr: MergePr, entry: PendingMerge) => boolean | Promise<boolean>;
   /** `limits.qa_max_failures`: gate failures per parent before the human is asked (D-014). */
   maxFailures: number;
   /** The pause flag, re-read before each PR and right before each merge (MET-15). */
@@ -342,6 +370,13 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
 
   /** QA approved another commit: QA runs again on the new head. No failure is counted. */
   async function headMoved(entry: PendingMerge, pr: MergePr, head: string): Promise<void> {
+    if (entry.qaId === "") {
+      // A part with QA none: the loop queues it again once the new head has its review.
+      log(`${pr.partKey}: PR #${pr.number} moved from ${short(pr.sha)} to ${short(head)}`);
+      drop(entry);
+      await deps.save();
+      return;
+    }
     log(`${pr.partKey}: PR #${pr.number} moved from ${short(pr.sha)} to ${short(head)}, QA again`);
     await safely(`comment on ${entry.qaKey}`, () =>
       deps.linear.comment(
@@ -379,12 +414,14 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     await safely(`comment on ${entry.parentKey}`, () =>
       deps.linear.comment(
         entry.parentId,
-        `**harnessd merge**: ${reason} and it still cannot merge (D-069). ${entry.qaKey} and ${entry.parentKey} are in Needs input, and nothing is sent back again.\n\n${lines.join("\n")}\n`,
+        `**harnessd merge**: ${reason} and it still cannot merge (D-069). ${entry.qaId === "" ? entry.parentKey : `${entry.qaKey} and ${entry.parentKey}`} ${entry.qaId === "" ? "is" : "are"} in Needs input, and nothing is sent back again.\n\n${lines.join("\n")}\n`,
       ),
     );
-    await safely(`move ${entry.qaKey} to Needs input`, () =>
-      deps.linear.moveTo(entry.qaId, "Needs input"),
-    );
+    if (entry.qaId !== "") {
+      await safely(`move ${entry.qaKey} to Needs input`, () =>
+        deps.linear.moveTo(entry.qaId, "Needs input"),
+      );
+    }
     await safely(`move ${entry.parentKey} to Needs input`, () =>
       deps.linear.moveTo(entry.parentId, "Needs input"),
     );
@@ -427,6 +464,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       await safely(`re-queue ${pr.partKey}`, () => deps.linear.moveTo(pr.partId, "Ready"));
       log(`${pr.partKey}: PR #${pr.number} cannot merge, sent back`);
     }
+    if (entry.qaId === "") return;
     await safely(`comment on ${entry.qaKey}`, () =>
       deps.linear.comment(
         entry.qaId,
@@ -460,7 +498,9 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     }
     delete state.gateFailures[entry.parentId];
     await deps.save();
-    await safely(`move ${entry.qaKey} to Done`, () => deps.linear.moveTo(entry.qaId, "Done"));
+    if (entry.qaId !== "") {
+      await safely(`move ${entry.qaKey} to Done`, () => deps.linear.moveTo(entry.qaId, "Done"));
+    }
     const prs = entry.prs.map((p) => `[PR #${p.number}](${p.url})`).join(", ");
     await safely(`comment on ${entry.parentKey}`, () =>
       deps.linear.comment(
@@ -635,8 +675,12 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         continue;
       }
       // D-013 needs the reviewer's approval too, at the same head as QA's (MET-226, D-060).
+      // A part with review no needs no reviewer approval; CI and protected paths still apply.
       const reviewer = state.reviewerHeads?.[pr.partId];
-      if (reviewer?.verdict !== "approved" || reviewer.sha !== status.headRefOid) {
+      if (
+        (await (deps.reviewRequired?.(pr, entry) ?? true)) &&
+        (reviewer?.verdict !== "approved" || reviewer.sha !== status.headRefOid)
+      ) {
         log(`${pr.partKey}: PR #${pr.number} waits (reviewer approval pending)`);
         continue;
       }

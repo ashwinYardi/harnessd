@@ -44,6 +44,10 @@ export interface EditIssueBody {
   title?: string;
   description?: string;
   priority?: number;
+  /** A label to add to the issue; a label it already has is a no-op (D-084). */
+  addLabel?: string;
+  /** A label to remove; a label it lacks is a no-op (D-084). */
+  removeLabel?: string;
   idempotencyKey: string;
 }
 
@@ -71,6 +75,8 @@ const EDIT_BODY: BodySpec = {
   title: { type: "string", nonEmpty: true, max: 255 },
   description: { type: "string", max: 65_535 },
   priority: { type: "integer", min: 0, max: 4 },
+  addLabel: { type: "string", nonEmpty: true, max: 255 },
+  removeLabel: { type: "string", nonEmpty: true, max: 255 },
   idempotencyKey: { type: "string", required: true, min: 8, max: 128 },
 };
 
@@ -111,9 +117,17 @@ export function parseEditBody(body: unknown): EditIssueBody {
   if (value.title !== undefined) out.title = value.title as string;
   if (value.description !== undefined) out.description = value.description as string;
   if (value.priority !== undefined) out.priority = value.priority as number;
-  if (out.title === undefined && out.description === undefined && out.priority === undefined) {
+  if (value.addLabel !== undefined) out.addLabel = value.addLabel as string;
+  if (value.removeLabel !== undefined) out.removeLabel = value.removeLabel as string;
+  if (
+    out.title === undefined &&
+    out.description === undefined &&
+    out.priority === undefined &&
+    out.addLabel === undefined &&
+    out.removeLabel === undefined
+  ) {
     throw new HttpError(400, "invalid_body", "the request body is invalid", {
-      edit: "Give a title, a description or a priority.",
+      edit: "Give a title, a description, a priority, addLabel or removeLabel.",
     });
   }
   return out;
@@ -428,7 +442,15 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
     if (options.loop().runs.some((run) => run.issueKey === key)) {
       throw new HttpError(409, "busy", `${key} is running. Pause or wait for the run to end.`);
     }
+    const labelIds =
+      input.addLabel === undefined && input.removeLabel === undefined
+        ? undefined
+        : await context.linear.labelIdsAfter(record.issue.id, {
+            ...(input.addLabel === undefined ? {} : { add: input.addLabel }),
+            ...(input.removeLabel === undefined ? {} : { remove: input.removeLabel }),
+          });
     const issue = await context.linear.updateIssue(record.issue.id, {
+      ...(labelIds === undefined ? {} : { labelIds }),
       ...(input.title === undefined ? {} : { title: input.title }),
       ...(input.description === undefined ? {} : { description: input.description }),
       ...(input.priority === undefined ? {} : { priority: input.priority }),

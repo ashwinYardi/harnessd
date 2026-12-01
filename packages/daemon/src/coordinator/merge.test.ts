@@ -490,3 +490,109 @@ test("babysit: a refused branch update is recorded per head and becomes a fix wi
   assert.deepEqual(again.calls, []);
   assert.equal(state.triage?.babysitFixes?.part, 2);
 });
+
+// --- review and QA scope per part (D-084) ----------------------------------------------
+
+test("review yes needs the reviewer's approval at the head; review no does not (D-084)", async () => {
+  const yes = emptyLoopState();
+  const needs = deps({}, yes);
+  delete yes.reviewerHeads;
+  needs.d.reviewRequired = () => true;
+  await advanceMerges(yes, needs.d);
+  assert.deepEqual(needs.merged, [], "review yes: no merge without the reviewer");
+
+  const no = emptyLoopState();
+  const skips = deps({}, no);
+  delete no.reviewerHeads;
+  const asked: string[] = [];
+  skips.d.reviewRequired = (pr) => {
+    asked.push(pr.partKey);
+    return false;
+  };
+  const report = await advanceMerges(no, skips.d);
+  assert.deepEqual(skips.merged, [7], "review no: merges on green CI and QA's approval");
+  assert.deepEqual(report.merged, ["MET-2"]);
+  assert.deepEqual(asked, ["MET-2"]);
+});
+
+test("review no never lifts green CI or the protected-path rule (D-013, D-084)", async () => {
+  const red = emptyLoopState();
+  const failing = deps({ checks: [{ name: "t", state: "fail", detail: "FAILURE" }] }, red);
+  delete red.reviewerHeads;
+  failing.d.reviewRequired = () => false;
+  await advanceMerges(red, failing.d);
+  assert.deepEqual(failing.merged, [], "red CI still blocks");
+
+  const pending = emptyLoopState();
+  const waiting = deps({ checks: [] }, pending);
+  delete pending.reviewerHeads;
+  waiting.d.reviewRequired = () => false;
+  await advanceMerges(pending, waiting.d);
+  assert.deepEqual(waiting.merged, [], "no checks yet still waits");
+
+  const guarded = emptyLoopState();
+  const human = deps(
+    { files: [{ path: ".github/workflows/release.yml", additions: 1, deletions: 0 }] },
+    guarded,
+  );
+  delete guarded.reviewerHeads;
+  human.d.reviewRequired = () => false;
+  const report = await advanceMerges(guarded, human.d);
+  assert.deepEqual(human.merged, [], "a protected path still waits for the human");
+  assert.deepEqual(report.needsHuman, ["MET-2"]);
+});
+
+test("a part with QA none merges from an entry with no QA sub-issue and writes nothing to QA (D-084)", async () => {
+  const state = emptyLoopState();
+  const t = deps({}, state);
+  delete state.reviewerHeads;
+  const entry = state.merges[0];
+  assert.ok(entry);
+  entry.qaId = "";
+  entry.qaKey = "";
+  t.d.reviewRequired = () => false;
+  const comments: string[] = [];
+  t.d.linear.comment = async (id) => {
+    comments.push(id);
+    return "c";
+  };
+  const report = await advanceMerges(state, t.d);
+  assert.deepEqual(t.merged, [7], "review no and QA none merge on green CI alone");
+  assert.deepEqual(report.done, ["MET-1"]);
+  assert.deepEqual(
+    t.moves.map(([id]) => id).sort(),
+    ["parent", "part"],
+    "no move targets a QA sub-issue",
+  );
+  assert.ok(!comments.includes(""), "no comment targets a QA sub-issue");
+});
+
+test("a QA none part with review yes still waits for the reviewer's approval (D-084)", async () => {
+  const state = emptyLoopState();
+  const t = deps({}, state);
+  delete state.reviewerHeads;
+  const entry = state.merges[0];
+  assert.ok(entry);
+  entry.qaId = "";
+  entry.qaKey = "";
+  await advanceMerges(state, t.d);
+  assert.deepEqual(t.merged, []);
+  state.reviewerHeads = {
+    part: { sha: "sha7", verdict: "approved", findings: [], at: "2026-11-19T10:00:00.000Z" },
+  };
+  await advanceMerges(state, t.d);
+  assert.deepEqual(t.merged, [7]);
+});
+
+test("a QA none entry whose head moved is dropped with no QA re-queue (D-084)", async () => {
+  const state = emptyLoopState();
+  const t = deps({ headRefOid: "sha8" }, state);
+  const entry = state.merges[0];
+  assert.ok(entry);
+  entry.qaId = "";
+  entry.qaKey = "";
+  await advanceMerges(state, t.d);
+  assert.deepEqual(t.merged, []);
+  assert.equal(state.merges.length, 0);
+  assert.deepEqual(t.moves, [], "no QA sub-issue to move back to Ready");
+});

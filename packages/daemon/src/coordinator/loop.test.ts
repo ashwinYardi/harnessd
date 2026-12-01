@@ -986,7 +986,7 @@ test("an interrupted split reuses its live recorded parts and adds the missing Q
   const created = [...t.linear.created];
   const grills = grilled(t).length;
   const parts = record.parts.map((id) => t.linear.issues.get(id));
-  const qa = t.linear.issues.get(record.qa);
+  const qa = t.linear.issues.get(record.qa ?? "");
   assert.ok(parts[0] && parts[1] && qa);
 
   // As if the process stopped after creating the sub-issues: the parent is Ready again and

@@ -207,6 +207,40 @@ test("ctl edit sends the changed fields and an idempotency key", async () => {
   });
 });
 
+test("ctl edit sends --add-label and --remove-label, and repeats send the same body (D-084)", async () => {
+  const args = ["edit", "MET-12", "--add-label", "qa:none", "--idempotency-key", "label-key-1"];
+  const first = await run(args, { fetch: async () => json({ key: "MET-12" }) });
+  assert.equal(first.code, 0);
+  assert.deepEqual(first.calls[0], {
+    url: `${URL_BASE}/api/issues/MET-12/edit`,
+    method: "POST",
+    body: { idempotencyKey: "label-key-1", addLabel: "qa:none" },
+  });
+  const repeat = await run(args, { fetch: async () => json({ key: "MET-12" }) });
+  assert.deepEqual(repeat.calls[0], first.calls[0], "a repeat sends the same idempotent body");
+
+  const both = await run(
+    [
+      "edit",
+      "MET-12",
+      "--add-label",
+      "qa:verify",
+      "--remove-label",
+      "qa:none",
+      "--idempotency-key",
+      "label-key-2",
+    ],
+    { fetch: async () => json({ key: "MET-12" }) },
+  );
+  assert.deepEqual((both.calls[0]?.body ?? {}) as object, {
+    idempotencyKey: "label-key-2",
+    addLabel: "qa:verify",
+    removeLabel: "qa:none",
+  });
+  const missing = await run(["edit", "MET-12", "--add-label"]);
+  assert.equal(missing.code, 2);
+});
+
 test("ctl edit reads --description-file", async () => {
   const dir = await mkdtemp(join(tmpdir(), "harnessd-ctl-file-"));
   roots.push(dir);

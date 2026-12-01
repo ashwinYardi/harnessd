@@ -16,6 +16,7 @@ import { coordinatorTask, extractJson, type RunReply, runForReply } from "./gril
 import { type OwnerGate, parseOwnerGate } from "./owner-gate.ts";
 import type { GrillContext } from "./prompt.ts";
 import { loadRepoTools, type RepoTools, unknownRunners } from "./repo-tools.ts";
+import { isNoCodePart } from "./scope-labels.ts";
 
 /** Roles a planned part can have. QA is added by harnessd, never planned. */
 export const PART_ROLES = ["backend", "frontend"] as const;
@@ -25,9 +26,19 @@ export function isPartRole(value: string): value is PartRole {
   return (PART_ROLES as readonly string[]).includes(value);
 }
 
-/** How QA judges a part: its Verify commands, or a QA agent (D-053). */
-export const PART_QA = ["tests", "agent"] as const;
+/**
+ * The QA scope of a part (D-053, D-084): `none` runs no QA, `verify` runs the part's Verify
+ * commands, `repo` runs the QA agent, with the repo's live app when `[qa]` sets a kind.
+ */
+export const PART_QA = ["none", "verify", "repo"] as const;
 export type PartQa = (typeof PART_QA)[number];
+
+/** Whether a reviewer judges the part's PR (D-060, D-084). */
+export const PART_REVIEW = ["yes", "no"] as const;
+export type PartReview = (typeof PART_REVIEW)[number];
+
+/** The names D-053 gave the QA mark; a plan reply or an old body may still use them. */
+const QA_ALIASES: Record<string, PartQa> = { tests: "verify", agent: "repo" };
 
 const SIZES: readonly Size[] = ["S", "M", "L"];
 
@@ -48,6 +59,7 @@ export const PLAN_RULES = [
   "done_when_range",
   "uncovered_item",
   "qa_mode",
+  "review_mode",
   "unknown_runner",
   "brief_pointer",
 ] as const;
@@ -72,6 +84,7 @@ export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   done_when_range: "D-049",
   uncovered_item: "D-049",
   qa_mode: "D-053",
+  review_mode: "D-084",
   unknown_runner: "D-049",
   brief_pointer: "D-049",
 };
@@ -88,7 +101,8 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   docs_only_part: "keep a docs-only ticket as one part",
   done_when_range: "use Done-when numbers from the parent list",
   uncovered_item: "cover every parent Done-when item in a part",
-  qa_mode: "set qa to agent",
+  qa_mode: "set qa to repo",
+  review_mode: "review is yes for code and for a protected path",
   unknown_runner:
     "take each Verify command from the repo's package.json scripts, and use the test runner it names",
   brief_pointer: "copy the required text into Goal and Steps; put a link only in Spec links",
@@ -217,8 +231,12 @@ export interface PlanPart {
   steps: string[];
   /** The commands that prove the part, and what each must show. */
   verify: PlanVerify[];
-  /** How QA judges the part; absent means agent QA (D-053). */
+  /** The QA scope; absent means repo (D-053, D-084). */
   qa?: PartQa;
+  /** Whether a reviewer judges the part; absent means yes (D-084). */
+  review?: PartReview;
+  /** One line that explains the review and QA choices (D-084). Blank fails the plan check. */
+  scopeReason?: string;
   ownerGate?: OwnerGate;
   /** What this part leaves to another part or to a later ticket. */
   outOfScope: string;
@@ -275,7 +293,9 @@ export const PLAN_REPLY_SHAPE = `{
     "files": ["repo/relative/path.ts"],
     "steps": ["one action"],
     "verify": [{ "run": "command", "expect": "what its output must show" }],
-    "qa": "tests" | "agent",
+    "qa": "none" | "verify" | "repo",
+    "review": "yes" | "no",
+    "scopeReason": "one line that explains the review and QA choices",
     "ownerGate": { "question": "string", "trigger": "${ESCALATION_TRIGGERS.join(" | ")}", "options": ["string"], "recommendation": "string" },
     "outOfScope": "what this part leaves to another part",
     "decisions": [{ "id": "D-NNN", "line": "why it applies to this part" }],
@@ -307,6 +327,8 @@ const PART_KEYS = [
   "steps",
   "verify",
   "qa",
+  "review",
+  "scopeReason",
   "ownerGate",
   "outOfScope",
   "decisions",
@@ -384,6 +406,11 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
     if ("error" in verify) return shapeError(verify.error);
     const qa = parsePartQa(raw.qa, `${path}.qa`);
     if ("error" in qa) return shapeError(qa.error);
+    const review = parsePartReview(raw.review, `${path}.review`);
+    if ("error" in review) return shapeError(review.error);
+    if (raw.scopeReason !== undefined && typeof raw.scopeReason !== "string") {
+      return shapeError(`${path}.scopeReason: expected a string`);
+    }
     const decisions = parseDecisions(raw.decisions, `${path}.decisions`, options);
     if ("error" in decisions) return shapeError(decisions.error);
     const calls = parsePartCalls(raw.calls, `${path}.calls`);
@@ -399,6 +426,8 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
       verify: verify.value,
       outOfScope: (raw.outOfScope as string).trim(),
       qa: qa.value,
+      review: review.value,
+      scopeReason: typeof raw.scopeReason === "string" ? oneLineText(raw.scopeReason) : "",
     };
     if (decisions.value.length > 0) part.decisions = decisions.value;
     if (calls.value.length > 0) part.calls = calls.value;
@@ -457,14 +486,29 @@ function parseVerify(raw: unknown, path: string): { value: PlanVerify[] } | { er
   return { value };
 }
 
-/** How QA judges a part: tests or agent. A missing value means agent (D-053). */
+function oneLineText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/** The QA scope of a part. A missing value means repo; tests and agent are aliases (D-084). */
 function parsePartQa(raw: unknown, path: string): { value: PartQa } | { error: string } {
-  if (raw === undefined) return { value: "agent" };
-  const qa = typeof raw === "string" ? raw.trim() : "";
-  if (!(PART_QA as readonly string[]).includes(qa)) {
-    return { error: `${path}: expected tests or agent, got ${JSON.stringify(raw)}` };
+  if (raw === undefined) return { value: "repo" };
+  const qa = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  const value = QA_ALIASES[qa] ?? ((PART_QA as readonly string[]).includes(qa) ? qa : undefined);
+  if (value === undefined) {
+    return { error: `${path}: expected none, verify or repo, got ${JSON.stringify(raw)}` };
   }
-  return { value: qa as PartQa };
+  return { value: value as PartQa };
+}
+
+/** Whether a reviewer judges the part. A missing value means yes (D-084). */
+function parsePartReview(raw: unknown, path: string): { value: PartReview } | { error: string } {
+  if (raw === undefined) return { value: "yes" };
+  const review = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (!(PART_REVIEW as readonly string[]).includes(review)) {
+    return { error: `${path}: expected yes or no, got ${JSON.stringify(raw)}` };
+  }
+  return { value: review as PartReview };
 }
 
 /**
@@ -551,6 +595,7 @@ export function checkPlan(
   parts: readonly PlanPart[],
   parent: Issue,
   repo?: RepoTools,
+  protectedPaths: readonly string[] = [],
 ): PlanCheckError[] {
   const errors: PlanCheckError[] = [];
   const fail = (rule: PlanRule, text: string): void => {
@@ -651,13 +696,25 @@ export function checkPlan(
       );
     }
     // QA from tests needs a runnable proof and no UI or live-app check (D-053).
-    if (part.qa === "tests") {
+    if (part.qa === "none" && part.role === "frontend") {
+      fail("qa_mode", `${path}.qa: a frontend part needs QA of the running product (repo)`);
+    }
+    if (part.qa === "verify") {
       if (part.role === "frontend") {
-        fail("qa_mode", `${path}.qa: a frontend part needs agent QA`);
+        fail("qa_mode", `${path}.qa: a frontend part needs repo QA`);
       }
       if (!part.verify.some((check) => check.run.trim() !== "")) {
-        fail("qa_mode", `${path}.qa: a part with no Verify command needs agent QA`);
+        fail("qa_mode", `${path}.qa: a part with no Verify command needs repo QA`);
       }
+    }
+    if (part.review === "no" && !isNoCodePart(part.files, protectedPaths)) {
+      fail("review_mode", `${path}.review: review is yes for code and for a protected path`);
+    }
+    if ((part.scopeReason ?? "").trim() === "") {
+      fail(
+        "empty_field",
+        `${path}.scopeReason: expected one line that explains the review and QA choices`,
+      );
     }
     if (part.outOfScope.trim() === "") {
       fail("empty_field", `${path}.outOfScope: expected what the part leaves out`);
@@ -737,14 +794,16 @@ export function buildPlanPrompt({
       "- Only plan parts with real work. An issue with no UI work gets no frontend part; one with only UI work gets no backend part.",
       "- Each part is size S (about 30 minutes) or M (about 2 hours). L is not allowed: split larger work into more parts (D-014).",
       '- "reason" must say why the issue stayed one part or why it split, also for a one-part plan. For a split, name why: the work does not fit size M, or it has independent chunks. A plan with no reason is invalid.',
-      "- Do not plan QA; harnessd adds the QA part itself.",
+      "- harnessd adds the QA sub-issue itself; you only choose the QA scope of each part.",
       '- Each part lists the decision records it depends on in "decisions": [{ "id": "D-NNN", "line": "why it applies" }]. The builder reads only its brief and these records (D-044).',
       '- Each part lists the grill calls that apply to it in "calls": the call numbers below, or their question texts.',
       '- Each part carries its brief: "goal" (one sentence), "doneWhen" (the 1-based numbers of the parent "Done when" items it covers), "files" (the repo-relative paths it changes), "steps" (one action each), "verify" (each command and what its output must show) and "outOfScope".',
       'Set the optional "ownerGate" only when the part brief depends on an owner choice the grill could not settle. The loop will ask its non-empty "question" after the part’s blockers merge. Use one listed "trigger". Omit "options" and "recommendation" when absent. If supplied, options must list at least one non-empty choice and recommendation must be non-empty.',
       'Never write "if no pick, change nothing" or a similar instruction into a part brief.',
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
-      '- Set "qa" to "tests" only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. In all other cases set "agent".',
+      '- Set "qa" per part to the smallest scope that proves the part. "none": no QA (a part with no code, or a backend part whose Verify commands and review are enough). "verify": the daemon runs the Verify commands and no QA agent runs; use it only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. "repo": a QA agent checks the part, with the repo\'s live app when it has one. A frontend part is always "repo".',
+      '- Set "review" to "no" only for a part with no code: every file it lists ends in .md or .mdx, and none is a protected path. Review is "yes" for code and for a protected path.',
+      '- Set "scopeReason" to one line that explains both the review and the QA choice of the part.',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',
       'Copy every required text into the brief. Never tell the builder to read a comment or another issue ("see the comment above", "as described in MET-12"); the builder cannot read them (MET-289).',
       "You may read files in this repo; do not edit anything.",
@@ -787,6 +846,8 @@ export interface PlanDeps {
   budgetMs?: number;
   /** Turn cap of each planning run. Default `COORDINATOR_MAX_TURNS` (D-045). */
   maxTurns?: number;
+  /** `merge.protected_paths`: a part that lists one of them keeps review (D-011, D-084). */
+  protectedPaths?: readonly string[];
 }
 
 export const DEFAULT_PLAN_BUDGET_MS = 10 * 60_000;
@@ -902,7 +963,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       checks = [{ rule: parsed.rule, text: parsed.error }];
       continue;
     }
-    const problems = checkPlan(parsed.parts, issue, repo);
+    const problems = checkPlan(parsed.parts, issue, repo, deps.protectedPaths ?? []);
     if (problems.length === 0) {
       return {
         parts: parsed.parts,

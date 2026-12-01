@@ -9,7 +9,8 @@ import {
 } from "@harnessd/shared";
 import type { LinearClient } from "../linear/client.ts";
 import { formatOwnerGate } from "./owner-gate.ts";
-import type { PartQa, PartRole, PlanPart } from "./plan.ts";
+import type { PartQa, PartReview, PartRole, PlanPart } from "./plan.ts";
+import { type EffectiveScope, effectiveScope } from "./scope-labels.ts";
 
 /** Roles of a sub-issue: a planned part, or the QA part harnessd adds. */
 export type SubIssueRole = PartRole | "qa";
@@ -155,8 +156,9 @@ export function formatPartDescription(
   const why = extractSection(parent.description, "Why") || `Part of ${parent.key}.`;
   const decisions = part.decisions ?? [];
   const partCalls = resolvePartCalls(part, calls);
-  // A part from before this field, or a hand-made plan, gets agent QA (D-053).
-  const qa: PartQa = part.qa === "tests" ? "tests" : "agent";
+  // A part from before these fields, or a hand-made plan, gets repo QA and a review (D-084).
+  const qa: PartQa = part.qa ?? "repo";
+  const review: PartReview = part.review ?? "yes";
   const lines = [
     partMarker(id),
     `Part of [${parent.key}](${parent.url}): ${parent.title}. Role: ${part.role}.`,
@@ -177,6 +179,7 @@ export function formatPartDescription(
     ...part.verify.map((check) => `- \`${check.run}\` → ${check.expect}`),
     "",
     `**QA**: ${qa}`,
+    `**Review**: ${review}`,
     "",
     ...(part.ownerGate === undefined ? [] : [formatOwnerGate(part.ownerGate), ""]),
     "**Out of scope**",
@@ -227,6 +230,12 @@ export function formatQaDescription(parent: Issue, parts: readonly LinkedIssue[]
   ].join("\n");
 }
 
+/** Options of {@link splitIssue}. */
+export interface SplitOptions {
+  /** `merge.protected_paths`, for the review floor (D-011, D-084). */
+  protectedPaths?: readonly string[];
+}
+
 /** The Linear calls a split makes. A LinearClient satisfies it. */
 export type SplitLinear = Pick<
   LinearClient,
@@ -236,7 +245,12 @@ export type SplitLinear = Pick<
 export interface SplitResult {
   /** Backend and frontend sub-issues, in plan order (existing ones first when reused). */
   parts: LinkedIssue[];
-  qa: LinkedIssue;
+  /** The effective review and QA scope of each part, in the order of `parts` (D-084). */
+  scopes: EffectiveScope[];
+  /** The QA sub-issue. Absent when every part has QA none (D-084). */
+  qa?: LinkedIssue;
+  /** The parts the QA sub-issue covers: the parts with a QA scope other than none. */
+  qaParts: LinkedIssue[];
   /** Keys of the sub-issues this call created. */
   created: string[];
   /** Number of "blocks" relations this call created. */
@@ -273,6 +287,7 @@ export async function splitIssue(
   linear: SplitLinear,
   children?: LinkedIssue[],
   calls: readonly Call[] = [],
+  options: SplitOptions = {},
 ): Promise<SplitResult> {
   const existing = (children ?? (await linear.listChildren(parent.id))).filter(isLiveChild);
   const byMarker = new Map<string, LinkedIssue>();
@@ -311,11 +326,18 @@ export async function splitIssue(
   }
   if (parts.length === 0) throw new Error(`${parent.key}: nothing to split, the plan is empty`);
 
+  const protectedPaths = options.protectedPaths ?? [];
+  const scopes = parts.map((part) =>
+    effectiveScope({ body: part.description, labels: parent.labels, protectedPaths }),
+  );
+  const qaParts = parts.filter((_, i) => scopes[i]?.qa !== "none");
+  // The QA sub-issue covers only the parts that have QA. With none of those, no QA sub-issue
+  // is created; an existing one is kept (D-084).
   let qa = byMarker.get("qa");
-  if (qa === undefined) {
+  if (qa === undefined && qaParts.length > 0) {
     qa = await linear.createSubIssue(parent.id, {
       title: `QA: ${parent.title}`,
-      description: formatQaDescription(parent, parts),
+      description: formatQaDescription(parent, qaParts),
       state: "Ready",
       labels,
     });
@@ -323,8 +345,9 @@ export async function splitIssue(
   }
 
   let related = 0;
-  for (const part of parts) {
-    if (qa.blockers.some((b) => b.id === part.id || b.key === part.key)) continue;
+  for (const part of qa === undefined ? [] : qaParts) {
+    if (qa?.blockers.some((b) => b.id === part.id || b.key === part.key)) continue;
+    if (qa === undefined) continue;
     await linear.createBlocksRelation(part.id, qa.id);
     related++;
   }
@@ -338,7 +361,7 @@ export async function splitIssue(
     await linear.createBlocksRelation(previous.id, part.id);
     related++;
   }
-  return { parts, qa, created, related };
+  return { parts, scopes, ...(qa === undefined ? {} : { qa }), qaParts, created, related };
 }
 
 /**
@@ -361,27 +384,56 @@ export function noLiveQaWarning(
   return { line: NO_LIVE_QA_NOTE, warnedAt: now };
 }
 
+/** What the split note needs besides the result: the plan's reasons and the parent's labels. */
+export interface SplitNoteScope {
+  /** The planned parts in the order of `result.parts`; the reason of each is shown. */
+  plan?: readonly PlanPart[];
+}
+
+/** One part's `review: <yes|no>, QA: <scope> — <reason>` text, with a label override shown. */
+export function formatScopeLine(scope: EffectiveScope, reason?: string): string {
+  const review =
+    scope.reviewLabel === undefined || scope.review === scope.planReview
+      ? scope.review
+      : `${scope.review} (label ${scope.reviewLabel}; plan: ${scope.planReview})`;
+  const qa =
+    scope.qaLabel === undefined || scope.qa === scope.planQa
+      ? scope.qa
+      : `${scope.qa} (label ${scope.qaLabel}; plan: ${scope.planQa})`;
+  const why = reason?.trim() ? ` — ${oneLine(reason)}` : "";
+  return `review: ${review}, QA: ${qa}${why}`;
+}
+
 /**
  * The parent comment after a split that created something (MET-162). Each part names its
- * goal and files; the QA line names the parts that block it. The note always ends with
- * `Reason: <reason>`, for a split and for a one-part plan. `noLiveQa` is the warning line
- * that goes just before the reason (MET-180).
+ * goal, files, and its review and QA choice with a reason (D-084); the QA line names the parts
+ * it covers, or says there is no QA sub-issue. The note always ends with `Reason: <reason>`,
+ * for a split and for a one-part plan. `noLiveQa` is the warning line that goes just before
+ * the reason (MET-180).
  */
 export function formatSplitComment(
   result: SplitResult,
   reason?: string,
   noLiveQa?: string,
+  note: SplitNoteScope = {},
 ): string {
-  const lines = [`**Coordinator split**: ${result.parts.length + 1} sub-issues.`, ""];
-  for (const part of result.parts) {
+  const total = result.parts.length + (result.qa === undefined ? 0 : 1);
+  const lines = [`**Coordinator split**: ${total} sub-issues.`, ""];
+  for (const [i, part] of result.parts.entries()) {
     const role = readPartMarker(part.description)?.role ?? "part";
     const goal = oneLine(extractSection(part.description, "Goal") || part.title);
     const files = sectionList(extractSection(part.description, "Files"));
     lines.push(`- ${part.key} ${role} (${part.size ?? "?"}): ${goal}`);
     lines.push(`  Files: ${files.length > 0 ? files.join(", ") : "(none)"}`);
+    const scope = result.scopes[i];
+    if (scope !== undefined) {
+      lines.push(`  Scope: ${formatScopeLine(scope, note.plan?.[i]?.scopeReason)}`);
+    }
   }
   lines.push(
-    `- ${result.qa.key} qa (${result.qa.size ?? "?"}): blocked by ${result.parts.map((p) => p.key).join(", ")}`,
+    result.qa === undefined
+      ? "- QA: none for every part, no QA sub-issue"
+      : `- ${result.qa.key} qa (${result.qa.size ?? "?"}): blocked by ${result.qaParts.map((p) => p.key).join(", ")}`,
     "",
     ...(noLiveQa === undefined ? [] : [noLiveQa]),
     `Reason: ${reason?.trim() ? oneLine(reason) : "not given"}`,

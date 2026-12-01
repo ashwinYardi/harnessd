@@ -46,6 +46,7 @@ import type { Notifier } from "./notifier.ts";
 import type { PartQa } from "./plan.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { type QaApp, type QaAppInput, type QaAppStart, startQaApp } from "./qa-app.ts";
+import { readPartQa } from "./scope-labels.ts";
 import { extractSection, readPartMarker, sectionList } from "./split.ts";
 import type { LoopState, NotJudgedCount, QaCase, ReviewedHead } from "./state.ts";
 
@@ -749,10 +750,12 @@ export function partVerify(part: LinkedIssue): string[] {
   return sectionList(extractSection(part.description, "Verify")).map((line) => line.trim());
 }
 
-/** How QA judges the part: from its Verify commands, or with the QA agent (D-053). */
+/**
+ * The QA scope the part body names: its Verify commands, the QA agent or none (D-053, D-084).
+ * The label override is applied by the loop, which passes the effective scope in `scope`.
+ */
 export function partQaMode(part: LinkedIssue): PartQa {
-  const match = /^\s*\*\*QA\*\*\s*:\s*(tests|agent)\s*$/im.exec(part.description);
-  return match?.[1]?.toLowerCase() === "tests" ? "tests" : "agent";
+  return readPartQa(part.description);
 }
 
 /** One Verify line split into its command and what its output must show. */
@@ -1379,6 +1382,8 @@ export interface QaRunInput {
   parts: LinkedIssue[];
   /** The reviewer-approved heads captured by the loop when it dispatched this round. */
   approvedHeads?: Readonly<Record<string, string>>;
+  /** The effective QA scope per part id, with the parent's labels applied (D-084). */
+  scopes?: Readonly<Record<string, PartQa>>;
   /** The last judged head per part, so a changed head after a send-back is a re-QA (D-054). */
   reviewedHeads?: LoopState["reviewedHeads"];
   /** D-014 budget of the whole round: checkouts, tests and agent runs. */
@@ -1511,12 +1516,12 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     const checklist = qaChecklist(parent, part);
     // A `QA: tests` part needs a backticked command on every Verify line; otherwise it
     // falls back to the QA agent (D-053).
-    const qaMode = partQaMode(part);
+    const qaMode = input.scopes?.[part.id] ?? partQaMode(part);
     const verifyChecks = partVerifyChecks(part);
-    const testsMode = qaMode === "tests" && partVerifyComplete(part);
+    const testsMode = qaMode === "verify" && partVerifyComplete(part);
     if (testsMode) {
       log(`${qa.key}: QA from Verify commands on ${part.key}, ${verifyChecks.length} commands`);
-    } else if (qaMode === "tests") {
+    } else if (qaMode === "verify") {
       log(`${qa.key}: ${part.key} has a Verify line with no backticked command, using agent QA`);
     }
     let pr: PullRequest | undefined;

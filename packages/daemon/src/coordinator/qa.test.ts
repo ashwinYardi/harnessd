@@ -2762,3 +2762,17 @@ test("QA numbers the part's own Done-when list as the builder did, so Evidence n
   );
   assert.ok(!prompt.includes("match each Evidence entry to an item by its text"));
 });
+
+test("partQaMode reads none, verify and repo, maps the old names and defaults to repo (D-084)", async () => {
+  const { partQaMode } = await import("./qa.ts");
+  const mode = (line: string) =>
+    partQaMode({
+      description: `**Verify**\n- \`x\` → y\n\n${line}\n\n**Out of scope**\nz`,
+    } as never);
+  assert.equal(mode("**QA**: none"), "none");
+  assert.equal(mode("**QA**: verify"), "verify");
+  assert.equal(mode("**QA**: repo"), "repo");
+  assert.equal(mode("**QA**: tests"), "verify");
+  assert.equal(mode("**QA**: agent"), "repo");
+  assert.equal(mode(""), "repo");
+});

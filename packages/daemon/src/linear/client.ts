@@ -196,6 +196,14 @@ const TEAM_STATES_QUERY = `query TeamStates($teamId: String!) {
   team(id: $teamId) { id states(first: 100) { nodes { id name type } } }
 }`;
 
+const ISSUE_LABELS_QUERY = `query IssueLabels($id: String!) {
+  issue(id: $id) { id team { id } labels { nodes { id name } } }
+}`;
+
+const TEAM_LABELS_QUERY = `query TeamLabels($teamId: String!) {
+  team(id: $teamId) { id labels(first: 250) { nodes { id name } } }
+}`;
+
 const ISSUE_UPDATE_MUTATION = `mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) {
   issueUpdate(id: $id, input: $input) { success issue { ${ISSUE_FIELDS} updatedAt } }
 }`;
@@ -467,6 +475,8 @@ export class LinearClient {
       priority?: number;
       stateId?: string;
       sortOrder?: number;
+      /** The issue's full label list after the update (see {@link labelIdsAfter}). */
+      labelIds?: string[];
     },
   ): Promise<BoardIssue> {
     const update: Record<string, unknown> = {};
@@ -475,6 +485,7 @@ export class LinearClient {
     if (input.priority !== undefined) update.priority = input.priority;
     if (input.stateId !== undefined) update.stateId = input.stateId;
     if (input.sortOrder !== undefined) update.sortOrder = input.sortOrder;
+    if (input.labelIds !== undefined) update.labelIds = input.labelIds;
     const data: { issueUpdate: { success: boolean; issue: RawIssue | null } } = await this.request(
       ISSUE_UPDATE_MUTATION,
       { id, input: update },
@@ -483,6 +494,45 @@ export class LinearClient {
       throw new LinearError("graphql", `Linear did not update ${id}.`);
     }
     return toBoardIssue(data.issueUpdate.issue, this.#remember(data.issueUpdate.issue));
+  }
+
+  /**
+   * The ids of an issue's labels after adding `add` and removing `remove`, both matched by name
+   * (case-insensitive) in the issue's team (D-073, D-084). Both are idempotent: adding a label
+   * the issue has, or removing one it lacks, changes nothing. An unknown name to add is an error.
+   */
+  async labelIdsAfter(
+    issueId: string,
+    change: { add?: string; remove?: string },
+  ): Promise<string[]> {
+    const data: {
+      issue: {
+        id: string;
+        team: { id: string } | null;
+        labels: { nodes: { id: string; name: string }[] } | null;
+      } | null;
+    } = await this.request(ISSUE_LABELS_QUERY, { id: issueId });
+    if (!data.issue) throw new LinearError("not_found", `Linear issue ${issueId} not found.`);
+    let labels = data.issue.labels?.nodes ?? [];
+    const same = (a: string, b: string): boolean =>
+      a.trim().toLowerCase() === b.trim().toLowerCase();
+    if (change.remove !== undefined) {
+      const name = change.remove;
+      labels = labels.filter((label) => !same(label.name, name));
+    }
+    const wanted = change.add;
+    if (wanted !== undefined && !labels.some((label) => same(label.name, wanted))) {
+      const teamId = data.issue.team?.id;
+      if (!teamId) throw new LinearError("not_found", `Linear issue ${issueId} has no team.`);
+      const team: { team: { labels: { nodes: { id: string; name: string }[] } } | null } =
+        await this.request(TEAM_LABELS_QUERY, { teamId });
+      const found = team.team?.labels.nodes.find((label) => same(label.name, wanted));
+      if (!found) {
+        throw new LinearError("not_found", `Linear team has no label "${wanted}".`);
+      }
+      labels = [...labels, found];
+    }
+    return labels.map((label) => label.id);
   }
 
   /** Moves an issue to a workflow state of its team, matched by name (case-insensitive). */

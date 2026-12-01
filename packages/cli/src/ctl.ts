@@ -24,7 +24,8 @@ Commands:
          [--milestone <name>] [--priority 0-4] [--state <name>]
          [--idempotency-key <key>]
   edit <key> [--title <text>] [--description <text> | --description-file <path>]
-         [--priority 0-4] [--idempotency-key <key>]
+         [--priority 0-4] [--add-label <name>] [--remove-label <name>]
+         [--idempotency-key <key>]
   comment <key> (<text> | --file <path>) [--idempotency-key <key>]
   cancel <key> [--idempotency-key <key>]
                                 Move the issue to Canceled
@@ -54,6 +55,8 @@ const VALUE_FLAGS = new Set([
   "--description-file",
   "--milestone",
   "--priority",
+  "--add-label",
+  "--remove-label",
   "--state",
   "--file",
   "--reason",
@@ -223,6 +226,8 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
             "--description",
             "--description-file",
             "--priority",
+            "--add-label",
+            "--remove-label",
             "--idempotency-key",
           ]),
         );
@@ -245,12 +250,20 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
           }
           body.priority = Number(priority);
         }
+        const addLabel = flag(parsed, "--add-label");
+        if (addLabel !== undefined) body.addLabel = addLabel;
+        const removeLabel = flag(parsed, "--remove-label");
+        if (removeLabel !== undefined) body.removeLabel = removeLabel;
         if (
           body.title === undefined &&
           body.description === undefined &&
-          body.priority === undefined
+          body.priority === undefined &&
+          body.addLabel === undefined &&
+          body.removeLabel === undefined
         ) {
-          throw new UsageError("Give --title, --description, --description-file or --priority.");
+          throw new UsageError(
+            "Give --title, --description, --description-file, --priority, --add-label or --remove-label.",
+          );
         }
         return needsDaemon(
           await createClient(io).post(`/api/issues/${encodeURIComponent(key)}/edit`, body),

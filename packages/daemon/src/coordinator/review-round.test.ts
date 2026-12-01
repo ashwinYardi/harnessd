@@ -2523,3 +2523,174 @@ for (const status of ["error", "timeout"] as const) {
     assert.equal(t.loop.snapshot().failed?.reviewer, undefined);
   });
 }
+
+// --- review and QA scope per part (D-084) ----------------------------------------------
+
+/** The review fixture with a part body that carries the plan's choice and files. */
+function scopedFixture(scope: {
+  review?: string;
+  qa?: string;
+  files?: string[];
+  labels?: string[];
+}) {
+  const fx = reviewFixture();
+  fx.part.description = [
+    partMarker("backend"),
+    "",
+    "**Goal**",
+    "Ship the API.",
+    "",
+    "**Done when**",
+    "- [ ] Works",
+    "",
+    "**Files**",
+    ...(scope.files ?? ["src/x.ts"]).map((f) => `- ${f}`),
+    "",
+    "**Verify**",
+    "- `pnpm test` → passes",
+    "",
+    ...(scope.qa === undefined ? [] : [`**QA**: ${scope.qa}`]),
+    ...(scope.review === undefined ? [] : [`**Review**: ${scope.review}`]),
+    "",
+    "**Size**: S",
+  ].join("\n");
+  fx.parent.labels = scope.labels ?? [];
+  return fx;
+}
+
+test("a part with review no starts no reviewer run, posts no comment and records no head (D-084)", async () => {
+  const fx = scopedFixture({ review: "no", qa: "repo" });
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  const report = await t.loop.tick();
+
+  assert.equal(
+    t.adapter.runs().filter((task) => task.role === "reviewer").length,
+    0,
+    "no reviewer run",
+  );
+  assert.equal(t.gh.reviews.length, 0, "no reviewer comment");
+  assert.equal(store.state.reviewerHeads?.[fx.part.id], undefined, "no reviewerHeads entry");
+  assert.deepEqual(report.dispatched, [fx.qa?.key], "QA starts with no reviewer approval");
+  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+});
+
+test("a review:no label on the parent skips the review, and a label added later applies (D-084)", async () => {
+  const fx = scopedFixture({ review: "yes", qa: "repo" });
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+  fx.parent.labels = [" Review:No"];
+
+  const report = await t.loop.tick();
+
+  assert.equal(t.adapter.runs().filter((task) => task.role === "reviewer").length, 0);
+  assert.deepEqual(report.dispatched, [fx.qa?.key]);
+  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+});
+
+test("review:no never skips the review of a part that touches a protected path (D-011, D-084)", async () => {
+  const fx = scopedFixture({
+    review: "yes",
+    qa: "repo",
+    files: [".github/workflows/release.yml"],
+    labels: ["review:no"],
+  });
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store: memoryStore(fx.state) });
+  t.gh.open(fx.part.key, 7);
+
+  const report = await t.loop.tick();
+
+  assert.deepEqual(report.dispatched, [fx.part.key], "the reviewer still runs");
+  assert.equal(t.adapter.runs()[0]?.role, "reviewer");
+  assert.ok(
+    t.logs.some((line) => line.includes("touches a protected path, review kept")),
+    t.logs.join("\n"),
+  );
+  t.adapter.pending[0]?.finish(
+    "ok",
+    undefined,
+    JSON.stringify({ decision: "approve", findings: [] }),
+  );
+  await t.loop.idle();
+});
+
+test("a part with QA none starts no QA run and goes to the merge gate once reviewed (D-084)", async () => {
+  const fx = scopedFixture({ review: "yes", qa: "none" });
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  const first = await t.loop.tick();
+  assert.deepEqual(first.dispatched, [fx.part.key], "the review runs, QA does not");
+  assert.equal(store.state.merges.length, 0, "review yes waits for the reviewer");
+  t.adapter.pending[0]?.finish(
+    "ok",
+    undefined,
+    JSON.stringify({ decision: "approve", findings: [] }),
+  );
+  await t.loop.idle();
+
+  const next = await t.loop.tick();
+  assert.deepEqual(next.dispatched, [], "no QA run");
+  assert.equal(t.adapter.runs().filter((task) => task.role === "qa").length, 0, "no QA agent ran");
+  const queued = store.state.merges.find((m) => m.prs.some((p) => p.partId === fx.part.id));
+  const merged = t.gh.merges.length > 0;
+  assert.ok(queued !== undefined || merged, "the part reached the merge gate");
+  if (queued !== undefined) {
+    assert.equal(queued.qaId, "", "an entry with no QA sub-issue");
+    assert.equal(queued.prs[0]?.sha, "sha7");
+  }
+});
+
+test("review no and QA none merge on green CI alone, with no review and no QA run (D-084)", async () => {
+  const fx = scopedFixture({ review: "no", qa: "none", files: ["docs/a.md"] });
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  const report = await t.loop.tick();
+
+  assert.deepEqual(report.dispatched, []);
+  assert.equal(t.adapter.runs().length, 0, "no reviewer and no QA agent ran");
+  assert.equal(t.gh.reviews.length, 0);
+  assert.ok(
+    t.gh.merges.length > 0 || store.state.merges.length > 0,
+    "queued for the merge gate, which needs only green CI",
+  );
+});
+
+test("a qa:none label added after the split cancels a QA sub-issue that covers no part (D-084)", async () => {
+  const fx = scopedFixture({ review: "yes", qa: "repo", labels: ["qa:none"] });
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store: memoryStore(fx.state) });
+  t.gh.open(fx.part.key, 7);
+
+  await t.loop.tick();
+
+  assert.equal(fx.qa?.state, "Canceled");
+  assert.equal(t.logs.filter((line) => line.includes("canceled, no part needs QA")).length, 1);
+  assert.equal(t.adapter.runs().filter((task) => task.role === "qa").length, 0);
+});
+
+test("conflicting qa labels keep the plan choice and log once (D-084)", async () => {
+  const fx = scopedFixture({ review: "no", qa: "repo", labels: ["qa:none", "qa:repo"] });
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store: memoryStore(fx.state) });
+  t.gh.open(fx.part.key, 7);
+
+  const report = await t.loop.tick();
+  await t.loop.tick();
+
+  assert.deepEqual(report.dispatched, [fx.qa?.key], "the plan's repo QA runs");
+  assert.equal(
+    t.logs.filter((line) => line === `${fx.parent.key}: conflicting qa labels, plan choice kept`)
+      .length,
+    1,
+    t.logs.join("\n"),
+  );
+  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+});
