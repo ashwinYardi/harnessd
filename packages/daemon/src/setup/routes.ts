@@ -3,8 +3,8 @@
 // from a request reaches a command line. Writes go through the config validator first.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import {
   type AgentRole,
   CHARACTERS,
@@ -19,13 +19,17 @@ import {
   type HarnessModels,
   harnessName,
   hasControlChar,
+  isTaskSourceId,
   type JobView,
   OPENCODE_PROVIDER,
   parseConfigFile,
   pickCharacter,
+  resolveTaskSource,
   SETUP_HARNESSES,
   type ServerEvent,
   type SetupHarnessId,
+  TASK_SOURCES,
+  type TaskSourceId,
   type TeamAgent,
   type TeamRow,
   validateTeam,
@@ -35,7 +39,7 @@ import { CLAUDE_CODE_CAPABILITIES, parseClaudeHelp } from "../adapters/claude-co
 import { CODEX_CAPABILITIES, type CodexModelList, codexModelList } from "../adapters/codex.ts";
 import type { LimitReader } from "../adapters/limit-read.ts";
 import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
-import { applyTableKey, withFileLock } from "../config/edit.ts";
+import { applyRootKey, applyTableKey, withFileLock } from "../config/edit.ts";
 import { loadConfig } from "../config/load.ts";
 import { resolveFallbacks } from "../config/merge.ts";
 import { applyTeam, type TeamChange, TeamEditError, type TeamEntry } from "../config/team.ts";
@@ -978,7 +982,51 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { source: true, read, ...holdNow() };
   }
 
+  /**
+   * GET /api/task-source (MET-392, D-087): the source the merged config selects, and the
+   * explicit `task_source` of the workspace file (null when it sets none).
+   */
+  async function taskSource(): Promise<{ source: TaskSourceId; configured: TaskSourceId | null }> {
+    const merged = await mergedConfig();
+    const text = await readText(workspaceFile);
+    let configured: TaskSourceId | null = null;
+    try {
+      const value = (parse(text) as { task_source?: unknown }).task_source;
+      if (typeof value === "string" && isTaskSourceId(value)) configured = value;
+    } catch {
+      // A broken file already answered 400 invalid_config through mergedConfig.
+    }
+    return { source: merged ? resolveTaskSource(merged) : "markdown", configured };
+  }
+
+  /**
+   * POST /api/task-source: writes top-level `task_source` to the workspace config as a text
+   * edit that keeps comments, validated first. A switch applies when the loop is next built;
+   * no task is copied between sources.
+   */
+  async function saveTaskSource(body: unknown) {
+    const value = (body as { source?: unknown } | null)?.source;
+    if (typeof value !== "string" || !isTaskSourceId(value)) {
+      throw new HttpError(
+        400,
+        "invalid_body",
+        `source must be one of ${TASK_SOURCES.map((id) => `"${id}"`).join(", ")}.`,
+      );
+    }
+    const text = applyRootKey(await readText(workspaceFile), "task_source", value);
+    validateConfigText(text, ".harnessd/config.toml");
+    await mkdir(dirname(workspaceFile), { recursive: true });
+    await writeAtomic(workspaceFile, text);
+    return taskSource();
+  }
+
   const routes: Route[] = [
+    { method: "GET", path: "/api/task-source", handler: taskSource },
+    {
+      method: "POST",
+      path: "/api/task-source",
+      handler: ({ body }) => queue(() => saveTaskSource(body)),
+    },
     { method: "GET", path: "/api/harnesses", handler: harnesses },
     { method: "GET", path: "/api/team", handler: team },
     { method: "POST", path: "/api/team", handler: ({ body }) => queue(() => saveTeam(body)) },

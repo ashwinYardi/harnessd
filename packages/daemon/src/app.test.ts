@@ -152,6 +152,8 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/loop",
         "POST /api/start",
         "GET /api/metrics",
+        "GET /api/task-source",
+        "POST /api/task-source",
         "GET /api/harnesses",
         "GET /api/team",
         "POST /api/team",

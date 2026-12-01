@@ -22,7 +22,7 @@ import type {
   Task,
   TokenUsage,
 } from "@harnessd/shared";
-import { emptyTokenUsage } from "@harnessd/shared";
+import { emptyTokenUsage, type TaskSourceId } from "@harnessd/shared";
 import { killProcessTree } from "../adapters/process.ts";
 import { resolveAgentConfig, resolveFallbacks } from "../config/merge.ts";
 import { type BodySpec, parseBody } from "../server/body.ts";
@@ -83,6 +83,8 @@ export interface CoordinatorChatOptions {
   /** The repo name the daemon shows; defaults to the path's base name. */
   repoName?: string;
   skillsDir?: string;
+  /** The active task source, named in the base prompt (MET-392). Default `linear`. */
+  taskSource?: () => TaskSourceId;
   config: () => MergedConfig;
   adapters: () => Partial<Record<HarnessId, HarnessAdapter>> | undefined;
   bus: EventBus;
@@ -672,6 +674,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       const prompt = cold
         ? `${await buildChatPrompt({
             repoDir: options.repoDir,
+            ...(options.taskSource === undefined ? {} : { taskSource: options.taskSource() }),
             ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
             ...(summary === undefined || summary === "" ? {} : { summary }),
           })}\n## Owner message\n\n${text}\n`

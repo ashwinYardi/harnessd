@@ -12,6 +12,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
+  applyRootKey,
+  createSecretStore,
   type ExecResult,
   findOnPath,
   isTransientDir,
@@ -86,6 +88,10 @@ export interface InitSystem {
   exec(cmd: string, args: readonly string[], options?: { inherit?: boolean }): Promise<ExecResult>;
   /** undefined when there is no terminal to ask on. */
   confirm?: (question: string) => Promise<boolean>;
+  /** Asks which task source to use; undefined when there is no terminal to ask on. */
+  chooseSource?: () => Promise<"linear" | "markdown">;
+  /** True when a Linear key is saved in the secret store. Default: look in the real store. */
+  linearKeySaved?: () => Promise<boolean>;
   sleep(ms: number): Promise<void>;
 }
 
@@ -294,6 +300,36 @@ async function writeConfig({ io, sys }: Step): Promise<void> {
   }
   await sys.fs.write(file, CONFIG_TEMPLATE);
   io.out(`config: wrote ${file}`);
+}
+
+/** The commented line the config template carries for the task source. */
+const TEMPLATE_SOURCE_LINE = '# task_source = "linear"';
+
+/**
+ * With no Linear key in the secret store or the environment, asks which task source to use
+ * and writes `task_source` to the global config.toml (MET-392, D-087). Without a terminal, or
+ * with --yes, it writes markdown. A config that already sets `task_source` is kept.
+ */
+async function chooseTaskSource({ io, sys }: Step, args: InitArgs): Promise<void> {
+  const file = join(globalDirFor(sys), "config.toml");
+  const text = (await sys.fs.read(file)) ?? "";
+  try {
+    if (parseConfigText(text, file).task_source !== undefined) return;
+  } catch {
+    return; // a broken config is reported by the skills step
+  }
+  if (sys.env.LINEAR_API_KEY?.trim()) return;
+  if (sys.linearKeySaved && (await sys.linearKeySaved().catch(() => false))) return;
+  const source = args.yes || sys.chooseSource === undefined ? "markdown" : await sys.chooseSource();
+  if (source === "linear") {
+    io.out("tasks: Linear. Save the key in Settings, Connections, or set LINEAR_API_KEY.");
+    return;
+  }
+  const next = text.includes(TEMPLATE_SOURCE_LINE)
+    ? text.replace(TEMPLATE_SOURCE_LINE, 'task_source = "markdown"')
+    : applyRootKey(text, "task_source", "markdown");
+  await sys.fs.write(file, next);
+  io.out('tasks: local markdown tasks (task_source = "markdown"); no Linear key needed');
 }
 
 const PIN_HEADER =
@@ -574,6 +610,7 @@ export async function runInit(
   const found = await detect(step);
   let ok = await installMissing(step, args, found);
   await writeConfig(step);
+  await chooseTaskSource(step, args);
   ok = (await installSkills(step)) && ok;
   ok = (await writeVerifyApp(step, args)) && ok;
 
@@ -616,6 +653,18 @@ function execNode(
     child.on("error", (e) => done({ code: 127, stdout, stderr: e.message }));
     child.on("close", (code) => done({ code: code ?? 1, stdout, stderr }));
   });
+}
+
+async function askSourceTty(): Promise<"linear" | "markdown"> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await rl.question(
+      "No Linear key found. Where do tasks live?\n  1) Local markdown tasks in the repo (no Linear)\n  2) Linear\nChoose [1]: ",
+    );
+    return /^(2|l|linear)$/i.test(answer.trim()) ? "linear" : "markdown";
+  } finally {
+    rl.close();
+  }
 }
 
 async function askTty(question: string): Promise<boolean> {
@@ -663,7 +712,15 @@ export function nodeSystem(): InitSystem {
       },
     },
     exec: execNode,
-    ...(process.stdin.isTTY && process.stdout.isTTY ? { confirm: askTty } : {}),
+    ...(process.stdin.isTTY && process.stdout.isTTY
+      ? { confirm: askTty, chooseSource: askSourceTty }
+      : {}),
+    linearKeySaved: async () => {
+      const home = process.env.HARNESSD_HOME?.trim();
+      const globalDir = home ? resolve(process.cwd(), home) : join(homedir(), ".harnessd");
+      const store = createSecretStore({ globalDir, env: process.env });
+      return (await store.state("linear.api_key")).set;
+    },
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   };
 }

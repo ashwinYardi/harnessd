@@ -828,6 +828,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     globalDir: deps.globalDir,
     repoName,
     skillsDir: join(deps.globalDir, "skills"),
+    taskSource: () => resolveTaskSource(runningConfig()),
     config: runningConfig,
     adapters: runningAdapters,
     bus,

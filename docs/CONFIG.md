@@ -102,7 +102,8 @@ Setting `protected_paths` replaces the whole list, so copy the defaults you want
 - **Default.** An explicit `task_source` always wins. Without it, the source is `linear` when the merged `[linear]` table has a `team_id` or a `project` in any layer, else `markdown`.
 - **Layers.** It merges like the other scalar keys: the workspace file wins over the global file.
 - **Linear checks.** `linear.key`, `linear.team` and `linear.states` run only for the `linear` source. For another source they are left out, and the loop needs no Linear key or team.
-- **No factory.** The markdown source lands in MET-26. Until then `markdown` gives the blocking check `tasks.source` (state missing). The daemon stays in setup, and `harnessd run --once` exits 1. Set `[linear] team_id`, or `task_source = "linear"`.
+- **Picking it.** Settings, Connections writes it through `POST /api/task-source` (docs/API.md) to the workspace `.harnessd/config.toml`, as a text edit that keeps comments. `harnessd init` writes `task_source = "markdown"` to the global config when no Linear key is found (docs/INSTALL.md). A change applies when the loop is next built, at daemon start or Start. Tasks are not copied between sources.
+- **Factory.** Both sources have a factory (docs/LOOP.md "The markdown source"). A selected source with none gives the blocking check `tasks.source`.
 
 The interface and how to add a source are in docs/LOOP.md "Task source".
 

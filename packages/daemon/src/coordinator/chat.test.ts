@@ -220,6 +220,7 @@ function makeChat(options: {
   adapters?: Partial<Record<HarnessId, HarnessAdapter>>;
   ready?: boolean;
   path?: string;
+  taskSource?: "linear" | "markdown";
 }): Harness {
   const fake = fakeAdapter(options.harness ?? "claude-code");
   const bus = createEventBus({ instanceId: "test" });
@@ -240,6 +241,9 @@ function makeChat(options: {
     repoDir: options.repo,
     globalDir: options.home,
     repoName: "harnessd",
+    ...(options.taskSource === undefined
+      ? {}
+      : { taskSource: () => options.taskSource ?? "linear" }),
     config: () => config(options.harness ?? "claude-code", options.fallback, options.fallbacks),
     ...(options.held === undefined ? {} : { held: options.held }),
     adapters: () => adapters,
@@ -400,6 +404,28 @@ test("a message in setup answers 409 setup_incomplete", async () => {
     h.chat.post({ text: "Hello.", idempotencyKey: "key-setup" }),
     "setup_incomplete",
   );
+});
+
+test("the base prompt names the active task source and drops Linear wording for markdown (MET-392)", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo, taskSource: "markdown" });
+  await h.chat.post({ text: "hello", idempotencyKey: "key-md-0001" });
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /## Task source/);
+  assert.match(run.task.prompt, /local markdown tasks/);
+  assert.match(run.task.prompt, /\.harnessd\/tasks\/<key>\.md/);
+  assert.match(run.task.prompt, /ctl move <key> --state Canceled/);
+  const note = run.task.prompt.slice(
+    run.task.prompt.indexOf("## Task source"),
+    run.task.prompt.indexOf("## Repo docs"),
+  );
+  assert.doesNotMatch(note, /Linear/);
+
+  const { home: home2, repo: repo2 } = await tempRoot();
+  const linear = makeChat({ home: home2, repo: repo2, taskSource: "linear" });
+  await linear.chat.post({ text: "hello", idempotencyKey: "key-ln-0001" });
+  const run2 = await waitFor(() => linear.fake.runs[0]);
+  assert.match(run2.task.prompt, /The task source is Linear/);
 });
 
 test("a chat whose ctl shim cannot be written rejects before spawn or history", async () => {

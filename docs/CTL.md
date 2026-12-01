@@ -135,6 +135,11 @@ harnessd ctl cancel MET-312 --idempotency-key cancel-met-312
 
 Exit 0 on the updated issue. Exit 1 when the issue is running (409 `busy`), is outside the
 configured team or project (404), the team has no `Canceled` state, or the write fails.
+
+On markdown tasks (D-088) cancel is the same call, `move --state Canceled`: the task file
+stays with `state: "Canceled"` and leaves the board. Every other ctl command works the same
+over either source. `ctl comment` lands in the task file under `## Comments`, with the author
+`owner`. A key looks like `T-12`, and `ctl` needs no new route.
 Exit 2 when the key is missing.
 
 ## `team`
