@@ -1048,6 +1048,77 @@ const pushChat = (item: NewChatItem): CoordinatorItem => {
   return stored;
 };
 
+/**
+ * One reply that holds every element the markdown renderer draws (MET-377), for QA and the
+ * screenshots: tables (one wide), a blockquote, a rule, strikethrough, a nested list, an
+ * autolink, a task list, a ts block, a wide block, a valid and an invalid Mermaid diagram,
+ * raw HTML and a javascript: link. A message that says "markdown" streams it live.
+ */
+const MARKDOWN_DEMO = [
+  "## Release check for MET-61",
+  "",
+  "The worktree cleanup is ready. Here is where each part stands.",
+  "",
+  "| Part | Owner | Runs | State |",
+  "|:---|:---|---:|:---:|",
+  "| Remove the worktree on failure | backend | 3 | Review |",
+  "| Log the cleanup | frontend | 1 | QA |",
+  "| Force a failure | qa | 12 | Merged |",
+  "",
+  "| Run | Started | Harness | Model | Worktree | Branch | Tokens in | Tokens out | Cost |",
+  "|---|---|---|---|---|---|---:|---:|---:|",
+  "| r-2041 | 09:12 | claude | sonnet | .harnessd/worktrees/met-61 | met-61-remove-worktree-on-failure | 182,400 | 9,210 | $0.84 |",
+  "| r-2042 | 09:40 | codex | gpt-5 | .harnessd/worktrees/met-62 | met-62-log-cleanup-with-run-link | 96,118 | 4,002 | $0.41 |",
+  "",
+  "> The owner asked for a small fix. Keep each part under 200 lines.",
+  "",
+  "---",
+  "",
+  "The first plan ~~kept the folder for a day~~ removes it at once. Next steps:",
+  "",
+  "1. Backend",
+  "   - Remove the folder in `finally`",
+  "   - Keep the branch for the PR",
+  "2. Frontend",
+  "   - Show the cleanup line in the log",
+  "",
+  "The PR is at https://github.com/demo/harnessd/pull/61.",
+  "",
+  "- [x] Plan approved",
+  "- [x] Backend part merged",
+  "- [ ] QA forced a failure",
+  "",
+  "```ts",
+  "export async function runPart(part: Part): Promise<RunResult> {",
+  "  const tree = await createWorktree(part.branch);",
+  "  try {",
+  '    return await harness.run(tree, { model: "sonnet" });',
+  "  } finally {",
+  "    await removeWorktree(tree); // MET-61",
+  "  }",
+  "}",
+  "```",
+  "",
+  "```sh",
+  'harnessd ctl issue create --title "Remove the worktree when a run fails" --state Backlog --parent MET-60 --label backend --estimate 2',
+  "```",
+  "",
+  "```mermaid",
+  "flowchart LR",
+  "  Plan --> Build --> Review --> QA --> Merged",
+  "  Build -. run fails .-> Cleanup[Remove worktree]",
+  "```",
+  "",
+  "```mermaid",
+  "flowchart LR",
+  "  Plan --> -->",
+  "```",
+  "",
+  'Raw HTML stays text: <script>alert("x")</script> and <img src=x onerror=alert(1)>.',
+  "",
+  "This link does not open: [click me](javascript:alert(1)).",
+].join("\n");
+
 // One finished exchange, so screenshots show a thread with no typing. Its ctl call was a
 // read, so the seeded board keeps its fixture.
 if (!empty) {
@@ -1228,6 +1299,13 @@ if (!empty) {
     });
   }
   pushChat({ type: "turn", turnId: writeTurn, state: "ended" });
+
+  // Every markdown element in one reply (MET-377), last, so it shows when the chat opens.
+  const markdownTurn = "demo-markdown";
+  pushChat({ type: "user", turnId: markdownTurn, text: "Show me the release check for MET-61." });
+  pushChat({ type: "turn", turnId: markdownTurn, state: "started" });
+  pushChat({ type: "assistant", turnId: markdownTurn, text: MARKDOWN_DEMO });
+  pushChat({ type: "turn", turnId: markdownTurn, state: "ended" });
 }
 
 /** The scripted reply's live turn, for the stop route and the one-at-a-time rule. */
@@ -1236,6 +1314,32 @@ let chatBusy = false;
 const savedSends = new Map<string, { text: string; answer: CoordinatorMessageAccepted }>();
 
 const ctlMoveArgs = { command: "harnessd ctl issue move MET-46 --state 'In Progress'" };
+
+/** Streams MARKDOWN_DEMO in small deltas (MET-377), so QA can watch a table and a code
+ *  block grow in place, then lands it as the final reply. */
+const markdownReply = async (turnId: string): Promise<void> => {
+  const turn = { turnId, cancelled: false };
+  liveTurn = turn;
+  try {
+    pushChat({ type: "turn", turnId, state: "started" });
+    for (let at = 0; at < MARKDOWN_DEMO.length; at += 40) {
+      if (turn.cancelled) {
+        pushChat({ type: "turn", turnId, state: "stopped" });
+        return;
+      }
+      await sleep(80);
+      bus.publish({
+        type: "coordinator.delta",
+        data: { turnId, text: MARKDOWN_DEMO.slice(at, at + 40) },
+      });
+    }
+    pushChat({ type: "assistant", turnId, text: MARKDOWN_DEMO });
+    pushChat({ type: "turn", turnId, state: "ended" });
+  } finally {
+    liveTurn = undefined;
+    chatBusy = false;
+  }
+};
 
 /** Streams the scripted reply: deltas, one ctl card (running, then done), the reply, end. */
 const scriptedReply = async (turnId: string): Promise<void> => {
@@ -1371,7 +1475,7 @@ const chatRoutes: Route[] = [
       const user = pushChat({ type: "user", turnId, text });
       const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
       savedSends.set(key, { text, answer });
-      void scriptedReply(turnId);
+      void (/markdown/i.test(text) ? markdownReply(turnId) : scriptedReply(turnId));
       return new JsonResult(202, answer);
     },
   },
