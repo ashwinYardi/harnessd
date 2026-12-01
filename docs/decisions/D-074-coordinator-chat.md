@@ -1,6 +1,6 @@
 # D-074 Coordinator chat: one ctl-only session per repo
 
-Status: draft. Issue: MET-309, part of MET-49. Amends D-059.
+Status: draft. Issue: MET-309, part of MET-49. Amends D-059. The Tool and Permission limits are replaced by D-076.
 
 ## Decision
 

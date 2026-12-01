@@ -24,9 +24,9 @@ export interface Task {
    */
   readOnly?: boolean;
   /**
-   * A coordinator chat turn (MET-309, D-074): read-only plus a shell limited to
-   * `harnessd ctl`, so it changes the board and the loop and never edits repo files.
-   * Only adapters that can enforce that limit support it; the others answer 409.
+   * A coordinator chat turn (MET-309, D-076): the harness's full toolset, as if the owner
+   * used the harness directly. Only adapters on the chat harness list run it; the others
+   * answer 409 until their chat is built (MET-335).
    */
   chat?: boolean;
   /**
