@@ -1,12 +1,14 @@
 // The app's views live in the hash, so the daemon serves one page and Back works.
 // One routes table (routes.tsx) names the views: this module types it, reads it, and keeps
 // the settings sub-pages, whose routing stays here (MET-301).
+
 import type { CoordinatorStateView, HarnessLimit, LoopView, RunView } from "@harnessd/shared";
 import type { LucideIcon } from "lucide-react";
 import type { ComponentType } from "react";
 import type { useHarnessd } from "../api.ts";
 import type { Loop } from "../hooks/useLoop.ts";
 import type { Status } from "../hooks/useStatus.ts";
+import type { TaskSourceState } from "../hooks/useTaskSource.ts";
 import type { ViewCommand } from "./commands.ts";
 import type { PauseView } from "./pause.ts";
 
@@ -37,6 +39,8 @@ export interface ShellContext {
   loop: Loop;
   /** The status checks (useStatus). */
   status: Status;
+  /** The task source (useTaskSource, MET-393). */
+  taskSource?: TaskSourceState | undefined;
   /** The hash route. */
   route: Route;
   /** One clock for every elapsed time on the page. */

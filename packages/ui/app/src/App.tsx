@@ -18,6 +18,7 @@ import { useLoop } from "./hooks/useLoop.ts";
 import { usePause } from "./hooks/usePause.ts";
 import { useRoute } from "./hooks/useRoute.ts";
 import { useStatus } from "./hooks/useStatus.ts";
+import { useTaskSource } from "./hooks/useTaskSource.ts";
 import { type Theme, useTheme } from "./hooks/useTheme.ts";
 import { needsYou } from "./lib/board.ts";
 import { type Command, OPEN_COORDINATOR_PANEL, type ViewCommand } from "./lib/commands.ts";
@@ -55,6 +56,7 @@ export function App() {
   const { theme, setTheme } = useTheme();
   const pause = usePause(api.pause, api.setPause);
   const status = useStatus();
+  const taskSource = useTaskSource();
   const { refresh: refreshLoop } = loop;
 
   // First launch: a blocking check opens the Settings page that fixes it (MET-28).
@@ -101,7 +103,9 @@ export function App() {
       : undefined;
   // Things to fix, not checks: a harness or a connection counts once (MET-28).
   const failingChecks =
-    status.status.status === "ready" ? blockingAreas(status.status.data).length : 0;
+    status.status.status === "ready"
+      ? blockingAreas(status.status.data, taskSource.source).length
+      : 0;
 
   const title = ROUTES.find((r) => r.id === route.view)?.label ?? "Studio";
   useEffect(() => {
@@ -348,6 +352,7 @@ export function App() {
     recentRuns,
     route,
     status,
+    taskSource,
     coordinator,
     setViewCommands,
   };
@@ -410,6 +415,7 @@ export function App() {
                     ready: startState(
                       status.status.status === "ready" ? status.status.data : undefined,
                       loop.loop,
+                      taskSource.source,
                     ).ready,
                     starting: loop.starting,
                     onStart: () => void loop.start(),

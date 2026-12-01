@@ -1,0 +1,80 @@
+// The Task source choice (MET-393): Linear or Local tasks. Local tasks need no Linear key
+// or team, so the Linear card leaves the page. A save writes the workspace config.
+import { useId, useState } from "react";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "../../components/ui/card.tsx";
+import { toast } from "../../components/ui/toast.tsx";
+import type { TaskSourceState } from "../../hooks/useTaskSource.ts";
+import { cn } from "../../lib/cn.ts";
+import { SWITCH_NOTE, TASK_SOURCE_CHOICES, type TaskSource } from "../../lib/task-source.ts";
+
+export function TaskSourceCard({ taskSource }: { taskSource: TaskSourceState }) {
+  const name = useId();
+  const [busy, setBusy] = useState(false);
+  const { source, error } = taskSource;
+  const choose = async (next: TaskSource) => {
+    if (busy || next === source) return;
+    setBusy(true);
+    try {
+      await taskSource.save(next);
+      toast.add({ type: "success", title: "Task source saved", description: SWITCH_NOTE });
+    } catch (e) {
+      toast.add({
+        type: "error",
+        title: "Could not save the task source",
+        description: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card className="shadow-[var(--shadow-1)] sm:col-span-2" data-slot="task-source">
+      <CardHeader className="pb-1">
+        <div className="min-w-0 flex-1">
+          <CardTitle className="text-base">Task source</CardTitle>
+          <CardDescription>Where the loop reads its tasks.</CardDescription>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {error && source === undefined ? (
+          <p className="py-2 text-destructive-foreground text-xs" role="alert">
+            Could not read the task source. {error}
+          </p>
+        ) : (
+          <fieldset className="grid gap-2 sm:grid-cols-2" disabled={busy || source === undefined}>
+            <legend className="sr-only">Task source</legend>
+            {TASK_SOURCE_CHOICES.map((c) => (
+              <label
+                className={cn(
+                  "flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2 text-sm transition-[background-color,border-color] duration-(--dur-hover) has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring",
+                  source === c.id ? "border-primary bg-card" : "hover:bg-accent",
+                )}
+                key={c.id}
+              >
+                <input
+                  checked={source === c.id}
+                  className="mt-1 accent-primary"
+                  name={name}
+                  onChange={() => void choose(c.id)}
+                  type="radio"
+                  value={c.id}
+                />
+                <span className="grid gap-0.5">
+                  <span className="font-medium">{c.label}</span>
+                  <span className="text-muted-foreground text-xs">{c.about}</span>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        <p className="mt-2 text-muted-foreground text-xs">{SWITCH_NOTE}</p>
+      </CardContent>
+    </Card>
+  );
+}

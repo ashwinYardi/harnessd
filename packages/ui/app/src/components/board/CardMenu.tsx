@@ -8,6 +8,7 @@ import { EllipsisIcon, ExternalLinkIcon } from "lucide-react";
 import { readyMenuMoves } from "../../lib/board.ts";
 import { cn } from "../../lib/cn.ts";
 import type { MoveInput } from "../../lib/issue-writes.ts";
+import { isLocalTask } from "../../lib/task-source.ts";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -87,10 +88,16 @@ export function CardMenu({
           </>
         )}
         <DropdownMenuSeparator />
-        <DropdownMenuLinkItem closeOnClick href={issue.url} rel="noreferrer" target="_blank">
-          <ExternalLinkIcon aria-hidden="true" />
-          Open in Linear
-        </DropdownMenuLinkItem>
+        {isLocalTask(issue.url) ? (
+          <DropdownMenuLabel className="font-mono font-normal text-muted-foreground text-xs">
+            {issue.url}
+          </DropdownMenuLabel>
+        ) : (
+          <DropdownMenuLinkItem closeOnClick href={issue.url} rel="noreferrer" target="_blank">
+            <ExternalLinkIcon aria-hidden="true" />
+            Open in Linear
+          </DropdownMenuLinkItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

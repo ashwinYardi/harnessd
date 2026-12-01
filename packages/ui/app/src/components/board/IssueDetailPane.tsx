@@ -15,6 +15,7 @@ import {
 } from "../../lib/issue-writes.ts";
 import { renderMarkdown, TaskCheck } from "../../lib/markdown.tsx";
 import type { ShellContext } from "../../lib/route.ts";
+import { isLocalTask } from "../../lib/task-source.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import {
@@ -175,6 +176,7 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
   };
 
   const logs = shell.api.logs.status === "ready" ? shell.api.logs.data : [];
+  const local = detail.status === "ready" && isLocalTask(detail.data.issue.url);
   return (
     <div className="flex flex-col gap-4" data-issue-key={issueKey} data-slot="issue-detail">
       {detail.status === "loading" && <DetailSkeleton />}
@@ -267,25 +269,38 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
                     {target}
                   </DropdownMenuItem>
                 ))}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  onClick={() => {
-                    open(detail.data.issue.url, "_blank", "noreferrer");
-                  }}
-                >
-                  <ExternalLinkIcon aria-hidden="true" />
-                  Open in Linear
-                </DropdownMenuItem>
+                {!local && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      onClick={() => {
+                        open(detail.data.issue.url, "_blank", "noreferrer");
+                      }}
+                    >
+                      <ExternalLinkIcon aria-hidden="true" />
+                      Open in Linear
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
-            <Button
-              render={<a href={detail.data.issue.url} rel="noreferrer" target="_blank" />}
-              size="sm"
-              variant="ghost"
-            >
-              <ExternalLinkIcon aria-hidden="true" />
-              Open in Linear
-            </Button>
+            {local ? (
+              <span
+                className="min-w-0 truncate font-mono text-muted-foreground text-xs"
+                data-slot="task-path"
+              >
+                {detail.data.issue.url}
+              </span>
+            ) : (
+              <Button
+                render={<a href={detail.data.issue.url} rel="noreferrer" target="_blank" />}
+                size="sm"
+                variant="ghost"
+              >
+                <ExternalLinkIcon aria-hidden="true" />
+                Open in Linear
+              </Button>
+            )}
           </div>
           <Section title="Comment">
             <form className="flex flex-col gap-2" onSubmit={post}>
@@ -301,7 +316,11 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
                   }
                 }}
                 onChange={(event) => setText(event.target.value)}
-                placeholder="Write a comment for Linear. Markdown works."
+                placeholder={
+                  local
+                    ? "Write a comment for the task file. Markdown works."
+                    : "Write a comment for Linear. Markdown works."
+                }
                 value={text}
               />
               <div className="flex items-center gap-2">

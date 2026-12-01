@@ -187,3 +187,12 @@ test("harnessSummary keeps a failed worktree write check, with its reason and fi
   ]);
   assert.equal(ok.worktreeWrite, undefined);
 });
+
+test("the banner drops Linear blockers when the source is markdown (D-087)", () => {
+  const checks = [c("linear.key", "missing"), c("github.auth", "ok")];
+  const loop = { state: "setup", blocking: ["linear.key", "LINEAR_API_KEY"] } as never;
+  assert.deepEqual(blockingAreas(checks, "markdown"), []);
+  assert.deepEqual(blockingAreas(checks), ["Linear"]);
+  assert.equal(startState(checks, loop, "markdown").ready, true);
+  assert.equal(startState(checks, loop, "linear").ready, false);
+});

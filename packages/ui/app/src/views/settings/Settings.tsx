@@ -10,6 +10,7 @@ import { cn } from "../../lib/cn.ts";
 import { hrefFor, type SettingsPage, type ShellContext } from "../../lib/route.ts";
 import { type SelfUpdate, selfUpdateLine } from "../../lib/selfUpdate.ts";
 import { startState, worst } from "../../lib/setup.ts";
+import { checksFor, type TaskSource } from "../../lib/task-source.ts";
 import { ROUTES } from "../../routes.tsx";
 import { Connections } from "./Connections.tsx";
 import { Harnesses } from "./Harnesses.tsx";
@@ -20,7 +21,7 @@ const PAGES: ReadonlyArray<{ page: SettingsPage; title: string; about: string }>
   {
     page: "connections",
     title: "Connections",
-    about: "GitHub, Linear, Slack, git, the port and skills.",
+    about: "Task source, GitHub, Linear, Slack, git, the port and skills.",
   },
   { page: "team", title: "Team", about: "Each agent's role, harness and model." },
 ];
@@ -53,12 +54,20 @@ function SelfUpdateNote({
   );
 }
 
-function StartBanner({ loop, checks }: { loop: Loop; checks: readonly Check[] | undefined }) {
+function StartBanner({
+  loop,
+  checks,
+  source,
+}: {
+  loop: Loop;
+  checks: readonly Check[] | undefined;
+  source: TaskSource | undefined;
+}) {
   if (!loop.loop) return null;
   if (loop.loop.state !== "setup") {
     return <SelfUpdateNote className="mb-3" update={loop.loop.selfUpdate} />;
   }
-  const { ready, areas, loading } = startState(checks, loop.loop);
+  const { ready, areas, loading } = startState(checks, loop.loop, source);
   return (
     <div
       className={cn(
@@ -95,9 +104,12 @@ function StartBanner({ loop, checks }: { loop: Loop; checks: readonly Check[] | 
   );
 }
 
-export function Settings({ loop, status, route }: ShellContext) {
+export function Settings({ loop, status, route, taskSource }: ShellContext) {
   const page: SettingsPage = route.view === "settings" ? route.page : "harnesses";
-  const checks = status.status.status === "ready" ? status.status.data : [];
+  const checks =
+    (status.status.status === "ready"
+      ? checksFor(status.status.data, taskSource?.source)
+      : undefined) ?? [];
   const stateOf: Record<SettingsPage, ReturnType<typeof worst> | undefined> = {
     harnesses: checks.length ? worst(checks.filter((c) => c.id.startsWith("harness."))) : undefined,
     connections: checks.length
@@ -156,13 +168,14 @@ export function Settings({ loop, status, route }: ShellContext) {
           <StartBanner
             checks={status.status.status === "ready" ? status.status.data : undefined}
             loop={loop}
+            source={taskSource?.source}
           />
           <header className="mb-4 grid gap-1">
             <h2 className="studio-h2">{current?.title}</h2>
             <p className="text-muted-foreground text-sm">{current?.about}</p>
           </header>
           {page === "harnesses" && <Harnesses onChecksChanged={status.retry} />}
-          {page === "connections" && <Connections status={status} />}
+          {page === "connections" && <Connections status={status} taskSource={taskSource} />}
           {page === "team" && <Team />}
         </div>
       </div>
