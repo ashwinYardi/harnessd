@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ConfigError, type ConfigLayer, DEFAULT_SETTINGS } from "@harnessd/shared";
-import { deepMerge, mergeLayers, resolveAgentConfig } from "./merge.ts";
+import { deepMerge, mergeLayers, resolveAgentConfig, resolveFallbacks } from "./merge.ts";
 
 function layer(scope: ConfigLayer["scope"], extra: Partial<ConfigLayer> = {}): ConfigLayer {
   return {
@@ -527,4 +527,52 @@ test("resolveAgentConfig takes the harness default model and effort, and narrows
   const reviewer = resolveAgentConfig(merged, "reviewer");
   assert.equal(reviewer.model, "gpt-6.2-sol");
   assert.equal(reviewer.effort, "ultra");
+});
+
+test("fallbacks merge as one whole value: the highest layer that sets either form wins (D-085)", () => {
+  const entry = (extra: object) => ({
+    label: "x",
+    keyPrefix: "agents.backend",
+    ...extra,
+  });
+  const global = layer("global", {
+    agents: { backend: entry({ fallback_harness: "codex", fallback_model: "gpt-5" }) },
+  });
+  const list = layer("workspace", {
+    agents: { backend: entry({ fallbacks: [{ harness: "opencode", model: "a/b" }] }) },
+  });
+  const merged = mergeLayers([global, list]).agents.backend;
+  assert.deepEqual(merged?.fallbacks, [{ harness: "opencode", model: "a/b" }]);
+  assert.equal(merged?.fallback_harness, undefined);
+  assert.equal(merged?.fallback_model, undefined);
+  // The other way round: a legacy pair on top replaces a lower list; nothing concatenates.
+  const back = mergeLayers([
+    list,
+    layer("workspace", { agents: { backend: entry({ fallback_harness: "codex" }) } }),
+  ]).agents.backend;
+  assert.equal(back?.fallbacks, undefined);
+  assert.equal(back?.fallback_harness, "codex");
+  // Two lists: the later one replaces the earlier one whole.
+  const two = mergeLayers([
+    list,
+    layer("workspace", { agents: { backend: entry({ fallbacks: [] }) } }),
+  ]).agents.backend;
+  assert.deepEqual(two?.fallbacks, []);
+});
+
+test("resolveFallbacks gives the steps and their source, and drops a step equal to main (D-085)", () => {
+  const agent = { harness: "claude-code" as const };
+  assert.deepEqual(resolveFallbacks(agent), { steps: [], source: "role" });
+  assert.deepEqual(resolveFallbacks({ ...agent, fallback_harness: "codex", fallback_model: "m" }), {
+    steps: [{ harness: "codex", model: "m" }],
+    source: "legacy",
+  });
+  assert.deepEqual(
+    resolveFallbacks({
+      ...agent,
+      fallbacks: [{ harness: "claude-code" }, { harness: "codex" }],
+    }),
+    { steps: [{ harness: "codex" }], source: "list" },
+  );
+  assert.deepEqual(resolveFallbacks({ ...agent, fallbacks: [] }), { steps: [], source: "list" });
 });

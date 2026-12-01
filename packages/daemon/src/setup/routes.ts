@@ -37,6 +37,7 @@ import type { LimitReader } from "../adapters/limit-read.ts";
 import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { applyTableKey, withFileLock } from "../config/edit.ts";
 import { loadConfig } from "../config/load.ts";
+import { resolveFallbacks } from "../config/merge.ts";
 import { applyTeam, type TeamChange, TeamEditError, type TeamEntry } from "../config/team.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, type Route } from "../server/router.ts";
@@ -309,9 +310,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       mergedConfig(),
     ]);
     const used = new Set(
-      Object.values(config?.agents ?? {}).flatMap((a) =>
-        a.fallback_harness === undefined ? [a.harness] : [a.harness, a.fallback_harness],
-      ),
+      Object.values(config?.agents ?? {}).flatMap((a) => [
+        a.harness,
+        ...resolveFallbacks(a).steps.map((s) => s.harness),
+      ]),
     );
     return {
       harnesses: SETUP_HARNESSES.map(
@@ -673,6 +675,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         .map((b) => b.text.trim())
         .filter((t) => t !== "")
         .join("\n\n"),
+      fallbacks: resolveFallbacks(a).steps.map((s) => ({
+        harness: s.harness,
+        model: s.model ?? "",
+      })),
+      fallbacksSource: resolveFallbacks(a).source,
       removable: a.name in tables && !(a.name in base.agents),
     }));
     return {
@@ -694,6 +701,20 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       v === undefined ||
       (Array.isArray(v) && v.length <= 100 && v.every((x) => typeof x === "string")),
     instructions: (v) => v === undefined || typeof v === "string",
+    fallbacks: (v) =>
+      v === undefined ||
+      v === null ||
+      (Array.isArray(v) &&
+        v.length <= 20 &&
+        v.every(
+          (s) =>
+            typeof s === "object" &&
+            s !== null &&
+            !Array.isArray(s) &&
+            Object.keys(s).every((k) => k === "harness" || k === "model") &&
+            typeof (s as { harness?: unknown }).harness === "string" &&
+            ["undefined", "string"].includes(typeof (s as { model?: unknown }).model),
+        )),
   };
 
   function rowsOf(body: unknown): TeamRow[] {
@@ -719,7 +740,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       throw new HttpError(
         400,
         "invalid_body",
-        'send { "agents": [{ "name", "role", "harness", "model"?, "effort"?, "skills"?, "instructions"? }], "revision"? }',
+        'send { "agents": [{ "name", "role", "harness", "model"?, "effort"?, "skills"?, "instructions"?, "fallbacks"? }], "revision"? }',
       );
     }
     return (agents as TeamRow[]).map((a) => ({
@@ -728,7 +749,25 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       model: (a.model ?? "").trim(),
       ...(a.effort === undefined ? {} : { effort: a.effort.trim() }),
       ...(a.skills === undefined ? {} : { skills: a.skills.map((x) => x.trim()) }),
+      ...(a.fallbacks
+        ? {
+            fallbacks: a.fallbacks.map((s) => ({
+              harness: s.harness.trim(),
+              model: (s.model ?? "").trim(),
+            })),
+          }
+        : {}),
     }));
+  }
+
+  /** True when the row's `fallbacks` asks for nothing new (D-085). */
+  function sameFallbacks(wanted: TeamRow["fallbacks"], now: TeamAgent): boolean {
+    if (wanted === null) return now.fallbacksSource === "role";
+    if (wanted === undefined) return true;
+    // An array always writes the list form, so a legacy pair or an unset agent changes.
+    if (now.fallbacksSource !== "list") return false;
+    const key = (s: { harness: string; model?: string }) => `${s.harness}\u0000${s.model ?? ""}`;
+    return JSON.stringify(wanted.map(key)) === JSON.stringify((now.fallbacks ?? []).map(key));
   }
 
   /** True when the row asks for nothing the merged agent does not already have. */
@@ -740,7 +779,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       (row.effort === undefined || row.effort === now.effort) &&
       (row.skills === undefined ||
         JSON.stringify(row.skills) === JSON.stringify(now.skills ?? [])) &&
-      (row.instructions === undefined || row.instructions.trim() === now.instructions)
+      (row.instructions === undefined || row.instructions.trim() === now.instructions) &&
+      sameFallbacks(row.fallbacks, now)
     );
   }
 
@@ -822,6 +862,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       else if (now !== undefined && now.harness !== row.harness) entry.effort = "";
       if (row.skills !== undefined) entry.skills = row.skills;
       if (row.instructions !== undefined) entry.instructions = row.instructions;
+      if (row.fallbacks !== undefined)
+        entry.fallbacks = row.fallbacks as Exclude<TeamEntry["fallbacks"], undefined>;
       change.set[row.name] = entry;
     }
     if (Object.keys(change.set).length === 0 && change.remove.length === 0) {

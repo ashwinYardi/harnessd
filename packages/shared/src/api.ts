@@ -146,6 +146,14 @@ export interface TeamAgent {
   skills?: string[];
   /** The agent's own instructions, every layer joined; "" when it has none. Always sent. */
   instructions?: string;
+  /**
+   * The configured fallback steps, in order (D-085): the explicit list, the legacy pair as
+   * one item, or []. `model` is "" for the harness default. Optional so a view can build a
+   * row without it; GET /api/team always sends it.
+   */
+  fallbacks?: { harness: HarnessId; model: string }[];
+  /** Where `fallbacks` comes from: `list`, `legacy` pair, or `role` (neither; the role order applies). */
+  fallbacksSource?: "list" | "legacy" | "role";
   removable: boolean;
 }
 

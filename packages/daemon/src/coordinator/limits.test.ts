@@ -6,9 +6,12 @@ import {
   afterLimited,
   afterOk,
   afterRead,
+  configOnHarness,
   FIRST_BACKOFF_MS,
   type HarnessAvailability,
+  harnessCandidates,
   harnessForRun,
+  harnessSteps,
   isHeld,
   MAX_BACKOFF_MS,
   pickHarness,
@@ -301,4 +304,52 @@ test("afterRead: a failed read, a passed reset time or no active hold leaves the
   assert.deepEqual(afterRead(undefined, { kind: "room" }, at(MIN)), { kind: "same" });
   // An expired hold is left to releaseExpired.
   assert.deepEqual(afterRead(hold, { kind: "room" }, at(FIRST_BACKOFF_MS + MIN)), { kind: "same" });
+});
+
+test("an explicit fallbacks list replaces the role order (D-085)", () => {
+  const { fallback_harness: _h, fallback_model: _m, ...base } = AGENT;
+  const list: ResolvedAgentConfig = {
+    ...base,
+    fallbacks: [{ harness: "codex", model: "gpt-6.2-sol" }, { harness: "opencode" }],
+  };
+  assert.deepEqual(harnessCandidates(list), ["claude-code", "codex", "opencode"]);
+  assert.deepEqual(harnessCandidates({ ...base, fallbacks: [{ harness: "codex" }] }), [
+    "claude-code",
+    "codex",
+  ]);
+  assert.deepEqual(harnessCandidates({ ...base, fallbacks: [] }), ["claude-code"]);
+  // A step equal to main is dropped with no error.
+  assert.deepEqual(
+    harnessCandidates({ ...base, fallbacks: [{ harness: "claude-code" }, { harness: "codex" }] }),
+    ["claude-code", "codex"],
+  );
+});
+
+test("the legacy pair stays a one-item list followed by the role order; neither form keeps the role order (D-085)", () => {
+  assert.deepEqual(harnessCandidates(AGENT), ["claude-code", "codex", "opencode"]);
+  const { fallback_harness: _h, fallback_model: _m, ...none } = AGENT;
+  assert.deepEqual(harnessCandidates(none), ["claude-code", "opencode", "codex"]);
+  assert.deepEqual(
+    harnessSteps(AGENT).map((s) => s.source),
+    ["main", "fallback", "role"],
+  );
+});
+
+test("configOnHarness uses each step's own model, then the harness default (D-085, MET-343)", () => {
+  const { fallback_harness: _h, fallback_model: _m, ...base } = AGENT;
+  const agent: ResolvedAgentConfig = {
+    ...base,
+    fallbacks: [
+      { harness: "codex", model: "gpt-6.2-sol" },
+      { harness: "opencode", model: "" },
+    ],
+    harness_defaults: { opencode: { model: "p/m", effort: "high" }, codex: { effort: "low" } },
+  };
+  assert.deepEqual(
+    [configOnHarness(agent, "codex").model, configOnHarness(agent, "codex").effort],
+    ["gpt-6.2-sol", "low"],
+  );
+  assert.equal(configOnHarness(agent, "opencode").model, "p/m");
+  assert.equal(configOnHarness(agent, "claude-code").model, "opus");
+  assert.equal("fallbacks" in configOnHarness(agent, "codex"), false);
 });

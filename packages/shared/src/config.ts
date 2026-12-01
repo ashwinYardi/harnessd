@@ -147,6 +147,12 @@ export type OpenCodePermission = Record<
   OpenCodePermissionAction | Record<string, OpenCodePermissionAction>
 >;
 
+/** One step of an agent's `fallbacks` list (D-085). `model` is empty or missing for the harness default. */
+export interface FallbackStep {
+  harness: HarnessId;
+  model?: string;
+}
+
 /** One `[agents.<name>]` table in config.toml. */
 export interface AgentSettings {
   role?: AgentRole;
@@ -156,6 +162,8 @@ export interface AgentSettings {
   fallback_harness?: HarnessId;
   /** The model passed to the fallback harness. */
   fallback_model?: string;
+  /** The ordered fallback list; it replaces the role order (D-085). */
+  fallbacks?: FallbackStep[];
   opencode_permission?: OpenCodePermission;
   /** Image path (relative to the `.harnessd/` folder) or URL shown for the agent. */
   avatar?: string;
@@ -309,6 +317,7 @@ export interface AgentLayerEntry {
   model?: string;
   fallback_harness?: HarnessId;
   fallback_model?: string;
+  fallbacks?: FallbackStep[];
   opencode_permission?: OpenCodePermission;
   avatar?: string;
   character?: string;
@@ -347,6 +356,8 @@ export interface Agent {
   /** The harness the agent runs on while a usage limit holds `harness`. */
   fallback_harness?: HarnessId;
   fallback_model?: string;
+  /** The ordered fallback list (D-085). Never set together with the legacy pair. */
+  fallbacks?: FallbackStep[];
   opencode_permission?: OpenCodePermission;
   /** Image path or URL; the UI shows the name's initial when unset. */
   avatar?: string;
@@ -380,6 +391,7 @@ export interface ResolvedAgentConfig {
   model?: string;
   fallback_harness?: HarnessId;
   fallback_model?: string;
+  fallbacks?: FallbackStep[];
   opencode_permission?: OpenCodePermission;
   avatar?: string;
   character?: string;
@@ -633,6 +645,7 @@ export const AGENT_FIELDS = [
   "model",
   "fallback_harness",
   "fallback_model",
+  "fallbacks",
   "opencode_permission",
   "avatar",
   "character",
@@ -662,6 +675,23 @@ function parseOpenCodePermission(value: unknown, path: string, c: Checker): Open
       return [key, parsed];
     }),
   );
+}
+
+/** Validates a `fallbacks` list: known harnesses, string models, no harness twice (D-085). */
+function parseFallbacks(value: unknown, path: string, c: Checker): FallbackStep[] {
+  if (!Array.isArray(value)) c.fail(path, `expected an array of tables, got ${describe(value)}`);
+  const seen = new Set<HarnessId>();
+  return value.map((item, i) => {
+    const at = `${path}[${i}]`;
+    const t = c.table(item, at, ["harness", "model"]);
+    if (t.harness === undefined) c.fail(keyPath(at, "harness"), "required");
+    const harness = c.oneOf(t.harness, keyPath(at, "harness"), HARNESSES, isHarnessId);
+    if (seen.has(harness)) c.fail(keyPath(at, "harness"), `${harness} is already in the list`);
+    seen.add(harness);
+    const step: FallbackStep = { harness };
+    if (t.model !== undefined) step.model = c.text(t.model, keyPath(at, "model"));
+    return step;
+  });
 }
 
 /**
@@ -695,6 +725,15 @@ export function parseAgentSettings(
   }
   if (t.fallback_model !== undefined) {
     out.fallback_model = c.string(t.fallback_model, keyPath(path, "fallback_model"));
+  }
+  if (t.fallbacks !== undefined) {
+    if (t.fallback_harness !== undefined || t.fallback_model !== undefined) {
+      c.fail(
+        keyPath(path, "fallbacks"),
+        "set either fallbacks or fallback_harness and fallback_model, not both",
+      );
+    }
+    out.fallbacks = parseFallbacks(t.fallbacks, keyPath(path, "fallbacks"), c);
   }
   if (t.opencode_permission !== undefined) {
     out.opencode_permission = parseOpenCodePermission(

@@ -88,8 +88,24 @@ export interface RunView {
   budget?: { used: number; limit: number };
 }
 
+/** One step of an agent's harness order, as the daemon computes it (D-085, MET-384). */
+export interface ChainStep {
+  harness: HarnessId;
+  /** The step's own model; "" for the harness default. */
+  model: string;
+  source: "main" | "fallback" | "role";
+  /** Why the next run skips this step. Missing: usable. */
+  skip?: "not_installed" | "not_signed_in" | "limited" | "no_adapter";
+  /** On `limited`: when the hold ends (ISO). */
+  until?: string;
+}
+
 export interface AgentView {
   character?: string;
+  /** The harness order of the agent's next run. An older daemon sends none. */
+  chain?: ChainStep[];
+  /** Index in `chain` of the first usable step; missing when none is usable. */
+  next?: number;
   failed?: { issueKey: string; at: string };
   name: string;
   role: AgentRole;

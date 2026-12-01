@@ -18,6 +18,7 @@ import {
 } from "@harnessd/shared";
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { loadConfig } from "../config/load.ts";
+import { resolveFallbacks } from "../config/merge.ts";
 import { LinearClient, LinearError } from "../linear/client.ts";
 import {
   createSecretStore,
@@ -1228,9 +1229,10 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
       }),
   };
   // A harness an agent names as main or fallback gets the checks, including the worktree write.
-  const used = Object.values(config?.agents ?? {}).flatMap((a) =>
-    a.fallback_harness === undefined ? [a.harness] : [a.harness, a.fallback_harness],
-  );
+  const used = Object.values(config?.agents ?? {}).flatMap((a) => [
+    a.harness,
+    ...resolveFallbacks(a).steps.map((s) => s.harness),
+  ]);
   const harnesses = [...new Set(used)];
   if (harnesses.length === 0) harnesses.push("claude-code");
   harnesses.sort((a, b) =>

@@ -8,6 +8,7 @@ import {
   DEFAULT_AGENTS,
   DEFAULT_SETTINGS,
   type DeepPartial,
+  type FallbackStep,
   type HarnessId,
   type InstructionBlock,
   type McpServerConfig,
@@ -88,8 +89,19 @@ export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
         if (entry.model === "") delete draft.model;
         else draft.model = entry.model;
       }
-      if (entry.fallback_harness !== undefined) draft.fallback_harness = entry.fallback_harness;
-      if (entry.fallback_model !== undefined) draft.fallback_model = entry.fallback_model;
+      // D-085: the highest layer that sets either form wins as a whole; lists never concatenate.
+      if (entry.fallbacks !== undefined) {
+        draft.fallbacks = entry.fallbacks.map((step) => ({ ...step }));
+        delete draft.fallback_harness;
+        delete draft.fallback_model;
+      } else if (entry.fallback_harness !== undefined || entry.fallback_model !== undefined) {
+        delete draft.fallbacks;
+        if (entry.fallback_harness !== undefined) {
+          draft.fallback_harness = entry.fallback_harness;
+          delete draft.fallback_model;
+        }
+        if (entry.fallback_model !== undefined) draft.fallback_model = entry.fallback_model;
+      }
       if (entry.opencode_permission !== undefined) {
         draft.opencode_permission = deepMerge(
           draft.opencode_permission ?? {},
@@ -170,6 +182,37 @@ function enabledSkills(layers: readonly ConfigLayer[]): Skill[] {
   return byName<Skill>([[...map.values()].filter((s) => !off.has(s.name))]);
 }
 
+/** Where an agent's fallback steps come from (D-085). */
+export type FallbacksSource = "list" | "legacy" | "role";
+
+/**
+ * The configured fallback steps of an agent and their source (D-085). An explicit list
+ * is `list`; the legacy pair is a one-item `legacy` list; neither is `[]` with `role`.
+ * A step on the agent's own harness is dropped (D-035).
+ */
+export function resolveFallbacks(
+  agent: Pick<ResolvedAgentConfig, "harness" | "fallbacks" | "fallback_harness" | "fallback_model">,
+): { steps: FallbackStep[]; source: FallbacksSource } {
+  if (agent.fallbacks !== undefined) {
+    return {
+      steps: agent.fallbacks.filter((s) => s.harness !== agent.harness),
+      source: "list",
+    };
+  }
+  if (agent.fallback_harness !== undefined) {
+    const steps: FallbackStep[] =
+      agent.fallback_harness === agent.harness
+        ? []
+        : [
+            agent.fallback_model === undefined
+              ? { harness: agent.fallback_harness }
+              : { harness: agent.fallback_harness, model: agent.fallback_model },
+          ];
+    return { steps, source: "legacy" };
+  }
+  return { steps: [], source: "role" };
+}
+
 /** The effective config for one agent: global → workspace → agent. */
 export function resolveAgentConfig(merged: MergedConfig, agentName: string): ResolvedAgentConfig {
   const agent = merged.agents[agentName];
@@ -203,6 +246,7 @@ export function resolveAgentConfig(merged: MergedConfig, agentName: string): Res
   if (Object.keys(defaults).length > 0) resolved.harness_defaults = defaults;
   if (agent.fallback_harness !== undefined) resolved.fallback_harness = agent.fallback_harness;
   if (agent.fallback_model !== undefined) resolved.fallback_model = agent.fallback_model;
+  if (agent.fallbacks !== undefined) resolved.fallbacks = agent.fallbacks.map((s) => ({ ...s }));
   if (agent.opencode_permission !== undefined)
     resolved.opencode_permission = agent.opencode_permission;
   if (agent.character !== undefined) resolved.character = agent.character;

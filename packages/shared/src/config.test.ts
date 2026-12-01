@@ -629,3 +629,42 @@ test("each harness's effort list comes from its CLI's own levels (MET-343)", () 
   assert.deepEqual(effortsOf("codex"), [...CODEX_EFFORTS]);
   assert.deepEqual(effortsOf("opencode"), []);
 });
+
+test("fallbacks parses as an ordered list of steps (D-085)", () => {
+  const input = {
+    agents: {
+      backend: {
+        fallbacks: [{ harness: "codex", model: "gpt-6.2-sol" }, { harness: "claude-code" }],
+      },
+      qa: { fallbacks: [] },
+    },
+  };
+  assert.deepEqual(parseConfigFile(input, FILE), input);
+});
+
+test("fallbacks errors name the file and key (D-085)", () => {
+  rejects(
+    { agents: { backend: { fallbacks: [{ harness: "codex" }], fallback_harness: "codex" } } },
+    `${FILE}: agents.backend.fallbacks: set either fallbacks or fallback_harness and fallback_model, not both`,
+  );
+  rejects(
+    { agents: { backend: { fallbacks: [{ harness: "codex" }, { harness: "codex" }] } } },
+    `${FILE}: agents.backend.fallbacks[1].harness: codex is already in the list`,
+  );
+  rejects(
+    { agents: { backend: { fallbacks: [{ harness: "codex", effort: "high" }] } } },
+    `${FILE}: agents.backend.fallbacks[0].effort: unknown key, expected one of harness, model`,
+  );
+  rejects(
+    { agents: { backend: { fallbacks: [{ model: "x" }] } } },
+    `${FILE}: agents.backend.fallbacks[0].harness: required`,
+  );
+  rejects(
+    { agents: { backend: { fallbacks: [{ harness: "vim" }] } } },
+    `${FILE}: agents.backend.fallbacks[0].harness: expected one of claude-code, codex, antigravity, opencode, cursor, grok, got "vim"`,
+  );
+  rejects(
+    { agents: { backend: { fallbacks: [{ harness: "codex", model: 5 }] } } },
+    `${FILE}: agents.backend.fallbacks[0].model: expected a string, got 5`,
+  );
+});

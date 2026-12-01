@@ -178,6 +178,7 @@ function fakeAdapter(id: HarnessId = "claude-code") {
 function config(
   harness: HarnessId = "claude-code",
   fallback?: HarnessId,
+  fallbacks?: Array<{ harness: HarnessId; model?: string }>,
 ): ReturnType<typeof mergeLayers> {
   return mergeLayers([
     {
@@ -191,6 +192,7 @@ function config(
           label: "agents.coordinator",
           keyPrefix: "agents.coordinator",
           ...(fallback === undefined ? {} : { fallback_harness: fallback }),
+          ...(fallbacks === undefined ? {} : { fallbacks }),
         },
       },
       rules: [],
@@ -213,6 +215,8 @@ function makeChat(options: {
   repo: string;
   harness?: HarnessId;
   fallback?: HarnessId;
+  fallbacks?: Array<{ harness: HarnessId; model?: string }>;
+  held?: (harness: HarnessId) => boolean;
   adapters?: Partial<Record<HarnessId, HarnessAdapter>>;
   ready?: boolean;
   path?: string;
@@ -236,7 +240,8 @@ function makeChat(options: {
     repoDir: options.repo,
     globalDir: options.home,
     repoName: "harnessd",
-    config: () => config(options.harness ?? "claude-code", options.fallback),
+    config: () => config(options.harness ?? "claude-code", options.fallback, options.fallbacks),
+    ...(options.held === undefined ? {} : { held: options.held }),
     adapters: () => adapters,
     bus,
     log: (line) => logs.push(line),
@@ -830,4 +835,29 @@ test("an old thread file with no reasoning items still loads (D-083)", async () 
     ["user", "tool", "assistant"],
   );
   assert.equal((store.items[1] as { kind?: string }).kind, undefined);
+});
+
+test("while the main harness is held the chat takes the first usable step of the fallback list, never the role order (D-085, D-074)", async () => {
+  const { home, repo } = await tempRoot();
+  const codex = fakeAdapter("codex");
+  const held = (harness: HarnessId) => harness === "claude-code";
+  // Step one has no adapter; step two runs the chat.
+  const h = makeChat({
+    home,
+    repo,
+    held,
+    fallbacks: [{ harness: "opencode" }, { harness: "codex" }],
+    adapters: { codex: codex.adapter },
+  });
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-list" });
+  await waitFor(() => codex.runs[0]);
+  // An empty list has no fallback: the chat is refused, though the role order has Codex.
+  const none = makeChat({
+    home,
+    repo,
+    held,
+    fallbacks: [],
+    adapters: { codex: codex.adapter },
+  });
+  await rejectsCode(none.chat.post({ text: "Hello.", idempotencyKey: "key-empty" }), "no_harness");
 });

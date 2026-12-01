@@ -15,6 +15,12 @@ export interface TeamRow {
   skills?: string[];
   /** Missing keeps the agent's instructions; "" removes them. */
   instructions?: string;
+  /**
+   * Missing keeps the fallback list; an array writes it (`[]`: main only) and drops the
+   * legacy keys; `null` removes the list and the legacy keys, so the role order applies (D-085).
+   * `model` is "" or missing for the harness default.
+   */
+  fallbacks?: { harness: string; model?: string }[] | null;
 }
 
 /** What validateTeam checks against besides the rows themselves. */
@@ -78,6 +84,26 @@ export function validateTeam(
           `${row.harness} has no effort levels. Add a #variant to the model instead.`;
       } else if (!levels.includes(effort)) {
         errors[`${i}.effort`] = `Pick an effort: ${levels.join(", ")}.`;
+      }
+    }
+    if (row.fallbacks) {
+      const ids = new Set<string>();
+      for (const step of row.fallbacks) {
+        const stepModel = step.model ?? "";
+        if (!(HARNESSES as readonly string[]).includes(step.harness)) {
+          errors[`${i}.fallbacks`] = `Pick a harness: ${HARNESSES.join(", ")}.`;
+        } else if (ids.has(step.harness)) {
+          errors[`${i}.fallbacks`] = `${step.harness} is already in the fallback list.`;
+        } else if (stepModel.length > MAX_MODEL || hasControlChar(stepModel)) {
+          errors[`${i}.fallbacks`] = `Use one line of at most ${MAX_MODEL} characters.`;
+        } else if (
+          step.harness === "opencode" &&
+          stepModel !== "" &&
+          !OPENCODE_MODEL.test(stepModel)
+        ) {
+          errors[`${i}.fallbacks`] = "Use <provider>/<model> for an opencode step.";
+        }
+        ids.add(step.harness);
       }
     }
     const skills = row.skills ?? [];

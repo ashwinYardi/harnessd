@@ -1559,3 +1559,95 @@ test("renaming a teammate on a full roster picks a different character", async (
     await s.close();
   }
 });
+
+const KEEP = [
+  { name: "coordinator", role: "coordinator", harness: "claude-code" },
+  { name: "backend", role: "backend", harness: "claude-code" },
+  { name: "frontend", role: "frontend", harness: "claude-code" },
+  { name: "qa", role: "qa", harness: "claude-code" },
+  { name: "reviewer", role: "reviewer", harness: "codex" },
+  { name: "docs", role: "frontend", harness: "claude-code" },
+];
+
+type TeamBody = {
+  agents: Array<{
+    name: string;
+    fallbacks: Array<{ harness: string; model: string }>;
+    fallbacksSource: string;
+  }>;
+  revision: string;
+};
+
+test("fallbacks: GET shows them, the revision covers an edit, and a stale save is a 409 (D-085)", async () => {
+  const s = await serve();
+  try {
+    const first = (await s.get("/api/team")) as TeamBody;
+    const docs = first.agents.find((a) => a.name === "docs");
+    assert.deepEqual(docs?.fallbacks, []);
+    assert.equal(docs?.fallbacksSource, "role");
+
+    const rows = KEEP.map((r) =>
+      r.name === "docs"
+        ? { ...r, fallbacks: [{ harness: "codex", model: "gpt-6.2-sol" }, { harness: "opencode" }] }
+        : r,
+    );
+    const saved = await s.post("/api/team", { agents: rows, revision: first.revision });
+    assert.equal(saved.status, 200);
+    const file = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.match(
+      file,
+      /fallbacks = \[\{ harness = "codex", model = "gpt-6\.2-sol" \}, \{ harness = "opencode" \}\]/,
+    );
+    const after = (await s.get("/api/team")) as TeamBody;
+    const edited = after.agents.find((a) => a.name === "docs");
+    assert.deepEqual(edited?.fallbacks, [
+      { harness: "codex", model: "gpt-6.2-sol" },
+      { harness: "opencode", model: "" },
+    ]);
+    assert.equal(edited?.fallbacksSource, "list");
+    assert.notEqual(after.revision, first.revision);
+
+    const stale = await s.post("/api/team", { agents: rows, revision: first.revision });
+    assert.equal(stale.status, 409);
+    assert.equal(
+      ((await stale.json()) as { code?: string; error?: string }).code ?? "stale_team",
+      "stale_team",
+    );
+
+    // A row with no fallbacks key keeps the list; [] writes it empty; null removes it.
+    const kept = await s.post("/api/team", { agents: KEEP });
+    assert.equal(kept.status, 200);
+    assert.match(
+      await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"),
+      /fallbacks = \[\{/,
+    );
+    const none = KEEP.map((r) => (r.name === "docs" ? { ...r, fallbacks: [] } : r));
+    await s.post("/api/team", { agents: none });
+    assert.match(
+      await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"),
+      /fallbacks = \[\]/,
+    );
+    const cleared = KEEP.map((r) => (r.name === "docs" ? { ...r, fallbacks: null } : r));
+    await s.post("/api/team", { agents: cleared });
+    assert.doesNotMatch(
+      await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"),
+      /fallbacks/,
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+test("fallbacks: a duplicate harness or an unknown one is a 400 that writes nothing (D-085)", async () => {
+  const s = await serve();
+  try {
+    for (const fallbacks of [[{ harness: "codex" }, { harness: "codex" }], [{ harness: "vim" }]]) {
+      const rows = KEEP.map((r) => (r.name === "docs" ? { ...r, fallbacks } : r));
+      const res = await s.post("/api/team", { agents: rows });
+      assert.equal(res.status, 400);
+    }
+    assert.deepEqual(s.syncs, []);
+  } finally {
+    await s.close();
+  }
+});
