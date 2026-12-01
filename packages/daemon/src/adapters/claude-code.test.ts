@@ -425,6 +425,22 @@ test("a chat task gets the full Claude Code toolset and the run's permission mod
   assert.deepEqual(argv.slice(-2), ["--max-turns", "30"]);
 });
 
+test("a later chat turn resumes with no tool limit and keeps the isolation flags (D-076)", () => {
+  const argv = claudeArgs(
+    task({ chat: true, readOnly: true, resumeSessionId: "chat-1" }),
+    { permissionMode: "acceptEdits" },
+    scratch,
+  );
+  for (const flag of ["--tools", "--disallowedTools", "--allowedTools"]) {
+    assert.ok(!argv.includes(flag), `no tool limit: ${flag}`);
+  }
+  assert.equal(argv[argv.indexOf("--permission-mode") + 1], "acceptEdits");
+  assert.equal(argv[argv.indexOf("--resume") + 1], "chat-1");
+  assert.equal(argv[argv.indexOf("--setting-sources") + 1], "project");
+  assert.ok(argv.includes("--strict-mcp-config"));
+  assert.ok(argv.includes("--mcp-config"));
+});
+
 test("a task without readOnly keeps today's argv and gains no tool limits", () => {
   const argv = claudeArgs(task(), { permissionMode: "auto", skipPermissions: true }, scratch);
   assert.deepEqual(argv, [

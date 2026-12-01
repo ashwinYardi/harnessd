@@ -45,8 +45,10 @@ export interface CodexOptions {
  */
 export function codexArgs(task: Task, options: CodexOptions = {}, cwd?: string): string[] {
   const resume = task.resumeSessionId;
-  // MET-219: a coordinator run gets the read-only sandbox in place of full access.
-  const sandbox = task.readOnly === true ? "read-only" : "danger-full-access";
+  // MET-219: a loop coordinator run gets the read-only sandbox in place of full access.
+  // D-077: a chat is never read-only; it gets full access and network, like codex used directly.
+  const readOnly = task.readOnly === true && task.chat !== true;
+  const sandbox = readOnly ? "read-only" : "danger-full-access";
   const args = [
     "exec",
     ...(resume === undefined ? [] : ["resume", resume]),

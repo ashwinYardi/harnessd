@@ -149,6 +149,50 @@ test("readOnly: false keeps today's danger-full-access argv", () => {
   assert.deepEqual(codexArgs(task({ readOnly: false }), {}, repo), [...BASE, "--", "Say hi"]);
 });
 
+test("a chat task gets the full-access argv with no approvals (D-077)", () => {
+  assert.deepEqual(codexArgs(task({ chat: true, model: "gpt-5.5" }), {}, repo), [
+    ...BASE,
+    "--model",
+    "gpt-5.5",
+    "--",
+    "Say hi",
+  ]);
+});
+
+test("a later chat turn resumes with sandbox_mode full access through -c (D-077, D-046)", () => {
+  const argv = codexArgs(task({ chat: true, resumeSessionId: "thread-9" }), {}, repo);
+  assert.deepEqual(argv, [
+    "exec",
+    "resume",
+    "thread-9",
+    "--json",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--dangerously-bypass-hook-trust",
+    "-c",
+    'sandbox_mode="danger-full-access"',
+    "-c",
+    'approval_policy="never"',
+    "-c",
+    "tool_output_token_limit=5000",
+    "--",
+    "Say hi",
+  ]);
+});
+
+test("a chat is never read-only, but a readOnly loop coordinator run still is (D-077, D-059)", () => {
+  const chat = codexArgs(task({ chat: true, readOnly: true }), {}, repo);
+  assert.equal(chat[chat.indexOf("--sandbox") + 1], "danger-full-access");
+  const loop = codexArgs(task({ role: "coordinator", readOnly: true }), {}, repo);
+  assert.equal(loop[loop.indexOf("--sandbox") + 1], "read-only");
+  const resumed = codexArgs(
+    task({ role: "coordinator", readOnly: true, resumeSessionId: "thread-1" }),
+    {},
+    repo,
+  );
+  assert.ok(resumed.includes('sandbox_mode="read-only"'));
+});
+
 test("codexArgs passes --model from the task, then the options, and omits it when unset", () => {
   const tail = (argv: string[]) => argv.slice(BASE.length);
   assert.deepEqual(tail(codexArgs(task({ model: "gpt-5.5" }), { model: "o3" }, repo)), [

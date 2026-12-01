@@ -211,6 +211,49 @@ test("the run's OpenCode file goes in inline, and readOnly denies still win (MET
   }
 });
 
+test("a chat turn runs with the full toolset and a fresh config dir (D-077)", async () => {
+  const first = openCodeArgs(task({ chat: true, model: "a/b" }));
+  assert.deepEqual(first, [...BASE, "-m", "a/b", "--", "Say hi"]);
+  const later = openCodeArgs(task({ chat: true, resumeSessionId: "ses_7" }));
+  assert.deepEqual(later, [...BASE, "--session", "ses_7", "--", "Say hi"]);
+
+  const { run: r, record } = run({ fixture: "success" }, task({ chat: true }));
+  await r.result;
+  const rec = readRecord(record);
+  assert.equal(rec.configContent, null, "no D-059 inline deny");
+  assert.ok(rec.configDir?.includes("harnessd-opencode-config-"), "a new temp config dir");
+});
+
+test("a chat keeps the allow table with git push denied and gets no inline deny (D-077, D-038)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "harnessd-oc-chat-"));
+  try {
+    mkdirSync(join(dir, ".harnessd-run"));
+    const table = { permission: { bash: { "*": "allow", "git push *": "deny" }, edit: "allow" } };
+    writeFileSync(join(dir, ".harnessd-run", "opencode.json"), JSON.stringify(table));
+    const chat = JSON.parse(configContent(dir, false).OPENCODE_CONFIG_CONTENT ?? "{}");
+    assert.deepEqual(chat, table);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a chat with readOnly set still gets no inline deny (D-077)", async () => {
+  const { run: r, record } = run({ fixture: "success" }, task({ chat: true, readOnly: true }));
+  await r.result;
+  assert.equal(readRecord(record).configContent, null);
+});
+
+test("a readOnly loop coordinator run still gets the inline deny (D-059)", async () => {
+  const { run: r, record } = run(
+    { fixture: "success" },
+    task({ role: "coordinator", readOnly: true }),
+  );
+  await r.result;
+  const content = JSON.parse(readRecord(record).configContent ?? "{}");
+  assert.equal(content.permission.bash, "deny");
+  assert.equal(content.permission.edit, "deny");
+});
+
 test("openCodeArgs keeps a prompt that starts with a dash after --", () => {
   assert.deepEqual(openCodeArgs(task({ prompt: "--help me" })).slice(-2), ["--", "--help me"]);
 });

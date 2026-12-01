@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type {
   AdapterEvent,
@@ -12,11 +13,15 @@ import type {
   Task,
   TokenUsage,
 } from "@harnessd/shared";
+import { createClaudeCodeAdapter } from "../adapters/claude-code.ts";
 import { mergeLayers } from "../config/merge.ts";
 import { createEventBus, type EventBus } from "../server/events.ts";
 import { HttpError } from "../server/router.ts";
 import { CONTEXT_BUDGET, type CoordinatorChat, createCoordinatorChat } from "./chat.ts";
 import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
+
+const FAKE_CLAUDE = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
+const CLAUDE_FIXTURES = join(import.meta.dirname, "../../test/fixtures/claude");
 
 const roots: string[] = [];
 after(async () => {
@@ -204,6 +209,7 @@ function makeChat(options: {
   fallback?: HarnessId;
   adapters?: Partial<Record<HarnessId, HarnessAdapter>>;
   ready?: boolean;
+  path?: string;
 }): Harness {
   const fake = fakeAdapter(options.harness ?? "claude-code");
   const bus = createEventBus({ instanceId: "test" });
@@ -231,7 +237,7 @@ function makeChat(options: {
     ready: () => options.ready ?? true,
     cliBin: join(options.home, "cli", "bin.js"),
     nodePath: process.execPath,
-    env: { HARNESSD_HOME: options.home, PATH: "/usr/bin" },
+    env: { HARNESSD_HOME: options.home, PATH: options.path ?? "/usr/bin" },
   });
   return { chat, fake, events, bus };
 }
@@ -405,11 +411,95 @@ test("a chat whose ctl shim cannot be written rejects before spawn or history", 
   assert.deepEqual((await h.chat.history()).items, [], "no history line");
 });
 
-test("a harness without a chat mode answers 409 harness_unsupported", async () => {
+for (const harness of ["codex", "opencode"] as const) {
+  test(`a ${harness} chat runs in the owner's checkout with the ctl shim first on PATH (D-077)`, async () => {
+    const { home, repo } = await tempRoot();
+    const h = makeChat({ home, repo, harness });
+    await h.chat.post({ text: "Hello.", idempotencyKey: `key-${harness}` });
+    const run = await waitFor(() => h.fake.runs[0]);
+    // D-074: the owner's checkout, with no worktree and no sync.
+    assert.equal(run.cwd, repo);
+    assert.equal(run.task.chat, true);
+    // D-077: a chat is never read-only; the adapter gives it the full toolset.
+    assert.notEqual(run.task.readOnly, true);
+    const path = run.task.env?.PATH?.split(delimiter) ?? [];
+    assert.ok(path.length >= 2, "the shim folder goes before the inherited PATH");
+    assert.ok(existsSync(join(path[0] ?? "", "harnessd")), "the harnessd shim is first on PATH");
+    assert.equal(path.at(-1), "/usr/bin");
+    run.finish({ text: "Hi.", sessionId: `${harness}-session` });
+    await idle(h.chat);
+
+    await h.chat.post({ text: "Again.", idempotencyKey: `key-${harness}-2` });
+    const second = await waitFor(() => h.fake.runs[1]);
+    assert.equal(second.task.resumeSessionId, `${harness}-session`);
+    assert.equal(second.cwd, repo);
+    second.finish({ text: "Hi again.", sessionId: `${harness}-session` });
+    await idle(h.chat);
+  });
+}
+
+test("a Claude Code chat turn that runs WebSearch and a subagent stores both calls (D-076)", async () => {
   const { home, repo } = await tempRoot();
-  const h = makeChat({ home, repo, harness: "codex" });
+  const scratch = await mkdtemp(join(tmpdir(), "harnessd-chat-claude-"));
+  roots.push(scratch);
+  const record = join(scratch, "record.json");
+  const claude = createClaudeCodeAdapter({
+    bin: FAKE_CLAUDE,
+    permissionMode: "auto",
+    env: {
+      FAKE_CLAUDE_TRANSCRIPT: join(CLAUDE_FIXTURES, "chat-websearch-agent.jsonl"),
+      FAKE_CLAUDE_RECORD: record,
+    },
+  });
+  await mkdir(repo, { recursive: true });
+  // The fake CLI is a node script, so node must be on the chat's PATH.
+  const h = makeChat({
+    home,
+    repo,
+    adapters: { "claude-code": claude },
+    path: dirname(process.execPath),
+  });
+  await h.chat.post({ text: "Search the web and ask a subagent.", idempotencyKey: "key-tools" });
+  let items = (await h.chat.history()).items;
+  const deadline = Date.now() + 5_000;
+  while (!items.some((item) => item.type === "turn" && item.state !== "started")) {
+    assert.ok(Date.now() < deadline, "the turn ends");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    items = (await h.chat.history()).items;
+  }
+  const tools = items.filter((item) => item.type === "tool");
+  assert.deepEqual(
+    tools.map((item) => [item.tool, item.status]),
+    [
+      ["WebSearch", "running"],
+      ["WebSearch", "done"],
+      ["Agent", "running"],
+      ["Agent", "done"],
+    ],
+  );
+  const published = h.events.filter((event) => event.type === "coordinator.tool");
+  assert.equal(published.length, 4, "each call is a coordinator.tool event");
+  const turn = items.filter((item) => item.type === "turn").at(-1);
+  assert.equal(turn?.type === "turn" ? turn.state : undefined, "ended");
+  const reply = items.find((item) => item.type === "assistant");
+  assert.equal(
+    reply?.type === "assistant" ? reply.text : undefined,
+    "The search and the subagent both answered.",
+  );
+
+  // The turn ran with the full toolset and the daemon's permission mode.
+  const argv = (JSON.parse(await readFile(record, "utf8")) as { argv: string[] }).argv;
+  for (const flag of ["--tools", "--disallowedTools", "--allowedTools"]) {
+    assert.ok(!argv.includes(flag), `no tool limit: ${flag}`);
+  }
+  assert.equal(argv[argv.indexOf("--permission-mode") + 1], "auto");
+});
+
+test("a harness without a chat mode still answers 409 harness_unsupported", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo, harness: "cursor" });
   await rejectsCode(
-    h.chat.post({ text: "Hello.", idempotencyKey: "key-codex" }),
+    h.chat.post({ text: "Hello.", idempotencyKey: "key-cursor" }),
     "harness_unsupported",
   );
 });

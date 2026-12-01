@@ -158,10 +158,10 @@ Host check, the JSON content type and the 64 KiB body limit.
   turn-started signal it answers 409 `not_started`; after the turn ends, or for another
   turn id, 409 `not_running`. Running tool calls settle as `interrupted` before the turn's
   end record.
-- **Harness.** Claude Code is the only harness that enforces the chat's limit (read-only
-  plus a Bash allow of `harnessd ctl`). Codex and OpenCode answer 409 `harness_unsupported`.
-  If no adapter is available the answer is 409 `no_harness`, with the reasons in the
-  message. Neither answer hangs.
+- **Harness.** The chat runs on Claude Code, Codex and OpenCode, each with its full
+  toolset (D-076, D-077). 409 `harness_unsupported` no longer applies to Codex or
+  OpenCode; only a harness with no chat mode gets it. If no adapter is available the
+  answer is 409 `no_harness`, with the reasons in the message. Neither answer hangs.
 - **The ctl command.** The session PATH starts with a per-repo `harnessd` shim that runs
   the running daemon's own node and CLI `bin.js`, so `harnessd ctl` is this daemon even
   when the install started it through a wrapper. If that shim cannot be resolved or

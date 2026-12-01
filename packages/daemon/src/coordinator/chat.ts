@@ -38,8 +38,12 @@ import {
 /** After a turn at or over this context size, the thread compacts (D-074). No config key. */
 export const CONTEXT_BUDGET = 150_000;
 
-/** The harnesses the chat runs on today (D-074, D-076); Codex and OpenCode come with MET-335. */
-export const CHAT_HARNESSES: readonly HarnessId[] = ["claude-code"];
+/**
+ * The harnesses the chat runs on (D-074, D-076, D-077). Each runs with its full toolset in the
+ * owner's checkout; a harness added to HARNESSES later answers 409 harness_unsupported here
+ * until its chat is built.
+ */
+export const CHAT_HARNESSES: readonly HarnessId[] = ["claude-code", "codex", "opencode"];
 
 /** One chat turn's wall-clock budget. A session stays open across turns. */
 export const CHAT_TURN_BUDGET_MS = 30 * 60_000;
@@ -56,13 +60,7 @@ export function isChatHarness(harness: HarnessId): boolean {
 
 /** Why a harness cannot run the chat yet. */
 export function chatHarnessRejection(harness: HarnessId): string {
-  if (harness === "codex") {
-    return "Codex's read-only sandbox blocks network, so it cannot reach harnessd ctl.";
-  }
-  if (harness === "opencode") {
-    return "OpenCode has no proven Bash pattern allow, so it cannot be limited to harnessd ctl.";
-  }
-  return `${harness} cannot limit its shell to harnessd ctl.`;
+  return `${harness} has no coordinator chat mode yet.`;
 }
 
 /** The `harnessd` shim the chat's PATH uses, and the CLI it runs (R3). */
