@@ -30,12 +30,14 @@ A left sidebar, a main pane, and an optional detail pane on the right.
   tile and the outlined Bricolage Grotesque wordmark, with the repo from GET /api/loop as a secondary
   label. The full repo name is in its title. The icon rail keeps the tile and the accessible
   name `harnessd · <repo>`. Board keeps its numeric Needs you badge on the icon rail,
-  including on the current row. The current row uses a hairline with at least 3:1 contrast
-  against the rail and the raised fill in both themes. Then the views: **Coordinator, Board,
+  including on the current row. The current row is the raised fill plus a 2 px lamp bar on
+  its left edge, with at least 3:1 contrast against the rail and the raised fill in both
+  themes. Then the views: **Coordinator, Board,
   Team, Logs, Settings** — read from the one routes table, as are the command palette and the
   `G` chord. The footer holds the loop state and the one pause control, with the two stream
-  facts under it. The rail is the blue desk: it reads the `--rail` family, not the paper
-  tokens.
+  facts under it. The rail shares the ground (D-082): the ground's hue and chroma, one step
+  darker, with a `--line` edge, `--fg` text and `--hover` on hover. It has no blue; the
+  focus ring keeps `--focus`, and the loop lamp is its only state signal.
 - **Loop state.** Running; Paused (with the time and the reason); or Setup (with the number
   of blockers to fix). Next to it the pause control — the only one in the app. Under it, two
   separate facts, never folded into one "Live" dot: **Transport** (Connected or
@@ -75,12 +77,8 @@ One colour, one job. Cue red means "needs you" or "blocked", and nothing else is
 | raised, hover | `oklch(0.985 0.004 262)`, `oklch(0.935 0.012 262)` | `oklch(0.245 0.01 70)`, `oklch(0.28 0.011 70)` | Row hover and inputs; menu and item hover |
 | line, line-strong | `oklch(0.89 0.012 262)`, `oklch(0.8 0.016 262)` | `oklch(0.3 0.01 70)`, `oklch(0.4 0.012 70)` | The one hairline, and its hover state |
 | fg, fg-2, fg-3 | `oklch(0.22 0.03 262)`, `oklch(0.42 0.03 262)`, `oklch(0.5 0.025 262)` | `oklch(0.955 0.006 85)`, `oklch(0.79 0.012 80)`, `oklch(0.68 0.012 80)` | Text, meta, faint. All three pass AA on surface |
-| rail | `oklch(0.935 0.022 258)` | `oklch(0.2 0.045 258)` | The sidebar ground: the blue desk |
-| rail-raised | `oklch(0.985 0.008 258)` | `oklch(0.245 0.05 258)` | The active rail row |
-| rail-hover | `oklch(0.905 0.03 258)` | `oklch(0.27 0.052 258)` | A hovered rail row |
-| rail-line | `oklch(0.84 0.035 258)` | `oklch(0.34 0.055 258)` | The rail's own hairline |
-| rail-fg-2 | `oklch(0.38 0.06 258)` | `oklch(0.84 0.035 258)` | Rail meta text, tinted from the rail hue |
-| rail-fg-3 | `oklch(0.45 0.06 258)` | `oklch(0.74 0.04 258)` | Faint rail text. Inside the rail, the rail tokens replace surface, hover, line, fg-2 and fg-3 |
+| rail | `oklch(0.952 0.006 262)` | `oklch(0.135 0.008 70)` | The sidebar ground: the ground's hue and chroma, one step darker (D-082). Rail text reads fg, fg-2 and fg-3 |
+| rail-raised, rail-hover, rail-line | `var(--raised)`, `var(--hover)`, `var(--line)` | the same aliases | The current row (plus a 2 px lamp bar), a hovered row, and the rail's edge |
 | lamp, lamp-ink | `oklch(0.27 0.04 262)`, `oklch(0.98 0.005 262)` | `oklch(0.91 0.075 85)`, `oklch(0.2 0.03 262)` | The accent: primary fill, focus ring, selection, the done part of a track. Tungsten in dark, ink in light; `--lamp-ink` is the text on it |
 | focus | `oklch(0.45 0.14 262)` | `oklch(0.91 0.075 85)` | The focus token the Studio ring reads |
 | cue | `oklch(0.58 0.21 27)` | `oklch(0.68 0.2 27)` | Cue red, needs you and blocked only |

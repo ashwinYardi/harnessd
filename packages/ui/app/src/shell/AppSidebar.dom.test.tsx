@@ -31,6 +31,13 @@ test("the rail names harnessd and its repo and marks the current board with its 
   expect(brand?.querySelector(`[title="${repo}"]`)?.textContent).toBe(repo);
   const active = host.querySelector('nav [aria-current="page"]');
   expect(active?.textContent).toContain("Board");
+  // The current row (D-082): the raised fill and a 2 px lamp bar, no rail-only hairline.
+  const row = active?.getAttribute("class") ?? "";
+  expect(row).toContain("aria-[current=page]:bg-sidebar-row-active");
+  expect(row).toContain("before:w-0.5");
+  expect(row).toContain("before:bg-(--lamp)");
+  expect(row).toContain("aria-[current=page]:before:block");
+  expect(row).not.toMatch(/rail-(current|fg)/);
   const compactCount = active?.querySelector(".max-md\\:absolute");
   expect(compactCount?.textContent).toBe("2 need you");
   expect(compactCount?.closest("[aria-hidden=true]")).toBeNull();

@@ -7,7 +7,7 @@ A PR that changes a token also updates DESIGN.md and docs/DESIGN.md.
 
 ## Direction in one line
 
-The stage manager's desk. In dark, the stage is warm black serge and the desk rail glows with blue running light. One tungsten lamp is the accent. A red cue lamp lights only when the owner must act.
+The stage manager's desk. In dark, the stage is warm black serge and the desk rail is the same serge, one step deeper. One tungsten lamp is the accent. A red cue lamp lights only when the owner must act.
 
 The world gives four things only: type, palette, density and one signature move.
 The signature move is the **running order**: each issue in flight sits on one ruled track with five stations (Plan, Build, Review, QA, Merged).
@@ -61,8 +61,8 @@ Rules taken from the direction round (each one is a discipline, not a look):
   --gel-ink: oklch(0.24 0.03 262);
 }
 
-/* Dark: backstage. The stage is warm black serge; the desk is lit by blue running light;
-   one tungsten lamp is the accent. */
+/* Dark: backstage. The stage is warm black serge; the desk is the same serge one step
+   deeper (D-082); one tungsten lamp is the accent. */
 :root, :root[data-theme="dark"] {
   color-scheme: dark;
   --ground: oklch(0.165 0.008 70);
@@ -74,12 +74,10 @@ Rules taken from the direction round (each one is a discipline, not a look):
   --fg: oklch(0.955 0.006 85);
   --fg-2: oklch(0.79 0.012 80);
   --fg-3: oklch(0.68 0.012 80);
-  --rail: oklch(0.2 0.045 258);
-  --rail-raised: oklch(0.245 0.05 258);
-  --rail-hover: oklch(0.27 0.052 258);
-  --rail-line: oklch(0.34 0.055 258);
-  --rail-fg-2: oklch(0.84 0.035 258);
-  --rail-fg-3: oklch(0.74 0.04 258);
+  --rail: oklch(0.135 0.008 70);       /* the ground's hue and chroma, 0.03 L deeper (D-082) */
+  --rail-raised: var(--raised);
+  --rail-hover: var(--hover);
+  --rail-line: var(--line);
   --lamp: oklch(0.91 0.075 85);
   --lamp-ink: oklch(0.2 0.03 262);
   --focus: oklch(0.91 0.075 85);
@@ -105,12 +103,10 @@ Rules taken from the direction round (each one is a discipline, not a look):
 :root[data-theme="light"] {
   color-scheme: light;
   --ground: oklch(0.972 0.006 262);
-  --rail: oklch(0.935 0.022 258);
-  --rail-raised: oklch(0.985 0.008 258);
-  --rail-hover: oklch(0.905 0.03 258);
-  --rail-line: oklch(0.84 0.035 258);
-  --rail-fg-2: oklch(0.38 0.06 258);
-  --rail-fg-3: oklch(0.45 0.06 258);
+  --rail: oklch(0.952 0.006 262);      /* the ground's hue and chroma, between the ground and --hover (D-082) */
+  --rail-raised: var(--raised);
+  --rail-hover: var(--hover);
+  --rail-line: var(--line);
   --surface: oklch(1 0 0);
   --raised: oklch(0.985 0.004 262);
   --hover: oklch(0.935 0.012 262);
@@ -153,7 +149,7 @@ With no saved choice, the app is dark unless the system asks for light.
 | Token | Job |
 |---|---|
 | `--ground` | The page and the main pane |
-| `--rail`, `--rail-*` | The sidebar: the blue desk. Inside `.side` the rail tokens replace `--surface`, `--hover`, `--line`, `--fg-2` and `--fg-3`, so text stays tinted from the rail hue |
+| `--rail`, `--rail-*` | The sidebar: the desk, recessed into the page (D-082). `--rail` takes the ground's hue and chroma one step darker, in both themes. `--rail-raised`, `--rail-hover` and `--rail-line` alias `--raised`, `--hover` and `--line`, and rail text reads `--fg`, `--fg-2` and `--fg-3`. The rail has a `--line` edge. The current row is the `--raised` fill plus a 2 px `--lamp` bar on its left edge. No blue: the focus ring keeps `--focus`, and the loop lamp is the rail's only state signal |
 | `--surface` | Panels, cards, rows |
 | `--raised` | Row hover, inputs, owner chat bubbles |
 | `--line`, `--line-strong` | The one hairline, and its hover state |

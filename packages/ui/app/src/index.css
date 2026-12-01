@@ -136,7 +136,7 @@
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-muted-foreground: var(--sidebar-muted-foreground);
-  --color-sidebar-faint-foreground: var(--rail-fg-3);
+  --color-sidebar-faint-foreground: var(--fg-3);
   --color-sidebar-row-hover: var(--sidebar-row-hover);
   --color-sidebar-row-active: var(--sidebar-row-active);
   --color-sidebar-border: var(--sidebar-border);
@@ -278,9 +278,15 @@
   /* The focus token (tokens.md): tungsten in dark, blue ink in light. Every control's
      visible focus reads it, through the shadcn --ring name. */
   --ring: var(--focus);
+  /* The rail shares the ground (D-082): only --rail has a value of its own, per theme. Its
+     states and its edge are the page's own hover, raised and line tokens, and its text is
+     the page's fg steps, so the rail reads as the page, one step recessed. */
+  --rail-raised: var(--raised);
+  --rail-hover: var(--hover);
+  --rail-line: var(--line);
   --sidebar: var(--rail);
   --sidebar-foreground: var(--fg);
-  --sidebar-muted-foreground: var(--rail-fg-2);
+  --sidebar-muted-foreground: var(--fg-2);
   --sidebar-row-hover: var(--rail-hover);
   --sidebar-row-active: var(--rail-raised);
   --sidebar-border: var(--rail-line);
@@ -292,8 +298,8 @@
   --app-scrollbar-thumb-hover: var(--fg-2);
 }
 
-/* Dark: backstage. The stage is warm black serge, never pure black; the desk rail glows
-   with blue running light; one tungsten lamp is the accent. */
+/* Dark: backstage. The stage is warm black serge, never pure black; the desk rail is the
+   same serge one step deeper (D-082); one tungsten lamp is the accent. */
 :root,
 .dark {
   color-scheme: dark;
@@ -306,13 +312,8 @@
   --fg: oklch(0.955 0.006 85);
   --fg-2: oklch(0.79 0.012 80);
   --fg-3: oklch(0.68 0.012 80);
-  --rail: oklch(0.2 0.045 258);
-  --rail-raised: oklch(0.245 0.05 258);
-  --rail-hover: oklch(0.27 0.052 258);
-  --rail-line: oklch(0.34 0.055 258);
-  --rail-current-line: oklch(0.6 0.055 258);
-  --rail-fg-2: oklch(0.84 0.035 258);
-  --rail-fg-3: oklch(0.74 0.04 258);
+  /* The ground's hue and chroma, 0.03 L deeper (D-082). */
+  --rail: oklch(0.135 0.008 70);
   --lamp: oklch(0.91 0.075 85);
   --lamp-ink: oklch(0.2 0.03 262);
   --focus: oklch(0.91 0.075 85);
@@ -339,13 +340,9 @@
 :root:not(.dark) {
   color-scheme: light;
   --ground: oklch(0.972 0.006 262);
-  --rail: oklch(0.935 0.022 258);
-  --rail-raised: oklch(0.985 0.008 258);
-  --rail-hover: oklch(0.905 0.03 258);
-  --rail-line: oklch(0.84 0.035 258);
-  --rail-current-line: oklch(0.55 0.06 258);
-  --rail-fg-2: oklch(0.38 0.06 258);
-  --rail-fg-3: oklch(0.45 0.06 258);
+  /* The ground's hue and chroma, between the ground and --hover so a hovered row still
+     shows (D-082). */
+  --rail: oklch(0.952 0.006 262);
   --surface: oklch(1 0 0);
   --raised: oklch(0.985 0.004 262);
   --hover: oklch(0.935 0.012 262);
@@ -578,9 +575,9 @@
 
 @layer utilities {
   .rail-key[data-slot="kbd"] {
-    color: var(--rail-fg-2);
-    background: var(--rail-hover);
-    border-color: var(--rail-line);
+    color: var(--fg-2);
+    background: var(--hover);
+    border-color: var(--line);
   }
 }
 

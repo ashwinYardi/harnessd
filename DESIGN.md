@@ -8,7 +8,7 @@ colors:
   hover: "oklch(0.28 0.011 70) dark, oklch(0.935 0.012 262) light"
   line: "oklch(0.3 0.01 70) dark, oklch(0.89 0.012 262) light; line-strong one step up"
   fg: "oklch(0.955 0.006 85) dark, oklch(0.22 0.03 262) light; fg-2 and fg-3 one and two steps down"
-  rail: "the blue desk sidebar: oklch(0.2 0.045 258) dark, oklch(0.935 0.022 258) light; rail-raised oklch(0.245 0.05 258) dark, oklch(0.985 0.008 258) light; rail-hover oklch(0.27 0.052 258) dark, oklch(0.905 0.03 258) light; rail-line oklch(0.34 0.055 258) dark, oklch(0.84 0.035 258) light; rail-fg-2 oklch(0.84 0.035 258) dark, oklch(0.38 0.06 258) light; rail-fg-3 oklch(0.74 0.04 258) dark, oklch(0.45 0.06 258) light"
+  rail: "the desk sidebar, the ground's hue and chroma one step darker (D-082): oklch(0.135 0.008 70) dark, oklch(0.952 0.006 262) light; rail-raised, rail-hover and rail-line alias raised, hover and line; rail text reads fg, fg-2 and fg-3"
   brand-mark: "Work lamp on a fixed tungsten tile in the app and favicon, one colour in the README"
   brand-wordmark: "Bricolage Grotesque SemiBold, lowercase harnessd"
   lamp: "the one accent: oklch(0.91 0.075 85) tungsten dark, oklch(0.27 0.04 262) ink light"
@@ -91,7 +91,7 @@ values from `packages/ui/app/src/index.css`, and **a PR that changes a token upd
 
 harnessd's UI is an Operate surface (PRODUCT.md). It answers three questions fast: what runs, what is blocked, and what needs the owner. It is keyboard-first and fast to scan, and since D-072 it also has craft and character: teammates with identity, motion that explains change, depth, and moments of delight. It is built on Tailwind v4, Base UI, CVA and lucide-react (D-025). The primitives come from the shadcn/ui Base UI registry, with harnessd's changes (D-029). One signature: **Needs you** is the only loud thing on screen.
 
-The look is the stage manager's desk (tokens.md): in dark the stage is warm black serge, the desk rail glows with blue running light and one tungsten lamp is the accent; in light the house lights are up, the ground is cool paper and the accent is ink. A red cue lamp lights only when the owner must act.
+The look is the stage manager's desk (tokens.md): in dark the stage is warm black serge, the desk rail is the same serge one step deeper and one tungsten lamp is the accent; in light the house lights are up, the ground is cool paper and the accent is ink. A red cue lamp lights only when the owner must act.
 
 ## Brand
 
@@ -111,13 +111,10 @@ One colour, one job. Cue red means "needs you" or "blocked", and nothing else is
 | `--hover` | `oklch(0.935 0.012 262)` | `oklch(0.28 0.011 70)` | Menu and item hover |
 | `--line`, `--line-strong` | `oklch(0.89 0.012 262)`, `oklch(0.8 0.016 262)` | `oklch(0.3 0.01 70)`, `oklch(0.4 0.012 70)` | The one hairline, and its hover state |
 | `--fg`, `--fg-2`, `--fg-3` | `oklch(0.22 0.03 262)`, `oklch(0.42 0.03 262)`, `oklch(0.5 0.025 262)` | `oklch(0.955 0.006 85)`, `oklch(0.79 0.012 80)`, `oklch(0.68 0.012 80)` | Text, meta text, faint text. All three pass AA on `--surface` |
-| `--rail` | `oklch(0.935 0.022 258)` | `oklch(0.2 0.045 258)` | The sidebar ground: the blue desk |
-| `--rail-raised` | `oklch(0.985 0.008 258)` | `oklch(0.245 0.05 258)` | The active rail row |
-| `--rail-current-line` | `oklch(0.55 0.06 258)` | `oklch(0.6 0.055 258)` | The current row hairline. At least 3:1 against the rail and the raised fill |
-| `--rail-hover` | `oklch(0.905 0.03 258)` | `oklch(0.27 0.052 258)` | A hovered rail row |
-| `--rail-line` | `oklch(0.84 0.035 258)` | `oklch(0.34 0.055 258)` | The rail's own hairline |
-| `--rail-fg-2` | `oklch(0.38 0.06 258)` | `oklch(0.84 0.035 258)` | Rail meta text, tinted from the rail hue |
-| `--rail-fg-3` | `oklch(0.45 0.06 258)` | `oklch(0.74 0.04 258)` | Faint rail text |
+| `--rail` | `oklch(0.952 0.006 262)` | `oklch(0.135 0.008 70)` | The sidebar ground: the ground's hue and chroma, one step darker (D-082). In light it sits between the ground and `--hover`, so a hovered row still shows. Rail text reads `--fg`, `--fg-2` and `--fg-3` |
+| `--rail-raised` | `var(--raised)` | `var(--raised)` | The current rail row. It also carries a 2 px `--lamp` bar on its left edge, at least 3:1 against the rail and the raised fill |
+| `--rail-hover` | `var(--hover)` | `var(--hover)` | A hovered rail row |
+| `--rail-line` | `var(--line)` | `var(--line)` | The rail's edge |
 | `--lamp`, `--lamp-ink` | `oklch(0.27 0.04 262)`, `oklch(0.98 0.005 262)` | `oklch(0.91 0.075 85)`, `oklch(0.2 0.03 262)` | The accent: primary fill, focus ring, selection, the done part of a track. Ink on it is `--lamp-ink` |
 | `--focus` | `oklch(0.45 0.14 262)` | `oklch(0.91 0.075 85)` | The focus token the Studio ring reads |
 | `--cue` | `oklch(0.58 0.21 27)` | `oklch(0.68 0.2 27)` | Cue red, needs you and blocked only |
@@ -149,7 +146,8 @@ Text contrast, computed from the Studio oklch values (WCAG 2.1, sRGB compositing
 | lamp-ink on lamp | 14.3 | 13.8 |
 | white on cue-fill | 5.9 | 5.2 |
 | gel-ink on every role gel | 9.1 to 12.0 | same (the gels never change with the theme) |
-| rail-fg-2 on rail | 8.3 | 11.1 |
+| fg-2 on rail | 7.4 | 10.4 |
+| fg-3 on hover (the lowest rail pair) | 5.0 | 5.1 |
 | cue-text on cue-ground | 5.9 | 8.2 |
 | go-text on surface | 7.0 | 10.8 |
 | hold-text on surface | 7.1 | 11.2 |

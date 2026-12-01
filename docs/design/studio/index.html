@@ -44,8 +44,8 @@
   --gel-ink: oklch(0.24 0.03 262);
 }
 
-/* Dark: backstage. The stage is warm black serge; the desk is lit by blue running light;
-   one tungsten lamp is the accent. */
+/* Dark: backstage. The stage is warm black serge; the desk is the same serge one step
+   deeper (D-082); one tungsten lamp is the accent. */
 :root, :root[data-theme="dark"] {
   color-scheme: dark;
   --ground: oklch(0.165 0.008 70);
@@ -57,12 +57,10 @@
   --fg: oklch(0.955 0.006 85);
   --fg-2: oklch(0.79 0.012 80);
   --fg-3: oklch(0.68 0.012 80);
-  --rail: oklch(0.2 0.045 258);
-  --rail-raised: oklch(0.245 0.05 258);
-  --rail-hover: oklch(0.27 0.052 258);
-  --rail-line: oklch(0.34 0.055 258);
-  --rail-fg-2: oklch(0.84 0.035 258);
-  --rail-fg-3: oklch(0.74 0.04 258);
+  --rail: oklch(0.135 0.008 70);       /* the ground's hue and chroma, 0.03 L deeper (D-082) */
+  --rail-raised: var(--raised);
+  --rail-hover: var(--hover);
+  --rail-line: var(--line);
   --lamp: oklch(0.91 0.075 85);
   --lamp-ink: oklch(0.2 0.03 262);
   --focus: oklch(0.91 0.075 85);
@@ -88,12 +86,10 @@
 :root[data-theme="light"] {
   color-scheme: light;
   --ground: oklch(0.972 0.006 262);
-  --rail: oklch(0.935 0.022 258);
-  --rail-raised: oklch(0.985 0.008 258);
-  --rail-hover: oklch(0.905 0.03 258);
-  --rail-line: oklch(0.84 0.035 258);
-  --rail-fg-2: oklch(0.38 0.06 258);
-  --rail-fg-3: oklch(0.45 0.06 258);
+  --rail: oklch(0.952 0.006 262);      /* the ground's hue and chroma, between the ground and --hover (D-082) */
+  --rail-raised: var(--raised);
+  --rail-hover: var(--hover);
+  --rail-line: var(--line);
   --surface: oklch(1 0 0);
   --raised: oklch(0.985 0.004 262);
   --hover: oklch(0.935 0.012 262);
@@ -180,7 +176,7 @@ h3 { font: 600 var(--text-h3)/1.25 var(--font-body); }
 /* ---------- Shell ---------- */
 .app { display: grid; grid-template-columns: var(--sidebar) minmax(0, 1fr); height: 100vh; }
 .side {
-  --surface: var(--rail-raised); --hover: var(--rail-hover); --raised: var(--rail-hover); --line: var(--rail-line); --fg-2: var(--rail-fg-2); --fg-3: var(--rail-fg-3);
+  --surface: var(--rail-raised);
   background: var(--rail); border-right: var(--hairline) solid var(--rail-line);
   display: flex; flex-direction: column; padding: var(--space-4) var(--space-3); gap: var(--space-5); min-height: 0;
 }
@@ -196,7 +192,9 @@ h3 { font: 600 var(--text-h3)/1.25 var(--font-body); }
 }
 .nav-item:hover { background: var(--hover); color: var(--fg); }
 .nav-item[aria-current="page"] { background: var(--surface); color: var(--fg); border-color: var(--line-strong); box-shadow: var(--shadow-1); }
-.side .nav-item[aria-current="page"] { border-color: color-mix(in oklch, var(--rail-line) 60%, var(--fg-3)); }
+.side .nav-item { position: relative; }
+.side .nav-item[aria-current="page"] { background: var(--rail-raised); border-color: transparent; }
+.side .nav-item[aria-current="page"]::before { content: ""; position: absolute; inset-block: var(--space-2); left: 0; width: var(--space-0h); border-radius: var(--radius-full); background: var(--lamp); pointer-events: none; }
 .nav-item .nav-keys { margin-left: auto; display: none; gap: var(--space-0h); }
 .nav-item:hover .nav-keys, .nav-item:focus-visible .nav-keys, .nav-item[aria-current="page"] .nav-keys { display: flex; }
 .nav-count { margin-left: auto; font: 600 var(--text-meta)/1 var(--font-body); color: oklch(0.99 0 0); background: var(--cue-fill); border-radius: var(--radius-full); min-width: 20px; height: 20px; display: grid; place-items: center; padding: 0 var(--space-1h); }

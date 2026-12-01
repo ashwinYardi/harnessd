@@ -94,8 +94,10 @@ function SidebarMenuItem({ className, ...props }: React.ComponentProps<"li">) {
   );
 }
 
+// The current row (D-082): the raised fill plus a 2 px lamp bar on its left edge, inset from
+// the row's corners, on the 232 px rail and the 64 px icon rail alike.
 const sidebarMenuButtonVariants = cva(
-  "relative flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-[var(--control-radius)] border border-transparent px-2 text-left font-medium text-sidebar-muted-foreground text-sm outline-hidden transition-colors duration-(--dur-hover) ease-(--ease-out) hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset active:bg-sidebar-row-active aria-[current=page]:bg-sidebar-row-active aria-[current=page]:text-sidebar-foreground aria-[current=page]:border-(color:--rail-current-line) aria-[current=page]:shadow-(--shadow-1) md:h-9 md:justify-start md:px-3 pointer-coarse:h-11 [&>svg]:size-4 [&>svg]:shrink-0",
+  "relative flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-[var(--control-radius)] border border-transparent px-2 text-left font-medium text-sidebar-muted-foreground text-sm outline-hidden transition-colors duration-(--dur-hover) ease-(--ease-out) hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset active:bg-sidebar-row-active aria-[current=page]:bg-sidebar-row-active aria-[current=page]:text-sidebar-foreground aria-[current=page]:shadow-(--shadow-1) before:pointer-events-none before:absolute before:inset-y-2 before:left-0 before:hidden before:w-0.5 before:rounded-full before:bg-(--lamp) aria-[current=page]:before:block md:h-9 md:justify-start md:px-3 pointer-coarse:h-11 [&>svg]:size-4 [&>svg]:shrink-0",
 );
 
 function SidebarMenuButton({
