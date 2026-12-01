@@ -9,6 +9,8 @@ colors:
   line: "oklch(0.3 0.01 70) dark, oklch(0.89 0.012 262) light; line-strong one step up"
   fg: "oklch(0.955 0.006 85) dark, oklch(0.22 0.03 262) light; fg-2 and fg-3 one and two steps down"
   rail: "the blue desk sidebar: oklch(0.2 0.045 258) dark, oklch(0.935 0.022 258) light; rail-raised oklch(0.245 0.05 258) dark, oklch(0.985 0.008 258) light; rail-hover oklch(0.27 0.052 258) dark, oklch(0.905 0.03 258) light; rail-line oklch(0.34 0.055 258) dark, oklch(0.84 0.035 258) light; rail-fg-2 oklch(0.84 0.035 258) dark, oklch(0.38 0.06 258) light; rail-fg-3 oklch(0.74 0.04 258) dark, oklch(0.45 0.06 258) light"
+  brand-mark: "Work lamp on a fixed tungsten tile in the app and favicon, one colour in the README"
+  brand-wordmark: "Bricolage Grotesque SemiBold, lowercase harnessd"
   lamp: "the one accent: oklch(0.91 0.075 85) tungsten dark, oklch(0.27 0.04 262) ink light"
   lamp-ink: "oklch(0.2 0.03 262) dark, oklch(0.98 0.005 262) light"
   focus: "the Studio focus token: oklch(0.91 0.075 85) dark, oklch(0.45 0.14 262) light"
@@ -90,6 +92,12 @@ values from `packages/ui/app/src/index.css`, and **a PR that changes a token upd
 harnessd's UI is an Operate surface (PRODUCT.md). It answers three questions fast: what runs, what is blocked, and what needs the owner. It is keyboard-first and fast to scan, and since D-072 it also has craft and character: teammates with identity, motion that explains change, depth, and moments of delight. It is built on Tailwind v4, Base UI, CVA and lucide-react (D-025). The primitives come from the shadcn/ui Base UI registry, with harnessd's changes (D-029). One signature: **Needs you** is the only loud thing on screen.
 
 The look is the stage manager's desk (tokens.md): in dark the stage is warm black serge, the desk rail glows with blue running light and one tungsten lamp is the accent; in light the house lights are up, the ground is cool paper and the accent is ink. A red cue lamp lights only when the owner must act.
+
+## Brand
+
+The Work lamp from direction A sits beside the Bricolage Grotesque wordmark from
+direction C (D-080). The app and favicon use the tungsten tile with lamp ink in both
+themes. The README lockup uses one colour, the light-theme ink accent and the dark-theme tungsten accent.
 
 ## Colors
 

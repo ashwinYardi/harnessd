@@ -136,6 +136,7 @@
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-muted-foreground: var(--sidebar-muted-foreground);
+  --color-sidebar-faint-foreground: var(--rail-fg-3);
   --color-sidebar-row-hover: var(--sidebar-row-hover);
   --color-sidebar-row-active: var(--sidebar-row-active);
   --color-sidebar-border: var(--sidebar-border);
@@ -244,6 +245,8 @@
   --popover: var(--surface);
   --popover-foreground: var(--fg);
   /* The accent is the lamp (D-029): tungsten in dark, ink in light, one line per theme. */
+  --brand-tungsten: oklch(0.91 0.075 85);
+  --brand-tungsten-ink: oklch(0.2 0.03 262);
   --brand: var(--lamp);
   --brand-foreground: var(--lamp-ink);
   --primary: var(--lamp);
@@ -568,6 +571,14 @@
       opacity: 0;
       transform: translateX(-12px) scale(0.98);
     }
+  }
+}
+
+@layer utilities {
+  .rail-key[data-slot="kbd"] {
+    color: var(--rail-fg-2);
+    background: var(--rail-hover);
+    border-color: var(--rail-line);
   }
 }
 
