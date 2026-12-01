@@ -20,13 +20,17 @@ import {
 } from "@harnessd/shared";
 import {
   CLAUDE_CODE_CAPABILITIES,
+  CLAUDE_USAGE_ARGV,
   type ClaudeCodeOptions,
   classifyLimit,
   claudeArgs,
+  claudeUsage,
   createClaudeCodeAdapter,
   NO_MCP_SERVERS,
   parseClaudeHelp,
+  parseClaudeUsage,
   parseResetAt,
+  parseUsageReset,
   summarizeInput,
 } from "./claude-code.ts";
 import { killAllLiveRuns } from "./process.ts";
@@ -929,6 +933,8 @@ test("a limit in the result event ends the run as limited with the reset time", 
   assert.equal(result.status, "limited");
   assert.equal(result.resetAt, new Date(1763660400 * 1000).toISOString());
   assert.equal(result.error, "Claude AI usage limit reached|1763660400");
+  // MET-353: the raw text that set the limit, for the loop's log line.
+  assert.equal(result.limitMessage, "Claude AI usage limit reached|1763660400");
 });
 
 test("a reset time beyond the error summary survives a long limit message", async () => {
@@ -945,6 +951,7 @@ test("a limit on stderr ends the run as limited", async () => {
   assert.equal(result.status, "limited");
   assert.equal(result.resetAt, undefined);
   assert.match(result.error ?? "", /rate_limit_error/);
+  assert.match(result.limitMessage ?? "", /rate_limit_error/);
 });
 
 test("a retried rate limit in a run that succeeds stays ok", async () => {
@@ -1032,4 +1039,86 @@ test("parseClaudeHelp reads the model aliases and effort levels the CLI names (M
     effort: ["low", "medium", "high", "xhigh", "max"],
   });
   assert.deepEqual(parseClaudeHelp("Usage: claude\n"), { models: [], effort: [] });
+});
+
+// MET-353: a scrubbed real `claude -p /usage --output-format json` answer from 2.1.329.
+const USAGE = readFileSync(join(import.meta.dirname, "fixtures", "claude-usage.json"), "utf8");
+
+test("parseClaudeUsage reads each /usage window with its percent, length and reset (MET-353)", () => {
+  // 2026-12-01 09:00 UTC is 14:30 in Asia/Calcutta (UTC+5:30).
+  const now = new Date("2026-12-01T09:00:00Z");
+  assert.deepEqual(parseClaudeUsage(USAGE, now), {
+    windows: [
+      {
+        usedPercent: 25,
+        windowMinutes: 300,
+        label: "Current session",
+        resetsAt: "2026-12-01T10:29:00.000Z",
+      },
+      {
+        usedPercent: 41,
+        windowMinutes: 10080,
+        label: "Current week (all models)",
+        resetsAt: "2026-12-03T09:59:00.000Z",
+      },
+      {
+        usedPercent: 0,
+        windowMinutes: 10080,
+        label: "Current week (Fable)",
+        resetsAt: "2026-12-03T10:00:00.000Z",
+      },
+    ],
+  });
+});
+
+test("parseClaudeUsage answers a reason for an error, no JSON or no window (MET-353)", () => {
+  const now = new Date("2026-12-01T09:00:00Z");
+  assert.deepEqual(parseClaudeUsage("nope", now), {
+    reason: "claude /usage did not answer JSON",
+  });
+  assert.deepEqual(parseClaudeUsage('{"is_error":true,"result":"Not logged in"}', now), {
+    reason: "claude /usage failed: Not logged in",
+  });
+  assert.deepEqual(parseClaudeUsage('{"result":"Unknown command: /usage"}', now), {
+    reason: "claude /usage named no limit window",
+  });
+});
+
+test("parseUsageReset reads a clock time, a date and a year (MET-353)", () => {
+  const now = new Date("2026-12-01T09:00:00Z");
+  assert.equal(parseUsageReset("4pm (UTC)", now), "2026-12-01T16:00:00.000Z");
+  // A clock time already past today is tomorrow's.
+  assert.equal(parseUsageReset("8:30am (UTC)", now), "2026-12-02T08:30:00.000Z");
+  assert.equal(parseUsageReset("Jan 2 at 1:00am (UTC)", now), "2027-01-02T01:00:00.000Z");
+  assert.equal(parseUsageReset("Dec 3, 2026 at 3:29pm (UTC)", now), "2026-12-03T15:29:00.000Z");
+  assert.equal(parseUsageReset("3pm (Nowhere/Atlantis)", now), undefined);
+  assert.equal(parseUsageReset("soon", now), undefined);
+});
+
+test("claudeUsage runs the fixed /usage argv once and maps its failures (MET-353)", async () => {
+  const seen: Array<{ cmd: string; args: readonly string[] }> = [];
+  const answer =
+    (code: number, stdout = "") =>
+    async (cmd: string, args: readonly string[]) => {
+      seen.push({ cmd, args });
+      return { code, stdout, stderr: "secret-looking stderr" };
+    };
+  const base = { env: {}, cwd: "/tmp", timeoutMs: 5_000 };
+  const ok = await claudeUsage("/bin/claude", { ...base, exec: answer(0, USAGE) });
+  assert.ok("windows" in ok && ok.windows.length === 3);
+  assert.deepEqual(seen[0], { cmd: "/bin/claude", args: CLAUDE_USAGE_ARGV });
+  // No model turn: print mode runs the local /usage command, saves no session, reads no settings.
+  assert.deepEqual(CLAUDE_USAGE_ARGV.slice(0, 5), [
+    "-p",
+    "/usage",
+    "--output-format",
+    "json",
+    "--no-session-persistence",
+  ]);
+  assert.deepEqual(await claudeUsage("/bin/claude", { ...base, exec: answer(124) }), {
+    reason: "claude /usage timed out after 5 s",
+  });
+  assert.deepEqual(await claudeUsage("/bin/claude", { ...base, exec: answer(1) }), {
+    reason: "claude /usage exited 1",
+  });
 });

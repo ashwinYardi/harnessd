@@ -544,6 +544,8 @@ test("a quota error ends the run as limited, with the reset time from the messag
   assert.equal(result.reason, "usage_limit");
   assert.equal(result.resetAt, "2026-11-22T01:15:00.000Z");
   assert.match(result.error ?? "", /^usage limit reached: Monthly usage limit reached/);
+  // MET-353: the raw provider text that set the limit, for the loop's log line.
+  assert.match(result.limitMessage ?? "", /^Monthly usage limit reached/);
 });
 
 test("a final rate-limit error is limited, with the reset from retryAfterMs", async () => {

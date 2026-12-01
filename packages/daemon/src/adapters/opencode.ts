@@ -279,6 +279,7 @@ class OpenCodeJsonParser implements LineParser {
     out.reason = reason;
     out.error = `${REASON_PREFIX[reason]}: ${failure.message}`;
     if (reason === "usage_limit") {
+      out.limitMessage = failure.message;
       const now = Date.now();
       const resetAt =
         failure.retryAfterMs !== undefined

@@ -152,6 +152,7 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/team",
         "POST /api/team",
         "GET /api/harnesses/:id/models",
+        "GET /api/harnesses/:id/limits",
         "POST /api/harnesses/claude-code/install",
         "POST /api/harnesses/claude-code/update",
         "POST /api/harnesses/claude-code/signin",

@@ -31,6 +31,8 @@ export interface ParsedOutcome {
   limited?: boolean;
   /** ISO time the limit resets, when the harness said it. */
   resetAt?: string;
+  /** The harness's raw text that set the limit (MET-353). */
+  limitMessage?: string;
   tokens: TokenUsage;
   /** The harness ended without reporting usage, so the totals are unknown, not zero. */
   usageUnknown?: true;
@@ -430,6 +432,9 @@ export function startProcessRun(options: ProcessRunOptions): AdapterRun {
       run.reason = parsed.reason;
     }
     if (status === "limited" && parsed.resetAt !== undefined) run.resetAt = parsed.resetAt;
+    if (status === "limited" && parsed.limitMessage !== undefined) {
+      run.limitMessage = parsed.limitMessage;
+    }
     for (const [id, { status, name, summary, input }] of toolCalls) {
       if (status === "running") {
         pushEvent({ type: "tool", id, name, summary, input, status: "interrupted" });

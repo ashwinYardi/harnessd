@@ -18,9 +18,11 @@ import {
   type HarnessLimit,
   harnessName,
   type Issue,
+  type LimitRead,
   type LinkedIssue,
   limitAvailableLine,
   limitHoldLine,
+  limitRoomLine,
   type MergedConfig,
   type ResolvedAgentConfig,
   type RunResult,
@@ -33,6 +35,7 @@ import {
   type WorkflowStateName,
   weightedTokens,
 } from "@harnessd/shared";
+import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
 import type { LinearClient, ListReadyOptions } from "../linear/client.ts";
@@ -44,6 +47,7 @@ import {
   type SelfUpdater,
   shortSha,
 } from "../selfupdate/index.ts";
+import { maskEnvSecrets } from "../status/status.ts";
 import type { TaskWorktrees, WorktreeKeepReason } from "../worktrees/index.ts";
 import { coordinatorRunOf } from "./coordinator-state.ts";
 import { createFileDecisionSink, type DecisionSink, workspaceVaultDir } from "./decisions.ts";
@@ -60,6 +64,7 @@ import {
   activeLimits,
   afterLimited,
   afterOk,
+  afterRead,
   type HarnessAvailability,
   type HarnessSkipReason,
   type HoldEvent,
@@ -67,6 +72,7 @@ import {
   harnessForRun,
   harnessSkip,
   isHeld,
+  LIMIT_READ_EVERY_MS,
   pickHarness,
   releaseExpired,
   switchWhy,
@@ -225,6 +231,14 @@ export interface CoordinatorLoopOptions {
   onAgentEvent?: (run: { issueKey: string; agent: string }, event: AdapterEvent) => void;
   /** Each harness hold that starts or ends, for the daily summary (MET-82). */
   onHold?: (event: HoldEvent) => void;
+  /**
+   * The live limit reader (MET-353, D-078). Every read it makes, wherever it started, feeds
+   * the holds. The loop reads a held harness at most once every 5 minutes, and once right
+   * after a run ends limited. Unset: runs alone detect a limit (D-034).
+   */
+  limits?: LimitReader;
+  /** Its secret values are masked in a raw limit message. Default process.env. */
+  env?: NodeJS.ProcessEnv;
   /**
    * The loop's state changed: a run started, ended or reported a lastAction, a hold started
    * or ended, a self-update changed, or start() left setup. The app publishes agents, loop
@@ -976,10 +990,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   // --- usage limits (MET-70) ---------------------------------------------
 
   /** Records what a run's end says about its harness: a limit starts a hold, ok clears the backoff. */
-  function noteRun(harness: HarnessId, result: RunResult): void {
+  function noteRun(harness: HarnessId, result: RunResult, key?: string): void {
     const s = state;
     if (s === undefined) return;
     const prev = s.limits[harness];
+    if (result.status === "limited" && result.limitMessage !== undefined) {
+      log(limitMessageLine(key ?? "run", harness, result.limitMessage, options.env ?? process.env));
+    }
     if (result.status === "limited") {
       const now = clock.now();
       const next = afterLimited(prev, result.resetAt, now);
@@ -1004,7 +1021,61 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     // A hold starts, moves or clears, so the agents and loop views change (D-034).
     if (result.status === "limited" || prev !== undefined) options.onChange?.();
+    // D-078: one read right after a limited run, not throttled. Its answer moves or ends the hold.
+    if (result.status === "limited") readLimit(harness);
   }
+
+  // --- live limit reads (MET-353, D-078) ------------------------------------
+
+  /** When the loop last started a read of each harness. In memory: a restart reads at once. */
+  const lastLimitRead = new Map<HarnessId, number>();
+
+  /** Starts a read; its answer comes back through `applyLimitRead`. */
+  function readLimit(harness: HarnessId): Promise<unknown> | undefined {
+    const reader = options.limits;
+    if (reader === undefined || !reader.has(harness)) return undefined;
+    lastLimitRead.set(harness, clock.now().getTime());
+    return reader.read(harness);
+  }
+
+  /** Reads each held harness whose last read is 5 minutes old or more. No hold, no read. */
+  async function readHeldLimits(s: LoopState): Promise<void> {
+    const now = clock.now();
+    const due = (Object.entries(s.limits) as Array<[HarnessId, HarnessHold]>).filter(
+      ([harness, hold]) => {
+        if (!isHeld(hold, now)) return false;
+        const last = lastLimitRead.get(harness);
+        return last === undefined || now.getTime() - last >= LIMIT_READ_EVERY_MS;
+      },
+    );
+    await Promise.all(due.map(([harness]) => readLimit(harness)));
+  }
+
+  /**
+   * A finished read, from the loop, the status check or Settings (D-078). Room ends an active
+   * hold at once; a reached limit sets its end to the reset time; anything else leaves it.
+   */
+  function applyLimitRead(harness: HarnessId, read: LimitRead): void {
+    lastLimitRead.set(harness, Math.max(lastLimitRead.get(harness) ?? 0, clock.now().getTime()));
+    const s = state;
+    if (s === undefined) return;
+    const now = clock.now();
+    const prev = s.limits[harness];
+    const out = afterRead(prev, classifyLimit(read), now);
+    if (out.kind === "same") return;
+    if (out.kind === "ended") {
+      if (out.hold === undefined) delete s.limits[harness];
+      else s.limits[harness] = out.hold;
+      options.onHold?.({ harness, kind: "end", at: now.toISOString(), since: out.prev.since });
+      log(limitRoomLine(harness));
+    } else {
+      s.limits[harness] = out.hold;
+      log(limitHoldLine(harness, out.hold.until));
+    }
+    void save().catch((e: unknown) => log(`could not save loop.json: ${message(e)}`));
+    options.onChange?.();
+  }
+  let stopListening = options.limits?.onRead(applyLimitRead);
 
   /** True while a limit holds the harness: nothing starts on it. */
   function held(harness: HarnessId): boolean {
@@ -2417,7 +2488,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     log(`${issue.key}: ${agentName} started (${issue.size ?? "M"}, ${budget / 60_000} min)`);
     const done = run.result.then(
       (result) => {
-        noteRun(agent.harness, result);
+        noteRun(agent.harness, result, issue.key);
         return finish(s, entry, result, false, resumed);
       },
       (error) => fail(error),
@@ -2484,7 +2555,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         void run.result.then(
           (result) => {
             agentResult = result;
-            noteRun(adapter.id, result);
+            noteRun(adapter.id, result, l.key);
           },
           () => undefined,
         );
@@ -3408,7 +3479,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         void run.result
           .then(
             (result) => {
-              noteRun(adapter.id, result);
+              noteRun(adapter.id, result, issueKeyOf(task.id));
               if (result.status === "limited" || result.status === "ok") return save();
             },
             () => undefined,
@@ -3707,6 +3778,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       merged: [],
     };
     await requeue(s, report);
+    await readHeldLimits(s);
     await releaseHolds(s);
     if (await readPaused()) {
       report.paused = true;
@@ -3982,12 +4054,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     },
     start() {
       if (timer !== undefined) return;
+      stopListening ??= options.limits?.onRead(applyLimitRead);
       // The loop left setup: publish the running view before the first tick (MET-291).
       options.onChange?.();
       timer = clock.setInterval(safeTick, intervalMs);
       safeTick();
     },
     stop() {
+      // A stopped loop no longer takes reads; start() listens again.
+      stopListening?.();
+      stopListening = undefined;
       if (timer === undefined) return;
       clock.clearInterval(timer);
       timer = undefined;
@@ -4088,4 +4164,26 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     },
   };
   return loop;
+}
+
+/** The issue key in a coordinator task id such as `grill-MET-12-1`, else the id itself. */
+function issueKeyOf(taskId: string): string {
+  return /[A-Z][A-Z0-9]*-\d+/.exec(taskId)?.[0] ?? taskId;
+}
+
+/** The longest raw limit message the log keeps (MET-353). */
+export const LIMIT_MESSAGE_MAX = 300;
+
+/**
+ * "<key>: <Harness> limit message: <text>" (MET-353). The text is on one line, env secret
+ * values are masked as check output is, and it is cut to 300 characters.
+ */
+export function limitMessageLine(
+  key: string,
+  harness: HarnessId,
+  text: string,
+  env: NodeJS.ProcessEnv,
+): string {
+  const clean = maskEnvSecrets(text, env).replace(/\s+/g, " ").trim();
+  return `${key}: ${harnessName(harness)} limit message: ${clean.slice(0, LIMIT_MESSAGE_MAX)}`;
 }

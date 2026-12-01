@@ -12,8 +12,11 @@ import {
   ConfigError,
   DEFAULT_SETTINGS,
   type HarnessId,
+  type LimitRead,
   type MergedConfig,
+  windowLength,
 } from "@harnessd/shared";
+import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { loadConfig } from "../config/load.ts";
 import { LinearClient, LinearError } from "../linear/client.ts";
 import {
@@ -117,8 +120,15 @@ export interface StatusOptions {
   worktreesRoot?: string;
   /** False: reuse a cached worktree-write result for ten minutes. Default true (D-023). */
   freshWorktreeWrite?: boolean;
+  /** False: reuse a limit read up to 5 minutes old (MET-353). Default true. */
+  freshLimitRead?: boolean;
   /** Default Date.now. Tests use it to reach the end of the worktree-write cache. */
   now?: () => number;
+  /**
+   * The live limit reader (MET-353, D-078). Each harness it has a read for gets a
+   * `harness.<id>.limit` check. Unset: no limit check.
+   */
+  limits?: LimitReader;
 }
 
 export function isBlocking(check: Check): boolean {
@@ -490,6 +500,75 @@ function updateItFix(spec: HarnessSpec): string {
   return spec.setup.kind === "npm"
     ? `Update it: npm i -g ${spec.setup.pkg}@latest`
     : updateFix(spec);
+}
+
+/** How old a limit read GET /api/status may reuse: the loop's read interval (D-078). */
+const LIMIT_READ_CACHE_MS = 5 * 60_000;
+
+/** "2026-12-01 10:30 UTC": a reset time in a check detail, the same on every machine. */
+function utcMinute(iso: string): string {
+  return `${new Date(iso).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+/**
+ * The harness's live limit (MET-353, D-078). ok with room; warn when the limit is reached or
+ * the read fails. Never fail or missing, so it never blocks run, start or doctor (D-023). The
+ * group answers before its deadline, so the guard never turns it into a fail.
+ */
+function limitGroup(ctx: Ctx, harness: HarnessId, reader: LimitReader): Group {
+  const id = `harness.${harness}.limit`;
+  const recheck = "Recheck later; runs still detect limits.";
+  return {
+    ids: [id],
+    run: async (deadline) => {
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<LimitRead>((done) => {
+        timer = setTimeout(
+          () => done({ reason: `limit read ${timedOut(ctx.timeoutMs)}` }),
+          Math.max(0, deadline - Date.now() - 50),
+        );
+      });
+      const read = await Promise.race([
+        ctx.o.freshLimitRead === false
+          ? reader.recent(harness, LIMIT_READ_CACHE_MS)
+          : reader.read(harness),
+        late,
+      ]).finally(() => clearTimeout(timer));
+      const verdict = classifyLimit(read);
+      if (verdict.kind === "reached") {
+        return [
+          bad(
+            id,
+            "warn",
+            `limit reached until ${utcMinute(verdict.until)}`,
+            "harnessd holds the harness until then and ends the hold early when the limit has room.",
+          ),
+        ];
+      }
+      const windows = "windows" in read ? read.windows : [];
+      const top = windows.reduce<(typeof windows)[number] | undefined>(
+        (a, b) => (a === undefined || b.usedPercent > a.usedPercent ? b : a),
+        undefined,
+      );
+      if (verdict.kind === "unknown" || top === undefined) {
+        const reason = verdict.kind === "unknown" ? verdict.reason : "the read named no window";
+        return [bad(id, "warn", `could not read the limit: ${reason}`, recheck)];
+      }
+      const resets = top.resetsAt === undefined ? "" : `, resets ${utcMinute(top.resetsAt)}`;
+      return [
+        ok(
+          id,
+          `${Math.round(top.usedPercent)}% used of the ${windowLength(top.windowMinutes)} window${resets}`,
+        ),
+      ];
+    },
+  };
+}
+
+/** The limit check's group, when the reader has a read for this harness. */
+function limitGroups(ctx: Ctx, harness: HarnessId): Group[] {
+  const reader = ctx.o.limits;
+  return reader?.has(harness) ? [limitGroup(ctx, harness, reader)] : [];
 }
 
 function harnessGroup(ctx: Ctx, harness: HarnessId): Group {
@@ -1165,7 +1244,9 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
   };
   if (options.harnessesOnly) {
     const only = await Promise.all(
-      options.harnessesOnly.map((h) => guarded(harnessGroup(ctx, h), timeoutMs)),
+      options.harnessesOnly
+        .flatMap((h) => [harnessGroup(ctx, h), ...limitGroups(ctx, h)])
+        .map((g) => guarded(g, timeoutMs)),
     );
     return only.flat().map(clean);
   }
@@ -1179,7 +1260,7 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
 
   const groups: Group[] = [
     nodeGroup(ctx),
-    ...harnesses.map((h) => harnessGroup(ctx, h)),
+    ...harnesses.flatMap((h) => [harnessGroup(ctx, h), ...limitGroups(ctx, h)]),
     githubGroup(ctx),
     linearGroup(ctx),
     slackGroup(ctx),

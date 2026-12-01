@@ -261,6 +261,7 @@ export interface PendingRun {
     sessionId?: string,
     reason?: RunResult["reason"],
     usageUnknown?: true,
+    limitMessage?: string,
   ): void;
 }
 
@@ -394,10 +395,22 @@ export function fakeAdapter(
             sessionId,
             reason,
             usageUnknown,
-          ) =>
-            resolve(
-              result(status, text, error, resetAt, tokens, turns, sessionId, reason, usageUnknown),
-            ),
+            limitMessage,
+          ) => {
+            const r = result(
+              status,
+              text,
+              error,
+              resetAt,
+              tokens,
+              turns,
+              sessionId,
+              reason,
+              usageUnknown,
+            );
+            if (limitMessage !== undefined) r.limitMessage = limitMessage;
+            resolve(r);
+          },
         });
       }
       // Like a real adapter, each iteration replays the run from the start.

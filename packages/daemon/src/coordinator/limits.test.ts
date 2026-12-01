@@ -5,6 +5,7 @@ import {
   activeLimits,
   afterLimited,
   afterOk,
+  afterRead,
   FIRST_BACKOFF_MS,
   type HarnessAvailability,
   harnessForRun,
@@ -250,4 +251,54 @@ test("harnessForRun keeps the effort on its own harness and takes each harness's
   assert.equal(order[1]?.effort, "ultra");
   assert.equal(order[2]?.model, "deepseek/deepseek-chat");
   assert.equal("effort" in (order[2] ?? {}), false);
+});
+
+// --- MET-353, D-078: a limit read drives the hold ------------------------------
+
+test("afterRead: room ends an active backoff hold at once and keeps its backoff", () => {
+  const hold = afterLimited(undefined, undefined, T0);
+  const out = afterRead(hold, { kind: "room" }, at(2 * MIN));
+  assert.equal(out.kind, "ended");
+  assert.deepEqual(out.kind === "ended" && out.hold, {
+    ...hold,
+    endedAt: at(2 * MIN).toISOString(),
+  });
+  // The kept hold no longer holds the harness, and the next limit still doubles.
+  assert.equal(isHeld(out.kind === "ended" ? out.hold : undefined, at(2 * MIN)), false);
+  const next = afterLimited(out.kind === "ended" ? out.hold : undefined, undefined, at(3 * MIN));
+  assert.equal(next.backoffMs, 2 * FIRST_BACKOFF_MS);
+});
+
+test("afterRead: room drops a reset-time hold with no backoff", () => {
+  const hold = afterLimited(undefined, at(60 * MIN).toISOString(), T0);
+  const out = afterRead(hold, { kind: "room" }, at(MIN));
+  assert.deepEqual(out, { kind: "ended", hold: undefined, prev: hold });
+});
+
+test("afterRead: reached sets the end to the reset time with no backoff doubling", () => {
+  const hold = afterLimited(undefined, undefined, T0);
+  const until = at(40 * MIN).toISOString();
+  const out = afterRead(hold, { kind: "reached", until }, at(MIN));
+  assert.deepEqual(out, {
+    kind: "moved",
+    hold: { until, since: T0.toISOString(), backoffMs: FIRST_BACKOFF_MS },
+  });
+  // The same reset time again changes nothing.
+  assert.deepEqual(
+    afterRead(out.kind === "moved" ? out.hold : hold, { kind: "reached", until }, at(2 * MIN)),
+    {
+      kind: "same",
+    },
+  );
+});
+
+test("afterRead: a failed read, a passed reset time or no active hold leaves the hold", () => {
+  const hold = afterLimited(undefined, undefined, T0);
+  assert.deepEqual(afterRead(hold, { kind: "unknown", reason: "x" }, at(MIN)), { kind: "same" });
+  assert.deepEqual(afterRead(hold, { kind: "reached", until: T0.toISOString() }, at(MIN)), {
+    kind: "same",
+  });
+  assert.deepEqual(afterRead(undefined, { kind: "room" }, at(MIN)), { kind: "same" });
+  // An expired hold is left to releaseExpired.
+  assert.deepEqual(afterRead(hold, { kind: "room" }, at(FIRST_BACKOFF_MS + MIN)), { kind: "same" });
 });

@@ -74,6 +74,11 @@ export interface RunResult {
   reason?: RunFailureReason;
   /** ISO time the limit resets, when status is `limited` and the harness said when. */
   resetAt?: string;
+  /**
+   * The harness's own text that set reason `usage_limit`: the error event or the stderr line
+   * (MET-353). In memory only, never in loop.json.
+   */
+  limitMessage?: string;
 }
 
 /**

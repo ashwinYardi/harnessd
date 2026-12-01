@@ -5,6 +5,8 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import type { LimitRead } from "@harnessd/shared";
+import { createLimitReader } from "../adapters/limit-read.ts";
 import { createSecretStore } from "../secrets/store.ts";
 import { createWorktree } from "../worktrees/index.ts";
 import { type ExecOptions, type ExecResult, failedTransiently } from "./detect.ts";
@@ -1205,4 +1207,94 @@ test("failedTransiently ignores a config hint that only mentions a timeout", () 
   assert.equal(failedTransiently({ detail: "Could not resolve host: github.com" }), true);
   assert.equal(failedTransiently({ detail: "gh: HTTP 503 Service Unavailable" }), true);
   assert.equal(failedTransiently({ detail: "x: timed out after 4.4 s" }), true);
+});
+
+// --- MET-353: the harness.<id>.limit check ---------------------------------------
+
+const CODEX_AGENT = '[linear]\nteam_id = "MET"\n\n[agents.backend]\nharness = "codex"\n';
+
+function readerOf(read: LimitRead | (() => Promise<LimitRead>)) {
+  return createLimitReader({
+    sources: { codex: typeof read === "function" ? read : async () => read },
+  });
+}
+
+test("the limit check is ok with room: the highest percent, its window and its reset", async () => {
+  const w = await world(CODEX_AGENT);
+  const limits = readerOf({
+    windows: [
+      { usedPercent: 37, windowMinutes: 300, resetsAt: "2026-12-01T10:30:04.000Z" },
+      { usedPercent: 12, windowMinutes: 10080, resetsAt: "2026-12-08T05:37:10.000Z" },
+    ],
+  });
+  const check = byId(await runStatus({ ...w.options, limits }), "harness.codex.limit");
+  assert.deepEqual(check, {
+    id: "harness.codex.limit",
+    state: "ok",
+    detail: "37% used of the 5 h window, resets 2026-12-01 10:30 UTC",
+    fix: "",
+  });
+});
+
+test("the limit check warns when the limit is reached, with its end", async () => {
+  const w = await world(CODEX_AGENT);
+  const limits = readerOf({
+    windows: [{ usedPercent: 100, windowMinutes: 10080, resetsAt: "2026-12-03T09:59:00.000Z" }],
+  });
+  const check = byId(await runStatus({ ...w.options, limits }), "harness.codex.limit");
+  assert.equal(check.state, "warn");
+  assert.equal(check.detail, "limit reached until 2026-12-03 09:59 UTC");
+});
+
+test("a failed or hung limit read is warn, never fail, so it blocks nothing", async () => {
+  const w = await world(CODEX_AGENT);
+  const failed = byId(
+    await runStatus({ ...w.options, limits: readerOf({ reason: "codex is not on PATH" }) }),
+    "harness.codex.limit",
+  );
+  assert.deepEqual(failed, {
+    id: "harness.codex.limit",
+    state: "warn",
+    detail: "could not read the limit: codex is not on PATH",
+    fix: "Recheck later; runs still detect limits.",
+  });
+  // A read that outlives the status limit answers warn before the group guard can fail it.
+  const hung = byId(
+    await runStatus({
+      ...w.options,
+      timeoutMs: 200,
+      limits: readerOf(() => new Promise(() => undefined)),
+    }),
+    "harness.codex.limit",
+  );
+  assert.equal(hung.state, "warn");
+  assert.match(hung.detail, /^could not read the limit: limit read timed out/);
+});
+
+test("only a harness with a read source and an agent gets a limit check", async () => {
+  const w = await world(CODEX_AGENT);
+  const limits = readerOf({ windows: [{ usedPercent: 1, windowMinutes: 300 }] });
+  const ids = (await runStatus({ ...w.options, limits })).map((c) => c.id);
+  assert.ok(ids.includes("harness.codex.limit"));
+  // Claude Code has an agent here (the default) but no source in this reader.
+  assert.ok(!ids.some((id) => id.endsWith(".limit") && id !== "harness.codex.limit"));
+  // No reader: no limit check at all, as before MET-353.
+  assert.ok(!(await runStatus(w.options)).some((c) => c.id.endsWith(".limit")));
+  // harnessesOnly (Settings) runs it too, after the harness's own checks.
+  const only = await runStatus({ ...w.options, limits, harnessesOnly: ["codex"] });
+  assert.equal(only.at(-1)?.id, "harness.codex.limit");
+});
+
+test("GET /api/status reuses a limit read up to 5 minutes old; doctor and Settings read fresh", async () => {
+  const w = await world(CODEX_AGENT);
+  let calls = 0;
+  const limits = readerOf(async () => {
+    calls++;
+    return { windows: [{ usedPercent: 1, windowMinutes: 300 }] };
+  });
+  await runStatus({ ...w.options, limits });
+  await runStatus({ ...w.options, limits, freshLimitRead: false });
+  assert.equal(calls, 1, "the poll used the read just made");
+  await runStatus({ ...w.options, limits });
+  assert.equal(calls, 2);
 });

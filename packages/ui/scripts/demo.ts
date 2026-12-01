@@ -22,6 +22,7 @@ import {
   createBoardSource,
   createBoardWriter,
   createEventBus,
+  createLimitReader,
   createLogBuffer,
   createSecretStore,
   createUiApi,
@@ -636,7 +637,46 @@ await writeFile(
   join(repoDir, ".harnessd", "config.toml"),
   '# Demo workspace.\n[linear]\nteam_id = "MET"\n\n# Backend runs on OpenCode.\n[agents.backend]\nharness = "opencode"\nmodel = "opencode-go/glm-5.3-flash"\n\n# QA runs on Codex.\n[agents.qa]\nharness = "codex"\nmodel = "gpt-5"\n\n# Writes the docs.\n[agents.docs]\nrole = "frontend"\nharness = "claude-code"\n',
 );
+// MET-353: synthetic limit reads that agree with the loop's holds (`limits` below). A held
+// harness reads its 5 h window as full, resetting when its hold ends; one with no hold has
+// room. OpenCode has no read source.
+const demoNow = Date.now();
+const demoHold = (harness: "claude-code" | "codex") =>
+  (limits ?? []).find((l) => l.harness === harness);
+const demoRead = (harness: "claude-code" | "codex", label?: string, weekLabel?: string) => {
+  const hold = demoHold(harness);
+  return {
+    windows: [
+      {
+        usedPercent: hold ? 100 : 37,
+        windowMinutes: 300,
+        resetsAt: hold?.until ?? new Date(demoNow + 3 * 3_600_000).toISOString(),
+        ...(label ? { label } : {}),
+      },
+      {
+        usedPercent: hold ? 64 : 12,
+        windowMinutes: 10080,
+        resetsAt: new Date(demoNow + 5 * 86_400_000).toISOString(),
+        ...(weekLabel ? { label: weekLabel } : {}),
+      },
+    ],
+  };
+};
+const demoLimits = createLimitReader({
+  sources: {
+    codex: async () => {
+      await sleep(250);
+      return demoRead("codex");
+    },
+    "claude-code": async () => {
+      await sleep(250);
+      return demoRead("claude-code", "Current session", "Current week (all models)");
+    },
+  },
+});
 const setupApi = setupRoutes({
+  limits: demoLimits,
+  hold: (harness) => (harness === "opencode" ? undefined : demoHold(harness)),
   repoDir,
   globalDir,
   // The fake binaries the status engine and the models route find (MET-305, MET-343).

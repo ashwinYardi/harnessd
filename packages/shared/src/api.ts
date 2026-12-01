@@ -193,6 +193,34 @@ export interface HarnessModels {
   reason?: string;
 }
 
+/** One usage window of a harness limit read (MET-353, D-078). */
+export interface LimitWindow {
+  /** Percent of the window used, 0 to 100. 100 or more means the limit is reached. */
+  usedPercent: number;
+  /** The window's length in minutes: 300 is 5 hours, 10080 is 7 days. */
+  windowMinutes: number;
+  /** ISO time the window resets, when the CLI gives one. */
+  resetsAt?: string;
+  /** The CLI's own name for the window, such as "Current week (all models)". */
+  label?: string;
+}
+
+/**
+ * A limit read from the installed CLI, with no model turn (MET-353, D-078): the windows, or
+ * why the read failed.
+ */
+export type LimitRead = { windows: LimitWindow[] } | { reason: string };
+
+/** GET /api/harnesses/<id>/limits (MET-353): the live read and the hold in force. */
+export interface HarnessLimits {
+  /** False when the CLI has no limit read: runs detect the limit (D-034). */
+  source: boolean;
+  /** The read, when the harness has a source. */
+  read?: LimitRead;
+  /** The hold in force now, if any. */
+  hold?: { until: string };
+}
+
 /** One harness card of GET /api/harnesses (MET-28): checks, commands and the running job. */
 export interface HarnessCard {
   id: SetupHarnessId;

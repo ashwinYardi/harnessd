@@ -7,9 +7,12 @@ import {
   emptyTokenUsage,
   type HarnessAdapter,
   type HarnessCapabilities,
+  type LimitRead,
+  type LimitWindow,
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
+import type { Exec } from "../status/detect.ts";
 import { RUN_FILES } from "../sync/generate.ts";
 import {
   count,
@@ -259,6 +262,7 @@ class StreamJsonParser implements LineParser {
     const limit = this.#limitText();
     if (limit !== undefined) {
       out.limited = true;
+      out.limitMessage = limit;
       out.error = clip(limit);
       const resetAt = parseResetAt(limit, new Date());
       if (resetAt !== undefined) out.resetAt = resetAt;
@@ -491,6 +495,129 @@ export function parseResetAt(text: string, now: Date): string | undefined {
     // RangeError: an unknown time zone.
   }
   return undefined;
+}
+
+/**
+ * MET-353: the no-token limit read. `/usage` in print mode is a local command: it runs no
+ * model turn (num_turns 0, cost 0). No settings, MCP servers or session file (D-031).
+ */
+export const CLAUDE_USAGE_ARGV = [
+  "-p",
+  "/usage",
+  "--output-format",
+  "json",
+  "--no-session-persistence",
+  "--setting-sources",
+  "",
+  "--strict-mcp-config",
+  "--mcp-config",
+  NO_MCP_SERVERS,
+] as const;
+
+/** A `/usage` window's length from its label. An unknown label is no window. */
+function usageWindowMinutes(label: string): number | undefined {
+  if (/session/i.test(label)) return 300;
+  if (/week/i.test(label)) return 10_080;
+  if (/day/i.test(label)) return 1_440;
+  return undefined;
+}
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+
+/**
+ * The reset time of one `/usage` line: "Dec 3 at 3:29pm (Asia/Calcutta)" or "3:59pm (UTC)".
+ * Without a date it is the next such time; without a year, the next such date.
+ */
+export function parseUsageReset(text: string, now: Date): string | undefined {
+  const m =
+    /^(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?(?:,|\s+at)?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^)]+)\))?\s*$/i.exec(
+      text.trim(),
+    );
+  if (m?.[4] === undefined) return undefined;
+  let hour = Number(m[4]);
+  const minute = m[5] === undefined ? 0 : Number(m[5]);
+  const meridiem = m[6]?.toLowerCase();
+  if (minute > 59) return undefined;
+  if (meridiem !== undefined) {
+    if (hour < 1 || hour > 12) return undefined;
+    hour = (hour % 12) + (meridiem === "pm" ? 12 : 0);
+  } else if (hour > 23) {
+    return undefined;
+  }
+  const zone = m[7]?.trim() ?? "UTC";
+  try {
+    const today = wallClock(now, zone);
+    if (m[1] === undefined) {
+      for (let day = 0; day <= 1; day++) {
+        const at = zonedTime(today.year, today.month, today.day + day, hour, minute, zone);
+        if (at > now.getTime()) return new Date(at).toISOString();
+      }
+      return undefined;
+    }
+    const month = MONTHS.indexOf(m[1].toLowerCase()) + 1;
+    if (month === 0) return undefined;
+    const day = Number(m[2]);
+    if (m[3] !== undefined) {
+      return new Date(zonedTime(Number(m[3]), month, day, hour, minute, zone)).toISOString();
+    }
+    // A date more than a day back is next year's.
+    let at = zonedTime(today.year, month, day, hour, minute, zone);
+    if (at < now.getTime() - 86_400_000) {
+      at = zonedTime(today.year + 1, month, day, hour, minute, zone);
+    }
+    return new Date(at).toISOString();
+  } catch {
+    // RangeError: an unknown time zone.
+    return undefined;
+  }
+}
+
+/**
+ * The windows of a `claude -p /usage --output-format json` answer. Each line such as
+ * "Current session: 25% used · resets Dec 1 at 3:59pm (Asia/Calcutta)" is one window.
+ */
+export function parseClaudeUsage(stdout: string, now: Date): LimitRead {
+  let answer: unknown;
+  try {
+    answer = JSON.parse(stdout);
+  } catch {
+    return { reason: "claude /usage did not answer JSON" };
+  }
+  if (!isRecord(answer) || typeof answer.result !== "string") {
+    return { reason: "claude /usage gave no result" };
+  }
+  if (answer.is_error === true)
+    return { reason: `claude /usage failed: ${oneLine(answer.result)}` };
+  const windows: LimitWindow[] = [];
+  for (const line of answer.result.split(/\r?\n/)) {
+    const m = /^\s*([^:]+?):\s*(\d+(?:\.\d+)?)%\s*used\b(?:.*?\bresets\s+(.+?))?\s*$/i.exec(line);
+    if (m?.[1] === undefined || m[2] === undefined) continue;
+    const windowMinutes = usageWindowMinutes(m[1]);
+    if (windowMinutes === undefined) continue;
+    const window: LimitWindow = { usedPercent: Number(m[2]), windowMinutes, label: m[1].trim() };
+    const resetsAt = m[3] === undefined ? undefined : parseUsageReset(m[3], now);
+    if (resetsAt !== undefined) window.resetsAt = resetsAt;
+    windows.push(window);
+  }
+  if (windows.length === 0) return { reason: "claude /usage named no limit window" };
+  return { windows };
+}
+
+/** MET-353: runs the `/usage` read once. Its error output is never shown: it could hold a secret. */
+export async function claudeUsage(
+  bin: string,
+  options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number; exec: Exec },
+): Promise<LimitRead> {
+  const res = await options.exec(bin, CLAUDE_USAGE_ARGV, {
+    cwd: options.cwd,
+    env: options.env,
+    timeoutMs: options.timeoutMs,
+  });
+  if (res.code === 124)
+    return { reason: `claude /usage timed out after ${options.timeoutMs / 1000} s` };
+  if (res.code === 127) return { reason: "claude /usage could not start" };
+  if (res.code !== 0) return { reason: `claude /usage exited ${res.code}` };
+  return parseClaudeUsage(res.stdout, new Date());
 }
 
 function wallClock(at: Date | number, zone: string) {

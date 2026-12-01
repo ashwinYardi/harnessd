@@ -1164,3 +1164,29 @@ test("the setup record and a pause with signatures and no end load (D-068)", () 
   assert.deepEqual(state.qaNotJudged, { p1: { head: "sha7", count: 1, reasons: ["timed out"] } });
   assert.equal(parseLoopState(JSON.stringify(emptyLoopState())).qaNotJudged, undefined);
 });
+
+test("a hold a limit read ended survives a reload, and an old limits key still loads (MET-353)", async () => {
+  const dir = await repo();
+  const store = createFileLoopStore(dir);
+  const ended = {
+    until: "2026-12-01T07:28:00.000Z",
+    since: "2026-12-01T05:28:00.000Z",
+    backoffMs: 7_200_000,
+    endedAt: "2026-12-01T05:40:00.000Z",
+  };
+  await store.save({ ...emptyLoopState(), limits: { codex: ended } });
+  assert.deepEqual((await store.load()).limits, { codex: ended });
+  // A loop.json from before MET-353: the same keys, no new one, so it loads as it was.
+  const old = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      attempts: {},
+      limits: {
+        "claude-code": { until: "2026-11-21T10:00:00.000Z", since: "2026-11-21T09:00:00.000Z" },
+      },
+    }),
+  );
+  assert.deepEqual(old.limits, {
+    "claude-code": { until: "2026-11-21T10:00:00.000Z", since: "2026-11-21T09:00:00.000Z" },
+  });
+});
