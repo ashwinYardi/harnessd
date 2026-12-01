@@ -228,3 +228,18 @@ test("a stale-ready state after a source change is not ready until fresh checks 
   const fresh = [c("github.auth", "ok"), c("linear.key", "missing")];
   assert.deepEqual(startState(fresh, loop, "linear", false).areas, ["Linear"]);
 });
+
+test("an unmapped loop blocker still blocks, as Config", () => {
+  const loop = { state: "setup", blocking: ["mystery.thing"] } as never;
+  const s = startState([c("github.auth", "ok")], loop, "linear");
+  assert.deepEqual(s.areas, ["Config"]);
+  assert.equal(s.ready, false);
+});
+
+test("after a Local-to-Linear switch, a stale empty loop plus fresh checks is not ready", () => {
+  const loop = { state: "setup", blocking: [] } as never;
+  const fresh = [c("linear.key", "missing"), c("linear.team", "missing")];
+  const s = startState(fresh, loop, "linear", false);
+  assert.equal(s.ready, false);
+  assert.deepEqual(s.areas, ["Linear"]);
+});

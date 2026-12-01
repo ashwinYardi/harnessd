@@ -42,9 +42,21 @@ export function useTaskSource(onSaved?: () => Promise<boolean>) {
     },
     [onSaved],
   );
-  const clearStale = useCallback(() => {
-    if (!busy.current) setStale(false);
+  /**
+   * A save whose refresh failed stays settling until a full read lands. `verify` reads what
+   * is still missing (the loop) and answers whether it landed.
+   */
+  const settle = useCallback(async (verify: () => Promise<boolean>) => {
+    if (busy.current) return;
+    busy.current = true;
+    try {
+      if (await verify()) setStale(false);
+    } catch {
+      // Still stale.
+    } finally {
+      busy.current = false;
+    }
   }, []);
-  return { source, error, save, settling: refreshing || stale, clearStale };
+  return { source, error, save, settling: refreshing || stale, stale, settle };
 }
 export type TaskSourceState = ReturnType<typeof useTaskSource>;

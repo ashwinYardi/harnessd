@@ -144,7 +144,9 @@ export function startState(
     // D-087: a Linear blocker applies to the linear source only.
     if (source === "markdown" && /linear/i.test(id)) continue;
     const area = blockingAreas([{ id, state: "fail", detail: "", fix: "" }])[0];
-    if (area && !areas.includes(area)) areas.push(area);
+    // An id no area names still blocks: it must never drop silently.
+    const named = area ?? "Config";
+    if (!areas.includes(named)) areas.push(named);
   }
   const order = AREA.map(([, name]) => name);
   areas.sort((a, b) => order.indexOf(a) - order.indexOf(b));

@@ -10,6 +10,7 @@ const json = (body: unknown) =>
 
 let source: "linear" | "markdown";
 /** Holds the next /api/status answer while set. */
+let loopFails = false;
 let gate: Promise<void> | undefined;
 let calls: string[];
 let container: HTMLDivElement | undefined;
@@ -37,7 +38,11 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
           : [{ id: "linear.key", state: "missing", detail: "no key", fix: "Add the key." }],
     });
   }
-  if (path === "/api/loop") return json({ state: "setup", blocking: [], repo: "harnessd" });
+  if (path === "/api/loop") {
+    if (loopFails) return new Response("{}", { status: 503 });
+    return json({ state: "setup", blocking: [], repo: "harnessd" });
+  }
+  if (path === "/api/loop-unused") return json({ state: "setup", blocking: [], repo: "harnessd" });
   if (path === "/api/secrets") return json({ secrets: [] });
   if (path === "/api/agents") return json({ agents: [], maxConcurrent: 3 });
   if (path === "/api/board") return json({ fetchedAt: new Date().toISOString(), issues: [] });
@@ -52,6 +57,7 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   source = "markdown";
+  loopFails = false;
   calls = [];
   vi.stubGlobal(
     "EventSource",
@@ -125,4 +131,28 @@ test("picking Linear saves the source, then reads the checks and the loop again"
   expect(container.querySelector('[data-slot="setup-banner"]')?.textContent).not.toContain(
     "Every required check passes",
   );
+});
+
+test("a failed loop read after a save keeps Start off, even when the checks read lands", async () => {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<App />);
+  });
+  await settle();
+  await settle();
+  const banner = () => container?.querySelector<HTMLElement>('[data-slot="setup-banner"]');
+  const start = () => banner()?.querySelector<HTMLButtonElement>("button");
+  expect(start()?.disabled).toBe(false);
+  loopFails = true;
+  await act(async () => {
+    container?.querySelector<HTMLInputElement>('input[type="radio"][value="linear"]')?.click();
+  });
+  await settle();
+  await settle();
+  // The status read landed (the Linear key is missing), the loop read did not.
+  expect(calls).toContain("POST /api/task-source");
+  // Start is off, or the banner is gone (the loop read fell back to running): never enabled.
+  expect(start()?.disabled ?? true).toBe(true);
 });

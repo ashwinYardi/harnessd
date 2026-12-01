@@ -70,11 +70,20 @@ export function App() {
     return checksRead && loopRead;
   }, [refreshStatus, refreshLoop]);
   const taskSource = useTaskSource(afterSourceSave);
-  // A later full read of the checks settles a save whose own refresh failed.
-  const { clearStale } = taskSource;
+  // A save whose refresh failed settles on the next full read of the checks, once the loop
+  // reads too: the loop's blockers belong to the new source as much as the checks do.
+  const { settle: settleSource, stale: sourceStale } = taskSource;
   const checkLoads = status.loads;
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new full read is the trigger
-  useEffect(() => clearStale(), [checkLoads, clearStale]);
+  useEffect(() => {
+    if (!sourceStale) return;
+    void settleSource(() =>
+      refreshLoop(true).then(
+        () => true,
+        () => false,
+      ),
+    );
+  }, [checkLoads]);
 
   // First launch: a blocking check opens the Settings page that fixes it (MET-28).
   const opened = useRef(false);
