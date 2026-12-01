@@ -73,17 +73,23 @@ export function LayerPick({
   disabled,
   name = "team-layer",
   slot = "team-layer",
+  inline = false,
 }: {
   layer: TeamLayer;
   onLayer: (layer: TeamLayer) => void;
   disabled: boolean;
   name?: string;
   slot?: string;
+  /** The file path sits beside the pick, not under it (the sheet's slim bar). */
+  inline?: boolean;
 }) {
   const file = LAYERS.find((l) => l.id === layer)?.file;
   return (
     <fieldset
-      className="m-0 flex min-w-0 shrink-0 flex-col gap-0.5 border-0 p-0"
+      className={cn(
+        "m-0 flex min-w-0 border-0 p-0",
+        inline ? "flex-row items-center gap-2" : "shrink-0 flex-col gap-0.5",
+      )}
       data-slot={slot}
       disabled={disabled}
     >
@@ -691,6 +697,7 @@ export function MemberSheet({
           layer={layer}
           name="member-sheet-layer"
           onLayer={setLayer}
+          inline
           slot="sheet-layer"
         />
         <span aria-live="polite" className="min-w-0 text-xs" role="status">
