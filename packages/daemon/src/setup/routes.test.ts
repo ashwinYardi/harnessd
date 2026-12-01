@@ -2014,3 +2014,63 @@ api_key = "env:LINEAR_API_KEY" # reference only
     await s.close();
   }
 });
+
+test("a save whose text starts with a rule keeps the member file loadable (MET-395)", async () => {
+  const s = await serve();
+  try {
+    const dir = join(s.repoDir, ".harnessd", "agents");
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "docs.md"), "Plain body.\n");
+    const read = (await s.get("/api/team")) as LayerBody;
+    const res = await s.post("/api/team", {
+      revision: read.revision,
+      agents: read.agents.map((a) => ({
+        name: a.name,
+        role: a.role,
+        harness: a.harness,
+        model: a.model,
+        ...(a.name === "docs" ? { instructions: "---\nAbove the line.\n---\nBelow." } : {}),
+      })),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const after = (await res.json()) as LayerBody;
+    assert.equal(
+      after.agents.find((a) => a.name === "docs")?.layers?.[3]?.text,
+      "---\nAbove the line.\n---\nBelow.",
+    );
+    const config = await loadConfig({
+      globalDir: s.globalDir,
+      workspaceDir: join(s.repoDir, ".harnessd"),
+    });
+    assert.ok(resolveAgentConfig(config, "docs").instructions.includes("Above the line."));
+  } finally {
+    await s.close();
+  }
+});
+
+test("the limits revision covers both layers, so a global save is stale for a second editor (D-089)", async () => {
+  const s = await serve({}, LIMITS_FILE);
+  try {
+    const read = (await s.get("/api/team")) as LayerBody;
+    // The repo sets S, so the effective S does not change with a global S save.
+    const first = await s.post("/api/limits/token-budget", {
+      S: 42,
+      layer: "global",
+      revision: read.limits.revision,
+    });
+    assert.equal(first.status, 200, await first.clone().text());
+    const answer = (await first.json()) as LayerBody["limits"];
+    assert.equal(answer.token_budget.S, 1_000_000, "the repo value still wins");
+    assert.notEqual(answer.revision, read.limits.revision);
+    const second = await s.post("/api/limits/token-budget", {
+      S: 43,
+      layer: "global",
+      revision: read.limits.revision,
+    });
+    assert.equal(second.status, 409);
+    assert.equal(((await second.json()) as { error: string }).error, "stale_limits");
+    assert.match(await readFile(join(s.globalDir, "config.toml"), "utf8"), /S = 42/);
+  } finally {
+    await s.close();
+  }
+});

@@ -7,6 +7,7 @@ import { CHARACTERS, parseConfigFile } from "@harnessd/shared";
 import { parse } from "smol-toml";
 import { saveMissingCharacters } from "./characters.ts";
 import { applyTokenBudget } from "./edit.ts";
+import { parseFrontmatter } from "./frontmatter.ts";
 import { loadConfig } from "./load.ts";
 import { applyAgentBody, applyTeam, insertCharacters, TeamEditError } from "./team.ts";
 
@@ -362,8 +363,16 @@ test("applyAgentBody rewrites the body and keeps the frontmatter byte for byte (
   assert.ok(out.startsWith("---\nrole: backend\n# note\nharness:   codex\n---\n"));
   assert.equal(out, "---\nrole: backend\n# note\nharness:   codex\n---\n\nNew body.\nTwo lines.\n");
   assert.equal(applyAgentBody(text, ""), "---\nrole: backend\n# note\nharness:   codex\n---\n");
-  assert.equal(applyAgentBody("Just text.\n", "Other"), "Other\n");
-  assert.equal(applyAgentBody("", "Fresh"), "Fresh\n");
+  assert.equal(applyAgentBody("Just text.\n", "Other"), "---\n---\nOther\n");
+  assert.equal(applyAgentBody("", "Fresh"), "---\n---\nFresh\n");
+  assert.equal(applyAgentBody("Just text.\n", ""), "");
+  // A body that starts with a rule stays body, with or without frontmatter.
+  for (const old of ["Plain.\n", "---\nrole: qa\n---\nOld.\n"]) {
+    const out = applyAgentBody(old, "---\nRule above.\n");
+    const parsed = parseFrontmatter(out, "x");
+    assert.equal(parsed.body.trim(), "---\nRule above.");
+    if (old.startsWith("---")) assert.deepEqual(parsed.data, { role: "qa" });
+  }
 });
 
 test("applyTokenBudget writes S and M, keeps comments and other tables (D-089)", () => {
@@ -387,5 +396,39 @@ api_key = "env:LINEAR"
   );
   const sub = "[limits.token_budget]\nS = 1 # s\n";
   assert.equal(applyTokenBudget(sub, { S: 2, M: 3 }), "[limits.token_budget]\nM = 3\nS = 2 # s\n");
-  assert.throws(() => applyTokenBudget("[limits]\ntoken_budget.S = 1\n", { S: 2 }), TeamEditError);
+  assert.throws(() => applyTokenBudget("limits = { max_parents = 2 }\n", { S: 2 }), TeamEditError);
+});
+
+test("applyTokenBudget edits only the value spans in every accepted form (D-089)", () => {
+  const multi = `[limits]
+
+
+token_budget = { # sizes
+  S = 1000, # small
+  M = 2000, # medium
+} # after the brace
+
+[agents.x]
+role = "qa"
+`;
+  assert.equal(
+    applyTokenBudget(multi, { S: 5, M: 6 }),
+    multi.replace("S = 1000", "S = 5").replace("M = 2000", "M = 6"),
+  );
+  const dotted = "[limits]\ntoken_budget.S = 10 # s\n\n\nmax_parents = 2\n";
+  assert.equal(
+    applyTokenBudget(dotted, { S: 11, M: 12 }),
+    "[limits]\ntoken_budget.S = 11 # s\ntoken_budget.M = 12\n\n\nmax_parents = 2\n",
+  );
+  const table = "\n\n[limits.token_budget] # sizes\nM = 2 # m\n\n\n[other]\na = 1\n";
+  assert.equal(applyTokenBudget(table, { M: 9 }), table.replace("M = 2 # m", "M = 9 # m"));
+  // A missing key joins the inline table in place; an empty table is filled.
+  assert.equal(
+    applyTokenBudget("[limits]\ntoken_budget = { S = 1 } # c\n", { M: 3 }),
+    "[limits]\ntoken_budget = { M = 3, S = 1 } # c\n",
+  );
+  assert.equal(
+    applyTokenBudget("[limits]\ntoken_budget = {}\n", { S: 3 }),
+    "[limits]\ntoken_budget = { S = 3 }\n",
+  );
 });

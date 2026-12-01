@@ -391,7 +391,7 @@ export function applyTeam(text: string, change: TeamChange): string {
 
 /**
  * Replaces the body of an agents/<name>.md file and keeps its frontmatter byte for byte
- * (MET-395, D-026). A file with no frontmatter is all body. An empty `body` leaves the
+ * (MET-395, D-026). A file with no frontmatter gets an empty `---` pair first, so the body never reads as a fence. An empty `body` leaves the
  * frontmatter alone.
  */
 export function applyAgentBody(text: string, body: string): string {
@@ -400,9 +400,11 @@ export function applyAgentBody(text: string, body: string): string {
   const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
   const rest = text.slice(bom.length);
   const lines = rest.split(/(?<=\n)/);
-  if (!/^---[ \t]*\r?\n?$/.test(lines[0] ?? "")) return bom + tail;
+  // No frontmatter: write an empty fence pair, so a body that starts with `---` stays body.
+  const bare = tail === "" ? "" : `${bom}---\n---\n${tail}`;
+  if (!/^---[ \t]*\r?\n?$/.test(lines[0] ?? "")) return bare;
   const close = lines.findIndex((l, i) => i > 0 && /^---[ \t]*\r?\n?$/.test(l));
-  if (close === -1) return bom + tail;
+  if (close === -1) return bare;
   const head = lines.slice(0, close + 1).join("");
   const eol = head.includes("\r\n") ? "\r\n" : "\n";
   const fenced = head.endsWith("\n") ? head : head + eol;

@@ -44,6 +44,7 @@ import { CODEX_CAPABILITIES, type CodexModelList, codexModelList } from "../adap
 import type { LimitReader } from "../adapters/limit-read.ts";
 import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { applyRootKey, applyTableKey, applyTokenBudget, withFileLock } from "../config/edit.ts";
+import { parseFrontmatter } from "../config/frontmatter.ts";
 import { loadConfig, loadLayer } from "../config/load.ts";
 import { resolveFallbacks } from "../config/merge.ts";
 import {
@@ -80,10 +81,22 @@ const ACTIONS: readonly HarnessAction[] = ["install", "update", "signin"];
 
 /** The team's revision: a short hash of its rows (review R1). A save carries the revision
  *  its read returned, and the route rejects a save whose revision is no longer current. */
-/** The limits revision: a short hash of the budget the sheet shows (D-089). */
-function limitsRevision(budget: { S: number; M: number }, weight: number): string {
+/**
+ * The limits revision: a short hash of the budget and weight each layer stores (D-089). It
+ * uses the stored values, not the merged ones, so a global save changes it even when the
+ * repo overrides the same key.
+ */
+function limitsRevision(globalText: string, repoText: string): string {
+  const stored = (text: string) => {
+    try {
+      const l = (parse(text).limits ?? {}) as Record<string, unknown>;
+      return { token_budget: l.token_budget ?? null, weight: l.cached_token_weight ?? null };
+    } catch {
+      return null;
+    }
+  };
   return createHash("sha256")
-    .update(JSON.stringify({ S: budget.S, M: budget.M, weight }))
+    .update(JSON.stringify({ global: stored(globalText), repo: stored(repoText) }))
     .digest("hex")
     .slice(0, 16);
 }
@@ -776,7 +789,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     const limits: TeamLimits = {
       token_budget: { S: budget.S, M: budget.M },
       cached_token_weight: weight,
-      revision: limitsRevision(budget, weight),
+      revision: limitsRevision(globalText, file),
     };
     return {
       own,
@@ -1025,7 +1038,20 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       const files = new Map<string, string>();
       for (const [name, instructions] of bodies) {
         const file = join(layerDir, "agents", `${name}.md`);
-        files.set(file, applyAgentBody(await readText(file), instructions));
+        const next = applyAgentBody(await readText(file), instructions);
+        // The loader must read back the text that was sent, else nothing is written.
+        try {
+          if (parseFrontmatter(next, file).body.trim() !== instructions.trim()) {
+            throw new Error("the saved text does not read back as the body");
+          }
+        } catch (e) {
+          throw new HttpError(
+            400,
+            "invalid_body",
+            `agents/${name}.md would not load after this save: ${(e as Error).message}`,
+          );
+        }
+        files.set(file, next);
       }
       for (const [file, body] of files) await writeAtomic(file, body);
       if (text !== undefined) await writeAtomic(target, text);
@@ -1103,17 +1129,18 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       ...(b.S === undefined ? {} : { S: b.S as number }),
       ...(b.M === undefined ? {} : { M: b.M as number }),
     };
-    const { limits } = await teamState();
-    if (b.revision !== limits.revision) {
-      throw new HttpError(
-        409,
-        "stale_limits",
-        "The limits changed since they were read. Reload and save again.",
-      );
-    }
     const global = layer === "global";
     const target = global ? globalFile : workspaceFile;
     const write = async (): Promise<void> => {
+      // Checked under the same lock as the write, so two saves cannot both pass.
+      const now = limitsRevision(await readText(globalFile), await readText(workspaceFile));
+      if (b.revision !== now) {
+        throw new HttpError(
+          409,
+          "stale_limits",
+          "The limits changed since they were read. Reload and save again.",
+        );
+      }
       let text: string;
       try {
         text = applyTokenBudget(await readText(target), change);
