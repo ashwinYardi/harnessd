@@ -282,11 +282,29 @@ export class LinearClient {
   }
 
   /**
-   * Ready issues whose description contains `text`, blocked ones included, with
-   * their parent and blockers. Urgent first, then oldest first.
+   * Ready issues whose description contains `text`, with parent and blockers. When
+   * `needsInputText` is set, also include Needs input issues containing both strings.
+   * Urgent first, then oldest first.
    */
-  async listReadyContaining(options: ListReadyOptions, text: string): Promise<LinkedIssue[]> {
-    const filter = { ...readyFilter(options), description: { contains: text } };
+  async listReadyContaining(
+    options: ListReadyOptions,
+    text: string,
+    needsInputText?: string,
+  ): Promise<LinkedIssue[]> {
+    const { state, ...scope } = readyFilter(options);
+    const stateFilter =
+      needsInputText === undefined
+        ? { state }
+        : {
+            or: [
+              { state },
+              {
+                state: { name: { eqIgnoreCase: "Needs input" } },
+                description: { contains: needsInputText },
+              },
+            ],
+          };
+    const filter = { ...scope, ...stateFilter, description: { contains: text } };
     const raws = await this.#listIssues(READY_CONTAINING_QUERY, filter);
     return raws
       .map((raw) => {

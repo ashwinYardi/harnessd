@@ -254,6 +254,22 @@ test("listReadyContaining filters on the description and keeps blocked issues wi
   });
 });
 
+test("the part scan can include gated Needs input issues for recovery", async () => {
+  const { linear, sent } = client([{ body: page([]) }]);
+  await linear.listReadyContaining({ teamId: "MET" }, "harnessd part: ", "**Owner gate**");
+  assert.deepEqual(sent[0]?.variables.filter, {
+    team: { key: { eqIgnoreCase: "MET" } },
+    description: { contains: "harnessd part: " },
+    or: [
+      { state: { name: { eqIgnoreCase: "Ready" } } },
+      {
+        state: { name: { eqIgnoreCase: "Needs input" } },
+        description: { contains: "**Owner gate**" },
+      },
+    ],
+  });
+});
+
 test("listChildren returns sub-issues in creation order", async () => {
   const { linear, sent } = client([
     {

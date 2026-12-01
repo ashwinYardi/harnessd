@@ -16,10 +16,10 @@ import type {
 import type { BoardWriter, CommentIssueBody } from "../server/board-writer.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError } from "../server/router.ts";
-import type { ThreadStore } from "./chat-store.ts";
+import type { PlanGateStage, ThreadStore } from "./chat-store.ts";
 
 /** How long a route-level answer idempotency answer is kept, as the board writer does. */
-import { ownerAnswersSection, readOwnerGate } from "./owner-gate.ts";
+import { ownerAnswersSection, readOwnerAnswer } from "./owner-gate.ts";
 
 export const ANSWER_TTL_MS = 24 * 60 * 60 * 1_000;
 export const ANSWER_MAX_ENTRIES = 1_000;
@@ -64,7 +64,12 @@ export interface QuestionFeed {
   openQuestions(): CoordinatorQuestionItem[];
   load(): Promise<void>;
   /** A planned gate is asked once, even after its card was answered. */
-  planQuestionForPart(partId: string): Promise<CoordinatorQuestionItem | undefined>;
+  planQuestionForPart(
+    partId: string,
+    question: string,
+  ): Promise<CoordinatorQuestionItem | undefined>;
+  planGateStage(questionId: string): PlanGateStage | undefined;
+  savePlanGateStage(questionId: string, stage: PlanGateStage): Promise<void>;
   /** The question with this id, when the thread holds one. */
   question(questionId: string): CoordinatorQuestionItem | undefined;
   /** The answer of a question, when one exists. */
@@ -116,7 +121,19 @@ export function createQuestionFeed(options: QuestionFeedOptions): QuestionFeed {
 
     async record(question) {
       const thread = await ready();
+      const partId = question.source === "plan" ? question.movedIssueIds[0] : undefined;
+      const id =
+        partId === undefined
+          ? undefined
+          : `plan-gate-${createHash("sha256")
+              .update(JSON.stringify([partId, question.question]))
+              .digest("hex")}`;
+      if (id !== undefined) {
+        const existing = this.question(id);
+        if (existing !== undefined) return existing;
+      }
       const item = (await thread.append({
+        ...(id === undefined ? {} : { id }),
         type: "question",
         issueKey: question.issueKey,
         issueId: question.issueId,
@@ -177,12 +194,28 @@ export function createQuestionFeed(options: QuestionFeedOptions): QuestionFeed {
       return questions.filter((question) => !answered.has(question.id));
     },
 
-    async planQuestionForPart(partId) {
+    async planQuestionForPart(partId, question) {
       const thread = await ready();
       return thread.items.find(
         (item): item is CoordinatorQuestionItem =>
-          item.type === "question" && item.source === "plan" && item.movedIssueIds.includes(partId),
+          item.type === "question" &&
+          item.source === "plan" &&
+          item.question === question &&
+          item.movedIssueIds.includes(partId),
       );
+    },
+
+    planGateStage(questionId) {
+      // Previously recorded cards were created after their part entered Needs input.
+      if (!questionId.startsWith("plan-gate-")) return "notified";
+      return options.thread.meta.planGateStages?.[questionId];
+    },
+
+    async savePlanGateStage(questionId, stage) {
+      const thread = await ready();
+      await thread.updateMeta({
+        planGateStages: { ...thread.meta.planGateStages, [questionId]: stage },
+      });
     },
 
     question(questionId) {
@@ -289,22 +322,6 @@ export function withOwnerAnswer(description: string, question: string, answer: s
   return `${before}${newline}${line}${description.slice(before.length)}`;
 }
 
-/** The answer written in the same format by the owner or by the chat route. */
-function recordedOwnerAnswer(description: string, question: string): string | undefined {
-  const section = ownerAnswersSection(description);
-  if (section === undefined) return undefined;
-  const prefix = `- ${question} → `;
-  const content = description.slice(section.headingEnd, section.sectionEnd ?? undefined).trim();
-  const start = content.startsWith(prefix) ? 0 : content.indexOf(`\n${prefix}`) + 1;
-  if (start === 0 && !content.startsWith(prefix)) return undefined;
-  return (
-    content
-      .slice(start + prefix.length)
-      .split(/\r?\n- /, 1)[0]
-      ?.trim() || undefined
-  );
-}
-
 export function createQuestionAnswerer(options: QuestionAnswererOptions) {
   const now = options.now ?? (() => new Date());
   const ttlMs = options.ttlMs ?? ANSWER_TTL_MS;
@@ -357,6 +374,12 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
     }
     if (feed.answerOf(questionId) !== undefined) {
       throw new HttpError(409, "already_answered", "That question already has an answer.");
+    }
+    if (question.source === "plan") {
+      const stage = feed.planGateStage(questionId);
+      if (stage === undefined || stage === "commented") {
+        throw new HttpError(409, "gate_pending", "The part is still being parked. Retry shortly.");
+      }
     }
     const checkpoint = feed.answerProgress(questionId);
     const attempt =
@@ -459,7 +482,7 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
           const current = await options.writer.detail(moved.key);
           if (movedId !== question.issueId) {
             const before = current.description ?? "";
-            if (recordedOwnerAnswer(before, question.question) !== text.trim()) {
+            if (readOwnerAnswer(before, question.question) !== text.trim()) {
               await options.writer.edit(moved.key, {
                 description: withOwnerAnswer(before, question.question, text),
                 idempotencyKey: `${attempt.idempotencyKey}:description:${movedId}`,
@@ -572,13 +595,13 @@ export async function sweepResolvedOutside(options: SweepOptions): Promise<void>
       const parent =
         partId === question.issueId ? part : await options.linear.getIssue(question.issueId);
       const before = part.description ?? "";
-      const partAnswer = recordedOwnerAnswer(before, question.question);
-      const answer = partAnswer ?? recordedOwnerAnswer(parent.description ?? "", question.question);
+      const partAnswer = readOwnerAnswer(before, question.question);
+      const answer = partAnswer ?? readOwnerAnswer(parent.description ?? "", question.question);
       if (answerStarted()) continue;
-      if (answer === undefined && readOwnerGate(before).status !== "answered") continue;
+      if (answer === undefined) continue;
       options.feed.beginAnswer(question.id);
       try {
-        if (answer !== undefined && partAnswer === undefined) {
+        if (partAnswer === undefined) {
           if (options.linear.updateDescription === undefined) continue;
           await options.linear.updateDescription(
             partId,
@@ -589,16 +612,13 @@ export async function sweepResolvedOutside(options: SweepOptions): Promise<void>
           if (options.linear.moveTo === undefined) continue;
           await options.linear.moveTo(partId, "Ready");
         }
-        const commentId =
-          answer === undefined
-            ? undefined
-            : await options.linear.comment?.(
-                question.issueId,
-                commentBody(question.question, answer),
-              );
+        const commentId = await options.linear.comment?.(
+          question.issueId,
+          commentBody(question.question, answer),
+        );
         await options.feed.appendAnswer({
           questionId: question.id,
-          answer: answer ?? "",
+          answer,
           ...(commentId !== undefined && parent.url !== undefined
             ? { commentUrl: `${parent.url}#comment-${commentId}` }
             : {}),

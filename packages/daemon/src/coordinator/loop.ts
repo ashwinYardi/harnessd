@@ -11,6 +11,7 @@ import {
   type AdapterRun,
   type BoardSnapshot,
   type Call,
+  type CoordinatorQuestionItem,
   type EscalationTrigger,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -80,7 +81,7 @@ import {
 import { advanceMerges, pendingMerge } from "./merge.ts";
 import { type MetricsRecorder, metricsRoleOf, withMetrics } from "./metrics.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
-import { type OwnerGate, readOwnerGate } from "./owner-gate.ts";
+import { OWNER_GATE_HEADING, type OwnerGate, readOwnerGate } from "./owner-gate.ts";
 import {
   PLAN_RULE_DECISIONS,
   PLAN_RULE_FIXES,
@@ -2804,56 +2805,66 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     return ready;
   }
 
-  /** Ready sub-issues in priority order; parts must be unblocked, QA needs every part reviewed. */
   async function askOwnerGate(
     issue: LinkedIssue,
     gate: OwnerGate,
     feed: QuestionFeed,
+    recorded: CoordinatorQuestionItem | undefined,
   ): Promise<void> {
-    const parentId = issue.parentId ?? issue.id;
-    const parentKey = issue.parentKey ?? issue.key;
-    if (
-      !(await safely(`move ${issue.key} to Needs input`, () =>
-        linear.moveTo(issue.id, "Needs input"),
-      ))
-    ) {
-      return;
-    }
-    await safely("record the owner gate in the coordinator chat", () =>
-      feed.record({
+    const question =
+      recorded ??
+      (await feed.record({
         ...gate,
         source: "plan",
-        issueId: parentId,
-        issueKey: parentKey,
+        issueId: issue.parentId ?? issue.id,
+        issueKey: issue.parentKey ?? issue.key,
         movedIssueIds: [issue.id],
-      }),
-    );
-    const comment = [
-      `**harnessd**: ${gate.question}`,
-      ...(gate.options === undefined ? [] : ["", ...gate.options.map((option) => `- ${option}`)]),
-      ...(gate.recommendation === undefined ? [] : ["", `Recommendation: ${gate.recommendation}`]),
-    ].join("\n");
-    await safely(`comment on ${issue.key}`, () => linear.comment(issue.id, comment));
-    await safely("send the owner gate notice", () =>
-      notifier.notify({
+      }));
+    let stage = feed.planGateStage(question.id);
+    if (stage === undefined) {
+      const comment = [
+        `**harnessd**: ${gate.question}`,
+        ...(gate.options === undefined ? [] : ["", ...gate.options.map((option) => `- ${option}`)]),
+        ...(gate.recommendation === undefined
+          ? []
+          : ["", `Recommendation: ${gate.recommendation}`]),
+      ].join("\n");
+      await linear.comment(issue.id, comment);
+      await feed.savePlanGateStage(question.id, "commented");
+      stage = "commented";
+    }
+    if (stage === "commented") {
+      if (issue.state.toLowerCase() === "ready") await linear.moveTo(issue.id, "Needs input");
+      await feed.savePlanGateStage(question.id, "moved");
+      stage = "moved";
+    }
+    if (stage === "moved") {
+      await notifier.notify({
         kind: "needs_input",
         issue: { key: issue.key, url: issue.url },
         prs: [],
         reason: "owner answer required",
         detail: gate.question,
-      }),
-    );
+      });
+      await feed.savePlanGateStage(question.id, "notified");
+    }
   }
 
+  /** Ready sub-issues in priority order, plus parked gates whose writes may need recovery. */
   async function dispatchEligible(
     s: LoopState,
     report: TickReport,
     waiting: Set<string>,
     parentStates: Map<string, boolean>,
+    gateAttempts: Set<string>,
   ): Promise<void> {
     const max = config.limits.max_concurrent;
     if (pausedNow) return;
-    const candidates = await linear.listReadyContaining(team, PART_MARKER_PREFIX);
+    const candidates = await linear.listReadyContaining(
+      team,
+      PART_MARKER_PREFIX,
+      options.questions === undefined ? undefined : OWNER_GATE_HEADING,
+    );
     const { ids: admitted, parents: holders } = admittedParents(await inFlightParents(s));
     const needsInput = new Set(holders.filter((p) => p.needsInput).map((p) => p.id));
     for (const issue of candidates) {
@@ -2899,29 +2910,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       ) {
         continue;
       }
-      if (marker.role !== "qa") {
-        if (issue.blockedBy.length > 0) continue;
-        const gate = readOwnerGate(issue.description);
-        if (gate.status === "waiting") {
-          if (issue.blockers.some((blocker) => blocker.state.toLowerCase() !== "done")) continue;
-          const feed = options.questions;
-          if (
-            feed !== undefined &&
-            gate.gate !== undefined &&
-            !(await feed.planQuestionForPart(issue.id))
-          ) {
-            await askOwnerGate(issue, gate.gate, feed);
-          } else {
-            waiting.add(issue.id);
-            if (waited.get(issue.id) !== "owner answer") {
-              waited.set(issue.id, "owner answer");
-              log(`${issue.key} waits for an owner answer`);
-            }
-          }
-          continue;
-        }
-        if (s.inFlight.length >= max) continue;
-      }
       // Only an admitted in-flight parent's parts and QA start (D-050). A parent without a
       // split record was not split by the loop, so its parts keep running as before. A part
       // or QA of an admitted parent in Needs input keeps its place with no move and no
@@ -2934,6 +2922,42 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         noteWait(issue.id, issue.key, holders, waiting);
         continue;
       }
+      const ready = issue.state.toLowerCase() === "ready";
+      if (marker.role !== "qa") {
+        if (issue.blockedBy.length > 0) continue;
+        const gate = readOwnerGate(issue.description);
+        if (gate.status === "waiting") {
+          if (issue.blockers.some((blocker) => blocker.state.toLowerCase() !== "done")) continue;
+          if (gateAttempts.has(issue.id)) continue;
+          const feed = options.questions;
+          if (feed !== undefined && gate.gate !== undefined) {
+            const details = gate.gate;
+            const question = await feed.planQuestionForPart(issue.id, details.question);
+            if (
+              question === undefined ||
+              (feed.planGateStage(question.id) !== "notified" &&
+                feed.answerOf(question.id) === undefined &&
+                !feed.isAnswerInFlight(question.id))
+            ) {
+              gateAttempts.add(issue.id);
+              await safely(`ask the owner gate for ${issue.key}`, () =>
+                askOwnerGate(issue, details, feed, question),
+              );
+              continue;
+            }
+          }
+          if (ready) {
+            waiting.add(issue.id);
+            if (waited.get(issue.id) !== "owner answer") {
+              waited.set(issue.id, "owner answer");
+              log(`${issue.key} waits for an owner answer`);
+            }
+          }
+          continue;
+        }
+        if (s.inFlight.length >= max) continue;
+      }
+      if (!ready) continue;
       let qa: QaContext | undefined;
       if (marker.role === "qa") {
         if (issue.parentId === undefined) continue;
@@ -4017,13 +4041,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     }
     const waiting = new Set<string>();
+    const gateAttempts = new Set<string>();
     // The review of an In Review part starts before QA sees the same head (MET-224).
     await reviewRound.dispatchReviews(s, report);
     // One parent read per tick for the unfinished-split check (MET-289).
     const parentStates = new Map<string, boolean>();
-    await dispatchEligible(s, report, waiting, parentStates);
+    await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
     await splitReady(report, waiting);
-    await dispatchEligible(s, report, waiting, parentStates);
+    await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
     clearWaits(waiting);
     await save();
     report.paused = pausedNow;

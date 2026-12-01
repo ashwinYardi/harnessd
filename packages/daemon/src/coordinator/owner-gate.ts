@@ -34,11 +34,11 @@ function nonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
-const OWNER_GATE = "**Owner gate**";
+export const OWNER_GATE_HEADING = "**Owner gate**";
 
 export function formatOwnerGate(gate: OwnerGate): string {
   const lines = [
-    OWNER_GATE,
+    OWNER_GATE_HEADING,
     "",
     `Question: ${JSON.stringify(gate.question)}`,
     `Trigger: ${gate.trigger}`,
@@ -112,6 +112,29 @@ export function ownerAnswersSection(
   return headingEnd === undefined ? undefined : { headingEnd, sectionEnd: null };
 }
 
+/** A non-empty answer to this exact question, outside fenced examples. */
+export function readOwnerAnswer(body: string, question: string): string | undefined {
+  const section = ownerAnswersSection(body);
+  if (section === undefined) return undefined;
+  const content = body
+    .slice(section.headingEnd, section.sectionEnd ?? undefined)
+    .replace(/\r\n/g, "\n");
+  const prefix = `- ${question.replace(/\r\n/g, "\n")} →`;
+  let answerStart: number | undefined;
+  for (const { line, start } of unfencedLines(content)) {
+    if (answerStart !== undefined && line.startsWith("- ") && line.includes(" →")) {
+      const answer = content.slice(answerStart, start).trim();
+      if (answer !== "") return answer;
+      answerStart = undefined;
+    }
+    if (answerStart === undefined && content.startsWith(prefix, start)) {
+      const next = content[start + prefix.length];
+      if (next === undefined || /\s/.test(next)) answerStart = start + prefix.length;
+    }
+  }
+  return answerStart === undefined ? undefined : content.slice(answerStart).trim() || undefined;
+}
+
 type OwnerGateState =
   | { status: "not gated" | "answered" }
   | { status: "waiting"; gate?: OwnerGate | undefined };
@@ -121,8 +144,7 @@ export function readOwnerGate(body: string): OwnerGateState {
   let gated = false;
   for (const { line } of unfencedLines(body)) {
     if (!gated) {
-      gated = line.trim() === OWNER_GATE;
-      if (gated && ownerAnswersSection(body) !== undefined) return { status: "answered" };
+      gated = line.trim() === OWNER_GATE_HEADING;
       continue;
     }
     if (HEADING_LINE.test(line) || /^\*\*[^*]+\*\*/.test(line.trim())) break;
@@ -136,5 +158,9 @@ export function readOwnerGate(body: string): OwnerGateState {
     }
   }
   if (!gated) return { status: "not gated" };
-  return { status: "waiting", gate: parseOwnerGate(fields) };
+  const gate = parseOwnerGate(fields);
+  if (gate !== undefined && readOwnerAnswer(body, gate.question) !== undefined) {
+    return { status: "answered" };
+  }
+  return { status: "waiting", gate };
 }

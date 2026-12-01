@@ -176,8 +176,19 @@ export class FakeLinear implements LoopLinear {
     return this.#ready().filter((i) => i.blockedBy.length === 0);
   }
 
-  async listReadyContaining(_options: ListReadyOptions, text: string) {
-    return this.#ready().filter((i) => i.description.includes(text));
+  async listReadyContaining(_options: ListReadyOptions, text: string, needsInputText?: string) {
+    const ready = this.#ready().filter((i) => i.description.includes(text));
+    if (needsInputText === undefined) return ready;
+    return ready.concat(
+      [...this.issues.values()]
+        .filter(
+          (i) =>
+            i.state === "Needs input" &&
+            i.description.includes(text) &&
+            i.description.includes(needsInputText),
+        )
+        .map((i) => this.#linked(i)),
+    );
   }
 
   async listChildren(parentId: string) {

@@ -736,6 +736,11 @@ test("a plan answer writes the gated part before returning it to Ready", async (
     return { ...record, issue: { ...record.issue, state: "In Progress" } };
   };
   const route = answerer(h);
+  await assert.rejects(route.answer(question.id, { answer: "Round", idempotencyKey: "pick" }), {
+    code: "gate_pending",
+  });
+  assert.equal(h.fake.writes.length, 0);
+  await h.feed.savePlanGateStage(question.id, "moved");
   const item = await route.answer(question.id, { answer: "Round", idempotencyKey: "pick" });
   assert.equal(item.answer, "Round");
   assert.deepEqual(
