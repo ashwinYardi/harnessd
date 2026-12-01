@@ -483,6 +483,11 @@ const config = mergeLayers([
         character: DEMO_CHARACTERS.qa,
         harness: "codex",
         model: "gpt-5",
+        // An explicit list (MET-385): Codex is held, so the next run uses OpenCode.
+        fallbacks: [
+          { harness: "opencode", model: "deepseek/deepseek-chat" },
+          { harness: "claude-code", model: "" },
+        ],
         label: "qa",
         keyPrefix: "agents.qa",
       },
@@ -490,6 +495,11 @@ const config = mergeLayers([
         character: DEMO_CHARACTERS.docs,
         role: "frontend",
         harness: "claude-code",
+        // A step that is not installed (see `chainContext`) and one that is.
+        fallbacks: [
+          { harness: "cursor", model: "" },
+          { harness: "opencode", model: "deepseek/deepseek-chat" },
+        ],
         label: "docs",
         keyPrefix: "agents.docs",
       },
@@ -691,11 +701,13 @@ character = "${DEMO_CHARACTERS.reviewer}"
 character = "${DEMO_CHARACTERS.qa}"
 harness = "codex"
 model = "gpt-5"
+fallbacks = [{ harness = "opencode", model = "deepseek/deepseek-chat" }, { harness = "claude-code", model = "" }]
 
 [agents.docs]
 character = "${DEMO_CHARACTERS.docs}"
 role = "frontend"
 harness = "claude-code"
+fallbacks = [{ harness = "cursor", model = "" }, { harness = "opencode", model = "deepseek/deepseek-chat" }]
 `,
 );
 // MET-353: synthetic limit reads that agree with the loop's holds (`limits` below). A held
@@ -892,10 +904,16 @@ const studioFixture = (): StudioSnapshot =>
         ],
       };
 let studioSnapshot: StudioSnapshot | undefined;
+// The chain on each Team card (MET-385) reads the harness checks. Cursor is never installed
+// in the demo, so docs shows a not-installed step; the agents without `fallbacks` show the
+// role order.
+const chainContext = () => ({
+  checks: [...harnessChecks(), { id: "harness.cursor.cli", state: "missing" }],
+});
 const ui = createUiApi({
   bus: setupApi.bus,
   board,
-  agents: () => agentsView(config, snapshot()),
+  agents: () => agentsView(config, snapshot(), chainContext()),
   logs,
   // One fixed snapshot, published once, so the stream's connect snapshot carries it too.
   studio: async () => {
@@ -941,7 +959,7 @@ const loopView = (): LoopView => ({
   ...(limits ? { limits } : {}),
 });
 const publishSnapshots = (): void => {
-  bus.publish({ type: "agents", data: agentsView(config, snapshot()) });
+  bus.publish({ type: "agents", data: agentsView(config, snapshot(), chainContext()) });
   bus.publish({ type: "loop", data: loopView() });
   const cached = board.cached?.();
   if (cached !== undefined) bus.publish({ type: "board", data: cached });
