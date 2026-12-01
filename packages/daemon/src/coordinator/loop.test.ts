@@ -21,11 +21,15 @@ import {
 } from "@harnessd/shared";
 import { createClaudeCodeAdapter } from "../adapters/claude-code.ts";
 import { createLimitReader } from "../adapters/limit-read.ts";
+import { loadConfig } from "../config/load.ts";
 import { mergeLayers } from "../config/merge.ts";
 import { createFilePauseStore, createPauseController } from "../control/pause.ts";
 import type { GitHub } from "../github/client.ts";
 import { LinearError } from "../linear/client.ts";
 import type { SelfUpdateResult, SelfUpdateTarget } from "../selfupdate/index.ts";
+import { createEventBus } from "../server/events.ts";
+import type { ApiRequest } from "../server/router.ts";
+import { setupRoutes } from "../setup/routes.ts";
 import { createGitWorktrees } from "../worktrees/index.ts";
 import type { HoldEvent } from "./limits.ts";
 import {
@@ -8198,4 +8202,154 @@ test("a send-back whose label changes the harness runs cold", async () => {
   assert.equal(codex.runs().at(-1)?.resumeSessionId, undefined);
   assert.ok(t.logs.includes(`${backend.key}: cold run (session on Claude Code, run on Codex)`));
   await t.loop.pause();
+});
+
+test("refreshLimits gives the next budget check the new token budget without a restart (MET-395, D-040)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "workspace",
+      dir: "/repo/.harnessd",
+      settings: { limits: { token_budget: { S: 100, M: 100 } } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const part = linear.add({
+    title: "API",
+    parentId: parent.id,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const store = memoryStore({
+    ...emptyLoopState(),
+    usage: { [parent.id]: { input: 100, cached: 0, output: 0 } },
+  });
+  const t = setup({ config, linear, store });
+  assert.deepEqual((await t.loop.tick()).dispatched, [], "the old budget is spent");
+  assert.equal(parent.state, "Needs input");
+
+  await linear.moveTo(parent.id, "In Progress");
+  t.loop.refreshLimits({ ...config.limits, token_budget: { S: 5000, M: 5000 } });
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key], "the new budget applies");
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
+/** A repo, a global folder and a skill pack for the next-run test. */
+async function teamSaveFixture() {
+  const r = await shipRepo();
+  await writeFile(join(r.repo, ".harnessd", "AGENTS.md"), "Repo rules.\n");
+  await writeFile(join(r.globalDir, "AGENTS.md"), "Global rules.\n");
+  for (const name of ["tdd", "codebase-design"]) {
+    await mkdir(join(r.globalDir, "skills", name), { recursive: true });
+    await writeFile(
+      join(r.globalDir, "skills", name, "SKILL.md"),
+      `---\nname: ${name}\ndescription: ${name}.\n---\nBody.\n`,
+    );
+  }
+  await mkdir(join(r.globalDir, "agents"), { recursive: true });
+  const front = "---\nharness: claude-code\n---\n";
+  await writeFile(join(r.globalDir, "agents", "backend.md"), `${front}Global own v1.\n`);
+  const bus = createEventBus({ instanceId: "test" });
+  const routes = setupRoutes({
+    repoDir: r.repo,
+    globalDir: r.globalDir,
+    env: {},
+    bus,
+    checks: async () => [],
+    sync: async () => ({ changed: [], skipped: [], paths: [] }),
+  }).routes;
+  const call = async (method: "GET" | "POST", path: string, body?: unknown) => {
+    const route = routes.find((x) => x.method === method && x.path === path);
+    assert.ok(route, path);
+    return (await route.handler({ method, path, body } as ApiRequest)) as {
+      agents: Array<{ name: string; role: string; harness: string; model: string }>;
+      revision: string;
+    };
+  };
+  /** Saves one backend change through the team route, as the member sheet does. */
+  const save = async (layer: "repo" | "global", change: Record<string, unknown>) => {
+    const read = await call("GET", "/api/team");
+    const agents = read.agents.map(({ name, role, harness, model }) => ({
+      name,
+      role,
+      harness,
+      model,
+      ...(name === "backend" ? change : {}),
+    }));
+    await call("POST", "/api/team", { agents, revision: read.revision, layer });
+  };
+  /** Dispatches one backend part on the saved config; returns what the fake Claude saw. */
+  const run = async (n: number) => {
+    const record = join(r.root, `record-${n}.json`);
+    const adapter = createClaudeCodeAdapter({
+      bin: join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs"),
+      env: { FAKE_CLAUDE_MODE: "ok", FAKE_CLAUDE_RECORD: record, FAKE_CLAUDE_INSPECT: "1" },
+    });
+    const linear = new FakeLinear();
+    const part = onePart(linear);
+    const config = await loadConfig({
+      globalDir: r.globalDir,
+      workspaceDir: join(r.repo, ".harnessd"),
+    });
+    const t = setup({
+      linear,
+      config,
+      worktrees: r.worktrees,
+      extra: { adapters: { "claude-code": adapter }, repoDir: r.repo, globalDir: r.globalDir },
+    });
+    assert.deepEqual((await t.loop.tick()).dispatched, [part.key], t.logs.join("\n"));
+    await t.loop.idle();
+    const seen = JSON.parse(await readFile(record, "utf8"));
+    return {
+      prompt: seen.argv[seen.argv.indexOf("-p") + 1] as string,
+      skills: seen.inspect.skills as string[],
+    };
+  };
+  return { ...r, front, save, run };
+}
+
+test("the next run uses the saved own instructions and the narrowed skills (MET-395)", async () => {
+  const f = await teamSaveFixture();
+
+  // Before any save: both skills, and the own block from the global agents/backend.md.
+  const first = await f.run(1);
+  assert.deepEqual(first.skills, ["codebase-design", "tdd"]);
+  assert.ok(first.prompt.includes("Global own v1."));
+
+  // A repo save: new own instructions and a narrowed skills list, through POST /api/team.
+  await f.save("repo", { instructions: "Repo own v1.", skills: ["tdd"] });
+  const second = await f.run(2);
+  const at = (text: string) => second.prompt.indexOf(text);
+  assert.ok(at("Global rules.") > 0, second.prompt);
+  assert.ok(
+    at("Global rules.") < at("Repo rules.") &&
+      at("Repo rules.") < at("Global own v1.") &&
+      at("Global own v1.") < at("Repo own v1."),
+    "merge order: global AGENTS.md, repo AGENTS.md, own global, own repo",
+  );
+  assert.deepEqual(second.skills, ["tdd"], "the removed skill is withheld from the run");
+  assert.ok(
+    existsSync(join(f.globalDir, "skills", "codebase-design", "SKILL.md")),
+    "the skill is turned off for the member, not deleted",
+  );
+
+  // The agents/<name>.md body save path: a global save rewrites the body only.
+  await f.save("global", { instructions: "Global own v2." });
+  assert.equal(
+    await readFile(join(f.globalDir, "agents", "backend.md"), "utf8"),
+    `${f.front}\nGlobal own v2.\n`,
+  );
+  assert.doesNotMatch(
+    await readFile(join(f.globalDir, "config.toml"), "utf8").catch(() => ""),
+    /instructions/,
+  );
+  const third = await f.run(3);
+  assert.ok(third.prompt.includes("Global own v2.") && !third.prompt.includes("Global own v1."));
+  assert.ok(third.prompt.includes("Repo own v1."), "the repo block stays");
+  assert.deepEqual(third.skills, ["tdd"]);
 });

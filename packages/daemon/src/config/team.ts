@@ -388,3 +388,25 @@ export function applyTeam(text: string, change: TeamChange): string {
   const out = lines.join("\n").replace(/\n{3,}/g, "\n\n");
   return out === "" ? "" : `${out.replace(/\n+$/, "")}\n`;
 }
+
+/**
+ * Replaces the body of an agents/<name>.md file and keeps its frontmatter byte for byte
+ * (MET-395, D-026). A file with no frontmatter gets an empty `---` pair first, so the body never reads as a fence. An empty `body` leaves the
+ * frontmatter alone.
+ */
+export function applyAgentBody(text: string, body: string): string {
+  const trimmed = body.trim();
+  const tail = trimmed === "" ? "" : `${trimmed}\n`;
+  const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const rest = text.slice(bom.length);
+  const lines = rest.split(/(?<=\n)/);
+  // No frontmatter: write an empty fence pair, so a body that starts with `---` stays body.
+  const bare = tail === "" ? "" : `${bom}---\n---\n${tail}`;
+  if (!/^---[ \t]*\r?\n?$/.test(lines[0] ?? "")) return bare;
+  const close = lines.findIndex((l, i) => i > 0 && /^---[ \t]*\r?\n?$/.test(l));
+  if (close === -1) return bare;
+  const head = lines.slice(0, close + 1).join("");
+  const eol = head.includes("\r\n") ? "\r\n" : "\n";
+  const fenced = head.endsWith("\n") ? head : head + eol;
+  return bom + fenced + (tail === "" ? "" : eol + tail.replace(/\n/g, eol));
+}
