@@ -100,7 +100,12 @@ export function Connections({
   }
   return (
     <div className="grid gap-3 sm:grid-cols-2">
-      {taskSource && <TaskSourceCard taskSource={taskSource} />}
+      {taskSource && (
+        <TaskSourceCard
+          checks={s.status === "ready" ? s.data.filter((c) => c.id.startsWith("tasks.")) : []}
+          taskSource={taskSource}
+        />
+      )}
       {[...cards]
         .sort((a, b) => byOrder(a.id, b.id))
         .map((card) => {

@@ -110,6 +110,7 @@ const AREA: ReadonlyArray<[string, string]> = [
   ["git.", "Git"],
   ["daemon.port", "Port"],
   ["skills.", "Skills"],
+  ["tasks.", "Tasks"],
   ["config", "Config"],
   ["node", "Node"],
 ];

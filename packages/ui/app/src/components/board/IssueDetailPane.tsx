@@ -8,6 +8,7 @@ import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useStat
 import { cn } from "../../lib/cn.ts";
 import {
   commentIssue,
+  editIssue,
   IdempotencyKeys,
   readIssueDetail,
   type WriteFailure,
@@ -26,6 +27,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu.tsx";
+import { Input } from "../ui/input.tsx";
 import { Kbd } from "../ui/kbd.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { toast } from "../ui/toast.tsx";
@@ -119,6 +121,8 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
   const keys = useRef(new IdempotencyKeys()).current;
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const [editing, setEditing] = useState<{ title: string; description: string } | undefined>();
+  const [saving, setSaving] = useState(false);
 
   const load = useCallback((): (() => void) => {
     let alive = true;
@@ -172,6 +176,40 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
       });
     } finally {
       setSending(false);
+    }
+  };
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (editing === undefined || saving || detail.status !== "ready") return;
+    const title = editing.title.trim();
+    if (title === "") return;
+    // Only what changed goes in the body; the route needs at least one field.
+    const body = {
+      ...(title === detail.data.issue.title ? {} : { title }),
+      ...(editing.description === detail.data.description
+        ? {}
+        : { description: editing.description }),
+    };
+    if (Object.keys(body).length === 0) {
+      setEditing(undefined);
+      return;
+    }
+    setSaving(true);
+    try {
+      await editIssue(issueKey, body, keys);
+      setEditing(undefined);
+      setTick((t) => t + 1);
+      toast.add({ type: "success", title: "Issue saved", description: issueKey });
+    } catch (error) {
+      const failure = writeFailure(error);
+      toast.add({
+        type: "error",
+        title: "The edit did not save",
+        description: `${failure.code}: ${failure.message}`,
+      });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -251,6 +289,19 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
             <IssueLogs logs={logs} issue={detail.data} />
           </Section>
           <div className="flex items-center gap-2">
+            <Button
+              aria-label={`Edit ${issueKey}`}
+              onClick={() =>
+                setEditing({
+                  title: detail.data.issue.title,
+                  description: detail.data.description,
+                })
+              }
+              size="sm"
+              variant="outline"
+            >
+              Edit
+            </Button>
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={<Button size="sm" variant="outline" aria-label={`Move ${issueKey}`} />}
@@ -302,6 +353,32 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
               </Button>
             )}
           </div>
+          {editing !== undefined && (
+            <Section title="Edit">
+              <form className="flex flex-col gap-2" data-slot="issue-edit" onSubmit={save}>
+                <Input
+                  aria-label={`Title of ${issueKey}`}
+                  maxLength={255}
+                  onChange={(e) => setEditing({ ...editing, title: e.target.value })}
+                  value={editing.title}
+                />
+                <textarea
+                  aria-label={`Description of ${issueKey}`}
+                  className="min-h-24 w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-sm text-foreground shadow-xs/5 outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 dark:bg-input/32"
+                  onChange={(e) => setEditing({ ...editing, description: e.target.value })}
+                  value={editing.description}
+                />
+                <div className="flex items-center gap-2">
+                  <Button disabled={saving || editing.title.trim() === ""} size="sm" type="submit">
+                    Save
+                  </Button>
+                  <Button onClick={() => setEditing(undefined)} size="sm" variant="ghost">
+                    Cancel
+                  </Button>
+                </div>
+              </form>
+            </Section>
+          )}
           <Section title="Comment">
             <form className="flex flex-col gap-2" onSubmit={post}>
               <textarea

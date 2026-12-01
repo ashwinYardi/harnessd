@@ -1006,14 +1006,63 @@ test("a markdown card's detail pane shows the path, and a comment posts to the t
   });
 });
 
-test("create, cancel and edit-by-move on markdown tasks use the same issue routes", async () => {
-  const { IdempotencyKeys, createIssue, moveIssue } = await import("../lib/issue-writes.ts");
+async function typeInto(el: HTMLInputElement | HTMLTextAreaElement | null, value: string) {
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(proto.prototype, "value")?.set?.call(el, value);
+    el?.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+const byText = (root: ParentNode, sel: string, text: string) =>
+  [...root.querySelectorAll<HTMLElement>(sel)].find((e) => e.textContent?.trim() === text);
+
+test("create, edit and cancel on a markdown board go through the rendered Board", async () => {
+  reads["/api/board"] = LOCAL_BOARD;
+  reads["/api/issues/T-2"] = {
+    issue: LOCAL_BOARD.issues[1],
+    description: "A local task.",
+    doneWhen: [],
+    parts: [],
+  };
   writes["/api/issues"] = task("T-5", "Backlog");
-  writes["/api/issues/T-5/move"] = task("T-5", "Canceled");
-  const keys = new IdempotencyKeys();
-  const made = await createIssue({ title: "A local task", description: "Body" }, keys);
-  expect(made.key).toBe("T-5");
-  await moveIssue("T-5", { state: "Canceled" }, keys);
-  expect(posts.map((p) => p.path)).toEqual(["/api/issues", "/api/issues/T-5/move"]);
-  expect(posts[1]?.body).toMatchObject({ state: "Canceled" });
+  writes["/api/issues/T-2/edit"] = { ...task("T-2", "Ready"), title: "Renamed" };
+  writes["/api/issues/T-3/move"] = task("T-3", "Canceled");
+  await renderBoard();
+
+  // Create: the New issue dialog.
+  await click(byText(document, "button", "New issue"));
+  await typeInto(document.querySelector<HTMLInputElement>("#new-issue-title"), "A local task");
+  await click(byText(document, "button", "Create issue"));
+  expect(posts.find((p) => p.path === "/api/issues")?.body).toMatchObject({
+    title: "A local task",
+  });
+
+  // Edit: the detail pane's Edit form.
+  await click(q('button[data-opener="T-2"]'));
+  const pane = q('aside[aria-labelledby="detail-pane-title"]') as HTMLElement;
+  await click(pane.querySelector('button[aria-label="Edit T-2"]'));
+  await typeInto(
+    pane.querySelector<HTMLInputElement>('input[aria-label="Title of T-2"]'),
+    "Renamed",
+  );
+  await click(byText(pane, "button", "Save"));
+  expect(posts.find((p) => p.path === "/api/issues/T-2/edit")?.body).toMatchObject({
+    title: "Renamed",
+  });
+  expect(posts.find((p) => p.path === "/api/issues/T-2/edit")?.body).not.toHaveProperty(
+    "description",
+  );
+
+  // Cancel: Canceled in the card menu; the card leaves the board.
+  await act(async () => {
+    dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  await openMenu("T-3");
+  await click(menuItem("Canceled"));
+  await settle();
+  expect(posts.find((p) => p.path === "/api/issues/T-3/move")?.body).toMatchObject({
+    state: "Canceled",
+  });
+  expect(q('li[data-issue-key="T-3"]')).toBeNull();
 });

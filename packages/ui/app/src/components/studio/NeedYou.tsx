@@ -3,7 +3,9 @@
 // who holds it, the reason and its actions. Row 1 takes A and O, row 2 Shift+A and
 // Shift+O; later rows reach by Tab and Enter. With nothing open, the clean day shows two
 // teammates' happy faces and one true sentence from real counts, with no animation.
+
 import type { NeedYouRow, Teammate } from "../../lib/studio.ts";
+import { isLocalTask } from "../../lib/task-source.ts";
 import { AgentAvatar } from "../agent-avatar.tsx";
 import { Button } from "../ui/button.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
@@ -11,7 +13,7 @@ import { KeyHint, PanelFault } from "./panel.tsx";
 
 /** One row's actions, in key order: the first takes A, the second O. */
 export interface NeedYouAction {
-  id: "answer" | "open-pr" | "open-linear";
+  id: "answer" | "open-pr" | "open-linear" | "open-issue";
   label: string;
   /** The single key, "A" or "O"; the second row adds Shift. */
   key: "A" | "O";
@@ -25,14 +27,19 @@ export function rowActions(
   run: {
     answer: (row: NeedYouRow) => void;
     openUrl: (url: string) => void;
+    /** Opens the issue's detail pane in the app (local tasks have no web page). */
+    openIssue?: (row: NeedYouRow) => void;
   },
 ): NeedYouAction[] {
-  const linear: NeedYouAction = {
-    id: "open-linear",
-    label: "Open in Linear",
-    key: "O",
-    run: () => run.openUrl(row.issue.url),
-  };
+  // A local task's url is a repo path, not a page: its way out opens the pane (MET-393).
+  const linear: NeedYouAction = isLocalTask(row.issue.url)
+    ? { id: "open-issue", label: "Open task", key: "O", run: () => run.openIssue?.(row) }
+    : {
+        id: "open-linear",
+        label: "Open in Linear",
+        key: "O",
+        run: () => run.openUrl(row.issue.url),
+      };
   if (row.kind === "needs_input") {
     return [{ id: "answer", label: "Answer", key: "A", run: () => run.answer(row) }, linear];
   }
@@ -123,7 +130,7 @@ function NeedYouItem({
       <div className="flex flex-wrap gap-2 max-md:col-start-2 max-md:mt-2">
         {actions.map((action, i) => {
           const keys = actionKeys(action, index);
-          const primary = i === 0 && action.id !== "open-linear";
+          const primary = i === 0 && action.id !== "open-linear" && action.id !== "open-issue";
           return (
             <Button
               aria-keyshortcuts={keys?.[0]?.replace("⇧", "Shift+")}

@@ -196,3 +196,15 @@ test("the banner drops Linear blockers when the source is markdown (D-087)", () 
   assert.equal(startState(checks, loop, "markdown").ready, true);
   assert.equal(startState(checks, loop, "linear").ready, false);
 });
+
+test("a failing tasks.* check blocks Start and names Tasks (MET-393)", () => {
+  const loop = { state: "setup", blocking: [] } as never;
+  const checks = [c("tasks.markdown", "fail"), c("github.auth", "ok")];
+  assert.deepEqual(blockingAreas(checks, "markdown"), ["Tasks"]);
+  assert.deepEqual(startState(checks, loop, "markdown").areas, ["Tasks"]);
+  assert.equal(startState(checks, loop, "markdown").ready, false);
+  const missing = [c("tasks.source", "missing", "linear source is not built yet")];
+  assert.equal(startState(missing, loop, "linear").ready, false);
+  const named = { state: "setup", blocking: ["tasks.source"] } as never;
+  assert.deepEqual(startState([], named, "linear").areas, ["Tasks"]);
+});

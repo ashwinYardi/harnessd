@@ -1,5 +1,6 @@
 // The Task source choice (MET-393): Linear or Local tasks. Local tasks need no Linear key
 // or team, so the Linear card leaves the page. A save writes the workspace config.
+import type { Check } from "@harnessd/shared";
 import { useId, useState } from "react";
 import {
   Card,
@@ -12,8 +13,16 @@ import { toast } from "../../components/ui/toast.tsx";
 import type { TaskSourceState } from "../../hooks/useTaskSource.ts";
 import { cn } from "../../lib/cn.ts";
 import { SWITCH_NOTE, TASK_SOURCE_CHOICES, type TaskSource } from "../../lib/task-source.ts";
+import { CheckLine } from "./parts.tsx";
 
-export function TaskSourceCard({ taskSource }: { taskSource: TaskSourceState }) {
+export function TaskSourceCard({
+  taskSource,
+  checks = [],
+}: {
+  taskSource: TaskSourceState;
+  /** The tasks.* checks: a failing one blocks Start, so its fix shows here. */
+  checks?: readonly Check[];
+}) {
   const name = useId();
   const [busy, setBusy] = useState(false);
   const { source, error } = taskSource;
@@ -74,6 +83,13 @@ export function TaskSourceCard({ taskSource }: { taskSource: TaskSourceState }) 
           </fieldset>
         )}
         <p className="mt-2 text-muted-foreground text-xs">{SWITCH_NOTE}</p>
+        {checks.length > 0 && (
+          <ul className="mt-2 divide-y">
+            {checks.map((c) => (
+              <CheckLine check={c} key={c.id} />
+            ))}
+          </ul>
+        )}
       </CardContent>
     </Card>
   );

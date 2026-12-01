@@ -19,13 +19,17 @@ import {
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu.tsx";
 
-/** The five state columns a card can move to (MET-311). */
+/** The state a cancel moves to: it has no column, a canceled card leaves the board. */
+export const CANCEL_TARGET = "Canceled";
+
+/** The five state columns a card can move to (MET-311), then Canceled (MET-393). */
 export const MOVE_TARGETS: readonly string[] = [
   "Backlog",
   "Ready",
   "In Progress",
   "In Review",
   "Done",
+  CANCEL_TARGET,
 ];
 
 export function CardMenu({

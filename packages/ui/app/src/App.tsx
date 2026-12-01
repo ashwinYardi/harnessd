@@ -56,8 +56,14 @@ export function App() {
   const { theme, setTheme } = useTheme();
   const pause = usePause(api.pause, api.setPause);
   const status = useStatus();
-  const taskSource = useTaskSource();
   const { refresh: refreshLoop } = loop;
+  const { retry: refreshStatus } = status;
+  // A saved source changes what blocks Start: read the checks and the loop again.
+  const afterSourceSave = useCallback(() => {
+    void refreshStatus();
+    void refreshLoop();
+  }, [refreshStatus, refreshLoop]);
+  const taskSource = useTaskSource(afterSourceSave);
 
   // First launch: a blocking check opens the Settings page that fixes it (MET-28).
   const opened = useRef(false);

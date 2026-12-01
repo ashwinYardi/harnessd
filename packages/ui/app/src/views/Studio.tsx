@@ -7,6 +7,7 @@
 import type { CoordinatorItem, IssueDetail, StudioSnapshot } from "@harnessd/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request } from "../api.ts";
+import { signalOpenIssue } from "../components/coordinator-thread.tsx";
 import { InFlightPanel } from "../components/studio/InFlight.tsx";
 import { MergedTodayPanel } from "../components/studio/MergedToday.tsx";
 import {
@@ -38,6 +39,7 @@ import {
   openQuestions,
   type Teammate,
 } from "../lib/studio.ts";
+import { isLocalTask } from "../lib/task-source.ts";
 import { VIEWS } from "../lib/views.ts";
 
 /** The coordinator thread's open question cards: one read, then the stream keeps them. */
@@ -165,18 +167,25 @@ export function Studio({
 
   // Answer opens the question card in the Coordinator chat, as the sidebar's link does;
   // with no card for the issue, it opens the issue in Linear (call 12).
-  const answer = useCallback((row: NeedYouRow) => {
-    if (row.questionId !== undefined) {
-      requestQuestionFocus(row.questionId);
-      location.hash = hrefFor({ view: "coordinator" }, VIEWS);
-      return;
-    }
-    openUrl(row.issue.url);
-  }, []);
+  // The pane lives over the Board: the open-issue signal goes there and opens it.
+  const openIssue = useCallback((row: NeedYouRow) => signalOpenIssue(row.issue.key), []);
+  const answer = useCallback(
+    (row: NeedYouRow) => {
+      if (row.questionId !== undefined) {
+        requestQuestionFocus(row.questionId);
+        location.hash = hrefFor({ view: "coordinator" }, VIEWS);
+        return;
+      }
+      // A local task has no web page: its pane is the way in.
+      if (isLocalTask(row.issue.url)) openIssue(row);
+      else openUrl(row.issue.url);
+    },
+    [openIssue],
+  );
   const actionsOf = useCallback(
     (row: NeedYouRow): NeedYouAction[] =>
-      rowActions(row, prUrls.get(row.issue.key), { answer, openUrl }),
-    [prUrls, answer],
+      rowActions(row, prUrls.get(row.issue.key), { answer, openUrl, openIssue }),
+    [prUrls, answer, openIssue],
   );
 
   // The palette carries every row action (call 11).
