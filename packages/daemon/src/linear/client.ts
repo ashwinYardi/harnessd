@@ -229,6 +229,7 @@ export class LinearClient {
   #issueTeams = new Map<string, string>();
   /** Team id → workflow states. */
   #teamStates = new Map<string, WorkflowState[]>();
+  #teamUuids = new Map<string, string>();
 
   constructor(options: LinearClientOptions) {
     const source = options.apiKey;
@@ -420,7 +421,8 @@ export class LinearClient {
   async createIssue(input: CreateIssueInput): Promise<BoardIssue> {
     const stateId = await this.#stateId(input.teamId, input.state as WorkflowStateName);
     const create: Record<string, unknown> = {
-      teamId: input.teamId,
+      // issueCreate takes only the team UUID; the config may give the key (e.g. MET).
+      teamId: await this.#teamUuid(input.teamId),
       title: input.title,
       stateId,
     };
@@ -678,14 +680,24 @@ export class LinearClient {
   async #statesOf(teamId: string): Promise<WorkflowState[]> {
     const cached = this.#teamStates.get(teamId);
     if (cached) return cached;
-    const data: { team: { states: { nodes: WorkflowState[] } } | null } = await this.request(
-      TEAM_STATES_QUERY,
-      { teamId },
-    );
+    const data: { team: { id: string; states: { nodes: WorkflowState[] } } | null } =
+      await this.request(TEAM_STATES_QUERY, { teamId });
     if (!data.team) throw new LinearError("not_found", `Linear team ${teamId} not found.`);
     const states = data.team.states.nodes;
     this.#teamStates.set(teamId, states);
+    this.#teamUuids.set(teamId, data.team.id);
     return states;
+  }
+
+  /** The team UUID for a configured team id, which may be the key (MET) or already a UUID. */
+  async #teamUuid(teamId: string): Promise<string> {
+    if (UUID.test(teamId)) return teamId;
+    const cached = this.#teamUuids.get(teamId);
+    if (cached) return cached;
+    await this.#statesOf(teamId);
+    const uuid = this.#teamUuids.get(teamId);
+    if (!uuid) throw new LinearError("not_found", `Linear team ${teamId} not found.`);
+    return uuid;
   }
 }
 
