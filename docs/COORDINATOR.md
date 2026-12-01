@@ -211,11 +211,15 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts` and `chat-promp
   to-spec), the ctl usage and the owner permission rule. `fallback_harness` applies only
   while a hold is on the main harness (D-035) and only if it passes the permission rule. A
   harness switch starts a new session from a summary (D-046).
-- **Harness.** Claude Code is the only harness the chat runs on. Its task has the full
-  Claude Code toolset (edits, any shell command and git, web, subagents, skills, MCP) and the
-  daemon's permission mode, like a builder run (D-076). The D-031 isolation flags stay.
-  Codex and OpenCode answer 409 `harness_unsupported` until their chat is built (MET-335).
-  No usable harness is 409 `no_harness`, with the reasons.
+- **Harness.** The chat runs on Claude Code, Codex and OpenCode. Each task has its
+  harness's full toolset (edits, any shell command and git, web, subagents, skills, MCP)
+  and an approval mode, like a builder run (D-076, D-077). Claude Code uses the daemon's
+  permission mode. Codex runs with `--sandbox danger-full-access` and
+  `approval_policy="never"`; a later turn uses `codex exec resume`. OpenCode runs with
+  `--auto` and the repo's allow table, with `git push` denied; a later turn adds
+  `--session`. The D-031 isolation flags stay. Codex and OpenCode no longer answer 409
+  `harness_unsupported`; only a harness with no chat mode does. No usable harness is 409
+  `no_harness`, with the reasons. Loop coordinator runs stay read-only (D-059).
 - **One turn at a time.** A second message while a turn runs is 409 `busy`; the client
   resends when the turn ends. `POST /api/coordinator/stop` kills the turn's process tree
   (D-048) and keeps the session id. In setup the message route is 409 `setup_incomplete`.

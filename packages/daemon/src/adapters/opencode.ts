@@ -127,7 +127,8 @@ export function createOpenCodeAdapter(options: OpenCodeOptions = {}): HarnessAda
         ...(task.maxTurns === undefined ? {} : { maxTurns: task.maxTurns }),
         env: {
           ...options.env,
-          ...configContent(worktree, task.readOnly === true),
+          // D-077: a chat gets no inline deny; only a loop coordinator run is read-only.
+          ...configContent(worktree, task.readOnly === true && task.chat !== true),
           OPENCODE_CONFIG_DIR: configDir,
           // OpenCode 1.x switch for ~/.claude files; 2.0.20 ignores it (D-036 gap).
           OPENCODE_DISABLE_CLAUDE_CODE: "1",
