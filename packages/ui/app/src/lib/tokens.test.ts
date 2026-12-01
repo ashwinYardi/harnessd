@@ -128,11 +128,73 @@ test("the scrollbar thumb reads fg-3 (fg-2 on hover) and keeps 3:1 on surface in
   }
 });
 
-test("the current page hairline keeps 3:1 against the rail and raised fill in both themes", () => {
+/**
+ * A token's oklch value in one theme, with var() aliases resolved (MET-375): the theme block
+ * first, then the base :root block, so an alias such as --rail-raised: var(--raised) reads
+ * the theme's own --raised.
+ */
+function resolve(decls: string, name: string, seen: string[] = []): [number, number, number] {
+  assert.ok(!seen.includes(name), `--${name} does not alias itself: ${seen.join(" -> ")}`);
+  for (const source of [decls, BASE]) {
+    const alias = new RegExp(`--${name}: var\\(--([\\w-]+)\\);`).exec(source);
+    if (alias?.[1]) return resolve(decls, alias[1], [...seen, name]);
+    if (new RegExp(`--${name}: oklch\\(`).test(source)) return oklch(source, name);
+  }
+  assert.fail(`--${name} resolves to an oklch color`);
+}
+
+// The rail shares the ground (MET-375, D-082): the ground's hue and chroma one step darker,
+// the normal fg, hover and raised tokens, and a 2 px --lamp bar on the active row. No
+// rail-only text colour or current-row hairline token remains.
+test("the rail takes the ground's hue and chroma, one step darker, in both themes", () => {
   for (const { name, decls } of THEMES) {
-    const indicator = luminance(...oklch(decls, "rail-current-line"));
+    const [rl, rc, rh] = oklch(decls, "rail");
+    const [gl, gc, gh] = oklch(decls, "ground");
+    assert.equal(rh, gh, `${name}: rail hue ${rh} is the ground hue ${gh}`);
+    assert.equal(rc, gc, `${name}: rail chroma ${rc} is the ground chroma ${gc}`);
+    assert.ok(rl < gl, `${name}: rail lightness ${rl} sits below the ground ${gl}`);
+    for (const state of ["hover", "raised"]) {
+      const [sl] = resolve(decls, state);
+      assert.notEqual(sl, rl, `${name}: --${state} differs from the rail in lightness`);
+    }
+  }
+});
+
+test("the rail's own states alias the page tokens, and no rail-only text colour remains", () => {
+  assert.match(css, /--rail-raised: var\(--raised\);/);
+  assert.match(css, /--rail-hover: var\(--hover\);/);
+  assert.match(css, /--rail-line: var\(--line\);/);
+  assert.match(css, /--sidebar-muted-foreground: var\(--fg-2\);/);
+  assert.match(css, /--color-sidebar-faint-foreground: var\(--fg-3\);/);
+  assert.doesNotMatch(css, /--rail-(fg|current)/);
+  for (const { name, decls } of THEMES) {
+    for (const token of ["rail-raised", "rail-hover", "rail-line"]) {
+      assert.doesNotMatch(
+        decls,
+        new RegExp(`--${token}:`),
+        `${name} sets no --${token} of its own`,
+      );
+    }
+  }
+});
+
+test("fg, fg-2 and fg-3 meet WCAG AA (4.5:1) on the rail, hover and raised in both themes", () => {
+  for (const { name, decls } of THEMES) {
+    for (const surface of ["rail", "rail-hover", "rail-raised"]) {
+      const bg = luminance(...resolve(decls, surface));
+      for (const fg of ["sidebar-foreground", "sidebar-muted-foreground", "fg-3"]) {
+        const ratio = contrast(luminance(...resolve(decls, fg)), bg);
+        assert.ok(ratio >= AA, `${name} ${fg} on ${surface}: ${ratio.toFixed(2)}:1`);
+      }
+    }
+  }
+});
+
+test("the active row's lamp bar keeps 3:1 against the rail and raised fill in both themes", () => {
+  for (const { name, decls } of THEMES) {
+    const bar = luminance(...resolve(decls, "lamp"));
     for (const surface of ["rail", "rail-raised"]) {
-      const ratio = contrast(indicator, luminance(...oklch(decls, surface)));
+      const ratio = contrast(bar, luminance(...resolve(decls, surface)));
       assert.ok(ratio >= 3, `${name} ${surface}: ${ratio.toFixed(2)}:1`);
     }
   }

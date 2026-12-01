@@ -1,7 +1,8 @@
-// The left rail (MET-303, D-075): the Studio desk — a 232 px blue rail (a 64 px icon rail
-// below 768 px) with one key hint per view from the routes table's go keys, and the loop
-// lamp that says its state in a shape and a word, with the one pause control above the two
-// separate stream facts — Transport and Data, never folded into one "Live" dot.
+// The left rail (MET-303, D-075, D-082): the Studio desk — a 232 px rail one step below
+// the page ground (a 64 px icon rail below 768 px) with one key hint per view from the
+// routes table's go keys, and the loop lamp that says its state in a shape and a word, with
+// the one pause control above the two separate stream facts — Transport and Data, never
+// folded into one "Live" dot.
 
 import type { CoordinatorStateView } from "@harnessd/shared";
 import { SearchIcon } from "lucide-react";
@@ -11,6 +12,7 @@ import { Kbd, KbdGroup } from "../components/ui/kbd.tsx";
 import {
   Sidebar,
   SidebarContent,
+  SidebarCurrentBar,
   SidebarFooter,
   SidebarGroup,
   SidebarHeader,
@@ -170,6 +172,7 @@ export function AppSidebar({
             <SidebarMenu>
               {ROUTES.map(({ id, label, icon: Icon, go }) => (
                 <SidebarMenuItem key={id}>
+                  {view === id ? <SidebarCurrentBar /> : null}
                   <Tooltip>
                     <TooltipTrigger
                       render={
