@@ -78,6 +78,9 @@ export interface RunView {
   stopping: boolean;
   /** The harness this run uses (D-048). An older daemon sends none. */
   harness?: HarnessId;
+  /** The model and effort the run passes to the CLI. Missing: the CLI default (MET-387). */
+  model?: string;
+  effort?: string;
   /** Why the run is on a harness other than the agent's, as the log says it (D-048). */
   switchReason?: string;
   /**

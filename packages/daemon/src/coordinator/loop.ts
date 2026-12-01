@@ -80,6 +80,7 @@ import {
 } from "./limits.ts";
 import { advanceMerges, pendingMerge, pendingMergeWithoutQa } from "./merge.ts";
 import { type MetricsRecorder, metricsRoleOf, withMetrics } from "./metrics.ts";
+import { modelOverrideFor, runClause, withModelOverride } from "./model-label.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
 import { OWNER_GATE_HEADING, type OwnerGate, readOwnerGate } from "./owner-gate.ts";
 import {
@@ -309,6 +310,9 @@ export interface RunActivity {
   tokens: number;
   /** The harness this run uses (D-048). */
   harness: HarnessId;
+  /** The model and effort the task passes; missing means the CLI default (MET-387). */
+  model?: string;
+  effort?: string;
   /** Why it is on another harness (D-048). */
   switchReason?: string;
   lastAction?: string;
@@ -1205,6 +1209,23 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const record = s.harnessSwitch?.[issueId];
     const agent = pickHarness(order, record?.from);
     return { agent, skipped, record, why: harnessSkip(main.harness, availabilityNow) };
+  }
+
+  /** Logs an ignored `model:` label once per issue and label set (MET-387). */
+  const modelLabelLogged = new Map<string, string>();
+  function logInvalidModelLabels(
+    key: string,
+    issueId: string,
+    invalid: Array<{ label: string; reason: string }>,
+  ): void {
+    if (invalid.length === 0) {
+      modelLabelLogged.delete(issueId);
+      return;
+    }
+    const text = invalid.map((i) => `${i.label} (${i.reason})`).join("; ");
+    if (modelLabelLogged.get(issueId) === text) return;
+    modelLabelLogged.set(issueId, text);
+    for (const i of invalid) log(`${key}: model label "${i.label}" ignored (${i.reason})`);
   }
 
   /** Logs the no-harness line once per set of reasons for an issue (D-048). */
@@ -2343,7 +2364,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       log(`${issue.key}: no agent has role ${role}`);
       return;
     }
-    const main = resolveAgentConfig(config, agentName);
+    let main = resolveAgentConfig(config, agentName);
     const budget = budgetMs(issue.size, config.limits);
     if (budget === undefined) {
       await escalate(
@@ -2366,6 +2387,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     if (parentIssue !== undefined) parentSizes.set(parentIssue.id, parentIssue.size);
     if (parentIssue !== undefined && (await overTokenBudget(s, parentIssue))) return;
+    // A `model:` label on the part or its parent sets a builder run's harness, model and
+    // effort (MET-387). Read at every dispatch, so a label added later applies from the next run.
+    if (qa === undefined && (role === "backend" || role === "frontend")) {
+      const read = modelOverrideFor(issue.labels, parentIssue?.labels ?? []);
+      logInvalidModelLabels(issue.key, issue.id, read.invalid);
+      if (read.override !== undefined) main = withModelOverride(main, read.override);
+    }
     // The next harness in the fixed role order (D-048). With none left, the issue stays Ready.
     const choice = chooseForRun(s, issue.id, main);
     const agent = choice.agent;
@@ -2437,7 +2465,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       report.dispatched.push(issue.key);
       startQa(s, entry, issue, qa, agent, adapter, budget, switchReason);
-      log(`${issue.key}: ${agentName} started QA of ${qa.parts.map((p) => p.key).join(", ")}`);
+      log(
+        `${issue.key}: ${agentName} started QA of ${qa.parts.map((p) => p.key).join(", ")} on ${runClause(agent)}`,
+      );
       return;
     }
 
@@ -2533,7 +2563,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       await fail(error);
       return;
     }
-    log(`${issue.key}: ${agentName} started (${issue.size ?? "M"}, ${budget / 60_000} min)`);
+    log(
+      `${issue.key}: ${agentName} started on ${runClause(agent)} (${issue.size ?? "M"}, ${budget / 60_000} min)`,
+    );
     const done = run.result.then(
       (result) => {
         noteRun(agent.harness, result, issue.key);
@@ -2550,6 +2582,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       budgetMs: budget,
       tokens: 0,
       harness: agent.harness,
+      ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.effort ? { effort: agent.effort } : {}),
       ...(switchReason === undefined ? {} : { switchReason }),
     };
     live.set(issue.id, l);
@@ -2589,6 +2623,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       budgetMs: budget,
       tokens: 0,
       harness: agent.harness,
+      ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.effort ? { effort: agent.effort } : {}),
       ...(switchReason === undefined ? {} : { switchReason }),
     };
     // The QA agent's run is the live run while it lasts, so a pause cancels it.
@@ -4408,6 +4444,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           harness: l.harness,
           stopping: l.entry.pausedAt !== undefined,
         };
+        if (l.model !== undefined) a.model = l.model;
+        if (l.effort !== undefined) a.effort = l.effort;
         if (l.switchReason !== undefined) a.switchReason = l.switchReason;
         if (l.lastAction !== undefined) a.lastAction = l.lastAction;
         // The budget's parent comes from the split record only (MET-330): no record, no meter.

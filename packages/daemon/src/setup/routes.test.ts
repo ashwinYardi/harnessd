@@ -1651,3 +1651,138 @@ test("fallbacks: a duplicate harness or an unknown one is a 400 that writes noth
     await s.close();
   }
 });
+
+// --- MET-387: the Team save picks the config layer -----------------------------------
+
+// The repo's own `docs` agent stays in every row set: a global save never removes it.
+const WITH_DOCS = [...TEAM, { name: "docs", role: "frontend", harness: "claude-code" }];
+
+test('POST /api/team with layer "global" writes the global agent tables and keeps every other table and comment', async () => {
+  const s = await serve();
+  try {
+    const globalFile = join(s.globalDir, "config.toml");
+    const repoFile = join(s.repoDir, ".harnessd", "config.toml");
+    const repoBefore = await readFile(repoFile, "utf8");
+    const res = await s.post("/api/team", { agents: WITH_DOCS, layer: "global" });
+    assert.equal(res.status, 200);
+    assert.deepEqual(s.syncs, [s.repoDir]);
+    assert.equal(await readFile(repoFile, "utf8"), repoBefore, "the repo file is untouched");
+    const file = await readFile(globalFile, "utf8");
+    assert.match(file, /^# Machine settings\.\n\[daemon\]\nport = 4747\n/);
+    assert.match(
+      file,
+      /\[agents\.backend\]\nrole = "backend"\nharness = "codex"\nmodel = "gpt-5"\n/,
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+test("a global save keeps [secrets.*] and the comments of the global file", async () => {
+  const s = await serve();
+  try {
+    const globalFile = join(s.globalDir, "config.toml");
+    await writeFile(
+      globalFile,
+      '# Mine.\n[daemon]\nport = 4747\n\n# Keep this.\n[agents.backend]\nrole = "backend"\nharness = "claude-code"\n',
+    );
+    const res = await s.post("/api/team", { agents: WITH_DOCS, layer: "global" });
+    assert.equal(res.status, 200);
+    const file = await readFile(globalFile, "utf8");
+    assert.match(file, /# Mine\.\n\[daemon\]/);
+    assert.match(file, /# Keep this\.\n\[agents\.backend\]\nrole = "backend"\nharness = "codex"/);
+  } finally {
+    await s.close();
+  }
+});
+
+test("the layer defaults to the repo, and any other value is a 400 that writes nothing", async () => {
+  const s = await serve();
+  try {
+    const bad = await s.post("/api/team", { agents: WITH_DOCS, layer: "workspace" });
+    assert.equal(bad.status, 400);
+    assert.match(((await bad.json()) as { message: string }).message, /layer must be/);
+    assert.deepEqual(s.syncs, []);
+    const repo = await s.post("/api/team", { agents: WITH_DOCS, layer: "repo" });
+    assert.equal(repo.status, 200);
+    assert.match(
+      await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"),
+      /\[agents\.backend\]/,
+    );
+    assert.doesNotMatch(await readFile(join(s.globalDir, "config.toml"), "utf8"), /agents/);
+  } finally {
+    await s.close();
+  }
+});
+
+test("the revision covers both layers: a save from either surface makes the other's revision stale", async () => {
+  const s = await serve();
+  try {
+    const first = (await s.get("/api/team")) as { revision: string };
+    assert.equal((await s.post("/api/team", { agents: WITH_DOCS, layer: "global" })).status, 200);
+    const stale = await s.post("/api/team", {
+      agents: WITH_DOCS.map((a) => (a.name === "qa" ? { ...a, model: "sonnet" } : a)),
+      revision: first.revision,
+      layer: "repo",
+    });
+    assert.equal(stale.status, 409);
+    const second = (await s.get("/api/team")) as { revision: string };
+    assert.equal(
+      (await s.post("/api/team", { agents: WITH_DOCS, revision: second.revision, layer: "repo" }))
+        .status,
+      200,
+    );
+    const staleGlobal = await s.post("/api/team", {
+      agents: WITH_DOCS,
+      revision: first.revision,
+      layer: "global",
+    });
+    assert.equal(staleGlobal.status, 409);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a global save lists the fields the repo layer still sets", async () => {
+  const s = await serve();
+  try {
+    await writeFile(
+      join(s.repoDir, ".harnessd", "config.toml"),
+      '[agents.backend]\nrole = "backend"\nharness = "claude-code"\nmodel = "opus"\n',
+    );
+    const res = await s.post("/api/team", {
+      agents: WITH_DOCS.map((a) =>
+        a.name === "backend" ? { ...a, harness: "codex", model: "gpt-6" } : a,
+      ),
+      layer: "global",
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { shadowed?: Record<string, string[]> };
+    assert.deepEqual(body.shadowed?.backend, ["role", "harness", "model"]);
+    assert.match(await readFile(join(s.globalDir, "config.toml"), "utf8"), /model = "gpt-6"/);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a global save removes a row only when the global file holds that table", async () => {
+  const s = await serve();
+  try {
+    const rows = WITH_DOCS.filter((a) => a.name !== "docs");
+    const res = await s.post("/api/team", { agents: rows, layer: "global" });
+    assert.equal(res.status, 400);
+    assert.match(
+      ((await res.json()) as { message: string }).message,
+      /outside the global config\.toml/,
+    );
+    await s.post("/api/team", {
+      agents: [...TEAM, { name: "docs", role: "frontend", harness: "claude-code" }],
+      layer: "global",
+    });
+    const removed = await s.post("/api/team", { agents: WITH_DOCS, layer: "global" });
+    assert.equal(removed.status, 200);
+    assert.doesNotMatch(await readFile(join(s.globalDir, "config.toml"), "utf8"), /agents\.ops/);
+  } finally {
+    await s.close();
+  }
+});

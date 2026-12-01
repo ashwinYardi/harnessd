@@ -642,6 +642,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     agents: TeamAgent[];
     revision: string;
     tables: Set<string>;
+    /** The `[agents.*]` tables of the global config.toml (MET-387). */
+    globalTables: Set<string>;
+    /** The workspace's parsed tables, to find the fields it shadows. */
+    workspaceAgents: Record<string, object>;
     skills: string[];
   }> {
     try {
@@ -653,16 +657,21 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   }
 
   async function readTeam() {
-    const [merged, base, file] = await Promise.all([
+    const [merged, base, file, globalText] = await Promise.all([
       loadConfig({
         globalDir: options.globalDir,
         workspaceDir: join(options.repoDir, ".harnessd"),
       }),
       loadConfig({ globalDir: options.globalDir }),
       readText(workspaceFile),
+      readText(globalFile),
     ]);
     const tables =
       file === "" ? {} : (parseConfigFile(parse(file), ".harnessd/config.toml").agents ?? {});
+    const globalAgents =
+      globalText === ""
+        ? {}
+        : (parseConfigFile(parse(globalText), "~/.harnessd/config.toml").agents ?? {});
     const agents: TeamAgent[] = Object.values(merged.agents).map((a) => ({
       name: a.name,
       role: a.role,
@@ -686,6 +695,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       agents,
       revision: teamRevision(agents),
       tables: new Set(Object.keys(tables)),
+      globalTables: new Set(Object.keys(globalAgents)),
+      workspaceAgents: tables as Record<string, object>,
       skills: merged.skills.map((sk) => sk.name),
     };
   }
@@ -719,13 +730,12 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
 
   function rowsOf(body: unknown): TeamRow[] {
     const agents = (body as { agents?: unknown } | null)?.agents;
-    const keys = Object.keys(body as object).sort();
     const ok =
       typeof body === "object" &&
       body !== null &&
       // The picker's save carries the revision it read (review R1); Settings may not.
-      ((keys.length === 1 && keys[0] === "agents") ||
-        (keys.length === 2 && keys[0] === "agents" && keys[1] === "revision")) &&
+      // `layer` picks the config file (MET-387).
+      Object.keys(body).every((k) => k === "agents" || k === "revision" || k === "layer") &&
       Array.isArray(agents) &&
       agents.length <= 50 &&
       ["undefined", "string"].includes(typeof (body as { revision?: unknown }).revision) &&
@@ -740,7 +750,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       throw new HttpError(
         400,
         "invalid_body",
-        'send { "agents": [{ "name", "role", "harness", "model"?, "effort"?, "skills"?, "instructions"?, "fallbacks"? }], "revision"? }',
+        'send { "agents": [{ "name", "role", "harness", "model"?, "effort"?, "skills"?, "instructions"?, "fallbacks"? }], "revision"?, "layer"?: "repo" | "global" }',
       );
     }
     return (agents as TeamRow[]).map((a) => ({
@@ -784,9 +794,21 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     );
   }
 
+  /** The layer a save writes; a missing value means the repo (MET-387). */
+  function layerOf(body: unknown): "repo" | "global" {
+    const layer = (body as { layer?: unknown } | null)?.layer;
+    if (layer === undefined || layer === "repo") return "repo";
+    if (layer === "global") return "global";
+    throw new HttpError(400, "invalid_body", 'layer must be "repo" or "global".');
+  }
+
   async function saveTeam(body: unknown) {
     const rows = rowsOf(body);
+    const layer = layerOf(body);
+    const global = layer === "global";
     const current = await teamState();
+    const layerTables = global ? current.globalTables : current.tables;
+    const layerFile = global ? "~/.harnessd/config.toml" : ".harnessd/config.toml";
     const fields = validateTeam(rows, { skills: current.skills });
     if (Object.keys(fields).length > 0) {
       throw new HttpError(400, "invalid_body", Object.values(fields)[0] ?? "invalid team", fields);
@@ -808,11 +830,13 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       if (wanted.has(agent.name)) continue;
       // MET-343: any table the workspace holds can go. A default or global agent comes
       // back after the merge (D-010), and the answer says so.
-      if (!current.tables.has(agent.name)) {
+      if (!layerTables.has(agent.name)) {
         const why =
           agent.name in DEFAULT_AGENTS
             ? "is a default agent"
-            : "is set outside this repo's config.toml";
+            : global
+              ? "is set outside the global config.toml"
+              : "is set outside this repo's config.toml";
         throw new HttpError(
           400,
           "invalid_body",
@@ -826,7 +850,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     }
     // The request represents a rename as a removal and an addition. Exclude
     // departing faces so the new row cannot inherit a removed row's character.
-    const departing = current.agents.filter((agent) => agent.removable && !wanted.has(agent.name));
+    const departing = current.agents.filter(
+      (agent) =>
+        !wanted.has(agent.name) &&
+        (global ? layerTables.has(agent.name) && !(agent.name in DEFAULT_AGENTS) : agent.removable),
+    );
     const excluded = departing.flatMap((agent) =>
       agent.character === undefined ? [] : [agent.character],
     );
@@ -869,15 +897,42 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     if (Object.keys(change.set).length === 0 && change.remove.length === 0) {
       return { ...(await team()), synced: [] as string[] };
     }
-    let text: string;
-    try {
-      text = applyTeam(await readText(workspaceFile), change);
-    } catch (e) {
-      if (e instanceof TeamEditError) throw new HttpError(400, "invalid_body", e.message);
-      throw e;
+    const target = global ? globalFile : workspaceFile;
+    const write = async (): Promise<void> => {
+      let text: string;
+      try {
+        text = applyTeam(await readText(target), change);
+      } catch (e) {
+        if (e instanceof TeamEditError) throw new HttpError(400, "invalid_body", e.message);
+        throw e;
+      }
+      validateConfigText(text, layerFile);
+      await writeAtomic(target, text);
+    };
+    // The secret store edits the global file too; the lock keeps either from losing the other.
+    if (global) await withFileLock(globalFile, write);
+    else await write();
+    // The repo's own keys that hide a global write: the merge order is global, workspace, agent.
+    const shadowed: Record<string, string[]> = {};
+    if (global) {
+      for (const [name, entry] of Object.entries(change.set)) {
+        const repo = current.workspaceAgents[name] as Record<string, unknown> | undefined;
+        if (repo === undefined) continue;
+        const written: string[] = ["role", "harness", "model"];
+        for (const k of ["effort", "skills", "character"] as const) {
+          if (entry[k] !== undefined) written.push(k);
+        }
+        if (entry.fallbacks !== undefined) written.push("fallbacks");
+        const hidden = written.filter((k) =>
+          k === "fallbacks"
+            ? repo.fallbacks !== undefined ||
+              repo.fallback_harness !== undefined ||
+              repo.fallback_model !== undefined
+            : repo[k] !== undefined,
+        );
+        if (hidden.length > 0) shadowed[name] = hidden;
+      }
     }
-    validateConfigText(text, ".harnessd/config.toml");
-    await writeAtomic(workspaceFile, text);
     let synced: string[] = [];
     let syncError: string | undefined;
     try {
@@ -893,6 +948,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       synced,
       ...(syncError ? { syncError } : {}),
       ...(stillInTeam.length > 0 ? { stillInTeam } : {}),
+      ...(Object.keys(shadowed).length > 0 ? { shadowed } : {}),
     };
   }
 

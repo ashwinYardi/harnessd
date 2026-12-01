@@ -102,9 +102,18 @@ export const readTeam = () => request<{ agents: TeamAgent[]; revision?: string }
 export type TeamSaveRow = Omit<TeamAgent, "removable" | "fallbacks" | "fallbacksSource"> & {
   fallbacks?: { harness: HarnessId; model: string }[] | null;
 };
-export const saveTeam = (agents: TeamSaveRow[], revision?: string) =>
-  post<{ agents: TeamAgent[]; synced: string[]; syncError?: string }>("/api/team", {
+/** The config file a Team save writes: this repo's, or the global one for every repo (MET-387). */
+export type TeamLayer = "repo" | "global";
+export const saveTeam = (agents: TeamSaveRow[], revision?: string, layer?: TeamLayer) =>
+  post<{
+    agents: TeamAgent[];
+    synced: string[];
+    syncError?: string;
+    /** On a global save: the fields the repo's config.toml still sets, by agent. */
+    shadowed?: Record<string, string[]>;
+  }>("/api/team", {
     agents,
+    ...(layer ? { layer } : {}),
     // A save against a roster that changed since the read is rejected with a 409 (R1).
     ...(revision ? { revision } : {}),
   });

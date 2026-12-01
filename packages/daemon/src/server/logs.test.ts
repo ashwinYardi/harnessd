@@ -6,7 +6,7 @@ const at = () => new Date("2026-11-20T10:00:00.000Z");
 
 test("a log buffer numbers lines, finds the issue key and marks warnings", () => {
   const logs = createLogBuffer({ now: at, firstSeq: 1 });
-  logs.push("MET-41: backend started (S, 30 min)");
+  logs.push("MET-41: backend started on Codex, gpt-6.2-sol, high (S, 30 min)");
   logs.push("MET-42: failed twice (timeout), Needs input");
   logs.push("Edit src/app.ts", { source: "backend", issueKey: "MET-41" });
   assert.deepEqual(logs.tail(), [
@@ -16,7 +16,7 @@ test("a log buffer numbers lines, finds the issue key and marks warnings", () =>
       source: "loop",
       issueKey: "MET-41",
       level: "info",
-      text: "MET-41: backend started (S, 30 min)",
+      text: "MET-41: backend started on Codex, gpt-6.2-sol, high (S, 30 min)",
     },
     {
       seq: 2,
