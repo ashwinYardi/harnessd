@@ -58,16 +58,18 @@ function StartBanner({
   loop,
   checks,
   source,
+  settling,
 }: {
   loop: Loop;
   checks: readonly Check[] | undefined;
   source: TaskSource | undefined;
+  settling: boolean;
 }) {
   if (!loop.loop) return null;
   if (loop.loop.state !== "setup") {
     return <SelfUpdateNote className="mb-3" update={loop.loop.selfUpdate} />;
   }
-  const { ready, areas, loading } = startState(checks, loop.loop, source);
+  const { ready, areas, loading } = startState(checks, loop.loop, source, settling);
   return (
     <div
       className={cn(
@@ -169,6 +171,7 @@ export function Settings({ loop, status, route, taskSource }: ShellContext) {
             checks={status.status.status === "ready" ? status.status.data : undefined}
             loop={loop}
             source={taskSource?.source}
+            settling={taskSource?.settling ?? false}
           />
           <header className="mb-4 grid gap-1">
             <h2 className="studio-h2">{current?.title}</h2>

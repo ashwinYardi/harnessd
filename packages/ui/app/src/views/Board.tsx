@@ -867,7 +867,7 @@ export function Board({ api, holds, now, setViewCommands }: ShellContext) {
         trigger: () =>
           boardRef.current?.querySelector<HTMLElement>(cardSelector(issue.key)) ??
           document.querySelector<HTMLElement>(cardSelector(issue.key)),
-        render: (shell) => <IssueDetailPane issueKey={issue.key} shell={shell} />,
+        render: (shell) => <IssueDetailPane issueKey={issue.key} key={issue.key} shell={shell} />,
       });
     },
     [detail],

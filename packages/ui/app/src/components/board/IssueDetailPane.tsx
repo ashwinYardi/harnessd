@@ -121,7 +121,9 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
   const keys = useRef(new IdempotencyKeys()).current;
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
-  const [editing, setEditing] = useState<{ title: string; description: string } | undefined>();
+  const [editing, setEditing] = useState<
+    { key: string; title: string; description: string } | undefined
+  >();
   const [saving, setSaving] = useState(false);
 
   const load = useCallback((): (() => void) => {
@@ -181,7 +183,9 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
 
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    if (editing === undefined || saving || detail.status !== "ready") return;
+    // The draft belongs to the issue it was typed for (also guarded by key={issueKey}).
+    if (editing === undefined || editing.key !== issueKey) return;
+    if (saving || detail.status !== "ready") return;
     const title = editing.title.trim();
     if (title === "") return;
     // Only what changed goes in the body; the route needs at least one field.
@@ -293,6 +297,7 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
               aria-label={`Edit ${issueKey}`}
               onClick={() =>
                 setEditing({
+                  key: issueKey,
                   title: detail.data.issue.title,
                   description: detail.data.description,
                 })

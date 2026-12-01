@@ -59,11 +59,22 @@ export function App() {
   const { refresh: refreshLoop } = loop;
   const { retry: refreshStatus } = status;
   // A saved source changes what blocks Start: read the checks and the loop again.
-  const afterSourceSave = useCallback(() => {
-    void refreshStatus();
-    void refreshLoop();
+  const afterSourceSave = useCallback(async (): Promise<boolean> => {
+    const [checksRead, loopRead] = await Promise.all([
+      refreshStatus(),
+      refreshLoop(true).then(
+        () => true,
+        () => false,
+      ),
+    ]);
+    return checksRead && loopRead;
   }, [refreshStatus, refreshLoop]);
   const taskSource = useTaskSource(afterSourceSave);
+  // A later full read of the checks settles a save whose own refresh failed.
+  const { clearStale } = taskSource;
+  const checkLoads = status.loads;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new full read is the trigger
+  useEffect(() => clearStale(), [checkLoads, clearStale]);
 
   // First launch: a blocking check opens the Settings page that fixes it (MET-28).
   const opened = useRef(false);
@@ -187,7 +198,7 @@ export function App() {
         id: key,
         title: issue?.title ?? key,
         trigger: () => null,
-        render: (shell) => <IssueDetailPane issueKey={key} shell={shell} />,
+        render: (shell) => <IssueDetailPane issueKey={key} key={key} shell={shell} />,
       });
     };
     addEventListener(OPEN_ISSUE_EVENT, onOpenIssue);
@@ -422,6 +433,7 @@ export function App() {
                       status.status.status === "ready" ? status.status.data : undefined,
                       loop.loop,
                       taskSource.source,
+                      taskSource.settling,
                     ).ready,
                     starting: loop.starting,
                     onStart: () => void loop.start(),

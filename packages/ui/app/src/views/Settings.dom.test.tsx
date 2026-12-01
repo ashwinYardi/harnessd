@@ -9,6 +9,8 @@ const json = (body: unknown) =>
   new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 
 let source: "linear" | "markdown";
+/** Holds the next /api/status answer while set. */
+let gate: Promise<void> | undefined;
 let calls: string[];
 let container: HTMLDivElement | undefined;
 let root: Root | undefined;
@@ -27,6 +29,7 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
     return json({ source, configured: source });
   }
   if (path === "/api/status") {
+    if (gate) await gate;
     return json({
       checks:
         source === "markdown"
@@ -93,10 +96,25 @@ test("picking Linear saves the source, then reads the checks and the loop again"
     status: calls.filter((c) => c === "GET /api/status").length,
     loop: calls.filter((c) => c === "GET /api/loop").length,
   };
+  let release: (() => void) | undefined;
+  gate = new Promise<void>((r) => {
+    release = r;
+  });
   const linear = container.querySelector<HTMLInputElement>('input[type="radio"][value="linear"]');
   await act(async () => {
     linear?.click();
   });
+  await settle();
+  await settle();
+  // While the checks are read again, the old ones must not enable Start.
+  expect(
+    container.querySelector<HTMLButtonElement>('[data-slot="setup-banner"] button')?.disabled,
+  ).toBe(true);
+  expect(container.querySelector('[data-slot="setup-banner"]')?.textContent).not.toContain(
+    "Every required check passes",
+  );
+  gate = undefined;
+  release?.();
   await settle();
   await settle();
   expect(calls).toContain("POST /api/task-source");

@@ -1056,7 +1056,7 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
       id: `issue:${key}`,
       trigger: () =>
         document.querySelector<HTMLElement>(`[data-slot="team-win"][data-issue-key="${key}"]`),
-      render: (shell) => <IssueDetailPane issueKey={key} shell={shell} />,
+      render: (shell) => <IssueDetailPane issueKey={key} key={key} shell={shell} />,
       title: key,
     });
   };

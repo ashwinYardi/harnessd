@@ -1066,3 +1066,39 @@ test("create, edit and cancel on a markdown board go through the rendered Board"
   });
   expect(q('li[data-issue-key="T-3"]')).toBeNull();
 });
+
+test("an edit draft stays with its issue when another card is selected", async () => {
+  reads["/api/board"] = LOCAL_BOARD;
+  for (const n of [2, 3]) {
+    reads[`/api/issues/T-${n}`] = {
+      issue: LOCAL_BOARD.issues[n - 1],
+      description: `Body of T-${n}.`,
+      doneWhen: [],
+      parts: [],
+    };
+  }
+  writes["/api/issues/T-3/edit"] = task("T-3", "Ready");
+  await renderBoard();
+  await click(q('button[data-opener="T-2"]'));
+  let pane = q('aside[aria-labelledby="detail-pane-title"]') as HTMLElement;
+  await click(pane.querySelector('button[aria-label="Edit T-2"]'));
+  await typeInto(
+    pane.querySelector<HTMLInputElement>('input[aria-label="Title of T-2"]'),
+    "T-2 draft",
+  );
+
+  // Select another card without closing the pane.
+  await click(q('button[data-opener="T-3"]'));
+  await settle();
+  pane = q('aside[aria-labelledby="detail-pane-title"]') as HTMLElement;
+  expect(pane.querySelector('input[aria-label="Title of T-2"]')).toBeNull();
+  expect(pane.textContent).toContain("Body of T-3.");
+  expect(posts.some((p) => p.path.endsWith("/edit"))).toBe(false);
+
+  // T-3's own form starts from T-3's fields, never T-2's draft.
+  await click(pane.querySelector('button[aria-label="Edit T-3"]'));
+  const title = pane.querySelector<HTMLInputElement>('input[aria-label="Title of T-3"]');
+  expect(title?.value).toBe("Issue T-3");
+  await click(byText(pane, "button", "Save"));
+  expect(posts.some((p) => JSON.stringify(p.body).includes("T-2 draft"))).toBe(false);
+});

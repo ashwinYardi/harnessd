@@ -208,3 +208,23 @@ test("a failing tasks.* check blocks Start and names Tasks (MET-393)", () => {
   const named = { state: "setup", blocking: ["tasks.source"] } as never;
   assert.deepEqual(startState([], named, "linear").areas, ["Tasks"]);
 });
+
+test("blockers of the Tasks area give areas ['Tasks'] and ready=false (MET-393)", () => {
+  const loop = { state: "setup", blocking: [] } as never;
+  assert.deepEqual(startState([c("tasks.source", "fail")], loop, "linear").areas, ["Tasks"]);
+  const named = { state: "setup", blocking: ["tasks.markdown"] } as never;
+  const s = startState([c("github.auth", "ok")], named, "markdown");
+  assert.deepEqual(s.areas, ["Tasks"]);
+  assert.equal(s.ready, false);
+});
+
+test("a stale-ready state after a source change is not ready until fresh checks load", () => {
+  const loop = { state: "setup", blocking: [] } as never;
+  const stale = [c("github.auth", "ok")];
+  const settling = startState(stale, loop, "linear", true);
+  assert.equal(settling.ready, false);
+  assert.equal(settling.loading, true);
+  assert.equal(startState(stale, loop, "linear", false).ready, true);
+  const fresh = [c("github.auth", "ok"), c("linear.key", "missing")];
+  assert.deepEqual(startState(fresh, loop, "linear", false).areas, ["Linear"]);
+});

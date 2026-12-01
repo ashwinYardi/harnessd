@@ -11,12 +11,14 @@ export function useStatus() {
   const [checking, setChecking] = useState(false);
   /** Counts full runs of the checks; a per-card replace does not count (MET-33). */
   const [loads, setLoads] = useState(0);
-  const load = useCallback(async (announce = false) => {
+  const load = useCallback(async (announce = false): Promise<boolean> => {
     setChecking(true);
+    let ok = false;
     try {
       const { checks } = await readStatus();
       setStatus({ status: "ready", data: checks });
       setLoads((n) => n + 1);
+      ok = true;
       if (announce) {
         const bad = checks.filter(isBlocking).length;
         toast.add(
@@ -36,6 +38,7 @@ export function useStatus() {
     } finally {
       setChecking(false);
     }
+    return ok;
   }, []);
   useEffect(() => {
     void load();

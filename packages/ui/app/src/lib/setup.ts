@@ -105,12 +105,12 @@ const AREA: ReadonlyArray<[string, string]> = [
   ["harness.claude-code.", "Claude Code"],
   ["harness.codex.", "Codex"],
   ["github.", "GitHub"],
+  ["tasks.", "Tasks"],
   ["linear.", "Linear"],
   ["slack.", "Slack"],
   ["git.", "Git"],
   ["daemon.port", "Port"],
   ["skills.", "Skills"],
-  ["tasks.", "Tasks"],
   ["config", "Config"],
   ["node", "Node"],
 ];
@@ -135,8 +135,10 @@ export function startState(
   checks: readonly Check[] | undefined,
   loop: LoopView,
   source?: TaskSource,
+  /** A task-source save is still reading the checks and the loop again (MET-393). */
+  settling = false,
 ): { ready: boolean; areas: string[]; loading: boolean } {
-  if (checks === undefined) return { ready: false, areas: [], loading: true };
+  if (checks === undefined || settling) return { ready: false, areas: [], loading: true };
   const areas = blockingAreas(checks, source);
   for (const id of loop.blocking) {
     // D-087: a Linear blocker applies to the linear source only.
