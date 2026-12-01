@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
 
 const require = createRequire(import.meta.url);
 const dir = fileURLToPath(new URL("../", import.meta.url));
@@ -53,8 +54,15 @@ async function renderDirections(page) {
   }
 }
 
-const browser = await loadChromium().launch();
-const page = await browser.newPage({ deviceScaleFactor: 1 });
-if (process.argv[2] === "directions") await renderDirections(page);
-else await renderBrand(page);
-await browser.close();
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: { chrome: { type: "string" } },
+});
+const browser = await loadChromium().launch({ executablePath: values.chrome });
+try {
+  const page = await browser.newPage({ deviceScaleFactor: 1 });
+  if (positionals[0] === "directions") await renderDirections(page);
+  else await renderBrand(page);
+} finally {
+  await browser.close();
+}

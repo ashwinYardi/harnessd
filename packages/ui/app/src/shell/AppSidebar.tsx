@@ -5,7 +5,7 @@
 
 import type { CoordinatorStateView } from "@harnessd/shared";
 import { SearchIcon } from "lucide-react";
-import { BrandMark } from "../components/brand-mark.tsx";
+import { BrandMark, BrandWordmark } from "../components/brand-mark.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Kbd, KbdGroup } from "../components/ui/kbd.tsx";
 import {
@@ -62,10 +62,10 @@ const TRANSPORT: Record<Connection, string> = {
 
 /** The loop lamp (personas.md): a shape per state, still, never a pulsing dot. */
 const LOOP_LAMP = {
-  running: "bg-success",
-  paused: "border-2 border-warning bg-transparent",
+  running: "rounded-full bg-success",
+  paused: "rounded-full border-2 border-warning",
   // Setup needs the owner: the checks that block the start are a needs-you fact.
-  setup: "bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]",
+  setup: "rotate-45 rounded-[2px] bg-error",
 } as const;
 
 export function AppSidebar({
@@ -105,13 +105,16 @@ export function AppSidebar({
     coordinator?.state === "waiting" && coordinator.firstQuestionId !== undefined;
   const badge: Partial<Record<View, React.ReactNode>> = {
     board: needsYou > 0 && (
-      <Badge variant="destructive">
+      <Badge
+        variant="destructive"
+        className="max-md:h-4 max-md:min-w-4 max-md:rounded-full max-md:text-2xs"
+      >
         {needsYou}
         <span className="sr-only"> need you</span>
       </Badge>
     ),
     team: running !== undefined && running > 0 && (
-      <span className="text-muted-foreground text-xs">
+      <span className="text-sidebar-muted-foreground text-xs">
         {running}
         <span className="sr-only"> running</span>
       </span>
@@ -125,7 +128,6 @@ export function AppSidebar({
   };
   const dot: Partial<Record<View, string>> = {
     // The icon rail's corner dots read the cue lamp colour, like every needs-you lamp.
-    board: needsYou > 0 ? "bg-error" : "",
     settings: failingChecks > 0 ? "bg-error" : "",
     // The rail keeps the waiting state visible below 768px: the cue dot on the
     // Coordinator row, named for the screen reader (MET-315, finish review).
@@ -141,19 +143,29 @@ export function AppSidebar({
   const coordinatorAlso = coordinatorAlsoText(coordinator);
   return (
     // The Studio rail (tokens.md): 232 px at md and up, a 64 px icon rail below.
-    <Sidebar aria-label="Views" className="w-16 md:w-[232px]">
-      <SidebarHeader className="h-13 justify-center border-sidebar-border border-b px-2 md:px-4">
-        <span className="hidden min-w-0 items-center gap-2 md:flex">
-          <BrandMark className="size-4 shrink-0" />
-          <span className="truncate font-semibold text-sm" title={repo}>
-            {repo ?? "harnessd"}
-          </span>
-        </span>
-        <BrandMark className="mx-auto size-5 md:hidden" />
-        <span className="sr-only md:hidden">harnessd{repo ? ` · ${repo}` : ""}</span>
+    <Sidebar aria-label="Views" className="gap-3 md:gap-5">
+      <SidebarHeader className="px-2 pt-3 pb-0 md:px-3 md:pt-4">
+        <div
+          role="img"
+          aria-label={repo ? `harnessd · ${repo}` : "harnessd"}
+          className="flex min-w-0 items-center justify-center gap-2 py-1 md:justify-start md:px-2"
+        >
+          <BrandMark className="size-7 shrink-0" tiled />
+          <div className="hidden min-w-0 md:block">
+            <BrandWordmark className="block h-3.5 w-auto" />
+            {repo && (
+              <span
+                className="mt-1 block truncate text-sidebar-faint-foreground text-xs"
+                title={repo}
+              >
+                {repo}
+              </span>
+            )}
+          </div>
+        </div>
       </SidebarHeader>
-      <SidebarContent>
-        <SidebarGroup>
+      <SidebarContent className="px-2 md:px-3">
+        <SidebarGroup className="px-0.5 py-1">
           <nav aria-label="Main">
             <SidebarMenu>
               {ROUTES.map(({ id, label, icon: Icon, go }) => (
@@ -162,14 +174,21 @@ export function AppSidebar({
                     <TooltipTrigger
                       render={
                         <SidebarMenuButton
-                          className="group/nav-item transition-colors duration-(--dur-hover) ease-(--ease-out)"
+                          className="group/nav-item"
                           href={hrefFor({ view: id }, ROUTES)}
                           isActive={view === id}
                         />
                       }
                     >
                       <span className="relative inline-flex">
-                        <Icon aria-hidden="true" className="size-4" />
+                        <Icon
+                          aria-hidden="true"
+                          className={cn(
+                            "size-4",
+                            id === "coordinator" &&
+                              "rounded-sm bg-(--gel-coordinator) p-px text-(--gel-ink)",
+                          )}
+                        />
                         {dot[id] && (
                           <span
                             className={`absolute -top-0.5 -right-0.5 size-1.5 rounded-full md:hidden ${dot[id]}`}
@@ -183,13 +202,14 @@ export function AppSidebar({
                           />
                         )}
                       </span>
-                      <span className="hidden md:inline">{label}</span>
-                      <span className="sr-only md:hidden">{label}</span>
+                      <span className="sr-only md:not-sr-only">{label}</span>
                       {badge[id] && (
                         <SidebarMenuBadge
                           className={cn(
-                            "group-hover/nav-item:hidden group-focus-visible/nav-item:hidden",
-                            view === id && "hidden",
+                            "md:group-hover/nav-item:sr-only md:group-focus-visible/nav-item:sr-only",
+                            view === id && "md:sr-only",
+                            id === "board" &&
+                              "max-md:absolute max-md:top-0.5 max-md:right-0.5 max-md:inline-flex",
                           )}
                         >
                           {badge[id]}
@@ -200,6 +220,7 @@ export function AppSidebar({
                           pointer, where a keyboard hint is noise. Below md the icon rail
                           never shows it. */}
                       <KbdGroup
+                        aria-hidden="true"
                         className={cn(
                           "ms-auto hidden max-md:hidden pointer-coarse:hidden!",
                           view === id
@@ -207,8 +228,8 @@ export function AppSidebar({
                             : "group-hover/nav-item:inline-flex group-focus-visible/nav-item:inline-flex",
                         )}
                       >
-                        <Kbd>G</Kbd>
-                        <Kbd>{go.toUpperCase()}</Kbd>
+                        <Kbd className="rail-key">G</Kbd>
+                        <Kbd className="rail-key">{go.toUpperCase()}</Kbd>
                       </KbdGroup>
                     </TooltipTrigger>
                     <TooltipContent side="right" className="md:hidden">
@@ -221,7 +242,7 @@ export function AppSidebar({
           </nav>
         </SidebarGroup>
       </SidebarContent>
-      <SidebarFooter className="border-sidebar-border border-t">
+      <SidebarFooter className="gap-2 px-0 md:gap-3 md:px-3 md:pb-4">
         {coordinator !== undefined && (
           <div className="flex flex-col gap-0.5 px-0.5 md:p-1" title={coordinatorLabel}>
             <p className="hidden items-center gap-2 text-meta md:flex">
@@ -236,7 +257,7 @@ export function AppSidebar({
                     : "bg-muted-foreground/50",
                 )}
               />
-              <span className="text-muted-foreground">Coordinator</span>
+              <span className="text-sidebar-muted-foreground">Coordinator</span>
               {coordinatorWaiting ? (
                 <a
                   className="truncate rounded-sm font-medium text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
@@ -258,26 +279,23 @@ export function AppSidebar({
               )}
             </p>
             {coordinatorAlso !== undefined && (
-              <p className="hidden truncate px-0.5 text-muted-foreground text-xs md:block">
+              <p className="hidden truncate px-0.5 text-sidebar-muted-foreground text-xs md:block">
                 {coordinatorAlso}
               </p>
             )}
           </div>
         )}
         {/* The loop panel (the prototype's .loop): the lamp and its word, then the one
-            pause control. On the icon rail the chrome falls away and the word sits under
+            pause control. On the icon rail the word sits under
             its lamp, so the loop still says itself in 64 px. */}
         <div
-          className={cn(
-            "grid gap-1 rounded-lg p-1",
-            "md:gap-3 md:border md:border-sidebar-border md:bg-sidebar-row-active md:p-3 md:shadow-(--shadow-1)",
-          )}
+          className="grid gap-1 rounded-lg border border-sidebar-border bg-sidebar-row-active p-2 shadow-(--shadow-1) md:gap-3 md:p-3"
           title={loopLine}
         >
-          <div className="flex flex-col items-center gap-1 md:flex-row md:justify-between">
+          <div className="flex flex-col items-center gap-1 md:items-stretch md:gap-3">
             <span
               className={cn(
-                "inline-flex flex-col items-center gap-1 font-[650] text-meta",
+                "inline-flex flex-col items-center gap-1 font-semibold text-meta",
                 "md:flex-row md:gap-2",
                 loopKind === "paused" && "text-warning-foreground",
                 loopKind === "setup" && "text-error-foreground",
@@ -286,7 +304,7 @@ export function AppSidebar({
             >
               <span
                 aria-hidden="true"
-                className={cn("inline-block size-2.5 shrink-0 rounded-full", LOOP_LAMP[loopKind])}
+                className={cn("inline-block size-2.5 shrink-0", LOOP_LAMP[loopKind])}
               />
               {loopWord}
             </span>
@@ -297,7 +315,7 @@ export function AppSidebar({
             />
           </div>
           {showPaused && (since || reason) && (
-            <p className="hidden truncate px-0.5 text-muted-foreground text-xs md:block">
+            <p className="hidden truncate px-0.5 text-sidebar-muted-foreground text-xs md:block">
               {since ? `since ${clockTime(since)}` : ""}
               {since && reason ? " · " : ""}
               {reason ?? ""}
@@ -311,12 +329,12 @@ export function AppSidebar({
           {/* Two facts, two rows (MET-303): the transport and the data state of the stream. */}
           <dl className="sr-only gap-0.5 px-0.5 text-xs md:not-sr-only md:flex md:flex-col">
             <div className="flex items-center justify-between gap-2">
-              <dt className="text-muted-foreground">Transport</dt>
-              <dd>{TRANSPORT[connection]}</dd>
+              <dt className="text-sidebar-faint-foreground">Transport</dt>
+              <dd className="text-sidebar-muted-foreground">{TRANSPORT[connection]}</dd>
             </div>
             <div className="flex items-center justify-between gap-2">
-              <dt className="text-muted-foreground">Data</dt>
-              <dd>{fresh ? "Fresh" : "Catching up"}</dd>
+              <dt className="text-sidebar-faint-foreground">Data</dt>
+              <dd className="text-sidebar-muted-foreground">{fresh ? "Fresh" : "Catching up"}</dd>
             </div>
           </dl>
         </div>
@@ -324,6 +342,7 @@ export function AppSidebar({
           <TooltipTrigger
             render={
               <SidebarMenuButton
+                className="mx-auto w-11 md:w-full"
                 render={<button type="button" />}
                 onClick={onOpenPalette}
                 aria-label="Open the command palette"
@@ -334,8 +353,8 @@ export function AppSidebar({
             <span className="hidden md:inline">Commands</span>
             <SidebarMenuBadge>
               <KbdGroup>
-                <Kbd>{modKey}</Kbd>
-                <Kbd>K</Kbd>
+                <Kbd className="rail-key">{modKey}</Kbd>
+                <Kbd className="rail-key">K</Kbd>
               </KbdGroup>
             </SidebarMenuBadge>
           </TooltipTrigger>

@@ -26,8 +26,12 @@ borders, quiet surfaces and the dark default — **not** from larger type: body 
 
 A left sidebar, a main pane, and an optional detail pane on the right.
 
-- **Sidebar (232 px; a 64 px icon rail below 768 px).** The header shows the brand mark and
-  then the repo name (from GET /api/loop, no owner). Then the views: **Coordinator, Board,
+- **Sidebar (232 px; a 64 px icon rail below 768 px).** The header shows the 28 px Work lamp
+  tile and the outlined Bricolage Grotesque wordmark, with the repo from GET /api/loop as a secondary
+  label. The full repo name is in its title. The icon rail keeps the tile and the accessible
+  name `harnessd · <repo>`. Board keeps its numeric Needs you badge on the icon rail,
+  including on the current row. The current row uses a hairline with at least 3:1 contrast
+  against the rail and the raised fill in both themes. Then the views: **Coordinator, Board,
   Team, Logs, Settings** — read from the one routes table, as are the command palette and the
   `G` chord. The footer holds the loop state and the one pause control, with the two stream
   facts under it. The rail is the blue desk: it reads the `--rail` family, not the paper
@@ -36,7 +40,8 @@ A left sidebar, a main pane, and an optional detail pane on the right.
   of blockers to fix). Next to it the pause control — the only one in the app. Under it, two
   separate facts, never folded into one "Live" dot: **Transport** (Connected or
   Reconnecting) and **Data** (Fresh or Catching up). On the icon rail the block is one pause
-  icon button plus a status dot whose accessible name carries the whole line.
+  icon button plus the loop word and its lamp shape. The status uses a filled disc for
+  Running, an outlined ring for Paused, and a diamond for Setup.
 - **Main pane.** The view. The header above it keeps the view title and the time-bound
   context: harness holds, the last poll, the Needs you count, and the Start actions. While
   paused it takes the hold tint.

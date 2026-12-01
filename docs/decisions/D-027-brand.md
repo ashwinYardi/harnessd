@@ -1,6 +1,8 @@
 # D-027 Brand: the H mark, the wordmark and one accent
 Status: accepted 2026-11-20. Issue: MET-31.
 
+Amended by [D-080](D-080-brand-mark.md) for the mark, wordmark and accent.
+
 - **The mark** is an H. Two upright bars are the harnesses, and one continuous crossbar is the coordinator. A hole cut through the centre of the crossbar leaves a ring, the point where every harness meets. It is flat, one color, and drawn on a 48-unit grid. A ring on short struts was rejected, because its outline looks like a known film spacecraft.
 - **The wordmark** is "harnessd" in lowercase, in Inter Display SemiBold (SIL OFL 1.1), converted to SVG paths. No brand file needs an installed font.
 - **Colors:** Ink `#16171A`, Paper `#F7F6F2`, and one accent, Junction `#0B7666` (`#3CC6B0` on dark). The accent marks only the final "d" of the wordmark. It is never a UI state color, so it cannot be confused with Needs you, warning or success (DESIGN.md).

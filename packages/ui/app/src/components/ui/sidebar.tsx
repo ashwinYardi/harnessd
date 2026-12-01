@@ -1,6 +1,6 @@
 // From shadcn/ui, base-nova registry (MIT; see packages/ui/THIRD_PARTY_NOTICES.md).
-// harnessd changes: the static parts only. A fixed 224 px rail with no provider, collapse
-// state, resize or mobile sheet; below the md breakpoint it shows icons only (48 px). The
+// harnessd changes: the static parts only. A static Studio rail with no provider, collapse
+// state, resize or mobile sheet. The
 // active row is aria-current="page". Rows have a 44 px hit area on touch.
 import { mergeProps } from "@base-ui/react/merge-props";
 import { useRender } from "@base-ui/react/use-render";
@@ -12,7 +12,7 @@ function Sidebar({ className, ...props }: React.ComponentProps<"aside">) {
   return (
     <aside
       className={cn(
-        "flex h-full w-12 shrink-0 flex-col border-sidebar-border border-r bg-sidebar text-sidebar-foreground md:w-56",
+        "flex h-full w-16 shrink-0 flex-col border-sidebar-border border-r bg-sidebar text-sidebar-foreground md:w-[232px]",
         className,
       )}
       data-slot="sidebar"
@@ -95,7 +95,7 @@ function SidebarMenuItem({ className, ...props }: React.ComponentProps<"li">) {
 }
 
 const sidebarMenuButtonVariants = cva(
-  "relative flex h-8 w-full cursor-pointer items-center justify-center gap-2 overflow-hidden rounded-[var(--control-radius)] px-2 text-left font-medium text-sidebar-muted-foreground text-sm outline-hidden transition-colors duration-100 hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset active:bg-sidebar-row-active aria-[current=page]:bg-sidebar-row-active aria-[current=page]:text-sidebar-foreground aria-[current=page]:shadow-xs/5 md:justify-start md:px-2.5 dark:aria-[current=page]:shadow-none pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:top-1/2 pointer-coarse:after:h-11 pointer-coarse:after:-translate-y-1/2 [&>svg]:size-4 [&>svg]:shrink-0",
+  "relative flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-[var(--control-radius)] border border-transparent px-2 text-left font-medium text-sidebar-muted-foreground text-sm outline-hidden transition-colors duration-(--dur-hover) ease-(--ease-out) hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset active:bg-sidebar-row-active aria-[current=page]:bg-sidebar-row-active aria-[current=page]:text-sidebar-foreground aria-[current=page]:border-(color:--rail-current-line) aria-[current=page]:shadow-(--shadow-1) md:h-9 md:justify-start md:px-3 pointer-coarse:h-11 [&>svg]:size-4 [&>svg]:shrink-0",
 );
 
 function SidebarMenuButton({
@@ -112,7 +112,7 @@ function SidebarMenuButton({
   return useRender({ defaultTagName: "a", props: mergeProps<"a">(defaultProps, props), render });
 }
 
-/** A count at the end of a menu row. Hidden on the icon rail, where the icon carries a dot. */
+/** A count at the end of a menu row. Hidden on the icon rail by default. */
 function SidebarMenuBadge({ className, ...props }: React.ComponentProps<"span">) {
   return (
     <span
