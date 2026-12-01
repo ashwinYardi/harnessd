@@ -101,6 +101,8 @@ export function withFileLock<T>(path: string, task: () => Promise<T>): Promise<T
   return next;
 }
 
+/** A TOML integer literal: decimal with underscores, or 0x, 0o and 0b, with an optional sign. */
+const INT = "[+-]?(?:0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*)";
 const BUDGET_KEYS = ["S", "M"] as const;
 type BudgetChange = { S?: number; M?: number };
 
@@ -136,7 +138,7 @@ export function applyTokenBudget(text: string, change: BudgetChange): string {
   if (sub !== -1) {
     const end = tableEnd(sub);
     for (const k of given) {
-      const re = new RegExp(`^(\\s*${k}\\s*=\\s*)[0-9_]+(?=\\s*(#|$))`);
+      const re = new RegExp(`^(\\s*${k}\\s*=\\s*)${INT}(?=\\s*(#|$))`);
       const at = lines.slice(sub + 1, end).findIndex((l) => re.test(l));
       if (at !== -1) {
         lines[sub + 1 + at] = (lines[sub + 1 + at] ?? "").replace(re, `$1${change[k]}`);
@@ -162,7 +164,7 @@ export function applyTokenBudget(text: string, change: BudgetChange): string {
     } else if (dotted.length > 0) {
       let after = Math.max(...dotted);
       for (const k of given) {
-        const re = new RegExp(`^(\\s*token_budget\\s*\\.\\s*${k}\\s*=\\s*)[0-9_]+(?=\\s*(#|$))`);
+        const re = new RegExp(`^(\\s*token_budget\\s*\\.\\s*${k}\\s*=\\s*)${INT}(?=\\s*(#|$))`);
         const at = dotted.find((i) => re.test(lines[i] ?? ""));
         if (at !== undefined) lines[at] = (lines[at] ?? "").replace(re, `$1${change[k]}`);
         else lines.splice(++after, 0, `token_budget.${k} = ${change[k]}`);
@@ -237,7 +239,7 @@ function editInline(span: string, change: BudgetChange): string {
       const key = /^[A-Za-z0-9_-]+/.exec(span.slice(i))?.[0] ?? "";
       i += key.length - 1;
       expectKey = false;
-      const value = /^\s*=\s*([0-9][0-9_]*)(?![0-9A-Za-z_.])/.exec(span.slice(i + 1));
+      const value = new RegExp(`^\\s*=\\s*(${INT})(?![0-9A-Za-z_.])`).exec(span.slice(i + 1));
       if (value) {
         const start = i + 1 + value[0].length - (value[1]?.length ?? 0);
         found.set(key, { start, end: start + (value[1]?.length ?? 0) });
@@ -245,7 +247,7 @@ function editInline(span: string, change: BudgetChange): string {
     }
   }
   // An empty table has nothing after its brace but blanks and comments.
-  empty = /^(\s|#[^\n]*)*}/.test(span.slice(open + 1));
+  empty = /^(\s|#[^\n]*(\n|$))*}/.test(span.slice(open + 1));
   let out = span;
   const edits = [...found.entries()]
     .filter(

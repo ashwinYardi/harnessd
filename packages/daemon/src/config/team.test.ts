@@ -432,3 +432,25 @@ role = "qa"
     "[limits]\ntoken_budget = { S = 3 }\n",
   );
 });
+
+test("applyTokenBudget replaces any integer literal and survives a brace in a comment (D-089)", () => {
+  const signed = "[limits.token_budget]\nS = +10 # keep\n";
+  assert.equal(applyTokenBudget(signed, { S: 33 }), "[limits.token_budget]\nS = 33 # keep\n");
+  const hex = "[limits]\ntoken_budget = { S = 0xA, M = 1_000 }\n";
+  assert.equal(
+    applyTokenBudget(hex, { S: 33 }),
+    "[limits]\ntoken_budget = { S = 33, M = 1_000 }\n",
+  );
+  const dotted = "[limits]\ntoken_budget.S = 0b11\n";
+  assert.equal(applyTokenBudget(dotted, { S: 33 }), "[limits]\ntoken_budget.S = 33\n");
+  // A brace in the opening comment is not the end of the table.
+  const braced = "[limits]\ntoken_budget = { # sizes } here\n  M = 5, # m\n} # end }\n";
+  assert.equal(
+    applyTokenBudget(braced, { S: 7 }),
+    "[limits]\ntoken_budget = { S = 7, # sizes } here\n  M = 5, # m\n} # end }\n",
+  );
+  for (const out of [signed, hex, braced]) {
+    const text = applyTokenBudget(out, { S: 33 });
+    assert.equal(parseConfigFile(parse(text), "x").limits?.token_budget?.S, 33);
+  }
+});
