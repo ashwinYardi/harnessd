@@ -8062,3 +8062,140 @@ test("a no changes report cannot stop shipping work or excuse a blank reason", a
   assert.equal(t.memory.state.attempts[part.id], undefined);
   assert.deepEqual(t.pings, []);
 });
+
+// --- MET-387: start line with model and effort, and the per-issue model label ---------
+
+const labelled = (t: ReturnType<typeof setup>, parentId: string, title: string, labels: string[]) =>
+  t.linear.add({
+    title,
+    parentId,
+    labels,
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+
+test("the start line names the harness, model and effort the task passes, or default", async () => {
+  const { t, claude, codex, parent } = fallbackSetup();
+  const a = labelled(t, parent.id, "A", ["model:codex/gpt-6.2-sol/high"]);
+  const b = labelled(t, parent.id, "B", []);
+  await t.loop.tick();
+  assert.equal(codex.runs()[0]?.model, "gpt-6.2-sol");
+  assert.equal(codex.runs()[0]?.effort, "high");
+  assert.ok(
+    t.logs.includes(`${a.key}: backend started on Codex, gpt-6.2-sol, high (S, 30 min)`),
+    t.logs.join("\n"),
+  );
+  // The main agent sets a model but no effort: effort reads default.
+  assert.equal(claude.runs()[0]?.effort, undefined);
+  assert.ok(
+    t.logs.includes(`${b.key}: backend started on Claude Code, opus, default (S, 30 min)`),
+    t.logs.join("\n"),
+  );
+  codex.pending[0]?.finish("ok");
+  claude.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
+test("the start line reads default for a run with no model and no effort", async () => {
+  const t = setup({});
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+  await t.loop.tick();
+  assert.ok(
+    t.logs.includes(`${a.key}: backend started on Claude Code, default, default (S, 30 min)`),
+    t.logs.join("\n"),
+  );
+  const run = t.loop.snapshot().runs[0];
+  assert.equal(run?.model, undefined);
+  assert.equal(run?.effort, undefined);
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
+test("a run in flight carries its model and effort in the snapshot", async () => {
+  const { t, codex, parent } = fallbackSetup();
+  labelled(t, parent.id, "A", ["model:codex/gpt-6.2-sol/high"]);
+  await t.loop.tick();
+  const run = t.loop.snapshot().runs[0];
+  assert.equal(run?.harness, "codex");
+  assert.equal(run?.model, "gpt-6.2-sol");
+  assert.equal(run?.effort, "high");
+  codex.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
+test("a part label wins over the parent's label, and the parent's applies to a part with none", async () => {
+  const { t, claude, codex } = fallbackSetup();
+  const parent = t.linear.add({
+    title: "P2",
+    state: "In Progress",
+    labels: ["model:claude-code/sonnet/low"],
+  });
+  labelled(t, parent.id, "own", ["model:codex/gpt-x"]);
+  labelled(t, parent.id, "inherits", []);
+  await t.loop.tick();
+  assert.equal(codex.runs()[0]?.model, "gpt-x");
+  assert.equal(claude.runs()[0]?.model, "sonnet");
+  assert.equal(claude.runs()[0]?.effort, "low");
+  codex.pending[0]?.finish("ok");
+  claude.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
+test("an invalid or conflicting model label is logged once and the agent's config applies", async () => {
+  const { t, claude, parent } = fallbackSetup();
+  const a = labelled(t, parent.id, "A", ["model:gemini/x"]);
+  const b = labelled(t, parent.id, "B", ["model:codex/a", "model:claude-code/b"]);
+  await t.loop.tick();
+  await t.loop.tick();
+  const ignored = t.logs.filter((l) => l.includes("model label"));
+  assert.equal(ignored.length, 2, ignored.join("\n"));
+  assert.ok(
+    ignored.includes(`${a.key}: model label "model:gemini/x" ignored (unknown harness "gemini")`),
+  );
+  assert.ok(ignored.some((l) => l.startsWith(`${b.key}:`) && l.includes("conflicting")));
+  assert.equal(claude.runs()[0]?.model, "opus");
+  for (const p of claude.pending) p.finish("ok");
+  await t.loop.idle();
+});
+
+test("a label reaches builder runs only: QA keeps its own agent", async () => {
+  const { t, codex, parent } = fallbackSetup();
+  labelled(t, parent.id, "A", ["model:codex/gpt-6.2-sol"]);
+  await t.loop.tick();
+  codex.pending[0]?.finish("ok");
+  await t.loop.idle();
+  assert.equal(codex.runs().length, 1);
+});
+
+test("after a label harness the fallback order still follows, on the step's own model", async () => {
+  const { t, time, claude, codex, parent } = fallbackSetup();
+  const a = labelled(t, parent.id, "A", ["model:codex/gpt-6.2-sol/high"]);
+  await t.loop.tick();
+  codex.pending[0]?.finish("limited", "usage limit reached", undefined, time.at(60 * MINUTE));
+  await t.loop.idle();
+  time.advance(5 * MINUTE);
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  assert.equal(claude.runs().length, 1);
+  assert.notEqual(claude.runs()[0]?.model, "gpt-6.2-sol");
+  assert.equal(claude.runs()[0]?.effort, undefined);
+  claude.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
+test("a send-back whose label changes the harness runs cold", async () => {
+  const { linear, backend, state } = sendBackFixture();
+  backend.labels = ["model:codex/gpt-6.2-sol"];
+  state.sessions = { [backend.id]: storedSession(backend, "claude-code") };
+  const claude = fakeAdapter({ canResume: true });
+  const codex = fakeAdapter({ id: "codex", canResume: true });
+  const t = setup({
+    linear,
+    adapter: claude,
+    store: memoryStore(state),
+    extra: { adapters: { "claude-code": claude.adapter, codex: codex.adapter } },
+  });
+  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key]);
+  assert.equal(codex.runs().at(-1)?.resumeSessionId, undefined);
+  assert.ok(t.logs.includes(`${backend.key}: cold run (session on Claude Code, run on Codex)`));
+  await t.loop.pause();
+});

@@ -143,6 +143,20 @@ A Codex `exec` prompt sends one `turn.completed`. The Codex adapter therefore co
 - **Builders:** a capable model, because a builder run is a long agent loop and tool turns resend the context. Use a top model only for an M part or after a QA failure. Examples: a top Codex or Claude model as the fallback.
 - Set these per agent in `[agents.<name>]` with `harness` and `model`; docs/CONFIG.md "OpenCode agents" and "Codex agents" show the ids. A hold on the main harness uses `fallback_harness` and `fallback_model`.
 
+### Per-issue model label
+A Linear label on a part, or on its parent, sets the harness, model and effort of the builder runs of that issue only (MET-387). The prefix `model:` is matched ignoring case, with surrounding spaces trimmed. The harness id follows in lowercase: `claude-code`, `codex` or `opencode`. Model text keeps its case.
+
+| Harness | Grammar | Example |
+|---|---|---|
+| `codex` | `model:codex/<model>` or `model:codex/<model>/<effort>`, split on the last slash | `model:codex/gpt-6.2-sol/high` |
+| `claude-code` | `model:claude-code/<model>` or `model:claude-code/<model>/<effort>` | `model:claude-code/opus` |
+| `opencode` | `model:opencode/<provider>/<model>[#variant]`; no effort segment, because the `#variant` is the effort (D-036) | `model:opencode/deepseek/deepseek-chat#high` |
+
+- **Precedence.** The loop reads the labels of the part and its parent at every dispatch. A valid label on the parent applies to every part of that parent. A valid label on the part wins over the parent's for that part. A label added later applies from the next run; a run in flight finishes as it started. A label with no effort runs the harness's `[harnesses.<id>] effort` default, if one is set. The split copies only area labels to sub-issues.
+- **Reach.** Builder part runs only (backend and frontend), first runs and send-backs. Grill, plan, the review decision, triage, review and QA keep their own agent config.
+- **Invalid labels.** An unknown harness id, an empty model, an effort outside the harness's effort list, an extra segment, and two different `model:` labels on one issue are invalid. The label is ignored and the agent's own config applies. The loop logs `<key>: model label "<label>" ignored (<reason>)` once per issue and label set; a restart may log it once more. Model ids are not checked against the live model list: a model the CLI refuses fails the run like any bad model.
+- **Fallbacks.** The label replaces only the main harness, model and effort. The agent's `fallbacks` list, or the role order, still follows (D-085). A held, missing or signed-out harness is still dropped and the run switches as D-048 says. A step after the main one uses its own model, not the label's. A send-back resumes the stored session only when its harness equals the harness the run starts on; otherwise it runs cold with `session on <harness>, run on <harness>` (D-046).
+
 ## Live QA
 Live QA is off by default. `qa.kind` turns it on: harnessd starts the product the PR builds, and QA checks each Done-when item against it (D-013, MET-169). With no `kind`, QA reads the diff, the CI result and the test output, as before. Any run key below set without `kind` is a config error, so a stray `start` never starts an app.
 

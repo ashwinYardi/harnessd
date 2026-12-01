@@ -25,6 +25,7 @@ import type { HarnessSkipReason } from "./limits.ts";
 import { switchWhy } from "./limits.ts";
 import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
 import type { MetricsRecorder } from "./metrics.ts";
+import { runClause } from "./model-label.ts";
 import type { Notifier } from "./notifier.ts";
 import type { AgentMemory } from "./prompt.ts";
 import type { ReviewFinding, ReviewRunResult, ReviewSettleInput } from "./review.ts";
@@ -65,6 +66,9 @@ export interface LiveRun {
   tokens: number;
   /** The harness this run really started on (D-048). */
   harness: HarnessId;
+  /** The model and effort the task passes (MET-387). */
+  model?: string;
+  effort?: string;
   /** Why it is not the agent's configured harness (D-048). */
   switchReason?: string;
   lastAction?: string;
@@ -896,7 +900,10 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       budgetMs: budget,
       tokens: 0,
       harness: agent.harness,
+      ...(agent.model ? { model: agent.model } : {}),
+      ...(agent.effort ? { effort: agent.effort } : {}),
     };
+    log(`${part.key}: ${agent.name} started review on ${runClause(agent)}`);
     // The reviewer's run is the live run while it lasts, so a pause cancels it.
     const reviewAdapter: HarnessAdapter = {
       id: adapter.id,

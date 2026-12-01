@@ -1696,3 +1696,110 @@ test("a 409 stale_team reloads the team and says so in a toast", async () => {
     add.mockRestore();
   });
 });
+
+// --- MET-387: the run's model and effort, the layer pick and the effort clear ------------
+
+test("the current run shows its harness, model and effort in the mono line, and default for a missing one", async () => {
+  await renderTeam();
+  // The fixture's run sends neither key, as an older daemon would.
+  const bare = slot("backend", "team-run-setup");
+  expect(bare?.textContent).toContain("OpenCode");
+  expect(bare?.querySelector('[data-slot="team-run-model"]')?.textContent).toBe("default");
+  expect(bare?.querySelector('[data-slot="team-run-effort"]')?.textContent).toBe("default");
+
+  const backend = AGENTS.agents[1] as (typeof AGENTS.agents)[number];
+  await push("agents", {
+    ...AGENTS,
+    agents: AGENTS.agents.map((a) =>
+      a.name === "backend"
+        ? {
+            ...a,
+            runs: [{ ...backend.runs[0], harness: "codex", model: "gpt-6.2-sol", effort: "high" }],
+          }
+        : a,
+    ),
+  });
+  const setup = slot("backend", "team-run-setup");
+  expect(setup?.textContent).toContain("Codex");
+  expect(setup?.querySelector('[data-slot="team-run-model"]')?.textContent).toBe("gpt-6.2-sol");
+  expect(setup?.querySelector('[data-slot="team-run-effort"]')?.textContent).toBe("high");
+});
+
+const layerRadios = (): HTMLInputElement[] => [
+  ...document.querySelectorAll<HTMLInputElement>('input[name="team-layer"]'),
+];
+
+test("the layer control starts on This repo with its file path, and a save sends layer repo", async () => {
+  await renderTeam();
+  const [repo, all] = layerRadios();
+  expect(repo?.checked).toBe(true);
+  expect(all?.checked).toBe(false);
+  expect(document.querySelector('[data-slot="team-layer"]')?.textContent).toContain("This repo");
+  expect(document.querySelector('[data-slot="team-layer-file"]')?.textContent).toBe(
+    ".harnessd/config.toml",
+  );
+  await openMenu(trigger(card("frontend") as HTMLElement, "Effort of frontend"));
+  await pick("high");
+  expect(((posts[0]?.body ?? {}) as { layer?: string }).layer).toBe("repo");
+});
+
+test("picking All repos shows the global path and sends layer global with the next save", async () => {
+  await renderTeam();
+  const all = layerRadios()[1] as HTMLInputElement;
+  await act(async () => {
+    all.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(layerRadios()[1]?.checked).toBe(true);
+  expect(document.querySelector('[data-slot="team-layer-file"]')?.textContent).toBe(
+    "~/.harnessd/config.toml",
+  );
+  nextPost = {
+    status: 200,
+    body: { agents: TEAM.agents, synced: [], shadowed: { frontend: ["model"] } },
+  };
+  await openMenu(trigger(card("frontend") as HTMLElement, "Effort of frontend"));
+  await pick("high");
+  expect(((posts[0]?.body ?? {}) as { layer?: string }).layer).toBe("global");
+  expect(document.querySelector('[data-slot="team-shadowed"]')?.textContent).toBe(
+    "This repo's config.toml still sets model for frontend, so it wins here.",
+  );
+});
+
+test("a model change clears a saved effort the new model does not take", async () => {
+  const team = READS["/api/team"];
+  READS["/api/team"] = {
+    agents: TEAM.agents.map((a) => (a.name === "qa" ? { ...a, effort: "minimal" } : a)),
+  };
+  try {
+    await renderTeam();
+    await openMenu(trigger(card("qa") as HTMLElement, "Model of qa"));
+    await pick("gpt-5-codex");
+    const sent = posts[0]?.body as { agents: Array<Record<string, unknown>> };
+    expect(sent.agents.find((a) => a.name === "qa")).toEqual({
+      name: "qa",
+      role: "qa",
+      harness: "codex",
+      model: "gpt-5-codex",
+      effort: "",
+    });
+  } finally {
+    READS["/api/team"] = team;
+  }
+});
+
+test("a model change keeps a saved effort the new model takes", async () => {
+  const team = READS["/api/team"];
+  READS["/api/team"] = {
+    agents: TEAM.agents.map((a) => (a.name === "qa" ? { ...a, effort: "high" } : a)),
+  };
+  try {
+    await renderTeam();
+    await openMenu(trigger(card("qa") as HTMLElement, "Model of qa"));
+    await pick("gpt-5-codex");
+    const sent = posts[0]?.body as { agents: Array<Record<string, unknown>> };
+    expect(sent.agents.find((a) => a.name === "qa")).not.toHaveProperty("effort");
+  } finally {
+    READS["/api/team"] = team;
+  }
+});

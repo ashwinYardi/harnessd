@@ -150,6 +150,8 @@ export function agentsView(
               stopping: r.stopping,
               harness: r.harness,
             };
+            if (r.model !== undefined) run.model = r.model;
+            if (r.effort !== undefined) run.effort = r.effort;
             if (r.switchReason !== undefined) run.switchReason = r.switchReason;
             if (r.lastAction !== undefined) run.lastAction = r.lastAction;
             const budget = runBudget(config, loop, r);

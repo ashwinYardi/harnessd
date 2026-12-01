@@ -263,7 +263,7 @@ async function api(
 test("GET /api/board, /api/agents and /api/logs return the read models", async () => {
   const { daemon, logs, ui } = await api();
   try {
-    logs.push("MET-41: backend started (S, 30 min)");
+    logs.push("MET-41: backend started on Codex, gpt-6.2-sol, high (S, 30 min)");
     assert.deepEqual(await (await fetch(`${daemon.url}/api/board`)).json(), {
       fetchedAt: null,
       issues: [],
@@ -274,7 +274,7 @@ test("GET /api/board, /api/agents and /api/logs return the read models", async (
     assert.equal(res.headers.get("content-type"), "application/json");
     assert.deepEqual(
       ((await res.json()) as { lines: { text: string }[] }).lines.map((l) => l.text),
-      ["MET-41: backend started (S, 30 min)"],
+      ["MET-41: backend started on Codex, gpt-6.2-sol, high (S, 30 min)"],
     );
   } finally {
     ui.close();
@@ -621,4 +621,19 @@ test("agentsView gives the chain, the next step and skip reasons with until (D-0
     qa?.chain?.map((s) => s.source),
     ["main", "role"],
   );
+});
+
+test("agentsView carries a run's model and effort, and leaves both out when the run passes none (MET-387)", () => {
+  const config = mergeLayers([]);
+  const withBoth = agentsView(config, {
+    ...idle,
+    runs: [{ ...budgetRun(), model: "gpt-6.2-sol", effort: "high" }],
+  });
+  const run = withBoth.agents.find((a) => a.name === "backend")?.runs[0];
+  assert.equal(run?.model, "gpt-6.2-sol");
+  assert.equal(run?.effort, "high");
+  const bare = agentsView(config, { ...idle, runs: [budgetRun()] });
+  const none = bare.agents.find((a) => a.name === "backend")?.runs[0];
+  assert.equal("model" in (none ?? {}), false);
+  assert.equal("effort" in (none ?? {}), false);
 });

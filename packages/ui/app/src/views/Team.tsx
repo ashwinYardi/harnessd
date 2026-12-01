@@ -71,7 +71,13 @@ import { agentLimit, limitParts, limitText } from "../lib/limits.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
 import { mergesToday } from "../lib/studio.ts";
 import { ROUTES } from "../routes.tsx";
-import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
+import {
+  readHarnesses,
+  readHarnessModels,
+  readTeam,
+  saveTeam,
+  type TeamLayer,
+} from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
 import type { FallbackStep } from "./settings/team.ts";
@@ -215,7 +221,8 @@ interface CardPickProps {
   value: Draft;
   models: Record<string, ModelList>;
   onHarness: (harness: HarnessId) => void;
-  onModel: (model: string) => void;
+  /** `clearEffort` is true when the saved effort is not one the new model takes. */
+  onModel: (model: string, clearEffort: boolean) => void;
   onEffort: (effort: string) => void;
   readOnlyOnly: boolean;
   teamReady: boolean;
@@ -283,7 +290,13 @@ function CardPicks({
         label={`Model of ${agent.name}`}
         list={list}
         menuProps={menu}
-        onModel={onModel}
+        onModel={(model) =>
+          // A saved effort the new model does not take drops to the harness default.
+          onModel(
+            model,
+            value.effort !== "" && !effortLevels(list, model, cap).includes(value.effort),
+          )
+        }
         value={value.model}
       />
       <EffortMenu
@@ -298,6 +311,85 @@ function CardPicks({
         <span className="sr-only">{`${agent.name}'s harness reports no capabilities; its menus stay off.`}</span>
       )}
     </div>
+  );
+}
+
+/**
+ * What the run passes to its CLI: the harness, the model and the effort (MET-387). A missing
+ * model or effort reads "default"; an older daemon sends neither.
+ */
+function RunSetup({ run, agentHarness }: { run: RunView; agentHarness: HarnessId }) {
+  return (
+    <>
+      <HarnessName className="shrink-0 font-sans" harness={run.harness ?? agentHarness} />
+      <span aria-hidden="true">·</span>
+      <span className="truncate" data-slot="team-run-model" title={run.model}>
+        {run.model || "default"}
+      </span>
+      <span aria-hidden="true">·</span>
+      <span className="shrink-0" data-slot="team-run-effort">
+        {run.effort || "default"}
+      </span>
+    </>
+  );
+}
+
+const LAYERS: ReadonlyArray<{ id: TeamLayer; label: string; file: string }> = [
+  { id: "repo", label: "This repo", file: ".harnessd/config.toml" },
+  { id: "global", label: "All repos", file: "~/.harnessd/config.toml" },
+];
+
+/**
+ * Which config file a Team save writes (MET-387, D-086). Two native radios, so the arrow
+ * keys move the pick and a screen reader hears one group. The file path shows below.
+ */
+function LayerPick({
+  layer,
+  onLayer,
+  disabled,
+}: {
+  layer: TeamLayer;
+  onLayer: (layer: TeamLayer) => void;
+  disabled: boolean;
+}) {
+  const file = LAYERS.find((l) => l.id === layer)?.file;
+  return (
+    <fieldset
+      className="m-0 flex min-w-0 shrink-0 flex-col gap-0.5 border-0 p-0"
+      data-slot="team-layer"
+      disabled={disabled}
+    >
+      <legend className="sr-only">Save changes to</legend>
+      <div className="inline-flex rounded-md bg-muted p-0.5 text-xs">
+        {LAYERS.map((l) => (
+          <label
+            className={cn(
+              "flex h-7 cursor-pointer items-center rounded-sm px-2.5 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring pointer-coarse:min-h-11",
+              layer === l.id
+                ? "bg-background font-medium text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+            key={l.id}
+          >
+            <input
+              checked={layer === l.id}
+              className="sr-only"
+              name="team-layer"
+              onChange={() => onLayer(l.id)}
+              type="radio"
+              value={l.id}
+            />
+            {l.label}
+          </label>
+        ))}
+      </div>
+      <span
+        className="truncate font-mono text-meta text-muted-foreground"
+        data-slot="team-layer-file"
+      >
+        {file}
+      </span>
+    </fieldset>
   );
 }
 
@@ -320,7 +412,7 @@ function RunDetail({
         <span className="min-w-0 break-words">{run.title}</span>
       </p>
       <p className="flex min-w-0 items-center gap-1.5 font-mono text-muted-foreground text-xs">
-        <HarnessName harness={run.harness ?? agentHarness} className="shrink-0 font-sans" />
+        <RunSetup agentHarness={agentHarness} run={run} />
         <span className="truncate tabular-nums">
           {recent ? "" : `${duration(now.getTime() - Date.parse(run.startedAt))} · `}
           {tokens(run.tokens)} tokens
@@ -520,6 +612,12 @@ function RunSlot({
           </p>
           <p className="truncate font-[550]" title={run.title}>
             {run.title}
+          </p>
+          <p
+            className="flex min-w-0 items-center gap-1.5 font-mono text-data text-muted-foreground"
+            data-slot="team-run-setup"
+          >
+            <RunSetup agentHarness={agent.harness} run={run} />
           </p>
           {run.budget ? (
             <TokenMeter limit={run.budget.limit} used={run.budget.used} />
@@ -726,6 +824,22 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [latestSaveName, setLatestSaveName] = useState<string>();
   const [saves, setSaves] = useState<Record<string, CardSave>>({});
+  // The config file a save writes. Not remembered across loads: the repo stays the default.
+  const [layer, setLayer] = useState<TeamLayer>("repo");
+  const layerRef = useRef(layer);
+  layerRef.current = layer;
+  // The fields the repo's config.toml still sets after a global save (MET-387).
+  const [shadowNote, setShadowNote] = useState<string>();
+  const noteShadowed = useCallback((shadowed: Record<string, string[]> | undefined) => {
+    const all = Object.entries(shadowed ?? {});
+    setShadowNote(
+      all.length === 0
+        ? undefined
+        : `This repo's config.toml still sets ${all
+            .map(([name, fields]) => `${fields.join(", ")} for ${name}`)
+            .join("; ")}, so it wins here.`,
+    );
+  }, []);
 
   const rowOf = useCallback(
     (name: string): TeamAgent | undefined =>
@@ -748,93 +862,101 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
 
   // `sendEffort` is true only for an effort pick: a row that leaves effort out keeps the
   // saved level, and a harness change that leaves it out drops it (docs/API.md, "Team").
-  const saveCard = useCallback(async (agent: AgentView, next: Draft, sendEffort = false) => {
-    if (saving.current) return;
-    saving.current = true;
-    setSavePending(true);
-    setLatestSaveName(agent.name);
-    setDrafts((d) => ({ ...d, [agent.name]: next }));
-    setSaves((s) => ({ ...s, [agent.name]: { kind: "saving" } }));
-    try {
-      // The picker applies its change to the server's current roster (review R1): the
-      // rows cached at load or at the last save can be stale, and posting them would
-      // drop a teammate another surface just added or overwrite their edit. The save
-      // carries the revision the read returned; a 409 means another surface saved in
-      // between, so the save reads and posts once more.
-      for (let attempt = 0; ; attempt++) {
-        let fresh: TeamAgent[];
-        let revision: string | undefined;
-        try {
-          const read = await readTeam();
-          fresh = read.agents ?? [];
-          revision = read.revision;
-        } catch (e) {
-          throw new Error(`Could not read the team before saving. ${message(e)}`);
-        }
-        // An abort leaves the view as it was: only a save that goes out adopts the read.
-        if (!fresh.some((row) => row.name === agent.name)) {
-          throw new Error(`${agent.name} is no longer in the team. Reload the view first.`);
-        }
-        setTeam({ status: "ready", agents: fresh, ...(revision ? { revision } : {}) });
-        // The whole fresh team goes out, with only this member's harness, model or
-        // effort changed (MET-305, MET-344).
-        const rows = fresh.map((row) =>
-          row.name === agent.name
-            ? {
-                name: row.name,
-                role: row.role,
-                harness: next.harness,
-                model: next.model,
-                ...(sendEffort ? { effort: next.effort } : {}),
-              }
-            : { name: row.name, role: row.role, harness: row.harness, model: row.model },
-        );
-        try {
-          const res = await saveTeam(rows, revision);
-          setTeam({ status: "ready", agents: res.agents ?? [] });
+  const saveCard = useCallback(
+    async (agent: AgentView, next: Draft, sendEffort = false) => {
+      if (saving.current) return;
+      saving.current = true;
+      setSavePending(true);
+      setLatestSaveName(agent.name);
+      setDrafts((d) => ({ ...d, [agent.name]: next }));
+      setSaves((s) => ({ ...s, [agent.name]: { kind: "saving" } }));
+      try {
+        // The picker applies its change to the server's current roster (review R1): the
+        // rows cached at load or at the last save can be stale, and posting them would
+        // drop a teammate another surface just added or overwrite their edit. The save
+        // carries the revision the read returned; a 409 means another surface saved in
+        // between, so the save reads and posts once more.
+        for (let attempt = 0; ; attempt++) {
+          let fresh: TeamAgent[];
+          let revision: string | undefined;
+          try {
+            const read = await readTeam();
+            fresh = read.agents ?? [];
+            revision = read.revision;
+          } catch (e) {
+            throw new Error(`Could not read the team before saving. ${message(e)}`);
+          }
+          // An abort leaves the view as it was: only a save that goes out adopts the read.
+          if (!fresh.some((row) => row.name === agent.name)) {
+            throw new Error(`${agent.name} is no longer in the team. Reload the view first.`);
+          }
+          setTeam({ status: "ready", agents: fresh, ...(revision ? { revision } : {}) });
+          // The whole fresh team goes out, with only this member's harness, model or
+          // effort changed (MET-305, MET-344).
+          const rows = fresh.map((row) =>
+            row.name === agent.name
+              ? {
+                  name: row.name,
+                  role: row.role,
+                  harness: next.harness,
+                  model: next.model,
+                  ...(sendEffort ? { effort: next.effort } : {}),
+                }
+              : { name: row.name, role: row.role, harness: row.harness, model: row.model },
+          );
+          try {
+            const res = await saveTeam(rows, revision, layerRef.current);
+            setTeam({ status: "ready", agents: res.agents ?? [] });
+            noteShadowed(res.shadowed);
 
+            setSaves((s) => ({
+              ...s,
+              [agent.name]: {
+                kind: "saved",
+                ...(res.syncError ? { syncError: res.syncError } : {}),
+              },
+            }));
+            // The saved rows remain usable if the follow-up read fails.
+            await readTeam().then(
+              (saved) =>
+                setTeam({
+                  status: "ready",
+                  agents: saved.agents ?? [],
+                  ...(saved.revision ? { revision: saved.revision } : {}),
+                }),
+              () => {},
+            );
+            return;
+          } catch (e) {
+            // One retry on a stale answer; a second one is the error the card shows.
+            if (!(e instanceof ApiError && e.status === 409 && attempt === 0)) throw e;
+          }
+        }
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 400) {
+          // Roll the menus back to what the route had, and show the field error inline.
+          const field = Object.entries(e.fields).find(
+            ([key]) =>
+              key.endsWith(".harness") || key.endsWith(".model") || key.endsWith(".effort"),
+          );
           setSaves((s) => ({
             ...s,
-            [agent.name]: { kind: "saved", ...(res.syncError ? { syncError: res.syncError } : {}) },
+            [agent.name]: { kind: "error", text: field?.[1] ?? e.message },
           }));
-          // The saved rows remain usable if the follow-up read fails.
-          await readTeam().then(
-            (saved) =>
-              setTeam({
-                status: "ready",
-                agents: saved.agents ?? [],
-                ...(saved.revision ? { revision: saved.revision } : {}),
-              }),
-            () => {},
-          );
-          return;
-        } catch (e) {
-          // One retry on a stale answer; a second one is the error the card shows.
-          if (!(e instanceof ApiError && e.status === 409 && attempt === 0)) throw e;
+        } else {
+          setSaves((s) => ({ ...s, [agent.name]: { kind: "error", text: message(e) } }));
         }
+      } finally {
+        setDrafts((d) => {
+          const { [agent.name]: _drop, ...rest } = d;
+          return rest;
+        });
+        saving.current = false;
+        setSavePending(false);
       }
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 400) {
-        // Roll the menus back to what the route had, and show the field error inline.
-        const field = Object.entries(e.fields).find(
-          ([key]) => key.endsWith(".harness") || key.endsWith(".model") || key.endsWith(".effort"),
-        );
-        setSaves((s) => ({
-          ...s,
-          [agent.name]: { kind: "error", text: field?.[1] ?? e.message },
-        }));
-      } else {
-        setSaves((s) => ({ ...s, [agent.name]: { kind: "error", text: message(e) } }));
-      }
-    } finally {
-      setDrafts((d) => {
-        const { [agent.name]: _drop, ...rest } = d;
-        return rest;
-      });
-      saving.current = false;
-      setSavePending(false);
-    }
-  }, []);
+    },
+    [noteShadowed],
+  );
 
   // The fallback edits (MET-385): each one shows at once, then saves through the team route
   // with the revision of the last read. Edits go out one after another, so a quick run of
@@ -870,7 +992,8 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
             model: row.model,
             ...(row.name === agent.name ? { fallbacks: next } : {}),
           }));
-          const res = await saveTeam(rows, current.revision);
+          const res = await saveTeam(rows, current.revision, layerRef.current);
+          noteShadowed(res.shadowed);
           const saved = await readTeam().catch(() => undefined);
           const agents = saved?.agents ?? res.agents ?? [];
           const ready = {
@@ -907,7 +1030,7 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
         }
       });
     },
-    [loadTeam],
+    [loadTeam, noteShadowed],
   );
 
   // Each card's state, once per render: the character, the lamp and the toolbar count agree.
@@ -960,12 +1083,27 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
       aria-label="Team"
       className="flex min-h-0 flex-1 flex-col"
     >
-      <ViewToolbar>
+      <ViewToolbar className="flex-wrap">
         {snapshot && (
           <span className="tabular-nums" data-slot="team-working">
             {working} of {snapshot.agents.length} working
           </span>
         )}
+        <LayerPick
+          disabled={team.status !== "ready"}
+          layer={layer}
+          onLayer={(next) => {
+            setLayer(next);
+            setShadowNote(undefined);
+          }}
+        />
+        <span
+          aria-live="polite"
+          className="min-w-0 break-words text-warning-foreground text-xs"
+          data-slot="team-shadowed"
+        >
+          {shadowNote}
+        </span>
         {saveStatus && (
           <span aria-live="polite" className="flex items-center gap-1.5 text-xs">
             {saveStatus.kind === "saving" && (
@@ -980,7 +1118,10 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
               </span>
             )}
             {saveStatus.kind === "saved" && saveStatus.syncError === undefined && (
-              <span className="text-success-foreground">Saved {saveStatus.name}</span>
+              <span className="text-success-foreground">
+                Saved {saveStatus.name} to{" "}
+                {layer === "global" ? "~/.harnessd/config.toml" : ".harnessd/config.toml"}
+              </span>
             )}
           </span>
         )}
@@ -1098,7 +1239,13 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
                       onHarness={(harness) =>
                         void saveCard(agent, { harness, model: "", effort: "" })
                       }
-                      onModel={(model) => void saveCard(agent, { ...memberDraft(agent), model })}
+                      onModel={(model, clearEffort) =>
+                        void saveCard(
+                          agent,
+                          { ...memberDraft(agent), model, ...(clearEffort ? { effort: "" } : {}) },
+                          clearEffort,
+                        )
+                      }
                       readOnlyOnly={agent.role === "coordinator"}
                       teamReady={!savePending && rowOf(agent.name) !== undefined}
                       value={value}
