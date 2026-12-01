@@ -14,6 +14,7 @@ import {
   type HarnessId,
   type LimitRead,
   type MergedConfig,
+  resolveTaskSource,
   windowLength,
 } from "@harnessd/shared";
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
@@ -29,6 +30,7 @@ import {
   type SecretStore,
 } from "../secrets/store.ts";
 import { missingHookEvents } from "../sync/settings.ts";
+import { defaultTaskSources, type TaskSourceRegistry } from "../tasks/registry.ts";
 import { resolveWorktreeRepo } from "../worktrees/index.ts";
 import {
   compareSemver,
@@ -87,6 +89,8 @@ export const REQUIRED_LINEAR_STATES = [
 ] as const;
 
 export interface StatusOptions {
+  /** The registered task sources. Default: Linear only (D-087). */
+  taskSources?: TaskSourceRegistry;
   repoDir: string;
   globalDir: string;
   env: NodeJS.ProcessEnv;
@@ -956,6 +960,21 @@ function linearGroup(ctx: Ctx): Group {
   };
 }
 
+/** The blocking check of a selected source that has no registered factory (D-087). */
+function missingSourceGroup(id: string): Group {
+  return {
+    ids: ["tasks.source"],
+    run: async () => [
+      bad(
+        "tasks.source",
+        "missing",
+        `${id} source is not built yet`,
+        'Set [linear] team_id, or task_source = "linear", in .harnessd/config.toml.',
+      ),
+    ],
+  };
+}
+
 function slackGroup(ctx: Ctx): Group {
   const fix = `Create a Slack incoming webhook, then paste its url in ${SOURCE_FIX["slack.webhook_url"]}.`;
   return {
@@ -1260,11 +1279,15 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
     return only.flat().map(clean);
   }
 
+  const source = config ? resolveTaskSource(config) : "linear";
+  const registry = options.taskSources ?? defaultTaskSources();
   const groups: Group[] = [
     nodeGroup(ctx),
     ...harnesses.flatMap((h) => [harnessGroup(ctx, h), ...limitGroups(ctx, h)]),
     githubGroup(ctx),
-    linearGroup(ctx),
+    // The Linear checks run for the linear source only (D-087, D-023).
+    ...(source === "linear" ? [linearGroup(ctx)] : []),
+    ...(registry.has(source) ? [] : [missingSourceGroup(source)]),
     slackGroup(ctx),
     gitGroup(ctx),
     portGroup(ctx),

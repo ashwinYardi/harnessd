@@ -26,8 +26,8 @@ import type {
   PullRequestStatus,
   ReviewInput,
 } from "../github/client.ts";
-import type { CreateSubIssueInput, ListReadyOptions } from "../linear/client.ts";
 import { compareQueueOrder, parseLinkedIssue, type RawIssue } from "../linear/parse.ts";
+import type { CreateSubIssueInput } from "../tasks/source.ts";
 import type { TaskWorktrees, Worktree } from "../worktrees/index.ts";
 import { type CoordinatorLoopOptions, createCoordinatorLoop, type LoopLinear } from "./loop.ts";
 import { formatNotice } from "./notifier.ts";
@@ -84,12 +84,12 @@ export class FakeLinear implements LoopLinear {
   descriptions: Array<{ key: string; description: string }> = [];
   moves: Array<{ key: string; state: WorkflowStateName }> = [];
   created: string[] = [];
-  /** The intake probe (D-068): set to make `viewer` fail like a revoked token. */
+  /** The intake probe (D-068): set to make `probe` fail like a revoked token. */
   viewerFails = false;
   viewerCalls = 0;
   #next = 100;
 
-  async viewer(): Promise<string> {
+  async probe(): Promise<string> {
     this.viewerCalls += 1;
     if (this.viewerFails) throw new Error("Linear API error: HTTP 401 Unauthorized");
     return "user-1";
@@ -172,11 +172,11 @@ export class FakeLinear implements LoopLinear {
       .map((i) => this.#linked(i));
   }
 
-  async listReady(_options: ListReadyOptions) {
+  async listReady() {
     return this.#ready().filter((i) => i.blockedBy.length === 0);
   }
 
-  async listReadyContaining(_options: ListReadyOptions, text: string, needsInputText?: string) {
+  async listReadyContaining(text: string, needsInputText?: string) {
     const ready = this.#ready().filter((i) => i.description.includes(text));
     if (needsInputText === undefined) return ready;
     return ready.concat(
@@ -665,7 +665,6 @@ export function setup(
     },
     store,
     repoDir: "/repo",
-    team: { teamId: "MET" },
     context: async () => ({ spec: "SPEC", decisions: [] }),
     decisions: {
       async write(note) {

@@ -184,7 +184,7 @@ export interface BoardReader {
 }
 
 export interface BoardSourceOptions {
-  /** One read of Linear, e.g. `() => linear.listBoard(team)`. */
+  /** One read of the task source, e.g. `() => source.listBoard()`. */
   read: () => Promise<BoardIssue[]>;
   loop: () => LoopSnapshot;
   ttlMs?: number;

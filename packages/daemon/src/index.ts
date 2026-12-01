@@ -75,4 +75,11 @@ export { tomlKey, tomlString } from "./sync/format.ts";
 export * from "./sync/generate.ts";
 export * from "./sync/sync.ts";
 export * from "./sync/write.ts";
+export * from "./tasks/registry.ts";
+export {
+  type TaskSource,
+  TaskSourceError,
+  type TaskSourceResolvers,
+  type UpdateIssueInput,
+} from "./tasks/source.ts";
 export * from "./worktrees/index.ts";

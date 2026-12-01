@@ -4,8 +4,9 @@
 import { createHash } from "node:crypto";
 import type { BoardIssue, IssueDetail } from "@harnessd/shared";
 import type { LoopSnapshot } from "../coordinator/loop.ts";
-import { type LinearClient, LinearError, type ListReadyOptions } from "../linear/client.ts";
+import type { ListReadyOptions } from "../linear/client.ts";
 import { keyNumber } from "../linear/parse.ts";
+import { type TaskSource, TaskSourceError, type TaskSourceResolvers } from "../tasks/source.ts";
 import { type BodySpec, parseBody } from "./body.ts";
 import type { EventBus } from "./events.ts";
 import { HttpError, type Route } from "./router.ts";
@@ -146,8 +147,11 @@ export function parseIssueKey(params: Record<string, string> | undefined): strin
 
 export interface BoardWriterOptions {
   /** The running Linear client, or undefined in setup. */
-  linear: () => LinearClient | undefined;
-  /** The running loop's team and project scope, or undefined in setup. */
+  linear: () => TaskSource | undefined;
+  /**
+   * The Linear team and project scope of the running loop. Undefined in setup, and for a
+   * source that has no Linear scope: it owns its own scope.
+   */
   team: () => ListReadyOptions | undefined;
   /** The board cache every read and write shares. */
   board: BoardReader;
@@ -185,9 +189,38 @@ interface SavedAnswer {
   expiresAt: number;
 }
 
+/** The task source the writer needs: the interface and the name lookups of D-073. */
+export type BoardSource = TaskSource & TaskSourceResolvers;
+
 interface Context {
-  linear: LinearClient;
-  team: ListReadyOptions;
+  linear: BoardSource;
+  team: ListReadyOptions | undefined;
+}
+
+const has = (source: object, name: string): boolean =>
+  typeof (source as Record<string, unknown>)[name] === "function";
+
+/**
+ * The source with the D-073 name lookups. A source without them has no ids apart from names,
+ * so a name resolves to itself and an unknown label is an error.
+ */
+export function asBoardSource(source: TaskSource): BoardSource {
+  if (
+    has(source, "findProject") &&
+    has(source, "findMilestone") &&
+    has(source, "findState") &&
+    has(source, "labelIdsAfter")
+  ) {
+    return source as BoardSource;
+  }
+  return Object.assign(Object.create(source) as TaskSource, {
+    findProject: async (idOrName: string) => ({ id: idOrName, name: idOrName }),
+    findMilestone: async (_projectId: string, name: string) => ({ id: name, name }),
+    findState: async (_teamId: string, name: string) => name,
+    labelIdsAfter: async (): Promise<string[]> => {
+      throw new TaskSourceError("unsupported", "This task source has no labels to change.");
+    },
+  });
 }
 
 /** A deterministic hash of a write body, so field order does not matter. */
@@ -203,10 +236,11 @@ function oneLine(text: string): string {
 }
 
 /** A Linear failure as the route answers it (MET-307). Never carries a secret. */
-function linearHttp(error: LinearError): HttpError {
+function sourceHttp(error: TaskSourceError): HttpError {
   if (error.code === "not_found") {
     return new HttpError(404, "not_found", error.message);
   }
+  // The Linear source keeps the `linear_error` code; a source-neutral code is MET-26's choice.
   return new HttpError(502, "linear_error", error.message);
 }
 
@@ -232,16 +266,15 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
   }
 
   function context(): Context {
-    const linear = options.linear();
-    const team = options.team();
-    if (linear === undefined || team === undefined) {
+    const source = options.linear();
+    if (source === undefined) {
       throw new HttpError(
         409,
         "setup_incomplete",
         "The loop has not started. Finish setup in Settings.",
       );
     }
-    return { linear, team };
+    return { linear: asBoardSource(source), team: options.team() };
   }
 
   function prune(at: number): void {
@@ -326,8 +359,10 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
       team: { id: string; key: string } | null;
       project: { id: string; name: string } | null;
     },
-    team: ListReadyOptions,
+    team: ListReadyOptions | undefined,
   ): boolean {
+    // No Linear scope: the source's own scope owns every issue it reads.
+    if (team === undefined) return true;
     const teamOk = UUID.test(team.teamId)
       ? record.team?.id === team.teamId
       : record.team?.key.toLowerCase() === team.teamId.toLowerCase();
@@ -348,8 +383,8 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
   }
 
   async function projectId(context: Context): Promise<string | undefined> {
-    if (context.team.projectId !== undefined) return context.team.projectId;
-    if (context.team.projectName === undefined) return undefined;
+    if (context.team?.projectId !== undefined) return context.team.projectId;
+    if (context.team?.projectName === undefined) return undefined;
     const project = await context.linear.findProject(context.team.projectName);
     if (project === undefined) {
       throw new HttpError(
@@ -405,7 +440,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
 
   async function writeCreate(context: Context, input: CreateIssueBody): Promise<BoardIssue> {
     const state = input.state ?? "Backlog";
-    if ((await context.linear.findState(context.team.teamId, state)) === undefined) {
+    if ((await context.linear.findState(context.team?.teamId ?? "", state)) === undefined) {
       throw invalidField("state", `Linear has no workflow state "${state}".`);
     }
     const project = await projectId(context);
@@ -421,7 +456,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
       milestoneId = milestone.id;
     }
     const issue = await context.linear.createIssue({
-      teamId: context.team.teamId,
+      ...(context.team === undefined ? {} : { teamId: context.team.teamId }),
       ...(project === undefined ? {} : { projectId: project }),
       title: input.title,
       ...(input.description === undefined ? {} : { description: input.description }),
@@ -467,7 +502,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
     // Resolve every mutation input first, so the live-run check is the last thing before
     // the Linear mutation (MET-307 R1).
     const record = await readInScope(context, key);
-    const stateId = await context.linear.findState(context.team.teamId, input.state);
+    const stateId = await context.linear.findState(context.team?.teamId ?? "", input.state);
     if (stateId === undefined) {
       throw invalidField("state", `Linear has no workflow state "${input.state}".`);
     }
@@ -618,12 +653,12 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
   }
 }
 
-/** Wraps a write so a Linear failure becomes 404 or 502. */
+/** Wraps a write so a task-source failure becomes 404 or 502. */
 export async function withLinearErrors<T>(task: () => Promise<T>): Promise<T> {
   try {
     return await task();
   } catch (error) {
-    if (error instanceof LinearError) throw linearHttp(error);
+    if (error instanceof TaskSourceError) throw sourceHttp(error);
     throw error;
   }
 }
