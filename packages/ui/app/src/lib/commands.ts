@@ -76,9 +76,11 @@ export function needYouCommands(rows: readonly NeedYouCommandRow[]): ViewCommand
         title:
           action.id === "open-linear"
             ? `Open ${row.issueKey} in Linear`
-            : action.id === "open-pr"
-              ? `Open the PR of ${row.issueKey}`
-              : `${action.label} ${row.issueKey}`,
+            : action.id === "open-issue"
+              ? `Open ${row.issueKey}`
+              : action.id === "open-pr"
+                ? `Open the PR of ${row.issueKey}`
+                : `${action.label} ${row.issueKey}`,
         group: "Need you",
         keywords: ["needs you", "blocked", "needs input", row.issueKey.toLowerCase()],
         ...(index === 0

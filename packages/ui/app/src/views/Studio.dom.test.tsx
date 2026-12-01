@@ -365,6 +365,35 @@ test("Answer with no question card opens the issue in Linear; Shift+O and O open
   expect(opened.at(-1)).toBe("https://github.com/demo/harnessd/pull/52");
 });
 
+test("a local task row offers Open task, never Open in Linear, and opens the pane (MET-393)", async () => {
+  const local = (key: string, state: string, extra: Record<string, unknown> = {}) =>
+    issue(key, state, { url: `.harnessd/tasks/${key}.md`, ...extra });
+  const board = {
+    fetchedAt: ago(0),
+    issues: [local("T-1", "Needs input", { updatedAt: ago(21 * minute) })],
+  };
+  reads["/api/board"] = board;
+  reads["/api/coordinator/messages"] = { threadId: "t", version: 1, items: [] };
+  reads["/api/issues/T-1"] = {
+    issue: board.issues[0],
+    description: "A local task.",
+    doneWhen: [],
+    parts: [],
+  };
+  await renderStudio();
+  const row = needRows()[0];
+  expect(row?.textContent).not.toContain("Open in Linear");
+  expect(row?.querySelector('[data-action="open-issue"]')?.textContent).toContain("Open task");
+  // Answer with no question card opens the pane, not a web address.
+  await key("a");
+  await settle();
+  expect(opened).toEqual([]);
+  expect(location.hash).toBe("#/board");
+  expect(
+    document.querySelector('aside[aria-labelledby="detail-pane-title"]')?.textContent,
+  ).toContain(".harnessd/tasks/T-1.md");
+});
+
 test("the Need you keys never fire while a text field has focus", async () => {
   await renderStudio();
   const input = document.createElement("input");

@@ -1,5 +1,6 @@
 // Reads the status engine's checks into what the Settings cards show (MET-28).
 import type { Check, LoopView } from "@harnessd/shared";
+import { checksFor, type TaskSource } from "./task-source.ts";
 
 const RANK: Record<Check["state"], number> = { ok: 0, warn: 1, missing: 2, fail: 3 };
 
@@ -104,6 +105,7 @@ const AREA: ReadonlyArray<[string, string]> = [
   ["harness.claude-code.", "Claude Code"],
   ["harness.codex.", "Codex"],
   ["github.", "GitHub"],
+  ["tasks.", "Tasks"],
   ["linear.", "Linear"],
   ["slack.", "Slack"],
   ["git.", "Git"],
@@ -114,8 +116,10 @@ const AREA: ReadonlyArray<[string, string]> = [
 ];
 
 /** The areas with a blocking check, each named once, in the order the Settings pages show them. */
-export function blockingAreas(checks: readonly Check[]): string[] {
-  const bad = checks.filter((c) => c.state === "fail" || c.state === "missing");
+export function blockingAreas(checks: readonly Check[], source?: TaskSource): string[] {
+  const bad = (checksFor(checks, source) ?? []).filter(
+    (c) => c.state === "fail" || c.state === "missing",
+  );
   const out: string[] = [];
   for (const [prefix, name] of AREA) {
     if (bad.some((c) => c.id.startsWith(prefix))) out.push(name);
@@ -130,12 +134,19 @@ export function blockingAreas(checks: readonly Check[]): string[] {
 export function startState(
   checks: readonly Check[] | undefined,
   loop: LoopView,
+  source?: TaskSource,
+  /** A task-source save is still reading the checks and the loop again (MET-393). */
+  settling = false,
 ): { ready: boolean; areas: string[]; loading: boolean } {
-  if (checks === undefined) return { ready: false, areas: [], loading: true };
-  const areas = blockingAreas(checks);
+  if (checks === undefined || settling) return { ready: false, areas: [], loading: true };
+  const areas = blockingAreas(checks, source);
   for (const id of loop.blocking) {
+    // D-087: a Linear blocker applies to the linear source only.
+    if (source === "markdown" && /linear/i.test(id)) continue;
     const area = blockingAreas([{ id, state: "fail", detail: "", fix: "" }])[0];
-    if (area && !areas.includes(area)) areas.push(area);
+    // An id no area names still blocks: it must never drop silently.
+    const named = area ?? "Config";
+    if (!areas.includes(named)) areas.push(named);
   }
   const order = AREA.map(([, name]) => name);
   areas.sort((a, b) => order.indexOf(a) - order.indexOf(b));

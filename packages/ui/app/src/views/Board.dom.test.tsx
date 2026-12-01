@@ -137,13 +137,16 @@ let hang: Set<string>;
 let failing: Set<string>;
 /** When set, the next move POST answers only when the holder releases it, so the test
  *  can watch the optimistic render commit before the route answers. */
+let writes: Record<string, unknown> = {};
 let moveGate: Promise<Response> | undefined;
+/** The POST calls the app made, in order (MET-393). */
+let posts: Array<{ path: string; body: Record<string, unknown> }> = [];
 let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
+const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   if (url.includes("/api/events")) {
     return new Response(
@@ -156,6 +159,10 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
     );
   }
   const path = url.replace(/^https?:\/\/[^/]+/, "");
+  if (init?.method === "POST") {
+    posts.push({ path, body: JSON.parse(String(init.body ?? "{}")) });
+    if (path in writes) return json(writes[path]);
+  }
   if (path.includes("/move") && moveGate !== undefined) {
     const gate = moveGate;
     moveGate = undefined;
@@ -205,6 +212,8 @@ beforeEach(() => {
     "/api/status": { checks: [] },
   };
   hang = new Set();
+  posts = [];
+  writes = {};
   failing = new Set();
   vi.stubGlobal("EventSource", EventSourceStub);
   vi.stubGlobal("fetch", fetchStub);
@@ -911,4 +920,185 @@ test("reduced motion shows every card in its new column at once, with no travel 
     restoreRects();
     restoreReduced();
   }
+});
+
+// --- markdown tasks (MET-393): the same board writes, T- keys, no Linear link ----------
+
+const task = (key: string, state: string) =>
+  issue(key, state, { url: `.harnessd/tasks/${key}.md`, size: "S" });
+
+const LOCAL_BOARD = {
+  fetchedAt: ago(0),
+  issues: [task("T-1", "Backlog"), task("T-2", "Ready"), task("T-3", "Ready"), task("T-4", "Done")],
+};
+
+async function click(el: Element | null | undefined): Promise<void> {
+  await act(async () => {
+    (el as HTMLElement | null | undefined)?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+const menuItem = (label: string) =>
+  [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((e) =>
+    e.textContent?.includes(label),
+  );
+
+async function openMenu(key: string): Promise<void> {
+  const trigger = q<HTMLButtonElement>(`button[aria-label="Actions for ${key}"]`);
+  await act(async () => {
+    trigger?.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    trigger?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+test("a markdown card's menu shows the task path, not Open in Linear, and moves and reorders", async () => {
+  reads["/api/board"] = LOCAL_BOARD;
+  writes["/api/issues/T-3/move"] = task("T-3", "Ready");
+  await renderBoard();
+  await openMenu("T-3");
+  expect(document.body.textContent).toContain(".harnessd/tasks/T-3.md");
+  expect(document.body.textContent).not.toContain("Open in Linear");
+  await click(menuItem("Move to top"));
+  expect(posts.find((p) => p.path === "/api/issues/T-3/move")?.body).toMatchObject({
+    state: "Ready",
+    after: null,
+  });
+});
+
+test("a markdown card moves to another column from its menu", async () => {
+  reads["/api/board"] = LOCAL_BOARD;
+  writes["/api/issues/T-2/move"] = task("T-2", "In Progress");
+  await renderBoard();
+  await openMenu("T-2");
+  await click(menuItem("In Progress"));
+  expect(posts.find((p) => p.path === "/api/issues/T-2/move")?.body).toMatchObject({
+    state: "In Progress",
+  });
+});
+
+test("a markdown card's detail pane shows the path, and a comment posts to the task", async () => {
+  reads["/api/board"] = LOCAL_BOARD;
+  reads["/api/issues/T-2"] = {
+    issue: LOCAL_BOARD.issues[1],
+    description: "A local task.",
+    doneWhen: [],
+    parts: [],
+  };
+  writes["/api/issues/T-2/comment"] = {};
+  await renderBoard();
+  await click(q('button[data-opener="T-2"]'));
+  const pane = q('aside[aria-labelledby="detail-pane-title"]');
+  expect(pane?.textContent).toContain(".harnessd/tasks/T-2.md");
+  expect(pane?.textContent).not.toContain("Open in Linear");
+  const box = pane?.querySelector("textarea") as HTMLTextAreaElement;
+  await act(async () => {
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    set?.call(box, "Looks right.");
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await click(
+    [...(pane?.querySelectorAll("button") ?? [])].find((b) => b.textContent?.trim() === "Post"),
+  );
+  expect(posts.find((p) => p.path === "/api/issues/T-2/comment")?.body).toMatchObject({
+    body: "Looks right.",
+  });
+});
+
+async function typeInto(el: HTMLInputElement | HTMLTextAreaElement | null, value: string) {
+  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(proto.prototype, "value")?.set?.call(el, value);
+    el?.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+const byText = (root: ParentNode, sel: string, text: string) =>
+  [...root.querySelectorAll<HTMLElement>(sel)].find((e) => e.textContent?.trim() === text);
+
+test("create, edit and cancel on a markdown board go through the rendered Board", async () => {
+  reads["/api/board"] = LOCAL_BOARD;
+  reads["/api/issues/T-2"] = {
+    issue: LOCAL_BOARD.issues[1],
+    description: "A local task.",
+    doneWhen: [],
+    parts: [],
+  };
+  writes["/api/issues"] = task("T-5", "Backlog");
+  writes["/api/issues/T-2/edit"] = { ...task("T-2", "Ready"), title: "Renamed" };
+  writes["/api/issues/T-3/move"] = task("T-3", "Canceled");
+  await renderBoard();
+
+  // Create: the New issue dialog.
+  await click(byText(document, "button", "New issue"));
+  await typeInto(document.querySelector<HTMLInputElement>("#new-issue-title"), "A local task");
+  await click(byText(document, "button", "Create issue"));
+  expect(posts.find((p) => p.path === "/api/issues")?.body).toMatchObject({
+    title: "A local task",
+  });
+
+  // Edit: the detail pane's Edit form.
+  await click(q('button[data-opener="T-2"]'));
+  const pane = q('aside[aria-labelledby="detail-pane-title"]') as HTMLElement;
+  await click(pane.querySelector('button[aria-label="Edit T-2"]'));
+  await typeInto(
+    pane.querySelector<HTMLInputElement>('input[aria-label="Title of T-2"]'),
+    "Renamed",
+  );
+  await click(byText(pane, "button", "Save"));
+  expect(posts.find((p) => p.path === "/api/issues/T-2/edit")?.body).toMatchObject({
+    title: "Renamed",
+  });
+  expect(posts.find((p) => p.path === "/api/issues/T-2/edit")?.body).not.toHaveProperty(
+    "description",
+  );
+
+  // Cancel: Canceled in the card menu; the card leaves the board.
+  await act(async () => {
+    dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  await openMenu("T-3");
+  await click(menuItem("Canceled"));
+  await settle();
+  expect(posts.find((p) => p.path === "/api/issues/T-3/move")?.body).toMatchObject({
+    state: "Canceled",
+  });
+  expect(q('li[data-issue-key="T-3"]')).toBeNull();
+});
+
+test("an edit draft stays with its issue when another card is selected", async () => {
+  reads["/api/board"] = LOCAL_BOARD;
+  for (const n of [2, 3]) {
+    reads[`/api/issues/T-${n}`] = {
+      issue: LOCAL_BOARD.issues[n - 1],
+      description: `Body of T-${n}.`,
+      doneWhen: [],
+      parts: [],
+    };
+  }
+  writes["/api/issues/T-3/edit"] = task("T-3", "Ready");
+  await renderBoard();
+  await click(q('button[data-opener="T-2"]'));
+  let pane = q('aside[aria-labelledby="detail-pane-title"]') as HTMLElement;
+  await click(pane.querySelector('button[aria-label="Edit T-2"]'));
+  await typeInto(
+    pane.querySelector<HTMLInputElement>('input[aria-label="Title of T-2"]'),
+    "T-2 draft",
+  );
+
+  // Select another card without closing the pane.
+  await click(q('button[data-opener="T-3"]'));
+  await settle();
+  pane = q('aside[aria-labelledby="detail-pane-title"]') as HTMLElement;
+  expect(pane.querySelector('input[aria-label="Title of T-2"]')).toBeNull();
+  expect(pane.textContent).toContain("Body of T-3.");
+  expect(posts.some((p) => p.path.endsWith("/edit"))).toBe(false);
+
+  // T-3's own form starts from T-3's fields, never T-2's draft.
+  await click(pane.querySelector('button[aria-label="Edit T-3"]'));
+  const title = pane.querySelector<HTMLInputElement>('input[aria-label="Title of T-3"]');
+  expect(title?.value).toBe("Issue T-3");
+  await click(byText(pane, "button", "Save"));
+  expect(posts.some((p) => JSON.stringify(p.body).includes("T-2 draft"))).toBe(false);
 });

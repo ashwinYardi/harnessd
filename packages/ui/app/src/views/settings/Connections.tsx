@@ -15,13 +15,16 @@ import {
 import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import type { Status } from "../../hooks/useStatus.ts";
+import type { TaskSourceState } from "../../hooks/useTaskSource.ts";
 import { type SecretId, type SecretState, secretFor } from "../../lib/secrets.ts";
 import { connectionService } from "../../lib/services.ts";
 import { connectionCards } from "../../lib/setup.ts";
+import { checksFor } from "../../lib/task-source.ts";
 import { readSecrets } from "../../setupApi.ts";
 import { StudioEmptyState, StudioErrorState } from "../common.tsx";
 import { CheckLine, StateBadge } from "./parts.tsx";
 import { SecretField } from "./SecretField.tsx";
+import { TaskSourceCard } from "./TaskSourceCard.tsx";
 
 const LABEL = { ok: "OK", warn: "Warning", fail: "Failing", missing: "Not set up" } as const;
 
@@ -60,10 +63,21 @@ function useCardOrder(loads: number, ids: () => string[]): (a: string, b: string
   return (a, b) => at(a) - at(b);
 }
 
-export function Connections({ status }: { status: Status }) {
+export function Connections({
+  status,
+  taskSource,
+}: {
+  status: Status;
+  taskSource?: TaskSourceState | undefined;
+}) {
   const s = status.status;
   const { secrets, put, retry } = useSecrets();
-  const cards = s.status === "ready" ? connectionCards(s.data) : [];
+  const cards =
+    s.status === "ready"
+      ? connectionCards(checksFor(s.data, taskSource?.source) ?? []).filter(
+          (c) => !(c.id === "linear" && taskSource?.source === "markdown"),
+        )
+      : [];
   const byOrder = useCardOrder(status.loads, () =>
     [...cards].sort((a, b) => Number(a.state === "ok") - Number(b.state === "ok")).map((c) => c.id),
   );
@@ -86,6 +100,12 @@ export function Connections({ status }: { status: Status }) {
   }
   return (
     <div className="grid gap-3 sm:grid-cols-2">
+      {taskSource && (
+        <TaskSourceCard
+          checks={s.status === "ready" ? s.data.filter((c) => c.id.startsWith("tasks.")) : []}
+          taskSource={taskSource}
+        />
+      )}
       {[...cards]
         .sort((a, b) => byOrder(a.id, b.id))
         .map((card) => {

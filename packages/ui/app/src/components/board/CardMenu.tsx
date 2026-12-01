@@ -8,6 +8,7 @@ import { EllipsisIcon, ExternalLinkIcon } from "lucide-react";
 import { readyMenuMoves } from "../../lib/board.ts";
 import { cn } from "../../lib/cn.ts";
 import type { MoveInput } from "../../lib/issue-writes.ts";
+import { isLocalTask } from "../../lib/task-source.ts";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -18,13 +19,17 @@ import {
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu.tsx";
 
-/** The five state columns a card can move to (MET-311). */
+/** The state a cancel moves to: it has no column, a canceled card leaves the board. */
+export const CANCEL_TARGET = "Canceled";
+
+/** The five state columns a card can move to (MET-311), then Canceled (MET-393). */
 export const MOVE_TARGETS: readonly string[] = [
   "Backlog",
   "Ready",
   "In Progress",
   "In Review",
   "Done",
+  CANCEL_TARGET,
 ];
 
 export function CardMenu({
@@ -87,10 +92,16 @@ export function CardMenu({
           </>
         )}
         <DropdownMenuSeparator />
-        <DropdownMenuLinkItem closeOnClick href={issue.url} rel="noreferrer" target="_blank">
-          <ExternalLinkIcon aria-hidden="true" />
-          Open in Linear
-        </DropdownMenuLinkItem>
+        {isLocalTask(issue.url) ? (
+          <DropdownMenuLabel className="font-mono font-normal text-muted-foreground text-xs">
+            {issue.url}
+          </DropdownMenuLabel>
+        ) : (
+          <DropdownMenuLinkItem closeOnClick href={issue.url} rel="noreferrer" target="_blank">
+            <ExternalLinkIcon aria-hidden="true" />
+            Open in Linear
+          </DropdownMenuLinkItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

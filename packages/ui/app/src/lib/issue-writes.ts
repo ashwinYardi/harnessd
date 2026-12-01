@@ -106,6 +106,30 @@ export async function createIssue(input: CreateInput, keys: IdempotencyKeys): Pr
   return issue;
 }
 
+export interface EditInput {
+  title?: string;
+  description?: string;
+}
+
+const editFingerprint = (key: string, input: EditInput): string =>
+  `edit:${key}:${input.title ?? ""}|${input.description ?? ""}`;
+
+/** Edits an issue's title and description through `POST /api/issues/<key>/edit`. */
+export async function editIssue(
+  key: string,
+  input: EditInput,
+  keys: IdempotencyKeys,
+): Promise<BoardIssue> {
+  const fingerprint = editFingerprint(key, input);
+  const issue = await post<BoardIssue>(`/api/issues/${encodeURIComponent(key)}/edit`, {
+    ...(input.title === undefined ? {} : { title: input.title }),
+    ...(input.description === undefined ? {} : { description: input.description }),
+    idempotencyKey: keys.take(fingerprint),
+  });
+  keys.done(fingerprint);
+  return issue;
+}
+
 const commentFingerprint = (key: string, body: string): string => `comment:${key}:${body}`;
 
 /** Posts a markdown comment through `POST /api/issues/<key>/comment`. */

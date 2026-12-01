@@ -93,7 +93,8 @@ export interface PendingMove {
 export function moveConfirmed(pending: PendingMove, issues: readonly BoardIssue[]): boolean {
   if (pending.sent !== true || pending.result === undefined) return false;
   const card = issues.find((issue) => issue.key === pending.key);
-  if (card === undefined) return false;
+  // A canceled issue leaves the open board: its absence is the persisted result.
+  if (card === undefined) return pending.result.state.toLowerCase() === "canceled";
   return (
     card.state.toLowerCase() === pending.result.state.toLowerCase() &&
     card.sortOrder === pending.result.sortOrder

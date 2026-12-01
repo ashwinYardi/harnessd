@@ -8,6 +8,7 @@ import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useStat
 import { cn } from "../../lib/cn.ts";
 import {
   commentIssue,
+  editIssue,
   IdempotencyKeys,
   readIssueDetail,
   type WriteFailure,
@@ -15,6 +16,7 @@ import {
 } from "../../lib/issue-writes.ts";
 import { renderMarkdown, TaskCheck } from "../../lib/markdown.tsx";
 import type { ShellContext } from "../../lib/route.ts";
+import { isLocalTask } from "../../lib/task-source.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import {
@@ -25,6 +27,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu.tsx";
+import { Input } from "../ui/input.tsx";
 import { Kbd } from "../ui/kbd.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { toast } from "../ui/toast.tsx";
@@ -118,6 +121,10 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
   const keys = useRef(new IdempotencyKeys()).current;
   const [text, setText] = useState("");
   const [sending, setSending] = useState(false);
+  const [editing, setEditing] = useState<
+    { key: string; title: string; description: string } | undefined
+  >();
+  const [saving, setSaving] = useState(false);
 
   const load = useCallback((): (() => void) => {
     let alive = true;
@@ -174,7 +181,44 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
     }
   };
 
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    // The draft belongs to the issue it was typed for (also guarded by key={issueKey}).
+    if (editing === undefined || editing.key !== issueKey) return;
+    if (saving || detail.status !== "ready") return;
+    const title = editing.title.trim();
+    if (title === "") return;
+    // Only what changed goes in the body; the route needs at least one field.
+    const body = {
+      ...(title === detail.data.issue.title ? {} : { title }),
+      ...(editing.description === detail.data.description
+        ? {}
+        : { description: editing.description }),
+    };
+    if (Object.keys(body).length === 0) {
+      setEditing(undefined);
+      return;
+    }
+    setSaving(true);
+    try {
+      await editIssue(issueKey, body, keys);
+      setEditing(undefined);
+      setTick((t) => t + 1);
+      toast.add({ type: "success", title: "Issue saved", description: issueKey });
+    } catch (error) {
+      const failure = writeFailure(error);
+      toast.add({
+        type: "error",
+        title: "The edit did not save",
+        description: `${failure.code}: ${failure.message}`,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const logs = shell.api.logs.status === "ready" ? shell.api.logs.data : [];
+  const local = detail.status === "ready" && isLocalTask(detail.data.issue.url);
   return (
     <div className="flex flex-col gap-4" data-issue-key={issueKey} data-slot="issue-detail">
       {detail.status === "loading" && <DetailSkeleton />}
@@ -249,6 +293,20 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
             <IssueLogs logs={logs} issue={detail.data} />
           </Section>
           <div className="flex items-center gap-2">
+            <Button
+              aria-label={`Edit ${issueKey}`}
+              onClick={() =>
+                setEditing({
+                  key: issueKey,
+                  title: detail.data.issue.title,
+                  description: detail.data.description,
+                })
+              }
+              size="sm"
+              variant="outline"
+            >
+              Edit
+            </Button>
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={<Button size="sm" variant="outline" aria-label={`Move ${issueKey}`} />}
@@ -267,26 +325,65 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
                     {target}
                   </DropdownMenuItem>
                 ))}
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  onClick={() => {
-                    open(detail.data.issue.url, "_blank", "noreferrer");
-                  }}
-                >
-                  <ExternalLinkIcon aria-hidden="true" />
-                  Open in Linear
-                </DropdownMenuItem>
+                {!local && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      onClick={() => {
+                        open(detail.data.issue.url, "_blank", "noreferrer");
+                      }}
+                    >
+                      <ExternalLinkIcon aria-hidden="true" />
+                      Open in Linear
+                    </DropdownMenuItem>
+                  </>
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
-            <Button
-              render={<a href={detail.data.issue.url} rel="noreferrer" target="_blank" />}
-              size="sm"
-              variant="ghost"
-            >
-              <ExternalLinkIcon aria-hidden="true" />
-              Open in Linear
-            </Button>
+            {local ? (
+              <span
+                className="min-w-0 truncate font-mono text-muted-foreground text-xs"
+                data-slot="task-path"
+              >
+                {detail.data.issue.url}
+              </span>
+            ) : (
+              <Button
+                render={<a href={detail.data.issue.url} rel="noreferrer" target="_blank" />}
+                size="sm"
+                variant="ghost"
+              >
+                <ExternalLinkIcon aria-hidden="true" />
+                Open in Linear
+              </Button>
+            )}
           </div>
+          {editing !== undefined && (
+            <Section title="Edit">
+              <form className="flex flex-col gap-2" data-slot="issue-edit" onSubmit={save}>
+                <Input
+                  aria-label={`Title of ${issueKey}`}
+                  maxLength={255}
+                  onChange={(e) => setEditing({ ...editing, title: e.target.value })}
+                  value={editing.title}
+                />
+                <textarea
+                  aria-label={`Description of ${issueKey}`}
+                  className="min-h-24 w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-sm text-foreground shadow-xs/5 outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 dark:bg-input/32"
+                  onChange={(e) => setEditing({ ...editing, description: e.target.value })}
+                  value={editing.description}
+                />
+                <div className="flex items-center gap-2">
+                  <Button disabled={saving || editing.title.trim() === ""} size="sm" type="submit">
+                    Save
+                  </Button>
+                  <Button onClick={() => setEditing(undefined)} size="sm" variant="ghost">
+                    Cancel
+                  </Button>
+                </div>
+              </form>
+            </Section>
+          )}
           <Section title="Comment">
             <form className="flex flex-col gap-2" onSubmit={post}>
               <textarea
@@ -301,7 +398,11 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
                   }
                 }}
                 onChange={(event) => setText(event.target.value)}
-                placeholder="Write a comment for Linear. Markdown works."
+                placeholder={
+                  local
+                    ? "Write a comment for the task file. Markdown works."
+                    : "Write a comment for Linear. Markdown works."
+                }
                 value={text}
               />
               <div className="flex items-center gap-2">

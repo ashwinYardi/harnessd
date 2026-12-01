@@ -187,3 +187,59 @@ test("harnessSummary keeps a failed worktree write check, with its reason and fi
   ]);
   assert.equal(ok.worktreeWrite, undefined);
 });
+
+test("the banner drops Linear blockers when the source is markdown (D-087)", () => {
+  const checks = [c("linear.key", "missing"), c("github.auth", "ok")];
+  const loop = { state: "setup", blocking: ["linear.key", "LINEAR_API_KEY"] } as never;
+  assert.deepEqual(blockingAreas(checks, "markdown"), []);
+  assert.deepEqual(blockingAreas(checks), ["Linear"]);
+  assert.equal(startState(checks, loop, "markdown").ready, true);
+  assert.equal(startState(checks, loop, "linear").ready, false);
+});
+
+test("a failing tasks.* check blocks Start and names Tasks (MET-393)", () => {
+  const loop = { state: "setup", blocking: [] } as never;
+  const checks = [c("tasks.markdown", "fail"), c("github.auth", "ok")];
+  assert.deepEqual(blockingAreas(checks, "markdown"), ["Tasks"]);
+  assert.deepEqual(startState(checks, loop, "markdown").areas, ["Tasks"]);
+  assert.equal(startState(checks, loop, "markdown").ready, false);
+  const missing = [c("tasks.source", "missing", "linear source is not built yet")];
+  assert.equal(startState(missing, loop, "linear").ready, false);
+  const named = { state: "setup", blocking: ["tasks.source"] } as never;
+  assert.deepEqual(startState([], named, "linear").areas, ["Tasks"]);
+});
+
+test("blockers of the Tasks area give areas ['Tasks'] and ready=false (MET-393)", () => {
+  const loop = { state: "setup", blocking: [] } as never;
+  assert.deepEqual(startState([c("tasks.source", "fail")], loop, "linear").areas, ["Tasks"]);
+  const named = { state: "setup", blocking: ["tasks.markdown"] } as never;
+  const s = startState([c("github.auth", "ok")], named, "markdown");
+  assert.deepEqual(s.areas, ["Tasks"]);
+  assert.equal(s.ready, false);
+});
+
+test("a stale-ready state after a source change is not ready until fresh checks load", () => {
+  const loop = { state: "setup", blocking: [] } as never;
+  const stale = [c("github.auth", "ok")];
+  const settling = startState(stale, loop, "linear", true);
+  assert.equal(settling.ready, false);
+  assert.equal(settling.loading, true);
+  assert.equal(startState(stale, loop, "linear", false).ready, true);
+  const fresh = [c("github.auth", "ok"), c("linear.key", "missing")];
+  assert.deepEqual(startState(fresh, loop, "linear", false).areas, ["Linear"]);
+});
+
+test("an unmapped loop blocker still blocks, as Config", () => {
+  const loop = { state: "setup", blocking: ["mystery.thing"] } as never;
+  const s = startState([c("github.auth", "ok")], loop, "linear");
+  assert.deepEqual(s.areas, ["Config"]);
+  assert.equal(s.ready, false);
+});
+
+test("after a Local-to-Linear switch, a stale empty loop plus fresh checks is not ready", () => {
+  const loop = { state: "setup", blocking: [] } as never;
+  const fresh = [c("linear.key", "missing"), c("linear.team", "missing")];
+  const s = startState(fresh, loop, "linear", false);
+  assert.equal(s.ready, false);
+  assert.deepEqual(s.areas, ["Linear"]);
+});

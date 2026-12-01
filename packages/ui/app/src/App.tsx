@@ -18,6 +18,7 @@ import { useLoop } from "./hooks/useLoop.ts";
 import { usePause } from "./hooks/usePause.ts";
 import { useRoute } from "./hooks/useRoute.ts";
 import { useStatus } from "./hooks/useStatus.ts";
+import { useTaskSource } from "./hooks/useTaskSource.ts";
 import { type Theme, useTheme } from "./hooks/useTheme.ts";
 import { needsYou } from "./lib/board.ts";
 import { type Command, OPEN_COORDINATOR_PANEL, type ViewCommand } from "./lib/commands.ts";
@@ -56,6 +57,33 @@ export function App() {
   const pause = usePause(api.pause, api.setPause);
   const status = useStatus();
   const { refresh: refreshLoop } = loop;
+  const { retry: refreshStatus } = status;
+  // A saved source changes what blocks Start: read the checks and the loop again.
+  const afterSourceSave = useCallback(async (): Promise<boolean> => {
+    const [checksRead, loopRead] = await Promise.all([
+      refreshStatus(),
+      refreshLoop(true).then(
+        () => true,
+        () => false,
+      ),
+    ]);
+    return checksRead && loopRead;
+  }, [refreshStatus, refreshLoop]);
+  const taskSource = useTaskSource(afterSourceSave);
+  // A save whose refresh failed settles on the next full read of the checks, once the loop
+  // reads too: the loop's blockers belong to the new source as much as the checks do.
+  const { settle: settleSource, stale: sourceStale } = taskSource;
+  const checkLoads = status.loads;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new full read is the trigger
+  useEffect(() => {
+    if (!sourceStale) return;
+    void settleSource(() =>
+      refreshLoop(true).then(
+        () => true,
+        () => false,
+      ),
+    );
+  }, [checkLoads]);
 
   // First launch: a blocking check opens the Settings page that fixes it (MET-28).
   const opened = useRef(false);
@@ -101,7 +129,9 @@ export function App() {
       : undefined;
   // Things to fix, not checks: a harness or a connection counts once (MET-28).
   const failingChecks =
-    status.status.status === "ready" ? blockingAreas(status.status.data).length : 0;
+    status.status.status === "ready"
+      ? blockingAreas(status.status.data, taskSource.source).length
+      : 0;
 
   const title = ROUTES.find((r) => r.id === route.view)?.label ?? "Studio";
   useEffect(() => {
@@ -177,7 +207,7 @@ export function App() {
         id: key,
         title: issue?.title ?? key,
         trigger: () => null,
-        render: (shell) => <IssueDetailPane issueKey={key} shell={shell} />,
+        render: (shell) => <IssueDetailPane issueKey={key} key={key} shell={shell} />,
       });
     };
     addEventListener(OPEN_ISSUE_EVENT, onOpenIssue);
@@ -348,6 +378,7 @@ export function App() {
     recentRuns,
     route,
     status,
+    taskSource,
     coordinator,
     setViewCommands,
   };
@@ -410,6 +441,8 @@ export function App() {
                     ready: startState(
                       status.status.status === "ready" ? status.status.data : undefined,
                       loop.loop,
+                      taskSource.source,
+                      taskSource.settling,
                     ).ready,
                     starting: loop.starting,
                     onStart: () => void loop.start(),
