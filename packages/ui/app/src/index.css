@@ -426,6 +426,14 @@
       scroll-behavior: auto !important;
     }
   }
+  /* Mermaid moves each node and reads getBBox() at once. Any transition, even the 0.01 ms
+     one above, makes it read the old place, and the diagram gets a wrong viewBox. */
+  [data-diagram-box] *,
+  [data-diagram-box] ::after,
+  [data-diagram-box] ::before {
+    transition: none !important;
+    animation: none !important;
+  }
 }
 
 /* ---------- Studio (MET-326): the running order's motion (docs/design/studio/motion.md) ----------
@@ -456,19 +464,279 @@
   /* A reply's markdown: the 62ch measure of the prototype's .msg-body, and its inline code. */
   .chat-prose {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-2);
   }
   .chat-prose :where(p, ul, ol) {
     max-width: 62ch;
     text-wrap: pretty;
   }
-  .chat-prose :where(p > code, li > code) {
+
+  /* ---------- Markdown (MET-377): lib/markdown.tsx, in the chat and the issue pane ----------
+     One grid column that never grows past its box: a wide table, code block or diagram
+     scrolls inside its own frame, and the thread never scrolls sideways. */
+  .md {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+    min-width: 0;
+    font-size: var(--text-body);
+    line-height: 1.6;
+  }
+  .md :where(p, li, blockquote, h1, h2, h3, h4, h5, h6) {
+    overflow-wrap: break-word;
+  }
+  .md :where(h1, h2, h3, h4, h5, h6) {
+    font-weight: 600;
+    line-height: 1.3;
+    text-wrap: balance;
+    margin-top: var(--space-2);
+  }
+  .md > :where(h1, h2, h3, h4, h5, h6):first-child {
+    margin-top: 0;
+  }
+  .md :where(h1, h2) {
+    font-size: 1rem;
+  }
+  .md :where(h3, h4, h5, h6) {
+    font-size: 0.875rem;
+  }
+  .md :where(h5, h6) {
+    color: var(--fg-2);
+  }
+  .md :where(a) {
+    overflow-wrap: anywhere;
+  }
+  .md :where(del) {
+    color: var(--fg-2);
+  }
+  .md :where(:not(pre) > code) {
     font-family: var(--font-mono);
     font-size: 0.8125rem;
     background: var(--raised);
     border: var(--hairline) solid var(--line);
     padding: var(--space-px) var(--space-1);
     border-radius: var(--radius-sm);
+  }
+  .md :where(ul, ol) {
+    display: grid;
+    gap: var(--space-1);
+    padding-inline-start: 1.25rem;
+  }
+  .md :where(ul) {
+    list-style: disc;
+  }
+  .md :where(ul ul) {
+    list-style: circle;
+  }
+  .md :where(ol) {
+    list-style: decimal;
+  }
+  .md :where(li)::marker {
+    color: var(--fg-3);
+  }
+  .md :where(li > ul, li > ol) {
+    margin-top: var(--space-1);
+  }
+  .md :where(li > * + :is(p, pre, blockquote, .md-code, .md-table)) {
+    margin-top: var(--space-2);
+  }
+  /* A task list: the read-only TaskCheck stands where the bullet was. */
+  .md :where(ul.contains-task-list) {
+    list-style: none;
+    padding-inline-start: 0;
+  }
+  .md :where(li.task-list-item) {
+    position: relative;
+    padding-inline-start: 1.375rem;
+  }
+  .md .md-task-check {
+    position: absolute;
+    inset-inline-start: 0;
+    top: var(--space-0h);
+    display: inline-flex;
+  }
+  .md :where(blockquote) {
+    display: grid;
+    gap: var(--space-2);
+    padding-inline-start: var(--space-3);
+    border-inline-start: 2px solid var(--line-strong);
+    color: var(--fg-2);
+  }
+  .md :where(hr) {
+    border: 0;
+    border-top: var(--hairline) solid var(--line);
+    margin-block: var(--space-2);
+  }
+
+  /* A table scrolls sideways in its own frame. Rules between rows, no zebra. */
+  .md-table {
+    max-width: 100%;
+    overflow-x: auto;
+    border: var(--hairline) solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    outline: none;
+  }
+  .md-table:focus-visible {
+    box-shadow: 0 0 0 2px var(--focus);
+  }
+  .md-table table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  .md-table :where(th, td) {
+    padding: var(--space-1h) var(--space-3);
+    text-align: start;
+    vertical-align: top;
+  }
+  /* A cell ignores max-width, so its content block takes the cap: a cell grows to its
+     text up to 40ch, and a wider table scrolls in its frame instead of breaking words. */
+  .md-table .md-cell {
+    display: block;
+    width: max-content;
+    max-width: 40ch;
+  }
+  .md-table th {
+    color: var(--fg-2);
+    font-size: var(--text-meta);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .md-table :where(thead tr, tbody tr:not(:last-child)) {
+    border-bottom: var(--hairline) solid var(--line);
+  }
+  .md-table [data-align="center"] {
+    text-align: center;
+  }
+  /* No tabular figures: Schibsted Grotesk then sets the commas in 182,400 at figure width
+     (tokens.md, "Type scale"). */
+  .md-table [data-align="right"] {
+    text-align: end;
+  }
+  .md-table [data-align="right"] .md-cell {
+    margin-inline-start: auto;
+  }
+  .md-table [data-align="center"] .md-cell {
+    margin-inline: auto;
+  }
+
+  /* A code block or diagram: a header with the language and Copy, then the body. */
+  .md-code {
+    position: relative;
+    min-width: 0;
+    overflow: hidden;
+    border: var(--hairline) solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+  }
+  .md-code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    min-height: var(--space-8);
+    padding-inline: var(--space-3) var(--space-1);
+    border-bottom: var(--hairline) solid var(--line);
+  }
+  .md-code-lang {
+    font: 500 var(--text-data) / 1 var(--font-mono);
+    color: var(--fg-3);
+  }
+  .md-code pre {
+    max-width: 100%;
+    overflow-x: auto;
+    margin: 0;
+    padding: var(--space-3);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    line-height: 1.6;
+    tab-size: 2;
+  }
+  .md-code pre:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  .md-code pre code {
+    font: inherit;
+    white-space: pre;
+  }
+  .md-code-note {
+    padding: var(--space-2) var(--space-3);
+    border-top: var(--hairline) solid var(--line);
+    color: var(--fg-2);
+    font-size: var(--text-meta);
+  }
+  /* A diagram draws at its own size, so its labels stay at body size, and scrolls sideways
+     inside its box when it is wider. */
+  .md-diagram {
+    display: grid;
+    justify-content: safe center;
+    align-items: center;
+    min-height: 10rem;
+    padding: var(--space-4);
+    overflow-x: auto;
+  }
+  .md-diagram:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+  .md-diagram img {
+    max-width: none;
+    height: auto;
+  }
+  .md-diagram-wait {
+    color: var(--fg-3);
+    font-size: var(--text-meta);
+  }
+
+  /* Highlighted code (lowlight's hljs-* classes) in Studio tokens only. Cue red stays for
+     "needs you", so a deletion reads faint, not red. */
+  .md-code .hljs {
+    color: var(--fg);
+  }
+  .md-code
+    :where(
+      .hljs-keyword,
+      .hljs-built_in,
+      .hljs-type,
+      .hljs-selector-tag,
+      .hljs-doctag,
+      .hljs-name
+    ) {
+    color: var(--fg);
+    font-weight: 500;
+  }
+  .md-code
+    :where(.hljs-string, .hljs-regexp, .hljs-addition, .hljs-selector-attr, .hljs-template-tag) {
+    color: var(--go-text);
+  }
+  .md-code :where(.hljs-number, .hljs-literal, .hljs-symbol, .hljs-bullet, .hljs-link) {
+    color: var(--hold-text);
+  }
+  .md-code :where(.hljs-title, .hljs-section, .hljs-selector-id, .hljs-selector-class) {
+    color: var(--fg);
+    font-weight: 500;
+  }
+  .md-code
+    :where(
+      .hljs-attr,
+      .hljs-attribute,
+      .hljs-variable,
+      .hljs-template-variable,
+      .hljs-property,
+      .hljs-params
+    ) {
+    color: var(--fg-2);
+  }
+  .md-code :where(.hljs-comment, .hljs-quote, .hljs-meta, .hljs-deletion) {
+    color: var(--fg-3);
+  }
+  .md-code :where(.hljs-emphasis) {
+    font-style: italic;
+  }
+  .md-code :where(.hljs-strong) {
+    font-weight: 500;
   }
   /* The act-card heading (prototype .act-head h2): 18 px display. */
   .act-title {
@@ -678,4 +946,31 @@
 .board-grid .is-traveling > button,
 .board-grid [data-ghost] > li > button {
   box-shadow: var(--shadow-3);
+}
+
+/* The copy button's confirmation (MET-377): the check grows in once, in --go-text. Unlayered,
+   so it wins over the Button primitive's text utilities. Reduced motion stops the grow-in. */
+.md-copy-label {
+  display: inline-grid;
+  justify-items: start;
+}
+.md-copy-label > span {
+  grid-area: 1 / 1;
+}
+.md-copy-sizer {
+  visibility: hidden;
+}
+.md-copy[data-state="copied"],
+.md-copy[data-state="copied"]:hover {
+  color: var(--go-text);
+}
+.md-copy[data-state="copied"] svg {
+  color: inherit;
+  animation: md-copied var(--dur-base) var(--ease-out);
+}
+@keyframes md-copied {
+  from {
+    opacity: 0;
+    scale: 0.6;
+  }
 }

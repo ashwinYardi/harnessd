@@ -1,99 +1,73 @@
-// A small markdown renderer for the detail pane (MET-311): headings, paragraphs, lists,
-// read-only task-list checkboxes, fenced code blocks, inline code, bold, italic and links.
-// It turns markdown into React elements, so React escapes the text: raw HTML shows as
-// text, and no dangerouslySetInnerHTML runs anywhere. Links are http and https only
-// (rel="noreferrer", target="_blank"); the page CSP stays as it is (D-025).
+// The markdown renderer for the coordinator chat and the issue detail pane (MET-311,
+// MET-377): CommonMark and GFM through react-markdown and remark-gfm, highlighted code
+// through rehype-highlight, and Mermaid diagrams in lib/markdown-blocks.tsx.
+//
+// Safety: no rehype-raw, so raw HTML (`<script>`, `<img onerror>`) stays text; React escapes
+// it like any other text. Nothing here sets inner HTML. Only http and https URLs become an
+// href; any other link shows as its own markdown text. Images never load: a markdown image
+// is a link to its source, so the page CSP stays as it is (D-025).
+//
+// Streaming (D-074): the thread parses the whole text again on each delta. react-markdown
+// keys each element by its place among its siblings, so a block already on screen keeps its
+// DOM node. While streaming, an unclosed fence stays plain code, and a mermaid fence stays
+// code until the message is final.
+import type { Element, ElementContent, Root } from "hast";
+import bash from "highlight.js/lib/languages/bash";
+import css from "highlight.js/lib/languages/css";
+import diff from "highlight.js/lib/languages/diff";
+import go from "highlight.js/lib/languages/go";
+import ini from "highlight.js/lib/languages/ini";
+import javascript from "highlight.js/lib/languages/javascript";
+import json from "highlight.js/lib/languages/json";
+import markdown from "highlight.js/lib/languages/markdown";
+import python from "highlight.js/lib/languages/python";
+import rust from "highlight.js/lib/languages/rust";
+import sql from "highlight.js/lib/languages/sql";
+import typescript from "highlight.js/lib/languages/typescript";
+import xml from "highlight.js/lib/languages/xml";
+import yaml from "highlight.js/lib/languages/yaml";
 import { CheckIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import Markdown, { type Components } from "react-markdown";
+import rehypeHighlight from "rehype-highlight";
+import remarkGfm from "remark-gfm";
 import { cn } from "./cn.ts";
+import { CodeBlock, MermaidBlock, useScrolls } from "./markdown-blocks.tsx";
 
-const HEADING = /^(#{1,6})\s+(.*)$/;
-const BULLET = /^\s*[-*+]\s+(.*)$/;
-const ORDERED = /^\s*\d+[.)]\s+(.*)$/;
-const FENCE = /^\s*```\s*(\S*)\s*$/;
-const TASK = /^\[([ xX])\]\s+(.*)$/;
-// Inline, one pass: code, bold, italic and links, longest first so ** never reads as *.
-const INLINE =
-  /(`[^`]+`)|(\*\*[^*]+\*\*)|(__[^_]+__)|(\*[^*\s][^*]*\*)|(_[^_\s][^_]*_)|(\[([^\]]+)\]\(([^)\s]+)\))/g;
+/** The curated grammars (MET-377). Each grammar brings its aliases: ts, tsx, js, jsx, sh,
+ *  html, yml, md, py, rs, and toml through ini. Any other language stays plain code. */
+const LANGUAGES = {
+  bash,
+  css,
+  diff,
+  go,
+  ini,
+  javascript,
+  json,
+  markdown,
+  python,
+  rust,
+  sql,
+  typescript,
+  xml,
+  yaml,
+};
 
-/** Only http and https open; anything else shows as its text. */
-function safeHref(url: string): string | undefined {
-  return /^https?:\/\//i.test(url) ? url : undefined;
-}
+export type MarkdownOptions = {
+  /** The chat's live entry: unclosed fences stay plain, and no diagram renders yet. */
+  streaming?: boolean;
+};
 
-function inline(text: string, keyBase: string): ReactNode[] {
-  const out: ReactNode[] = [];
-  let last = 0;
-  let match: RegExpExecArray | null;
-  INLINE.lastIndex = 0;
-  for (;;) {
-    match = INLINE.exec(text);
-    if (match === null) break;
-    const [
-      token,
-      codeToken,
-      boldStar,
-      boldUnder,
-      italicStar,
-      italicUnder,
-      link,
-      linkText,
-      linkUrl,
-    ] = match;
-    if (token === undefined) break;
-    if (match.index > last) out.push(text.slice(last, match.index));
-    const key = `${keyBase}-${out.length}`;
-    if (codeToken !== undefined) {
-      out.push(
-        <code className="rounded-sm border bg-muted/60 px-1 font-mono text-[0.85em]" key={key}>
-          {codeToken.slice(1, -1)}
-        </code>,
-      );
-    } else if (boldStar !== undefined) {
-      out.push(
-        <strong className="font-semibold" key={key}>
-          {boldStar.slice(2, -2)}
-        </strong>,
-      );
-    } else if (boldUnder !== undefined) {
-      out.push(
-        <strong className="font-semibold" key={key}>
-          {boldUnder.slice(2, -2)}
-        </strong>,
-      );
-    } else if (italicStar !== undefined) {
-      out.push(<em key={key}>{italicStar.slice(1, -1)}</em>);
-    } else if (italicUnder !== undefined) {
-      out.push(<em key={key}>{italicUnder.slice(1, -1)}</em>);
-    } else if (link !== undefined) {
-      const href = safeHref(linkUrl ?? "");
-      if (href === undefined) {
-        out.push(`${linkText} (${linkUrl})`);
-      } else {
-        out.push(
-          <a
-            className="text-foreground underline underline-offset-4 hover:text-primary"
-            href={href}
-            key={key}
-            rel="noreferrer"
-            target="_blank"
-          >
-            {linkText}
-          </a>,
-        );
-      }
-    }
-    last = match.index + token.length;
-  }
-  if (last < text.length) out.push(text.slice(last));
-  return out;
+/** Only http and https open. Anything else (javascript:, data:, mailto:, relative) gives no
+ *  URL, and the link shows as its markdown text. */
+export function safeUrl(url: string): string | undefined {
+  return /^https?:\/\//i.test(url.trim()) ? url : undefined;
 }
 
 /** One read-only task-list checkbox: the pane never toggles it; Linear owns the state. */
 export function TaskCheck({ checked }: { checked: boolean }): ReactNode {
   return (
     <span
-      aria-hidden={undefined}
       className={cn(
         "mt-0.5 inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm border",
         checked
@@ -109,129 +83,207 @@ export function TaskCheck({ checked }: { checked: boolean }): ReactNode {
   );
 }
 
-/**
- * Renders markdown as React elements. Unknown block lines become paragraph text, so raw
- * HTML (`<script>`, an `<img>`) never runs: it is text like any other.
- */
-export function renderMarkdown(source: string): ReactNode {
-  if (source.trim() === "") return null;
-  const lines = source.replace(/\r\n?/g, "\n").split("\n");
-  const blocks: ReactNode[] = [];
-  let i = 0;
-  let key = 0;
+/** The plain text of a hast subtree, as the source wrote it. */
+function textOf(node: Element | ElementContent): string {
+  if (node.type === "text") return node.value;
+  if (node.type === "element") return node.children.map(textOf).join("");
+  return "";
+}
 
-  while (i < lines.length) {
-    const line = lines[i] ?? "";
-    const fence = FENCE.exec(line);
-    if (fence) {
-      const code: string[] = [];
-      i += 1;
-      while (i < lines.length && !FENCE.test(lines[i] ?? "")) {
-        code.push(lines[i] ?? "");
-        i += 1;
-      }
-      i += 1; // The closing fence.
-      blocks.push(
-        <pre
-          className="overflow-x-auto rounded-md border bg-muted/40 px-2.5 py-2 font-mono text-xs leading-relaxed"
-          data-slot="markdown-code"
-          key={key++}
-        >
-          <code>{code.join("\n")}</code>
-        </pre>,
-      );
-      continue;
-    }
-    const heading = HEADING.exec(line);
-    if (heading) {
-      const level = heading[1]?.length ?? 1;
-      const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
-      blocks.push(
-        <Tag
-          className={cn(
-            level <= 2 ? "font-semibold" : "font-medium",
-            "text-sm leading-snug text-pretty",
-          )}
-          key={key++}
-        >
-          {inline(heading[2] ?? "", `h${key}`)}
-        </Tag>,
-      );
-      i += 1;
-      continue;
-    }
-    const firstBullet = BULLET.exec(line);
-    const firstOrdered = ORDERED.exec(line);
-    if (firstBullet || firstOrdered) {
-      const orderedList = firstOrdered !== null;
-      // Each item is its bullet line plus the lines that lazily continue it.
-      const rawItems: string[][] = [];
-      while (i < lines.length) {
-        const raw = lines[i] ?? "";
-        const itemMatch = orderedList ? ORDERED.exec(raw) : BULLET.exec(raw);
-        if (itemMatch) {
-          rawItems.push([itemMatch[1] ?? ""]);
-        } else if (raw.trim() === "" || FENCE.test(raw) || HEADING.test(raw)) {
-          break; // A blank line, a fence or a heading ends the list.
-        } else {
-          rawItems.at(-1)?.push(raw.trim());
-        }
-        i += 1;
-      }
-      const List = orderedList ? "ol" : "ul";
-      blocks.push(
-        <List
-          className={cn("flex flex-col gap-1 ps-5", orderedList ? "list-decimal" : "list-disc")}
-          key={key++}
-        >
-          {rawItems.map((rawItem) => {
-            const text = rawItem.join(" ");
-            const task = TASK.exec(text);
-            const itemKey = key++;
-            return (
-              <li className="leading-relaxed" key={itemKey}>
-                {task ? (
-                  <span className="flex items-start gap-1.5">
-                    <TaskCheck checked={task[1] !== " "} />
-                    <span>{inline(task[2] ?? "", `t${itemKey}`)}</span>
-                  </span>
-                ) : (
-                  inline(text, `l${itemKey}`)
-                )}
-              </li>
-            );
-          })}
-        </List>,
-      );
-      continue;
-    }
-    if (line.trim() === "") {
-      i += 1;
-      continue;
-    }
-    // A paragraph: the lines up to the next blank, fence, heading or list, joined with
-    // the space a soft break stands for.
-    const paragraph: string[] = [line];
-    i += 1;
-    while (i < lines.length) {
-      const next = lines[i] ?? "";
-      if (
-        next.trim() === "" ||
-        FENCE.test(next) ||
-        HEADING.test(next) ||
-        BULLET.test(next) ||
-        ORDERED.test(next)
-      ) {
-        break;
-      }
-      paragraph.push(next);
-      i += 1;
-    }
-    blocks.push(
-      <p className="text-pretty leading-relaxed" key={key++}>
-        {inline(paragraph.join(" "), `p${key}`)}
-      </p>,
-    );
+/** The language a fenced block names (`language-ts`), if any. */
+function languageOf(code: Element | undefined): string | undefined {
+  const classes = code?.properties.className;
+  if (!Array.isArray(classes)) return undefined;
+  for (const c of classes) {
+    if (typeof c === "string" && c.startsWith("language-")) return c.slice("language-".length);
   }
-  return <div className="flex flex-col gap-2 text-sm">{blocks}</div>;
+  return undefined;
+}
+
+/** True when the fence the block opened with has its closing fence in the source. An
+ *  indented block has no fence, so it counts as closed. */
+export function fenceClosed(raw: string): boolean {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const open = /^ {0,3}(`{3,}|~{3,})/.exec(lines[0] ?? "");
+  if (open === null) return true;
+  const fence = open[1] ?? "```";
+  if (lines.length < 2) return false;
+  const last = (lines.at(-1) ?? "").trim();
+  return last.length >= fence.length && [...last].every((ch) => ch === fence[0]);
+}
+
+/**
+ * A rehype step before the highlighter. It stamps what the components need from the
+ * source on the nodes, so the component map stays one constant and React keeps each
+ * element across deltas. A fenced block gets `dataFence` (closed or open) and
+ * `dataStreaming`; while streaming, an open fence also gets `no-highlight`, so it grows in
+ * place as plain code and turns highlighted only once its closing fence arrives. A link or
+ * an image gets `dataRaw`, its markdown text, which shows when its URL is refused.
+ */
+function rehypeSourceFacts(options: { source: string; streaming: boolean }) {
+  const rawOf = (node: Element): string | undefined => {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    return start === undefined || end === undefined ? undefined : options.source.slice(start, end);
+  };
+  return (tree: Root) => {
+    const visit = (node: Root | Element) => {
+      for (const child of node.children) {
+        if (child.type !== "element") continue;
+        if (child.tagName === "a" || child.tagName === "img") {
+          child.properties.dataRaw = rawOf(child);
+        }
+        if (child.tagName === "pre") {
+          const raw = rawOf(child);
+          const closed = raw === undefined ? true : fenceClosed(raw);
+          child.properties.dataFence = closed ? "closed" : "open";
+          child.properties.dataStreaming = options.streaming;
+          const code = child.children.find(
+            (c): c is Element => c.type === "element" && c.tagName === "code",
+          );
+          if (code !== undefined && !closed && options.streaming) {
+            const classes = Array.isArray(code.properties.className)
+              ? code.properties.className
+              : [];
+            code.properties.className = [...classes, "no-highlight"];
+          }
+          continue;
+        }
+        visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
+/** The markdown text a refused link or image shows instead. */
+const rawText = (node: Element | undefined): string | undefined => {
+  const raw = node?.properties.dataRaw;
+  return typeof raw === "string" ? raw : undefined;
+};
+
+/** GFM column alignment as a data attribute the stylesheet reads, never an inline style. */
+const alignOf = (node: Element | undefined): string | undefined => {
+  const align = node?.properties.align;
+  return align === "left" || align === "center" || align === "right" ? align : undefined;
+};
+
+const LINK = "text-foreground underline underline-offset-4 hover:text-primary";
+
+/** A table in its own scroll frame, labelled by its header cells. */
+function TableFrame({ node, children }: { node: Element | undefined; children: ReactNode }) {
+  const [ref, scrolls] = useScrolls<HTMLElement>();
+  const head = node?.children.find(
+    (c): c is Element => c.type === "element" && c.tagName === "thead",
+  );
+  const names: string[] = [];
+  const collect = (el: Element) => {
+    for (const c of el.children) {
+      if (c.type !== "element") continue;
+      if (c.tagName === "th") names.push(textOf(c).trim());
+      else collect(c);
+    }
+  };
+  if (head !== undefined) collect(head);
+  const label = names.filter(Boolean).join(", ");
+  return (
+    // A labelled <section> is a region; it takes focus only when it scrolls.
+    <section
+      aria-label={label === "" ? "Table" : `Table: ${label}`}
+      className="md-table"
+      data-slot="markdown-table"
+      ref={ref}
+      tabIndex={scrolls ? 0 : undefined}
+    >
+      <table>{children}</table>
+    </section>
+  );
+}
+
+const COMPONENTS: Components = {
+  a({ node, href, children }) {
+    const url = href === undefined ? undefined : safeUrl(href);
+    if (url === undefined) return <span>{rawText(node) ?? children}</span>;
+    return (
+      <a className={LINK} href={url} rel="noreferrer" target="_blank">
+        {children}
+      </a>
+    );
+  },
+  // An image never loads (img-src is the page's own files): it is a link to its source.
+  img({ node, src, alt }) {
+    const url = typeof src === "string" ? safeUrl(src) : undefined;
+    if (url === undefined) return <span>{rawText(node) ?? alt}</span>;
+    return (
+      <a className={LINK} href={url} rel="noreferrer" target="_blank">
+        {alt || url}
+      </a>
+    );
+  },
+  input({ type, checked }) {
+    if (type !== "checkbox") return null;
+    return (
+      <span className="md-task-check">
+        <TaskCheck checked={checked === true} />
+      </span>
+    );
+  },
+  table({ node, children }) {
+    return <TableFrame node={node}>{children}</TableFrame>;
+  },
+  th({ node, children }) {
+    return (
+      <th data-align={alignOf(node)}>
+        <span className="md-cell">{children}</span>
+      </th>
+    );
+  },
+  td({ node, children }) {
+    return (
+      <td data-align={alignOf(node)}>
+        <span className="md-cell">{children}</span>
+      </td>
+    );
+  },
+  pre({ node, children }) {
+    const code = node?.children.find(
+      (c): c is Element => c.type === "element" && c.tagName === "code",
+    );
+    const language = languageOf(code);
+    const raw = code === undefined ? "" : textOf(code).replace(/\n$/, "");
+    const closed = node?.properties.dataFence !== "open";
+    if (language === "mermaid" && closed && node?.properties.dataStreaming !== true) {
+      return <MermaidBlock source={raw}>{children}</MermaidBlock>;
+    }
+    return (
+      <CodeBlock language={language} source={raw}>
+        {children}
+      </CodeBlock>
+    );
+  },
+};
+
+/**
+ * Renders markdown as React elements in one container. Pass `{ streaming: true }` for the
+ * chat's live entry. Returns null for blank text.
+ */
+export function renderMarkdown(source: string, options: MarkdownOptions = {}): ReactNode {
+  if (source.trim() === "") return null;
+  const streaming = options.streaming === true;
+  return (
+    <div className="md" data-slot="markdown">
+      <Markdown
+        components={COMPONENTS}
+        rehypePlugins={[
+          [rehypeSourceFacts, { source, streaming }],
+          [rehypeHighlight, { languages: LANGUAGES, detect: false }],
+        ]}
+        remarkPlugins={[remarkGfm]}
+        skipHtml={false}
+        urlTransform={(url) => safeUrl(url) ?? ""}
+      >
+        {source}
+      </Markdown>
+    </div>
+  );
 }

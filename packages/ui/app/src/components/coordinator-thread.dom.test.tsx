@@ -1484,3 +1484,36 @@ test("team writes show the agent, changes and refusal in separate result cards",
   expect(cards[1]?.textContent).toContain("The team needs exactly one coordinator.");
   expect(document.querySelector('[data-slot="coordinator-thinking"]')).toBeNull();
 });
+
+test("the streaming reply renders as streaming markdown: an open fence stays plain until the message is final (MET-377)", async () => {
+  serveThread(THREAD);
+  await render(<CoordinatorThread />);
+  await flush();
+  pushFrame("coordinator.message", item({ seq: 30, type: "user", turnId: "t30", text: "Show" }));
+  await flush();
+  pushFrame("coordinator.delta", {
+    turnId: "t30",
+    text: "| Part | Owner |\n|---|---|\n| Build | backend |\n\n```ts\nconst a = 1;",
+  });
+  await flush();
+  const live = document.querySelector('[data-slot="coordinator-streaming"]');
+  const table = live?.querySelector('[data-slot="markdown-table"]');
+  expect(table).not.toBeNull();
+  expect(live?.querySelector("pre code")?.classList.contains("hljs")).toBe(false);
+  pushFrame("coordinator.message", {
+    type: "assistant",
+    seq: 31,
+    v: 1,
+    id: "a31",
+    at: at(0),
+    turnId: "t30",
+    text: "| Part | Owner |\n|---|---|\n| Build | backend |\n\n```ts\nconst a = 1;\n```",
+  });
+  await flush();
+  const settled = [...document.querySelectorAll(".chat-prose")].find((el) =>
+    el.textContent?.includes("const a = 1;"),
+  );
+  // The same table node: the switch from streaming to final does not remount the block.
+  expect(settled?.querySelector('[data-slot="markdown-table"]')).toBe(table);
+  expect(settled?.querySelector("pre code.hljs .hljs-keyword")).not.toBeNull();
+});

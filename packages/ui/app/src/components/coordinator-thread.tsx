@@ -980,7 +980,7 @@ function GroupEntry({
           className="chat-prose min-w-0 [&_:is(p,ul,ol)]:text-wrap"
           data-slot={entry.kind === "streaming" ? "coordinator-streaming" : undefined}
         >
-          {renderMarkdown(entry.text)}
+          {renderMarkdown(entry.text, entry.kind === "streaming" ? { streaming: true } : undefined)}
         </div>
       );
     case "question":
