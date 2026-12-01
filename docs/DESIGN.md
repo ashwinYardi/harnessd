@@ -278,7 +278,8 @@ item in order: the owner's messages as quiet right-hand bubbles, the coordinator
 as streaming markdown, and tool calls behind one thinking line per turn. The line shows
 elapsed time and flags tool errors. Expand it to see each command, status and result.
 Each `harnessd ctl` write has its own result card with the change, while issue creation
-appears in the plan card. The thread follows the latest reply while you are at the bottom. Each MET-<n> key in a card links to that issue's detail, and each GitHub pull-request
+appears in the plan card. Move cards include the requested placement. Team cards name the
+agent and changed settings, and a failed team write shows the error message. The thread follows the latest reply while you are at the bottom. Each MET-<n> key in a card links to that issue's detail, and each GitHub pull-request
 url opens in a new tab. A compaction shows as one quiet divider, "Earlier messages
 summarized", that expands to the summary; the replaced messages stay above it. A send
 shows at once as a pending bubble; if the daemon refuses it or no echo arrives within

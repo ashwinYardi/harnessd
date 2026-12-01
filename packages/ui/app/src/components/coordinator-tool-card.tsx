@@ -261,35 +261,42 @@ export function CtlResultCard({
       <span className="mt-0.5">
         <StatusMark live={call.live && status !== "error"} status={status} />
       </span>
-      <p className="min-w-0 wrap-anywhere">
-        {key === undefined || parts === undefined || parts.length < 2 ? (
-          result.summary
-        ) : (
-          <>
-            {parts[0]}
-            <a
-              className={cn(
-                "rounded-sm font-mono underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
-                HIT_COARSE,
-              )}
-              href={hrefFor({ view: "board" }, ROUTES)}
-              onClick={(event) => {
-                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                event.preventDefault();
-                onOpenIssue(key);
-              }}
-            >
-              {key}
-            </a>
-            {parts.slice(1).join(key)}
-          </>
+      <div className="min-w-0 wrap-anywhere">
+        <p>
+          {key === undefined || parts === undefined || parts.length < 2 ? (
+            result.summary
+          ) : (
+            <>
+              {parts[0]}
+              <a
+                className={cn(
+                  "rounded-sm font-mono underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                  HIT_COARSE,
+                )}
+                href={hrefFor({ view: "board" }, ROUTES)}
+                onClick={(event) => {
+                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                  event.preventDefault();
+                  onOpenIssue(key);
+                }}
+              >
+                {key}
+              </a>
+              {parts.slice(1).join(key)}
+            </>
+          )}
+          {result.error !== undefined && (
+            <span className="text-destructive-foreground"> · {result.error}</span>
+          )}
+          {status === "interrupted" && (
+            <span className="text-muted-foreground"> · Interrupted</span>
+          )}
+          {status === "running" && <span className="text-muted-foreground"> · Running</span>}
+        </p>
+        {result.message !== undefined && (
+          <p className="mt-1 text-muted-foreground text-xs">{result.message}</p>
         )}
-        {result.error !== undefined && (
-          <span className="text-destructive-foreground"> · {result.error}</span>
-        )}
-        {status === "interrupted" && <span className="text-muted-foreground"> · Interrupted</span>}
-        {status === "running" && <span className="text-muted-foreground"> · Running</span>}
-      </p>
+      </div>
     </div>
   );
 }

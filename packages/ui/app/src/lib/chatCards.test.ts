@@ -137,7 +137,8 @@ test("thinking time uses turn records, with fixed stopped and failed durations",
 test("ctl writes classify argv across shell wrappers, with a JSON error for a rejected write", () => {
   const [group] = chatRows(
     [
-      tool("reorder", "harnessd ctl issue reorder MET-12 --top"),
+      tool("after", "harnessd ctl move MET-12 Ready --after MET-13"),
+      tool("top", "harnessd ctl move --top MET-12 Ready"),
       {
         ...tool("edit", ""),
         args: { argv: ["harnessd", "ctl", "edit", "MET-12", "--title", "New title"] },
@@ -147,7 +148,7 @@ test("ctl writes classify argv across shell wrappers, with a JSON error for a re
       tool("pause", "harnessd ctl pause --reason='Inspect MET-12'"),
       tool(
         "failed",
-        "harnessd ctl move MET-12 Ready",
+        "harnessd ctl move --top MET-12 Ready",
         'Output:\n{"error":"busy","message":"Running"}',
       ),
       tool("echo", 'echo "harnessd ctl pause"'),
@@ -158,7 +159,8 @@ test("ctl writes classify argv across shell wrappers, with a JSON error for a re
   assert.deepEqual(
     group.items.flatMap((item) => (item.kind === "result" ? [item.result] : [])),
     [
-      { key: "MET-12", summary: "MET-12 reordered" },
+      { key: "MET-12", summary: "MET-12 moved to Ready, after MET-13" },
+      { key: "MET-12", summary: "MET-12 moved to Ready, top" },
       { key: "MET-12", summary: "MET-12 edited" },
       { key: "MET-12", summary: "Comment on MET-12" },
       { summary: "Loop resumed" },
@@ -168,3 +170,75 @@ test("ctl writes classify argv across shell wrappers, with a JSON error for a re
   );
   assert.equal(group.items.at(-1)?.kind, "thinking");
 });
+
+test("team mutations get result cards and bare team remains a read", () => {
+  const [group] = chatRows(
+    [
+      tool("read", "harnessd ctl team"),
+      tool(
+        "set",
+        'harnessd ctl team set --role frontend writer --harness=codex --model "gpt-5" --effort "" --skills tdd,impeccable',
+      ),
+      tool("remove", "harnessd ctl team remove writer"),
+      tool(
+        "refused",
+        "harnessd ctl team remove coordinator",
+        '{"error":"refused","message":"The team needs exactly one coordinator."}',
+      ),
+      tool(
+        "missing",
+        "harnessd ctl team remove writer",
+        '{"error":"not_found","message":"The team has no agent named writer."}',
+      ),
+    ],
+    [],
+  );
+  assert.ok(group?.kind === "group");
+  assert.deepEqual(
+    group.items.map((item) => item.kind),
+    ["thinking", "result", "result", "result", "result"],
+  );
+  assert.deepEqual(
+    group.items.flatMap((item) => (item.kind === "result" ? [item.result] : [])),
+    [
+      {
+        summary:
+          "Set writer · role frontend · harness codex · model gpt-5 · effort default · skills tdd,impeccable",
+      },
+      { summary: "writer removed" },
+      {
+        summary: "Remove coordinator",
+        error: "refused",
+        message: "The team needs exactly one coordinator.",
+      },
+      {
+        summary: "Remove writer",
+        error: "not_found",
+        message: "The team has no agent named writer.",
+      },
+    ],
+  );
+});
+
+for (const [command, title] of [
+  ["cd /repo && harnessd ctl create --title 'Fix the queue'", "Fix the queue"],
+  [
+    'ROOT="/repo; x" harnessd ctl issue create --title="Fix \\"the queue\\"" --state Ready',
+    'Fix "the queue"',
+  ],
+  [
+    "printf 'a; harnessd ctl create --title wrong'; harnessd ctl create --title 'Keep | and &&' ",
+    "Keep | and &&",
+  ],
+  ["cd /repo\nharnessd ctl create --title 'Run next'", "Run next"],
+] as const) {
+  test(`create after shell setup stays in the plan: ${title}`, () => {
+    const [group] = chatRows([tool("create", command, '{"key":"MET-12"}')], []);
+    assert.ok(group?.kind === "group");
+    assert.equal(group.items.length, 1);
+    const [plan] = group.items;
+    assert.ok(plan?.kind === "plan");
+    assert.equal(plan.parts[0]?.title, title);
+    assert.equal(plan.parts[0]?.key, "MET-12");
+  });
+}

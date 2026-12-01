@@ -48,14 +48,47 @@ export function commandLine(tool: string, args: unknown): string {
 
 const commandOf = (entry: ToolEntry) => commandLine(entry.tool, entry.args);
 
-function shellWords(command: string): string[] {
-  // Keep quoted arguments together, including fragments in words such as --state="In Progress".
-  return (command.match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\;&|<>])+/g) ?? []).map((word) =>
-    word.replace(
-      /'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
-      (_, single, double, escaped) => single ?? double?.replace(/\\(["\\$])/g, "$1") ?? escaped,
-    ),
+function shellSegments(command: string): string[][] {
+  // Match whole quoted words before considering unquoted shell separators.
+  const tokens = command.match(
+    /(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\;&|<>])+|&&|\|\||[;|&\n]/g,
   );
+  const segments: string[][] = [[]];
+  for (const token of tokens ?? []) {
+    if (/^(?:&&|\|\||[;|&\n])$/.test(token)) {
+      segments.push([]);
+      continue;
+    }
+    segments
+      .at(-1)
+      ?.push(
+        token.replace(
+          /'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
+          (_, single, double, escaped) => single ?? double?.replace(/\\(["\\$])/g, "$1") ?? escaped,
+        ),
+      );
+  }
+  return segments;
+}
+
+function ctlSegment(words: readonly string[]): string[] | undefined {
+  const start = words.findIndex((word) => !/^[A-Za-z_]\w*=/.test(word));
+  if (start === -1) return undefined;
+  const [bin, sub, ...args] = words.slice(start);
+  // Codex records the shell invocation around the command.
+  if (/(?:^|\/)(?:bash|zsh|sh)$/.test(bin ?? "") && /^-[il]*c$/.test(sub ?? "")) {
+    return findCtlSegment(shellSegments(args[0] ?? ""));
+  }
+  if (!/(?:^|\/)harnessd$/.test(bin ?? "") || sub !== "ctl") return undefined;
+  return args[0] === "issue" ? args.slice(1) : args;
+}
+
+function findCtlSegment(segments: readonly string[][]): string[] | undefined {
+  for (const segment of segments) {
+    const args = ctlSegment(segment);
+    if (args !== undefined) return args;
+  }
+  return undefined;
 }
 
 function ctlArgs(entry: ToolEntry): string[] {
@@ -65,17 +98,54 @@ function ctlArgs(entry: ToolEntry): string[] {
     : input !== null && typeof input === "object"
       ? (input as Record<string, unknown>).argv
       : undefined;
-  const words =
+  const segments =
     Array.isArray(argv) && argv.every((part) => typeof part === "string")
-      ? argv
-      : shellWords(commandOf(entry));
-  // Codex records the shell invocation around the command.
-  const command =
-    /(?:^|\/)(?:bash|zsh|sh)$/.test(words[0] ?? "") && /^-[il]*c$/.test(words[1] ?? "")
-      ? shellWords(words[2] ?? "")
-      : words;
-  if (!/(?:^|\/)harnessd$/.test(command[0] ?? "") || command[1] !== "ctl") return [];
-  return command.slice(command[2] === "issue" ? 3 : 2);
+      ? [argv]
+      : shellSegments(commandOf(entry));
+  return findCtlSegment(segments) ?? [];
+}
+
+// Keep these value flags aligned with packages/cli/src/ctl.ts.
+const VALUE_FLAGS = new Set([
+  "--after",
+  "--idempotency-key",
+  "--title",
+  "--description",
+  "--description-file",
+  "--milestone",
+  "--priority",
+  "--state",
+  "--file",
+  "--reason",
+  "--role",
+  "--harness",
+  "--model",
+  "--effort",
+  "--skills",
+  "--instructions-file",
+]);
+
+function parseCtlArgs(args: readonly string[]) {
+  const positionals: string[] = [];
+  const values = new Map<string, string>();
+  let top = false;
+  for (let index = 0; index < args.length; index++) {
+    const token = args[index] ?? "";
+    const equal = token.indexOf("=");
+    const flag = equal < 0 ? token : token.slice(0, equal);
+    if (token === "--top") {
+      top = true;
+    } else if (VALUE_FLAGS.has(flag)) {
+      const value = equal < 0 ? args[index + 1] : token.slice(equal + 1);
+      if (value !== undefined && (equal >= 0 || !value.startsWith("--"))) {
+        values.set(flag, value);
+        if (equal < 0) index++;
+      }
+    } else {
+      positionals.push(token);
+    }
+  }
+  return { positionals, values, top };
 }
 
 /** True for a ctl create call, which belongs to the turn's plan. */
@@ -87,6 +157,7 @@ interface CtlResult {
   key?: string;
   summary: string;
   error?: string;
+  message?: string;
 }
 
 function resultFields(result: string | undefined): Record<string, unknown> {
@@ -103,34 +174,70 @@ function resultFields(result: string | undefined): Record<string, unknown> {
   return {};
 }
 
+const TEAM_FIELDS = ["role", "harness", "model", "effort", "skills"] as const;
+
+function ctlError(call: ToolEntry, output: Record<string, unknown>): string | undefined {
+  return typeof output.error === "string"
+    ? output.error
+    : call.status === "error"
+      ? "Tool error"
+      : undefined;
+}
+
+function teamResult(call: ToolEntry, args: readonly string[]): CtlResult | undefined {
+  const [action, ...rest] = args;
+  if (action !== "set" && action !== "remove") return undefined;
+  const { positionals, values } = parseCtlArgs(rest);
+  const subject = positionals[0] ?? "agent";
+  const output = resultFields(call.result);
+  const error = ctlError(call, output);
+  let summary: string;
+  if (action === "remove") {
+    summary =
+      error === undefined && call.status === "done" ? `${subject} removed` : `Remove ${subject}`;
+  } else {
+    const changes = TEAM_FIELDS.flatMap((field) => {
+      const value = values.get(`--${field}`);
+      return value === undefined
+        ? []
+        : [`${field} ${value || (field === "skills" ? "none" : "default")}`];
+    });
+    summary = [`Set ${subject}`, ...changes].join(" · ");
+  }
+  return {
+    summary,
+    ...(error === undefined ? {} : { error }),
+    ...(error !== undefined && typeof output.message === "string"
+      ? { message: output.message }
+      : {}),
+  };
+}
+
 function ctlResult(call: ToolEntry): CtlResult | undefined {
-  const [action, issue, ...args] = ctlArgs(call);
+  const [action, ...args] = ctlArgs(call);
+  if (action === "team") return teamResult(call, args);
   const loop = action === "pause" || action === "resume";
   if (
     !loop &&
     action !== "move" &&
-    action !== "reorder" &&
     action !== "comment" &&
     action !== "edit" &&
     action !== "cancel"
   )
     return undefined;
+  const {
+    positionals: [issue, target],
+    values,
+    top,
+  } = parseCtlArgs(args);
   const output = resultFields(call.result);
   const key = loop
     ? undefined
     : (ISSUE_KEY.exec(typeof output.key === "string" ? output.key : "")?.[0] ??
       ISSUE_KEY.exec(issue ?? "")?.[0]);
   const subject = key ?? "issue";
-  const state =
-    typeof output.state === "string"
-      ? output.state
-      : args[0] === "--state"
-        ? args[1]
-        : args[0]?.startsWith("--state=")
-          ? args[0].slice(8)
-          : args[0]?.startsWith("-")
-            ? undefined
-            : args[0];
+  const state = typeof output.state === "string" ? output.state : (target ?? values.get("--state"));
+  const after = values.get("--after");
   let summary: string;
   switch (action) {
     case "move":
@@ -139,9 +246,6 @@ function ctlResult(call: ToolEntry): CtlResult | undefined {
         state || action === "cancel"
           ? `${subject} moved to ${state ?? "Canceled"}`
           : `${subject} moved`;
-      break;
-    case "reorder":
-      summary = `${subject} reordered`;
       break;
     case "comment":
       summary = `Comment on ${subject}`;
@@ -156,12 +260,11 @@ function ctlResult(call: ToolEntry): CtlResult | undefined {
       summary = "Loop resumed";
       break;
   }
-  const error =
-    typeof output.error === "string"
-      ? output.error
-      : call.status === "error"
-        ? "Tool error"
-        : undefined;
+  if (action === "move") {
+    if (top) summary += ", top";
+    else if (after !== undefined) summary += `, after ${after}`;
+  }
+  const error = ctlError(call, output);
   if (error !== undefined || call.status !== "done") {
     const verb = action[0]?.toUpperCase() + action.slice(1);
     summary = `${verb} ${loop ? "loop" : subject}`;
@@ -210,13 +313,8 @@ export function thinkingText(item: Extract<GroupItem, { kind: "thinking" }>, now
   return running ? `Thinking · ${time}` : `Thought for ${time}${outcome}`;
 }
 
-/** A flag's value in a command line: `--title "x"`, `--title 'x'` or `--title x`. */
-function flagValue(command: string, flag: string): string | undefined {
-  const match = new RegExp(`${flag}(?:=|\\s+)(?:"((?:[^"\\\\]|\\\\.)*)"|'([^']*)'|(\\S+))`).exec(
-    command,
-  );
-  if (match === null) return undefined;
-  return (match[1] ?? match[2] ?? match[3])?.replace(/\\"/g, '"');
+function createFlag(entry: ToolEntry, flag: string): string | undefined {
+  return parseCtlArgs(ctlArgs(entry).slice(1)).values.get(flag);
 }
 
 /**
@@ -225,7 +323,7 @@ function flagValue(command: string, flag: string): string | undefined {
  * to the title the call asked for.
  */
 export function createdIssue(entry: ToolEntry): PlanPart {
-  const asked = flagValue(commandOf(entry), "--title");
+  const asked = createFlag(entry, "--title");
   let key: string | undefined;
   let title: string | undefined;
   if (entry.result !== undefined) {
@@ -268,7 +366,7 @@ function mentionText(entry: ChatEntry): string {
 
 /** The created-in state when every call of the plan names the same `--state`. */
 function planState(parts: readonly PlanPart[]): string | undefined {
-  const states = new Set(parts.map((p) => flagValue(commandOf(p.call), "--state")));
+  const states = new Set(parts.map((p) => createFlag(p.call, "--state")));
   const [only] = states;
   return states.size === 1 && only !== undefined ? only : undefined;
 }

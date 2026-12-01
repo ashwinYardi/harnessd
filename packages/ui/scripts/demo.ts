@@ -1204,12 +1204,16 @@ if (!empty) {
   pushChat({
     type: "user",
     turnId: writeTurn,
-    text: "Move MET-46 to Ready, comment, then cycle the loop.",
+    text: "Move MET-46 to Ready, comment, set the QA model, then pause and resume.",
   });
   pushChat({ type: "turn", turnId: writeTurn, state: "started" });
   for (const [command, output] of [
     ["harnessd ctl move MET-46 Ready", { key: "MET-46", state: "Ready" }],
     ['harnessd ctl comment MET-46 "Ready for the next run."', { key: "MET-46" }],
+    [
+      "harnessd ctl team set qa --harness codex --model gpt-5",
+      { agents: [{ name: "qa", harness: "codex", model: "gpt-5" }] },
+    ],
     ["harnessd ctl pause", { paused: true }],
     ["harnessd ctl resume", { paused: false }],
   ] as const) {

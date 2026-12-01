@@ -1437,7 +1437,7 @@ test("folding many calls exposes an error and keeps scroll position during live 
       turnId: "new",
       callId: "move",
       tool: "shell",
-      args: { command: "harnessd ctl move MET-46 Ready" },
+      args: { command: "harnessd ctl move --top MET-46 Ready" },
       status: "error",
       result: '{"error":"busy","message":"The issue is running"}',
     }),
@@ -1446,7 +1446,41 @@ test("folding many calls exposes an error and keeps scroll position during live 
   expect(
     list.querySelector('[data-slot="coordinator-ctl-result"][data-status="error"]')?.textContent,
   ).toBe("Move MET-46 · busy");
+  expect(
+    list.querySelector('[data-slot="coordinator-ctl-result"][data-status="error"] a')?.textContent,
+  ).toBe("MET-46");
   expect(button?.getAttribute("aria-expanded")).toBe("true");
   expect(list.scrollTop).toBe(675);
   expect(document.activeElement).toBe(area);
+});
+
+test("team writes show the agent, changes and refusal in separate result cards", async () => {
+  serveThread([
+    item({
+      seq: 1,
+      type: "tool",
+      callId: "set",
+      tool: "shell",
+      args: { command: "harnessd ctl team set writer --harness codex" },
+      status: "done",
+    }),
+    item({
+      seq: 2,
+      type: "tool",
+      callId: "remove",
+      tool: "shell",
+      args: { command: "harnessd ctl team remove coordinator" },
+      status: "error",
+      result: '{"error":"refused","message":"The team needs exactly one coordinator."}',
+    }),
+  ]);
+  await render(<CoordinatorThread />);
+  const cards = document.querySelectorAll('[data-slot="coordinator-ctl-result"]');
+  expect(cards.length).toBe(2);
+  expect(cards[0]?.textContent).toBe("Set writer · harness codex");
+  expect(cards[0]?.querySelector("a")).toBeNull();
+  expect(cards[1]?.getAttribute("data-status")).toBe("error");
+  expect(cards[1]?.textContent).toContain("Remove coordinator · refused");
+  expect(cards[1]?.textContent).toContain("The team needs exactly one coordinator.");
+  expect(document.querySelector('[data-slot="coordinator-thinking"]')).toBeNull();
 });
