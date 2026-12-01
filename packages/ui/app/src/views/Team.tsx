@@ -57,6 +57,7 @@ import {
 } from "../components/ui/select.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
 import { Spinner } from "../components/ui/spinner.tsx";
+import { toast } from "../components/ui/toast.tsx";
 import { usePin } from "../hooks/usePin.ts";
 import { agentCardState, agentStateText } from "../lib/agentState.ts";
 import { cn } from "../lib/cn.ts";
@@ -73,6 +74,8 @@ import { ROUTES } from "../routes.tsx";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
+import type { FallbackStep } from "./settings/team.ts";
+import { type ChainOverride, chainKey, TeamChain } from "./TeamChain.tsx";
 
 /** The card grid: one column on a phone, two on a tablet, three from 1280 px (the comp).
  *  Each card spans three rows on a subgrid, so head, run and foot line up across a row. */
@@ -621,13 +624,13 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
   const [team, setTeam] = useState<
     | { status: "loading" }
     | { status: "error"; error: string }
-    | { status: "ready"; agents: TeamAgent[] }
+    | { status: "ready"; agents: TeamAgent[]; revision?: string }
   >({ status: "loading" });
   const loadTeam = useCallback(async () => {
     try {
-      const { agents: rows } = await readTeam();
+      const { agents: rows, revision } = await readTeam();
       // An older daemon answers without a list; the cards then show what the snapshot has.
-      setTeam({ status: "ready", agents: rows ?? [] });
+      setTeam({ status: "ready", agents: rows ?? [], ...(revision ? { revision } : {}) });
     } catch (e) {
       setTeam({ status: "error", error: message(e) });
     }
@@ -673,7 +676,11 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
   }, []);
   const harnessesOf = useMemo(() => {
     const set = new Set<string>();
-    for (const agent of snapshot?.agents ?? []) set.add(agent.harness);
+    for (const agent of snapshot?.agents ?? []) {
+      set.add(agent.harness);
+      // Each fallback step has a model menu, so its harness's list is read too.
+      for (const step of agent.chain ?? []) set.add(step.harness);
+    }
     if (team.status === "ready") {
       for (const agent of team.agents) set.add(agent.harness);
     }
@@ -768,7 +775,7 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
         if (!fresh.some((row) => row.name === agent.name)) {
           throw new Error(`${agent.name} is no longer in the team. Reload the view first.`);
         }
-        setTeam({ status: "ready", agents: fresh });
+        setTeam({ status: "ready", agents: fresh, ...(revision ? { revision } : {}) });
         // The whole fresh team goes out, with only this member's harness, model or
         // effort changed (MET-305, MET-344).
         const rows = fresh.map((row) =>
@@ -792,7 +799,12 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
           }));
           // The saved rows remain usable if the follow-up read fails.
           await readTeam().then(
-            (saved) => setTeam({ status: "ready", agents: saved.agents ?? [] }),
+            (saved) =>
+              setTeam({
+                status: "ready",
+                agents: saved.agents ?? [],
+                ...(saved.revision ? { revision: saved.revision } : {}),
+              }),
             () => {},
           );
           return;
@@ -823,6 +835,80 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
       setSavePending(false);
     }
   }, []);
+
+  // The fallback edits (MET-385): each one shows at once, then saves through the team route
+  // with the revision of the last read. Edits go out one after another, so a quick run of
+  // Alt+Arrow moves never posts a stale revision. A failure drops the shown edit; a 409
+  // `stale_team` also reads the team again.
+  const teamRef = useRef(team);
+  teamRef.current = team;
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const [chainEdits, setChainEdits] = useState<Record<string, ChainOverride>>({});
+  const saveFallbacks = useCallback(
+    (agent: AgentView, next: FallbackStep[] | null) => {
+      if (next !== null) {
+        setChainEdits((e) => ({ ...e, [agent.name]: { steps: next, base: chainKey(agent) } }));
+      }
+      const dropEdit = () =>
+        setChainEdits((e) => {
+          const { [agent.name]: _drop, ...rest } = e;
+          return rest;
+        });
+      queue.current = queue.current.then(async () => {
+        const current = teamRef.current;
+        if (current.status !== "ready") {
+          dropEdit();
+          return;
+        }
+        setLatestSaveName(agent.name);
+        setSaves((s) => ({ ...s, [agent.name]: { kind: "saving" } }));
+        try {
+          const rows = current.agents.map((row) => ({
+            name: row.name,
+            role: row.role,
+            harness: row.harness,
+            model: row.model,
+            ...(row.name === agent.name ? { fallbacks: next } : {}),
+          }));
+          const res = await saveTeam(rows, current.revision);
+          const saved = await readTeam().catch(() => undefined);
+          const agents = saved?.agents ?? res.agents ?? [];
+          const ready = {
+            status: "ready" as const,
+            agents,
+            ...(saved?.revision ? { revision: saved.revision } : {}),
+          };
+          teamRef.current = ready;
+          setTeam(ready);
+          setSaves((s) => ({
+            ...s,
+            [agent.name]: { kind: "saved", ...(res.syncError ? { syncError: res.syncError } : {}) },
+          }));
+        } catch (e) {
+          dropEdit();
+          setSaves((s) => {
+            const { [agent.name]: _drop, ...rest } = s;
+            return rest;
+          });
+          if (e instanceof ApiError && e.status === 409 && e.code === "stale_team") {
+            toast.add({
+              type: "error",
+              title: "The team changed elsewhere",
+              description: "The team was reloaded. Make the change again.",
+            });
+            await loadTeam();
+          } else {
+            toast.add({
+              type: "error",
+              title: `The fallbacks of ${agent.name} did not save`,
+              description: message(e),
+            });
+          }
+        }
+      });
+    },
+    [loadTeam],
+  );
 
   // Each card's state, once per render: the character, the lamp and the toolbar count agree.
   const stateOf = (agent: AgentView): AgentAvatarState =>
@@ -1016,6 +1102,20 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
                       readOnlyOnly={agent.role === "coordinator"}
                       teamReady={!savePending && rowOf(agent.name) !== undefined}
                       value={value}
+                    />
+                    <TeamChain
+                      agent={agent}
+                      cards={cards}
+                      disabled={rowOf(agent.name) === undefined}
+                      models={models}
+                      now={now}
+                      onSave={(next) => saveFallbacks(agent, next)}
+                      override={
+                        chainEdits[agent.name]?.base === chainKey(agent)
+                          ? chainEdits[agent.name]
+                          : undefined
+                      }
+                      sourceIsRole={(rowOf(agent.name)?.fallbacksSource ?? "role") === "role"}
                     />
                     {/* Only a failure grows the card; saving and saved read in the toolbar. */}
                     {save?.kind === "error" && (

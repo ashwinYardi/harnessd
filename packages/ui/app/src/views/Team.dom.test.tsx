@@ -8,6 +8,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App.tsx";
+import { toast } from "../components/ui/toast.tsx";
 
 const minute = 60_000;
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
@@ -1376,4 +1377,322 @@ test("the state word follows the snapshot, and the toolbar counts who is working
     card("docs")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("working");
   expect(document.querySelector('[data-slot="team-working"]')?.textContent).toBe("2 of 5 working");
+});
+
+// The fallback chain on the card (MET-385, D-085): the daemon sends `chain` and `next` on the
+// agents event and `fallbacks` on the team rows; the card shows them and edits the list.
+const CHAIN_STEPS = [
+  {
+    harness: "codex",
+    model: "gpt-5",
+    source: "main",
+    skip: "limited",
+    until: new Date(new Date().setHours(12, 58, 0, 0)).toISOString(),
+  },
+  { harness: "opencode", model: "deepseek/deepseek-chat", source: "fallback" },
+  { harness: "claude-code", model: "", source: "fallback", skip: "not_signed_in" },
+];
+
+async function withChain(
+  run: () => Promise<void>,
+  over: {
+    chain?: unknown | undefined;
+    next?: number | undefined;
+    fallbacks?: Array<{ harness: string; model: string }>;
+    source?: string;
+    cards?: unknown;
+  } = {},
+): Promise<void> {
+  const saved = {
+    agents: READS["/api/agents"],
+    team: READS["/api/team"],
+    cards: READS["/api/harnesses"],
+  };
+  const chain = "chain" in over ? over.chain : CHAIN_STEPS;
+  const fallbacks = over.fallbacks ?? [
+    { harness: "opencode", model: "deepseek/deepseek-chat" },
+    { harness: "claude-code", model: "" },
+  ];
+  READS["/api/agents"] = {
+    ...AGENTS,
+    agents: AGENTS.agents.map((a) =>
+      a.name === "qa"
+        ? { ...a, chain, ...("next" in over ? { next: over.next } : { next: 1 }) }
+        : a,
+    ),
+  };
+  READS["/api/team"] = {
+    agents: TEAM.agents.map((a) =>
+      a.name === "qa" ? { ...a, fallbacks, fallbacksSource: over.source ?? "list" } : a,
+    ),
+    revision: "r1",
+  };
+  if (over.cards) READS["/api/harnesses"] = over.cards;
+  try {
+    await run();
+  } finally {
+    READS["/api/agents"] = saved.agents;
+    READS["/api/team"] = saved.team;
+    READS["/api/harnesses"] = saved.cards;
+  }
+}
+
+const stepsOf = (name: string): string[] =>
+  [...(card(name)?.querySelectorAll<HTMLElement>("[data-chain-step]") ?? [])].map(
+    (el) => el.getAttribute("data-chain-step")?.split(":")[1] ?? "",
+  );
+const stepEl = (name: string, harness: string): HTMLElement =>
+  card(name)?.querySelector<HTMLElement>(`[data-chain-step="${name}:${harness}"]`) as HTMLElement;
+const lastPost = () =>
+  posts[posts.length - 1]?.body as { agents: Array<Record<string, unknown>>; revision?: string };
+const qaRow = () => lastPost().agents.find((a) => a.name === "qa");
+const qaHarnesses = (): string[] =>
+  ((qaRow()?.fallbacks ?? []) as Array<{ harness: string }>).map((s) => s.harness);
+
+async function key(el: HTMLElement, init: KeyboardEventInit): Promise<void> {
+  await act(async () => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+}
+
+async function openDropdown(button: HTMLElement | null): Promise<void> {
+  expect(button).not.toBeNull();
+  await act(async () => {
+    button?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    button?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+const menuItems = (): HTMLElement[] => [
+  ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+];
+async function clickItem(text: string): Promise<void> {
+  const item = menuItems().find((el) => el.textContent?.trim() === text);
+  expect(item, `menu item ${text}`).not.toBeUndefined();
+  await act(async () => {
+    item?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+}
+
+test("the card shows the chain with models, reasons, the next mark and the why line", async () => {
+  await withChain(async () => {
+    await renderTeam();
+    expect(stepsOf("qa")).toEqual(["codex", "opencode", "claude-code"]);
+    const qa = card("qa") as HTMLElement;
+    expect(stepEl("qa", "codex").textContent).toContain("gpt-5");
+    expect(stepEl("qa", "codex").textContent).toMatch(/Limit reached until 12:58/);
+    expect(stepEl("qa", "claude-code").textContent).toContain("Not signed in");
+    // The next mark has a word, and sits on the step at `next`.
+    expect(qa.querySelectorAll('[data-slot="chain-next"]').length).toBe(1);
+    expect(stepEl("qa", "opencode").querySelector('[data-slot="chain-next"]')?.textContent).toBe(
+      "Next run",
+    );
+    expect(qa.querySelector('[data-slot="chain-why"]')?.textContent).toBe(
+      "OpenCode: Codex limit reached until 12:58",
+    );
+  });
+});
+
+test("a card with no chain from an older daemon shows none", async () => {
+  await withChain(
+    async () => {
+      await renderTeam();
+      expect(stepsOf("qa")).toEqual([]);
+      expect(card("qa")?.querySelector('[data-slot="team-chain"]')).toBeNull();
+    },
+    { chain: undefined },
+  );
+});
+
+test("the why line says no harness can run, in the limited treatment, when nothing is usable", async () => {
+  const chain = CHAIN_STEPS.map((s, i) => (i === 1 ? { ...s, skip: "not_installed" } : s));
+  await withChain(
+    async () => {
+      await renderTeam();
+      const why = card("qa")?.querySelector('[data-slot="chain-why"]');
+      expect(why?.textContent).toMatch(
+        /^No harness can run: Codex limit reached until 12:58; OpenCode not installed; Claude Code not signed in$/,
+      );
+      expect(why?.className).toContain("text-warning-foreground");
+      expect(why?.className).not.toContain("error");
+      expect(card("qa")?.querySelector('[data-slot="chain-next"]')).toBeNull();
+    },
+    { chain, next: undefined },
+  );
+});
+
+test("Alt+ArrowUp and Alt+ArrowDown move a fallback and save with the revision", async () => {
+  await withChain(async () => {
+    await renderTeam();
+    await key(stepEl("qa", "claude-code"), { key: "ArrowUp", altKey: true });
+    expect(posts.length).toBe(1);
+    expect(lastPost().revision).toBe("r1");
+    expect(qaRow()?.fallbacks).toEqual([
+      { harness: "claude-code", model: "" },
+      { harness: "opencode", model: "deepseek/deepseek-chat" },
+    ]);
+    // The card shows the new order at once.
+    expect(stepsOf("qa")).toEqual(["codex", "claude-code", "opencode"]);
+    await key(stepEl("qa", "claude-code"), { key: "ArrowDown", altKey: true });
+    expect(qaRow()?.fallbacks).toEqual([
+      { harness: "opencode", model: "deepseek/deepseek-chat" },
+      { harness: "claude-code", model: "" },
+    ]);
+  });
+});
+
+test("Delete and Backspace remove a fallback; the main step takes no edit keys", async () => {
+  await withChain(async () => {
+    await renderTeam();
+    await key(stepEl("qa", "codex"), { key: "Delete" });
+    expect(posts.length).toBe(0);
+    await key(stepEl("qa", "claude-code"), { key: "Delete" });
+    expect(qaRow()?.fallbacks).toEqual([{ harness: "opencode", model: "deepseek/deepseek-chat" }]);
+    await key(stepEl("qa", "opencode"), { key: "Backspace" });
+    expect(qaRow()?.fallbacks).toEqual([]);
+  });
+});
+
+test("the step menu moves and removes a fallback", async () => {
+  await withChain(async () => {
+    await renderTeam();
+    await openDropdown(
+      trigger(card("qa") as HTMLElement, "Actions for Claude Code, fallback of qa"),
+    );
+    await clickItem("Move up");
+    expect(qaHarnesses()).toEqual(["claude-code", "opencode"]);
+    await openDropdown(trigger(card("qa") as HTMLElement, "Actions for OpenCode, fallback of qa"));
+    await clickItem("Remove");
+    expect(qaHarnesses()).toEqual(["claude-code"]);
+  });
+});
+
+test("a drop on another step moves the dragged step", async () => {
+  await withChain(async () => {
+    await renderTeam();
+    const handle = card("qa")?.querySelector<HTMLElement>(
+      'button[aria-label="Drag Claude Code to reorder"]',
+    ) as HTMLElement;
+    const data = { setData: () => {}, effectAllowed: "" };
+    const drag = (el: Element, type: string) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "dataTransfer", { value: data });
+      el.dispatchEvent(event);
+    };
+    await act(async () => {
+      drag(handle, "dragstart");
+      drag(stepEl("qa", "opencode"), "dragover");
+      drag(stepEl("qa", "opencode"), "drop");
+    });
+    await settle();
+    expect(qaHarnesses()).toEqual(["claude-code", "opencode"]);
+  });
+});
+
+test("Add fallback offers only installed harnesses not already in the order", async () => {
+  const cardWith = (id: string, state: string) => {
+    const base = (HARNESS_CARDS.harnesses as Array<{ id: string }>).find((h) => h.id === id);
+    return { ...base, checks: [{ id: `harness.${id}.cli`, state, detail: "", fix: "" }] };
+  };
+  const cardsOpencodeMissing = {
+    harnesses: [
+      cardWith("claude-code", "ok"),
+      cardWith("codex", "ok"),
+      cardWith("opencode", "missing"),
+    ],
+  };
+  await withChain(
+    async () => {
+      await renderTeam();
+      await openDropdown(trigger(card("qa") as HTMLElement, "Add fallback for qa"));
+      // Codex is the main harness and OpenCode is not installed.
+      expect(menuItems().map((el) => el.textContent?.trim())).toEqual(["Claude Code"]);
+      await clickItem("Claude Code");
+      expect(qaRow()?.fallbacks).toEqual([{ harness: "claude-code", model: "" }]);
+    },
+    { fallbacks: [], chain: [CHAIN_STEPS[0]], next: undefined, cards: cardsOpencodeMissing },
+  );
+});
+
+test("a fallback's model pick saves the step's model", async () => {
+  await withChain(async () => {
+    await renderTeam();
+    await openMenu(trigger(card("qa") as HTMLElement, "Model of OpenCode, fallback of qa"));
+    await pick("opencode-go/glm-5.3-flash");
+    expect(qaRow()?.fallbacks).toEqual([
+      { harness: "opencode", model: "opencode-go/glm-5.3-flash" },
+      { harness: "claude-code", model: "" },
+    ]);
+  });
+});
+
+test("the first edit of a role-order chain saves the shown order as an explicit list", async () => {
+  const chain = CHAIN_STEPS.map((s, i) => (i === 0 ? s : { ...s, source: "role" }));
+  await withChain(
+    async () => {
+      await renderTeam();
+      expect(stepEl("qa", "opencode").textContent).toContain("Role default");
+      expect(
+        [...(card("qa")?.querySelectorAll("button") ?? [])].some(
+          (b) => b.textContent === "Use role default",
+        ),
+      ).toBe(false);
+      await key(stepEl("qa", "claude-code"), { key: "Delete" });
+      expect(qaRow()?.fallbacks).toEqual([
+        { harness: "opencode", model: "deepseek/deepseek-chat" },
+      ]);
+    },
+    { chain, source: "role", fallbacks: [] },
+  );
+});
+
+test("Use role default sends fallbacks null", async () => {
+  await withChain(async () => {
+    await renderTeam();
+    const button = [...(card("qa")?.querySelectorAll("button") ?? [])].find(
+      (b) => b.textContent === "Use role default",
+    ) as HTMLElement;
+    await act(async () => {
+      button.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
+    expect(qaRow()?.fallbacks).toBeNull();
+  });
+});
+
+test("a failed save rolls the card back and says so in a toast", async () => {
+  await withChain(async () => {
+    await renderTeam();
+    const add = vi.spyOn(toast, "add");
+    nextPost = { status: 500, body: { error: "boom", message: "The disk is full." } };
+    await key(stepEl("qa", "claude-code"), { key: "Delete" });
+    expect(posts.length).toBe(1);
+    expect(stepsOf("qa")).toEqual(["codex", "opencode", "claude-code"]);
+    expect(add).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "The fallbacks of qa did not save" }),
+    );
+    add.mockRestore();
+  });
+});
+
+test("a 409 stale_team reloads the team and says so in a toast", async () => {
+  await withChain(async () => {
+    await renderTeam();
+    const reads = () => readsAfterPost;
+    const add = vi.spyOn(toast, "add");
+    conflictOnce = true;
+    await key(stepEl("qa", "claude-code"), { key: "Delete" });
+    expect(posts.length).toBe(1);
+    expect(reads()).toBeGreaterThan(0);
+    expect(stepsOf("qa")).toEqual(["codex", "opencode", "claude-code"]);
+    expect(add).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "The team changed elsewhere" }),
+    );
+    add.mockRestore();
+  });
 });

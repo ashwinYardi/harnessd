@@ -4,6 +4,7 @@ import type {
   Check,
   HarnessAction,
   HarnessCard,
+  HarnessId,
   HarnessLimits,
   HarnessModels,
   Job,
@@ -97,7 +98,11 @@ export const signinOpencodeProvider = (provider: string) =>
   post<Job>(`/api/setup/opencode/providers/${encodeURIComponent(provider)}/signin`, {});
 /** GET /api/team also answers with a revision: the picker save carries it (review R1). */
 export const readTeam = () => request<{ agents: TeamAgent[]; revision?: string }>("/api/team");
-export const saveTeam = (agents: Array<Omit<TeamAgent, "removable">>, revision?: string) =>
+/** A row's `fallbacks` is the new list, or null for the role default (D-085). */
+export type TeamSaveRow = Omit<TeamAgent, "removable" | "fallbacks" | "fallbacksSource"> & {
+  fallbacks?: { harness: HarnessId; model: string }[] | null;
+};
+export const saveTeam = (agents: TeamSaveRow[], revision?: string) =>
   post<{ agents: TeamAgent[]; synced: string[]; syncError?: string }>("/api/team", {
     agents,
     // A save against a roster that changed since the read is rejected with a 409 (R1).
