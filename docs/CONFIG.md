@@ -14,6 +14,7 @@ harnessd reads two folders with the same shape (D-004): `~/.harnessd/` (global, 
 
 ## config.toml
 ```toml
+# task_source = "linear"   # "linear" or "markdown" (D-087); see "Task source" below
 [limits]
 max_concurrent = 1
 max_parents = 1   # parents in flight from grill to Done, Canceled or Needs input (D-050)
@@ -94,6 +95,16 @@ env = { DOCS_MODE = "ro" }  # optional, string values
 | merge-gate config | `.harnessd/config.toml` (holds `[merge]`), `**/CODEOWNERS`, `.github/settings.yml`, `.github/rulesets/**` |
 
 Setting `protected_paths` replaces the whole list, so copy the defaults you want to keep.
+
+## Task source (D-087)
+`task_source` is a top-level key. It takes `"linear"` or `"markdown"`. Any other value is a config error.
+
+- **Default.** An explicit `task_source` always wins. Without it, the source is `linear` when the merged `[linear]` table has a `team_id` or a `project` in any layer, else `markdown`.
+- **Layers.** It merges like the other scalar keys: the workspace file wins over the global file.
+- **Linear checks.** `linear.key`, `linear.team` and `linear.states` run only for the `linear` source. For another source they are left out, and the loop needs no Linear key or team.
+- **No factory.** The markdown source lands in MET-26. Until then `markdown` gives the blocking check `tasks.source` (state missing). The daemon stays in setup, and `harnessd run --once` exits 1. Set `[linear] team_id`, or `task_source = "linear"`.
+
+The interface and how to add a source are in docs/LOOP.md "Task source".
 
 ## Limits and token spend
 `limits.max_concurrent` defaults to **1** (D-040). A user may set 1 to 3 (D-014 cap). Parallel parts of one parent touched the same files, and each merge sent the next PR back for another build and QA round. With 1, a ticket's parts run one after another: one part, one PR, one QA pass at a time.

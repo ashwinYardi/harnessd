@@ -18,7 +18,6 @@ import {
   type GitHub,
   headCommit,
   isBlocking,
-  type LinearClient,
   loadConfig,
   mergeLayers,
   originHeadBranch,
@@ -31,6 +30,7 @@ import {
   type SlackFetch,
   type StatusOptions,
   startDaemon,
+  type TaskSource,
   writeDaemonInfo,
 } from "@harnessd/daemon";
 import { ConfigError, type MergedConfig } from "@harnessd/shared";
@@ -96,7 +96,7 @@ export interface LoopIO {
   /** The GitHub client. Default: the `gh` CLI in the workspace. */
   github?: GitHub;
   /** The Linear client. Default: one that reads the saved key on each request. */
-  linear?: LinearClient;
+  linear?: TaskSource;
   /** Runs the fixed setup commands (install, update, sign in). Default: the real machine. */
   setupRunner?: SetupRunner;
   /**
@@ -481,7 +481,7 @@ async function drive(
   const loop = app.loop();
   const visibility = app.visibility();
   const teamId = app.teamId();
-  if (!loop || !visibility || teamId === undefined) throw new Error("the loop is not running");
+  if (!loop || !visibility) throw new Error("the loop is not running");
   io.out(`harnessd run: ${await visibility.status()}`);
   // A summary missed while the daemon was off goes out now, once (D-021).
   await visibility.checkSummary();
@@ -507,7 +507,9 @@ async function drive(
         return 1;
       }
     }
-    io.out(`harnessd run: polling ${teamId} every ${parsed.intervalMs / 1000}s`);
+    io.out(
+      `harnessd run: polling ${teamId ?? "the task source"} every ${parsed.intervalMs / 1000}s`,
+    );
     loop.start();
     const signal = await (stopSignal ?? (app.stopSignal ?? untilSignal)());
     loop.stop();

@@ -619,7 +619,7 @@ test("Linear: an unknown team fails, and an unset team_id is missing", async () 
   assert.equal(byId(checks, "linear.team").state, "fail");
   assert.match(byId(checks, "linear.team").detail, /no team MET/);
 
-  const w2 = await world("");
+  const w2 = await world('[linear]\nteam_id = ""\n');
   w2.setLinear(() => Response.json({ data: { viewer: { id: "u1" } } }));
   checks = await runStatus(w2.options);
   assert.equal(byId(checks, "linear.key").state, "ok");

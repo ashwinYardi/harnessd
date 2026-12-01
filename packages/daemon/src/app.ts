@@ -12,6 +12,7 @@ import {
   type LoopView,
   type MergedConfig,
   type MetricsView,
+  resolveTaskSource,
   type StudioSnapshot,
 } from "@harnessd/shared";
 import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
@@ -52,7 +53,7 @@ import type { SlackFetch } from "./coordinator/slack.ts";
 import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
-import { LinearClient, type ListReadyOptions } from "./linear/client.ts";
+import type { ListReadyOptions } from "./linear/client.ts";
 import { secretRoutes } from "./secrets/routes.ts";
 import { createSecretStore, SecretError, type SecretStore } from "./secrets/store.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
@@ -68,6 +69,13 @@ import { type SetupRunner, setupRoutes } from "./setup/routes.ts";
 import { execFile } from "./status/detect.ts";
 import { statusRoutes } from "./status/route.ts";
 import { type Check, isBlocking, type StatusOptions } from "./status/status.ts";
+import {
+  defaultTaskSources,
+  linearScope,
+  type TaskSourceEntry,
+  type TaskSourceRegistry,
+} from "./tasks/registry.ts";
+import type { TaskSource } from "./tasks/source.ts";
 import { createGitWorktrees } from "./worktrees/index.ts";
 
 /** The fallback after the secret store (D-030). Read at the edge only; never logged. */
@@ -79,7 +87,7 @@ export type RunChecks = (options: StatusOptions) => Promise<Check[]>;
 /** Why the loop is not built: the check it stands for, and the line that names the fix. */
 export interface LoopBlocker {
   ready: false;
-  check: "linear.key" | "linear.team" | "config";
+  check: "linear.key" | "linear.team" | "tasks.source" | "config";
   message: string;
 }
 
@@ -87,22 +95,26 @@ export interface LoopBlocker {
 export interface LoopReady {
   ready: true;
   config: MergedConfig;
-  teamId: string;
-  team: ListReadyOptions;
+  /** The selected task source (D-087). */
+  source: string;
+  /** The Linear team and scope; undefined for a source other than Linear. */
+  teamId: string | undefined;
+  team: ListReadyOptions | undefined;
 }
 
 export type LoopReadiness = LoopBlocker | LoopReady;
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 /**
- * Says what blocks the loop: the Linear key, the config or linear.team_id. It builds no
- * Linear client, notifier or loop, so it is safe to run on each read.
+ * Says what blocks the loop: the config, then for the Linear source the key and
+ * linear.team_id, or for any source with no registered factory, tasks.source (D-087). A
+ * source other than Linear needs no Linear key or team. It builds no source, notifier or
+ * loop, so it is safe to run on each read.
  */
 export async function findLoopBlocker(deps: {
   repoDir: string;
   globalDir: string;
   secrets: SecretStore;
+  taskSources?: TaskSourceRegistry;
 }): Promise<LoopReadiness> {
   const { repoDir, globalDir, secrets } = deps;
   const blocked = (check: LoopBlocker["check"], message: string): LoopBlocker => ({
@@ -110,40 +122,47 @@ export async function findLoopBlocker(deps: {
     check,
     message,
   });
-  // Saved value or reference first, then LINEAR_API_KEY (D-030).
-  try {
-    if ((await secrets.value("linear.api_key")) === undefined) {
-      return blocked(
-        "linear.key",
-        `No Linear key is saved and ${LINEAR_API_KEY_ENV} is not set. Paste a Linear personal API key in Settings, Connections, Linear.`,
-      );
-    }
-  } catch (e) {
-    if (e instanceof SecretError || e instanceof ConfigError) {
-      return blocked("linear.key", `Linear key: ${e.message}`);
-    }
-    throw e;
-  }
-  let config: MergedConfig;
+  let config: MergedConfig | undefined;
+  let configError: string | undefined;
   try {
     config = await loadConfig({ globalDir, workspaceDir: join(repoDir, ".harnessd") });
   } catch (e) {
-    return blocked("config", (e as Error).message);
+    configError = (e as Error).message;
   }
-  const teamId = config.linear.team_id?.trim();
-  if (!teamId) {
+  const source = config ? resolveTaskSource(config) : "linear";
+  if (source === "linear") {
+    // Saved value or reference first, then LINEAR_API_KEY (D-030).
+    try {
+      if ((await secrets.value("linear.api_key")) === undefined) {
+        return blocked(
+          "linear.key",
+          `No Linear key is saved and ${LINEAR_API_KEY_ENV} is not set. Paste a Linear personal API key in Settings, Connections, Linear.`,
+        );
+      }
+    } catch (e) {
+      if (e instanceof SecretError || e instanceof ConfigError) {
+        return blocked("linear.key", `Linear key: ${e.message}`);
+      }
+      throw e;
+    }
+  }
+  if (config === undefined) return blocked("config", configError ?? "the config did not load");
+  if (!(deps.taskSources ?? defaultTaskSources()).has(source)) {
+    return blocked(
+      "tasks.source",
+      `${source} source is not built yet. Set [linear] team_id, or task_source = "linear", in .harnessd/config.toml.`,
+    );
+  }
+  if (source !== "linear")
+    return { ready: true, config, source, teamId: undefined, team: undefined };
+  const team = linearScope(config);
+  if (team === undefined) {
     return blocked(
       "linear.team",
       'linear.team_id is not set. Add it to .harnessd/config.toml under [linear], e.g. team_id = "MET".',
     );
   }
-  const team: ListReadyOptions = { teamId };
-  const project = config.linear.project?.trim();
-  if (project) {
-    if (UUID.test(project)) team.projectId = project;
-    else team.projectName = project;
-  }
-  return { ready: true, config, teamId, team };
+  return { ready: true, config, source, teamId: team.teamId, team };
 }
 
 /**
@@ -212,7 +231,9 @@ export interface AppDeps {
   /** The built UI. The CLI passes `io.uiDir ?? UI_DIR`. */
   uiDir: string;
   /** The Linear client. Default: one that reads the saved key on each request. */
-  linear?: LinearClient;
+  linear?: TaskSource;
+  /** The registered task sources. Default: Linear only (D-087). */
+  taskSources?: TaskSourceRegistry;
   /** Slack posts go through it. Default globalThis.fetch. */
   fetch?: SlackFetch;
   /** Runs the fixed setup commands (install, update, sign in). Default: the real machine. */
@@ -235,8 +256,8 @@ export interface DaemonApp {
   routes: Route[];
   /** The running loop, or undefined in setup. */
   loop: () => CoordinatorLoop | undefined;
-  /** The Linear client of the running loop, or undefined in setup. */
-  linear: () => LinearClient | undefined;
+  /** The task source of the running loop, or undefined in setup. */
+  linear: () => TaskSource | undefined;
   /** The harness adapters of the running loop, or undefined in setup. */
   adapters: () => Partial<Record<HarnessId, HarnessAdapter>> | undefined;
   /** The board source of the running loop, or undefined in setup. */
@@ -280,10 +301,10 @@ export interface DaemonApp {
 /** What the loop is built from, once nothing blocks it. */
 interface Built {
   loop: CoordinatorLoop;
-  linear: LinearClient;
+  linear: TaskSource;
   adapters: Partial<Record<HarnessId, HarnessAdapter>>;
-  team: ListReadyOptions;
-  teamId: string;
+  team: ListReadyOptions | undefined;
+  teamId: string | undefined;
   config: MergedConfig;
   visibility: Visibility;
 }
@@ -391,21 +412,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         ...(deps.status.exec ? { exec: deps.status.exec } : {}),
       }),
     });
-  const options: StatusOptions = { ...deps.status, secrets, limits };
+  const taskSources = deps.taskSources ?? defaultTaskSources();
+  const options: StatusOptions = {
+    ...deps.status,
+    secrets,
+    limits,
+    ...(deps.taskSources ? { taskSources: deps.taskSources } : {}),
+  };
   const github = deps.github ?? createGhCli({ cwd: deps.repoDir });
   // Per-ticket metrics (MET-288): built in setup too, so GET /api/metrics reads the file.
   const metrics = createMetricsRecorder({ store: createFileMetricsStore(deps.repoDir), log });
-  // Read on each request, so a key replaced in Settings is used on the next tick. The client
-  // is built here, in setup too; the public accessor hides it until the loop starts.
-  const linear =
-    deps.linear ??
-    new LinearClient({
-      apiKey: async () => {
-        const key = await secrets.value("linear.api_key");
-        if (key === undefined) throw new Error("No Linear key. Save one in Settings, Connections.");
-        return key;
-      },
-    });
   /** The latest status checks, held for the loop's harness order (D-048). */
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
@@ -547,7 +563,22 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   async function buildLoop(ready: LoopReadiness): Promise<Built | LoopBlocker> {
     if (!ready.ready) return ready;
-    const { config, teamId, team } = ready;
+    const { config, teamId, team, source: sourceId } = ready;
+    const entry = taskSources.get(sourceId);
+    if (entry === undefined && deps.linear === undefined) {
+      return {
+        ready: false,
+        check: "tasks.source",
+        message: `${sourceId} source is not built yet.`,
+      };
+    }
+    // Read on each request, so a key replaced in Settings is used on the next tick.
+    const linear: TaskSource =
+      (sourceId === "linear" ? deps.linear : undefined) ??
+      (entry as TaskSourceEntry).create({
+        config,
+        linearKey: () => secrets.value("linear.api_key"),
+      });
     let loop: CoordinatorLoop | undefined;
     const visibility = createVisibility({
       webhookUrl: () => secrets.value("slack.webhook_url"),
@@ -574,7 +605,6 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       skillsDir: join(deps.globalDir, "skills"),
       // Each part and QA run gets the synced harness files and the vaults (MET-55).
       globalDir: deps.globalDir,
-      team,
       intervalMs: deps.intervalMs,
       paused: async () => (await readPause()).paused,
       ...(selfUpdater && config.daemon.self_update
@@ -651,6 +681,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       repoDir: deps.repoDir,
       globalDir: deps.globalDir,
       secrets,
+      taskSources,
     });
     initial = await buildLoop(readinessState);
     return readinessState;
@@ -695,6 +726,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       repoDir: deps.repoDir,
       globalDir: deps.globalDir,
       secrets,
+      taskSources,
     });
     const ids = now.filter(isBlocking).map((check) => check.id);
     setupBlocking = ready.ready ? ids : [...new Set([ready.check, ...ids])];
@@ -715,7 +747,12 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       );
     }
     const next = await buildLoop(
-      await findLoopBlocker({ repoDir: deps.repoDir, globalDir: deps.globalDir, secrets }),
+      await findLoopBlocker({
+        repoDir: deps.repoDir,
+        globalDir: deps.globalDir,
+        secrets,
+        taskSources,
+      }),
     );
     if (isBlocker(next)) {
       throw new HttpError(
@@ -737,11 +774,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const boardSource = createBoardSource({
     read: () => {
       const client = runningLinear();
-      const team = runningTeam();
-      if (!client || !team) {
+      if (!client) {
         return Promise.reject(new Error("The loop has not started. Finish setup in Settings."));
       }
-      return client.listBoard(team);
+      return client.listBoard();
     },
     loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
   });

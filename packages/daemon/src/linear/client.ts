@@ -9,6 +9,14 @@ import {
 import { Agent, type Dispatcher } from "undici";
 import { isNetworkError } from "../net-error.ts";
 import {
+  type CreateSubIssueInput,
+  type IssueRecord,
+  type CreateIssueInput as SourceCreateIssueInput,
+  type TaskSource,
+  TaskSourceError,
+  type TaskSourceResolvers,
+} from "../tasks/source.ts";
+import {
   compareByPriority,
   compareQueueOrder,
   keyNumber,
@@ -32,12 +40,12 @@ export type LinearErrorCode =
   | "not_found"
   | "invalid_response";
 
-export class LinearError extends Error {
-  readonly code: LinearErrorCode;
+export class LinearError extends TaskSourceError {
+  override readonly code: LinearErrorCode;
   /** HTTP status, when the error came from a response. */
   readonly status: number | undefined;
   constructor(code: LinearErrorCode, message: string, status?: number) {
-    super(message);
+    super(code, message);
     this.name = "LinearError";
     this.code = code;
     this.status = status;
@@ -57,6 +65,8 @@ export interface LinearClientOptions {
   maxRetryWaitMs?: number;
   /** Per-request timeout. Default 30 s. */
   timeoutMs?: number;
+  /** The team and project every scoped call uses (D-087). A call may still pass its own. */
+  scope?: ListReadyOptions;
   /** Builds a fresh connection pool; a test can count the resets. */
   newDispatcher?: () => Dispatcher;
 }
@@ -69,37 +79,10 @@ export interface ListReadyOptions {
   projectName?: string;
 }
 
-/** A new sub-issue: same team and project as the parent. */
-export interface CreateSubIssueInput {
-  title: string;
-  /** Markdown body. */
-  description: string;
-  state: WorkflowStateName;
-  /** Label names to copy from the parent. Names the parent does not carry are an error. */
-  labels?: string[];
-}
-
 /** A new top-level issue (MET-307). `state` is matched by name in the team. */
-export interface CreateIssueInput {
-  teamId: string;
-  projectId?: string;
-  title: string;
-  /** Markdown body. */
-  description?: string;
-  /** Project milestone id, from `findMilestone`. */
-  milestoneId?: string;
-  priority?: number;
-  state: string;
-}
+export type CreateIssueInput = SourceCreateIssueInput;
 
-/** One issue read from Linear, with the scope that owns it (MET-307). */
-export interface IssueRecord {
-  issue: Issue;
-  /** The same issue as the board shows it. */
-  board: BoardIssue;
-  team: { id: string; key: string } | null;
-  project: { id: string; name: string } | null;
-}
+export type { CreateSubIssueInput, IssueRecord };
 
 interface ParentMeta {
   teamId: string;
@@ -224,7 +207,8 @@ function transportError(cause: unknown): LinearError {
 }
 
 /** Minimal Linear GraphQL client: Ready issues, sub-issues, relations, state moves and comments. */
-export class LinearClient {
+export class LinearClient implements TaskSource, TaskSourceResolvers {
+  #scope: ListReadyOptions | undefined;
   #readKey: () => Promise<string | undefined>;
   #fetch: typeof fetch;
   #sleep: (ms: number) => Promise<void>;
@@ -247,6 +231,7 @@ export class LinearClient {
     this.#endpoint = options.endpoint ?? LINEAR_ENDPOINT;
     this.#maxRetryWaitMs = options.maxRetryWaitMs ?? 60_000;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.#scope = options.scope;
     this.#newDispatcher = options.newDispatcher ?? (() => new Agent());
     this.#dispatcher = this.#newDispatcher();
   }
@@ -263,8 +248,8 @@ export class LinearClient {
   }
 
   /** Ready issues that nothing unfinished blocks, in Linear's queue order. */
-  async listReady(options: ListReadyOptions): Promise<Issue[]> {
-    const raws = await this.#listIssues(READY_ISSUES_QUERY, readyFilter(options));
+  async listReady(options: ListReadyOptions | undefined = this.#scope): Promise<Issue[]> {
+    const raws = await this.#listIssues(READY_ISSUES_QUERY, readyFilter(this.#need(options)));
     return raws
       .map((raw) => {
         const issue = this.#remember(raw);
@@ -279,8 +264,8 @@ export class LinearClient {
    * The board (MET-18): every issue of the team and project that is not canceled, with
    * Done only for the last 7 days. Urgent first, no priority last, then by key number.
    */
-  async listBoard(options: ListReadyOptions): Promise<BoardIssue[]> {
-    const raws = await this.#listIssues(BOARD_ISSUES_QUERY, boardFilter(options));
+  async listBoard(options: ListReadyOptions | undefined = this.#scope): Promise<BoardIssue[]> {
+    const raws = await this.#listIssues(BOARD_ISSUES_QUERY, boardFilter(this.#need(options)));
     return raws
       .map((raw) => {
         const issue = this.#remember(raw);
@@ -294,12 +279,22 @@ export class LinearClient {
    * `needsInputText` is set, also include Needs input issues containing both strings.
    * Urgent first, then oldest first.
    */
-  async listReadyContaining(
+  listReadyContaining(text: string, needsInputText?: string): Promise<LinkedIssue[]>;
+  listReadyContaining(
     options: ListReadyOptions,
     text: string,
     needsInputText?: string,
+  ): Promise<LinkedIssue[]>;
+  async listReadyContaining(
+    first: string | ListReadyOptions,
+    second?: string,
+    third?: string,
   ): Promise<LinkedIssue[]> {
-    const { state, ...scope } = readyFilter(options);
+    const [options, text, needsInputText] =
+      typeof first === "string"
+        ? ([this.#scope, first, second] as const)
+        : ([first, second as string, third] as const);
+    const { state, ...scope } = readyFilter(this.#need(options));
     const stateFilter =
       needsInputText === undefined
         ? { state }
@@ -445,6 +440,17 @@ export class LinearClient {
 
   /** Creates a top-level issue and returns its board card (MET-307). */
   async createIssue(input: CreateIssueInput): Promise<BoardIssue> {
+    const scoped = {
+      ...input,
+      teamId: input.teamId ?? this.#need(this.#scope).teamId,
+      ...(input.projectId === undefined && this.#scope?.projectId !== undefined
+        ? { projectId: this.#scope.projectId }
+        : {}),
+    };
+    return this.#createIssue(scoped);
+  }
+
+  async #createIssue(input: CreateIssueInput & { teamId: string }): Promise<BoardIssue> {
     const stateId = await this.#stateId(input.teamId, input.state as WorkflowStateName);
     const create: Record<string, unknown> = {
       // issueCreate takes only the team UUID; the config may give the key (e.g. MET).
@@ -566,6 +572,16 @@ export class LinearClient {
       throw new LinearError("graphql", `Linear did not create the comment on ${issueId}.`);
     }
     return data.commentCreate.comment.id;
+  }
+
+  /** The intake probe of the TaskSource interface (D-068, D-087): the Linear viewer query. */
+  probe(): Promise<string> {
+    return this.viewer();
+  }
+
+  #need(options: ListReadyOptions | undefined): ListReadyOptions {
+    if (options === undefined) throw new Error("The Linear client has no team scope.");
+    return options;
   }
 
   /** The signed-in user's id: one cheap read, the intake probe after a revoked token (D-068). */

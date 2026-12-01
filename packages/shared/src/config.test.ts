@@ -12,6 +12,7 @@ import {
   isLiveQa,
   parseAgentSettings,
   parseConfigFile,
+  resolveTaskSource,
 } from "./index.ts";
 
 const FILE = "~/.harnessd/config.toml";
@@ -125,7 +126,7 @@ test("unknown keys are rejected with their path", () => {
   );
   rejects(
     { colour: "red" },
-    `${FILE}: colour: unknown key, expected one of limits, linear, slack, merge, qa, daemon, harnesses, secrets, agents, mcp, skills`,
+    `${FILE}: colour: unknown key, expected one of limits, linear, slack, merge, qa, daemon, harnesses, secrets, agents, mcp, skills, task_source`,
   );
   rejects(
     { limits: { budget_minutes: { L: 300 } } },
@@ -667,4 +668,27 @@ test("fallbacks errors name the file and key (D-085)", () => {
     { agents: { backend: { fallbacks: [{ harness: "codex", model: 5 }] } } },
     `${FILE}: agents.backend.fallbacks[0].model: expected a string, got 5`,
   );
+});
+
+test("task_source parses linear and markdown, and rejects any other value (D-087)", () => {
+  assert.equal(parseConfigFile({ task_source: "linear" }, FILE).task_source, "linear");
+  assert.equal(parseConfigFile({ task_source: "markdown" }, FILE).task_source, "markdown");
+  assert.equal(parseConfigFile({}, FILE).task_source, undefined);
+  rejects(
+    { task_source: "jira" },
+    `${FILE}: task_source: expected one of linear, markdown, got "jira"`,
+  );
+  rejects({ task_source: 3 }, `${FILE}: task_source: expected one of linear, markdown, got 3`);
+});
+
+test("resolveTaskSource: explicit wins, else linear with a team_id or project, else markdown", () => {
+  assert.equal(resolveTaskSource({ linear: {} }), "markdown");
+  assert.equal(resolveTaskSource({ linear: { team_id: "MET" } }), "linear");
+  assert.equal(resolveTaskSource({ linear: { project: "harnessd" } }), "linear");
+  assert.equal(
+    resolveTaskSource({ task_source: "markdown", linear: { team_id: "MET" } }),
+    "markdown",
+  );
+  assert.equal(resolveTaskSource({ task_source: "linear", linear: {} }), "linear");
+  assert.equal(resolveTaskSource(DEFAULT_SETTINGS), "markdown");
 });

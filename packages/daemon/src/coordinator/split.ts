@@ -7,7 +7,7 @@ import {
   type LinkedIssue,
   type QaConfig,
 } from "@harnessd/shared";
-import type { LinearClient } from "../linear/client.ts";
+import type { TaskSource } from "../tasks/source.ts";
 import { formatOwnerGate } from "./owner-gate.ts";
 import type { PartQa, PartReview, PartRole, PlanPart } from "./plan.ts";
 import { type EffectiveScope, effectiveScope } from "./scope-labels.ts";
@@ -236,9 +236,9 @@ export interface SplitOptions {
   protectedPaths?: readonly string[];
 }
 
-/** The Linear calls a split makes. A LinearClient satisfies it. */
+/** The Linear calls a split makes. A TaskSource satisfies it. */
 export type SplitLinear = Pick<
-  LinearClient,
+  TaskSource,
   "listChildren" | "createSubIssue" | "createBlocksRelation"
 >;
 

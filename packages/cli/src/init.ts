@@ -43,6 +43,8 @@ export const TOOLS = [
 export const CONFIG_TEMPLATE = `# harnessd global config. Every key is optional; reference: docs/CONFIG.md.
 # A repo's .harnessd/config.toml overrides this file.
 
+# task_source = "linear"
+
 # [linear]
 # team_id = "MET"
 # project = "harnessd"

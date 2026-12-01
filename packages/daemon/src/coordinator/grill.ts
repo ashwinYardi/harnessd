@@ -17,15 +17,15 @@ import {
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
-import type { LinearClient } from "../linear/client.ts";
+import type { TaskSource } from "../tasks/source.ts";
 import type { DecisionSink } from "./decisions.ts";
 import { COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { switchWhy } from "./limits.ts";
 import type { Notice, Notifier } from "./notifier.ts";
 import { buildGrillPrompt, type GrillContext } from "./prompt.ts";
 
-/** The two Linear writes the grill makes. A LinearClient satisfies it. */
-export type GrillLinear = Pick<LinearClient, "comment" | "moveTo">;
+/** The two Linear writes the grill makes. A TaskSource satisfies it. */
+export type GrillLinear = Pick<TaskSource, "comment" | "moveTo">;
 
 export interface GrillDeps {
   /** Runs the coordinator model. Its id must match `agent.harness`. */

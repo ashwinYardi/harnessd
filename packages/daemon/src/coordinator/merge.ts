@@ -18,7 +18,7 @@ import type {
   PullRequestStatus,
   ReviewThread,
 } from "../github/client.ts";
-import type { LinearClient } from "../linear/client.ts";
+import type { TaskSource } from "../tasks/source.ts";
 import { BABYSIT_MAX_FIXES, BEHIND_LINE, babysitStep, describeCheck } from "./babysit.ts";
 import type { Notice, NoticeIssue, NoticePr, Notifier } from "./notifier.ts";
 import type { PrReview } from "./qa.ts";
@@ -159,8 +159,8 @@ export function pendingMergeWithoutQa(
 
 // --- one pass -------------------------------------------------------------------------
 
-/** The Linear calls the gate makes. A LinearClient satisfies it. */
-export type MergeLinear = Pick<LinearClient, "comment" | "moveTo" | "listChildren">;
+/** The Linear calls the gate makes. A TaskSource satisfies it. */
+export type MergeLinear = Pick<TaskSource, "comment" | "moveTo" | "listChildren">;
 
 export interface MergeDeps {
   github: Pick<

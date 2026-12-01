@@ -142,7 +142,7 @@ test("run fails clearly without LINEAR_API_KEY and never prints a key", async ()
 });
 
 test("run fails clearly without linear.team_id", async () => {
-  const s = await setup({ LINEAR_API_KEY: "lin_api_secret_value" });
+  const s = await setup({ LINEAR_API_KEY: "lin_api_secret_value" }, 'task_source = "linear"\n');
   assert.equal(await run(["run", "--once"], s.io), 1);
   assert.match(s.err.join("\n"), /linear\.team_id is not set/);
   assert.doesNotMatch(s.err.join("\n"), /lin_api_secret_value/);

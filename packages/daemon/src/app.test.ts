@@ -46,8 +46,9 @@ function stubLinear(teams: string[]): LinearClient {
   return {
     listReady: unused,
     listReadyContaining: unused,
-    listBoard: async (options: { teamId: string }) => {
-      teams.push(options.teamId);
+    // The source owns its scope (D-087): the board read passes no team.
+    listBoard: async (...args: unknown[]) => {
+      teams.push(args.length === 0 ? "scoped" : "arg");
       return [];
     },
     listChildren: unused,
@@ -374,7 +375,7 @@ test("the Linear accessor is undefined before the loop starts", async () => {
 });
 
 test("createApp builds the loop at begin, and GET /api/loop keeps both states", async () => {
-  const setup = await makeApp();
+  const setup = await makeApp({ team: "MET" });
   await setup.app.prepare();
   const setupDaemon = await startDaemon({ routes: setup.app.routes });
   try {
@@ -859,7 +860,7 @@ test("a team change after createApp is the one the loop and the board use", asyn
     await app.begin([]);
     assert.equal(app.teamId(), "NEW");
     await app.board()?.read();
-    assert.deepEqual(teams, ["NEW"]);
+    assert.deepEqual(teams, ["scoped"]);
   } finally {
     app.close();
   }
@@ -869,7 +870,10 @@ test("a team removed after createApp is the blocker the app reports", async () =
   const { app, repo } = await makeApp({ key: "lin_api_test", team: "OLD" });
   try {
     // This rewrite stands for a settings change while the self-update work runs.
-    await writeFile(join(repo, ".harnessd", "config.toml"), "[daemon]\nport = 0\n");
+    await writeFile(
+      join(repo, ".harnessd", "config.toml"),
+      'task_source = "linear"\n\n[daemon]\nport = 0\n',
+    );
     const readiness = await app.prepare();
     if (readiness.ready) assert.fail("the team was removed");
     assert.equal(readiness.check, "linear.team");

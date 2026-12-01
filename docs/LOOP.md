@@ -31,6 +31,43 @@ harnessd run [dir] [--once] [--interval <seconds>] [--permission-mode <mode>]
 
 The Linear client drops its connection pool after a network-class request error. A tick with any Linear network-class error advances an in-memory streak, and a clean tick clears it. On the third consecutive failed tick the loop resets the pool again, logs `Linear unreachable for 3 ticks, connections reset`, and clears the streak (D-058).
 
+## Task source (D-087)
+Every task-tool call goes through one `TaskSource` interface (`packages/daemon/src/tasks/source.ts`). Linear is its first source. The loop, the board route, the issue write routes (D-073), `harnessd ctl` and the coordinator chat use only the interface. `ctl` and the chat call the daemon's issue routes, so they reach a source through the board writer.
+
+A source gets its scope (for Linear, the team and project) when it is built. No method takes a team argument. Every source supports Backlog, Ready, In Progress, In Review, Done, Needs input and Canceled. `sortOrder` is the manual order, ascending, top first. A failure is a `TaskSourceError` with a `code`. The code `not_found` is a missing issue.
+
+| Verb | Method |
+| --- | --- |
+| list board | `listBoard`, `listBoardChildren` |
+| list Ready | `listReady`, `listReadyContaining` |
+| read | `getIssue`, `readIssue` |
+| create | `createIssue` |
+| edit | `updateIssue`, `updateDescription` |
+| move state only | `moveTo` |
+| move state and order | `updateIssue` with state and `sortOrder` |
+| comment | `comment` |
+| sub-tasks | `createSubIssue`, `listChildren` |
+| blocks | `createBlocksRelation` |
+| health | `probe`, and the optional `resetConnections` |
+
+Which step calls which method:
+- **Split** reads Ready issues with `listReadyContaining` and `listReady`, reads parts with `listChildren`, and files them with `createSubIssue` and `createBlocksRelation`.
+- **Dispatch, ship, review, QA and merge** read with `getIssue` and `listChildren`, and write with `moveTo` and `comment`. A description rewrite uses `updateDescription`.
+- **The board** reads `listBoard` through the 15 s cache. The cache, the write-through upsert and the `board` event sit above the interface and serve any source (D-024).
+- **The issue routes** read with `readIssue` and `listBoardChildren`, and write with `createIssue`, `updateIssue` and `comment`. `not_found` answers 404. Any other source error answers 502 with the code `linear_error`, which stays for every source until MET-26 picks a neutral code.
+- **Triage** calls `probe` for the intake check (D-068). After 3 failed ticks the loop calls `resetConnections` when the source has it (D-058).
+
+The board writer also needs the name lookups of D-073 (`findProject`, `findMilestone`, `findState`, `labelIdsAfter`). The Linear source implements them. A source without them gets the identity lookups: a name stands for its own id.
+
+`task_source` in `.harnessd/config.toml` selects the source (docs/CONFIG.md). A registry (`tasks/registry.ts`) maps each id to a factory. The Linear checks (`linear.key`, `linear.team`, `linear.states`) run only for the `linear` source. A selected source with no factory gives the blocking check `tasks.source`, and the daemon stays in setup.
+
+### How to add a source
+1. Implement `TaskSource` in `packages/daemon/src/tasks/`. Throw `TaskSourceError` with `not_found` for a missing issue.
+2. Register a factory in `tasks/registry.ts`: its id, the ids of its own status checks, and `create(deps)`.
+3. Add the id to `TASK_SOURCES` in `packages/shared/src/config.ts`.
+4. Add its checks to the status engine, gated on the selected source.
+5. Add tests on a fake source: the loop starts with no Linear key and no team, no `linear.*` check appears, and the issue routes map `not_found` to 404 and another error to 502.
+
 ## Split
 Every Ready issue without a part marker that the queue admits is first grilled (docs/COORDINATOR.md). The Ready column is the queue: `limits.max_parents` (default 1, D-050) caps the parents in flight, from a parent's grill until it is Done or Canceled (D-050, D-057), and the loop takes the top Ready parent in Linear's manual order (`sortOrder`, then priority, then oldest). A split parent in Needs input keeps its slot, and none of its parts or QA start until the owner moves it on. A parent without a split record, such as a grill escalation or a second bad plan, holds no slot. The other parents stay untouched in Ready. Each waiting parent logs one line per wait, `<key> waits, <in-flight key> is in flight`; with more than one in-flight parent the keys join with `, ` and the line says `are in flight`. A holder in Needs input reads `<parent> needs input` instead: two or more such holders join with `, ` and the line says `need input`, and with mixed holders the two clauses join with `, `. The loop logs again only when that set changes, each holder's Needs-input flag included, or the parent stops waiting and then waits again. Admission is by split record time, oldest first: the first `max_parents` in-flight parents are admitted, and no new grill starts while the count is at or over the limit. `max_parents` sits next to `limits.max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at once (Dispatch).
 - If the grill escalates, the issue goes to Needs input.

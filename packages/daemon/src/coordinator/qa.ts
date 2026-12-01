@@ -37,8 +37,8 @@ import type {
   PullRequestFile,
   ReviewEvent,
 } from "../github/client.ts";
-import type { LinearClient } from "../linear/client.ts";
 import { isNetworkError } from "../net-error.ts";
+import type { TaskSource } from "../tasks/source.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentPromptHeader, briefDoneWhen } from "./dispatch.ts";
 import { extractJson, runForReply } from "./grill.ts";
@@ -1993,8 +1993,8 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
 
 // --- after a round: Linear and the loop state ----------------------------------
 
-/** The Linear calls settling a round makes. A LinearClient satisfies it. */
-export type QaLinear = Pick<LinearClient, "comment" | "moveTo">;
+/** The Linear calls settling a round makes. A TaskSource satisfies it. */
+export type QaLinear = Pick<TaskSource, "comment" | "moveTo">;
 
 export interface QaSettleDeps {
   linear: QaLinear;

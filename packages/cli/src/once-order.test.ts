@@ -19,7 +19,7 @@ test("--once names the Linear key before it reads the built UI", async () => {
   await mkdir(home, { recursive: true });
   await writeFile(
     join(repo, ".harnessd", "config.toml"),
-    "[daemon]\nport = 0\nself_update = false\n",
+    'task_source = "linear"\n\n[daemon]\nport = 0\nself_update = false\n',
   );
   // A file where the UI folder would be: its read fails with ENOTDIR, not ENOENT.
   const notAFolder = join(root, "not-a-folder");

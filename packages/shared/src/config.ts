@@ -47,6 +47,14 @@ export interface LimitsConfig {
   max_review_rounds: number;
 }
 
+/** The task sources a config can select (D-087). */
+export const TASK_SOURCES = ["linear", "markdown"] as const;
+export type TaskSourceId = (typeof TASK_SOURCES)[number];
+
+export function isTaskSourceId(value: string): value is TaskSourceId {
+  return (TASK_SOURCES as readonly string[]).includes(value);
+}
+
 export interface LinearConfig {
   team_id?: string;
   project?: string;
@@ -223,6 +231,8 @@ export const MCP_NAME = /^[A-Za-z0-9_-]+$/;
 
 /** Fully defaulted settings, the part of config.toml other than agents. */
 export interface Settings {
+  /** The explicit `task_source`; read it through {@link resolveTaskSource} (D-087). */
+  task_source?: TaskSourceId;
   limits: LimitsConfig;
   linear: LinearConfig;
   slack: SlackConfig;
@@ -840,6 +850,19 @@ function parseQaConfig(value: unknown, file: string): Partial<QaConfig> {
   return qa;
 }
 
+/**
+ * The task source a merged config selects (D-087): an explicit `task_source` wins. Else
+ * `linear` when the linear table holds a team_id or a project in any layer, else `markdown`.
+ */
+export function resolveTaskSource(config: {
+  task_source?: TaskSourceId;
+  linear: LinearConfig;
+}): TaskSourceId {
+  if (config.task_source !== undefined) return config.task_source;
+  const { team_id, project } = config.linear;
+  return team_id !== undefined || project !== undefined ? "linear" : "markdown";
+}
+
 /** Validates a parsed config.toml. Unknown keys are errors, so typos never pass silently. */
 export function parseConfigFile(value: unknown, file: string): ConfigFile {
   const c = new Checker(file);
@@ -855,8 +878,13 @@ export function parseConfigFile(value: unknown, file: string): ConfigFile {
     "agents",
     "mcp",
     "skills",
+    "task_source",
   ]);
   const out: ConfigFile = {};
+
+  if (root.task_source !== undefined) {
+    out.task_source = c.oneOf(root.task_source, "task_source", TASK_SOURCES, isTaskSourceId);
+  }
 
   if (root.limits !== undefined) {
     const t = c.table(root.limits, "limits", [

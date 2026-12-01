@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ConfigError, type ConfigLayer, DEFAULT_SETTINGS } from "@harnessd/shared";
+import {
+  ConfigError,
+  type ConfigLayer,
+  DEFAULT_SETTINGS,
+  resolveTaskSource,
+} from "@harnessd/shared";
 import { deepMerge, mergeLayers, resolveAgentConfig, resolveFallbacks } from "./merge.ts";
 
 function layer(scope: ConfigLayer["scope"], extra: Partial<ConfigLayer> = {}): ConfigLayer {
@@ -575,4 +580,17 @@ test("resolveFallbacks gives the steps and their source, and drops a step equal 
     { steps: [{ harness: "codex" }], source: "list" },
   );
   assert.deepEqual(resolveFallbacks({ ...agent, fallbacks: [] }), { steps: [], source: "list" });
+});
+
+test("task_source merges per layer: the workspace layer wins, and the default follows [linear] (D-087)", () => {
+  assert.equal(mergeLayers([]).task_source, undefined);
+  const global = layer("global", { settings: { task_source: "linear" } });
+  const workspace = layer("workspace", { settings: { task_source: "markdown" } });
+  assert.equal(mergeLayers([global, workspace]).task_source, "markdown");
+  assert.equal(mergeLayers([global]).task_source, "linear");
+  assert.equal(mergeLayers([workspace, global]).task_source, "linear");
+  // The default reads the merged linear table: a key in either layer selects Linear.
+  const team = layer("global", { settings: { linear: { team_id: "MET" } } });
+  assert.equal(resolveTaskSource(mergeLayers([team, layer("workspace")])), "linear");
+  assert.equal(resolveTaskSource(mergeLayers([layer("global"), layer("workspace")])), "markdown");
 });

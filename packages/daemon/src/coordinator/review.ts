@@ -18,8 +18,8 @@ import {
   type TokenUsage,
 } from "@harnessd/shared";
 import type { GitHub, PullRequest, PullRequestCheck } from "../github/client.ts";
-import type { LinearClient } from "../linear/client.ts";
 import { isNetworkError } from "../net-error.ts";
+import type { TaskSource } from "../tasks/source.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentPromptHeader, partBrief } from "./dispatch.ts";
 import { runForReply } from "./grill.ts";
@@ -1079,8 +1079,8 @@ export type ReviewNotJudged = "turn_cap" | "timeout" | "stalled" | "not_json";
 /** What a review settle did: send back, approve, ask a human, or retry. */
 export type ReviewSettlement = "approved" | "sent_back" | "escalated" | "requeued" | "pending";
 
-/** The Linear calls a review settle makes. A LinearClient satisfies it. */
-export type ReviewLinear = Pick<LinearClient, "comment" | "moveTo">;
+/** The Linear calls a review settle makes. A TaskSource satisfies it. */
+export type ReviewLinear = Pick<TaskSource, "comment" | "moveTo">;
 
 /**
  * A not-judged escalation a settle decided, with the reasons in order (MET-232, D-052). The

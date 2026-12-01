@@ -39,7 +39,6 @@ import {
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
-import type { LinearClient, ListReadyOptions } from "../linear/client.ts";
 import { replaceDoneWhen } from "../linear/parse.ts";
 import { isNetworkError } from "../net-error.ts";
 import {
@@ -49,6 +48,7 @@ import {
   shortSha,
 } from "../selfupdate/index.ts";
 import { maskEnvSecrets } from "../status/status.ts";
+import type { TaskSource } from "../tasks/source.ts";
 import type { TaskWorktrees, WorktreeKeepReason } from "../worktrees/index.ts";
 import { coordinatorRunOf } from "./coordinator-state.ts";
 import { createFileDecisionSink, type DecisionSink, workspaceVaultDir } from "./decisions.ts";
@@ -138,9 +138,9 @@ import { deriveStudio, type StudioRun } from "./studio.ts";
 import { classifyRunFailure, createLoopTriage, waiting as stillWaiting } from "./triage.ts";
 import { excludesFileFor, syncWorktree } from "./worktree-sync.ts";
 
-/** The Linear calls the loop makes. A LinearClient satisfies it. */
+/** The Linear calls the loop makes. A TaskSource satisfies it. */
 export type LoopLinear = Pick<
-  LinearClient,
+  TaskSource,
   | "listReady"
   | "listReadyContaining"
   | "listChildren"
@@ -150,7 +150,7 @@ export type LoopLinear = Pick<
   | "comment"
   | "getIssue"
   | "updateDescription"
-  | "viewer"
+  | "probe"
 > & {
   /** Drops the pooled connections after 3 failed ticks (MET-213); a fake may omit it. */
   resetConnections?(): void;
@@ -206,7 +206,6 @@ export interface CoordinatorLoopOptions {
   /** The repo: grill and plan runs read it, and its docs are the spec context. */
   repoDir: string;
   /** Which Ready issues are ours. */
-  team: ListReadyOptions;
   notifier?: Notifier;
   /** Default: the workspace vault. */
   decisions?: DecisionSink;
@@ -722,7 +721,7 @@ function shippedEvidence(s: LoopState): Record<string, string> {
 }
 
 export function createCoordinatorLoop(options: CoordinatorLoopOptions): CoordinatorLoop {
-  const { adapters, worktrees, store, repoDir, team } = options;
+  const { adapters, worktrees, store, repoDir } = options;
   const headsByKey = new Map<string, string>();
   const headsByBranch = new Map<string, string>();
   const studioMoves = new Map<string, { state: WorkflowStateName; at: number }>();
@@ -1328,7 +1327,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     log,
     safely,
     probe: async (service) =>
-      service === "linear" ? await linear.viewer() : await github.defaultBranch(),
+      service === "linear" ? await linear.probe() : await github.defaultBranch(),
     harnessCount,
     chooseForRun,
     recordUsage,
@@ -3011,7 +3010,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const max = config.limits.max_concurrent;
     if (pausedNow) return;
     const candidates = await linear.listReadyContaining(
-      team,
       PART_MARKER_PREFIX,
       options.questions === undefined ? undefined : OWNER_GATE_HEADING,
     );
@@ -3674,7 +3672,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       log("intake resumed");
       await save();
     }
-    const issues = (await linear.listReady(team)).filter(
+    const issues = (await linear.listReady()).filter(
       (i) => readPartMarker(i.description) === undefined,
     );
     if (issues.length === 0) return;
