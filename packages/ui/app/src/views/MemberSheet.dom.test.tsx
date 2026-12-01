@@ -458,3 +458,43 @@ test("a failed read shows an error with Retry", async () => {
   await tick();
   expect(sheet()).not.toBeNull();
 });
+
+test("turning the last skill off sends noSkills, not an empty list", async () => {
+  reads["/api/team"] = team({
+    agents: [
+      row("coordinator", "coordinator", { layers: layers() }),
+      row("backend", "backend", { layers: layers(), skills: ["tdd"] }),
+    ],
+  });
+  await renderTeam();
+  await openSheet();
+  const tdd = sheet()?.querySelector('[data-skill="tdd"] [role="switch"]');
+  expect(tdd?.getAttribute("aria-checked")).toBe("true");
+  await act(async () => {
+    (tdd as HTMLElement).click();
+  });
+  await tick();
+  const body = teamPosts()[0]?.body as { agents: Array<Record<string, unknown>> };
+  const backend = body.agents.find((a) => a.name === "backend");
+  expect(backend?.noSkills).toBe(true);
+  expect(backend?.skills).toBeUndefined();
+});
+
+test("leaving Team with an unsaved edit asks first and stays on a no", async () => {
+  await renderTeam();
+  await openSheet();
+  await typeInto(textarea() as HTMLTextAreaElement, "Unsaved");
+  const confirm = vi.fn(() => false);
+  vi.stubGlobal("confirm", confirm);
+  window.confirm = confirm;
+  await act(async () => {
+    location.hash = "#/studio";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  await tick();
+  expect(confirm).toHaveBeenCalled();
+  expect(location.hash).toBe("#/team");
+  expect(sheet()).not.toBeNull();
+  expect(textarea()?.value).toBe("Unsaved");
+});

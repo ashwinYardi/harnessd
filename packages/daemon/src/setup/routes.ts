@@ -827,6 +827,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     skills: (v) =>
       v === undefined ||
       (Array.isArray(v) && v.length <= 100 && v.every((x) => typeof x === "string")),
+    noSkills: (v) => v === undefined || typeof v === "boolean",
     instructions: (v) => v === undefined || typeof v === "string",
     fallbacks: (v) =>
       v === undefined ||
@@ -906,8 +907,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       now.harness === row.harness &&
       now.model === (row.model ?? "") &&
       (row.effort === undefined || row.effort === now.effort) &&
-      (row.skills === undefined ||
-        JSON.stringify(row.skills) === JSON.stringify(now.skills ?? [])) &&
+      (row.noSkills === true
+        ? now.skills !== undefined && now.skills.length === 0
+        : row.skills === undefined ||
+          JSON.stringify(row.skills) === JSON.stringify(now.skills ?? [])) &&
       (row.instructions === undefined ||
         row.instructions.trim() === now.instructions ||
         row.instructions.trim() === own) &&
@@ -1023,7 +1026,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       if (row.effort !== undefined) entry.effort = row.effort;
       // An effort belongs to one harness's list: a harness change that keeps it drops it.
       else if (now !== undefined && now.harness !== row.harness) entry.effort = "";
-      if (row.skills !== undefined) entry.skills = row.skills;
+      if (row.noSkills === true) {
+        entry.skills = [];
+        entry.noSkills = true;
+      } else if (row.skills !== undefined) entry.skills = row.skills;
       if (row.instructions !== undefined) {
         if (block?.inMarkdown) bodies.set(row.name, row.instructions);
         else entry.instructions = row.instructions;

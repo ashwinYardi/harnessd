@@ -283,16 +283,12 @@ function SkillRows({
   disabled: boolean;
   onToggle: (skill: string, on: boolean) => void;
 }) {
-  const kept = skills.filter((s) => s.roles.includes(member.role));
   const isOn = (name: string) => member.skills === undefined || member.skills.includes(name);
-  const onCount = kept.filter((s) => isOn(s.name)).length;
   return (
     <ul className="m-0 flex list-none flex-col divide-y rounded-lg border bg-card p-0">
       {skills.map((skill) => {
         const available = skill.roles.includes(member.role);
         const on = available && isOn(skill.name);
-        // An empty list means every skill, so the last skill that is on stays on.
-        const last = on && onCount === 1;
         return (
           <li
             className="flex min-h-9 items-center gap-3 px-3 py-1.5"
@@ -308,17 +304,12 @@ function SkillRows({
               {skill.name}
             </span>
             {available ? (
-              <>
-                {last && (
-                  <span className="text-meta text-muted-foreground">at least one stays on</span>
-                )}
-                <Switch
-                  aria-label={`${skill.name} for ${member.name}`}
-                  checked={on}
-                  disabled={disabled || last}
-                  onCheckedChange={(next) => onToggle(skill.name, next)}
-                />
-              </>
+              <Switch
+                aria-label={`${skill.name} for ${member.name}`}
+                checked={on}
+                disabled={disabled}
+                onCheckedChange={(next) => onToggle(skill.name, next)}
+              />
             ) : (
               <span className="text-meta text-muted-foreground" data-slot="skill-unavailable">
                 not available for {member.role}
@@ -471,6 +462,8 @@ export function MemberSheet({
         model?: string;
         effort?: string;
         skills?: string[];
+        /** An explicit empty selection: no skill at all (an empty `skills` list means all). */
+        noSkills?: boolean;
         instructions?: string;
       },
       done?: () => void,
@@ -489,6 +482,7 @@ export function MemberSheet({
                 model: change.model ?? row.model,
                 ...(change.effort !== undefined ? { effort: change.effort } : {}),
                 ...(change.skills !== undefined ? { skills: change.skills } : {}),
+                ...(change.noSkills ? { noSkills: true } : {}),
                 ...(change.instructions !== undefined ? { instructions: change.instructions } : {}),
               }
             : { name: row.name, role: row.role, harness: row.harness, model: row.model },
@@ -584,9 +578,6 @@ export function MemberSheet({
         />
       )}
       <div className="flex min-w-0 flex-col gap-1">
-        <span className="truncate font-semibold text-base" data-slot="sheet-name">
-          {agentName}
-        </span>
         {agentView && <RoleChip agentRole={agentView.role} />}
       </div>
     </div>
@@ -656,7 +647,11 @@ export function MemberSheet({
     const current = member.skills ?? role;
     const next = role.filter((n) => (n === name ? on : current.includes(n)));
     // Every skill on writes no list: an empty list removes the key.
-    void saveMember("skills", { skills: next.length === role.length ? [] : next });
+    // Every skill on writes no list; none on writes an explicit empty list (noSkills).
+    void saveMember(
+      "skills",
+      next.length === 0 ? { noSkills: true } : { skills: next.length === role.length ? [] : next },
+    );
   };
 
   return (
@@ -665,7 +660,7 @@ export function MemberSheet({
       {header}
 
       <div
-        className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2"
+        className="sticky -top-3 z-10 -mx-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b bg-background px-4 py-2"
         data-slot="sheet-save-bar"
       >
         <LayerPick
@@ -720,7 +715,7 @@ export function MemberSheet({
       <Section
         hint={
           <span className="inline-flex items-center gap-1">
-            Save <Kbd>⌘S</Kbd>
+            Save <Kbd className="pointer-coarse:hidden">⌘S</Kbd>
           </span>
         }
         title="Instructions"

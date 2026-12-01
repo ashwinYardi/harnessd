@@ -13,6 +13,8 @@ export interface TeamRow {
   effort?: string;
   /** Missing keeps the agent's skills key; [] removes it, so the role skill set applies. */
   skills?: string[];
+  /** True writes an explicit empty `skills = []`: no skill at all. It wins over `skills` (MET-396). */
+  noSkills?: boolean;
   /** Missing keeps the agent's instructions; "" removes them. */
   instructions?: string;
   /**

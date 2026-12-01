@@ -454,3 +454,23 @@ test("applyTokenBudget replaces any integer literal and survives a brace in a co
     assert.equal(parseConfigFile(parse(text), "x").limits?.token_budget?.S, 33);
   }
 });
+
+test("applyTeam writes an explicit empty skills list for noSkills, and an empty list removes the key (MET-396)", () => {
+  const withSkills = applyTeam(FILE, {
+    set: { backend: { role: "backend", harness: "codex", model: "gpt-5", skills: ["tdd"] } },
+    remove: [],
+  });
+  const none = applyTeam(withSkills, {
+    set: {
+      backend: { role: "backend", harness: "codex", model: "gpt-5", skills: [], noSkills: true },
+    },
+    remove: [],
+  });
+  assert.match(none, /^skills = \[\]$/m);
+  assert.deepEqual(parseConfigFile(parse(none), "config.toml").agents?.backend?.skills, []);
+  const all = applyTeam(none, {
+    set: { backend: { role: "backend", harness: "codex", model: "gpt-5", skills: [] } },
+    remove: [],
+  });
+  assert.doesNotMatch(all, /^skills = /m);
+});

@@ -15,6 +15,8 @@ export interface TeamEntry {
   character?: string;
   effort?: string;
   skills?: string[];
+  /** True writes `skills = []`, an explicit "no skill" that an empty list would remove (MET-396). */
+  noSkills?: boolean;
   instructions?: string;
   /** The fallback list (D-085). Missing: kept. An array (empty too) is written and the
    *  legacy keys are removed. `null` removes the list and the legacy keys. */
@@ -305,8 +307,9 @@ function tableText(name: string, entry: TeamEntry): string[] {
   // the harness default and clears any model a lower layer set (review R2).
   if (entry.model !== undefined) out.push(`model = ${tomlString(entry.model)}`);
   for (const key of KEPT_KEYS) {
-    const value = entry[key];
-    if (value !== undefined && !isEmpty(value)) out.push(`${key} = ${valueText(key, value)}`);
+    const value = key === "skills" && entry.noSkills ? [] : entry[key];
+    if (key === "skills" && entry.noSkills) out.push("skills = []");
+    else if (value !== undefined && !isEmpty(value)) out.push(`${key} = ${valueText(key, value)}`);
   }
   if (entry.fallbacks) out.push(`fallbacks = ${fallbacksText(entry.fallbacks)}`);
   return out;
@@ -343,7 +346,7 @@ export function applyTeam(text: string, change: TeamChange): string {
     for (const key of KEPT_KEYS) {
       const value = entry[key];
       if (value === undefined || (key === "character" && block.keys.has(key))) continue;
-      edit(key, isEmpty(value) ? undefined : value);
+      edit(key, isEmpty(value) && !(key === "skills" && entry.noSkills) ? undefined : value);
     }
     // D-085: a list leaves one form in the table; null returns the agent to the role order.
     if (entry.fallbacks !== undefined) {
