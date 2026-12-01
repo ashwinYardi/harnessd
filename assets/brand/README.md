@@ -27,6 +27,7 @@ All logos are SVG paths. No file needs an installed font.
 | `favicon-512.png` | The app icon as a PNG. |
 | `social-preview.png` | 1280 × 640, the lockup and the tagline. |
 | `src/build.py`, `src/render.mjs` | Make every file above. See "Rebuild". |
+| `directions/` | Directions: three proposed marks (A, B and C) for the owner's pick. See `directions/README.md`. |
 
 `-dark` files are for dark backgrounds.
 
@@ -80,4 +81,10 @@ pip install fonttools uharfbuzz
 python3 assets/brand/src/build.py --font-dir <folder with the Inter .otf files>
 node assets/brand/src/render.mjs    # needs Playwright with Chromium
 ```
+Directions: the direction sheet in `directions/` has its own target. It rewrites no file above.
+```sh
+python3 assets/brand/src/build.py directions    # also needs: pip install brotli skia-pathops
+node assets/brand/src/render.mjs directions
+```
+
 `build.py` prints the contrast table above. The scripts make assets only. They are not part of the build, and the packages do not depend on them.

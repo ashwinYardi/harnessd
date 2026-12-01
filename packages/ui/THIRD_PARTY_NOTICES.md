@@ -8,7 +8,7 @@ The web UI uses these works. Each is made for reuse, and each license is below.
 | Base UI (`@base-ui/react`) | The accessible behaviour under those primitives | MIT |
 | Lucide (`lucide-react`) | Interface icons | ISC; some icons MIT (Feather) |
 | Simple Icons (`simple-icons`) | The GitHub, Linear, Slack, Claude, OpenAI, OpenCode and Git logos | CC0-1.0; the Git logo is CC BY 3.0 |
-| Bricolage Grotesque | The display face, self-hosted in `app/src/fonts/` | SIL Open Font License 1.1 |
+| Bricolage Grotesque | The display face, self-hosted in `app/src/fonts/`; outlines converted to paths for logo direction C in `assets/brand/directions/` | SIL Open Font License 1.1 |
 | Schibsted Grotesk | The body face, self-hosted in `app/src/fonts/` | SIL Open Font License 1.1 |
 | IBM Plex Mono | The data face, self-hosted in `app/src/fonts/` | SIL Open Font License 1.1 |
 | DiceBear (`@dicebear/core`) | The avatar generator, in the browser (D-075) | MIT |
@@ -258,7 +258,7 @@ express Statement of Purpose.
 
 ## Bricolage Grotesque
 
-The display face, self-hosted as `app/src/fonts/bricolage-grotesque.woff2` and served from the app's own assets. Source: The Bricolage Grotesque Project Authors, https://github.com/ateliertriay/bricolage , via `@fontsource-variable/bricolage-grotesque` 5.3.0. The license text also lives beside the font as `app/src/fonts/OFL-bricolage-grotesque.txt`.
+The display face, self-hosted as `app/src/fonts/bricolage-grotesque.woff2` and served from the app's own assets. Source: The Bricolage Grotesque Project Authors, https://github.com/ateliertriay/bricolage , via `@fontsource-variable/bricolage-grotesque` 5.3.0. The license text also lives beside the font as `app/src/fonts/OFL-bricolage-grotesque.txt`. Logo direction C in `assets/brand/directions/` converts its 'h' and the "harnessd" wordmark to SVG paths; the font file itself is not shipped there.
 
 ```
 Copyright 2022 The Bricolage Grotesque Project Authors (https://github.com/ateliertriay/bricolage)
