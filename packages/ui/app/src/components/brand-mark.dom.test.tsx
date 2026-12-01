@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
+import { URL as FileURL } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
-import { BrandMark } from "./brand-mark.tsx";
+import { BrandMark, BrandWordmark } from "./brand-mark.tsx";
 
 test("the decorative Work lamp uses currentColor or the tungsten lamp pair", () => {
   const host = document.createElement("div");
@@ -20,4 +22,19 @@ test("the decorative Work lamp uses currentColor or the tungsten lamp pair", () 
   );
   expect(tile?.querySelector("rect")?.getAttribute("fill")).toBe("var(--brand-tungsten)");
   expect(tile?.getAttribute("fill")).toBe("var(--brand-tungsten-ink)");
+});
+
+test("the wordmark renders the approved README outlines in currentColor", () => {
+  const asset = readFileSync(
+    new FileURL("../../../../../assets/brand/wordmark.svg", import.meta.url),
+    "utf8",
+  );
+  const host = document.createElement("div");
+  host.innerHTML = renderToStaticMarkup(<BrandWordmark />);
+  const svg = host.querySelector("svg");
+  expect(svg?.getAttribute("fill")).toBe("currentColor");
+  expect(host.querySelector(".tracking-tight")).toBeNull();
+  expect(Array.from(host.querySelectorAll("path"), (path) => path.getAttribute("d"))).toEqual(
+    Array.from(asset.matchAll(/<path d="([^"]+)"/g), (match) => match[1]),
+  );
 });

@@ -5,7 +5,7 @@
 
 import type { CoordinatorStateView } from "@harnessd/shared";
 import { SearchIcon } from "lucide-react";
-import { BrandMark } from "../components/brand-mark.tsx";
+import { BrandMark, BrandWordmark } from "../components/brand-mark.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Kbd, KbdGroup } from "../components/ui/kbd.tsx";
 import {
@@ -105,7 +105,10 @@ export function AppSidebar({
     coordinator?.state === "waiting" && coordinator.firstQuestionId !== undefined;
   const badge: Partial<Record<View, React.ReactNode>> = {
     board: needsYou > 0 && (
-      <Badge variant="destructive">
+      <Badge
+        variant="destructive"
+        className="max-md:h-4 max-md:min-w-4 max-md:rounded-full max-md:text-2xs"
+      >
         {needsYou}
         <span className="sr-only"> need you</span>
       </Badge>
@@ -125,7 +128,6 @@ export function AppSidebar({
   };
   const dot: Partial<Record<View, string>> = {
     // The icon rail's corner dots read the cue lamp colour, like every needs-you lamp.
-    board: needsYou > 0 ? "bg-error" : "",
     settings: failingChecks > 0 ? "bg-error" : "",
     // The rail keeps the waiting state visible below 768px: the cue dot on the
     // Coordinator row, named for the screen reader (MET-315, finish review).
@@ -150,9 +152,7 @@ export function AppSidebar({
         >
           <BrandMark className="size-7 shrink-0" tiled />
           <div className="hidden min-w-0 md:block">
-            <span className="block font-display font-semibold text-xl leading-none tracking-tight">
-              harnessd
-            </span>
+            <BrandWordmark className="block h-3.5 w-auto" />
             {repo && (
               <span
                 className="mt-1 block truncate text-sidebar-faint-foreground text-xs"
@@ -206,8 +206,10 @@ export function AppSidebar({
                       {badge[id] && (
                         <SidebarMenuBadge
                           className={cn(
-                            "group-hover/nav-item:sr-only group-focus-visible/nav-item:sr-only",
+                            "md:group-hover/nav-item:sr-only md:group-focus-visible/nav-item:sr-only",
                             view === id && "md:sr-only",
+                            id === "board" &&
+                              "max-md:absolute max-md:top-0.5 max-md:right-0.5 max-md:inline-flex",
                           )}
                         >
                           {badge[id]}

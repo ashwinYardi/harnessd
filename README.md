@@ -116,7 +116,7 @@
       <td>
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="assets/readme/team-dark-mobile.png">
-          <img src="assets/readme/team-light-mobile.png" alt="The Team view at 390 px: the 64 px icon rail with the loop word under its lamp, the 60 px header with the need-you pill, and the teammate cards with their characters." width="200">
+          <img src="assets/readme/team-light-mobile.png" alt="The Team view at 390 px: the 64 px icon rail with Board’s numeric Needs you badge and the loop word under its lamp, the 60 px header with the need-you pill, and the teammate cards with their characters." width="200">
         </picture>
       </td>
     </tr>

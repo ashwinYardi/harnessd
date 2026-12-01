@@ -310,6 +310,7 @@
   --rail-raised: oklch(0.245 0.05 258);
   --rail-hover: oklch(0.27 0.052 258);
   --rail-line: oklch(0.34 0.055 258);
+  --rail-current-line: oklch(0.6 0.055 258);
   --rail-fg-2: oklch(0.84 0.035 258);
   --rail-fg-3: oklch(0.74 0.04 258);
   --lamp: oklch(0.91 0.075 85);
@@ -342,6 +343,7 @@
   --rail-raised: oklch(0.985 0.008 258);
   --rail-hover: oklch(0.905 0.03 258);
   --rail-line: oklch(0.84 0.035 258);
+  --rail-current-line: oklch(0.55 0.06 258);
   --rail-fg-2: oklch(0.38 0.06 258);
   --rail-fg-3: oklch(0.45 0.06 258);
   --surface: oklch(1 0 0);

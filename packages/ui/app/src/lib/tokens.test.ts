@@ -127,3 +127,13 @@ test("the scrollbar thumb reads fg-3 (fg-2 on hover) and keeps 3:1 on surface in
     }
   }
 });
+
+test("the current page hairline keeps 3:1 against the rail and raised fill in both themes", () => {
+  for (const { name, decls } of THEMES) {
+    const indicator = luminance(...oklch(decls, "rail-current-line"));
+    for (const surface of ["rail", "rail-raised"]) {
+      const ratio = contrast(indicator, luminance(...oklch(decls, surface)));
+      assert.ok(ratio >= 3, `${name} ${surface}: ${ratio.toFixed(2)}:1`);
+    }
+  }
+});
