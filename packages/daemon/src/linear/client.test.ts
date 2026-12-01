@@ -391,6 +391,18 @@ test("createIssue creates in the team state with the milestone and priority", as
   assert.equal(board.updatedAt, "2026-11-30T10:00:00.000Z");
 });
 
+test("createIssue sends the team UUID when the config gives the team by its key", async () => {
+  const raw = rawChild(51, { updatedAt: "2026-12-01T10:00:00.000Z" });
+  const { linear, sent } = client([
+    { fixture: "team-states" },
+    { body: { data: { issueCreate: { success: true, issue: raw } } } },
+  ]);
+  await linear.createIssue({ teamId: "MET", title: "Keyed", state: "Backlog" });
+  assert.deepEqual(sent[0]?.variables, { teamId: "MET" });
+  const variables = sent[1]?.variables as { input: Record<string, unknown> } | undefined;
+  assert.equal(variables?.input.teamId, TEAM_ID);
+});
+
 test("updateIssue sends the state id and sortOrder in one mutation and returns the board card", async () => {
   const raw = rawChild(12, {
     state: { name: "Ready" },
