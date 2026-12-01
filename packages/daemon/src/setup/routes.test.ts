@@ -1786,3 +1786,231 @@ test("a global save removes a row only when the global file holds that table", a
     await s.close();
   }
 });
+
+// --- instruction layers and the token budget (MET-395) -----------------------
+
+type LayerBody = {
+  agents: TeamAgent[];
+  revision: string;
+  limits: { token_budget: { S: number; M: number }; cached_token_weight: number; revision: string };
+};
+
+test("GET /api/team lists the instruction layers in merge order, with empty layers (MET-395)", async () => {
+  const s = await serve();
+  try {
+    await writeFile(join(s.globalDir, "AGENTS.md"), "Global rules.\n");
+    await mkdir(join(s.globalDir, "agents"), { recursive: true });
+    await writeFile(
+      join(s.globalDir, "agents", "docs.md"),
+      "---\nrole: frontend\n---\nGlobal docs.\n",
+    );
+    await writeFile(
+      join(s.repoDir, ".harnessd", "config.toml"),
+      `${WORKSPACE}instructions = "Repo docs."\n`,
+    );
+    const body = (await s.get("/api/team")) as LayerBody;
+    const docs = body.agents.find((a) => a.name === "docs");
+    assert.deepEqual(docs?.layers, [
+      { source: "global_agents_md", file: "~/.harnessd/AGENTS.md", text: "Global rules." },
+      { source: "repo_agents_md", file: ".harnessd/AGENTS.md", text: "" },
+      { source: "own_global", file: "~/.harnessd/agents/docs.md", text: "Global docs." },
+      { source: "own_repo", file: ".harnessd/config.toml", text: "Repo docs." },
+    ]);
+    assert.equal(
+      docs?.instructions,
+      "Global docs.\n\nRepo docs.",
+      "the joined string is unchanged",
+    );
+    const backend = body.agents.find((a) => a.name === "backend");
+    assert.deepEqual(
+      backend?.layers?.map((l) => [l.source, l.file, l.text === ""]),
+      [
+        ["global_agents_md", "~/.harnessd/AGENTS.md", false],
+        ["repo_agents_md", ".harnessd/AGENTS.md", true],
+        ["own_global", "~/.harnessd/config.toml", true],
+        ["own_repo", ".harnessd/config.toml", true],
+      ],
+    );
+    assert.deepEqual(body.limits.token_budget, { S: 3_000_000, M: 6_000_000 });
+    assert.equal(typeof body.limits.cached_token_weight, "number");
+  } finally {
+    await s.close();
+  }
+});
+
+test("a save to an agents/<name>.md layer rewrites only the body and keeps the frontmatter (MET-395)", async () => {
+  const s = await serve();
+  try {
+    const file = join(s.repoDir, ".harnessd", "agents", "docs.md");
+    await mkdir(join(s.repoDir, ".harnessd", "agents"), { recursive: true });
+    const front = "---\n# the docs writer\nmodel:   opus\n---\n";
+    await writeFile(file, `${front}\nOld body.\n`);
+    const before = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    const read = (await s.get("/api/team")) as LayerBody;
+    const docs = read.agents.find((a) => a.name === "docs");
+    assert.equal(docs?.layers?.[3]?.file, ".harnessd/agents/docs.md");
+    assert.equal(docs?.layers?.[3]?.text, "Old body.");
+    const res = await s.post("/api/team", {
+      revision: read.revision,
+      agents: read.agents.map((a) =>
+        a.name === "docs"
+          ? {
+              name: a.name,
+              role: a.role,
+              harness: a.harness,
+              model: a.model,
+              instructions: "New body.",
+            }
+          : { name: a.name, role: a.role, harness: a.harness, model: a.model },
+      ),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.equal(await readFile(file, "utf8"), `${front}\nNew body.\n`);
+    assert.equal(
+      await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"),
+      before,
+      "no instructions key is added to config.toml",
+    );
+    const after = (await res.json()) as LayerBody;
+    assert.equal(after.agents.find((a) => a.name === "docs")?.layers?.[3]?.text, "New body.");
+  } finally {
+    await s.close();
+  }
+});
+
+test("a repo save writes only the repo block and never copies the global own block (MET-395)", async () => {
+  const s = await serve();
+  try {
+    await writeFile(
+      join(s.globalDir, "config.toml"),
+      '[agents.docs]\nrole = "frontend"\nharness = "claude-code"\ninstructions = "Global docs."\n',
+    );
+    const read = (await s.get("/api/team")) as LayerBody;
+    const row = (a: TeamAgent, instructions?: string) => ({
+      name: a.name,
+      role: a.role,
+      harness: a.harness,
+      model: a.model,
+      ...(instructions === undefined ? {} : { instructions }),
+    });
+    const res = await s.post("/api/team", {
+      revision: read.revision,
+      agents: read.agents.map((a) => row(a, a.name === "docs" ? "Repo docs." : undefined)),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const repo = await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.match(repo, /instructions = """\nRepo docs\."""/);
+    assert.doesNotMatch(repo, /Global docs/);
+    const docs = ((await res.json()) as LayerBody).agents.find((a) => a.name === "docs");
+    assert.deepEqual(
+      docs?.layers?.slice(2).map((l) => l.text),
+      ["Global docs.", "Repo docs."],
+    );
+    // A stale revision answers 409 and writes nothing.
+    const stale = await s.post("/api/team", {
+      revision: read.revision,
+      agents: read.agents.map((a) => row(a, a.name === "docs" ? "Other." : undefined)),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(((await stale.json()) as { error: string }).error, "stale_team");
+  } finally {
+    await s.close();
+  }
+});
+
+const LIMITS_FILE = `# Workspace.
+[linear]
+team_id = "MET"
+
+[limits]
+max_parents = 2 # keep me
+token_budget = { S = 1000000, M = 2000000 } # budget
+
+# Docs writer.
+[agents.docs]
+role = "frontend"
+harness = "claude-code"
+`;
+
+test("POST /api/limits/token-budget writes only [limits] token_budget and keeps comments (D-089)", async () => {
+  const s = await serve({}, LIMITS_FILE);
+  try {
+    const read = (await s.get("/api/team")) as LayerBody;
+    assert.deepEqual(read.limits.token_budget, { S: 1_000_000, M: 2_000_000 });
+    const res = await s.post("/api/limits/token-budget", {
+      M: 5_000_000,
+      revision: read.limits.revision,
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const answer = (await res.json()) as LayerBody["limits"];
+    assert.deepEqual(answer.token_budget, { S: 1_000_000, M: 5_000_000 });
+    assert.notEqual(answer.revision, read.limits.revision);
+    assert.equal(
+      await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"),
+      LIMITS_FILE.replace("M = 2000000", "M = 5000000"),
+    );
+    // The old revision is now stale.
+    const stale = await s.post("/api/limits/token-budget", {
+      S: 7,
+      revision: read.limits.revision,
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(((await stale.json()) as { error: string }).error, "stale_limits");
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST /api/limits/token-budget rejects 0, fractions, strings and an empty body (D-089)", async () => {
+  const s = await serve({}, LIMITS_FILE);
+  try {
+    const { limits } = (await s.get("/api/team")) as LayerBody;
+    for (const body of [
+      { S: 0 },
+      { M: 1.5 },
+      { S: "7" },
+      { S: -3 },
+      {},
+      { S: 1, layer: "other" },
+      { S: 1, extra: true },
+    ]) {
+      const res = await s.post("/api/limits/token-budget", { ...body, revision: limits.revision });
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal(((await res.json()) as { error: string }).error, "invalid_body");
+    }
+    const noRevision = await s.post("/api/limits/token-budget", { S: 1 });
+    assert.equal(noRevision.status, 400);
+    assert.equal(await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"), LIMITS_FILE);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a global token budget save keeps [secrets.*] and the other tables (D-089)", async () => {
+  const s = await serve();
+  try {
+    const global = `# Machine.
+[daemon]
+port = 4747
+
+[secrets.linear]
+api_key = "env:LINEAR_API_KEY" # reference only
+`;
+    await writeFile(join(s.globalDir, "config.toml"), global);
+    const { limits } = (await s.get("/api/team")) as LayerBody;
+    const res = await s.post("/api/limits/token-budget", {
+      S: 111,
+      layer: "global",
+      revision: limits.revision,
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.equal(
+      await readFile(join(s.globalDir, "config.toml"), "utf8"),
+      `${global}\n[limits]\ntoken_budget = { S = 111 }\n`,
+    );
+    const after = (await s.get("/api/team")) as LayerBody;
+    assert.deepEqual(after.limits.token_budget, { S: 111, M: 6_000_000 });
+  } finally {
+    await s.close();
+  }
+});

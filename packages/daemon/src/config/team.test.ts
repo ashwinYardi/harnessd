@@ -6,8 +6,9 @@ import { test } from "node:test";
 import { CHARACTERS, parseConfigFile } from "@harnessd/shared";
 import { parse } from "smol-toml";
 import { saveMissingCharacters } from "./characters.ts";
+import { applyTokenBudget } from "./edit.ts";
 import { loadConfig } from "./load.ts";
-import { applyTeam, insertCharacters, TeamEditError } from "./team.ts";
+import { applyAgentBody, applyTeam, insertCharacters, TeamEditError } from "./team.ts";
 
 const FILE = `# Workspace config for this repo.
 [linear]
@@ -353,4 +354,38 @@ fallback_model = "opus"
   const gone = applyTeam(legacy, { set: { backend: { ...ROW, fallbacks: null } }, remove: [] });
   assert.doesNotMatch(gone, /fallback/);
   assert.equal(parseConfigFile(parse(gone), "x").agents?.backend?.fallback_harness, undefined);
+});
+
+test("applyAgentBody rewrites the body and keeps the frontmatter byte for byte (MET-395)", () => {
+  const text = "---\nrole: backend\n# note\nharness:   codex\n---\n\nOld body.\n";
+  const out = applyAgentBody(text, "New body.\nTwo lines.\n");
+  assert.ok(out.startsWith("---\nrole: backend\n# note\nharness:   codex\n---\n"));
+  assert.equal(out, "---\nrole: backend\n# note\nharness:   codex\n---\n\nNew body.\nTwo lines.\n");
+  assert.equal(applyAgentBody(text, ""), "---\nrole: backend\n# note\nharness:   codex\n---\n");
+  assert.equal(applyAgentBody("Just text.\n", "Other"), "Other\n");
+  assert.equal(applyAgentBody("", "Fresh"), "Fresh\n");
+});
+
+test("applyTokenBudget writes S and M, keeps comments and other tables (D-089)", () => {
+  const text = `# top
+[limits]
+max_parents = 2 # keep
+token_budget = { S = 1000, M = 2000 } # budget
+
+[secrets.linear]
+api_key = "env:LINEAR"
+`;
+  const out = applyTokenBudget(text, { M: 5000 });
+  assert.equal(
+    out,
+    text.replace("{ S = 1000, M = 2000 } # budget", "{ S = 1000, M = 5000 } # budget"),
+  );
+  assert.equal(applyTokenBudget("", { S: 7 }), "[limits]\ntoken_budget = { S = 7 }\n");
+  assert.equal(
+    applyTokenBudget("[limits]\nmax_parents = 2\n", { S: 7, M: 9 }),
+    "[limits]\ntoken_budget = { S = 7, M = 9 }\nmax_parents = 2\n",
+  );
+  const sub = "[limits.token_budget]\nS = 1 # s\n";
+  assert.equal(applyTokenBudget(sub, { S: 2, M: 3 }), "[limits.token_budget]\nM = 3\nS = 2 # s\n");
+  assert.throws(() => applyTokenBudget("[limits]\ntoken_budget.S = 1\n", { S: 2 }), TeamEditError);
 });

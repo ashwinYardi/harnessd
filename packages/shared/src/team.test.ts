@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { validateTokenBudget } from "./limits.ts";
 import { OPENCODE_PROVIDER, opencodeProvider, validateTeam } from "./team.ts";
 
 const ok = { name: "backend", role: "backend", harness: "claude-code", model: "" };
@@ -141,4 +142,13 @@ test("validateTeam takes multi-line instructions, but no other control character
   assert.deepEqual(validateTeam([coordinator, { ...ok, instructions: "bad\u0000" }]), {
     "1.instructions": "Use plain text of at most 20000 characters.",
   });
+});
+
+test("validateTokenBudget takes positive whole numbers and needs S or M (D-089)", () => {
+  assert.deepEqual(validateTokenBudget({ S: 1, M: 6_000_000 }), {});
+  assert.deepEqual(validateTokenBudget({ M: 5 }), {});
+  assert.deepEqual(Object.keys(validateTokenBudget({})), ["token_budget"]);
+  for (const bad of [0, -1, 1.5, "7", null, Number.NaN, 2 ** 60]) {
+    assert.deepEqual(Object.keys(validateTokenBudget({ S: bad })), ["S"], String(bad));
+  }
 });

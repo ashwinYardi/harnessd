@@ -381,6 +381,11 @@ export interface CoordinatorLoop {
    */
   refreshAgents(agents: MergedConfig["agents"]): void;
   /**
+   * Replaces `config.limits` from a fresh merged config (MET-395, D-089), so the next
+   * pre-start budget check uses the new token budget. A run in flight is not stopped.
+   */
+  refreshLimits(limits: MergedConfig["limits"]): void;
+  /**
    * Stops dispatching and cancels every run in flight, coordinator runs included. Their
    * worktrees are kept. Resolves with the cancelled sub-issue keys once they have exited.
    */
@@ -4387,6 +4392,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     },
     refreshAgents(agents) {
       config = { ...config, agents };
+    },
+    refreshLimits(limits) {
+      config = { ...config, limits };
     },
     async releaseExpiredHolds() {
       await releaseHolds(await init());

@@ -1,6 +1,10 @@
 // Edits one `key = "value"` line of a `[table]` in config.toml text, keeping every other
 // line and comment (MET-28, MET-33). The caller checks the result with the validator.
 
+import { isDeepStrictEqual } from "node:util";
+import { parse, type TomlTable } from "smol-toml";
+import { TeamEditError } from "./team.ts";
+
 const escapeRe = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
@@ -95,4 +99,115 @@ export function withFileLock<T>(path: string, task: () => Promise<T>): Promise<T
     if (locks.get(path) === tail) locks.delete(path);
   });
   return next;
+}
+
+const BUDGET_KEYS = ["S", "M"] as const;
+
+/**
+ * Sets `S` and `M` of `[limits] token_budget` and keeps every other line, comment and table
+ * (MET-395, D-089). The value of the file's own key is rewritten as an inline table; a
+ * `[limits.token_budget]` table gets its S and M lines edited. A key the other layer sets is
+ * not copied. The result must parse to the old file plus exactly this change, else the file
+ * holds the budget in a form this editor does not rewrite and the owner edits it by hand.
+ */
+export function applyTokenBudget(text: string, change: { S?: number; M?: number }): string {
+  let before: TomlTable;
+  try {
+    before = parse(text);
+  } catch (e) {
+    throw new TeamEditError(`config.toml does not parse: ${(e as Error).message}`);
+  }
+  const limits = (before.limits ?? {}) as TomlTable;
+  const old = (limits.token_budget ?? {}) as Record<string, unknown>;
+  const next: Record<string, number> = {};
+  for (const k of BUDGET_KEYS) {
+    const value = change[k] ?? old[k];
+    if (typeof value === "number") next[k] = value;
+  }
+  const inline = `{ ${BUDGET_KEYS.filter((k) => next[k] !== undefined)
+    .map((k) => `${k} = ${next[k]}`)
+    .join(", ")} }`;
+
+  const lines = text === "" ? [] : text.replace(/\n$/, "").split("\n");
+  const header = (name: string) =>
+    lines.findIndex((l) => new RegExp(`^\\s*\\[\\s*${name}\\s*\\]\\s*(#.*)?$`).test(l));
+  const tableEnd = (from: number) => {
+    let end = from + 1;
+    while (end < lines.length && !/^\s*\[/.test(lines[end] ?? "")) end++;
+    return end;
+  };
+  const sub = header("limits\\s*\\.\\s*token_budget");
+  const top = header("limits");
+  if (sub !== -1) {
+    const end = tableEnd(sub);
+    for (const k of BUDGET_KEYS) {
+      if (change[k] === undefined) continue;
+      const re = new RegExp(`^(\\s*${k}\\s*=\\s*)[^#]*?(\\s*(#.*)?)$`);
+      const at = lines.slice(sub + 1, end).findIndex((l) => re.test(l));
+      if (at !== -1)
+        lines[sub + 1 + at] = (lines[sub + 1 + at] ?? "").replace(re, `$1${change[k]}$2`);
+      else lines.splice(sub + 1, 0, `${k} = ${change[k]}`);
+    }
+  } else if (top !== -1) {
+    const end = tableEnd(top);
+    const at = lines.slice(top + 1, end).findIndex((l) => /^\s*token_budget\s*=/.test(l));
+    if (at === -1) lines.splice(top + 1, 0, `token_budget = ${inline}`);
+    else {
+      const first = top + 1 + at;
+      let last = first;
+      let depth = 0;
+      for (let i = first; i < end; i++) {
+        const l = lines[i] ?? "";
+        depth += bracketDepth(i === first ? l.slice(l.indexOf("=") + 1) : l);
+        last = i;
+        if (depth <= 0) break;
+      }
+      const comment = last === first ? (/\s+#[^"']*$/.exec(lines[first] ?? "")?.[0] ?? "") : "";
+      lines.splice(first, last - first + 1, `token_budget = ${inline}${comment}`);
+    }
+  } else {
+    const lead = lines.length > 0 && (lines.at(-1) ?? "").trim() !== "" ? [""] : [];
+    lines.push(...lead, "[limits]", `token_budget = ${inline}`);
+  }
+  const out = lines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/\n+$/, "");
+  const result = out === "" ? "" : `${out}\n`;
+
+  const expected = structuredClone(before) as TomlTable;
+  const expectedLimits = (expected.limits ?? {}) as TomlTable;
+  expectedLimits.token_budget = { ...(old as TomlTable), ...next } as TomlTable;
+  expected.limits = expectedLimits;
+  let after: TomlTable | undefined;
+  try {
+    after = parse(result);
+  } catch {
+    after = undefined;
+  }
+  // JSON round trip: the parser makes null-prototype tables, and key order does not matter.
+  const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
+  if (after === undefined || !isDeepStrictEqual(plain(after), plain(expected))) {
+    throw new TeamEditError(
+      "limits.token_budget is written in a form this editor does not rewrite. Edit it by hand.",
+    );
+  }
+  return result;
+}
+
+/** Bracket depth change of one line, ignoring strings and a trailing comment. */
+function bracketDepth(line: string): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"') i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "#") break;
+    else if (ch === "[" || ch === "{") depth++;
+    else if (ch === "]" || ch === "}") depth--;
+  }
+  return depth;
 }

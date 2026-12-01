@@ -130,6 +130,37 @@ export interface Check {
   fix: string;
 }
 
+/** One instruction layer of a team agent, as GET /api/team returns it (MET-395). */
+export interface TeamLayer {
+  source: "global_agents_md" | "repo_agents_md" | "own_global" | "own_repo";
+  /** The file that holds the layer, as `~/.harnessd/AGENTS.md` or `.harnessd/agents/docs.md`. */
+  file: string;
+  /** The layer's text; "" when the file or block is missing or empty. */
+  text: string;
+}
+
+/** The workspace token budget the member sheet shows and saves (MET-395, D-043, D-089). */
+export interface TeamLimits {
+  /** Weighted tokens one parent may spend, by size. Shared by the whole team. */
+  token_budget: { S: number; M: number };
+  /** The weight of a cached token in the budget. */
+  cached_token_weight: number;
+  /** Changes with the budget; a save sends the one it read. */
+  revision: string;
+}
+
+/** The body of POST /api/limits/token-budget (D-089). Each given value is a positive integer. */
+export interface TokenBudgetBody {
+  S?: number;
+  M?: number;
+  /** The config file to write; a missing value means the repo. */
+  layer?: "repo" | "global";
+  revision: string;
+}
+
+/** The answer of POST /api/limits/token-budget: the limits after the save. */
+export type TokenBudgetAnswer = TeamLimits;
+
 /** One team agent, as GET /api/team returns it (MET-28). */
 export interface TeamAgent {
   character?: string;
@@ -146,6 +177,12 @@ export interface TeamAgent {
   skills?: string[];
   /** The agent's own instructions, every layer joined; "" when it has none. Always sent. */
   instructions?: string;
+  /**
+   * The instruction layers in merge order (MET-395): global AGENTS.md, the repo's AGENTS.md,
+   * then the member's own block from the global and from the workspace layer. An older
+   * daemon sends none. A missing or empty layer still appears, with its file and "" as text.
+   */
+  layers?: TeamLayer[];
   /**
    * The configured fallback steps, in order (D-085): the explicit list, the legacy pair as
    * one item, or []. `model` is "" for the harness default. Optional so a view can build a

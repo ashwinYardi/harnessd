@@ -910,6 +910,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       setupConfig = merged;
       warnUnknownCharacters(merged);
       runningLoop()?.refreshAgents(merged.agents);
+      runningLoop()?.refreshLimits(merged.limits);
       if (active !== undefined) active.config = merged;
       publishAgents();
     } catch (e) {
@@ -918,7 +919,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   };
 
   const setupRoutesWithTeamRefresh: Route[] = setup.routes.map((route) =>
-    route.method === "POST" && route.path === "/api/team"
+    route.method === "POST" &&
+    (route.path === "/api/team" || route.path === "/api/limits/token-budget")
       ? {
           ...route,
           handler: async (request) => {

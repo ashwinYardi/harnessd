@@ -157,6 +157,7 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/harnesses",
         "GET /api/team",
         "POST /api/team",
+        "POST /api/limits/token-budget",
         "GET /api/harnesses/:id/models",
         "GET /api/harnesses/:id/limits",
         "POST /api/harnesses/claude-code/install",
@@ -715,6 +716,44 @@ test("a team save while the loop runs refreshes the running loop's agent table (
         ),
     );
     assert.ok(published, "the refresh publishes an agents event");
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("a token budget save while the loop runs refreshes the running loop's limits (MET-395, D-089)", async (t) => {
+  const linear = stubLinear([]);
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  const daemon = await startDaemon({ routes: app.routes });
+  const post = (path: string, body: unknown) =>
+    fetch(`${daemon.url}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  try {
+    assert.equal((await post("/api/start", {})).status, 200);
+    const loop = app.loop();
+    assert.ok(loop);
+    const refresh = t.mock.method(loop, "refreshLimits");
+    const read = (await (await fetch(`${daemon.url}/api/team`)).json()) as {
+      limits: { token_budget: { S: number; M: number }; revision: string };
+    };
+    const saved = await post("/api/limits/token-budget", {
+      S: 111_000,
+      M: 222_000,
+      revision: read.limits.revision,
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(refresh.mock.callCount(), 1);
+    assert.deepEqual(refresh.mock.calls[0]?.arguments[0].token_budget, { S: 111_000, M: 222_000 });
+    const after = (await (await fetch(`${daemon.url}/api/team`)).json()) as typeof read;
+    assert.deepEqual(after.limits.token_budget, { S: 111_000, M: 222_000 });
+    // A rejected save does not refresh anything.
+    const stale = await post("/api/limits/token-budget", { S: 5, revision: read.limits.revision });
+    assert.equal(stale.status, 409);
+    assert.equal(refresh.mock.callCount(), 1);
   } finally {
     app.close();
     await daemon.close();

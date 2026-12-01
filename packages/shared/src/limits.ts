@@ -50,3 +50,25 @@ export function windowLength(minutes: number): string {
   if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60} h`;
   return `${minutes} min`;
 }
+
+/** The token budget sizes a save can set (D-043). */
+export const TOKEN_BUDGET_SIZES = ["S", "M"] as const;
+
+/**
+ * Checks a token budget save body (D-089): at least one of S and M, each a positive integer.
+ * Returns errors keyed by size, empty when valid.
+ */
+export function validateTokenBudget(body: { S?: unknown; M?: unknown }): Record<string, string> {
+  const errors: Record<string, string> = {};
+  let given = 0;
+  for (const size of TOKEN_BUDGET_SIZES) {
+    const value = body[size];
+    if (value === undefined) continue;
+    given++;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+      errors[size] = `${size} must be a positive whole number of tokens.`;
+    }
+  }
+  if (given === 0) errors.token_budget = "Send S, M or both.";
+  return errors;
+}

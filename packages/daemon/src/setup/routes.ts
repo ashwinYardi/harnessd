@@ -10,6 +10,7 @@ import {
   CHARACTERS,
   type Check,
   ConfigError,
+  type ConfigLayer,
   DEFAULT_AGENTS,
   type HarnessAction,
   type HarnessCapabilities,
@@ -31,18 +32,27 @@ import {
   TASK_SOURCES,
   type TaskSourceId,
   type TeamAgent,
+  type TeamLayer,
+  type TeamLimits,
   type TeamRow,
   validateTeam,
+  validateTokenBudget,
 } from "@harnessd/shared";
 import { parse } from "smol-toml";
 import { CLAUDE_CODE_CAPABILITIES, parseClaudeHelp } from "../adapters/claude-code.ts";
 import { CODEX_CAPABILITIES, type CodexModelList, codexModelList } from "../adapters/codex.ts";
 import type { LimitReader } from "../adapters/limit-read.ts";
 import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
-import { applyRootKey, applyTableKey, withFileLock } from "../config/edit.ts";
-import { loadConfig } from "../config/load.ts";
+import { applyRootKey, applyTableKey, applyTokenBudget, withFileLock } from "../config/edit.ts";
+import { loadConfig, loadLayer } from "../config/load.ts";
 import { resolveFallbacks } from "../config/merge.ts";
-import { applyTeam, type TeamChange, TeamEditError, type TeamEntry } from "../config/team.ts";
+import {
+  applyAgentBody,
+  applyTeam,
+  type TeamChange,
+  TeamEditError,
+  type TeamEntry,
+} from "../config/team.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, type Route } from "../server/router.ts";
 import { type Exec, execFile, isExecutableFile } from "../status/detect.ts";
@@ -70,6 +80,47 @@ const ACTIONS: readonly HarnessAction[] = ["install", "update", "signin"];
 
 /** The team's revision: a short hash of its rows (review R1). A save carries the revision
  *  its read returned, and the route rejects a save whose revision is no longer current. */
+/** The limits revision: a short hash of the budget the sheet shows (D-089). */
+function limitsRevision(budget: { S: number; M: number }, weight: number): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ S: budget.S, M: budget.M, weight }))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/** How a layer stores one member's own block (MET-395). */
+interface OwnBlock {
+  /** The block's text, trimmed; "" when none. */
+  text: string;
+  /** True when the body of agents/<name>.md holds it. */
+  inMarkdown: boolean;
+}
+
+/** The own block of each agent that a loaded layer sets. */
+function ownBlocks(layer: ConfigLayer): Map<string, OwnBlock> {
+  const out = new Map<string, OwnBlock>();
+  for (const [name, entry] of Object.entries(layer.agents)) {
+    const source = entry.instructions?.source ?? "";
+    out.set(name, {
+      text: entry.instructions?.text ?? "",
+      inMarkdown: source.endsWith(join("agents", `${name}.md`)),
+    });
+  }
+  return out;
+}
+
+/** One own-block layer: the file that holds it, or config.toml when nothing does yet. */
+function ownLayer(
+  source: "own_global" | "own_repo",
+  name: string,
+  blocks: Map<string, OwnBlock>,
+  dir: string,
+): TeamLayer {
+  const block = blocks.get(name);
+  const file = block?.inMarkdown ? `${dir}/agents/${name}.md` : `${dir}/config.toml`;
+  return { source, file, text: block?.text ?? "" };
+}
+
 function teamRevision(agents: readonly TeamAgent[]): string {
   return createHash("sha256").update(JSON.stringify(agents)).digest("hex").slice(0, 16);
 }
@@ -636,9 +687,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { bin };
   }
 
-  async function team(): Promise<{ agents: TeamAgent[]; revision: string }> {
-    const { agents, revision } = await teamState();
-    return { agents, revision };
+  async function team(): Promise<{ agents: TeamAgent[]; revision: string; limits: TeamLimits }> {
+    const { agents, revision, limits } = await teamState();
+    return { agents, revision, limits };
   }
 
   /** The team, plus what a save needs: the workspace's own tables and the installed skills. */
@@ -651,6 +702,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     /** The workspace's parsed tables, to find the fields it shadows. */
     workspaceAgents: Record<string, object>;
     skills: string[];
+    /** The own block of each layer, by agent name, and how each is stored (MET-395). */
+    own: { global: Map<string, OwnBlock>; repo: Map<string, OwnBlock> };
+    limits: TeamLimits;
   }> {
     try {
       return await readTeam();
@@ -676,6 +730,14 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       globalText === ""
         ? {}
         : (parseConfigFile(parse(globalText), "~/.harnessd/config.toml").agents ?? {});
+    const [globalLayer, repoLayer] = await Promise.all([
+      loadLayer(options.globalDir, "global"),
+      loadLayer(join(options.repoDir, ".harnessd"), "workspace"),
+    ]);
+    const own = {
+      global: ownBlocks(globalLayer),
+      repo: ownBlocks(repoLayer),
+    };
     const agents: TeamAgent[] = Object.values(merged.agents).map((a) => ({
       name: a.name,
       role: a.role,
@@ -693,9 +755,32 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         model: s.model ?? "",
       })),
       fallbacksSource: resolveFallbacks(a).source,
+      layers: [
+        {
+          source: "global_agents_md",
+          file: "~/.harnessd/AGENTS.md",
+          text: globalLayer.instructions?.text ?? "",
+        },
+        {
+          source: "repo_agents_md",
+          file: ".harnessd/AGENTS.md",
+          text: repoLayer.instructions?.text ?? "",
+        },
+        ownLayer("own_global", a.name, own.global, "~/.harnessd"),
+        ownLayer("own_repo", a.name, own.repo, ".harnessd"),
+      ],
       removable: a.name in tables && !(a.name in base.agents),
     }));
+    const budget = merged.limits.token_budget;
+    const weight = merged.limits.cached_token_weight;
+    const limits: TeamLimits = {
+      token_budget: { S: budget.S, M: budget.M },
+      cached_token_weight: weight,
+      revision: limitsRevision(budget, weight),
+    };
     return {
+      own,
+      limits,
       agents,
       revision: teamRevision(agents),
       tables: new Set(Object.keys(tables)),
@@ -784,8 +869,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return JSON.stringify(wanted.map(key)) === JSON.stringify((now.fallbacks ?? []).map(key));
   }
 
-  /** True when the row asks for nothing the merged agent does not already have. */
-  function unchanged(now: TeamAgent, row: TeamRow): boolean {
+  /**
+   * True when the row asks for nothing the merged agent does not already have. The
+   * instructions match the saved layer's own text or the joined text a read returned.
+   */
+  function unchanged(now: TeamAgent, row: TeamRow, own = ""): boolean {
     return (
       now.role === row.role &&
       now.harness === row.harness &&
@@ -793,7 +881,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       (row.effort === undefined || row.effort === now.effort) &&
       (row.skills === undefined ||
         JSON.stringify(row.skills) === JSON.stringify(now.skills ?? [])) &&
-      (row.instructions === undefined || row.instructions.trim() === now.instructions) &&
+      (row.instructions === undefined ||
+        row.instructions.trim() === now.instructions ||
+        row.instructions.trim() === own) &&
       sameFallbacks(row.fallbacks, now)
     );
   }
@@ -866,9 +956,23 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       agent.character === undefined || departing.includes(agent) ? [] : [agent.character],
     );
     let addition = 0;
+    /** Own blocks the layer keeps in agents/<name>.md: only the body is rewritten (MET-395). */
+    const bodies = new Map<string, string>();
+    const ownOf = global ? current.own.global : current.own.repo;
     for (const row of rows) {
       const now = merged.get(row.name);
-      if (now && unchanged(now, row)) continue;
+      const block = ownOf.get(row.name);
+      if (now && unchanged(now, row, block?.text ?? "")) continue;
+      if (
+        now &&
+        block?.inMarkdown &&
+        row.instructions !== undefined &&
+        unchanged(now, { ...row, instructions: now.instructions ?? "" }, "")
+      ) {
+        // Only the instructions differ, and the layer's .md file holds them.
+        bodies.set(row.name, row.instructions);
+        continue;
+      }
       const entry: TeamEntry = {
         role: row.role as AgentRole,
         harness: row.harness as HarnessId,
@@ -893,25 +997,38 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       // An effort belongs to one harness's list: a harness change that keeps it drops it.
       else if (now !== undefined && now.harness !== row.harness) entry.effort = "";
       if (row.skills !== undefined) entry.skills = row.skills;
-      if (row.instructions !== undefined) entry.instructions = row.instructions;
+      if (row.instructions !== undefined) {
+        if (block?.inMarkdown) bodies.set(row.name, row.instructions);
+        else entry.instructions = row.instructions;
+      }
       if (row.fallbacks !== undefined)
         entry.fallbacks = row.fallbacks as Exclude<TeamEntry["fallbacks"], undefined>;
       change.set[row.name] = entry;
     }
-    if (Object.keys(change.set).length === 0 && change.remove.length === 0) {
+    if (Object.keys(change.set).length === 0 && change.remove.length === 0 && bodies.size === 0) {
       return { ...(await team()), synced: [] as string[] };
     }
     const target = global ? globalFile : workspaceFile;
+    const layerDir = global ? options.globalDir : join(options.repoDir, ".harnessd");
     const write = async (): Promise<void> => {
-      let text: string;
-      try {
-        text = applyTeam(await readText(target), change);
-      } catch (e) {
-        if (e instanceof TeamEditError) throw new HttpError(400, "invalid_body", e.message);
-        throw e;
+      let text: string | undefined;
+      if (Object.keys(change.set).length > 0 || change.remove.length > 0) {
+        try {
+          text = applyTeam(await readText(target), change);
+        } catch (e) {
+          if (e instanceof TeamEditError) throw new HttpError(400, "invalid_body", e.message);
+          throw e;
+        }
+        validateConfigText(text, layerFile);
       }
-      validateConfigText(text, layerFile);
-      await writeAtomic(target, text);
+      // MET-395: rewrite the body of each agents/<name>.md and keep its frontmatter.
+      const files = new Map<string, string>();
+      for (const [name, instructions] of bodies) {
+        const file = join(layerDir, "agents", `${name}.md`);
+        files.set(file, applyAgentBody(await readText(file), instructions));
+      }
+      for (const [file, body] of files) await writeAtomic(file, body);
+      if (text !== undefined) await writeAtomic(target, text);
     };
     // The secret store edits the global file too; the lock keeps either from losing the other.
     if (global) await withFileLock(globalFile, write);
@@ -954,6 +1071,62 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       ...(stillInTeam.length > 0 ? { stillInTeam } : {}),
       ...(Object.keys(shadowed).length > 0 ? { shadowed } : {}),
     };
+  }
+
+  /**
+   * POST /api/limits/token-budget (D-089): sets S and M of `[limits] token_budget` in the
+   * chosen config.toml and nothing else. The value applies at once in the file; the app
+   * refreshes the running loop after this answers.
+   */
+  async function saveTokenBudget(body: unknown): Promise<TeamLimits> {
+    const keys = typeof body === "object" && body !== null ? Object.keys(body) : [];
+    const b = (body ?? {}) as Record<string, unknown>;
+    if (
+      typeof body !== "object" ||
+      body === null ||
+      Array.isArray(body) ||
+      !keys.every((k) => ["S", "M", "layer", "revision"].includes(k)) ||
+      typeof b.revision !== "string"
+    ) {
+      throw new HttpError(
+        400,
+        "invalid_body",
+        'send { "S"?, "M"?, "layer"?: "repo" | "global", "revision" }',
+      );
+    }
+    const layer = layerOf(body);
+    const fields = validateTokenBudget(b);
+    if (Object.keys(fields).length > 0) {
+      throw new HttpError(400, "invalid_body", Object.values(fields)[0] ?? "invalid", fields);
+    }
+    const change = {
+      ...(b.S === undefined ? {} : { S: b.S as number }),
+      ...(b.M === undefined ? {} : { M: b.M as number }),
+    };
+    const { limits } = await teamState();
+    if (b.revision !== limits.revision) {
+      throw new HttpError(
+        409,
+        "stale_limits",
+        "The limits changed since they were read. Reload and save again.",
+      );
+    }
+    const global = layer === "global";
+    const target = global ? globalFile : workspaceFile;
+    const write = async (): Promise<void> => {
+      let text: string;
+      try {
+        text = applyTokenBudget(await readText(target), change);
+      } catch (e) {
+        if (e instanceof TeamEditError) throw new HttpError(400, "invalid_body", e.message);
+        throw e;
+      }
+      validateConfigText(text, global ? "~/.harnessd/config.toml" : ".harnessd/config.toml");
+      await writeAtomic(target, text);
+    };
+    if (global) await withFileLock(globalFile, write);
+    else await write();
+    return (await teamState()).limits;
   }
 
   /**
@@ -1030,6 +1203,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     { method: "GET", path: "/api/harnesses", handler: harnesses },
     { method: "GET", path: "/api/team", handler: team },
     { method: "POST", path: "/api/team", handler: ({ body }) => queue(() => saveTeam(body)) },
+    {
+      method: "POST",
+      path: "/api/limits/token-budget",
+      handler: ({ body }) => queue(() => saveTokenBudget(body)),
+    },
     {
       method: "GET",
       path: "/api/harnesses/:id/models",

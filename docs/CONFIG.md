@@ -321,7 +321,7 @@ model: gpt-5
 ---
 You own the API layer.
 ```
-An agent may be defined in both config.toml and `agents/<name>.md` of the same folder, but each field (and the instructions) only once per folder.
+An agent may be defined in both config.toml and `agents/<name>.md` of the same folder, but each field (and the instructions) only once per folder. A Team save of a member's own instructions goes to the file that holds them in the chosen layer: the body of `agents/<name>.md` when that file has the instructions (the frontmatter stays as it is), else the `[agents.<name>] instructions` key of config.toml (MET-395, D-089). The token budget save writes only `[limits] token_budget` (D-089).
 
 ## Codex agents
 Set `harness = "codex"` to run an agent on Codex (D-032).
