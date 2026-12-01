@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import {
   type AgentsSnapshot,
   type BoardSnapshot,
+  CHARACTERS,
   ConfigError,
   type CoordinatorStateView,
   type HarnessAdapter,
@@ -17,6 +18,7 @@ import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
 import { createCodexAdapter } from "./adapters/codex.ts";
 import { createLimitReader, harnessLimitSources, type LimitReader } from "./adapters/limit-read.ts";
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
+import { saveMissingCharacters } from "./config/characters.ts";
 import { loadConfig } from "./config/load.ts";
 import {
   createFilePauseStore,
@@ -185,6 +187,7 @@ export interface AppDeps {
   env: NodeJS.ProcessEnv;
   /** The config the port read found; the agents view uses it while the loop is in setup. */
   config: MergedConfig;
+  characterRandom?: () => number;
   /** The status options without a secret store; createApp adds its one store (D-030). */
   status: StatusOptions;
   /** Runs the status checks. */
@@ -415,7 +418,21 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const runningLinear = () => active?.linear;
   const runningAdapters = () => active?.adapters;
   const runningTeam = () => active?.team;
-  const runningConfig = () => active?.config ?? deps.config;
+  let setupConfig = deps.config;
+  const warnedCharacters = new Set<string>();
+  const warnUnknownCharacters = (config: MergedConfig) => {
+    for (const { character } of Object.values(config.agents)) {
+      if (
+        character === undefined ||
+        warnedCharacters.has(character) ||
+        CHARACTERS.some((preset) => preset.id === character)
+      )
+        continue;
+      warnedCharacters.add(character);
+      log(`warn: unknown teammate character ${JSON.stringify(character)}`);
+    }
+  };
+  const runningConfig = () => active?.config ?? setupConfig;
   const runningVisibility = () => active?.visibility;
   const runningTeamId = () => active?.teamId;
 
@@ -603,6 +620,19 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const prepare = async (updater?: SelfUpdater): Promise<LoopReadiness> => {
     if (updater) selfUpdater = updater;
     if (readinessState !== undefined && initial !== undefined) return readinessState;
+    try {
+      const workspaceDir = join(deps.repoDir, ".harnessd");
+      const config = await loadConfig({ globalDir: deps.globalDir, workspaceDir });
+      setupConfig = await saveMissingCharacters(
+        deps.globalDir,
+        workspaceDir,
+        config,
+        deps.characterRandom,
+      );
+      warnUnknownCharacters(setupConfig);
+    } catch (error) {
+      log(`warn: could not save teammate characters: ${(error as Error).message}`);
+    }
     readinessState = await findLoopBlocker({
       repoDir: deps.repoDir,
       globalDir: deps.globalDir,
@@ -816,13 +846,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
    * logged, not a failed save.
    */
   const refreshLoopAgents = async (): Promise<void> => {
-    if (runningLoop() === undefined) return;
     try {
       const merged = await loadConfig({
         globalDir: deps.globalDir,
         workspaceDir: join(deps.repoDir, ".harnessd"),
       });
-      if (runningLoop() === undefined) return;
+      setupConfig = merged;
+      warnUnknownCharacters(merged);
       runningLoop()?.refreshAgents(merged.agents);
       if (active !== undefined) active.config = merged;
       publishAgents();

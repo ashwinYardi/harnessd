@@ -115,3 +115,5 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 **Effort list**: the effort levels a harness CLI takes, exported by its adapter's capabilities. Claude Code passes `--effort <level>`, Codex passes `-c model_reasoning_effort=<level>`. OpenCode has no effort list; its model's `#variant` picks the effort (D-036, MET-343). _Avoid_: reasoning level, thinking budget.
 
 **Harness default**: the model and effort that `[harnesses.<id>] model` and `effort` set. An agent with no model or effort of its own runs them; without them the harness CLI picks (MET-343). _Avoid_: default model, when you mean the CLI's own pick.
+
+**Teammate character.** A saved random Open Peeps preset from a curated mixed set. It stays stable across restarts, and its expression follows the teammate’s state. A rename gives a new character.

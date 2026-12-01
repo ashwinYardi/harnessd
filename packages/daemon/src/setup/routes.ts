@@ -7,6 +7,7 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type AgentRole,
+  CHARACTERS,
   type Check,
   ConfigError,
   DEFAULT_AGENTS,
@@ -21,6 +22,7 @@ import {
   type JobView,
   OPENCODE_PROVIDER,
   parseConfigFile,
+  pickCharacter,
   SETUP_HARNESSES,
   type ServerEvent,
   type SetupHarnessId,
@@ -664,6 +666,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       role: a.role,
       harness: a.harness,
       model: a.model ?? "",
+      ...(a.character === undefined ? {} : { character: a.character }),
       effort: a.effort ?? "",
       ...(a.skills === undefined ? {} : { skills: [...a.skills] }),
       instructions: a.instructions
@@ -781,6 +784,16 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       }
       change.remove = [...change.remove, agent.name];
     }
+    // The request represents a rename as a removal and an addition. Exclude
+    // departing faces so the new row cannot inherit a removed row's character.
+    const departing = current.agents.filter((agent) => agent.removable && !wanted.has(agent.name));
+    const excluded = departing.flatMap((agent) =>
+      agent.character === undefined ? [] : [agent.character],
+    );
+    const used = current.agents.flatMap((agent) =>
+      agent.character === undefined || departing.includes(agent) ? [] : [agent.character],
+    );
+    let addition = 0;
     for (const row of rows) {
       const now = merged.get(row.name);
       if (now && unchanged(now, row)) continue;
@@ -792,6 +805,18 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         // already normalized a missing model to "".
         model: row.model ?? "",
       };
+      if (now === undefined) {
+        // A bulk replacement can remove every preset. In that case pair the
+        // removals and additions in roster order and exclude the paired face.
+        const paired = departing[addition++]?.character;
+        const avoid = CHARACTERS.every((preset) => excluded.includes(preset.id))
+          ? paired === undefined
+            ? []
+            : [paired]
+          : excluded;
+        entry.character = pickCharacter(used, Math.random, avoid);
+        used.push(entry.character);
+      }
       if (row.effort !== undefined) entry.effort = row.effort;
       // An effort belongs to one harness's list: a harness change that keeps it drops it.
       else if (now !== undefined && now.harness !== row.harness) entry.effort = "";

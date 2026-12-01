@@ -126,6 +126,7 @@ export function questionFor(
 }
 
 export interface Teammate {
+  character?: string;
   name: string;
   role: AgentRole;
 }
@@ -148,7 +149,11 @@ const GATE_BLOCK = /protected|gate|code ?owners|review|human/i;
 /** The first teammate with this role, or one named for the role. */
 function byRole(agents: readonly AgentView[], role: AgentRole): Teammate {
   const found = agents.find((a) => a.role === role);
-  return { name: found?.name ?? role, role };
+  return {
+    name: found?.name ?? role,
+    role,
+    ...(found?.character === undefined ? {} : { character: found.character }),
+  };
 }
 
 /** The teammate's role from the roster; a name the roster lacks reads as its fallback role. */
@@ -158,7 +163,11 @@ export function teammateOf(
   fallback: AgentRole = "backend",
 ): Teammate {
   const found = agents.find((a) => a.name === name);
-  return { name, role: found?.role ?? fallback };
+  return {
+    name,
+    role: found?.role ?? fallback,
+    ...(found?.character === undefined ? {} : { character: found.character }),
+  };
 }
 
 /**

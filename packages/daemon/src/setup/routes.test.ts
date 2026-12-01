@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import {
+  CHARACTERS,
   CLAUDE_CODE_EFFORTS,
   CODEX_EFFORTS,
   type JobView,
@@ -810,8 +811,8 @@ model = "opus"
   }
 });
 
-test("a saved backend row with harness codex passes the config validator and runs sync", async () => {
-  const s = await serve();
+test("a Codex save passes validation and a new row gets a saved character", async () => {
+  const s = await serve({}, WORKSPACE.slice(0, WORKSPACE.indexOf("# Docs writer.")));
   try {
     const team = [
       { name: "coordinator", role: "coordinator", harness: "claude-code" },
@@ -832,9 +833,26 @@ test("a saved backend row with harness codex passes the config validator and run
     });
     assert.equal(resolveAgentConfig(merged, "backend").harness, "codex");
     const listed = (await s.get("/api/team")) as {
-      agents: Array<{ name: string; harness: string }>;
+      agents: Array<{ name: string; harness: string; character?: string }>;
     };
     assert.equal(listed.agents.find((a) => a.name === "backend")?.harness, "codex");
+    const character = listed.agents.find((a) => a.name === "docs")?.character ?? "";
+    assert.match(character, /^peep-(0[1-9]|1[0-2])$/);
+    assert.equal(merged.agents.docs?.character, character);
+
+    const rename = team.map((agent) =>
+      agent.name === "docs" ? { ...agent, name: "writer" } : agent,
+    );
+    const renamed = await s.post("/api/team", { agents: rename });
+    assert.equal(renamed.status, 200);
+    const renamedTeam = (await renamed.json()) as typeof listed;
+    assert.equal(
+      renamedTeam.agents.some((a) => a.name === "docs"),
+      false,
+    );
+    const newCharacter = renamedTeam.agents.find((a) => a.name === "writer")?.character ?? "";
+    assert.match(newCharacter, /^peep-(0[1-9]|1[0-2])$/);
+    assert.notEqual(newCharacter, character);
   } finally {
     await s.close();
   }
@@ -1492,6 +1510,51 @@ test("a failed limit read answers its reason and the hold in force, never a 500 
       read: { reason: "the limit read failed: spawn EACCES" },
       hold: { until: "2026-12-01T09:00:00.000Z" },
     });
+  } finally {
+    await s.close();
+  }
+});
+
+test("renaming a teammate on a full roster picks a different character", async (t) => {
+  const roster = [
+    "coordinator",
+    "backend",
+    "frontend",
+    "qa",
+    "reviewer",
+    "writer",
+    "helper",
+    "tester",
+    "builder",
+    "planner",
+    "editor",
+    "designer",
+  ];
+  const config = roster
+    .map((name, index) => {
+      const role = index < 5 ? name : "frontend";
+      return `[agents.${name}]\nrole = "${role}"\nharness = "claude-code"\ncharacter = "${CHARACTERS[index]?.id}"\n`;
+    })
+    .join("\n");
+  const oldId = CHARACTERS[5]?.id;
+  const s = await serve({}, config);
+  // In the old picker every preset has one use, including the removed teammate's.
+  t.mock.method(Math, "random", () => 5.5 / 12);
+  try {
+    const { agents } = (await s.get("/api/team")) as { agents: TeamAgent[] };
+    const response = await s.post("/api/team", {
+      agents: agents.map(({ name, role, harness, model }) => ({
+        name: name === "writer" ? "scribe" : name,
+        role,
+        harness,
+        model,
+      })),
+    });
+    assert.equal(response.status, 200);
+    const saved = (await response.json()) as { agents: TeamAgent[] };
+    const id = saved.agents.find((agent) => agent.name === "scribe")?.character;
+    assert.ok(CHARACTERS.some((preset) => preset.id === id));
+    assert.notEqual(id, oldId);
   } finally {
     await s.close();
   }

@@ -36,9 +36,18 @@ function draw(
   state: AgentAvatarState,
   size: 20 | 24 | 28 | 32 | 40 | 56 | 72 = 40,
   agentRole: AgentRole = "backend",
+  character?: string,
 ): HTMLElement {
   act(() => {
-    root?.render(<AgentAvatar agentRole={agentRole} name={name} size={size} state={state} />);
+    root?.render(
+      <AgentAvatar
+        agentRole={agentRole}
+        character={character}
+        name={name}
+        size={size}
+        state={state}
+      />,
+    );
   });
   const el = container?.querySelector<HTMLElement>('[data-slot="agent-avatar"]');
   expect(el).not.toBeNull();
@@ -66,10 +75,28 @@ test("a rename makes a new character, and the state picks the face", () => {
   expect(draw("backend", "working").querySelector("img")?.getAttribute("src")).not.toBe(
     draw("backend", "idle").querySelector("img")?.getAttribute("src"),
   );
-  // Paused shares idle's calm face.
-  expect(draw("backend", "paused").querySelector("img")?.getAttribute("src")).toBe(
-    draw("backend", "idle").querySelector("img")?.getAttribute("src"),
+});
+
+test("a saved character has a distinct face in every state", () => {
+  const states = [
+    "working",
+    "needs_you",
+    "blocked",
+    "failed",
+    "won",
+    "idle",
+    "limited",
+    "paused",
+  ] as const;
+  const faces = states.map((state) =>
+    draw("backend", state, 40, "backend", "peep-01").querySelector("img")?.getAttribute("src"),
   );
+  expect(faces.every(Boolean)).toBe(true);
+  expect(new Set(faces).size).toBe(states.length);
+  expect(
+    draw("renamed", "working", 40, "backend", "peep-01").querySelector("img")?.getAttribute("src"),
+  ).toBe(faces[0]);
+  expect(avatarDataUri("backend", "idle", "unknown")).toBe(avatarDataUri("backend", "idle"));
 });
 
 test("the size comes from the fixed ramp; a size off the ramp fails to type-check", () => {
@@ -116,7 +143,7 @@ test("every state shows its shape; the working ring is the only loop", () => {
     "stroke-error",
   );
   expect(blocked.querySelector('[data-slot="agent-lamp"]')).not.toBeNull();
-  // Paused: the calm face, no ring, a hollow hold lamp.
+  // Paused: eyes closed, no ring, a hollow hold lamp.
   const paused = draw("backend", "paused");
   expect(paused.querySelector<HTMLElement>('[data-slot="agent-lamp"]')?.className).toContain(
     "border-warning",
@@ -151,6 +178,7 @@ test("every state pairs its lamp with a word, never colour alone", () => {
     limited: "Limited",
     blocked: "Blocked",
     paused: "Paused",
+    failed: "Run failed",
   };
   for (const state of Object.keys(words) as Array<keyof typeof words>) {
     act(() => {
@@ -232,6 +260,14 @@ test("with stateMotion the first render plays nothing; idle to working enters th
   expect(working.querySelector('[data-slot="agent-arc"]')?.getAttribute("class")).toContain(
     "animate-ring-run",
   );
+});
+
+test("a face crossfade uses the base duration even when CSS reports seconds", () => {
+  const working = drawMoving("working");
+  const host = working.querySelector<HTMLElement>('[data-slot="agent-face-fade"]');
+  host?.style.setProperty("--dur-base", "0.18s");
+  drawMoving("paused");
+  expect(fades[0]?.duration).toBe(180);
 });
 
 test("a finish lets the ring leave and crossfades to the calm face", () => {

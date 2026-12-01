@@ -1,7 +1,9 @@
 // Edits the [agents.<name>] tables of a workspace config.toml as text, so every comment,
 // blank line and other table stays as the owner wrote it (MET-28). The caller validates the
 // result with parseConfigFile before it is written.
+import { isDeepStrictEqual } from "node:util";
 import type { AgentRole, HarnessId } from "@harnessd/shared";
+import { parse, TomlError, type TomlTable } from "smol-toml";
 
 /** One agent as the Team page sets it. An empty model writes `model = ""`, the harness
  *  default; a missing model removes the key. For effort, skills and instructions (MET-343)
@@ -10,6 +12,7 @@ export interface TeamEntry {
   role: AgentRole;
   harness: HarnessId;
   model?: string;
+  character?: string;
   effort?: string;
   skills?: string[];
   instructions?: string;
@@ -31,7 +34,7 @@ const COMMENT_OR_BLANK = /^\s*(#.*)?$/;
 /** Keys a change always sets: a missing one is removed. */
 const EDITED_KEYS = ["role", "harness", "model"] as const;
 /** Keys a change sets only when it names them: a missing one is kept, an empty one removed. */
-const KEPT_KEYS = ["effort", "skills", "instructions"] as const;
+const KEPT_KEYS = ["character", "effort", "skills", "instructions"] as const;
 const TRIPLE_DOUBLE = '"""';
 const TRIPLE_SINGLE = "'''";
 
@@ -101,7 +104,7 @@ function scan(lines: readonly string[]): { blocks: Block[] } {
       }
       continue;
     }
-    const header = HEADER.exec(line);
+    const header = HEADER.exec(line.trimEnd());
     if (header && !line.trimStart().startsWith("[[")) {
       rootKeys = false;
       const path = header[1] ?? "";
@@ -114,8 +117,9 @@ function scan(lines: readonly string[]): { blocks: Block[] } {
       }
       const m = /^agents\s*\.\s*(.+)$/.exec(path);
       if (m) {
-        const name = unquote((m[1] ?? "").trim());
-        if (name.includes(".")) {
+        const segment = (m[1] ?? "").trim();
+        const name = unquote(segment);
+        if (segment === name && name.includes(".")) {
           throw new TeamEditError(`[${path}] has a sub-table. Edit it by hand.`);
         }
         let start = i;
@@ -170,8 +174,82 @@ function keyLine(key: string, value: KeyValue, old: string | undefined): string 
   return `${indent}${key} = ${valueText(key, value)}${comment}`;
 }
 
+const tableHeader = (name: string) =>
+  `[agents.${/^[A-Za-z0-9_-]+$/.test(name) ? name : tomlString(name)}]`;
+
+/**
+ * Try source insertions at TOML declaration boundaries. The same parser used to
+ * load config checks each candidate: it must add exactly this character, even
+ * when a boundary-looking line is inside an instruction string or comment.
+ */
+export function insertCharacters(text: string, picks: ReadonlyMap<string, string>): string {
+  for (const [name, id] of picks) text = insertCharacter(text, name, id);
+  return text;
+}
+
+function insertCharacter(text: string, name: string, id: string): string {
+  const expected = parse(text);
+  expected.agents ??= Object.create(null);
+  const agents = expected.agents as TomlTable;
+  const existing = agents[name] as TomlTable | undefined;
+  if (existing?.character !== undefined) return text;
+  agents[name] ??= Object.create(null);
+  const agent = agents[name] as TomlTable;
+  agent.character = id;
+
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  const field = `character = ${tomlString(id)}`;
+  const key = tomlString(name);
+  const before = (at: number, insertion: string) => text.slice(0, at) + insertion + text.slice(at);
+  const matches = (candidate: string): boolean => {
+    try {
+      return isDeepStrictEqual(parse(candidate), expected);
+    } catch (error) {
+      if (error instanceof TomlError) return false;
+      throw error;
+    }
+  };
+
+  if (existing === undefined) {
+    const gap =
+      text === "" || text === "\uFEFF" ? "" : text.endsWith("\n") ? newline : newline.repeat(2);
+    const added = text + gap + [tableHeader(name), field, ""].join(newline);
+    if (matches(added)) return added;
+  }
+
+  // A root dotted declaration can be extended at the start of the key section,
+  // after any initial comments. An explicit table can be extended after its header.
+  const rootAt = /^\uFEFF?(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*/.exec(text)?.[0].length ?? 0;
+  const root = before(rootAt, `agents.${key}.${field}${newline}`);
+  if (matches(root)) return root;
+
+  for (const header of text.matchAll(/^\uFEFF?[ \t]*\[[^\r\n]*(?:\r?\n|$)/gm)) {
+    const at = header.index + header[0].length;
+    const terminated = header[0].endsWith("\n");
+    const ending = terminated ? (header[0].endsWith("\r\n") ? "\r\n" : "\n") : newline;
+    for (const prefix of ["", `${key}.`]) {
+      const candidate = before(at, `${terminated ? "" : ending}${prefix}${field}${ending}`);
+      if (matches(candidate)) return candidate;
+    }
+  }
+
+  // Inline tables are sealed. Insert inside the agent, inside an inline dotted
+  // prefix, or add a member inside the inline roster for a previously absent agent.
+  for (const brace of text.matchAll(/\{/g)) {
+    const at = brace.index + 1;
+    const separator = /^[ \t\r\n]*}/.test(text.slice(at)) ? "" : ", ";
+    const fields = existing === undefined ? [`${key} = { ${field} }`] : [field, `${key}.${field}`];
+    for (const entry of fields) {
+      const candidate = before(at, ` ${entry}${separator}`);
+      if (matches(candidate)) return candidate;
+    }
+  }
+
+  return text;
+}
+
 function tableText(name: string, entry: TeamEntry): string[] {
-  const out = [`[agents.${/^[A-Za-z0-9_-]+$/.test(name) ? name : tomlString(name)}]`];
+  const out = [tableHeader(name)];
   out.push(`role = ${tomlString(entry.role)}`, `harness = ${tomlString(entry.harness)}`);
   // The model key is written whenever the row sets it, empty included: `model = ""` is
   // the harness default and clears any model a lower layer set (review R2).
@@ -213,7 +291,7 @@ export function applyTeam(text: string, change: TeamChange): string {
     for (const key of EDITED_KEYS) edit(key, entry[key]);
     for (const key of KEPT_KEYS) {
       const value = entry[key];
-      if (value === undefined) continue;
+      if (value === undefined || (key === "character" && block.keys.has(key))) continue;
       edit(key, isEmpty(value) ? undefined : value);
     }
     if (missing.length > 0) {

@@ -89,6 +89,8 @@ export interface RunView {
 }
 
 export interface AgentView {
+  character?: string;
+  failed?: { issueKey: string; at: string };
   name: string;
   role: AgentRole;
   harness: HarnessId;

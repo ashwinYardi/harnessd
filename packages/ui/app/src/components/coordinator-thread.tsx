@@ -5,6 +5,8 @@
 // shows at once as pending under its idempotencyKey, confirmed by the durable echo or
 // failed after 10 s with a Retry link; Stop asks the daemon to end the running turn.
 import type {
+  AgentsSnapshot,
+  AgentView,
   CoordinatorAnswerItem,
   CoordinatorItem,
   CoordinatorMessageAccepted,
@@ -24,7 +26,7 @@ import {
   SquareIcon,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, readStudio, request } from "../api.ts";
+import { ApiError, readAgents, readStudio, request } from "../api.ts";
 import { arrivalKey, chatRows, type GroupItem, type PlanPart } from "../lib/chatCards.ts";
 import { cn } from "../lib/cn.ts";
 import {
@@ -371,6 +373,39 @@ function useMergedToday(): readonly StudioMerge[] {
   return mergesToday(merges, new Date());
 }
 
+/** The coordinator's saved identity from the roster, including live team edits. */
+function useCoordinatorAgent(name: string | undefined): AgentView | undefined {
+  const [agents, setAgents] = useState<readonly AgentView[]>([]);
+  useEffect(() => {
+    let alive = true;
+    let revision = 0;
+    const take = (snapshot: AgentsSnapshot) => {
+      if (alive && Array.isArray(snapshot.agents)) setAgents(snapshot.agents);
+    };
+    const events = sharedEvents();
+    const off = events.subscribe("agents", (snapshot) => {
+      revision++;
+      take(snapshot);
+    });
+    const read = async () => {
+      const before = revision;
+      const snapshot = await readAgents();
+      if (before === revision) take(snapshot);
+    };
+    const offRefetch = events.addRefetch(read);
+    void read().catch(() => undefined);
+    return () => {
+      alive = false;
+      off();
+      offRefetch();
+    };
+  }, []);
+  return (
+    agents.find((agent) => agent.name === name) ??
+    agents.find((agent) => agent.role === "coordinator")
+  );
+}
+
 /** POST /api/coordinator/messages: the 202 names the message, the turn and its first seq. */
 const postMessageRequest = (text: string, idempotencyKey: string) =>
   request<CoordinatorMessageAccepted>("/api/coordinator/messages", {
@@ -618,6 +653,7 @@ function headState(running: boolean, view: CoordinatorStateView | undefined) {
 
 /** The .coord-head of the prototype: the coordinator as a teammate, its state, and Stop. */
 function ThreadHeader({
+  agent,
   running,
   row,
   view,
@@ -626,6 +662,7 @@ function ThreadHeader({
 }: {
   running: boolean;
   row: TeamAgent | undefined;
+  agent: AgentView | undefined;
   view: CoordinatorStateView | undefined;
   variant: ThreadVariant;
   onStop: () => void;
@@ -640,7 +677,8 @@ function ThreadHeader({
     >
       <AgentAvatar
         agentRole="coordinator"
-        name={row?.name ?? "coordinator"}
+        character={agent?.character ?? row?.character}
+        name={agent?.name ?? row?.name ?? "coordinator"}
         ringEnter={false}
         size={wide ? 56 : 28}
         state={state}
@@ -979,6 +1017,7 @@ function useEntrances(live: ReadonlySet<string>) {
 
 /** The scrollable thread: every entry in order, newest at the bottom, kept there. */
 function ThreadList({
+  agent,
   state,
   live,
   merges,
@@ -993,6 +1032,7 @@ function ThreadList({
   live: ReadonlySet<string>;
   merges: readonly StudioMerge[];
   liveState: AgentAvatarState;
+  agent: AgentView | undefined;
   variant: ThreadVariant;
   onOpenIssue: (key: string) => void;
   onRetry: (key: string) => void;
@@ -1021,7 +1061,8 @@ function ThreadList({
       >
         <AgentAvatar
           agentRole="coordinator"
-          name="coordinator"
+          character={agent?.character}
+          name={agent?.name ?? "coordinator"}
           ringEnter={false}
           size={56}
           state="idle"
@@ -1079,7 +1120,8 @@ function ThreadList({
               <AgentAvatar
                 agentRole="coordinator"
                 mark={false}
-                name="coordinator"
+                character={agent?.character}
+                name={agent?.name ?? "coordinator"}
                 ringEnter={false}
                 size={28}
                 state={index === lastGroup ? liveState : "idle"}
@@ -1131,6 +1173,7 @@ export function CoordinatorThread({
 }) {
   const chat = useCoordinatorThread();
   const pickers = useCoordinatorPickers();
+  const agent = useCoordinatorAgent(pickers.row?.name);
   const coordinator = useCoordinatorState();
   const merges = useMergedToday();
   // A 'waiting on you' link asks for one question card: keep the ask until the card is
@@ -1182,6 +1225,7 @@ export function CoordinatorThread({
       data-variant={variant}
     >
       <ThreadHeader
+        agent={agent}
         onStop={chat.stop}
         row={pickers.row}
         running={chat.running}
@@ -1209,6 +1253,7 @@ export function CoordinatorThread({
       )}
       {chat.status.kind === "ready" && (
         <ThreadList
+          agent={agent}
           live={chat.live}
           liveState={headState(chat.running, coordinator).state}
           merges={merges}

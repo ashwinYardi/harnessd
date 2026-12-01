@@ -133,3 +133,24 @@ test("every state pairs its lamp with a word, never colour alone (personas.md)",
     },
   );
 });
+
+test("a failed run ranks below cues and active work, above a limit or pause", () => {
+  const failed = { issueKey: "MET-42", at: "2026-11-30T10:00:00.000Z" };
+  const idle = { ...agent([]), failed };
+  const working = { ...agent([{}]), failed };
+  const stopping = { ...agent([{ stopping: true }]), failed };
+  const flags = { ...RUNNING, paused: true };
+  assert.equal(agentCardState(idle, [LIMIT], flags, []), "failed");
+  assert.equal(agentCardState(working, [LIMIT], flags, []), "working");
+  assert.equal(agentCardState(stopping, [LIMIT], flags, []), "paused");
+  assert.equal(
+    agentCardState(stopping, [LIMIT], flags, [issue({ blocked: "blocked" })]),
+    "blocked",
+  );
+  assert.equal(
+    agentCardState(stopping, [LIMIT], flags, [issue({ state: "Needs input" })]),
+    "needs_you",
+  );
+  assert.equal(agentStateText(idle, [LIMIT], "failed", []), "Run failed on MET-42");
+  assert.equal(agentStateWord("failed"), "Run failed");
+});

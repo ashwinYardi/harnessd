@@ -1,6 +1,6 @@
 # Studio personas
 
-Each teammate is a character. The character comes from the agent name, so it never changes.
+Each teammate gets a saved character from a curated mixed set. The pick persists across daemon restarts.
 The role gives a colour and a mark. The state shows on the character itself.
 
 ## The style: Open Peeps (DiceBear)
@@ -26,27 +26,16 @@ Open Peeps won on identity at small sizes and on expression by state.
 
 ## Seed rule
 
-```js
-import { createAvatar } from '@dicebear/core';
-import * as openPeeps from '@dicebear/open-peeps';
+The daemon saves a random preset ID in `[agents.<name>].character`. The twelve presets
+include six women and six men, with different hair, skin tones and clothing colours.
+A new teammate favours the less represented look and gets an unused preset while one
+is available. A rename gives a new character.
 
-const FACE = { working: 'driven', idle: 'calm', waiting: 'concerned', limited: 'tired', blocked: 'solemn', won: 'smile' };
-
-export function avatarSvg(agentName, state) {
-  return createAvatar(openPeeps, {
-    seed: agentName,                 // the [agents.<name>] key, for example "backend"
-    face: [FACE[state] ?? 'calm'],   // the state picks the expression
-    accessories: ['glasses', 'glasses2', 'glasses3', 'glasses4', 'glasses5'], // no sunglasses: the eyes stay visible
-    maskProbability: 0,
-    size: 128,
-  }).toString();
-}
-```
-
-- The seed is the agent name only. A rename makes a new character, on purpose.
-- The SVG has no background. The app draws the role colour disc behind it, so the disc follows the theme tokens.
-- Render each avatar as an `<img>` (file or data URI), not as inline SVG. Inline copies share element ids and break each other's clip paths.
-- The prototype ships the exported files: `avatars/<name>-<state>.svg`, for six demo names and six states.
+- DiceBear uses the saved ID as the seed and the preset for hair, skin and clothing. If the ID is missing or unknown, the agent name supplies the seed.
+- Accessories are limited to glasses so the eyes stay visible. Masks are disabled.
+- The image has a transparent background. The app draws the role colour disc behind it.
+- Render the avatar as an `<img>` data URI so repeated copies keep their SVG IDs isolated.
+- The Studio prototype uses exported files in `avatars/`.
 
 ## Role colours and marks
 
@@ -62,7 +51,7 @@ The mark is a lucide icon on a small disc at the bottom right of the avatar (40 
 | QA | `--gel-qa` | `oklch(0.85 0.08 165)` mint | `flask-conical` |
 
 Mark and chip ink: `--gel-ink` `oklch(0.24 0.03 262)`. It passes AA on every gel.
-Two agents with one role share the gel. The seed still gives each its own face (see `frontend` and `docs` in the demo).
+Two agents with one role share the gel. The preset gives each its own face (see `frontend` and `docs` in the demo).
 
 ## State treatments
 
@@ -75,6 +64,8 @@ Every state has a face, a shape on the avatar, and a word next to a lamp. Colour
 | Waiting on the owner | The agent's issue is in Needs you (needs input) | `concerned` | Red cue lamp, top right, steady | "Needs you", red lamp with a soft ring |
 | Limited | The harness reports a rate limit, with a reset time | `tired` | Dashed amber ring, still | "Limited until 09:50", hollow amber lamp |
 | Blocked | The run stopped on a block (for example protected paths) | `solemn` | Solid red ring and the red cue lamp | "Blocked" or the block reason, red lamp |
+| Failed | The latest run ended in error or timeout, or its ship step failed | `blank` | Solid amber lamp, no ring | "Run failed on MET-n", solid amber lamp |
+| Paused | A run is stopping, or the teammate is paused | `eyesClosed` | Hollow amber lamp, no ring | "Paused", hollow amber lamp |
 | Shipped | Merged work only: the newest merge in "Merged today" (author, 40 px), the avatar stacks on merged PRs and the Done rail (20 to 24 px), the clean-day line (two most recent authors, 56 px), and the empty Needs you column (40 px) | `smile` | No ring, no mark | The PR number and time, or the clean-day sentence |
 
 ## Sizes

@@ -47,7 +47,11 @@ export function teamRows(
     .sort((a, b) => rank(a.agent) - rank(b.agent) || a.i - b.i)
     .map(({ agent }) => agent);
   return ordered.map((agent): Mate => {
-    if (agent.role === "coordinator" && coordinator !== undefined) {
+    if (
+      agent.role === "coordinator" &&
+      coordinator !== undefined &&
+      (coordinator.state !== "idle" || agent.failed === undefined)
+    ) {
       const state = coordinatorCardState(coordinator);
       return { agent, state, word: coordinatorStateText(coordinator), detail: undefined };
     }
@@ -56,6 +60,8 @@ export function teamRows(
     let detail: string | undefined;
     if (state === "working" && run) {
       detail = `${run.issueKey} · ${span(now.getTime() - Date.parse(run.startedAt))} · ${tokens(run.tokens)} tok`;
+    } else if (state === "failed") {
+      detail = agent.failed?.issueKey;
     } else if (state === "limited") {
       const hold = agentLimit(agent, holds);
       detail = hold ? `until ${localClock(hold.until)}` : undefined;
@@ -110,6 +116,7 @@ export function TeamPanel({
             >
               <AgentAvatar
                 agentRole={mate.agent.role}
+                character={mate.agent.character}
                 name={mate.agent.name}
                 ringEnter={false}
                 size={40}

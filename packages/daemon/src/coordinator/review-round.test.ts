@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { mergeLayers } from "../config/merge.ts";
+import { agentsView } from "../server/ui.ts";
 import { createGitWorktrees, type TaskWorktrees } from "../worktrees/index.ts";
 import {
   BODY,
@@ -2492,3 +2493,33 @@ test("a recorded sha that is not an ancestor falls back to the full PR diff (MET
   t.adapter.pending[0]?.finish("cancelled");
   await t.loop.idle();
 });
+
+for (const status of ["error", "timeout"] as const) {
+  test(`a reviewer ${status} exposes the failed issue in the agents snapshot`, async () => {
+    const fx = reviewFixture();
+    const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store: memoryStore(fx.state) });
+    t.gh.open(fx.part.key, 7);
+    assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
+    t.adapter.pending[0]?.finish(status, "review harness failed");
+    await t.loop.idle();
+
+    const reviewer = agentsView(ONE_AT_A_TIME, t.loop.snapshot()).agents.find(
+      (agent) => agent.role === "reviewer",
+    );
+    assert.deepEqual(reviewer?.runs, []);
+    assert.equal(reviewer?.failed?.issueKey, fx.part.key);
+    assert.ok(Number.isFinite(Date.parse(reviewer?.failed?.at ?? "")));
+
+    assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
+    assert.equal(
+      agentsView(ONE_AT_A_TIME, t.loop.snapshot()).agents.find((agent) => agent.role === "reviewer")
+        ?.failed,
+      undefined,
+    );
+    t.adapter.pending
+      .at(-1)
+      ?.finish("ok", undefined, JSON.stringify({ decision: "approve", findings: [] }));
+    await t.loop.idle();
+    assert.equal(t.loop.snapshot().failed?.reviewer, undefined);
+  });
+}

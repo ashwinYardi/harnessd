@@ -306,6 +306,7 @@ export function railVariant(backlogOpen: boolean, doneOpen: boolean): RailVarian
  *  held or elapsed time. A card with no agent — or one the roster does not name — has no
  *  avatar row at all. */
 export interface CardFoot {
+  character?: string;
   /** The teammate's name: the avatar's seed. */
   name: string;
   /** The teammate's role: its gel is the avatar disc. */
@@ -334,7 +335,12 @@ export function cardFoot(
   if (name === undefined) return undefined;
   const agent = agents.find((a) => a.name === name);
   if (agent === undefined) return undefined;
-  const waiting = { name, role: agent.role, time: undefined } satisfies Omit<CardFoot, "state"> & {
+  const waiting = {
+    name,
+    role: agent.role,
+    time: undefined,
+    ...(agent.character === undefined ? {} : { character: agent.character }),
+  } satisfies Omit<CardFoot, "state"> & {
     time: undefined;
   };
   if (needsYou(issue)) {

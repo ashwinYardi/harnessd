@@ -46,6 +46,7 @@ test("parseConfigFile accepts a full config", () => {
         harness: "codex",
         model: "gpt-5",
         avatar: "avatars/backend.png",
+        character: "unknown-custom-id",
         instructions: "Hi",
       },
     },

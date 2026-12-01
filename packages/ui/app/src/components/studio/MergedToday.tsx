@@ -22,7 +22,7 @@ function crew(merge: StudioMerge, agents: readonly AgentView[]) {
         role === teammateOf(agents, merge.author).role
           ? merge.author
           : (agents.find((a) => a.role === role)?.name ?? role);
-      return { name: found, role };
+      return teammateOf(agents, found, role);
     });
 }
 
@@ -75,6 +75,7 @@ export function MergedTodayPanel({
                   <AgentAvatar
                     agentRole={author.role}
                     className="row-span-2 self-start"
+                    character={author.character}
                     name={author.name}
                     size={40}
                     state="won"
@@ -105,6 +106,7 @@ export function MergedTodayPanel({
                             : "[&>span:first-child]:shadow-[0_0_0_2px_var(--surface)]"
                         }
                         key={`${m.role}-${m.name}`}
+                        character={m.character}
                         name={m.name}
                         size={20}
                         state="won"

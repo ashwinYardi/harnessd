@@ -25,12 +25,19 @@ import type { ShellContext } from "../lib/route.ts";
 import { StudioEmptyState, StudioErrorState } from "./common.tsx";
 
 /** The 20 px character before a source, or the empty slot that keeps the column. */
-function SourceMark({ who }: { who: LogCharacter | undefined }) {
+function SourceMark({
+  who,
+  character,
+}: {
+  who: LogCharacter | undefined;
+  character: string | undefined;
+}) {
   return (
     <span className="inline-flex size-5 shrink-0 align-top" data-slot="log-avatar-slot">
       {who !== undefined && (
         <AgentAvatar
           agentRole={who.role}
+          character={character}
           name={who.name}
           ringEnter={false}
           size={20}
@@ -155,7 +162,10 @@ export function Logs({ api }: ShellContext) {
                       {clockTime(line.at)}
                     </time>
                     <span className="flex min-w-0 items-start gap-2">
-                      <SourceMark who={who} />
+                      <SourceMark
+                        character={roster.find((agent) => agent.name === who?.name)?.character}
+                        who={who}
+                      />
                       <span className="truncate text-muted-foreground">{line.source}</span>
                     </span>
                     {/* On a phone, time and source share the first row; the text takes the

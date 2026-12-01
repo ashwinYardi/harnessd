@@ -327,6 +327,7 @@ export interface BlockedPart {
 export interface LoopSnapshot {
   lastPollAt: string | null;
   runs: RunActivity[];
+  failed?: Record<string, { issueKey: string; at: string }>;
   blocked: BlockedPart[];
   /** The last self-update, once there was one. */
   selfUpdate?: SelfUpdateView;
@@ -786,6 +787,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runParents = new Map<string, string>();
   /** The parent's size as the dispatch last read it, for the UI's budget meter (MET-330). */
   const parentSizes = new Map<string, Issue["size"]>();
+  /** In-memory status belongs to the latest run started by each teammate. */
+  const failed = new Map<string, { issueKey: string; at: string }>();
+  const latestRun = new Map<string, symbol>();
+  const partFailure = new WeakMap<InFlightRun, (status: RunResult["status"]) => void>();
+
+  function trackFailure(agent: string, issueKey: string) {
+    const token = Symbol();
+    latestRun.set(agent, token);
+    failed.delete(agent);
+    return (status: RunResult["status"]) => {
+      if (latestRun.get(agent) !== token) return;
+      if (status === "error" || status === "timeout") {
+        failed.set(agent, { issueKey, at: clock.now().toISOString() });
+      }
+    };
+  }
   /** The harness a part run started on, so its session is stored with the right one (MET-156). */
   const runHarnesses = new Map<string, HarnessId>();
   const memory: AgentMemory | undefined =
@@ -1233,6 +1250,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     syncWatch,
     deferWhileHeld,
     noteRun,
+    trackFailure,
+    ...(options.onChange === undefined ? {} : { onChange: options.onChange }),
     escalate,
     maxTurnsFor,
     removeWithGuard,
@@ -2170,6 +2189,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           outcome = { ...result, status: "error", error: shipped.error };
         }
       }
+      partFailure.get(entry)?.(outcome.status);
       runEnvs.delete(entry.issueId);
       runTitles.delete(entry.issueId);
       runFiles.delete(entry.issueId);
@@ -2349,6 +2369,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       pid,
     };
     s.inFlight.push(entry);
+    if (qa === undefined) partFailure.set(entry, trackFailure(agentName, issue.key));
     const lastEvidence = s.shipped?.[issue.id]?.evidence;
     if (lastEvidence !== undefined) runLastEvidence.set(issue.id, lastEvidence);
     // A part that runs again is no longer shipped: its state is not repaired (MET-128).
@@ -2550,14 +2571,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         const deferred = deferWhileHeld(adapter.id);
         if (deferred !== undefined) return deferred;
         const run = adapter.start(task, cwd);
+        const recordFailure = trackFailure(entry.agent, issue.key);
         l.run = run;
         follow(l, run);
         void run.result.then(
           (result) => {
             agentResult = result;
+            recordFailure(result.status);
             noteRun(adapter.id, result, l.key);
           },
-          () => undefined,
+          () => recordFailure("error"),
         );
         const clear = (): void => {
           if (l.run === run) delete l.run;
@@ -3462,9 +3485,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // A grill, plan, review-decision or triage run is the coordinator's `working`
         // state (MET-315). Its task id names both.
         const work = coordinatorRunOf(task.id);
+        const agent = agentForRole(config, "coordinator");
+        const issueKey = issueKeyOf(task.id);
+        const recordFailure = agent === undefined ? undefined : trackFailure(agent, issueKey);
         if (work !== undefined) {
           coordinatorWork.set(run, work);
-          const agent = agentForRole(config, "coordinator");
           if (agent !== undefined && (work.kind === "grilling" || work.kind === "planning")) {
             studioPlans.set(work.issueKey, {
               issueKey: work.issueKey,
@@ -3479,17 +3504,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         void run.result
           .then(
             (result) => {
-              noteRun(adapter.id, result, issueKeyOf(task.id));
+              recordFailure?.(result.status);
+              noteRun(adapter.id, result, issueKey);
               if (result.status === "limited" || result.status === "ok") return save();
             },
-            () => undefined,
+            () => recordFailure?.("error"),
           )
           .finally(() => {
             coordinatorRuns.delete(run);
             if (work !== undefined && (work.kind === "grilling" || work.kind === "planning")) {
               studioPlans.delete(work.issueKey);
             }
-            if (coordinatorWork.delete(run)) options.onChange?.();
+            const changed = coordinatorWork.delete(run);
+            if (changed || recordFailure !== undefined) options.onChange?.();
             syncWatch();
           });
         if (pausedNow) void run.cancel();
@@ -4133,6 +4160,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         limits,
         usage: state?.usage ?? {},
       };
+      if (failed.size > 0) out.failed = Object.fromEntries(failed);
       if (state?.usageBaseline !== undefined) {
         out.usageBaseline = Object.fromEntries(
           Object.entries(state.usageBaseline).map(([id, b]) => [

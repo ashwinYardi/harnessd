@@ -283,13 +283,20 @@ function DropMarker() {
 
 /** The prototype's empty Needs you (board-clean-*.png): the reviewer's won face and the
  *  two lines. */
-function WonEmpty({ reviewer }: { reviewer: string }) {
+function WonEmpty({ reviewer }: { reviewer: { name: string; character?: string } }) {
   return (
     <li
       className="grid justify-items-start gap-2 px-2 py-3 text-muted-foreground text-xs"
       data-slot="board-won"
     >
-      <AgentAvatar agentRole="reviewer" name={reviewer} ringEnter={false} size={40} state="won" />
+      <AgentAvatar
+        agentRole="reviewer"
+        character={reviewer.character}
+        name={reviewer.name}
+        ringEnter={false}
+        size={40}
+        state="won"
+      />
       <b className="board-col-title text-foreground">Nothing waits on you</b>
       <span>New blocks and questions land here first.</span>
     </li>
@@ -316,7 +323,7 @@ function BoardColumn({
   /** The avatar row's facts per card, from lib/board.ts cardFoot. */
   feet: ReadonlyMap<string, CardFoot>;
   /** The reviewer's name, for the empty Needs you column's won face. */
-  wonReviewer: string;
+  wonReviewer: { name: string; character?: string };
   rowProps: RowProps;
   onDragOverColumn: (
     event: DragEvent<HTMLElement>,
@@ -438,7 +445,7 @@ function BoardRail({
 }: {
   column: Lane;
   /** The Done rail's stack: today's merge authors, newest first (personas.md, "Shipped"). */
-  stack: ReadonlyArray<{ name: string; role: AgentRole }>;
+  stack: ReadonlyArray<{ name: string; role: AgentRole; character?: string }>;
   onToggle: () => void;
   onDropRail: (event: DragEvent<HTMLElement>, columnId: ColumnId) => void;
 }) {
@@ -484,6 +491,7 @@ function BoardRail({
             <span className={index > 0 ? "-mt-1.5" : undefined} key={mate.name}>
               <AgentAvatar
                 agentRole={mate.role}
+                character={mate.character}
                 name={mate.name}
                 ringEnter={false}
                 size={24}
@@ -591,7 +599,7 @@ export function Board({ api, holds, now, setViewCommands }: ShellContext) {
     const today = mergesToday(api.studio.snapshot?.merges ?? [], now);
     return [...new Set(today.map((merge) => merge.author))].slice(0, 5).flatMap((name) => {
       const agent = agents?.find((a) => a.name === name);
-      return agent === undefined ? [] : [{ name, role: agent.role }];
+      return agent === undefined ? [] : [agent];
     });
   }, [api.studio.snapshot, agents, now]);
 
@@ -888,7 +896,7 @@ export function Board({ api, holds, now, setViewCommands }: ShellContext) {
   const progressColumn = laneOf("in-progress");
   const reviewColumn = laneOf("in-review");
   const doneColumn = laneOf("done");
-  const reviewer = agents?.find((a) => a.role === "reviewer")?.name ?? "reviewer";
+  const reviewer = agents?.find((a) => a.role === "reviewer") ?? { name: "reviewer" };
   const columnProps = {
     draggingKey,
     feet,
