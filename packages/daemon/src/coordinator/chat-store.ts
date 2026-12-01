@@ -11,6 +11,7 @@ import {
   type CoordinatorCompactionItem,
   type CoordinatorItem,
   type CoordinatorQuestionItem,
+  type CoordinatorReasoningItem,
   type CoordinatorToolItem,
   type CoordinatorTurnItem,
   type CoordinatorUserItem,
@@ -46,6 +47,7 @@ export type NewCoordinatorItem =
   | (Omit<CoordinatorUserItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
   | (Omit<CoordinatorAssistantItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
   | (Omit<CoordinatorToolItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
+  | (Omit<CoordinatorReasoningItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
   | (Omit<CoordinatorTurnItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
   | (Omit<CoordinatorCompactionItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string })
   // The question and answer items the loop and the answer route append (MET-315). They
@@ -86,7 +88,7 @@ export interface ThreadStore {
   updateMeta(patch: Partial<ThreadMeta>): Promise<ThreadMeta>;
 }
 
-const TURN_ITEM_TYPES = new Set(["user", "assistant", "tool", "turn", "compaction"]);
+const TURN_ITEM_TYPES = new Set(["user", "assistant", "tool", "reasoning", "turn", "compaction"]);
 const QUESTION_ITEM_TYPES = new Set(["question", "answer", "answer_progress"]);
 const ALL_ITEM_TYPES = new Set([...TURN_ITEM_TYPES, ...QUESTION_ITEM_TYPES]);
 

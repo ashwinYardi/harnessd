@@ -7,6 +7,7 @@
 import type {
   CoordinatorAssistantItem,
   CoordinatorCompactionItem,
+  CoordinatorReasoningItem,
   CoordinatorToolItem,
   CoordinatorTurnItem,
   CoordinatorUserItem,
@@ -47,6 +48,20 @@ export type CaughtUp = Record<string, never>;
 export interface CoordinatorDelta {
   turnId: string;
   text: string;
+  /** D-083: `reasoning` marks streamed reasoning text. Unset is reply text. */
+  kind?: "reasoning";
+  /** D-083: the reasoning block this delta belongs to. */
+  id?: string;
+}
+
+/**
+ * The running turn's token totals (D-083). Cached tokens are left out. Ephemeral: the latest
+ * one is state, and it is never stored.
+ */
+export interface CoordinatorUsage {
+  turnId: string;
+  input: number;
+  output: number;
 }
 
 /** The payload each event type carries. Both the daemon and the UI type the stream from it. */
@@ -64,12 +79,16 @@ export interface ServerEventPayloads {
   "coordinator.message": CoordinatorUserItem | CoordinatorAssistantItem;
   /** A tool call's start or settle. */
   "coordinator.tool": CoordinatorToolItem;
+  /** One finished reasoning block (D-083). */
+  "coordinator.reasoning": CoordinatorReasoningItem;
   /** A turn's started, ended, stopped or failed record. */
   "coordinator.turn": CoordinatorTurnItem;
   /** A summary that replaced earlier messages. */
   "coordinator.compaction": CoordinatorCompactionItem;
   /** Ephemeral streamed reply text. Never stored, never replayed. */
   "coordinator.delta": CoordinatorDelta;
+  /** The running turn's input and output token totals (D-083). Never stored. */
+  "coordinator.usage": CoordinatorUsage;
   /** A D-011 escalation the loop turned into a question card (MET-315). */
   "coordinator.question": CoordinatorQuestionItem;
   /** The owner's answer, from the chat or from Linear (MET-315). */
@@ -115,6 +134,8 @@ export const SERVER_EVENT_DURABILITY = {
   "coordinator.turn": "durable",
   "coordinator.compaction": "durable",
   "coordinator.delta": "ephemeral",
+  "coordinator.usage": "ephemeral",
+  "coordinator.reasoning": "durable",
   "coordinator.question": "durable",
   "coordinator.answer": "durable",
   "coordinator.answer_progress": "durable",

@@ -26,6 +26,9 @@ test("the durability map marks log, job and stored chat items durable", () => {
     "coordinator.turn": "durable",
     "coordinator.compaction": "durable",
     "coordinator.delta": "ephemeral",
+    // D-083: a finished reasoning block replays; the running token totals are state.
+    "coordinator.reasoning": "durable",
+    "coordinator.usage": "ephemeral",
     // The question and answer items are stored in the thread and replay (MET-315).
     "coordinator.question": "durable",
     "coordinator.answer": "durable",
@@ -43,6 +46,7 @@ test("isDurable names the replayable types", () => {
     "coordinator.compaction",
     "coordinator.message",
     "coordinator.question",
+    "coordinator.reasoning",
     "coordinator.tool",
     "coordinator.turn",
     "job",
@@ -69,6 +73,24 @@ test("a coordinator delta is accepted and stays ephemeral", () => {
   };
   assert.equal(delta.type, "coordinator.delta");
   assert.equal(isDurable(delta.type), false);
+});
+
+test("a reasoning delta carries its kind and block id (D-083)", () => {
+  const delta: ServerEvent = {
+    type: "coordinator.delta",
+    data: { turnId: "turn-1", text: "hm", kind: "reasoning", id: "think-1" },
+  };
+  assert.equal(delta.type, "coordinator.delta");
+  assert.equal(isDurable(delta.type), false);
+});
+
+test("coordinator.usage is accepted, ephemeral and no snapshot channel (D-083)", () => {
+  const usage: ServerEvent = {
+    type: "coordinator.usage",
+    data: { turnId: "turn-1", input: 120, output: 40 },
+  };
+  assert.equal(isDurable(usage.type), false);
+  assert.equal(isSnapshotEvent(usage.type), false);
 });
 
 test("a question and an answer are accepted and replay (MET-315)", () => {

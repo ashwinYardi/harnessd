@@ -122,7 +122,7 @@ function toolEvents(events: AdapterEvent[]): Extract<AdapterEvent, { type: "tool
   return calls;
 }
 
-const BASE = ["run", "--format", "json", "--standalone", "--auto"];
+const BASE = ["run", "--format", "json", "--standalone", "--auto", "--thinking"];
 
 test("openCodeArgs runs a standalone JSON run with --auto and ends flags with --", () => {
   assert.deepEqual(openCodeArgs(task()), [...BASE, "--", "Say hi"]);
@@ -274,6 +274,8 @@ test("a real 2.0.20 run streams tool, usage and text, with cost and the session 
     summary: "/worktree/note.txt",
     input: { path: "/worktree/note.txt" },
     status: "done",
+    kind: "read",
+    label: "Read note.txt",
     result: "Read file /worktree/note.txt, lines 1-1\n1: hello",
   });
   assert.deepEqual(events[2], {
@@ -354,6 +356,8 @@ test("tool calls show once per call id, and usage keeps running totals and cost"
       summary: "pnpm test",
       input: { command: "pnpm test", description: "Run the tests" },
       status: "done",
+      kind: "run",
+      label: "Ran pnpm test",
       result: "ok",
     },
     {
@@ -363,6 +367,8 @@ test("tool calls show once per call id, and usage keeps running totals and cost"
       summary: "src/a.ts (error: oldString not found)",
       input: { path: "src/a.ts", oldString: "a", newString: "b" },
       status: "error",
+      kind: "edit",
+      label: "Edited a.ts",
       result: "oldString not found",
     },
     {
@@ -372,6 +378,8 @@ test("tool calls show once per call id, and usage keeps running totals and cost"
       summary: "adapters",
       input: { query: "adapters" },
       status: "done",
+      kind: "mcp",
+      label: "Called harnessd-memory.search_notes",
       result: "ok",
     },
   ]);
@@ -408,6 +416,8 @@ test("a crash mid-call settles the open tool call as interrupted before end (MET
     name: "bash",
     summary: "pnpm test",
     input: { command: "pnpm test", description: "Run the tests" },
+    kind: "run",
+    label: "Ran pnpm test",
   } as const;
   assert.deepEqual(toolEvents(events), [
     { ...call, status: "running" },
@@ -523,7 +533,7 @@ test("tool summaries stay on one line of at most 120 characters", async () => {
   assert.ok(!tool.summary.includes("\n"));
 });
 
-test("reasoning, unknown events and bad JSON become raw stdout logs", async () => {
+test("unknown events and bad JSON become raw stdout logs", async () => {
   const { run: r } = run({ fixture: "unknown" });
   const events = await collect(r);
   const result = await r.result;
@@ -531,7 +541,7 @@ test("reasoning, unknown events and bad JSON become raw stdout logs", async () =
   const logs = events.filter((e) => e.type === "log" && e.stream === "stdout");
   assert.deepEqual(
     logs.map((e) => (e.type === "log" ? e.line : "")),
-    [lines[1], lines[2], lines[3], lines[4]],
+    [lines[2], lines[3], lines[4]],
   );
   assert.equal(result.status, "ok");
   assert.equal(result.finalText, "Still done.");
@@ -715,4 +725,65 @@ test("an unclassified CLI error on stderr still fails after cancelled input", as
   const result = await r.result;
   assert.equal(result.status, "error");
   assert.match(result.error ?? "", /connection reset/);
+});
+
+// D-083: these fixtures follow the part shapes of OpenCode 2.3.2 `run --format json --thinking`,
+// with ids scrubbed. OpenCode prints a subagent's own calls in a child session it does not
+// stream, so the task call has no children here and no parentId.
+test("a reasoning part emits reasoning with a first-sentence headline, never text (D-083)", async () => {
+  const { run: r } = run({ fixture: "reasoning" });
+  const events = await collect(r);
+  const result = await r.result;
+  assert.deepEqual(
+    events.filter((e) => e.type === "reasoning"),
+    [
+      {
+        type: "reasoning",
+        id: "prt_r1",
+        text: "I should read the config first. Then answer.",
+        headline: "I should read the config first.",
+      },
+    ],
+  );
+  assert.deepEqual(
+    events.filter((e) => e.type === "text"),
+    [{ type: "text", text: "Done." }],
+  );
+  assert.equal(result.finalText, "Done.");
+  assert.equal(events.filter((e) => e.type === "reasoning_delta").length, 0);
+  assert.deepEqual(
+    events.filter((e) => e.type === "log"),
+    [],
+  );
+});
+
+test("todowrite carries kind todo and its todos (D-083)", async () => {
+  const { run: r } = run({ fixture: "todo" });
+  const calls = toolEvents(await collect(r));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.kind, "todo");
+  assert.equal(calls[0]?.label, "Updated plan");
+  assert.deepEqual(calls[0]?.todos, [
+    { text: "Write the test", status: "done" },
+    { text: "Make it pass", status: "in_progress" },
+    { text: "Run lint", status: "pending" },
+  ]);
+});
+
+test("the task tool is a subagent call (D-083)", async () => {
+  const { run: r } = run({ fixture: "subagent" });
+  const calls = toolEvents(await collect(r));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.kind, "subagent");
+  assert.equal(calls[0]?.label, 'Agent "Find the adapter tests"');
+  assert.equal(calls[0]?.parentId, undefined);
+});
+
+test("every run, new or resumed, passes --thinking and keeps the isolation flags (D-083)", () => {
+  for (const resumeSessionId of [undefined, "ses_1"]) {
+    const argv = openCodeArgs(task(resumeSessionId === undefined ? {} : { resumeSessionId }));
+    assert.ok(argv.includes("--thinking"));
+    assert.ok(argv.includes("--standalone"));
+    assert.ok(argv.includes("--auto"));
+  }
 });

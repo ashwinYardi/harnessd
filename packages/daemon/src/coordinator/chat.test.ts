@@ -7,6 +7,7 @@ import { after, test } from "node:test";
 import type {
   AdapterEvent,
   AdapterRun,
+  CoordinatorItem,
   HarnessAdapter,
   HarnessId,
   RunResult,
@@ -17,7 +18,12 @@ import { createClaudeCodeAdapter } from "../adapters/claude-code.ts";
 import { mergeLayers } from "../config/merge.ts";
 import { createEventBus, type EventBus } from "../server/events.ts";
 import { HttpError } from "../server/router.ts";
-import { CONTEXT_BUDGET, type CoordinatorChat, createCoordinatorChat } from "./chat.ts";
+import {
+  CONTEXT_BUDGET,
+  type CoordinatorChat,
+  createCoordinatorChat,
+  summaryFromItems,
+} from "./chat.ts";
 import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
 
 const FAKE_CLAUDE = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
@@ -673,4 +679,155 @@ test("a harness switch starts cold from the last summary", async () => {
   assert.match(second.task.prompt, /One reply\.|Owner: One\./);
   second.finish({ text: "Two reply.", sessionId: "session-2" });
   await idle(chat);
+});
+
+test("a reasoning block is a stored item and a delta with kind reasoning (D-083)", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  await h.chat.post({ text: "Think first.", idempotencyKey: "key-reason-1" });
+  const run = await waitFor(() => h.fake.runs[0]);
+  run.start();
+  run.push({ type: "reasoning_delta", id: "r1", text: "Let me " });
+  run.push({ type: "reasoning_delta", id: "r1", text: "see." });
+  run.push({ type: "reasoning", id: "r1", text: "Let me see.", headline: "Let me see." });
+  run.push({
+    type: "tool",
+    id: "c1",
+    name: "TodoWrite",
+    summary: "plan",
+    input: {},
+    status: "running",
+    kind: "todo",
+    label: "Updated plan",
+    todos: [{ text: "a", status: "in_progress" }],
+    parentId: "parent-1",
+  });
+  run.push({ type: "text", text: "The answer." });
+  run.finish({ text: "The answer.", sessionId: "session-r" });
+  await idle(h.chat);
+
+  const items = (await h.chat.history()).items;
+  const reasoning = items.filter((item) => item.type === "reasoning");
+  assert.equal(reasoning.length, 1);
+  assert.equal((reasoning[0] as { text: string }).text, "Let me see.");
+  assert.equal((reasoning[0] as { headline?: string }).headline, "Let me see.");
+  const tool = items.find((item) => item.type === "tool");
+  assert.deepEqual(
+    {
+      kind: (tool as { kind?: string }).kind,
+      label: (tool as { label?: string }).label,
+      todos: (tool as { todos?: unknown }).todos,
+      parentId: (tool as { parentId?: string }).parentId,
+    },
+    {
+      kind: "todo",
+      label: "Updated plan",
+      todos: [{ text: "a", status: "in_progress" }],
+      parentId: "parent-1",
+    },
+  );
+  const turnId = (items[0] as { turnId: string }).turnId;
+  const deltas = h.events.filter((e) => e.type === "coordinator.delta").map((e) => e.data);
+  assert.deepEqual(deltas, [
+    { turnId, text: "Let me ", kind: "reasoning", id: "r1" },
+    { turnId, text: "see.", kind: "reasoning", id: "r1" },
+  ]);
+  assert.equal(h.events.filter((e) => e.type === "coordinator.reasoning").length, 1);
+  // The reply holds no reasoning.
+  const reply = items.find((item) => item.type === "assistant") as { text: string };
+  assert.equal(reply.text, "The answer.");
+});
+
+test("reasoning text never reaches a reply built from deltas or the fallback summary (D-083)", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  await h.chat.post({ text: "Q?", idempotencyKey: "key-reason-2" });
+  const run = await waitFor(() => h.fake.runs[0]);
+  run.start();
+  run.push({ type: "reasoning_delta", id: "r1", text: "SECRET THOUGHT" });
+  run.push({ type: "reasoning", id: "r1", text: "SECRET THOUGHT" });
+  run.push({ type: "text_delta", text: "Visible." });
+  run.finish({ sessionId: "session-r2" });
+  await idle(h.chat);
+
+  const items = (await h.chat.history()).items;
+  const reply = items.find((item) => item.type === "assistant") as { text: string };
+  assert.equal(reply.text, "Visible.");
+  const summary = summaryFromItems(items);
+  assert.ok(!summary.includes("SECRET THOUGHT"));
+  assert.match(summary, /Visible\./);
+});
+
+test("the fallback summary counts only user and assistant items (D-083)", () => {
+  const base = { v: 1 as const, at: "2026-01-01T00:00:00.000Z", turnId: "t" };
+  const items: CoordinatorItem[] = [
+    { ...base, seq: 1, id: "u", type: "user", text: "first" },
+    ...Array.from(
+      { length: 30 },
+      (_, i): CoordinatorItem => ({
+        ...base,
+        seq: i + 2,
+        id: `r${i}`,
+        type: "reasoning",
+        text: "x",
+      }),
+    ),
+    { ...base, seq: 40, id: "a", type: "assistant", text: "reply" },
+  ];
+  assert.equal(summaryFromItems(items), "Owner: first\nCoordinator: reply");
+});
+
+test("a usage event publishes coordinator.usage without cached tokens, and stores nothing (D-083)", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  await h.chat.post({ text: "Count.", idempotencyKey: "key-usage-1" });
+  const run = await waitFor(() => h.fake.runs[0]);
+  run.start();
+  run.push({
+    type: "usage",
+    tokens: { input: 120, output: 30, cacheRead: 9_000, cacheWrite: 500 },
+  });
+  run.finish({ text: "Done.", sessionId: "session-u" });
+  await idle(h.chat);
+
+  const usage = h.events.filter((e) => e.type === "coordinator.usage");
+  assert.equal(usage.length, 1);
+  assert.deepEqual(usage[0]?.data, {
+    turnId: ((await h.chat.history()).items[0] as { turnId: string }).turnId,
+    input: 120,
+    output: 30,
+  });
+  const types = new Set((await h.chat.history()).items.map((item) => item.type));
+  assert.equal(types.has("usage" as never), false);
+});
+
+test("an old thread file with no reasoning items still loads (D-083)", async () => {
+  const { home, repo } = await tempRoot();
+  const dir = coordinatorThreadDir({ home, repoDir: repo, repoName: "harnessd" });
+  await mkdir(dir, { recursive: true });
+  const at = "2026-01-01T00:00:00.000Z";
+  const lines = [
+    { seq: 1, v: 1, id: "u1", at, turnId: "t1", type: "user", text: "hi" },
+    {
+      seq: 2,
+      v: 1,
+      id: "c1",
+      at,
+      turnId: "t1",
+      type: "tool",
+      callId: "x",
+      tool: "Read",
+      args: {},
+      status: "done",
+    },
+    { seq: 3, v: 1, id: "a1", at, turnId: "t1", type: "assistant", text: "hello" },
+  ];
+  await writeFile(join(dir, "thread.jsonl"), `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
+  const store = openThreadStore({ home, repoDir: repo, repoName: "harnessd" });
+  await store.load();
+  assert.deepEqual(
+    store.items.map((item) => item.type),
+    ["user", "tool", "assistant"],
+  );
+  assert.equal((store.items[1] as { kind?: string }).kind, undefined);
 });

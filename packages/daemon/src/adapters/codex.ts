@@ -1,7 +1,7 @@
 // The Codex CLI adapter: `codex exec --json` in the worktree (D-002, D-032).
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   type AdapterEvent,
   CODEX_EFFORTS,
@@ -13,8 +13,10 @@ import {
   type LimitWindow,
   type RunFailureReason,
   type Task,
+  type TodoItem,
   type TokenUsage,
   type ToolCallStatus,
+  type ToolKind,
 } from "@harnessd/shared";
 import { parse as parseToml } from "smol-toml";
 import { RUN_FILES } from "../sync/generate.ts";
@@ -26,6 +28,7 @@ import {
   type ParsedOutcome,
   startProcessRun,
 } from "./process.ts";
+import { classifyShell, cutLabel, headlineOf, type ToolClass } from "./tool-kind.ts";
 
 export interface CodexOptions {
   /** Path to the `codex` binary. Defaults to $HARNESSD_CODEX_BIN, then `codex` on PATH. */
@@ -404,6 +407,9 @@ class CodexJsonParser implements LineParser {
   #fallbackTools = 0;
   /** Ids of anonymous calls still open, one queue per input signature. */
   #pendingIds = new Map<string, string[]>();
+  /** D-083: the reasoning text already streamed per item id, so an update sends only its tail. */
+  #reasoningSeen = new Map<string, string>();
+  #reasoningSeq = 0;
 
   constructor(emit: (event: AdapterEvent) => void) {
     this.#emit = emit;
@@ -504,14 +510,18 @@ class CodexJsonParser implements LineParser {
           this.#emit({ type: "text", text: item.text });
         }
         return true;
+      case "reasoning":
+        this.#reasoning(phase, item);
+        return true;
       case "command_execution": {
         const command = typeof item.command === "string" ? item.command : "";
+        const meta = classifyShell(command);
         // MET-279: the raw input is the command; started and completed keep one call id.
         const input = { command };
         const key = `command:${command}`;
         if (phase === "item.started") {
           const id = this.#startId(item, key);
-          this.#tool({ id, name: "shell", summary: command, input, status: "running" });
+          this.#tool({ id, name: "shell", summary: command, input, status: "running", ...meta });
         } else if (phase === "item.completed") {
           const id = this.#completedId(item, key);
           const exit = typeof item.exit_code === "number" ? item.exit_code : undefined;
@@ -522,6 +532,7 @@ class CodexJsonParser implements LineParser {
             summary: exit === undefined ? command : `${command} (exit ${exit})`,
             input,
             status: failed ? "error" : "done",
+            ...meta,
             ...resultField(item.aggregated_output),
           });
         }
@@ -540,6 +551,8 @@ class CodexJsonParser implements LineParser {
           summary: paths.join(", "),
           input: paths,
           status: "done",
+          kind: "edit",
+          label: cutLabel("Edited ", basename(paths[0] ?? "") || "file"),
         });
         return true;
       }
@@ -549,9 +562,17 @@ class CodexJsonParser implements LineParser {
         const args = item.arguments === undefined ? "" : (JSON.stringify(item.arguments) ?? "");
         const input = item.arguments ?? {};
         const key = `mcp:${server}.${tool}:${args}`;
+        const meta: ToolClass = { kind: "mcp", label: cutLabel("Called ", `${server}.${tool}`) };
         if (phase === "item.started") {
           const id = this.#startId(item, key);
-          this.#tool({ id, name: `${server}.${tool}`, summary: args, input, status: "running" });
+          this.#tool({
+            id,
+            name: `${server}.${tool}`,
+            summary: args,
+            input,
+            status: "running",
+            ...meta,
+          });
         } else if (phase === "item.completed") {
           const id = this.#completedId(item, key);
           const error = mcpError(item.error);
@@ -562,6 +583,7 @@ class CodexJsonParser implements LineParser {
             summary: args,
             input,
             status: failed ? "error" : "done",
+            ...meta,
             ...resultField(error ?? item.result),
           });
         }
@@ -571,9 +593,13 @@ class CodexJsonParser implements LineParser {
         const query = typeof item.query === "string" ? item.query : "";
         const input = { query };
         const key = `web_search:${query}`;
+        const meta: ToolClass = {
+          kind: "web",
+          label: cutLabel("Searched web ", `"${query}"`),
+        };
         if (phase === "item.started") {
           const id = this.#startId(item, key);
-          this.#tool({ id, name: "web_search", summary: query, input, status: "running" });
+          this.#tool({ id, name: "web_search", summary: query, input, status: "running", ...meta });
         } else if (phase === "item.completed") {
           const id = this.#completedId(item, key);
           this.#tool({
@@ -582,6 +608,33 @@ class CodexJsonParser implements LineParser {
             summary: query,
             input,
             status: item.status === "failed" ? "error" : "done",
+            ...meta,
+          });
+        }
+        return true;
+      }
+      case "collab_tool_call": {
+        // D-083: an agent-spawn item. A later CLI may name more tools; each one is a subagent row.
+        const prompt = typeof item.prompt === "string" ? item.prompt : "";
+        const tool = typeof item.tool === "string" ? item.tool : "agent";
+        const input = { tool, prompt };
+        const key = `collab:${tool}:${prompt}`;
+        const meta: ToolClass = {
+          kind: "subagent",
+          label: cutLabel("Agent ", `"${prompt === "" ? tool : prompt}"`),
+        };
+        if (phase === "item.started") {
+          const id = this.#startId(item, key);
+          this.#tool({ id, name: tool, summary: prompt, input, status: "running", ...meta });
+        } else if (phase === "item.completed") {
+          const id = this.#completedId(item, key);
+          this.#tool({
+            id,
+            name: tool,
+            summary: prompt,
+            input,
+            status: item.status === "failed" ? "error" : "done",
+            ...meta,
           });
         }
         return true;
@@ -591,17 +644,32 @@ class CodexJsonParser implements LineParser {
         const input = { items };
         // The item texts stay the same as the list is ticked, so started and completed pair.
         const key = `todo:${todoKey(items)}`;
+        const meta: ToolClass = { kind: "todo", label: "Updated plan", todos: codexTodos(items) };
         if (phase === "item.started") {
           const id = this.#startId(item, key);
-          this.#tool({ id, name: "todo", summary: todoSummary(items), input, status: "running" });
+          this.#tool({
+            id,
+            name: "todo",
+            summary: todoSummary(items),
+            input,
+            status: "running",
+            ...meta,
+          });
         } else if (phase === "item.completed") {
           const id = this.#completedId(item, key);
-          this.#tool({ id, name: "todo", summary: todoSummary(items), input, status: "done" });
+          this.#tool({
+            id,
+            name: "todo",
+            summary: todoSummary(items),
+            input,
+            status: "done",
+            ...meta,
+          });
         }
         return true;
       }
       default:
-        // reasoning, error warnings and future item types.
+        // error warnings and future item types.
         return false;
     }
   }
@@ -629,6 +697,34 @@ class CodexJsonParser implements LineParser {
     return `codex-${++this.#fallbackTools}`;
   }
 
+  /** D-083: reasoning text goes to its own events and never to `text` or `finalText`. */
+  #reasoning(phase: ItemPhase, item: Record<string, unknown>): void {
+    const text = typeof item.text === "string" ? item.text : "";
+    const id =
+      typeof item.id === "string" && item.id !== ""
+        ? item.id
+        : `codex-reasoning-${++this.#reasoningSeq}`;
+    if (phase === "item.started") return;
+    const seen = this.#reasoningSeen.get(id) ?? "";
+    if (phase === "item.updated") {
+      const tail = text.startsWith(seen) ? text.slice(seen.length) : text;
+      if (tail !== "") {
+        this.#reasoningSeen.set(id, text);
+        this.#emit({ type: "reasoning_delta", id, text: tail });
+      }
+      return;
+    }
+    this.#reasoningSeen.delete(id);
+    if (text.trim() === "") return;
+    const headline = headlineOf(text);
+    this.#emit({
+      type: "reasoning",
+      id,
+      text,
+      ...(headline === undefined ? {} : { headline }),
+    });
+  }
+
   #tool(call: {
     id: string;
     name: string;
@@ -636,6 +732,9 @@ class CodexJsonParser implements LineParser {
     input: unknown;
     status: ToolCallStatus;
     result?: string;
+    kind?: ToolKind;
+    label?: string;
+    todos?: TodoItem[];
   }): void {
     this.#emit({ type: "tool", ...call, summary: oneLine(call.summary) });
   }
@@ -672,6 +771,15 @@ function countsAsTurn(type: unknown): boolean {
     type === "file_change" ||
     type === "mcp_tool_call" ||
     type === "web_search"
+  );
+}
+
+/** The plan from a `todo_list` item: Codex marks only done, so the rest is pending. */
+function codexTodos(items: unknown[]): TodoItem[] {
+  return items.flatMap((i): TodoItem[] =>
+    isRecord(i) && typeof i.text === "string" && i.text !== ""
+      ? [{ text: i.text, status: i.completed === true ? "done" : "pending" }]
+      : [],
   );
 }
 

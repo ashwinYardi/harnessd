@@ -24,6 +24,7 @@ import {
   type ParsedOutcome,
   startProcessRun,
 } from "./process.ts";
+import { classifyTool, headlineOf } from "./tool-kind.ts";
 
 export interface OpenCodeOptions {
   /** Path to the `opencode` binary. Defaults to $HARNESSD_OPENCODE_BIN, then `opencode` on PATH. */
@@ -62,7 +63,8 @@ export const READ_ONLY_CONFIG_CONTENT = JSON.stringify({
 export function openCodeArgs(task: Task, options: OpenCodeOptions = {}): string[] {
   // --standalone: a private server for this run, not the owner's background service.
   // --auto answers pending permission requests inside the CLI.
-  const args = ["run", "--format", "json", "--standalone", "--auto"];
+  // D-083: --thinking makes OpenCode print `reasoning` parts; it adds stdout, not model tokens.
+  const args = ["run", "--format", "json", "--standalone", "--auto", "--thinking"];
   if (task.resumeSessionId !== undefined) args.push("--session", task.resumeSessionId);
   const model = task.model ?? options.model;
   if (model) args.push("-m", model);
@@ -212,6 +214,7 @@ class OpenCodeJsonParser implements LineParser {
   #shown = new Set<string>();
   /** Fallback ids for parts the harness did not name: one `<harness>-<n>` per call. */
   #fallbackTools = 0;
+  #fallbackReasoning = 0;
 
   constructor(emit: (event: AdapterEvent) => void) {
     this.#emit = emit;
@@ -308,6 +311,9 @@ class OpenCodeJsonParser implements LineParser {
           this.#emit({ type: "text", text: part.text });
         }
         return true;
+      case "reasoning":
+        this.#reasoning(part);
+        return true;
       case "tool_use":
         this.#tool(part);
         return true;
@@ -315,9 +321,21 @@ class OpenCodeJsonParser implements LineParser {
         this.#error(value.error);
         return true;
       default:
-        // reasoning (only with --thinking) and future event types.
+        // future event types.
         return false;
     }
+  }
+
+  /** D-083: a finished reasoning part. Its text never goes to `text` or `finalText`. */
+  #reasoning(part: Record<string, unknown>): void {
+    const text = typeof part.text === "string" ? part.text : "";
+    if (text.trim() === "") return;
+    const id =
+      typeof part.id === "string" && part.id !== ""
+        ? part.id
+        : `opencode-reasoning-${++this.#fallbackReasoning}`;
+    const headline = headlineOf(text);
+    this.#emit({ type: "reasoning", id, text, ...(headline === undefined ? {} : { headline }) });
   }
 
   #tool(part: Record<string, unknown>): void {
@@ -341,6 +359,7 @@ class OpenCodeJsonParser implements LineParser {
         : status === "done"
           ? resultText(state.output)
           : undefined;
+    const meta = classifyTool(name, state.input, oneLine(summary));
     const event: AdapterEvent = {
       type: "tool",
       id,
@@ -348,6 +367,9 @@ class OpenCodeJsonParser implements LineParser {
       summary: oneLine(summary),
       input: state.input,
       status,
+      kind: meta.kind,
+      label: meta.label,
+      ...(meta.todos === undefined ? {} : { todos: meta.todos }),
     };
     if (result !== undefined) event.result = result;
     this.#emit(event);

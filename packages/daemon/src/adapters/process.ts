@@ -435,9 +435,11 @@ export function startProcessRun(options: ProcessRunOptions): AdapterRun {
     if (status === "limited" && parsed.limitMessage !== undefined) {
       run.limitMessage = parsed.limitMessage;
     }
-    for (const [id, { status, name, summary, input }] of toolCalls) {
-      if (status === "running") {
-        pushEvent({ type: "tool", id, name, summary, input, status: "interrupted" });
+    for (const call of toolCalls.values()) {
+      // D-083: the interrupted event keeps the call's kind, label, todos and parent.
+      if (call.status === "running") {
+        const { result: _result, ...rest } = call;
+        pushEvent({ ...rest, status: "interrupted" });
       }
     }
     toolCalls.clear();

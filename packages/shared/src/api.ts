@@ -1,7 +1,7 @@
 // The wire types the daemon serves and the UI reads (MET-301). The JSON of every route and
 // event is pinned by D-024: only the declarations moved here, no payload changed. docs/API.md
 // "UI routes" and "Settings routes" name the routes each view feeds.
-import type { ToolCallStatus } from "./adapter.ts";
+import type { TodoItem, ToolCallStatus, ToolKind } from "./adapter.ts";
 import type { AgentRole } from "./config.ts";
 import type { CoordinatorQuestionThreadItem, CoordinatorStateView } from "./coordinator.ts";
 import type { HarnessId } from "./index.ts";
@@ -276,6 +276,25 @@ export interface CoordinatorToolItem extends CoordinatorItemBase {
   args: unknown;
   status: ToolCallStatus;
   result?: string;
+  /** D-083: what the call did. An old item has none and reads as `other`. */
+  kind?: ToolKind;
+  /** D-083: a verb and a target, at most 80 characters. */
+  label?: string;
+  /** D-083: the plan, on a todo-kind call. */
+  todos?: TodoItem[];
+  /** D-083: the call id of the subagent this call runs under. */
+  parentId?: string;
+}
+
+/**
+ * One finished reasoning block (D-083). Display only: it never enters a reply, a prompt, a
+ * resume prompt or a compaction summary.
+ */
+export interface CoordinatorReasoningItem extends CoordinatorItemBase {
+  type: "reasoning";
+  text: string;
+  /** The bold lead of the block, or its first sentence cut to 60 characters. */
+  headline?: string;
 }
 
 /** The turn's lifecycle. `started` has no terminal state yet. */
@@ -298,6 +317,7 @@ export type CoordinatorItem =
   | CoordinatorUserItem
   | CoordinatorAssistantItem
   | CoordinatorToolItem
+  | CoordinatorReasoningItem
   | CoordinatorTurnItem
   | CoordinatorCompactionItem
   | CoordinatorQuestionThreadItem;

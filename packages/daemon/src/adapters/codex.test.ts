@@ -339,6 +339,8 @@ test("tool calls, file edits and usage totals map to tool and usage events", asy
       summary: command,
       input: { command },
       status: "running",
+      kind: "run",
+      label: "Ran pnpm test",
     },
     {
       type: "tool",
@@ -348,6 +350,8 @@ test("tool calls, file edits and usage totals map to tool and usage events", asy
       input: { command },
       status: "done",
       result: "ok\n",
+      kind: "run",
+      label: "Ran pnpm test",
     },
     {
       type: "tool",
@@ -356,6 +360,8 @@ test("tool calls, file edits and usage totals map to tool and usage events", asy
       summary: "src/a.ts, src/b.ts",
       input: ["src/a.ts", "src/b.ts"],
       status: "done",
+      kind: "edit",
+      label: "Edited a.ts",
     },
     {
       type: "tool",
@@ -364,6 +370,8 @@ test("tool calls, file edits and usage totals map to tool and usage events", asy
       summary: '{"query":"adapters"}',
       input: { query: "adapters" },
       status: "running",
+      kind: "mcp",
+      label: "Called harnessd-memory.search_notes",
     },
     {
       type: "tool",
@@ -372,6 +380,8 @@ test("tool calls, file edits and usage totals map to tool and usage events", asy
       summary: '{"query":"adapters"}',
       input: { query: "adapters" },
       status: "done",
+      kind: "mcp",
+      label: "Called harnessd-memory.search_notes",
     },
     {
       type: "tool",
@@ -380,6 +390,8 @@ test("tool calls, file edits and usage totals map to tool and usage events", asy
       summary: "codex exec json events",
       input: { query: "codex exec json events" },
       status: "done",
+      kind: "web",
+      label: 'Searched web "codex exec json events"',
     },
     {
       type: "tool",
@@ -388,6 +400,12 @@ test("tool calls, file edits and usage totals map to tool and usage events", asy
       summary: "1/2 done: Write the test; Make it pass",
       input: { items: todos },
       status: "running",
+      kind: "todo",
+      label: "Updated plan",
+      todos: [
+        { text: "Write the test", status: "done" },
+        { text: "Make it pass", status: "pending" },
+      ],
     },
     // item.updated emits nothing, and the fixture ends before the todo completes: it settles.
     {
@@ -397,6 +415,12 @@ test("tool calls, file edits and usage totals map to tool and usage events", asy
       summary: "1/2 done: Write the test; Make it pass",
       input: { items: todos },
       status: "interrupted",
+      kind: "todo",
+      label: "Updated plan",
+      todos: [
+        { text: "Write the test", status: "done" },
+        { text: "Make it pass", status: "pending" },
+      ],
     },
   ]);
   assert.deepEqual(
@@ -424,6 +448,8 @@ test("a crash mid-call settles the open tool call as interrupted before end (MET
     name: "shell",
     summary: "bash -lc 'pnpm test'",
     input: { command: "bash -lc 'pnpm test'" },
+    kind: "run",
+    label: "Ran pnpm test",
   } as const;
   assert.deepEqual(toolEvents(events), [
     { ...call, status: "running" },
@@ -482,6 +508,8 @@ test("a failed command is an error call whose result is the aggregated output", 
     summary: "pnpm test (exit 1)",
     input: { command: "pnpm test" },
     status: "error",
+    kind: "run",
+    label: "Ran pnpm test",
     result: "1 failing test\n",
   });
 });
@@ -689,7 +717,7 @@ test("tool summaries stay on one line of at most 120 characters", async () => {
   assert.ok(!tool.summary.includes("\n"));
 });
 
-test("reasoning, unknown events, warnings and bad JSON become raw stdout logs", async () => {
+test("unknown events, warnings and bad JSON become raw stdout logs", async () => {
   const { run: r } = run({ fixture: "unknown" });
   const events = await collect(r);
   const result = await r.result;
@@ -697,7 +725,7 @@ test("reasoning, unknown events, warnings and bad JSON become raw stdout logs", 
   const logs = events.filter((e) => e.type === "log" && e.stream === "stdout");
   assert.deepEqual(
     logs.map((e) => (e.type === "log" ? e.line : "")),
-    [lines[1], lines[3], lines[4], lines[5], lines[6], lines[7], lines[8]],
+    [lines[1], lines[4], lines[5], lines[6], lines[7], lines[8]],
   );
   // A reconnect notice and an item warning do not fail a run that completes its turn.
   assert.equal(result.status, "ok");
@@ -971,4 +999,112 @@ test("codexRateLimits answers a reason when the app server fails or hangs (MET-3
     timeoutMs: 300,
   });
   assert.deepEqual(hung, { reason: "codex app-server timed out after 0.3 s" });
+});
+
+// D-083: these fixtures follow the JSONL shapes of Codex 0.171.0, with ids scrubbed. The
+// recorded run has no reasoning items because it was a trivial run, so no summary flag is added.
+// Codex 0.171.0 has no subagent tool in `exec`: the subagent fixture follows the
+// `collab_tool_call` item shape of the CLI source.
+test("a reasoning item emits reasoning with a bold headline and never text (D-083)", async () => {
+  const { run: r } = run({ fixture: "reasoning" });
+  const events = await collect(r);
+  const result = await r.result;
+  assert.deepEqual(
+    events.filter((e) => e.type === "reasoning"),
+    [
+      {
+        type: "reasoning",
+        id: "item_0",
+        text: "**Planning the read**\n\nI will open the config, then answer.",
+        headline: "Planning the read",
+      },
+    ],
+  );
+  // An empty block emits nothing, and nothing falls into the raw log.
+  assert.deepEqual(
+    events.filter((e) => e.type === "log"),
+    [],
+  );
+  assert.deepEqual(
+    events.filter((e) => e.type === "text"),
+    [{ type: "text", text: "Done." }],
+  );
+  assert.equal(result.finalText, "Done.");
+  assert.equal(result.turns, undefined);
+});
+
+test("item updates of a reasoning item stream only the new text (D-083)", async () => {
+  const dir = mkdtempSync(join(scratch, "reasoning-update-"));
+  const fixture = join(dir, "r.jsonl");
+  const item = (text: string) => ({ id: "item_0", type: "reasoning", text });
+  writeFileSync(
+    fixture,
+    [
+      { type: "thread.started", thread_id: "thread-fake-r" },
+      { type: "turn.started" },
+      { type: "item.updated", item: item("**Plan**") },
+      { type: "item.updated", item: item("**Plan** read it") },
+      { type: "item.completed", item: item("**Plan** read it") },
+      { type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } },
+    ]
+      .map((l) => JSON.stringify(l))
+      .join("\n"),
+  );
+  const r = createCodexAdapter({ bin: FAKE, env: { FAKE_CODEX_FIXTURE: fixture } }).start(
+    task(),
+    repo,
+  );
+  const events = await collect(r);
+  assert.deepEqual(
+    events.filter((e) => e.type === "reasoning_delta"),
+    [
+      { type: "reasoning_delta", id: "item_0", text: "**Plan**" },
+      { type: "reasoning_delta", id: "item_0", text: " read it" },
+    ],
+  );
+  assert.equal(events.filter((e) => e.type === "reasoning").length, 1);
+});
+
+test("a todo_list item carries todos from its completed flag and counts no turn (D-083, D-045)", async () => {
+  const { run: r } = run({ fixture: "todo" });
+  const events = await collect(r);
+  const result = await r.result;
+  const calls = toolEvents(events);
+  assert.deepEqual(
+    calls.map((c) => c.status),
+    ["running", "done"],
+  );
+  assert.equal(calls[0]?.kind, "todo");
+  assert.equal(calls[0]?.label, "Updated plan");
+  assert.deepEqual(calls[0]?.todos, [
+    { text: "Write the test", status: "done" },
+    { text: "Make it pass", status: "pending" },
+  ]);
+  assert.deepEqual(calls[1]?.todos, [
+    { text: "Write the test", status: "done" },
+    { text: "Make it pass", status: "done" },
+  ]);
+  assert.equal(result.turns, undefined);
+});
+
+test("an agent-spawn item is a subagent call (D-083)", async () => {
+  const { run: r } = run({ fixture: "subagent" });
+  const calls = toolEvents(await collect(r));
+  assert.deepEqual(
+    calls.map((c) => c.status),
+    ["running", "done"],
+  );
+  for (const c of calls) {
+    assert.equal(c.id, "item_0");
+    assert.equal(c.kind, "subagent");
+    assert.equal(c.label, 'Agent "Find the adapter test files and list them."');
+  }
+});
+
+test("a shell read is kind read, and a search is kind search (D-083)", async () => {
+  const { run: r } = run({ fixture: "recorded-0.171.0" });
+  const calls = toolEvents(await collect(r));
+  // `/bin/zsh -lc ls` unwraps to `ls`: a listing of the working directory.
+  assert.equal(calls[0]?.kind, "search");
+  assert.equal(calls[0]?.label, "Listed .");
 });
