@@ -7,6 +7,7 @@ import type {
   ResolvedAgentConfig,
   RunResult,
 } from "@harnessd/shared";
+import type { LimitVerdict } from "../adapters/limit-read.ts";
 import type { HarnessHold } from "./state.ts";
 
 /** The wait after the first limited run that gave no reset time. */
@@ -41,6 +42,43 @@ export function afterLimited(
   const backoffMs =
     prev?.backoffMs === undefined ? FIRST_BACKOFF_MS : Math.min(prev.backoffMs * 2, MAX_BACKOFF_MS);
   return { until: new Date(now.getTime() + backoffMs).toISOString(), since, backoffMs };
+}
+
+/** How a limit read changes the hold (D-078). */
+export type ReadOutcome =
+  /** The read leaves the hold as it is. */
+  | { kind: "same" }
+  /** Room: the hold ended now. `hold` is what stays in loop.json, if anything. */
+  | { kind: "ended"; hold: HarnessHold | undefined; prev: HarnessHold }
+  /** Reached: the hold ends at the reset time. */
+  | { kind: "moved"; hold: HarnessHold };
+
+/** The minimum time between two loop reads of one harness during a hold (D-078). */
+export const LIMIT_READ_EVERY_MS = 5 * 60_000;
+
+/**
+ * The hold after a limit read (D-078). Only an active hold changes. Room ends it at once; a
+ * hold with a backoff is kept, marked ended, as `releaseExpired` does. Reached sets its end
+ * to the reset time, with no backoff doubling. Unknown (a failed read, or a reached window
+ * with no reset time) and a reset time that has passed leave the D-034 hold as it is.
+ */
+export function afterRead(
+  prev: HarnessHold | undefined,
+  verdict: LimitVerdict,
+  now: Date,
+): ReadOutcome {
+  if (prev === undefined || !isHeld(prev, now)) return { kind: "same" };
+  if (verdict.kind === "room") {
+    const hold = prev.backoffMs === undefined ? undefined : { ...prev, endedAt: now.toISOString() };
+    return { kind: "ended", hold, prev };
+  }
+  if (verdict.kind === "reached" && Date.parse(verdict.until) > now.getTime()) {
+    if (Date.parse(verdict.until) === Date.parse(prev.until)) return { kind: "same" };
+    const hold: HarnessHold = { until: verdict.until, since: prev.since };
+    if (prev.backoffMs !== undefined) hold.backoffMs = prev.backoffMs;
+    return { kind: "moved", hold };
+  }
+  return { kind: "same" };
 }
 
 /**

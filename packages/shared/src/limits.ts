@@ -38,3 +38,15 @@ export function limitHoldLine(id: HarnessId, until: Date | string, backoff = fal
 export function limitAvailableLine(id: HarnessId): string {
   return `${harnessName(id)} available again`;
 }
+
+/** "Codex limit has room again, hold ended": a limit read ended the hold early (MET-353). */
+export function limitRoomLine(id: HarnessId): string {
+  return `${harnessName(id)} limit has room again, hold ended`;
+}
+
+/** A limit window's length from its minutes: "5 h", "7 d", "45 min" (MET-353). */
+export function windowLength(minutes: number): string {
+  if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440} d`;
+  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60} h`;
+  return `${minutes} min`;
+}

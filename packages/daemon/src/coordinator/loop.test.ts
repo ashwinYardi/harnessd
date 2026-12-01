@@ -10,14 +10,17 @@ import {
   emptyTokenUsage,
   type HarnessAdapter,
   type HarnessId,
+  type LimitRead,
   limitAvailableLine,
   limitHoldLine,
+  limitRoomLine,
   type RunResult,
   type Task,
   type WorkflowStateName,
   weightedTokens,
 } from "@harnessd/shared";
 import { createClaudeCodeAdapter } from "../adapters/claude-code.ts";
+import { createLimitReader } from "../adapters/limit-read.ts";
 import { mergeLayers } from "../config/merge.ts";
 import { createFilePauseStore, createPauseController } from "../control/pause.ts";
 import type { GitHub } from "../github/client.ts";
@@ -28,8 +31,10 @@ import type { HoldEvent } from "./limits.ts";
 import {
   type CoordinatorLoop,
   checkNormalizedDoneWhen,
+  LIMIT_MESSAGE_MAX,
   type LoopSelfUpdate,
   type LoopSnapshot,
+  limitMessageLine,
   RESUMED_RUN_NOTE,
   systemClock,
   tokenBudgetFor,
@@ -7776,4 +7781,213 @@ test("the MET-128 build, a rework, one QA round and grill plus plan stay under t
   assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
   assert.equal(parent.state, "In Progress");
   assert.equal(t.adapter.runs().length, 1);
+});
+
+// --- MET-353, D-078: the live limit read drives the hold ------------------------
+
+/** A Claude Code limit source the test answers; it counts its reads. */
+function scriptedLimits(first: LimitRead) {
+  let next = first;
+  let reads = 0;
+  const reader = createLimitReader({
+    sources: {
+      "claude-code": async () => {
+        reads++;
+        return next;
+      },
+    },
+  });
+  return {
+    reader,
+    reads: () => reads,
+    answer(read: LimitRead) {
+      next = read;
+    },
+  };
+}
+
+const ROOM: LimitRead = { windows: [{ usedPercent: 12, windowMinutes: 300 }] };
+const FAILED: LimitRead = { reason: "claude /usage timed out after 5 s" };
+
+test("a read after a limited run that shows room ends the hold at once (D-078)", async () => {
+  const time = manualClock();
+  const limits = scriptedLimits(ROOM);
+  const holds: HoldEvent[] = [];
+  const t = setup({
+    extra: { clock: time.clock, limits: limits.reader, onHold: (e) => holds.push(e) },
+  });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  part(t, parent.id, "backend", "A");
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish("limited", "usage limit reached");
+  await t.loop.idle();
+  await settle();
+  // The run started a backoff hold; the unthrottled read right after it ended it.
+  assert.equal(limits.reads(), 1);
+  assert.ok(t.logs.includes(limitRoomLine("claude-code")), t.logs.join("\n"));
+  assert.ok(t.logs.includes("Claude Code limit has room again, hold ended"));
+  assert.deepEqual(t.loop.snapshot().limits, []);
+  // The ended hold keeps its backoff for the next limit, and is saved to loop.json.
+  assert.equal(t.memory.state.limits["claude-code"]?.endedAt, time.at(0));
+  assert.deepEqual(
+    holds.map((h) => h.kind),
+    ["start", "end"],
+  );
+});
+
+test("a read that shows the limit reached sets the hold to its reset time, no backoff (D-078)", async () => {
+  const time = manualClock();
+  const resetsAt = time.at(40 * MINUTE);
+  const limits = scriptedLimits({
+    windows: [
+      { usedPercent: 100, windowMinutes: 300, resetsAt },
+      { usedPercent: 30, windowMinutes: 10080, resetsAt: time.at(5 * 24 * 60 * MINUTE) },
+    ],
+  });
+  const t = setup({ extra: { clock: time.clock, limits: limits.reader } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  part(t, parent.id, "backend", "A");
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish("limited", "usage limit reached");
+  await t.loop.idle();
+  await settle();
+  assert.deepEqual(t.memory.state.limits["claude-code"], {
+    until: resetsAt,
+    since: time.at(0),
+    backoffMs: 15 * MINUTE,
+  });
+  assert.deepEqual(t.loop.snapshot().limits, [
+    { harness: "claude-code", until: resetsAt, backoff: false },
+  ]);
+  assert.ok(t.logs.includes(limitHoldLine("claude-code", resetsAt)), t.logs.join("\n"));
+});
+
+test("a failed read, or a reached window with no reset, keeps the D-034 backoff", async () => {
+  for (const read of [FAILED, { windows: [{ usedPercent: 100, windowMinutes: 300 }] }]) {
+    const time = manualClock();
+    const limits = scriptedLimits(read);
+    const t = setup({ extra: { clock: time.clock, limits: limits.reader } });
+    const parent = t.linear.add({ title: "P", state: "In Progress" });
+    part(t, parent.id, "backend", "A");
+    await t.loop.tick();
+    t.adapter.pending[0]?.finish("limited", "usage limit reached");
+    await t.loop.idle();
+    await settle();
+    assert.equal(limits.reads(), 1);
+    assert.deepEqual(t.memory.state.limits["claude-code"], {
+      until: time.at(15 * MINUTE),
+      since: time.at(0),
+      backoffMs: 15 * MINUTE,
+    });
+    assert.ok(!t.logs.some((l) => /has room again/.test(l)));
+  }
+});
+
+test("during a hold the loop reads at most once every 5 minutes, and never with no hold", async () => {
+  const time = manualClock();
+  const limits = scriptedLimits(FAILED);
+  const t = setup({ extra: { clock: time.clock, limits: limits.reader } });
+  // No hold: no read.
+  await t.loop.tick();
+  assert.equal(limits.reads(), 0);
+
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  part(t, parent.id, "backend", "A");
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish("limited", "usage limit reached");
+  await t.loop.idle();
+  await settle();
+  assert.equal(limits.reads(), 1, "the read right after the limited run");
+
+  time.advance(4 * MINUTE);
+  await t.loop.tick();
+  assert.equal(limits.reads(), 1, "throttled: 4 minutes since the last read");
+  time.advance(MINUTE);
+  limits.answer(ROOM);
+  await t.loop.tick();
+  assert.equal(limits.reads(), 2, "5 minutes: the tick reads again");
+  assert.ok(t.logs.includes(limitRoomLine("claude-code")));
+  // The hold is over: the tick dispatches A again on Claude Code.
+  assert.deepEqual(t.loop.snapshot().limits, []);
+  for (const run of [...t.adapter.pending]) run.finish("ok");
+  await t.loop.idle();
+});
+
+test("a second limited run within 5 minutes of a room read keeps its new hold (D-078)", async () => {
+  const time = manualClock();
+  const limits = scriptedLimits(ROOM);
+  const t = setup({ extra: { clock: time.clock, limits: limits.reader } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  part(t, parent.id, "backend", "A");
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish("limited", "usage limit reached");
+  await t.loop.idle();
+  await settle();
+  assert.deepEqual(t.loop.snapshot().limits, [], "the first read ended the hold");
+
+  // The run goes again and is limited again. Its own read says room again, but the next
+  // tick waits for the throttle, so the wasted runs stay one per 5 minutes.
+  limits.answer(FAILED);
+  time.advance(MINUTE);
+  await t.loop.tick();
+  t.adapter.pending.at(-1)?.finish("limited", "usage limit reached");
+  await t.loop.idle();
+  await settle();
+  assert.equal(limits.reads(), 2);
+  assert.equal(t.loop.snapshot().limits.length, 1, "the new hold stays");
+  time.advance(3 * MINUTE);
+  await t.loop.tick();
+  assert.equal(limits.reads(), 2, "no read inside 5 minutes");
+});
+
+test("a read from Settings or the status check also ends a hold (D-078)", async () => {
+  const time = manualClock();
+  const limits = scriptedLimits(FAILED);
+  const t = setup({ extra: { clock: time.clock, limits: limits.reader } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  part(t, parent.id, "backend", "A");
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish("limited", "usage limit reached");
+  await t.loop.idle();
+  await settle();
+  assert.equal(t.loop.snapshot().limits.length, 1);
+  limits.answer(ROOM);
+  await limits.reader.read("claude-code");
+  assert.deepEqual(t.loop.snapshot().limits, []);
+  assert.ok(t.logs.includes(limitRoomLine("claude-code")));
+});
+
+test("a limited run logs its raw limit message on one line, masked and cut to 300 (MET-353)", async () => {
+  const time = manualClock();
+  const t = setup({ extra: { clock: time.clock, env: { OPENAI_API_KEY: "sk-very-secret" } } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+  await t.loop.tick();
+  const raw = `You've hit your usage limit.\nkey sk-very-secret ${"x".repeat(400)}`;
+  t.adapter.pending[0]?.finish(
+    "limited",
+    "usage limit reached",
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "usage_limit",
+    undefined,
+    raw,
+  );
+  await t.loop.idle();
+  const line = t.logs.find((l) => l.includes("limit message:"));
+  assert.ok(line !== undefined, t.logs.join("\n"));
+  const prefix = `${a.key}: Claude Code limit message: `;
+  assert.ok(line.startsWith(`${prefix}You've hit your usage limit. key *** x`), line);
+  assert.equal(line.length, prefix.length + LIMIT_MESSAGE_MAX);
+  assert.ok(!line.includes("sk-very-secret"));
+});
+
+test("limitMessageLine joins lines with spaces and keeps a short message whole", () => {
+  assert.equal(
+    limitMessageLine("MET-1", "codex", "Rate limit\r\n  reached", {}),
+    "MET-1: Codex limit message: Rate limit reached",
+  );
 });

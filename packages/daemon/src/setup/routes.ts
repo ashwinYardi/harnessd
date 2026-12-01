@@ -14,6 +14,7 @@ import {
   type HarnessCapabilities,
   type HarnessCard,
   type HarnessId,
+  type HarnessLimits,
   type HarnessModels,
   harnessName,
   hasControlChar,
@@ -30,6 +31,7 @@ import {
 import { parse } from "smol-toml";
 import { CLAUDE_CODE_CAPABILITIES, parseClaudeHelp } from "../adapters/claude-code.ts";
 import { CODEX_CAPABILITIES, type CodexModelList, codexModelList } from "../adapters/codex.ts";
+import type { LimitReader } from "../adapters/limit-read.ts";
 import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { applyTableKey, withFileLock } from "../config/edit.ts";
 import { loadConfig } from "../config/load.ts";
@@ -92,6 +94,10 @@ export interface SetupOptions {
     bin: string,
     options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
   ) => Promise<CodexModelList | { reason: string }>;
+  /** The daemon's one limit reader (MET-353). Unset: no harness has a limit read. */
+  limits?: LimitReader;
+  /** The hold in force on a harness now, from the running loop (D-034). */
+  hold?: (harness: SetupHarnessId) => { until: string } | undefined;
 }
 
 const MAX_LINES = 200;
@@ -823,6 +829,32 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     };
   }
 
+  /**
+   * GET /api/harnesses/<id>/limits (MET-353): the live limit read through the shared reader,
+   * and the hold in force after it. A read in flight is joined, so one Recheck starts one CLI
+   * process. A harness with no read source answers `source: false`. Never a 500.
+   */
+  async function harnessLimits(raw: string | undefined): Promise<HarnessLimits> {
+    if (raw === undefined || !(SETUP_HARNESSES as readonly string[]).includes(raw)) {
+      throw new HttpError(404, "not_found", "harnessd has no setup harness by that id.");
+    }
+    const id = raw as SetupHarnessId;
+    const holdNow = (): { hold?: { until: string } } => {
+      try {
+        const hold = options.hold?.(id);
+        return hold === undefined ? {} : { hold: { until: hold.until } };
+      } catch {
+        return {};
+      }
+    };
+    const reader = options.limits;
+    if (reader === undefined || !reader.has(id)) return { source: false, ...holdNow() };
+    // The reader never throws; a failure is the read's reason.
+    const read = await reader.read(id);
+    // The loop hears the read first, so a read with room has already ended the hold.
+    return { source: true, read, ...holdNow() };
+  }
+
   const routes: Route[] = [
     { method: "GET", path: "/api/harnesses", handler: harnesses },
     { method: "GET", path: "/api/team", handler: team },
@@ -831,6 +863,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       method: "GET",
       path: "/api/harnesses/:id/models",
       handler: ({ params }) => harnessModels(params?.id),
+    },
+    {
+      method: "GET",
+      path: "/api/harnesses/:id/limits",
+      handler: ({ params }) => harnessLimits(params?.id),
     },
   ];
   for (const harness of SETUP_HARNESSES) {

@@ -17,11 +17,14 @@ import { CODEX_EFFORTS } from "@harnessd/shared";
 import {
   CODEX_CAPABILITIES,
   CODEX_MODEL_LIST_ARGV,
+  CODEX_RATE_LIMITS_METHOD,
   type CodexOptions,
   codexArgs,
   codexModelList,
+  codexRateLimits,
   createCodexAdapter,
   parseCodexModelList,
+  parseCodexRateLimits,
 } from "./codex.ts";
 
 const FIXTURES = join(import.meta.dirname, "../../test/fixtures/codex");
@@ -713,6 +716,8 @@ test("a usage limit ends the run as limited with a reset time", async () => {
     result.error,
     "usage limit reached: You've hit your usage limit. Try again in 2 hours.",
   );
+  // MET-353: the raw text that set the limit, for the loop's log line.
+  assert.equal(result.limitMessage, "You've hit your usage limit. Try again in 2 hours.");
 });
 
 test("a terminal rate limit on stderr ends the run as limited", async () => {
@@ -860,6 +865,10 @@ process.stdin.on("data", (chunk) => {
     const msg = JSON.parse(line);
     seen.push(msg.method);
     if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
+    if (msg.method === "account/rateLimits/read") {
+      const result = JSON.parse(fs.readFileSync(process.env.FAKE_LIMITS, "utf8"));
+      process.stdout.write(JSON.stringify({ id: msg.id, result }) + "\\n");
+    }
     if (msg.method === "model/list") {
       const answer = fs.readFileSync(process.env.FAKE_LIST, "utf8").split("\\n")[2];
       process.stdout.write(answer + "\\n");
@@ -903,6 +912,60 @@ test("codexModelList answers a reason when the app server fails or hangs (MET-34
   });
   assert.deepEqual(failed, { reason: "codex app-server exited 3 before it listed models" });
   const hung = await codexModelList(FAKE, {
+    env: { ...process.env, FAKE_CODEX_HANG: "1" },
+    cwd: repo,
+    timeoutMs: 300,
+  });
+  assert.deepEqual(hung, { reason: "codex app-server timed out after 0.3 s" });
+});
+
+// MET-353: a scrubbed real `account/rateLimits/read` answer from codex-cli 0.171.0.
+const RATE_LIMITS = join(import.meta.dirname, "fixtures", "codex-rate-limits.json");
+
+test("parseCodexRateLimits maps the rate-limits answer to windows with ISO reset times (MET-353)", () => {
+  const result = JSON.parse(readFileSync(RATE_LIMITS, "utf8"));
+  assert.deepEqual(parseCodexRateLimits(`${JSON.stringify({ id: 1, result })}\n`), {
+    windows: [
+      { usedPercent: 37, windowMinutes: 300, resetsAt: "2026-12-01T10:30:04.000Z" },
+      { usedPercent: 12, windowMinutes: 10080, resetsAt: "2026-12-08T05:37:10.000Z" },
+    ],
+  });
+  // A window with no reset time keeps its percent; a null window is left out.
+  const partial = {
+    rateLimits: {
+      primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: null },
+      secondary: null,
+    },
+  };
+  assert.deepEqual(parseCodexRateLimits(`${JSON.stringify({ id: 1, result: partial })}\n`), {
+    windows: [{ usedPercent: 100, windowMinutes: 300 }],
+  });
+  assert.equal(parseCodexRateLimits('{"id":1,"error":{"message":"not signed in"}}\n'), undefined);
+});
+
+test("codexRateLimits starts the app server once and sends account/rateLimits/read (MET-353)", async () => {
+  const record = join(scratch, "rate-limits-record.json");
+  const read = await codexRateLimits(APP_SERVER, {
+    env: { ...process.env, FAKE_LIMITS: RATE_LIMITS, FAKE_RECORD: record },
+    cwd: repo,
+    timeoutMs: 10_000,
+  });
+  assert.ok("windows" in read);
+  assert.equal(read.windows.length, 2);
+  assert.deepEqual(JSON.parse(readFileSync(record, "utf8")), {
+    argv: [...CODEX_MODEL_LIST_ARGV],
+    seen: ["initialize", "initialized", CODEX_RATE_LIMITS_METHOD],
+  });
+});
+
+test("codexRateLimits answers a reason when the app server fails or hangs (MET-353)", async () => {
+  const failed = await codexRateLimits(FAKE, {
+    env: { ...process.env, FAKE_CODEX_EXIT: "3" },
+    cwd: repo,
+    timeoutMs: 5_000,
+  });
+  assert.deepEqual(failed, { reason: "codex app-server exited 3 before it read the rate limits" });
+  const hung = await codexRateLimits(FAKE, {
     env: { ...process.env, FAKE_CODEX_HANG: "1" },
     cwd: repo,
     timeoutMs: 300,

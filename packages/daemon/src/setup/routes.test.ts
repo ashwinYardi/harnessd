@@ -12,6 +12,7 @@ import {
 } from "@harnessd/shared";
 import { CLAUDE_CODE_CAPABILITIES } from "../adapters/claude-code.ts";
 import { CODEX_CAPABILITIES } from "../adapters/codex.ts";
+import { createLimitReader } from "../adapters/limit-read.ts";
 import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { loadConfig } from "../config/load.ts";
 import { resolveAgentConfig } from "../config/merge.ts";
@@ -1426,6 +1427,71 @@ test("OpenCode update runs `opencode upgrade`; install gives the installer to co
     assert.equal(update.status, 200);
     assert.equal(((await update.json()) as { command: string }).command, "opencode upgrade");
     assert.deepEqual(s.runs, [`${s.fake.bin} upgrade`]);
+  } finally {
+    await s.close();
+  }
+});
+
+// --- MET-353: GET /api/harnesses/<id>/limits ---------------------------------------
+
+test("GET /api/harnesses/<id>/limits answers the read, the source and the hold after it (MET-353)", async () => {
+  let reads = 0;
+  let hold: { until: string } | undefined = { until: "2026-12-01T07:28:00.000Z" };
+  const limits = createLimitReader({
+    sources: {
+      codex: async () => {
+        reads++;
+        await new Promise((r) => setTimeout(r, 20));
+        return {
+          windows: [{ usedPercent: 4, windowMinutes: 300, resetsAt: "2026-12-01T10:30:04.000Z" }],
+        };
+      },
+    },
+  });
+  // The loop's listener: a read with room ends the hold before the route answers.
+  limits.onRead(() => {
+    hold = undefined;
+  });
+  const s = await serve({ limits, hold: (id) => (id === "codex" ? hold : undefined) });
+  try {
+    const [a, b] = await Promise.all([
+      s.get("/api/harnesses/codex/limits"),
+      s.get("/api/harnesses/codex/limits"),
+    ]);
+    const want = {
+      source: true,
+      read: {
+        windows: [{ usedPercent: 4, windowMinutes: 300, resetsAt: "2026-12-01T10:30:04.000Z" }],
+      },
+    };
+    assert.deepEqual(a, want);
+    assert.deepEqual(b, want);
+    assert.equal(reads, 1, "two calls at once share one read");
+    // OpenCode has no read source: runs detect its limits.
+    assert.deepEqual(await s.get("/api/harnesses/opencode/limits"), { source: false });
+    const unknown = await fetch(`${s.url}/api/harnesses/cursor/limits`);
+    assert.equal(unknown.status, 404);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a failed limit read answers its reason and the hold in force, never a 500 (MET-353)", async () => {
+  const limits = createLimitReader({
+    sources: { "claude-code": async () => Promise.reject(new Error("spawn EACCES")) },
+  });
+  const s = await serve({
+    limits,
+    hold: () => ({ until: "2026-12-01T09:00:00.000Z" }),
+  });
+  try {
+    const res = await fetch(`${s.url}/api/harnesses/claude-code/limits`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), {
+      source: true,
+      read: { reason: "the limit read failed: spawn EACCES" },
+      hold: { until: "2026-12-01T09:00:00.000Z" },
+    });
   } finally {
     await s.close();
   }

@@ -119,3 +119,19 @@ export function applyLoopSnapshot(store: LoopStore, next: LoopView, seq: number)
   Object.assign(live, { selfUpdate: { seq, value: next.selfUpdate } });
   return { loop: { ...next }, live };
 }
+
+const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/**
+ * A limit's reset time in the browser's local time (MET-353): "14:05" today, else with a
+ * short day, "Tue 14:05". A reset a week or more away also names the date.
+ */
+export function resetClock(iso: string, now: Date): string {
+  const d = new Date(iso);
+  const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const sameDay = d.toDateString() === now.toDateString();
+  if (sameDay) return clock;
+  const days = (d.getTime() - now.getTime()) / 86_400_000;
+  if (days >= 6) return `${DAYS[d.getDay()]} ${d.getDate()} ${clock}`;
+  return `${DAYS[d.getDay()]} ${clock}`;
+}

@@ -4,6 +4,7 @@ import type {
   Check,
   HarnessAction,
   HarnessCard,
+  HarnessLimits,
   HarnessModels,
   Job,
   JobView,
@@ -111,6 +112,12 @@ export const readHarnessModels = (id: string) =>
   request<HarnessModels>(`/api/harnesses/${id}/models`).then(
     (res): HarnessModels => ({ ...res, models: res.models ?? [], effort: res.effort ?? [] }),
   );
+/**
+ * One harness's live limit read and the hold in force (MET-353). The daemon reads the CLI
+ * with no model turn and shares a read in flight, so a Recheck starts one process.
+ */
+export const readHarnessLimits = (id: SetupHarnessId) =>
+  request<HarnessLimits>(`/api/harnesses/${id}/limits`);
 export const readLoop = () => request<LoopView>("/api/loop");
 export const startLoop = () => post<LoopView>("/api/start", {});
 

@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { harnessName, limitAvailableLine, limitHoldLine, weightedTokens } from "./limits.ts";
+import {
+  harnessName,
+  limitAvailableLine,
+  limitHoldLine,
+  limitRoomLine,
+  weightedTokens,
+  windowLength,
+} from "./limits.ts";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 
@@ -38,4 +45,15 @@ test("limitHoldLine names the harness and the reset in local HH:MM", () => {
 
 test("limitAvailableLine says the harness is back", () => {
   assert.equal(limitAvailableLine("claude-code"), "Claude Code available again");
+});
+
+test("limitRoomLine names the harness whose hold a limit read ended (MET-353)", () => {
+  assert.equal(limitRoomLine("codex"), "Codex limit has room again, hold ended");
+});
+
+test("windowLength words a limit window from its minutes (MET-353)", () => {
+  assert.equal(windowLength(300), "5 h");
+  assert.equal(windowLength(10080), "7 d");
+  assert.equal(windowLength(45), "45 min");
+  assert.equal(windowLength(90), "90 min");
 });

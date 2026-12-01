@@ -2,8 +2,17 @@
 // shows what the status engine found and runs the fixed setup commands. During a sign-in it
 // shows the login link and device code, or the one command to copy (MET-59, part of MET-48).
 // OpenCode signs in per provider, so its card has one row per provider (MET-93).
+// Each card also shows the harness's live limit windows and any hold (MET-353, D-078).
 
-import type { HarnessAction, HarnessCard, Job } from "@harnessd/shared";
+import type {
+  HarnessAction,
+  HarnessCard,
+  HarnessLimits,
+  Job,
+  LimitWindow,
+  SetupHarnessId,
+} from "@harnessd/shared";
+import { SETUP_HARNESSES, windowLength } from "@harnessd/shared";
 import {
   CheckIcon,
   CopyIcon,
@@ -15,6 +24,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Load } from "../../api.ts";
+import { AgentStateLamp } from "../../components/agent-avatar.tsx";
 import { ServiceLogo } from "../../components/service-logo.tsx";
 import { Button, buttonVariants } from "../../components/ui/button.tsx";
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "../../components/ui/card.tsx";
@@ -24,6 +34,7 @@ import { Spinner } from "../../components/ui/spinner.tsx";
 import { toast } from "../../components/ui/toast.tsx";
 import { cn } from "../../lib/cn.ts";
 import { sharedEvents } from "../../lib/events.ts";
+import { resetClock } from "../../lib/limits.ts";
 import { jobKey, providerList, providerRow } from "../../lib/opencode.ts";
 import { hrefFor } from "../../lib/route.ts";
 import { harnessService } from "../../lib/services.ts";
@@ -34,6 +45,7 @@ import {
   jobsFromHarnesses,
   type OpencodeProviders,
   readHarnesses,
+  readHarnessLimits,
   readOpencodeProviders,
   registerHarnessRefill,
   runHarnessAction,
@@ -414,6 +426,131 @@ function OpencodeProviderList({
   );
 }
 
+/** The meter's warning line, as on the Team budget meter: amber from 90 percent. */
+const LIMIT_WARN = 90;
+
+/** A reset time: local HH:MM, a short day when not today, the ISO time on hover. */
+function ResetTime({ iso }: { iso: string }) {
+  return (
+    <time dateTime={iso} title={iso}>
+      {resetClock(iso, new Date())}
+    </time>
+  );
+}
+
+/** One limit window: its name and length, the percent used as a number and a bar, its reset. */
+function LimitRow({ window: w, harness }: { window: LimitWindow; harness: string }) {
+  const pct = Math.max(0, Math.min(100, Math.round(w.usedPercent)));
+  const length = windowLength(w.windowMinutes);
+  const name = w.label ?? `${length} window`;
+  return (
+    <li className="grid gap-1.5" data-slot="limit-window">
+      {/* The meter below says the same for a screen reader, so this row is read once. */}
+      <div
+        aria-hidden="true"
+        className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 text-xs"
+      >
+        <span className="min-w-0">
+          {name}
+          {w.label !== undefined && <span className="text-muted-foreground"> · {length}</span>}
+        </span>
+        <span className="text-muted-foreground">
+          <span className="font-mono text-foreground tabular-nums">{pct}%</span> used
+          {w.resetsAt !== undefined && (
+            <>
+              {" · resets "}
+              <ResetTime iso={w.resetsAt} />
+            </>
+          )}
+        </span>
+      </div>
+      <meter
+        aria-label={`${harness} ${name} used`}
+        aria-valuetext={`${pct} percent used${w.resetsAt === undefined ? "" : `, resets ${resetClock(w.resetsAt, new Date())}`}`}
+        className="sr-only"
+        max={100}
+        min={0}
+        value={pct}
+      >
+        {pct}%
+      </meter>
+      <div aria-hidden="true" className="h-1.5 overflow-hidden rounded-full border bg-muted">
+        <div
+          className={cn(
+            "h-full rounded-full",
+            pct >= 100 ? "bg-error" : pct >= LIMIT_WARN ? "bg-warning" : "bg-muted-foreground",
+          )}
+          data-slot="limit-fill"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </li>
+  );
+}
+
+/**
+ * The harness's live limit (MET-353): each window from the CLI's own read, the hold in force,
+ * or why there is no read. Opening the page and Recheck read it again. A Recheck keeps the
+ * last read in place while the new one runs, so the card does not jump (motion.md).
+ */
+function LimitSection({
+  id,
+  name,
+  load,
+  busy,
+}: {
+  id: SetupHarnessId;
+  name: string;
+  /** Undefined until the first read answers. */
+  load: Load<HarnessLimits> | undefined;
+  busy: boolean;
+}) {
+  const heading = `limits-${id}`;
+  const data = load?.status === "ready" ? load.data : undefined;
+  const read = data?.read;
+  return (
+    <section aria-busy={busy} aria-labelledby={heading} className="grid gap-2">
+      <h3 className="text-muted-foreground text-xs" id={heading}>
+        Limits
+      </h3>
+      {(load === undefined || load.status === "loading") && (
+        <div aria-hidden="true" className="grid gap-2" data-slot="limit-loading">
+          <Skeleton className="h-7" />
+          <Skeleton className="h-7" />
+        </div>
+      )}
+      {load?.status === "error" && (
+        <p className="text-pretty text-warning-foreground text-xs" role="alert">
+          Could not read the limit. {sentence(load.error)} Press Recheck to try again.
+        </p>
+      )}
+      {data?.hold && (
+        <span className="flex" title={data.hold.until}>
+          <AgentStateLamp
+            state="blocked"
+            text={`Limit reached until ${resetClock(data.hold.until, new Date())}`}
+          />
+        </span>
+      )}
+      {data && !data.source && (
+        <p className="text-muted-foreground text-xs">Limits are detected from runs.</p>
+      )}
+      {read && "reason" in read && (
+        <p className="text-pretty text-warning-foreground text-xs" role="alert">
+          Could not read the limit. {sentence(read.reason)} Press Recheck to try again.
+        </p>
+      )}
+      {read && "windows" in read && read.windows.length > 0 && (
+        <ul className="grid gap-3">
+          {read.windows.map((w, i) => (
+            <LimitRow harness={name} key={`${w.windowMinutes}-${w.label ?? i}`} window={w} />
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
 function HarnessCardView({
   card,
   job,
@@ -421,6 +558,8 @@ function HarnessCardView({
   onRecheck,
   checking,
   children,
+  limits,
+  limitsBusy = false,
 }: {
   card: HarnessCard;
   job: Job | null;
@@ -429,6 +568,10 @@ function HarnessCardView({
   checking: boolean;
   /** OpenCode only: the provider rows. */
   children?: React.ReactNode;
+  /** The live limit read; undefined before the first read answers. */
+  limits?: Load<HarnessLimits> | undefined;
+  /** True while a limit read runs. */
+  limitsBusy?: boolean;
 }) {
   const s = harnessSummary(card.id, card.checks);
   // OpenCode has no app install (the installer is copied) and signs in per provider (MET-93).
@@ -534,6 +677,7 @@ function HarnessCardView({
           </div>
         )}
         {children}
+        {s.found && <LimitSection busy={limitsBusy} id={card.id} load={limits} name={card.name} />}
         <BinaryPath card={card} onSaved={onRecheck} />
       </CardContent>
       {/* OpenCode with no CLI has no action here: the installer block above is its action. */}
@@ -602,6 +746,8 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
   const [jobs, setJobs] = useState<Record<string, Job>>({});
   const [providers, setProviders] = useState<Load<OpencodeProviders>>({ status: "loading" });
   const [checking, setChecking] = useState(false);
+  const [limits, setLimits] = useState<Partial<Record<SetupHarnessId, Load<HarnessLimits>>>>({});
+  const [limitsBusy, setLimitsBusy] = useState<Partial<Record<SetupHarnessId, boolean>>>({});
 
   // The provider rows load with the cards, so one Recheck reads both.
   const loadProviders = useCallback(async () => {
@@ -612,8 +758,27 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
     }
   }, []);
 
+  // Each card's limit read runs beside the harness checks; the daemon shares the CLI call.
+  const loadLimits = useCallback(async () => {
+    // The last read stays on screen; only the busy mark changes until the new one answers.
+    setLimitsBusy(Object.fromEntries(SETUP_HARNESSES.map((id) => [id, true])));
+    await Promise.all(
+      SETUP_HARNESSES.map(async (id) => {
+        let next: Load<HarnessLimits>;
+        try {
+          next = { status: "ready", data: await readHarnessLimits(id) };
+        } catch (e) {
+          next = { status: "error", error: message(e) };
+        }
+        setLimits((l) => ({ ...l, [id]: next }));
+        setLimitsBusy((b) => ({ ...b, [id]: false }));
+      }),
+    );
+  }, []);
+
   const load = useCallback(async () => {
     setChecking(true);
+    const reading = loadLimits();
     try {
       const { harnesses } = await readHarnesses();
       setCards({ status: "ready", data: harnesses });
@@ -624,9 +789,10 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
     } catch (e) {
       setCards((c) => (c.status === "ready" ? c : { status: "error", error: message(e) }));
     } finally {
+      await reading;
       setChecking(false);
     }
-  }, [loadProviders]);
+  }, [loadProviders, loadLimits]);
 
   const latestJobs = useRef(jobs);
   latestJobs.current = jobs;
@@ -729,6 +895,8 @@ export function Harnesses({ onChecksChanged }: { onChecksChanged: () => void }) 
           checking={checking}
           job={jobs[card.id] ?? null}
           key={card.id}
+          limits={limits[card.id]}
+          limitsBusy={limitsBusy[card.id] ?? false}
           onAction={(a) => void act(card, a)}
           onRecheck={recheck}
         >

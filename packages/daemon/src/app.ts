@@ -15,6 +15,7 @@ import {
 } from "@harnessd/shared";
 import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
 import { createCodexAdapter } from "./adapters/codex.ts";
+import { createLimitReader, harnessLimitSources, type LimitReader } from "./adapters/limit-read.ts";
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { loadConfig } from "./config/load.ts";
 import {
@@ -211,6 +212,8 @@ export interface AppDeps {
   cliBin?: string;
   /** Rebuilds and restarts harnessd after a merge into its own repo (MET-63). */
   selfUpdater?: SelfUpdater;
+  /** The live limit reader (MET-353). Default: the installed CLIs' own no-token reads. */
+  limits?: LimitReader;
 }
 
 /** What `createApp` builds for one daemon. */
@@ -359,7 +362,23 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   };
   // One store for the loop, the checks and Settings, so they share the op cache (D-030).
   const secrets = createSecretStore({ globalDir: deps.globalDir, env: deps.env });
-  const options: StatusOptions = { ...deps.status, secrets };
+  // MET-353: one limit reader for the loop, the status check and Settings (D-078).
+  const limits =
+    deps.limits ??
+    createLimitReader({
+      sources: harnessLimitSources({
+        env: deps.env,
+        cwd: deps.repoDir,
+        config: () =>
+          loadConfig({
+            globalDir: deps.globalDir,
+            workspaceDir: join(deps.repoDir, ".harnessd"),
+          }),
+        ...(deps.status.isExecutable ? { isExecutable: deps.status.isExecutable } : {}),
+        ...(deps.status.exec ? { exec: deps.status.exec } : {}),
+      }),
+    });
+  const options: StatusOptions = { ...deps.status, secrets, limits };
   const github = deps.github ?? createGhCli({ cwd: deps.repoDir });
   // Per-ticket metrics (MET-288): built in setup too, so GET /api/metrics reads the file.
   const metrics = createMetricsRecorder({ store: createFileMetricsStore(deps.repoDir), log });
@@ -548,6 +567,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       harnessChecks: () => latestChecks,
       // Each hold's start and end goes to the daily summary (MET-82).
       onHold: (event) => void visibility.hold(event),
+      // Every limit read feeds the holds (MET-353, D-078).
+      limits,
+      env: deps.env,
       // A run start or end, a lastAction, a hold or a self-update publishes the views.
       onChange: () => {
         publishOnChange();
@@ -779,6 +801,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     bus,
     checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
     ...(deps.setupRunner ? { runner: deps.setupRunner } : {}),
+    limits,
+    hold: (harness) =>
+      runningLoop()
+        ?.snapshot()
+        .limits.find((l) => l.harness === harness),
   });
 
   /**
@@ -858,7 +885,12 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   // GET /api/status polls often, so it reuses the worktree-write result for ten minutes.
   const status = statusRoutes(() =>
-    deps.checks({ ...options, servingPort: true, freshWorktreeWrite: false }),
+    deps.checks({
+      ...options,
+      servingPort: true,
+      freshWorktreeWrite: false,
+      freshLimitRead: false,
+    }),
   );
   const secretApi = secretRoutes({
     store: secrets,

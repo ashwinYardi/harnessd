@@ -10,6 +10,7 @@ import {
   emptyLoop,
   limitParts,
   limitText,
+  resetClock,
 } from "./limits.ts";
 
 const now = new Date(2026, 10, 20, 17, 40);
@@ -155,4 +156,12 @@ test("a full loop snapshot replaces every field, not only the ones it changes", 
   const s = applyLoopSnapshot(emptyLoop, running, 1);
   const next = applyLoopSnapshot(s, { state: "setup", blocking: ["linear.key"], limits: [] }, 2);
   assert.deepEqual(next.loop, { state: "setup", blocking: ["linear.key"], limits: [] });
+});
+
+test("resetClock shows a reset today as HH:MM, another day with its short day (MET-353)", () => {
+  const now = new Date(2026, 11, 1, 9, 0); // Tue 1 Dec 2026, local time
+  assert.equal(resetClock(new Date(2026, 11, 1, 14, 5).toISOString(), now), "14:05");
+  assert.equal(resetClock(new Date(2026, 11, 3, 8, 30).toISOString(), now), "Thu 08:30");
+  // A week away names the date, so it never reads as today's weekday.
+  assert.equal(resetClock(new Date(2026, 11, 8, 5, 37).toISOString(), now), "Tue 8 05:37");
 });

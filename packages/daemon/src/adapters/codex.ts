@@ -9,6 +9,8 @@ import {
   emptyTokenUsage,
   type HarnessAdapter,
   type HarnessCapabilities,
+  type LimitRead,
+  type LimitWindow,
   type RunFailureReason,
   type Task,
   type TokenUsage,
@@ -93,13 +95,6 @@ export const CODEX_CAPABILITIES: HarnessCapabilities = {
 /** MET-343: the one-shot model query. A CLI call, not the run transport (D-032, D-002). */
 export const CODEX_MODEL_LIST_ARGV = ["app-server"] as const;
 
-/** The JSON-RPC lines the model query sends: the handshake, then one `model/list`. */
-const MODEL_LIST_REQUEST = [
-  { id: 0, method: "initialize", params: { clientInfo: { name: "harnessd", version: "0" } } },
-  { method: "initialized" },
-  { id: 1, method: "model/list", params: {} },
-];
-
 /** The visible model ids and each model's effort levels from a `model/list` answer. */
 export interface CodexModelList {
   models: string[];
@@ -137,15 +132,33 @@ export function parseCodexModelList(stdout: string): CodexModelList | undefined 
   return undefined;
 }
 
+/** How a one-shot app-server request reads its answer and words its failures. */
+interface AppServerAsk<T> {
+  method: string;
+  /** The answer, or undefined when the output holds none or an error. */
+  parse: (stdout: string) => T | undefined;
+  /** "listed models": the reason reads "exited 3 before it <done>". */
+  done: string;
+  /** The reason when the server closed with no answer. */
+  none: string;
+}
+
 /**
- * MET-343: starts `codex app-server` once, sends `model/list` on stdin and reads the answer.
- * Stdin stays open until the answer comes, because the server exits on its end; then stdin
- * closes and the process exits. Its error output is never shown: it could hold a secret.
+ * MET-343: starts `codex app-server` once, sends the handshake and one request on stdin and
+ * reads the answer (id 1). Stdin stays open until the answer comes, because the server exits
+ * on its end; then stdin closes and the process exits. Its error output is never shown: it
+ * could hold a secret. MET-353 reuses it for the rate limits.
  */
-export function codexModelList(
+function appServerOnce<T>(
   bin: string,
   options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
-): Promise<CodexModelList | { reason: string }> {
+  ask: AppServerAsk<T>,
+): Promise<T | { reason: string }> {
+  const request = [
+    { id: 0, method: "initialize", params: { clientInfo: { name: "harnessd", version: "0" } } },
+    { method: "initialized" },
+    { id: 1, method: ask.method, params: {} },
+  ];
   return new Promise((done) => {
     const child = spawn(bin, [...CODEX_MODEL_LIST_ARGV], {
       cwd: options.cwd,
@@ -153,10 +166,10 @@ export function codexModelList(
       stdio: ["pipe", "pipe", "ignore"],
     });
     let stdout = "";
-    let answer: CodexModelList | { reason: string } | undefined;
+    let answer: T | { reason: string } | undefined;
     let kill: NodeJS.Timeout | undefined;
     // The answer is kept; the promise settles when the process has exited.
-    const settle = (value: CodexModelList | { reason: string }) => {
+    const settle = (value: T | { reason: string }) => {
       if (answer !== undefined) return;
       answer = value;
       clearTimeout(timer);
@@ -175,8 +188,8 @@ export function codexModelList(
       const whole = stdout.split("\n").slice(0, -1);
       if (!whole.some((l) => /"id"\s*:\s*1\b/.test(l))) return;
       settle(
-        parseCodexModelList(stdout) ?? {
-          reason: "codex app-server answered model/list with an error",
+        ask.parse(stdout) ?? {
+          reason: `codex app-server answered ${ask.method} with an error`,
         },
       );
     });
@@ -190,12 +203,80 @@ export function codexModelList(
     child.on("close", (code) => {
       if (!started) return;
       clearTimeout(kill);
-      settle({ reason: `codex app-server exited ${code ?? 1} before it listed models` });
-      done(answer ?? { reason: "codex app-server listed no models" });
+      settle({ reason: `codex app-server exited ${code ?? 1} before it ${ask.done}` });
+      done(answer ?? { reason: ask.none });
     });
     // A server that exits at once must not break the write.
     child.stdin.on("error", () => undefined);
-    child.stdin.write(`${MODEL_LIST_REQUEST.map((m) => JSON.stringify(m)).join("\n")}\n`);
+    child.stdin.write(`${request.map((m) => JSON.stringify(m)).join("\n")}\n`);
+  });
+}
+
+/** MET-343: the one-shot `model/list` query. */
+export function codexModelList(
+  bin: string,
+  options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
+): Promise<CodexModelList | { reason: string }> {
+  return appServerOnce(bin, options, {
+    method: "model/list",
+    parse: parseCodexModelList,
+    done: "listed models",
+    none: "codex app-server listed no models",
+  });
+}
+
+/** MET-353: the app-server request that reads the account's rate limits. It runs no model turn. */
+export const CODEX_RATE_LIMITS_METHOD = "account/rateLimits/read";
+
+/**
+ * Reads the rate-limit windows out of an `account/rateLimits/read` answer (id 1): the
+ * `rateLimits` snapshot's primary and secondary windows. `resetsAt` is Unix seconds.
+ * Undefined when the output holds no answer or an error.
+ */
+export function parseCodexRateLimits(stdout: string): { windows: LimitWindow[] } | undefined {
+  for (const line of stdout.split(/\r?\n/)) {
+    let msg: unknown;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRecord(msg) || msg.id !== 1) continue;
+    const result = msg.result;
+    if (!isRecord(result) || !isRecord(result.rateLimits)) return undefined;
+    const snapshot = result.rateLimits;
+    const windows: LimitWindow[] = [];
+    for (const key of ["primary", "secondary"] as const) {
+      const w = snapshot[key];
+      if (!isRecord(w) || typeof w.usedPercent !== "number") continue;
+      if (typeof w.windowDurationMins !== "number") continue;
+      const window: LimitWindow = {
+        usedPercent: w.usedPercent,
+        windowMinutes: w.windowDurationMins,
+      };
+      if (typeof w.resetsAt === "number" && Number.isFinite(w.resetsAt)) {
+        window.resetsAt = new Date(w.resetsAt * 1000).toISOString();
+      }
+      windows.push(window);
+    }
+    return { windows };
+  }
+  return undefined;
+}
+
+/**
+ * MET-353: the no-token limit read. One `codex app-server` per read, the same argv, handshake,
+ * env and timeout as the model list (D-077, D-031).
+ */
+export function codexRateLimits(
+  bin: string,
+  options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
+): Promise<LimitRead> {
+  return appServerOnce(bin, options, {
+    method: CODEX_RATE_LIMITS_METHOD,
+    parse: parseCodexRateLimits,
+    done: "read the rate limits",
+    none: "codex app-server read no rate limits",
   });
 }
 
@@ -363,6 +444,7 @@ class CodexJsonParser implements LineParser {
       out.reason = reason;
       out.error = `${REASON_PREFIX[reason]}: ${message}`;
       if (reason === "usage_limit") {
+        out.limitMessage = message;
         const resetAt = codexResetAt(message, Date.now());
         if (resetAt !== undefined) out.resetAt = resetAt;
       }

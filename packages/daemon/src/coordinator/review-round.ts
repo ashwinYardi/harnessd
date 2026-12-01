@@ -138,7 +138,7 @@ export interface ReviewRoundDeps {
   follow(l: LiveRun, run: AdapterRun): void;
   syncWatch(): void;
   deferWhileHeld(harness: HarnessId): AdapterRun | undefined;
-  noteRun(harness: HarnessId, result: RunResult): void;
+  noteRun(harness: HarnessId, result: RunResult, key?: string): void;
   escalate(
     target: { id: string; key: string; url?: string },
     reason: string,
@@ -895,7 +895,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         void run.result.then(
           (result) => {
             agentResult = result;
-            noteRun(adapter.id, result);
+            noteRun(adapter.id, result, l.key);
           },
           () => undefined,
         );

@@ -10,6 +10,12 @@ export {
   failureReason,
 } from "./adapters/codex.ts";
 export {
+  classifyLimit,
+  createLimitReader,
+  type LimitReader,
+  type LimitSource,
+} from "./adapters/limit-read.ts";
+export {
   createOpenCodeAdapter,
   type OpenCodeOptions,
   openCodeArgs,

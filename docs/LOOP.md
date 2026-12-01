@@ -499,12 +499,24 @@ The limit also starts a **hold** on that harness, kept in `loop.json` under `lim
 
 While a hold lasts, no part, QA, grill or plan run starts on that harness. The run moves to the next usable harness in the fixed role order (D-048, replaces the D-035 fallback rule). A harness is usable when it has an adapter, no hold, and no `harness.<id>.cli` or `harness.<id>.auth` check in state fail or missing. A harness with no check result yet counts as usable. When none is usable, the issue waits in Ready and the loop logs `<key>: no harness left (<harness> <why>, ...)` once per set of reasons. Agents on other harnesses dispatch as usual. Runs in flight are not cancelled. More limited runs during a hold do not double it. An ok run that ends after the hold clears the backoff. An ok run that ends during the hold leaves the hold as it is.
 
+**Live limit read (D-078).** Codex and Claude Code have a limit read with no model turn: `codex app-server` with `account/rateLimits/read`, and `claude -p /usage`. OpenCode has none and keeps the run-based detection. The read drives the hold:
+
+| The read says | The hold |
+|---|---|
+| every window below 100 percent (room) | ends at once |
+| a window at 100 percent, with a reset time | ends at the latest reset time of the reached windows; no backoff doubling |
+| it failed, timed out, or a reached window gave no reset time | stays as the table above set it, including the backoff |
+
+The loop reads a held harness at most once every 5 minutes (in memory; a restart reads at once), and once right after any run ends `limited`, with no throttle. A harness with no hold gets no loop read. A read from Settings or the status check also feeds the hold. A limited run also logs the harness's own limit text, cut to 300 characters.
+
 The log gets one line when a hold starts and one when it ends, in the daemon's local time:
 
 ```
 Claude Code limited until 18:37
 Claude Code limited until 17:52 (backoff)
 Claude Code available again
+Codex limit has room again, hold ended
+MET-61: Codex limit message: You've hit your usage limit.
 MET-61: Claude Code is limited, running on Codex
 ```
 
