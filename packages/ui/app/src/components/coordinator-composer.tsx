@@ -1,9 +1,10 @@
 // The chat composer (MET-313): Enter sends, Shift+Enter adds a line, and Enter during IME
 // composition does nothing. While a turn runs, Send is off; Stop sits in the chat header
-// (MET-332). The harness and model menus are the Team view's pickers for [agents.coordinator]:
-// a harness is pickable only when its card says it can run read-only (D-059), the model
-// list comes from the harness capabilities' own route, and a save goes out with the
-// revision the read returned. A 409 the chat refuses shows inline, with the Team view link.
+// (MET-332). The harness, model and effort menus are the Team view's pickers for
+// [agents.coordinator]: a harness is pickable only when its card says it can run read-only
+// (D-059), the model and effort lists come from the harness CLI through its own route
+// (MET-344), and a save goes out with the revision the read returned. A 409 the chat
+// refuses shows inline, with the Team view link.
 
 import type { HarnessId } from "@harnessd/shared";
 import { HARNESSES } from "@harnessd/shared";
@@ -13,25 +14,27 @@ import { cn } from "../lib/cn.ts";
 import type { WriteFailure } from "../lib/issue-writes.ts";
 import { hrefFor } from "../lib/route.ts";
 import { ROUTES } from "../routes.tsx";
+import { EffortMenu, type ModelList, ModelMenu } from "./model-menus.tsx";
 import { HarnessName } from "./service-logo.tsx";
 import { Button } from "./ui/button.tsx";
 import { Kbd, KbdGroup } from "./ui/kbd.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select.tsx";
 
-/** The Select value for "no model": the save sends an empty model, so the route drops the key. */
-export const HARNESS_DEFAULT = "__harness-default__";
-
-/** What the composer needs to show and change the coordinator's harness and model. */
+/** What the composer needs to show and change the coordinator's harness, model and effort. */
 export interface ComposerPickers {
-  value: { harness: HarnessId; model: string };
+  /** `effort` is the saved level, or "" for the harness default. */
+  value: { harness: HarnessId; model: string; effort: string };
   /** The harnesses the coordinator may run: only the ones its role may use. */
   harnesses: readonly HarnessId[];
   /** False until the team row and the harness cards are read; the menus stay off. */
   ready: boolean;
-  models: readonly string[];
-  modelsReady: boolean;
+  /** The picked harness's model list; undefined until its card is read. */
+  list: ModelList | undefined;
+  /** The effort levels for the picked model; empty means no effort menu. */
+  effort: readonly string[];
   onHarness: (harness: HarnessId) => void;
   onModel: (model: string) => void;
+  onEffort: (effort: string) => void;
 }
 
 export interface ComposerProps {
@@ -105,8 +108,7 @@ function InlineError({ error }: { error: WriteFailure }) {
 }
 
 function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
-  const { value, models, modelsReady, ready } = pickers;
-  const options = [HARNESS_DEFAULT, ...models];
+  const { value, list, ready } = pickers;
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2">
       {/* The harness select sizes to its label: a service name never ellipsizes on a
@@ -131,41 +133,33 @@ function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
           ))}
         </SelectContent>
       </Select>
-      <Select
-        disabled={!ready || !modelsReady}
-        onValueChange={(v) => {
-          const picked = String(v);
-          pickers.onModel(picked === HARNESS_DEFAULT ? "" : picked);
-        }}
-        value={value.model === "" ? HARNESS_DEFAULT : value.model}
-      >
-        <SelectTrigger
-          aria-label="Model of coordinator"
-          className="w-auto max-w-56 min-w-0"
-          size="sm"
-          title={value.model || "Harness default"}
+      <ModelMenu
+        className="w-auto max-w-56 flex-none basis-auto"
+        describedBy={list?.state === "failed" ? "coordinator-models-reason" : undefined}
+        disabled={!ready}
+        label="Model of coordinator"
+        list={list}
+        menuProps={{ "data-coordinator-menu": "" }}
+        onModel={pickers.onModel}
+        value={value.model}
+      />
+      <EffortMenu
+        disabled={!ready || list === undefined || list.state === "loading"}
+        label="Effort of coordinator"
+        levels={pickers.effort}
+        menuProps={{ "data-coordinator-menu": "" }}
+        onEffort={pickers.onEffort}
+        value={value.effort}
+      />
+      {list?.state === "failed" && (
+        <p
+          className="wrap-anywhere w-full text-muted-foreground text-xs"
+          data-slot="coordinator-models-reason"
+          id="coordinator-models-reason"
         >
-          <SelectValue>
-            {(v: string) => (
-              <span className={cn("truncate text-xs", v !== HARNESS_DEFAULT && "font-mono")}>
-                {v === HARNESS_DEFAULT ? "Harness default" : v}
-              </span>
-            )}
-          </SelectValue>
-        </SelectTrigger>
-        <SelectContent
-          className="w-max max-w-[min(22rem,calc(100vw-2rem))] min-w-(--anchor-width)"
-          data-coordinator-menu=""
-        >
-          {options.map((id) => (
-            <SelectItem key={id} value={id}>
-              <span className={cn("wrap-anywhere text-xs", id !== HARNESS_DEFAULT && "font-mono")}>
-                {id === HARNESS_DEFAULT ? "Harness default" : id}
-              </span>
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+          {list.reason}
+        </p>
+      )}
     </div>
   );
 }

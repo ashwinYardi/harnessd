@@ -4,6 +4,7 @@ import type {
   Check,
   HarnessAction,
   HarnessCard,
+  HarnessModels,
   Job,
   JobView,
   LoopView,
@@ -101,13 +102,15 @@ export const saveTeam = (agents: Array<Omit<TeamAgent, "removable">>, revision?:
     // A save against a roster that changed since the read is rejected with a 409 (R1).
     ...(revision ? { revision } : {}),
   });
-/** One setup harness's own model ids (MET-305). A `reason` means the read failed. */
-export interface HarnessModels {
-  models: string[];
-  reason?: string;
-}
+/**
+ * One setup harness's own model ids and effort levels (MET-305, MET-343), read live from its
+ * CLI. A `reason` with an empty list means the read failed; the menu still takes free text.
+ * An older daemon answers without `effort`, so it reads as no levels.
+ */
 export const readHarnessModels = (id: string) =>
-  request<HarnessModels>(`/api/harnesses/${id}/models`);
+  request<HarnessModels>(`/api/harnesses/${id}/models`).then(
+    (res): HarnessModels => ({ ...res, models: res.models ?? [], effort: res.effort ?? [] }),
+  );
 export const readLoop = () => request<LoopView>("/api/loop");
 export const startLoop = () => post<LoopView>("/api/start", {});
 

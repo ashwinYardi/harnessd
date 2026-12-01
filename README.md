@@ -310,6 +310,7 @@ Every key, the merge rules and the agent files: [docs/CONFIG.md](docs/CONFIG.md)
 | [MEMORY.md](docs/MEMORY.md) | The vaults and the memory MCP server |
 | [API.md](docs/API.md) | The local HTTP API |
 | [CTL.md](docs/CTL.md) | `harnessd ctl`: read and change the board from a shell |
+| [PARITY.md](docs/PARITY.md) | What works through harnessd for each harness, with proof |
 | [decisions/](docs/decisions) | Every design decision, with its reason |
 
 ## Contributing

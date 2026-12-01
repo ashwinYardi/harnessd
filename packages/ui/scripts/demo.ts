@@ -639,8 +639,17 @@ await writeFile(
 const setupApi = setupRoutes({
   repoDir,
   globalDir,
-  // The fake OpenCode binary the status engine and the models route find (MET-305).
-  env: { HARNESSD_OPENCODE_BIN: "/opt/bin/opencode" },
+  // The fake binaries the status engine and the models route find (MET-305, MET-343).
+  env: {
+    HARNESSD_OPENCODE_BIN: "/opt/bin/opencode",
+    HARNESSD_CLAUDE_BIN: "/opt/bin/claude",
+    HARNESSD_CODEX_BIN: "/opt/bin/codex",
+  },
+  // Codex's one-shot model/list answer (MET-343): one model names its own effort levels.
+  codexModels: async () => ({
+    models: ["gpt-5.2", "gpt-5", "gpt-5-codex"],
+    modelEffort: { "gpt-5-codex": ["low", "medium", "high"] },
+  }),
   bus,
   checks: async (o) => {
     await sleep(300);
@@ -649,6 +658,21 @@ const setupApi = setupRoutes({
   isExecutable: async (p) => p.startsWith("/opt/"),
   // The short OpenCode reads are synthetic: nothing is installed on this machine.
   exec: async (_path, args) => {
+    // The `claude --help` lines the Claude Code model list reads (MET-343).
+    if (args[0] === "--help") {
+      return {
+        code: 0,
+        stdout: [
+          "Options:",
+          "  --effort <level>             Effort for the session",
+          "                               (low, medium, high, xhigh, max)",
+          "  --model <model>              The session's model. An alias (e.g.",
+          "                               'fable', 'opus', or 'sonnet') or a full",
+          "                               model name.",
+        ].join("\n"),
+        stderr: "",
+      };
+    }
     if (args[0] === "models") {
       return {
         code: 0,

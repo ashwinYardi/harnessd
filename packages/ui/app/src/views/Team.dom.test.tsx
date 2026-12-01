@@ -85,8 +85,12 @@ const capabilities = (over: Record<string, unknown> = {}) => ({
   readOnly: true,
   streamingDeltas: false,
   models: { kind: "none" },
+  effort: [],
   ...over,
 });
+
+const CLAUDE_EFFORT = ["low", "medium", "high", "xhigh", "max"];
+const CODEX_EFFORT = ["minimal", "low", "medium", "high"];
 
 const HARNESS_CARDS = {
   harnesses: [
@@ -98,7 +102,11 @@ const HARNESS_CARDS = {
       checks: [],
       commands: { install: "", update: "", signin: "" },
       job: null,
-      capabilities: capabilities({ streamingDeltas: true }),
+      capabilities: capabilities({
+        streamingDeltas: true,
+        models: { kind: "claude-help", argv: ["--help"] },
+        effort: CLAUDE_EFFORT,
+      }),
     },
     {
       id: "codex",
@@ -109,7 +117,11 @@ const HARNESS_CARDS = {
       commands: { install: "", update: "", signin: "" },
       job: null,
       // The fixture turns readOnly off, so the coordinator's menu must not enable Codex.
-      capabilities: capabilities({ readOnly: false }),
+      capabilities: capabilities({
+        readOnly: false,
+        models: { kind: "codex-app-server", argv: ["app-server"] },
+        effort: CODEX_EFFORT,
+      }),
     },
     {
       id: "opencode",
@@ -129,10 +141,20 @@ const READS: Record<string, unknown> = {
   "/api/coordinator/state": { state: "idle", openCount: 0 },
   "/api/team": TEAM,
   "/api/harnesses": HARNESS_CARDS,
-  "/api/harnesses/claude-code/models": { models: [] },
-  "/api/harnesses/codex/models": { models: [] },
+  // The live lists (MET-343): Claude Code's aliases from its help, Codex's model/list with
+  // one model that names its own levels, OpenCode's ids with no separate effort (D-036).
+  "/api/harnesses/claude-code/models": {
+    models: ["fable", "opus", "sonnet"],
+    effort: CLAUDE_EFFORT,
+  },
+  "/api/harnesses/codex/models": {
+    models: ["gpt-5", "gpt-5-codex"],
+    effort: CODEX_EFFORT,
+    modelEffort: { "gpt-5-codex": ["low", "medium", "high"] },
+  },
   "/api/harnesses/opencode/models": {
     models: ["opencode-go/glm-5.3-flash", "deepseek/deepseek-chat"],
+    effort: [],
   },
   "/api/logs": {
     lines: [
@@ -334,6 +356,46 @@ const openItems = (): HTMLElement[] => {
       ]
     : [];
 };
+
+const texts = (): string[] => openItems().map((el) => el.textContent ?? "");
+
+async function openMenu(t: HTMLButtonElement | null): Promise<void> {
+  expect(t).not.toBeNull();
+  await act(async () => {
+    t?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+async function closeMenus(): Promise<void> {
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await act(async () => {
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+async function pick(text: string): Promise<void> {
+  const item = openItems().find((el) => el.textContent === text);
+  expect(item).not.toBeUndefined();
+  await act(async () => {
+    item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    item?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+}
+
+/** Sets a controlled input's value the way typing lands in React. */
+async function typeInto(field: HTMLInputElement, value: string): Promise<void> {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
 
 /** Pushes one server-sent event frame through the held stream. */
 async function push(type: string, data: unknown): Promise<void> {
@@ -619,9 +681,10 @@ test("a 400 rolls the menus back and shows the field error inline", async () => 
   );
 });
 
-test("a failed models read disables the model menu, shows the reason and keeps the current model", async () => {
+test("a failed models read shows the reason, keeps the current model and takes a typed id", async () => {
   READS["/api/harnesses/opencode/models"] = {
     models: [],
+    effort: [],
     reason: "opencode models listed no models. Sign in a provider first.",
   };
   try {
@@ -629,15 +692,208 @@ test("a failed models read disables the model menu, shows the reason and keeps t
     await settle();
     const backendCard = card("backend") as HTMLElement;
     const modelTrigger = trigger(backendCard, "Model of backend");
-    expect(modelTrigger?.hasAttribute("disabled")).toBe(true);
+    // The menu stays on: a failed list never blocks a pick (MET-344).
+    expect(modelTrigger?.getAttribute("aria-disabled")).not.toBe("true");
+    expect(modelTrigger?.hasAttribute("disabled")).toBe(false);
     // The current model stays shown, and the route's reason sits on one line.
     expect(modelTrigger?.textContent).toContain("opencode-go/glm-5.3-flash");
     expect(backendCard.textContent).toContain("opencode models listed no models");
+
+    await openMenu(modelTrigger);
+    expect(texts()).toEqual(["Harness default", "opencode-go/glm-5.3-flash", "Other model…"]);
+    await pick("Other model…");
+    const field = backendCard.querySelector<HTMLInputElement>(
+      'input[aria-label="Model of backend: type a model id"]',
+    );
+    expect(field).not.toBeNull();
+    expect(document.activeElement).toBe(field);
+    await typeInto(field as HTMLInputElement, "  deepseek/deepseek-reasoner ");
+    await act(async () => {
+      field?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
+    expect(posts.length).toBe(1);
+    const sent = posts[0]?.body as { agents: Array<{ name: string; model: string }> };
+    expect(sent.agents.find((a) => a.name === "backend")?.model).toBe("deepseek/deepseek-reasoner");
   } finally {
     READS["/api/harnesses/opencode/models"] = {
       models: ["opencode-go/glm-5.3-flash", "deepseek/deepseek-chat"],
+      effort: [],
     };
   }
+});
+
+test("Escape in the typed model field puts the menu back and saves nothing", async () => {
+  await renderTeam();
+  const frontendCard = card("frontend") as HTMLElement;
+  await openMenu(trigger(frontendCard, "Model of frontend"));
+  await pick("Other model…");
+  const typed = 'input[aria-label="Model of frontend: type a model id"]';
+  const field = frontendCard.querySelector<HTMLInputElement>(typed);
+  expect(field).not.toBeNull();
+  await typeInto(field as HTMLInputElement, "claude-opus-5-5");
+  await act(async () => {
+    field?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(frontendCard.querySelector(typed)).toBeNull();
+  expect(trigger(frontendCard, "Model of frontend")).not.toBeNull();
+  expect(posts.length).toBe(0);
+});
+
+test("a blur out of the typed model field saves the typed id once, so a Tab never drops it", async () => {
+  await renderTeam();
+  const frontendCard = card("frontend") as HTMLElement;
+  await openMenu(trigger(frontendCard, "Model of frontend"));
+  await pick("Other model…");
+  const field = frontendCard.querySelector<HTMLInputElement>(
+    'input[aria-label="Model of frontend: type a model id"]',
+  );
+  await typeInto(field as HTMLInputElement, "claude-opus-5-5");
+  await act(async () => {
+    field?.blur();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(posts.length).toBe(1);
+  const sent = posts[0]?.body as { agents: Array<{ name: string; model: string }> };
+  expect(sent.agents.find((a) => a.name === "frontend")?.model).toBe("claude-opus-5-5");
+});
+
+test("while a list loads, the effort menu is there and off, so the card never grows a row", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const plain = fetchStub;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/harnesses/claude-code/models")) await gate;
+    return plain(input, init);
+  });
+  await renderTeam();
+  const effort = trigger(card("frontend") as HTMLElement, "Effort of frontend");
+  expect(effort).not.toBeNull();
+  expect(effort?.hasAttribute("disabled")).toBe(true);
+  expect(effort?.textContent).toContain("Default effort");
+  release();
+  await settle();
+  expect(
+    trigger(card("frontend") as HTMLElement, "Effort of frontend")?.hasAttribute("disabled"),
+  ).toBe(false);
+});
+
+test("a failed network read keeps the adapter's effort levels and names the reason to the menu", async () => {
+  const plain = fetchStub;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/harnesses/claude-code/models")) throw new Error("daemon unreachable");
+    return plain(input, init);
+  });
+  await renderTeam();
+  await settle();
+  const frontendCard = card("frontend") as HTMLElement;
+  // The effort menu stays, with the adapter's levels (MET-344 review).
+  const effort = trigger(frontendCard, "Effort of frontend");
+  expect(effort).not.toBeNull();
+  await openMenu(effort);
+  expect(texts()).toEqual(["Default effort", ...CLAUDE_EFFORT]);
+  await closeMenus();
+  // The reason wraps in full, and the model trigger names it for a screen reader.
+  const model = trigger(frontendCard, "Model of frontend");
+  const id = model?.getAttribute("aria-describedby") ?? "";
+  expect(id).not.toBe("");
+  const reason = document.getElementById(id);
+  expect(reason?.textContent).toContain("The daemon is not reachable");
+  expect(reason?.className).not.toContain("truncate");
+});
+
+test("a loading list says so in the model trigger", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const plain = fetchStub;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/harnesses/claude-code/models")) await gate;
+    return plain(input, init);
+  });
+  await renderTeam();
+  const model = trigger(card("frontend") as HTMLElement, "Model of frontend");
+  expect(model?.textContent).toContain("Loading models");
+  expect(model?.getAttribute("aria-busy")).toBe("true");
+  release();
+  await settle();
+  const after = trigger(card("frontend") as HTMLElement, "Model of frontend");
+  expect(after?.textContent).not.toContain("Loading models");
+  expect(after?.hasAttribute("aria-busy")).toBe(false);
+});
+
+test("Claude Code and Codex menus list the live models and an effort menu lists the levels", async () => {
+  await renderTeam();
+  // Claude Code (MET-343): the aliases its help names, then its effort levels.
+  const frontendCard = card("frontend") as HTMLElement;
+  await openMenu(trigger(frontendCard, "Model of frontend"));
+  expect(texts()).toEqual(["Harness default", "fable", "opus", "sonnet", "Other model…"]);
+  await closeMenus();
+  const claudeEffort = trigger(frontendCard, "Effort of frontend");
+  expect(claudeEffort?.textContent).toContain("Default effort");
+  await openMenu(claudeEffort);
+  expect(texts()).toEqual(["Default effort", ...CLAUDE_EFFORT]);
+  await closeMenus();
+
+  // Codex: model/list's ids, and the harness levels for a model without its own.
+  const qaCard = card("qa") as HTMLElement;
+  await openMenu(trigger(qaCard, "Model of qa"));
+  expect(texts()).toEqual(["Harness default", "gpt-5", "gpt-5-codex", "Other model…"]);
+  await closeMenus();
+  await openMenu(trigger(qaCard, "Effort of qa"));
+  expect(texts()).toEqual(["Default effort", ...CODEX_EFFORT]);
+  await closeMenus();
+
+  // OpenCode picks effort with the model's #variant (D-036): no separate menu.
+  expect(trigger(card("backend") as HTMLElement, "Effort of backend")).toBeNull();
+});
+
+test("a model's own effort levels win over the harness list", async () => {
+  const team = READS["/api/team"];
+  READS["/api/team"] = {
+    agents: TEAM.agents.map((a) => (a.name === "qa" ? { ...a, model: "gpt-5-codex" } : a)),
+  };
+  try {
+    await renderTeam();
+    await openMenu(trigger(card("qa") as HTMLElement, "Effort of qa"));
+    expect(texts()).toEqual(["Default effort", "low", "medium", "high"]);
+  } finally {
+    READS["/api/team"] = team;
+  }
+});
+
+test("an effort pick saves that member's effort through the team route and keeps the others", async () => {
+  await renderTeam();
+  const frontendCard = card("frontend") as HTMLElement;
+  await openMenu(trigger(frontendCard, "Effort of frontend"));
+  await pick("high");
+  await settle();
+  expect(posts.length).toBe(1);
+  const sent = posts[0]?.body as { agents: Array<Record<string, unknown>> };
+  expect(sent.agents.find((a) => a.name === "frontend")).toEqual({
+    name: "frontend",
+    role: "frontend",
+    harness: "claude-code",
+    model: "",
+    effort: "high",
+  });
+  // Every other row leaves effort out, so the route keeps each one's own level.
+  expect(sent.agents.find((a) => a.name === "qa")).toEqual({
+    name: "qa",
+    role: "qa",
+    harness: "codex",
+    model: "gpt-5",
+  });
+  expect(trigger(frontendCard, "Effort of frontend")?.textContent).toContain("high");
 });
 
 test("a picker save reads the team fresh, so a teammate added after load stays in the POST body", async () => {

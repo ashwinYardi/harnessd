@@ -2,9 +2,10 @@
 // order — coordinator, builders, reviewer, QA. Each card carries a generated avatar with the
 // live state on it, the member's harness (with its logo) and model as menus, and opens the
 // member's activity in the detail pane. Live changes apply in place; one pin group holds the
-// grid's visual order for the card under the pointer or focus (MET-61). The harness and model
-// menus save through POST /api/team: the server's current roster, with only that member
-// changed (review R1).
+// grid's visual order for the card under the pointer or focus (MET-61). The harness, model
+// and effort menus save through POST /api/team: the server's current roster, with only that
+// member changed (review R1). The model menu lists the harness CLI's own ids and takes a
+// typed id; the effort menu lists the harness's levels (MET-344).
 //
 // The Studio card (MET-330, D-075): the character at 72 px with its role chip and state
 // lamp; the run slot with the newest run's key, title and elapsed time, the parent's token
@@ -35,6 +36,15 @@ import {
   RoleChip,
 } from "../components/agent-avatar.tsx";
 import { IssueDetailPane } from "../components/board/IssueDetailPane.tsx";
+import {
+  EffortMenu,
+  effortLevels,
+  listFor,
+  listsModels,
+  type ModelList,
+  ModelMenu,
+  modelListFrom,
+} from "../components/model-menus.tsx";
 import { HarnessName } from "../components/service-logo.tsx";
 import { Card } from "../components/ui/card.tsx";
 import { ScrollArea } from "../components/ui/scroll-area.tsx";
@@ -68,16 +78,7 @@ import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
  *  Each card spans three rows on a subgrid, so head, run and foot line up across a row. */
 const GRID = "grid grid-cols-1 gap-4 px-4 pb-4 sm:grid-cols-2 xl:grid-cols-3";
 
-/** The Select value for "no model": the route saves an empty model, so POST drops the key. */
-const HARNESS_DEFAULT = "__harness-default__";
-
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-/** What one harness's model menu knows: the route's list, or why it could not be read. */
-type ModelList =
-  | { state: "loading" }
-  | { state: "ready"; models: string[] }
-  | { state: "failed"; reason: string };
 
 /** One card's save, as the route's answer or error reported it. */
 type CardSave =
@@ -89,6 +90,8 @@ type CardSave =
 interface Draft {
   harness: HarnessId;
   model: string;
+  /** The effort level, or "" for the harness default. */
+  effort: string;
 }
 
 /** An agent's opener button, found in the live DOM by its stable agent id (review R3):
@@ -206,11 +209,12 @@ interface CardPickProps {
   models: Record<string, ModelList>;
   onHarness: (harness: HarnessId) => void;
   onModel: (model: string) => void;
+  onEffort: (effort: string) => void;
   readOnlyOnly: boolean;
   teamReady: boolean;
 }
 
-/** The two sibling menus of one card. A menu click never opens the pane (MET-305). */
+/** The sibling menus of one card. A menu click never opens the pane (MET-305). */
 function CardPicks({
   agent,
   cards,
@@ -218,24 +222,16 @@ function CardPicks({
   models,
   onHarness,
   onModel,
+  onEffort,
   readOnlyOnly,
   teamReady,
 }: CardPickProps) {
   const harness = value.harness;
-  const model = value.model;
   const cap = cards.get(harness)?.capabilities;
-  const list = models[harness];
-  const listReady = list?.state === "ready";
-  // The model menu turns on from the capabilities' models kind only, never from an id.
-  const modelEnabled = teamReady && cap !== undefined && listReady;
-
-  const modelOptions = useMemo(() => {
-    const ids = cap?.models.kind === "cli" && list?.state === "ready" ? list.models : [];
-    const options = [HARNESS_DEFAULT, ...ids];
-    // A model configured in Settings stays listed, so the menu never shows a bare value.
-    if (model !== "" && !ids.includes(model)) options.push(model);
-    return options;
-  }, [cap, list, model]);
+  // The menus turn on from the capabilities only, never from a harness id.
+  const list = listFor(cap, models[harness]);
+  const levels = effortLevels(list, value.model, cap);
+  const menu = { "data-agent-menu": agent.name };
 
   // The model menu keeps room for "Harness default" (8.5rem); with less room beside the
   // harness it wraps to its own row instead of cutting the label (MET-330).
@@ -259,10 +255,7 @@ function CardPicks({
             {(v: string) => <HarnessName className="[&>span]:overflow-visible" harness={v} />}
           </SelectValue>
         </SelectTrigger>
-        <SelectContent
-          className="w-max max-w-[calc(100vw-2rem)] min-w-(--anchor-width)"
-          data-agent-menu={agent.name}
-        >
+        <SelectContent className="w-max max-w-[calc(100vw-2rem)] min-w-(--anchor-width)" {...menu}>
           {HARNESSES.map((id) => {
             const cardCap = cards.get(id)?.capabilities;
             // A harness is pickable only when its card says what it can do (MET-305); a
@@ -277,41 +270,23 @@ function CardPicks({
           })}
         </SelectContent>
       </Select>
-      <Select
-        disabled={!modelEnabled}
-        onValueChange={(v) => {
-          const picked = String(v);
-          onModel(picked === HARNESS_DEFAULT ? "" : picked);
-        }}
-        value={model === "" ? HARNESS_DEFAULT : model}
-      >
-        <SelectTrigger
-          aria-label={`Model of ${agent.name}`}
-          className="min-w-34! flex-1 basis-34"
-          size="sm"
-          title={model || "Harness default"}
-        >
-          <SelectValue>
-            {(v: string) => (
-              <span className={cn("truncate text-xs", v !== HARNESS_DEFAULT && "font-mono")}>
-                {v === HARNESS_DEFAULT ? "Harness default" : v}
-              </span>
-            )}
-          </SelectValue>
-        </SelectTrigger>
-        <SelectContent
-          className="w-max max-w-[min(22rem,calc(100vw-2rem))] min-w-(--anchor-width)"
-          data-agent-menu={agent.name}
-        >
-          {modelOptions.map((id) => (
-            <SelectItem key={id} value={id}>
-              <span className={cn("wrap-anywhere text-xs", id !== HARNESS_DEFAULT && "font-mono")}>
-                {id === HARNESS_DEFAULT ? "Harness default" : id}
-              </span>
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      <ModelMenu
+        describedBy={list?.state === "failed" ? modelsReasonId(agent.name) : undefined}
+        disabled={!teamReady}
+        label={`Model of ${agent.name}`}
+        list={list}
+        menuProps={menu}
+        onModel={onModel}
+        value={value.model}
+      />
+      <EffortMenu
+        disabled={!teamReady || list === undefined || list.state === "loading"}
+        label={`Effort of ${agent.name}`}
+        levels={levels}
+        menuProps={menu}
+        onEffort={onEffort}
+        value={value.effort}
+      />
       {cap === undefined && (
         <span className="sr-only">{`${agent.name}'s harness reports no capabilities; its menus stay off.`}</span>
       )}
@@ -624,6 +599,9 @@ function CardSkeleton() {
   );
 }
 
+/** The id of a card's failed-list line, which its model menu names (aria-describedby). */
+const modelsReasonId = (name: string): string => `models-reason-${name}`;
+
 export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext) {
   const agents = api.agents;
   const retry = api.retry.agents;
@@ -678,15 +656,15 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
     asked.current.add(id);
     setModels((m) => ({ ...m, [id]: { state: "loading" } }));
     readHarnessModels(id).then(
-      (res) =>
+      (res) => setModels((m) => ({ ...m, [id]: modelListFrom(res) })),
+      (e: unknown) => {
+        // A failed read may be asked again, so a short daemon error does not stick.
+        asked.current.delete(id);
         setModels((m) => ({
           ...m,
-          [id]:
-            res.models.length === 0 && res.reason !== undefined
-              ? { state: "failed", reason: res.reason }
-              : { state: "ready", models: res.models },
-        })),
-      (e: unknown) => setModels((m) => ({ ...m, [id]: { state: "failed", reason: message(e) } })),
+          [id]: { state: "failed", reason: message(e), effort: [] },
+        }));
+      },
     );
   }, []);
   const harnessesOf = useMemo(() => {
@@ -700,7 +678,8 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
   const wantedKey = [...harnessesOf].sort().join(",");
   useEffect(() => {
     for (const id of wantedKey.split(",")) {
-      if (id !== "" && cards.get(id)?.capabilities !== undefined) askModels(id);
+      // Claude Code, Codex and OpenCode each list models through their own CLI (MET-343).
+      if (id !== "" && listsModels(cards.get(id)?.capabilities)) askModels(id);
     }
   }, [wantedKey, cards, askModels]);
 
@@ -747,12 +726,18 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
       const draft = drafts[agent.name];
       if (draft) return draft;
       const row = rowOf(agent.name);
-      return { harness: row?.harness ?? agent.harness, model: row?.model ?? "" };
+      return {
+        harness: row?.harness ?? agent.harness,
+        model: row?.model ?? "",
+        effort: row?.effort ?? "",
+      };
     },
     [drafts, rowOf],
   );
 
-  const saveCard = useCallback(async (agent: AgentView, next: Draft) => {
+  // `sendEffort` is true only for an effort pick: a row that leaves effort out keeps the
+  // saved level, and a harness change that leaves it out drops it (docs/API.md, "Team").
+  const saveCard = useCallback(async (agent: AgentView, next: Draft, sendEffort = false) => {
     if (saving.current) return;
     saving.current = true;
     setSavePending(true);
@@ -780,11 +765,17 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
           throw new Error(`${agent.name} is no longer in the team. Reload the view first.`);
         }
         setTeam({ status: "ready", agents: fresh });
-        // The whole fresh team goes out, with only this member's harness and model
-        // changed (MET-305).
+        // The whole fresh team goes out, with only this member's harness, model or
+        // effort changed (MET-305, MET-344).
         const rows = fresh.map((row) =>
           row.name === agent.name
-            ? { name: row.name, role: row.role, harness: next.harness, model: next.model }
+            ? {
+                name: row.name,
+                role: row.role,
+                harness: next.harness,
+                model: next.model,
+                ...(sendEffort ? { effort: next.effort } : {}),
+              }
             : { name: row.name, role: row.role, harness: row.harness, model: row.model },
         );
         try {
@@ -810,7 +801,7 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
       if (e instanceof ApiError && e.status === 400) {
         // Roll the menus back to what the route had, and show the field error inline.
         const field = Object.entries(e.fields).find(
-          ([key]) => key.endsWith(".harness") || key.endsWith(".model"),
+          ([key]) => key.endsWith(".harness") || key.endsWith(".model") || key.endsWith(".effort"),
         );
         setSaves((s) => ({
           ...s,
@@ -1003,12 +994,17 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
                     onIssue={openIssue}
                     wins={winsFor(agent, snapshot.agents, merges)}
                   />
-                  <div className="grid gap-2 border-t px-5 pt-3 pb-4">
+                  <div className="grid content-start gap-2 border-t px-5 pt-3 pb-4">
                     <CardPicks
                       agent={agent}
                       cards={cards}
                       models={models}
-                      onHarness={(harness) => void saveCard(agent, { harness, model: "" })}
+                      onEffort={(effort) =>
+                        void saveCard(agent, { ...memberDraft(agent), effort }, true)
+                      }
+                      onHarness={(harness) =>
+                        void saveCard(agent, { harness, model: "", effort: "" })
+                      }
                       onModel={(model) => void saveCard(agent, { ...memberDraft(agent), model })}
                       readOnlyOnly={agent.role === "coordinator"}
                       teamReady={!savePending && rowOf(agent.name) !== undefined}
@@ -1021,7 +1017,10 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
                       </p>
                     )}
                     {list?.state === "failed" && (
-                      <p className="truncate text-muted-foreground text-xs" title={list.reason}>
+                      <p
+                        className="wrap-anywhere text-muted-foreground text-xs"
+                        id={modelsReasonId(agent.name)}
+                      >
                         {list.reason}
                       </p>
                     )}
