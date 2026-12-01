@@ -260,6 +260,7 @@ test("Enter sends the trimmed text, Shift+Enter adds a line, IME never sends", a
   });
   expect(sent).toEqual(["Move MET-46"]);
   expect(area.value).toBe("");
+  expect(document.activeElement).toBe(area);
 
   // Shift+Enter adds a line and sends nothing.
   type(area, "line one");
@@ -445,18 +446,18 @@ test("the coordinator may run only the read-only harnesses its cards name (D-059
   expect(coordinatorHarnessOptions(capabilities)).toEqual(["claude-code", "opencode"]);
 });
 
-test("the same callId in two different turns renders two cards (QA C1)", async () => {
+test("reads and writes with the same callId in different turns stay distinct", async () => {
   await render(<CoordinatorThread />);
-  // The seeded card (turn t1) and the second turn's move with the reused call id stay
-  // two distinct completed ctl calls, each with its own result.
-  const cards = document.querySelectorAll('[data-slot="coordinator-tool-card"]');
-  expect(cards.length).toBe(2);
-  const first = cards[0];
-  const second = cards[1];
-  expect(first?.getAttribute("data-call-id")).toBe("call-1");
-  expect(second?.getAttribute("data-call-id")).toBe("call-1");
-  expect(first?.textContent).toContain("harnessd ctl issue show MET-46");
-  expect(second?.textContent).toContain("harnessd ctl issue move MET-46");
+  const read = document.querySelector('[data-slot="coordinator-thinking"] [data-call-id="call-1"]');
+  const write = document.querySelector(
+    '[data-slot="coordinator-ctl-result"][data-call-id="call-1"]',
+  );
+  expect(read?.textContent).toContain("harnessd ctl issue show MET-46");
+  expect(write?.textContent).toBe("MET-46 moved to In Progress");
+  const opened = vi.fn();
+  window.addEventListener(OPEN_ISSUE_EVENT, opened, { once: true });
+  await act(async () => write?.querySelector("a")?.click());
+  expect(opened).toHaveBeenCalledWith(expect.objectContaining({ detail: { key: "MET-46" } }));
 });
 
 test("the thread renders the exchange: markdown, tool card, compaction divider", async () => {
@@ -474,20 +475,20 @@ test("the thread renders the exchange: markdown, tool card, compaction divider",
   expect(list?.querySelector("strong")?.textContent).toBe("MET-46");
 
   // The tool card is collapsed by default: the toggle reads closed.
-  const card = document.querySelector('[data-slot="coordinator-tool-card"]');
-  expect(card?.getAttribute("data-status")).toBe("done");
+  const card = document.querySelector('[data-slot="coordinator-thinking"]');
+  expect(card?.querySelector("[data-status=done]")).not.toBeNull();
   expect(card?.textContent).toContain("harnessd ctl issue show MET-46");
   const open = card?.querySelector<HTMLButtonElement>("button[aria-expanded]");
   expect(open?.getAttribute("aria-expanded")).toBe("false");
   await act(async () => {
     open?.click();
   });
-  const expanded = document.querySelector('[data-slot="coordinator-tool-card"]');
+  const expanded = document.querySelector('[data-slot="coordinator-thinking"]');
   expect(expanded?.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe(
     "true",
   );
   expect(expanded?.textContent).toContain("PR: https://github.com/demo/harnessd/pull/46");
-  expect(expanded?.textContent).toContain('"command"');
+  expect(expanded?.querySelector("code")?.textContent).toBe("harnessd ctl issue show MET-46");
 
   // The finished exchange is no live call: no spinner.
   expect(document.querySelector('[data-slot="spinner"]')).toBeNull();
@@ -498,14 +499,14 @@ test("a collapsed card and a collapsed summary keep their links out of the tab o
 
   // The tool card: the details (with their issue buttons and PR links) are inert while
   // the card is collapsed, and focusable once it expands.
-  const card = document.querySelector('[data-slot="coordinator-tool-card"]');
+  const card = document.querySelector('[data-slot="coordinator-thinking"]');
   const details = card?.querySelector("[inert]");
   expect(details).not.toBeNull();
   expect(details?.querySelector('a[target="_blank"]')).not.toBeNull();
   await act(async () => {
     card?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
   });
-  const expanded = document.querySelector('[data-slot="coordinator-tool-card"]');
+  const expanded = document.querySelector('[data-slot="coordinator-thinking"]');
   expect(expanded?.querySelector("[inert]")).toBeNull();
   const pr = expanded?.querySelector<HTMLAnchorElement>('a[target="_blank"]');
   expect(pr).not.toBeNull();
@@ -534,7 +535,7 @@ test("a tool card links each MET key to the issue detail and each PR url to a ne
   };
   addEventListener(OPEN_ISSUE_EVENT, onSignal);
   try {
-    const card = document.querySelector('[data-slot="coordinator-tool-card"]');
+    const card = document.querySelector('[data-slot="coordinator-thinking"]');
     await act(async () => {
       card?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
     });
@@ -576,6 +577,8 @@ test("a sent message shows at once, fails on a refused POST, and Retry resends t
   });
   await flush();
   expect(posts.length).toBe(1);
+  expect(area.value).toBe("");
+  expect(document.activeElement).toBe(area);
 
   // The failed bubble names the code's recovery, with the Retry link.
   const retry = document.querySelector<HTMLButtonElement>('[data-slot="coordinator-retry"]');
@@ -874,7 +877,7 @@ test("a coordinator.delta streams into the buffer and a durable message replaces
   expect(document.querySelector('button[aria-label="Send"]')).not.toBeNull();
 });
 
-test("a tool call streams as a live card and settles when the turn ends", async () => {
+test("a live fold stays open and settles when the turn ends", async () => {
   await render(<CoordinatorThread />);
   await flush();
   pushFrame("coordinator.tool", {
@@ -886,15 +889,19 @@ test("a tool call streams as a live card and settles when the turn ends", async 
     turnId: "t2",
     callId: "call-2",
     tool: "Bash",
-    args: { command: "harnessd ctl issue move MET-46 --state 'In Progress'" },
+    args: { command: "harnessd ctl board" },
     status: "running",
   });
   await flush();
-  let card = [...document.querySelectorAll('[data-slot="coordinator-tool-card"]')].find(
-    (c) => c.getAttribute("data-call-id") === "call-2",
+  let card = [...document.querySelectorAll('[data-slot="coordinator-thinking"]')].find(
+    (c) => c.querySelector('[data-call-id="call-2"]') !== null,
   );
-  expect(card?.getAttribute("data-status")).toBe("running");
+  expect(card?.querySelector("[data-status]")?.getAttribute("data-status")).toBe("running");
   expect(card?.querySelector('[data-slot="spinner"]')).not.toBeNull();
+
+  const toggle = card?.querySelector("button");
+  await act(async () => toggle?.click());
+  expect(toggle?.getAttribute("aria-expanded")).toBe("true");
 
   // The turn ends with no settle: the card reads interrupted, never spinning.
   pushFrame("coordinator.turn", {
@@ -907,11 +914,14 @@ test("a tool call streams as a live card and settles when the turn ends", async 
     state: "stopped",
   });
   await flush();
-  card = [...document.querySelectorAll('[data-slot="coordinator-tool-card"]')].find(
-    (c) => c.getAttribute("data-call-id") === "call-2",
+  card = [...document.querySelectorAll('[data-slot="coordinator-thinking"]')].find(
+    (c) => c.querySelector('[data-call-id="call-2"]') !== null,
   );
-  expect(card?.getAttribute("data-status")).toBe("interrupted");
+  expect(card?.querySelector("[data-status]")?.getAttribute("data-status")).toBe("interrupted");
   expect(card?.querySelector('[data-slot="spinner"]')).toBeNull();
+  expect(card?.querySelector("button")).toBe(toggle);
+  expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+  expect(toggle?.textContent).toContain("stopped");
 });
 
 // --- question cards (MET-315) ----------------------------------------------
@@ -1180,7 +1190,7 @@ test("the create calls of one turn render as one plan card with each created key
   expect(rows[0]?.textContent).toContain("Remove the worktree when a run fails");
   expect(rows[1]?.textContent).toContain("Log shows the cleanup with the run link");
   // The plan card holds the calls: no separate tool card repeats them.
-  expect(document.querySelectorAll('[data-slot="coordinator-tool-card"]').length).toBe(0);
+  expect(document.querySelectorAll('[data-slot="coordinator-thinking"]').length).toBe(0);
   // No button without a route: the prototype's Approve plan and Edit are left out.
   expect(plan?.textContent).not.toContain("Approve");
   // A row opens to its call, from 0fr to 1fr.
@@ -1326,8 +1336,7 @@ test("an item on screen never enters again: a tool joins a streaming turn, the s
   expect(toolWrap).not.toBeNull();
 
   // (b) The streamed reply turns durable: the same element, with no entrance.
-  const text = [...(group?.querySelectorAll('[data-slot="coordinator-streaming"]') ?? [])][0]
-    ?.parentElement;
+  const text = group?.querySelector('[data-slot="coordinator-streaming"]');
   expect(text?.hasAttribute("data-enter")).toBe(false);
   pushFrame("coordinator.message", {
     type: "assistant",
@@ -1339,7 +1348,105 @@ test("an item on screen never enters again: a tool joins a streaming turn, the s
     text: "Checking the board",
   });
   await flush();
-  const settled = streamed()?.querySelector(".chat-prose")?.parentElement;
+  const settled = streamed()?.querySelector(".chat-prose");
+  expect(settled).toBe(text);
   expect(settled?.hasAttribute("data-enter")).toBe(false);
   expect(streamed()).toBe(group);
+});
+
+test("send button clears the input and keeps focus after a failed POST", async () => {
+  postAnswer = { status: 500, body: { error: "send_failed", message: "Unavailable" } };
+  await render(<CoordinatorThread />);
+  const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+  const send = document.querySelector<HTMLButtonElement>('button[aria-label="Send"]');
+  if (area === null || send === null) throw new Error("The composer is missing");
+  await act(async () => type(area, "Check the board"));
+  await act(async () => {
+    send.focus();
+    send.click();
+  });
+  await flush();
+  expect(posts.length).toBe(1);
+  expect(area.value).toBe("");
+  expect(document.activeElement).toBe(area);
+  expect(document.querySelector('[data-slot="coordinator-retry"]')).not.toBeNull();
+});
+
+test("folding many calls exposes an error and keeps scroll position during live updates", async () => {
+  await render(<CoordinatorThread />);
+  const list = document.querySelector<HTMLElement>('[data-slot="coordinator-thread-list"]');
+  if (list === null) throw new Error("The thread is missing");
+  Object.defineProperties(list, { scrollHeight: { value: 1000 }, clientHeight: { value: 300 } });
+  list.scrollTop = 675;
+  list.dispatchEvent(new Event("scroll"));
+  pushFrame(
+    "coordinator.message",
+    item({ seq: 20, type: "user", turnId: "new", text: "Check the board" }),
+  );
+  pushFrame(
+    "coordinator.turn",
+    item({ seq: 21, type: "turn", turnId: "new", state: "started", at: at(0) }),
+  );
+  pushFrame(
+    "coordinator.tool",
+    item({
+      seq: 22,
+      type: "tool",
+      turnId: "new",
+      callId: "read",
+      tool: "Read",
+      args: "README.md",
+      status: "error",
+    }),
+  );
+  pushFrame(
+    "coordinator.tool",
+    item({
+      seq: 23,
+      type: "tool",
+      turnId: "new",
+      callId: "board",
+      tool: "shell",
+      args: { command: "harnessd ctl board" },
+      status: "running",
+    }),
+  );
+  pushFrame("coordinator.delta", { turnId: "new", text: "Checking." });
+  await flush();
+  const folds = list.querySelectorAll('[data-slot="coordinator-thinking"]');
+  expect(folds.length).toBe(2);
+  const fold = folds[1];
+  const button = fold?.querySelector("button");
+  expect(button?.getAttribute("aria-expanded")).toBe("false");
+  expect(button?.textContent).toContain("Thinking");
+  expect(button?.textContent).toContain("Error");
+  expect(button?.textContent).toContain("harnessd ctl board");
+  expect(fold?.querySelectorAll("[data-call-id]").length).toBe(2);
+  expect(list.scrollTop).toBe(675);
+  const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+  area?.focus();
+  await act(async () => button?.click());
+  expect(button?.getAttribute("aria-expanded")).toBe("true");
+  expect(list.scrollTop).toBe(675);
+  expect(document.activeElement).toBe(area);
+  pushFrame(
+    "coordinator.tool",
+    item({
+      seq: 24,
+      type: "tool",
+      turnId: "new",
+      callId: "move",
+      tool: "shell",
+      args: { command: "harnessd ctl move MET-46 Ready" },
+      status: "error",
+      result: '{"error":"busy","message":"The issue is running"}',
+    }),
+  );
+  await flush();
+  expect(
+    list.querySelector('[data-slot="coordinator-ctl-result"][data-status="error"]')?.textContent,
+  ).toBe("Move MET-46 · busy");
+  expect(button?.getAttribute("aria-expanded")).toBe("true");
+  expect(list.scrollTop).toBe(675);
+  expect(document.activeElement).toBe(area);
 });

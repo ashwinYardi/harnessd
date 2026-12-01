@@ -9,7 +9,7 @@
 import type { HarnessId } from "@harnessd/shared";
 import { HARNESSES } from "@harnessd/shared";
 import { SendHorizontalIcon } from "lucide-react";
-import { type FormEvent, type KeyboardEvent, useState } from "react";
+import { type FormEvent, type KeyboardEvent, useRef, useState } from "react";
 import { cn } from "../lib/cn.ts";
 import type { WriteFailure } from "../lib/issue-writes.ts";
 import { hrefFor } from "../lib/route.ts";
@@ -110,7 +110,7 @@ function InlineError({ error }: { error: WriteFailure }) {
 function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
   const { value, list, ready } = pickers;
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
+    <>
       {/* The harness select sizes to its label: a service name never ellipsizes on a
           primary control (finish review). */}
       <Select
@@ -134,7 +134,7 @@ function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
         </SelectContent>
       </Select>
       <ModelMenu
-        className="w-auto max-w-56 flex-none basis-auto"
+        className="w-auto max-w-full min-w-0! flex-none basis-auto sm:max-w-56"
         describedBy={list?.state === "failed" ? "coordinator-models-reason" : undefined}
         disabled={!ready}
         label="Model of coordinator"
@@ -153,23 +153,25 @@ function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
       />
       {list?.state === "failed" && (
         <p
-          className="wrap-anywhere w-full text-muted-foreground text-xs"
+          className="order-last w-full wrap-anywhere text-muted-foreground text-xs"
           data-slot="coordinator-models-reason"
           id="coordinator-models-reason"
         >
           {list.reason}
         </p>
       )}
-    </div>
+    </>
   );
 }
 
 export function CoordinatorComposer({ pickers, running, onSend, error }: ComposerProps) {
   const [text, setText] = useState("");
+  const input = useRef<HTMLTextAreaElement>(null);
   const sendNow = () => {
     const trimmed = text.trim();
     if (trimmed === "" || running) return;
     setText("");
+    input.current?.focus({ preventScroll: true });
     onSend(trimmed);
   };
   return (
@@ -191,6 +193,7 @@ export function CoordinatorComposer({ pickers, running, onSend, error }: Compose
           composerSend(event, sendNow);
         }}
         placeholder="Message the coordinator"
+        ref={input}
         rows={2}
         value={text}
       />

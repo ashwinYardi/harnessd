@@ -1,33 +1,18 @@
-// One coordinator tool call as a card (MET-313): collapsed by default with a status mark
-// and the command line — for a ctl call the command it ran, for any other tool its name —
-// and, expanded, the args and the result. Each MET-<n> key in the args or the result links
-// to that issue's detail, and each GitHub pull-request url opens in a new tab. The card
-// renders only from durable items, so its spinner can never outlive the call.
-
 import type { ToolCallStatus } from "@harnessd/shared";
 import { CheckIcon, ChevronDownIcon, CircleXIcon } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useId, useState } from "react";
+import { commandLine, type GroupItem, thinkingText } from "../lib/chatCards.ts";
 import { cn } from "../lib/cn.ts";
 import type { ChatEntry } from "../lib/coordinator.ts";
+import { hrefFor } from "../lib/route.ts";
+import { ROUTES } from "../routes.tsx";
+import { Button } from "./ui/button.tsx";
 import { Spinner } from "./ui/spinner.tsx";
 
 /** The issue keys the team's board names. The card links each one to the issue detail. */
 const ISSUE_KEY = /\bMET-\d+\b/g;
 /** A GitHub pull request url opens in a new tab. */
 const PR_URL = /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g;
-
-/** The command line the collapsed card shows: a Bash command, or the tool's name. */
-export function commandLine(tool: string, args: unknown): string {
-  if (args !== null && typeof args === "object" && !Array.isArray(args)) {
-    const record = args as Record<string, unknown>;
-    for (const key of ["command", "cmd", "input"]) {
-      const value = record[key];
-      if (typeof value === "string" && value.trim() !== "") return value.trim();
-    }
-  }
-  if (typeof args === "string" && args.trim() !== "") return args.trim();
-  return tool;
-}
 
 /** The 44 px touch-target overlay the Button primitive ships (DESIGN.md's Fitts row). */
 export const HIT_COARSE =
@@ -131,17 +116,41 @@ export function ToolCallDetails({
   entry: Extract<ChatEntry, { kind: "tool" }>;
   onOpenIssue: (key: string) => void;
 }) {
-  const argsText =
-    typeof entry.args === "string" ? entry.args : JSON.stringify(entry.args, null, 2);
+  const { args } = entry;
+  const command = commandLine(entry.tool, args);
+  const commandOnly =
+    typeof args === "string" ||
+    (args !== null &&
+      typeof args === "object" &&
+      Object.keys(args).length === 1 &&
+      Object.entries(args).some(
+        ([key, value]) => ["command", "cmd", "input"].includes(key) && value === command,
+      ));
+  const argsText = commandOnly || args == null ? undefined : JSON.stringify(args, null, 2);
   const mark = entry.live ? "running" : entry.status;
   return (
-    <div className="flex flex-col gap-3 border-t px-3 py-3">
-      <div className="flex flex-col gap-1">
-        <p className="font-medium text-muted-foreground text-xs">Args</p>
-        <pre className="overflow-x-auto rounded-sm border bg-muted px-2 py-1.5 font-mono text-xs text-foreground leading-relaxed">
-          <code>{linkified(argsText, onOpenIssue, "args")}</code>
-        </pre>
+    <div
+      className="flex min-w-0 flex-col gap-2 border-t px-3 py-2"
+      data-call-id={entry.callId}
+      data-status={mark}
+    >
+      <div className="flex min-w-0 items-start gap-2 text-xs">
+        <StatusMark live={entry.live} status={entry.status} />
+        <code className="min-w-0 flex-1 wrap-anywhere">
+          {linkified(command, onOpenIssue, "command")}
+        </code>
+        <span className="shrink-0 text-muted-foreground">
+          {{ done: "Done", running: "Running", interrupted: "Interrupted", error: "Error" }[mark]}
+        </span>
       </div>
+      {argsText !== undefined && (
+        <div className="flex flex-col gap-1">
+          <p className="font-medium text-muted-foreground text-xs">Args</p>
+          <pre className="overflow-x-auto rounded-sm border bg-muted px-2 py-1.5 font-mono text-xs text-foreground leading-relaxed">
+            <code>{linkified(argsText, onOpenIssue, "args")}</code>
+          </pre>
+        </div>
+      )}
       {entry.result !== undefined && (
         <div className="flex flex-col gap-1">
           <p className="font-medium text-muted-foreground text-xs">Result</p>
@@ -157,46 +166,130 @@ export function ToolCallDetails({
   );
 }
 
-/** The collapsed `.tool` row of the prototype: status mark, command, chevron. */
-export function CoordinatorToolCard({
-  entry,
+export function ThinkingFold({
+  item,
   onOpenIssue,
 }: {
-  entry: Extract<ChatEntry, { kind: "tool" }>;
+  item: Extract<GroupItem, { kind: "thinking" }>;
   onOpenIssue: (key: string) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const command = commandLine(entry.tool, entry.args);
-  const mark = entry.live ? "running" : entry.status;
+  const [now, setNow] = useState(Date.now);
+  const detailsId = useId();
+  const current = item.calls.findLast((call) => call.live);
+  const running =
+    item.timing?.state === undefined &&
+    (item.timing?.startedAt !== undefined || current !== undefined);
+  const error = item.calls.some((call) => call.status === "error");
+  useEffect(() => {
+    if (!running) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [running]);
+
   return (
-    <div
-      className="min-w-0 overflow-hidden rounded-lg border bg-card transition-[border-color] duration-(--dur-hover) ease-(--ease-out) hover:border-input"
-      data-call-id={entry.callId}
-      data-slot="coordinator-tool-card"
-      data-status={mark}
-    >
-      <button
+    <div className="min-w-0 rounded-lg border bg-card" data-slot="coordinator-thinking">
+      <Button
+        aria-controls={detailsId}
         aria-expanded={open}
-        className={cn(
-          "flex min-h-8 w-full items-center gap-2 px-3 py-1.5 text-left font-mono text-xs text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
-          HIT_COARSE,
-        )}
-        onClick={() => setOpen((o) => !o)}
-        type="button"
+        className="w-full justify-start gap-2 px-3 font-normal text-muted-foreground"
+        onClick={() => setOpen((value) => !value)}
+        onMouseDown={(event) => {
+          // Keep the owner's draft active when they peek at the fold with a pointer.
+          const thread = event.currentTarget.closest('[data-slot="coordinator-thread"]');
+          if (thread?.querySelector('[data-slot="coordinator-input"]') === document.activeElement) {
+            event.preventDefault();
+          }
+        }}
+        variant="ghost"
       >
-        <StatusMark live={entry.live} status={entry.status} />
-        <span className="min-w-0 flex-1 truncate">{command}</span>
+        {running && <Spinner aria-hidden="true" className="size-3.5 shrink-0" />}
+        <span className="shrink-0 tabular-nums" aria-live={running ? "off" : undefined}>
+          {thinkingText(item, now)}
+        </span>
+        {error && (
+          <span className="flex shrink-0 items-center gap-1 text-destructive-foreground">
+            <StatusMark live={false} status="error" />
+            Error
+          </span>
+        )}
+        {current !== undefined && (
+          <code className="min-w-0 truncate text-xs">
+            {commandLine(current.tool, current.args).split("\n", 1)[0]}
+          </code>
+        )}
         <ChevronDownIcon
           aria-hidden="true"
           className={cn(
-            "size-3.5 shrink-0 text-placeholder transition-transform duration-(--dur-view) ease-(--ease-out) motion-reduce:transition-none",
+            "ml-auto shrink-0 transition-transform duration-(--dur-view) ease-(--ease-out) motion-reduce:transition-none",
             open && "rotate-180",
           )}
         />
-      </button>
-      <Expand open={open}>
-        <ToolCallDetails entry={entry} onOpenIssue={onOpenIssue} />
-      </Expand>
+      </Button>
+      <div id={detailsId}>
+        <Expand open={open}>
+          {item.calls.map((call) => (
+            <ToolCallDetails key={call.key} entry={call} onOpenIssue={onOpenIssue} />
+          ))}
+        </Expand>
+      </div>
+    </div>
+  );
+}
+
+export function CtlResultCard({
+  item,
+  onOpenIssue,
+}: {
+  item: Extract<GroupItem, { kind: "result" }>;
+  onOpenIssue: (key: string) => void;
+}) {
+  const { call, result } = item;
+  const status = result.error === undefined ? call.status : "error";
+  const key = result.key;
+  const parts = key === undefined ? undefined : result.summary.split(key);
+  return (
+    <div
+      className={cn(
+        "flex min-w-0 items-start gap-2 rounded-lg border bg-card px-3 py-2 text-sm pointer-coarse:min-h-11",
+        status === "error" && "border-destructive-foreground",
+      )}
+      data-slot="coordinator-ctl-result"
+      data-call-id={call.callId}
+      data-status={status}
+    >
+      <span className="mt-0.5">
+        <StatusMark live={call.live && status !== "error"} status={status} />
+      </span>
+      <p className="min-w-0 wrap-anywhere">
+        {key === undefined || parts === undefined || parts.length < 2 ? (
+          result.summary
+        ) : (
+          <>
+            {parts[0]}
+            <a
+              className={cn(
+                "rounded-sm font-mono underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
+                HIT_COARSE,
+              )}
+              href={hrefFor({ view: "board" }, ROUTES)}
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                event.preventDefault();
+                onOpenIssue(key);
+              }}
+            >
+              {key}
+            </a>
+            {parts.slice(1).join(key)}
+          </>
+        )}
+        {result.error !== undefined && (
+          <span className="text-destructive-foreground"> · {result.error}</span>
+        )}
+        {status === "interrupted" && <span className="text-muted-foreground"> · Interrupted</span>}
+        {status === "running" && <span className="text-muted-foreground"> · Running</span>}
+      </p>
     </div>
   );
 }

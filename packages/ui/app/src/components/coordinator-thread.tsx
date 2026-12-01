@@ -68,10 +68,11 @@ import {
 } from "./coordinator-composer.tsx";
 import { CoordinatorQuestionCard } from "./coordinator-question-card.tsx";
 import {
-  CoordinatorToolCard,
+  CtlResultCard,
   Expand,
   HIT_COARSE,
   StatusMark,
+  ThinkingFold,
   ToolCallDetails,
 } from "./coordinator-tool-card.tsx";
 import {
@@ -973,15 +974,15 @@ function GroupEntry({
 }) {
   switch (entry.kind) {
     case "message":
-      return <div className="chat-prose min-w-0">{renderMarkdown(entry.text)}</div>;
     case "streaming":
       return (
-        <div className="chat-prose min-w-0 text-muted-foreground" data-slot="coordinator-streaming">
+        <div
+          className="chat-prose min-w-0 [&_:is(p,ul,ol)]:text-wrap"
+          data-slot={entry.kind === "streaming" ? "coordinator-streaming" : undefined}
+        >
           {renderMarkdown(entry.text)}
         </div>
       );
-    case "tool":
-      return <CoordinatorToolCard entry={entry} onOpenIssue={onOpenIssue} />;
     case "question":
       return (
         <CoordinatorQuestionCard
@@ -1039,20 +1040,29 @@ function ThreadList({
   onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
   onRetryAnswer: (questionId: string) => void;
 }) {
-  const rows = chatRows(threadView(state), merges);
+  const rows = chatRows(threadView(state), merges, state.items);
   const enters = useEntrances(live);
   const scroller = useRef<HTMLDivElement | null>(null);
+  const content = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const onScroll = () => {
     const el = scroller.current;
     if (el === null) return;
-    pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
   };
-  useLayoutEffect(() => {
+  const pinToBottom = useCallback(() => {
     const el = scroller.current;
     if (el === null || !pinned.current) return;
     el.scrollTop = el.scrollHeight;
-  });
+  }, []);
+  useLayoutEffect(pinToBottom);
+  const hasRows = rows.length > 0;
+  useLayoutEffect(() => {
+    if (!hasRows || content.current === null) return;
+    const observer = new ResizeObserver(pinToBottom);
+    observer.observe(content.current);
+    return () => observer.disconnect();
+  }, [hasRows, pinToBottom]);
   if (rows.length === 0) {
     return (
       <div
@@ -1076,85 +1086,94 @@ function ThreadList({
   const lastGroup = rows.findLastIndex((row) => row.kind === "group");
   return (
     <div
-      className={cn("coord-thread min-h-0 flex-1", variant === "panel" && "px-3")}
+      className={cn(
+        "coord-thread min-h-0 flex-1 [overflow-anchor:none]",
+        variant === "panel" && "px-3",
+      )}
       data-slot="coordinator-thread-list"
       onScroll={onScroll}
       ref={scroller}
       role="log"
       aria-label="Conversation"
     >
-      {rows.map((row, index) => {
-        if (row.kind === "divider") {
-          const entry = row.entry as Extract<ChatEntry, { kind: "compaction" }>;
-          return <CompactionDivider key={row.key} summary={entry.summary} />;
-        }
-        if (row.kind === "owner") {
-          const enter = enters(row.key);
-          return row.entry.kind === "pending" ? (
-            <PendingBubble
-              enter={enter}
-              key={row.key}
-              message={row.entry.message}
-              onRetry={onRetry}
-            />
-          ) : (
-            <OwnerBubble enter={enter} key={row.key}>
-              <p className="whitespace-pre-wrap text-sm">
-                {row.entry.kind === "message" ? row.entry.text : ""}
-              </p>
-            </OwnerBubble>
-          );
-        }
-        const first = row.items[0];
-        // A new group enters whole, its character with it; inside it nothing moves twice.
-        const groupEnters = first !== undefined && enters(row.key, arrivalKey(first));
-        if (groupEnters) for (const item of row.items) enters(item.key, "");
-        return (
-          <div
-            className={cn("grid grid-cols-[28px_minmax(0,1fr)] gap-3", groupEnters && ENTER)}
-            data-enter={groupEnters ? "" : undefined}
-            data-slot="coordinator-group"
-            key={row.key}
-          >
-            <span className="sticky top-6 self-start" data-slot="coordinator-gutter">
-              <AgentAvatar
-                agentRole="coordinator"
-                mark={false}
-                character={agent?.character}
-                name={agent?.name ?? "coordinator"}
-                ringEnter={false}
-                size={28}
-                state={index === lastGroup ? liveState : "idle"}
+      <div className="grid min-w-0 gap-5" ref={content}>
+        {rows.map((row, index) => {
+          if (row.kind === "divider") {
+            const entry = row.entry as Extract<ChatEntry, { kind: "compaction" }>;
+            return <CompactionDivider key={row.key} summary={entry.summary} />;
+          }
+          if (row.kind === "owner") {
+            const enter = enters(row.key);
+            return row.entry.kind === "pending" ? (
+              <PendingBubble
+                enter={enter}
+                key={row.key}
+                message={row.entry.message}
+                onRetry={onRetry}
               />
-            </span>
-            <div className="grid min-w-0 gap-3">
-              {row.items.map((item) => {
-                const enter = enters(item.key, arrivalKey(item));
-                return (
-                  <div
-                    className={cn("min-w-0", enter && ENTER)}
-                    data-enter={enter ? "" : undefined}
-                    key={item.key}
-                  >
-                    {item.kind === "plan" ? (
-                      <PlanCard item={item} onOpenIssue={onOpenIssue} />
-                    ) : item.kind === "merge" ? (
-                      <MergeCard merge={item.merge} onOpenIssue={onOpenIssue} />
-                    ) : (
-                      <GroupEntry
-                        entry={item.entry}
-                        onAnswer={onAnswer}
-                        onOpenIssue={onOpenIssue}
-                        onRetryAnswer={onRetryAnswer}
-                      />
-                    )}
-                  </div>
-                );
-              })}
+            ) : (
+              <OwnerBubble enter={enter} key={row.key}>
+                <p className="whitespace-pre-wrap text-sm">
+                  {row.entry.kind === "message" ? row.entry.text : ""}
+                </p>
+              </OwnerBubble>
+            );
+          }
+          const first = row.items[0];
+          // A new group enters whole, its character with it; inside it nothing moves twice.
+          const groupEnters = first !== undefined && enters(row.key, arrivalKey(first));
+          if (groupEnters) for (const item of row.items) enters(item.key, "");
+          return (
+            <div
+              className={cn("grid grid-cols-[28px_minmax(0,1fr)] gap-3", groupEnters && ENTER)}
+              data-enter={groupEnters ? "" : undefined}
+              data-slot="coordinator-group"
+              key={row.key}
+            >
+              <span className="sticky top-6 self-start" data-slot="coordinator-gutter">
+                <AgentAvatar
+                  agentRole="coordinator"
+                  mark={false}
+                  character={agent?.character}
+                  name={agent?.name ?? "coordinator"}
+                  ringEnter={false}
+                  size={28}
+                  state={index === lastGroup ? liveState : "idle"}
+                />
+              </span>
+              <div className="grid min-w-0 gap-3">
+                {row.items.map((item) => {
+                  const enter = enters(item.key, arrivalKey(item));
+                  return (
+                    <div
+                      className={cn("min-w-0", enter && ENTER)}
+                      data-enter={enter ? "" : undefined}
+                      key={item.key}
+                    >
+                      {item.kind === "plan" ? (
+                        <PlanCard item={item} onOpenIssue={onOpenIssue} />
+                      ) : item.kind === "merge" ? (
+                        <MergeCard merge={item.merge} onOpenIssue={onOpenIssue} />
+                      ) : item.kind === "thinking" ? (
+                        <ThinkingFold item={item} onOpenIssue={onOpenIssue} />
+                      ) : item.kind === "result" ? (
+                        <CtlResultCard item={item} onOpenIssue={onOpenIssue} />
+                      ) : (
+                        <GroupEntry
+                          entry={item.entry}
+                          onAnswer={onAnswer}
+                          onOpenIssue={onOpenIssue}
+                          onRetryAnswer={onRetryAnswer}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
     </div>
   );
 }

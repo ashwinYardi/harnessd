@@ -1060,12 +1060,12 @@ if (!empty) {
     tool: "Bash",
     args: { command: "harnessd ctl issue show MET-46" },
     status: "done",
-    result: "MET-46 — Vault search ranks recent decisions first. Ready, no blockers, no parts.",
+    result: "MET-46 — Vault search ranks recent decisions first. Backlog, no blockers, no parts.",
   });
   pushChat({
     type: "assistant",
     turnId: "demo-seed",
-    text: "**MET-46** sits in Ready with no blockers and no parts — it is next in the loop's queue. See [MET-46](https://linear.app/demo/issue/MET-46).",
+    text: "**MET-46** is in Backlog with no blockers and no parts. See [MET-46](https://linear.app/demo/issue/MET-46).",
   });
   pushChat({ type: "turn", turnId: "demo-seed", state: "ended" });
 
@@ -1169,6 +1169,61 @@ if (!empty) {
     text: "Yes. PR #36 merged after QA passed on both themes. MET-61 is next, and backend picks it up when it moves to Ready.",
   });
   pushChat({ type: "turn", turnId: "demo-merge", state: "ended" });
+
+  const inspectTurn = "demo-inspect";
+  pushChat({ type: "user", turnId: inspectTurn, text: "Check MET-46 before we pause the loop." });
+  pushChat({
+    type: "turn",
+    turnId: inspectTurn,
+    state: "started",
+    at: new Date(Date.now() - 12_000).toISOString(),
+  });
+  for (const [command, status, result] of [
+    ["harnessd ctl board", "done", '{"issues":[{"key":"MET-46","state":"Backlog"}]}'],
+    ["harnessd ctl show MET-46", "done", '{"issue":{"key":"MET-46","state":"Backlog"}}'],
+    ["rg MET-46 docs/decisions", "error", "No matching decision records."],
+  ] as const) {
+    pushChat({
+      type: "tool",
+      turnId: inspectTurn,
+      callId: command,
+      tool: "Bash",
+      args: { command },
+      status,
+      result,
+    });
+  }
+  pushChat({
+    type: "assistant",
+    turnId: inspectTurn,
+    text: "MET-46 is in Backlog with no blockers.",
+  });
+  pushChat({ type: "turn", turnId: inspectTurn, state: "ended" });
+
+  const writeTurn = "demo-write";
+  pushChat({
+    type: "user",
+    turnId: writeTurn,
+    text: "Move MET-46 to Ready, comment, then cycle the loop.",
+  });
+  pushChat({ type: "turn", turnId: writeTurn, state: "started" });
+  for (const [command, output] of [
+    ["harnessd ctl move MET-46 Ready", { key: "MET-46", state: "Ready" }],
+    ['harnessd ctl comment MET-46 "Ready for the next run."', { key: "MET-46" }],
+    ["harnessd ctl pause", { paused: true }],
+    ["harnessd ctl resume", { paused: false }],
+  ] as const) {
+    pushChat({
+      type: "tool",
+      turnId: writeTurn,
+      callId: command,
+      tool: "Bash",
+      args: { command },
+      status: "done",
+      result: JSON.stringify(output),
+    });
+  }
+  pushChat({ type: "turn", turnId: writeTurn, state: "ended" });
 }
 
 /** The scripted reply's live turn, for the stop route and the one-at-a-time rule. */

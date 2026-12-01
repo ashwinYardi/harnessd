@@ -1,10 +1,6 @@
-// The coordinator thread's Studio layout (MET-332): the render list from lib/coordinator.ts
-// folded into what the prototype draws. Owner messages stand alone at the right; the
-// coordinator's entries share one group with one gutter character; the compaction divider
-// spans the column. Two cards come only from data that exists today, with no new wire item:
-// the plan card gathers a turn's `harnessd ctl issue create` calls, and the merge card shows
-// a PR that the Studio read lists as merged today, at the first entry that names it.
-import type { StudioMerge } from "@harnessd/shared";
+// Project the stored thread into Studio chat rows. Group ordinary tools and creates by
+// turn, and keep ctl write outcomes and merged PRs alongside them in conversation order.
+import type { CoordinatorItem, StudioMerge } from "@harnessd/shared";
 import type { ChatEntry } from "./coordinator.ts";
 
 export type ToolEntry = Extract<ChatEntry, { kind: "tool" }>;
@@ -16,10 +12,12 @@ export interface PlanPart {
   title: string;
 }
 
-/** What a coordinator group holds: a thread entry, a plan card or a merge card. */
+/** An item in the coordinator’s side of the conversation. */
 export type GroupItem =
   | { kind: "entry"; key: string; entry: ChatEntry }
   | { kind: "plan"; key: string; turnId: string; parts: PlanPart[]; state?: string }
+  | { kind: "thinking"; key: string; calls: ToolEntry[]; timing?: TurnTiming }
+  | { kind: "result"; key: string; call: ToolEntry; result: CtlResult }
   | { kind: "merge"; key: string; merge: StudioMerge; anchor: string };
 
 /** One row of the thread: an owner message, a divider, or a coordinator group. */
@@ -28,23 +26,188 @@ export type ChatRow =
   | { kind: "divider"; key: string; entry: ChatEntry }
   | { kind: "group"; key: string; items: GroupItem[] };
 
-const CREATE = /\bharnessd\s+ctl\s+(?:issue\s+)?create\b/;
 const ISSUE_KEY = /\b[A-Z][A-Z0-9]*-\d+\b/;
 const PR_MENTION = /(?:\bPR\s*#|\/pull\/)(\d+)\b/gi;
 
-/** The command a tool call ran: a Bash command, or the tool's name. */
-function commandOf(entry: ToolEntry): string {
-  const args = entry.args;
+/** The adapter's command, when the tool supplies one. */
+export function commandLine(tool: string, args: unknown): string {
   if (args !== null && typeof args === "object" && !Array.isArray(args)) {
-    const command = (args as Record<string, unknown>).command;
-    if (typeof command === "string") return command;
+    const record = args as Record<string, unknown>;
+    for (const key of ["command", "cmd", "input", "argv"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim() !== "") return value.trim();
+      if (Array.isArray(value) && value.every((part) => typeof part === "string")) {
+        return value.join(" ");
+      }
+    }
   }
-  return typeof args === "string" ? args : entry.tool;
+  if (Array.isArray(args) && args.every((part) => typeof part === "string")) return args.join(" ");
+  if (typeof args === "string" && args.trim() !== "") return args.trim();
+  return tool;
 }
 
-/** True for a `harnessd ctl issue create` call. */
+const commandOf = (entry: ToolEntry) => commandLine(entry.tool, entry.args);
+
+function shellWords(command: string): string[] {
+  // Keep quoted arguments together, including fragments in words such as --state="In Progress".
+  return (command.match(/(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\;&|<>])+/g) ?? []).map((word) =>
+    word.replace(
+      /'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
+      (_, single, double, escaped) => single ?? double?.replace(/\\(["\\$])/g, "$1") ?? escaped,
+    ),
+  );
+}
+
+function ctlArgs(entry: ToolEntry): string[] {
+  const input = entry.args;
+  const argv = Array.isArray(input)
+    ? input
+    : input !== null && typeof input === "object"
+      ? (input as Record<string, unknown>).argv
+      : undefined;
+  const words =
+    Array.isArray(argv) && argv.every((part) => typeof part === "string")
+      ? argv
+      : shellWords(commandOf(entry));
+  // Codex records the shell invocation around the command.
+  const command =
+    /(?:^|\/)(?:bash|zsh|sh)$/.test(words[0] ?? "") && /^-[il]*c$/.test(words[1] ?? "")
+      ? shellWords(words[2] ?? "")
+      : words;
+  if (!/(?:^|\/)harnessd$/.test(command[0] ?? "") || command[1] !== "ctl") return [];
+  return command.slice(command[2] === "issue" ? 3 : 2);
+}
+
+/** True for a ctl create call, which belongs to the turn's plan. */
 export function isCreateCall(entry: ToolEntry): boolean {
-  return CREATE.test(commandOf(entry));
+  return ctlArgs(entry)[0] === "create";
+}
+
+interface CtlResult {
+  key?: string;
+  summary: string;
+  error?: string;
+}
+
+function resultFields(result: string | undefined): Record<string, unknown> {
+  // Some shell adapters prefix stdout with execution metadata.
+  const candidates = [result ?? "", ...(result ?? "").split("\n").reverse()];
+  for (const candidate of candidates) {
+    if (!candidate.trimStart().startsWith("{")) continue;
+    try {
+      return JSON.parse(candidate) as Record<string, unknown>;
+    } catch {
+      // A partial or non-JSON tool result still has its argv.
+    }
+  }
+  return {};
+}
+
+function ctlResult(call: ToolEntry): CtlResult | undefined {
+  const [action, issue, ...args] = ctlArgs(call);
+  const loop = action === "pause" || action === "resume";
+  if (
+    !loop &&
+    action !== "move" &&
+    action !== "reorder" &&
+    action !== "comment" &&
+    action !== "edit" &&
+    action !== "cancel"
+  )
+    return undefined;
+  const output = resultFields(call.result);
+  const key = loop
+    ? undefined
+    : (ISSUE_KEY.exec(typeof output.key === "string" ? output.key : "")?.[0] ??
+      ISSUE_KEY.exec(issue ?? "")?.[0]);
+  const subject = key ?? "issue";
+  const state =
+    typeof output.state === "string"
+      ? output.state
+      : args[0] === "--state"
+        ? args[1]
+        : args[0]?.startsWith("--state=")
+          ? args[0].slice(8)
+          : args[0]?.startsWith("-")
+            ? undefined
+            : args[0];
+  let summary: string;
+  switch (action) {
+    case "move":
+    case "cancel":
+      summary =
+        state || action === "cancel"
+          ? `${subject} moved to ${state ?? "Canceled"}`
+          : `${subject} moved`;
+      break;
+    case "reorder":
+      summary = `${subject} reordered`;
+      break;
+    case "comment":
+      summary = `Comment on ${subject}`;
+      break;
+    case "edit":
+      summary = `${subject} edited`;
+      break;
+    case "pause":
+      summary = "Loop paused";
+      break;
+    case "resume":
+      summary = "Loop resumed";
+      break;
+  }
+  const error =
+    typeof output.error === "string"
+      ? output.error
+      : call.status === "error"
+        ? "Tool error"
+        : undefined;
+  if (error !== undefined || call.status !== "done") {
+    const verb = action[0]?.toUpperCase() + action.slice(1);
+    summary = `${verb} ${loop ? "loop" : subject}`;
+  }
+  return {
+    summary,
+    ...(key === undefined ? {} : { key }),
+    ...(error === undefined ? {} : { error }),
+  };
+}
+
+interface TurnTiming {
+  startedAt?: number;
+  endedAt?: number;
+  state?: "ended" | "stopped" | "failed";
+}
+
+function turnTimings(items: readonly CoordinatorItem[]): Map<string, TurnTiming> {
+  const turns = new Map<string, TurnTiming>();
+  for (const item of items) {
+    if (item.type !== "turn") continue;
+    const timing = turns.get(item.turnId) ?? {};
+    if (item.state === "started") timing.startedAt = Date.parse(item.at);
+    else {
+      timing.endedAt = Date.parse(item.at);
+      timing.state = item.state;
+    }
+    turns.set(item.turnId, timing);
+  }
+  return turns;
+}
+
+export function thinkingText(item: Extract<GroupItem, { kind: "thinking" }>, now: number): string {
+  const { timing, calls } = item;
+  const running =
+    timing?.state === undefined &&
+    (timing?.startedAt !== undefined || calls.some((call) => call.live));
+  const elapsed =
+    timing?.startedAt === undefined
+      ? 0
+      : Math.floor(((timing.endedAt ?? now) - timing.startedAt) / 1000);
+  const seconds = Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
+  const time = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  const outcome =
+    timing?.state === "stopped" || timing?.state === "failed" ? ` · ${timing.state}` : "";
+  return running ? `Thinking · ${time}` : `Thought for ${time}${outcome}`;
 }
 
 /** A flag's value in a command line: `--title "x"`, `--title 'x'` or `--title x`. */
@@ -114,7 +277,13 @@ function planState(parts: readonly PlanPart[]): string | undefined {
  * The thread as rows. `merged` is today's merges from the Studio read model; each shows
  * once, as a card just before the first entry that names its PR.
  */
-export function chatRows(entries: readonly ChatEntry[], merged: readonly StudioMerge[]): ChatRow[] {
+export function chatRows(
+  entries: readonly ChatEntry[],
+  merged: readonly StudioMerge[],
+  items: readonly CoordinatorItem[] = [],
+): ChatRow[] {
+  const timings = turnTimings(items);
+  const folds = new Map<string, Extract<GroupItem, { kind: "thinking" }>>();
   const rows: ChatRow[] = [];
   const plans = new Map<string, Extract<GroupItem, { kind: "plan" }>>();
   const shownMerges = new Set<number>();
@@ -168,6 +337,28 @@ export function chatRows(entries: readonly ChatEntry[], merged: readonly StudioM
       push(fresh);
       continue;
     }
+    if (entry.kind === "tool") {
+      const result = ctlResult(entry);
+      if (result !== undefined) {
+        push({ kind: "result", key: entry.key, call: entry, result });
+      } else {
+        const existing = folds.get(entry.turnId);
+        if (existing !== undefined) {
+          existing.calls.push(entry);
+        } else {
+          const timing = timings.get(entry.turnId);
+          const fold: Extract<GroupItem, { kind: "thinking" }> = {
+            kind: "thinking",
+            key: `thinking-${entry.turnId}`,
+            calls: [entry],
+            ...(timing === undefined ? {} : { timing }),
+          };
+          folds.set(entry.turnId, fold);
+          push(fold);
+        }
+      }
+      continue;
+    }
     push({ kind: "entry", key: entry.key, entry });
   }
   for (const plan of plans.values()) {
@@ -184,6 +375,8 @@ export function arrivalKey(item: GroupItem): string {
       return item.parts[0]?.call.key ?? item.key;
     case "merge":
       return item.anchor;
+    case "thinking":
+      return item.calls[0]?.key ?? item.key;
     default:
       return item.key;
   }
