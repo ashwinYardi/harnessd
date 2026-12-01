@@ -192,7 +192,10 @@ function LayerBlock({ layer, index }: { layer: TeamLayerRow; index: number }) {
   const empty = layer.text.trim() === "";
   return (
     <li
-      className="flex min-w-0 flex-col gap-1.5 rounded-lg border bg-card p-3"
+      className={cn(
+        "flex min-w-0 flex-col gap-1.5 rounded-lg border bg-card p-3",
+        empty && "bg-transparent py-2",
+      )}
       data-layer-source={layer.source}
     >
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
@@ -206,13 +209,18 @@ function LayerBlock({ layer, index }: { layer: TeamLayerRow; index: number }) {
         >
           {layer.file}
         </span>
-        <span className="ml-auto shrink-0 text-meta text-muted-foreground">read-only</span>
+        {empty ? (
+          <span
+            className="ml-auto shrink-0 font-mono text-meta text-muted-foreground"
+            data-slot="layer-empty"
+          >
+            empty
+          </span>
+        ) : (
+          <span className="ml-auto shrink-0 text-meta text-muted-foreground">read-only</span>
+        )}
       </div>
-      {empty ? (
-        <p className="font-mono text-meta text-muted-foreground" data-slot="layer-empty">
-          empty
-        </p>
-      ) : (
+      {!empty && (
         <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-muted-foreground text-xs leading-relaxed">
           {layer.text}
         </pre>
