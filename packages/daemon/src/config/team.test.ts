@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { parseConfigFile } from "@harnessd/shared";
+import { CHARACTERS, parseConfigFile } from "@harnessd/shared";
 import { parse } from "smol-toml";
+import { saveMissingCharacters } from "./characters.ts";
+import { loadConfig } from "./load.ts";
 import { applyTeam, insertCharacters, TeamEditError } from "./team.ts";
 
 const FILE = `# Workspace config for this repo.
@@ -233,3 +238,43 @@ test("character-only edits preserve the original text and skip an existing pick"
   assert.equal(updated, file.replace("[agents.qa]\n", '[agents.qa]\ncharacter = "peep-03"\n'));
   assert.equal(parseConfigFile(parse(updated), "config.toml").agents?.qa?.character, "peep-03");
 });
+
+for (const [form, declaration] of [
+  ["dotted", 'agents.backend.model = "" # Keep the default'],
+  ["inline", 'agents = { backend = { model = "" } } # Keep the default'],
+] as const) {
+  test(`startup backfills every default in a ${form} roster and never rewrites it on restart`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "harnessd-team-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const globalDir = join(root, "global");
+    const workspaceDir = join(root, "workspace");
+    await mkdir(globalDir);
+    const path = join(globalDir, "config.toml");
+    await writeFile(
+      path,
+      `# Roster\n${declaration}\n\n[linear]\nteam_id = "MET" # Keep this too\n`,
+    );
+    const load = () => loadConfig({ globalDir, workspaceDir });
+    const saved = await saveMissingCharacters(globalDir, workspaceDir, await load(), () => 0);
+    const ids = Object.values(saved.agents).map((agent) => agent.character);
+    assert.equal(ids.length, 5);
+    assert.equal(new Set(ids).size, 5);
+    assert.ok(ids.every((id) => CHARACTERS.some((preset) => preset.id === id)));
+    const text = await readFile(path, "utf8");
+    for (const fragment of [
+      "# Roster",
+      'model = ""',
+      "# Keep the default",
+      '[linear]\nteam_id = "MET" # Keep this too',
+    ]) {
+      assert.ok(text.includes(fragment), fragment);
+    }
+    const before = await stat(path);
+    const again = await saveMissingCharacters(globalDir, workspaceDir, await load(), () =>
+      assert.fail("repicked"),
+    );
+    assert.deepEqual(again.agents, saved.agents);
+    assert.equal((await stat(path)).ino, before.ino);
+    assert.equal((await stat(path)).mtimeMs, before.mtimeMs);
+  });
+}

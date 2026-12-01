@@ -7,6 +7,7 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type AgentRole,
+  CHARACTERS,
   type Check,
   ConfigError,
   DEFAULT_AGENTS,
@@ -783,10 +784,16 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       }
       change.remove = [...change.remove, agent.name];
     }
-    // Reserve the old roster's picks through the edit so a rename gets a fresh face.
-    const used = current.agents.flatMap((agent) =>
+    // The request represents a rename as a removal and an addition. Exclude
+    // departing faces so the new row cannot inherit a removed row's character.
+    const departing = current.agents.filter((agent) => agent.removable && !wanted.has(agent.name));
+    const excluded = departing.flatMap((agent) =>
       agent.character === undefined ? [] : [agent.character],
     );
+    const used = current.agents.flatMap((agent) =>
+      agent.character === undefined || departing.includes(agent) ? [] : [agent.character],
+    );
+    let addition = 0;
     for (const row of rows) {
       const now = merged.get(row.name);
       if (now && unchanged(now, row)) continue;
@@ -799,7 +806,15 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         model: row.model ?? "",
       };
       if (now === undefined) {
-        entry.character = pickCharacter(used);
+        // A bulk replacement can remove every preset. In that case pair the
+        // removals and additions in roster order and exclude the paired face.
+        const paired = departing[addition++]?.character;
+        const avoid = CHARACTERS.every((preset) => excluded.includes(preset.id))
+          ? paired === undefined
+            ? []
+            : [paired]
+          : excluded;
+        entry.character = pickCharacter(used, Math.random, avoid);
         used.push(entry.character);
       }
       if (row.effort !== undefined) entry.effort = row.effort;

@@ -138,6 +138,8 @@ export interface ReviewRoundDeps {
   follow(l: LiveRun, run: AdapterRun): void;
   syncWatch(): void;
   deferWhileHeld(harness: HarnessId): AdapterRun | undefined;
+  trackFailure(agent: string, issueKey: string): (status: RunResult["status"]) => void;
+  onChange?(): void;
   noteRun(harness: HarnessId, result: RunResult, key?: string): void;
   escalate(
     target: { id: string; key: string; url?: string },
@@ -243,6 +245,8 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     syncWatch,
     deferWhileHeld,
     noteRun,
+    trackFailure,
+    onChange,
     maxTurnsFor,
     removeWithGuard,
     pauseRuns,
@@ -890,14 +894,17 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         const deferred = deferWhileHeld(adapter.id);
         if (deferred !== undefined) return deferred;
         const run = adapter.start(task, cwd);
+        const recordFailure = trackFailure(agent.name, part.key);
         l.run = run;
         follow(l, run);
+        onChange?.();
         void run.result.then(
           (result) => {
             agentResult = result;
+            recordFailure(result.status);
             noteRun(adapter.id, result, l.key);
           },
-          () => undefined,
+          () => recordFailure("error"),
         );
         const clear = (): void => {
           if (l.run === run) delete l.run;
@@ -1036,6 +1043,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       s.inFlight = s.inFlight.filter((e) => e !== entry);
       live.delete(part.id);
       syncWatch();
+      onChange?.();
       await save();
     });
     // Paused while this review was starting: stop it like the others.

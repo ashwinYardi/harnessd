@@ -1,7 +1,9 @@
 // Edits the [agents.<name>] tables of a workspace config.toml as text, so every comment,
 // blank line and other table stays as the owner wrote it (MET-28). The caller validates the
 // result with parseConfigFile before it is written.
+import { isDeepStrictEqual } from "node:util";
 import type { AgentRole, HarnessId } from "@harnessd/shared";
+import { parse, TomlError, type TomlTable } from "smol-toml";
 
 /** One agent as the Team page sets it. An empty model writes `model = ""`, the harness
  *  default; a missing model removes the key. For effort, skills and instructions (MET-343)
@@ -85,7 +87,7 @@ function unquote(name: string): string {
 }
 
 /** Finds each [agents.<name>] table and its key lines, skipping multi-line string bodies. */
-function scan(lines: readonly string[], allowParent = false): { blocks: Block[] } {
+function scan(lines: readonly string[]): { blocks: Block[] } {
   const blocks: Block[] = [];
   let open: typeof TRIPLE_DOUBLE | typeof TRIPLE_SINGLE | null = null;
   /** The key whose multi-line string is open, so its span ends where the string closes. */
@@ -108,7 +110,7 @@ function scan(lines: readonly string[], allowParent = false): { blocks: Block[] 
       const path = header[1] ?? "";
       if (current) current.end = i;
       current = undefined;
-      if (path === "agents" && !allowParent) {
+      if (path === "agents") {
         throw new TeamEditError(
           "[agents] is written as one table. Write each agent as [agents.<name>].",
         );
@@ -175,27 +177,75 @@ function keyLine(key: string, value: KeyValue, old: string | undefined): string 
 const tableHeader = (name: string) =>
   `[agents.${/^[A-Za-z0-9_-]+$/.test(name) ? name : tomlString(name)}]`;
 
+/**
+ * Try source insertions at TOML declaration boundaries. The same parser used to
+ * load config checks each candidate: it must add exactly this character, even
+ * when a boundary-looking line is inside an instruction string or comment.
+ */
 export function insertCharacters(text: string, picks: ReadonlyMap<string, string>): string {
+  for (const [name, id] of picks) text = insertCharacter(text, name, id);
+  return text;
+}
+
+function insertCharacter(text: string, name: string, id: string): string {
+  const expected = parse(text);
+  expected.agents ??= Object.create(null);
+  const agents = expected.agents as TomlTable;
+  const existing = agents[name] as TomlTable | undefined;
+  if (existing?.character !== undefined) return text;
+  agents[name] ??= Object.create(null);
+  const agent = agents[name] as TomlTable;
+  agent.character = id;
+
   const newline = text.includes("\r\n") ? "\r\n" : "\n";
-  const lines = text.split("\n");
-  const pending = new Map(picks);
-  const { blocks } = scan(lines, true);
-  for (const block of blocks.reverse()) {
-    const id = pending.get(block.name);
-    if (id === undefined) continue;
-    if (!block.keys.has("character")) {
-      const line = lines[block.header] ?? "";
-      const ending = line.endsWith("\r") ? "\r" : "";
-      lines.splice(block.header + 1, 0, `character = ${tomlString(id)}${ending}`);
+  const field = `character = ${tomlString(id)}`;
+  const key = tomlString(name);
+  const before = (at: number, insertion: string) => text.slice(0, at) + insertion + text.slice(at);
+  const matches = (candidate: string): boolean => {
+    try {
+      return isDeepStrictEqual(parse(candidate), expected);
+    } catch (error) {
+      if (error instanceof TomlError) return false;
+      throw error;
     }
-    pending.delete(block.name);
+  };
+
+  if (existing === undefined) {
+    const gap =
+      text === "" || text === "\uFEFF" ? "" : text.endsWith("\n") ? newline : newline.repeat(2);
+    const added = text + gap + [tableHeader(name), field, ""].join(newline);
+    if (matches(added)) return added;
   }
-  let updated = lines.join("\n");
-  for (const [name, id] of pending) {
-    if (updated !== "") updated += updated.endsWith(newline) ? newline : newline.repeat(2);
-    updated += [tableHeader(name), `character = ${tomlString(id)}`, ""].join(newline);
+
+  // A root dotted declaration can be extended at the start of the key section,
+  // after any initial comments. An explicit table can be extended after its header.
+  const rootAt = /^\uFEFF?(?:[ \t]*(?:#[^\r\n]*)?\r?\n)*/.exec(text)?.[0].length ?? 0;
+  const root = before(rootAt, `agents.${key}.${field}${newline}`);
+  if (matches(root)) return root;
+
+  for (const header of text.matchAll(/^\uFEFF?[ \t]*\[[^\r\n]*(?:\r?\n|$)/gm)) {
+    const at = header.index + header[0].length;
+    const terminated = header[0].endsWith("\n");
+    const ending = terminated ? (header[0].endsWith("\r\n") ? "\r\n" : "\n") : newline;
+    for (const prefix of ["", `${key}.`]) {
+      const candidate = before(at, `${terminated ? "" : ending}${prefix}${field}${ending}`);
+      if (matches(candidate)) return candidate;
+    }
   }
-  return updated;
+
+  // Inline tables are sealed. Insert inside the agent, inside an inline dotted
+  // prefix, or add a member inside the inline roster for a previously absent agent.
+  for (const brace of text.matchAll(/\{/g)) {
+    const at = brace.index + 1;
+    const separator = /^[ \t\r\n]*}/.test(text.slice(at)) ? "" : ", ";
+    const fields = existing === undefined ? [`${key} = { ${field} }`] : [field, `${key}.${field}`];
+    for (const entry of fields) {
+      const candidate = before(at, ` ${entry}${separator}`);
+      if (matches(candidate)) return candidate;
+    }
+  }
+
+  return text;
 }
 
 function tableText(name: string, entry: TeamEntry): string[] {

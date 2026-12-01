@@ -99,12 +99,17 @@ export const CHARACTERS = [
   },
 ] as const;
 
-export function pickCharacter(ids: readonly string[], random = Math.random): string {
+export function pickCharacter(
+  ids: readonly string[],
+  random = Math.random,
+  excluded: readonly string[] = [],
+): string {
   const counts = new Map<string, number>();
   for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
   const uses = (preset: (typeof CHARACTERS)[number]) => counts.get(preset.id) ?? 0;
-  const fewest = Math.min(...CHARACTERS.map(uses));
-  let choices = CHARACTERS.filter((preset) => uses(preset) === fewest);
+  const candidates = CHARACTERS.filter((preset) => !excluded.includes(preset.id));
+  const fewest = Math.min(...candidates.map(uses));
+  let choices = candidates.filter((preset) => uses(preset) === fewest);
   if (fewest === 0) {
     const women = CHARACTERS.filter((preset) => preset.look === "woman");
     const men = CHARACTERS.filter((preset) => preset.look === "man");

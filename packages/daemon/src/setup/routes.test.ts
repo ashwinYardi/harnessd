@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import {
+  CHARACTERS,
   CLAUDE_CODE_EFFORTS,
   CODEX_EFFORTS,
   type JobView,
@@ -1509,6 +1510,51 @@ test("a failed limit read answers its reason and the hold in force, never a 500 
       read: { reason: "the limit read failed: spawn EACCES" },
       hold: { until: "2026-12-01T09:00:00.000Z" },
     });
+  } finally {
+    await s.close();
+  }
+});
+
+test("renaming a teammate on a full roster picks a different character", async (t) => {
+  const roster = [
+    "coordinator",
+    "backend",
+    "frontend",
+    "qa",
+    "reviewer",
+    "writer",
+    "helper",
+    "tester",
+    "builder",
+    "planner",
+    "editor",
+    "designer",
+  ];
+  const config = roster
+    .map((name, index) => {
+      const role = index < 5 ? name : "frontend";
+      return `[agents.${name}]\nrole = "${role}"\nharness = "claude-code"\ncharacter = "${CHARACTERS[index]?.id}"\n`;
+    })
+    .join("\n");
+  const oldId = CHARACTERS[5]?.id;
+  const s = await serve({}, config);
+  // In the old picker every preset has one use, including the removed teammate's.
+  t.mock.method(Math, "random", () => 5.5 / 12);
+  try {
+    const { agents } = (await s.get("/api/team")) as { agents: TeamAgent[] };
+    const response = await s.post("/api/team", {
+      agents: agents.map(({ name, role, harness, model }) => ({
+        name: name === "writer" ? "scribe" : name,
+        role,
+        harness,
+        model,
+      })),
+    });
+    assert.equal(response.status, 200);
+    const saved = (await response.json()) as { agents: TeamAgent[] };
+    const id = saved.agents.find((agent) => agent.name === "scribe")?.character;
+    assert.ok(CHARACTERS.some((preset) => preset.id === id));
+    assert.notEqual(id, oldId);
   } finally {
     await s.close();
   }

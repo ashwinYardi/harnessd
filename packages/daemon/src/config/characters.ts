@@ -34,6 +34,7 @@ export async function saveMissingCharacters(
 
   if (picks.size > 0) {
     const updated = insertCharacters(text, picks);
+    if (updated === text) return config;
     parseConfigText(updated, path);
     if (dir === globalDir) await mkdir(dir, { recursive: true });
     const temp = `${path}.${randomUUID()}.tmp`;

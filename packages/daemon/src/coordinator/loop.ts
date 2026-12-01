@@ -1250,6 +1250,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     syncWatch,
     deferWhileHeld,
     noteRun,
+    trackFailure,
+    ...(options.onChange === undefined ? {} : { onChange: options.onChange }),
     escalate,
     maxTurnsFor,
     removeWithGuard,
