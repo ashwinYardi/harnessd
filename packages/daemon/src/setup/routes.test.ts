@@ -810,8 +810,8 @@ model = "opus"
   }
 });
 
-test("a saved backend row with harness codex passes the config validator and runs sync", async () => {
-  const s = await serve();
+test("a Codex save passes validation and a new row gets a saved character", async () => {
+  const s = await serve({}, WORKSPACE.slice(0, WORKSPACE.indexOf("# Docs writer.")));
   try {
     const team = [
       { name: "coordinator", role: "coordinator", harness: "claude-code" },
@@ -832,9 +832,26 @@ test("a saved backend row with harness codex passes the config validator and run
     });
     assert.equal(resolveAgentConfig(merged, "backend").harness, "codex");
     const listed = (await s.get("/api/team")) as {
-      agents: Array<{ name: string; harness: string }>;
+      agents: Array<{ name: string; harness: string; character?: string }>;
     };
     assert.equal(listed.agents.find((a) => a.name === "backend")?.harness, "codex");
+    const character = listed.agents.find((a) => a.name === "docs")?.character ?? "";
+    assert.match(character, /^peep-(0[1-9]|1[0-2])$/);
+    assert.equal(merged.agents.docs?.character, character);
+
+    const rename = team.map((agent) =>
+      agent.name === "docs" ? { ...agent, name: "writer" } : agent,
+    );
+    const renamed = await s.post("/api/team", { agents: rename });
+    assert.equal(renamed.status, 200);
+    const renamedTeam = (await renamed.json()) as typeof listed;
+    assert.equal(
+      renamedTeam.agents.some((a) => a.name === "docs"),
+      false,
+    );
+    const newCharacter = renamedTeam.agents.find((a) => a.name === "writer")?.character ?? "";
+    assert.match(newCharacter, /^peep-(0[1-9]|1[0-2])$/);
+    assert.notEqual(newCharacter, character);
   } finally {
     await s.close();
   }

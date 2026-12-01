@@ -5,6 +5,7 @@
 // - working: the agent has a run in the agents event (RunView.issueKey).
 // - paused: one of its runs is stopping for a pause, or it has no run while the pause or
 //   loop event says paused or setup.
+// - failed: the last run failed and the agent has not started another.
 // - limited: no run, and a hold in the snapshot limits holds its harness; the card shows
 //   the reset time (lib/limits.ts).
 // - idle: none of these.
@@ -14,7 +15,14 @@
 import type { AgentView, BoardIssue, HarnessLimit } from "@harnessd/shared";
 import { agentLimit, limitText } from "./limits.ts";
 
-export type AgentCardState = "idle" | "working" | "needs_you" | "limited" | "blocked" | "paused";
+export type AgentCardState =
+  | "idle"
+  | "working"
+  | "needs_you"
+  | "limited"
+  | "blocked"
+  | "paused"
+  | "failed";
 
 /** The loop's one-flag states the cards read: the pause event and the loop event. */
 export interface LoopFlags {
@@ -38,6 +46,7 @@ export function agentCardState(
   if (held.some((issue) => issue.blocked !== undefined && !inNeedsInput(issue))) return "blocked";
   if (agent.runs.some((run) => run.stopping)) return "paused";
   if (agent.runs.length > 0) return "working";
+  if (agent.failed !== undefined) return "failed";
   if (agentLimit(agent, holds) !== undefined) return "limited";
   if (flags.paused || flags.setup) return "paused";
   return "idle";
@@ -63,6 +72,8 @@ export function agentStateText(
     const issue = held.find((item) => item.blocked !== undefined && !inNeedsInput(item));
     return issue?.blocked ? `Blocked: ${issue.blocked}` : "Blocked";
   }
+  if (state === "failed" && agent.failed !== undefined)
+    return `Run failed on ${agent.failed.issueKey}`;
   if (state === "limited") {
     const hold = agentLimit(agent, holds);
     return hold ? limitText(hold) : "Limited";
@@ -77,6 +88,8 @@ export function agentStateWord(state: AgentCardState): string {
       return "Working";
     case "needs_you":
       return "Needs you";
+    case "failed":
+      return "Run failed";
     case "limited":
       return "Limited";
     case "blocked":

@@ -21,6 +21,7 @@ import {
   type JobView,
   OPENCODE_PROVIDER,
   parseConfigFile,
+  pickCharacter,
   SETUP_HARNESSES,
   type ServerEvent,
   type SetupHarnessId,
@@ -664,6 +665,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       role: a.role,
       harness: a.harness,
       model: a.model ?? "",
+      ...(a.character === undefined ? {} : { character: a.character }),
       effort: a.effort ?? "",
       ...(a.skills === undefined ? {} : { skills: [...a.skills] }),
       instructions: a.instructions
@@ -781,6 +783,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       }
       change.remove = [...change.remove, agent.name];
     }
+    // Reserve the old roster's picks through the edit so a rename gets a fresh face.
+    const used = current.agents.flatMap((agent) =>
+      agent.character === undefined ? [] : [agent.character],
+    );
     for (const row of rows) {
       const now = merged.get(row.name);
       if (now && unchanged(now, row)) continue;
@@ -792,6 +798,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         // already normalized a missing model to "".
         model: row.model ?? "",
       };
+      if (now === undefined) {
+        entry.character = pickCharacter(used);
+        used.push(entry.character);
+      }
       if (row.effort !== undefined) entry.effort = row.effort;
       // An effort belongs to one harness's list: a harness change that keeps it drops it.
       else if (now !== undefined && now.harness !== row.harness) entry.effort = "";

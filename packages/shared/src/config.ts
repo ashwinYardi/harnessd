@@ -159,6 +159,7 @@ export interface AgentSettings {
   opencode_permission?: OpenCodePermission;
   /** Image path (relative to the `.harnessd/` folder) or URL shown for the agent. */
   avatar?: string;
+  character?: string;
   instructions?: string;
   /** The effort level, from the harness's effort list (MET-343). Empty: the harness default. */
   effort?: string;
@@ -310,6 +311,7 @@ export interface AgentLayerEntry {
   fallback_model?: string;
   opencode_permission?: OpenCodePermission;
   avatar?: string;
+  character?: string;
   instructions?: InstructionBlock;
   effort?: string;
   skills?: string[];
@@ -348,6 +350,7 @@ export interface Agent {
   opencode_permission?: OpenCodePermission;
   /** Image path or URL; the UI shows the name's initial when unset. */
   avatar?: string;
+  character?: string;
   /** Agent-specific instructions, global first. */
   instructions: InstructionBlock[];
   /** The effort level on `harness` (MET-343). */
@@ -379,6 +382,7 @@ export interface ResolvedAgentConfig {
   fallback_model?: string;
   opencode_permission?: OpenCodePermission;
   avatar?: string;
+  character?: string;
   /** Global AGENTS.md, workspace AGENTS.md, then the agent's own instructions. */
   instructions: string;
   rules: Rule[];
@@ -631,6 +635,7 @@ export const AGENT_FIELDS = [
   "fallback_model",
   "opencode_permission",
   "avatar",
+  "character",
   "effort",
   "skills",
 ] as const;
@@ -698,6 +703,7 @@ export function parseAgentSettings(
       c,
     );
   }
+  if (t.character !== undefined) out.character = c.string(t.character, keyPath(path, "character"));
   if (t.avatar !== undefined) out.avatar = c.string(t.avatar, keyPath(path, "avatar"));
   if (t.effort !== undefined) {
     const effort = c.text(t.effort, keyPath(path, "effort"));

@@ -2,12 +2,11 @@
 // drawn by DiceBear in the browser — @dicebear/core 9.x, MIT, by Florian Körner
 // (https://github.com/dicebear/dicebear), over the Open Peeps collection, CC0 1.0, by
 // Pablo Stanley (https://github.com/dicebear/dicebear/tree/main/packages/collection-open-peeps).
-// The seed is the agent's name, so a teammate keeps its character and a rename makes a new
-// one on purpose. The state picks the expression; glasses only, so the eyes stay visible;
-// no mask. The role colour is the theatre-gel disc behind the face, never a state, and the
+// A saved preset draws the character, with a name seed for older snapshots. The state picks
+// the expression. Glasses keep the eyes visible. The role colour is the theatre-gel disc, and the
 // role mark sits on a small disc at the bottom right (40 px and up). Every state shows a
 // shape on the character — the working ring (the only loop), a dashed amber ring for
-// limited, the steady cue lamp for needs you and blocked, a hollow hold lamp for paused —
+// limited, the steady cue lamp for needs you and blocked, or an amber lamp for failed or paused —
 // and the word next to it comes from lib/agentState.ts. Reduced motion stops the ring.
 // With `stateMotion` (the Team card, MET-330), a state change after the first render moves:
 // the ring enters (260 ms) or leaves (180 ms), and the new face and the cue lamp cross in (180 ms).
@@ -17,7 +16,7 @@
 
 import { createAvatar } from "@dicebear/core";
 import * as openPeeps from "@dicebear/open-peeps";
-import type { AgentRole } from "@harnessd/shared";
+import { type AgentRole, CHARACTERS } from "@harnessd/shared";
 import {
   AppWindowIcon,
   CompassIcon,
@@ -52,8 +51,8 @@ const FACE = {
   needs_you: "concerned",
   limited: "tired",
   blocked: "solemn",
-  // A paused loop is a held state, not a worried one: the calm face carries it.
-  paused: "calm",
+  paused: "eyesClosed",
+  failed: "blank",
   won: "smile",
 } as const;
 
@@ -61,12 +60,22 @@ const FACE = {
 const ACCESSORIES = ["glasses", "glasses2", "glasses3", "glasses4", "glasses5"] as const;
 
 /**
- * The character as a data URI: the same name and state always give the same bytes, so the
+ * The character as a data URI: a saved preset and state always give the same bytes, so the
  * avatar is stable across renders, processes and themes.
  */
-export function avatarDataUri(name: string, state: AgentAvatarState): string {
+export function avatarDataUri(name: string, state: AgentAvatarState, character?: string): string {
+  const preset = CHARACTERS.find((entry) => entry.id === character);
   return createAvatar(openPeeps, {
-    seed: name,
+    seed: preset?.id ?? name,
+    ...(preset === undefined
+      ? {}
+      : {
+          head: [preset.head],
+          facialHairProbability: preset.facialHair === null ? 0 : 100,
+          ...(preset.facialHair === null ? {} : { facialHair: [preset.facialHair] }),
+          skinColor: [preset.skinColor],
+          clothingColor: [preset.clothingColor],
+        }),
     face: [FACE[state]],
     accessories: [...ACCESSORIES],
     maskProbability: 0,
@@ -111,8 +120,10 @@ const RING_TRACK: Partial<Record<AgentAvatarState, string>> = {
 };
 
 export interface AgentAvatarProps {
-  /** The agent's name: the seed, so the name draws the character. */
+  /** The agent's name supplies the fallback seed. */
   name: string;
+  /** The saved Open Peeps preset ID. */
+  character?: string | undefined;
   /** The agent's role: its gel is the disc and its mark sits on the character. */
   agentRole: AgentRole;
   /** One of the seven fixed sizes. */
@@ -264,8 +275,11 @@ function Ring({
 }
 
 /** The corner lamp a state shows, if any. */
-const lampOf = (state: AgentAvatarState): "cue" | "hold" | undefined =>
-  state === "needs_you" || state === "blocked" ? "cue" : state === "paused" ? "hold" : undefined;
+const lampOf = (state: AgentAvatarState): "cue" | "hold" | "failed" | undefined => {
+  if (state === "needs_you" || state === "blocked") return "cue";
+  if (state === "paused") return "hold";
+  if (state === "failed") return "failed";
+};
 
 /** The crossfade a layer runs under stateMotion: 180 ms ease-out, from where it stands. */
 const fadeLayer = (layer: Layer<unknown>) =>
@@ -298,8 +312,11 @@ function fadeOutFace(host: HTMLElement, src: string, calm: boolean, size: number
   if (typeof copy.animate !== "function") return;
   host.prepend(copy);
   const css = getComputedStyle(host);
+  // Browsers can serialize the registered time token in seconds.
+  const base = css.getPropertyValue("--dur-base").trim();
+  const duration = Number.parseFloat(base) * (base.endsWith("ms") ? 1 : 1000);
   const fade = copy.animate([{ opacity: 1 }, { opacity: 0 }], {
-    duration: Number.parseFloat(css.getPropertyValue("--dur-base")) || 180,
+    duration: Number.isFinite(duration) ? duration : 180,
     easing: css.getPropertyValue("--ease-out").trim() || "ease-out",
     fill: "forwards",
   });
@@ -308,6 +325,7 @@ function fadeOutFace(host: HTMLElement, src: string, calm: boolean, size: number
 
 export function AgentAvatar({
   name,
+  character,
   agentRole,
   size,
   state,
@@ -316,8 +334,7 @@ export function AgentAvatar({
   mark = true,
   className,
 }: AgentAvatarProps) {
-  // One generation per name and state: the same pair gives the same URI.
-  const uri = useMemo(() => avatarDataUri(name, state), [name, state]);
+  const uri = useMemo(() => avatarDataUri(name, state, character), [name, state, character]);
   const track = RING_TRACK[state];
   const Mark = MARK[agentRole];
   // The lamp scales down with the character; below 40 px the mark gives way to it.
@@ -362,7 +379,7 @@ export function AgentAvatar({
           width={size}
         />
         {/* The old faces fade out on top (fadeOutFace); React never renders into it. */}
-        <span className="absolute inset-0" ref={fading} />
+        <span className="absolute inset-0" data-slot="agent-face-fade" ref={fading} />
       </span>
       {/* One slot: the live ring stays mounted through its leave, so its arc never resets. */}
       {stateMotion
@@ -390,13 +407,15 @@ export function AgentAvatar({
           <Mark className="size-[62%] stroke-[2.25]" />
         </span>
       )}
-      {/* The steady cue lamp (needs you, blocked) or the hollow hold lamp (paused). It never
+      {/* The steady cue or amber lamp. It never
           pulses; under stateMotion it crosses in and out over 180 ms from where it stands. */}
       {lamps.map((lamp) => (
         <span
           className={cn(
             "absolute top-[-2px] right-[-2px] rounded-full shadow-[0_0_0_2px_var(--surface)]",
-            lamp.id === "cue" ? "bg-error" : "border-2 border-warning bg-transparent",
+            lamp.id === "cue" && "bg-error",
+            lamp.id === "hold" && "border-2 border-warning bg-transparent",
+            lamp.id === "failed" && "bg-warning",
             small ? "size-2.5" : "size-3",
             stateMotion ? fadeLayer(lamp) : enterAtMount && "animate-crossfade",
           )}
@@ -422,6 +441,7 @@ const LAMP_SHAPE: Record<AgentCardState, string> = {
     "border-2 border-transparent bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]",
   blocked:
     "border-2 border-transparent bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]",
+  failed: "border-2 border-transparent bg-warning",
   limited: "border-2 border-warning bg-transparent",
   paused: "border-2 border-warning bg-transparent",
   idle: "border-2 border-placeholder bg-transparent",
@@ -432,6 +452,7 @@ const LAMP_WORD: Record<AgentCardState, string> = {
   working: "text-success-foreground",
   needs_you: "font-semibold text-error-foreground",
   blocked: "font-semibold text-error-foreground",
+  failed: "text-warning-foreground",
   limited: "text-warning-foreground",
   paused: "text-warning-foreground",
   idle: "text-muted-foreground",

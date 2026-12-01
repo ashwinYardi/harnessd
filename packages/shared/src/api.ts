@@ -132,6 +132,7 @@ export interface Check {
 
 /** One team agent, as GET /api/team returns it (MET-28). */
 export interface TeamAgent {
+  character?: string;
   name: string;
   role: AgentRole;
   harness: HarnessId;

@@ -51,6 +51,7 @@ export function effortsOf(harness: HarnessId): readonly string[] {
 
 export * from "./adapter.ts";
 export * from "./api.ts";
+export { CHARACTERS, pickCharacter } from "./characters.ts";
 export * from "./config.ts";
 export * from "./coordinator.ts";
 export * from "./events.ts";

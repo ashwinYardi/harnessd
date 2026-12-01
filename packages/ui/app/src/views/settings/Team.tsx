@@ -279,12 +279,12 @@ export function Team() {
                   <tr className="border-t align-top" key={row.key}>
                     <td className="px-4 py-2">
                       <div className="flex min-w-0 items-start gap-3">
-                        {/* The teammate's character (28 px) and role chip: the name seeds the
-                          face, so a new row draws one once it has a name. */}
+                        {/* A new row previews a name-seeded face until the daemon saves its pick. */}
                         <span className="inline-flex size-7 shrink-0" data-slot="team-row-avatar">
                           {row.name.trim() !== "" && (
                             <AgentAvatar
                               agentRole={row.role}
+                              character={row.character}
                               name={row.name}
                               ringEnter={false}
                               size={28}

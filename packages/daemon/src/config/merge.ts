@@ -96,6 +96,7 @@ export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
           entry.opencode_permission,
         );
       }
+      if (entry.character !== undefined) draft.character = entry.character;
       if (entry.avatar !== undefined) draft.avatar = entry.avatar;
       if (entry.effort !== undefined) {
         // An empty effort is the harness default, as an empty model is.
@@ -204,6 +205,7 @@ export function resolveAgentConfig(merged: MergedConfig, agentName: string): Res
   if (agent.fallback_model !== undefined) resolved.fallback_model = agent.fallback_model;
   if (agent.opencode_permission !== undefined)
     resolved.opencode_permission = agent.opencode_permission;
+  if (agent.character !== undefined) resolved.character = agent.character;
   if (agent.avatar !== undefined) resolved.avatar = agent.avatar;
   return resolved;
 }

@@ -3076,10 +3076,15 @@ test("a ship failure keeps the harness of the switched run (D-048)", async () =>
   codex.pending[0]?.finish("ok");
   await t.loop.idle();
   assert.equal(a.state, "Ready");
+  const failure = t.loop.snapshot().failed?.backend;
+  assert.equal(failure?.issueKey, a.key);
+  assert.ok(failure && Number.isFinite(Date.parse(failure.at)));
+  assert.equal(Object.hasOwn(store.state, "failed"), false);
   assert.equal(store.state.attempts[a.id], 1);
   assert.equal(store.state.harnessSwitch?.[a.id]?.from, "opencode", "the record stays");
 
   assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  assert.equal(t.loop.snapshot().failed?.backend, undefined);
   assert.equal(codex.runs().length, 2, "the retry stays on the same harness");
   assert.equal(opencode.runs().length, 0);
   codex.pending.at(-1)?.finish("ok");
@@ -7827,6 +7832,7 @@ test("a read after a limited run that shows room ends the hold at once (D-078)",
   assert.ok(t.logs.includes(limitRoomLine("claude-code")), t.logs.join("\n"));
   assert.ok(t.logs.includes("Claude Code limit has room again, hold ended"));
   assert.deepEqual(t.loop.snapshot().limits, []);
+  assert.equal(t.loop.snapshot().failed, undefined);
   // The ended hold keeps its backoff for the next limit, and is saved to loop.json.
   assert.equal(t.memory.state.limits["claude-code"]?.endedAt, time.at(0));
   assert.deepEqual(

@@ -65,6 +65,8 @@ export function agentsView(config: MergedConfig, loop: LoopSnapshot): AgentsSnap
         name,
         role: agent.role,
         harness: agent.harness,
+        ...(agent.character === undefined ? {} : { character: agent.character }),
+        ...(loop.failed?.[name] === undefined ? {} : { failed: loop.failed[name] }),
         runs: loop.runs
           .filter((r) => r.agent === name)
           .map((r) => {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseConfigFile } from "@harnessd/shared";
 import { parse } from "smol-toml";
-import { applyTeam, TeamEditError } from "./team.ts";
+import { applyTeam, insertCharacters, TeamEditError } from "./team.ts";
 
 const FILE = `# Workspace config for this repo.
 [linear]
@@ -218,4 +218,18 @@ test("a new key in the last agent table stays above a new table (MET-343)", () =
     out,
     '[agents.docs]\nrole = "frontend"\nharness = "claude-code"\nmodel = ""\n\n[agents.qa]\nrole = "qa"\nharness = "codex"\nmodel = "o3"\n',
   );
+});
+
+test("character-only edits preserve the original text and skip an existing pick", () => {
+  const file =
+    '[agents]\r\n# Roster\r\n[agents."backend"] # keep this\r\ncharacter = "peep-07" # saved\r\n\r\n[agents.qa]\n# QA notes\n';
+  const updated = insertCharacters(
+    file,
+    new Map([
+      ["backend", "peep-02"],
+      ["qa", "peep-03"],
+    ]),
+  );
+  assert.equal(updated, file.replace("[agents.qa]\n", '[agents.qa]\ncharacter = "peep-03"\n'));
+  assert.equal(parseConfigFile(parse(updated), "config.toml").agents?.qa?.character, "peep-03");
 });

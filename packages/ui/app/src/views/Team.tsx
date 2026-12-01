@@ -141,7 +141,11 @@ function StateLine({
   // The coordinator's own state line: what it is doing right now, in place of the
   // generic run count. Until the first state lands it keeps the generic line. 'waiting
   // on you' is a link to the open question card.
-  if (agent.role === "coordinator" && coordinator !== undefined) {
+  if (
+    agent.role === "coordinator" &&
+    coordinator !== undefined &&
+    (coordinator.state !== "idle" || agent.failed === undefined)
+  ) {
     const waiting = coordinator?.state === "waiting" && coordinator.firstQuestionId !== undefined;
     const text = coordinatorStateText(coordinator);
     const also = coordinatorAlsoText(coordinator);
@@ -823,7 +827,9 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
   // Each card's state, once per render: the character, the lamp and the toolbar count agree.
   const stateOf = (agent: AgentView): AgentAvatarState =>
     agent.role === "coordinator" && coordinator !== undefined
-      ? coordinatorAvatarState(coordinator)
+      ? coordinator.state === "idle" && agent.failed !== undefined
+        ? agentCardState(agent, holds, { paused, setup }, issues)
+        : coordinatorAvatarState(coordinator)
       : agentCardState(agent, holds, { paused, setup }, issues);
   const working = snapshot?.agents.filter((a) => stateOf(a) === "working").length ?? 0;
 
@@ -953,6 +959,7 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
                     <AgentAvatar
                       agentRole={agent.role}
                       className="row-span-2"
+                      character={agent.character}
                       name={agent.name}
                       size={72}
                       state={stateOf(agent)}

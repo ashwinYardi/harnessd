@@ -10,6 +10,7 @@ export interface TeamEntry {
   role: AgentRole;
   harness: HarnessId;
   model?: string;
+  character?: string;
   effort?: string;
   skills?: string[];
   instructions?: string;
@@ -31,7 +32,7 @@ const COMMENT_OR_BLANK = /^\s*(#.*)?$/;
 /** Keys a change always sets: a missing one is removed. */
 const EDITED_KEYS = ["role", "harness", "model"] as const;
 /** Keys a change sets only when it names them: a missing one is kept, an empty one removed. */
-const KEPT_KEYS = ["effort", "skills", "instructions"] as const;
+const KEPT_KEYS = ["character", "effort", "skills", "instructions"] as const;
 const TRIPLE_DOUBLE = '"""';
 const TRIPLE_SINGLE = "'''";
 
@@ -84,7 +85,7 @@ function unquote(name: string): string {
 }
 
 /** Finds each [agents.<name>] table and its key lines, skipping multi-line string bodies. */
-function scan(lines: readonly string[]): { blocks: Block[] } {
+function scan(lines: readonly string[], allowParent = false): { blocks: Block[] } {
   const blocks: Block[] = [];
   let open: typeof TRIPLE_DOUBLE | typeof TRIPLE_SINGLE | null = null;
   /** The key whose multi-line string is open, so its span ends where the string closes. */
@@ -101,21 +102,22 @@ function scan(lines: readonly string[]): { blocks: Block[] } {
       }
       continue;
     }
-    const header = HEADER.exec(line);
+    const header = HEADER.exec(line.trimEnd());
     if (header && !line.trimStart().startsWith("[[")) {
       rootKeys = false;
       const path = header[1] ?? "";
       if (current) current.end = i;
       current = undefined;
-      if (path === "agents") {
+      if (path === "agents" && !allowParent) {
         throw new TeamEditError(
           "[agents] is written as one table. Write each agent as [agents.<name>].",
         );
       }
       const m = /^agents\s*\.\s*(.+)$/.exec(path);
       if (m) {
-        const name = unquote((m[1] ?? "").trim());
-        if (name.includes(".")) {
+        const segment = (m[1] ?? "").trim();
+        const name = unquote(segment);
+        if (segment === name && name.includes(".")) {
           throw new TeamEditError(`[${path}] has a sub-table. Edit it by hand.`);
         }
         let start = i;
@@ -170,8 +172,34 @@ function keyLine(key: string, value: KeyValue, old: string | undefined): string 
   return `${indent}${key} = ${valueText(key, value)}${comment}`;
 }
 
+const tableHeader = (name: string) =>
+  `[agents.${/^[A-Za-z0-9_-]+$/.test(name) ? name : tomlString(name)}]`;
+
+export function insertCharacters(text: string, picks: ReadonlyMap<string, string>): string {
+  const newline = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split("\n");
+  const pending = new Map(picks);
+  const { blocks } = scan(lines, true);
+  for (const block of blocks.reverse()) {
+    const id = pending.get(block.name);
+    if (id === undefined) continue;
+    if (!block.keys.has("character")) {
+      const line = lines[block.header] ?? "";
+      const ending = line.endsWith("\r") ? "\r" : "";
+      lines.splice(block.header + 1, 0, `character = ${tomlString(id)}${ending}`);
+    }
+    pending.delete(block.name);
+  }
+  let updated = lines.join("\n");
+  for (const [name, id] of pending) {
+    if (updated !== "") updated += updated.endsWith(newline) ? newline : newline.repeat(2);
+    updated += [tableHeader(name), `character = ${tomlString(id)}`, ""].join(newline);
+  }
+  return updated;
+}
+
 function tableText(name: string, entry: TeamEntry): string[] {
-  const out = [`[agents.${/^[A-Za-z0-9_-]+$/.test(name) ? name : tomlString(name)}]`];
+  const out = [tableHeader(name)];
   out.push(`role = ${tomlString(entry.role)}`, `harness = ${tomlString(entry.harness)}`);
   // The model key is written whenever the row sets it, empty included: `model = ""` is
   // the harness default and clears any model a lower layer set (review R2).
@@ -213,7 +241,7 @@ export function applyTeam(text: string, change: TeamChange): string {
     for (const key of EDITED_KEYS) edit(key, entry[key]);
     for (const key of KEPT_KEYS) {
       const value = entry[key];
-      if (value === undefined) continue;
+      if (value === undefined || (key === "character" && block.keys.has(key))) continue;
       edit(key, isEmpty(value) ? undefined : value);
     }
     if (missing.length > 0) {

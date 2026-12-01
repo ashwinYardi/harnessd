@@ -364,6 +364,7 @@ const SNAPSHOT: LoopSnapshot = {
       reason: "touches protected paths",
     },
   ],
+  failed: { docs: { issueKey: "MET-37", at: ago(15) } },
   // Codex is on hold, so qa (no run) shows Limited with its reset time (MET-305).
   limits: [{ harness: "codex", until: ahead(45), backoff: false }],
   usage: {
@@ -439,6 +440,15 @@ if (!empty && !staticMode) {
   }, 4000).unref();
 }
 
+const DEMO_CHARACTERS = {
+  coordinator: "peep-03",
+  backend: "peep-07",
+  frontend: "peep-02",
+  reviewer: "peep-09",
+  qa: "peep-05",
+  docs: "peep-10",
+} as const;
+
 const config = mergeLayers([
   {
     scope: "workspace",
@@ -446,14 +456,37 @@ const config = mergeLayers([
     settings: { limits: { max_concurrent: 3 } },
     // Matches the scratch config.toml below, so the cards and GET /api/team agree (MET-305).
     agents: {
+      coordinator: {
+        character: DEMO_CHARACTERS.coordinator,
+        label: "coordinator",
+        keyPrefix: "agents.coordinator",
+      },
+      frontend: {
+        character: DEMO_CHARACTERS.frontend,
+        label: "frontend",
+        keyPrefix: "agents.frontend",
+      },
+      reviewer: {
+        character: DEMO_CHARACTERS.reviewer,
+        label: "reviewer",
+        keyPrefix: "agents.reviewer",
+      },
       backend: {
+        character: DEMO_CHARACTERS.backend,
         harness: "opencode",
         model: "opencode-go/glm-5.3-flash",
         label: "backend",
         keyPrefix: "agents.backend",
       },
-      qa: { harness: "codex", model: "gpt-5", label: "qa", keyPrefix: "agents.qa" },
+      qa: {
+        character: DEMO_CHARACTERS.qa,
+        harness: "codex",
+        model: "gpt-5",
+        label: "qa",
+        keyPrefix: "agents.qa",
+      },
       docs: {
+        character: DEMO_CHARACTERS.docs,
         role: "frontend",
         harness: "claude-code",
         label: "docs",
@@ -635,7 +668,34 @@ if (!setup) await secrets.save("linear.api_key", "lin_api_demo0000000000000000")
 connectionChecks = await connections();
 await writeFile(
   join(repoDir, ".harnessd", "config.toml"),
-  '# Demo workspace.\n[linear]\nteam_id = "MET"\n\n# Backend runs on OpenCode.\n[agents.backend]\nharness = "opencode"\nmodel = "opencode-go/glm-5.3-flash"\n\n# QA runs on Codex.\n[agents.qa]\nharness = "codex"\nmodel = "gpt-5"\n\n# Writes the docs.\n[agents.docs]\nrole = "frontend"\nharness = "claude-code"\n',
+  `# Demo workspace.
+[linear]
+team_id = "MET"
+
+[agents.coordinator]
+character = "${DEMO_CHARACTERS.coordinator}"
+
+[agents.backend]
+character = "${DEMO_CHARACTERS.backend}"
+harness = "opencode"
+model = "opencode-go/glm-5.3-flash"
+
+[agents.frontend]
+character = "${DEMO_CHARACTERS.frontend}"
+
+[agents.reviewer]
+character = "${DEMO_CHARACTERS.reviewer}"
+
+[agents.qa]
+character = "${DEMO_CHARACTERS.qa}"
+harness = "codex"
+model = "gpt-5"
+
+[agents.docs]
+character = "${DEMO_CHARACTERS.docs}"
+role = "frontend"
+harness = "claude-code"
+`,
 );
 // MET-353: synthetic limit reads that agree with the loop's holds (`limits` below). A held
 // harness reads its 5 h window as full, resetting when its hold ends; one with no hold has
