@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   type AdapterEvent,
+  CLAUDE_CODE_EFFORTS,
   cutToolResult,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -85,8 +86,35 @@ export const CLAUDE_CODE_CAPABILITIES: HarnessCapabilities = {
   interrupt: false,
   readOnly: true,
   streamingDeltas: true,
-  models: { kind: "none" },
+  // MET-343: 2.1.329 has no model listing command, so the list is the aliases its help names.
+  models: { kind: "claude-help", argv: ["--help"] },
+  effort: CLAUDE_CODE_EFFORTS,
 };
+
+/** The lines of one option in `claude --help`: its own line and the wrapped ones below it. */
+function optionText(help: string, option: string): string {
+  const lines = help.split(/\r?\n/);
+  const at = lines.findIndex((l) => new RegExp(`^\\s*(-\\w, )?${option}\\b`).test(l));
+  if (at === -1) return "";
+  const out = [lines[at] ?? ""];
+  for (const line of lines.slice(at + 1)) {
+    if (!/^\s{8,}\S/.test(line) || /^\s*-/.test(line)) break;
+    out.push(line);
+  }
+  return out.join(" ").replace(/\s+/g, " ");
+}
+
+/**
+ * MET-343: the model ids and effort levels the installed Claude Code accepts, read from its
+ * help. The `--model` text names its aliases in quotes; the `--effort` text lists its levels
+ * in parentheses. A missing part is an empty list.
+ */
+export function parseClaudeHelp(help: string): { models: string[]; effort: string[] } {
+  const model = optionText(help, "--model");
+  const models = [...model.matchAll(/'([A-Za-z0-9][A-Za-z0-9._[\]-]*)'/g)].map((m) => m[1] ?? "");
+  const effort = /\(([a-z]+(?:, [a-z]+)+)\)/.exec(optionText(help, "--effort"))?.[1]?.split(", ");
+  return { models: [...new Set(models)], effort: effort ?? [] };
+}
 
 /**
  * Builds the argv for `claude` print mode with stream-json output.
@@ -107,6 +135,8 @@ export function claudeArgs(task: Task, options: ClaudeCodeOptions = {}, cwd?: st
   if (task.resumeSessionId !== undefined) args.push("--resume", task.resumeSessionId);
   const model = task.model ?? options.model;
   if (model) args.push("--model", model);
+  // MET-343: the effort level, from CLAUDE_CODE_EFFORTS.
+  if (task.effort) args.push("--effort", task.effort);
   // MET-219: a coordinator run gets read-only tools only. The D-031 flags above stay.
   // D-076: a chat is not read-only; it gets the full toolset, like Claude Code used directly.
   const readOnly = task.readOnly === true && task.chat !== true;

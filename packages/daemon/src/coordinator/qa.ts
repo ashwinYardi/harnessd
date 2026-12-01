@@ -1740,6 +1740,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
           };
           if (input.maxTurns !== undefined) task.maxTurns = input.maxTurns;
           if (deps.agent.model) task.model = deps.agent.model;
+          if (deps.agent.effort) task.effort = deps.agent.effort;
           if (env !== undefined) task.env = env;
           inSetup = false;
           const reply = await runForReply(deps.adapter, task, path);

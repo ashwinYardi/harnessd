@@ -233,3 +233,21 @@ test("activeLimits lists only holds in force, with the backoff flag", () => {
     { harness: "codex", until: "2026-11-20T21:00:00.000Z", backoff: false },
   ]);
 });
+
+test("harnessForRun keeps the effort on its own harness and takes each harness's default (MET-343)", () => {
+  const agent: ResolvedAgentConfig = {
+    ...AGENT,
+    effort: "max",
+    harness_defaults: {
+      codex: { model: "gpt-6.2-astra", effort: "ultra" },
+      opencode: { model: "deepseek/deepseek-chat" },
+    },
+  };
+  const order = harnessForRun(agent, availability());
+  assert.equal(order[0]?.effort, "max");
+  // The fallback model wins over the Codex default; the effort comes from the default.
+  assert.equal(order[1]?.model, "gpt-5");
+  assert.equal(order[1]?.effort, "ultra");
+  assert.equal(order[2]?.model, "deepseek/deepseek-chat");
+  assert.equal("effort" in (order[2] ?? {}), false);
+});

@@ -376,3 +376,226 @@ test("ctl prints one usage object and exits 2", async () => {
     assert.equal(result.lines.length, 1, "one JSON object");
   }
 });
+
+/** The team as GET /api/team answers it: the five defaults and one added member. */
+function teamBody() {
+  const agent = (name: string, role: string, harness = "claude-code", removable = false) => ({
+    name,
+    role,
+    harness,
+    model: "",
+    effort: "",
+    instructions: "",
+    removable,
+  });
+  return {
+    agents: [
+      agent("coordinator", "coordinator"),
+      agent("backend", "backend"),
+      agent("frontend", "frontend"),
+      agent("qa", "qa"),
+      { ...agent("reviewer", "reviewer", "codex"), model: "gpt-6.2-sol" },
+      agent("docs", "frontend", "claude-code", true),
+    ],
+    revision: "rev-1",
+  };
+}
+
+/** A fake daemon: GET /api/team answers the team; a POST answers what it received. */
+function fakeTeamDaemon(
+  extra: (url: string, init?: RequestInit) => Response | undefined = () => undefined,
+) {
+  return async (url: string, init?: RequestInit) => {
+    const own = extra(url, init);
+    if (own !== undefined) return own;
+    if (url.endsWith("/api/team") && (init?.method ?? "GET") === "GET") return json(teamBody());
+    if (url.endsWith("/api/team")) {
+      const sent = JSON.parse(String(init?.body)) as { agents: unknown[] };
+      return json({ agents: sent.agents, revision: "rev-2", synced: [] });
+    }
+    return json({ ok: true });
+  };
+}
+
+test("ctl team GETs /api/team and prints it", async () => {
+  const result = await run(["team"], { fetch: fakeTeamDaemon() });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, teamBody());
+  assert.deepEqual(result.calls, [{ url: `${URL_BASE}/api/team`, method: "GET" }]);
+});
+
+test("ctl team set changes one member over POST /api/team and keeps the others as read (MET-343)", async () => {
+  const result = await run(
+    ["team", "set", "backend", "--harness", "codex", "--model", "gpt-6.2-sol", "--effort", "ultra"],
+    { fetch: fakeTeamDaemon() },
+  );
+  assert.equal(result.code, 0, result.printed);
+  assert.equal(result.lines.length, 1);
+  const post = result.calls[1];
+  assert.equal(post?.method, "POST");
+  assert.equal(post?.url, `${URL_BASE}/api/team`);
+  const body = post?.body as { agents: Array<Record<string, unknown>>; revision: string };
+  assert.equal(body.revision, "rev-1");
+  assert.deepEqual(body.agents[1], {
+    name: "backend",
+    role: "backend",
+    harness: "codex",
+    model: "gpt-6.2-sol",
+    effort: "ultra",
+  });
+  // The others carry only the keys a save always sets, so their other keys are kept.
+  assert.deepEqual(body.agents[0], {
+    name: "coordinator",
+    role: "coordinator",
+    harness: "claude-code",
+    model: "",
+  });
+  // An empty --skills and --effort remove the keys.
+  const cleared = await run(["team", "set", "docs", "--skills", "", "--effort", ""], {
+    fetch: fakeTeamDaemon(),
+  });
+  const clearedBody = cleared.calls[1]?.body as { agents: Array<Record<string, unknown>> };
+  const docs = clearedBody.agents[5];
+  assert.deepEqual(docs, {
+    name: "docs",
+    role: "frontend",
+    harness: "claude-code",
+    model: "",
+    effort: "",
+    skills: [],
+  });
+});
+
+test("ctl team set needs --role for a new member and refuses bad flags", async () => {
+  const noRole = await run(["team", "set", "writer"], { fetch: fakeTeamDaemon() });
+  assert.equal(noRole.code, 2);
+  assert.match((noRole.body as { message: string }).message, /--role is required/);
+  const missingName = await run(["team", "set"], { fetch: fakeTeamDaemon() });
+  assert.equal(missingName.code, 2);
+  const badFile = await run(
+    ["team", "set", "docs", "--instructions-file", "/nonexistent/harnessd.md"],
+    { fetch: fakeTeamDaemon() },
+  );
+  assert.equal(badFile.code, 1);
+  assert.equal((badFile.body as { error: string }).error, "file_error");
+});
+
+test("ctl team remove posts the team without the member, and refuses the one coordinator (MET-343)", async () => {
+  const result = await run(["team", "remove", "docs"], { fetch: fakeTeamDaemon() });
+  assert.equal(result.code, 0, result.printed);
+  const body = result.calls[1]?.body as { agents: Array<{ name: string }>; revision: string };
+  assert.deepEqual(
+    body.agents.map((a) => a.name),
+    ["coordinator", "backend", "frontend", "qa", "reviewer"],
+  );
+  assert.equal(body.revision, "rev-1");
+
+  const coordinator = await run(["team", "remove", "coordinator"], { fetch: fakeTeamDaemon() });
+  assert.equal(coordinator.code, 1);
+  assert.equal((coordinator.body as { error: string }).error, "refused");
+  assert.equal(coordinator.calls.length, 1, "no POST");
+
+  const unknown = await run(["team", "remove", "ghost"], { fetch: fakeTeamDaemon() });
+  assert.equal(unknown.code, 1);
+  assert.equal((unknown.body as { error: string }).error, "not_found");
+});
+
+test("ctl team remove prints the route's answer, which names a default that stays (MET-343, D-010)", async () => {
+  const answer = {
+    agents: teamBody().agents,
+    revision: "rev-2",
+    synced: [],
+    stillInTeam: ["backend"],
+  };
+  const result = await run(["team", "remove", "backend"], {
+    fetch: fakeTeamDaemon((url, init) =>
+      url.endsWith("/api/team") && init?.method === "POST" ? json(answer) : undefined,
+    ),
+  });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, answer);
+});
+
+test("ctl cancel moves the issue to Canceled with an idempotency key (MET-343, D-073)", async () => {
+  const result = await run(["cancel", "MET-12", "--idempotency-key", "key-cancel"]);
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.calls, [
+    {
+      url: `${URL_BASE}/api/issues/MET-12/move`,
+      method: "POST",
+      body: { state: "Canceled", idempotencyKey: "key-cancel" },
+    },
+  ]);
+  const fresh = await run(["cancel", "MET-12"]);
+  assert.match(
+    String((fresh.calls[0]?.body as { idempotencyKey?: string } | undefined)?.idempotencyKey),
+    /^[0-9a-f-]{36}$/,
+  );
+  const busy = await run(["cancel", "MET-12"], {
+    fetch: async () =>
+      json({ error: "busy", message: "MET-12 is running. Pause or wait for the run to end." }, 409),
+  });
+  assert.equal(busy.code, 1);
+  assert.deepEqual(busy.body, {
+    error: "busy",
+    message: "MET-12 is running. Pause or wait for the run to end.",
+    status: 409,
+  });
+  const usage = await run(["cancel"]);
+  assert.equal(usage.code, 2);
+});
+
+test("the chat's flow: ctl create files an issue, then ctl team set adds a member with instructions and skills (MET-343)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-ctl-flow-"));
+  roots.push(dir);
+  await writeFile(join(dir, "writer.md"), "Write docs in STE.\nCite the decision record.\n");
+  const calls: Call[] = [];
+  const home = await homeWithDaemon();
+  const fetchImpl = fakeTeamDaemon((url) =>
+    url.endsWith("/api/issues")
+      ? json({ issue: { key: "MET-400", title: "Docs pass" } })
+      : undefined,
+  );
+  const created = await run(
+    ["create", "--title", "Docs pass", "--idempotency-key", "key-create-1"],
+    { home, calls, fetch: fetchImpl },
+  );
+  assert.equal(created.code, 0);
+  assert.equal((created.body as { issue: { key: string } }).issue.key, "MET-400");
+
+  const added = await run(
+    [
+      "team",
+      "set",
+      "writer",
+      "--role",
+      "frontend",
+      "--harness",
+      "claude-code",
+      "--effort",
+      "high",
+      "--skills",
+      "tdd, codebase-design",
+      "--instructions-file",
+      "writer.md",
+    ],
+    { home, calls, fetch: fetchImpl, cwd: dir },
+  );
+  assert.equal(added.code, 0, added.printed);
+  assert.deepEqual(
+    calls.map((c) => `${c.method} ${c.url.slice(URL_BASE.length)}`),
+    ["POST /api/issues", "GET /api/team", "POST /api/team"],
+  );
+  const team = calls[2]?.body as { agents: Array<Record<string, unknown>> };
+  assert.deepEqual(team.agents.at(-1), {
+    name: "writer",
+    role: "frontend",
+    harness: "claude-code",
+    model: "",
+    effort: "high",
+    skills: ["tdd", "codebase-design"],
+    instructions: "Write docs in STE.\nCite the decision record.\n",
+  });
+  const printed = added.body as { agents: Array<{ name: string }> };
+  assert.equal(printed.agents.at(-1)?.name, "writer");
+});

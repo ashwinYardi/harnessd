@@ -443,6 +443,7 @@ export async function grillIssue(issue: Issue, deps: GrillDeps): Promise<GrillRe
       maxTurns: deps.maxTurns ?? COORDINATOR_MAX_TURNS,
     };
     if (deps.agent.model) t.model = deps.agent.model;
+    if (deps.agent.effort) t.effort = deps.agent.effort;
     return t;
   };
 

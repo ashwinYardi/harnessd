@@ -34,6 +34,7 @@ import {
   openThreadStore,
   type ThreadStore,
 } from "./chat-store.ts";
+import { configOnHarness } from "./limits.ts";
 
 /** After a turn at or over this context size, the thread compacts (D-074). No config key. */
 export const CONTEXT_BUDGET = 150_000;
@@ -133,6 +134,8 @@ interface LiveTurn {
   harness: HarnessId;
   adapter: HarnessAdapter;
   model?: string;
+  /** The effort level the turn passes (MET-343). */
+  effort?: string;
   run?: AdapterRun;
   pid?: number;
   started: boolean;
@@ -506,14 +509,15 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     const done = new Promise<void>((resolve) => {
       finish = resolve;
     });
-    const model =
-      chosen.harness === chosen.agent.harness ? chosen.agent.model : chosen.agent.fallback_model;
+    // MET-343: the model and effort for the harness the turn runs on, its default included.
+    const { model, effort } = configOnHarness(chosen.agent, chosen.harness);
     return {
       turnId,
       messageId,
       harness: chosen.harness,
       adapter: chosen.adapter,
       ...(model === undefined ? {} : { model }),
+      ...(effort === undefined ? {} : { effort }),
       started: false,
       stopRequested: false,
       ended: false,
@@ -634,6 +638,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         chat: true,
         env: chatEnv(),
         ...(live.model === undefined ? {} : { model: live.model }),
+        ...(live.effort === undefined ? {} : { effort: live.effort }),
         ...(resume === undefined ? {} : { resumeSessionId: resume }),
       };
       const run = live.adapter.start(task, options.repoDir);
@@ -743,6 +748,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       resumeSessionId: sessionId,
       env: chatEnv(),
       ...(live.model === undefined ? {} : { model: live.model }),
+      ...(live.effort === undefined ? {} : { effort: live.effort }),
     };
     let text: string | undefined;
     let result: RunResult | undefined;

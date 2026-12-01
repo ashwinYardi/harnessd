@@ -111,3 +111,7 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 **Fallback harness**: the harness and model an agent runs on while a hold is on its own harness, set by `fallback_harness` and `fallback_model`. A held fallback is not used (MET-81). _Avoid_: backup harness, secondary.
 
 **Provider**: a model vendor that OpenCode reaches, such as `deepseek`, named as the first part of an OpenCode model id `<provider>/<model>`. Each provider has its own sign-in (D-037). _Avoid_: vendor, backend.
+
+**Effort list**: the effort levels a harness CLI takes, exported by its adapter's capabilities. Claude Code passes `--effort <level>`, Codex passes `-c model_reasoning_effort=<level>`. OpenCode has no effort list; its model's `#variant` picks the effort (D-036, MET-343). _Avoid_: reasoning level, thinking budget.
+
+**Harness default**: the model and effort that `[harnesses.<id>] model` and `effort` set. An agent with no model or effort of its own runs them; without them the harness CLI picks (MET-343). _Avoid_: default model, when you mean the CLI's own pick.

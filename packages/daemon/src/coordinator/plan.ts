@@ -842,6 +842,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       maxTurns,
     };
     if (deps.agent.model) task.model = deps.agent.model;
+    if (deps.agent.effort) task.effort = deps.agent.effort;
 
     const reply: RunReply = await runForReply(deps.adapter, coordinatorTask(task), deps.cwd);
     if (reply.usageUnknown === true) unknownReplies += 1;

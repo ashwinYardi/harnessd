@@ -127,7 +127,7 @@ export async function buildChatPrompt(options: ChatPromptOptions): Promise<strin
     "## harnessd ctl",
     "`harnessd` on this session's PATH is the running daemon's own CLI shim, so every `harnessd ctl` command reaches this daemon.",
     ctl ??
-      "Run `harnessd ctl help`. Every command prints one JSON object; use `ctl show` and `ctl board` to read, and `ctl create`, `ctl edit`, `ctl move`, `ctl comment`, `ctl pause` and `ctl resume` to act.",
+      "Run `harnessd ctl help`. Every command prints one JSON object; use `ctl show`, `ctl board` and `ctl team` to read, and `ctl create`, `ctl edit`, `ctl move`, `ctl cancel`, `ctl comment`, `ctl team set`, `ctl team remove`, `ctl pause` and `ctl resume` to act. Change the team only with `ctl team`, never by editing config.toml by hand.",
   );
   return `${sections.join("\n\n")}\n`;
 }

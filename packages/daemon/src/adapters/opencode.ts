@@ -80,6 +80,8 @@ export const OPENCODE_CAPABILITIES: HarnessCapabilities = {
   readOnly: true,
   streamingDeltas: false,
   models: { kind: "cli", argv: OPENCODE_MODELS },
+  // D-036: the model's #variant suffix picks the effort, so no separate list.
+  effort: [],
 };
 
 /**

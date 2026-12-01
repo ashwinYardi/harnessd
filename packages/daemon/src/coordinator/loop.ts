@@ -2377,6 +2377,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const turnCap = maxTurnsFor(role, issue.size, config.limits);
       if (turnCap !== undefined) task.maxTurns = turnCap;
       if (agent.model) task.model = agent.model;
+      if (agent.effort) task.effort = agent.effort;
       if (env !== undefined) task.env = env;
       if (resumeSessionId !== undefined) {
         task.resumeSessionId = resumeSessionId;

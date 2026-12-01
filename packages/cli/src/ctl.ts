@@ -26,6 +26,12 @@ Commands:
   edit <key> [--title <text>] [--description <text> | --description-file <path>]
          [--priority 0-4] [--idempotency-key <key>]
   comment <key> (<text> | --file <path>) [--idempotency-key <key>]
+  cancel <key> [--idempotency-key <key>]
+                                Move the issue to Canceled
+  team                          The team: every agent and its keys
+  team set <name> [--role <role>] [--harness <id>] [--model <id>]
+         [--effort <level>] [--skills a,b] [--instructions-file <path>]
+  team remove <name>
   pause [--reason <text>]
   resume
   status                        The loop and the pause flag`;
@@ -51,6 +57,12 @@ const VALUE_FLAGS = new Set([
   "--state",
   "--file",
   "--reason",
+  "--role",
+  "--harness",
+  "--model",
+  "--effort",
+  "--skills",
+  "--instructions-file",
 ]);
 const BOOLEAN_FLAGS = new Set(["--top"]);
 
@@ -73,6 +85,7 @@ function parseArgs(args: readonly string[], allowed: ReadonlySet<string>): Parse
     if (!allowed.has(arg)) throw new UsageError(`${arg} is not valid here.`);
     const value = args[i + 1];
     if (value === undefined) throw new UsageError(`${arg} needs a value.`);
+    // An empty value is allowed: `--effort ""` removes the key (MET-343).
     if (value.startsWith("--")) throw new UsageError(`${arg} needs a value.`);
     if (flags.has(arg)) throw new UsageError(`${arg} was given twice.`);
     flags.set(arg, value);
@@ -264,6 +277,20 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
           await createClient(io).post(`/api/issues/${encodeURIComponent(key)}/comment`, body),
         );
       }
+      case "cancel": {
+        // D-073: a cancel is a move to the team's canceled state, with an idempotency key.
+        const parsed = parseArgs(rest, new Set(["--idempotency-key"]));
+        one(parsed, "<key>");
+        const key = parsed.positionals[0] ?? "";
+        return needsDaemon(
+          await createClient(io).post(`/api/issues/${encodeURIComponent(key)}/move`, {
+            state: CANCELED_STATE,
+            idempotencyKey: idempotencyKey(parsed),
+          }),
+        );
+      }
+      case "team":
+        return await team(rest, io, print, needsDaemon);
       case "pause": {
         const parsed = parseArgs(rest, new Set(["--reason", "--idempotency-key"]));
         one(parsed, "no positional arguments", 0);
@@ -296,6 +323,102 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
   } catch (error) {
     return fail(error);
   }
+}
+
+/** The workflow state `ctl cancel` moves an issue to: Linear's default canceled state. */
+export const CANCELED_STATE = "Canceled";
+
+/** One team member as GET /api/team answers it. */
+interface TeamMember {
+  name: string;
+  role: string;
+  harness: string;
+  model: string;
+}
+
+/** The keys a save always sets. The others (effort, skills, instructions) are kept when
+ *  a row leaves them out, so only the changed member carries them. */
+const rowOf = (a: TeamMember) => ({
+  name: a.name,
+  role: a.role,
+  harness: a.harness,
+  model: a.model,
+});
+
+/**
+ * `ctl team`, `ctl team set` and `ctl team remove` (MET-343). Each reads the team, changes
+ * one member, and saves through POST /api/team, the route the Team view uses (D-026). The
+ * save carries the revision it read, so a change made in between is not overwritten.
+ */
+async function team(
+  args: readonly string[],
+  io: CtlIO,
+  print: (body: unknown) => void,
+  needsDaemon: (body: unknown) => number,
+): Promise<number> {
+  const [sub, ...rest] = args;
+  const client = createClient(io);
+  if (sub === undefined) return needsDaemon(await client.get("/api/team"));
+  if (sub !== "set" && sub !== "remove") {
+    throw new UsageError(`Unknown team command "${sub}". Use team, team set or team remove.`);
+  }
+  const parsed = parseArgs(
+    rest,
+    sub === "remove"
+      ? new Set()
+      : new Set(["--role", "--harness", "--model", "--effort", "--skills", "--instructions-file"]),
+  );
+  one(parsed, "<name>");
+  const name = parsed.positionals[0] ?? "";
+  // Read the file before the daemon, so a bad path changes nothing.
+  const file = flag(parsed, "--instructions-file");
+  const instructions = file === undefined ? undefined : await readText(io, file);
+  const current = (await client.get("/api/team")) as
+    | { agents: TeamMember[]; revision: string }
+    | undefined;
+  if (current === undefined) return needsDaemon(undefined);
+  const found = current.agents.find((a) => a.name === name);
+
+  if (sub === "remove") {
+    if (found === undefined) {
+      print({ error: "not_found", message: `The team has no agent named ${name}.` });
+      return 1;
+    }
+    const coordinators = current.agents.filter((a) => a.role === "coordinator");
+    if (found.role === "coordinator" && coordinators.length === 1) {
+      print({
+        error: "refused",
+        message: `${name} is the one coordinator. The team needs exactly one coordinator.`,
+      });
+      return 1;
+    }
+    const agents = current.agents.filter((a) => a.name !== name).map(rowOf);
+    return needsDaemon(await client.post("/api/team", { agents, revision: current.revision }));
+  }
+
+  const role = flag(parsed, "--role") ?? found?.role;
+  if (role === undefined) throw new UsageError(`--role is required for a new agent (${name}).`);
+  const row: Record<string, unknown> = {
+    name,
+    role,
+    harness: flag(parsed, "--harness") ?? found?.harness ?? "claude-code",
+    model: flag(parsed, "--model") ?? found?.model ?? "",
+  };
+  const effort = flag(parsed, "--effort");
+  if (effort !== undefined) row.effort = effort;
+  const skills = flag(parsed, "--skills");
+  if (skills !== undefined) {
+    row.skills = skills
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s !== "");
+  }
+  if (instructions !== undefined) row.instructions = instructions;
+  const agents: Array<Record<string, unknown>> = current.agents.map((a) =>
+    a.name === name ? row : rowOf(a),
+  );
+  if (found === undefined) agents.push(row);
+  return needsDaemon(await client.post("/api/team", { agents, revision: current.revision }));
 }
 
 /** The ctl help text, shared with the top-level command list. */

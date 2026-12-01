@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   AGENT_ROLES,
+  CODEX_EFFORTS,
   ConfigError,
   DEFAULT_AGENTS,
   DEFAULT_SETTINGS,
+  effortsOf,
   HARNESSES,
   isAgentRole,
   isLiveQa,
@@ -557,4 +559,72 @@ test("self-update defaults to on and requires a boolean", () => {
     { daemon: { self_update: "false" } },
     `${FILE}: daemon.self_update: expected true or false, got "false"`,
   );
+});
+
+test("an agent takes an optional effort and skills list (MET-343)", () => {
+  const input = {
+    agents: {
+      backend: { harness: "claude-code", effort: "high", skills: ["tdd", "codebase-design"] },
+      reviewer: { harness: "codex", effort: "xhigh" },
+    },
+  };
+  assert.deepEqual(parseConfigFile(input, FILE), input);
+  // An empty effort clears a lower layer's effort, like an empty model.
+  assert.deepEqual(parseConfigFile({ agents: { qa: { effort: "" } } }, FILE), {
+    agents: { qa: { effort: "" } },
+  });
+  assert.deepEqual(parseAgentSettings({ effort: "low", skills: [] }, "agents/qa.md", "", false), {
+    effort: "low",
+    skills: [],
+  });
+});
+
+test("an effort outside the harness's effort list is a config error (MET-343)", () => {
+  rejects(
+    { agents: { backend: { harness: "claude-code", effort: "ultra" } } },
+    `${FILE}: agents.backend.effort: expected one of low, medium, high, xhigh, max, got "ultra"`,
+  );
+  rejects(
+    { agents: { backend: { harness: "opencode", effort: "high" } } },
+    `${FILE}: agents.backend.effort: opencode has no effort levels; pick one with the model's #variant`,
+  );
+  rejects(
+    { agents: { backend: { skills: "tdd" } } },
+    `${FILE}: agents.backend.skills: expected an array of strings, got "tdd"`,
+  );
+});
+
+test("[harnesses.<id>] takes a harness default model and effort (MET-343)", () => {
+  const input = {
+    harnesses: {
+      "claude-code": { model: "opus", effort: "high" },
+      codex: { bin: "/opt/bin/codex", model: "gpt-6.2-sol", effort: "ultra" },
+    },
+  };
+  assert.deepEqual(parseConfigFile(input, FILE), input);
+  rejects(
+    { harnesses: { codex: { effort: "huge" } } },
+    `${FILE}: harnesses.codex.effort: expected one of ${CODEX_EFFORTS.join(", ")}, got "huge"`,
+  );
+  rejects(
+    { harnesses: { opencode: { effort: "high" } } },
+    `${FILE}: harnesses.opencode.effort: opencode has no effort levels; pick one with the model's #variant`,
+  );
+});
+
+test("an old config without effort, skills or harness defaults loads unchanged (MET-343)", () => {
+  const old = {
+    harnesses: { "claude-code": { bin: "/opt/bin/claude" } },
+    agents: {
+      backend: { harness: "claude-code", model: "opus", instructions: "Be brief." },
+      reviewer: { harness: "codex", model: "gpt-6.2-sol" },
+    },
+  };
+  assert.deepEqual(parseConfigFile(old, FILE), old);
+});
+
+test("each harness's effort list comes from its CLI's own levels (MET-343)", () => {
+  assert.deepEqual(effortsOf("claude-code"), ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(effortsOf("codex"), [...CODEX_EFFORTS]);
+  assert.deepEqual(effortsOf("opencode"), []);
 });

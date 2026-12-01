@@ -95,3 +95,50 @@ test("validateTeam wants <provider>/<model> with an optional #variant for an ope
   // Other harnesses keep their own model names.
   assert.deepEqual(validateTeam([coordinator, { ...ok, model: "opus" }]), {});
 });
+
+test("validateTeam checks effort against the harness's effort list (MET-343)", () => {
+  assert.deepEqual(
+    validateTeam([
+      coordinator,
+      { ...ok, effort: "high" },
+      { ...ok, name: "rev", role: "reviewer", harness: "codex", effort: "ultra" },
+      // An empty effort removes the key: the harness default.
+      { ...ok, name: "b2", effort: "" },
+    ]),
+    {},
+  );
+  assert.deepEqual(
+    validateTeam([
+      coordinator,
+      { ...ok, effort: "ultra" },
+      { ...ok, name: "oc", harness: "opencode", model: "deepseek/deepseek-chat", effort: "high" },
+    ]),
+    {
+      "1.effort": "Pick an effort: low, medium, high, xhigh, max.",
+      "2.effort": "opencode has no effort levels. Add a #variant to the model instead.",
+    },
+  );
+});
+
+test("validateTeam checks skill names against the installed pack (MET-343)", () => {
+  const context = { skills: ["tdd", "codebase-design"] };
+  assert.deepEqual(validateTeam([coordinator, { ...ok, skills: ["tdd"] }], context), {});
+  assert.deepEqual(validateTeam([coordinator, { ...ok, skills: [] }], context), {});
+  assert.deepEqual(validateTeam([coordinator, { ...ok, skills: ["tdd", "nope"] }], context), {
+    "1.skills": "No installed skill is named nope. Installed: codebase-design, tdd.",
+  });
+  // Without a pack to check against, only the name shape is checked.
+  assert.deepEqual(validateTeam([coordinator, { ...ok, skills: ["Bad name"] }]), {
+    "1.skills": "Use skill names: letters, digits, -, _ and .",
+  });
+});
+
+test("validateTeam takes multi-line instructions, but no other control character (MET-343)", () => {
+  assert.deepEqual(
+    validateTeam([coordinator, { ...ok, instructions: "Line one.\n\tLine two.\n" }]),
+    {},
+  );
+  assert.deepEqual(validateTeam([coordinator, { ...ok, instructions: "bad\u0000" }]), {
+    "1.instructions": "Use plain text of at most 20000 characters.",
+  });
+});

@@ -2,7 +2,8 @@
 
 `harnessd ctl` reads and changes the board through the running daemon's loopback API
 (MET-307, D-073). It is a thin client: every command calls one or two routes from
-[docs/API.md](API.md) and prints the route's answer. It is also the coordinator chat's one
+[docs/API.md](API.md) and prints the route's answer. The `team` commands change the team
+over the same route as the Team view (MET-343). It is also the coordinator chat's one
 tool (MET-309, D-074).
 
 Inside the chat, `harnessd` on `PATH` is a per-repo shim that runs the running daemon's own
@@ -116,6 +117,82 @@ harnessd ctl comment MET-307 "Please re-run QA at the new head." --idempotency-k
 
 Exit 0 on the updated issue; exit 1 when the issue is not found or the daemon is not
 running. Exit 2 when both text and `--file` are given, or the comment is empty.
+
+## `cancel <key> [--idempotency-key <key>]`
+
+Arguments: the issue key and an optional idempotency key. Calls
+`POST /api/issues/<key>/move` with the state `Canceled`. A cancel is a move (D-073), so it
+has no route of its own.
+
+```sh
+harnessd ctl cancel MET-312 --idempotency-key cancel-met-312
+{"id":"…","key":"MET-312","state":"Canceled",…}
+```
+
+Exit 0 on the updated issue. Exit 1 when the issue is running (409 `busy`), is outside the
+configured team or project (404), the team has no `Canceled` state, or the write fails.
+Exit 2 when the key is missing.
+
+## `team`
+
+Arguments: none. Calls `GET /api/team`. Each agent shows its role, harness, model, effort,
+skills and instructions. An empty model or effort is the harness default.
+
+```sh
+harnessd ctl team
+{"agents":[{"name":"coordinator","role":"coordinator","harness":"claude-code","model":"","effort":"","instructions":"","removable":false},…],"revision":"3f1c…"}
+```
+
+Exit 0 on the team; exit 1 if the daemon is not running or the config is not valid.
+
+## `team set <name> [--role <role>] [--harness <id>] [--model <id>] [--effort <level>] [--skills a,b] [--instructions-file <path>]`
+
+Adds an agent, or changes one. Change the team only with this command, not by editing
+`config.toml` by hand.
+
+- `--role` is required for a new agent. A changed agent keeps its role when you leave it out.
+- `--harness` defaults to the agent's harness, or `claude-code` for a new agent.
+- `--model` and `--effort` take the values that `GET /api/harnesses/<id>/models` lists. An
+  empty value (`--effort ""`) is the harness default.
+- `--skills` is a comma list of installed skill names. It narrows the role skill set for
+  this agent and never widens it. An empty value removes the list.
+- `--instructions-file` reads the agent's own instructions from a file. An empty file
+  removes them.
+
+A flag you leave out keeps the agent's value. ctl reads `GET /api/team`, changes the one
+agent, and sends the whole team to `POST /api/team` with the revision it read (D-026). The
+route validates the team, edits only the `[agents.<name>]` tables of
+`.harnessd/config.toml`, and runs sync.
+
+```sh
+harnessd ctl team set writer --role frontend --effort high --skills tdd,codebase-design --instructions-file writer.md
+{"agents":[…,{"name":"writer","role":"frontend","harness":"claude-code","model":"","effort":"high","skills":["tdd","codebase-design"],"instructions":"Write docs in STE.","removable":true}],"revision":"9a2e…","synced":["AGENTS.md"]}
+```
+
+Exit 0 on the saved team. Exit 1 when the team is not valid (400 with `fields`, such as an
+effort that the harness does not take or a skill that is not installed), the team changed
+since ctl read it (409 `stale_team`), the instructions file cannot be read, or the daemon is
+not running. Exit 2 when the name is missing, or a new agent has no `--role`.
+
+## `team remove <name>`
+
+Removes the agent's table from `.harnessd/config.toml`. ctl reads the team and sends it to
+`POST /api/team` without the agent.
+
+- ctl refuses to remove the one coordinator, and sends nothing (`refused`).
+- A default agent (D-010) or an agent from the global config always comes back after the
+  merge. Then the answer lists the name in `stillInTeam`, and the agent has its default
+  keys again.
+- An agent that the workspace config does not hold cannot be removed (400).
+
+```sh
+harnessd ctl team remove backend
+{"agents":[…,{"name":"backend","role":"backend","harness":"claude-code",…}],"revision":"77b0…","synced":["AGENTS.md"],"stillInTeam":["backend"]}
+```
+
+Exit 0 on the saved team. Exit 1 when the agent is not in the team (`not_found`), it is the
+one coordinator (`refused`), the route refuses the team, or the daemon is not running.
+Exit 2 when the name is missing.
 
 ## `pause [--reason <text>] [--idempotency-key <key>]`
 

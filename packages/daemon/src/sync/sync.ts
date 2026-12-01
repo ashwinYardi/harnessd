@@ -34,6 +34,11 @@ export interface SyncOptions {
    */
   omitSkills?: readonly string[];
   /**
+   * The run agent's `skills` key (MET-343): every other skill is left out as `omitSkills` is.
+   * It only narrows; a skill in `omitSkills` stays out.
+   */
+  keepSkills?: readonly string[];
+  /**
    * Repo-relative paths sync must not write, such as the files a worktree tracks (MET-286).
    * They are left out of `changed` and `paths`.
    */
@@ -60,6 +65,8 @@ export interface SyncResult {
   paths: string[];
   /** Generated paths sync left alone because `skipPaths` has them, such as tracked files. */
   held?: string[];
+  /** The skill names this sync left out: `omitSkills`, plus those `keepSkills` drops. */
+  omitted?: string[];
 }
 
 /** The skill folder a path belongs to, such as `.claude/skills/tdd`, or undefined. */
@@ -163,6 +170,10 @@ export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
     ...(options.home === undefined ? {} : { home: options.home }),
   });
   const omit = new Set(options.omitSkills ?? []);
+  if (options.keepSkills !== undefined) {
+    for (const s of config.skills) if (!options.keepSkills.includes(s.name)) omit.add(s.name);
+  }
+  const omitted = [...omit];
   const effective =
     omit.size === 0
       ? config
@@ -176,7 +187,7 @@ export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
       : { opencodePermission: options.opencodePermission }),
     ...(options.memoryMcpOnly === true ? { memoryMcpOnly: true } : {}),
     ...(options.builderLimits === true ? { builderLimits: true } : {}),
-    ...(options.omitSkills === undefined ? {} : { withheldSkills: options.omitSkills }),
+    ...(omit.size === 0 && options.omitSkills === undefined ? {} : { withheldSkills: omitted }),
     ...(options.runFiles === true ? { runFiles: true } : {}),
   });
   const skip = options.skipPaths ?? new Set<string>();
@@ -197,7 +208,7 @@ export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
     writable.push({ path: file.path, content: mergeSettings(existing, file.settings, source) });
   }
   const paths = writable.map((f) => f.path);
-  if (options.dryRun === true) return { changed: [], skipped, paths, held };
+  if (options.dryRun === true) return { changed: [], skipped, paths, held, omitted };
   const changed = await writeSyncFiles(options.repoDir, writable);
-  return { changed, skipped, paths, held };
+  return { changed, skipped, paths, held, omitted };
 }

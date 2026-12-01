@@ -136,6 +136,15 @@ export interface TeamAgent {
   role: AgentRole;
   harness: HarnessId;
   model: string;
+  /**
+   * The agent's effort level, or "" for the harness default (MET-343). GET /api/team always
+   * sends it; it is optional so a view can build a row without it.
+   */
+  effort?: string;
+  /** The skill names that narrow the role skill set; unset means the whole role set. */
+  skills?: string[];
+  /** The agent's own instructions, every layer joined; "" when it has none. Always sent. */
+  instructions?: string;
   removable: boolean;
 }
 
@@ -152,8 +161,36 @@ export interface HarnessCapabilities {
   readOnly: boolean;
   /** Streams text as `text_delta` events, not only finished blocks. */
   streamingDeltas: boolean;
-  /** How to list models: none, or the CLI's own argv. Never send a "Default" model id. */
-  models: { kind: "none" } | { kind: "cli"; argv: readonly string[] };
+  /**
+   * How to list models, always through the harness's own CLI (D-002). Never send a "Default"
+   * model id. `cli`: the argv prints one model id per line (OpenCode). `claude-help`: the
+   * argv prints the CLI help, which names the model aliases and effort levels it accepts
+   * (Claude Code has no listing command). `codex-app-server`: the argv starts the app server
+   * for one `model/list` request on stdin, and the process exits after the answer (D-032).
+   */
+  models:
+    | { kind: "none" }
+    | { kind: "cli"; argv: readonly string[] }
+    | { kind: "claude-help"; argv: readonly string[] }
+    | { kind: "codex-app-server"; argv: readonly string[] };
+  /**
+   * The effort levels a run can pass (MET-343). Empty when the harness has no separate
+   * effort: OpenCode picks it with the model's `#variant` suffix (D-036).
+   */
+  effort: readonly string[];
+}
+
+/**
+ * GET /api/harnesses/<id>/models (MET-305, MET-343). A failed list answers the error in
+ * `reason` and an empty list, so a menu still takes free text.
+ */
+export interface HarnessModels {
+  models: string[];
+  /** The harness's effort levels: the live list when the CLI names it, else the adapter's. */
+  effort: string[];
+  /** Effort levels per model id, when the CLI names them. They win over `effort`. */
+  modelEffort?: Record<string, string[]>;
+  reason?: string;
 }
 
 /** One harness card of GET /api/harnesses (MET-28): checks, commands and the running job. */

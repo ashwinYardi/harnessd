@@ -14,6 +14,7 @@ import {
   type HarnessCapabilities,
   type HarnessCard,
   type HarnessId,
+  type HarnessModels,
   harnessName,
   hasControlChar,
   type JobView,
@@ -27,12 +28,12 @@ import {
   validateTeam,
 } from "@harnessd/shared";
 import { parse } from "smol-toml";
-import { CLAUDE_CODE_CAPABILITIES } from "../adapters/claude-code.ts";
-import { CODEX_CAPABILITIES } from "../adapters/codex.ts";
+import { CLAUDE_CODE_CAPABILITIES, parseClaudeHelp } from "../adapters/claude-code.ts";
+import { CODEX_CAPABILITIES, type CodexModelList, codexModelList } from "../adapters/codex.ts";
 import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { applyTableKey, withFileLock } from "../config/edit.ts";
 import { loadConfig } from "../config/load.ts";
-import { applyTeam, type TeamChange, TeamEditError } from "../config/team.ts";
+import { applyTeam, type TeamChange, TeamEditError, type TeamEntry } from "../config/team.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, type Route } from "../server/router.ts";
 import { type Exec, execFile, isExecutableFile } from "../status/detect.ts";
@@ -86,6 +87,11 @@ export interface SetupOptions {
   exec?: Exec;
   /** Default Date.now; the models cache reads it. */
   now?: () => number;
+  /** The one-shot Codex `model/list` query (MET-343). Default: the adapter's own. */
+  codexModels?: (
+    bin: string,
+    options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
+  ) => Promise<CodexModelList | { reason: string }>;
 }
 
 const MAX_LINES = 200;
@@ -270,6 +276,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   const now = options.now ?? Date.now;
   const jobs = new Map<SetupHarnessId, JobView>();
   let modelsCache: { at: number; models: string[] } | undefined;
+  /** Claude Code and Codex lists, kept as long as OpenCode's (MET-343). */
+  const liveCache = new Map<SetupHarnessId, { at: number; answer: HarnessModels }>();
+  const codexModels = options.codexModels ?? codexModelList;
   const queue = serial();
   // Each change is durable on the one bus: it gets a seq, becomes the SSE id and replays.
   const emit = (job: JobView): void => {
@@ -379,6 +388,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       if (provider !== undefined && code !== 0) job.manual = text;
       // A new sign-in or version can change the models OpenCode lists.
       if (harness === "opencode") modelsCache = undefined;
+      liveCache.delete(harness);
       emit({ ...job });
     });
     return { ...job };
@@ -436,32 +446,87 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   }
 
   /**
-   * GET /api/harnesses/<id>/models (MET-305): one setup harness's own model ids, decided by
-   * its capabilities alone. kind `none` runs nothing: the menu holds Harness default plus any
-   * configured model. kind `cli` runs the adapter's fixed argv — for OpenCode the same read
-   * and cache as /api/setup/opencode/models. No request text reaches a command line.
+   * GET /api/harnesses/<id>/models (MET-305, MET-343): one setup harness's own model ids and
+   * effort levels, decided by its capabilities alone. kind `none` runs nothing. kind `cli`
+   * runs the adapter's fixed argv; for OpenCode it is the same read and cache as
+   * /api/setup/opencode/models. kind `claude-help` reads the aliases and levels from the CLI
+   * help. kind `codex-app-server` sends one `model/list`. A failure answers the reason and an
+   * empty list, so a menu still takes free text. No request text reaches a command line.
    */
-  async function harnessModels(
-    raw: string | undefined,
-  ): Promise<{ models: string[]; reason?: string }> {
+  async function harnessModels(raw: string | undefined): Promise<HarnessModels> {
     if (raw === undefined || !(SETUP_HARNESSES as readonly string[]).includes(raw)) {
       throw new HttpError(404, "not_found", "harnessd has no setup harness by that id.");
     }
-    const caps = SETUP_CAPABILITIES[raw as SetupHarnessId];
-    if (caps.models.kind === "none") return { models: [] };
-    if (raw === "opencode") return opencodeModels();
-    let read: { stdout: string } | { reason: string };
-    try {
-      read = await cliRead(raw as SetupHarnessId, caps.models.argv);
-    } catch (e) {
-      read = { reason: (e as Error).message };
+    const id = raw as SetupHarnessId;
+    const caps = SETUP_CAPABILITIES[id];
+    const effort = [...caps.effort];
+    if (caps.models.kind === "none") return { models: [], effort };
+    if (caps.models.kind === "cli" && id === "opencode") {
+      return { ...(await opencodeModels()), effort };
     }
-    if ("reason" in read) return { models: [], reason: read.reason };
+    const cached = liveCache.get(id);
+    if (cached !== undefined && now() - cached.at < MODELS_CACHE_MS) {
+      return structuredClone(cached.answer);
+    }
+    let answer: HarnessModels;
+    try {
+      answer = await liveModels(id, caps.models, effort);
+    } catch (e) {
+      answer = { models: [], effort, reason: (e as Error).message };
+    }
+    if (answer.reason === undefined) liveCache.set(id, { at: now(), answer });
+    return structuredClone(answer);
+  }
+
+  async function liveModels(
+    id: SetupHarnessId,
+    source: Exclude<HarnessCapabilities["models"], { kind: "none" }>,
+    effort: string[],
+  ): Promise<HarnessModels> {
+    if (source.kind === "codex-app-server") {
+      const found = await locateHarness(id, {
+        config: await mergedConfig(),
+        env: options.env,
+        isExecutable: isExec,
+      });
+      if ("absent" in found) {
+        return { models: [], effort, reason: `${found.absent}. Install ${harnessName(id)} first.` };
+      }
+      const list = await codexModels(found.path, {
+        env: options.env,
+        cwd: options.repoDir,
+        timeoutMs: OPENCODE_READ_TIMEOUT_MS,
+      });
+      if ("reason" in list) return { models: [], effort, reason: list.reason };
+      if (list.models.length === 0) {
+        return { models: [], effort, reason: `${id} listed no models. Sign in first.` };
+      }
+      return {
+        models: list.models,
+        effort,
+        ...(Object.keys(list.modelEffort).length === 0 ? {} : { modelEffort: list.modelEffort }),
+      };
+    }
+    const read = await cliRead(id, source.argv);
+    if ("reason" in read) return { models: [], effort, reason: read.reason };
+    if (source.kind === "claude-help") {
+      const help = parseClaudeHelp(read.stdout);
+      // The live levels win when the help names them.
+      const live = help.effort.length > 0 ? help.effort : effort;
+      if (help.models.length === 0) {
+        return { models: [], effort: live, reason: `${id} --help named no models.` };
+      }
+      return { models: help.models, effort: live };
+    }
     const models = parseModels(read.stdout);
     if (models.length === 0) {
-      return { models: [], reason: `${raw} models listed no models. Sign in a provider first.` };
+      return {
+        models: [],
+        effort,
+        reason: `${id} models listed no models. Sign in a provider first.`,
+      };
     }
-    return { models };
+    return { models, effort };
   }
 
   /**
@@ -558,6 +623,17 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   }
 
   async function team(): Promise<{ agents: TeamAgent[]; revision: string }> {
+    const { agents, revision } = await teamState();
+    return { agents, revision };
+  }
+
+  /** The team, plus what a save needs: the workspace's own tables and the installed skills. */
+  async function teamState(): Promise<{
+    agents: TeamAgent[];
+    revision: string;
+    tables: Set<string>;
+    skills: string[];
+  }> {
     try {
       return await readTeam();
     } catch (e) {
@@ -566,7 +642,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     }
   }
 
-  async function readTeam(): Promise<{ agents: TeamAgent[]; revision: string }> {
+  async function readTeam() {
     const [merged, base, file] = await Promise.all([
       loadConfig({
         globalDir: options.globalDir,
@@ -582,10 +658,34 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       role: a.role,
       harness: a.harness,
       model: a.model ?? "",
+      effort: a.effort ?? "",
+      ...(a.skills === undefined ? {} : { skills: [...a.skills] }),
+      instructions: a.instructions
+        .map((b) => b.text.trim())
+        .filter((t) => t !== "")
+        .join("\n\n"),
       removable: a.name in tables && !(a.name in base.agents),
     }));
-    return { agents, revision: teamRevision(agents) };
+    return {
+      agents,
+      revision: teamRevision(agents),
+      tables: new Set(Object.keys(tables)),
+      skills: merged.skills.map((sk) => sk.name),
+    };
   }
+
+  /** The keys a row may carry, and the type each must have (MET-28, MET-343). */
+  const ROW_KEYS: Record<string, (v: unknown) => boolean> = {
+    name: (v) => typeof v === "string",
+    role: (v) => typeof v === "string",
+    harness: (v) => typeof v === "string",
+    model: (v) => v === undefined || typeof v === "string",
+    effort: (v) => v === undefined || typeof v === "string",
+    skills: (v) =>
+      v === undefined ||
+      (Array.isArray(v) && v.length <= 100 && v.every((x) => typeof x === "string")),
+    instructions: (v) => v === undefined || typeof v === "string",
+  };
 
   function rowsOf(body: unknown): TeamRow[] {
     const agents = (body as { agents?: unknown } | null)?.agents;
@@ -603,33 +703,45 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         (a) =>
           typeof a === "object" &&
           a !== null &&
-          Object.keys(a).every((k) => ["name", "role", "harness", "model"].includes(k)) &&
-          ["name", "role", "harness"].every(
-            (k) => typeof (a as Record<string, unknown>)[k] === "string",
-          ) &&
-          ["undefined", "string"].includes(typeof (a as { model?: unknown }).model),
+          Object.keys(a).every((k) => k in ROW_KEYS) &&
+          Object.entries(ROW_KEYS).every(([k, check]) => check((a as Record<string, unknown>)[k])),
       );
     if (!ok) {
       throw new HttpError(
         400,
         "invalid_body",
-        'send { "agents": [{ "name", "role", "harness", "model"? }], "revision"? }',
+        'send { "agents": [{ "name", "role", "harness", "model"?, "effort"?, "skills"?, "instructions"? }], "revision"? }',
       );
     }
     return (agents as TeamRow[]).map((a) => ({
       ...a,
       name: a.name.trim(),
       model: (a.model ?? "").trim(),
+      ...(a.effort === undefined ? {} : { effort: a.effort.trim() }),
+      ...(a.skills === undefined ? {} : { skills: a.skills.map((x) => x.trim()) }),
     }));
+  }
+
+  /** True when the row asks for nothing the merged agent does not already have. */
+  function unchanged(now: TeamAgent, row: TeamRow): boolean {
+    return (
+      now.role === row.role &&
+      now.harness === row.harness &&
+      now.model === (row.model ?? "") &&
+      (row.effort === undefined || row.effort === now.effort) &&
+      (row.skills === undefined ||
+        JSON.stringify(row.skills) === JSON.stringify(now.skills ?? [])) &&
+      (row.instructions === undefined || row.instructions.trim() === now.instructions)
+    );
   }
 
   async function saveTeam(body: unknown) {
     const rows = rowsOf(body);
-    const fields = validateTeam(rows);
+    const current = await teamState();
+    const fields = validateTeam(rows, { skills: current.skills });
     if (Object.keys(fields).length > 0) {
       throw new HttpError(400, "invalid_body", Object.values(fields)[0] ?? "invalid team", fields);
     }
-    const current = await team();
     // A save the picker queued against an older read is rejected (review R1): a save
     // another surface made between that read and this post must not be overwritten.
     const sent = (body as { revision?: unknown }).revision;
@@ -645,7 +757,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     const change: TeamChange = { set: {}, remove: [] };
     for (const agent of current.agents) {
       if (wanted.has(agent.name)) continue;
-      if (!agent.removable) {
+      // MET-343: any table the workspace holds can go. A default or global agent comes
+      // back after the merge (D-010), and the answer says so.
+      if (!current.tables.has(agent.name)) {
         const why =
           agent.name in DEFAULT_AGENTS
             ? "is a default agent"
@@ -663,15 +777,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     }
     for (const row of rows) {
       const now = merged.get(row.name);
-      if (
-        now &&
-        now.role === row.role &&
-        now.harness === row.harness &&
-        now.model === (row.model ?? "")
-      ) {
-        continue;
-      }
-      change.set[row.name] = {
+      if (now && unchanged(now, row)) continue;
+      const entry: TeamEntry = {
         role: row.role as AgentRole,
         harness: row.harness as HarnessId,
         // The model is written whenever the row changes, empty included: `model = ""`
@@ -679,9 +786,15 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         // already normalized a missing model to "".
         model: row.model ?? "",
       };
+      if (row.effort !== undefined) entry.effort = row.effort;
+      // An effort belongs to one harness's list: a harness change that keeps it drops it.
+      else if (now !== undefined && now.harness !== row.harness) entry.effort = "";
+      if (row.skills !== undefined) entry.skills = row.skills;
+      if (row.instructions !== undefined) entry.instructions = row.instructions;
+      change.set[row.name] = entry;
     }
     if (Object.keys(change.set).length === 0 && change.remove.length === 0) {
-      return { ...current, synced: [] as string[] };
+      return { ...(await team()), synced: [] as string[] };
     }
     let text: string;
     try {
@@ -699,7 +812,15 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     } catch (e) {
       syncError = (e as Error).message;
     }
-    return { ...(await team()), synced, ...(syncError ? { syncError } : {}) };
+    const after = await team();
+    const names = new Set(after.agents.map((a) => a.name));
+    const stillInTeam = change.remove.filter((name) => names.has(name));
+    return {
+      ...after,
+      synced,
+      ...(syncError ? { syncError } : {}),
+      ...(stillInTeam.length > 0 ? { stillInTeam } : {}),
+    };
   }
 
   const routes: Route[] = [

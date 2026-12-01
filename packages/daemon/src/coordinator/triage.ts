@@ -517,6 +517,7 @@ export async function decideTriage(
     maxTurns: deps.maxTurns ?? COORDINATOR_MAX_TURNS,
   };
   if (deps.agent.model) task.model = deps.agent.model;
+  if (deps.agent.effort) task.effort = deps.agent.effort;
   let reply: Awaited<ReturnType<typeof runForReply>>;
   try {
     reply = await runForReply(deps.adapter, coordinatorTask(task), deps.cwd);

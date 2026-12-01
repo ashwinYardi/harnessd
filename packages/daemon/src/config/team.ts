@@ -4,15 +4,19 @@
 import type { AgentRole, HarnessId } from "@harnessd/shared";
 
 /** One agent as the Team page sets it. An empty model writes `model = ""`, the harness
- *  default; a missing model removes the key. */
+ *  default; a missing model removes the key. For effort, skills and instructions (MET-343)
+ *  a missing key is kept, and an empty value removes it. */
 export interface TeamEntry {
   role: AgentRole;
   harness: HarnessId;
   model?: string;
+  effort?: string;
+  skills?: string[];
+  instructions?: string;
 }
 
 export interface TeamChange {
-  /** Agents to write. Keys not named here (avatar, instructions) are kept. */
+  /** Agents to write. Keys not named here (avatar, fallbacks) are kept. */
   set: Record<string, TeamEntry>;
   /** Agent tables to delete, with the comment lines just above them. */
   remove: readonly string[];
@@ -24,7 +28,12 @@ export class TeamEditError extends Error {}
 const HEADER = /^\s*\[\s*([^\]]+?)\s*\]\s*(#.*)?$/;
 const KEY = /^\s*([A-Za-z0-9_-]+)\s*=/;
 const COMMENT_OR_BLANK = /^\s*(#.*)?$/;
+/** Keys a change always sets: a missing one is removed. */
 const EDITED_KEYS = ["role", "harness", "model"] as const;
+/** Keys a change sets only when it names them: a missing one is kept, an empty one removed. */
+const KEPT_KEYS = ["effort", "skills", "instructions"] as const;
+const TRIPLE_DOUBLE = '"""';
+const TRIPLE_SINGLE = "'''";
 
 interface Block {
   name: string;
@@ -33,12 +42,41 @@ interface Block {
   header: number;
   /** One past the last line of the table (before the next table's leading comments). */
   end: number;
-  /** Index of each top-level key line in the table. */
-  keys: Map<string, number>;
+  /** Each top-level key's first and last line: a multi-line string spans several. */
+  keys: Map<string, { start: number; end: number }>;
 }
 
 /** A TOML basic string. JSON's escapes are valid TOML escapes. */
 const tomlString = (value: string) => JSON.stringify(value);
+
+/** The characters a multi-line basic string escapes: backslash, quote, and control
+ *  characters other than tab and newline. */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are escaped here on purpose.
+const MULTILINE_ESCAPE = /[\\"\u0000-\u0008\u000b-\u001f\u007f]/g;
+
+/**
+ * A TOML multi-line basic string (MET-343). Every quote and backslash is escaped, so the
+ * text can never close the string early; newlines and tabs stay as they are.
+ */
+function tomlMultiline(value: string): string {
+  const body = value.replace(MULTILINE_ESCAPE, (c) => {
+    if (c === "\\") return "\\\\";
+    if (c === '"') return '\\"';
+    return `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  });
+  return `${TRIPLE_DOUBLE}\n${body}${TRIPLE_DOUBLE}`;
+}
+
+type KeyValue = string | readonly string[];
+
+/** The TOML text of one edited key's value, possibly several lines. */
+function valueText(key: string, value: KeyValue): string {
+  if (typeof value !== "string") return `[${value.map(tomlString).join(", ")}]`;
+  return key === "instructions" ? tomlMultiline(value) : tomlString(value);
+}
+
+/** An empty kept key is removed, not written. */
+const isEmpty = (value: KeyValue) => value.length === 0;
 
 function unquote(name: string): string {
   const m = /^"(.*)"$/.exec(name) ?? /^'(.*)'$/.exec(name);
@@ -48,13 +86,19 @@ function unquote(name: string): string {
 /** Finds each [agents.<name>] table and its key lines, skipping multi-line string bodies. */
 function scan(lines: readonly string[]): { blocks: Block[] } {
   const blocks: Block[] = [];
-  let open: '"""' | "'''" | null = null;
+  let open: typeof TRIPLE_DOUBLE | typeof TRIPLE_SINGLE | null = null;
+  /** The key whose multi-line string is open, so its span ends where the string closes. */
+  let openKey: { start: number; end: number } | undefined;
   let current: Block | undefined;
   let rootKeys = true;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
     if (open) {
-      if (line.includes(open)) open = null;
+      if (openKey) openKey.end = i;
+      if (line.includes(open)) {
+        open = null;
+        openKey = undefined;
+      }
       continue;
     }
     const header = HEADER.exec(line);
@@ -93,11 +137,15 @@ function scan(lines: readonly string[]): { blocks: Block[] } {
           "agents is set with dotted keys. Write each agent as [agents.<name>].",
         );
       }
-      if (current) current.keys.set(key[1] ?? "", i);
+      const span = { start: i, end: i };
+      if (current) current.keys.set(key[1] ?? "", span);
       const rest = line.slice(line.indexOf("=") + 1);
-      for (const q of ['"""', "'''"] as const) {
+      for (const q of [TRIPLE_DOUBLE, TRIPLE_SINGLE] as const) {
         const at = rest.indexOf(q);
-        if (at !== -1 && rest.indexOf(q, at + 3) === -1) open = q;
+        if (at !== -1 && rest.indexOf(q, at + 3) === -1) {
+          open = q;
+          openKey = span;
+        }
       }
     } else if (rootKeys && /^\s*agents\s*\./.test(line)) {
       throw new TeamEditError(
@@ -108,16 +156,18 @@ function scan(lines: readonly string[]): { blocks: Block[] } {
   // A table ends before the comment lines that lead the next table.
   for (const b of blocks) {
     let end = b.end;
-    while (end > b.header + 1 && COMMENT_OR_BLANK.test(lines[end - 1] ?? "")) end--;
+    const lastKey = Math.max(b.header, ...[...b.keys.values()].map((k) => k.end));
+    while (end > lastKey + 1 && COMMENT_OR_BLANK.test(lines[end - 1] ?? "")) end--;
     b.end = end;
   }
   return { blocks };
 }
 
-function keyLine(key: string, value: string, old: string | undefined): string {
+function keyLine(key: string, value: KeyValue, old: string | undefined): string {
   const indent = old ? (/^\s*/.exec(old)?.[0] ?? "") : "";
-  const comment = old ? (/\s+#[^"']*$/.exec(old)?.[0] ?? "") : "";
-  return `${indent}${key} = ${tomlString(value)}${comment}`;
+  // A multi-line value has no room for a trailing comment on its first line.
+  const comment = old && key !== "instructions" ? (/\s+#[^"']*$/.exec(old)?.[0] ?? "") : "";
+  return `${indent}${key} = ${valueText(key, value)}${comment}`;
 }
 
 function tableText(name: string, entry: TeamEntry): string[] {
@@ -126,6 +176,10 @@ function tableText(name: string, entry: TeamEntry): string[] {
   // The model key is written whenever the row sets it, empty included: `model = ""` is
   // the harness default and clears any model a lower layer set (review R2).
   if (entry.model !== undefined) out.push(`model = ${tomlString(entry.model)}`);
+  for (const key of KEPT_KEYS) {
+    const value = entry[key];
+    if (value !== undefined && !isEmpty(value)) out.push(`${key} = ${valueText(key, value)}`);
+  }
   return out;
 }
 
@@ -135,29 +189,37 @@ export function applyTeam(text: string, change: TeamChange): string {
   const byName = new Map(blocks.map((b) => [b.name, b]));
 
   // Line edits, applied from the bottom up so indexes stay valid.
-  const edits: Array<{ at: number; remove: number; insert: string[] }> = [];
+  // `last` marks the new tables: at the same line as a new key, they go after it.
+  const edits: Array<{ at: number; remove: number; insert: string[]; last?: boolean }> = [];
   for (const [name, entry] of Object.entries(change.set)) {
     const block = byName.get(name);
     if (!block) continue;
     const missing: string[] = [];
-    for (const key of EDITED_KEYS) {
-      const value = entry[key];
-      const at = block.keys.get(key);
-      if (at !== undefined) {
+    const edit = (key: string, value: KeyValue | undefined) => {
+      const span = block.keys.get(key);
+      if (span !== undefined) {
+        const remove = span.end - span.start + 1;
         edits.push(
-          // An empty value is written as an empty string, not removed: `model = ""` is
-          // the harness default and must survive the merge (review R2).
           value !== undefined
-            ? { at, remove: 1, insert: [keyLine(key, value, lines[at])] }
-            : { at, remove: 1, insert: [] },
+            ? { at: span.start, remove, insert: [keyLine(key, value, lines[span.start])] }
+            : { at: span.start, remove, insert: [] },
         );
       } else if (value !== undefined) {
-        missing.push(`${key} = ${tomlString(value)}`);
+        missing.push(`${key} = ${valueText(key, value)}`);
       }
+    };
+    // An empty model is written as an empty string, not removed: `model = ""` is the
+    // harness default and must survive the merge (review R2).
+    for (const key of EDITED_KEYS) edit(key, entry[key]);
+    for (const key of KEPT_KEYS) {
+      const value = entry[key];
+      if (value === undefined) continue;
+      edit(key, isEmpty(value) ? undefined : value);
     }
     if (missing.length > 0) {
-      // A new key goes right after the header's existing simple keys.
-      const after = block.keys.size > 0 ? Math.max(...block.keys.values()) : block.header;
+      // A new key goes right after the table's existing keys, past a multi-line value.
+      const ends = [...block.keys.values()].map((k) => k.end);
+      const after = ends.length > 0 ? Math.max(...ends) : block.header;
       edits.push({ at: after + 1, remove: 0, insert: missing });
     }
   }
@@ -178,14 +240,15 @@ export function applyTeam(text: string, change: TeamChange): string {
       insert.push(...tableText(name, entry), "");
     }
     if (last) {
-      edits.push({ at: last.end, remove: 0, insert: ["", ...insert.slice(0, -1)] });
+      edits.push({ at: last.end, remove: 0, insert: ["", ...insert.slice(0, -1)], last: true });
     } else {
       const lead = lines.length > 0 && (lines.at(-1) ?? "").trim() !== "" ? [""] : [];
       edits.push({ at: lines.length, remove: 0, insert: [...lead, ...insert.slice(0, -1)] });
     }
   }
 
-  edits.sort((a, b) => b.at - a.at || b.remove - a.remove);
+  // Bottom up. At one line, the new tables splice first, so a key inserted there stays above.
+  edits.sort((a, b) => b.at - a.at || b.remove - a.remove || (a.last ? 0 : 1) - (b.last ? 0 : 1));
   for (const e of edits) lines.splice(e.at, e.remove, ...e.insert);
   const out = lines.join("\n").replace(/\n{3,}/g, "\n\n");
   return out === "" ? "" : `${out.replace(/\n+$/, "")}\n`;

@@ -6,7 +6,7 @@
 // Note: index.ts re-exports this module and this module imports from index.ts.
 // Only touch imported values inside functions, never at module top level.
 
-import { HARNESSES, type HarnessId, isHarnessId } from "./index.ts";
+import { effortsOf, HARNESSES, type HarnessId, isHarnessId } from "./index.ts";
 import { isSecretReference } from "./secrets.ts";
 
 /** Roles an agent can play (D-010). The reviewer is the fifth role (MET-222). */
@@ -160,6 +160,10 @@ export interface AgentSettings {
   /** Image path (relative to the `.harnessd/` folder) or URL shown for the agent. */
   avatar?: string;
   instructions?: string;
+  /** The effort level, from the harness's effort list (MET-343). Empty: the harness default. */
+  effort?: string;
+  /** Skill names that narrow the role skill set (D-044). It never widens it. */
+  skills?: string[];
 }
 
 /**
@@ -191,6 +195,10 @@ export interface SkillSettings {
 export interface HarnessSettings {
   /** Absolute path to the CLI. When set, the status engine and the loop use it, not PATH. */
   bin?: string;
+  /** The harness default model: an agent on this harness with no model runs it (MET-343). */
+  model?: string;
+  /** The harness default effort, from the harness's effort list (MET-343). */
+  effort?: string;
 }
 
 /** `[secrets.<service>]` tables of the global config.toml: one reference per secret. */
@@ -303,6 +311,8 @@ export interface AgentLayerEntry {
   opencode_permission?: OpenCodePermission;
   avatar?: string;
   instructions?: InstructionBlock;
+  effort?: string;
+  skills?: string[];
   /** File that defined the agent, as shown in errors, and the key prefix used in it. */
   label: string;
   keyPrefix: string;
@@ -340,6 +350,10 @@ export interface Agent {
   avatar?: string;
   /** Agent-specific instructions, global first. */
   instructions: InstructionBlock[];
+  /** The effort level on `harness` (MET-343). */
+  effort?: string;
+  /** Skill names that narrow the role skill set (MET-343). */
+  skills?: string[];
 }
 
 /** The result of merging global → workspace. */
@@ -368,7 +382,14 @@ export interface ResolvedAgentConfig {
   /** Global AGENTS.md, workspace AGENTS.md, then the agent's own instructions. */
   instructions: string;
   rules: Rule[];
+  /** The merged skills, narrowed by the agent's `skills` key when it has one. */
   skills: Skill[];
+  /** The effort level on `harness`: the agent's own, else the harness default (MET-343). */
+  effort?: string;
+  /** The agent's `skills` key: worktree sync leaves out every other skill (MET-343). */
+  skill_names?: string[];
+  /** Each harness's default model and effort, for a run on another harness (MET-343). */
+  harness_defaults?: Partial<Record<HarnessId, { model?: string; effort?: string }>>;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -610,6 +631,8 @@ export const AGENT_FIELDS = [
   "fallback_model",
   "opencode_permission",
   "avatar",
+  "effort",
+  "skills",
 ] as const;
 
 function parseOpenCodePermission(value: unknown, path: string, c: Checker): OpenCodePermission {
@@ -676,10 +699,41 @@ export function parseAgentSettings(
     );
   }
   if (t.avatar !== undefined) out.avatar = c.string(t.avatar, keyPath(path, "avatar"));
+  if (t.effort !== undefined) {
+    const effort = c.text(t.effort, keyPath(path, "effort"));
+    // The harness is known here only when the same table names it; the merge checks the rest.
+    if (effort !== "" && out.harness !== undefined) {
+      checkEffort(out.harness, effort, file, keyPath(path, "effort"));
+    }
+    out.effort = effort;
+  }
+  if (t.skills !== undefined) out.skills = c.stringArray(t.skills, keyPath(path, "skills"));
   if (t.instructions !== undefined) {
     out.instructions = c.string(t.instructions, keyPath(path, "instructions"));
   }
   return out;
+}
+
+/**
+ * Throws when `effort` is not in the harness's effort list (MET-343). A harness with no list
+ * takes no effort: OpenCode picks it with the model's `#variant` suffix (D-036).
+ */
+export function checkEffort(harness: HarnessId, effort: string, file: string, key: string): void {
+  const levels = effortsOf(harness);
+  if (levels.length === 0) {
+    throw new ConfigError(
+      file,
+      key,
+      `${harness} has no effort levels; pick one with the model's #variant`,
+    );
+  }
+  if (!levels.includes(effort)) {
+    throw new ConfigError(
+      file,
+      key,
+      `expected one of ${levels.join(", ")}, got ${describe(effort)}`,
+    );
+  }
 }
 
 /** Validates one `[qa]` table (MET-177). */
@@ -873,12 +927,18 @@ export function parseConfigFile(value: unknown, file: string): ConfigFile {
     const harnesses: Partial<Record<HarnessId, HarnessSettings>> = {};
     for (const id of HARNESSES) {
       if (t[id] === undefined) continue;
-      const h = c.table(t[id], `harnesses.${id}`, ["bin"]);
+      const h = c.table(t[id], `harnesses.${id}`, ["bin", "model", "effort"]);
       const entry: HarnessSettings = {};
       if (h.bin !== undefined) {
         const bin = c.string(h.bin, `harnesses.${id}.bin`);
         if (!bin.startsWith("/")) c.fail(`harnesses.${id}.bin`, "expected an absolute path");
         entry.bin = bin;
+      }
+      if (h.model !== undefined) entry.model = c.text(h.model, `harnesses.${id}.model`);
+      if (h.effort !== undefined) {
+        const effort = c.text(h.effort, `harnesses.${id}.effort`);
+        if (effort !== "") checkEffort(id, effort, file, `harnesses.${id}.effort`);
+        entry.effort = effort;
       }
       harnesses[id] = entry;
     }

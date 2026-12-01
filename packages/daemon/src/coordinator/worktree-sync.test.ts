@@ -471,3 +471,73 @@ test("QA and coordinator worktree syncs leave compaction and tool_output alone",
   assert.equal(coordinator.compaction, undefined);
   assert.equal(coordinator.tool_output, undefined);
 });
+
+test("an agent's skills key narrows the role skill set and never widens it (MET-343)", async () => {
+  const f = await fixture();
+  for (const name of ["impeccable", "codebase-design"]) {
+    await mkdir(join(f.globalDir, "skills", name), { recursive: true });
+    await writeFile(
+      join(f.globalDir, "skills", name, "SKILL.md"),
+      `---\nname: ${name}\n---\nBody.\n`,
+    );
+  }
+  const skill = (name: string) => join(f.worktree, ".claude", "skills", name, "SKILL.md");
+  const exists = (path: string) =>
+    readFile(path, "utf8").then(
+      () => true,
+      () => false,
+    );
+  // impeccable is in the list, but the backend role withholds it: the list never widens.
+  const narrowed = await syncWorktree({
+    repoDir: f.repo,
+    globalDir: f.globalDir,
+    worktree: f.worktree,
+    runId: "narrow-run",
+    agent: { role: "backend", skill_names: ["tdd", "impeccable"] },
+  });
+  assert.equal(await exists(skill("tdd")), true);
+  assert.equal(await exists(skill("codebase-design")), false, "the list leaves it out");
+  assert.equal(await exists(skill("impeccable")), false, "the role still withholds it");
+  assert.equal(narrowed.env.IMPECCABLE_HOOK_DISABLED, "1");
+
+  // A later run of the same worktree with the whole role set gets the skill back.
+  await syncWorktree({
+    repoDir: f.repo,
+    globalDir: f.globalDir,
+    worktree: f.worktree,
+    runId: "full-run",
+    agent: { role: "backend" },
+  });
+  assert.equal(await exists(skill("codebase-design")), true);
+
+  // A narrowed run removes the folder an earlier run generated.
+  const again = await syncWorktree({
+    repoDir: f.repo,
+    globalDir: f.globalDir,
+    worktree: f.worktree,
+    runId: "narrow-again",
+    agent: { role: "backend", skill_names: ["tdd"] },
+  });
+  assert.equal(await exists(skill("codebase-design")), false);
+  assert.ok(again.removed.includes(".claude/skills/codebase-design"));
+});
+
+test("enabled = false still turns a skill off for an agent that lists it (MET-343)", async () => {
+  const f = await fixture();
+  await writeFile(join(f.repo, ".harnessd", "config.toml"), "[skills.tdd]\nenabled = false\n");
+  await syncWorktree({
+    repoDir: f.repo,
+    globalDir: f.globalDir,
+    worktree: f.worktree,
+    runId: "off-run",
+    agent: { role: "backend", skill_names: ["tdd"] },
+  });
+  const tdd = join(f.worktree, ".claude", "skills", "tdd", "SKILL.md");
+  assert.equal(
+    await readFile(tdd, "utf8").then(
+      () => true,
+      () => false,
+    ),
+    false,
+  );
+});

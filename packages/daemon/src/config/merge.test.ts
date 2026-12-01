@@ -440,3 +440,91 @@ test("mcp servers merge by name and a later layer replaces the whole entry", () 
   assert.deepEqual(Object.keys(merged.mcp), ["alpha", "docs", "zeta"]);
   assert.deepEqual(merged.mcp.docs, { command: "docs-local" });
 });
+
+test("effort and skills merge per layer like model (MET-343)", () => {
+  const merged = mergeLayers([
+    layer("global", {
+      agents: { backend: { effort: "high", skills: ["tdd"], label: "g", keyPrefix: "" } },
+    }),
+    layer("workspace", {
+      agents: {
+        backend: { skills: ["tdd", "codebase-design"], label: "w", keyPrefix: "" },
+        qa: { effort: "low", label: "w", keyPrefix: "" },
+      },
+    }),
+  ]);
+  assert.equal(merged.agents.backend?.effort, "high");
+  assert.deepEqual(merged.agents.backend?.skills, ["tdd", "codebase-design"]);
+  assert.equal(merged.agents.qa?.effort, "low");
+  // An empty effort clears a lower layer's effort.
+  const cleared = mergeLayers([
+    layer("global", { agents: { qa: { effort: "high", label: "g", keyPrefix: "" } } }),
+    layer("workspace", { agents: { qa: { effort: "", label: "w", keyPrefix: "" } } }),
+  ]);
+  assert.equal("effort" in (cleared.agents.qa ?? {}), false);
+});
+
+test("a harness change with no effort drops the inherited effort (MET-343)", () => {
+  const merged = mergeLayers([
+    layer("global", { agents: { backend: { effort: "max", label: "g", keyPrefix: "" } } }),
+    layer("workspace", { agents: { backend: { harness: "codex", label: "w", keyPrefix: "" } } }),
+  ]);
+  assert.equal("effort" in (merged.agents.backend ?? {}), false);
+});
+
+test("an effort the merged harness does not take is a config error (MET-343)", () => {
+  assert.throws(
+    () =>
+      mergeLayers([
+        layer("global", {
+          agents: { backend: { effort: "ultra", label: "g.toml", keyPrefix: "agents.backend" } },
+        }),
+      ]),
+    (e: unknown) =>
+      e instanceof ConfigError &&
+      e.message ===
+        'g.toml: agents.backend.effort: expected one of low, medium, high, xhigh, max, got "ultra"',
+  );
+});
+
+test("resolveAgentConfig takes the harness default model and effort, and narrows skills (MET-343)", () => {
+  const skill = (name: string) => ({
+    name,
+    dir: `s/${name}`,
+    source: `s/${name}/SKILL.md`,
+    body: "",
+  });
+  const merged = mergeLayers([
+    layer("global", {
+      settings: {
+        harnesses: {
+          "claude-code": { model: "opus", effort: "high" },
+          codex: { model: "gpt-6.2-astra", effort: "ultra" },
+        },
+      },
+      skills: [skill("tdd"), skill("codebase-design"), skill("impeccable")],
+      agents: {
+        backend: { skills: ["tdd"], label: "g", keyPrefix: "" },
+        qa: { model: "sonnet", effort: "low", label: "g", keyPrefix: "" },
+      },
+    }),
+  ]);
+  const backend = resolveAgentConfig(merged, "backend");
+  assert.equal(backend.model, "opus");
+  assert.equal(backend.effort, "high");
+  assert.deepEqual(backend.skill_names, ["tdd"]);
+  assert.deepEqual(
+    backend.skills.map((s) => s.name),
+    ["tdd"],
+  );
+  const qa = resolveAgentConfig(merged, "qa");
+  assert.equal(qa.model, "sonnet");
+  assert.equal(qa.effort, "low");
+  assert.equal("skill_names" in qa, false);
+  assert.equal(qa.skills.length, 3);
+  assert.deepEqual(qa.harness_defaults?.codex, { model: "gpt-6.2-astra", effort: "ultra" });
+  // The reviewer's own model wins; the effort comes from the codex default.
+  const reviewer = resolveAgentConfig(merged, "reviewer");
+  assert.equal(reviewer.model, "gpt-6.2-sol");
+  assert.equal(reviewer.effort, "ultra");
+});
