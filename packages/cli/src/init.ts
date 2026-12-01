@@ -90,7 +90,7 @@ export interface InitSystem {
   confirm?: (question: string) => Promise<boolean>;
   /** Asks which task source to use; undefined when there is no terminal to ask on. */
   chooseSource?: () => Promise<"linear" | "markdown">;
-  /** True when a Linear key is saved in the secret store. Default: look in the real store. */
+  /** True when a Linear key is saved in the secret store. Default: the store in the init home. */
   linearKeySaved?: () => Promise<boolean>;
   sleep(ms: number): Promise<void>;
 }
@@ -319,7 +319,15 @@ async function chooseTaskSource({ io, sys }: Step, args: InitArgs): Promise<void
     return; // a broken config is reported by the skills step
   }
   if (sys.env.LINEAR_API_KEY?.trim()) return;
-  if (sys.linearKeySaved && (await sys.linearKeySaved().catch(() => false))) return;
+  const saved =
+    sys.linearKeySaved ??
+    (async () =>
+      (
+        await createSecretStore({ globalDir: globalDirFor(sys), env: sys.env }).state(
+          "linear.api_key",
+        )
+      ).set);
+  if (await saved().catch(() => false)) return;
   const source = args.yes || sys.chooseSource === undefined ? "markdown" : await sys.chooseSource();
   if (source === "linear") {
     io.out("tasks: Linear. Save the key in Settings, Connections, or set LINEAR_API_KEY.");
@@ -715,12 +723,6 @@ export function nodeSystem(): InitSystem {
     ...(process.stdin.isTTY && process.stdout.isTTY
       ? { confirm: askTty, chooseSource: askSourceTty }
       : {}),
-    linearKeySaved: async () => {
-      const home = process.env.HARNESSD_HOME?.trim();
-      const globalDir = home ? resolve(process.cwd(), home) : join(homedir(), ".harnessd");
-      const store = createSecretStore({ globalDir, env: process.env });
-      return (await store.state("linear.api_key")).set;
-    },
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   };
 }

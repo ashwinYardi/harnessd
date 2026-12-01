@@ -574,7 +574,12 @@ test("end to end on disk: init installs the pack, re-run keeps it, sync gives it
   assert.equal(await runInit(["--no-service"], io, sys), 0, out.join("\n"));
   const globalDir = join(home, ".harnessd");
   const config = await readFile(join(globalDir, "config.toml"), "utf8");
-  assert.ok(config.startsWith(CONFIG_TEMPLATE));
+  // No Linear key in the injected home or env, and no terminal: init writes markdown.
+  assert.ok(
+    config.startsWith(
+      CONFIG_TEMPLATE.replace('# task_source = "linear"', 'task_source = "markdown"'),
+    ),
+  );
   assert.match(
     config,
     /\[skills\.impeccable\]\nupstream = "pbakaus\/impeccable"\ncommit = "b49177d/,
@@ -714,4 +719,20 @@ test("--yes with no Linear key writes markdown without asking (MET-392)", async 
   assert.equal(await runInit(["--yes", "--no-service"], f.io, f.sys), 0);
   assert.deepEqual(f.asked, []);
   assert.match(f.files.get(CONFIG) ?? "", /^task_source = "markdown"$/m);
+});
+
+test("the key lookup reads the injected home, not the real one (MET-392)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-cli-key-"));
+  roots.push(root);
+  const f = fake({ installed: ALL, linearKey: false, source: "markdown" });
+  const home = join(root, "home");
+  f.sys.homedir = home;
+  const { createSecretStore } = await import("@harnessd/daemon");
+  await createSecretStore({ globalDir: join(home, ".harnessd"), env: {} }).save(
+    "linear.api_key",
+    "lin_api_injectedhome1234",
+  );
+  assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
+  assert.deepEqual(f.asked, [], "a key saved in the injected home skips the question");
+  assert.equal(f.files.get(join(home, ".harnessd", "config.toml")), CONFIG_TEMPLATE + PINS);
 });
