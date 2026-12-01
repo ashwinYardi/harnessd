@@ -576,13 +576,24 @@ test("a blank or unrelated Linear answer leaves the gate and its card open", asy
   const t = setup({ extra: { questions: qs.feed } });
   const part = t.linear.add({ title: "Part", description: gateBody });
   await t.loop.tick();
-  part.state = "Ready";
-  for (const entry of ["", "- Which mark? →   ", "- Which color? → Blue"]) {
+  for (const entry of [
+    "",
+    "- Which mark? →   ",
+    "- Which color? → Blue",
+    "- Which mark? →\n\n```markdown\n- Which color? → Blue\n```",
+  ]) {
     part.description = `${gateBody}\n\n### Owner answers\n\n${entry}`;
     assert.deepEqual((await t.loop.tick()).dispatched, []);
     assert.equal(questionItems(qs).length, 1);
-    assert.equal(part.state, "Ready");
+    assert.equal(part.state, "Needs input");
   }
+  part.description += "\n\n- Which mark? → Round";
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  assert.equal(questionItems(qs).length, 0);
+  const answer = qs.store.items.find((item) => item.type === "answer");
+  assert.equal(answer?.answer, "Round");
+  (await nextRun(t.adapter)).finish("ok");
+  await t.loop.idle();
 });
 
 test("a gated child waits for its split parent to leave Needs input", async (ctx) => {

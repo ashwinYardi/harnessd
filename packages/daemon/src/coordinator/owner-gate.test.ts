@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatOwnerGate, readOwnerGate } from "./owner-gate.ts";
+import { formatOwnerGate, readOwnerAnswer, readOwnerGate } from "./owner-gate.ts";
 
 test("an owner gate and its answer must be outside fenced examples", () => {
   const gate = {
@@ -20,8 +20,19 @@ test("an owner gate and its answer must be outside fenced examples", () => {
 });
 
 test("only a non-empty answer to this gate satisfies it", () => {
-  const section = formatOwnerGate({ question: "Which mark?", trigger: "taste_no_precedent" });
-  for (const entry of ["", "- Which mark? →   ", "- Which color? → Blue"]) {
-    assert.equal(readOwnerGate(`${section}\n\n### Owner answers\n\n${entry}`).status, "waiting");
+  const question = "Which mark?";
+  const section = formatOwnerGate({ question, trigger: "taste_no_precedent" });
+  const body = `${section}\n\n### Owner answers\n\n`;
+  for (const entry of [
+    "",
+    "- Which mark? →   ",
+    "- Which color? → Blue",
+    "- Which mark? →\n\n```markdown\n- Which color? → Blue\n```",
+  ]) {
+    assert.equal(readOwnerAnswer(body + entry, question), undefined);
+    assert.equal(readOwnerGate(body + entry).status, "waiting");
   }
+  const answered = `${body}-  Which mark?   → Round\nUse the small version.`;
+  assert.equal(readOwnerAnswer(answered, question), "Round\nUse the small version.");
+  assert.equal(readOwnerGate(answered).status, "answered");
 });

@@ -119,7 +119,7 @@ export function readOwnerAnswer(body: string, question: string): string | undefi
   const content = body
     .slice(section.headingEnd, section.sectionEnd ?? undefined)
     .replace(/\r\n/g, "\n");
-  const prefix = `- ${question.replace(/\r\n/g, "\n")} →`;
+  const expected = question.replace(/\r\n/g, "\n").trim();
   let answerStart: number | undefined;
   for (const { line, start } of unfencedLines(content)) {
     if (answerStart !== undefined && line.startsWith("- ") && line.includes(" →")) {
@@ -127,10 +127,16 @@ export function readOwnerAnswer(body: string, question: string): string | undefi
       if (answer !== "") return answer;
       answerStart = undefined;
     }
-    if (answerStart === undefined && content.startsWith(prefix, start)) {
-      const next = content[start + prefix.length];
-      if (next === undefined || /\s/.test(next)) answerStart = start + prefix.length;
-    }
+    if (answerStart !== undefined) continue;
+    const bullet = /^-[ \t]+/.exec(line);
+    if (bullet === null) continue;
+    const questionStart = start + bullet[0].length;
+    if (!content.startsWith(expected, questionStart)) continue;
+    const questionEnd = questionStart + expected.length;
+    // The entry must start its answer on the arrow's line. Preserve continuation
+    // text only after that line establishes a real answer.
+    const separator = /^[ \t]*→[ \t]+(?=\S)/.exec(content.slice(questionEnd));
+    if (separator !== null) answerStart = questionEnd + separator[0].length;
   }
   return answerStart === undefined ? undefined : content.slice(answerStart).trim() || undefined;
 }

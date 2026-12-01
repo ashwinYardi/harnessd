@@ -391,7 +391,8 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
               : { option: checkpoint.option }),
             idempotencyKey: checkpoint.idempotencyKey,
           };
-    const text = attempt.option ?? attempt.answer ?? "";
+    const reply = attempt.option ?? attempt.answer ?? "";
+    const text = question.source === "plan" ? reply.trim() : reply;
     if (text.trim() === "") {
       throw new HttpError(400, "invalid_body", "the request body is invalid", {
         answer: "Give an option or a free-text answer.",
