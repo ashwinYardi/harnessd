@@ -98,6 +98,25 @@ export function cutToolResult(text: string): string {
   return text.length > TOOL_RESULT_MAX ? `${text.slice(0, TOOL_RESULT_MAX - 1)}…` : text;
 }
 
+/** What a tool call did, set by the adapter (D-083). A missing kind reads as `other`. */
+export type ToolKind =
+  | "read"
+  | "search"
+  | "edit"
+  | "run"
+  | "web"
+  | "mcp"
+  | "todo"
+  | "subagent"
+  | "ctl"
+  | "other";
+
+/** One plan item from a todo-kind tool call. */
+export interface TodoItem {
+  text: string;
+  status: "pending" | "in_progress" | "done";
+}
+
 /** Events streamed while a harness runs, in the order they happened. `end` is always last. */
 export type AdapterEvent =
   | { type: "start"; taskId: string; pid: number; argv: string[]; cwd: string }
@@ -105,6 +124,10 @@ export type AdapterEvent =
   | { type: "text"; text: string }
   /** Part of a text block still streaming; each finished block still emits `text`. */
   | { type: "text_delta"; text: string }
+  /** Part of a reasoning block still streaming (D-083). Display only, never in `text`. */
+  | { type: "reasoning_delta"; id: string; text: string }
+  /** One finished reasoning block (D-083). Display and log only: never in a prompt or comment. */
+  | { type: "reasoning"; id: string; text: string; headline?: string }
   /**
    * One tool call. A call may emit several events with the same id; only the latest status
    * counts. The daemon settles a call still `running` as `interrupted` before `end` (MET-277).
@@ -120,6 +143,14 @@ export type AdapterEvent =
       status: ToolCallStatus;
       /** The tool output as text, cut with `cutToolResult`. An error's text when status is error. */
       result?: string;
+      /** D-083: what the call did. Missing reads as `other`. */
+      kind?: ToolKind;
+      /** D-083: a verb and a target, at most 80 characters. */
+      label?: string;
+      /** D-083: the plan, on a todo-kind call. */
+      todos?: TodoItem[];
+      /** D-083: the id of the subagent call this call runs under. */
+      parentId?: string;
     }
   /**
    * Running token totals for the run so far. `contextTokens` is the latest model call's

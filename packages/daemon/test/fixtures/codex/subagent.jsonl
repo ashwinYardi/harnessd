@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"thread-fixture-subagent"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"collab_tool_call","tool":"spawn_agent","sender_thread_id":"thread-fixture-subagent","receiver_thread_ids":[],"prompt":"Find the adapter test files and list them.","agents_states":{},"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"collab_tool_call","tool":"spawn_agent","sender_thread_id":"thread-fixture-subagent","receiver_thread_ids":["thread-child-1"],"prompt":"Find the adapter test files and list them.","agents_states":{},"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Found."}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10}}

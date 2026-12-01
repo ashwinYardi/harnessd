@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   type CoordinatorAnswerItem,
+  type CoordinatorItem,
   type CoordinatorQuestionItem,
+  type CoordinatorReasoningItem,
   type CoordinatorStateView,
   ESCALATION_TRIGGER_LABELS,
   ESCALATION_TRIGGERS,
@@ -93,4 +95,41 @@ test("the state view carries the winner, the also line and the open question", (
   assert.equal(waiting.also?.kind, "grilling");
   const idle: CoordinatorStateView = { state: "idle", openCount: 0 };
   assert.equal(idle.firstQuestionId, undefined);
+});
+
+test("a reasoning item and a labelled tool item are thread items (D-083)", () => {
+  const base = { seq: 1, v: 1 as const, at: "2026-01-01T00:00:00.000Z", turnId: "t1" };
+  const reasoning: CoordinatorReasoningItem = {
+    ...base,
+    id: "r1",
+    type: "reasoning",
+    text: "**Plan** Read the file.",
+    headline: "Plan",
+  };
+  const tool: CoordinatorItem = {
+    ...base,
+    id: "c1",
+    type: "tool",
+    callId: "call-1",
+    tool: "TodoWrite",
+    args: {},
+    status: "done",
+    kind: "todo",
+    label: "Updated plan",
+    todos: [{ text: "a", status: "in_progress" }],
+    parentId: "call-0",
+  };
+  // An old tool item has none of the new fields and is still valid.
+  const old: CoordinatorItem = {
+    ...base,
+    id: "c2",
+    type: "tool",
+    callId: "call-2",
+    tool: "Read",
+    args: {},
+    status: "done",
+  };
+  assert.equal(reasoning.type, "reasoning");
+  assert.equal(tool.type === "tool" && tool.kind, "todo");
+  assert.equal(old.type === "tool" && old.kind, undefined);
 });

@@ -22,6 +22,7 @@ import {
   type ParsedOutcome,
   startProcessRun,
 } from "./process.ts";
+import { classifyTool, headlineOf, type ToolClass } from "./tool-kind.ts";
 
 export interface ClaudeCodeOptions {
   /** Path to the `claude` binary. Defaults to $HARNESSD_CLAUDE_BIN, then `claude` on PATH. */
@@ -197,8 +198,12 @@ class StreamJsonParser implements LineParser {
   #contextTokens: number | undefined;
   #anonymous = 0;
   /** Tool calls of this run by id, so a tool_result can name the call it answers (MET-278). */
-  #tools = new Map<string, { name: string; summary: string; input: unknown }>();
+  #tools = new Map<string, { name: string; summary: string; input: unknown; meta: ToolMeta }>();
   #fallbackTools = 0;
+  /** D-083: the message a streamed block belongs to, and its thinking block counters. */
+  #streamMessage: string | undefined;
+  #streamThinking = 0;
+  #finishedThinking = new Map<string, number>();
 
   constructor(emit: (event: AdapterEvent) => void, maxTurns?: number) {
     this.#emit = emit;
@@ -224,7 +229,7 @@ class StreamJsonParser implements LineParser {
         if (typeof value.session_id === "string") this.sessionId = value.session_id;
         return;
       case "assistant":
-        this.#assistant(value.message);
+        this.#assistant(value.message, parentOf(value));
         return;
       case "user":
         this.#user(value.message);
@@ -309,12 +314,26 @@ class StreamJsonParser implements LineParser {
     return total;
   }
 
-  #assistant(message: unknown): void {
+  #assistant(message: unknown, parentId: string | undefined): void {
     if (!isRecord(message)) return;
     const content = Array.isArray(message.content) ? message.content : [];
     for (const block of content) {
       if (!isRecord(block)) continue;
-      if (block.type === "text" && typeof block.text === "string" && block.text !== "") {
+      if (block.type === "thinking") {
+        // D-083: an empty block still takes its place in the message's block order.
+        const messageId = typeof message.id === "string" ? message.id : "claude-message";
+        const n = this.#finishedThinking.get(messageId) ?? 0;
+        this.#finishedThinking.set(messageId, n + 1);
+        const text = typeof block.thinking === "string" ? block.thinking : "";
+        if (text.trim() === "") continue;
+        const headline = headlineOf(text);
+        this.#emit({
+          type: "reasoning",
+          id: `${messageId}:thinking-${n}`,
+          text,
+          ...(headline === undefined ? {} : { headline }),
+        });
+      } else if (block.type === "text" && typeof block.text === "string" && block.text !== "") {
         this.#emit({ type: "text", text: block.text });
       } else if (block.type === "tool_use" && typeof block.name === "string") {
         const id =
@@ -322,7 +341,8 @@ class StreamJsonParser implements LineParser {
             ? block.id
             : `claude-code-${++this.#fallbackTools}`;
         const summary = summarizeInput(block.input);
-        this.#tools.set(id, { name: block.name, summary, input: block.input });
+        const meta = toolMeta(classifyTool(block.name, block.input, summary), parentId);
+        this.#tools.set(id, { name: block.name, summary, input: block.input, meta });
         this.#emit({
           type: "tool",
           id,
@@ -330,6 +350,7 @@ class StreamJsonParser implements LineParser {
           summary,
           input: block.input,
           status: "running",
+          ...meta,
         });
       }
     }
@@ -359,15 +380,40 @@ class StreamJsonParser implements LineParser {
         input: call.input,
         status: block.is_error === true ? "error" : "done",
         result: cutToolResult(toolResultText(block.content)),
+        ...call.meta,
       });
     }
   }
 
   /** MET-278: only a text delta is reported; every other stream_event stays silent. */
   #streamEvent(event: unknown): void {
-    if (!isRecord(event) || event.type !== "content_block_delta") return;
+    if (!isRecord(event)) return;
+    if (event.type === "message_start") {
+      const message = event.message;
+      this.#streamMessage =
+        isRecord(message) && typeof message.id === "string" ? message.id : undefined;
+      this.#streamThinking = 0;
+      return;
+    }
+    if (event.type === "content_block_start") {
+      const block = event.content_block;
+      if (isRecord(block) && block.type === "thinking") this.#streamThinking++;
+      return;
+    }
+    if (event.type !== "content_block_delta") return;
     const delta = event.delta;
-    if (!isRecord(delta) || delta.type !== "text_delta") return;
+    if (!isRecord(delta)) return;
+    if (delta.type === "thinking_delta") {
+      if (typeof delta.thinking !== "string" || delta.thinking === "") return;
+      const message = this.#streamMessage ?? "claude-message";
+      this.#emit({
+        type: "reasoning_delta",
+        id: `${message}:thinking-${Math.max(0, this.#streamThinking - 1)}`,
+        text: delta.thinking,
+      });
+      return;
+    }
+    if (delta.type !== "text_delta") return;
     if (typeof delta.text !== "string" || delta.text === "") return;
     this.#emit({ type: "text_delta", text: delta.text });
   }
@@ -399,6 +445,24 @@ class StreamJsonParser implements LineParser {
       ...(this.costUsd === undefined ? {} : { costUsd: this.costUsd }),
     });
   }
+}
+
+/** The kind fields one tool call carries on every event it emits (D-083). */
+type ToolMeta = Pick<ToolClass, "kind" | "label" | "todos"> & { parentId?: string };
+
+function toolMeta(c: ToolClass, parentId: string | undefined): ToolMeta {
+  return {
+    kind: c.kind,
+    label: c.label,
+    ...(c.todos === undefined ? {} : { todos: c.todos }),
+    ...(parentId === undefined ? {} : { parentId }),
+  };
+}
+
+/** `parent_tool_use_id` names the Task call a subagent's own line runs under. */
+function parentOf(value: Record<string, unknown>): string | undefined {
+  const id = value.parent_tool_use_id;
+  return typeof id === "string" && id !== "" ? id : undefined;
 }
 
 function parseUsage(value: unknown): TokenUsage | undefined {

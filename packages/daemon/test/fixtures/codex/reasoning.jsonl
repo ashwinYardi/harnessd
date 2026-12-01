@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"thread-fixture-reasoning"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Planning the read**\n\nI will open the config, then answer."}}
+{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":""}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Done."}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"cache_write_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":20}}

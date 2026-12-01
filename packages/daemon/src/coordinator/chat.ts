@@ -11,6 +11,7 @@ import type {
   CoordinatorMessageRequest,
   CoordinatorMessagesView,
   CoordinatorStopRequest,
+  CoordinatorToolItem,
   CoordinatorTurnItem,
   CoordinatorUserItem,
   HarnessAdapter,
@@ -126,6 +127,20 @@ export interface CoordinatorChat {
 interface OpenCall {
   tool: string;
   args: unknown;
+  /** D-083: the call's kind fields, kept so an interrupted settle carries them too. */
+  meta: ToolMeta;
+}
+
+type ToolMeta = Pick<CoordinatorToolItem, "kind" | "label" | "todos" | "parentId">;
+
+/** The D-083 fields of a tool event, only those it set. */
+function toolMeta(event: ToolMeta): ToolMeta {
+  return {
+    ...(event.kind === undefined ? {} : { kind: event.kind }),
+    ...(event.label === undefined ? {} : { label: event.label }),
+    ...(event.todos === undefined ? {} : { todos: event.todos }),
+    ...(event.parentId === undefined ? {} : { parentId: event.parentId }),
+  };
 }
 
 interface LiveTurn {
@@ -221,7 +236,12 @@ function textHash(text: string): string {
 /** The last 20 messages as a plain summary, the fallback when a summary turn fails. */
 export function summaryFromItems(items: readonly CoordinatorItem[], limit = 20): string {
   const lines: string[] = [];
-  for (const item of items.slice(-limit)) {
+  // D-083: the last 20 messages count only user, assistant and compaction items, so reasoning
+  // and tool items never push a message out and never enter the summary.
+  const messages = items.filter(
+    (item) => item.type === "user" || item.type === "assistant" || item.type === "compaction",
+  );
+  for (const item of messages.slice(-limit)) {
     if (item.type === "user") lines.push(`Owner: ${oneLine(item.text)}`);
     else if (item.type === "assistant") lines.push(`Coordinator: ${oneLine(item.text)}`);
     else if (item.type === "compaction") lines.push(`Earlier summary: ${oneLine(item.summary)}`);
@@ -454,6 +474,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       case "tool":
         options.bus.publish({ type: "coordinator.tool", data: item });
         return;
+      case "reasoning":
+        options.bus.publish({ type: "coordinator.reasoning", data: item });
+        return;
       case "turn":
         options.bus.publish({ type: "coordinator.turn", data: item });
         return;
@@ -495,6 +518,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         tool: call.tool,
         args: call.args,
         status: "interrupted",
+        ...call.meta,
       });
     }
     live.openCalls.clear();
@@ -551,11 +575,30 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       case "text":
         live.blocks.push(event.text);
         return;
+      case "reasoning_delta":
+        // D-083: display only. Reasoning text never joins the reply blocks or the deltaText.
+        options.bus.publish({
+          type: "coordinator.delta",
+          data: { turnId: live.turnId, text: event.text, kind: "reasoning", id: event.id },
+        });
+        return;
+      case "reasoning":
+        await append(t, {
+          type: "reasoning",
+          turnId: live.turnId,
+          text: event.text,
+          ...(event.headline === undefined ? {} : { headline: event.headline }),
+        });
+        return;
       case "tool":
         if (event.status === "running") {
           // A harness may repeat a running update; the start is stored once.
           if (live.openCalls.has(event.id)) return;
-          live.openCalls.set(event.id, { tool: event.name, args: event.input });
+          live.openCalls.set(event.id, {
+            tool: event.name,
+            args: event.input,
+            meta: toolMeta(event),
+          });
           await append(t, {
             type: "tool",
             turnId: live.turnId,
@@ -563,6 +606,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
             tool: event.name,
             args: event.input,
             status: "running",
+            ...toolMeta(event),
           });
         } else {
           live.openCalls.delete(event.id);
@@ -574,11 +618,21 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
             args: event.input,
             status: event.status,
             ...(event.result === undefined ? {} : { result: event.result }),
+            ...toolMeta(event),
           });
         }
         return;
       case "usage":
         live.tokens = event.tokens;
+        // D-083: the running input and output totals, cached tokens left out. Never stored.
+        options.bus.publish({
+          type: "coordinator.usage",
+          data: {
+            turnId: live.turnId,
+            input: event.tokens.input,
+            output: event.tokens.output,
+          },
+        });
         // Only the adapter's per-call context counts; cumulative tokens never set it.
         if (event.contextTokens !== undefined) live.contextTokens = event.contextTokens;
         return;
@@ -909,8 +963,13 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     const open = new Map<string, OpenCall>();
     for (const item of t.items) {
       if (item.seq <= openTurn.seq || item.type !== "tool") continue;
-      if (item.status === "running") open.set(item.callId, { tool: item.tool, args: item.args });
-      else open.delete(item.callId);
+      if (item.status === "running") {
+        open.set(item.callId, {
+          tool: item.tool,
+          args: item.args,
+          meta: toolMeta(item),
+        });
+      } else open.delete(item.callId);
     }
     for (const [callId, call] of open) {
       await append(t, {
@@ -920,6 +979,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         tool: call.tool,
         args: call.args,
         status: "interrupted",
+        ...call.meta,
       });
     }
     await turnRecord(t, openTurn.turnId, "failed", "daemon restarted");

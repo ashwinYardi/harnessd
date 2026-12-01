@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"thread-fixture-todo"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"todo_list","items":[{"text":"Write the test","completed":true},{"text":"Make it pass","completed":false}]}}
+{"type":"item.completed","item":{"id":"item_0","type":"todo_list","items":[{"text":"Write the test","completed":true},{"text":"Make it pass","completed":true}]}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Plan done."}}
+{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10}}

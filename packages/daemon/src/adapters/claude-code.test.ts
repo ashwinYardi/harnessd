@@ -240,6 +240,9 @@ test("ok run streams events in order and reports totals", async () => {
     name: "Bash",
     summary: "ls -la src",
     input: { command: "ls -la\n  src" },
+    // A newline ends a command, so the second line is a command of its own: a run.
+    kind: "run",
+    label: "Ran ls -la",
   } as const;
   assert.deepEqual(ordered[3], { ...call, status: "running" });
   assert.deepEqual(ordered[4], { ...call, status: "done", result: "a b" });
@@ -558,6 +561,8 @@ test("replays a tool_use paired with done and error tool_results (MET-278)", asy
     name: "Bash",
     summary: "cat notes.txt",
     input: { command: "cat notes.txt" },
+    kind: "read",
+    label: "Read notes.txt",
   } as const;
   const read = {
     type: "tool",
@@ -565,6 +570,8 @@ test("replays a tool_use paired with done and error tool_results (MET-278)", asy
     name: "Read",
     summary: "/worktree/missing.ts",
     input: { file_path: "/worktree/missing.ts" },
+    kind: "read",
+    label: "Read missing.ts",
   } as const;
   assert.deepEqual(toolEvents(events), [
     { ...bash, status: "running" },
@@ -588,6 +595,8 @@ test("a crash mid-call settles the open tool call as interrupted before end (MET
     name: "Bash",
     summary: "pnpm test",
     input: { command: "pnpm test" },
+    kind: "run",
+    label: "Ran pnpm test",
   } as const;
   assert.deepEqual(toolEvents(events), [
     { ...call, status: "running" },
@@ -1121,4 +1130,81 @@ test("claudeUsage runs the fixed /usage argv once and maps its failures (MET-353
   assert.deepEqual(await claudeUsage("/bin/claude", { ...base, exec: answer(1) }), {
     reason: "claude /usage exited 1",
   });
+});
+
+// D-083: these fixtures follow the stream-json shapes of Claude Code 2.1.329, with ids and
+// paths scrubbed, the same as the fixtures above.
+test("replays reasoning deltas and finished thinking blocks (D-083)", async () => {
+  const { run: r } = replay("reasoning", 0);
+  const events = await collect(r);
+  const result = await r.result;
+
+  const deltas = events.filter((e) => e.type === "reasoning_delta");
+  assert.deepEqual(deltas, [
+    { type: "reasoning_delta", id: "msg_1:thinking-0", text: "I should read " },
+    { type: "reasoning_delta", id: "msg_1:thinking-0", text: "the config first." },
+  ]);
+  // The finished block carries the same id and a first-sentence headline. The empty and the
+  // redacted block emit nothing.
+  assert.deepEqual(
+    events.filter((e) => e.type === "reasoning"),
+    [
+      {
+        type: "reasoning",
+        id: "msg_1:thinking-0",
+        text: "I should read the config first. Then I will answer.",
+        headline: "I should read the config first.",
+      },
+    ],
+  );
+  // Reasoning never reaches text, text_delta or finalText.
+  const shown = events.flatMap((e) =>
+    e.type === "text" || e.type === "text_delta" ? [e.text] : [],
+  );
+  assert.ok(shown.every((t) => !t.includes("config")));
+  assert.equal(result.finalText, "Done.");
+});
+
+test("TodoWrite carries kind todo and its todos (D-083)", async () => {
+  const { run: r } = replay("todo", 0);
+  const calls = toolEvents(await collect(r));
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.kind, "todo");
+    assert.equal(call.label, "Updated plan");
+    assert.deepEqual(call.todos, [
+      { text: "Write the test", status: "done" },
+      { text: "Make it pass", status: "in_progress" },
+      { text: "Run lint", status: "pending" },
+    ]);
+  }
+  assert.deepEqual(
+    calls.map((c) => c.status),
+    ["running", "done"],
+  );
+});
+
+test("a subagent's own calls nest under its Task call (D-083)", async () => {
+  const { run: r } = replay("subagent", 0);
+  const calls = toolEvents(await collect(r));
+  const task = calls.filter((c) => c.id === "toolu_task1");
+  const child = calls.filter((c) => c.id === "toolu_child1");
+  assert.deepEqual(
+    task.map((c) => c.status),
+    ["running", "done"],
+  );
+  for (const c of task) {
+    assert.equal(c.kind, "subagent");
+    assert.equal(c.label, 'Agent "Find the adapter tests"');
+    assert.equal(c.parentId, undefined);
+  }
+  assert.deepEqual(
+    child.map((c) => c.status),
+    ["running", "done"],
+  );
+  for (const c of child) {
+    assert.equal(c.kind, "search");
+    assert.equal(c.label, 'Searched "adapter"');
+    assert.equal(c.parentId, "toolu_task1");
+  }
 });
