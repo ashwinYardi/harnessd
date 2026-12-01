@@ -28,6 +28,19 @@ export const DETAIL_VIEWS: readonly string[] = [
   "board-coordinator-panel",
   "coordinator-questions",
   "team-waiting",
+  "coordinator-activity-live",
+  "coordinator-activity-done",
+];
+
+/**
+ * The activity captures (MET-380, D-083) also run at 390x844. The live one sends a message
+ * that says "activity", so the demo paces a turn holding every row type and keeps it running;
+ * the finished one opens the seeded turn. Both open every step with Ctrl+O before the shot,
+ * and the live one ends with Esc, so the run exercises the keys.
+ */
+export const ACTIVITY_VIEWS: readonly string[] = [
+  "coordinator-activity-live",
+  "coordinator-activity-done",
 ];
 
 export const SCREENSHOT_THEMES = ["light", "dark"] as const;
@@ -99,6 +112,13 @@ export function detailReady(view: string): string {
   }
   if (view === "coordinator-questions") {
     return 'main [data-slot="coordinator-thread-list"] [data-question-card]';
+  }
+  if (view === "coordinator-activity-live") {
+    // The status line shows the last running call's label, so every earlier step is in.
+    return 'main [data-slot="coordinator-thinking"][data-running] [data-slot="activity-headline"]:has-text("pnpm --filter @harnessd/ui test")';
+  }
+  if (view === "coordinator-activity-done") {
+    return 'main [data-slot="coordinator-thinking"]:not([data-running]) [data-slot="activity-plan"]';
   }
   if (view === "team-waiting") {
     return 'main [data-agent-card] [data-slot="coordinator-waiting-link"]';

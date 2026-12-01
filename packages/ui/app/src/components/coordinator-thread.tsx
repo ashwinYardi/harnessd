@@ -29,10 +29,12 @@ import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { ApiError, readAgents, readStudio, request } from "../api.ts";
 import { arrivalKey, chatRows, type GroupItem, type PlanPart } from "../lib/chatCards.ts";
 import { cn } from "../lib/cn.ts";
+import { expandAllCommand, type ViewCommand } from "../lib/commands.ts";
 import {
   addPending,
   addPendingAnswer,
   applyDelta,
+  applyUsage,
   type ChatEntry,
   coordinatorAlsoText,
   coordinatorStateText,
@@ -58,9 +60,11 @@ import {
 import { sharedEvents } from "../lib/events.ts";
 import { newIdempotencyKey, type WriteFailure, writeFailure } from "../lib/issue-writes.ts";
 import { renderMarkdown } from "../lib/markdown.tsx";
+import { isExpandAllShortcut, isStopShortcut } from "../lib/shortcut.ts";
 import { coordinatorCardState, localClock, mergesToday } from "../lib/studio.ts";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
 import { AgentAvatar, type AgentAvatarState, AgentStateLamp, RoleChip } from "./agent-avatar.tsx";
+import { ExpandAllContext, ThinkingFold } from "./coordinator-activity.tsx";
 import {
   type ComposerPickers,
   CoordinatorComposer,
@@ -72,7 +76,6 @@ import {
   Expand,
   HIT_COARSE,
   StatusMark,
-  ThinkingFold,
   ToolCallDetails,
 } from "./coordinator-tool-card.tsx";
 import {
@@ -296,6 +299,7 @@ export function useCoordinatorThread() {
     const off = [
       events.subscribe("coordinator.message", merge),
       events.subscribe("coordinator.tool", merge),
+      events.subscribe("coordinator.reasoning", merge),
       events.subscribe("coordinator.turn", merge),
       events.subscribe("coordinator.compaction", merge),
       // The thread owns the question cards too (MET-315): a question the loop raised,
@@ -306,6 +310,10 @@ export function useCoordinatorThread() {
       events.subscribe("coordinator.answer_progress", merge),
       events.subscribe("coordinator.delta", (delta) => {
         if (alive) setState((s) => applyDelta(s, delta));
+      }),
+      // The turn's running token totals (D-083): ephemeral, the latest one is the state.
+      events.subscribe("coordinator.usage", (usage) => {
+        if (alive) setState((s) => applyUsage(s, usage));
       }),
     ];
     // The reconnect owner's refill: the thread read runs at every snapshot-required,
@@ -344,6 +352,7 @@ function liveKey(item: CoordinatorItem): string | undefined {
       return `turn-${item.turnId}`;
     case "tool":
       return `${item.turnId}:${item.callId}`;
+    case "reasoning":
     case "user":
     case "compaction":
     case "question":
@@ -1040,7 +1049,7 @@ function ThreadList({
   onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
   onRetryAnswer: (questionId: string) => void;
 }) {
-  const rows = chatRows(threadView(state), merges, state.items);
+  const rows = chatRows(threadView(state), merges, state.items, state.usage);
   const enters = useEntrances(live);
   const scroller = useRef<HTMLDivElement | null>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -1186,9 +1195,12 @@ function ThreadList({
 export function CoordinatorThread({
   onOpenIssue = signalOpenIssue,
   variant = "panel",
+  setViewCommands,
 }: {
   onOpenIssue?: (key: string) => void;
   variant?: ThreadVariant;
+  /** The shell's palette hook: the Coordinator view passes it for the expand-all command. */
+  setViewCommands?: ((commands: readonly ViewCommand[]) => void) | undefined;
 }) {
   const chat = useCoordinatorThread();
   const pickers = useCoordinatorPickers();
@@ -1221,77 +1233,102 @@ export function CoordinatorThread({
     // The status flip is what renders the card: the read fills the thread before it
     // reports ready, so the effect runs again exactly once the card can exist.
   }, [focusQuestion, chat.status.kind]);
-  // Stop's key (the prototype's ⌘.): Cmd or Ctrl and the period, only while a turn runs.
+  // Stop's keys (MET-380): Esc, also from the composer, and Cmd or Ctrl and the period as
+  // the alias, only while a turn runs. The listener runs in the capture phase, so the
+  // detail pane's own Esc sees the key handled. An open dialog, menu or list owns Esc.
   const { running, stop } = chat;
   useEffect(() => {
     if (!running) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "." || !(event.metaKey || event.ctrlKey)) return;
+      const overlayOpen =
+        document.querySelector("[role=dialog], [role=menu], [role=listbox]") !== null;
+      if (!isStopShortcut(event, { running, overlayOpen })) return;
       event.preventDefault();
       stop();
     };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [running, stop]);
+  // Ctrl+O folds or opens every step of the thread, composer included (MET-380).
+  const [expand, setExpand] = useState({ all: false, version: 0 });
+  const toggleAll = useCallback(
+    () => setExpand((value) => ({ all: !value.all, version: value.version + 1 })),
+    [],
+  );
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!isExpandAllShortcut(event)) return;
+      event.preventDefault();
+      toggleAll();
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [running, stop]);
+  }, [toggleAll]);
+  // The palette lists the same toggle with its key, while the chat is the active view.
+  useEffect(() => {
+    setViewCommands?.([expandAllCommand(expand.all, toggleAll)]);
+  }, [setViewCommands, expand.all, toggleAll]);
   const wide = variant === "view";
   return (
-    <div
-      className={cn(
-        "flex min-h-0 flex-1 flex-col",
-        wide && "mx-auto w-full max-w-[820px] px-6 pt-4 pb-6 max-md:px-4 max-md:pb-4",
-      )}
-      data-slot="coordinator-thread"
-      data-variant={variant}
-    >
-      <ThreadHeader
-        agent={agent}
-        onStop={chat.stop}
-        row={pickers.row}
-        running={chat.running}
-        variant={variant}
-        view={coordinator}
-      />
-      {chat.status.kind === "loading" && <ThreadSkeleton />}
-      {chat.status.kind === "error" && (
-        <div
-          className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center"
-          role="alert"
-        >
-          <p className="flex max-w-sm items-start gap-2 text-left text-sm">
-            <span
-              aria-hidden="true"
-              className="mt-[calc((1lh-0.625rem)/2)] inline-block size-2.5 shrink-0 rounded-full bg-error"
-            />
-            <span>Could not load the coordinator chat. {chat.status.error}</span>
-          </p>
-          <Button onClick={() => void chat.reload()} size="sm" variant="outline">
-            <RotateCwIcon aria-hidden="true" />
-            Retry
-          </Button>
-        </div>
-      )}
-      {chat.status.kind === "ready" && (
-        <ThreadList
+    <ExpandAllContext.Provider value={expand}>
+      <div
+        className={cn(
+          "flex min-h-0 flex-1 flex-col",
+          wide && "mx-auto w-full max-w-[820px] px-6 pt-4 pb-6 max-md:px-4 max-md:pb-4",
+        )}
+        data-slot="coordinator-thread"
+        data-variant={variant}
+      >
+        <ThreadHeader
           agent={agent}
-          live={chat.live}
-          liveState={headState(chat.running, coordinator).state}
-          merges={merges}
-          onAnswer={chat.answer}
-          onOpenIssue={onOpenIssue}
-          onRetry={chat.retry}
-          onRetryAnswer={chat.retryAnswer}
-          state={chat.state}
-          variant={variant}
-        />
-      )}
-      <div className={cn("mt-4", !wide && "mx-3 mb-3")}>
-        <CoordinatorComposer
-          error={chat.sendError ?? pickers.error}
-          onSend={chat.send}
-          pickers={pickers.pickers}
+          onStop={chat.stop}
+          row={pickers.row}
           running={chat.running}
+          variant={variant}
+          view={coordinator}
         />
+        {chat.status.kind === "loading" && <ThreadSkeleton />}
+        {chat.status.kind === "error" && (
+          <div
+            className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center"
+            role="alert"
+          >
+            <p className="flex max-w-sm items-start gap-2 text-left text-sm">
+              <span
+                aria-hidden="true"
+                className="mt-[calc((1lh-0.625rem)/2)] inline-block size-2.5 shrink-0 rounded-full bg-error"
+              />
+              <span>Could not load the coordinator chat. {chat.status.error}</span>
+            </p>
+            <Button onClick={() => void chat.reload()} size="sm" variant="outline">
+              <RotateCwIcon aria-hidden="true" />
+              Retry
+            </Button>
+          </div>
+        )}
+        {chat.status.kind === "ready" && (
+          <ThreadList
+            agent={agent}
+            live={chat.live}
+            liveState={headState(chat.running, coordinator).state}
+            merges={merges}
+            onAnswer={chat.answer}
+            onOpenIssue={onOpenIssue}
+            onRetry={chat.retry}
+            onRetryAnswer={chat.retryAnswer}
+            state={chat.state}
+            variant={variant}
+          />
+        )}
+        <div className={cn("mt-4", !wide && "mx-3 mb-3")}>
+          <CoordinatorComposer
+            error={chat.sendError ?? pickers.error}
+            onSend={chat.send}
+            pickers={pickers.pickers}
+            running={chat.running}
+          />
+        </div>
       </div>
-    </div>
+    </ExpandAllContext.Provider>
   );
 }

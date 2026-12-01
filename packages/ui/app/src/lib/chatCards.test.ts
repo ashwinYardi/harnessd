@@ -13,6 +13,9 @@ const tool = (key: string, command: string, result?: string, turnId = "t1"): Too
   status: "done",
   turnId,
   live: false,
+  toolKind: "other",
+  seq: 0,
+  startedAt: "2026-12-01T10:00:00.000Z",
   ...(result === undefined ? {} : { result }),
 });
 
@@ -242,3 +245,34 @@ for (const [command, title] of [
     assert.equal(plan.parts[0]?.key, "MET-12");
   });
 }
+
+test("reasoning and tool calls of one turn share one fold, with the turn's usage (MET-380)", () => {
+  const reasoning = (key: string, turnId = "t1"): ChatEntry => ({
+    kind: "reasoning",
+    key,
+    turnId,
+    seq: 1,
+    text: "Thinking it over.",
+    headline: "Thinking it over",
+    streaming: false,
+  });
+  const rows = chatRows(
+    [reasoning("r1"), tool("a", "ls"), reasoning("r2"), say("m", "Done.")],
+    [],
+    [],
+    new Map([["t1", { input: 900, output: 100 }]]),
+  );
+  const [row] = rows;
+  assert.equal(row?.kind, "group");
+  const fold = row?.kind === "group" ? row.items[0] : undefined;
+  assert.equal(fold?.kind, "thinking");
+  if (fold?.kind === "thinking") {
+    assert.equal(fold.calls.length, 1);
+    assert.equal(fold.reasoning.length, 2);
+    assert.deepEqual(fold.usage, { input: 900, output: 100 });
+  }
+  // A turn with reasoning alone still gets a fold; the reply stays outside it.
+  const only = chatRows([reasoning("r3", "t2"), say("m2", "Hi.")], []);
+  const items = only[0]?.kind === "group" ? only[0].items.map((i) => i.kind) : [];
+  assert.deepEqual(items, ["thinking", "entry"]);
+});

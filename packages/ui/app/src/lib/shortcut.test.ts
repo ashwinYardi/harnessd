@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { View } from "./route.ts";
-import { goToView, isPaletteShortcut, isTypingTarget } from "./shortcut.ts";
+import {
+  goToView,
+  isExpandAllShortcut,
+  isPaletteShortcut,
+  isStopShortcut,
+  isTypingTarget,
+} from "./shortcut.ts";
 
 /** The app's chord, as the routes table's go keys build it (MET-303). */
 const CHORD: Record<string, View> = {
@@ -56,4 +62,31 @@ test("typing in a field never starts a shortcut", () => {
   assert.equal(isTypingTarget({ tagName: "DIV", isContentEditable: true }), true);
   assert.equal(isTypingTarget({ tagName: "BUTTON", isContentEditable: false }), false);
   assert.equal(isTypingTarget(null), false);
+});
+
+test("Ctrl+O toggles every step, on every platform; Cmd+O and extra modifiers do not", () => {
+  assert.equal(isExpandAllShortcut(key("o", { ctrlKey: true })), true);
+  assert.equal(isExpandAllShortcut(key("O", { ctrlKey: true })), true);
+  assert.equal(isExpandAllShortcut(key("o")), false);
+  assert.equal(isExpandAllShortcut(key("o", { metaKey: true })), false);
+  assert.equal(isExpandAllShortcut(key("o", { ctrlKey: true, shiftKey: true })), false);
+  assert.equal(isExpandAllShortcut(key("p", { ctrlKey: true })), false);
+});
+
+test("Esc stops a running turn when nothing else is open; Cmd or Ctrl and period always do", () => {
+  const run = { running: true, overlayOpen: false };
+  assert.equal(isStopShortcut(key("Escape"), run), true);
+  assert.equal(isStopShortcut(key("Escape"), { running: true, overlayOpen: true }), false);
+  assert.equal(isStopShortcut({ ...key("Escape"), defaultPrevented: true }, run), false);
+  assert.equal(isStopShortcut(key("Escape"), { running: false, overlayOpen: false }), false);
+  assert.equal(isStopShortcut(key(".", { metaKey: true }), run), true);
+  assert.equal(
+    isStopShortcut(key(".", { ctrlKey: true }), { running: true, overlayOpen: true }),
+    true,
+  );
+  assert.equal(
+    isStopShortcut(key(".", { ctrlKey: true }), { running: false, overlayOpen: false }),
+    false,
+  );
+  assert.equal(isStopShortcut(key("Escape", { shiftKey: true }), run), false);
 });

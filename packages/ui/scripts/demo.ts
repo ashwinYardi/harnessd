@@ -47,6 +47,7 @@ import type {
   CoordinatorItem,
   CoordinatorMessageAccepted,
   CoordinatorStateView,
+  CoordinatorToolItem,
   LoopView,
   StudioSnapshot,
 } from "@harnessd/shared";
@@ -1027,6 +1028,9 @@ const pushChat = (item: NewChatItem): CoordinatorItem => {
     case "tool":
       bus.publish({ type: "coordinator.tool", data: stored });
       break;
+    case "reasoning":
+      bus.publish({ type: "coordinator.reasoning", data: stored });
+      break;
     case "turn":
       bus.publish({ type: "coordinator.turn", data: stored });
       break;
@@ -1118,6 +1122,155 @@ const MARKDOWN_DEMO = [
   "",
   "This link does not open: [click me](javascript:alert(1)).",
 ].join("\n");
+
+/**
+ * One turn that holds every row of the activity fold (MET-380, D-083), for QA and the
+ * screenshots: reasoning with a headline, an Explored group, a Called-n group, a web call, a
+ * live plan, a subagent with children, an edit, a ctl call and a run. `live` leaves the
+ * subagent and the last run running and the turn open; a finished turn settles them all.
+ * Each step is a function so the live turn can pace them and the seeded one runs them at once.
+ */
+const activitySteps = (turnId: string, live: boolean): Array<() => void> => {
+  const tool = (
+    callId: string,
+    kind: NonNullable<CoordinatorToolItem["kind"]>,
+    toolName: string,
+    label: string,
+    extra: Partial<CoordinatorToolItem> = {},
+  ): (() => void) => {
+    const id = `${turnId}-${callId}`;
+    const base = {
+      type: "tool" as const,
+      turnId,
+      callId: id,
+      tool: toolName,
+      args: { command: label },
+      kind,
+      label,
+      ...extra,
+    };
+    return () => {
+      pushChat({
+        ...base,
+        status: "running",
+        ...(extra.parentId === undefined ? {} : { parentId: `${turnId}-${extra.parentId}` }),
+      } as NewChatItem);
+      pushChat({
+        ...base,
+        status: "done",
+        ...(extra.parentId === undefined ? {} : { parentId: `${turnId}-${extra.parentId}` }),
+      } as NewChatItem);
+    };
+  };
+  const running = (
+    callId: string,
+    kind: NonNullable<CoordinatorToolItem["kind"]>,
+    toolName: string,
+    label: string,
+    parentId?: string,
+  ): (() => void) => {
+    return () => {
+      pushChat({
+        type: "tool",
+        turnId,
+        callId: `${turnId}-${callId}`,
+        tool: toolName,
+        args: { command: label },
+        status: live ? "running" : "done",
+        kind,
+        label,
+        ...(parentId === undefined ? {} : { parentId: `${turnId}-${parentId}` }),
+        ...(live ? {} : { result: "Finished." }),
+      });
+    };
+  };
+  const reason = (text: string, headline: string): (() => void) => {
+    return () => {
+      const id = `${turnId}-${headline}`;
+      if (live) {
+        for (let at = 0; at < text.length; at += 30) {
+          bus.publish({
+            type: "coordinator.delta",
+            data: { turnId, text: text.slice(at, at + 30), kind: "reasoning", id },
+          });
+        }
+      }
+      pushChat({ type: "reasoning", turnId, text, headline });
+    };
+  };
+  const read = (name: string, result: string) =>
+    tool(`read-${name}`, "read", "Read", `Read ${name}`, { result });
+  const todos = (second: "in_progress" | "done", third: "pending" | "in_progress") => () => {
+    pushChat({
+      type: "tool",
+      turnId,
+      callId: `${turnId}-plan`,
+      tool: "TodoWrite",
+      args: {},
+      status: "done",
+      kind: "todo",
+      label: "Updated plan",
+      todos: [
+        { text: "Read the design notes", status: "done" },
+        { text: "Find where the fold renders", status: second },
+        { text: "Run the UI tests", status: third },
+      ],
+    });
+  };
+  const usage = (input: number, output: number) => () =>
+    bus.publish({ type: "coordinator.usage", data: { turnId, input, output } });
+  return [
+    reason(
+      "**Reading the design notes**\n\nI start with the product and design notes, so the fold follows the house rules.\n\nThen I find where the fold renders.",
+      "Reading the design notes",
+    ),
+    usage(2_400, 310),
+    read(
+      "PRODUCT.md",
+      "# Product\nOne owner, many teammates.\nKeyboard first.\nFast to scan.\nNo filler.",
+    ),
+    read("DESIGN.md", "# Design\nTokens, motion and depth."),
+    tool("search-fold", "search", "Grep", 'Searched "ThinkingFold"', {
+      result: "coordinator-activity.tsx:380\ncoordinator-thread.tsx:1158",
+    }),
+    todos("in_progress", "pending"),
+    usage(6_100, 820),
+    reason(
+      "**Checking the issue tracker**\n\nTwo lookups on Linear, then the web.",
+      "Checking the issue tracker",
+    ),
+    tool("linear-1", "mcp", "linear_get_issue", "Called linear.get_issue", {
+      result: "MET-46 Backlog",
+    }),
+    tool("linear-2", "mcp", "linear_get_issue", "Called linear.get_issue", {
+      result: "MET-47 Ready",
+    }),
+    tool("web-1", "web", "WebFetch", "Fetched linear.app", { result: "Page text." }),
+    tool("ctl-1", "ctl", "Bash", "harnessd ctl issue show MET-46", {
+      args: { command: "harnessd ctl issue show MET-46" },
+      result: "MET-46 - Vault search ranks recent decisions first. Backlog.",
+    }),
+    running("agent", "subagent", "Task", 'Agent "Review the fold rows"'),
+    tool("agent-read", "read", "Read", "Read activity.ts", {
+      parentId: "agent",
+      result: "export function buildSteps",
+    }),
+    tool("agent-search", "search", "Grep", 'Searched "toolKind"', {
+      parentId: "agent",
+      result: "5 matches",
+    }),
+    running("agent-run", "run", "Bash", "Ran pnpm test --filter ui", "agent"),
+    usage(11_800, 1_900),
+    tool("edit-1", "edit", "Edit", "Edited coordinator-activity.tsx", { result: "Edited." }),
+    todos(live ? "in_progress" : "done", live ? "pending" : "in_progress"),
+    reason(
+      "**Running the UI tests**\n\nThe edit is in. The tests tell me if the rows hold.",
+      "Running the UI tests",
+    ),
+    running("run-tests", "run", "Bash", "Ran pnpm --filter @harnessd/ui test"),
+    usage(12_000, 2_400),
+  ];
+};
 
 // One finished exchange, so screenshots show a thread with no typing. Its ctl call was a
 // read, so the seeded board keeps its fixture.
@@ -1300,6 +1453,23 @@ if (!empty) {
   }
   pushChat({ type: "turn", turnId: writeTurn, state: "ended" });
 
+  // The activity fold's every row, finished (MET-380).
+  const activityDone = "demo-activity";
+  pushChat({ type: "user", turnId: activityDone, text: "Add the activity rows to the chat fold." });
+  pushChat({
+    type: "turn",
+    turnId: activityDone,
+    state: "started",
+    at: new Date(Date.now() - 95_000).toISOString(),
+  });
+  for (const step of activitySteps(activityDone, false)) step();
+  pushChat({
+    type: "assistant",
+    turnId: activityDone,
+    text: "The fold now shows reasoning, labelled tool rows, groups, a plan and the subagent.",
+  });
+  pushChat({ type: "turn", turnId: activityDone, state: "ended" });
+
   // Every markdown element in one reply (MET-377), last, so it shows when the chat opens.
   const markdownTurn = "demo-markdown";
   pushChat({ type: "user", turnId: markdownTurn, text: "Show me the release check for MET-61." });
@@ -1341,6 +1511,38 @@ const markdownReply = async (turnId: string): Promise<void> => {
   }
 };
 
+/**
+ * A live activity turn (MET-380): a message that says "activity" paces the same steps as the
+ * finished turn, then holds the turn open with a subagent and a run still going, so QA and
+ * the screenshots see the running status line. Stop, or Esc, ends it.
+ */
+const activityReply = async (turnId: string): Promise<void> => {
+  const turn = { turnId, cancelled: false };
+  liveTurn = turn;
+  try {
+    pushChat({
+      type: "turn",
+      turnId,
+      state: "started",
+      at: new Date(Date.now() - 47_000).toISOString(),
+    });
+    for (const step of activitySteps(turnId, true)) {
+      if (turn.cancelled) break;
+      await sleep(120);
+      step();
+    }
+    const holdUntil = Date.now() + 600_000;
+    while (!turn.cancelled && Date.now() < holdUntil) await sleep(200);
+    if (turn.cancelled) {
+      pushChat({ type: "turn", turnId, state: "stopped" });
+      return;
+    }
+    pushChat({ type: "turn", turnId, state: "ended" });
+  } finally {
+    liveTurn = undefined;
+    chatBusy = false;
+  }
+};
 /** Streams the scripted reply: deltas, one ctl card (running, then done), the reply, end. */
 const scriptedReply = async (turnId: string): Promise<void> => {
   const turn = { turnId, cancelled: false };
@@ -1475,7 +1677,11 @@ const chatRoutes: Route[] = [
       const user = pushChat({ type: "user", turnId, text });
       const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
       savedSends.set(key, { text, answer });
-      void (/markdown/i.test(text) ? markdownReply(turnId) : scriptedReply(turnId));
+      void (/markdown/i.test(text)
+        ? markdownReply(turnId)
+        : /activity/i.test(text)
+          ? activityReply(turnId)
+          : scriptedReply(turnId));
       return new JsonResult(202, answer);
     },
   },

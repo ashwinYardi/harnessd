@@ -10,6 +10,7 @@ import type {
   CoordinatorDelta,
   CoordinatorItem,
   CoordinatorQuestionItem,
+  CoordinatorReasoningItem,
   CoordinatorStateView,
   CoordinatorToolItem,
   CoordinatorTurnItem,
@@ -20,6 +21,7 @@ import {
   addPendingAnswer,
   answerErrorText,
   applyDelta,
+  applyUsage,
   coordinatorAlsoText,
   coordinatorStateText,
   expirePending,
@@ -556,4 +558,107 @@ test("answerErrorText names each route error's recovery", () => {
   assert.match(answerErrorText({ code: "resolved", message: "" }), /no longer in Needs input/);
   assert.match(answerErrorText({ code: "linear_error", message: "" }), /Linear refused/);
   assert.equal(answerErrorText({ code: "invalid_body", message: "bad" }), "bad");
+});
+
+// --- reasoning, usage and tool fields (MET-380, D-083) -------------------------------
+
+const reasoning = (
+  seq: number,
+  text: string,
+  headline?: string,
+  turnId = "t1",
+): CoordinatorReasoningItem => ({
+  type: "reasoning",
+  seq,
+  v: 1,
+  id: `reasoning-${seq}`,
+  at: at(seq),
+  turnId,
+  text,
+  ...(headline === undefined ? {} : { headline }),
+});
+
+test("a durable reasoning item is a reasoning entry in seq order", () => {
+  const state = mergeItems(newThreadState(), [
+    turn(1, "started"),
+    reasoning(2, "Look at the board first.", "Checking the board"),
+    tool(3, "c1", "done"),
+  ]);
+  const view = threadView(state);
+  assert.deepEqual(
+    view.map((e) => e.kind),
+    ["reasoning", "tool"],
+  );
+  const first = view[0];
+  assert.equal(first?.kind === "reasoning" && first.headline, "Checking the board");
+  assert.equal(first?.kind === "reasoning" && first.streaming, false);
+});
+
+test("reasoning deltas fill one live block per id; the finished item retires the oldest", () => {
+  let state = mergeItems(newThreadState(), [turn(1, "started")]);
+  state = applyDelta(state, { turnId: "t1", text: "Look ", kind: "reasoning", id: "r1" });
+  state = applyDelta(state, { turnId: "t1", text: "at it.", kind: "reasoning", id: "r1" });
+  state = applyDelta(state, { turnId: "t1", text: "Then", kind: "reasoning", id: "r2" });
+  // A reasoning delta never lands in the reply buffer.
+  assert.equal(state.buffers.get("t1"), undefined);
+  let live = threadView(state).filter((e) => e.kind === "reasoning");
+  assert.deepEqual(
+    live.map((e) => e.kind === "reasoning" && [e.text, e.streaming]),
+    [
+      ["Look at it.", true],
+      ["Then", true],
+    ],
+  );
+  state = mergeItems(state, [reasoning(2, "Look at it.", "Look")]);
+  live = threadView(state).filter((e) => e.kind === "reasoning");
+  assert.deepEqual(
+    live.map((e) => e.kind === "reasoning" && [e.text, e.streaming]),
+    [
+      ["Look at it.", false],
+      ["Then", true],
+    ],
+  );
+});
+
+test("a turn that ended drops its live reasoning and totals, and late ones are ignored", () => {
+  let state = mergeItems(newThreadState(), [turn(1, "started")]);
+  state = applyDelta(state, { turnId: "t1", text: "x", kind: "reasoning", id: "r1" });
+  state = applyUsage(state, { turnId: "t1", input: 100, output: 20 });
+  state = mergeItems(state, [turn(2, "ended")]);
+  assert.equal(state.reasoningBlocks.size, 0);
+  assert.equal(state.usage.size, 0);
+  state = applyDelta(state, { turnId: "t1", text: "late", kind: "reasoning", id: "r1" });
+  state = applyUsage(state, { turnId: "t1", input: 1, output: 1 });
+  assert.equal(state.reasoningBlocks.size, 0);
+  assert.equal(state.usage.size, 0);
+});
+
+test("the latest usage event of a turn wins", () => {
+  let state = mergeItems(newThreadState(), [turn(1, "started")]);
+  state = applyUsage(state, { turnId: "t1", input: 100, output: 20 });
+  state = applyUsage(state, { turnId: "t1", input: 300, output: 90 });
+  assert.deepEqual(state.usage.get("t1"), { input: 300, output: 90 });
+});
+
+test("a tool entry carries kind, label, todos and parent; a missing kind reads as other", () => {
+  const todos = [{ text: "Read", status: "done" as const }];
+  const state = mergeItems(newThreadState(), [
+    tool(1, "old", "done"),
+    tool(2, "new", "running", "t1", { kind: "todo", label: "Updated plan", todos }),
+    tool(3, "kid", "done", "t1", { kind: "read", label: "Read a.ts", parentId: "new" }),
+    tool(4, "new", "done", "t1", { kind: "todo", label: "Updated plan", todos }),
+  ]);
+  const entries = threadView(state).flatMap((e) => (e.kind === "tool" ? [e] : []));
+  const byId = new Map(entries.map((e) => [e.callId, e]));
+  assert.equal(byId.get("old")?.toolKind, "other");
+  assert.equal(byId.get("old")?.label, undefined);
+  const settled = byId.get("new");
+  assert.equal(settled?.toolKind, "todo");
+  assert.deepEqual(settled?.todos, todos);
+  // The call keeps its first item's seq and time; the settle item sets the end.
+  assert.equal(settled?.seq, 2);
+  assert.equal(settled?.startedAt, at(2));
+  assert.equal(settled?.endedAt, at(4));
+  assert.equal(byId.get("kid")?.parentId, "new");
+  assert.equal(byId.get("kid")?.label, "Read a.ts");
 });
