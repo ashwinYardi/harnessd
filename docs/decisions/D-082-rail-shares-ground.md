@@ -14,6 +14,8 @@ The desk rail has no blue running light. One rule holds in both themes:
 - Rail text reads `--fg`, `--fg-2` and `--fg-3`. The rail has a 1 px `--line` edge.
 - The current row is the `--raised` fill plus a 2 px `--lamp` bar on its left edge, in place of the full hairline. This holds on the 232 px rail and on the 64 px icon rail. `--lamp` is tungsten in dark and ink in light (D-080).
 
+The craft floor refuses a bar down one side of a rounded box. The owner asked for this bar in words (MET-370), so this record makes it a named exception, for the current rail row only. The bar is its own element on the menu item (`SidebarCurrentBar`), not a border or pseudo-element of the row.
+
 `lib/tokens.test.ts` keeps the rule: the same hue and chroma as the ground, a lower lightness, `--hover` and `--raised` distinct from the rail, the fg steps at 4.5:1 on the rail, hover and raised, and the lamp bar at 3:1 on the rail and raised.
 
 ## What keeps its colour

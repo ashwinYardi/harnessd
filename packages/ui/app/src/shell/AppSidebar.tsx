@@ -12,6 +12,7 @@ import { Kbd, KbdGroup } from "../components/ui/kbd.tsx";
 import {
   Sidebar,
   SidebarContent,
+  SidebarCurrentBar,
   SidebarFooter,
   SidebarGroup,
   SidebarHeader,
@@ -171,6 +172,7 @@ export function AppSidebar({
             <SidebarMenu>
               {ROUTES.map(({ id, label, icon: Icon, go }) => (
                 <SidebarMenuItem key={id}>
+                  {view === id ? <SidebarCurrentBar /> : null}
                   <Tooltip>
                     <TooltipTrigger
                       render={
