@@ -35,3 +35,23 @@ export function isTypingTarget(
   if (!el) return false;
   return el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName);
 }
+
+/** Ctrl+O on every platform, as in Claude Code: expand or fold every step of the chat (MET-380). */
+export function isExpandAllShortcut(e: KeyLike): boolean {
+  return e.key.toLowerCase() === "o" && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+}
+
+/**
+ * The keys that stop the running turn (MET-380): Esc, and Cmd or Ctrl plus period as the
+ * alias. Esc stops only while a turn runs and nothing else owns it: `overlayOpen` is true
+ * when a dialog, popover, menu or palette is open, or the event was already handled.
+ */
+export function isStopShortcut(
+  e: KeyLike & { defaultPrevented?: boolean },
+  state: { running: boolean; overlayOpen: boolean },
+): boolean {
+  if (!state.running) return false;
+  if (e.key === "." && (e.metaKey || e.ctrlKey) && !e.altKey) return true;
+  if (e.key !== "Escape" || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+  return !state.overlayOpen && e.defaultPrevented !== true;
+}

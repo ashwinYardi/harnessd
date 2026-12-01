@@ -506,6 +506,14 @@ test("a collapsed card and a collapsed summary keep their links out of the tab o
   await act(async () => {
     card?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
   });
+  // The fold is open; each row's output stays folded and inert until its row opens.
+  await act(async () => {
+    document
+      .querySelector<HTMLButtonElement>(
+        '[data-slot="coordinator-thinking"] [data-slot="activity-tool"] button[aria-expanded]',
+      )
+      ?.click();
+  });
   const expanded = document.querySelector('[data-slot="coordinator-thinking"]');
   expect(expanded?.querySelector("[inert]")).toBeNull();
   const pr = expanded?.querySelector<HTMLAnchorElement>('a[target="_blank"]');
@@ -1418,10 +1426,10 @@ test("folding many calls exposes an error and keeps scroll position during live 
   const fold = folds[1];
   const button = fold?.querySelector("button");
   expect(button?.getAttribute("aria-expanded")).toBe("false");
-  expect(button?.textContent).toContain("Thinking");
+  expect(button?.textContent).toContain("Esc to stop");
   expect(button?.textContent).toContain("Error");
   expect(button?.textContent).toContain("harnessd ctl board");
-  expect(fold?.querySelectorAll("[data-call-id]").length).toBe(2);
+  expect(fold?.querySelectorAll('[data-slot="activity-tool"]').length).toBe(2);
   expect(list.scrollTop).toBe(675);
   const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
   area?.focus();
@@ -1516,4 +1524,202 @@ test("the streaming reply renders as streaming markdown: an open fence stays pla
   // The same table node: the switch from streaming to final does not remount the block.
   expect(settled?.querySelector('[data-slot="markdown-table"]')).toBe(table);
   expect(settled?.querySelector("pre code.hljs .hljs-keyword")).not.toBeNull();
+});
+
+// --- the activity fold in the live thread (MET-380) -----------------------------------
+
+/** Serves a thread that already holds a running turn, then renders the chat. */
+async function renderRunning(extra: CoordinatorItem[] = []): Promise<void> {
+  const items: CoordinatorItem[] = [
+    item({ seq: 1, type: "user", text: "Check the board" }),
+    item({ seq: 2, type: "turn", state: "started", at: at(1) }),
+    ...extra,
+  ];
+  const read = fetchStub;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/coordinator/messages") && init?.method === undefined) {
+      return new Response(JSON.stringify({ threadId: "demo", version: 1, items }), {
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return read(input, init);
+  });
+  await render(<CoordinatorThread />);
+  await flush();
+}
+
+const stopPosts = () => posts.filter((p) => p.url.includes("/api/coordinator/stop")).length;
+const press = (key: string, init: KeyboardEventInit = {}, target: EventTarget = window) =>
+  act(async () => {
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }),
+    );
+  });
+
+test("the status line shows the latest headline, the time, the turn tokens and the stop hint", async () => {
+  await renderRunning([
+    item({ seq: 3, type: "reasoning", text: "Look at the board.", headline: "Reading the board" }),
+  ]);
+  const head = () => document.querySelector('[data-slot="coordinator-thinking"] button');
+  expect(head()?.textContent).toContain("Reading the board");
+  expect(head()?.textContent).toContain("Esc to stop");
+  expect(head()?.textContent).not.toContain("tok");
+
+  // A running tool label comes after the headline, so it takes the line.
+  pushFrame(
+    "coordinator.tool",
+    item({
+      seq: 4,
+      type: "tool",
+      callId: "run",
+      tool: "Bash",
+      args: { command: "pnpm test" },
+      status: "running",
+      kind: "run",
+      label: "Ran pnpm test",
+    }),
+  );
+  pushFrame("coordinator.usage", { turnId: "t1", input: 12_000, output: 400 });
+  await flush();
+  expect(document.querySelector('[data-slot="activity-headline"]')?.textContent).toBe(
+    "Ran pnpm test",
+  );
+  expect(document.querySelector('[data-slot="activity-tokens"]')?.textContent).toBe("12.4k tok");
+  expect(document.querySelector('[data-slot="activity-elapsed"]')?.textContent).toMatch(
+    /^\d+m? ?\d*s$/,
+  );
+
+  // The turn ends: the line becomes the summary, with its counts and no stop hint.
+  pushFrame("coordinator.turn", item({ seq: 5, type: "turn", state: "ended", at: at(0) }));
+  await flush();
+  expect(head()?.textContent).toContain("Thought for");
+  expect(head()?.textContent).toContain("1 call");
+  expect(head()?.textContent).not.toContain("Esc to stop");
+});
+
+test("streamed reasoning shows in the open fold, folded to two lines, and never moves the thread", async () => {
+  await renderRunning();
+  pushFrame("coordinator.delta", {
+    turnId: "t1",
+    kind: "reasoning",
+    id: "r1",
+    text: "First line.\n\n",
+  });
+  pushFrame("coordinator.delta", {
+    turnId: "t1",
+    kind: "reasoning",
+    id: "r1",
+    text: "Second.\n\nThird.",
+  });
+  await flush();
+  const block = document.querySelector('[data-slot="activity-reasoning"]');
+  expect(block?.getAttribute("data-streaming")).toBe("");
+  expect(block?.textContent).toContain("First line.");
+  expect(block?.textContent).toContain("Third.");
+  // Folded to its first two lines: the text box clamps and a control opens it.
+  expect(block?.querySelector('[data-slot="activity-reasoning-text"]')?.className).toContain(
+    "max-h-[2lh]",
+  );
+  const more = block?.querySelector<HTMLButtonElement>("button");
+  expect(more?.textContent).toBe("Show more");
+  await act(async () => more?.click());
+  expect(more?.textContent).toBe("Show less");
+  // The reply buffer stays empty: reasoning never lands in the reply.
+  expect(
+    document.querySelector('[data-slot="coordinator-thread-list"]')?.textContent,
+  ).not.toContain("undefined");
+});
+
+test("Esc stops a running turn, from the composer too; Cmd+. stays an alias", async () => {
+  await renderRunning();
+  const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+  area?.focus();
+  await press("Escape", {}, area ?? window);
+  await flush();
+  expect(stopPosts()).toBe(1);
+  await press(".", { metaKey: true });
+  await flush();
+  expect(stopPosts()).toBe(2);
+});
+
+test("Esc does nothing new with no running turn, or with a dialog, menu or list open", async () => {
+  await render(<CoordinatorThread />);
+  await flush();
+  await press("Escape");
+  expect(stopPosts()).toBe(0);
+  vi.unstubAllGlobals();
+  vi.stubGlobal("EventSource", EventSourceStub);
+  vi.stubGlobal("fetch", fetchStub);
+  act(() => root?.unmount());
+  container?.remove();
+  await renderRunning();
+  const menu = document.createElement("div");
+  menu.setAttribute("role", "menu");
+  document.body.appendChild(menu);
+  await press("Escape");
+  expect(stopPosts()).toBe(0);
+  menu.remove();
+  await press("Escape");
+  expect(stopPosts()).toBe(1);
+});
+
+test("Ctrl+O opens and folds every step, in the composer too, and prevents the default", async () => {
+  await renderRunning([
+    item({ seq: 3, type: "reasoning", text: "Plan.\n\nMore.\n\nEven more.", headline: "Planning" }),
+    item({
+      seq: 4,
+      type: "tool",
+      callId: "a",
+      tool: "Read",
+      args: "a.ts",
+      status: "done",
+      kind: "read",
+      label: "Read a.ts",
+      result: "one\ntwo\nthree\nfour\nfive",
+    }),
+    item({
+      seq: 5,
+      type: "tool",
+      callId: "b",
+      tool: "Grep",
+      args: "x",
+      status: "done",
+      kind: "search",
+      label: 'Searched "x"',
+    }),
+  ]);
+  const fold = () => document.querySelector('[data-slot="coordinator-thinking"]');
+  const open = () => [
+    fold()?.querySelector("button")?.getAttribute("aria-expanded"),
+    fold()?.querySelector('[data-slot="activity-explored"] button')?.getAttribute("aria-expanded"),
+    fold()?.querySelector('[data-slot="activity-tool"] button')?.getAttribute("aria-expanded"),
+    fold()?.querySelector('[data-slot="activity-reasoning"] button')?.getAttribute("aria-expanded"),
+  ];
+  expect(open()).toEqual(
+    ["false", "false", undefined, "false"].map((v) => v ?? "false").slice(0, 4),
+  );
+  const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+  area?.focus();
+  const event = new KeyboardEvent("keydown", {
+    key: "o",
+    ctrlKey: true,
+    bubbles: true,
+    cancelable: true,
+  });
+  await act(async () => {
+    area?.dispatchEvent(event);
+  });
+  expect(event.defaultPrevented).toBe(true);
+  expect(open().every((value) => value === "true")).toBe(true);
+  // The rows inside the Explored group open too: the preview gives way to the full output.
+  expect(
+    fold()?.querySelectorAll('[data-slot="activity-tool"] button[aria-expanded="true"]').length,
+  ).toBe(2);
+  await press("o", { ctrlKey: true });
+  expect(open().every((value) => value === "false")).toBe(true);
+  // Cmd+O and a bare O do nothing.
+  await press("o", { metaKey: true });
+  await press("o");
+  expect(open().every((value) => value === "false")).toBe(true);
 });

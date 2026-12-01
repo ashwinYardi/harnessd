@@ -17,8 +17,11 @@ import type {
   CoordinatorStateView,
   CoordinatorToolItem,
   CoordinatorTurnItem,
+  CoordinatorUsage,
   CoordinatorWorkingKind,
+  TodoItem,
   ToolCallStatus,
+  ToolKind,
 } from "@harnessd/shared";
 
 /** How long a sent message may wait for its echo before the bubble fails (a UI constant). */
@@ -84,6 +87,25 @@ export interface ThreadState {
   answers: ReadonlyMap<string, CoordinatorAnswerItem>;
   /** The owner's answers still waiting for the route's 200, oldest first. */
   pendingAnswers: readonly PendingAnswer[];
+  /**
+   * Each turn's reasoning blocks still streaming, oldest first (D-083). Ephemeral: the
+   * finished block arrives as a durable reasoning item and retires the oldest one.
+   */
+  reasoningBlocks: ReadonlyMap<string, readonly StreamingReasoning[]>;
+  /** Each turn's latest token totals, input and output only (D-083). Never stored. */
+  usage: ReadonlyMap<string, TurnUsage>;
+}
+
+/** One reasoning block that is still streaming. */
+export interface StreamingReasoning {
+  id: string;
+  text: string;
+}
+
+/** A running turn's token totals, cached tokens left out. */
+export interface TurnUsage {
+  input: number;
+  output: number;
 }
 
 export function newThreadState(): ThreadState {
@@ -97,6 +119,8 @@ export function newThreadState(): ThreadState {
     echoKeys: new Map(),
     answers: new Map(),
     pendingAnswers: [],
+    reasoningBlocks: new Map(),
+    usage: new Map(),
   };
 }
 
@@ -129,6 +153,8 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
   const buffers = new Map(state.buffers);
   const echoKeys = new Map(state.echoKeys);
   const answers = new Map(state.answers);
+  const reasoningBlocks = new Map(state.reasoningBlocks);
+  const usage = new Map(state.usage);
   let pending = state.pending;
   let pendingAnswers = state.pendingAnswers;
   for (const item of fresh) {
@@ -142,6 +168,20 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
         // A turn that ends with no assistant item drops its buffer: nothing was said.
         if (TERMINAL_TURN.has(item.state) && !assistantTurns.has(item.turnId)) {
           buffers.delete(item.turnId);
+        }
+        // A turn that ended streams no more reasoning, and its totals are no longer live.
+        if (TERMINAL_TURN.has(item.state)) {
+          reasoningBlocks.delete(item.turnId);
+          usage.delete(item.turnId);
+        }
+        break;
+      }
+      case "reasoning": {
+        // The finished block retires the oldest block still streaming for its turn.
+        const streaming = reasoningBlocks.get(item.turnId);
+        if (streaming !== undefined) {
+          if (streaming.length <= 1) reasoningBlocks.delete(item.turnId);
+          else reasoningBlocks.set(item.turnId, streaming.slice(1));
         }
         break;
       }
@@ -192,6 +232,8 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
     answers,
     pending,
     pendingAnswers,
+    reasoningBlocks,
+    usage,
   };
 }
 
@@ -201,12 +243,35 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
  * already has its reply, or whose record has ended, is dropped.
  */
 export function applyDelta(state: ThreadState, delta: CoordinatorDelta): ThreadState {
+  if (delta.kind === "reasoning") return applyReasoningDelta(state, delta);
   if (state.assistantTurns.has(delta.turnId)) return state;
   if (turnEnded(state.turns.get(delta.turnId))) return state;
   const previous = state.buffers.get(delta.turnId) ?? "";
   const buffers = new Map(state.buffers);
   buffers.set(delta.turnId, previous + delta.text);
   return { ...state, buffers };
+}
+
+/** A streamed piece of one reasoning block (D-083): it lands in that block's live buffer. */
+function applyReasoningDelta(state: ThreadState, delta: CoordinatorDelta): ThreadState {
+  if (turnEnded(state.turns.get(delta.turnId))) return state;
+  const id = delta.id ?? "0";
+  const blocks = state.reasoningBlocks.get(delta.turnId) ?? [];
+  const at = blocks.findIndex((block) => block.id === id);
+  const next =
+    at === -1
+      ? [...blocks, { id, text: delta.text }]
+      : blocks.map((block, i) => (i === at ? { ...block, text: block.text + delta.text } : block));
+  return { ...state, reasoningBlocks: new Map(state.reasoningBlocks).set(delta.turnId, next) };
+}
+
+/** The running turn's token totals (D-083): the latest event wins. A turn that ended drops it. */
+export function applyUsage(state: ThreadState, usage: CoordinatorUsage): ThreadState {
+  if (turnEnded(state.turns.get(usage.turnId))) return state;
+  return {
+    ...state,
+    usage: new Map(state.usage).set(usage.turnId, { input: usage.input, output: usage.output }),
+  };
 }
 
 export function addPending(
@@ -379,6 +444,28 @@ export type ChatEntry =
       turnId: string;
       /** True only while the call runs in a turn with no end record. */
       live: boolean;
+      /** D-083: what the call did. A missing kind is `other`, and the old summary shows. */
+      toolKind: ToolKind;
+      /** D-083: a verb and a target. Missing on old history. */
+      label?: string;
+      todos?: TodoItem[];
+      /** The call id of the subagent this call runs under. */
+      parentId?: string;
+      /** The thread order of the call's first item, for step order. */
+      seq: number;
+      /** When the call's first item was written, and its settle item when it settled. */
+      startedAt: string;
+      endedAt?: string;
+    }
+  | {
+      /** One reasoning block, finished (durable) or still streaming (D-083). */
+      kind: "reasoning";
+      key: string;
+      turnId: string;
+      seq: number;
+      text: string;
+      headline?: string;
+      streaming: boolean;
     }
   | { kind: "compaction"; key: string; summary: string }
   | { kind: "streaming"; key: string; turnId: string; text: string }
@@ -442,6 +529,8 @@ export function threadView(state: ThreadState): ChatEntry[] {
         const groupKey = `${item.turnId}:${item.callId}`;
         const ended = turnEnded(state.turns.get(item.turnId));
         const existing = toolAt.get(groupKey);
+        const first = existing === undefined ? undefined : out[existing];
+        const firstTool = first?.kind === "tool" ? first : undefined;
         const entry: ChatEntry = {
           kind: "tool",
           key: groupKey,
@@ -452,6 +541,13 @@ export function threadView(state: ThreadState): ChatEntry[] {
           ...(item.result === undefined ? {} : { result: item.result }),
           turnId: item.turnId,
           live: item.status === "running" && !ended,
+          toolKind: item.kind ?? "other",
+          ...(item.label === undefined ? {} : { label: item.label }),
+          ...(item.todos === undefined ? {} : { todos: item.todos }),
+          ...(item.parentId === undefined ? {} : { parentId: item.parentId }),
+          seq: firstTool?.seq ?? item.seq,
+          startedAt: firstTool?.startedAt ?? item.at,
+          ...(item.status === "running" ? {} : { endedAt: item.at }),
         };
         if (existing === undefined) {
           toolAt.set(groupKey, out.length);
@@ -462,6 +558,17 @@ export function threadView(state: ThreadState): ChatEntry[] {
         }
         break;
       }
+      case "reasoning":
+        out.push({
+          kind: "reasoning",
+          key: item.id,
+          turnId: item.turnId,
+          seq: item.seq,
+          text: item.text,
+          ...(item.headline === undefined ? {} : { headline: item.headline }),
+          streaming: false,
+        });
+        break;
       case "turn":
         break;
       case "question": {
@@ -485,6 +592,20 @@ export function threadView(state: ThreadState): ChatEntry[] {
       case "answer":
         // The answer renders inside its question's card.
         break;
+    }
+  }
+  // Reasoning still streaming sits after the turn's finished steps, before its reply.
+  for (const [turnId, blocks] of state.reasoningBlocks) {
+    if (turnEnded(state.turns.get(turnId))) continue;
+    for (const block of blocks) {
+      out.push({
+        kind: "reasoning",
+        key: `reasoning-live-${turnId}-${block.id}`,
+        turnId,
+        seq: Number.MAX_SAFE_INTEGER,
+        text: block.text,
+        streaming: true,
+      });
     }
   }
   for (const [turnId, text] of state.buffers) {

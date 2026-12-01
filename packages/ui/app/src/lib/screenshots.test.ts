@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+  ACTIVITY_VIEWS,
   browserLookup,
   DETAIL_VIEWS,
   detailReady,
@@ -96,6 +97,17 @@ test("the extra captures name what their aside must show before the shot (MET-31
     "board-coordinator-panel",
     "coordinator-questions",
     "team-waiting",
+    "coordinator-activity-live",
+    "coordinator-activity-done",
+  ]);
+  // The two activity captures also run at the phone size (MET-380).
+  assert.deepEqual(ACTIVITY_VIEWS, ["coordinator-activity-live", "coordinator-activity-done"]);
+  assert.ok(ACTIVITY_VIEWS.every((view) => DETAIL_VIEWS.includes(view)));
+  assert.match(detailReady("coordinator-activity-live"), /data-running.*activity-headline/);
+  assert.match(detailReady("coordinator-activity-done"), /not\(\[data-running\]\).*activity-plan/);
+  assert.deepEqual(screenshotPaths("coordinator-activity-live", "light", true), [
+    "assets/readme/coordinator-activity-live-light-mobile.png",
+    "docs/screenshots/app/coordinator-activity-live-light-mobile.png",
   ]);
   assert.equal(
     detailReady("board-detail"),

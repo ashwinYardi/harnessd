@@ -1,12 +1,11 @@
 import type { ToolCallStatus } from "@harnessd/shared";
-import { CheckIcon, ChevronDownIcon, CircleXIcon } from "lucide-react";
-import { type ReactNode, useEffect, useId, useState } from "react";
-import { commandLine, type GroupItem, thinkingText } from "../lib/chatCards.ts";
+import { CheckIcon, CircleXIcon } from "lucide-react";
+import type { ReactNode } from "react";
+import { commandLine, type GroupItem } from "../lib/chatCards.ts";
 import { cn } from "../lib/cn.ts";
 import type { ChatEntry } from "../lib/coordinator.ts";
 import { hrefFor } from "../lib/route.ts";
 import { ROUTES } from "../routes.tsx";
-import { Button } from "./ui/button.tsx";
 import { Spinner } from "./ui/spinner.tsx";
 
 /** The issue keys the team's board names. The card links each one to the issue detail. */
@@ -112,9 +111,12 @@ export function Expand({ open, children }: { open: boolean; children: ReactNode 
 export function ToolCallDetails({
   entry,
   onOpenIssue,
+  framed = false,
 }: {
   entry: Extract<ChatEntry, { kind: "tool" }>;
   onOpenIssue: (key: string) => void;
+  /** True inside an activity row, which draws the frame itself: no top rule. */
+  framed?: boolean;
 }) {
   const { args } = entry;
   const command = commandLine(entry.tool, args);
@@ -130,7 +132,7 @@ export function ToolCallDetails({
   const mark = entry.live ? "running" : entry.status;
   return (
     <div
-      className="flex min-w-0 flex-col gap-2 border-t px-3 py-2"
+      className={cn("flex min-w-0 flex-col gap-2 px-3 py-2", !framed && "border-t")}
       data-call-id={entry.callId}
       data-status={mark}
     >
@@ -162,77 +164,6 @@ export function ToolCallDetails({
       {mark === "interrupted" && (
         <p className="text-muted-foreground text-xs">The call did not finish.</p>
       )}
-    </div>
-  );
-}
-
-export function ThinkingFold({
-  item,
-  onOpenIssue,
-}: {
-  item: Extract<GroupItem, { kind: "thinking" }>;
-  onOpenIssue: (key: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [now, setNow] = useState(Date.now);
-  const detailsId = useId();
-  const current = item.calls.findLast((call) => call.live);
-  const running =
-    item.timing?.state === undefined &&
-    (item.timing?.startedAt !== undefined || current !== undefined);
-  const error = item.calls.some((call) => call.status === "error");
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [running]);
-
-  return (
-    <div className="min-w-0 rounded-lg border bg-card" data-slot="coordinator-thinking">
-      <Button
-        aria-controls={detailsId}
-        aria-expanded={open}
-        className="w-full justify-start gap-2 px-3 font-normal text-muted-foreground"
-        onClick={() => setOpen((value) => !value)}
-        onMouseDown={(event) => {
-          // Keep the owner's draft active when they peek at the fold with a pointer.
-          const thread = event.currentTarget.closest('[data-slot="coordinator-thread"]');
-          if (thread?.querySelector('[data-slot="coordinator-input"]') === document.activeElement) {
-            event.preventDefault();
-          }
-        }}
-        variant="ghost"
-      >
-        {running && <Spinner aria-hidden="true" className="size-3.5 shrink-0" />}
-        <span className="shrink-0 tabular-nums" aria-live={running ? "off" : undefined}>
-          {thinkingText(item, now)}
-        </span>
-        {error && (
-          <span className="flex shrink-0 items-center gap-1 text-destructive-foreground">
-            <StatusMark live={false} status="error" />
-            Error
-          </span>
-        )}
-        {current !== undefined && (
-          <code className="min-w-0 truncate text-xs">
-            {commandLine(current.tool, current.args).split("\n", 1)[0]}
-          </code>
-        )}
-        <ChevronDownIcon
-          aria-hidden="true"
-          className={cn(
-            "ml-auto shrink-0 transition-transform duration-(--dur-view) ease-(--ease-out) motion-reduce:transition-none",
-            open && "rotate-180",
-          )}
-        />
-      </Button>
-      <div id={detailsId}>
-        <Expand open={open}>
-          {item.calls.map((call) => (
-            <ToolCallDetails key={call.key} entry={call} onOpenIssue={onOpenIssue} />
-          ))}
-        </Expand>
-      </div>
     </div>
   );
 }

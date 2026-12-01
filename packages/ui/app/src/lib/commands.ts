@@ -117,3 +117,27 @@ export function railCommands(toggleBacklog: () => void, toggleDone: () => void):
     },
   ];
 }
+
+/**
+ * The chat's expand-all command (MET-380): the title follows the state, so the palette
+ * says what the key does next. The chat registers it with its `run` while it is shown.
+ */
+export function expandAllCommand(expanded: boolean, run: () => void): ViewCommand {
+  return {
+    id: "toggle-all-steps",
+    title: expanded ? "Fold all steps" : "Expand all steps",
+    group: "Coordinator",
+    keywords: [
+      "chat",
+      "coordinator",
+      "reasoning",
+      "tools",
+      "fold",
+      "expand",
+      "collapse",
+      "activity",
+    ],
+    shortcut: "Ctrl O",
+    run,
+  };
+}

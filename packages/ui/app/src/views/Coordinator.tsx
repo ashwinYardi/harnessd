@@ -5,10 +5,10 @@
 import { CoordinatorThread } from "../components/coordinator-thread.tsx";
 import type { ShellContext } from "../lib/route.ts";
 
-export function Coordinator(_props: ShellContext) {
+export function Coordinator({ setViewCommands }: ShellContext) {
   return (
     <section aria-label="Coordinator" className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <CoordinatorThread variant="view" />
+      <CoordinatorThread setViewCommands={setViewCommands} variant="view" />
     </section>
   );
 }

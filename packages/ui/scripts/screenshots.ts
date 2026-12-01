@@ -197,6 +197,66 @@ async function main(): Promise<void> {
         executablePath: browserPath.executable,
         headless: true,
       });
+      // The activity captures (MET-380): the real keys drive them. The live one sends a
+      // message the demo answers with a paced turn that holds every row type, opens every
+      // step with Ctrl+O, shoots, then ends the turn with Esc. The finished one opens the
+      // seeded turn the same way.
+      const captureActivity = async (
+        page: import("playwright-core").Page,
+        view: string,
+        theme: "light" | "dark",
+        mobile: boolean,
+      ) => {
+        await page.emulateMedia({ colorScheme: theme });
+        await page.goto(`${demo.url}/#/coordinator`, { waitUntil: "load" });
+        await page.getByText("Fresh", { exact: true }).waitFor();
+        const base = helpers.viewReady("coordinator");
+        for (const selector of base.none) {
+          await waitNone(page.locator(selector), helpers.SETTLE_TIMEOUT_MS);
+        }
+        if (base.atLeastOne !== undefined) {
+          await waitAtLeast(page.locator(base.atLeastOne), 1, helpers.SETTLE_TIMEOUT_MS);
+        }
+        const live = view === "coordinator-activity-live";
+        if (live) {
+          const input = page.locator('[data-slot="coordinator-input"]');
+          await input.fill("Show the activity of a long turn.");
+          await input.press("Enter");
+        }
+        await page
+          .locator(helpers.detailReady(view))
+          .first()
+          .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+        await page.keyboard.press("Control+o");
+        const fold = live
+          ? page.locator('[data-slot="coordinator-thinking"][data-running]').last()
+          : page
+              .locator('[data-slot="coordinator-thinking"]:has([data-slot="activity-plan"])')
+              .first();
+        await fold
+          .locator('button[aria-expanded="true"]')
+          .first()
+          .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+        // Both folds scroll to their own top, so the status line shows.
+        await fold.evaluate((el) => {
+          const list = el.closest('[data-slot="coordinator-thread-list"]');
+          if (list === null) return;
+          list.scrollTop += el.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        });
+        await page.evaluate("document.fonts.ready");
+        const png = await page.screenshot();
+        for (const path of helpers.screenshotPaths(view, theme, mobile)) {
+          await writeFile(join(root, path), png);
+        }
+        if (live) {
+          // Esc ends the turn from the composer, so the next capture finds the chat idle.
+          await page.locator('[data-slot="coordinator-input"]').focus();
+          await page.keyboard.press("Escape");
+          await page
+            .locator('[data-slot="coordinator-thinking"][data-running]')
+            .waitFor({ state: "detached", timeout: helpers.SETTLE_TIMEOUT_MS });
+        }
+      };
       /** One view at one viewport: the waits every capture shares (review R1), then the
        *  PNG written to both folders. The phone pass (D-075) reuses it at 390x844. */
       const shoot = async (
@@ -249,6 +309,11 @@ async function main(): Promise<void> {
             for (const extra of helpers.DETAIL_VIEWS) {
               step = `capture ${helpers.screenshotName(extra, theme)}`;
               const page = await context.newPage();
+              if (helpers.ACTIVITY_VIEWS.includes(extra)) {
+                await captureActivity(page, extra, theme, false);
+                await page.close();
+                continue;
+              }
               await page.emulateMedia({ colorScheme: theme });
               const path =
                 extra === "coordinator-questions"
@@ -311,6 +376,12 @@ async function main(): Promise<void> {
               const page = await mobile.newPage();
               await shoot(page, view, theme, true);
             }
+            for (const extra of helpers.ACTIVITY_VIEWS) {
+              step = `capture ${helpers.screenshotName(extra, theme, true)}`;
+              const page = await mobile.newPage();
+              await captureActivity(page, extra, theme, true);
+              await page.close();
+            }
           } finally {
             await mobile.close();
           }
@@ -324,7 +395,9 @@ async function main(): Promise<void> {
     }
 
     const count =
-      (helpers.SCREENSHOT_VIEWS.length * 2 + helpers.DETAIL_VIEWS.length) *
+      (helpers.SCREENSHOT_VIEWS.length * 2 +
+        helpers.DETAIL_VIEWS.length +
+        helpers.ACTIVITY_VIEWS.length) *
       helpers.SCREENSHOT_THEMES.length;
     console.log(`pnpm screenshots: wrote ${count} PNGs to each folder`);
     for (const folder of helpers.SCREENSHOT_FOLDERS) console.log(`  ${folder}/`);

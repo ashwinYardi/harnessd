@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   type Command,
+  expandAllCommand,
   matchCommands,
   needYouCommands,
   nextEnabled,
@@ -157,4 +158,21 @@ test("the rail toggles are palette commands with their keys (MET-328)", () => {
   cmds[0]?.run();
   cmds[1]?.run();
   assert.deepEqual(ran, ["backlog", "done"]);
+});
+
+test("expand all is a palette command whose title and key follow the state (MET-380)", () => {
+  let runs = 0;
+  const closed = expandAllCommand(false, () => runs++);
+  const open = expandAllCommand(true, () => runs++);
+  assert.equal(closed.title, "Expand all steps");
+  assert.equal(open.title, "Fold all steps");
+  assert.equal(closed.shortcut, "Ctrl O");
+  assert.equal(closed.id, open.id);
+  assert.deepEqual(
+    matchCommands([closed], "expand steps").map((c) => c.id),
+    ["toggle-all-steps"],
+  );
+  closed.run();
+  open.run();
+  assert.equal(runs, 2);
 });

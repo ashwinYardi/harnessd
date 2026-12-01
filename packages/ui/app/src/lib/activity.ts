@@ -1,0 +1,274 @@
+// The chat's activity fold as pure data (MET-380, D-083): a turn's reasoning blocks and tool
+// calls, in seq order, folded into steps. Explored groups, Called-n groups, the one live
+// checklist and nested subagent rows are decided here, so they test without a DOM. The UI
+// never reads a harness tool name to choose a row type: only the adapter's `toolKind` does.
+// The tool name only counts repeated calls of one tool (D-083).
+import type { TodoItem } from "@harnessd/shared";
+import type { ChatEntry } from "./coordinator.ts";
+
+export type ToolEntry = Extract<ChatEntry, { kind: "tool" }>;
+export type ReasoningEntry = Extract<ChatEntry, { kind: "reasoning" }>;
+export type ActivityEntry = ToolEntry | ReasoningEntry;
+
+export type Step =
+  | { type: "reasoning"; key: string; entry: ReasoningEntry }
+  | { type: "tool"; key: string; call: ToolEntry }
+  | {
+      type: "explored";
+      key: string;
+      calls: ToolEntry[];
+      reads: number;
+      searches: number;
+      running: boolean;
+      error: boolean;
+    }
+  | {
+      type: "called";
+      key: string;
+      tool: string;
+      calls: ToolEntry[];
+      running: boolean;
+      error: boolean;
+    }
+  | {
+      type: "subagent";
+      key: string;
+      call: ToolEntry;
+      children: Step[];
+      /** The latest child's label, when the subagent sent child events. */
+      action?: string;
+    }
+  | { type: "plan"; key: string; todos: TodoItem[]; current?: number };
+
+/** The first line of the call's old summary: what an `other` call shows with no label. */
+function summaryLine(call: ToolEntry): string {
+  const args = call.args;
+  if (args !== null && typeof args === "object" && !Array.isArray(args)) {
+    const record = args as Record<string, unknown>;
+    for (const key of ["command", "cmd", "input"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim() !== "") return firstLine(value);
+    }
+  }
+  if (typeof args === "string" && args.trim() !== "") return firstLine(args);
+  return call.tool;
+}
+
+const firstLine = (text: string): string => text.trim().split("\n", 1)[0] ?? "";
+
+/** The row's text: the adapter's label (a verb and a target), else the old summary. */
+export function toolLabel(call: ToolEntry): string {
+  return call.label !== undefined && call.label.trim() !== "" ? call.label : summaryLine(call);
+}
+
+/** "12s", "1m 5s": the fold's time format. */
+export function formatElapsed(seconds: number): string {
+  const s = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+}
+
+/** Whole seconds between two clock times; an end of `undefined` reads `now`. */
+export function secondsBetween(startIso: string, endIso: string | undefined, now: number): number {
+  const start = Date.parse(startIso);
+  const end = endIso === undefined ? now : Date.parse(endIso);
+  return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, (end - start) / 1000) : 0;
+}
+
+/** The board's compact count with one decimal under 100k: 950, 12.4k, 118k, 1.3M. */
+export function compactTokens(n: number): string {
+  if (n < 1000) return String(Math.max(0, Math.round(n)));
+  if (n < 100_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
+  return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+}
+
+/** The status line's token text: input plus output, `12.4k tok`. Cached tokens are not here. */
+export function tokenText(
+  usage: { input: number; output: number } | undefined,
+): string | undefined {
+  return usage === undefined ? undefined : `${compactTokens(usage.input + usage.output)} tok`;
+}
+
+/** The first `max` lines of a result and how many lines the preview leaves out. */
+export function previewLines(result: string, max = 3): { lines: string[]; more: number } {
+  const all = result.replace(/\s+$/, "").split("\n");
+  return { lines: all.slice(0, max), more: Math.max(0, all.length - max) };
+}
+
+/** The checklist's current item: the first in_progress, else the first pending. */
+export function currentTodo(todos: readonly TodoItem[]): number | undefined {
+  const active = todos.findIndex((todo) => todo.status === "in_progress");
+  if (active !== -1) return active;
+  const pending = todos.findIndex((todo) => todo.status === "pending");
+  return pending === -1 ? undefined : pending;
+}
+
+const GROUPED_BY_NAME = new Set(["mcp", "web", "other"]);
+
+/** Folds one ordered list of entries into steps: the grouping rules of D-083. */
+function foldList(list: readonly (ActivityEntry | PlanMark)[], children: ChildMap): Step[] {
+  const steps: Step[] = [];
+  let run: ToolEntry[] = [];
+  let runType: "explore" | "called" | undefined;
+  const flush = () => {
+    const calls = run;
+    const type = runType;
+    run = [];
+    runType = undefined;
+    const [first] = calls;
+    if (first === undefined) return;
+    if (calls.length < 2) {
+      steps.push({ type: "tool", key: first.key, call: first });
+      return;
+    }
+    const running = calls.some((call) => call.live);
+    const error = calls.some((call) => call.status === "error");
+    if (type === "explore") {
+      const searches = calls.filter((call) => call.toolKind === "search").length;
+      steps.push({
+        type: "explored",
+        key: `explored-${first.key}`,
+        calls,
+        reads: calls.length - searches,
+        searches,
+        running,
+        error,
+      });
+    } else {
+      steps.push({
+        type: "called",
+        key: `called-${first.key}`,
+        tool: first.tool,
+        calls,
+        running,
+        error,
+      });
+    }
+  };
+  for (const entry of list) {
+    if (entry.kind === "plan-mark") {
+      flush();
+      steps.push({
+        type: "plan",
+        key: entry.key,
+        todos: entry.todos,
+        ...(currentTodo(entry.todos) === undefined
+          ? {}
+          : { current: currentTodo(entry.todos) as number }),
+      });
+      continue;
+    }
+    if (entry.kind === "reasoning") {
+      flush();
+      steps.push({ type: "reasoning", key: entry.key, entry });
+      continue;
+    }
+    const kind = entry.toolKind;
+    if (kind === "read" || kind === "search") {
+      if (runType !== "explore") flush();
+      runType = "explore";
+      run.push(entry);
+      continue;
+    }
+    if (GROUPED_BY_NAME.has(kind)) {
+      const [first] = run;
+      if (runType !== "called" || first === undefined || first.tool !== entry.tool) flush();
+      runType = "called";
+      run.push(entry);
+      continue;
+    }
+    flush();
+    if (kind === "subagent") {
+      const kids = foldList(sortBySeq(children.get(entry.callId) ?? []), children);
+      const latest = sortBySeq(children.get(entry.callId) ?? []).at(-1);
+      steps.push({
+        type: "subagent",
+        key: entry.key,
+        call: entry,
+        children: kids,
+        ...(latest === undefined || latest.kind !== "tool" ? {} : { action: toolLabel(latest) }),
+      });
+      continue;
+    }
+    steps.push({ type: "tool", key: entry.key, call: entry });
+  }
+  flush();
+  return steps;
+}
+
+interface PlanMark {
+  kind: "plan-mark";
+  key: string;
+  seq: number;
+  todos: TodoItem[];
+}
+type ChildMap = Map<string, ToolEntry[]>;
+
+const seqOf = (entry: ActivityEntry | PlanMark): number => entry.seq;
+function sortBySeq<T extends ActivityEntry | PlanMark>(list: readonly T[]): T[] {
+  return list
+    .map((entry, index) => ({ entry, index }))
+    .sort((a, b) => seqOf(a.entry) - seqOf(b.entry) || a.index - b.index)
+    .map(({ entry }) => entry);
+}
+
+/**
+ * One turn's steps, in seq order. Consecutive read and search calls, with no reasoning block
+ * between them, fold into one Explored group. Two or more consecutive calls of one tool name
+ * of kind mcp, web or other fold into Called-n. Run, edit, todo, subagent and ctl calls never
+ * group. A call with a parentId nests under its subagent call. Only the latest todo list
+ * shows, as one checklist at the point it was last updated.
+ */
+export function buildSteps(entries: readonly ActivityEntry[]): Step[] {
+  const ordered = sortBySeq(entries);
+  const calls = ordered.filter((entry): entry is ToolEntry => entry.kind === "tool");
+  const ids = new Set(calls.map((call) => call.callId));
+  const children: ChildMap = new Map();
+  const nested = new Set<string>();
+  for (const call of calls) {
+    if (call.parentId === undefined || call.parentId === call.callId || !ids.has(call.parentId)) {
+      continue;
+    }
+    nested.add(call.key);
+    children.set(call.parentId, [...(children.get(call.parentId) ?? []), call]);
+  }
+  const top = ordered.filter((entry) => entry.kind === "reasoning" || !nested.has(entry.key));
+  const plans = top.filter(
+    (entry): entry is ToolEntry =>
+      entry.kind === "tool" && entry.toolKind === "todo" && (entry.todos?.length ?? 0) > 0,
+  );
+  const latest = plans.at(-1);
+  const list = top.flatMap((entry): (ActivityEntry | PlanMark)[] => {
+    if (entry.kind === "tool" && plans.includes(entry)) {
+      return entry === latest && entry.todos !== undefined
+        ? [{ kind: "plan-mark", key: `plan-${entry.turnId}`, seq: entry.seq, todos: entry.todos }]
+        : [];
+    }
+    return [entry];
+  });
+  return foldList(list, children);
+}
+
+/**
+ * The status line's text while a turn runs: the latest reasoning headline or the running
+ * tool's label, whichever came last, else `Thinking`. A streaming block has no headline yet.
+ */
+export function statusHeadline(entries: readonly ActivityEntry[]): string {
+  const ordered = sortBySeq(entries);
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const entry = ordered[i];
+    if (entry === undefined) continue;
+    if (entry.kind === "reasoning") {
+      if (entry.headline !== undefined && entry.headline.trim() !== "") return entry.headline;
+    } else if (entry.live) {
+      return toolLabel(entry);
+    }
+  }
+  return "Thinking";
+}
+
+/** The finished summary's count: `1 call`, `4 calls`; nothing when no call ran. */
+export function callCountText(entries: readonly ActivityEntry[]): string | undefined {
+  const n = entries.filter((entry) => entry.kind === "tool").length;
+  return n === 0 ? undefined : `${n} ${n === 1 ? "call" : "calls"}`;
+}

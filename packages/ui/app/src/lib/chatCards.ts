@@ -1,9 +1,11 @@
 // Project the stored thread into Studio chat rows. Group ordinary tools and creates by
 // turn, and keep ctl write outcomes and merged PRs alongside them in conversation order.
 import type { CoordinatorItem, StudioMerge } from "@harnessd/shared";
+import { formatElapsed } from "./activity.ts";
 import type { ChatEntry } from "./coordinator.ts";
 
 export type ToolEntry = Extract<ChatEntry, { kind: "tool" }>;
+export type ReasoningEntry = Extract<ChatEntry, { kind: "reasoning" }>;
 
 /** One created issue of a plan: the key once the call returns it, and its title. */
 export interface PlanPart {
@@ -16,7 +18,16 @@ export interface PlanPart {
 export type GroupItem =
   | { kind: "entry"; key: string; entry: ChatEntry }
   | { kind: "plan"; key: string; turnId: string; parts: PlanPart[]; state?: string }
-  | { kind: "thinking"; key: string; calls: ToolEntry[]; timing?: TurnTiming }
+  | {
+      kind: "thinking";
+      key: string;
+      calls: ToolEntry[];
+      /** The turn's reasoning blocks, finished and streaming (D-083). */
+      reasoning: ReasoningEntry[];
+      timing?: TurnTiming;
+      /** The running turn's token totals, input and output (D-083). */
+      usage?: { input: number; output: number };
+    }
   | { kind: "result"; key: string; call: ToolEntry; result: CtlResult }
   | { kind: "merge"; key: string; merge: StudioMerge; anchor: string };
 
@@ -302,12 +313,9 @@ export function thinkingText(item: Extract<GroupItem, { kind: "thinking" }>, now
   const running =
     timing?.state === undefined &&
     (timing?.startedAt !== undefined || calls.some((call) => call.live));
-  const elapsed =
-    timing?.startedAt === undefined
-      ? 0
-      : Math.floor(((timing.endedAt ?? now) - timing.startedAt) / 1000);
-  const seconds = Number.isFinite(elapsed) ? Math.max(0, elapsed) : 0;
-  const time = seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  const time = formatElapsed(
+    timing?.startedAt === undefined ? 0 : ((timing.endedAt ?? now) - timing.startedAt) / 1000,
+  );
   const outcome =
     timing?.state === "stopped" || timing?.state === "failed" ? ` · ${timing.state}` : "";
   return running ? `Thinking · ${time}` : `Thought for ${time}${outcome}`;
@@ -379,6 +387,7 @@ export function chatRows(
   entries: readonly ChatEntry[],
   merged: readonly StudioMerge[],
   items: readonly CoordinatorItem[] = [],
+  usage: ReadonlyMap<string, { input: number; output: number }> = new Map(),
 ): ChatRow[] {
   const timings = turnTimings(items);
   const folds = new Map<string, Extract<GroupItem, { kind: "thinking" }>>();
@@ -435,25 +444,28 @@ export function chatRows(
       push(fresh);
       continue;
     }
-    if (entry.kind === "tool") {
-      const result = ctlResult(entry);
-      if (result !== undefined) {
+    if (entry.kind === "tool" || entry.kind === "reasoning") {
+      const result = entry.kind === "tool" ? ctlResult(entry) : undefined;
+      if (entry.kind === "tool" && result !== undefined) {
         push({ kind: "result", key: entry.key, call: entry, result });
       } else {
-        const existing = folds.get(entry.turnId);
-        if (existing !== undefined) {
-          existing.calls.push(entry);
-        } else {
+        let fold = folds.get(entry.turnId);
+        if (fold === undefined) {
           const timing = timings.get(entry.turnId);
-          const fold: Extract<GroupItem, { kind: "thinking" }> = {
+          const total = usage.get(entry.turnId);
+          fold = {
             kind: "thinking",
             key: `thinking-${entry.turnId}`,
-            calls: [entry],
+            calls: [],
+            reasoning: [],
             ...(timing === undefined ? {} : { timing }),
+            ...(total === undefined ? {} : { usage: total }),
           };
           folds.set(entry.turnId, fold);
           push(fold);
         }
+        if (entry.kind === "tool") fold.calls.push(entry);
+        else fold.reasoning.push(entry);
       }
       continue;
     }
@@ -474,7 +486,7 @@ export function arrivalKey(item: GroupItem): string {
     case "merge":
       return item.anchor;
     case "thinking":
-      return item.calls[0]?.key ?? item.key;
+      return item.calls[0]?.key ?? item.reasoning[0]?.key ?? item.key;
     default:
       return item.key;
   }
