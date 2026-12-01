@@ -596,3 +596,39 @@ test("a QA none entry whose head moved is dropped with no QA re-queue (D-084)", 
   assert.equal(state.merges.length, 0);
   assert.deepEqual(t.moves, [], "no QA sub-issue to move back to Ready");
 });
+
+test("a qa label added after a QA none entry was queued drops it from the gate (D-084)", async () => {
+  for (const label of ["qa:repo", "qa:verify"]) {
+    const state = emptyLoopState();
+    const t = deps({}, state);
+    delete state.reviewerHeads;
+    const entry = state.merges[0];
+    assert.ok(entry);
+    entry.qaId = "";
+    entry.qaKey = "";
+    t.d.reviewRequired = () => false;
+    const asked: string[] = [];
+    t.d.qaRequired = () => {
+      asked.push(label);
+      return true;
+    };
+    await advanceMerges(state, t.d);
+    assert.deepEqual(t.merged, [], `${label}: no merge`);
+    assert.equal(state.merges.length, 0, `${label}: entry dropped, the QA path takes the part`);
+    assert.deepEqual(asked, [label]);
+  }
+});
+
+test("a QA none entry with no qa label still merges (D-084)", async () => {
+  const state = emptyLoopState();
+  const t = deps({}, state);
+  delete state.reviewerHeads;
+  const entry = state.merges[0];
+  assert.ok(entry);
+  entry.qaId = "";
+  entry.qaKey = "";
+  t.d.reviewRequired = () => false;
+  t.d.qaRequired = () => false;
+  await advanceMerges(state, t.d);
+  assert.deepEqual(t.merged, [7]);
+});

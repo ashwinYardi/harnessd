@@ -175,6 +175,12 @@ export interface MergeDeps {
    * pass, so a label added later applies. Absent means every part needs one (D-013, D-084).
    */
   reviewRequired?: (pr: MergePr, entry: PendingMerge) => boolean | Promise<boolean>;
+  /**
+   * True when the part now needs QA (verify or repo). Called each pass for an entry queued
+   * with no QA sub-issue (`qaId` ""), so a qa label added later drops it from the gate and the
+   * QA path takes the part (D-084). Absent means no part needs QA.
+   */
+  qaRequired?: (pr: MergePr, entry: PendingMerge) => boolean | Promise<boolean>;
   /** `limits.qa_max_failures`: gate failures per parent before the human is asked (D-014). */
   maxFailures: number;
   /** The pause flag, re-read before each PR and right before each merge (MET-15). */
@@ -522,6 +528,12 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     for (const pr of entry.prs) {
       if (pr.mergedAt !== undefined || pr.closedAt !== undefined) continue;
       if (await paused()) return false;
+      if (entry.qaId === "" && (await (deps.qaRequired?.(pr, entry) ?? false))) {
+        log(`${pr.partKey}: QA is now required (label), dropped from the merge gate`);
+        drop(entry);
+        await deps.save();
+        return true;
+      }
       let status: PullRequestStatus;
       try {
         status = await deps.github.prStatus(pr.number);

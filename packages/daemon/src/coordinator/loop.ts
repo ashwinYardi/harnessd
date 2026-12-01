@@ -4135,6 +4135,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             return true;
           }
         },
+        async qaRequired(pr, entry) {
+          // A qa label added after the entry was queued applies at the gate (D-084).
+          try {
+            const [part, parent] = await Promise.all([
+              linear.getIssue(pr.partId),
+              linear.getIssue(entry.parentId),
+            ]);
+            return scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels).qa !== "none";
+          } catch (error) {
+            log(`${pr.partKey}: could not read the QA scope, keeping the entry: ${message(error)}`);
+            return false;
+          }
+        },
         maxFailures: config.limits.qa_max_failures,
         onMerged(entry, pr, at) {
           // Use the ship observation, which is persisted separately from the transient run.
