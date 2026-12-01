@@ -15,7 +15,7 @@ import { createEventBus } from "../server/events.ts";
 import { createBoardSource } from "../server/ui.ts";
 import type { Check } from "../status/status.ts";
 import { runStatus } from "../status/status.ts";
-import { defaultTaskSources, type TaskSourceEntry } from "./registry.ts";
+import { defaultTaskSources, linearEntry, type TaskSourceEntry } from "./registry.ts";
 import { type TaskSource, TaskSourceError } from "./source.ts";
 
 const roots: string[] = [];
@@ -190,9 +190,9 @@ test("the Linear client is a TaskSource: scoped calls, probe and resetConnection
   assert.equal(resets, before + 1);
 });
 
-test("the registry holds linear and nothing else", () => {
+test("the registry holds linear and markdown", () => {
   const sources = defaultTaskSources();
-  assert.deepEqual([...sources.keys()], ["linear"]);
+  assert.deepEqual([...sources.keys()], ["linear", "markdown"]);
   assert.deepEqual(sources.get("linear")?.checks, ["linear.key", "linear.team", "linear.states"]);
 });
 
@@ -224,9 +224,10 @@ const statusOptions = (w: { repo: string; globalDir: string; env: NodeJS.Process
   }) as unknown as typeof fetch,
 });
 
-test("task_source = markdown with no markdown factory blocks with tasks.source and no linear check", async () => {
+test("a selected source with no factory blocks with tasks.source and no linear check", async () => {
   const w = await workspace('task_source = "markdown"\n');
-  const checks = await runStatus(statusOptions(w));
+  const linearOnly = new Map([["linear", linearEntry]]);
+  const checks = await runStatus({ ...statusOptions(w), taskSources: linearOnly });
   const source = checks.find((c) => c.id === "tasks.source");
   assert.equal(source?.state, "missing");
   assert.equal(source?.detail, "markdown source is not built yet");
@@ -244,9 +245,31 @@ test("task_source = markdown with no markdown factory blocks with tasks.source a
   });
   assert.ok(config);
   const secrets = createSecretStore({ globalDir: w.globalDir, env: w.env });
-  const ready = await findLoopBlocker({ repoDir: w.repo, globalDir: w.globalDir, secrets });
+  const ready = await findLoopBlocker({
+    repoDir: w.repo,
+    globalDir: w.globalDir,
+    secrets,
+    taskSources: linearOnly,
+  });
   assert.equal(ready.ready, false);
   if (!ready.ready) assert.equal(ready.check, "tasks.source");
+});
+
+test("task_source = markdown is built: no tasks.source blocker, and its own check runs", async () => {
+  const w = await workspace('task_source = "markdown"\n');
+  const checks = await runStatus(statusOptions(w));
+  assert.equal(
+    checks.some((c) => c.id === "tasks.source"),
+    false,
+  );
+  assert.equal(
+    checks.some((c) => c.id.startsWith("linear.")),
+    false,
+  );
+  assert.ok(checks.some((c) => c.id === "tasks.markdown"));
+  const secrets = createSecretStore({ globalDir: w.globalDir, env: w.env });
+  const ready = await findLoopBlocker({ repoDir: w.repo, globalDir: w.globalDir, secrets });
+  assert.equal(ready.ready, true);
 });
 
 test("a [linear] team selects the linear source: the Linear checks run", async () => {

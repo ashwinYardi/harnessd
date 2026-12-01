@@ -91,6 +91,9 @@ async function makeApp(
       join(repo, ".harnessd", "config.toml"),
       `[linear]\nteam_id = "${options.team}"\n\n[daemon]\nport = 0\n`,
     );
+  } else {
+    // With no team the default source is markdown, which needs no setup (D-088).
+    await writeFile(join(repo, ".harnessd", "config.toml"), 'task_source = "linear"\n');
   }
   const env = {
     HARNESSD_HOME: globalDir,

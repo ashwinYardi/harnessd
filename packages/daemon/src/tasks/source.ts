@@ -91,8 +91,11 @@ export interface TaskSource {
   updateDescription(issueId: string, description: string): Promise<void>;
   /** Moves an issue to a state by name. */
   moveTo(issueId: string, stateName: WorkflowStateName): Promise<void>;
-  /** Posts a markdown comment; returns the comment id. */
-  comment(issueId: string, body: string): Promise<string>;
+  /**
+   * Posts a markdown comment; returns the comment id. `author` says who wrote it: the loop
+   * and coordinator are `harnessd`, the app and ctl are `owner`. Linear ignores it.
+   */
+  comment(issueId: string, body: string, author?: "harnessd" | "owner"): Promise<string>;
   createSubIssue(parentId: string, input: CreateSubIssueInput): Promise<LinkedIssue>;
   /** `blockerId` blocks `blockedId`. */
   createBlocksRelation(blockerId: string, blockedId: string): Promise<void>;

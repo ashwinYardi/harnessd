@@ -54,12 +54,74 @@ Which step calls which method:
 - **Split** reads Ready issues with `listReadyContaining` and `listReady`, reads parts with `listChildren`, and files them with `createSubIssue` and `createBlocksRelation`.
 - **Dispatch, ship, review, QA and merge** read with `getIssue` and `listChildren`, and write with `moveTo` and `comment`. A description rewrite uses `updateDescription`.
 - **The board** reads `listBoard` through the 15 s cache. The cache, the write-through upsert and the `board` event sit above the interface and serve any source (D-024).
-- **The issue routes** read with `readIssue` and `listBoardChildren`, and write with `createIssue`, `updateIssue` and `comment`. `not_found` answers 404. Any other source error answers 502 with the code `linear_error`, which stays for every source until MET-26 picks a neutral code.
+- **The issue routes** read with `readIssue` and `listBoardChildren`, and write with `createIssue`, `updateIssue` and `comment`. `not_found` answers 404. Any other source error answers 502: `linear_error` for Linear, `task_source_error` for markdown (D-088).
 - **Triage** calls `probe` for the intake check (D-068). After 3 failed ticks the loop calls `resetConnections` when the source has it (D-058).
 
 The board writer also needs the name lookups of D-073 (`findProject`, `findMilestone`, `findState`, `labelIdsAfter`). The Linear source implements them. A source without them gets the identity lookups: a name stands for its own id.
 
 `task_source` in `.harnessd/config.toml` selects the source (docs/CONFIG.md). A registry (`tasks/registry.ts`) maps each id to a factory. The Linear checks (`linear.key`, `linear.team`, `linear.states`) run only for the `linear` source. A selected source with no factory gives the blocking check `tasks.source`, and the daemon stays in setup.
+
+### The markdown source (D-088)
+With `task_source = "markdown"`, the work lives in the repo and needs no project tool. The source keeps one file per task in `<repo>/.harnessd/tasks/<key>.md`. Keys are `T-<n>`. The next key is the highest number in the folder plus 1. A key is never reused: cancel moves a task to Canceled and keeps the file. The `id` of a task is its key, and its `url` is the repo-relative path.
+
+A task file has a frontmatter block, a body and an optional trailing comments section:
+
+```
+---
+key: T-12
+title: "Add the export button"
+state: "Ready"
+order: 12
+priority: 2
+size: M
+area: "ui"
+parent: T-3
+blocks: ["T-13"]
+labels: ["scope:full"]
+created: 2026-12-01T10:00:00.000Z
+updated: 2026-12-01T11:00:00.000Z
+---
+
+## Why
+
+Why the work matters.
+
+## Done when
+
+- [ ] One checkable item per line.
+
+## Links
+
+- Spec, decision or issue links.
+
+## Comments
+
+### 2026-12-01T10:30:00.000Z · harnessd
+
+The comment body, in markdown.
+```
+
+| Key | Type |
+| --- | --- |
+| `key` | `T-<n>`; must match the file name |
+| `title` | string |
+| `state` | Backlog, Ready, In Progress, In Review, Done, Needs input or Canceled |
+| `order` | number, ascending, top first; it is the `sortOrder` |
+| `priority` | 0 to 4 with Linear's meaning; 0 is none |
+| `size` | S, M or L; the body line `**Size**: X` is the fallback |
+| `area` | one area label |
+| `parent` | a key, or absent |
+| `blocks` | keys this task blocks |
+| `labels` | optional; scope and model labels |
+| `created`, `updated` | optional; ISO times that harnessd writes |
+
+- **Reads.** Done when comes from the body through `parseDoneWhen`. `blockedBy` is not stored: it is every task whose `blocks` holds this key, minus Done and Canceled ones. `listChildren` is in creation order: `created`, then the key number. `listReady` sorts by `order`, then priority, then `created`.
+- **Comments.** The last section is `## Comments`. Each comment is a `### <ISO time> · <author>` heading and a markdown body. The author is `harnessd` for the loop and the coordinator, and `owner` for the app and ctl. `comment` returns `<key>#<n>`. A description read or edit leaves this section out, so a Done when rewrite or an Owner answer never touches a comment.
+- **Hand edits.** The owner may edit a file. A file that fails to parse is skipped, and one log line names it and the error, once per content. A hand edit shows on the board within the 15 s poll.
+- **The `harnessd/tasks` branch.** Every change is one commit on `refs/heads/harnessd/tasks`, made with git plumbing: `git add -f` of the folder into a temp index, `write-tree`, `commit-tree` with the branch tip as parent, then `update-ref` with the old value. A commit snapshots the whole folder, so a hand edit lands in the next one. HEAD, the owner's index and the working branch never change. The branch is never pushed. A task change is never part of a part PR. The source adds `.harnessd/tasks/` to `.git/info/exclude`, so the folder stays out of `git status`, and it does not touch `.gitignore`.
+- **Writes.** One in-process mutex serializes each write and its commit. A file is written to a temp file and renamed. A new file uses the exclusive `wx` flag, and a key collision takes the next number.
+- **Errors.** A git commit failure is a source error with the code `git`. It is a code-class failure, not an external one, so it never pauses intake (D-068). The `probe` check `tasks.markdown` reads the folder and the ref and fails only on a filesystem or git error.
+- **Self-update.** `.harnessd/tasks/` is on the kept-local-change list (D-042), so an edit to a tracked task file never blocks an update.
 
 ### How to add a source
 1. Implement `TaskSource` in `packages/daemon/src/tasks/`. Throw `TaskSourceError` with `not_found` for a missing issue.

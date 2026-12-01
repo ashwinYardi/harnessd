@@ -578,6 +578,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       (entry as TaskSourceEntry).create({
         config,
         linearKey: () => secrets.value("linear.api_key"),
+        repoDir: deps.repoDir,
+        log,
       });
     let loop: CoordinatorLoop | undefined;
     const visibility = createVisibility({
