@@ -55,15 +55,17 @@ export function viewReady(view: string): {
   /** A selector that must match at least one element in the main pane, or undefined. */
   atLeastOne: string | undefined;
 } {
+  // Team and the chat wait for every model list (MET-344): each Claude Code, Codex and
+  // OpenCode menu is on, so no capture shows a picker still loading.
   return {
     none: ['main [aria-busy="true"]', 'main [data-slot="skeleton"]'],
     atLeastOne:
       view === "settings"
         ? 'main [data-slot="card"]:has(button:has-text("Recheck"))'
         : view === "team"
-          ? 'main [data-agent-card] button[aria-label="Model of backend"]:enabled'
+          ? 'main:has(button[aria-label="Model of backend"]:enabled):has(button[aria-label="Effort of qa"]:enabled) button[aria-label="Effort of frontend"]:enabled'
           : view === "coordinator"
-            ? 'main [data-slot="coordinator-thread-list"]'
+            ? 'main:has([data-slot="coordinator-thread-list"]) button[aria-label="Effort of coordinator"]:enabled'
             : undefined,
   };
 }

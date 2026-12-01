@@ -10,6 +10,7 @@ import type {
   CoordinatorMessageAccepted,
   CoordinatorMessagesView,
   CoordinatorStateView,
+  HarnessCapabilities,
   StudioMerge,
   StudioSnapshot,
   TeamAgent,
@@ -71,15 +72,16 @@ import {
   StatusMark,
   ToolCallDetails,
 } from "./coordinator-tool-card.tsx";
+import {
+  effortLevels,
+  listFor,
+  listsModels,
+  type ModelList,
+  modelListFrom,
+} from "./model-menus.tsx";
 import { KeyHint } from "./studio/panel.tsx";
 import { Button } from "./ui/button.tsx";
 import { Skeleton } from "./ui/skeleton.tsx";
-
-/** One harness's model list: the route's answer, or why it could not be read. */
-type ModelList =
-  | { state: "loading" }
-  | { state: "ready"; models: string[] }
-  | { state: "failed"; reason: string };
 
 /** The window signal a thread's MET-<n> link sends; the shell opens the issue's detail. */
 export const OPEN_ISSUE_EVENT = "harnessd:open-issue";
@@ -427,22 +429,28 @@ export function useCoordinatorState(): CoordinatorStateView | undefined {
 }
 
 /**
- * The coordinator's harness and model menus: the Team view's pickers and write path for
- * [agents.coordinator]. The roster is read again before every save and posted whole with
- * only the coordinator changed; a 409 stale answer retries once. Model options come from
- * the harness capabilities' own route, never from a harness name.
+ * The coordinator's harness, model and effort menus: the Team view's pickers and write path
+ * for [agents.coordinator]. The roster is read again before every save and posted whole
+ * with only the coordinator changed; a 409 stale answer retries once. Model and effort
+ * options come from the harness CLI through its own route (MET-344), never from a name.
  */
+/** The coordinator's pending pick, until the route's answer replaces it. */
+interface Draft {
+  harness: TeamAgent["harness"];
+  model: string;
+  /** The effort level, or "" for the harness default. */
+  effort: string;
+}
+
 export function useCoordinatorPickers() {
   const [rows, setRows] = useState<TeamAgent[] | undefined>(undefined);
   const [teamError, setTeamError] = useState<string | undefined>(undefined);
-  /** What each harness's card says: it may run read-only, and it lists models by CLI. */
-  const [cards, setCards] = useState<ReadonlyMap<string, { readOnly?: boolean; models: boolean }>>(
-    new Map(),
-  );
+  /** What each harness's card says: it may run read-only, and how it lists models. */
+  const [cards, setCards] = useState<
+    ReadonlyMap<string, { readOnly?: boolean; capabilities: HarnessCapabilities | undefined }>
+  >(new Map());
   const [models, setModels] = useState<Record<string, ModelList>>({});
-  const [draft, setDraft] = useState<{ harness: TeamAgent["harness"]; model: string } | undefined>(
-    undefined,
-  );
+  const [draft, setDraft] = useState<Draft | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<WriteFailure | undefined>(undefined);
   const asked = useRef(new Set<string>());
@@ -471,7 +479,7 @@ export function useCoordinatorPickers() {
               card.id,
               {
                 readOnly: card.capabilities?.readOnly === true,
-                models: card.capabilities?.models.kind === "cli",
+                capabilities: card.capabilities,
               },
             ]),
           ),
@@ -486,7 +494,11 @@ export function useCoordinatorPickers() {
   }, []);
 
   const row = rows?.find((agent) => agent.name === "coordinator");
-  const value = draft ?? { harness: row?.harness ?? "claude-code", model: row?.model ?? "" };
+  const value: Draft = draft ?? {
+    harness: row?.harness ?? "claude-code",
+    model: row?.model ?? "",
+    effort: row?.effort ?? "",
+  };
 
   // The model list of the picked harness, read once from its own route (MET-305).
   const askModels = useCallback((id: string) => {
@@ -494,16 +506,22 @@ export function useCoordinatorPickers() {
     asked.current.add(id);
     setModels((m) => ({ ...m, [id]: { state: "loading" } }));
     readHarnessModels(id).then(
-      (res) => setModels((m) => ({ ...m, [id]: { state: "ready", models: res.models } })),
-      (e: unknown) => setModels((m) => ({ ...m, [id]: { state: "failed", reason: message(e) } })),
+      (res) => setModels((m) => ({ ...m, [id]: modelListFrom(res) })),
+      (e: unknown) => {
+        // A failed read may be asked again, so a short daemon error does not stick.
+        asked.current.delete(id);
+        setModels((m) => ({ ...m, [id]: { state: "failed", reason: message(e), effort: [] } }));
+      },
     );
   }, []);
   useEffect(() => {
-    if (cards.get(value.harness)?.models === true) askModels(value.harness);
+    if (listsModels(cards.get(value.harness)?.capabilities)) askModels(value.harness);
   }, [cards, value.harness, askModels]);
 
   const save = useCallback(
-    async (next: { harness: TeamAgent["harness"]; model: string }) => {
+    // `sendEffort` is true only for an effort pick: a row that leaves effort out keeps the
+    // saved level, and a harness change that leaves it out drops it (docs/API.md, "Team").
+    async (next: Draft, sendEffort = false) => {
       if (saving) return;
       setSaving(true);
       setError(undefined);
@@ -527,7 +545,13 @@ export function useCoordinatorPickers() {
           setRows(fresh);
           const sent = fresh.map((agent) =>
             agent.name === "coordinator"
-              ? { name: agent.name, role: agent.role, harness: next.harness, model: next.model }
+              ? {
+                  name: agent.name,
+                  role: agent.role,
+                  harness: next.harness,
+                  model: next.model,
+                  ...(sendEffort ? { effort: next.effort } : {}),
+                }
               : { name: agent.name, role: agent.role, harness: agent.harness, model: agent.model },
           );
           try {
@@ -549,18 +573,17 @@ export function useCoordinatorPickers() {
     [saving],
   );
 
+  const list = listFor(cards.get(value.harness)?.capabilities, models[value.harness]);
   const pickers: ComposerPickers = {
     value,
     // A coordinator runs read-only (D-059): only the harnesses whose card says so.
     harnesses: coordinatorHarnessOptions(cards),
     ready: !saving && row !== undefined && teamError === undefined,
-    models:
-      models[value.harness]?.state === "ready"
-        ? (models[value.harness] as { models: string[] }).models
-        : [],
-    modelsReady: models[value.harness]?.state === "ready",
-    onHarness: (harness) => void save({ harness, model: "" }),
+    list,
+    effort: effortLevels(list, value.model, cards.get(value.harness)?.capabilities),
+    onHarness: (harness) => void save({ harness, model: "", effort: "" }),
     onModel: (model) => void save({ ...value, model }),
+    onEffort: (effort) => void save({ ...value, effort }, true),
   };
   return { row, pickers, error, teamError, reloadTeam: loadTeam };
 }

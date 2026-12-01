@@ -1,0 +1,148 @@
+# Harness parity
+
+This file records harness parity (MET-335). Each tool, command and mode of a harness must
+work through harnessd as it works when you use the harness directly. If it does not, this
+file records it as a gap or as n/a, with the reason.
+
+There is one table per harness: Claude Code, Codex and OpenCode.
+
+## How to read the tables
+
+- **Loop runs** is the builder run of the loop. Builder runs have the full toolset of their
+  harness (D-031, D-032, D-036).
+- **Chat** is the coordinator chat. It has the full toolset of its harness (D-076, D-077).
+- **Status** is one of these values:
+  - `works`: the item works through harnessd. The proof shows it.
+  - `gap`: the item does not work yet. The follow-up issue builds it.
+  - `n/a headless`: the item is for the interactive terminal only. The row names the
+    harnessd equivalent.
+- **Proof** is a test, a command or a recorded chat turn. A test is given as its file and its
+  name. The test files are under `packages/`.
+
+Every row has a status. A `gap` row has a follow-up issue. An `n/a` row has its reason or its
+harnessd equivalent.
+
+## Limits that are not gaps
+
+- **Loop coordinator, reviewer and QA runs** keep their read-only limits. These limits are
+  `n/a: read-only by D-059`. They are not gaps. Proofs:
+  - `daemon/src/adapters/claude-code.test.ts`: "a readOnly task gets read-only tools and no
+    skip-permissions or auto mode (MET-219)".
+  - `daemon/src/adapters/codex.test.ts`: "a chat is never read-only, but a readOnly loop
+    coordinator run still is (D-077, D-059)".
+  - `daemon/src/adapters/opencode.test.ts`: "a readOnly loop coordinator run still gets the
+    inline deny (D-059)".
+- **Owner-level config is not loaded, by design (D-031, D-076).** No run loads these items:
+  - `~/.claude` settings, `~/.claude.json` and the owner's CLAUDE.md.
+  - User MCP servers.
+  - User skills, hooks and plugins.
+  - The owner's Codex config (`--ignore-user-config`) and OpenCode config (a new, empty
+    config folder for each run).
+
+  Parity comes from the repo's project files instead: the settings, the skills and
+  `.mcp.json`. `harnessd sync` writes them from the harnessd config. A change to this rule
+  needs a new decision record.
+
+## Claude Code
+
+The adapter reads the model list from `claude --help` (model kind `claude-help`). Claude Code
+2.1.329 has no model listing command. The route reads the model aliases (for example `fable`,
+`opus` and `sonnet`) and the effort levels that the `--model` and `--effort` help text names.
+
+| Capability | Loop runs | Chat | Status | Proof | Follow-up |
+|---|---|---|---|---|---|
+| Shell (Bash) | yes | yes | works | `daemon/src/adapters/claude-code.test.ts`: "a chat task gets the full Claude Code toolset and the run's permission mode (D-076)" | |
+| Edit and write files | yes | yes | works | Same test as Shell. | |
+| Web search (WebSearch) | yes | yes | works | Recorded chat turn `daemon/test/fixtures/claude/chat-websearch-agent.jsonl`, replayed by `daemon/src/coordinator/chat.test.ts`: "a Claude Code chat turn that runs WebSearch and a subagent stores both calls (D-076)" | |
+| Web fetch (WebFetch) | yes | yes | works | The same recorded turn lists WebFetch in its tools. The chat argv has no tool limit: "a chat task gets the full Claude Code toolset and the run's permission mode (D-076)" | |
+| Subagents (Agent tool) | yes | yes | works | The recorded turn above runs the Agent tool. | |
+| Skills | yes | yes | works | `daemon/src/sync/generate.test.ts`: "a skill goes to Claude Code and Codex with its frontmatter and every file". `daemon/src/coordinator/worktree-sync.test.ts`: "an agent's skills key narrows the role skill set and never widens it (MET-343)" | |
+| MCP servers | yes | yes | works | `daemon/src/adapters/claude-code.test.ts`: "a worktree's run files go in with --settings and --mcp-config (MET-286)". The chat gets every server in the repo's `.mcp.json`. | |
+| Images: read an image file in the repo | yes | yes | works | The Read tool reads image files. Same toolset test as Shell. | |
+| Images: paste or upload in the chat | n/a | no | gap | The chat route takes text only. | MET-351 |
+| Permission mode | yes | yes | works | `daemon/src/adapters/claude-code.test.ts`: "a chat task gets the full Claude Code toolset and the run's permission mode (D-076)" | |
+| `/model` | | | n/a headless | harnessd equivalent: the model menu in the Team view and in the chat composer. | |
+| `/effort` | | | n/a headless | harnessd equivalent: the effort menu in the Team view and in the chat composer. | |
+| `/resume`, `/continue` | | | n/a headless | harnessd equivalent: each chat turn resumes the chat session. See "Session resume". | |
+| `/compact` | | | n/a headless | harnessd equivalent: Claude Code compacts by itself. The chat shows the summary as a compaction divider. | |
+| `/mcp` | | | n/a headless | harnessd equivalent: `harnessd sync` writes `.mcp.json` from the harnessd config. | |
+| `/agents` | | | n/a headless | harnessd equivalent: the Team view, and `harnessd ctl team` in the chat. | |
+| `/login`, `/doctor`, `/config` | | | n/a headless | harnessd equivalent: the harness card in Settings (sign-in and checks), and `harnessd doctor`. | |
+| Model selection | yes | yes | works | `daemon/src/setup/routes.test.ts`: "GET /api/harnesses/claude-code/models lists the aliases and effort levels its help names (MET-343)". `daemon/src/adapters/claude-code.test.ts`: "parseClaudeHelp reads the model aliases and effort levels the CLI names (MET-343)". `ui/app/src/views/Team.dom.test.tsx`: "Claude Code and Codex menus list the live models and an effort menu lists the levels" | |
+| Effort selection | yes | yes | works | `daemon/src/adapters/claude-code.test.ts`: "claudeArgs passes --effort after --model, and omits it when unset (MET-343)". `ui/app/src/views/Team.dom.test.tsx`: "an effort pick saves that member's effort through the team route and keeps the others". `ui/app/src/components/coordinator-thread.dom.test.tsx`: "the composer's model menu lists Claude Code's live models and the effort menu its levels" | |
+| Session resume | yes | yes | works | `daemon/src/adapters/claude-code.test.ts`: "a later chat turn resumes with no tool limit and keeps the isolation flags (D-076)". `daemon/src/coordinator/chat.test.ts`: "the first turn is cold, later turns resume the same session with only the user text" | |
+
+## Codex
+
+The adapter reads the model list from one `codex app-server` call (model kind
+`codex-app-server`). The call sends one `model/list` request on stdin, and the process stops
+after the answer (D-032, D-002). When a model names its own effort levels, those levels win.
+
+| Capability | Loop runs | Chat | Status | Proof | Follow-up |
+|---|---|---|---|---|---|
+| Shell | yes | yes | works | `daemon/src/adapters/codex.test.ts`: "a chat task gets the full-access argv with no approvals (D-077)" | |
+| Edit files (apply patch) | yes | yes | works | Same test as Shell. `daemon/src/adapters/codex.test.ts`: "tool calls, file edits and usage totals map to tool and usage events" | |
+| Web search | yes | yes | works | The `tools.jsonl` fixture holds a `web_search` item. `daemon/src/adapters/codex.test.ts`: "tool calls, file edits and usage totals map to tool and usage events" | |
+| Web fetch | yes | yes | works | Codex has no separate fetch tool. It fetches through the shell, with full network access (D-077). Proof: same test as Shell. | |
+| Subagents | yes | yes | works | Command: `codex features list` on 0.171.0 shows `multi_agent` on by default. The run loads no owner config, so the default applies. | |
+| Skills | yes | yes | works | `daemon/src/sync/generate.test.ts`: "a skill goes to Claude Code and Codex with its frontmatter and every file". `daemon/src/adapters/codex.test.ts`: "codexArgs passes the synced skills.config entries that turn skills off (MET-286)" | |
+| MCP servers | yes | yes | works | `daemon/src/adapters/codex.test.ts`: "codexArgs passes the synced .codex/config.toml MCP servers as -c overrides" | |
+| Images: read an image file in the repo | yes | yes | works | Command: `codex features list` on 0.171.0 shows `view_image` on. | |
+| Images: paste or upload in the chat | n/a | no | gap | The chat route takes text only. | MET-351 |
+| Sandbox and approval mode | yes | yes | works | `daemon/src/adapters/codex.test.ts`: "a chat task gets the full-access argv with no approvals (D-077)" | |
+| `/model` | | | n/a headless | harnessd equivalent: the model and effort menus in the Team view and in the chat composer. | |
+| `/approvals` | | | n/a headless | harnessd equivalent: none needed. Every run sets `approval_policy="never"`, because nobody is there to answer (D-032). | |
+| `/resume`, `/new` | | | n/a headless | harnessd equivalent: each chat turn resumes the chat session. See "Session resume". | |
+| `/review` | | | n/a headless | harnessd equivalent: the loop's reviewer run on each PR. | |
+| `/init` | | | n/a headless | harnessd equivalent: `harnessd sync` writes AGENTS.md. | |
+| `/status`, `/login` | | | n/a headless | harnessd equivalent: the harness card in Settings, and `harnessd ctl status`. | |
+| Model selection | yes | yes | works | `daemon/src/setup/routes.test.ts`: "GET /api/harnesses/codex/models answers model/list's ids and each model's effort (MET-343)". `daemon/src/adapters/codex.test.ts`: "codexModelList starts the app server once, sends model/list on stdin and lets it exit (MET-343)". `ui/app/src/views/Team.dom.test.tsx`: "Claude Code and Codex menus list the live models and an effort menu lists the levels" | |
+| Effort selection | yes | yes | works | `daemon/src/adapters/codex.test.ts`: "codexArgs passes the effort as -c model_reasoning_effort, with the other -c options before -- (MET-343)". `ui/app/src/views/Team.dom.test.tsx`: "a model's own effort levels win over the harness list" | |
+| Session resume | yes | yes | works | `daemon/src/adapters/codex.test.ts`: "a later chat turn resumes with sandbox_mode full access through -c (D-077, D-046)" and "a resumed run uses exec resume and keeps every isolation flag" | |
+
+## OpenCode
+
+OpenCode lists models with `opencode models` (model kind `cli`). OpenCode has no separate
+effort list. The `#variant` suffix of the model picks the effort (D-036), so the menus show no
+effort menu for OpenCode.
+
+| Capability | Loop runs | Chat | Status | Proof | Follow-up |
+|---|---|---|---|---|---|
+| Shell (bash) | yes | yes | works | `daemon/src/adapters/opencode.test.ts`: "a chat turn runs with the full toolset and a fresh config dir (D-077)" | |
+| Edit files | yes | yes | works | Same test as Shell. `daemon/src/adapters/opencode.test.ts`: "a chat keeps the allow table with git push denied and gets no inline deny (D-077, D-038)" | |
+| Web search (websearch) | yes | yes | works | `daemon/src/sync/generate.test.ts`: "OpenCode sync generates fixed builder permissions and a Web Search provider". The chat gets no inline deny: same test as Shell. | |
+| Web fetch (webfetch) | yes | yes | works | The chat gets no inline deny, so webfetch is on. Same test as Shell. Only a read-only loop run denies it: "a readOnly task denies edit, bash and the other write tools inline (MET-219)" | |
+| Subagents (task) | yes | yes | works | The chat gets no inline deny, so task is on. Same proof as Web fetch. | |
+| Skills | yes | yes | works | `daemon/src/coordinator/worktree-sync.test.ts`: "an OpenCode run in a repo with no harness files gets AGENTS.md, the skills and the memory server" | |
+| MCP servers | yes | yes | works | `daemon/src/adapters/opencode.test.ts`: "the run's OpenCode file goes in inline, and readOnly denies still win (MET-286)" | |
+| Images: read an image file in the repo | yes | yes | works | The read tool reads image files. Same test as Shell. | |
+| Images: paste or upload in the chat | n/a | no | gap | The chat route takes text only. | MET-351 |
+| Agent modes (build, plan) | | | n/a headless | harnessd equivalent: the role picks the permissions. A builder run gets the build permissions; a loop coordinator run is read-only (D-059). | |
+| `/models` | | | n/a headless | harnessd equivalent: the model menu in the Team view and in the chat composer. | |
+| `/sessions` | | | n/a headless | harnessd equivalent: each chat turn resumes the chat session. See "Session resume". | |
+| `/connect` | | | n/a headless | harnessd equivalent: provider sign-in on the OpenCode card in Settings. | |
+| Model selection | yes | yes | works | `daemon/src/setup/routes.test.ts`: "GET /api/harnesses/opencode/models shares the setup models read and its cache (MET-305)". `ui/app/src/views/Team.dom.test.tsx`: "the model menu lists the harness's own models, with Harness default first" | |
+| Effort selection | yes | yes | works | The `#variant` suffix picks it (D-036). `daemon/src/adapters/opencode.test.ts`: "openCodeArgs keeps a #variant on the model, so the thinking level reaches OpenCode". `ui/app/src/views/Team.dom.test.tsx`: "Claude Code and Codex menus list the live models and an effort menu lists the levels" (OpenCode shows no effort menu) | |
+| Session resume | yes | yes | works | `daemon/src/adapters/opencode.test.ts`: "a resumed run adds --session and keeps --standalone and --auto". The `--session` part of "a chat turn runs with the full toolset and a fresh config dir (D-077)" | |
+
+## Gaps for every harness
+
+| Capability | Status | Reason | Follow-up |
+|---|---|---|---|
+| A chat with any teammate | gap | Only the coordinator has a chat. The full-toolset rule (D-076) applies to a teammate chat when it is built. | MET-350 |
+| Image paste or upload in the chat | gap | The chat route takes text only. The chat can read an image file in the repo. | MET-351 |
+
+## The chat manages the team and the board
+
+The chat uses `harnessd ctl` for team and issue changes (D-074). Proofs, in
+`cli/src/ctl.test.ts`:
+
+- "ctl team set changes one member over POST /api/team and keeps the others as read (MET-343)"
+- "ctl team remove posts the team without the member, and refuses the one coordinator (MET-343)"
+- "ctl cancel moves the issue to Canceled with an idempotency key (MET-343, D-073)"
+- "the chat's flow: ctl create files an issue, then ctl team set adds a member with
+  instructions and skills (MET-343)"
+
+The chat's harnessd command is a shim that runs first on PATH. Proof:
+`daemon/src/coordinator/chat.test.ts`: "a ${harness} chat runs in the owner's checkout with the
+ctl shim first on PATH (D-077)".

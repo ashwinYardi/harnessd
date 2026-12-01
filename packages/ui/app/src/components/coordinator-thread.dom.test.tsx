@@ -93,7 +93,8 @@ const READS: Record<string, unknown> = {
           interrupt: true,
           readOnly: true,
           streamingDeltas: true,
-          models: { kind: "cli", argv: ["models"] },
+          models: { kind: "claude-help", argv: ["--help"] },
+          effort: ["low", "medium", "high", "xhigh", "max"],
         },
       },
       {
@@ -109,7 +110,8 @@ const READS: Record<string, unknown> = {
           interrupt: true,
           readOnly: false,
           streamingDeltas: false,
-          models: { kind: "none" },
+          models: { kind: "codex-app-server", argv: ["app-server"] },
+          effort: ["minimal", "low", "medium", "high"],
         },
       },
     ],
@@ -122,7 +124,11 @@ const READS: Record<string, unknown> = {
   "/api/team": {
     agents: [{ name: "coordinator", role: "coordinator", harness: "claude-code", model: "" }],
   },
-  "/api/harnesses/claude-code/models": { models: ["claude-sonnet-4-5"] },
+  // Claude Code's live list (MET-343): the aliases and levels its help names.
+  "/api/harnesses/claude-code/models": {
+    models: ["fable", "opus", "sonnet"],
+    effort: ["low", "medium", "high", "xhigh", "max"],
+  },
 };
 
 let posts: Array<{ url: string; body: unknown }> = [];
@@ -229,13 +235,14 @@ test("Enter sends the trimmed text, Shift+Enter adds a line, IME never sends", a
   const onSend = (text: string) => sent.push(text);
   const onHarness = () => undefined;
   const pickers = {
-    value: { harness: "claude-code" as const, model: "" },
+    value: { harness: "claude-code" as const, model: "", effort: "" },
     harnesses: ["claude-code"] as const,
     ready: true,
-    models: [] as const,
-    modelsReady: true,
+    list: { state: "ready" as const, models: [], effort: [] },
+    effort: [] as const,
     onHarness,
     onModel: () => undefined,
+    onEffort: () => undefined,
   };
   await render(<CoordinatorComposer onSend={onSend} pickers={pickers} running={false} />);
 
@@ -290,6 +297,143 @@ test("Enter sends the trimmed text, Shift+Enter adds a line, IME never sends", a
     );
   });
   expect(sent).toEqual(["Move MET-46"]);
+});
+
+/** The select items of the one popup whose trigger is expanded. */
+const openTexts = (): string[] => {
+  const t = document.querySelector('[data-slot="select-trigger"][aria-expanded="true"]');
+  const popup = t?.getAttribute("aria-controls");
+  const el = popup ? document.getElementById(popup) : null;
+  return [...(el?.querySelectorAll('[data-slot="select-item"]') ?? [])].map(
+    (item) => item.textContent ?? "",
+  );
+};
+
+const mousedown = async (el: Element | null | undefined): Promise<void> => {
+  await act(async () => {
+    el?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    (el as HTMLElement | null)?.click?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+};
+
+const composerTrigger = (label: string) =>
+  document.querySelector<HTMLButtonElement>(
+    `[data-slot="coordinator-composer"] button[aria-label="${label}"]`,
+  );
+
+test("the composer's model menu lists Claude Code's live models and the effort menu its levels", async () => {
+  await render(<CoordinatorThread />);
+  await flush();
+  const model = composerTrigger("Model of coordinator");
+  expect(model?.hasAttribute("disabled")).toBe(false);
+  await act(async () => {
+    model?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(openTexts()).toEqual(["Harness default", "fable", "opus", "sonnet", "Other model…"]);
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  const effort = composerTrigger("Effort of coordinator");
+  expect(effort?.textContent).toContain("Default effort");
+  await act(async () => {
+    effort?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(openTexts()).toEqual(["Default effort", "low", "medium", "high", "xhigh", "max"]);
+
+  // An effort pick saves the coordinator's row with its level through the team route.
+  postAnswer = {
+    status: 200,
+    body: {
+      agents: [
+        {
+          name: "coordinator",
+          role: "coordinator",
+          harness: "claude-code",
+          model: "",
+          effort: "high",
+        },
+      ],
+      synced: [],
+    },
+  };
+  const high = [...document.querySelectorAll('[data-slot="select-item"]')].find(
+    (el) => el.textContent === "high",
+  );
+  await mousedown(high);
+  await flush();
+  const save = posts.find((p) => p.url.includes("/api/team"));
+  expect(save?.body).toEqual({
+    agents: [
+      {
+        name: "coordinator",
+        role: "coordinator",
+        harness: "claude-code",
+        model: "",
+        effort: "high",
+      },
+    ],
+  });
+  expect(composerTrigger("Effort of coordinator")?.textContent).toContain("high");
+});
+
+test("a failed model list in the composer shows the reason and still takes a typed model", async () => {
+  const live = READS["/api/harnesses/claude-code/models"];
+  READS["/api/harnesses/claude-code/models"] = {
+    models: [],
+    effort: ["low", "medium", "high"],
+    reason: "claude --help did not name the model aliases.",
+  };
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    const composer = document.querySelector('[data-slot="coordinator-composer"]');
+    expect(composer?.textContent).toContain("claude --help did not name the model aliases.");
+    const model = composerTrigger("Model of coordinator");
+    expect(model?.hasAttribute("disabled")).toBe(false);
+    await act(async () => {
+      model?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const other = [...document.querySelectorAll('[data-slot="select-item"]')].find(
+      (el) => el.textContent === "Other model…",
+    );
+    await mousedown(other);
+    const field = document.querySelector<HTMLInputElement>(
+      'input[aria-label="Model of coordinator: type a model id"]',
+    );
+    expect(field).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        field,
+        "claude-opus-5-5",
+      );
+      field?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    postAnswer = { status: 200, body: { agents: [], synced: [] } };
+    await act(async () => {
+      field?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await flush();
+    const save = posts.find((p) => p.url.includes("/api/team"));
+    expect(save?.body).toEqual({
+      agents: [
+        {
+          name: "coordinator",
+          role: "coordinator",
+          harness: "claude-code",
+          model: "claude-opus-5-5",
+        },
+      ],
+    });
+  } finally {
+    READS["/api/harnesses/claude-code/models"] = live;
+  }
 });
 
 test("the coordinator may run only the read-only harnesses its cards name (D-059)", () => {
