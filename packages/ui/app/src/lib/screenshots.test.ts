@@ -103,7 +103,7 @@ test("the extra captures name what their aside must show before the shot (MET-31
   );
   assert.equal(
     detailReady("board-coordinator-panel"),
-    'aside [data-slot="coordinator-thread-list"] [data-slot="coordinator-tool-card"]',
+    'aside [data-slot="coordinator-thread-list"] [data-slot="coordinator-thinking"]',
   );
   assert.equal(
     detailReady("coordinator-questions"),

@@ -95,7 +95,7 @@ export function browserLookup(executable: string | undefined) {
  */
 export function detailReady(view: string): string {
   if (view === "board-coordinator-panel") {
-    return 'aside [data-slot="coordinator-thread-list"] [data-slot="coordinator-tool-card"]';
+    return 'aside [data-slot="coordinator-thread-list"] [data-slot="coordinator-thinking"]';
   }
   if (view === "coordinator-questions") {
     return 'main [data-slot="coordinator-thread-list"] [data-question-card]';

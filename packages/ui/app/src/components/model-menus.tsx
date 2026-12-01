@@ -142,7 +142,7 @@ export function ModelMenu({
     return (
       <Input
         aria-label={`${label}: type a model id`}
-        className={cn("h-7 min-w-34 flex-1 basis-34 text-xs", className)}
+        className={cn("h-7 max-w-full min-w-34 flex-1 basis-34 text-xs", className)}
         font="mono"
         // A blur saves a typed id like Enter does, so a Tab never drops what was typed.
         onBlur={() => {
@@ -195,7 +195,7 @@ export function ModelMenu({
         aria-busy={loading || undefined}
         aria-describedby={describedBy}
         aria-label={label}
-        className={cn("min-w-34! flex-1 basis-34", className)}
+        className={cn("max-w-full min-w-34! flex-1 basis-34", className)}
         ref={trigger}
         size="sm"
         title={value || "Harness default"}
@@ -268,14 +268,16 @@ export function EffortMenu({
     >
       <SelectTrigger
         aria-label={label}
-        className="w-auto min-w-0! shrink-0"
+        className="w-auto max-w-full min-w-0! shrink-0"
         size="sm"
         title={value === "" ? "Default effort" : `Effort: ${value}`}
       >
         {/* The trigger names the axis ("high effort"); the items list the bare levels. */}
         <SelectValue>
           {(v: string) => (
-            <span className="text-xs">{v === DEFAULT_EFFORT ? text(v) : `${v} effort`}</span>
+            <span className="truncate text-xs">
+              {v === DEFAULT_EFFORT ? text(v) : `${v} effort`}
+            </span>
           )}
         </SelectValue>
       </SelectTrigger>
