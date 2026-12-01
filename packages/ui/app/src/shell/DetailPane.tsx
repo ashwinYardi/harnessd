@@ -83,8 +83,9 @@ function useMatches(query: string): boolean {
   return matches;
 }
 
+// motion.md, Detail pane: slides 16 px, a 260 ms slide and a 180 ms fade; the exit is faster.
 const SHEET_MOTION =
-  "transition-[translate,opacity] duration-(--dur-base) ease-(--ease-out) data-ending-style:translate-x-2 data-ending-style:opacity-0 data-starting-style:translate-x-2 data-starting-style:opacity-0";
+  "transition-[translate,opacity] [transition-duration:260ms,180ms] ease-(--ease-out) data-ending-style:translate-x-4 data-ending-style:opacity-0 data-ending-style:[transition-duration:180ms] data-starting-style:translate-x-4 data-starting-style:opacity-0";
 
 export function DetailPane({
   detail,

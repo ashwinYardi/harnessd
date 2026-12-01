@@ -87,7 +87,7 @@ export function LayerPick({
         {LAYERS.map((l) => (
           <label
             className={cn(
-              "flex h-7 cursor-pointer items-center rounded-sm px-2.5 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring pointer-coarse:min-h-11",
+              "flex h-7 cursor-pointer items-center rounded-sm px-2.5 transition-colors duration-(--dur-hover) ease-(--ease-out) has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring pointer-coarse:min-h-11",
               layer === l.id
                 ? "bg-background font-medium text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground",
@@ -258,7 +258,7 @@ function EditableBlock({
       </label>
       <textarea
         aria-label={`Instructions of this member, ${LAYER_LABEL[layer.source].toLowerCase()}`}
-        className="min-h-32 w-full resize-y rounded-md border border-input bg-background p-2 font-mono text-xs leading-relaxed outline-none transition-[border-color,box-shadow] duration-150 placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 disabled:cursor-not-allowed disabled:opacity-64"
+        className="min-h-32 w-full resize-y rounded-md border border-input bg-background p-2 font-mono text-xs leading-relaxed outline-none transition-[border-color,box-shadow] duration-(--dur-hover) ease-(--ease-out) placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 disabled:cursor-not-allowed disabled:opacity-64"
         disabled={disabled}
         id={id}
         maxLength={20_000}
@@ -291,7 +291,7 @@ function SkillRows({
         const on = available && isOn(skill.name);
         return (
           <li
-            className="flex min-h-9 items-center gap-3 px-3 py-1.5"
+            className="flex min-h-9 items-center gap-3 px-3 py-1.5 pointer-coarse:min-h-11"
             data-skill={skill.name}
             key={skill.name}
           >
@@ -461,7 +461,7 @@ export function MemberSheet({
         harness?: HarnessId;
         model?: string;
         effort?: string;
-        skills?: string[];
+        skills?: string[] | null;
         /** An explicit empty selection: no skill at all (an empty `skills` list means all). */
         noSkills?: boolean;
         instructions?: string;
@@ -647,10 +647,12 @@ export function MemberSheet({
     const current = member.skills ?? role;
     const next = role.filter((n) => (n === name ? on : current.includes(n)));
     // Every skill on writes no list: an empty list removes the key.
-    // Every skill on writes no list; none on writes an explicit empty list (noSkills).
+    // Every skill on sends null, which removes the narrowing; none on writes an explicit empty list (noSkills).
     void saveMember(
       "skills",
-      next.length === 0 ? { noSkills: true } : { skills: next.length === role.length ? [] : next },
+      next.length === 0
+        ? { noSkills: true }
+        : { skills: next.length === role.length ? null : next },
     );
   };
 
@@ -660,7 +662,7 @@ export function MemberSheet({
       {header}
 
       <div
-        className="sticky -top-3 z-10 -mx-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b bg-background px-4 py-2"
+        className="sticky top-0 z-10 -mx-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b bg-background px-4 py-2"
         data-slot="sheet-save-bar"
       >
         <LayerPick
@@ -819,7 +821,7 @@ export function MemberSheet({
           </p>
         )}
         <p className="text-meta text-muted-foreground">
-          An empty model or effort is the harness default. Fallbacks stay on the card.
+          An empty model or effort is the harness default.
         </p>
       </Section>
 
@@ -867,7 +869,8 @@ export function MemberSheet({
               })}
             </div>
             <p className="text-meta text-muted-foreground" data-slot="budget-weight">
-              A cached token counts {limits.cached_token_weight} of a fresh token.
+              A cached token counts {limits.cached_token_weight} of a fresh token. Saves to the file
+              picked above.
             </p>
             <div>
               <Button

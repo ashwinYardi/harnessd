@@ -826,6 +826,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     effort: (v) => v === undefined || typeof v === "string",
     skills: (v) =>
       v === undefined ||
+      v === null ||
       (Array.isArray(v) && v.length <= 100 && v.every((x) => typeof x === "string")),
     noSkills: (v) => v === undefined || typeof v === "boolean",
     instructions: (v) => v === undefined || typeof v === "string",
@@ -875,7 +876,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       name: a.name.trim(),
       model: (a.model ?? "").trim(),
       ...(a.effort === undefined ? {} : { effort: a.effort.trim() }),
-      ...(a.skills === undefined ? {} : { skills: a.skills.map((x) => x.trim()) }),
+      ...(a.skills === undefined ? {} : { skills: a.skills?.map((x) => x.trim()) ?? null }),
       ...(a.fallbacks
         ? {
             fallbacks: a.fallbacks.map((s) => ({
@@ -907,10 +908,13 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       now.harness === row.harness &&
       now.model === (row.model ?? "") &&
       (row.effort === undefined || row.effort === now.effort) &&
+      // An empty list and null both ask to remove the override; only noSkills is a saved [].
       (row.noSkills === true
         ? now.skills !== undefined && now.skills.length === 0
         : row.skills === undefined ||
-          JSON.stringify(row.skills) === JSON.stringify(now.skills ?? [])) &&
+          (row.skills === null || row.skills.length === 0
+            ? now.skills === undefined
+            : JSON.stringify(row.skills) === JSON.stringify(now.skills))) &&
       (row.instructions === undefined ||
         row.instructions.trim() === now.instructions ||
         row.instructions.trim() === own) &&
@@ -1029,7 +1033,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       if (row.noSkills === true) {
         entry.skills = [];
         entry.noSkills = true;
-      } else if (row.skills !== undefined) entry.skills = row.skills;
+      } else if (row.skills !== undefined) entry.skills = row.skills ?? [];
       if (row.instructions !== undefined) {
         if (block?.inMarkdown) bodies.set(row.name, row.instructions);
         else entry.instructions = row.instructions;

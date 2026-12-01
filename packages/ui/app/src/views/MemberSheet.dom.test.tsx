@@ -365,7 +365,7 @@ test("turning every skill on again writes no list", async () => {
   });
   await tick();
   const body = teamPosts()[0]?.body as { agents: Array<Record<string, unknown>> };
-  expect(body.agents.find((a) => a.name === "backend")?.skills).toEqual([]);
+  expect(body.agents.find((a) => a.name === "backend")?.skills).toBeNull();
 });
 
 test("the effort pick saves through the team route with the revision", async () => {
@@ -497,4 +497,24 @@ test("leaving Team with an unsaved edit asks first and stays on a no", async () 
   expect(location.hash).toBe("#/team");
   expect(sheet()).not.toBeNull();
   expect(textarea()?.value).toBe("Unsaved");
+});
+
+test("an explicit no-skill member turns a skill on with a list, and all on again sends null", async () => {
+  reads["/api/team"] = team({
+    agents: [
+      row("coordinator", "coordinator", { layers: layers() }),
+      row("backend", "backend", { layers: layers(), skills: [] }),
+    ],
+  });
+  await renderTeam();
+  await openSheet();
+  const toggle = (name: string) =>
+    sheet()?.querySelector<HTMLElement>(`[data-skill="${name}"] [role="switch"]`);
+  expect(toggle("tdd")?.getAttribute("aria-checked")).toBe("false");
+  await act(async () => {
+    toggle("tdd")?.click();
+  });
+  await tick();
+  const first = teamPosts()[0]?.body as { agents: Array<Record<string, unknown>> };
+  expect(first.agents.find((a) => a.name === "backend")?.skills).toEqual(["tdd"]);
 });

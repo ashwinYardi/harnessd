@@ -11,8 +11,11 @@ export interface TeamRow {
   model?: string;
   /** Missing keeps the agent's effort; "" removes it (MET-343). */
   effort?: string;
-  /** Missing keeps the agent's skills key; [] removes it, so the role skill set applies. */
-  skills?: string[];
+  /**
+   * Missing keeps the agent's skills key; [] or null removes it, so the role skill set
+   * applies. `null` is the explicit form (MET-396): it is a no-op only when no key is set.
+   */
+  skills?: string[] | null;
   /** True writes an explicit empty `skills = []`: no skill at all. It wins over `skills` (MET-396). */
   noSkills?: boolean;
   /** Missing keeps the agent's instructions; "" removes them. */
@@ -108,7 +111,7 @@ export function validateTeam(
         ids.add(step.harness);
       }
     }
-    const skills = row.skills ?? [];
+    const skills = row.skills ?? []; // null and missing: no names to check
     const badShape = skills.find((s) => !SKILL_NAME.test(s) || s.length > MAX_AGENT_NAME * 2);
     if (badShape !== undefined) {
       errors[`${i}.skills`] = "Use skill names: letters, digits, -, _ and .";

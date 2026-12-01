@@ -114,7 +114,13 @@ export const readTeam = () =>
 export const saveTokenBudget = (body: TokenBudgetBody) =>
   post<TokenBudgetAnswer>("/api/limits/token-budget", body);
 /** A row's `fallbacks` is the new list, or null for the role default (D-085). */
-export type TeamSaveRow = Omit<TeamAgent, "removable" | "fallbacks" | "fallbacksSource"> & {
+export type TeamSaveRow = Omit<
+  TeamAgent,
+  "removable" | "fallbacks" | "fallbacksSource" | "skills"
+> & {
+  /** null removes the narrowing; noSkills writes an explicit empty list (MET-396). */
+  skills?: string[] | null;
+  noSkills?: boolean;
   fallbacks?: { harness: HarnessId; model: string }[] | null;
 };
 /** The config file a Team save writes: this repo's, or the global one for every repo (MET-387). */

@@ -2074,3 +2074,41 @@ test("the limits revision covers both layers, so a global save is stale for a se
     await s.close();
   }
 });
+
+test("skills: no skill, then null restores the role default, through POST /api/team (MET-396)", async () => {
+  const s = await serve();
+  try {
+    await withSkill(s.globalDir, "tdd");
+    const docs = { name: "docs", role: "frontend", harness: "claude-code", model: "opus" };
+    const read = async () =>
+      ((await s.get("/api/team")) as { agents: TeamAgent[] }).agents.find((a) => a.name === "docs");
+    const file = () => readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8");
+    assert.equal((await s.post("/api/team", { agents: [...TEAM, docs] })).status, 200);
+    assert.equal((await read())?.skills, undefined);
+    // An explicit no-skill selection is a saved empty list.
+    assert.equal(
+      (await s.post("/api/team", { agents: [...TEAM, { ...docs, noSkills: true }] })).status,
+      200,
+    );
+    assert.match(await file(), /skills = \[\]/);
+    assert.deepEqual((await read())?.skills, []);
+    // A repeat is unchanged; an empty list and null both remove the override, so they are not.
+    assert.equal(
+      (await s.post("/api/team", { agents: [...TEAM, { ...docs, skills: null }] })).status,
+      200,
+    );
+    assert.doesNotMatch(await file(), /skills/);
+    assert.equal((await read())?.skills, undefined);
+    assert.equal(
+      (await s.post("/api/team", { agents: [...TEAM, { ...docs, noSkills: true }] })).status,
+      200,
+    );
+    assert.equal(
+      (await s.post("/api/team", { agents: [...TEAM, { ...docs, skills: [] }] })).status,
+      200,
+    );
+    assert.doesNotMatch(await file(), /skills/);
+  } finally {
+    await s.close();
+  }
+});
