@@ -12,6 +12,10 @@ import type {
   LoopView,
   SetupHarnessId,
   TeamAgent,
+  TeamLimits,
+  TeamSkill,
+  TokenBudgetAnswer,
+  TokenBudgetBody,
 } from "@harnessd/shared";
 import { SETUP_HARNESSES } from "@harnessd/shared";
 import { post, request } from "./api.ts";
@@ -97,7 +101,18 @@ export const readOpencodeModels = () => request<OpencodeModels>("/api/setup/open
 export const signinOpencodeProvider = (provider: string) =>
   post<Job>(`/api/setup/opencode/providers/${encodeURIComponent(provider)}/signin`, {});
 /** GET /api/team also answers with a revision: the picker save carries it (review R1). */
-export const readTeam = () => request<{ agents: TeamAgent[]; revision?: string }>("/api/team");
+export const readTeam = () =>
+  request<{
+    agents: TeamAgent[];
+    revision?: string;
+    /** The workspace token budget (MET-395); an older daemon sends none. */
+    limits?: TeamLimits;
+    /** The installed, enabled skills and the roles that keep each (MET-396). */
+    skills?: TeamSkill[];
+  }>("/api/team");
+/** POST /api/limits/token-budget (D-089): a 409 `stale_limits` means the revision is old. */
+export const saveTokenBudget = (body: TokenBudgetBody) =>
+  post<TokenBudgetAnswer>("/api/limits/token-budget", body);
 /** A row's `fallbacks` is the new list, or null for the role default (D-085). */
 export type TeamSaveRow = Omit<TeamAgent, "removable" | "fallbacks" | "fallbacksSource"> & {
   fallbacks?: { harness: HarnessId; model: string }[] | null;

@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+  AGENT_ROLES,
   type AgentRole,
   CHARACTERS,
   type Check,
@@ -35,6 +36,7 @@ import {
   type TeamLayer,
   type TeamLimits,
   type TeamRow,
+  type TeamSkill,
   validateTeam,
   validateTokenBudget,
 } from "@harnessd/shared";
@@ -54,6 +56,7 @@ import {
   TeamEditError,
   type TeamEntry,
 } from "../config/team.ts";
+import { withheldSkills } from "../coordinator/worktree-sync.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, type Route } from "../server/router.ts";
 import { type Exec, execFile, isExecutableFile } from "../status/detect.ts";
@@ -700,9 +703,14 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { bin };
   }
 
-  async function team(): Promise<{ agents: TeamAgent[]; revision: string; limits: TeamLimits }> {
-    const { agents, revision, limits } = await teamState();
-    return { agents, revision, limits };
+  async function team(): Promise<{
+    agents: TeamAgent[];
+    revision: string;
+    limits: TeamLimits;
+    skills: TeamSkill[];
+  }> {
+    const { agents, revision, limits, skillRoles } = await teamState();
+    return { agents, revision, limits, skills: skillRoles };
   }
 
   /** The team, plus what a save needs: the workspace's own tables and the installed skills. */
@@ -718,6 +726,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     /** The own block of each layer, by agent name, and how each is stored (MET-395). */
     own: { global: Map<string, OwnBlock>; repo: Map<string, OwnBlock> };
     limits: TeamLimits;
+    /** The installed, enabled skills and the roles that keep each (MET-396). */
+    skillRoles: TeamSkill[];
   }> {
     try {
       return await readTeam();
@@ -800,6 +810,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       globalTables: new Set(Object.keys(globalAgents)),
       workspaceAgents: tables as Record<string, object>,
       skills: merged.skills.map((sk) => sk.name),
+      skillRoles: merged.skills.map((sk) => ({
+        name: sk.name,
+        roles: AGENT_ROLES.filter((r) => !withheldSkills(r).includes(sk.name)),
+      })),
     };
   }
 

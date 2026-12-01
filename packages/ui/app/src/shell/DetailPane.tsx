@@ -37,6 +37,13 @@ export interface Detail {
    * the coordinator chat fixes its header and composer and scrolls only the thread.
    */
   fill?: boolean;
+  /** A wider panel for a form (MET-396): 30 rem at 1024 px and up; a phone sheet stays full. */
+  wide?: boolean;
+  /**
+   * Asked before the pane closes or another detail replaces it. False keeps it open, so a
+   * view with an unsaved edit can ask first (MET-396).
+   */
+  confirmClose?: () => boolean;
 }
 
 interface DetailPaneApi {
@@ -106,6 +113,7 @@ export function DetailPane({
     else document.getElementById("main")?.focus({ preventScroll: true });
   }, [detail]);
   const close = () => {
+    if (detail?.confirmClose?.() === false) return;
     if (!isSheet) restoreFocus();
     onClose();
     if (!isSheet) onClosed();
@@ -119,13 +127,14 @@ export function DetailPane({
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (document.querySelector("[role=dialog], [role=menu], [role=listbox]")) return;
       e.preventDefault();
+      if (detail?.confirmClose?.() === false) return;
       restoreFocus();
       onClose();
       onClosed();
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [open, isSheet, restoreFocus, onClose, onClosed]);
+  }, [open, isSheet, restoreFocus, onClose, onClosed, detail]);
 
   const pane = detail && (
     <>
@@ -157,7 +166,9 @@ export function DetailPane({
     return (
       <DetailDialogPrimitive.Root
         onOpenChange={(o) => {
-          if (!o) onClose();
+          if (o) return;
+          if (detail?.confirmClose?.() === false) return;
+          onClose();
         }}
         onOpenChangeComplete={(isOpen) => {
           if (isOpen) return;
@@ -171,6 +182,7 @@ export function DetailPane({
             aria-labelledby={titleId}
             className={cn(
               "fixed inset-y-0 right-0 z-50 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 outline-none max-sm:w-full max-sm:max-w-none",
+              detail?.wide && "sm:w-[30rem]",
               SHEET_MOTION,
             )}
             finalFocus={() => detail?.trigger() ?? document.getElementById("main")}
@@ -186,7 +198,10 @@ export function DetailPane({
   return (
     <aside
       aria-labelledby={titleId}
-      className="fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 animate-pane-in lg:top-18 lg:z-10 lg:shadow-lg/10"
+      className={cn(
+        "fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 animate-pane-in lg:top-18 lg:z-10 lg:shadow-lg/10",
+        detail?.wide && "lg:w-[30rem]",
+      )}
       ref={panel}
       tabIndex={-1}
     >

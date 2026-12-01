@@ -710,6 +710,24 @@ harness = "claude-code"
 fallbacks = [{ harness = "cursor", model = "" }, { harness = "opencode", model = "deepseek/deepseek-chat" }]
 `,
 );
+// MET-396: the instruction layers, an own block and the installed skills the member sheet
+// shows. The limits are the defaults, so the sheet's token budget has a value to edit.
+await writeFile(
+  join(globalDir, "AGENTS.md"),
+  "Write in short sentences.\nRun the tests before you report.\n",
+);
+await mkdir(join(repoDir, ".harnessd", "agents"), { recursive: true });
+await writeFile(
+  join(repoDir, ".harnessd", "agents", "backend.md"),
+  "---\nrole: backend\n---\nKeep each route small. Add a test for every status code.\n",
+);
+for (const skill of ["tdd", "codebase-design", "diagnosing-bugs", "impeccable", "code-review"]) {
+  await mkdir(join(globalDir, "skills", skill), { recursive: true });
+  await writeFile(
+    join(globalDir, "skills", skill, "SKILL.md"),
+    `---\nname: ${skill}\ndescription: Demo skill ${skill}.\n---\nDemo body.\n`,
+  );
+}
 // MET-353: synthetic limit reads that agree with the loop's holds (`limits` below). A held
 // harness reads its 5 h window as full, resetting when its hold ends; one with no hold has
 // room. OpenCode has no read source.

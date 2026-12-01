@@ -1,0 +1,893 @@
+// The member sheet (MET-396, D-075): the shell's detail pane for one teammate on the Team view.
+// It shows the instruction layers in merge order (global AGENTS.md, repo AGENTS.md, the member's
+// own block from all repos and from this repo), each with its file, and edits the own block of
+// the chosen save layer. It also holds the member's skills, harness, model and effort, and the
+// workspace token budget the whole team shares (D-043, D-089). Every save goes through the team
+// route (POST /api/team) or the budget route (POST /api/limits/token-budget) with the revision
+// the sheet read; a 409 shows a stale line that offers a reload and keeps the owner's edit.
+//
+// The sheet reads and saves for itself: the pane keeps the render function it was opened with,
+// so it cannot rely on the Team view's state. `onChanged` tells the Team view to read again.
+import type {
+  HarnessCard,
+  HarnessId,
+  TeamAgent,
+  TeamLayer as TeamLayerRow,
+  TeamLimits,
+  TeamSkill,
+} from "@harnessd/shared";
+import { RotateCwIcon } from "lucide-react";
+import {
+  type KeyboardEvent,
+  type MutableRefObject,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { ApiError } from "../api.ts";
+import { AgentAvatar, RoleChip } from "../components/agent-avatar.tsx";
+import { listsModels, type ModelList, modelListFrom } from "../components/model-menus.tsx";
+import { Button } from "../components/ui/button.tsx";
+import { Input } from "../components/ui/input.tsx";
+import { Kbd } from "../components/ui/kbd.tsx";
+import { Skeleton } from "../components/ui/skeleton.tsx";
+import { Spinner } from "../components/ui/spinner.tsx";
+import { Switch } from "../components/ui/switch.tsx";
+import { cn } from "../lib/cn.ts";
+import { tokens } from "../lib/format.ts";
+import type { ShellContext } from "../lib/route.ts";
+import {
+  readHarnesses,
+  readHarnessModels,
+  readTeam,
+  saveTeam,
+  saveTokenBudget,
+  type TeamLayer,
+} from "../setupApi.ts";
+import { CardPicks, type Draft, modelsReasonId } from "./CardPicks.tsx";
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export const LAYERS: ReadonlyArray<{ id: TeamLayer; label: string; file: string }> = [
+  { id: "repo", label: "This repo", file: ".harnessd/config.toml" },
+  { id: "global", label: "All repos", file: "~/.harnessd/config.toml" },
+];
+
+/**
+ * Which config file a save writes (MET-387, D-086). Two native radios, so the arrow keys move
+ * the pick and a screen reader hears one group. The file path shows below. The toolbar and
+ * the sheet each have one, so each takes its own radio group `name` and `slot`.
+ */
+export function LayerPick({
+  layer,
+  onLayer,
+  disabled,
+  name = "team-layer",
+  slot = "team-layer",
+}: {
+  layer: TeamLayer;
+  onLayer: (layer: TeamLayer) => void;
+  disabled: boolean;
+  name?: string;
+  slot?: string;
+}) {
+  const file = LAYERS.find((l) => l.id === layer)?.file;
+  return (
+    <fieldset
+      className="m-0 flex min-w-0 shrink-0 flex-col gap-0.5 border-0 p-0"
+      data-slot={slot}
+      disabled={disabled}
+    >
+      <legend className="sr-only">Save changes to</legend>
+      <div className="inline-flex rounded-md bg-muted p-0.5 text-xs">
+        {LAYERS.map((l) => (
+          <label
+            className={cn(
+              "flex h-7 cursor-pointer items-center rounded-sm px-2.5 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring pointer-coarse:min-h-11",
+              layer === l.id
+                ? "bg-background font-medium text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+            key={l.id}
+          >
+            <input
+              checked={layer === l.id}
+              className="sr-only"
+              name={name}
+              onChange={() => onLayer(l.id)}
+              type="radio"
+              value={l.id}
+            />
+            {l.label}
+          </label>
+        ))}
+      </div>
+      <span
+        className="truncate font-mono text-meta text-muted-foreground"
+        data-slot={`${slot}-file`}
+      >
+        {file}
+      </span>
+    </fieldset>
+  );
+}
+
+/** What the sheet read: the member's row, the revision and the shared lists. */
+interface Loaded {
+  /** The whole roster, for a save: a save sends every row. */
+  agents: TeamAgent[];
+  member: TeamAgent | undefined;
+  revision: string | undefined;
+  limits: TeamLimits | undefined;
+  skills: TeamSkill[] | undefined;
+}
+
+type Read =
+  | { status: "loading" }
+  | { status: "error"; error: string }
+  | ({ status: "ready" } & Loaded);
+
+/** The status line under a save: what happened, as the route reported it. */
+type Notice =
+  | { kind: "saving"; what: string }
+  | { kind: "saved"; what: string; syncError?: string }
+  | { kind: "error"; text: string }
+  | { kind: "stale"; of: "team" | "limits" };
+
+/** The own layer a save layer writes. */
+const OWN_SOURCE: Record<TeamLayer, TeamLayerRow["source"]> = {
+  repo: "own_repo",
+  global: "own_global",
+};
+
+const LAYER_LABEL: Record<TeamLayerRow["source"], string> = {
+  global_agents_md: "Global AGENTS.md",
+  repo_agents_md: "Repo AGENTS.md",
+  own_global: "Own block, all repos",
+  own_repo: "Own block, this repo",
+};
+
+/** A budget value is a positive integer, as the route checks it. */
+const POSITIVE_INT = /^[1-9]\d*$/;
+
+/** A positive integer the budget route accepts, or undefined. */
+function budgetValue(text: string): number | undefined {
+  const t = text.trim();
+  if (!POSITIVE_INT.test(t)) return undefined;
+  const n = Number(t);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+function Section({
+  title,
+  hint,
+  children,
+  className,
+}: {
+  title: string;
+  hint?: ReactNode;
+  children: ReactNode;
+  className?: string;
+}) {
+  const id = useId();
+  return (
+    <section aria-labelledby={id} className={cn("flex flex-col gap-2", className)}>
+      <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3">
+        <h3 className="font-semibold text-sm" id={id}>
+          {title}
+        </h3>
+        {hint && <span className="text-meta text-muted-foreground">{hint}</span>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** One read-only instruction layer: its file, and its text or the word "empty". */
+function LayerBlock({ layer, index }: { layer: TeamLayerRow; index: number }) {
+  const empty = layer.text.trim() === "";
+  return (
+    <li
+      className="flex min-w-0 flex-col gap-1.5 rounded-lg border bg-card p-3"
+      data-layer-source={layer.source}
+    >
+      <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <span aria-hidden="true" className="font-mono text-meta text-muted-foreground tabular-nums">
+          {index + 1}
+        </span>
+        <span className="font-medium text-xs">{LAYER_LABEL[layer.source]}</span>
+        <span
+          className="order-last w-full min-w-0 truncate pl-4 font-mono text-meta text-muted-foreground sm:order-none sm:w-auto sm:pl-0"
+          title={layer.file}
+        >
+          {layer.file}
+        </span>
+        <span className="ml-auto shrink-0 text-meta text-muted-foreground">read-only</span>
+      </div>
+      {empty ? (
+        <p className="font-mono text-meta text-muted-foreground" data-slot="layer-empty">
+          empty
+        </p>
+      ) : (
+        <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-muted-foreground text-xs leading-relaxed">
+          {layer.text}
+        </pre>
+      )}
+    </li>
+  );
+}
+
+/** The own block of the save layer: a text area the owner edits. */
+function EditableBlock({
+  layer,
+  index,
+  value,
+  onChange,
+  disabled,
+  id,
+}: {
+  layer: TeamLayerRow;
+  index: number;
+  value: string;
+  onChange: (text: string) => void;
+  disabled: boolean;
+  id: string;
+}) {
+  return (
+    <li
+      className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-ring/60 bg-card p-3 shadow-(--shadow-1)"
+      data-layer-source={layer.source}
+      data-slot="layer-editable"
+    >
+      <label className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5" htmlFor={id}>
+        <span aria-hidden="true" className="font-mono text-meta text-muted-foreground tabular-nums">
+          {index + 1}
+        </span>
+        <span className="font-medium text-xs">{LAYER_LABEL[layer.source]}</span>
+        <span
+          className="order-last w-full min-w-0 truncate pl-4 font-mono text-meta text-muted-foreground sm:order-none sm:w-auto sm:pl-0"
+          title={layer.file}
+        >
+          {layer.file}
+        </span>
+        <span className="ml-auto shrink-0 text-meta text-foreground">editing</span>
+      </label>
+      <textarea
+        aria-label={`Instructions of this member, ${LAYER_LABEL[layer.source].toLowerCase()}`}
+        className="min-h-32 w-full resize-y rounded-md border border-input bg-background p-2 font-mono text-xs leading-relaxed outline-none transition-[border-color,box-shadow] duration-150 placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 disabled:cursor-not-allowed disabled:opacity-64"
+        disabled={disabled}
+        id={id}
+        maxLength={20_000}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="empty"
+        spellCheck={false}
+        value={value}
+      />
+    </li>
+  );
+}
+
+/** The skill rows: on or off for this member, or not available for the role. */
+function SkillRows({
+  member,
+  skills,
+  disabled,
+  onToggle,
+}: {
+  member: TeamAgent;
+  skills: TeamSkill[];
+  disabled: boolean;
+  onToggle: (skill: string, on: boolean) => void;
+}) {
+  const kept = skills.filter((s) => s.roles.includes(member.role));
+  const isOn = (name: string) => member.skills === undefined || member.skills.includes(name);
+  const onCount = kept.filter((s) => isOn(s.name)).length;
+  return (
+    <ul className="m-0 flex list-none flex-col divide-y rounded-lg border bg-card p-0">
+      {skills.map((skill) => {
+        const available = skill.roles.includes(member.role);
+        const on = available && isOn(skill.name);
+        // An empty list means every skill, so the last skill that is on stays on.
+        const last = on && onCount === 1;
+        return (
+          <li
+            className="flex min-h-9 items-center gap-3 px-3 py-1.5"
+            data-skill={skill.name}
+            key={skill.name}
+          >
+            <span
+              className={cn(
+                "min-w-0 flex-1 truncate font-mono text-xs",
+                !available && "text-muted-foreground",
+              )}
+            >
+              {skill.name}
+            </span>
+            {available ? (
+              <>
+                {last && (
+                  <span className="text-meta text-muted-foreground">at least one stays on</span>
+                )}
+                <Switch
+                  aria-label={`${skill.name} for ${member.name}`}
+                  checked={on}
+                  disabled={disabled || last}
+                  onCheckedChange={(next) => onToggle(skill.name, next)}
+                />
+              </>
+            ) : (
+              <span className="text-meta text-muted-foreground" data-slot="skill-unavailable">
+                not available for {member.role}
+              </span>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+export function MemberSheet({
+  agentName,
+  shell,
+  activity,
+  dirtyRef,
+  onChanged,
+}: {
+  agentName: string;
+  shell: ShellContext;
+  /** The member's runs, shown last (MET-303). */
+  activity: ReactNode;
+  /** Set while an edit is unsaved, so the pane asks before it closes. */
+  dirtyRef: MutableRefObject<boolean>;
+  /** Called after a save, so the Team view reads the roster again. */
+  onChanged: () => void;
+}) {
+  const snapshot = shell.api.agents.status === "ready" ? shell.api.agents.data : undefined;
+  const agentView = snapshot?.agents.find((a) => a.name === agentName);
+
+  const [read, setRead] = useState<Read>({ status: "loading" });
+  const load = useCallback(async () => {
+    try {
+      const res = await readTeam();
+      const agents = res.agents ?? [];
+      setRead({
+        status: "ready",
+        agents,
+        member: agents.find((a) => a.name === agentName),
+        revision: res.revision,
+        limits: res.limits,
+        skills: res.skills,
+      });
+    } catch (e) {
+      setRead({ status: "error", error: message(e) });
+    }
+  }, [agentName]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  // The harness cards and each harness's model list, for the pickers.
+  const [cards, setCards] = useState<Map<string, HarnessCard>>(new Map());
+  useEffect(() => {
+    let live = true;
+    void readHarnesses().then(
+      ({ harnesses }) => {
+        if (live) setCards(new Map(harnesses.map((h) => [h.id, h])));
+      },
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  const [models, setModels] = useState<Record<string, ModelList>>({});
+  const asked = useRef(new Set<string>());
+  const harness = read.status === "ready" ? read.member?.harness : undefined;
+  const harnessCap = harness === undefined ? undefined : cards.get(harness)?.capabilities;
+  useEffect(() => {
+    if (harness === undefined || !listsModels(harnessCap) || asked.current.has(harness)) return;
+    asked.current.add(harness);
+    setModels((m) => ({ ...m, [harness]: { state: "loading" } }));
+    readHarnessModels(harness).then(
+      (res) => setModels((m) => ({ ...m, [harness]: modelListFrom(res) })),
+      (e: unknown) => {
+        asked.current.delete(harness);
+        setModels((m) => ({
+          ...m,
+          [harness]: { state: "failed", reason: message(e), effort: [] },
+        }));
+      },
+    );
+  }, [harness, harnessCap]);
+
+  // The save layer: "This repo" by default, never remembered across loads (D-086).
+  const [layer, setLayer] = useState<TeamLayer>("repo");
+  const [notice, setNotice] = useState<Notice>();
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  // A pick shows at once and is dropped when the route answers.
+  const [pick, setPick] = useState<Draft>();
+
+  // The instruction edits, one per save layer, so a layer switch never loses a draft.
+  const [drafts, setDrafts] = useState<Partial<Record<TeamLayer, string>>>({});
+  const textId = useId();
+
+  const member = read.status === "ready" ? read.member : undefined;
+  const layers = member?.layers;
+  const ownText = useCallback(
+    (which: TeamLayer): string => {
+      if (!member) return "";
+      if (layers === undefined) return member.instructions ?? "";
+      return layers.find((l) => l.source === OWN_SOURCE[which])?.text ?? "";
+    },
+    [member, layers],
+  );
+  const draftOf = (which: TeamLayer): string => drafts[which] ?? ownText(which);
+  const instructionsDirty = (Object.keys(drafts) as TeamLayer[]).some(
+    (which) => drafts[which] !== undefined && drafts[which] !== ownText(which),
+  );
+
+  const [budgetDraft, setBudgetDraft] = useState<{ S?: string; M?: string }>({});
+  const limits = read.status === "ready" ? read.limits : undefined;
+  const budgetChanged = useMemo(() => {
+    if (!limits) return {};
+    const out: { S?: number; M?: number } = {};
+    for (const size of ["S", "M"] as const) {
+      const text = budgetDraft[size];
+      if (text === undefined) continue;
+      const n = budgetValue(text);
+      if (n !== undefined && n !== limits.token_budget[size]) out[size] = n;
+    }
+    return out;
+  }, [budgetDraft, limits]);
+  const budgetInvalid = (["S", "M"] as const).some(
+    (size) => budgetDraft[size] !== undefined && budgetValue(budgetDraft[size] ?? "") === undefined,
+  );
+  const budgetDirty = Object.keys(budgetChanged).length > 0 || budgetInvalid;
+
+  // The pane asks before it closes while an edit is unsaved.
+  const dirty = instructionsDirty || budgetDirty;
+  useEffect(() => {
+    dirtyRef.current = dirty;
+  }, [dirty, dirtyRef]);
+  useEffect(
+    () => () => {
+      dirtyRef.current = false;
+    },
+    [dirtyRef],
+  );
+
+  /** One save through the team route, as the sheet read the roster (the revision it holds). */
+  const saveMember = useCallback(
+    async (
+      what: string,
+      change: {
+        harness?: HarnessId;
+        model?: string;
+        effort?: string;
+        skills?: string[];
+        instructions?: string;
+      },
+      done?: () => void,
+    ) => {
+      if (read.status !== "ready" || busyRef.current) return;
+      busyRef.current = true;
+      setBusy(true);
+      setNotice({ kind: "saving", what });
+      try {
+        const rows = read.agents.map((row) =>
+          row.name === agentName
+            ? {
+                name: row.name,
+                role: row.role,
+                harness: change.harness ?? row.harness,
+                model: change.model ?? row.model,
+                ...(change.effort !== undefined ? { effort: change.effort } : {}),
+                ...(change.skills !== undefined ? { skills: change.skills } : {}),
+                ...(change.instructions !== undefined ? { instructions: change.instructions } : {}),
+              }
+            : { name: row.name, role: row.role, harness: row.harness, model: row.model },
+        );
+        const res = await saveTeam(rows, read.revision, layer);
+        done?.();
+        setNotice({
+          kind: "saved",
+          what,
+          ...(res.syncError ? { syncError: res.syncError } : {}),
+        });
+        await load();
+        onChanged();
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409 && e.code === "stale_team") {
+          setNotice({ kind: "stale", of: "team" });
+        } else if (e instanceof ApiError && e.status === 400) {
+          setNotice({ kind: "error", text: Object.values(e.fields)[0] ?? e.message });
+        } else {
+          setNotice({ kind: "error", text: message(e) });
+        }
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+        setPick(undefined);
+      }
+    },
+    [agentName, layer, load, onChanged, read],
+  );
+
+  const saveInstructions = useCallback(() => {
+    const text = drafts[layer] ?? ownText(layer);
+    if (text === ownText(layer)) return;
+    // Only the edited layer's text goes out, so a repo save never copies the global block.
+    void saveMember("instructions", { instructions: text }, () =>
+      setDrafts((d) => {
+        const { [layer]: _drop, ...rest } = d;
+        return rest;
+      }),
+    );
+  }, [drafts, layer, ownText, saveMember]);
+
+  const saveBudget = useCallback(async () => {
+    if (!limits || busyRef.current || Object.keys(budgetChanged).length === 0 || budgetInvalid) {
+      return;
+    }
+    busyRef.current = true;
+    setBusy(true);
+    setNotice({ kind: "saving", what: "token budget" });
+    try {
+      await saveTokenBudget({ ...budgetChanged, layer, revision: limits.revision });
+      setBudgetDraft({});
+      setNotice({ kind: "saved", what: "token budget" });
+      await load();
+      onChanged();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === "stale_limits") {
+        setNotice({ kind: "stale", of: "limits" });
+      } else if (e instanceof ApiError && e.status === 400) {
+        setNotice({ kind: "error", text: Object.values(e.fields)[0] ?? e.message });
+      } else {
+        setNotice({ kind: "error", text: message(e) });
+      }
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }, [budgetChanged, budgetInvalid, layer, limits, load, onChanged]);
+
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      saveInstructions();
+    }
+  };
+
+  const reload = () => {
+    setNotice(undefined);
+    setRead({ status: "loading" });
+    void load();
+  };
+
+  // The sheet's header: the character, the role and where the harness stands.
+  const header = (
+    <div className="flex items-center gap-3">
+      {agentView && (
+        <AgentAvatar
+          agentRole={agentView.role}
+          character={agentView.character}
+          name={agentView.name}
+          size={56}
+          state="idle"
+        />
+      )}
+      <div className="flex min-w-0 flex-col gap-1">
+        <span className="truncate font-semibold text-base" data-slot="sheet-name">
+          {agentName}
+        </span>
+        {agentView && <RoleChip agentRole={agentView.role} />}
+      </div>
+    </div>
+  );
+
+  if (read.status === "loading") {
+    return (
+      <div aria-busy="true" className="flex flex-col gap-4" data-slot="sheet-loading">
+        {header}
+        <Skeleton className="h-24" shape="card" />
+        <Skeleton className="h-32" shape="card" />
+        <Skeleton className="h-16" shape="card" />
+        <span className="sr-only">Loading the member sheet</span>
+      </div>
+    );
+  }
+  if (read.status === "error") {
+    return (
+      <div className="flex flex-col gap-4">
+        {header}
+        <div
+          className="flex items-start gap-3 rounded-xl border border-destructive/30 bg-error-surface p-3"
+          role="alert"
+        >
+          <p className="flex-1 text-xs">Could not read the team. {read.error}</p>
+          <Button onClick={reload} size="sm" variant="outline">
+            <RotateCwIcon aria-hidden="true" />
+            Retry
+          </Button>
+        </div>
+        {activity}
+      </div>
+    );
+  }
+  if (!member) {
+    return (
+      <div className="flex flex-col gap-4">
+        {header}
+        <p
+          className="rounded-lg border border-dashed p-4 text-center text-muted-foreground text-xs"
+          data-slot="sheet-empty"
+        >
+          {agentName} is not in the team list. The daemon sent no row for this member.
+        </p>
+        {activity}
+      </div>
+    );
+  }
+
+  const value: Draft = pick ?? {
+    harness: member.harness,
+    model: member.model,
+    effort: member.effort ?? "",
+  };
+  const list = models[value.harness];
+  const editable = layers?.find((l) => l.source === OWN_SOURCE[layer]);
+  // An older daemon sends no layers: the joined text is one own block the owner can edit.
+  const joined: TeamLayerRow = {
+    source: OWN_SOURCE[layer],
+    file: "config.toml",
+    text: member.instructions ?? "",
+  };
+  const skills = read.skills;
+
+  const saveSkills = (name: string, on: boolean) => {
+    const role = skills?.filter((s) => s.roles.includes(member.role)).map((s) => s.name) ?? [];
+    const current = member.skills ?? role;
+    const next = role.filter((n) => (n === name ? on : current.includes(n)));
+    // Every skill on writes no list: an empty list removes the key.
+    void saveMember("skills", { skills: next.length === role.length ? [] : next });
+  };
+
+  return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: Cmd+S and Ctrl+S save from anywhere in the sheet
+    <div className="flex flex-col gap-5" data-slot="member-sheet" onKeyDown={onKeyDown}>
+      {header}
+
+      <div
+        className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2"
+        data-slot="sheet-save-bar"
+      >
+        <LayerPick
+          disabled={busy}
+          layer={layer}
+          name="member-sheet-layer"
+          onLayer={setLayer}
+          slot="sheet-layer"
+        />
+        <span aria-live="polite" className="min-w-0 text-xs" role="status">
+          {notice?.kind === "saving" && (
+            <span className="flex items-center gap-1.5 text-muted-foreground">
+              <Spinner className="size-3" />
+              Saving {notice.what}…
+            </span>
+          )}
+          {notice?.kind === "saved" && (
+            <span
+              className={notice.syncError ? "text-warning-foreground" : "text-success-foreground"}
+            >
+              {notice.syncError
+                ? `Saved ${notice.what}. Sync warning: ${notice.syncError}`
+                : `Saved ${notice.what} to ${LAYERS.find((l) => l.id === layer)?.file}`}
+            </span>
+          )}
+        </span>
+      </div>
+
+      {notice?.kind === "error" && (
+        <p className="wrap-anywhere text-destructive-foreground text-xs" role="alert">
+          {notice.text}
+        </p>
+      )}
+      {notice?.kind === "stale" && (
+        <div
+          className="flex flex-wrap items-center gap-3 rounded-lg border border-warning/32 bg-warning-surface p-3 text-warning-foreground text-xs"
+          data-slot="sheet-stale"
+          role="alert"
+        >
+          <p className="min-w-0 flex-1">
+            {notice.of === "team"
+              ? "The team changed elsewhere since the sheet read it. Reload, then save again. Your edit stays."
+              : "The token budget changed elsewhere since the sheet read it. Reload, then save again."}
+          </p>
+          <Button onClick={reload} size="sm" variant="warning-outline">
+            <RotateCwIcon aria-hidden="true" />
+            Reload
+          </Button>
+        </div>
+      )}
+
+      <Section
+        hint={
+          <span className="inline-flex items-center gap-1">
+            Save <Kbd>⌘S</Kbd>
+          </span>
+        }
+        title="Instructions"
+      >
+        <ol
+          aria-label="Instruction layers in merge order"
+          className="m-0 flex list-none flex-col gap-2 p-0"
+        >
+          {layers === undefined ? (
+            <EditableBlock
+              disabled={busy}
+              id={textId}
+              index={0}
+              layer={joined}
+              onChange={(text) => setDrafts((d) => ({ ...d, [layer]: text }))}
+              value={draftOf(layer)}
+            />
+          ) : (
+            layers.map((l, i) =>
+              editable && l.source === editable.source ? (
+                <EditableBlock
+                  disabled={busy}
+                  id={textId}
+                  index={i}
+                  key={l.source}
+                  layer={l}
+                  onChange={(text) => setDrafts((d) => ({ ...d, [layer]: text }))}
+                  value={draftOf(layer)}
+                />
+              ) : (
+                <LayerBlock index={i} key={l.source} layer={l} />
+              ),
+            )
+          )}
+        </ol>
+        {layers === undefined && (
+          <p className="text-meta text-muted-foreground">
+            This daemon sends the instructions as one block.
+          </p>
+        )}
+        <div className="flex items-center gap-2">
+          <Button
+            disabled={busy || !instructionsDirty || draftOf(layer) === ownText(layer)}
+            onClick={saveInstructions}
+            size="sm"
+          >
+            Save instructions
+          </Button>
+          {instructionsDirty && (
+            <span className="text-meta text-muted-foreground">Unsaved edit</span>
+          )}
+        </div>
+      </Section>
+
+      <Section hint="from the installed pack" title="Skills">
+        {skills === undefined || skills.length === 0 ? (
+          <p
+            className="rounded-lg border border-dashed p-3 text-muted-foreground text-xs"
+            data-slot="skills-empty"
+          >
+            {skills === undefined
+              ? "This daemon does not list skills."
+              : "No skills are installed. Run harnessd init to install the pack."}
+          </p>
+        ) : (
+          <SkillRows disabled={busy} member={member} onToggle={saveSkills} skills={skills} />
+        )}
+      </Section>
+
+      <Section title="Harness, model and effort">
+        <CardPicks
+          agent={member}
+          cards={cards}
+          models={models}
+          onEffort={(effort) => {
+            setPick({ ...value, effort });
+            void saveMember("effort", { harness: value.harness, model: value.model, effort });
+          }}
+          onHarness={(next) => {
+            setPick({ harness: next, model: "", effort: "" });
+            void saveMember("harness", { harness: next, model: "" });
+          }}
+          onModel={(model, clearEffort) => {
+            setPick({ ...value, model, ...(clearEffort ? { effort: "" } : {}) });
+            void saveMember("model", {
+              harness: value.harness,
+              model,
+              ...(clearEffort ? { effort: "" } : {}),
+            });
+          }}
+          readOnlyOnly={member.role === "coordinator"}
+          teamReady={!busy}
+          value={value}
+        />
+        {list?.state === "failed" && (
+          <p
+            className="wrap-anywhere text-muted-foreground text-xs"
+            id={modelsReasonId(member.name)}
+          >
+            {list.reason}
+          </p>
+        )}
+        <p className="text-meta text-muted-foreground">
+          An empty model or effort is the harness default. Fallbacks stay on the card.
+        </p>
+      </Section>
+
+      <Section hint="shared by the whole team" title="Token budget">
+        {limits === undefined ? (
+          <p className="rounded-lg border border-dashed p-3 text-muted-foreground text-xs">
+            This daemon does not send the token budget.
+          </p>
+        ) : (
+          <form
+            className="flex flex-col gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveBudget();
+            }}
+          >
+            <div className="grid grid-cols-2 gap-3">
+              {(["S", "M"] as const).map((size) => {
+                const text = budgetDraft[size] ?? String(limits.token_budget[size]);
+                const bad = budgetValue(text) === undefined;
+                return (
+                  <div className="flex min-w-0 flex-col gap-1 text-xs" key={size}>
+                    <span className="text-muted-foreground">Size {size}, weighted tokens</span>
+                    <Input
+                      aria-invalid={bad}
+                      aria-label={`Token budget for size ${size}`}
+                      disabled={busy}
+                      font="mono"
+                      inputMode="numeric"
+                      onChange={(e) => setBudgetDraft((d) => ({ ...d, [size]: e.target.value }))}
+                      value={text}
+                    />
+                    <span
+                      className={cn(
+                        "text-meta",
+                        bad ? "text-destructive-foreground" : "text-muted-foreground",
+                      )}
+                    >
+                      {bad
+                        ? "Use a whole number above 0"
+                        : `${tokens(budgetValue(text) ?? 0)} per parent`}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            <p className="text-meta text-muted-foreground" data-slot="budget-weight">
+              A cached token counts {limits.cached_token_weight} of a fresh token.
+            </p>
+            <div>
+              <Button
+                disabled={busy || budgetInvalid || Object.keys(budgetChanged).length === 0}
+                size="sm"
+                type="submit"
+              >
+                Save token budget
+              </Button>
+            </div>
+          </form>
+        )}
+      </Section>
+
+      <Section title="Activity">{activity}</Section>
+    </div>
+  );
+}

@@ -24,7 +24,6 @@ import type {
   StudioMerge,
   TeamAgent,
 } from "@harnessd/shared";
-import { HARNESSES } from "@harnessd/shared";
 import { CheckIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError } from "../api.ts";
@@ -36,25 +35,10 @@ import {
   RoleChip,
 } from "../components/agent-avatar.tsx";
 import { IssueDetailPane } from "../components/board/IssueDetailPane.tsx";
-import {
-  EffortMenu,
-  effortLevels,
-  listFor,
-  listsModels,
-  type ModelList,
-  ModelMenu,
-  modelListFrom,
-} from "../components/model-menus.tsx";
+import { listsModels, type ModelList, modelListFrom } from "../components/model-menus.tsx";
 import { HarnessName } from "../components/service-logo.tsx";
 import { Card } from "../components/ui/card.tsx";
 import { ScrollArea } from "../components/ui/scroll-area.tsx";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "../components/ui/select.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
 import { Spinner } from "../components/ui/spinner.tsx";
 import { toast } from "../components/ui/toast.tsx";
@@ -79,7 +63,9 @@ import {
   type TeamLayer,
 } from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
+import { CardPicks, type Draft, modelsReasonId } from "./CardPicks.tsx";
 import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
+import { LayerPick, MemberSheet } from "./MemberSheet.tsx";
 import type { FallbackStep } from "./settings/team.ts";
 import { type ChainOverride, chainKey, TeamChain } from "./TeamChain.tsx";
 
@@ -94,14 +80,6 @@ type CardSave =
   | { kind: "saving" }
   | { kind: "saved"; syncError?: string }
   | { kind: "error"; text: string };
-
-/** A member's pending pick, until the route's answer replaces it. */
-interface Draft {
-  harness: HarnessId;
-  model: string;
-  /** The effort level, or "" for the harness default. */
-  effort: string;
-}
 
 /** An agent's opener button, found in the live DOM by its stable agent id (review R3):
  *  a live update can rebuild the card that held the button, so the pane looks the opener
@@ -215,105 +193,6 @@ function StateLine({
   );
 }
 
-interface CardPickProps {
-  agent: AgentView;
-  cards: Map<string, HarnessCard>;
-  value: Draft;
-  models: Record<string, ModelList>;
-  onHarness: (harness: HarnessId) => void;
-  /** `clearEffort` is true when the saved effort is not one the new model takes. */
-  onModel: (model: string, clearEffort: boolean) => void;
-  onEffort: (effort: string) => void;
-  readOnlyOnly: boolean;
-  teamReady: boolean;
-}
-
-/** The sibling menus of one card. A menu click never opens the pane (MET-305). */
-function CardPicks({
-  agent,
-  cards,
-  value,
-  models,
-  onHarness,
-  onModel,
-  onEffort,
-  readOnlyOnly,
-  teamReady,
-}: CardPickProps) {
-  const harness = value.harness;
-  const cap = cards.get(harness)?.capabilities;
-  // The menus turn on from the capabilities only, never from a harness id.
-  const list = listFor(cap, models[harness]);
-  const levels = effortLevels(list, value.model, cap);
-  const menu = { "data-agent-menu": agent.name };
-
-  // The model menu keeps room for "Harness default" (8.5rem); with less room beside the
-  // harness it wraps to its own row instead of cutting the label (MET-330).
-  return (
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
-      <Select
-        disabled={!teamReady}
-        onValueChange={(v) => {
-          // A model id belongs to one harness: the pick resets it to the new default.
-          onHarness(String(v) as HarnessId);
-        }}
-        value={harness}
-      >
-        <SelectTrigger
-          aria-label={`Harness of ${agent.name}`}
-          className="w-auto min-w-0! shrink-0 text-xs"
-          size="sm"
-        >
-          {/* The full name never truncates (MET-330): the harness column sizes to it. */}
-          <SelectValue>
-            {(v: string) => <HarnessName className="[&>span]:overflow-visible" harness={v} />}
-          </SelectValue>
-        </SelectTrigger>
-        <SelectContent className="w-max max-w-[calc(100vw-2rem)] min-w-(--anchor-width)" {...menu}>
-          {HARNESSES.map((id) => {
-            const cardCap = cards.get(id)?.capabilities;
-            // A harness is pickable only when its card says what it can do (MET-305); a
-            // coordinator runs read-only, so it sees only the readOnly ones (D-059).
-            if (readOnlyOnly && cardCap?.readOnly !== true) return null;
-            const enabled = cardCap !== undefined;
-            return (
-              <SelectItem disabled={!enabled} key={id} value={id}>
-                <HarnessName harness={id} />
-              </SelectItem>
-            );
-          })}
-        </SelectContent>
-      </Select>
-      <ModelMenu
-        describedBy={list?.state === "failed" ? modelsReasonId(agent.name) : undefined}
-        disabled={!teamReady}
-        label={`Model of ${agent.name}`}
-        list={list}
-        menuProps={menu}
-        onModel={(model) =>
-          // A saved effort the new model does not take drops to the harness default.
-          onModel(
-            model,
-            value.effort !== "" && !effortLevels(list, model, cap).includes(value.effort),
-          )
-        }
-        value={value.model}
-      />
-      <EffortMenu
-        disabled={!teamReady || list === undefined || list.state === "loading"}
-        label={`Effort of ${agent.name}`}
-        levels={levels}
-        menuProps={menu}
-        onEffort={onEffort}
-        value={value.effort}
-      />
-      {cap === undefined && (
-        <span className="sr-only">{`${agent.name}'s harness reports no capabilities; its menus stay off.`}</span>
-      )}
-    </div>
-  );
-}
-
 /**
  * What the run passes to its CLI: the harness, the model and the effort (MET-387). A missing
  * model or effort reads "default"; an older daemon sends neither.
@@ -331,65 +210,6 @@ function RunSetup({ run, agentHarness }: { run: RunView; agentHarness: HarnessId
         {run.effort || "default"}
       </span>
     </>
-  );
-}
-
-const LAYERS: ReadonlyArray<{ id: TeamLayer; label: string; file: string }> = [
-  { id: "repo", label: "This repo", file: ".harnessd/config.toml" },
-  { id: "global", label: "All repos", file: "~/.harnessd/config.toml" },
-];
-
-/**
- * Which config file a Team save writes (MET-387, D-086). Two native radios, so the arrow
- * keys move the pick and a screen reader hears one group. The file path shows below.
- */
-function LayerPick({
-  layer,
-  onLayer,
-  disabled,
-}: {
-  layer: TeamLayer;
-  onLayer: (layer: TeamLayer) => void;
-  disabled: boolean;
-}) {
-  const file = LAYERS.find((l) => l.id === layer)?.file;
-  return (
-    <fieldset
-      className="m-0 flex min-w-0 shrink-0 flex-col gap-0.5 border-0 p-0"
-      data-slot="team-layer"
-      disabled={disabled}
-    >
-      <legend className="sr-only">Save changes to</legend>
-      <div className="inline-flex rounded-md bg-muted p-0.5 text-xs">
-        {LAYERS.map((l) => (
-          <label
-            className={cn(
-              "flex h-7 cursor-pointer items-center rounded-sm px-2.5 transition-colors has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring pointer-coarse:min-h-11",
-              layer === l.id
-                ? "bg-background font-medium text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-            key={l.id}
-          >
-            <input
-              checked={layer === l.id}
-              className="sr-only"
-              name="team-layer"
-              onChange={() => onLayer(l.id)}
-              type="radio"
-              value={l.id}
-            />
-            {l.label}
-          </label>
-        ))}
-      </div>
-      <span
-        className="truncate font-mono text-meta text-muted-foreground"
-        data-slot="team-layer-file"
-      >
-        {file}
-      </span>
-    </fieldset>
   );
 }
 
@@ -704,9 +524,6 @@ function CardSkeleton() {
   );
 }
 
-/** The id of a card's failed-list line, which its model menu names (aria-describedby). */
-const modelsReasonId = (name: string): string => `models-reason-${name}`;
-
 export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext) {
   const agents = api.agents;
   const retry = api.retry.agents;
@@ -807,13 +624,28 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
   const grid = shown?.[0]?.rows;
 
   const detail = useDetailPane();
+  // Set by the open member sheet while an edit is unsaved; the pane asks before it closes.
+  const sheetDirty = useRef(false);
   const openAgent = (name: string) => {
     detail.open({
       id: name,
+      wide: true,
+      confirmClose: () =>
+        !sheetDirty.current ||
+        window.confirm("This member has unsaved changes. Close the sheet and lose them?"),
       // Resolved at close time, by agent id (review R3): the opener button can be replaced
       // by a live update while the pane is open, so the pane never holds the node.
       trigger: () => findOpener(name),
-      render: (shell) => <AgentDetail agentName={name} shell={shell} />,
+      render: (shell) => (
+        <MemberSheet
+          activity={<AgentDetail agentName={name} shell={shell} />}
+          agentName={name}
+          dirtyRef={sheetDirty}
+          key={name}
+          onChanged={() => void loadTeam()}
+          shell={shell}
+        />
+      ),
       title: name,
     });
   };

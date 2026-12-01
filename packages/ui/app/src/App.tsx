@@ -390,7 +390,14 @@ export function App() {
     setDetail(undefined);
   }, [detail]);
   const finishClosing = useCallback(() => setClosingDetail(undefined), []);
-  const detailPane = { id: detail?.id, open: setDetail };
+  const detailPane = {
+    id: detail?.id,
+    // A different detail replaces the open one only after it agrees (an unsaved edit asks).
+    open: (next: Detail) => {
+      if (detail && detail.id !== next.id && detail.confirmClose?.() === false) return;
+      setDetail(next);
+    },
+  };
   // The team view and the board fill the pane; a view change closes it.
   const panedView = route.view === "team" || route.view === "board";
   useEffect(() => {

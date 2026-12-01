@@ -161,6 +161,12 @@ export interface TokenBudgetBody {
 /** The answer of POST /api/limits/token-budget: the limits after the save. */
 export type TokenBudgetAnswer = TeamLimits;
 
+/** One installed, enabled skill and the roles whose runs keep it (MET-396, D-044). */
+export interface TeamSkill {
+  name: string;
+  roles: AgentRole[];
+}
+
 /** One team agent, as GET /api/team returns it (MET-28). */
 export interface TeamAgent {
   character?: string;

@@ -1,0 +1,460 @@
+// The member sheet (MET-396): the detail pane a Team card opens. The daemon is stubbed like
+// Team.dom.test.tsx: fixed JSON for the reads, and a list of the POST bodies the sheet sent.
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { App } from "../App.tsx";
+
+const AGENTS = {
+  agents: [
+    { name: "coordinator", role: "coordinator", harness: "claude-code", runs: [] },
+    { name: "backend", role: "backend", harness: "claude-code", runs: [] },
+  ],
+  lastPollAt: null,
+  maxConcurrent: 2,
+  limits: [],
+};
+
+const layers = (over: Record<string, string> = {}) => [
+  {
+    source: "global_agents_md",
+    file: "~/.harnessd/AGENTS.md",
+    text: over.global_agents_md ?? "Be brief.",
+  },
+  { source: "repo_agents_md", file: ".harnessd/AGENTS.md", text: over.repo_agents_md ?? "" },
+  {
+    source: "own_global",
+    file: "~/.harnessd/agents/backend.md",
+    text: over.own_global ?? "Own, all repos.",
+  },
+  { source: "own_repo", file: ".harnessd/config.toml", text: over.own_repo ?? "Own, this repo." },
+];
+
+const row = (name: string, role: string, extra: Record<string, unknown> = {}) => ({
+  name,
+  role,
+  harness: "claude-code",
+  model: "",
+  effort: "",
+  instructions: "joined text",
+  removable: false,
+  ...extra,
+});
+
+const SKILLS = [
+  { name: "tdd", roles: ["coordinator", "backend", "frontend", "qa", "reviewer"] },
+  { name: "impeccable", roles: ["frontend"] },
+  { name: "codebase-design", roles: ["coordinator", "backend", "frontend", "qa", "reviewer"] },
+];
+
+const team = (over: Record<string, unknown> = {}) => ({
+  agents: [
+    row("coordinator", "coordinator", { layers: layers() }),
+    row("backend", "backend", { layers: layers() }),
+  ],
+  revision: "r1",
+  limits: {
+    token_budget: { S: 3_000_000, M: 6_000_000 },
+    cached_token_weight: 0.1,
+    revision: "l1",
+  },
+  skills: SKILLS,
+  ...over,
+});
+
+const HARNESS_CARDS = {
+  harnesses: [
+    {
+      id: "claude-code",
+      name: "Claude Code",
+      required: true,
+      bin: null,
+      checks: [],
+      commands: { install: "", update: "", signin: "" },
+      job: null,
+      capabilities: {
+        resume: true,
+        interrupt: false,
+        readOnly: true,
+        streamingDeltas: true,
+        models: { kind: "claude-help", argv: ["--help"] },
+        effort: ["low", "medium", "high"],
+      },
+    },
+  ],
+};
+
+let reads: Record<string, unknown> = {};
+const posts: Array<{ path: string; body: Record<string, unknown> }> = [];
+let postAnswer: { status: number; body: unknown } | undefined;
+
+const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (url.includes("/api/events")) {
+    return new Response(new ReadableStream<Uint8Array>({ start() {} }), {
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+  const path = url.replace(/^https?:\/\/[^/]+/, "");
+  if (init?.method === "POST") {
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    posts.push({ path, body });
+    const answer = postAnswer ?? { status: 200, body: { agents: [], synced: [] } };
+    return new Response(JSON.stringify(answer.body), {
+      status: answer.status,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  return new Response(JSON.stringify(reads[path] ?? {}), {
+    headers: { "content-type": "application/json" },
+  });
+};
+
+class EventSourceStub {
+  readyState = 0;
+  close(): void {
+    this.readyState = 2;
+  }
+}
+
+let container: HTMLDivElement | undefined;
+let root: Root | undefined;
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  posts.length = 0;
+  postAnswer = undefined;
+  reads = {
+    "/api/agents": AGENTS,
+    "/api/coordinator/state": { state: "idle", openCount: 0 },
+    "/api/team": team(),
+    "/api/harnesses": HARNESS_CARDS,
+    "/api/harnesses/claude-code/models": { models: ["opus", "sonnet"], effort: ["low", "high"] },
+    "/api/logs": { lines: [] },
+    "/api/board": { fetchedAt: null, issues: [] },
+    "/api/studio": { lanes: [], at: new Date().toISOString(), merges: [] },
+    "/api/loop": { state: "running", blocking: [], repo: "harnessd", limits: [] },
+    "/api/pause": { paused: false },
+    "/api/status": { checks: [] },
+  };
+  vi.stubGlobal("EventSource", EventSourceStub);
+  vi.stubGlobal("fetch", fetchStub);
+  location.hash = "#/team";
+});
+
+afterEach(() => {
+  if (root) {
+    act(() => root?.unmount());
+    root = undefined;
+  }
+  container?.remove();
+  container = undefined;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  location.hash = "";
+});
+
+const tick = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+
+async function renderTeam(): Promise<void> {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<App />);
+  });
+  await tick();
+  await tick();
+}
+
+const opener = (name: string) =>
+  container?.querySelector<HTMLButtonElement>(`button[data-agent-opener="${name}"]`);
+const pane = () => document.querySelector('aside[aria-labelledby="detail-pane-title"]');
+const sheet = () => pane()?.querySelector('[data-slot="member-sheet"]');
+
+async function openSheet(name = "backend"): Promise<void> {
+  const button = opener(name);
+  expect(button).not.toBeNull();
+  button?.focus();
+  await act(async () => {
+    button?.click();
+  });
+  await tick();
+  await tick();
+}
+
+async function press(key: string, init: KeyboardEventInit = {}, target?: Element | null) {
+  await act(async () => {
+    (target ?? document.activeElement ?? document.body).dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }),
+    );
+  });
+  await tick();
+}
+
+async function typeInto(field: HTMLTextAreaElement | HTMLInputElement, value: string) {
+  const proto = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(proto.prototype, "value")?.set?.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+const textarea = () => sheet()?.querySelector<HTMLTextAreaElement>("textarea") ?? null;
+const button = (label: string) =>
+  [...(sheet()?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+    (b) => b.textContent?.trim() === label,
+  );
+const teamPosts = () => posts.filter((p) => p.path === "/api/team");
+
+test("a click opens the sheet, Escape closes it and focus returns to the card", async () => {
+  await renderTeam();
+  expect(pane()).toBeNull();
+  await openSheet();
+  expect(sheet()).not.toBeNull();
+  expect(opener("backend")?.getAttribute("aria-expanded")).toBe("true");
+  await press("Escape", {}, window as unknown as Element);
+  expect(pane()).toBeNull();
+  expect(document.activeElement).toBe(opener("backend"));
+});
+
+test("the layers show in merge order, each with its file; an empty layer says empty", async () => {
+  await renderTeam();
+  await openSheet();
+  const items = [...(sheet()?.querySelectorAll("[data-layer-source]") ?? [])];
+  expect(items.map((i) => i.getAttribute("data-layer-source"))).toEqual([
+    "global_agents_md",
+    "repo_agents_md",
+    "own_global",
+    "own_repo",
+  ]);
+  expect(items[0]?.textContent).toContain("~/.harnessd/AGENTS.md");
+  expect(items[0]?.textContent).toContain("Be brief.");
+  expect(items[1]?.textContent).toContain(".harnessd/AGENTS.md");
+  expect(items[1]?.querySelector('[data-slot="layer-empty"]')?.textContent).toBe("empty");
+  expect(items[2]?.textContent).toContain("~/.harnessd/agents/backend.md");
+  // This repo is the default save layer: only its own block is editable.
+  expect(sheet()?.querySelectorAll("textarea")).toHaveLength(1);
+  expect(items[3]?.querySelector("textarea")?.value).toBe("Own, this repo.");
+  expect(items[2]?.querySelector("textarea")).toBeNull();
+});
+
+test("an older daemon with no layers shows the joined text as one own block", async () => {
+  reads["/api/team"] = {
+    agents: [row("coordinator", "coordinator"), row("backend", "backend")],
+    revision: "r1",
+  };
+  await renderTeam();
+  await openSheet();
+  expect(sheet()?.querySelectorAll("[data-layer-source]")).toHaveLength(1);
+  expect(textarea()?.value).toBe("joined text");
+  expect(sheet()?.textContent).toContain("This daemon does not list skills.");
+  expect(sheet()?.textContent).toContain("This daemon does not send the token budget.");
+});
+
+test("Cmd+S saves only the edited layer's text with the revision and layer", async () => {
+  await renderTeam();
+  await openSheet();
+  const field = textarea();
+  expect(field).not.toBeNull();
+  await typeInto(field as HTMLTextAreaElement, "Own, this repo, edited.");
+  await press("s", { metaKey: true }, field);
+  expect(teamPosts()).toHaveLength(1);
+  const body = teamPosts()[0]?.body as {
+    revision: string;
+    layer: string;
+    agents: Array<Record<string, unknown>>;
+  };
+  expect(body.revision).toBe("r1");
+  expect(body.layer).toBe("repo");
+  const backend = body.agents.find((a) => a.name === "backend");
+  expect(backend?.instructions).toBe("Own, this repo, edited.");
+  const other = body.agents.find((a) => a.name === "coordinator");
+  expect(other?.instructions).toBeUndefined();
+});
+
+test("All repos edits the all-repos block and saves with layer global", async () => {
+  await renderTeam();
+  await openSheet();
+  const radio = sheet()?.querySelector<HTMLInputElement>(
+    'input[name="member-sheet-layer"][value="global"]',
+  );
+  await act(async () => {
+    radio?.click();
+  });
+  const field = textarea();
+  expect(field?.value).toBe("Own, all repos.");
+  await typeInto(field as HTMLTextAreaElement, "Global edit");
+  await press("s", { ctrlKey: true }, field);
+  const body = teamPosts()[0]?.body as { layer: string; agents: Array<Record<string, unknown>> };
+  expect(body.layer).toBe("global");
+  expect(body.agents.find((a) => a.name === "backend")?.instructions).toBe("Global edit");
+});
+
+test("a 409 stale_team shows the stale message, keeps the edit and offers a reload", async () => {
+  await renderTeam();
+  await openSheet();
+  postAnswer = {
+    status: 409,
+    body: { error: "stale_team", message: "The team changed since it was read." },
+  };
+  const field = textarea();
+  await typeInto(field as HTMLTextAreaElement, "Mine");
+  await press("s", { metaKey: true }, field);
+  const stale = sheet()?.querySelector('[data-slot="sheet-stale"]');
+  expect(stale?.textContent).toContain("changed elsewhere");
+  expect(textarea()?.value).toBe("Mine");
+  reads["/api/team"] = team({ revision: "r2" });
+  postAnswer = undefined;
+  await act(async () => {
+    [...(stale?.querySelectorAll("button") ?? [])].find((b) => b.textContent === "Reload")?.click();
+  });
+  await tick();
+  expect(sheet()?.querySelector('[data-slot="sheet-stale"]')).toBeNull();
+  await press("s", { metaKey: true }, textarea());
+  expect(teamPosts().at(-1)?.body.revision).toBe("r2");
+});
+
+test("an unsaved edit asks before the sheet closes", async () => {
+  await renderTeam();
+  await openSheet();
+  await typeInto(textarea() as HTMLTextAreaElement, "Unsaved");
+  const confirm = vi.fn(() => false);
+  vi.stubGlobal("confirm", confirm);
+  window.confirm = confirm;
+  await press("Escape", {}, window as unknown as Element);
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(pane()).not.toBeNull();
+  confirm.mockImplementation(() => true);
+  await press("Escape", {}, window as unknown as Element);
+  expect(pane()).toBeNull();
+});
+
+test("skills show on or off for the member; a withheld skill has no toggle", async () => {
+  await renderTeam();
+  await openSheet();
+  const tdd = sheet()?.querySelector('[data-skill="tdd"] [role="switch"]');
+  expect(tdd?.getAttribute("aria-checked")).toBe("true");
+  const withheld = sheet()?.querySelector('[data-skill="impeccable"]');
+  expect(withheld?.querySelector('[role="switch"]')).toBeNull();
+  expect(withheld?.textContent).toContain("not available for backend");
+
+  await act(async () => {
+    (tdd as HTMLElement).click();
+  });
+  await tick();
+  const body = teamPosts()[0]?.body as { agents: Array<Record<string, unknown>> };
+  // Only codebase-design stays on in the role set of backend, once tdd is off.
+  expect(body.agents.find((a) => a.name === "backend")?.skills).toEqual(["codebase-design"]);
+});
+
+test("turning every skill on again writes no list", async () => {
+  reads["/api/team"] = team({
+    agents: [
+      row("coordinator", "coordinator", { layers: layers() }),
+      row("backend", "backend", { layers: layers(), skills: ["codebase-design"] }),
+    ],
+  });
+  await renderTeam();
+  await openSheet();
+  const tdd = sheet()?.querySelector('[data-skill="tdd"] [role="switch"]');
+  expect(tdd?.getAttribute("aria-checked")).toBe("false");
+  await act(async () => {
+    (tdd as HTMLElement).click();
+  });
+  await tick();
+  const body = teamPosts()[0]?.body as { agents: Array<Record<string, unknown>> };
+  expect(body.agents.find((a) => a.name === "backend")?.skills).toEqual([]);
+});
+
+test("the effort pick saves through the team route with the revision", async () => {
+  await renderTeam();
+  await openSheet();
+  const trigger = sheet()?.querySelector<HTMLButtonElement>(
+    'button[aria-label="Effort of backend"]',
+  );
+  expect(trigger).not.toBeNull();
+  await act(async () => {
+    trigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  });
+  await tick();
+  const item = [...document.querySelectorAll<HTMLElement>('[data-slot="select-item"]')].find(
+    (el) => el.textContent === "high",
+  );
+  await act(async () => {
+    item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    item?.click();
+  });
+  await tick();
+  const body = teamPosts()[0]?.body as { revision: string; agents: Array<Record<string, unknown>> };
+  expect(body.revision).toBe("r1");
+  expect(body.agents.find((a) => a.name === "backend")?.effort).toBe("high");
+});
+
+test("the token budget shows S and M, the label and the cached weight, and saves the changed value", async () => {
+  await renderTeam();
+  await openSheet();
+  expect(sheet()?.textContent).toContain("shared by the whole team");
+  expect(sheet()?.textContent).toContain("A cached token counts 0.1 of a fresh token.");
+  expect(sheet()?.textContent).not.toContain("turn cap");
+  const s = sheet()?.querySelector<HTMLInputElement>('input[aria-label="Token budget for size S"]');
+  const m = sheet()?.querySelector<HTMLInputElement>('input[aria-label="Token budget for size M"]');
+  expect(s?.value).toBe("3000000");
+  expect(m?.value).toBe("6000000");
+  const save = button("Save token budget");
+  expect(save?.disabled).toBe(true);
+
+  await typeInto(m as HTMLInputElement, "0");
+  expect(sheet()?.textContent).toContain("Use a whole number above 0");
+  expect(button("Save token budget")?.disabled).toBe(true);
+
+  await typeInto(m as HTMLInputElement, "8000000");
+  await act(async () => {
+    button("Save token budget")?.click();
+  });
+  await tick();
+  const post = posts.find((p) => p.path === "/api/limits/token-budget");
+  expect(post?.body).toEqual({ M: 8_000_000, layer: "repo", revision: "l1" });
+});
+
+test("a 409 stale_limits shows a reload message", async () => {
+  await renderTeam();
+  await openSheet();
+  postAnswer = { status: 409, body: { error: "stale_limits", message: "stale" } };
+  const s = sheet()?.querySelector<HTMLInputElement>('input[aria-label="Token budget for size S"]');
+  await typeInto(s as HTMLInputElement, "1000000");
+  await act(async () => {
+    button("Save token budget")?.click();
+  });
+  await tick();
+  const stale = sheet()?.querySelector('[data-slot="sheet-stale"]');
+  expect(stale?.textContent).toContain("token budget changed elsewhere");
+  expect(stale?.textContent).toContain("Reload");
+});
+
+test("a failed read shows an error with Retry", async () => {
+  reads["/api/team"] = undefined;
+  const real = fetchStub;
+  let fail = true;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (fail && url.endsWith("/api/team")) {
+      return new Response(JSON.stringify({ message: "boom" }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return real(input, init);
+  });
+  await renderTeam();
+  await openSheet("coordinator");
+  expect(pane()?.querySelector('[role="alert"]')?.textContent).toContain("boom");
+  fail = false;
+  reads["/api/team"] = team();
+  await act(async () => {
+    [...(pane()?.querySelectorAll("button") ?? [])].find((b) => b.textContent === "Retry")?.click();
+  });
+  await tick();
+  expect(sheet()).not.toBeNull();
+});
