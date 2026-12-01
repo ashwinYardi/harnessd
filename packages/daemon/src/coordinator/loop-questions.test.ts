@@ -40,6 +40,7 @@ interface QuestionsHarness {
   feed: ReturnType<typeof createQuestionFeed>;
   store: ReturnType<typeof openThreadStore>;
   events: { type: string; data: unknown }[];
+  reload: () => QuestionsHarness["feed"];
   dispose: () => Promise<void>;
 }
 
@@ -59,6 +60,12 @@ async function questions(): Promise<QuestionsHarness> {
     feed,
     store,
     events,
+    reload: () =>
+      createQuestionFeed({
+        thread: openThreadStore({ home: dir, repoDir: "/repo", repoName: "harnessd" }),
+        bus,
+        log: () => {},
+      }),
     dispose: () => rm(dir, { recursive: true, force: true }),
   };
 }
@@ -408,4 +415,217 @@ test("each tick closes an open question whose issue left Needs input without a c
   assert.equal(answer.questionId, questionId);
   assert.ok(qs.events.some((event) => event.type === "coordinator.answer"));
   await qs.dispose();
+});
+
+test("a planned gate asks once after its blocker merges and a manual Ready move preserves the card", async (testContext) => {
+  const qs = await questions();
+  testContext.after(qs.dispose);
+  const t = setup({ extra: { questions: qs.feed } });
+  const parent = t.linear.add({ title: "Parent", state: "In Progress" });
+  const blocker = t.linear.add({ title: "Sheet", state: "In Progress", parentId: parent.id });
+  const part = t.linear.add({
+    title: "Ship the mark",
+    parentId: parent.id,
+    description:
+      partMarker("backend") +
+      '\n**Owner gate**\n\nQuestion: "Which mark?"\nTrigger: taste_no_precedent\nOptions: ["Round","Square"]\nRecommendation: "Round"\n\n**Out of scope**\nThe sheet.',
+  });
+  await t.linear.createBlocksRelation(blocker.id, part.id);
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(part.state, "Ready");
+  assert.equal(t.linear.comments.length, 0);
+  blocker.state = "Done";
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(part.state, "Needs input");
+  assert.equal(parent.state, "In Progress");
+  const [question] = questionItems(qs);
+  assert.equal(question?.source, "plan");
+  assert.deepEqual(question?.movedIssueIds, [part.id]);
+  assert.deepEqual(question?.options, ["Round", "Square"]);
+  assert.equal(t.linear.comments.length, 1);
+  assert.match(t.linear.comments[0]?.body ?? "", /Which mark\?/);
+  assert.equal(t.pings.length, 1);
+
+  part.state = "Ready";
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(part.state, "Ready");
+  assert.equal(questionItems(qs).length, 1);
+  assert.equal(t.logs.filter((line) => line === `${part.key} waits for an owner answer`).length, 1);
+
+  const restarted = setup({ linear: t.linear, extra: { questions: qs.reload() } });
+  assert.deepEqual((await restarted.loop.tick()).dispatched, []);
+  assert.equal(questionItems(qs).length, 1);
+  assert.equal(t.linear.comments.length, 1);
+  assert.equal(restarted.pings.length, 0);
+
+  parent.description += "\n\n### Owner answers\n\n- Which mark? → Round\n";
+  part.state = "Needs input";
+  const afterAnswer = setup({ linear: t.linear, extra: { questions: qs.reload() } });
+  assert.deepEqual((await afterAnswer.loop.tick()).dispatched, [part.key]);
+  assert.match(part.description, /### Owner answers\n\n- Which mark\? → Round/);
+  assert.match(afterAnswer.adapter.runs()[0]?.prompt ?? "", /Which mark\? → Round/);
+  (await nextRun(afterAnswer.adapter)).finish("ok");
+  await afterAnswer.loop.idle();
+
+  part.description = part.description.split("### Owner answers")[0] ?? "";
+  parent.description = "";
+  part.state = "Ready";
+  const afterClosed = setup({ linear: t.linear, extra: { questions: qs.reload() } });
+  assert.deepEqual((await afterClosed.loop.tick()).dispatched, []);
+  assert.equal(part.state, "Ready");
+  assert.equal(t.linear.comments.length, 2);
+  assert.equal(t.linear.comments[1]?.key, parent.key);
+  assert.match(t.linear.comments[1]?.body ?? "", /Owner answer to.*Which mark\?: Round/);
+  assert.equal(afterClosed.pings.length, 0);
+});
+
+test("a builder no-change stop sends no chat question", async (testContext) => {
+  const qs = await questions();
+  testContext.after(qs.dispose);
+  const t = setup({
+    extra: { questions: qs.feed, ship: async () => ({ ok: false, error: "no changes" }) },
+  });
+  const parent = t.linear.add({ title: "Parent", state: "In Progress" });
+  const part = t.linear.add({
+    title: "Part",
+    parentId: parent.id,
+    description: partMarker("backend"),
+  });
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  (await nextRun(t.adapter)).finish("ok", undefined, "No changes: The brief condition holds.");
+  await t.loop.idle();
+  assert.equal(part.state, "Needs input");
+  assert.equal(t.pings.length, 1);
+  assert.deepEqual(qs.store.items, []);
+});
+
+const gateBody = `${partMarker("backend")}\n**Owner gate**\n\nQuestion: "Which mark?"\nTrigger: taste_no_precedent`;
+
+test("a gate retries a failed question append and asks once", async (ctx) => {
+  const qs = await questions();
+  ctx.after(qs.dispose);
+  const record = qs.feed.record.bind(qs.feed);
+  let failed = false;
+  qs.feed.record = async (input) => {
+    if (!failed) {
+      failed = true;
+      throw new Error("question append failed");
+    }
+    return record(input);
+  };
+  const t = setup({ extra: { questions: qs.feed } });
+  const part = t.linear.add({ title: "Part", description: gateBody });
+  await t.loop.tick();
+  await t.loop.tick();
+  assert.equal(part.state, "Needs input");
+  assert.equal(questionItems(qs).length, 1);
+  assert.equal(t.linear.comments.length, 1);
+  assert.equal(t.pings.length, 1);
+});
+
+test("a reload recovers a part moved to Needs input before its card was recorded", async (ctx) => {
+  const qs = await questions();
+  ctx.after(qs.dispose);
+  const t = setup();
+  const part = t.linear.add({ title: "Part", description: gateBody, state: "Needs input" });
+  const feed = qs.reload();
+  const restarted = setup({ linear: t.linear, extra: { questions: feed } });
+  await restarted.loop.tick();
+  await restarted.loop.tick();
+  assert.equal(feed.openQuestions().length, 1);
+  assert.equal(t.linear.comments.length, 1);
+  assert.equal(restarted.pings.length, 1);
+  assert.equal(part.state, "Needs input");
+  assert.deepEqual(t.linear.moves, []);
+});
+
+for (const moveLanded of [false, true]) {
+  test(`a reload finishes a recorded gate when the Needs input move ${moveLanded ? "landed" : "failed"}`, async (ctx) => {
+    const qs = await questions();
+    ctx.after(qs.dispose);
+    const t = setup({ extra: { questions: qs.feed } });
+    const part = t.linear.add({ title: "Part", description: gateBody });
+    const moveTo = t.linear.moveTo.bind(t.linear);
+    t.linear.moveTo = async (id, state) => {
+      if (moveLanded) await moveTo(id, state);
+      throw new Error("connection lost during move");
+    };
+    await t.loop.tick();
+    assert.equal(part.state, moveLanded ? "Needs input" : "Ready");
+    assert.equal(questionItems(qs).length, 1);
+    assert.equal(t.linear.comments.length, 1);
+    assert.deepEqual(t.pings, []);
+
+    t.linear.moveTo = moveTo;
+    const feed = qs.reload();
+    const restarted = setup({ linear: t.linear, extra: { questions: feed } });
+    await restarted.loop.tick();
+    await restarted.loop.tick();
+    assert.equal(part.state, "Needs input");
+    assert.equal(feed.openQuestions().length, 1);
+    assert.equal(t.linear.comments.length, 1);
+    assert.equal(restarted.pings.length, 1);
+    assert.equal(t.linear.moves.filter(({ state }) => state === "Needs input").length, 1);
+  });
+}
+
+test("a blank or unrelated Linear answer leaves the gate and its card open", async (ctx) => {
+  const qs = await questions();
+  ctx.after(qs.dispose);
+  const t = setup({ extra: { questions: qs.feed } });
+  const part = t.linear.add({ title: "Part", description: gateBody });
+  await t.loop.tick();
+  for (const entry of [
+    "",
+    "- Which mark? →   ",
+    "- Which color? → Blue",
+    "- Which mark? →\n\n```markdown\n- Which color? → Blue\n```",
+  ]) {
+    part.description = `${gateBody}\n\n### Owner answers\n\n${entry}`;
+    assert.deepEqual((await t.loop.tick()).dispatched, []);
+    assert.equal(questionItems(qs).length, 1);
+    assert.equal(part.state, "Needs input");
+  }
+  part.description += "\n\n- Which mark? → Round";
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  assert.equal(questionItems(qs).length, 0);
+  const answer = qs.store.items.find((item) => item.type === "answer");
+  assert.equal(answer?.answer, "Round");
+  (await nextRun(t.adapter)).finish("ok");
+  await t.loop.idle();
+});
+
+test("a gated child waits for its split parent to leave Needs input", async (ctx) => {
+  const qs = await questions();
+  ctx.after(qs.dispose);
+  const state = emptyLoopState();
+  const { FakeLinear } = await import("./loop-fakes.test-util.ts");
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "Parent", state: "Needs input" });
+  const blocker = linear.add({ title: "Blocker", state: "Done", parentId: parent.id });
+  const part = linear.add({ title: "Part", parentId: parent.id, description: gateBody });
+  const qa = linear.add({ title: "QA", parentId: parent.id, description: partMarker("qa") });
+  await linear.createBlocksRelation(blocker.id, part.id);
+  state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [blocker.id, part.id],
+      qa: qa.id,
+      at: "2026-12-01T00:00:00Z",
+    },
+  };
+  const t = setup({ linear, store: memoryStore(state), extra: { questions: qs.feed } });
+  await t.loop.tick();
+  assert.equal(part.state, "Ready");
+  assert.equal(linear.comments.length, 0);
+  assert.deepEqual(questionItems(qs), []);
+  assert.deepEqual(t.pings, []);
+  parent.state = "In Progress";
+  await t.loop.tick();
+  await t.loop.tick();
+  assert.equal(part.state, "Needs input");
+  assert.equal(questionItems(qs).length, 1);
+  assert.equal(linear.comments.length, 1);
+  assert.equal(t.pings.length, 1);
 });

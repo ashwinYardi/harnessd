@@ -255,6 +255,9 @@ export function buildPartPrompt({ agent, issue, branch, review, memory }: PartPr
       );
     }
   }
+  parts.push(
+    "Start your final report with `no changes: <reason>` only when the brief says to change nothing under a stated condition and that condition holds. For this outcome, give the reason and omit the Evidence section.",
+  );
   if (memory) parts.push(memorySection(memory));
   parts.push(
     shipSteps(

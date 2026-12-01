@@ -21,6 +21,9 @@ import { appendJsonLine, writeJsonAtomic } from "../control/files.ts";
 export const THREAD_FILE = "thread.jsonl";
 export const META_FILE = "thread.json";
 
+/** Acknowledged writes for a planned owner gate, keyed by its durable question id. */
+export type PlanGateStage = "commented" | "moved" | "notified";
+
 /** The sidecar that points at the current session. The transcript itself is the JSONL. */
 export interface ThreadMeta {
   threadId: string;
@@ -35,6 +38,7 @@ export interface ThreadMeta {
   nextSeq: number;
   /** Input + cache read + cache write from the last usage event. */
   contextTokens: number;
+  planGateStages?: Record<string, PlanGateStage>;
 }
 
 /** An item before the store gives it a seq, id and time. */
@@ -167,6 +171,11 @@ function parseMeta(text: string | undefined, cwd: string): ThreadMeta {
         typeof value.contextTokens === "number" && value.contextTokens >= 0
           ? value.contextTokens
           : 0,
+      ...(value.planGateStages !== undefined &&
+      value.planGateStages !== null &&
+      typeof value.planGateStages === "object"
+        ? { planGateStages: value.planGateStages }
+        : {}),
       ...(typeof value.harness === "string" ? { harness: value.harness as HarnessId } : {}),
       ...(typeof value.sessionId === "string" ? { sessionId: value.sessionId } : {}),
     };
@@ -234,9 +243,13 @@ export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
   let items: CoordinatorItem[] = [];
   let loaded = false;
 
+  let metaWrites = Promise.resolve();
   async function saveMeta(): Promise<ThreadMeta> {
-    await writeJsonAtomic(metaPath, meta);
-    return { ...meta };
+    const snapshot = { ...meta };
+    const write = metaWrites.then(() => writeJsonAtomic(metaPath, snapshot));
+    metaWrites = write.catch(() => {});
+    await write;
+    return snapshot;
   }
 
   return {

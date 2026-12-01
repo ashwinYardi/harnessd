@@ -16,9 +16,11 @@ import type {
 import type { BoardWriter, CommentIssueBody } from "../server/board-writer.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError } from "../server/router.ts";
-import type { ThreadStore } from "./chat-store.ts";
+import type { PlanGateStage, ThreadStore } from "./chat-store.ts";
 
 /** How long a route-level answer idempotency answer is kept, as the board writer does. */
+import { ownerAnswersSection, readOwnerAnswer } from "./owner-gate.ts";
+
 export const ANSWER_TTL_MS = 24 * 60 * 60 * 1_000;
 export const ANSWER_MAX_ENTRIES = 1_000;
 
@@ -60,6 +62,14 @@ export interface QuestionFeed {
   answerProgress(questionId: string): CoordinatorAnswerProgressItem | undefined;
   /** The open questions: question items with no answer item yet, oldest first. */
   openQuestions(): CoordinatorQuestionItem[];
+  load(): Promise<void>;
+  /** A planned gate is asked once, even after its card was answered. */
+  planQuestionForPart(
+    partId: string,
+    question: string,
+  ): Promise<CoordinatorQuestionItem | undefined>;
+  planGateStage(questionId: string): PlanGateStage | undefined;
+  savePlanGateStage(questionId: string, stage: PlanGateStage): Promise<void>;
   /** The question with this id, when the thread holds one. */
   question(questionId: string): CoordinatorQuestionItem | undefined;
   /** The answer of a question, when one exists. */
@@ -107,9 +117,23 @@ export function createQuestionFeed(options: QuestionFeedOptions): QuestionFeed {
   }
 
   return {
+    load: () => options.thread.load(),
+
     async record(question) {
       const thread = await ready();
+      const partId = question.source === "plan" ? question.movedIssueIds[0] : undefined;
+      const id =
+        partId === undefined
+          ? undefined
+          : `plan-gate-${createHash("sha256")
+              .update(JSON.stringify([partId, question.question]))
+              .digest("hex")}`;
+      if (id !== undefined) {
+        const existing = this.question(id);
+        if (existing !== undefined) return existing;
+      }
       const item = (await thread.append({
+        ...(id === undefined ? {} : { id }),
         type: "question",
         issueKey: question.issueKey,
         issueId: question.issueId,
@@ -168,6 +192,30 @@ export function createQuestionFeed(options: QuestionFeedOptions): QuestionFeed {
         else if (item.type === "question") questions.push(item);
       }
       return questions.filter((question) => !answered.has(question.id));
+    },
+
+    async planQuestionForPart(partId, question) {
+      const thread = await ready();
+      return thread.items.find(
+        (item): item is CoordinatorQuestionItem =>
+          item.type === "question" &&
+          item.source === "plan" &&
+          item.question === question &&
+          item.movedIssueIds.includes(partId),
+      );
+    },
+
+    planGateStage(questionId) {
+      // Previously recorded cards were created after their part entered Needs input.
+      if (!questionId.startsWith("plan-gate-")) return "notified";
+      return options.thread.meta.planGateStages?.[questionId];
+    },
+
+    async savePlanGateStage(questionId, stage) {
+      const thread = await ready();
+      await thread.updateMeta({
+        planGateStages: { ...thread.meta.planGateStages, [questionId]: stage },
+      });
     },
 
     question(questionId) {
@@ -257,77 +305,6 @@ export function commentBody(question: string, answer: string): string {
   return `**Owner answer to** ${question}: ${answer}\n`;
 }
 
-/** An ATX heading line outside a fenced code block: 1-6 hashes, at most three spaces in. */
-const HEADING_LINE = /^ {0,3}#{1,6}(?:[ \t]|$)/;
-/** The `### Owner answers` heading, exactly as this flow writes it (D-063). */
-const OWNER_ANSWERS_LINE = /^ {0,3}###[ \t]+Owner answers(?:[ \t]+#+)?[ \t]*$/;
-/** A fenced code block's opening or closing run: three or more backticks or tildes. */
-const FENCE_RUN = /^ {0,3}(`{3,}|~{3,})/;
-
-/**
- * The fence a line opens, when it opens one (PR review R1): three or more backticks or
- * tildes, at most three spaces in. A backtick fence's info string cannot hold a backtick,
- * so a stray fence in prose stays prose.
- */
-function openedFence(body: string): { char: string; length: number } | undefined {
-  const run = FENCE_RUN.exec(body);
-  const marks = run?.[1];
-  if (run === null || marks === undefined) return undefined;
-  // A backtick fence's info string cannot hold a backtick, or the line is plain content.
-  if (marks.charAt(0) === "`" && body.slice(run[0].length).includes("`")) return undefined;
-  return { char: marks.charAt(0), length: marks.length };
-}
-
-/**
- * Whether a line closes an open fence (PR review R1): the same character as the opening
- * run, at least as long, and nothing after it but whitespace — so a `# Setup` comment or a
- * nested example inside the block cannot end it.
- */
-function closesFence(body: string, open: { char: string; length: number }): boolean {
-  const run = FENCE_RUN.exec(body);
-  const marks = run?.[1];
-  if (run === null || marks === undefined) return false;
-  if (marks.charAt(0) !== open.char || marks.length < open.length) return false;
-  return /^[ \t]*$/.test(body.slice(run[0].length));
-}
-
-/**
- * Where the `### Owner answers` section runs (PR review R1): from its heading line to the
- * next heading line, both outside fenced code blocks — a `# Setup` comment in a shell
- * example is content, not a boundary, so the answer lands after the closing fence, never
- * inside it. `sectionEnd` is null when no heading follows; undefined when no heading sits
- * outside a fence, so the answer starts a fresh section instead of landing in an example.
- */
-function ownerAnswersSection(
-  base: string,
-): { headingEnd: number; sectionEnd: number | null } | undefined {
-  let inFence: { char: string; length: number } | undefined;
-  let headingEnd: number | undefined;
-  let lineStart = 0;
-  while (lineStart < base.length) {
-    const lineEnd = base.indexOf("\n", lineStart);
-    const stop = lineEnd === -1 ? base.length : lineEnd;
-    const raw = base.slice(lineStart, stop);
-    const body = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    if (inFence === undefined) {
-      const fence = openedFence(body);
-      if (fence !== undefined) {
-        inFence = fence;
-      } else if (headingEnd === undefined) {
-        const owner = OWNER_ANSWERS_LINE.exec(body);
-        if (owner !== null) headingEnd = lineStart + owner[0].length;
-      } else if (HEADING_LINE.test(body)) {
-        return { headingEnd, sectionEnd: lineStart };
-      }
-    } else if (closesFence(body, inFence)) {
-      inFence = undefined;
-    }
-    if (lineEnd === -1) break;
-    lineStart = lineEnd + 1;
-  }
-  return headingEnd === undefined ? undefined : { headingEnd, sectionEnd: null };
-}
-
 /** The parent description with the answer appended under its own section (D-063). */
 export function withOwnerAnswer(description: string, question: string, answer: string): string {
   const line = `- ${question} → ${answer}`;
@@ -398,6 +375,12 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
     if (feed.answerOf(questionId) !== undefined) {
       throw new HttpError(409, "already_answered", "That question already has an answer.");
     }
+    if (question.source === "plan") {
+      const stage = feed.planGateStage(questionId);
+      if (stage === undefined || stage === "commented") {
+        throw new HttpError(409, "gate_pending", "The part is still being parked. Retry shortly.");
+      }
+    }
     const checkpoint = feed.answerProgress(questionId);
     const attempt =
       checkpoint === undefined
@@ -408,7 +391,8 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
               : { option: checkpoint.option }),
             idempotencyKey: checkpoint.idempotencyKey,
           };
-    const text = attempt.option ?? attempt.answer ?? "";
+    const reply = attempt.option ?? attempt.answer ?? "";
+    const text = question.source === "plan" ? reply.trim() : reply;
     if (text.trim() === "") {
       throw new HttpError(400, "invalid_body", "the request body is invalid", {
         answer: "Give an option or a free-text answer.",
@@ -440,12 +424,12 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
         moved: new Set(checkpoint.movedIssueIds),
       };
     }
-    // A first attempt requires the parent in Needs input; a retry continues from the
-    // recorded progress, whose own writes may already have moved it back to Ready.
+    // A planned gate belongs to a part, and a manual Ready move leaves its card open.
+    // Other questions still require the parent in Needs input on the first attempt.
     feed.beginAnswer(questionId);
     let commentUrl = checkpoint?.commentUrl;
     try {
-      if (progress === undefined) {
+      if (progress === undefined && question.source !== "plan") {
         const parent = await options.writer.detail(question.issueKey);
         if (parent.issue.state.toLowerCase() !== NEEDS_INPUT) {
           throw new HttpError(409, "resolved", `${question.issueKey} is no longer in Needs input.`);
@@ -495,6 +479,19 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
       for (const movedId of question.movedIssueIds) {
         if (progress.moved.has(movedId)) continue;
         const moved = await linear.getIssue(movedId);
+        if (question.source === "plan") {
+          const current = await options.writer.detail(moved.key);
+          if (movedId !== question.issueId) {
+            const before = current.description ?? "";
+            if (readOwnerAnswer(before, question.question) !== text.trim()) {
+              await options.writer.edit(moved.key, {
+                description: withOwnerAnswer(before, question.question, text),
+                idempotencyKey: `${attempt.idempotencyKey}:description:${movedId}`,
+              });
+            }
+          }
+          if (moved.state.toLowerCase() !== NEEDS_INPUT) continue;
+        }
         await options.writer.move(moved.key, {
           state: "Ready",
           idempotencyKey: `${attempt.idempotencyKey}:move:${movedId}`,
@@ -565,8 +562,14 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
 /** The Linear-side path (MET-315): the loop's per-tick resolved-outside sweep. */
 export interface SweepOptions {
   feed: QuestionFeed;
-  /** The one Linear read the sweep makes per open question: the issue's state. */
-  linear: { getIssue(issueId: string): Promise<{ key: string; state: string; url?: string }> };
+  linear: {
+    getIssue(
+      issueId: string,
+    ): Promise<{ key: string; state: string; description?: string; url?: string }>;
+    updateDescription?(issueId: string, description: string): Promise<void>;
+    moveTo?(issueId: string, state: "Ready"): Promise<void>;
+    comment?(issueId: string, body: string): Promise<string>;
+  };
   log: (line: string) => void;
 }
 
@@ -575,16 +578,59 @@ export interface SweepOptions {
  * input with no chat answer, so the card closes and the Linear path keeps working. A
  * question this process is answering stays open — while an attempt runs and after a
  * partial failure left recorded progress — because its own writes may have moved the
- * issue already, and closing the card then would strand the retry (review R1). One read
- * per open question, through the loop's `safely` at the call site.
+ * issue already, and closing the card then would strand the retry (review R1). Planned
+ * gates require an answer in Linear. A state move alone keeps their cards open.
  */
 export async function sweepResolvedOutside(options: SweepOptions): Promise<void> {
+  await options.feed.load();
   for (const question of options.feed.openQuestions()) {
     const answerStarted = () =>
       options.feed.isAnswerInFlight(question.id) ||
       options.feed.answerProgress(question.id) !== undefined ||
       options.feed.answerOf(question.id) !== undefined;
     if (answerStarted()) continue;
+    if (question.source === "plan") {
+      const partId = question.movedIssueIds[0];
+      if (partId === undefined) continue;
+      const part = await options.linear.getIssue(partId);
+      const parent =
+        partId === question.issueId ? part : await options.linear.getIssue(question.issueId);
+      const before = part.description ?? "";
+      const partAnswer = readOwnerAnswer(before, question.question);
+      const answer = partAnswer ?? readOwnerAnswer(parent.description ?? "", question.question);
+      if (answerStarted()) continue;
+      if (answer === undefined) continue;
+      options.feed.beginAnswer(question.id);
+      try {
+        if (partAnswer === undefined) {
+          if (options.linear.updateDescription === undefined) continue;
+          await options.linear.updateDescription(
+            partId,
+            withOwnerAnswer(before, question.question, answer),
+          );
+        }
+        if (part.state.toLowerCase() === NEEDS_INPUT) {
+          if (options.linear.moveTo === undefined) continue;
+          await options.linear.moveTo(partId, "Ready");
+        }
+        const commentId = await options.linear.comment?.(
+          question.issueId,
+          commentBody(question.question, answer),
+        );
+        await options.feed.appendAnswer({
+          questionId: question.id,
+          answer,
+          ...(commentId !== undefined && parent.url !== undefined
+            ? { commentUrl: `${parent.url}#comment-${commentId}` }
+            : {}),
+          resolvedOutside: true,
+        });
+        options.log(`coordinator chat: ${part.key} answered outside the chat; question closed`);
+      } finally {
+        options.feed.endAnswer(question.id);
+      }
+      continue;
+    }
     const issue = await options.linear.getIssue(question.issueId);
     if (issue.state.toLowerCase() === NEEDS_INPUT || answerStarted()) continue;
     await options.feed.appendAnswer({

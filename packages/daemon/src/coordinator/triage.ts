@@ -750,7 +750,8 @@ export interface RunTriage {
  * Classifies one failed run (D-068). `adapter` is the harness's own result and `outcome` the
  * result after the ship step, which can turn an ok run into an error. A Linear, GitHub or
  * network error is external; a stall, timeout, sign-in or harness error is harness (D-048);
- * anything else, such as a turn cap or a ship step with no changes, is code.
+ * anything else, such as a turn cap or an unqualified no-change ship result, is code.
+ * The loop settles accepted `no changes:` reports before failure triage (D-081).
  */
 export function classifyRunFailure(adapter: RunResult, outcome: RunResult = adapter): RunTriage {
   const text = oneLine(outcome.error ?? "");

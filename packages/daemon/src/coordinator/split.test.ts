@@ -432,3 +432,25 @@ test("a part body lists its decision IDs and the grill calls it follows (D-044)"
 test("splitIssue refuses an empty plan when nothing exists yet", async () => {
   await assert.rejects(splitIssue(parent, [], fakeLinear().linear), /nothing to split/);
 });
+
+test("the part body stores its owner gate before Out of scope", () => {
+  const part = plan[0] as PlanPart;
+  const body = formatPartDescription(
+    parent,
+    {
+      ...part,
+      ownerGate: {
+        question: "Which mark?",
+        trigger: "taste_no_precedent",
+        options: ["Round", "Square"],
+        recommendation: "Round",
+      },
+    },
+    "backend",
+  );
+  assert.match(
+    body,
+    /\*\*Owner gate\*\*[\s\S]+Which mark\?[\s\S]+taste_no_precedent[\s\S]+Round[\s\S]+Square[\s\S]+Round[\s\S]+\*\*Out of scope\*\*/,
+  );
+  assert.doesNotMatch(formatPartDescription(parent, part, "backend"), /\*\*Owner gate\*\*/);
+});

@@ -11,6 +11,7 @@ import {
   type AdapterRun,
   type BoardSnapshot,
   type Call,
+  type CoordinatorQuestionItem,
   type EscalationTrigger,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -80,6 +81,7 @@ import {
 import { advanceMerges, pendingMerge } from "./merge.ts";
 import { type MetricsRecorder, metricsRoleOf, withMetrics } from "./metrics.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
+import { OWNER_GATE_HEADING, type OwnerGate, readOwnerGate } from "./owner-gate.ts";
 import {
   PLAN_RULE_DECISIONS,
   PLAN_RULE_FIXES,
@@ -2097,6 +2099,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       let outcome: RunResult = result;
       /** Set when the PR body misses Done-when evidence and the builder gets one fix (D-066). */
       let evidenceBack: QaFeedback | undefined;
+      let noChangesReason: string | undefined;
       if (result.status === "ok" && entry.role !== "qa" && entry.worktree !== "") {
         const env = runEnvs.get(entry.issueId);
         const title = runTitles.get(entry.issueId) ?? entry.issueKey;
@@ -2186,7 +2189,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             );
           }
         } else {
-          outcome = { ...result, status: "error", error: shipped.error };
+          const report = shipped.error === "no changes" ? result.finalText?.trim() : undefined;
+          const reason = report?.match(/^no changes:\s*(\S[\s\S]*)$/i)?.[1];
+          if (reason === undefined) {
+            outcome = { ...result, status: "error", error: shipped.error };
+          } else {
+            noChangesReason = maskEnvSecrets(reason, { ...process.env, ...options.env, ...env })
+              .replace(/\s+/g, " ")
+              .slice(0, 300);
+          }
         }
       }
       partFailure.get(entry)?.(outcome.status);
@@ -2198,7 +2209,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       runParents.delete(entry.issueId);
       runHarnesses.delete(entry.issueId);
       if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
-      if (
+      if (noChangesReason !== undefined) {
+        const detail = `Builder reports no changes: "${noChangesReason}"`;
+        await escalate(
+          { id, key: entry.issueKey, ...(entry.issueUrl ? { url: entry.issueUrl } : {}) },
+          "builder reports no changes",
+          detail,
+          `**harnessd**: ${detail}`,
+        );
+        log(`${entry.issueKey}: builder reports no changes (${noChangesReason}), Needs input`);
+      } else if (
         resumed &&
         result.status === "error" &&
         (result.turns === undefined || result.turns === 0)
@@ -2785,16 +2805,66 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     return ready;
   }
 
-  /** Ready sub-issues in priority order; parts must be unblocked, QA needs every part reviewed. */
+  async function askOwnerGate(
+    issue: LinkedIssue,
+    gate: OwnerGate,
+    feed: QuestionFeed,
+    recorded: CoordinatorQuestionItem | undefined,
+  ): Promise<void> {
+    const question =
+      recorded ??
+      (await feed.record({
+        ...gate,
+        source: "plan",
+        issueId: issue.parentId ?? issue.id,
+        issueKey: issue.parentKey ?? issue.key,
+        movedIssueIds: [issue.id],
+      }));
+    let stage = feed.planGateStage(question.id);
+    if (stage === undefined) {
+      const comment = [
+        `**harnessd**: ${gate.question}`,
+        ...(gate.options === undefined ? [] : ["", ...gate.options.map((option) => `- ${option}`)]),
+        ...(gate.recommendation === undefined
+          ? []
+          : ["", `Recommendation: ${gate.recommendation}`]),
+      ].join("\n");
+      await linear.comment(issue.id, comment);
+      await feed.savePlanGateStage(question.id, "commented");
+      stage = "commented";
+    }
+    if (stage === "commented") {
+      if (issue.state.toLowerCase() === "ready") await linear.moveTo(issue.id, "Needs input");
+      await feed.savePlanGateStage(question.id, "moved");
+      stage = "moved";
+    }
+    if (stage === "moved") {
+      await notifier.notify({
+        kind: "needs_input",
+        issue: { key: issue.key, url: issue.url },
+        prs: [],
+        reason: "owner answer required",
+        detail: gate.question,
+      });
+      await feed.savePlanGateStage(question.id, "notified");
+    }
+  }
+
+  /** Ready sub-issues in priority order, plus parked gates whose writes may need recovery. */
   async function dispatchEligible(
     s: LoopState,
     report: TickReport,
     waiting: Set<string>,
     parentStates: Map<string, boolean>,
+    gateAttempts: Set<string>,
   ): Promise<void> {
     const max = config.limits.max_concurrent;
     if (pausedNow) return;
-    const candidates = await linear.listReadyContaining(team, PART_MARKER_PREFIX);
+    const candidates = await linear.listReadyContaining(
+      team,
+      PART_MARKER_PREFIX,
+      options.questions === undefined ? undefined : OWNER_GATE_HEADING,
+    );
     const { ids: admitted, parents: holders } = admittedParents(await inFlightParents(s));
     const needsInput = new Set(holders.filter((p) => p.needsInput).map((p) => p.id));
     for (const issue of candidates) {
@@ -2819,7 +2889,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         )
       )
         continue;
-      if (marker === undefined || (marker.role !== "qa" && s.inFlight.length >= max)) continue;
+      if (marker === undefined) continue;
       const parentRecord = issue.parentId === undefined ? undefined : s.splits?.[issue.parentId];
       // A child the parent's split record does not list belongs to an older plan: leave it
       // alone, with no move and no comment (MET-217). A parent without a record keeps D-050's
@@ -2852,6 +2922,42 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         noteWait(issue.id, issue.key, holders, waiting);
         continue;
       }
+      const ready = issue.state.toLowerCase() === "ready";
+      if (marker.role !== "qa") {
+        if (issue.blockedBy.length > 0) continue;
+        const gate = readOwnerGate(issue.description);
+        if (gate.status === "waiting") {
+          if (issue.blockers.some((blocker) => blocker.state.toLowerCase() !== "done")) continue;
+          if (gateAttempts.has(issue.id)) continue;
+          const feed = options.questions;
+          if (feed !== undefined && gate.gate !== undefined) {
+            const details = gate.gate;
+            const question = await feed.planQuestionForPart(issue.id, details.question);
+            if (
+              question === undefined ||
+              (feed.planGateStage(question.id) !== "notified" &&
+                feed.answerOf(question.id) === undefined &&
+                !feed.isAnswerInFlight(question.id))
+            ) {
+              gateAttempts.add(issue.id);
+              await safely(`ask the owner gate for ${issue.key}`, () =>
+                askOwnerGate(issue, details, feed, question),
+              );
+              continue;
+            }
+          }
+          if (ready) {
+            waiting.add(issue.id);
+            if (waited.get(issue.id) !== "owner answer") {
+              waited.set(issue.id, "owner answer");
+              log(`${issue.key} waits for an owner answer`);
+            }
+          }
+          continue;
+        }
+        if (s.inFlight.length >= max) continue;
+      }
+      if (!ready) continue;
       let qa: QaContext | undefined;
       if (marker.role === "qa") {
         if (issue.parentId === undefined) continue;
@@ -2912,8 +3018,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           continue;
         }
         qa = { parent, parts, approvedHeads };
-      } else if (issue.blockedBy.length > 0) {
-        continue;
       }
       await dispatch(s, issue, marker.role, qa, report);
     }
@@ -3937,13 +4041,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     }
     const waiting = new Set<string>();
+    const gateAttempts = new Set<string>();
     // The review of an In Review part starts before QA sees the same head (MET-224).
     await reviewRound.dispatchReviews(s, report);
     // One parent read per tick for the unfinished-split check (MET-289).
     const parentStates = new Map<string, boolean>();
-    await dispatchEligible(s, report, waiting, parentStates);
+    await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
     await splitReady(report, waiting);
-    await dispatchEligible(s, report, waiting, parentStates);
+    await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
     clearWaits(waiting);
     await save();
     report.paused = pausedNow;
