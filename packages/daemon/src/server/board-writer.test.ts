@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, test } from "node:test";
 import type { BoardIssue, IssueDetail } from "@harnessd/shared";
 import type { LoopSnapshot } from "../coordinator/loop.ts";
 import { type LinearClient, LinearError } from "../linear/client.ts";
-import { MarkdownSourceError } from "../tasks/markdown.ts";
+import { MarkdownSourceError, MarkdownTaskSource } from "../tasks/markdown.ts";
 import { type BoardWriter, createBoardWriter, issueRoutes } from "./board-writer.ts";
 import { startDaemon } from "./daemon.ts";
 import { createEventBus } from "./events.ts";
@@ -752,4 +756,110 @@ test("two parallel writes reach Linear in the order they were sent", async () =>
     post(daemon.url, "/api/issues", { title: "Second", idempotencyKey: "parallel-key-2" }),
   ]);
   assert.deepEqual(order, ["First", "Second"]);
+});
+
+// --- Markdown source (MET-392, D-073, D-088) -------------------------------------------
+
+async function markdownWriter() {
+  const repo = await mkdtemp(join(tmpdir(), "harnessd-bw-md-"));
+  mdRoots.push(repo);
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  git("config", "user.email", "t@example.com");
+  git("config", "user.name", "t");
+  await writeFile(join(repo, "README.md"), "hi\n");
+  git("add", ".");
+  git("commit", "-qm", "init");
+  const source = new MarkdownTaskSource({ repoDir: repo });
+  const board = createBoardSource({ read: () => source.listBoard(), loop: () => idle });
+  const made = makeWriter({ linear: source as unknown as LinearClient, board });
+  const daemon = await serve(made.writer);
+  return { repo, source, daemon, ...made };
+}
+
+const mdRoots: string[] = [];
+after(async () => {
+  for (const root of mdRoots) await rm(root, { recursive: true, force: true });
+});
+
+test("markdown source: create, edit, move, reorder, comment and cancel go through the routes", async () => {
+  const { repo, source, daemon } = await markdownWriter();
+  const created = await post(daemon.url, "/api/issues", {
+    title: "First",
+    description: "## Why\n\nBecause.",
+    state: "Ready",
+    idempotencyKey: "md-create-first1",
+  });
+  assert.equal(created.status, 200);
+  const first = (await created.json()) as BoardIssue;
+  assert.equal(first.key, "T-1");
+  assert.equal(first.url, ".harnessd/tasks/T-1.md");
+  const second = (await (
+    await post(daemon.url, "/api/issues", {
+      title: "Second",
+      state: "Ready",
+      idempotencyKey: "md-create-second",
+    })
+  ).json()) as BoardIssue;
+  assert.equal(second.key, "T-2");
+
+  const edited = await post(daemon.url, "/api/issues/T-1/edit", {
+    title: "First, edited",
+    priority: 2,
+    idempotencyKey: "md-edit-first-1",
+  });
+  assert.equal(edited.status, 200);
+  assert.equal(((await edited.json()) as BoardIssue).title, "First, edited");
+  assert.match(await readFile(join(repo, ".harnessd/tasks/T-1.md"), "utf8"), /First, edited/);
+
+  // Reorder: T-2 goes to the top of Ready, then after T-1 again.
+  const top = await post(daemon.url, "/api/issues/T-2/move", {
+    state: "Ready",
+    after: null,
+    idempotencyKey: "md-move-top-001",
+  });
+  assert.equal(top.status, 200);
+  assert.deepEqual(
+    (await source.listReady()).map((i) => i.key),
+    ["T-2", "T-1"],
+  );
+  const after1 = await post(daemon.url, "/api/issues/T-2/move", {
+    state: "Ready",
+    after: "T-1",
+    idempotencyKey: "md-move-after1",
+  });
+  assert.equal(after1.status, 200);
+  assert.deepEqual(
+    (await source.listReady()).map((i) => i.key),
+    ["T-1", "T-2"],
+  );
+
+  const moved = await post(daemon.url, "/api/issues/T-1/move", {
+    state: "In Review",
+    idempotencyKey: "md-move-state-1",
+  });
+  assert.equal(((await moved.json()) as BoardIssue).state, "In Review");
+
+  const commented = await post(daemon.url, "/api/issues/T-1/comment", {
+    body: "Looks right to me.",
+    idempotencyKey: "md-comment-001",
+  });
+  assert.equal(commented.status, 200);
+  const file = await readFile(join(repo, ".harnessd/tasks/T-1.md"), "utf8");
+  assert.match(file, /## Comments/);
+  assert.match(file, /· owner\n/);
+  assert.match(file, /Looks right to me\./);
+
+  const canceled = await post(daemon.url, "/api/issues/T-2/move", {
+    state: "Canceled",
+    idempotencyKey: "md-cancel-0001",
+  });
+  assert.equal(canceled.status, 200);
+  assert.match(await readFile(join(repo, ".harnessd/tasks/T-2.md"), "utf8"), /state: "Canceled"/);
+  assert.deepEqual(
+    (await source.listBoard()).map((i) => i.key),
+    ["T-1"],
+    "a canceled task leaves the board and keeps its file",
+  );
 });

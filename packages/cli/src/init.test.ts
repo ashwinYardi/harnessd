@@ -62,6 +62,10 @@ interface FakeOptions {
   installed?: string[];
   files?: Record<string, string>;
   confirm?: boolean;
+  /** A Linear key is in the environment. Default true, so the config stays the template. */
+  linearKey?: boolean;
+  /** The pick when init asks which task source to use; unset: no terminal to ask on. */
+  source?: "linear" | "markdown";
   /** Labels launchd has loaded. */
   loaded?: boolean;
   failInstall?: string;
@@ -89,7 +93,10 @@ function fake(o: FakeOptions = {}) {
     homedir: HOME,
     uid: 501,
     cwd: REPO,
-    env: { PATH: `/Users/ada/.npm/_npx/abc/node_modules/.bin:${BIN}:/usr/bin` },
+    env: {
+      PATH: `/Users/ada/.npm/_npx/abc/node_modules/.bin:${BIN}:/usr/bin`,
+      ...(o.linearKey === false ? {} : { LINEAR_API_KEY: "lin_api_test" }),
+    },
     nodePath: "/opt/homebrew/Cellar/node@24/24.1.0/bin/node",
     packDir: PACK_DIR,
     fs: {
@@ -132,6 +139,14 @@ function fake(o: FakeOptions = {}) {
           confirm: async (q: string) => {
             asked.push(q);
             return o.confirm ?? false;
+          },
+        }),
+    ...(o.source === undefined
+      ? {}
+      : {
+          chooseSource: async () => {
+            asked.push("source");
+            return o.source ?? "markdown";
           },
         }),
     sleep: async () => {},
@@ -559,7 +574,12 @@ test("end to end on disk: init installs the pack, re-run keeps it, sync gives it
   assert.equal(await runInit(["--no-service"], io, sys), 0, out.join("\n"));
   const globalDir = join(home, ".harnessd");
   const config = await readFile(join(globalDir, "config.toml"), "utf8");
-  assert.ok(config.startsWith(CONFIG_TEMPLATE));
+  // No Linear key in the injected home or env, and no terminal: init writes markdown.
+  assert.ok(
+    config.startsWith(
+      CONFIG_TEMPLATE.replace('# task_source = "linear"', 'task_source = "markdown"'),
+    ),
+  );
   assert.match(
     config,
     /\[skills\.impeccable\]\nupstream = "pbakaus\/impeccable"\ncommit = "b49177d/,
@@ -642,4 +662,77 @@ test("end to end on disk: init installs the pack, re-run keeps it, sync gives it
     );
   }
   assert.deepEqual((await syncRepo({ repoDir: self, globalDir })).changed, []);
+});
+
+test("no Linear key and no terminal: init writes task_source = markdown (MET-392)", async () => {
+  const f = fake({ installed: ALL, linearKey: false });
+  assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
+  const config = f.files.get(CONFIG) ?? "";
+  assert.match(config, /^task_source = "markdown"$/m);
+  assert.doesNotMatch(config, /# task_source = "linear"/);
+  assert.ok(config.includes("# [linear]"), "the rest of the template stays");
+  assert.ok(f.out.some((l) => l.includes("local markdown tasks")));
+  assert.deepEqual(f.asked, []);
+});
+
+test("no Linear key and a terminal: a markdown pick writes task_source = markdown (MET-392)", async () => {
+  const f = fake({ installed: ALL, linearKey: false, source: "markdown" });
+  assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
+  assert.deepEqual(f.asked, ["source"]);
+  assert.match(f.files.get(CONFIG) ?? "", /^task_source = "markdown"$/m);
+});
+
+test("no Linear key and a Linear pick leaves task_source unset (MET-392)", async () => {
+  const f = fake({ installed: ALL, linearKey: false, source: "linear" });
+  assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
+  assert.equal(f.files.get(CONFIG), CONFIG_TEMPLATE + PINS);
+  assert.ok(f.out.some((l) => l.startsWith("tasks: Linear")));
+});
+
+test("a Linear key in the environment or the secret store skips the question (MET-392)", async () => {
+  const env = fake({ installed: ALL, source: "markdown" });
+  assert.equal(await runInit(["--no-service"], env.io, env.sys), 0);
+  assert.deepEqual(env.asked, []);
+  assert.equal(env.files.get(CONFIG), CONFIG_TEMPLATE + PINS);
+
+  const saved = fake({ installed: ALL, linearKey: false, source: "markdown" });
+  saved.sys.linearKeySaved = async () => true;
+  assert.equal(await runInit(["--no-service"], saved.io, saved.sys), 0);
+  assert.deepEqual(saved.asked, []);
+  assert.equal(saved.files.get(CONFIG), CONFIG_TEMPLATE + PINS);
+});
+
+test("an existing task_source is kept and init does not ask again (MET-392)", async () => {
+  const f = fake({
+    installed: ALL,
+    linearKey: false,
+    source: "markdown",
+    files: { [CONFIG]: 'task_source = "linear"\n' },
+  });
+  assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
+  assert.deepEqual(f.asked, []);
+  assert.match(f.files.get(CONFIG) ?? "", /^task_source = "linear"$/m);
+});
+
+test("--yes with no Linear key writes markdown without asking (MET-392)", async () => {
+  const f = fake({ installed: ALL, linearKey: false, source: "linear" });
+  assert.equal(await runInit(["--yes", "--no-service"], f.io, f.sys), 0);
+  assert.deepEqual(f.asked, []);
+  assert.match(f.files.get(CONFIG) ?? "", /^task_source = "markdown"$/m);
+});
+
+test("the key lookup reads the injected home, not the real one (MET-392)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-cli-key-"));
+  roots.push(root);
+  const f = fake({ installed: ALL, linearKey: false, source: "markdown" });
+  const home = join(root, "home");
+  f.sys.homedir = home;
+  const { createSecretStore } = await import("@harnessd/daemon");
+  await createSecretStore({ globalDir: join(home, ".harnessd"), env: {} }).save(
+    "linear.api_key",
+    "lin_api_injectedhome1234",
+  );
+  assert.equal(await runInit(["--no-service"], f.io, f.sys), 0);
+  assert.deepEqual(f.asked, [], "a key saved in the injected home skips the question");
+  assert.equal(f.files.get(join(home, ".harnessd", "config.toml")), CONFIG_TEMPLATE + PINS);
 });

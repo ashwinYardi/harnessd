@@ -142,6 +142,30 @@ test("a part title with a parent key prefix gives a commit and PR title with one
   assert.deepEqual(created[0]?.title.match(/MET-\d+/g), ["MET-124"]);
 });
 
+test("a markdown T- key gives a t-12 branch and a `T-12: <title>` PR title (MET-392)", async () => {
+  const r = await repo();
+  const worktrees = createGitWorktrees({ repoDir: r.dir, root: join(r.root, "md-worktrees") });
+  const worktree = await worktrees.create({ issueKey: "T-12", title: "Add the thing" });
+  assert.match(worktree.branch, /^t-12-/);
+  const { github, created } = fakeGithub();
+  await writeFile(join(worktree.path, "thing.ts"), "export const thing = true;\n");
+
+  const result = await shipPart({
+    worktree: worktree.path,
+    branch: worktree.branch,
+    issueKey: "T-12",
+    title: "T-12: Add the thing",
+    issueUrl: ".harnessd/tasks/T-12.md",
+    github,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(git(worktree.path, "log", "-1", "--format=%s"), "T-12: Add the thing");
+  assert.equal(created[0]?.title, "T-12: Add the thing", "the leading T-12: copy is cut");
+  assert.equal(created[0]?.head, worktree.branch);
+  assert.equal(shipTitle("T-12", "[T-3] Add the thing"), "T-12: Add the thing");
+});
+
 test("shipTitle cuts leading key prefixes only, and never adds a second key", () => {
   assert.equal(shipTitle("MET-124", "MET-123: cut spend"), "MET-124: cut spend");
   assert.equal(shipTitle("MET-124", "[MET-123] cut spend"), "MET-124: cut spend");

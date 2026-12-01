@@ -48,6 +48,38 @@ export function applyTableKey(
   return out === "" ? "" : `${out}\n`;
 }
 
+/**
+ * Sets a top-level `key` (one before the first `[table]`) to a string, or removes it when
+ * `value` is null. Other lines and comments stay. A new key goes after the last root key, or
+ * at the top of the file when the root has none (MET-392, D-026).
+ */
+export function applyRootKey(text: string, key: string, value: string | null): string {
+  const lines = text === "" ? [] : text.replace(/\n$/, "").split("\n");
+  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
+  const rootEnd = firstTable === -1 ? lines.length : firstTable;
+  const keyRe = new RegExp(`^\\s*${escapeRe(key)}\\s*=`);
+  const at = lines.slice(0, rootEnd).findIndex((l) => keyRe.test(l));
+  if (value === null) {
+    if (at === -1) return text;
+    lines.splice(at, 1);
+  } else if (at !== -1) {
+    lines[at] = `${key} = ${JSON.stringify(value)}`;
+  } else {
+    const line = `${key} = ${JSON.stringify(value)}`;
+    let last = -1;
+    lines.slice(0, rootEnd).forEach((l, i) => {
+      if (/^\s*[A-Za-z0-9_.-]+\s*=/.test(l)) last = i;
+    });
+    if (last !== -1) lines.splice(last + 1, 0, line);
+    else lines.splice(0, 0, line, ...(lines.length > 0 ? [""] : []));
+  }
+  const out = lines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/\n+$/, "");
+  return out === "" ? "" : `${out}\n`;
+}
+
 const locks = new Map<string, Promise<unknown>>();
 
 /**

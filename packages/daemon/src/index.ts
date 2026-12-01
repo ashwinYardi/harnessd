@@ -22,6 +22,7 @@ export {
   openCodeFailureReason,
 } from "./adapters/opencode.ts";
 export * from "./app.ts";
+export { applyRootKey } from "./config/edit.ts";
 export * from "./config/load.ts";
 export * from "./config/merge.ts";
 export * from "./config/team.ts";

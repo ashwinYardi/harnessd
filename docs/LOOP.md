@@ -123,6 +123,16 @@ The comment body, in markdown.
 - **Errors.** A git commit failure is a source error with the code `git`. It is a code-class failure, not an external one, so it never pauses intake (D-068). The `probe` check `tasks.markdown` reads the folder and the ref and fails only on a filesystem or git error.
 - **Self-update.** `.harnessd/tasks/` is on the kept-local-change list (D-042), so an edit to a tracked task file never blocks an update.
 
+#### The fixture test
+`coordinator/loop-markdown.test.ts` runs the whole loop on a repo with no Linear config: a temp git repo, a bare `origin`, the real markdown source, real worktrees and the real ship step. Fake adapters and a fake GitHub client stand in for the harness and the network. It drives these steps and asserts the task files, the comments and the `harnessd/tasks` commits:
+1. A Ready task `T-1` is grilled and split into a part `T-2` and a QA task `T-3`, all files.
+2. The part builds, and the daemon ships it: the PR is `T-2: <title>` on a `t-2-…` branch, and the task moves to In Review.
+3. The reviewer approves, QA approves, and the merge gate squash-merges. The part, QA and parent files end Done.
+4. No part branch, local or on `origin`, contains `.harnessd/tasks`, and `harnessd/tasks` is never pushed.
+5. A grill escalation moves a task to Needs input. The Slack notice shows the key and `.harnessd/tasks/<key>.md`.
+
+The board writer, ctl, the issue routes and the coordinator chat use the same source. Cancel is `move --state Canceled`. Chat names the active source in its base prompt.
+
 ### How to add a source
 1. Implement `TaskSource` in `packages/daemon/src/tasks/`. Throw `TaskSourceError` with `not_found` for a missing issue.
 2. Register a factory in `tasks/registry.ts`: its id, the ids of its own status checks, and `create(deps)`.

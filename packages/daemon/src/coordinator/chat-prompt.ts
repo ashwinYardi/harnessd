@@ -2,6 +2,7 @@
 // the owner's text. See docs/COORDINATOR.md "Chat".
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { TaskSourceId } from "@harnessd/shared";
 import { stripFrontmatter } from "../memory/vault.ts";
 
 /** The skills whose full text the first prompt carries, as the grill's do (D-022). */
@@ -93,6 +94,19 @@ export interface ChatPromptOptions {
   skillsDir?: string;
   /** A compaction or harness-switch summary to carry into a cold session. */
   summary?: string;
+  /** The active task source (D-087); the base prompt names it. Default `linear`. */
+  taskSource?: TaskSourceId;
+}
+
+/** The base-prompt lines that name the task source the board and ctl work on (MET-392). */
+export function taskSourceNote(source: TaskSourceId): string {
+  if (source === "markdown") {
+    return [
+      "The task source is local markdown tasks (D-088). Each task is one file, `.harnessd/tasks/<key>.md`, with keys like `T-12`. No project tool is involved.",
+      "A comment lands in the task file. Cancel a task with `ctl move <key> --state Canceled`; the file stays. Write tasks only through `harnessd ctl`, never by editing a task file by hand.",
+    ].join("\n");
+  }
+  return "The task source is Linear. Issue keys look like `MET-12`.";
 }
 
 /** The full first prompt of a session (or of a cold restart). */
@@ -106,6 +120,8 @@ export async function buildChatPrompt(options: ChatPromptOptions): Promise<strin
     HEADLESS_NOTES,
     "## Permission",
     OWNER_PERMISSION,
+    "## Task source",
+    taskSourceNote(options.taskSource ?? "linear"),
   ];
   if (options.summary !== undefined && options.summary.trim() !== "") {
     sections.push("## Summary of the earlier conversation", options.summary.trim());
