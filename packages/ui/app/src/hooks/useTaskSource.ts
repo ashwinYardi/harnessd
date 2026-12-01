@@ -22,23 +22,29 @@ export function useTaskSource(onSaved?: () => Promise<boolean>) {
       live = false;
     };
   }, []);
+  // Counts saves. A read that started before a newer save describes the old source, so its
+  // answer never clears the settling guard or releases the newer save's hold.
+  const gen = useRef(0);
   const save = useCallback(
     async (next: TaskSource) => {
       const v = await saveTaskSource(next);
       setSource(v.source);
       setError(undefined);
       if (!onSaved) return;
+      const mine = ++gen.current;
       busy.current = true;
       setRefreshing(true);
       setStale(true);
+      let landed = false;
       try {
-        if (await onSaved()) setStale(false);
+        landed = await onSaved();
       } catch {
-        // Stays stale: a later successful read of the checks clears it (clearStale).
-      } finally {
-        busy.current = false;
-        setRefreshing(false);
+        // Stays stale: a later full read settles it (settle).
       }
+      if (mine !== gen.current) return;
+      if (landed) setStale(false);
+      busy.current = false;
+      setRefreshing(false);
     },
     [onSaved],
   );
@@ -48,14 +54,17 @@ export function useTaskSource(onSaved?: () => Promise<boolean>) {
    */
   const settle = useCallback(async (verify: () => Promise<boolean>) => {
     if (busy.current) return;
+    const mine = gen.current;
     busy.current = true;
+    let landed = false;
     try {
-      if (await verify()) setStale(false);
+      landed = await verify();
     } catch {
       // Still stale.
-    } finally {
-      busy.current = false;
     }
+    if (mine !== gen.current) return;
+    if (landed) setStale(false);
+    busy.current = false;
   }, []);
   return { source, error, save, settling: refreshing || stale, stale, settle };
 }
