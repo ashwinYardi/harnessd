@@ -28,4 +28,4 @@ D-018 says work comes through one task-source interface with Linear as the first
 
 ## Unchanged
 
-The 15 s board cache, the write-through upsert and the `board` event stay above the interface (D-024). No vendor SDK is added (D-002). The markdown source lands in MET-26.
+The 15 s board cache, the write-through upsert and the `board` event stay above the interface (D-024). No vendor SDK is added (D-002). The markdown source is D-088.

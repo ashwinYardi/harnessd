@@ -3,6 +3,7 @@ import { after, test } from "node:test";
 import type { BoardIssue, IssueDetail } from "@harnessd/shared";
 import type { LoopSnapshot } from "../coordinator/loop.ts";
 import { type LinearClient, LinearError } from "../linear/client.ts";
+import { MarkdownSourceError } from "../tasks/markdown.ts";
 import { type BoardWriter, createBoardWriter, issueRoutes } from "./board-writer.ts";
 import { startDaemon } from "./daemon.ts";
 import { createEventBus } from "./events.ts";
@@ -479,6 +480,30 @@ test("an unknown issue answers 404 and a Linear failure answers 502", async () =
   });
   assert.equal(failed.status, 502);
   assert.deepEqual(await failed.json(), { error: "linear_error", message: "Linear is down." });
+});
+
+test("a markdown source failure answers 502 task_source_error and not_found stays 404", async () => {
+  const broken = fakeLinear({
+    readIssue: async (key: string) => {
+      if (key === "T-404") throw new MarkdownSourceError("not_found", "Task T-404 not found.");
+      throw new MarkdownSourceError("git", "task write failed: git commit-tree failed");
+    },
+  });
+  const daemon = await serve(makeWriter({ linear: broken.client }).writer);
+  const failed = await post(daemon.url, "/api/issues/T-12/comment", {
+    body: "hi",
+    idempotencyKey: "comment-markdown1",
+  });
+  assert.equal(failed.status, 502);
+  assert.deepEqual(await failed.json(), {
+    error: "task_source_error",
+    message: "task write failed: git commit-tree failed",
+  });
+  const missing = await post(daemon.url, "/api/issues/T-404/comment", {
+    body: "hi",
+    idempotencyKey: "comment-markdown2",
+  });
+  assert.equal(missing.status, 404);
 });
 
 test("a running issue answers 409 busy on move and edit, but create and comment do not", async () => {

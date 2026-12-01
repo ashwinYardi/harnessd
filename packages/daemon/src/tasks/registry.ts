@@ -1,8 +1,8 @@
 // The task-source registry (D-087): a map from a source id to a factory that builds a
-// TaskSource and names that source's own status checks. This issue registers `linear` only;
-// MET-26 registers `markdown`.
+// TaskSource and names that source's own status checks. It holds `linear` and `markdown`.
 import type { MergedConfig } from "@harnessd/shared";
 import { LinearClient, type ListReadyOptions } from "../linear/client.ts";
+import { MarkdownTaskSource } from "./markdown.ts";
 import type { TaskSource } from "./source.ts";
 
 /** What a factory builds a source from. */
@@ -10,6 +10,10 @@ export interface TaskSourceDeps {
   config: MergedConfig;
   /** The saved Linear key, read on each request (D-030). Other sources may ignore it. */
   linearKey: () => Promise<string | undefined>;
+  /** The repo the markdown source keeps its task folder in. */
+  repoDir: string;
+  /** A log line sink; the markdown source reports a file it skipped. */
+  log?: (line: string) => void;
 }
 
 export interface TaskSourceEntry {
@@ -51,7 +55,18 @@ export const linearEntry: TaskSourceEntry = {
   },
 };
 
-/** The registry the daemon starts with: Linear only. */
+export const markdownEntry: TaskSourceEntry = {
+  id: "markdown",
+  checks: ["tasks.markdown"],
+  create({ repoDir, log }) {
+    return new MarkdownTaskSource({ repoDir, ...(log ? { log } : {}) });
+  },
+};
+
+/** The registry the daemon starts with: Linear and markdown. */
 export function defaultTaskSources(): Map<string, TaskSourceEntry> {
-  return new Map([[linearEntry.id, linearEntry]]);
+  return new Map([
+    [linearEntry.id, linearEntry],
+    [markdownEntry.id, markdownEntry],
+  ]);
 }

@@ -171,6 +171,8 @@ test("keeps the changes harnessd writes and still finds the pending update", asy
       "?? .agents/skills/tdd/SKILL.md",
       " M .harnessd/config.toml",
       "?? .harnessd/vault/notes.md",
+      " M .harnessd/tasks/T-1.md",
+      "?? .harnessd/tasks/T-2.md",
       "?? opencode.json",
       "",
     ].join("\n"),

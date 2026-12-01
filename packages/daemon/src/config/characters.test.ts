@@ -16,7 +16,7 @@ test("setup startup saves five mixed defaults and a restart leaves the file unto
   await mkdir(globalDir, { recursive: true });
   const file = join(globalDir, "config.toml");
   const original =
-    '# Keep these lines\n[agents.backend] # backend\nmodel = "" # default\n\n\n# Keep spacing\n';
+    'task_source = "linear"\n# Keep these lines\n[agents.backend] # backend\nmodel = "" # default\n\n\n# Keep spacing\n';
   await writeFile(file, original);
   const load = () => loadConfig({ globalDir, workspaceDir: join(repoDir, ".harnessd") });
   let seed = 32;

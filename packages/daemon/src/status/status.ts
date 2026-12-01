@@ -30,6 +30,7 @@ import {
   type SecretStore,
 } from "../secrets/store.ts";
 import { missingHookEvents } from "../sync/settings.ts";
+import { MarkdownTaskSource } from "../tasks/markdown.ts";
 import { defaultTaskSources, type TaskSourceRegistry } from "../tasks/registry.ts";
 import { resolveWorktreeRepo } from "../worktrees/index.ts";
 import {
@@ -960,6 +961,29 @@ function linearGroup(ctx: Ctx): Group {
   };
 }
 
+/** The markdown source's own check (D-088): the task folder and the harnessd/tasks ref read. */
+function markdownGroup(ctx: Ctx): Group {
+  return {
+    ids: ["tasks.markdown"],
+    run: async () => {
+      try {
+        return [
+          ok("tasks.markdown", await new MarkdownTaskSource({ repoDir: ctx.o.repoDir }).probe()),
+        ];
+      } catch (e) {
+        return [
+          bad(
+            "tasks.markdown",
+            "fail",
+            firstLine((e as Error).message),
+            "Run harnessd in a git clone and make sure .harnessd/tasks is readable.",
+          ),
+        ];
+      }
+    },
+  };
+}
+
 /** The blocking check of a selected source that has no registered factory (D-087). */
 function missingSourceGroup(id: string): Group {
   return {
@@ -1287,6 +1311,7 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
     githubGroup(ctx),
     // The Linear checks run for the linear source only (D-087, D-023).
     ...(source === "linear" ? [linearGroup(ctx)] : []),
+    ...(source === "markdown" && registry.has(source) ? [markdownGroup(ctx)] : []),
     ...(registry.has(source) ? [] : [missingSourceGroup(source)]),
     slackGroup(ctx),
     gitGroup(ctx),

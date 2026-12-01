@@ -20,6 +20,7 @@
 | 415 | `unsupported_media_type` |
 | 500 | `internal_error` |
 | 502 | `linear_error` (a Linear failure other than `not_found`; the message comes from Linear) |
+| 502 | `task_source_error` (a markdown source failure other than `not_found`; the message names the file or git step) |
 | 503 | `ctl_unavailable` (the coordinator chat's own `harnessd` shim could not be written) |
 
 ## Routes
@@ -120,7 +121,7 @@ The board's write path (code: `packages/daemon/src/server/board-writer.ts`, D-07
 - **Busy.** A move answers 409 `busy` when the issue key is in `loop.running()`, the set the board's `agent` mark comes from. The check runs inside the serialized write, right before the Linear call. Create and comment never answer busy.
 - **Comment.** `body` is non-empty markdown. The route posts it on the issue and returns the issue's `BoardIssue`; it posts no extra Linear comment and sends no Slack notice.
 - **Idempotency.** All three writes require `idempotencyKey`, 8 to 128 characters. The writer keeps the body hash and the answer in memory for 24 hours, at most 1,000 entries. A repeat with the same key and the same body returns the saved answer and makes no Linear call. A repeat with a different body answers 409 `idempotency_conflict`. A failed write is not saved, so a retry with the same key tries again. The map does not survive a daemon restart, and `loop.json` gains no key for it.
-- **Errors.** A Linear `not_found` answers 404 `not_found`. Any other Linear failure (network, GraphQL, auth, rate limit) answers 502 `linear_error` with the Linear message. No secret value appears in a message. A write is never retried silently.
+- **Errors.** A Linear `not_found` answers 404 `not_found`. Any other Linear failure (network, GraphQL, auth, rate limit) answers 502 `linear_error` with the Linear message. With the markdown source, `not_found` is 404 and any other source failure answers 502 `task_source_error` (D-088). No secret value appears in a message. A write is never retried silently.
 - **The board event.** Each successful write publishes one ephemeral `board` event on `/api/events` with the full `BoardSnapshot`, after upserting the changed issue into the board cache. The next 15 s poll reads Linear as before; when the poll returns an older copy (by Linear's `updatedAt`) than the written issue, the source keeps the written copy for that round. A write whose card is absent from a poll that started before it was recorded stays; a poll that starts after the write and omits the card removes it. Unmatched pending copies expire after two board polls. A comment never moves the cached card backwards: its state and `sortOrder` stay when the cached copy is as new as the comment's Linear read. The write logs one line, such as `board: moved MET-12 to Ready after MET-9`.
 
 `IssueDetail` is `{ "issue": BoardIssue, "description": string, "doneWhen": [{ "text", "checked" }], "parts": BoardIssue[], "pr"?: string }`. `doneWhen` comes from the existing `parseDoneWhen`. `parts` are the issue's Linear children. `pr` is the PR url in the loop's `shipped` record for the issue, or the part PRs (joined with `, `) when it is a parent.

@@ -48,6 +48,8 @@ export const SELF_UPDATE_KEPT_PATHS: readonly string[] = [
   ...SYNC_OUTPUT_PATHS,
   ".harnessd/vault/",
   ".harnessd/config.toml",
+  // Task files (D-088). The source commits them to harnessd/tasks, never to the branch.
+  ".harnessd/tasks/",
 ];
 
 /** A porcelain path is quoted with C-style escapes when it holds a space or a control byte. */

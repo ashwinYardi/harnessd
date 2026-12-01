@@ -6,6 +6,7 @@ import type { BoardIssue, IssueDetail } from "@harnessd/shared";
 import type { LoopSnapshot } from "../coordinator/loop.ts";
 import type { ListReadyOptions } from "../linear/client.ts";
 import { keyNumber } from "../linear/parse.ts";
+import { MarkdownSourceError } from "../tasks/markdown.ts";
 import { type TaskSource, TaskSourceError, type TaskSourceResolvers } from "../tasks/source.ts";
 import { type BodySpec, parseBody } from "./body.ts";
 import type { EventBus } from "./events.ts";
@@ -240,7 +241,10 @@ function sourceHttp(error: TaskSourceError): HttpError {
   if (error.code === "not_found") {
     return new HttpError(404, "not_found", error.message);
   }
-  // The Linear source keeps the `linear_error` code; a source-neutral code is MET-26's choice.
+  // The markdown source answers `task_source_error`; Linear keeps `linear_error` (D-088).
+  if (error instanceof MarkdownSourceError) {
+    return new HttpError(502, "task_source_error", error.message);
+  }
   return new HttpError(502, "linear_error", error.message);
 }
 
@@ -549,7 +553,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
     input: CommentIssueBody,
   ): Promise<{ issue: BoardIssue; commentId: string }> {
     const record = await readInScope(context, key);
-    const commentId = await context.linear.comment(record.issue.id, input.body);
+    const commentId = await context.linear.comment(record.issue.id, input.body, "owner");
     options.log(`board: commented ${key} (${oneLine(input.body).slice(0, 40)})`);
     return { issue: publish(record.board, "cached"), commentId };
   }
