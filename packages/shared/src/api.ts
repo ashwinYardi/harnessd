@@ -181,6 +181,12 @@ export interface TeamAgent {
   effort?: string;
   /** The skill names that narrow the role skill set; unset means the whole role set. */
   skills?: string[];
+  /**
+   * The `skills` list each config layer sets for this agent (MET-396), so a view can tell
+   * which layer narrows the role set. A missing key: that layer sets no list. An older
+   * daemon sends none.
+   */
+  skillsByLayer?: { global?: string[]; repo?: string[] };
   /** The agent's own instructions, every layer joined; "" when it has none. Always sent. */
   instructions?: string;
   /**

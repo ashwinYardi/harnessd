@@ -1973,6 +1973,22 @@ test("an instructions-only save writes only the instructions key and keeps each 
   }
 });
 
+test("GET /api/team names the skills list each layer sets (MET-396)", async () => {
+  const s = await serve({}, `${WORKSPACE}skills = ["tdd"]\n`);
+  try {
+    await writeFile(
+      join(s.globalDir, "config.toml"),
+      '[agents.docs]\nrole = "frontend"\nharness = "claude-code"\nskills = []\n',
+    );
+    const read = (await s.get("/api/team")) as { agents: TeamAgent[] };
+    const docs = read.agents.find((a) => a.name === "docs");
+    assert.deepEqual(docs?.skillsByLayer, { global: [], repo: ["tdd"] });
+    assert.deepEqual(read.agents.find((a) => a.name === "backend")?.skillsByLayer, {});
+  } finally {
+    await s.close();
+  }
+});
+
 const LIMITS_FILE = `# Workspace.
 [linear]
 team_id = "MET"

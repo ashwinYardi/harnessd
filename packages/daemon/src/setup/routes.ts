@@ -769,6 +769,14 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       ...(a.character === undefined ? {} : { character: a.character }),
       effort: a.effort ?? "",
       ...(a.skills === undefined ? {} : { skills: [...a.skills] }),
+      skillsByLayer: {
+        ...(globalLayer.agents[a.name]?.skills === undefined
+          ? {}
+          : { global: [...(globalLayer.agents[a.name]?.skills ?? [])] }),
+        ...(repoLayer.agents[a.name]?.skills === undefined
+          ? {}
+          : { repo: [...(repoLayer.agents[a.name]?.skills ?? [])] }),
+      },
       instructions: a.instructions
         .map((b) => b.text.trim())
         .filter((t) => t !== "")

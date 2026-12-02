@@ -503,14 +503,7 @@ export function MemberSheet({
 
   /** One save through the team route, as the sheet read the roster (the revision it holds). */
   const saveMember = useCallback(
-    async (
-      what: string,
-      change: MemberChange,
-      done?: () => void,
-      failed?: () => void,
-      /** After the save and the read, a second change to save against the fresh read. */
-      follow?: (fresh: Loaded) => MemberChange | undefined,
-    ) => {
+    async (what: string, change: MemberChange, done?: () => void, failed?: () => void) => {
       if (read.status !== "ready" || busyRef.current) return;
       busyRef.current = true;
       setBusy(true);
@@ -532,14 +525,9 @@ export function MemberSheet({
             : { name: row.name, role: row.role, harness: row.harness, model: row.model },
         );
       try {
-        let res = await saveTeam(rowsFor(read, change), read.revision, layer);
+        const res = await saveTeam(rowsFor(read, change), read.revision, layer);
         done?.();
-        const fresh = await load();
-        const next = fresh && follow?.(fresh);
-        if (fresh && next) {
-          res = await saveTeam(rowsFor(fresh, next), fresh.revision, layer);
-          await load();
-        }
+        await load();
         setNotice({
           kind: "saved",
           what,
@@ -723,15 +711,13 @@ export function MemberSheet({
       void saveMember("skills", { skills: next });
       return;
     }
-    // Every skill on clears the list of the picked layer (step 5). When the read after that
-    // save still narrows the member, another layer sets the list, so the picked layer then
-    // writes the whole role set to win over it (review R2).
-    void saveMember("skills", { skills: null }, undefined, undefined, (fresh) => {
-      const after = fresh.member?.skills;
-      return after !== undefined && role.some((n) => !after.includes(n))
-        ? { skills: role }
-        : undefined;
-    });
+    // Every skill on is one save with the revision the sheet read (D-086). It clears the
+    // picked layer's list (step 5), unless this repo is picked and the global layer narrows
+    // the role set: then the repo writes the whole set, which wins over it (review R2). A
+    // global save never writes the list for a repo's sake: a repo list still wins there.
+    const global = member.skillsByLayer?.global;
+    const globalNarrows = global !== undefined && role.some((n) => !global.includes(n));
+    void saveMember("skills", { skills: layer === "repo" && globalNarrows ? role : null });
   };
 
   return (
@@ -863,6 +849,11 @@ export function MemberSheet({
           </p>
         ) : (
           <SkillRows disabled={busy} member={member} onToggle={saveSkills} skills={skills} />
+        )}
+        {layer === "global" && member.skillsByLayer?.repo !== undefined && (
+          <p className="text-meta text-warning-foreground" data-slot="skills-shadowed">
+            This repo's config.toml sets its own skill list for {member.name}, so it wins here.
+          </p>
         )}
       </Section>
 
