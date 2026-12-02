@@ -8353,3 +8353,390 @@ test("the next run uses the saved own instructions and the narrowed skills (MET-
   assert.ok(third.prompt.includes("Repo own v1."), "the repo block stays");
   assert.deepEqual(third.skills, ["tdd"]);
 });
+
+// --- MET-399: the owner ends a hold, and a probe checks a harness with no limit read ----
+
+/** The backend agent runs on OpenCode with Codex as its fallback. */
+const BACKEND_ON_OPENCODE_WITH_FALLBACK = mergeLayers([
+  {
+    scope: "workspace",
+    dir: "/repo/.harnessd",
+    settings: { limits: { max_concurrent: 3 } },
+    agents: {
+      backend: {
+        harness: "opencode",
+        model: "opencode/main-model",
+        fallback_harness: "codex",
+        label: "backend",
+        keyPrefix: "agents.backend",
+      },
+    },
+    rules: [],
+    skills: [],
+    mcp: {},
+    skillSettings: {},
+  },
+]);
+
+function openCodeHoldSetup(extra: Partial<Parameters<typeof setup>[0]> = {}) {
+  const time = manualClock();
+  const opencode = fakeAdapter({ id: "opencode" });
+  const codex = fakeAdapter({ id: "codex" });
+  const holds: HoldEvent[] = [];
+  let changes = 0;
+  const t = setup({
+    adapter: opencode,
+    config: BACKEND_ON_OPENCODE_WITH_FALLBACK,
+    ...extra,
+    extra: {
+      clock: time.clock,
+      adapters: { opencode: opencode.adapter, codex: codex.adapter },
+      onHold: (e) => holds.push(e),
+      onChange: () => {
+        changes++;
+      },
+      ...extra.extra,
+    },
+  });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  return { t, time, opencode, codex, parent, holds, changes: () => changes };
+}
+
+/** One backend part that runs on OpenCode and ends limited, with or without a reset time. */
+async function limitedOnOpenCode(
+  s: ReturnType<typeof openCodeHoldSetup>,
+  resetAt?: string,
+): Promise<FakeIssue> {
+  const a = part(s.t, s.parent.id, "backend", "A");
+  assert.deepEqual((await s.t.loop.tick()).dispatched, [a.key]);
+  s.opencode.pending[0]?.finish("limited", "usage limit reached", undefined, resetAt);
+  await s.t.loop.idle();
+  assert.equal(a.state, "Ready");
+  assert.equal(s.t.memory.state.harnessSwitch?.[a.id]?.reason, "hit its usage limit");
+  return a;
+}
+
+test("an owner end releases the OpenCode hold and the next part runs on OpenCode, not on the fallback (MET-399)", async () => {
+  const s = openCodeHoldSetup();
+  const a = await limitedOnOpenCode(s, s.time.at(60 * MINUTE));
+  assert.equal(s.t.loop.snapshot().limits.length, 1);
+
+  const answer = await s.t.loop.endHold("opencode");
+  assert.deepEqual(answer, {
+    harness: "opencode",
+    ended: true,
+    hold: null,
+    endedAt: s.time.at(0),
+  });
+  assert.deepEqual(s.t.loop.snapshot().limits, [], "the hold is gone before the call returns");
+  assert.ok(s.t.logs.includes("OpenCode hold ended by the owner"), s.t.logs.join("\n"));
+  assert.equal(
+    s.t.memory.state.harnessSwitch?.[a.id],
+    undefined,
+    "the usage-limit switch is cleared",
+  );
+  assert.deepEqual(
+    s.holds.map((h) => [h.kind, h.at]),
+    [
+      ["start", s.time.at(0)],
+      ["end", s.time.at(0)],
+    ],
+  );
+
+  s.time.advance(MINUTE);
+  assert.deepEqual((await s.t.loop.tick()).dispatched, [a.key]);
+  assert.equal(s.opencode.runs().length, 2, "the next run is on OpenCode");
+  assert.equal(s.codex.runs().length, 0, "the fallback starts nothing");
+  assert.equal(s.opencode.runs()[1]?.model, "opencode/main-model");
+  s.opencode.pending.at(-1)?.finish("ok");
+  await s.t.loop.idle();
+});
+
+test("an owner end on a harness with no hold is a no-op: no write, no log, no event (MET-399)", async () => {
+  const s = openCodeHoldSetup();
+  await s.t.loop.releaseExpiredHolds();
+  const logs = s.t.logs.length;
+  const changes = s.changes();
+  const saved = JSON.stringify(s.t.memory.state);
+  assert.deepEqual(await s.t.loop.endHold("opencode"), {
+    harness: "opencode",
+    ended: false,
+    reason: "no_hold",
+  });
+  assert.equal(s.t.logs.length, logs);
+  assert.equal(s.changes(), changes);
+  assert.deepEqual(s.holds, []);
+  assert.equal(JSON.stringify(s.t.memory.state), saved);
+});
+
+test("an owner end keeps the backoff, so the next limit doubles it and an ok run clears it (MET-399, D-034)", async () => {
+  const s = openCodeHoldSetup();
+  const a = await limitedOnOpenCode(s);
+  assert.equal(s.t.memory.state.limits.opencode?.backoffMs, 15 * MINUTE);
+
+  await s.t.loop.endHold("opencode");
+  assert.deepEqual(s.t.memory.state.limits.opencode, {
+    until: s.time.at(15 * MINUTE),
+    since: s.time.at(0),
+    backoffMs: 15 * MINUTE,
+    endedAt: s.time.at(0),
+  });
+  assert.deepEqual(s.t.loop.snapshot().limits, []);
+
+  s.time.advance(MINUTE);
+  assert.deepEqual((await s.t.loop.tick()).dispatched, [a.key]);
+  s.opencode.pending.at(-1)?.finish("limited", "usage limit reached");
+  await s.t.loop.idle();
+  assert.equal(s.t.memory.state.limits.opencode?.backoffMs, 30 * MINUTE, "the next limit doubles");
+});
+
+test("an owner end clears only the usage-limit switches from that harness (MET-399, D-048)", async () => {
+  const at = "2026-11-20T17:00:00.000Z";
+  const store = memoryStore();
+  store.state.harnessSwitch = {
+    timeout: { from: "opencode", reason: "timed out", at, tries: 1 },
+    stall: { from: "opencode", reason: "stalled", at, tries: 1 },
+    codexLimit: { from: "codex", reason: "hit its usage limit", at, tries: 1 },
+  };
+  const s = openCodeHoldSetup({ store });
+  const a = part(s.t, s.parent.id, "backend", "A");
+  await s.t.loop.tick();
+  s.opencode.pending[0]?.finish(
+    "limited",
+    "usage limit reached",
+    undefined,
+    s.time.at(60 * MINUTE),
+  );
+  await s.t.loop.idle();
+  assert.equal(store.state.harnessSwitch?.[a.id]?.reason, "hit its usage limit");
+
+  await s.t.loop.endHold("opencode");
+  assert.deepEqual(Object.keys(store.state.harnessSwitch ?? {}).sort(), [
+    "codexLimit",
+    "stall",
+    "timeout",
+  ]);
+});
+
+test("a limit read with room and an expired hold use the same release: the switch is cleared (MET-399)", async () => {
+  const s = openCodeHoldSetup();
+  const a = await limitedOnOpenCode(s, s.time.at(10 * MINUTE));
+  s.time.advance(11 * MINUTE);
+  await s.t.loop.releaseExpiredHolds();
+  assert.ok(s.t.logs.includes(limitAvailableLine("opencode")));
+  assert.equal(s.t.memory.state.harnessSwitch?.[a.id], undefined);
+});
+
+/** A held OpenCode with no limit-read source, ready for a probe. */
+async function heldForProbe(resetAt?: string) {
+  const s = openCodeHoldSetup();
+  const a = await limitedOnOpenCode(s, resetAt ?? s.time.at(60 * MINUTE));
+  return { ...s, a };
+}
+
+test("a probe on a held harness runs one read-only OpenCode run in an empty temp folder, and ok ends the hold (MET-399)", async () => {
+  const s = await heldForProbe();
+  const usageBefore = JSON.stringify(s.t.memory.state.usage ?? {});
+  const attemptsBefore = JSON.stringify(s.t.memory.state.attempts);
+  const probing = s.t.loop.probeHold("opencode");
+  await settle();
+  const run = s.opencode.pending.at(-1);
+  assert.ok(run, "the probe started a run");
+  assert.equal(run.task.prompt, "Reply with the single word ok.");
+  assert.equal(run.task.budgetMs, 60_000);
+  assert.equal(run.task.readOnly, true);
+  assert.equal(run.task.resumeSessionId, undefined);
+  assert.equal(run.task.model, "opencode/main-model", "the first opencode agent's model");
+  assert.ok(existsSync(run.cwd), "the temp folder exists during the run");
+  assert.notEqual(run.cwd, "/repo");
+  run.finish("ok", undefined, "ok", undefined, {
+    input: 10,
+    output: 3,
+    cacheRead: 2,
+    cacheWrite: 0,
+  });
+  const outcome = await probing;
+  assert.deepEqual(outcome, { kind: "ended", endedAt: s.time.at(0) });
+  assert.equal(existsSync(run.cwd), false, "the temp folder is removed");
+  assert.deepEqual(s.t.loop.snapshot().limits, []);
+  assert.ok(s.t.logs.includes("OpenCode probe: used 10 input, 2 cached, 3 output tokens"));
+  assert.ok(s.t.logs.includes("OpenCode probe passed, hold ended"), s.t.logs.join("\n"));
+  assert.equal(s.t.memory.state.harnessSwitch?.[s.a.id], undefined);
+  assert.equal(JSON.stringify(s.t.memory.state.usage ?? {}), usageBefore, "no parent usage");
+  assert.equal(JSON.stringify(s.t.memory.state.attempts), attemptsBefore, "no attempt");
+});
+
+test("the probe model is [harnesses.opencode] model first (MET-399)", async () => {
+  const config = {
+    ...BACKEND_ON_OPENCODE_WITH_FALLBACK,
+    harnesses: { opencode: { model: "opencode/harness-default" } },
+  };
+  const s = openCodeHoldSetup({ config });
+  await limitedOnOpenCode(s, s.time.at(60 * MINUTE));
+  const probing = s.t.loop.probeHold("opencode");
+  await settle();
+  assert.equal(s.opencode.pending.at(-1)?.task.model, "opencode/harness-default");
+  s.opencode.pending.at(-1)?.finish("ok");
+  await probing;
+});
+
+test("a limited probe moves the hold to its reset time, or keeps the end with no doubling (MET-399)", async () => {
+  const s = await heldForProbe();
+  const later = s.time.at(90 * MINUTE);
+  let probing = s.t.loop.probeHold("opencode");
+  await settle();
+  s.opencode.pending.at(-1)?.finish("limited", "usage limit reached", undefined, later);
+  assert.deepEqual(await probing, { kind: "held", until: later });
+  assert.equal(s.t.memory.state.limits.opencode?.until, later);
+  assert.ok(s.t.logs.includes(limitHoldLine("opencode", later)));
+
+  const holdBefore = structuredClone(s.t.memory.state.limits.opencode);
+  const lines = s.t.logs.length;
+  probing = s.t.loop.probeHold("opencode");
+  await settle();
+  s.opencode.pending.at(-1)?.finish("limited", "usage limit reached");
+  assert.deepEqual(await probing, { kind: "held", until: later });
+  assert.deepEqual(s.t.memory.state.limits.opencode, holdBefore, "no extra doubling");
+  assert.ok(s.t.logs.slice(lines).includes(limitHoldLine("opencode", later)));
+  assert.equal(s.codex.runs().length, 0);
+});
+
+test("a probe that fails, times out or is not signed in leaves the hold as it is (MET-399)", async () => {
+  for (const [status, error, reason, want] of [
+    ["error", "model not found", undefined, "harness error"],
+    ["timeout", "timed out after 60 s", undefined, "timeout"],
+    ["error", "not signed in", "auth", "not signed in"],
+    ["error", "usage limit reached", "usage_limit", "limit still reported"],
+  ] as const) {
+    const s = await heldForProbe();
+    const hold = structuredClone(s.t.memory.state.limits.opencode);
+    const probing = s.t.loop.probeHold("opencode");
+    await settle();
+    s.opencode.pending
+      .at(-1)
+      ?.finish(status, error, undefined, undefined, undefined, undefined, undefined, reason);
+    const outcome = await probing;
+    assert.deepEqual(outcome, { kind: "failed", reason: want });
+    assert.deepEqual(s.t.memory.state.limits.opencode, hold);
+    assert.equal(s.t.loop.snapshot().limits.length, 1);
+  }
+});
+
+test("a probe failure never forwards provider text that can echo a secret (MET-399, R3)", async () => {
+  const token = "sk-live-probe-9f3c2a";
+  const s = await heldForProbe();
+  const probing = s.t.loop.probeHold("opencode");
+  await settle();
+  s.opencode.pending.at(-1)?.finish("error", `401 invalid key ${token}`);
+  const outcome = await probing;
+  assert.deepEqual(outcome, { kind: "failed", reason: "harness error" });
+  assert.doesNotMatch(JSON.stringify(outcome), new RegExp(token));
+
+  // A provider that throws instead of answering is the same safe line.
+  const thrown = await heldForProbe();
+  const start = thrown.opencode.adapter.start;
+  thrown.opencode.adapter.start = () => {
+    throw new Error(`provider crashed with ${token}`);
+  };
+  try {
+    assert.deepEqual(await thrown.t.loop.probeHold("opencode"), {
+      kind: "failed",
+      reason: "harness error",
+    });
+  } finally {
+    thrown.opencode.adapter.start = start;
+  }
+});
+
+test("a probe that returns after the owner ended its hold and a new limit hit keeps the new hold (MET-399, R1)", async () => {
+  const s = openCodeHoldSetup();
+  const a = await limitedOnOpenCode(s, s.time.at(60 * MINUTE));
+  const probing = s.t.loop.probeHold("opencode");
+  await settle();
+  const probeRun = s.opencode.pending.at(-1);
+  assert.ok(probeRun, "the probe started");
+
+  // The owner ends the hold the probe captured, then another run hits the limit.
+  await s.t.loop.endHold("opencode");
+  s.time.advance(MINUTE);
+  const b = part(s.t, s.parent.id, "backend", "B");
+  await s.t.loop.tick();
+  const runs = s.opencode.pending.filter((run) => run !== probeRun);
+  assert.ok(runs.length > 0, "the next part started");
+  for (const run of runs) {
+    run.finish("limited", "usage limit reached", undefined, s.time.at(120 * MINUTE));
+  }
+  await s.t.loop.idle();
+  const newer = structuredClone(s.t.memory.state.limits.opencode);
+  assert.equal(newer?.until, s.time.at(120 * MINUTE));
+  assert.ok(!s.t.logs.includes("OpenCode probe passed, hold ended"));
+  const holdsBefore = s.holds.length;
+
+  // The old probe says ok: it must not end the newer hold.
+  probeRun.finish("ok");
+  assert.deepEqual(await probing, { kind: "not_held" });
+  assert.deepEqual(s.t.memory.state.limits.opencode, newer);
+  assert.equal(s.holds.length, holdsBefore, "the stale probe sends no end event");
+  assert.equal(s.t.loop.snapshot().limits.length, 1);
+  assert.ok(s.t.logs.includes("OpenCode hold ended by the owner"), s.t.logs.join("\n"));
+  assert.equal(s.t.memory.state.harnessSwitch?.[a.id]?.reason, "hit its usage limit");
+  assert.equal(s.t.memory.state.harnessSwitch?.[b.id]?.reason, "hit its usage limit");
+});
+
+test("the expiry sweep re-reads each hold after a save, so a new hold is not released (MET-399, R1)", async () => {
+  const time = manualClock();
+  const base = memoryStore();
+  base.state.limits = {
+    opencode: { until: time.at(-MINUTE), since: time.at(-10 * MINUTE) },
+    codex: { until: time.at(-MINUTE), since: time.at(-10 * MINUTE) },
+  };
+  const load = base.load.bind(base);
+  let live: LoopState | undefined;
+  let replaced = false;
+  const store: LoopStore = {
+    async load() {
+      // The loop keeps this exact object, so the save can model another path's state change.
+      live = await load();
+      return live;
+    },
+    async save(next) {
+      await base.save(next);
+      if (replaced) return;
+      replaced = true;
+      if (live === undefined) throw new Error("the loop did not load its state");
+      // While the first release awaits its save, a limited run starts a new hold on Codex.
+      live.limits.codex = { until: time.at(60 * MINUTE), since: time.at(0) };
+    },
+  };
+  const s = openCodeHoldSetup({ store, extra: { clock: time.clock } });
+
+  await s.t.loop.releaseExpiredHolds();
+
+  assert.ok(!s.t.logs.includes(limitAvailableLine("codex")), "the new Codex hold was not released");
+  assert.equal(s.t.logs.filter((line) => line === limitAvailableLine("opencode")).length, 1);
+  assert.deepEqual(
+    s.holds.filter((event) => event.harness === "codex"),
+    [],
+    "the stale snapshot sent no Codex end event",
+  );
+  assert.deepEqual(live?.limits.codex, {
+    until: time.at(60 * MINUTE),
+    since: time.at(0),
+  });
+});
+
+test("a probe never runs on an unheld harness, and two probes share one run (MET-399)", async () => {
+  const fresh = openCodeHoldSetup();
+  const probes = (s: { opencode: { tasks: Task[] } }) =>
+    s.opencode.tasks.filter((t) => t.id.startsWith("probe-")).length;
+  assert.deepEqual(await fresh.t.loop.probeHold("opencode"), { kind: "not_held" });
+  assert.equal(probes(fresh), 0);
+
+  const s = await heldForProbe();
+  const one = s.t.loop.probeHold("opencode");
+  const two = s.t.loop.probeHold("opencode");
+  await settle();
+  assert.equal(probes(s), 1, "one run for two calls");
+  s.opencode.pending.at(-1)?.finish("ok");
+  assert.deepEqual(await one, await two);
+});

@@ -35,7 +35,8 @@ Commands:
   team remove <name>
   pause [--reason <text>]
   resume
-  status                        The loop and the pause flag`;
+  status                        The loop and the pause flag
+  hold end <harness>            End a usage-limit hold: opencode, codex or claude-code`;
 
 const NO_DAEMON = "No harnessd daemon is running. Start it with harnessd run.";
 
@@ -316,6 +317,16 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
       case "resume": {
         one(parseArgs(rest, new Set(["--idempotency-key"])), "no arguments", 0);
         return needsDaemon(await createClient(io).post("/api/resume", {}));
+      }
+      case "hold": {
+        // MET-399: `hold end <harness>`. The harness is a path segment; the body is {}.
+        const parsed = parseArgs(rest, new Set());
+        if (parsed.positionals[0] !== "end") throw new UsageError("Expected hold end <harness>.");
+        one(parsed, "hold end <harness>", 2);
+        const harness = parsed.positionals[1] ?? "";
+        return needsDaemon(
+          await createClient(io).post(`/api/harnesses/${encodeURIComponent(harness)}/hold/end`, {}),
+        );
       }
       case "status": {
         one(parseArgs(rest, new Set()), "no arguments", 0);

@@ -633,3 +633,83 @@ test("the chat's flow: ctl create files an issue, then ctl team set adds a membe
   const printed = added.body as { agents: Array<{ name: string }> };
   assert.equal(printed.agents.at(-1)?.name, "writer");
 });
+
+// --- MET-399: ctl hold end <harness> ------------------------------------------------
+
+test("ctl hold end POSTs {} to the harness's hold/end route, prints the answer and exits 0 (MET-399)", async () => {
+  const answer = {
+    harness: "opencode",
+    ended: true,
+    hold: null,
+    endedAt: "2026-12-02T10:00:00.000Z",
+  };
+  const result = await run(["hold", "end", "opencode"], { fetch: async () => json(answer) });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, answer);
+  assert.equal(result.lines.length, 1);
+  assert.deepEqual(result.calls, [
+    { url: `${URL_BASE}/api/harnesses/opencode/hold/end`, method: "POST", body: {} },
+  ]);
+});
+
+test("ctl hold end on a harness with no hold prints the no-op answer and exits 0 (MET-399)", async () => {
+  const answer = { harness: "codex", ended: false, reason: "no_hold" };
+  const result = await run(["hold", "end", "codex"], { fetch: async () => json(answer) });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, answer);
+});
+
+test("ctl hold end then ctl status shows no OpenCode limit (MET-399)", async () => {
+  let held = true;
+  const fetchImpl = async (url: string) => {
+    if (url.endsWith("/hold/end")) {
+      held = false;
+      return json({
+        harness: "opencode",
+        ended: true,
+        hold: null,
+        endedAt: "2026-12-02T10:00:00.000Z",
+      });
+    }
+    if (url.endsWith("/api/pause")) return json({ paused: false });
+    return json({
+      state: "running",
+      blocking: [],
+      limits: held
+        ? [{ harness: "opencode", until: "2026-12-02T12:00:00.000Z", backoff: false }]
+        : [],
+    });
+  };
+  const before = await run(["status"], { fetch: fetchImpl });
+  assert.equal((before.body as { loop: { limits: unknown[] } }).loop.limits.length, 1);
+  assert.equal((await run(["hold", "end", "opencode"], { fetch: fetchImpl })).code, 0);
+  const after = await run(["status"], { fetch: fetchImpl });
+  assert.deepEqual((after.body as { loop: { limits: unknown[] } }).loop.limits, []);
+});
+
+test("ctl hold end prints a route error as { error, message } and exits 1 (MET-399)", async () => {
+  const result = await run(["hold", "end", "cursor"], {
+    fetch: async () =>
+      json(
+        { error: "not_found", message: "harnessd has no harness by that id that can hold." },
+        404,
+      ),
+  });
+  assert.equal(result.code, 1);
+  assert.equal((result.body as { error: string }).error, "not_found");
+  assert.equal(typeof (result.body as { message: string }).message, "string");
+});
+
+test("ctl hold end with a missing or extra argument prints usage and exits 2 (MET-399)", async () => {
+  for (const args of [
+    ["hold"],
+    ["hold", "end"],
+    ["hold", "end", "opencode", "codex"],
+    ["hold", "start", "opencode"],
+  ]) {
+    const result = await run(args);
+    assert.equal(result.code, 2, args.join(" "));
+    assert.equal((result.body as { error: string }).error, "usage");
+    assert.equal(result.calls.length, 0, "no route call");
+  }
+});

@@ -14,6 +14,7 @@ import type {
   JobView,
   LoopView,
   PauseState,
+  RecheckEvent,
   StudioSnapshot,
 } from "./api.ts";
 import type {
@@ -96,6 +97,8 @@ export interface ServerEventPayloads {
   "coordinator.answer_progress": CoordinatorAnswerProgressItem;
   /** The coordinator's live state, on each change (MET-315). */
   "coordinator.state": CoordinatorStateView;
+  /** One fact of a running harness Recheck, as it finishes (MET-399). Never stored. */
+  recheck: RecheckEvent;
 }
 
 export type ServerEventType = keyof ServerEventPayloads;
@@ -140,6 +143,7 @@ export const SERVER_EVENT_DURABILITY = {
   "coordinator.answer": "durable",
   "coordinator.answer_progress": "durable",
   "coordinator.state": "ephemeral",
+  recheck: "ephemeral",
 } as const satisfies Record<ServerEventType, Durability>;
 
 export type DurableEventType = {

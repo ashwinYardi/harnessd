@@ -51,6 +51,11 @@ export interface LimitReader {
    * poll does not start a CLI process each time.
    */
   recent(harness: HarnessId, maxAgeMs: number): Promise<LimitRead>;
+  /**
+   * The last finished read and when it finished, without starting one. A Recheck compares
+   * against it, so a read another route made meanwhile is not skipped (MET-399).
+   */
+  last(harness: HarnessId): { at: number; read: LimitRead } | undefined;
   /** Hears every finished read. Returns the unsubscribe. */
   onRead(listener: LimitListener): () => void;
 }
@@ -109,6 +114,7 @@ export function createLimitReader(options: {
       if (kept !== undefined && now() - kept.at < maxAgeMs) return Promise.resolve(kept.read);
       return reader.read(harness);
     },
+    last: (harness) => last.get(harness),
     read(harness) {
       const source = options.sources[harness];
       if (source === undefined) {

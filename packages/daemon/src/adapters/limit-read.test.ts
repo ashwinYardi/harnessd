@@ -162,3 +162,27 @@ test("recent reuses a read younger than the age it is given, else reads again", 
   await reader.recent("codex", 60_000);
   assert.equal(calls, 2);
 });
+
+test("last gives the finished read and its time without starting another (MET-399)", async () => {
+  let clock = 0;
+  let calls = 0;
+  const reader = createLimitReader({
+    sources: {
+      codex: async () => {
+        calls++;
+        return { windows: [{ usedPercent: calls, windowMinutes: 300 }] };
+      },
+    },
+    now: () => clock,
+  });
+  assert.equal(reader.last("codex"), undefined);
+  await reader.read("codex");
+  assert.deepEqual(reader.last("codex"), {
+    at: 0,
+    read: { windows: [{ usedPercent: 1, windowMinutes: 300 }] },
+  });
+  clock = 5;
+  assert.equal(reader.last("codex")?.at, 0, "the time is when the read finished");
+  assert.equal(reader.last("opencode"), undefined);
+  assert.equal(calls, 1, "asking for the last read starts no process");
+});

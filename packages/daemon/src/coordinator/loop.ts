@@ -5,6 +5,8 @@
 // again. Linear is the source of truth; loop.json only remembers in-flight runs, paused
 // runs, failure counts and QA approvals waiting to merge.
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type AdapterEvent,
@@ -17,6 +19,7 @@ import {
   type HarnessAdapter,
   type HarnessId,
   type HarnessLimit,
+  type HoldEndAnswer,
   harnessName,
   type Issue,
   type LimitRead,
@@ -73,10 +76,12 @@ import {
   harnessForRun,
   harnessSkip,
   isHeld,
+  keptAfterEnd,
   LIMIT_READ_EVERY_MS,
   pickHarness,
   releaseExpired,
   switchWhy,
+  USAGE_LIMIT_SWITCH,
 } from "./limits.ts";
 import { advanceMerges, pendingMerge, pendingMergeWithoutQa } from "./merge.ts";
 import { type MetricsRecorder, metricsRoleOf, withMetrics } from "./metrics.ts";
@@ -169,6 +174,21 @@ export const systemClock: LoopClock = {
 };
 
 export const DEFAULT_LOOP_INTERVAL_MS = 30_000;
+
+/** The Recheck probe's prompt and time limit (MET-399). */
+export const PROBE_PROMPT = "Reply with the single word ok.";
+export const PROBE_BUDGET_MS = 60_000;
+
+/** What one Recheck probe did to the hold (MET-399). */
+export type HoldProbe =
+  /** No hold in force: no run started, or the hold ended while the probe ran. */
+  | { kind: "not_held" }
+  /** The run was ok: the hold ended through the shared release path. */
+  | { kind: "ended"; endedAt: string }
+  /** The run hit the limit: the hold stays, until its (maybe new) end. */
+  | { kind: "held"; until: string }
+  /** Sign-in, timeout or any other error: the hold is as it was. */
+  | { kind: "failed"; reason: string };
 
 /** How often the pause flag is re-read while runs are in flight (MET-15: stop within 10 s). */
 export const DEFAULT_PAUSE_WATCH_MS = 1_000;
@@ -367,6 +387,16 @@ export interface CoordinatorLoop {
   tick(): Promise<TickReport>;
   /** Records expired holds without dispatching, even before the first tick. */
   releaseExpiredHolds(): Promise<void>;
+  /**
+   * The owner ends the harness's hold in force (MET-399), through the shared release path.
+   * The hold is gone from the state before this resolves. No hold: a no-op answer.
+   */
+  endHold(harness: HarnessId): Promise<HoldEndAnswer>;
+  /**
+   * One probe run on a held harness with no limit read (MET-399). Ok ends the hold; limited
+   * moves its end; anything else leaves it. An unheld harness gets no run. Shared in flight.
+   */
+  probeHold(harness: HarnessId): Promise<HoldProbe>;
   /** Ticks now and then every interval. */
   start(): void;
   /** Cancels the timer. Runs in flight keep going; a restart re-queues them. */
@@ -414,6 +444,17 @@ function message(error: unknown): string {
 
 function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * A failed probe's safe line (MET-399, R3). The provider's own text is never forwarded: it
+ * can echo a credential, so every failure maps to one fixed fact.
+ */
+function probeFailure(result: RunResult): string {
+  if (result.status === "timeout") return "timeout";
+  if (result.reason === "usage_limit") return "limit still reported";
+  if (result.reason === "auth") return "not signed in";
+  return "harness error";
 }
 
 /** What the grill proposed for the Done-when list, for a plan rejection (MET-253). */
@@ -1095,16 +1136,165 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const out = afterRead(prev, classifyLimit(read), now);
     if (out.kind === "same") return;
     if (out.kind === "ended") {
-      if (out.hold === undefined) delete s.limits[harness];
-      else s.limits[harness] = out.hold;
-      options.onHold?.({ harness, kind: "end", at: now.toISOString(), since: out.prev.since });
-      log(limitRoomLine(harness));
-    } else {
-      s.limits[harness] = out.hold;
-      log(limitHoldLine(harness, out.hold.until));
+      void releaseHold(s, harness, out.prev, now.toISOString(), limitRoomLine(harness), now);
+      return;
     }
+    s.limits[harness] = out.hold;
+    log(limitHoldLine(harness, out.hold.until));
     void save().catch((e: unknown) => log(`could not save loop.json: ${message(e)}`));
     options.onChange?.();
+  }
+
+  /**
+   * The one release path (MET-399, D-078): an expired hold, a read with room, a probe that
+   * passed and the owner's end all come here. A hold with a backoff stays, marked ended
+   * (D-034). Each usage-limit switch away from the harness goes, so the next dispatch starts
+   * on the agent's main harness again (D-048); other switch reasons stay. `at` is when the
+   * hold ended, for the daily summary (MET-82).
+   */
+  function releaseHold(
+    s: LoopState,
+    harness: HarnessId,
+    prev: HarnessHold,
+    at: string,
+    line: string,
+    now: Date = clock.now(),
+    expected: HarnessHold = prev,
+  ): Promise<void> {
+    // A caller that captured the hold before an await must not release a newer one. The
+    // owner may have ended it, or another limited run may have started a new hold (R1).
+    if (s.limits[harness] !== expected) return Promise.resolve();
+    const kept = keptAfterEnd(prev, now);
+    if (kept === undefined) delete s.limits[harness];
+    else s.limits[harness] = kept;
+    for (const [issueId, record] of Object.entries(s.harnessSwitch ?? {})) {
+      if (record.from === harness && record.reason === USAGE_LIMIT_SWITCH) {
+        delete s.harnessSwitch?.[issueId];
+      }
+    }
+    options.onHold?.({ harness, kind: "end", at, since: prev.since });
+    log(line);
+    const saved = save();
+    options.onChange?.();
+    return saved;
+  }
+
+  /** The owner ends a hold in force (MET-399). No hold: nothing is written, logged or sent. */
+  async function endHold(harness: HarnessId): Promise<HoldEndAnswer> {
+    const s = await init();
+    const now = clock.now();
+    const prev = s.limits[harness];
+    if (prev === undefined || !isHeld(prev, now)) {
+      return { harness, ended: false, reason: "no_hold" };
+    }
+    const endedAt = now.toISOString();
+    await releaseHold(
+      s,
+      harness,
+      prev,
+      endedAt,
+      `${harnessName(harness)} hold ended by the owner`,
+      now,
+    );
+    return { harness, ended: true, hold: null, endedAt };
+  }
+
+  // --- the Recheck probe (MET-399, D-078) ------------------------------------
+
+  /** One probe in flight per harness: a second Recheck press joins it. */
+  const probes = new Map<HarnessId, Promise<HoldProbe>>();
+
+  /**
+   * One tiny run on a held harness with no limit read (MET-399). It never runs on an unheld
+   * harness. It counts no attempt, no switch and no parent usage.
+   */
+  function probeHold(harness: HarnessId): Promise<HoldProbe> {
+    const running = probes.get(harness);
+    if (running !== undefined) return running;
+    const next = runProbe(harness).finally(() => probes.delete(harness));
+    probes.set(harness, next);
+    return next;
+  }
+
+  /** The harness default model: [harnesses.<id>] model, then the first agent's, then the CLI's. */
+  function probeModel(harness: HarnessId): string | undefined {
+    const own = config.harnesses[harness]?.model;
+    if (own !== undefined && own !== "") return own;
+    for (const agent of Object.values(config.agents)) {
+      if (agent.harness === harness && agent.model !== undefined && agent.model !== "") {
+        return agent.model;
+      }
+    }
+    return undefined;
+  }
+
+  async function runProbe(harness: HarnessId): Promise<HoldProbe> {
+    const s = await init();
+    const captured = s.limits[harness];
+    if (captured === undefined || !isHeld(captured, clock.now())) return { kind: "not_held" };
+    const adapter = options.adapters[harness];
+    if (adapter === undefined) {
+      return { kind: "failed", reason: `harnessd has no ${harnessName(harness)} adapter` };
+    }
+    const model = probeModel(harness);
+    const task: Task = {
+      id: `probe-${harness}`,
+      title: `${harnessName(harness)} probe`,
+      prompt: PROBE_PROMPT,
+      budgetMs: PROBE_BUDGET_MS,
+      // D-059: the read-only deny config. A fresh empty folder: no repo, no synced files.
+      readOnly: true,
+      ...(model === undefined ? {} : { model }),
+    };
+    const cwd = mkdtempSync(join(tmpdir(), "harnessd-probe-"));
+    let result: RunResult;
+    try {
+      result = await adapter.start(task, cwd).result;
+    } catch {
+      // Never forward the provider's own text: it can echo a credential (R3).
+      return { kind: "failed", reason: "harness error" };
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+    const sum = tokenSumOf(result.tokens);
+    log(
+      `${harnessName(harness)} probe: used ${sum.input} input, ${sum.cached} cached, ${sum.output} output tokens`,
+    );
+    const now = clock.now();
+    const prev = s.limits[harness];
+    // The owner may have ended this hold and a new limit may have started another while the
+    // probe ran. Drop the stale result; the newer hold stays (R1).
+    if (prev === undefined || prev !== captured || !isHeld(prev, now)) {
+      return { kind: "not_held" };
+    }
+    if (result.status === "ok") {
+      const endedAt = now.toISOString();
+      await releaseHold(
+        s,
+        harness,
+        prev,
+        endedAt,
+        `${harnessName(harness)} probe passed, hold ended`,
+        now,
+        captured,
+      );
+      return { kind: "ended", endedAt };
+    }
+    if (result.status === "limited") {
+      const reset = result.resetAt === undefined ? Number.NaN : Date.parse(result.resetAt);
+      if (reset > now.getTime() && reset !== Date.parse(prev.until)) {
+        const hold: HarnessHold = { ...prev, until: new Date(reset).toISOString() };
+        s.limits[harness] = hold;
+        log(limitHoldLine(harness, hold.until));
+        void save();
+        options.onChange?.();
+        return { kind: "held", until: hold.until };
+      }
+      // No new reset time: the end stays, with no extra doubling (D-034).
+      log(limitHoldLine(harness, prev.until));
+      return { kind: "held", until: prev.until };
+    }
+    return { kind: "failed", reason: probeFailure(result) };
   }
   let stopListening = options.limits?.onRead(applyLimitRead);
 
@@ -1365,26 +1555,24 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   /** Ends the holds whose time has come, with one log line each. */
   async function releaseHolds(s: LoopState): Promise<void> {
-    let changed = false;
-    for (const [harness, hold] of Object.entries(s.limits) as Array<[HarnessId, HarnessHold]>) {
+    // releaseHold awaits its save. Never act on the snapshot a previous iteration read: the
+    // owner or a limited run may have replaced that hold meanwhile (R1). Re-read each one.
+    for (const harness of Object.keys(s.limits) as HarnessId[]) {
       const now = clock.now();
+      const hold = s.limits[harness];
+      if (hold === undefined) continue;
       const released = releaseExpired(hold, now);
       if (!released.ended) continue;
       const end = Math.min(Date.parse(hold.until), now.getTime());
-      options.onHold?.({
+      await releaseHold(
+        s,
         harness,
-        kind: "end",
-        at: new Date(end).toISOString(),
-        since: hold.since,
-      });
-      changed = true;
-      if (released.hold === undefined) delete s.limits[harness];
-      else s.limits[harness] = released.hold;
-      log(limitAvailableLine(harness));
-    }
-    if (changed) {
-      await save();
-      options.onChange?.();
+        hold,
+        new Date(end).toISOString(),
+        limitAvailableLine(harness),
+        now,
+        hold,
+      );
     }
   }
 
@@ -4399,6 +4587,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     async releaseExpiredHolds() {
       await releaseHolds(await init());
     },
+    endHold,
+    probeHold,
     start() {
       if (timer !== undefined) return;
       stopListening ??= options.limits?.onRead(applyLimitRead);
