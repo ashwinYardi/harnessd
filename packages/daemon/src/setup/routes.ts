@@ -202,6 +202,8 @@ interface FactRead {
   state: RecheckFact["state"];
   detail: string;
   value: string;
+  /** A fact that compares more than its value, such as a live read and a hold, sets this. */
+  changed?: boolean;
 }
 
 /**
@@ -385,9 +387,12 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   const safeDetail = (text: string): string =>
     maskEnvSecrets(oneLine(text), options.env).slice(0, 300);
   const jobs = new Map<SetupHarnessId, JobView>();
-  let modelsCache: { at: number; models: string[] } | undefined;
+  /** Orders two fact values written in one millisecond, so freshness is never a tie (MET-399). */
+  let factSeq = 0;
+  const nextFactSeq = (): number => ++factSeq;
+  let modelsCache: { at: number; seq: number; models: string[] } | undefined;
   /** Claude Code and Codex lists, kept as long as OpenCode's (MET-343). */
-  const liveCache = new Map<SetupHarnessId, { at: number; answer: HarnessModels }>();
+  const liveCache = new Map<SetupHarnessId, { at: number; seq: number; answer: HarnessModels }>();
   const codexModels = options.codexModels ?? codexModelList;
   const queue = serial();
   // Each change is durable on the one bus: it gets a seq, becomes the SSE id and replays.
@@ -552,7 +557,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     if (models.length === 0) {
       return { models: [], reason: "opencode models listed no models. Sign in a provider first." };
     }
-    modelsCache = { at: now(), models };
+    modelsCache = { at: now(), seq: nextFactSeq(), models };
     return { models: [...models] };
   }
 
@@ -585,7 +590,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     } catch (e) {
       answer = { models: [], effort, reason: (e as Error).message };
     }
-    if (answer.reason === undefined) liveCache.set(id, { at: now(), answer });
+    if (answer.reason === undefined) liveCache.set(id, { at: now(), seq: nextFactSeq(), answer });
     return structuredClone(answer);
   }
 
@@ -1260,8 +1265,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { source: true, read, ...holdNow() };
   }
 
-  /** The last Recheck's value of each fact and when it finished, to compare a fresh read. */
-  const lastRecheck = new Map<SetupHarnessId, Map<RecheckFactId, { value: string; at: number }>>();
+  /** The last Recheck's value of each fact and its order, to compare a fresh read. */
+  const lastRecheck = new Map<SetupHarnessId, Map<RecheckFactId, { value: string; seq: number }>>();
 
   /**
    * POST /api/harnesses/<id>/recheck (MET-399): refreshes every fact of one harness. Fresh
@@ -1277,17 +1282,17 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     const id = raw as SetupHarnessId;
     const before = factsBefore(id);
     const remembered =
-      lastRecheck.get(id) ?? new Map<RecheckFactId, { value: string; at: number }>();
+      lastRecheck.get(id) ?? new Map<RecheckFactId, { value: string; seq: number }>();
     lastRecheck.set(id, remembered);
     const facts = new Map<RecheckFactId, RecheckFact>();
     const finish = (fact: RecheckFactId, read: FactRead): void => {
       const prior = before.get(fact) ?? remembered.get(fact)?.value;
-      remembered.set(fact, { value: read.value, at: now() });
+      remembered.set(fact, { value: read.value, seq: nextFactSeq() });
       const done: RecheckFact = {
         fact,
         state: read.state,
         detail: read.detail,
-        changed: prior !== undefined && prior !== read.value,
+        changed: read.changed ?? (prior !== undefined && prior !== read.value),
       };
       facts.set(fact, done);
       options.bus.publish({ type: "recheck", data: { harness: id, ...done } });
@@ -1350,10 +1355,14 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       caps.models.kind === "cli" && id === "opencode"
         ? modelsCache === undefined
           ? undefined
-          : { at: modelsCache.at, answer: { models: modelsCache.models, effort: [...caps.effort] } }
+          : {
+              at: modelsCache.at,
+              seq: modelsCache.seq,
+              answer: { models: modelsCache.models, effort: [...caps.effort] },
+            }
         : liveCache.get(id);
     const lastModels = remembered?.get("models");
-    if (cache !== undefined && (lastModels === undefined || cache.at > lastModels.at)) {
+    if (cache !== undefined && (lastModels === undefined || cache.seq > lastModels.seq)) {
       out.set("models", modelsFact(id, cache.answer).value);
       out.set("effort", effortFact(id, cache.answer).value);
     } else {
@@ -1361,16 +1370,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       const lastEffort = remembered?.get("effort");
       if (lastEffort !== undefined) out.set("effort", lastEffort.value);
     }
-    // The shared reader's last read is fresher than the last Recheck when another route ran.
-    const lastLimits = remembered?.get("limits");
-    const lastRead = options.limits?.last(id);
-    if (lastRead !== undefined && (lastLimits === undefined || lastRead.at > lastLimits.at)) {
-      out.set("limits", limitValue(id, lastRead.read));
-    } else if (lastLimits !== undefined) {
-      out.set("limits", lastLimits.value);
-    } else {
-      out.set("limits", holdValue(id));
-    }
+    // A live read compares its own before and after below; probe and no-source facts use this.
+    out.set("limits", remembered?.get("limits")?.value ?? holdValue(id));
     return out;
   }
 
@@ -1456,28 +1457,56 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return `${holdValue(id)}|${limitUsageValue(read.windows)}`;
   }
 
+  /** The live read alone, without the hold: its windows or its failure. */
+  function readValue(read: LimitRead): string {
+    return "reason" in read
+      ? `fail|${safeDetail(read.reason)}`
+      : `ok|${limitUsageValue(read.windows)}`;
+  }
+
+  /**
+   * The limits fact changed when the hold moved with the read, when the previous read differs,
+   * or when the last Recheck differs. Comparing the read values themselves never ties two
+   * writes in one millisecond (MET-399).
+   */
+  function limitChanged(
+    id: SetupHarnessId,
+    beforeHold: string,
+    previous: LimitRead | undefined,
+    last: string | undefined,
+    read: LimitRead,
+  ): boolean {
+    if (beforeHold !== holdValue(id)) return true;
+    if (last !== undefined && last !== limitValue(id, read)) return true;
+    return previous !== undefined && readValue(previous) !== readValue(read);
+  }
+
   /** A live read when the CLI has one; else one probe, only on a held harness (MET-399). */
   async function limitFact(id: SetupHarnessId): Promise<FactRead> {
     const reader = options.limits;
     if (reader?.has(id)) {
+      const beforeHold = holdValue(id);
+      const previous = reader.last(id)?.read;
+      const last = lastRecheck.get(id)?.get("limits")?.value;
       // The reader never throws; the loop hears the read first and moves or ends the hold.
       const read = await reader.read(id);
       const value = limitValue(id, read);
+      const changed = limitChanged(id, beforeHold, previous, last, read);
       if ("reason" in read) {
-        return { state: "fail", detail: safeDetail(read.reason), value };
+        return { state: "fail", detail: safeDetail(read.reason), value, changed };
       }
       const verdict = classifyLimit(read);
       const hold = holdOf(id);
       if (verdict.kind === "reached") {
-        return { state: "warn", detail: `limit reached until ${verdict.until}`, value };
+        return { state: "warn", detail: `limit reached until ${verdict.until}`, value, changed };
       }
       if (verdict.kind === "unknown") {
-        return { state: "warn", detail: safeDetail(verdict.reason), value };
+        return { state: "warn", detail: safeDetail(verdict.reason), value, changed };
       }
       const top = Math.max(...read.windows.map((w) => w.usedPercent));
       return hold === undefined
-        ? { state: "ok", detail: `room: ${Math.round(top)}% used`, value }
-        : { state: "warn", detail: `held until ${hold.until}`, value };
+        ? { state: "ok", detail: `room: ${Math.round(top)}% used`, value, changed }
+        : { state: "warn", detail: `held until ${hold.until}`, value, changed };
     }
     const hold = holdOf(id);
     if (hold === undefined) {

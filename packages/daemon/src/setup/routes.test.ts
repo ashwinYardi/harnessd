@@ -2374,7 +2374,10 @@ test("Recheck reads a harness with a limit source through the shared reader, nev
 
 test("Recheck marks the limits fact changed when the live usage moves under the same hold (MET-399, R2)", async () => {
   let used = 41;
+  // Every write has the same timestamp, so only the values may decide `changed`.
+  const at = 1_000_000;
   const limits = createLimitReader({
+    now: () => at,
     sources: {
       codex: async () => ({
         windows: [
@@ -2389,6 +2392,7 @@ test("Recheck marks the limits fact changed when the live usage moves under the 
     },
   });
   const s = await serve({
+    now: () => at,
     limits,
     hold: () => ({ until: "2026-12-02T12:00:00.000Z" }),
   });
@@ -2399,7 +2403,7 @@ test("Recheck marks the limits fact changed when the live usage moves under the 
       };
     const first = await read();
     assert.equal(first.facts[4]?.state, "warn");
-    assert.equal(first.facts[4]?.changed, true, "the first live usage value is new");
+    assert.equal(first.facts[4]?.changed, false, "nothing was known before the first read");
 
     // Another route reads meanwhile. Its fresher value is the fact's value before the next
     // Recheck, even when the Recheck reads the older value again.
