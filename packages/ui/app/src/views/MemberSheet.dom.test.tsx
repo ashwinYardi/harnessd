@@ -349,14 +349,15 @@ test("skills show on or off for the member; a withheld skill has no toggle", asy
   expect(body.agents.find((a) => a.name === "backend")?.skills).toEqual(["codebase-design"]);
 });
 
-test("turning every skill on writes the whole role set, so a narrower global list cannot win", async () => {
-  // The global layer narrows backend to one skill; the sheet saves to This repo (the default).
-  reads["/api/team"] = team({
+const narrowed = () =>
+  team({
     agents: [
       row("coordinator", "coordinator", { layers: layers() }),
       row("backend", "backend", { layers: layers(), skills: ["codebase-design"] }),
     ],
   });
+
+async function turnOnTdd(): Promise<void> {
   await renderTeam();
   await openSheet();
   expect(
@@ -368,12 +369,36 @@ test("turning every skill on writes the whole role set, so a narrower global lis
     (tdd as HTMLElement).click();
   });
   await tick();
-  const body = teamPosts()[0]?.body as {
-    agents: Array<Record<string, unknown>>;
-    layer?: string;
-  };
-  expect(body.layer).toBe("repo");
-  expect(body.agents.find((a) => a.name === "backend")?.skills).toEqual(["tdd", "codebase-design"]);
+  await tick();
+}
+
+const backendSkills = (i: number) =>
+  (teamPosts()[i]?.body as { agents: Array<Record<string, unknown>> } | undefined)?.agents.find(
+    (a) => a.name === "backend",
+  )?.skills;
+
+test("turning every skill on clears the list when only the picked layer narrowed it (QA C1)", async () => {
+  // This repo holds the narrowing list: after the save that clears it, the read has no list.
+  reads["/api/team"] = narrowed();
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const res = await fetchStub(input, init);
+    if (init?.method === "POST") reads["/api/team"] = team();
+    return res;
+  });
+  await turnOnTdd();
+  expect(teamPosts().length).toBe(1);
+  expect((teamPosts()[0]?.body as { layer?: string }).layer).toBe("repo");
+  expect(backendSkills(0)).toBeNull();
+});
+
+test("turning every skill on writes the whole role set when another layer still narrows it (review R2)", async () => {
+  // The global layer narrows backend: the read after the clearing save still has the list.
+  reads["/api/team"] = narrowed();
+  await turnOnTdd();
+  expect(teamPosts().length).toBe(2);
+  expect(backendSkills(0)).toBeNull();
+  expect(backendSkills(1)).toEqual(["tdd", "codebase-design"]);
+  expect((teamPosts()[1]?.body as { revision?: string }).revision).toBe("r1");
 });
 
 test("the effort pick saves through the team route with the revision", async () => {

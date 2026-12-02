@@ -130,6 +130,19 @@ export function LayerPick({
   );
 }
 
+/** One member's change in a team save; the other rows go out as the sheet read them. */
+interface MemberChange {
+  harness?: HarnessId;
+  model?: string;
+  effort?: string;
+  skills?: string[] | null;
+  /** An explicit empty selection: no skill at all (an empty `skills` list means all). */
+  noSkills?: boolean;
+  instructions?: string;
+  /** The new fallback list, or null for the role default (D-085). */
+  fallbacks?: FallbackStep[] | null;
+}
+
 /** What the sheet read: the member's row, the revision and the shared lists. */
 interface Loaded {
   /** The whole roster, for a save: a save sends every row. */
@@ -364,20 +377,22 @@ export function MemberSheet({
   const agentView = snapshot?.agents.find((a) => a.name === agentName);
 
   const [read, setRead] = useState<Read>({ status: "loading" });
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<Loaded | undefined> => {
     try {
       const res = await readTeam();
       const agents = res.agents ?? [];
-      setRead({
-        status: "ready",
+      const loaded: Loaded = {
         agents,
         member: agents.find((a) => a.name === agentName),
         revision: res.revision,
         limits: res.limits,
         skills: res.skills,
-      });
+      };
+      setRead({ status: "ready", ...loaded });
+      return loaded;
     } catch (e) {
       setRead({ status: "error", error: message(e) });
+      return undefined;
     }
   }, [agentName]);
   useEffect(() => {
@@ -490,26 +505,18 @@ export function MemberSheet({
   const saveMember = useCallback(
     async (
       what: string,
-      change: {
-        harness?: HarnessId;
-        model?: string;
-        effort?: string;
-        skills?: string[] | null;
-        /** An explicit empty selection: no skill at all (an empty `skills` list means all). */
-        noSkills?: boolean;
-        instructions?: string;
-        /** The new fallback list, or null for the role default (D-085). */
-        fallbacks?: FallbackStep[] | null;
-      },
+      change: MemberChange,
       done?: () => void,
       failed?: () => void,
+      /** After the save and the read, a second change to save against the fresh read. */
+      follow?: (fresh: Loaded) => MemberChange | undefined,
     ) => {
       if (read.status !== "ready" || busyRef.current) return;
       busyRef.current = true;
       setBusy(true);
       setNotice({ kind: "saving", what });
-      try {
-        const rows = read.agents.map((row) =>
+      const rowsFor = (base: Loaded, change: MemberChange) =>
+        base.agents.map((row) =>
           row.name === agentName
             ? {
                 name: row.name,
@@ -524,14 +531,20 @@ export function MemberSheet({
               }
             : { name: row.name, role: row.role, harness: row.harness, model: row.model },
         );
-        const res = await saveTeam(rows, read.revision, layer);
+      try {
+        let res = await saveTeam(rowsFor(read, change), read.revision, layer);
         done?.();
+        const fresh = await load();
+        const next = fresh && follow?.(fresh);
+        if (fresh && next) {
+          res = await saveTeam(rowsFor(fresh, next), fresh.revision, layer);
+          await load();
+        }
         setNotice({
           kind: "saved",
           what,
           ...(res.syncError ? { syncError: res.syncError } : {}),
         });
-        await load();
         onChanged();
       } catch (e) {
         failed?.();
@@ -702,10 +715,23 @@ export function MemberSheet({
     const role = skills?.filter((s) => s.roles.includes(member.role)).map((s) => s.name) ?? [];
     const current = member.skills ?? role;
     const next = role.filter((n) => (n === name ? on : current.includes(n)));
-    // Every skill on sends the whole role set as a list, not null (review R2): null removes
-    // the key from the picked layer only, so a narrower list in another layer would still
-    // win. None on writes an explicit empty list (noSkills).
-    void saveMember("skills", next.length === 0 ? { noSkills: true } : { skills: next });
+    if (next.length === 0) {
+      void saveMember("skills", { noSkills: true });
+      return;
+    }
+    if (next.length < role.length) {
+      void saveMember("skills", { skills: next });
+      return;
+    }
+    // Every skill on clears the list of the picked layer (step 5). When the read after that
+    // save still narrows the member, another layer sets the list, so the picked layer then
+    // writes the whole role set to win over it (review R2).
+    void saveMember("skills", { skills: null }, undefined, undefined, (fresh) => {
+      const after = fresh.member?.skills;
+      return after !== undefined && role.some((n) => !after.includes(n))
+        ? { skills: role }
+        : undefined;
+    });
   };
 
   return (
