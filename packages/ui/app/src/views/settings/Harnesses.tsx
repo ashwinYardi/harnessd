@@ -64,7 +64,26 @@ import {
 import { StudioEmptyState, StudioErrorState } from "../common.tsx";
 import { StateBadge } from "./parts.tsx";
 
+/** The message helper and the in-flight trackers live at module scope, so a remount of the
+ * page (Settings → Connections and back) cannot start a second request for a harness whose
+ * first request still runs, and progress events for a harness with no request in flight
+ * are dropped (review R1). */
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** The harness ids with a Recheck POST in flight, across mounts. */
+const recheckInFlight = new Set<SetupHarnessId>();
+/** The harness ids with a hold/end POST in flight, across mounts. */
+const endInFlight = new Set<SetupHarnessId>();
+/** True while Recheck all or the page-level reload runs, across mounts. */
+let recheckAllInFlight = false;
+let reloadInFlight = false;
+/** The module's in-flight state changed: mounted pages mirror it into their busy state. */
+const inFlightListeners = new Set<() => void>();
+const notifyInFlight = () => {
+  for (const listener of inFlightListeners) listener();
+};
+const moduleBusy = () =>
+  recheckAllInFlight || reloadInFlight || recheckInFlight.size > 0 || endInFlight.size > 0;
 
 /** One card's Recheck run: each fact lands as a `recheck` event, then in the answer. */
 interface RecheckRun {
@@ -162,16 +181,24 @@ function CopyField({ text, label, wrap = false }: { text: string; label: string;
   );
 }
 
-function RecheckButton({ onRecheck, checking }: { onRecheck: () => void; checking: boolean }) {
+function RecheckButton({
+  onRecheck,
+  busy,
+}: {
+  onRecheck: () => void;
+  /** True while this button's own request runs: disabled, marked busy, spinner (R1). */
+  busy: boolean;
+}) {
   return (
     <Button
-      disabled={checking}
+      aria-busy={busy || undefined}
+      disabled={busy}
       focusableWhenDisabled
       onClick={onRecheck}
       size="sm"
       variant="outline"
     >
-      {checking ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
+      {busy ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
       Recheck
     </Button>
   );
@@ -183,13 +210,14 @@ function SigninSteps({
   code,
   manual,
   onRecheck,
-  checking,
+  busy,
 }: {
   link: LoginLink | undefined;
   code: string | undefined;
   manual: string | undefined;
   onRecheck: () => void;
-  checking: boolean;
+  /** True while this card's recheck or the page reload runs (R1). */
+  busy: boolean;
 }) {
   if (!link && !code && !manual) return null;
   return (
@@ -223,7 +251,7 @@ function SigninSteps({
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <CopyField label="the command" text={manual} wrap />
-            <RecheckButton checking={checking} onRecheck={onRecheck} />
+            <RecheckButton busy={busy} onRecheck={onRecheck} />
           </div>
         </>
       )}
@@ -236,18 +264,18 @@ function SigninPrompt({
   job,
   signedIn,
   onRecheck,
-  checking,
+  busy,
 }: {
   card: HarnessCard;
   job: Job | null;
   signedIn: boolean;
   onRecheck: () => void;
-  checking: boolean;
+  busy: boolean;
 }) {
   const { link, code, fallback } = signinPanel(job, signedIn);
   return (
     <SigninSteps
-      checking={checking}
+      busy={busy}
       code={code}
       link={link}
       manual={fallback ? card.commands.signin : undefined}
@@ -380,14 +408,15 @@ function OpencodeProviderList({
   found,
   onSignin,
   onRecheck,
-  checking,
+  busy,
 }: {
   load: Load<OpencodeProviders>;
   jobs: Record<string, Job>;
   found: boolean;
   onSignin: (provider: string) => void;
   onRecheck: () => void;
-  checking: boolean;
+  /** True while this card's recheck or the page reload runs (R1). */
+  busy: boolean;
 }) {
   const list = providerList(load);
   return (
@@ -456,7 +485,7 @@ function OpencodeProviderList({
                     <>
                       <JobOutput bare job={job} />
                       <SigninSteps
-                        checking={checking}
+                        busy={busy}
                         code={row.code}
                         link={row.link}
                         manual={row.manual}
@@ -728,6 +757,9 @@ function HarnessCardView({
   // Red only for a harness an agent uses: an unused one blocks nothing, so it shows amber.
   const tone = !card.required && (s.state === "fail" || s.state === "missing") ? "warn" : s.state;
   const busy = job?.state === "running";
+  /** This card's recheck or the page reload runs: every Recheck button on the card shows
+   * it, disabled with a spinner and aria-busy, so a second press cannot land (R1). */
+  const recheckBusy = checking || recheckRun?.running === true;
   const status = !s.found
     ? "Not found"
     : !s.signedIn
@@ -763,14 +795,15 @@ function HarnessCardView({
         {/* The card's own recheck keeps the button busy too, so a second press while its
             request runs is impossible (R1). */}
         <Button
-          disabled={checking || recheckRun?.running === true}
+          aria-busy={recheckBusy || undefined}
+          disabled={recheckBusy}
           id={`recheck-${card.id}`}
           onClick={onRecheck}
           ref={recheckButtonRef}
           size="sm"
           variant="ghost-muted"
         >
-          {checking || recheckRun?.running ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
+          {recheckBusy ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
           Recheck
         </Button>
       </CardHeader>
@@ -830,7 +863,7 @@ function HarnessCardView({
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <CopyField label="the installer command" text={card.commands.install} wrap />
-              <RecheckButton checking={checking} onRecheck={onRecheck} />
+              <RecheckButton busy={recheckBusy} onRecheck={onRecheck} />
             </div>
           </div>
         )}
@@ -896,8 +929,8 @@ function HarnessCardView({
           <JobOutput job={job} />
           {!perProvider && (
             <SigninPrompt
+              busy={recheckBusy}
               card={card}
-              checking={checking}
               job={job}
               onRecheck={onRecheck}
               signedIn={s.signedIn}
@@ -922,10 +955,18 @@ export function Harnesses({
   const [checking, setChecking] = useState(false);
   const [limits, setLimits] = useState<Partial<Record<SetupHarnessId, Load<HarnessLimits>>>>({});
   const [limitsBusy, setLimitsBusy] = useState<Partial<Record<SetupHarnessId, boolean>>>({});
-  /** Each card's Recheck run (MET-400): the facts panel, per card. */
-  const [rechecks, setRechecks] = useState<Partial<Record<SetupHarnessId, RecheckRun>>>({});
-  /** True while a card's hold/end call runs. */
-  const [ending, setEnding] = useState<Partial<Record<SetupHarnessId, boolean>>>({});
+  /** Each card's Recheck run (MET-400): the facts panel, per card. A mount that arrives
+   * while a request it cannot see still runs adopts it as busy, so its buttons and panel
+   * show the work until the module tracker says it is over (R1). */
+  const [rechecks, setRechecks] = useState<Partial<Record<SetupHarnessId, RecheckRun>>>(() =>
+    Object.fromEntries(
+      [...recheckInFlight].map((id) => [id, { running: true, facts: {} } satisfies RecheckRun]),
+    ),
+  );
+  /** True while a card's hold/end call runs; adopted the same way (R1). */
+  const [ending, setEnding] = useState<Partial<Record<SetupHarnessId, boolean>>>(() =>
+    Object.fromEntries([...endInFlight].map((id) => [id, true as const])),
+  );
 
   // The provider rows load with the cards, so one Recheck reads both.
   const loadProviders = useCallback(async () => {
@@ -977,9 +1018,19 @@ export function Harnesses({
 
   const changed = useRef(onChecksChanged);
   changed.current = onChecksChanged;
-  // The harness list runs the sign-in checks first; the status and loop state load after it.
+  // The harness list runs the sign-in checks first; the status and loop state load after
+  // it. One reload in flight, tracked across mounts: a second press while one runs is
+  // dropped (R1).
   const recheck = useCallback(() => {
-    void load().then(() => changed.current());
+    if (reloadInFlight) return;
+    reloadInFlight = true;
+    notifyInFlight();
+    void load()
+      .then(() => changed.current())
+      .finally(() => {
+        reloadInFlight = false;
+        notifyInFlight();
+      });
   }, [load]);
 
   const latestCards = useRef(cards);
@@ -1018,11 +1069,12 @@ export function Harnesses({
   }, [limits]);
 
   /** Ends a hold (MET-400). No confirm dialog: the action is reversible. One call per
-   * harness in flight: a second press while one runs is dropped (R1). */
-  const endInFlight = useRef<Set<SetupHarnessId>>(new Set());
+   * harness in flight, tracked across mounts: a second press while one runs is dropped
+   * (R1). */
   async function endHold(id: SetupHarnessId) {
-    if (endInFlight.current.has(id)) return;
-    endInFlight.current.add(id);
+    if (endInFlight.has(id)) return;
+    endInFlight.add(id);
+    notifyInFlight();
     const card = latestCards.current;
     const name = card.status === "ready" ? (card.data.find((c) => c.id === id)?.name ?? id) : id;
     setEnding((s) => ({ ...s, [id]: true }));
@@ -1050,7 +1102,8 @@ export function Harnesses({
         description: message(e),
       });
     } finally {
-      endInFlight.current.delete(id);
+      endInFlight.delete(id);
+      notifyInFlight();
       setEnding((s) => ({ ...s, [id]: false }));
     }
   }
@@ -1058,14 +1111,14 @@ export function Harnesses({
   /**
    * One card's Recheck (MET-400): the per-fact run, then the page-level reload behind it,
    * so the card's own checks, the limits and the banner refresh after a probe that ended a
-   * hold has answered, never beside it. One request per harness in flight: a second press
-   * while one runs is dropped, so progress events can never mix across requests (R1).
+   * hold has answered, never beside it. One request per harness in flight, tracked across
+   * mounts: a second press while one runs is dropped, so progress events can never mix
+   * across requests (R1).
    */
-  const recheckInFlight = useRef<Set<SetupHarnessId>>(new Set());
-  const recheckCard = useCallback(
-    async (id: SetupHarnessId, reload: boolean) => {
-      if (recheckInFlight.current.has(id)) return;
-      recheckInFlight.current.add(id);
+  const startRecheck = useCallback(
+    async (id: SetupHarnessId, reload: boolean): Promise<void> => {
+      recheckInFlight.add(id);
+      notifyInFlight();
       setRechecks((r) => ({ ...r, [id]: { running: true, facts: {} } }));
       try {
         const answer = await recheckHarness(id);
@@ -1082,12 +1135,20 @@ export function Harnesses({
         toast.add({ type: "error", title: "Recheck failed", description: message(e) });
       } finally {
         // The run's events stopped with its answer, so an event for this harness whose
-        // run is over finds no running panel and is dropped.
-        recheckInFlight.current.delete(id);
+        // run is over finds no request in flight and is dropped.
+        recheckInFlight.delete(id);
+        notifyInFlight();
       }
       if (reload) recheck();
     },
     [recheck],
+  );
+  const recheckCard = useCallback(
+    (id: SetupHarnessId, reload: boolean) => {
+      if (recheckAllInFlight || recheckInFlight.has(id)) return;
+      void startRecheck(id, reload);
+    },
+    [startRecheck],
   );
 
   /**
@@ -1095,28 +1156,68 @@ export function Harnesses({
    * the banner and the status behind them, after the last fact answers. A press while any
    * recheck runs is dropped (R1); the page carries that busy state to the palette.
    */
-  const recheckAllInFlight = useRef(false);
   const recheckAll = useCallback(() => {
-    if (recheckAllInFlight.current || recheckInFlight.current.size > 0) return;
+    if (recheckAllInFlight || recheckInFlight.size > 0) return;
     const ready = latestCards.current;
     const runs =
-      ready.status === "ready" ? ready.data.map((card) => recheckCard(card.id, false)) : [];
+      ready.status === "ready" ? ready.data.map((card) => startRecheck(card.id, false)) : [];
     if (runs.length === 0) {
       recheck();
       return;
     }
-    recheckAllInFlight.current = true;
+    recheckAllInFlight = true;
+    notifyInFlight();
     void Promise.all(runs).finally(() => {
-      recheckAllInFlight.current = false;
+      recheckAllInFlight = false;
+      notifyInFlight();
       recheck();
     });
-  }, [recheck, recheckCard]);
+  }, [recheck, startRecheck]);
+
+  // The busy state the module trackers set survives a remount: the page mirrors it while
+  // it is shown, so a fresh mount shows the adopted requests busy until they answer (R1).
+  const [sharedBusy, setSharedBusy] = useState(moduleBusy);
+  useEffect(() => {
+    const listener = () => {
+      setSharedBusy(moduleBusy());
+      // A request the mount adopted is over: its answer went to the mount that started
+      // it, so drop the adopted mark and let the card recheck.
+      setRechecks((r) => {
+        const next = { ...r };
+        let changed = false;
+        for (const [key, run] of Object.entries(next)) {
+          const id = key as SetupHarnessId;
+          if (run?.running === true && !recheckInFlight.has(id)) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : r;
+      });
+      setEnding((s) => {
+        const next = { ...s };
+        let changed = false;
+        for (const [key, run] of Object.entries(next)) {
+          const id = key as SetupHarnessId;
+          if (run === true && !endInFlight.has(id)) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : s;
+      });
+    };
+    inFlightListeners.add(listener);
+    return () => {
+      inFlightListeners.delete(listener);
+    };
+  }, []);
 
   // The palette carries the page's actions while it is shown (MET-400, D-029): one End hold
   // per held card, and Recheck all. The run closures read the latest handlers through a ref.
   /** One busy state for the buttons and the palette: a page reload, a Recheck all, or any
-   * card's recheck (R1). */
-  const anyRunning = checking || Object.values(rechecks).some((r) => r?.running);
+   * card's or hold/end request in flight, here or on a mount this page replaced (R1). */
+  const anyRunning = sharedBusy || checking || Object.values(rechecks).some((r) => r?.running);
   const heldList = useMemo(
     () =>
       cards.status === "ready"
@@ -1187,10 +1288,13 @@ export function Harnesses({
       if (job !== undefined) onJob(job);
     });
     // A Recheck streams one fact at a time (MET-400): each lands on its card's panel
-    // while that card's run is in flight.
+    // while that card's request is the one in flight. Progress for a harness with no
+    // recheck in flight — a run that answered, or one another mount started before this
+    // one exists — is dropped, so it can never overwrite another request's results (R1).
     const offRecheck = events.subscribe("recheck", (event) => {
       if (!(SETUP_HARNESSES as readonly string[]).includes(event.harness)) return;
       const id = event.harness as SetupHarnessId;
+      if (!recheckInFlight.has(id)) return;
       const { harness: _harness, ...fact } = event;
       setRechecks((r) => {
         const run = r[id];
@@ -1259,7 +1363,13 @@ export function Harnesses({
   return (
     <div className="grid gap-3">
       <div className="flex justify-end">
-        <Button disabled={anyRunning} onClick={recheckAll} size="sm" variant="outline">
+        <Button
+          aria-busy={anyRunning || undefined}
+          disabled={anyRunning}
+          onClick={recheckAll}
+          size="sm"
+          variant="outline"
+        >
           {anyRunning ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
           Recheck all
         </Button>
@@ -1285,11 +1395,11 @@ export function Harnesses({
           >
             {card.id === "opencode" && (
               <OpencodeProviderList
-                checking={checking}
+                busy={checking || rechecks[card.id]?.running === true}
                 found={harnessSummary(card.id, card.checks).found}
                 jobs={jobs}
                 load={providers}
-                onRecheck={recheck}
+                onRecheck={() => void recheckCard(card.id, true)}
                 onSignin={(p) => void signinProvider(p)}
               />
             )}

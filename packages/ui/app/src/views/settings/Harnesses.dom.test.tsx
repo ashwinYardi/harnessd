@@ -49,6 +49,7 @@ const missingCard = (id: string, name: string) => ({
       fix: "Fix the cli first.",
     },
   ],
+  commands: { install: `npm install -g @${id}/cli`, update: "", signin: "" },
 });
 
 const CODEX_RESET = ahead(2 * hour);
@@ -615,8 +616,10 @@ test("a double press while a card's recheck runs sends one POST", async () => {
     recheck.click();
   });
   await settle();
-  // The card's own run keeps the button busy, so the second press cannot land.
+  // The card's own run keeps the button busy, marked and disabled, so the second press
+  // cannot land.
   expect(recheck.disabled).toBe(true);
+  expect(recheck.getAttribute("aria-busy")).toBe("true");
   expect(recheckCalls).toEqual(["claude-code"]);
   await act(async () => {
     recheck.click();
@@ -625,6 +628,49 @@ test("a double press while a card's recheck runs sends one POST", async () => {
   release();
   await settle();
   expect(recheck.disabled).toBe(false);
+  expect(recheck.getAttribute("aria-busy")).not.toBe("true");
+});
+
+test("a recheck in flight survives the page: switching away and back starts no second POST", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  recheckGate = gate;
+  const seen: ViewCommand[][] = [];
+  await render((commands) => seen.push([...commands]));
+  await act(async () => {
+    buttonOf(cardOf("claude-code"), "Recheck").click();
+  });
+  await settle();
+  expect(recheckCalls).toEqual(["claude-code"]);
+  // The page goes (Settings → Connections and back): the request it started is still in
+  // flight, and the fresh mount adopts it instead of racing it.
+  await act(async () => {
+    root?.unmount();
+  });
+  container = undefined;
+  await render((commands) => seen.push([...commands]));
+  await settle();
+  const claude = cardOf("claude-code");
+  const recheck = buttonOf(claude, "Recheck");
+  // The adopted run keeps the button busy and the palette's Recheck all with it.
+  expect(recheck.disabled).toBe(true);
+  expect(recheck.getAttribute("aria-busy")).toBe("true");
+  expect(recheckAllButton().disabled).toBe(true);
+  expect((seen.at(-1) ?? []).find((c) => c.id === "recheck-all-harnesses")?.disabled).toBe(true);
+  await act(async () => {
+    recheck.click();
+  });
+  expect(recheckCalls).toEqual(["claude-code"]);
+  (seen.at(-1) ?? []).find((c) => c.id === "recheck-all-harnesses")?.run();
+  expect(recheckCalls).toEqual(["claude-code"]);
+  release();
+  await settle();
+  // The orphaned request is over: the adopted mark drops and everything re-enables.
+  expect(recheck.disabled).toBe(false);
+  expect(recheckAllButton().disabled).toBe(false);
+  expect(recheckCalls).toEqual(["claude-code"]);
 });
 
 test("Recheck all cannot start while a recheck runs, in the palette or on the page", async () => {
@@ -696,4 +742,40 @@ test("a held harness with a missing CLI still shows End hold and works by keyboa
   expect([...opencode.querySelectorAll("button")].some((b) => b.textContent === "End hold")).toBe(
     false,
   );
+});
+
+// --- review R1, second round: the installer block's Recheck button is busy with its own POST
+
+test("the installer block's Recheck is busy with its own POST and a double press sends one", async () => {
+  missingChecks = ["opencode"];
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  recheckGate = gate;
+  await render();
+  const opencode = cardOf("opencode");
+  const buttons = [...opencode.querySelectorAll<HTMLButtonElement>("button")].filter(
+    (b) => b.textContent?.trim() === "Recheck",
+  );
+  // The header button and the installer block's own button.
+  expect(buttons).toHaveLength(2);
+  const installer = buttons[1] as HTMLButtonElement;
+  await act(async () => {
+    installer.click();
+  });
+  await settle();
+  // Base UI keeps a focusableWhenDisabled button in the tab order with aria-disabled.
+  const busyButton = (b: HTMLButtonElement) =>
+    b.disabled || b.getAttribute("aria-disabled") === "true";
+  expect(busyButton(installer)).toBe(true);
+  expect(installer.getAttribute("aria-busy")).toBe("true");
+  expect(recheckCalls).toEqual(["opencode"]);
+  await act(async () => {
+    installer.click();
+  });
+  expect(recheckCalls).toEqual(["opencode"]);
+  release();
+  await settle();
+  expect(busyButton(installer)).toBe(false);
 });
