@@ -780,7 +780,10 @@ const demoLimits = createLimitReader({
     },
     "claude-code": async () => {
       await sleep(250);
-      return demoRead("claude-code", "Current session", "Current week (all models)");
+      // In setup the CLI is missing, so its hold has no windows to read (review R3).
+      return setup
+        ? { reason: "claude is not on PATH" }
+        : demoRead("claude-code", "Current session", "Current week (all models)");
     },
   },
 });
@@ -1002,12 +1005,20 @@ const limits: HarnessLimit[] = limited
       // runs the probe (MET-400).
       { harness: "opencode", until: inMinutes(30), backoff: false },
     ]
-  : // The default fixture holds Codex, so the qa card shows Limited with its reset time,
-    // and OpenCode, so the OpenCode card shows End hold over the probe (MET-400).
-    [
-      { harness: "codex", until: inMinutes(45), backoff: false },
-      { harness: "opencode", until: inMinutes(30), backoff: false },
-    ];
+  : setup
+    ? // --setup: Claude Code is missing, yet a hold from a previous run can still be in
+      // force, so its card shows End hold with no windows to read (review R3).
+      [
+        { harness: "codex", until: inMinutes(45), backoff: false },
+        { harness: "claude-code", until: inMinutes(50), backoff: false },
+        { harness: "opencode", until: inMinutes(30), backoff: false },
+      ]
+    : // The default fixture holds Codex, so the qa card shows Limited with its reset time,
+      // and OpenCode, so the OpenCode card shows End hold over the probe (MET-400).
+      [
+        { harness: "codex", until: inMinutes(45), backoff: false },
+        { harness: "opencode", until: inMinutes(30), backoff: false },
+      ];
 // The demo's loop view. The repo name is neutral: the sidebar shows it (MET-303).
 const loopView = (): LoopView => ({
   state: started ? "running" : "setup",

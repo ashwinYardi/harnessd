@@ -219,6 +219,20 @@ test("the Harnesses actions are palette commands, one End hold per held card (ME
     ).map((c) => c.id),
     ["recheck-all-harnesses"],
   );
+  // A busy run disables the command it would repeat, without hiding it (review R1).
+  const busy = harnessCommands(
+    [{ id: "claude-code", name: "Claude Code" }],
+    (id) => ran.push(`end ${id}`),
+    () => ran.push("recheck all"),
+    { recheckBusy: true, ending: ["claude-code"] },
+  );
+  assert.deepEqual(
+    busy.map((c) => [c.id, c.disabled === true]),
+    [
+      ["end-hold-claude-code", true],
+      ["recheck-all-harnesses", true],
+    ],
+  );
   cmds[0]?.run();
   cmds[2]?.run();
   assert.deepEqual(ran, ["end claude-code", "recheck all"]);

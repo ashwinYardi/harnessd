@@ -32,6 +32,25 @@ const card = (id: string, name: string) => ({
   job: null,
 });
 
+/** A card whose CLI the checks could not find (review R3). */
+const missingCard = (id: string, name: string) => ({
+  ...card(id, name),
+  checks: [
+    {
+      id: `harness.${id}.cli`,
+      state: "missing",
+      detail: `${id} is not on PATH`,
+      fix: "Install it.",
+    },
+    {
+      id: `harness.${id}.auth`,
+      state: "missing",
+      detail: "not checked",
+      fix: "Fix the cli first.",
+    },
+  ],
+});
+
 const CODEX_RESET = ahead(2 * hour);
 const WEEK_RESET = ahead(5 * 24 * hour);
 const HOLD_UNTIL = ahead(3 * hour);
@@ -129,7 +148,9 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
       harnesses: [
         card("claude-code", "Claude Code"),
         card("codex", "Codex"),
-        card("opencode", "OpenCode"),
+        missingChecks.includes("opencode")
+          ? missingCard("opencode", "OpenCode")
+          : card("opencode", "OpenCode"),
       ],
     });
   }
@@ -149,6 +170,8 @@ class EventSourceStub {
 
 let container: HTMLDivElement | undefined;
 let root: Root | undefined;
+/** Harness ids whose GET /api/harnesses checks come back missing: the CLI is not on PATH. */
+let missingChecks: string[] = [];
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -159,6 +182,7 @@ beforeEach(() => {
   endedHolds = [];
   recheckCalls = [];
   recheckGate = undefined;
+  missingChecks = [];
   // The full answer each Recheck gives; the `recheck` events are covered by the shared
   // client's own tests, so the panel's rendering reads from the answer here.
   recheckAnswers = {
@@ -574,4 +598,102 @@ test("the palette carries End hold per held card and Recheck all, only while the
   await settle();
   expect(titles()).not.toContain("End hold on Claude Code");
   expect(titles()).toContain("Recheck all harnesses");
+});
+
+// --- review R1: one recheck in flight per harness ---------------------------------------
+
+test("a double press while a card's recheck runs sends one POST", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  recheckGate = gate;
+  await render();
+  const claude = cardOf("claude-code");
+  const recheck = buttonOf(claude, "Recheck");
+  await act(async () => {
+    recheck.click();
+  });
+  await settle();
+  // The card's own run keeps the button busy, so the second press cannot land.
+  expect(recheck.disabled).toBe(true);
+  expect(recheckCalls).toEqual(["claude-code"]);
+  await act(async () => {
+    recheck.click();
+  });
+  expect(recheckCalls).toEqual(["claude-code"]);
+  release();
+  await settle();
+  expect(recheck.disabled).toBe(false);
+});
+
+test("Recheck all cannot start while a recheck runs, in the palette or on the page", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  recheckGate = gate;
+  const seen: ViewCommand[][] = [];
+  await render((commands) => seen.push([...commands]));
+  await act(async () => {
+    buttonOf(cardOf("claude-code"), "Recheck").click();
+  });
+  await settle();
+  expect(recheckCalls).toEqual(["claude-code"]);
+  // The page button and the palette command are both disabled while the run lasts.
+  expect(recheckAllButton().disabled).toBe(true);
+  const all = (seen.at(-1) ?? []).find((c) => c.id === "recheck-all-harnesses");
+  expect(all?.disabled).toBe(true);
+  // Even a direct call is dropped while one covers a harness.
+  all?.run();
+  await settle();
+  expect(recheckCalls).toEqual(["claude-code"]);
+  release();
+  await settle();
+  expect(recheckAllButton().disabled).toBe(false);
+  expect((seen.at(-1) ?? []).find((c) => c.id === "recheck-all-harnesses")?.disabled).not.toBe(
+    true,
+  );
+});
+
+// --- review R2: the page's commands leave with the page ---------------------------------
+
+test("unmounting the page unregisters its palette commands", async () => {
+  const seen: ViewCommand[][] = [];
+  await render((commands) => seen.push([...commands]));
+  expect((seen.at(-1) ?? []).some((c) => c.id === "recheck-all-harnesses")).toBe(true);
+  // App shows the Harnesses page only while the subpage is chosen, so the switch to
+  // Connections or Team unmounts it; the registry must be empty then.
+  await act(async () => {
+    root?.unmount();
+  });
+  root = undefined;
+  expect(seen.at(-1)).toEqual([]);
+});
+
+// --- review R3: a hold is actionable even when the CLI is missing -----------------------
+
+test("a held harness with a missing CLI still shows End hold and works by keyboard", async () => {
+  missingChecks = ["opencode"];
+  limits.opencode = { source: false, hold: { until: HOLD_UNTIL } };
+  await render();
+  const opencode = cardOf("opencode");
+  // The checks could not find the CLI, yet the hold is in force and ends by keyboard.
+  expect(opencode.textContent).toContain("Not found");
+  const endHold = buttonOf(opencode, "End hold");
+  expect(opencode.textContent).toContain(
+    "With no live limit read, it would otherwise run to its saved end.",
+  );
+  endHold.focus();
+  await act(async () => {
+    endHold.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(holdEndCalls).toEqual(["opencode"]);
+  await settle();
+  expect(opencode.textContent).not.toContain("Limit reached until");
+  expect([...opencode.querySelectorAll("button")].some((b) => b.textContent === "End hold")).toBe(
+    false,
+  );
 });

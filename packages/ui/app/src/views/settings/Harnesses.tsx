@@ -760,15 +760,17 @@ function HarnessCardView({
               : "Optional: no agent uses it yet."}
           </p>
         </div>
+        {/* The card's own recheck keeps the button busy too, so a second press while its
+            request runs is impossible (R1). */}
         <Button
-          disabled={checking}
+          disabled={checking || recheckRun?.running === true}
           id={`recheck-${card.id}`}
           onClick={onRecheck}
           ref={recheckButtonRef}
           size="sm"
           variant="ghost-muted"
         >
-          {checking ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
+          {checking || recheckRun?.running ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
           Recheck
         </Button>
       </CardHeader>
@@ -833,16 +835,16 @@ function HarnessCardView({
           </div>
         )}
         {children}
-        {s.found && (
-          <LimitSection
-            busy={limitsBusy}
-            ending={endingHold}
-            id={card.id}
-            load={limits}
-            name={card.name}
-            onEndHold={onEndHold}
-          />
-        )}
+        {/* The hold and its End hold show whenever the limits read reports one, even for a
+            CLI the checks could not find (R3): the hold is still in force. */}
+        <LimitSection
+          busy={limitsBusy}
+          ending={endingHold}
+          id={card.id}
+          load={limits}
+          name={card.name}
+          onEndHold={onEndHold}
+        />
         <RecheckFacts run={recheckRun} />
         <BinaryPath card={card} onSaved={onRecheck} />
       </CardContent>
@@ -1015,8 +1017,12 @@ export function Harnesses({
     recheckButtons.current[id]?.focus();
   }, [limits]);
 
-  /** Ends a hold (MET-400). No confirm dialog: the action is reversible. */
+  /** Ends a hold (MET-400). No confirm dialog: the action is reversible. One call per
+   * harness in flight: a second press while one runs is dropped (R1). */
+  const endInFlight = useRef<Set<SetupHarnessId>>(new Set());
   async function endHold(id: SetupHarnessId) {
+    if (endInFlight.current.has(id)) return;
+    endInFlight.current.add(id);
     const card = latestCards.current;
     const name = card.status === "ready" ? (card.data.find((c) => c.id === id)?.name ?? id) : id;
     setEnding((s) => ({ ...s, [id]: true }));
@@ -1044,6 +1050,7 @@ export function Harnesses({
         description: message(e),
       });
     } finally {
+      endInFlight.current.delete(id);
       setEnding((s) => ({ ...s, [id]: false }));
     }
   }
@@ -1051,10 +1058,14 @@ export function Harnesses({
   /**
    * One card's Recheck (MET-400): the per-fact run, then the page-level reload behind it,
    * so the card's own checks, the limits and the banner refresh after a probe that ended a
-   * hold has answered, never beside it.
+   * hold has answered, never beside it. One request per harness in flight: a second press
+   * while one runs is dropped, so progress events can never mix across requests (R1).
    */
+  const recheckInFlight = useRef<Set<SetupHarnessId>>(new Set());
   const recheckCard = useCallback(
     async (id: SetupHarnessId, reload: boolean) => {
+      if (recheckInFlight.current.has(id)) return;
+      recheckInFlight.current.add(id);
       setRechecks((r) => ({ ...r, [id]: { running: true, facts: {} } }));
       try {
         const answer = await recheckHarness(id);
@@ -1069,6 +1080,10 @@ export function Harnesses({
         // Facts that already arrived through the events stay on the card.
         setRechecks((r) => ({ ...r, [id]: { facts: r[id]?.facts ?? {}, running: false } }));
         toast.add({ type: "error", title: "Recheck failed", description: message(e) });
+      } finally {
+        // The run's events stopped with its answer, so an event for this harness whose
+        // run is over finds no running panel and is dropped.
+        recheckInFlight.current.delete(id);
       }
       if (reload) recheck();
     },
@@ -1077,17 +1092,31 @@ export function Harnesses({
 
   /**
    * Recheck all (MET-400): every card's facts run at once, and one page-level reload keeps
-   * the banner and the status behind them, after the last fact answers.
+   * the banner and the status behind them, after the last fact answers. A press while any
+   * recheck runs is dropped (R1); the page carries that busy state to the palette.
    */
+  const recheckAllInFlight = useRef(false);
   const recheckAll = useCallback(() => {
+    if (recheckAllInFlight.current || recheckInFlight.current.size > 0) return;
     const ready = latestCards.current;
     const runs =
       ready.status === "ready" ? ready.data.map((card) => recheckCard(card.id, false)) : [];
-    void Promise.all(runs).then(() => recheck());
+    if (runs.length === 0) {
+      recheck();
+      return;
+    }
+    recheckAllInFlight.current = true;
+    void Promise.all(runs).finally(() => {
+      recheckAllInFlight.current = false;
+      recheck();
+    });
   }, [recheck, recheckCard]);
 
   // The palette carries the page's actions while it is shown (MET-400, D-029): one End hold
   // per held card, and Recheck all. The run closures read the latest handlers through a ref.
+  /** One busy state for the buttons and the palette: a page reload, a Recheck all, or any
+   * card's recheck (R1). */
+  const anyRunning = checking || Object.values(rechecks).some((r) => r?.running);
   const heldList = useMemo(
     () =>
       cards.status === "ready"
@@ -1114,11 +1143,21 @@ export function Harnesses({
         () => {
           recheckAll();
         },
+        // R1: a command that cannot act right now is disabled in the palette too.
+        {
+          recheckBusy: anyRunning,
+          ending: Object.entries(ending)
+            .filter(([, run]) => run === true)
+            .map(([id]) => id),
+        },
       ),
-    [heldList, recheckAll],
+    [heldList, recheckAll, anyRunning, ending],
   );
   useEffect(() => {
     setViewCommands?.(commands);
+    // R2: the page unregisters its commands when it goes, so switching to Connections or
+    // Team leaves no Harnesses command that could act on a hold it can no longer see.
+    return () => setViewCommands?.([]);
   }, [setViewCommands, commands]);
 
   // One stream for the page, the same one client every view shares (D-024, MET-293). A job
@@ -1217,7 +1256,6 @@ export function Harnesses({
   if (cards.data.length === 0) {
     return <StudioEmptyState>The daemon reported no harness CLIs.</StudioEmptyState>;
   }
-  const anyRunning = checking || Object.values(rechecks).some((r) => r?.running);
   return (
     <div className="grid gap-3">
       <div className="flex justify-end">
