@@ -238,3 +238,21 @@ harnessd ctl status
 ```
 
 Exit 0 on both answers; exit 1 if the daemon is not running or either route fails.
+
+## `hold end <harness>`
+
+Arguments: one harness id: `opencode`, `codex` or `claude-code`, as in the agent config.
+Calls `POST /api/harnesses/<harness>/hold/end` with `{}` and prints the answer (MET-399).
+The owner end uses the same release path as an expired hold (docs/LOOP.md, Usage limits).
+
+```sh
+harnessd ctl hold end opencode
+{"harness":"opencode","ended":true,"hold":null,"endedAt":"2026-12-02T10:00:00.000Z"}
+harnessd ctl hold end opencode
+{"harness":"opencode","ended":false,"reason":"no_hold"}
+```
+
+Exit 0 when the hold ended, and exit 0 for `no_hold`: a no-op is not an error. Right after
+the call, `ctl status` lists no limit for that harness. Exit 1 when the daemon is not running
+or the route fails, for example 404 `not_found` for an unknown id or 409 `setup_incomplete`
+in setup. Exit 2 with `{"error":"usage",…}` for a missing or extra argument.

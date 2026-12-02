@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import {
   CHARACTERS,
@@ -2179,6 +2179,204 @@ test("skills: no skill, then null restores the role default, through POST /api/t
       200,
     );
     assert.doesNotMatch(await file(), /skills/);
+  } finally {
+    await s.close();
+  }
+});
+
+// --- MET-399: POST /api/harnesses/<id>/recheck -------------------------------------
+
+const OPENCODE_OK: Check[] = [
+  { id: "harness.opencode.cli", state: "ok", detail: "2.3.2 (/bin/opencode)", fix: "" },
+  { id: "harness.opencode.auth", state: "ok", detail: "1 provider signed in", fix: "" },
+];
+
+/** Collects every `recheck` event the bus sends live. */
+function recheckEvents(bus: EventBus) {
+  const seen: Array<{ fact: string; state: string; harness: string }> = [];
+  const send: SendServerEvent = Object.assign(
+    (event: ServerEvent): boolean => {
+      if (event.type === "recheck") seen.push(event.data);
+      return true;
+    },
+    { onDrain: () => () => {}, close: () => {} },
+  );
+  const stop = bus.subscribe(undefined, send);
+  return { seen, stop };
+}
+
+test("Recheck refreshes cli, auth, models, effort and limits; a held OpenCode is probed and each fact marks a change (MET-399)", async () => {
+  let hold: { until: string } | undefined = { until: "2026-12-02T12:00:00.000Z" };
+  let probes = 0;
+  const fresh: Check[][] = [];
+  let held: Check[] = [
+    OPENCODE_OK[0] as Check,
+    { id: "harness.opencode.auth", state: "fail", detail: "no provider", fix: "x" },
+  ];
+  const s = await serveOpencode({
+    checks: async (o) => {
+      assert.deepEqual(o.harnessesOnly, ["opencode"]);
+      return OPENCODE_OK;
+    },
+    // The daemon's held checks: auth failed before; a Recheck's fresh checks replace them.
+    checksBefore: () => held,
+    onChecks: (c) => {
+      fresh.push([...c]);
+      held = [...c];
+    },
+    hold: (id) => (id === "opencode" ? hold : undefined),
+    probe: async () => {
+      probes++;
+      hold = undefined;
+      return { kind: "ended", endedAt: "2026-12-02T10:00:00.000Z" };
+    },
+  });
+  const events = recheckEvents(s.bus);
+  try {
+    // A cached list from before; the Recheck reads again with the cache skipped.
+    await s.get("/api/harnesses/opencode/models");
+    const before = (await s.fake.calls()).length;
+    await writeFile(join(dirname(s.fake.bin), "models.txt"), "kimi/kimi-k2\n");
+    const res = await s.post("/api/harnesses/opencode/recheck", {});
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { facts: Array<Record<string, unknown>> };
+    assert.deepEqual(
+      body.facts.map((f) => [f.fact, f.state, f.changed]),
+      [
+        ["cli", "ok", false],
+        ["auth", "ok", true],
+        ["models", "ok", true],
+        ["effort", "ok", false],
+        ["limits", "ok", true],
+      ],
+    );
+    assert.equal(body.facts[2]?.detail, "1 model");
+    assert.equal(body.facts[4]?.detail, "probe passed, hold ended");
+    assert.equal(probes, 1);
+    assert.equal((await s.fake.calls()).length, before + 1, "the model list was read again");
+    assert.deepEqual(fresh[0], OPENCODE_OK, "the fresh checks reach the daemon");
+    assert.deepEqual(events.seen.map((e) => e.fact).sort(), [
+      "auth",
+      "cli",
+      "effort",
+      "limits",
+      "models",
+    ]);
+    assert.ok(events.seen.every((e) => e.harness === "opencode"));
+
+    // A second Recheck: nothing moved, and the harness is no longer held, so no probe.
+    const again = (await (await s.post("/api/harnesses/opencode/recheck", {})).json()) as {
+      facts: Array<{ fact: string; changed: boolean; detail: string }>;
+    };
+    assert.equal(probes, 1, "an unheld harness is never probed");
+    assert.deepEqual(
+      again.facts.map((f) => f.changed),
+      [false, false, false, false, false],
+    );
+    assert.equal(again.facts[4]?.detail, "no hold; this CLI has no live limit read");
+  } finally {
+    events.stop();
+    await s.close();
+  }
+});
+
+test("a Recheck fact that fails is that fact's fail, never a 500 (MET-399)", async () => {
+  const s = await serveOpencode({
+    checks: async () => {
+      throw new Error("status engine down");
+    },
+    hold: () => ({ until: "2026-12-02T12:00:00.000Z" }),
+    probe: async () => ({ kind: "failed", reason: "OpenCode is not signed in: 401" }),
+  });
+  try {
+    await writeFile(join(dirname(s.fake.bin), "models.txt"), "");
+    const res = await s.post("/api/harnesses/opencode/recheck", {});
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      facts: Array<{ fact: string; state: string; detail: string }>;
+    };
+    assert.deepEqual(
+      body.facts.map((f) => [f.fact, f.state]),
+      [
+        ["cli", "fail"],
+        ["auth", "fail"],
+        ["models", "fail"],
+        ["effort", "ok"],
+        ["limits", "fail"],
+      ],
+    );
+    assert.equal(body.facts[0]?.detail, "status engine down");
+    assert.equal(body.facts[4]?.detail, "probe failed: OpenCode is not signed in: 401");
+  } finally {
+    await s.close();
+  }
+});
+
+test("a limited probe keeps the hold and the limits fact names the new end (MET-399)", async () => {
+  let hold = { until: "2026-12-02T12:00:00.000Z" };
+  const s = await serveOpencode({
+    checks: async () => OPENCODE_OK,
+    hold: () => hold,
+    probe: async () => {
+      hold = { until: "2026-12-02T14:00:00.000Z" };
+      return { kind: "held", until: hold.until };
+    },
+  });
+  try {
+    const body = (await (await s.post("/api/harnesses/opencode/recheck", {})).json()) as {
+      facts: Array<{ fact: string; state: string; detail: string; changed: boolean }>;
+    };
+    assert.deepEqual(body.facts[4], {
+      fact: "limits",
+      state: "warn",
+      detail: "probe hit the limit, held until 2026-12-02T14:00:00.000Z",
+      changed: true,
+    });
+  } finally {
+    await s.close();
+  }
+});
+
+test("Recheck reads a harness with a limit source through the shared reader, never a probe (MET-399)", async () => {
+  let probes = 0;
+  let reads = 0;
+  const limits = createLimitReader({
+    sources: {
+      codex: async () => {
+        reads++;
+        return { windows: [{ usedPercent: 41, windowMinutes: 300 }] };
+      },
+    },
+  });
+  const s = await serve({
+    limits,
+    hold: () => ({ until: "2026-12-02T12:00:00.000Z" }),
+    probe: async () => {
+      probes++;
+      return { kind: "not_held" };
+    },
+  });
+  try {
+    const body = (await (await s.post("/api/harnesses/codex/recheck", {})).json()) as {
+      facts: Array<{ fact: string; state: string; detail: string }>;
+    };
+    assert.equal(probes, 0);
+    assert.equal(reads, 1);
+    assert.equal(body.facts[4]?.fact, "limits");
+    // The fake hold does not end on the read here; the loop's listener does that for real.
+    assert.equal(body.facts[4]?.detail, "held until 2026-12-02T12:00:00.000Z");
+    // cli is missing in CHECKS: the fact is fail.
+    assert.equal(body.facts[0]?.state, "fail");
+  } finally {
+    await s.close();
+  }
+});
+
+test("Recheck answers 404 for an unknown harness and 400 for a body with options (MET-399)", async () => {
+  const s = await serve();
+  try {
+    assert.equal((await s.post("/api/harnesses/cursor/recheck", {})).status, 404);
+    assert.equal((await s.post("/api/harnesses/codex/recheck", { fresh: true })).status, 400);
   } finally {
     await s.close();
   }

@@ -26,6 +26,10 @@ import {
   OPENCODE_PROVIDER,
   parseConfigFile,
   pickCharacter,
+  RECHECK_FACTS,
+  type RecheckAnswer,
+  type RecheckFact,
+  type RecheckFactId,
   resolveTaskSource,
   SETUP_HARNESSES,
   type ServerEvent,
@@ -43,7 +47,7 @@ import {
 import { parse } from "smol-toml";
 import { CLAUDE_CODE_CAPABILITIES, parseClaudeHelp } from "../adapters/claude-code.ts";
 import { CODEX_CAPABILITIES, type CodexModelList, codexModelList } from "../adapters/codex.ts";
-import type { LimitReader } from "../adapters/limit-read.ts";
+import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { applyRootKey, applyTableKey, applyTokenBudget, withFileLock } from "../config/edit.ts";
 import { parseFrontmatter } from "../config/frontmatter.ts";
@@ -56,6 +60,7 @@ import {
   TeamEditError,
   type TeamEntry,
 } from "../config/team.ts";
+import type { HoldProbe } from "../coordinator/loop.ts";
 import { withheldSkills } from "../coordinator/worktree-sync.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, type Route } from "../server/router.ts";
@@ -172,6 +177,15 @@ export interface SetupOptions {
   limits?: LimitReader;
   /** The hold in force on a harness now, from the running loop (D-034). */
   hold?: (harness: SetupHarnessId) => { until: string } | undefined;
+  /**
+   * The running loop's probe of a held harness with no limit read (MET-399). Undefined in
+   * setup: there is no loop and no hold to probe.
+   */
+  probe?: (harness: SetupHarnessId) => Promise<HoldProbe> | undefined;
+  /** The checks the daemon held before a Recheck, so each fact can say it changed. */
+  checksBefore?: () => readonly Check[] | undefined;
+  /** A Recheck's fresh harness checks, so the loop's harness order uses them (D-048). */
+  onChecks?: (checks: readonly Check[]) => void;
 }
 
 const MAX_LINES = 200;
@@ -180,6 +194,13 @@ const JOB_TIMEOUT_MS = 10 * 60_000;
 export const OPENCODE_READ_TIMEOUT_MS = 30_000;
 /** How long a model list stays fresh. */
 export const MODELS_CACHE_MS = 5 * 60_000;
+
+/** One fact a Recheck read: its state and line, and the value `changed` compares. */
+interface FactRead {
+  state: RecheckFact["state"];
+  detail: string;
+  value: string;
+}
 
 /**
  * Each setup harness's capabilities, straight from its adapter's own constant (MET-305).
@@ -267,7 +288,11 @@ function manualCommands(harness: SetupHarnessId): Record<HarnessAction, string> 
 }
 
 /** A POST body with no keys, so no request text can reach a command. */
-function emptyBody(body: unknown): void {
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+export function emptyBody(body: unknown): void {
   if (body === undefined || body === null) return;
   if (typeof body === "object" && !Array.isArray(body) && Object.keys(body).length === 0) return;
   throw new HttpError(400, "invalid_body", "this action takes no options; send {}");
@@ -507,8 +532,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   const opencodeRead = (args: readonly string[]) => cliRead("opencode", args);
 
   /** GET /api/setup/opencode/models: the `<provider>/<model>` ids OpenCode lists. Never a 500. */
-  async function opencodeModels(): Promise<{ models: string[]; reason?: string }> {
-    if (modelsCache !== undefined && now() - modelsCache.at < MODELS_CACHE_MS) {
+  async function opencodeModels(fresh = false): Promise<{ models: string[]; reason?: string }> {
+    if (!fresh && modelsCache !== undefined && now() - modelsCache.at < MODELS_CACHE_MS) {
       return { models: [...modelsCache.models] };
     }
     let read: { stdout: string } | { reason: string };
@@ -534,7 +559,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
    * help. kind `codex-app-server` sends one `model/list`. A failure answers the reason and an
    * empty list, so a menu still takes free text. No request text reaches a command line.
    */
-  async function harnessModels(raw: string | undefined): Promise<HarnessModels> {
+  async function harnessModels(raw: string | undefined, fresh = false): Promise<HarnessModels> {
     if (raw === undefined || !(SETUP_HARNESSES as readonly string[]).includes(raw)) {
       throw new HttpError(404, "not_found", "harnessd has no setup harness by that id.");
     }
@@ -543,10 +568,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     const effort = [...caps.effort];
     if (caps.models.kind === "none") return { models: [], effort };
     if (caps.models.kind === "cli" && id === "opencode") {
-      return { ...(await opencodeModels()), effort };
+      return { ...(await opencodeModels(fresh)), effort };
     }
     const cached = liveCache.get(id);
-    if (cached !== undefined && now() - cached.at < MODELS_CACHE_MS) {
+    if (!fresh && cached !== undefined && now() - cached.at < MODELS_CACHE_MS) {
       return structuredClone(cached.answer);
     }
     let answer: HarnessModels;
@@ -1230,6 +1255,196 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { source: true, read, ...holdNow() };
   }
 
+  /** The last Recheck's value of each fact, when nothing else knows the value before. */
+  const lastRecheck = new Map<SetupHarnessId, Map<RecheckFactId, string>>();
+
+  /**
+   * POST /api/harnesses/<id>/recheck (MET-399): refreshes every fact of one harness. Fresh
+   * cli and auth checks, the model and effort lists with the cache skipped, and the limit:
+   * a live read, or one probe on a held harness that has no read. Each fact streams one
+   * ephemeral `recheck` event as it finishes. A fact that fails is its own fail, never a 500.
+   */
+  async function recheck(raw: string | undefined, body: unknown): Promise<RecheckAnswer> {
+    if (raw === undefined || !(SETUP_HARNESSES as readonly string[]).includes(raw)) {
+      throw new HttpError(404, "not_found", "harnessd has no setup harness by that id.");
+    }
+    emptyBody(body);
+    const id = raw as SetupHarnessId;
+    const before = factsBefore(id);
+    const remembered = lastRecheck.get(id) ?? new Map<RecheckFactId, string>();
+    lastRecheck.set(id, remembered);
+    const facts = new Map<RecheckFactId, RecheckFact>();
+    const finish = (fact: RecheckFactId, read: FactRead): void => {
+      const prior = before.get(fact) ?? remembered.get(fact);
+      remembered.set(fact, read.value);
+      const done: RecheckFact = {
+        fact,
+        state: read.state,
+        detail: read.detail,
+        changed: prior !== undefined && prior !== read.value,
+      };
+      facts.set(fact, done);
+      options.bus.publish({ type: "recheck", data: { harness: id, ...done } });
+    };
+    const failed = (e: unknown): FactRead => {
+      const text = oneLine(e instanceof Error ? e.message : String(e));
+      return { state: "fail", detail: text, value: `fail|${text}` };
+    };
+    const checks = options
+      .checks({ harnessesOnly: [id] })
+      .then((all) => {
+        options.onChecks?.(all);
+        for (const fact of ["cli", "auth"] as const) finish(fact, checkFact(all, id, fact));
+      })
+      .catch((e: unknown) => {
+        for (const fact of ["cli", "auth"] as const) finish(fact, failed(e));
+      });
+    const lists = harnessModels(id, true)
+      .then((answer) => {
+        finish("models", modelsFact(id, answer));
+        finish("effort", effortFact(answer));
+      })
+      .catch((e: unknown) => {
+        for (const fact of ["models", "effort"] as const) finish(fact, failed(e));
+      });
+    const limit = limitFact(id)
+      .then((read) => finish("limits", read))
+      .catch((e: unknown) => finish("limits", failed(e)));
+    await Promise.all([checks, lists, limit]);
+    return {
+      facts: RECHECK_FACTS.map(
+        (fact) =>
+          facts.get(fact) ?? {
+            fact,
+            state: "fail",
+            detail: "the fact was not read",
+            changed: false,
+          },
+      ),
+    };
+  }
+
+  /** Each fact's value before a Recheck, from what the daemon already holds. */
+  function factsBefore(id: SetupHarnessId): Map<RecheckFactId, string> {
+    const out = new Map<RecheckFactId, string>();
+    let held: readonly Check[] | undefined;
+    try {
+      held = options.checksBefore?.();
+    } catch {
+      held = undefined;
+    }
+    for (const fact of ["cli", "auth"] as const) {
+      const check = held?.find((c) => c.id === `harness.${id}.${fact}`);
+      if (check !== undefined) out.set(fact, checkFact([check], id, fact).value);
+    }
+    const caps = SETUP_CAPABILITIES[id];
+    const kept =
+      caps.models.kind === "cli" && id === "opencode"
+        ? modelsCache === undefined
+          ? undefined
+          : { models: modelsCache.models, effort: [...caps.effort] }
+        : liveCache.get(id)?.answer;
+    if (kept !== undefined) {
+      out.set("models", modelsFact(id, kept).value);
+      out.set("effort", effortFact(kept).value);
+    }
+    out.set("limits", holdValue(id));
+    return out;
+  }
+
+  function checkFact(checks: readonly Check[], id: SetupHarnessId, fact: "cli" | "auth"): FactRead {
+    const check = checks.find((c) => c.id === `harness.${id}.${fact}`);
+    if (check === undefined) {
+      return { state: "fail", detail: `no ${fact} check ran`, value: "none" };
+    }
+    const state = check.state === "missing" ? "fail" : check.state;
+    return { state, detail: check.detail, value: `${check.state}|${check.detail}` };
+  }
+
+  function modelsFact(id: SetupHarnessId, answer: HarnessModels): FactRead {
+    if (SETUP_CAPABILITIES[id].models.kind === "none") {
+      return { state: "ok", detail: "this CLI lists no models", value: "none" };
+    }
+    if (answer.reason !== undefined && answer.models.length === 0) {
+      return { state: "fail", detail: answer.reason, value: `fail|${answer.reason}` };
+    }
+    const n = answer.models.length;
+    return {
+      state: "ok",
+      detail: `${n} ${n === 1 ? "model" : "models"}`,
+      value: [...answer.models].sort().join(","),
+    };
+  }
+
+  function effortFact(answer: HarnessModels): FactRead {
+    const levels = answer.effort;
+    if (levels.length === 0) return { state: "ok", detail: "no effort levels", value: "" };
+    return { state: "ok", detail: levels.join(", "), value: levels.join(",") };
+  }
+
+  function holdOf(id: SetupHarnessId): { until: string } | undefined {
+    try {
+      return options.hold?.(id);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The limits fact compares the hold: held until when, or free. */
+  function holdValue(id: SetupHarnessId): string {
+    const hold = holdOf(id);
+    return hold === undefined ? "free" : `held|${hold.until}`;
+  }
+
+  /** A live read when the CLI has one; else one probe, only on a held harness (MET-399). */
+  async function limitFact(id: SetupHarnessId): Promise<FactRead> {
+    const reader = options.limits;
+    if (reader?.has(id)) {
+      // The reader never throws; the loop hears the read first and moves or ends the hold.
+      const read = await reader.read(id);
+      if ("reason" in read) return { state: "fail", detail: read.reason, value: holdValue(id) };
+      const verdict = classifyLimit(read);
+      const hold = holdOf(id);
+      if (verdict.kind === "reached") {
+        return {
+          state: "warn",
+          detail: `limit reached until ${verdict.until}`,
+          value: holdValue(id),
+        };
+      }
+      if (verdict.kind === "unknown") {
+        return { state: "warn", detail: verdict.reason, value: holdValue(id) };
+      }
+      const top = Math.max(...read.windows.map((w) => w.usedPercent));
+      return hold === undefined
+        ? { state: "ok", detail: `room: ${Math.round(top)}% used`, value: holdValue(id) }
+        : { state: "warn", detail: `held until ${hold.until}`, value: holdValue(id) };
+    }
+    const hold = holdOf(id);
+    if (hold === undefined) {
+      return { state: "ok", detail: "no hold; this CLI has no live limit read", value: "free" };
+    }
+    const probing = options.probe?.(id);
+    if (probing === undefined) {
+      return { state: "warn", detail: `held until ${hold.until}`, value: holdValue(id) };
+    }
+    const out = await probing;
+    switch (out.kind) {
+      case "ended":
+        return { state: "ok", detail: "probe passed, hold ended", value: holdValue(id) };
+      case "held":
+        return {
+          state: "warn",
+          detail: `probe hit the limit, held until ${out.until}`,
+          value: holdValue(id),
+        };
+      case "failed":
+        return { state: "fail", detail: `probe failed: ${out.reason}`, value: holdValue(id) };
+      default:
+        return { state: "ok", detail: "no hold", value: holdValue(id) };
+    }
+  }
+
   /**
    * GET /api/task-source (MET-392, D-087): the source the merged config selects, and the
    * explicit `task_source` of the workspace file (null when it sets none).
@@ -1293,6 +1508,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       path: "/api/harnesses/:id/limits",
       handler: ({ params }) => harnessLimits(params?.id),
     },
+    {
+      method: "POST",
+      path: "/api/harnesses/:id/recheck",
+      handler: ({ params, body }) => recheck(params?.id, body),
+    },
   ];
   for (const harness of SETUP_HARNESSES) {
     const spec = harnessSetupSpec(harness);
@@ -1338,7 +1558,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     });
   }
   routes.push(
-    { method: "GET", path: "/api/setup/opencode/models", handler: opencodeModels },
+    { method: "GET", path: "/api/setup/opencode/models", handler: () => opencodeModels() },
     { method: "GET", path: "/api/setup/opencode/providers", handler: opencodeProviders },
     {
       method: "POST",

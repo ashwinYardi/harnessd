@@ -69,10 +69,7 @@ export function afterRead(
   now: Date,
 ): ReadOutcome {
   if (prev === undefined || !isHeld(prev, now)) return { kind: "same" };
-  if (verdict.kind === "room") {
-    const hold = prev.backoffMs === undefined ? undefined : { ...prev, endedAt: now.toISOString() };
-    return { kind: "ended", hold, prev };
-  }
+  if (verdict.kind === "room") return { kind: "ended", hold: keptAfterEnd(prev, now), prev };
   if (verdict.kind === "reached" && Date.parse(verdict.until) > now.getTime()) {
     if (Date.parse(verdict.until) === Date.parse(prev.until)) return { kind: "same" };
     const hold: HarnessHold = { until: verdict.until, since: prev.since };
@@ -105,8 +102,17 @@ export function releaseExpired(
   if (hold === undefined || hold.endedAt !== undefined || isHeld(hold, now)) {
     return { hold, ended: false };
   }
-  if (hold.backoffMs === undefined) return { hold: undefined, ended: true };
-  return { hold: { ...hold, endedAt: now.toISOString() }, ended: true };
+  return { hold: keptAfterEnd(hold, now), ended: true };
+}
+
+/**
+ * What stays in loop.json once a hold ends, however it ends: its time came, a read showed
+ * room, a probe passed or the owner ended it (MET-399). A hold with a backoff is kept,
+ * marked ended, so the next limit doubles the wait (D-034). Any other hold goes.
+ */
+export function keptAfterEnd(hold: HarnessHold, now: Date): HarnessHold | undefined {
+  if (hold.backoffMs === undefined) return undefined;
+  return { ...hold, endedAt: now.toISOString() };
 }
 
 /**
@@ -243,6 +249,9 @@ export function pickHarness(
   return order[at === -1 ? 0 : (at + 1) % order.length];
 }
 
+/** The switch reason of a limited run. A released hold clears these switches (MET-399). */
+export const USAGE_LIMIT_SWITCH = "hit its usage limit";
+
 /**
  * Why a run moves to the next harness, as the log and the run view say it (D-048).
  * Undefined for an ok run, a cancel, a turn cap (D-045) and a task failure such as an
@@ -250,7 +259,7 @@ export function pickHarness(
  */
 export function switchWhy(result: RunResult): string | undefined {
   if (result.status === "timeout") return "timed out";
-  if (result.status === "limited") return "hit its usage limit";
+  if (result.status === "limited") return USAGE_LIMIT_SWITCH;
   if (result.reason === "auth") return "is not signed in";
   if (result.reason === "stalled") return "stalled";
   if (result.reason === "turn_cap") return undefined;

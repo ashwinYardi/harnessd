@@ -10,6 +10,7 @@ import type { JobView, LoopView, StudioSnapshot } from "@harnessd/shared";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config/load.ts";
 import { resolveCtlCommand } from "./coordinator/chat.ts";
+import { emptyLoopState } from "./coordinator/state.ts";
 import type { GitHub } from "./github/client.ts";
 import type { LinearClient } from "./linear/client.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
@@ -151,6 +152,7 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/status",
         "GET /api/loop",
         "POST /api/start",
+        "POST /api/harnesses/:id/hold/end",
         "GET /api/metrics",
         "GET /api/task-source",
         "POST /api/task-source",
@@ -160,6 +162,7 @@ test("createApp holds every method and path of the routes runLoop served", async
         "POST /api/limits/token-budget",
         "GET /api/harnesses/:id/models",
         "GET /api/harnesses/:id/limits",
+        "POST /api/harnesses/:id/recheck",
         "POST /api/harnesses/claude-code/install",
         "POST /api/harnesses/claude-code/update",
         "POST /api/harnesses/claude-code/signin",
@@ -1019,5 +1022,80 @@ test("GET /api/studio returns an empty snapshot during setup", async () => {
   } finally {
     await daemon.close();
     await app.close();
+  }
+});
+
+// --- MET-399: POST /api/harnesses/<id>/hold/end ------------------------------------
+
+const postJson = (url: string, body: unknown) =>
+  fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+test("hold/end answers 404 for an unknown harness and 409 setup_incomplete in setup (MET-399)", async () => {
+  const { app } = await makeApp({ team: "MET" });
+  await app.prepare();
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const unknown = await postJson(`${daemon.url}/api/harnesses/cursor/hold/end`, {});
+    assert.equal(unknown.status, 404);
+    assert.equal(((await unknown.json()) as { error: string }).error, "not_found");
+    const nonsense = await postJson(`${daemon.url}/api/harnesses/nope/hold/end`, {});
+    assert.equal(nonsense.status, 404);
+
+    const setup = await postJson(`${daemon.url}/api/harnesses/opencode/hold/end`, {});
+    assert.equal(setup.status, 409);
+    const body = (await setup.json()) as { error: string; message: string };
+    assert.equal(body.error, "setup_incomplete");
+    assert.match(body.message, /linear\.key/);
+
+    const options = await postJson(`${daemon.url}/api/harnesses/opencode/hold/end`, { x: 1 });
+    assert.equal(options.status, 400, "the body takes no options");
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("hold/end ends the OpenCode hold before it answers, so GET /api/loop lists none; a second call is a no-op (MET-399)", async () => {
+  const linear = stubLinear([]);
+  const { app, repo } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  const until = new Date(Date.now() + 60 * 60_000).toISOString();
+  const state = {
+    ...emptyLoopState(),
+    limits: { opencode: { until, since: new Date().toISOString() } },
+  };
+  await mkdir(join(repo, ".harnessd", "state"), { recursive: true });
+  await writeFile(join(repo, ".harnessd", "state", "loop.json"), JSON.stringify(state));
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    assert.equal((await postJson(`${daemon.url}/api/start`, {})).status, 200);
+    const loop = app.loop();
+    assert.ok(loop);
+    await loop.releaseExpiredHolds();
+    const before = (await (await fetch(`${daemon.url}/api/loop`)).json()) as LoopView;
+    assert.deepEqual("limits" in before ? before.limits?.map((l) => l.harness) : undefined, [
+      "opencode",
+    ]);
+
+    const ended = await postJson(`${daemon.url}/api/harnesses/opencode/hold/end`, {});
+    assert.equal(ended.status, 200);
+    const answer = (await ended.json()) as Record<string, unknown>;
+    assert.equal(answer.harness, "opencode");
+    assert.equal(answer.ended, true);
+    assert.equal(answer.hold, null);
+    assert.equal(typeof answer.endedAt, "string");
+
+    const after = (await (await fetch(`${daemon.url}/api/loop`)).json()) as LoopView;
+    assert.deepEqual("limits" in after ? after.limits : undefined, []);
+
+    const again = await postJson(`${daemon.url}/api/harnesses/opencode/hold/end`, {});
+    assert.equal(again.status, 200);
+    assert.deepEqual(await again.json(), { harness: "opencode", ended: false, reason: "no_hold" });
+  } finally {
+    app.close();
+    await daemon.close();
   }
 });

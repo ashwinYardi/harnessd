@@ -279,6 +279,42 @@ export interface HarnessLimits {
   hold?: { until: string };
 }
 
+/**
+ * POST /api/harnesses/<id>/hold/end (MET-399): the owner ends a hold. A harness with no hold
+ * in force is a no-op: nothing is written, logged or sent.
+ */
+export type HoldEndAnswer =
+  | { harness: HarnessId; ended: true; hold: null; endedAt: string }
+  | { harness: HarnessId; ended: false; reason: "no_hold" };
+
+/** The facts one Recheck refreshes (MET-399), in the order the card lists them. */
+export const RECHECK_FACTS = ["cli", "auth", "models", "effort", "limits"] as const;
+
+export type RecheckFactId = (typeof RECHECK_FACTS)[number];
+
+/** One refreshed fact. A fact that fails to read is its own `fail`, never a 500. */
+export interface RecheckFact {
+  fact: RecheckFactId;
+  state: "ok" | "warn" | "fail";
+  /** One line: what the recheck found. */
+  detail: string;
+  /** True when the fact differs from its value before the recheck. */
+  changed: boolean;
+}
+
+/** POST /api/harnesses/<id>/recheck takes `{}`: the harness comes from the path. */
+export type RecheckRequest = Record<string, never>;
+
+/** The answer of POST /api/harnesses/<id>/recheck: every fact, in RECHECK_FACTS order. */
+export interface RecheckAnswer {
+  facts: RecheckFact[];
+}
+
+/** The ephemeral `recheck` event: one fact of a running Recheck, sent as it finishes. */
+export interface RecheckEvent extends RecheckFact {
+  harness: HarnessId;
+}
+
 /** One harness card of GET /api/harnesses (MET-28): checks, commands and the running job. */
 export interface HarnessCard {
   id: SetupHarnessId;

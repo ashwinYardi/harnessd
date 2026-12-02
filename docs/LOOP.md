@@ -634,6 +634,11 @@ While a hold lasts, no part, QA, grill or plan run starts on that harness. The r
 
 The loop reads a held harness at most once every 5 minutes (in memory; a restart reads at once), and once right after any run ends `limited`, with no throttle. A harness with no hold gets no loop read. A read from Settings or the status check also feeds the hold. A limited run also logs the harness's own limit text, cut to 300 characters.
 
+**Owner end, probe and the release path (MET-399).** Every way a hold ends goes through one release path in the loop: the hold's time came, a read showed room, a probe passed, or the owner ended it. The release sends the hold's end to the daily summary, writes one log line, saves `loop.json` and publishes the change. A hold with a backoff stays in `limits`, marked ended, so the next limit doubles the backoff and an ok run after it clears it (D-034). The release also deletes each `harnessSwitch` entry whose `from` is that harness and whose reason is `hit its usage limit`, so the next dispatch starts on the agent's main harness again (D-048). Switches for any other reason (timeout, stall, sign-in, error) stay.
+
+- **Owner end.** `POST /api/harnesses/<id>/hold/end` and `harnessd ctl hold end <harness>` end a hold in force at once. A harness with no hold is a no-op: nothing is written, logged or sent.
+- **Probe.** A Recheck (`POST /api/harnesses/<id>/recheck`) on a held harness with no live limit read (OpenCode today) runs one probe instead of a read. It is one `opencode run` on the harness default model (`[harnesses.opencode] model`, else the first opencode agent's model, else the CLI default), with the prompt `Reply with the single word ok.`. It uses the D-036 argv and isolation, the D-059 read-only inline deny config, a fresh empty temp folder that is removed after the run, a 60 s limit, no resume and no sync. An unheld harness is never probed, and two presses share one probe in flight. An ok run ends the hold through the release path. A limited run keeps the hold and moves its end to the run's reset time; with no reset time the end stays, with no extra doubling. A sign-in error, a timeout or any other error leaves the hold as it is. The probe counts no attempt, no switch and no parent usage.
+
 The log gets one line when a hold starts and one when it ends, in the daemon's local time:
 
 ```
@@ -641,6 +646,9 @@ Claude Code limited until 18:37
 Claude Code limited until 17:52 (backoff)
 Claude Code available again
 Codex limit has room again, hold ended
+OpenCode hold ended by the owner
+OpenCode probe: used 812 input, 0 cached, 2 output tokens
+OpenCode probe passed, hold ended
 MET-61: Codex limit message: You've hit your usage limit.
 MET-61: Claude Code is limited, running on Codex
 ```

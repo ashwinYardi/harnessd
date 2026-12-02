@@ -9,6 +9,7 @@ import {
   type CoordinatorStateView,
   type HarnessAdapter,
   type HarnessId,
+  type HoldEndAnswer,
   type LoopView,
   type MergedConfig,
   type MetricsView,
@@ -65,7 +66,7 @@ import { createLogBuffer, type LogBuffer } from "./server/logs.ts";
 import { HttpError, JsonResult, type Route } from "./server/router.ts";
 import { staticRoutes } from "./server/static.ts";
 import { agentsView, type BoardReader, createBoardSource, createUiApi } from "./server/ui.ts";
-import { type SetupRunner, setupRoutes } from "./setup/routes.ts";
+import { emptyBody, type SetupRunner, setupRoutes } from "./setup/routes.ts";
 import { execFile } from "./status/detect.ts";
 import { statusRoutes } from "./status/route.ts";
 import { type Check, isBlocking, type StatusOptions } from "./status/status.ts";
@@ -186,6 +187,19 @@ export function harnessAdapters(
     codex: createCodexAdapter(codexBin ? { bin: codexBin } : {}),
     opencode: createOpenCodeAdapter(openCodeBin ? { bin: openCodeBin } : {}),
   };
+}
+
+/**
+ * The harness ids a hold can be on: each one `harnessAdapters` builds an adapter for
+ * (MET-399). Any other id is 404 not_found.
+ */
+export const HOLD_HARNESSES: readonly HarnessId[] = ["claude-code", "codex", "opencode"];
+
+function holdHarness(raw: string | undefined): HarnessId {
+  if (raw === undefined || !(HOLD_HARNESSES as readonly string[]).includes(raw)) {
+    throw new HttpError(404, "not_found", "harnessd has no harness by that id that can hold.");
+  }
+  return raw as HarnessId;
 }
 
 /** The empty loop view a page reads in setup. */
@@ -892,6 +906,15 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       runningLoop()
         ?.snapshot()
         .limits.find((l) => l.harness === harness),
+    probe: (harness) => runningLoop()?.probeHold(harness),
+    checksBefore: () => latestChecks,
+    // A Recheck's fresh harness checks replace the held ones, so the harness order uses them.
+    onChecks: (fresh) => {
+      const ids = new Set(fresh.map((c) => c.id));
+      const before = harnessCheckStates(latestChecks);
+      latestChecks = [...(latestChecks ?? []).filter((c) => !ids.has(c.id)), ...fresh];
+      if (before !== harnessCheckStates(latestChecks)) publishAgents();
+    },
   });
 
   /**
@@ -956,6 +979,28 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       },
     },
     { method: "POST", path: "/api/start", handler: start },
+    // MET-399: the owner ends a hold. The harness comes from the path; the body is {}.
+    {
+      method: "POST",
+      path: "/api/harnesses/:id/hold/end",
+      handler: async ({ body, params }): Promise<HoldEndAnswer> => {
+        const harness = holdHarness(params?.id);
+        emptyBody(body);
+        const running = runningLoop();
+        if (!running) {
+          // Holds live in loop state; in setup there is no loop, so name what blocks it.
+          const { blocking } = await currentBlocking();
+          throw new HttpError(
+            409,
+            "setup_incomplete",
+            blocking.length > 0
+              ? `The loop has not started. Fix these first: ${blocking.join(", ")}.`
+              : "The loop has not started. Finish setup in Settings.",
+          );
+        }
+        return running.endHold(harness);
+      },
+    },
     // Per-ticket rows and the totals next to their targets (MET-288, docs/API.md).
     {
       method: "GET",
