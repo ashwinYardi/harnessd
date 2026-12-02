@@ -16,8 +16,11 @@ import { MOVE_ISSUE_EVENT } from "../components/board/signals.ts";
 
 const css = readFileSync(`${process.cwd()}/app/src/index.css`, "utf8");
 const minute = 60_000;
-const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
-const ahead = (ms: number) => new Date(Date.now() + ms).toISOString();
+// A fixed local daytime clock: the fixtures and the render both read it, so "today" never
+// changes between them and the Done rail test cannot fail just after midnight.
+const NOW = new Date(2026, 11, 2, 13, 0, 0, 0);
+const ago = (ms: number) => new Date(NOW.getTime() - ms).toISOString();
+const ahead = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
 
 const AGENTS = {
   agents: [
@@ -113,7 +116,7 @@ const STUDIO: StudioSnapshot = {
       pr: 35,
       key: "MET-35",
       title: "harnessd pause stops all agents",
-      mergedAt: ago(38 * 1000),
+      mergedAt: ago(38 * minute),
       author: "backend",
       roles: ["coordinator", "backend", "reviewer", "qa"],
     },
@@ -121,7 +124,7 @@ const STUDIO: StudioSnapshot = {
       pr: 34,
       key: "MET-34",
       title: "Auto-merge when CI is green",
-      mergedAt: ago(64 * 1000),
+      mergedAt: ago(64 * minute),
       author: "frontend",
       roles: ["coordinator", "frontend"],
     },
@@ -188,6 +191,9 @@ let root: Root | undefined;
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  // Only Date is faked, so timers and frames still run.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
   reads = {
     "/api/agents": AGENTS,
     "/api/board": BOARD,
@@ -228,6 +234,7 @@ afterEach(() => {
   container?.remove();
   container = undefined;
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   location.hash = "";
 });
 

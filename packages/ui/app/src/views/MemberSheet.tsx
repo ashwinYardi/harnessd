@@ -1,8 +1,9 @@
 // The member sheet (MET-396, D-075): the shell's detail pane for one teammate on the Team view.
 // It shows the instruction layers in merge order (global AGENTS.md, repo AGENTS.md, the member's
 // own block from all repos and from this repo), each with its file, and edits the own block of
-// the chosen save layer. It also holds the member's skills, harness, model and effort, and the
-// workspace token budget the whole team shares (D-043, D-089). Every save goes through the team
+// the chosen save layer. It also holds the member's skills, harness, model and effort, the run
+// chain with its fallbacks (D-090), and the workspace token budget the whole team shares
+// (D-043, D-089). Every save goes through the team
 // route (POST /api/team) or the budget route (POST /api/limits/token-budget) with the revision
 // the sheet read; a 409 shows a stale line that offers a reload and keeps the owner's edit.
 //
@@ -50,6 +51,8 @@ import {
   type TeamLayer,
 } from "../setupApi.ts";
 import { CardPicks, type Draft, modelsReasonId } from "./CardPicks.tsx";
+import type { FallbackStep } from "./settings/team.ts";
+import { type ChainOverride, chainKey, TeamChain } from "./TeamChain.tsx";
 
 /** The modifier the platform shows for Cmd+S or Ctrl+S. */
 const MOD_KEY =
@@ -397,23 +400,34 @@ export function MemberSheet({
   }, []);
   const [models, setModels] = useState<Record<string, ModelList>>({});
   const asked = useRef(new Set<string>());
+  // The fallback edit the sheet shows before the route answers (D-090), over the live chain.
+  const [chainEdit, setChainEdit] = useState<ChainOverride>();
   const harness = read.status === "ready" ? read.member?.harness : undefined;
-  const harnessCap = harness === undefined ? undefined : cards.get(harness)?.capabilities;
+  // The main harness and each chain step have a model menu, so each list is read once.
+  const wanted = useMemo(() => {
+    const set = new Set<string>();
+    if (harness !== undefined) set.add(harness);
+    for (const step of agentView?.chain ?? []) set.add(step.harness);
+    for (const step of chainEdit?.steps ?? []) set.add(step.harness);
+    return [...set].sort().join(",");
+  }, [harness, agentView?.chain, chainEdit]);
   useEffect(() => {
-    if (harness === undefined || !listsModels(harnessCap) || asked.current.has(harness)) return;
-    asked.current.add(harness);
-    setModels((m) => ({ ...m, [harness]: { state: "loading" } }));
-    readHarnessModels(harness).then(
-      (res) => setModels((m) => ({ ...m, [harness]: modelListFrom(res) })),
-      (e: unknown) => {
-        asked.current.delete(harness);
-        setModels((m) => ({
-          ...m,
-          [harness]: { state: "failed", reason: message(e), effort: [] },
-        }));
-      },
-    );
-  }, [harness, harnessCap]);
+    for (const id of wanted.split(",")) {
+      if (id === "" || !listsModels(cards.get(id)?.capabilities) || asked.current.has(id)) continue;
+      asked.current.add(id);
+      setModels((m) => ({ ...m, [id]: { state: "loading" } }));
+      readHarnessModels(id).then(
+        (res) => setModels((m) => ({ ...m, [id]: modelListFrom(res) })),
+        (e: unknown) => {
+          asked.current.delete(id);
+          setModels((m) => ({
+            ...m,
+            [id]: { state: "failed", reason: message(e), effort: [] },
+          }));
+        },
+      );
+    }
+  }, [wanted, cards]);
 
   // The save layer: "This repo" by default, never remembered across loads (D-086).
   const [layer, setLayer] = useState<TeamLayer>("repo");
@@ -484,8 +498,11 @@ export function MemberSheet({
         /** An explicit empty selection: no skill at all (an empty `skills` list means all). */
         noSkills?: boolean;
         instructions?: string;
+        /** The new fallback list, or null for the role default (D-085). */
+        fallbacks?: FallbackStep[] | null;
       },
       done?: () => void,
+      failed?: () => void,
     ) => {
       if (read.status !== "ready" || busyRef.current) return;
       busyRef.current = true;
@@ -503,6 +520,7 @@ export function MemberSheet({
                 ...(change.skills !== undefined ? { skills: change.skills } : {}),
                 ...(change.noSkills ? { noSkills: true } : {}),
                 ...(change.instructions !== undefined ? { instructions: change.instructions } : {}),
+                ...(change.fallbacks !== undefined ? { fallbacks: change.fallbacks } : {}),
               }
             : { name: row.name, role: row.role, harness: row.harness, model: row.model },
         );
@@ -516,6 +534,7 @@ export function MemberSheet({
         await load();
         onChanged();
       } catch (e) {
+        failed?.();
         if (e instanceof ApiError && e.status === 409 && e.code === "stale_team") {
           setNotice({ kind: "stale", of: "team" });
         } else if (e instanceof ApiError && e.status === 400) {
@@ -543,6 +562,16 @@ export function MemberSheet({
       }),
     );
   }, [drafts, layer, ownText, saveMember]);
+
+  // A fallback edit shows at once, then saves the whole list; a failure drops the shown edit.
+  const saveFallbacks = useCallback(
+    (next: FallbackStep[] | null) => {
+      if (busyRef.current || !agentView) return;
+      setChainEdit(next === null ? undefined : { steps: next, base: chainKey(agentView) });
+      void saveMember("fallbacks", { fallbacks: next }, undefined, () => setChainEdit(undefined));
+    },
+    [agentView, saveMember],
+  );
 
   const saveBudget = useCallback(async () => {
     if (!limits || busyRef.current || Object.keys(budgetChanged).length === 0 || budgetInvalid) {
@@ -851,6 +880,31 @@ export function MemberSheet({
         <p className="text-meta text-muted-foreground">
           An empty model or effort is the harness default.
         </p>
+      </Section>
+
+      <Section
+        hint={agentView?.chain ? "Alt+Arrow moves, Delete removes" : undefined}
+        title="Run chain"
+      >
+        {agentView?.chain === undefined || agentView.chain.length === 0 ? (
+          <p
+            className="rounded-lg border border-dashed p-3 text-muted-foreground text-xs"
+            data-slot="chain-empty"
+          >
+            This daemon does not send the run chain.
+          </p>
+        ) : (
+          <TeamChain
+            agent={agentView}
+            cards={cards}
+            disabled={busy}
+            models={models}
+            now={shell.now}
+            onSave={saveFallbacks}
+            override={chainEdit?.base === chainKey(agentView) ? chainEdit : undefined}
+            sourceIsRole={(member.fallbacksSource ?? "role") === "role"}
+          />
+        )}
       </Section>
 
       <Section hint="shared by the whole team" title="Token budget">

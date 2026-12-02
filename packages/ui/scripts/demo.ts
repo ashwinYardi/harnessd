@@ -347,7 +347,8 @@ const SNAPSHOT: LoopSnapshot = {
       title: "Merge gate reads code owners from the repo",
       agent: "reviewer",
       role: "reviewer",
-      harness: "codex",
+      // Codex is on hold, so this run uses a fallback: the card shows the short mark (D-090).
+      harness: "claude-code",
       startedAt: ago(9),
       budgetMs: 30 * 60_000,
       tokens: 41_200,
@@ -922,7 +923,7 @@ const studioFixture = (): StudioSnapshot =>
         ],
       };
 let studioSnapshot: StudioSnapshot | undefined;
-// The chain on each Team card (MET-385) reads the harness checks. Cursor is never installed
+// The run chain in each member sheet (MET-385, D-090) reads the harness checks. Cursor is never installed
 // in the demo, so docs shows a not-installed step; the agents without `fallbacks` show the
 // role order.
 const chainContext = () => ({

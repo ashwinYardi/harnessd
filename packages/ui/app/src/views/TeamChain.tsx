@@ -1,7 +1,8 @@
-// One Team card's harness chain (MET-385, D-085): the main step first, then each fallback,
+// A member's run chain (MET-385, D-085), shown in the member sheet (D-090): the main step first, then each fallback,
 // with its model, its skip reason and the mark for the step the next run uses. The daemon
 // computes the order, the reasons and `next` (the same code as harnessForRun); this view only
-// shows them. The owner edits the fallbacks here: Add fallback, a step menu, Alt+Arrow to
+// shows them. The owner edits the fallbacks here: Add fallback, a step menu (move, switch the
+// harness, remove), Alt+Arrow to
 // move and Delete or Backspace to remove with the keyboard, a drag handle for the pointer,
 // and Use role default. Every edit calls `onSave` with the whole new list; the parent saves
 // it at once through POST /api/team. The main step is fixed first.
@@ -146,6 +147,12 @@ export function TeamChain({
     const neighbour = next[Math.min(i, next.length - 1)];
     commit(next, neighbour?.harness);
   };
+  // A new harness takes its own default model: the old model belongs to the old harness.
+  const setHarness = (i: number, harness: HarnessId) =>
+    commit(
+      fallbacks.map((s, j) => (j === i ? { harness, model: "" } : s)),
+      harness,
+    );
   const setModel = (i: number, model: string) =>
     commit(fallbacks.map((s, j) => (j === i ? { ...s, model } : s)));
 
@@ -314,6 +321,12 @@ export function TeamChain({
                     >
                       Move down
                     </DropdownMenuItem>
+                    {addable.length > 0 && <DropdownMenuSeparator />}
+                    {addable.map((id) => (
+                      <DropdownMenuItem key={id} onClick={() => setHarness(fi, id)}>
+                        Use {harnessLabel(id)} instead
+                      </DropdownMenuItem>
+                    ))}
                     <DropdownMenuSeparator />
                     <DropdownMenuItem onClick={() => remove(fi)}>Remove</DropdownMenuItem>
                   </DropdownMenuContent>
