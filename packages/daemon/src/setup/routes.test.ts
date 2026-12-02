@@ -2301,7 +2301,7 @@ test("a Recheck fact that fails is that fact's fail, never a 500 (MET-399)", asy
         ["cli", "fail"],
         ["auth", "fail"],
         ["models", "fail"],
-        ["effort", "ok"],
+        ["effort", "fail"],
         ["limits", "fail"],
       ],
     );
@@ -2368,6 +2368,148 @@ test("Recheck reads a harness with a limit source through the shared reader, nev
     // cli is missing in CHECKS: the fact is fail.
     assert.equal(body.facts[0]?.state, "fail");
   } finally {
+    await s.close();
+  }
+});
+
+test("Recheck marks the limits fact changed when the live usage moves under the same hold (MET-399, R2)", async () => {
+  let used = 41;
+  const limits = createLimitReader({
+    sources: {
+      codex: async () => ({
+        windows: [
+          {
+            usedPercent: used,
+            windowMinutes: 300,
+            resetsAt: "2026-12-02T17:00:00.000Z",
+            label: "5h",
+          },
+        ],
+      }),
+    },
+  });
+  const s = await serve({
+    limits,
+    hold: () => ({ until: "2026-12-02T12:00:00.000Z" }),
+  });
+  try {
+    const read = async () =>
+      (await (await s.post("/api/harnesses/codex/recheck", {})).json()) as {
+        facts: Array<{ fact: string; state: string; detail: string; changed: boolean }>;
+      };
+    const first = await read();
+    assert.equal(first.facts[4]?.state, "warn");
+    assert.equal(first.facts[4]?.changed, true, "the first live usage value is new");
+
+    used = 62;
+    const second = await read();
+    assert.equal(second.facts[4]?.state, "warn");
+    assert.equal(second.facts[4]?.detail, "held until 2026-12-02T12:00:00.000Z");
+    assert.equal(second.facts[4]?.changed, true, "a usage move changes the fact");
+
+    const third = await read();
+    assert.equal(third.facts[4]?.changed, false, "the same usage and hold did not move");
+  } finally {
+    await s.close();
+  }
+});
+
+test("a failed live limit read is a fail fact with a safe reason, not a false success (MET-399, R2)", async () => {
+  const token = "sk-live-read-7d1e";
+  let fail = false;
+  const limits = createLimitReader({
+    sources: {
+      codex: async () =>
+        fail
+          ? { reason: `usage read failed with ${token}` }
+          : { windows: [{ usedPercent: 20, windowMinutes: 300 }] },
+    },
+  });
+  const s = await serve({ env: { OPENAI_API_KEY: token }, limits });
+  const events = recheckEvents(s.bus);
+  try {
+    await s.post("/api/harnesses/codex/recheck", {});
+    fail = true;
+    const res = await s.post("/api/harnesses/codex/recheck", {});
+    const body = (await res.json()) as {
+      facts: Array<{ fact: string; state: string; detail: string; changed: boolean }>;
+    };
+    assert.equal(body.facts[4]?.state, "fail");
+    assert.equal(body.facts[4]?.changed, true, "a good read to a failed read is a change");
+    assert.doesNotMatch(body.facts[4]?.detail ?? "", new RegExp(token));
+    assert.match(body.facts[4]?.detail ?? "", /\*\*\*/);
+    const event = events.seen.filter((e) => e.fact === "limits").at(-1) as
+      | { detail?: string }
+      | undefined;
+    assert.equal(event?.detail, body.facts[4]?.detail);
+  } finally {
+    events.stop();
+    await s.close();
+  }
+});
+
+test("Recheck uses Codex's live per-model effort levels, and a failed model read fails the effort fact (MET-399, R2)", async () => {
+  let fail = false;
+  const s = await serve({
+    env: { HARNESSD_CODEX_BIN: "/opt/bin/codex" },
+    isExecutable: async (p) => p === "/opt/bin/codex",
+    codexModels: async () =>
+      fail
+        ? { reason: "codex app-server exited 1" }
+        : {
+            models: ["gpt-6-luna"],
+            modelEffort: { "gpt-6-luna": ["low", "medium", "high"] },
+          },
+  });
+  try {
+    const read = async () =>
+      (await (await s.post("/api/harnesses/codex/recheck", {})).json()) as {
+        facts: Array<{ fact: string; state: string; detail: string; changed: boolean }>;
+      };
+    const first = await read();
+    assert.deepEqual(first.facts[3], {
+      fact: "effort",
+      state: "ok",
+      detail: "gpt-6-luna: low, medium, high",
+      changed: false,
+    });
+
+    fail = true;
+    const second = await read();
+    assert.equal(second.facts[3]?.state, "fail");
+    assert.equal(second.facts[3]?.changed, true);
+    assert.equal(second.facts[3]?.detail, "codex app-server exited 1");
+    assert.doesNotMatch(second.facts[3]?.detail ?? "", /low, medium, high/);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a probe failure masks an echoed provider secret in the answer and the event (MET-399, R3)", async () => {
+  const token = "sk-live-probe-1a2b";
+  const fake = await fakeOpencode();
+  const s = await serve({
+    env: { HARNESSD_OPENCODE_BIN: fake.bin, OPENAI_API_KEY: token },
+    isExecutable: async (p) => p === fake.bin,
+    hold: () => ({ until: "2026-12-02T12:00:00.000Z" }),
+    probe: async () => ({ kind: "failed", reason: `provider echoed ${token}` }),
+  });
+  const events = recheckEvents(s.bus);
+  try {
+    const body = (await (await s.post("/api/harnesses/opencode/recheck", {})).json()) as {
+      facts: Array<{ fact: string; state: string; detail: string }>;
+    };
+    const limits = body.facts[4];
+    assert.equal(limits?.state, "fail");
+    assert.doesNotMatch(limits?.detail ?? "", new RegExp(token));
+    assert.equal(limits?.detail, "probe failed: provider echoed ***");
+    const event = events.seen.filter((e) => e.fact === "limits").at(-1) as
+      | { detail?: string }
+      | undefined;
+    assert.equal(event?.detail, limits?.detail);
+    assert.doesNotMatch(JSON.stringify(events.seen), new RegExp(token));
+  } finally {
+    events.stop();
     await s.close();
   }
 });

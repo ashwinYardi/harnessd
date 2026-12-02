@@ -23,6 +23,7 @@ import {
   hasControlChar,
   isTaskSourceId,
   type JobView,
+  type LimitWindow,
   OPENCODE_PROVIDER,
   parseConfigFile,
   pickCharacter,
@@ -379,6 +380,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   const globalFile = join(options.globalDir, "config.toml");
   const exec = options.exec ?? execFile;
   const now = options.now ?? Date.now;
+  /** A fact's failure line: one line, env secret values masked, and never unbounded (R2, R3). */
+  const safeDetail = (text: string): string =>
+    maskEnvSecrets(oneLine(text), options.env).slice(0, 300);
   const jobs = new Map<SetupHarnessId, JobView>();
   let modelsCache: { at: number; models: string[] } | undefined;
   /** Claude Code and Codex lists, kept as long as OpenCode's (MET-343). */
@@ -1287,7 +1291,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       options.bus.publish({ type: "recheck", data: { harness: id, ...done } });
     };
     const failed = (e: unknown): FactRead => {
-      const text = oneLine(e instanceof Error ? e.message : String(e));
+      const text = safeDetail(e instanceof Error ? e.message : String(e));
       return { state: "fail", detail: text, value: `fail|${text}` };
     };
     const checks = options
@@ -1302,7 +1306,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     const lists = harnessModels(id, true)
       .then((answer) => {
         finish("models", modelsFact(id, answer));
-        finish("effort", effortFact(answer));
+        finish("effort", effortFact(id, answer));
       })
       .catch((e: unknown) => {
         for (const fact of ["models", "effort"] as const) finish(fact, failed(e));
@@ -1346,9 +1350,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         : liveCache.get(id)?.answer;
     if (kept !== undefined) {
       out.set("models", modelsFact(id, kept).value);
-      out.set("effort", effortFact(kept).value);
+      out.set("effort", effortFact(id, kept).value);
     }
-    out.set("limits", holdValue(id));
+    // The last Recheck's value carries the live usage the hold alone cannot show (R2).
+    out.set("limits", lastRecheck.get(id)?.get("limits") ?? holdValue(id));
     return out;
   }
 
@@ -1376,7 +1381,28 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     };
   }
 
-  function effortFact(answer: HarnessModels): FactRead {
+  function effortFact(id: SetupHarnessId, answer: HarnessModels): FactRead {
+    // The model read also carries the effort levels. A failed read must not pass the adapter's
+    // static defaults off as a successful refresh (R2).
+    if (
+      SETUP_CAPABILITIES[id].models.kind !== "none" &&
+      answer.reason !== undefined &&
+      answer.models.length === 0
+    ) {
+      const reason = safeDetail(answer.reason);
+      return { state: "fail", detail: reason, value: `fail|${reason}` };
+    }
+    // Codex names effort per model; those live levels win over its static list.
+    const perModel = Object.entries(answer.modelEffort ?? {}).sort(([a], [b]) =>
+      a.localeCompare(b),
+    );
+    if (perModel.length > 0) {
+      return {
+        state: "ok",
+        detail: perModel.map(([model, levels]) => `${model}: ${levels.join(", ")}`).join("; "),
+        value: perModel.map(([model, levels]) => `${model}=${levels.join(",")}`).join(";"),
+      };
+    }
     const levels = answer.effort;
     if (levels.length === 0) return { state: "ok", detail: "no effort levels", value: "" };
     return { state: "ok", detail: levels.join(", "), value: levels.join(",") };
@@ -1396,29 +1422,37 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return hold === undefined ? "free" : `held|${hold.until}`;
   }
 
+  /** The windows' live values, so `changed` sees a usage move even when the hold is the same. */
+  function limitUsageValue(windows: readonly LimitWindow[]): string {
+    return [...windows]
+      .map((w) => `${w.windowMinutes}:${w.usedPercent}:${w.resetsAt ?? ""}:${w.label ?? ""}`)
+      .sort()
+      .join(";");
+  }
+
   /** A live read when the CLI has one; else one probe, only on a held harness (MET-399). */
   async function limitFact(id: SetupHarnessId): Promise<FactRead> {
     const reader = options.limits;
     if (reader?.has(id)) {
       // The reader never throws; the loop hears the read first and moves or ends the hold.
       const read = await reader.read(id);
-      if ("reason" in read) return { state: "fail", detail: read.reason, value: holdValue(id) };
+      if ("reason" in read) {
+        const reason = safeDetail(read.reason);
+        return { state: "fail", detail: reason, value: `fail|${reason}` };
+      }
+      const value = `${holdValue(id)}|${limitUsageValue(read.windows)}`;
       const verdict = classifyLimit(read);
       const hold = holdOf(id);
       if (verdict.kind === "reached") {
-        return {
-          state: "warn",
-          detail: `limit reached until ${verdict.until}`,
-          value: holdValue(id),
-        };
+        return { state: "warn", detail: `limit reached until ${verdict.until}`, value };
       }
       if (verdict.kind === "unknown") {
-        return { state: "warn", detail: verdict.reason, value: holdValue(id) };
+        return { state: "warn", detail: safeDetail(verdict.reason), value };
       }
       const top = Math.max(...read.windows.map((w) => w.usedPercent));
       return hold === undefined
-        ? { state: "ok", detail: `room: ${Math.round(top)}% used`, value: holdValue(id) }
-        : { state: "warn", detail: `held until ${hold.until}`, value: holdValue(id) };
+        ? { state: "ok", detail: `room: ${Math.round(top)}% used`, value }
+        : { state: "warn", detail: `held until ${hold.until}`, value };
     }
     const hold = holdOf(id);
     if (hold === undefined) {
@@ -1438,8 +1472,14 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
           detail: `probe hit the limit, held until ${out.until}`,
           value: holdValue(id),
         };
-      case "failed":
-        return { state: "fail", detail: `probe failed: ${out.reason}`, value: holdValue(id) };
+      case "failed": {
+        const reason = safeDetail(out.reason);
+        return {
+          state: "fail",
+          detail: `probe failed: ${reason}`,
+          value: `probe-fail|${reason}|${holdValue(id)}`,
+        };
+      }
       default:
         return { state: "ok", detail: "no hold", value: holdValue(id) };
     }

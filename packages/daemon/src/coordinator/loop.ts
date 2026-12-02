@@ -446,6 +446,17 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+/**
+ * A failed probe's safe line (MET-399, R3). The provider's own text is never forwarded: it
+ * can echo a credential, so every failure maps to one fixed fact.
+ */
+function probeFailure(result: RunResult): string {
+  if (result.status === "timeout") return "timeout";
+  if (result.reason === "usage_limit") return "limit still reported";
+  if (result.reason === "auth") return "not signed in";
+  return "harness error";
+}
+
 /** What the grill proposed for the Done-when list, for a plan rejection (MET-253). */
 interface NormalizedProposal {
   status: "saved" | "ignored";
@@ -1148,7 +1159,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     at: string,
     line: string,
     now: Date = clock.now(),
+    expected: HarnessHold = prev,
   ): Promise<void> {
+    // A caller that captured the hold before an await must not release a newer one. The
+    // owner may have ended it, or another limited run may have started a new hold (R1).
+    if (s.limits[harness] !== expected) return Promise.resolve();
     const kept = keptAfterEnd(prev, now);
     if (kept === undefined) delete s.limits[harness];
     else s.limits[harness] = kept;
@@ -1215,7 +1230,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   async function runProbe(harness: HarnessId): Promise<HoldProbe> {
     const s = await init();
-    if (!isHeld(s.limits[harness], clock.now())) return { kind: "not_held" };
+    const captured = s.limits[harness];
+    if (captured === undefined || !isHeld(captured, clock.now())) return { kind: "not_held" };
     const adapter = options.adapters[harness];
     if (adapter === undefined) {
       return { kind: "failed", reason: `harnessd has no ${harnessName(harness)} adapter` };
@@ -1234,8 +1250,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     let result: RunResult;
     try {
       result = await adapter.start(task, cwd).result;
-    } catch (e) {
-      return { kind: "failed", reason: message(e) };
+    } catch {
+      // Never forward the provider's own text: it can echo a credential (R3).
+      return { kind: "failed", reason: "harness error" };
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -1245,7 +1262,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     );
     const now = clock.now();
     const prev = s.limits[harness];
-    if (prev === undefined || !isHeld(prev, now)) return { kind: "not_held" };
+    // The owner may have ended this hold and a new limit may have started another while the
+    // probe ran. Drop the stale result; the newer hold stays (R1).
+    if (prev === undefined || prev !== captured || !isHeld(prev, now)) {
+      return { kind: "not_held" };
+    }
     if (result.status === "ok") {
       const endedAt = now.toISOString();
       await releaseHold(
@@ -1255,6 +1276,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         endedAt,
         `${harnessName(harness)} probe passed, hold ended`,
         now,
+        captured,
       );
       return { kind: "ended", endedAt };
     }
@@ -1272,12 +1294,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       log(limitHoldLine(harness, prev.until));
       return { kind: "held", until: prev.until };
     }
-    const reason = oneLine(result.error ?? result.status);
-    return {
-      kind: "failed",
-      reason:
-        result.reason === "auth" ? `${harnessName(harness)} is not signed in: ${reason}` : reason,
-    };
+    return { kind: "failed", reason: probeFailure(result) };
   }
   let stopListening = options.limits?.onRead(applyLimitRead);
 
@@ -1538,8 +1555,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   /** Ends the holds whose time has come, with one log line each. */
   async function releaseHolds(s: LoopState): Promise<void> {
-    for (const [harness, hold] of Object.entries(s.limits) as Array<[HarnessId, HarnessHold]>) {
+    // releaseHold awaits its save. Never act on the snapshot a previous iteration read: the
+    // owner or a limited run may have replaced that hold meanwhile (R1). Re-read each one.
+    for (const harness of Object.keys(s.limits) as HarnessId[]) {
       const now = clock.now();
+      const hold = s.limits[harness];
+      if (hold === undefined) continue;
       const released = releaseExpired(hold, now);
       if (!released.ended) continue;
       const end = Math.min(Date.parse(hold.until), now.getTime());
@@ -1550,6 +1571,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         new Date(end).toISOString(),
         limitAvailableLine(harness),
         now,
+        hold,
       );
     }
   }

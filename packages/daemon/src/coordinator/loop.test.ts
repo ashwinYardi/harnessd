@@ -8602,10 +8602,11 @@ test("a limited probe moves the hold to its reset time, or keeps the end with no
 });
 
 test("a probe that fails, times out or is not signed in leaves the hold as it is (MET-399)", async () => {
-  for (const [status, error, reason] of [
-    ["error", "model not found", undefined],
-    ["timeout", "timed out after 60 s", undefined],
-    ["error", "not signed in", "auth"],
+  for (const [status, error, reason, want] of [
+    ["error", "model not found", undefined, "harness error"],
+    ["timeout", "timed out after 60 s", undefined, "timeout"],
+    ["error", "not signed in", "auth", "not signed in"],
+    ["error", "usage limit reached", "usage_limit", "limit still reported"],
   ] as const) {
     const s = await heldForProbe();
     const hold = structuredClone(s.t.memory.state.limits.opencode);
@@ -8615,11 +8616,113 @@ test("a probe that fails, times out or is not signed in leaves the hold as it is
       .at(-1)
       ?.finish(status, error, undefined, undefined, undefined, undefined, undefined, reason);
     const outcome = await probing;
-    assert.equal(outcome.kind, "failed");
-    assert.match(outcome.kind === "failed" ? outcome.reason : "", new RegExp(error));
+    assert.deepEqual(outcome, { kind: "failed", reason: want });
     assert.deepEqual(s.t.memory.state.limits.opencode, hold);
     assert.equal(s.t.loop.snapshot().limits.length, 1);
   }
+});
+
+test("a probe failure never forwards provider text that can echo a secret (MET-399, R3)", async () => {
+  const token = "sk-live-probe-9f3c2a";
+  const s = await heldForProbe();
+  const probing = s.t.loop.probeHold("opencode");
+  await settle();
+  s.opencode.pending.at(-1)?.finish("error", `401 invalid key ${token}`);
+  const outcome = await probing;
+  assert.deepEqual(outcome, { kind: "failed", reason: "harness error" });
+  assert.doesNotMatch(JSON.stringify(outcome), new RegExp(token));
+
+  // A provider that throws instead of answering is the same safe line.
+  const thrown = await heldForProbe();
+  const start = thrown.opencode.adapter.start;
+  thrown.opencode.adapter.start = () => {
+    throw new Error(`provider crashed with ${token}`);
+  };
+  try {
+    assert.deepEqual(await thrown.t.loop.probeHold("opencode"), {
+      kind: "failed",
+      reason: "harness error",
+    });
+  } finally {
+    thrown.opencode.adapter.start = start;
+  }
+});
+
+test("a probe that returns after the owner ended its hold and a new limit hit keeps the new hold (MET-399, R1)", async () => {
+  const s = openCodeHoldSetup();
+  const a = await limitedOnOpenCode(s, s.time.at(60 * MINUTE));
+  const probing = s.t.loop.probeHold("opencode");
+  await settle();
+  const probeRun = s.opencode.pending.at(-1);
+  assert.ok(probeRun, "the probe started");
+
+  // The owner ends the hold the probe captured, then another run hits the limit.
+  await s.t.loop.endHold("opencode");
+  s.time.advance(MINUTE);
+  const b = part(s.t, s.parent.id, "backend", "B");
+  await s.t.loop.tick();
+  const runs = s.opencode.pending.filter((run) => run !== probeRun);
+  assert.ok(runs.length > 0, "the next part started");
+  for (const run of runs) {
+    run.finish("limited", "usage limit reached", undefined, s.time.at(120 * MINUTE));
+  }
+  await s.t.loop.idle();
+  const newer = structuredClone(s.t.memory.state.limits.opencode);
+  assert.equal(newer?.until, s.time.at(120 * MINUTE));
+  assert.ok(!s.t.logs.includes("OpenCode probe passed, hold ended"));
+  const holdsBefore = s.holds.length;
+
+  // The old probe says ok: it must not end the newer hold.
+  probeRun.finish("ok");
+  assert.deepEqual(await probing, { kind: "not_held" });
+  assert.deepEqual(s.t.memory.state.limits.opencode, newer);
+  assert.equal(s.holds.length, holdsBefore, "the stale probe sends no end event");
+  assert.equal(s.t.loop.snapshot().limits.length, 1);
+  assert.ok(s.t.logs.includes("OpenCode hold ended by the owner"), s.t.logs.join("\n"));
+  assert.equal(s.t.memory.state.harnessSwitch?.[a.id]?.reason, "hit its usage limit");
+  assert.equal(s.t.memory.state.harnessSwitch?.[b.id]?.reason, "hit its usage limit");
+});
+
+test("the expiry sweep re-reads each hold after a save, so a new hold is not released (MET-399, R1)", async () => {
+  const time = manualClock();
+  const base = memoryStore();
+  base.state.limits = {
+    opencode: { until: time.at(-MINUTE), since: time.at(-10 * MINUTE) },
+    codex: { until: time.at(-MINUTE), since: time.at(-10 * MINUTE) },
+  };
+  const load = base.load.bind(base);
+  let live: LoopState | undefined;
+  let replaced = false;
+  const store: LoopStore = {
+    async load() {
+      // The loop keeps this exact object, so the save can model another path's state change.
+      live = await load();
+      return live;
+    },
+    async save(next) {
+      await base.save(next);
+      if (replaced) return;
+      replaced = true;
+      if (live === undefined) throw new Error("the loop did not load its state");
+      // While the first release awaits its save, a limited run starts a new hold on Codex.
+      live.limits.codex = { until: time.at(60 * MINUTE), since: time.at(0) };
+    },
+  };
+  const s = openCodeHoldSetup({ store, extra: { clock: time.clock } });
+
+  await s.t.loop.releaseExpiredHolds();
+
+  assert.ok(!s.t.logs.includes(limitAvailableLine("codex")), "the new Codex hold was not released");
+  assert.equal(s.t.logs.filter((line) => line === limitAvailableLine("opencode")).length, 1);
+  assert.deepEqual(
+    s.holds.filter((event) => event.harness === "codex"),
+    [],
+    "the stale snapshot sent no Codex end event",
+  );
+  assert.deepEqual(live?.limits.codex, {
+    until: time.at(60 * MINUTE),
+    since: time.at(0),
+  });
 });
 
 test("a probe never runs on an unheld harness, and two probes share one run (MET-399)", async () => {
