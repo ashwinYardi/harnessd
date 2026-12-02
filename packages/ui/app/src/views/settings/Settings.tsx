@@ -106,7 +106,7 @@ function StartBanner({
   );
 }
 
-export function Settings({ loop, status, route, taskSource }: ShellContext) {
+export function Settings({ loop, status, route, taskSource, setViewCommands }: ShellContext) {
   const page: SettingsPage = route.view === "settings" ? route.page : "harnesses";
   const checks =
     (status.status.status === "ready"
@@ -177,7 +177,9 @@ export function Settings({ loop, status, route, taskSource }: ShellContext) {
             <h2 className="studio-h2">{current?.title}</h2>
             <p className="text-muted-foreground text-sm">{current?.about}</p>
           </header>
-          {page === "harnesses" && <Harnesses onChecksChanged={status.retry} />}
+          {page === "harnesses" && (
+            <Harnesses onChecksChanged={status.retry} setViewCommands={setViewCommands} />
+          )}
           {page === "connections" && <Connections status={status} taskSource={taskSource} />}
           {page === "team" && <Team />}
         </div>

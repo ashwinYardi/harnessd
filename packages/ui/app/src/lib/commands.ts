@@ -143,3 +143,40 @@ export function expandAllCommand(expanded: boolean, run: () => void): ViewComman
     run,
   };
 }
+
+/** One harness a hold is on, for the palette's End hold command (MET-400). */
+export interface HeldHarness {
+  id: string;
+  name: string;
+}
+
+/**
+ * The Settings → Harnesses actions in the palette (MET-400, D-029): one "End hold on
+ * <name>" per held harness — the caller passes only the held ones, so a command exists
+ * just while it applies — and "Recheck all harnesses". No new single-letter global key,
+ * so no key clashes with the routes table's go keys.
+ */
+export function harnessCommands(
+  held: readonly HeldHarness[],
+  endHold: (id: string) => void,
+  recheckAll: () => void,
+): ViewCommand[] {
+  return [
+    ...held.map(
+      (h): ViewCommand => ({
+        id: `end-hold-${h.id}`,
+        title: `End hold on ${h.name}`,
+        group: "Harnesses",
+        keywords: ["harness", "hold", "resume", "run again", h.id],
+        run: () => endHold(h.id),
+      }),
+    ),
+    {
+      id: "recheck-all-harnesses",
+      title: "Recheck all harnesses",
+      group: "Harnesses",
+      keywords: ["harnesses", "recheck", "checks", "refresh", "all"],
+      run: recheckAll,
+    },
+  ];
+}

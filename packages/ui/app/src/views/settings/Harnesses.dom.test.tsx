@@ -1,11 +1,15 @@
 // Settings → Harnesses shows each harness's live limit (MET-353): the windows with their
 // percent and reset time, a hold as "Limit reached until", a failed read, a harness with no
 // read source, and Recheck reading it again. The daemon is stubbed with fixed JSON.
+// MET-400: End hold on a held card (button, keyboard, toasts), the per-fact Recheck panel,
+// Recheck all in the header, and the palette commands the page registers.
 
-import type { HarnessLimits } from "@harnessd/shared";
+import type { HarnessLimits, RecheckAnswer, RecheckFact, RecheckFactId } from "@harnessd/shared";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { toast } from "../../components/ui/toast.tsx";
+import type { ViewCommand } from "../../lib/commands.ts";
 import { resetClock } from "../../lib/limits.ts";
 import { Harnesses } from "./Harnesses.tsx";
 
@@ -32,8 +36,26 @@ const CODEX_RESET = ahead(2 * hour);
 const WEEK_RESET = ahead(5 * 24 * hour);
 const HOLD_UNTIL = ahead(3 * hour);
 
+/** One fact of a Recheck answer. */
+const fact = (
+  fact: RecheckFactId,
+  state: RecheckFact["state"],
+  detail: string,
+  changed = false,
+): RecheckFact => ({ fact, state, detail, changed });
+
 let limits: Record<string, HarnessLimits | "fail">;
 let limitReads: string[];
+/** POST /api/harnesses/<id>/hold/end: the answer, the calls, and what the GET limits lose. */
+let holdEnd: "ended" | "no_hold" | "fail";
+let holdEndCalls: string[];
+let endedHolds: string[];
+/** POST /api/harnesses/<id>/recheck: the answers, the calls, and a gate for the in-flight state. */
+let recheckAnswers: Record<string, RecheckAnswer | "fail">;
+let recheckCalls: string[];
+let recheckGate: Promise<void> | undefined;
+let toasts: Array<{ title?: unknown; type?: string; description?: unknown }>;
+let offToast: () => void = () => undefined;
 
 function defaults(): Record<string, HarnessLimits | "fail"> {
   return {
@@ -77,9 +99,30 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
   const limit = /^\/api\/harnesses\/([^/]+)\/limits$/.exec(path)?.[1];
   if (limit !== undefined) {
     limitReads.push(limit);
-    const answer = limits[limit];
+    const raw = limits[limit];
+    // After the hold was ended by hand, the GET answers with no hold in force.
+    const answer =
+      raw !== "fail" && raw !== undefined && endedHolds.includes(limit)
+        ? { source: raw.source, ...(raw.read ? { read: raw.read } : {}) }
+        : raw;
     if (answer === "fail") return json({ error: "internal", message: "daemon away" }, 502);
     return json(answer ?? { source: false });
+  }
+  const holdEndId = /^\/api\/harnesses\/([^/]+)\/hold\/end$/.exec(path)?.[1];
+  if (holdEndId !== undefined) {
+    holdEndCalls.push(holdEndId);
+    if (holdEnd === "fail") return json({ error: "internal", message: "daemon away" }, 502);
+    if (holdEnd === "no_hold") return json({ harness: holdEndId, ended: false, reason: "no_hold" });
+    endedHolds.push(holdEndId);
+    return json({ harness: holdEndId, ended: true, hold: null, endedAt: ahead(0) });
+  }
+  const recheckId = /^\/api\/harnesses\/([^/]+)\/recheck$/.exec(path)?.[1];
+  if (recheckId !== undefined) {
+    recheckCalls.push(recheckId);
+    if (recheckGate !== undefined) await recheckGate;
+    const answer = recheckAnswers[recheckId];
+    if (answer === "fail") return json({ error: "internal", message: "daemon away" }, 502);
+    return json(answer ?? { facts: [] });
   }
   if (path === "/api/harnesses") {
     return json({
@@ -111,6 +154,57 @@ beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   limits = defaults();
   limitReads = [];
+  holdEnd = "ended";
+  holdEndCalls = [];
+  endedHolds = [];
+  recheckCalls = [];
+  recheckGate = undefined;
+  // The full answer each Recheck gives; the `recheck` events are covered by the shared
+  // client's own tests, so the panel's rendering reads from the answer here.
+  recheckAnswers = {
+    codex: {
+      facts: [
+        fact("cli", "ok", "codex 1.0.0"),
+        fact("auth", "ok", "signed in"),
+        fact("models", "ok", "gpt-5.2, gpt-5, gpt-5-codex"),
+        fact("effort", "ok", "low, medium, high"),
+        fact("limits", "ok", "room: 37% used"),
+      ],
+    },
+    "claude-code": {
+      facts: [
+        fact("cli", "ok", "claude 1.0.0"),
+        fact("auth", "ok", "signed in"),
+        fact("models", "ok", "5 models", true),
+        fact("effort", "warn", "no effort levels"),
+        fact("limits", "warn", `held until ${HOLD_UNTIL}`),
+      ],
+    },
+    opencode: {
+      facts: [
+        fact("cli", "ok", "opencode 1.0.0"),
+        fact("auth", "warn", "1 provider signed in"),
+        fact("models", "ok", "3 models"),
+        fact("effort", "ok", "no effort levels"),
+        fact("limits", "warn", `probe hit the limit, held until ${HOLD_UNTIL}`),
+      ],
+    },
+  };
+  toasts = [];
+  // The manager's listener hook is intentionally private (Base UI names it " subscribe").
+  offToast = toast[" subscribe"]((event) => {
+    if (event.action !== "add") return;
+    const { title, type, description } = event.options as {
+      title?: unknown;
+      type?: string;
+      description?: unknown;
+    };
+    toasts.push({
+      title,
+      ...(type === undefined ? {} : { type }),
+      ...(description === undefined ? {} : { description }),
+    });
+  });
   vi.stubGlobal("EventSource", EventSourceStub);
   vi.stubGlobal("fetch", fetchStub);
 });
@@ -122,6 +216,7 @@ afterEach(() => {
   }
   container?.remove();
   container = undefined;
+  offToast();
   vi.unstubAllGlobals();
 });
 
@@ -133,12 +228,12 @@ async function settle(): Promise<void> {
   }
 }
 
-async function render(): Promise<void> {
+async function render(onCommands?: (commands: readonly ViewCommand[]) => void): Promise<void> {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root?.render(<Harnesses onChecksChanged={() => undefined} />);
+    root?.render(<Harnesses onChecksChanged={() => undefined} setViewCommands={onCommands} />);
   });
   await settle();
 }
@@ -247,4 +342,236 @@ test("opening the page reads each limit once with a skeleton; Recheck reads them
   expect(limitReads.filter((id) => id === "codex")).toHaveLength(2);
   expect(section("codex").textContent).toContain("4% used");
   expect(section("codex").getAttribute("aria-busy")).toBe("false");
+});
+
+// --- MET-400: End hold ----------------------------------------------------------------
+
+/** The card of one harness: the one that holds its limits section. */
+const cardOf = (id: string): HTMLElement => {
+  const el = [...(container?.querySelectorAll<HTMLElement>('[data-slot="card"]') ?? [])].find(
+    (c) => c.querySelector(`section[aria-labelledby="limits-${id}"]`) !== null,
+  );
+  if (!el) throw new Error(`no card for ${id}`);
+  return el;
+};
+
+/** The first button whose text is exactly `text`, inside `scope`. */
+const buttonOf = (scope: HTMLElement, text: string): HTMLButtonElement => {
+  const el = [...scope.querySelectorAll<HTMLButtonElement>("button")].find(
+    (b) => b.textContent?.trim() === text,
+  );
+  if (!el) throw new Error(`no ${text} button`);
+  return el;
+};
+
+const endHoldButtons = (): HTMLButtonElement[] =>
+  [...(container?.querySelectorAll<HTMLButtonElement>("button") ?? [])].filter(
+    (b) => b.textContent?.trim() === "End hold",
+  );
+
+test("a held card shows End hold with the line that says why it helps", async () => {
+  await render();
+  // Only the held card offers it, as a real button in the tab order.
+  expect(endHoldButtons()).toHaveLength(1);
+  expect(endHoldButtons()[0]?.tagName).toBe("BUTTON");
+  expect(cardOf("claude-code").textContent).toContain(
+    "It stays off until a run reaches the limit again.",
+  );
+  // A harness with no live limit read gets the line for its own case (D-078).
+  limits.opencode = { source: false, hold: { until: HOLD_UNTIL } };
+  await render();
+  expect(endHoldButtons()).toHaveLength(2);
+  expect(cardOf("opencode").textContent).toContain(
+    "With no live limit read, it would otherwise run to its saved end.",
+  );
+});
+
+test("End hold ends the hold: the lamp and the button go and Recheck takes the focus", async () => {
+  await render();
+  const claude = cardOf("claude-code");
+  await act(async () => {
+    buttonOf(claude, "End hold").click();
+  });
+  expect(holdEndCalls).toEqual(["claude-code"]);
+  await settle();
+  expect(toasts.some((t) => t.type === "success" && String(t.title).includes("hold ended"))).toBe(
+    true,
+  );
+  expect(claude.textContent).not.toContain("Limit reached until");
+  expect(endHoldButtons()).toHaveLength(0);
+  expect(document.activeElement).toBe(claude.querySelector("#recheck-claude-code"));
+});
+
+test("End hold works with Enter and Space, and fires once", async () => {
+  limits.opencode = { source: false, hold: { until: HOLD_UNTIL } };
+  await render();
+  const claude = cardOf("claude-code");
+  const endHold = buttonOf(claude, "End hold");
+  endHold.focus();
+  await act(async () => {
+    endHold.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(holdEndCalls).toEqual(["claude-code"]);
+  await settle();
+  expect(holdEndCalls).toEqual(["claude-code"]);
+  expect(document.activeElement).toBe(claude.querySelector("#recheck-claude-code"));
+  // Space activates on keyup, like a native button.
+  const opencode = cardOf("opencode");
+  const other = buttonOf(opencode, "End hold");
+  other.focus();
+  await act(async () => {
+    other.dispatchEvent(new KeyboardEvent("keyup", { key: " ", bubbles: true, cancelable: true }));
+  });
+  await settle();
+  expect(holdEndCalls).toEqual(["claude-code", "opencode"]);
+});
+
+test("a no_hold answer reports the no-op toast and leaves the hold on the card", async () => {
+  holdEnd = "no_hold";
+  await render();
+  const claude = cardOf("claude-code");
+  await act(async () => {
+    buttonOf(claude, "End hold").click();
+  });
+  await settle();
+  const reported = toasts.find((t) => String(t.title).startsWith("No hold"));
+  expect(reported?.type).toBe("info");
+  // The hold stayed in force, so the button stays and the focus does not move.
+  expect(claude.textContent).toContain("Limit reached until");
+  expect(endHoldButtons()).toHaveLength(1);
+  expect(document.activeElement?.id).not.toBe("recheck-claude-code");
+});
+
+test("a hold/end failure reports the route error in the toast", async () => {
+  holdEnd = "fail";
+  await render();
+  await act(async () => {
+    buttonOf(cardOf("claude-code"), "End hold").click();
+  });
+  await settle();
+  const reported = toasts.find((t) => t.type === "error");
+  expect(String(reported?.title)).toContain("Could not end the hold");
+  expect(String(reported?.description)).toContain("daemon away");
+  // The card keeps the hold and the button.
+  expect(endHoldButtons()).toHaveLength(1);
+});
+
+// --- MET-400: Recheck facts -----------------------------------------------------------
+
+const factRows = (scope: HTMLElement): HTMLElement[] => [
+  ...scope.querySelectorAll<HTMLElement>('[data-slot="recheck-fact"]'),
+];
+
+test("Recheck shows each fact's spinner, then its result and changed marks", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  recheckGate = gate;
+  await render();
+  const claude = cardOf("claude-code");
+  await act(async () => {
+    buttonOf(claude, "Recheck").click();
+  });
+  await settle();
+  const panel = claude.querySelector<HTMLElement>('[data-slot="recheck"]');
+  expect(panel?.getAttribute("aria-busy")).toBe("true");
+  expect(factRows(claude)).toHaveLength(5);
+  // Every fact spins while it runs; the other cards have no panel yet.
+  expect(factRows(claude).every((r) => r.querySelector('[data-slot="spinner"]'))).toBe(true);
+  expect(cardOf("codex").querySelector('[data-slot="recheck"]')).toBeNull();
+  release();
+  await settle();
+  // The page-level reload ran behind the facts, so the card's limit was read again.
+  expect(limitReads.filter((id) => id === "claude-code")).toHaveLength(2);
+  expect(recheckCalls).toEqual(["claude-code"]);
+  const done = factRows(claude);
+  expect(done.every((r) => r.querySelector('[data-slot="spinner"]') === null)).toBe(true);
+  expect(panel?.getAttribute("aria-busy")).toBe("false");
+  // The state is a word and a badge, and the changed fact carries the mark.
+  expect(done[0]?.textContent).toContain("OK");
+  expect(done[2]?.textContent).toContain("Changed");
+  expect(done[3]?.textContent).toContain("Watch");
+  expect(done[3]?.textContent).not.toContain("Changed");
+  expect(claude.textContent).toContain("held until");
+});
+
+test("a held OpenCode card's Recheck shows the probe result in the limits fact", async () => {
+  await render();
+  const opencode = cardOf("opencode");
+  await act(async () => {
+    buttonOf(opencode, "Recheck").click();
+  });
+  await settle();
+  const row = factRows(opencode).find((r) => r.dataset.fact === "limits");
+  // The detail reads the local clock, as the hold lamp does, never a raw ISO stamp.
+  expect(row?.textContent).toContain("probe hit the limit, held until");
+  expect(row?.textContent).toContain(resetClock(HOLD_UNTIL, new Date()));
+  expect(row?.textContent).not.toContain(HOLD_UNTIL);
+});
+
+test("a Recheck route failure reports a toast and closes the empty panel", async () => {
+  recheckAnswers.codex = "fail";
+  await render();
+  await act(async () => {
+    buttonOf(cardOf("codex"), "Recheck").click();
+  });
+  await settle();
+  expect(toasts.some((t) => t.type === "error" && String(t.title).includes("Recheck"))).toBe(true);
+  expect(cardOf("codex").querySelector('[data-slot="recheck"]')).toBeNull();
+});
+
+// --- MET-400: Recheck all -------------------------------------------------------------
+
+const recheckAllButton = (): HTMLButtonElement => {
+  const el = [...(container?.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(
+    (b) => b.textContent?.trim() === "Recheck all",
+  );
+  if (!el) throw new Error("no Recheck all button");
+  return el;
+};
+
+test("Recheck all rechecks every card in place and is disabled while one runs", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  recheckGate = gate;
+  await render();
+  await act(async () => {
+    recheckAllButton().click();
+  });
+  await settle();
+  expect(recheckCalls.sort()).toEqual(["claude-code", "codex", "opencode"]);
+  expect(recheckAllButton().disabled).toBe(true);
+  // Each card shows its own progress at once.
+  for (const id of ["claude-code", "codex", "opencode"]) {
+    expect(cardOf(id).querySelector('[data-slot="recheck"]')).not.toBeNull();
+  }
+  release();
+  await settle();
+  expect(recheckAllButton().disabled).toBe(false);
+  expect(factRows(container as HTMLElement)).toHaveLength(15);
+  // The page-level reload ran behind it, so every limit was read again.
+  expect(limitReads.filter((id) => id === "codex")).toHaveLength(2);
+});
+
+// --- MET-400: the palette commands ----------------------------------------------------
+
+test("the palette carries End hold per held card and Recheck all, only while they apply", async () => {
+  const seen: ViewCommand[][] = [];
+  await render((commands) => seen.push([...commands]));
+  const titles = () => (seen.at(-1) ?? []).map((c) => String(c.title));
+  expect(titles()).toContain("End hold on Claude Code");
+  expect(titles().some((t) => t.startsWith("End hold on Codex"))).toBe(false);
+  expect(titles()).toContain("Recheck all harnesses");
+  // Ending the hold removes that card's command; Recheck all stays.
+  await act(async () => {
+    buttonOf(cardOf("claude-code"), "End hold").click();
+  });
+  await settle();
+  expect(titles()).not.toContain("End hold on Claude Code");
+  expect(titles()).toContain("Recheck all harnesses");
 });

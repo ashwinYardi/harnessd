@@ -249,7 +249,7 @@ Flags, paths, the service and uninstall: [docs/INSTALL.md](docs/INSTALL.md).
    The background service can run it for you instead: [docs/INSTALL.md](docs/INSTALL.md#the-launchd-service).
 
 5. **Open the app** at [http://127.0.0.1:4747](http://127.0.0.1:4747). If anything still blocks, it opens Settings:
-   - **Harnesses:** install, update or sign in to each CLI.
+   - **Harnesses:** install, update or sign in to each CLI. A held harness can end its hold, and Recheck shows each fact it refreshed, with Recheck all in the header.
    - **Connections:** each GitHub, Linear and Slack check, with its fix. Paste the Linear key and the Slack webhook here.
    - **Team:** the role, harness and model of each agent. The Team view shows the same teammates as cards, where you can retune a member's harness and model.
 

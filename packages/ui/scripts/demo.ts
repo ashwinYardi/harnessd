@@ -16,6 +16,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { HoldProbe } from "@harnessd/daemon";
 import {
   agentsView,
   type Check,
@@ -48,9 +49,13 @@ import type {
   CoordinatorMessageAccepted,
   CoordinatorStateView,
   CoordinatorToolItem,
+  HarnessLimit,
+  HoldEndAnswer,
   LoopView,
+  SetupHarnessId,
   StudioSnapshot,
 } from "@harnessd/shared";
+import { SETUP_HARNESSES } from "@harnessd/shared";
 
 const UI_DIR = fileURLToPath(new URL("../dist/app/", import.meta.url));
 const args = process.argv.slice(2);
@@ -571,6 +576,18 @@ const harnessChecks = (): Check[] => [
     detail: "0.60.0 is known bad: drops tool output over 1 MB",
     fix: "Update it: npm i -g @openai/codex@latest",
   },
+  // OpenCode is installed (the reads are synthetic), so its card holds and ends like the
+  // others, and its Recheck names every fact (MET-400).
+  ok("harness.opencode.cli", "1.9.0 (/opt/bin/opencode)"),
+  setup
+    ? {
+        id: "harness.opencode.auth",
+        state: "fail",
+        detail: "no provider signed in",
+        fix: "Run: opencode auth login",
+      }
+    : ok("harness.opencode.auth", "signed in (1 provider)"),
+  ok("harness.opencode.version", "1.9.0 has no known problems"),
 ];
 // Linear and Slack read the real secret store in the scratch folder (MET-33). A key that
 // contains "bad" is rejected, so the error state can be shown.
@@ -733,8 +750,9 @@ for (const skill of ["tdd", "codebase-design", "diagnosing-bugs", "impeccable", 
 // harness reads its 5 h window as full, resetting when its hold ends; one with no hold has
 // room. OpenCode has no read source.
 const demoNow = Date.now();
-const demoHold = (harness: "claude-code" | "codex") =>
-  (limits ?? []).find((l) => l.harness === harness);
+// Holds come from the loop view (`limits` below): the three setup harnesses, each with its
+// end, so a card can show its hold and end it by hand (MET-400).
+const demoHold = (harness: SetupHarnessId) => (limits ?? []).find((l) => l.harness === harness);
 const demoRead = (harness: "claude-code" | "codex", label?: string, weekLabel?: string) => {
   const hold = demoHold(harness);
   return {
@@ -768,7 +786,10 @@ const demoLimits = createLimitReader({
 });
 const setupApi = setupRoutes({
   limits: demoLimits,
-  hold: (harness) => (harness === "opencode" ? undefined : demoHold(harness)),
+  hold: (harness) => demoHold(harness),
+  // MET-399 on a held harness with no read: the loop's probe. OpenCode is the one held
+  // harness with no limit read, so its Recheck runs the demo probe below.
+  probe: (harness) => opencodeProbe(harness),
   repoDir,
   globalDir,
   // The fake binaries the status engine and the models route find (MET-305, MET-343).
@@ -784,7 +805,9 @@ const setupApi = setupRoutes({
   }),
   bus,
   checks: async (o) => {
-    await sleep(300);
+    // A real CLI check takes seconds; the synthetic read takes one, so the card's loading
+    // state and a Recheck's per-fact progress are visible long enough to drive.
+    await sleep(900);
     return o.harnessesOnly ? harnessChecks() : fresh();
   },
   isExecutable: async (p) => p.startsWith("/opt/"),
@@ -810,6 +833,15 @@ const setupApi = setupRoutes({
         code: 0,
         stdout:
           "opencode-go/glm-5.3-flash\ndeepseek/deepseek-chat\nopenrouter/qwen/qwen3-coder:free\n",
+        stderr: "",
+      };
+    }
+    // `opencode auth list --format json` (MET-93): one signed-in provider, so the card's
+    // provider rows and the auth check agree.
+    if (args[0] === "auth") {
+      return {
+        code: 0,
+        stdout: JSON.stringify([{ id: "opencode-go", connections: [{ type: "api" }] }]),
         stderr: "",
       };
     }
@@ -962,13 +994,20 @@ const selfUpdate: LoopView["selfUpdate"] =
       }
     : undefined;
 const inMinutes = (m: number) => ahead(m);
-const limits: LoopView["limits"] = limited
+const limits: HarnessLimit[] = limited
   ? [
       { harness: "claude-code", until: inMinutes(60), backoff: false },
       { harness: "codex", until: inMinutes(15), backoff: true },
+      // One held harness with no limit read, so the card shows End hold and its Recheck
+      // runs the probe (MET-400).
+      { harness: "opencode", until: inMinutes(30), backoff: false },
     ]
-  : // The default fixture holds Codex, so the qa card shows Limited with its reset time.
-    [{ harness: "codex", until: inMinutes(45), backoff: false }];
+  : // The default fixture holds Codex, so the qa card shows Limited with its reset time,
+    // and OpenCode, so the OpenCode card shows End hold over the probe (MET-400).
+    [
+      { harness: "codex", until: inMinutes(45), backoff: false },
+      { harness: "opencode", until: inMinutes(30), backoff: false },
+    ];
 // The demo's loop view. The repo name is neutral: the sidebar shows it (MET-303).
 const loopView = (): LoopView => ({
   state: started ? "running" : "setup",
@@ -986,6 +1025,41 @@ const publishSnapshots = (): void => {
 bus.publish({ type: "pause", data: paused });
 bus.publish({ type: "board", data: { fetchedAt: null, issues: [] } });
 publishSnapshots();
+
+// --- MET-400: the OpenCode probe and the hold/end route --------------------------------
+
+/**
+ * The demo probe of the held OpenCode harness (MET-399): one tiny run. It alternates, so
+ * QA can drive each result in one session: the first Recheck hits the limit and keeps the
+ * hold with a new end, the next passes and ends the hold through the release path, and
+ * after that the card shows the no-hold line until the daemon is started again.
+ */
+let probeRuns = 0;
+function opencodeProbe(harness: SetupHarnessId): Promise<HoldProbe> | undefined {
+  if (harness !== "opencode") return undefined;
+  return (async (): Promise<HoldProbe> => {
+    await sleep(900);
+    const held = demoHold(harness);
+    if (held === undefined) return { kind: "not_held" };
+    probeRuns += 1;
+    if (probeRuns % 2 === 1) {
+      // A limited run keeps the hold and moves its end to the reset time (D-078 b).
+      const until = ahead(30);
+      held.until = until;
+      publishSnapshots();
+      return { kind: "held", until };
+    }
+    // An ok run ends the hold through the same release path an expiry uses.
+    limits.splice(limits.indexOf(held), 1);
+    publishSnapshots();
+    return { kind: "ended", endedAt: new Date().toISOString() };
+  })();
+}
+
+const holdEndHarness = (raw: string | undefined): SetupHarnessId | undefined =>
+  raw !== undefined && (SETUP_HARNESSES as readonly string[]).includes(raw)
+    ? (raw as SetupHarnessId)
+    : undefined;
 const loopRoutes: Route[] = [
   {
     method: "GET",
@@ -1006,6 +1080,22 @@ const loopRoutes: Route[] = [
       started = true;
       publishSnapshots();
       return loopView();
+    },
+  },
+  // MET-399: the owner ends a hold. A harness with no hold answers no_hold as a no-op.
+  {
+    method: "POST",
+    path: "/api/harnesses/:id/hold/end",
+    handler: async ({ params }): Promise<HoldEndAnswer> => {
+      const harness = holdEndHarness(params?.id);
+      if (harness === undefined) {
+        throw new HttpError(404, "not_found", "harnessd has no setup harness by that id.");
+      }
+      const held = demoHold(harness);
+      if (held === undefined) return { harness, ended: false, reason: "no_hold" };
+      limits.splice(limits.indexOf(held), 1);
+      publishSnapshots();
+      return { harness, ended: true, hold: null, endedAt: new Date().toISOString() };
     },
   },
 ];

@@ -7,9 +7,11 @@ import type {
   HarnessId,
   HarnessLimits,
   HarnessModels,
+  HoldEndAnswer,
   Job,
   JobView,
   LoopView,
+  RecheckAnswer,
   SetupHarnessId,
   TeamAgent,
   TeamLimits,
@@ -153,6 +155,18 @@ export const readHarnessModels = (id: string) =>
  */
 export const readHarnessLimits = (id: SetupHarnessId) =>
   request<HarnessLimits>(`/api/harnesses/${id}/limits`);
+/**
+ * The owner ends a hold (MET-399): a `no_hold` answer is a no-op, so the call stays
+ * reversible and needs no confirm dialog.
+ */
+export const endHarnessHold = (id: SetupHarnessId) =>
+  post<HoldEndAnswer>(`/api/harnesses/${id}/hold/end`, {});
+/**
+ * Every fact of one harness, fresh (MET-399): the daemon streams one ephemeral `recheck`
+ * event per fact as it finishes, then answers with all of them in RECHECK_FACTS order.
+ */
+export const recheckHarness = (id: SetupHarnessId) =>
+  post<RecheckAnswer>(`/api/harnesses/${id}/recheck`, {});
 export const readLoop = () => request<LoopView>("/api/loop");
 export const startLoop = () => post<LoopView>("/api/start", {});
 
