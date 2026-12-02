@@ -23,6 +23,7 @@ import {
   hasControlChar,
   isTaskSourceId,
   type JobView,
+  type LimitRead,
   type LimitWindow,
   OPENCODE_PROVIDER,
   parseConfigFile,
@@ -1259,8 +1260,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { source: true, read, ...holdNow() };
   }
 
-  /** The last Recheck's value of each fact, when nothing else knows the value before. */
-  const lastRecheck = new Map<SetupHarnessId, Map<RecheckFactId, string>>();
+  /** The last Recheck's value of each fact and when it finished, to compare a fresh read. */
+  const lastRecheck = new Map<SetupHarnessId, Map<RecheckFactId, { value: string; at: number }>>();
 
   /**
    * POST /api/harnesses/<id>/recheck (MET-399): refreshes every fact of one harness. Fresh
@@ -1275,12 +1276,13 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     emptyBody(body);
     const id = raw as SetupHarnessId;
     const before = factsBefore(id);
-    const remembered = lastRecheck.get(id) ?? new Map<RecheckFactId, string>();
+    const remembered =
+      lastRecheck.get(id) ?? new Map<RecheckFactId, { value: string; at: number }>();
     lastRecheck.set(id, remembered);
     const facts = new Map<RecheckFactId, RecheckFact>();
     const finish = (fact: RecheckFactId, read: FactRead): void => {
-      const prior = before.get(fact) ?? remembered.get(fact);
-      remembered.set(fact, read.value);
+      const prior = before.get(fact) ?? remembered.get(fact)?.value;
+      remembered.set(fact, { value: read.value, at: now() });
       const done: RecheckFact = {
         fact,
         state: read.state,
@@ -1328,9 +1330,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     };
   }
 
-  /** Each fact's value before a Recheck, from what the daemon already holds. */
+  /** Each fact's value before a Recheck, from the freshest value the daemon already holds. */
   function factsBefore(id: SetupHarnessId): Map<RecheckFactId, string> {
     const out = new Map<RecheckFactId, string>();
+    const remembered = lastRecheck.get(id);
     let held: readonly Check[] | undefined;
     try {
       held = options.checksBefore?.();
@@ -1342,18 +1345,32 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       if (check !== undefined) out.set(fact, checkFact([check], id, fact).value);
     }
     const caps = SETUP_CAPABILITIES[id];
-    const kept =
+    // A model list another route read after the last Recheck is the fresher value.
+    const cache =
       caps.models.kind === "cli" && id === "opencode"
         ? modelsCache === undefined
           ? undefined
-          : { models: modelsCache.models, effort: [...caps.effort] }
-        : liveCache.get(id)?.answer;
-    if (kept !== undefined) {
-      out.set("models", modelsFact(id, kept).value);
-      out.set("effort", effortFact(id, kept).value);
+          : { at: modelsCache.at, answer: { models: modelsCache.models, effort: [...caps.effort] } }
+        : liveCache.get(id);
+    const lastModels = remembered?.get("models");
+    if (cache !== undefined && (lastModels === undefined || cache.at > lastModels.at)) {
+      out.set("models", modelsFact(id, cache.answer).value);
+      out.set("effort", effortFact(id, cache.answer).value);
+    } else {
+      if (lastModels !== undefined) out.set("models", lastModels.value);
+      const lastEffort = remembered?.get("effort");
+      if (lastEffort !== undefined) out.set("effort", lastEffort.value);
     }
-    // The last Recheck's value carries the live usage the hold alone cannot show (R2).
-    out.set("limits", lastRecheck.get(id)?.get("limits") ?? holdValue(id));
+    // The shared reader's last read is fresher than the last Recheck when another route ran.
+    const lastLimits = remembered?.get("limits");
+    const lastRead = options.limits?.last(id);
+    if (lastRead !== undefined && (lastLimits === undefined || lastRead.at > lastLimits.at)) {
+      out.set("limits", limitValue(id, lastRead.read));
+    } else if (lastLimits !== undefined) {
+      out.set("limits", lastLimits.value);
+    } else {
+      out.set("limits", holdValue(id));
+    }
     return out;
   }
 
@@ -1397,10 +1414,13 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       a.localeCompare(b),
     );
     if (perModel.length > 0) {
+      // Both lists count: Codex's flat list and its live per-model levels.
       return {
         state: "ok",
         detail: perModel.map(([model, levels]) => `${model}: ${levels.join(", ")}`).join("; "),
-        value: perModel.map(([model, levels]) => `${model}=${levels.join(",")}`).join(";"),
+        value: `flat=${answer.effort.join(",")}|per=${perModel
+          .map(([model, levels]) => `${model}=${levels.join(",")}`)
+          .join(";")}`,
       };
     }
     const levels = answer.effort;
@@ -1430,17 +1450,22 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       .join(";");
   }
 
+  /** The full limits value: the hold now plus the read's usage, or the read's failure. */
+  function limitValue(id: SetupHarnessId, read: LimitRead): string {
+    if ("reason" in read) return `fail|${safeDetail(read.reason)}`;
+    return `${holdValue(id)}|${limitUsageValue(read.windows)}`;
+  }
+
   /** A live read when the CLI has one; else one probe, only on a held harness (MET-399). */
   async function limitFact(id: SetupHarnessId): Promise<FactRead> {
     const reader = options.limits;
     if (reader?.has(id)) {
       // The reader never throws; the loop hears the read first and moves or ends the hold.
       const read = await reader.read(id);
+      const value = limitValue(id, read);
       if ("reason" in read) {
-        const reason = safeDetail(read.reason);
-        return { state: "fail", detail: reason, value: `fail|${reason}` };
+        return { state: "fail", detail: safeDetail(read.reason), value };
       }
-      const value = `${holdValue(id)}|${limitUsageValue(read.windows)}`;
       const verdict = classifyLimit(read);
       const hold = holdOf(id);
       if (verdict.kind === "reached") {

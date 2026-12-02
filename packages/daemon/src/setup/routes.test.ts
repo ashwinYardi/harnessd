@@ -2401,14 +2401,22 @@ test("Recheck marks the limits fact changed when the live usage moves under the 
     assert.equal(first.facts[4]?.state, "warn");
     assert.equal(first.facts[4]?.changed, true, "the first live usage value is new");
 
-    used = 62;
+    // Another route reads meanwhile. Its fresher value is the fact's value before the next
+    // Recheck, even when the Recheck reads the older value again.
+    used = 50;
+    await limits.read("codex");
+    used = 41;
     const second = await read();
     assert.equal(second.facts[4]?.state, "warn");
     assert.equal(second.facts[4]?.detail, "held until 2026-12-02T12:00:00.000Z");
-    assert.equal(second.facts[4]?.changed, true, "a usage move changes the fact");
+    assert.equal(second.facts[4]?.changed, true, "a fresher intervening read is the before");
 
+    used = 62;
     const third = await read();
-    assert.equal(third.facts[4]?.changed, false, "the same usage and hold did not move");
+    assert.equal(third.facts[4]?.changed, true, "a usage move changes the fact");
+
+    const fourth = await read();
+    assert.equal(fourth.facts[4]?.changed, false, "the same usage and hold did not move");
   } finally {
     await s.close();
   }
@@ -2450,16 +2458,14 @@ test("a failed live limit read is a fail fact with a safe reason, not a false su
 
 test("Recheck uses Codex's live per-model effort levels, and a failed model read fails the effort fact (MET-399, R2)", async () => {
   let fail = false;
+  let levels = ["low", "medium", "high"];
   const s = await serve({
     env: { HARNESSD_CODEX_BIN: "/opt/bin/codex" },
     isExecutable: async (p) => p === "/opt/bin/codex",
     codexModels: async () =>
       fail
         ? { reason: "codex app-server exited 1" }
-        : {
-            models: ["gpt-6-luna"],
-            modelEffort: { "gpt-6-luna": ["low", "medium", "high"] },
-          },
+        : { models: ["gpt-6-luna"], modelEffort: { "gpt-6-luna": levels } },
   });
   try {
     const read = async () =>
@@ -2474,12 +2480,27 @@ test("Recheck uses Codex's live per-model effort levels, and a failed model read
       changed: false,
     });
 
+    // A live per-model change is a change, even with the same models.
+    levels = ["low", "high"];
+    const changed = await read();
+    assert.equal(changed.facts[3]?.state, "ok");
+    assert.equal(changed.facts[3]?.detail, "gpt-6-luna: low, high");
+    assert.equal(changed.facts[3]?.changed, true);
+
     fail = true;
-    const second = await read();
-    assert.equal(second.facts[3]?.state, "fail");
-    assert.equal(second.facts[3]?.changed, true);
-    assert.equal(second.facts[3]?.detail, "codex app-server exited 1");
-    assert.doesNotMatch(second.facts[3]?.detail ?? "", /low, medium, high/);
+    const failed = await read();
+    assert.equal(failed.facts[3]?.state, "fail");
+    assert.equal(failed.facts[3]?.changed, true);
+    assert.equal(failed.facts[3]?.detail, "codex app-server exited 1");
+    assert.doesNotMatch(failed.facts[3]?.detail ?? "", /low, medium, high/);
+
+    // Recovery to the same levels as before the failure is still a change from the failure.
+    fail = false;
+    levels = ["low", "medium", "high"];
+    const recovered = await read();
+    assert.equal(recovered.facts[3]?.state, "ok");
+    assert.equal(recovered.facts[3]?.detail, "gpt-6-luna: low, medium, high");
+    assert.equal(recovered.facts[3]?.changed, true);
   } finally {
     await s.close();
   }
