@@ -761,7 +761,7 @@ test("a blur out of the typed model field saves the typed id once, so a Tab neve
   expect(sent.agents.find((a) => a.name === "frontend")?.model).toBe("claude-opus-5-5");
 });
 
-test("while a list loads, the effort menu is there and off, so the card never grows a row", async () => {
+test("while a list loads, the sheet's effort menu is there and off, so the row never grows", async () => {
   let release: () => void = () => undefined;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -772,16 +772,14 @@ test("while a list loads, the effort menu is there and off, so the card never gr
     if (url.includes("/api/harnesses/claude-code/models")) await gate;
     return plain(input, init);
   });
-  await renderTeam();
-  const effort = trigger(card("frontend") as HTMLElement, "Effort of frontend");
+  await renderSheet("frontend");
+  const effort = trigger(sheet(), "Effort of frontend");
   expect(effort).not.toBeNull();
   expect(effort?.hasAttribute("disabled")).toBe(true);
   expect(effort?.textContent).toContain("Default effort");
   release();
   await settle();
-  expect(
-    trigger(card("frontend") as HTMLElement, "Effort of frontend")?.hasAttribute("disabled"),
-  ).toBe(false);
+  expect(trigger(sheet(), "Effort of frontend")?.hasAttribute("disabled")).toBe(false);
 });
 
 test("a failed network read keeps the adapter's effort levels and names the reason to the menu", async () => {
@@ -791,15 +789,14 @@ test("a failed network read keeps the adapter's effort levels and names the reas
     if (url.includes("/api/harnesses/claude-code/models")) throw new Error("daemon unreachable");
     return plain(input, init);
   });
-  await renderTeam();
-  await settle();
-  const frontendCard = card("frontend") as HTMLElement;
-  // The effort menu stays, with the adapter's levels (MET-344 review).
-  const effort = trigger(frontendCard, "Effort of frontend");
+  await renderSheet("frontend");
+  // The sheet's effort menu stays, with the adapter's levels (MET-344 review).
+  const effort = trigger(sheet(), "Effort of frontend");
   expect(effort).not.toBeNull();
   await openMenu(effort);
   expect(texts()).toEqual(["Default effort", ...CLAUDE_EFFORT]);
   await closeMenus();
+  const frontendCard = card("frontend") as HTMLElement;
   // The reason wraps in full, and the model trigger names it for a screen reader.
   const model = trigger(frontendCard, "Model of frontend");
   const id = model?.getAttribute("aria-describedby") ?? "";
@@ -831,30 +828,42 @@ test("a loading list says so in the model trigger", async () => {
   expect(after?.hasAttribute("aria-busy")).toBe(false);
 });
 
-test("Claude Code and Codex menus list the live models and an effort menu lists the levels", async () => {
+test("Claude Code and Codex menus list the live models; the card has no effort menu", async () => {
   await renderTeam();
   // Claude Code (MET-343): the aliases its help names, then its effort levels.
   const frontendCard = card("frontend") as HTMLElement;
   await openMenu(trigger(frontendCard, "Model of frontend"));
   expect(texts()).toEqual(["Harness default", "fable", "opus", "sonnet", "Other model…"]);
   await closeMenus();
-  const claudeEffort = trigger(frontendCard, "Effort of frontend");
-  expect(claudeEffort?.textContent).toContain("Default effort");
-  await openMenu(claudeEffort);
-  expect(texts()).toEqual(["Default effort", ...CLAUDE_EFFORT]);
-  await closeMenus();
+  // D-090: the card shows the main harness and model only; effort lives in the sheet.
+  expect(trigger(frontendCard, "Effort of frontend")).toBeNull();
 
   // Codex: model/list's ids, and the harness levels for a model without its own.
   const qaCard = card("qa") as HTMLElement;
   await openMenu(trigger(qaCard, "Model of qa"));
   expect(texts()).toEqual(["Harness default", "gpt-5", "gpt-5-codex", "Other model…"]);
   await closeMenus();
-  await openMenu(trigger(qaCard, "Effort of qa"));
-  expect(texts()).toEqual(["Default effort", ...CODEX_EFFORT]);
-  await closeMenus();
+  expect(trigger(qaCard, "Effort of qa")).toBeNull();
+  for (const c of cards()) expect(c.querySelector('button[aria-label^="Effort of"]')).toBeNull();
+});
 
-  // OpenCode picks effort with the model's #variant (D-036): no separate menu.
-  expect(trigger(card("backend") as HTMLElement, "Effort of backend")).toBeNull();
+test("the sheet's effort menu lists the harness levels", async () => {
+  await renderSheet("frontend");
+  const claudeEffort = trigger(sheet(), "Effort of frontend");
+  expect(claudeEffort?.textContent).toContain("Default effort");
+  await openMenu(claudeEffort);
+  expect(texts()).toEqual(["Default effort", ...CLAUDE_EFFORT]);
+});
+
+test("the sheet's Codex effort menu lists the harness levels for a model without its own", async () => {
+  await renderSheet("qa");
+  await openMenu(trigger(sheet(), "Effort of qa"));
+  expect(texts()).toEqual(["Default effort", ...CODEX_EFFORT]);
+});
+
+test("OpenCode picks effort with the model's #variant, so the sheet has no effort menu (D-036)", async () => {
+  await renderSheet("backend");
+  expect(trigger(sheet(), "Effort of backend")).toBeNull();
 });
 
 test("a model's own effort levels win over the harness list", async () => {
@@ -863,18 +872,17 @@ test("a model's own effort levels win over the harness list", async () => {
     agents: TEAM.agents.map((a) => (a.name === "qa" ? { ...a, model: "gpt-5-codex" } : a)),
   };
   try {
-    await renderTeam();
-    await openMenu(trigger(card("qa") as HTMLElement, "Effort of qa"));
+    await renderSheet("qa");
+    await openMenu(trigger(sheet(), "Effort of qa"));
     expect(texts()).toEqual(["Default effort", "low", "medium", "high"]);
   } finally {
     READS["/api/team"] = team;
   }
 });
 
-test("an effort pick saves that member's effort through the team route and keeps the others", async () => {
-  await renderTeam();
-  const frontendCard = card("frontend") as HTMLElement;
-  await openMenu(trigger(frontendCard, "Effort of frontend"));
+test("an effort pick in the sheet saves that member's effort through the team route and keeps the others", async () => {
+  await renderSheet("frontend");
+  await openMenu(trigger(sheet(), "Effort of frontend"));
   await pick("high");
   await settle();
   expect(posts.length).toBe(1);
@@ -893,7 +901,6 @@ test("an effort pick saves that member's effort through the team route and keeps
     harness: "codex",
     model: "gpt-5",
   });
-  expect(trigger(frontendCard, "Effort of frontend")?.textContent).toContain("high");
 });
 
 test("a picker save reads the team fresh, so a teammate added after load stays in the POST body", async () => {
@@ -1785,8 +1792,8 @@ test("the layer control starts on This repo with its file path, and a save sends
   expect(document.querySelector('[data-slot="team-layer-file"]')?.textContent).toBe(
     ".harnessd/config.toml",
   );
-  await openMenu(trigger(card("frontend") as HTMLElement, "Effort of frontend"));
-  await pick("high");
+  await openMenu(trigger(card("frontend") as HTMLElement, "Model of frontend"));
+  await pick("opus");
   expect(((posts[0]?.body ?? {}) as { layer?: string }).layer).toBe("repo");
 });
 
@@ -1805,8 +1812,8 @@ test("picking All repos shows the global path and sends layer global with the ne
     status: 200,
     body: { agents: TEAM.agents, synced: [], shadowed: { frontend: ["model"] } },
   };
-  await openMenu(trigger(card("frontend") as HTMLElement, "Effort of frontend"));
-  await pick("high");
+  await openMenu(trigger(card("frontend") as HTMLElement, "Model of frontend"));
+  await pick("opus");
   expect(((posts[0]?.body ?? {}) as { layer?: string }).layer).toBe("global");
   expect(document.querySelector('[data-slot="team-shadowed"]')?.textContent).toBe(
     "This repo's config.toml still sets model for frontend, so it wins here.",

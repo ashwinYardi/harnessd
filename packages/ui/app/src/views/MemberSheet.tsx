@@ -702,14 +702,10 @@ export function MemberSheet({
     const role = skills?.filter((s) => s.roles.includes(member.role)).map((s) => s.name) ?? [];
     const current = member.skills ?? role;
     const next = role.filter((n) => (n === name ? on : current.includes(n)));
-    // Every skill on writes no list: an empty list removes the key.
-    // Every skill on sends null, which removes the narrowing; none on writes an explicit empty list (noSkills).
-    void saveMember(
-      "skills",
-      next.length === 0
-        ? { noSkills: true }
-        : { skills: next.length === role.length ? null : next },
-    );
+    // Every skill on sends the whole role set as a list, not null (review R2): null removes
+    // the key from the picked layer only, so a narrower list in another layer would still
+    // win. None on writes an explicit empty list (noSkills).
+    void saveMember("skills", next.length === 0 ? { noSkills: true } : { skills: next });
   };
 
   return (

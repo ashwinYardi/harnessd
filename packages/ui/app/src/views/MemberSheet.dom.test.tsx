@@ -349,7 +349,8 @@ test("skills show on or off for the member; a withheld skill has no toggle", asy
   expect(body.agents.find((a) => a.name === "backend")?.skills).toEqual(["codebase-design"]);
 });
 
-test("turning every skill on again writes no list", async () => {
+test("turning every skill on writes the whole role set, so a narrower global list cannot win", async () => {
+  // The global layer narrows backend to one skill; the sheet saves to This repo (the default).
   reads["/api/team"] = team({
     agents: [
       row("coordinator", "coordinator", { layers: layers() }),
@@ -358,14 +359,21 @@ test("turning every skill on again writes no list", async () => {
   });
   await renderTeam();
   await openSheet();
+  expect(
+    sheet()?.querySelector<HTMLInputElement>('input[name="member-sheet-layer"]:checked')?.value,
+  ).toBe("repo");
   const tdd = sheet()?.querySelector('[data-skill="tdd"] [role="switch"]');
   expect(tdd?.getAttribute("aria-checked")).toBe("false");
   await act(async () => {
     (tdd as HTMLElement).click();
   });
   await tick();
-  const body = teamPosts()[0]?.body as { agents: Array<Record<string, unknown>> };
-  expect(body.agents.find((a) => a.name === "backend")?.skills).toBeNull();
+  const body = teamPosts()[0]?.body as {
+    agents: Array<Record<string, unknown>>;
+    layer?: string;
+  };
+  expect(body.layer).toBe("repo");
+  expect(body.agents.find((a) => a.name === "backend")?.skills).toEqual(["tdd", "codebase-design"]);
 });
 
 test("the effort pick saves through the team route with the revision", async () => {

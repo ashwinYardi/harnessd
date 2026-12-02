@@ -1007,6 +1007,22 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         bodies.set(row.name, row.instructions);
         continue;
       }
+      if (
+        now &&
+        row.instructions !== undefined &&
+        unchanged(now, { ...row, instructions: now.instructions ?? "" }, "")
+      ) {
+        // Only the instructions differ, and the layer's config.toml holds them: write that
+        // key alone, so the layer keeps its own role, harness and model and never takes the
+        // merged ones another layer set (review R1).
+        change.set[row.name] = {
+          role: row.role as AgentRole,
+          harness: row.harness as HarnessId,
+          instructions: row.instructions,
+          instructionsOnly: true,
+        };
+        continue;
+      }
       const entry: TeamEntry = {
         role: row.role as AgentRole,
         harness: row.harness as HarnessId,

@@ -1918,6 +1918,61 @@ test("a repo save writes only the repo block and never copies the global own blo
   }
 });
 
+test("an instructions-only save writes only the instructions key and keeps each layer's model (MET-396 R1)", async () => {
+  const s = await serve({}, `${WORKSPACE}model = "model-b"\n`);
+  try {
+    const globalFile = join(s.globalDir, "config.toml");
+    const repoFile = join(s.repoDir, ".harnessd", "config.toml");
+    await writeFile(
+      globalFile,
+      '# Machine.\n[agents.docs]\nrole = "frontend"\nharness = "claude-code"\nmodel = "model-a"\n',
+    );
+    const read = (await s.get("/api/team")) as LayerBody;
+    assert.equal(read.agents.find((a) => a.name === "docs")?.model, "model-b");
+    const rows = (instructions: string) =>
+      read.agents.map((a) => ({
+        name: a.name,
+        role: a.role,
+        harness: a.harness,
+        model: a.model,
+        ...(a.name === "docs" ? { instructions } : {}),
+      }));
+    const res = await s.post("/api/team", {
+      revision: read.revision,
+      layer: "global",
+      agents: rows("All repos docs."),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const global = await readFile(globalFile, "utf8");
+    assert.match(global, /model = "model-a"/);
+    assert.doesNotMatch(global, /model-b/);
+    assert.match(global, /instructions = """\nAll repos docs\."""/);
+    assert.match(await readFile(repoFile, "utf8"), /model = "model-b"/);
+
+    // A layer with no table for the member gets its role and the instructions, no model.
+    await writeFile(globalFile, "# Machine.\n");
+    const again = (await s.get("/api/team")) as LayerBody;
+    const second = await s.post("/api/team", {
+      revision: again.revision,
+      layer: "global",
+      agents: again.agents.map((a) => ({
+        name: a.name,
+        role: a.role,
+        harness: a.harness,
+        model: a.model,
+        ...(a.name === "docs" ? { instructions: "Only this." } : {}),
+      })),
+    });
+    assert.equal(second.status, 200, await second.clone().text());
+    assert.match(
+      await readFile(globalFile, "utf8"),
+      /\[agents\.docs\]\nrole = "frontend"\ninstructions = """\nOnly this\."""\n?$/,
+    );
+  } finally {
+    await s.close();
+  }
+});
+
 const LIMITS_FILE = `# Workspace.
 [linear]
 team_id = "MET"

@@ -1008,9 +1008,6 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
                       agent={agent}
                       cards={cards}
                       models={models}
-                      onEffort={(effort) =>
-                        void saveCard(agent, { ...memberDraft(agent), effort }, true)
-                      }
                       onHarness={(harness) =>
                         void saveCard(agent, { harness, model: "", effort: "" })
                       }

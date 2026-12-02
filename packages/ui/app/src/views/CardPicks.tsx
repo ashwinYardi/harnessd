@@ -38,7 +38,8 @@ export interface CardPickProps {
   onHarness: (harness: HarnessId) => void;
   /** `clearEffort` is true when the saved effort is not one the new model takes. */
   onModel: (model: string, clearEffort: boolean) => void;
-  onEffort: (effort: string) => void;
+  /** Missing: no effort menu. The Team card leaves it out; the member sheet edits effort (D-090). */
+  onEffort?: (effort: string) => void;
   readOnlyOnly: boolean;
   teamReady: boolean;
 }
@@ -114,14 +115,16 @@ export function CardPicks({
         }
         value={value.model}
       />
-      <EffortMenu
-        disabled={!teamReady || list === undefined || list.state === "loading"}
-        label={`Effort of ${agent.name}`}
-        levels={levels}
-        menuProps={menu}
-        onEffort={onEffort}
-        value={value.effort}
-      />
+      {onEffort && (
+        <EffortMenu
+          disabled={!teamReady || list === undefined || list.state === "loading"}
+          label={`Effort of ${agent.name}`}
+          levels={levels}
+          menuProps={menu}
+          onEffort={onEffort}
+          value={value.effort}
+        />
+      )}
       {cap === undefined && (
         <span className="sr-only">{`${agent.name}'s harness reports no capabilities; its menus stay off.`}</span>
       )}
