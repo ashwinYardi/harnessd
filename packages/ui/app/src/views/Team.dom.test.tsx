@@ -8,7 +8,6 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App.tsx";
-import { toast } from "../components/ui/toast.tsx";
 
 const minute = 60_000;
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
@@ -762,7 +761,7 @@ test("a blur out of the typed model field saves the typed id once, so a Tab neve
   expect(sent.agents.find((a) => a.name === "frontend")?.model).toBe("claude-opus-5-5");
 });
 
-test("while a list loads, the effort menu is there and off, so the card never grows a row", async () => {
+test("while a list loads, the sheet's effort menu is there and off, so the row never grows", async () => {
   let release: () => void = () => undefined;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -773,16 +772,14 @@ test("while a list loads, the effort menu is there and off, so the card never gr
     if (url.includes("/api/harnesses/claude-code/models")) await gate;
     return plain(input, init);
   });
-  await renderTeam();
-  const effort = trigger(card("frontend") as HTMLElement, "Effort of frontend");
+  await renderSheet("frontend");
+  const effort = trigger(sheet(), "Effort of frontend");
   expect(effort).not.toBeNull();
   expect(effort?.hasAttribute("disabled")).toBe(true);
   expect(effort?.textContent).toContain("Default effort");
   release();
   await settle();
-  expect(
-    trigger(card("frontend") as HTMLElement, "Effort of frontend")?.hasAttribute("disabled"),
-  ).toBe(false);
+  expect(trigger(sheet(), "Effort of frontend")?.hasAttribute("disabled")).toBe(false);
 });
 
 test("a failed network read keeps the adapter's effort levels and names the reason to the menu", async () => {
@@ -792,15 +789,14 @@ test("a failed network read keeps the adapter's effort levels and names the reas
     if (url.includes("/api/harnesses/claude-code/models")) throw new Error("daemon unreachable");
     return plain(input, init);
   });
-  await renderTeam();
-  await settle();
-  const frontendCard = card("frontend") as HTMLElement;
-  // The effort menu stays, with the adapter's levels (MET-344 review).
-  const effort = trigger(frontendCard, "Effort of frontend");
+  await renderSheet("frontend");
+  // The sheet's effort menu stays, with the adapter's levels (MET-344 review).
+  const effort = trigger(sheet(), "Effort of frontend");
   expect(effort).not.toBeNull();
   await openMenu(effort);
   expect(texts()).toEqual(["Default effort", ...CLAUDE_EFFORT]);
   await closeMenus();
+  const frontendCard = card("frontend") as HTMLElement;
   // The reason wraps in full, and the model trigger names it for a screen reader.
   const model = trigger(frontendCard, "Model of frontend");
   const id = model?.getAttribute("aria-describedby") ?? "";
@@ -832,30 +828,42 @@ test("a loading list says so in the model trigger", async () => {
   expect(after?.hasAttribute("aria-busy")).toBe(false);
 });
 
-test("Claude Code and Codex menus list the live models and an effort menu lists the levels", async () => {
+test("Claude Code and Codex menus list the live models; the card has no effort menu", async () => {
   await renderTeam();
   // Claude Code (MET-343): the aliases its help names, then its effort levels.
   const frontendCard = card("frontend") as HTMLElement;
   await openMenu(trigger(frontendCard, "Model of frontend"));
   expect(texts()).toEqual(["Harness default", "fable", "opus", "sonnet", "Other model…"]);
   await closeMenus();
-  const claudeEffort = trigger(frontendCard, "Effort of frontend");
-  expect(claudeEffort?.textContent).toContain("Default effort");
-  await openMenu(claudeEffort);
-  expect(texts()).toEqual(["Default effort", ...CLAUDE_EFFORT]);
-  await closeMenus();
+  // D-090: the card shows the main harness and model only; effort lives in the sheet.
+  expect(trigger(frontendCard, "Effort of frontend")).toBeNull();
 
   // Codex: model/list's ids, and the harness levels for a model without its own.
   const qaCard = card("qa") as HTMLElement;
   await openMenu(trigger(qaCard, "Model of qa"));
   expect(texts()).toEqual(["Harness default", "gpt-5", "gpt-5-codex", "Other model…"]);
   await closeMenus();
-  await openMenu(trigger(qaCard, "Effort of qa"));
-  expect(texts()).toEqual(["Default effort", ...CODEX_EFFORT]);
-  await closeMenus();
+  expect(trigger(qaCard, "Effort of qa")).toBeNull();
+  for (const c of cards()) expect(c.querySelector('button[aria-label^="Effort of"]')).toBeNull();
+});
 
-  // OpenCode picks effort with the model's #variant (D-036): no separate menu.
-  expect(trigger(card("backend") as HTMLElement, "Effort of backend")).toBeNull();
+test("the sheet's effort menu lists the harness levels", async () => {
+  await renderSheet("frontend");
+  const claudeEffort = trigger(sheet(), "Effort of frontend");
+  expect(claudeEffort?.textContent).toContain("Default effort");
+  await openMenu(claudeEffort);
+  expect(texts()).toEqual(["Default effort", ...CLAUDE_EFFORT]);
+});
+
+test("the sheet's Codex effort menu lists the harness levels for a model without its own", async () => {
+  await renderSheet("qa");
+  await openMenu(trigger(sheet(), "Effort of qa"));
+  expect(texts()).toEqual(["Default effort", ...CODEX_EFFORT]);
+});
+
+test("OpenCode picks effort with the model's #variant, so the sheet has no effort menu (D-036)", async () => {
+  await renderSheet("backend");
+  expect(trigger(sheet(), "Effort of backend")).toBeNull();
 });
 
 test("a model's own effort levels win over the harness list", async () => {
@@ -864,18 +872,17 @@ test("a model's own effort levels win over the harness list", async () => {
     agents: TEAM.agents.map((a) => (a.name === "qa" ? { ...a, model: "gpt-5-codex" } : a)),
   };
   try {
-    await renderTeam();
-    await openMenu(trigger(card("qa") as HTMLElement, "Effort of qa"));
+    await renderSheet("qa");
+    await openMenu(trigger(sheet(), "Effort of qa"));
     expect(texts()).toEqual(["Default effort", "low", "medium", "high"]);
   } finally {
     READS["/api/team"] = team;
   }
 });
 
-test("an effort pick saves that member's effort through the team route and keeps the others", async () => {
-  await renderTeam();
-  const frontendCard = card("frontend") as HTMLElement;
-  await openMenu(trigger(frontendCard, "Effort of frontend"));
+test("an effort pick in the sheet saves that member's effort through the team route and keeps the others", async () => {
+  await renderSheet("frontend");
+  await openMenu(trigger(sheet(), "Effort of frontend"));
   await pick("high");
   await settle();
   expect(posts.length).toBe(1);
@@ -894,7 +901,6 @@ test("an effort pick saves that member's effort through the team route and keeps
     harness: "codex",
     model: "gpt-5",
   });
-  expect(trigger(frontendCard, "Effort of frontend")?.textContent).toContain("high");
 });
 
 test("a picker save reads the team fresh, so a teammate added after load stays in the POST body", async () => {
@@ -1379,8 +1385,9 @@ test("the state word follows the snapshot, and the toolbar counts who is working
   expect(document.querySelector('[data-slot="team-working"]')?.textContent).toBe("2 of 5 working");
 });
 
-// The fallback chain on the card (MET-385, D-085): the daemon sends `chain` and `next` on the
-// agents event and `fallbacks` on the team rows; the card shows them and edits the list.
+// The run chain in the member sheet (MET-385, D-085, D-090): the daemon sends `chain` and
+// `next` on the agents event and `fallbacks` on the team rows; the sheet shows them and edits
+// the list. The card keeps no chain.
 const CHAIN_STEPS = [
   {
     harness: "codex",
@@ -1437,12 +1444,25 @@ async function withChain(
   }
 }
 
+const sheet = (): HTMLElement =>
+  document.querySelector<HTMLElement>('aside[aria-labelledby="detail-pane-title"]') as HTMLElement;
+/** Renders the Team view and opens the member sheet of `name` from its card. */
+async function renderSheet(name: string): Promise<void> {
+  await renderTeam();
+  await act(async () => {
+    card(name)?.querySelector<HTMLButtonElement>(`button[data-agent-opener="${name}"]`)?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(sheet()).not.toBeNull();
+}
 const stepsOf = (name: string): string[] =>
-  [...(card(name)?.querySelectorAll<HTMLElement>("[data-chain-step]") ?? [])].map(
-    (el) => el.getAttribute("data-chain-step")?.split(":")[1] ?? "",
-  );
+  [...(sheet()?.querySelectorAll<HTMLElement>("[data-chain-step]") ?? [])]
+    .map((el) => el.getAttribute("data-chain-step") ?? "")
+    .filter((key) => key.startsWith(`${name}:`))
+    .map((key) => key.split(":")[1] ?? "");
 const stepEl = (name: string, harness: string): HTMLElement =>
-  card(name)?.querySelector<HTMLElement>(`[data-chain-step="${name}:${harness}"]`) as HTMLElement;
+  sheet()?.querySelector<HTMLElement>(`[data-chain-step="${name}:${harness}"]`) as HTMLElement;
 const lastPost = () =>
   posts[posts.length - 1]?.body as { agents: Array<Record<string, unknown>>; revision?: string };
 const qaRow = () => lastPost().agents.find((a) => a.name === "qa");
@@ -1478,11 +1498,18 @@ async function clickItem(text: string): Promise<void> {
   await settle();
 }
 
-test("the card shows the chain with models, reasons, the next mark and the why line", async () => {
+test("the card keeps no chain; the sheet shows the chain with models, reasons, the next mark and the why line", async () => {
   await withChain(async () => {
     await renderTeam();
+    expect(card("qa")?.querySelector('[data-slot="team-chain"]')).toBeNull();
+    expect(card("qa")?.querySelector("[data-chain-step]")).toBeNull();
+    await act(async () => {
+      card("qa")?.querySelector<HTMLButtonElement>('button[data-agent-opener="qa"]')?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await settle();
     expect(stepsOf("qa")).toEqual(["codex", "opencode", "claude-code"]);
-    const qa = card("qa") as HTMLElement;
+    const qa = sheet();
     expect(stepEl("qa", "codex").textContent).toContain("gpt-5");
     expect(stepEl("qa", "codex").textContent).toMatch(/Limit reached until 12:58/);
     expect(stepEl("qa", "claude-code").textContent).toContain("Not signed in");
@@ -1497,12 +1524,15 @@ test("the card shows the chain with models, reasons, the next mark and the why l
   });
 });
 
-test("a card with no chain from an older daemon shows none", async () => {
+test("a sheet with no chain from an older daemon says so", async () => {
   await withChain(
     async () => {
-      await renderTeam();
+      await renderSheet("qa");
       expect(stepsOf("qa")).toEqual([]);
-      expect(card("qa")?.querySelector('[data-slot="team-chain"]')).toBeNull();
+      expect(sheet()?.querySelector('[data-slot="team-chain"]')).toBeNull();
+      expect(sheet()?.querySelector('[data-slot="chain-empty"]')?.textContent).toBe(
+        "This daemon does not send the run chain.",
+      );
     },
     { chain: undefined },
   );
@@ -1512,14 +1542,14 @@ test("the why line says no harness can run, in the limited treatment, when nothi
   const chain = CHAIN_STEPS.map((s, i) => (i === 1 ? { ...s, skip: "not_installed" } : s));
   await withChain(
     async () => {
-      await renderTeam();
-      const why = card("qa")?.querySelector('[data-slot="chain-why"]');
+      await renderSheet("qa");
+      const why = sheet()?.querySelector('[data-slot="chain-why"]');
       expect(why?.textContent).toMatch(
         /^No harness can run: Codex limit reached until 12:58; OpenCode not installed; Claude Code not signed in$/,
       );
       expect(why?.className).toContain("text-warning-foreground");
       expect(why?.className).not.toContain("error");
-      expect(card("qa")?.querySelector('[data-slot="chain-next"]')).toBeNull();
+      expect(sheet()?.querySelector('[data-slot="chain-next"]')).toBeNull();
     },
     { chain, next: undefined },
   );
@@ -1527,7 +1557,7 @@ test("the why line says no harness can run, in the limited treatment, when nothi
 
 test("Alt+ArrowUp and Alt+ArrowDown move a fallback and save with the revision", async () => {
   await withChain(async () => {
-    await renderTeam();
+    await renderSheet("qa");
     await key(stepEl("qa", "claude-code"), { key: "ArrowUp", altKey: true });
     expect(posts.length).toBe(1);
     expect(lastPost().revision).toBe("r1");
@@ -1535,7 +1565,7 @@ test("Alt+ArrowUp and Alt+ArrowDown move a fallback and save with the revision",
       { harness: "claude-code", model: "" },
       { harness: "opencode", model: "deepseek/deepseek-chat" },
     ]);
-    // The card shows the new order at once.
+    // The sheet shows the new order at once.
     expect(stepsOf("qa")).toEqual(["codex", "claude-code", "opencode"]);
     await key(stepEl("qa", "claude-code"), { key: "ArrowDown", altKey: true });
     expect(qaRow()?.fallbacks).toEqual([
@@ -1547,7 +1577,7 @@ test("Alt+ArrowUp and Alt+ArrowDown move a fallback and save with the revision",
 
 test("Delete and Backspace remove a fallback; the main step takes no edit keys", async () => {
   await withChain(async () => {
-    await renderTeam();
+    await renderSheet("qa");
     await key(stepEl("qa", "codex"), { key: "Delete" });
     expect(posts.length).toBe(0);
     await key(stepEl("qa", "claude-code"), { key: "Delete" });
@@ -1559,13 +1589,11 @@ test("Delete and Backspace remove a fallback; the main step takes no edit keys",
 
 test("the step menu moves and removes a fallback", async () => {
   await withChain(async () => {
-    await renderTeam();
-    await openDropdown(
-      trigger(card("qa") as HTMLElement, "Actions for Claude Code, fallback of qa"),
-    );
+    await renderSheet("qa");
+    await openDropdown(trigger(sheet(), "Actions for Claude Code, fallback of qa"));
     await clickItem("Move up");
     expect(qaHarnesses()).toEqual(["claude-code", "opencode"]);
-    await openDropdown(trigger(card("qa") as HTMLElement, "Actions for OpenCode, fallback of qa"));
+    await openDropdown(trigger(sheet(), "Actions for OpenCode, fallback of qa"));
     await clickItem("Remove");
     expect(qaHarnesses()).toEqual(["claude-code"]);
   });
@@ -1573,8 +1601,8 @@ test("the step menu moves and removes a fallback", async () => {
 
 test("a drop on another step moves the dragged step", async () => {
   await withChain(async () => {
-    await renderTeam();
-    const handle = card("qa")?.querySelector<HTMLElement>(
+    await renderSheet("qa");
+    const handle = sheet()?.querySelector<HTMLElement>(
       'button[aria-label="Drag Claude Code to reorder"]',
     ) as HTMLElement;
     const data = { setData: () => {}, effectAllowed: "" };
@@ -1607,8 +1635,8 @@ test("Add fallback offers only installed harnesses not already in the order", as
   };
   await withChain(
     async () => {
-      await renderTeam();
-      await openDropdown(trigger(card("qa") as HTMLElement, "Add fallback for qa"));
+      await renderSheet("qa");
+      await openDropdown(trigger(sheet(), "Add fallback for qa"));
       // Codex is the main harness and OpenCode is not installed.
       expect(menuItems().map((el) => el.textContent?.trim())).toEqual(["Claude Code"]);
       await clickItem("Claude Code");
@@ -1620,8 +1648,8 @@ test("Add fallback offers only installed harnesses not already in the order", as
 
 test("a fallback's model pick saves the step's model", async () => {
   await withChain(async () => {
-    await renderTeam();
-    await openMenu(trigger(card("qa") as HTMLElement, "Model of OpenCode, fallback of qa"));
+    await renderSheet("qa");
+    await openMenu(trigger(sheet(), "Model of OpenCode, fallback of qa"));
     await pick("opencode-go/glm-5.3-flash");
     expect(qaRow()?.fallbacks).toEqual([
       { harness: "opencode", model: "opencode-go/glm-5.3-flash" },
@@ -1634,10 +1662,10 @@ test("the first edit of a role-order chain saves the shown order as an explicit 
   const chain = CHAIN_STEPS.map((s, i) => (i === 0 ? s : { ...s, source: "role" }));
   await withChain(
     async () => {
-      await renderTeam();
+      await renderSheet("qa");
       expect(stepEl("qa", "opencode").textContent).toContain("Role default");
       expect(
-        [...(card("qa")?.querySelectorAll("button") ?? [])].some(
+        [...(sheet()?.querySelectorAll("button") ?? [])].some(
           (b) => b.textContent === "Use role default",
         ),
       ).toBe(false);
@@ -1652,8 +1680,8 @@ test("the first edit of a role-order chain saves the shown order as an explicit 
 
 test("Use role default sends fallbacks null", async () => {
   await withChain(async () => {
-    await renderTeam();
-    const button = [...(card("qa")?.querySelectorAll("button") ?? [])].find(
+    await renderSheet("qa");
+    const button = [...(sheet()?.querySelectorAll("button") ?? [])].find(
       (b) => b.textContent === "Use role default",
     ) as HTMLElement;
     await act(async () => {
@@ -1665,36 +1693,62 @@ test("Use role default sends fallbacks null", async () => {
   });
 });
 
-test("a failed save rolls the card back and says so in a toast", async () => {
+test("a failed save rolls the chain back and says so in the sheet", async () => {
   await withChain(async () => {
-    await renderTeam();
-    const add = vi.spyOn(toast, "add");
+    await renderSheet("qa");
     nextPost = { status: 500, body: { error: "boom", message: "The disk is full." } };
     await key(stepEl("qa", "claude-code"), { key: "Delete" });
     expect(posts.length).toBe(1);
     expect(stepsOf("qa")).toEqual(["codex", "opencode", "claude-code"]);
-    expect(add).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "The fallbacks of qa did not save" }),
-    );
-    add.mockRestore();
+    expect(sheet()?.querySelector('[role="alert"]')?.textContent).toContain("The disk is full.");
   });
 });
 
-test("a 409 stale_team reloads the team and says so in a toast", async () => {
+test("a 409 stale_team rolls the chain back and offers a reload", async () => {
   await withChain(async () => {
-    await renderTeam();
-    const reads = () => readsAfterPost;
-    const add = vi.spyOn(toast, "add");
+    await renderSheet("qa");
     conflictOnce = true;
     await key(stepEl("qa", "claude-code"), { key: "Delete" });
     expect(posts.length).toBe(1);
-    expect(reads()).toBeGreaterThan(0);
     expect(stepsOf("qa")).toEqual(["codex", "opencode", "claude-code"]);
-    expect(add).toHaveBeenCalledWith(
-      expect.objectContaining({ title: "The team changed elsewhere" }),
+    expect(sheet()?.querySelector('[data-slot="sheet-stale"]')?.textContent).toContain(
+      "The team changed elsewhere",
     );
-    add.mockRestore();
   });
+});
+
+test("the step menu switches a fallback's harness, with that harness's default model", async () => {
+  await withChain(
+    async () => {
+      await renderSheet("qa");
+      await openDropdown(trigger(sheet(), "Actions for OpenCode, fallback of qa"));
+      await clickItem("Use Claude Code instead");
+      expect(qaRow()?.fallbacks).toEqual([{ harness: "claude-code", model: "" }]);
+    },
+    {
+      fallbacks: [{ harness: "opencode", model: "deepseek/deepseek-chat" }],
+      chain: CHAIN_STEPS.slice(0, 2),
+    },
+  );
+});
+
+test("a run on a fallback shows one short mark naming the harness in use", async () => {
+  const saved = READS["/api/agents"];
+  READS["/api/agents"] = {
+    ...AGENTS,
+    agents: AGENTS.agents.map((a) =>
+      a.name === "backend" ? { ...a, runs: a.runs.map((r) => ({ ...r, harness: "codex" })) } : a,
+    ),
+  };
+  try {
+    await renderTeam();
+    const mark = card("backend")?.querySelector('[data-slot="team-fallback-mark"]');
+    expect(mark?.textContent).toBe("onCodex");
+    expect(mark?.getAttribute("aria-label")).toBe("Running on fallback Codex");
+    expect(card("qa")?.querySelector('[data-slot="team-fallback-mark"]')).toBeNull();
+  } finally {
+    READS["/api/agents"] = saved;
+  }
 });
 
 // --- MET-387: the run's model and effort, the layer pick and the effort clear ------------
@@ -1738,8 +1792,8 @@ test("the layer control starts on This repo with its file path, and a save sends
   expect(document.querySelector('[data-slot="team-layer-file"]')?.textContent).toBe(
     ".harnessd/config.toml",
   );
-  await openMenu(trigger(card("frontend") as HTMLElement, "Effort of frontend"));
-  await pick("high");
+  await openMenu(trigger(card("frontend") as HTMLElement, "Model of frontend"));
+  await pick("opus");
   expect(((posts[0]?.body ?? {}) as { layer?: string }).layer).toBe("repo");
 });
 
@@ -1758,8 +1812,8 @@ test("picking All repos shows the global path and sends layer global with the ne
     status: 200,
     body: { agents: TEAM.agents, synced: [], shadowed: { frontend: ["model"] } },
   };
-  await openMenu(trigger(card("frontend") as HTMLElement, "Effort of frontend"));
-  await pick("high");
+  await openMenu(trigger(card("frontend") as HTMLElement, "Model of frontend"));
+  await pick("opus");
   expect(((posts[0]?.body ?? {}) as { layer?: string }).layer).toBe("global");
   expect(document.querySelector('[data-slot="team-shadowed"]')?.textContent).toBe(
     "This repo's config.toml still sets model for frontend, so it wins here.",

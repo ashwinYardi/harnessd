@@ -76,7 +76,7 @@ export function viewReady(view: string): {
       view === "settings"
         ? 'main [data-slot="card"]:has(button:has-text("Recheck"))'
         : view === "team"
-          ? 'main:has(button[aria-label="Model of backend"]:enabled):has(button[aria-label="Effort of qa"]:enabled) button[aria-label="Effort of frontend"]:enabled'
+          ? 'main:has(button[aria-label="Model of backend"]:enabled):has(button[aria-label="Model of qa"]:enabled) button[aria-label="Model of frontend"]:enabled'
           : view === "coordinator"
             ? 'main:has([data-slot="coordinator-thread-list"]) button[aria-label="Effort of coordinator"]:enabled'
             : undefined,

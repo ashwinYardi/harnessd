@@ -9,10 +9,10 @@ import { cn } from "../../lib/cn.ts";
 import { Button } from "./button.tsx";
 
 const DIALOG_OVERLAY_CLASS =
-  "fixed inset-0 isolate z-50 bg-black/32 transition-opacity duration-150 ease-out data-ending-style:opacity-0 data-starting-style:opacity-0 dark:bg-black/64";
+  "fixed inset-0 isolate z-50 bg-black/32 transition-opacity duration-150 ease-(--ease-out) data-ending-style:opacity-0 data-starting-style:opacity-0 dark:bg-black/64";
 
 const DIALOG_CONTENT_CLASS =
-  "flex min-h-0 w-full min-w-0 flex-col rounded-2xl border bg-popover text-popover-foreground text-sm shadow-xl/10 outline-none not-dark:bg-clip-padding transition-[scale,opacity] duration-150 ease-out data-ending-style:scale-98 data-ending-style:opacity-0 data-starting-style:scale-98 data-starting-style:opacity-0";
+  "flex min-h-0 w-full min-w-0 flex-col rounded-2xl border bg-popover text-popover-foreground text-sm shadow-xl/10 outline-none not-dark:bg-clip-padding transition-[scale,opacity] duration-150 ease-(--ease-out) data-ending-style:scale-98 data-ending-style:opacity-0 data-starting-style:scale-98 data-starting-style:opacity-0";
 
 function Dialog(props: DialogPrimitive.Root.Props) {
   return <DialogPrimitive.Root data-slot="dialog" {...props} />;

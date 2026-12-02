@@ -390,11 +390,30 @@ export function App() {
     setDetail(undefined);
   }, [detail]);
   const finishClosing = useCallback(() => setClosingDetail(undefined), []);
-  const detailPane = { id: detail?.id, open: setDetail };
+  const detailPane = {
+    id: detail?.id,
+    // A different detail replaces the open one only after it agrees (an unsaved edit asks).
+    open: (next: Detail) => {
+      if (detail && detail.id !== next.id && detail.confirmClose?.() === false) return;
+      setDetail(next);
+    },
+  };
   // The team view and the board fill the pane; a view change closes it.
   const panedView = route.view === "team" || route.view === "board";
+  // A view change asks first when the pane holds an unsaved edit (MET-396): a "no" puts the
+  // address back on the last paned view, so the sheet and its edit stay.
+  const lastPaned = useRef(location.hash);
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
   useEffect(() => {
-    if (panedView) return;
+    if (panedView) {
+      lastPaned.current = location.hash;
+      return;
+    }
+    if (detailRef.current?.confirmClose?.() === false) {
+      location.hash = lastPaned.current;
+      return;
+    }
     setDetail(undefined);
     setClosingDetail(undefined);
   }, [panedView]);
@@ -461,7 +480,8 @@ export function App() {
             {Active ? <Active {...shell} /> : null}
           </main>
         </SidebarInset>
-        {panedView && (
+        {/* The pane stays mounted while the view changes away from a pane with an edit that asked to stay. */}
+        {(panedView || detail !== undefined) && (
           <DetailPane
             detail={detail ?? closingDetail}
             open={detail !== undefined}

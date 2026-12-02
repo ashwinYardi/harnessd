@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+  AGENT_ROLES,
   type AgentRole,
   CHARACTERS,
   type Check,
@@ -35,6 +36,7 @@ import {
   type TeamLayer,
   type TeamLimits,
   type TeamRow,
+  type TeamSkill,
   validateTeam,
   validateTokenBudget,
 } from "@harnessd/shared";
@@ -54,6 +56,7 @@ import {
   TeamEditError,
   type TeamEntry,
 } from "../config/team.ts";
+import { withheldSkills } from "../coordinator/worktree-sync.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, type Route } from "../server/router.ts";
 import { type Exec, execFile, isExecutableFile } from "../status/detect.ts";
@@ -700,9 +703,14 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     return { bin };
   }
 
-  async function team(): Promise<{ agents: TeamAgent[]; revision: string; limits: TeamLimits }> {
-    const { agents, revision, limits } = await teamState();
-    return { agents, revision, limits };
+  async function team(): Promise<{
+    agents: TeamAgent[];
+    revision: string;
+    limits: TeamLimits;
+    skills: TeamSkill[];
+  }> {
+    const { agents, revision, limits, skillRoles } = await teamState();
+    return { agents, revision, limits, skills: skillRoles };
   }
 
   /** The team, plus what a save needs: the workspace's own tables and the installed skills. */
@@ -718,6 +726,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     /** The own block of each layer, by agent name, and how each is stored (MET-395). */
     own: { global: Map<string, OwnBlock>; repo: Map<string, OwnBlock> };
     limits: TeamLimits;
+    /** The installed, enabled skills and the roles that keep each (MET-396). */
+    skillRoles: TeamSkill[];
   }> {
     try {
       return await readTeam();
@@ -759,6 +769,14 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       ...(a.character === undefined ? {} : { character: a.character }),
       effort: a.effort ?? "",
       ...(a.skills === undefined ? {} : { skills: [...a.skills] }),
+      skillsByLayer: {
+        ...(globalLayer.agents[a.name]?.skills === undefined
+          ? {}
+          : { global: [...(globalLayer.agents[a.name]?.skills ?? [])] }),
+        ...(repoLayer.agents[a.name]?.skills === undefined
+          ? {}
+          : { repo: [...(repoLayer.agents[a.name]?.skills ?? [])] }),
+      },
       instructions: a.instructions
         .map((b) => b.text.trim())
         .filter((t) => t !== "")
@@ -800,6 +818,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       globalTables: new Set(Object.keys(globalAgents)),
       workspaceAgents: tables as Record<string, object>,
       skills: merged.skills.map((sk) => sk.name),
+      skillRoles: merged.skills.map((sk) => ({
+        name: sk.name,
+        roles: AGENT_ROLES.filter((r) => !withheldSkills(r).includes(sk.name)),
+      })),
     };
   }
 
@@ -812,7 +834,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     effort: (v) => v === undefined || typeof v === "string",
     skills: (v) =>
       v === undefined ||
+      v === null ||
       (Array.isArray(v) && v.length <= 100 && v.every((x) => typeof x === "string")),
+    noSkills: (v) => v === undefined || typeof v === "boolean",
     instructions: (v) => v === undefined || typeof v === "string",
     fallbacks: (v) =>
       v === undefined ||
@@ -860,7 +884,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       name: a.name.trim(),
       model: (a.model ?? "").trim(),
       ...(a.effort === undefined ? {} : { effort: a.effort.trim() }),
-      ...(a.skills === undefined ? {} : { skills: a.skills.map((x) => x.trim()) }),
+      ...(a.skills === undefined ? {} : { skills: a.skills?.map((x) => x.trim()) ?? null }),
       ...(a.fallbacks
         ? {
             fallbacks: a.fallbacks.map((s) => ({
@@ -892,8 +916,13 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       now.harness === row.harness &&
       now.model === (row.model ?? "") &&
       (row.effort === undefined || row.effort === now.effort) &&
-      (row.skills === undefined ||
-        JSON.stringify(row.skills) === JSON.stringify(now.skills ?? [])) &&
+      // An empty list and null both ask to remove the override; only noSkills is a saved [].
+      (row.noSkills === true
+        ? now.skills !== undefined && now.skills.length === 0
+        : row.skills === undefined ||
+          (row.skills === null || row.skills.length === 0
+            ? now.skills === undefined
+            : JSON.stringify(row.skills) === JSON.stringify(now.skills))) &&
       (row.instructions === undefined ||
         row.instructions.trim() === now.instructions ||
         row.instructions.trim() === own) &&
@@ -986,6 +1015,22 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         bodies.set(row.name, row.instructions);
         continue;
       }
+      if (
+        now &&
+        row.instructions !== undefined &&
+        unchanged(now, { ...row, instructions: now.instructions ?? "" }, "")
+      ) {
+        // Only the instructions differ, and the layer's config.toml holds them: write that
+        // key alone, so the layer keeps its own role, harness and model and never takes the
+        // merged ones another layer set (review R1).
+        change.set[row.name] = {
+          role: row.role as AgentRole,
+          harness: row.harness as HarnessId,
+          instructions: row.instructions,
+          instructionsOnly: true,
+        };
+        continue;
+      }
       const entry: TeamEntry = {
         role: row.role as AgentRole,
         harness: row.harness as HarnessId,
@@ -1009,7 +1054,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       if (row.effort !== undefined) entry.effort = row.effort;
       // An effort belongs to one harness's list: a harness change that keeps it drops it.
       else if (now !== undefined && now.harness !== row.harness) entry.effort = "";
-      if (row.skills !== undefined) entry.skills = row.skills;
+      if (row.noSkills === true) {
+        entry.skills = [];
+        entry.noSkills = true;
+      } else if (row.skills !== undefined) entry.skills = row.skills ?? [];
       if (row.instructions !== undefined) {
         if (block?.inMarkdown) bodies.set(row.name, row.instructions);
         else entry.instructions = row.instructions;

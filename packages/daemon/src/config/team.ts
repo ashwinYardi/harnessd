@@ -15,10 +15,18 @@ export interface TeamEntry {
   character?: string;
   effort?: string;
   skills?: string[];
+  /** True writes `skills = []`, an explicit "no skill" that an empty list would remove (MET-396). */
+  noSkills?: boolean;
   instructions?: string;
   /** The fallback list (D-085). Missing: kept. An array (empty too) is written and the
    *  legacy keys are removed. `null` removes the list and the legacy keys. */
   fallbacks?: readonly TeamFallback[] | null;
+  /**
+   * True writes only the `instructions` key: the layer keeps its own role, harness, model
+   * and every other key, and a new table holds only the role and the instructions
+   * (MET-396 review R1).
+   */
+  instructionsOnly?: boolean;
 }
 
 /** One step of a written fallback list. An empty or missing model is the harness default. */
@@ -300,13 +308,23 @@ function insertCharacter(text: string, name: string, id: string): string {
 
 function tableText(name: string, entry: TeamEntry): string[] {
   const out = [tableHeader(name)];
+  if (entry.instructionsOnly) {
+    // A table needs its role for a non-default agent; the harness and model stay with the
+    // layers that set them.
+    out.push(`role = ${tomlString(entry.role)}`);
+    if (entry.instructions !== undefined && !isEmpty(entry.instructions)) {
+      out.push(`instructions = ${valueText("instructions", entry.instructions)}`);
+    }
+    return out;
+  }
   out.push(`role = ${tomlString(entry.role)}`, `harness = ${tomlString(entry.harness)}`);
   // The model key is written whenever the row sets it, empty included: `model = ""` is
   // the harness default and clears any model a lower layer set (review R2).
   if (entry.model !== undefined) out.push(`model = ${tomlString(entry.model)}`);
   for (const key of KEPT_KEYS) {
-    const value = entry[key];
-    if (value !== undefined && !isEmpty(value)) out.push(`${key} = ${valueText(key, value)}`);
+    const value = key === "skills" && entry.noSkills ? [] : entry[key];
+    if (key === "skills" && entry.noSkills) out.push("skills = []");
+    else if (value !== undefined && !isEmpty(value)) out.push(`${key} = ${valueText(key, value)}`);
   }
   if (entry.fallbacks) out.push(`fallbacks = ${fallbacksText(entry.fallbacks)}`);
   return out;
@@ -337,13 +355,23 @@ export function applyTeam(text: string, change: TeamChange): string {
         missing.push(`${key} = ${valueText(key, value)}`);
       }
     };
+    if (entry.instructionsOnly) {
+      const value = entry.instructions;
+      edit("instructions", value === undefined || isEmpty(value) ? undefined : value);
+      if (missing.length > 0) {
+        const ends = [...block.keys.values()].map((k) => k.end);
+        const after = ends.length > 0 ? Math.max(...ends) : block.header;
+        edits.push({ at: after + 1, remove: 0, insert: missing });
+      }
+      continue;
+    }
     // An empty model is written as an empty string, not removed: `model = ""` is the
     // harness default and must survive the merge (review R2).
     for (const key of EDITED_KEYS) edit(key, entry[key]);
     for (const key of KEPT_KEYS) {
       const value = entry[key];
       if (value === undefined || (key === "character" && block.keys.has(key))) continue;
-      edit(key, isEmpty(value) ? undefined : value);
+      edit(key, isEmpty(value) && !(key === "skills" && entry.noSkills) ? undefined : value);
     }
     // D-085: a list leaves one form in the table; null returns the agent to the role order.
     if (entry.fallbacks !== undefined) {

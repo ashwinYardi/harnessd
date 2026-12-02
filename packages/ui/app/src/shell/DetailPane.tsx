@@ -37,6 +37,13 @@ export interface Detail {
    * the coordinator chat fixes its header and composer and scrolls only the thread.
    */
   fill?: boolean;
+  /** A wider panel for a form (MET-396): 30 rem at 1024 px and up; a phone sheet stays full. */
+  wide?: boolean;
+  /**
+   * Asked before the pane closes or another detail replaces it. False keeps it open, so a
+   * view with an unsaved edit can ask first (MET-396).
+   */
+  confirmClose?: () => boolean;
 }
 
 interface DetailPaneApi {
@@ -76,8 +83,9 @@ function useMatches(query: string): boolean {
   return matches;
 }
 
+// motion.md, Detail pane: slides 16 px, a 260 ms slide and a 180 ms fade; the exit is faster.
 const SHEET_MOTION =
-  "transition-[translate,opacity] duration-(--dur-base) ease-(--ease-out) data-ending-style:translate-x-2 data-ending-style:opacity-0 data-starting-style:translate-x-2 data-starting-style:opacity-0";
+  "transition-[translate,opacity] [transition-duration:var(--dur-view),var(--dur-base)] ease-(--ease-out) data-ending-style:translate-x-4 data-ending-style:opacity-0 data-ending-style:[transition-duration:var(--dur-base)] data-starting-style:translate-x-4 data-starting-style:opacity-0";
 
 export function DetailPane({
   detail,
@@ -96,6 +104,10 @@ export function DetailPane({
   // Below 1024 px the pane is a sheet (a modal dialog); at 1024 px and up, a panel.
   const isSheet = useMatches("(max-width: 1023.5px)");
   const panel = useRef<HTMLElement>(null);
+  const [entered, setEntered] = useState(false);
+  useEffect(() => {
+    if (!open) setEntered(false);
+  }, [open]);
   useEffect(() => {
     if (open && !isSheet && detail) panel.current?.focus({ preventScroll: true });
   }, [detail, isSheet, open]);
@@ -106,6 +118,7 @@ export function DetailPane({
     else document.getElementById("main")?.focus({ preventScroll: true });
   }, [detail]);
   const close = () => {
+    if (detail?.confirmClose?.() === false) return;
     if (!isSheet) restoreFocus();
     onClose();
     if (!isSheet) onClosed();
@@ -119,13 +132,14 @@ export function DetailPane({
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (document.querySelector("[role=dialog], [role=menu], [role=listbox]")) return;
       e.preventDefault();
+      if (detail?.confirmClose?.() === false) return;
       restoreFocus();
       onClose();
       onClosed();
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [open, isSheet, restoreFocus, onClose, onClosed]);
+  }, [open, isSheet, restoreFocus, onClose, onClosed, detail]);
 
   const pane = detail && (
     <>
@@ -157,7 +171,9 @@ export function DetailPane({
     return (
       <DetailDialogPrimitive.Root
         onOpenChange={(o) => {
-          if (!o) onClose();
+          if (o) return;
+          if (detail?.confirmClose?.() === false) return;
+          onClose();
         }}
         onOpenChangeComplete={(isOpen) => {
           if (isOpen) return;
@@ -171,6 +187,7 @@ export function DetailPane({
             aria-labelledby={titleId}
             className={cn(
               "fixed inset-y-0 right-0 z-50 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 outline-none max-sm:w-full max-sm:max-w-none",
+              detail?.wide && "sm:w-[30rem]",
               SHEET_MOTION,
             )}
             finalFocus={() => detail?.trigger() ?? document.getElementById("main")}
@@ -186,7 +203,16 @@ export function DetailPane({
   return (
     <aside
       aria-labelledby={titleId}
-      className="fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 animate-pane-in lg:top-18 lg:z-10 lg:shadow-lg/10"
+      className={cn(
+        "fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 lg:top-18 lg:z-10 lg:shadow-lg/10",
+        // The entrance plays once per open, not again when a breakpoint swap remounts the pane.
+        entered ? "" : "animate-pane-in",
+        detail?.wide && "lg:w-[30rem]",
+      )}
+      onAnimationEnd={(e) => {
+        // The slide ends last; a child's animation never ends the entrance.
+        if (e.target === e.currentTarget && e.animationName === "pane-slide") setEntered(true);
+      }}
       ref={panel}
       tabIndex={-1}
     >

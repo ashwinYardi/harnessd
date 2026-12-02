@@ -347,7 +347,8 @@ const SNAPSHOT: LoopSnapshot = {
       title: "Merge gate reads code owners from the repo",
       agent: "reviewer",
       role: "reviewer",
-      harness: "codex",
+      // Codex is on hold, so this run uses a fallback: the card shows the short mark (D-090).
+      harness: "claude-code",
       startedAt: ago(9),
       budgetMs: 30 * 60_000,
       tokens: 41_200,
@@ -710,6 +711,24 @@ harness = "claude-code"
 fallbacks = [{ harness = "cursor", model = "" }, { harness = "opencode", model = "deepseek/deepseek-chat" }]
 `,
 );
+// MET-396: the instruction layers, an own block and the installed skills the member sheet
+// shows. The limits are the defaults, so the sheet's token budget has a value to edit.
+await writeFile(
+  join(globalDir, "AGENTS.md"),
+  "Write in short sentences.\nRun the tests before you report.\n",
+);
+await mkdir(join(repoDir, ".harnessd", "agents"), { recursive: true });
+await writeFile(
+  join(repoDir, ".harnessd", "agents", "backend.md"),
+  "---\nrole: backend\n---\nKeep each route small. Add a test for every status code.\n",
+);
+for (const skill of ["tdd", "codebase-design", "diagnosing-bugs", "impeccable", "code-review"]) {
+  await mkdir(join(globalDir, "skills", skill), { recursive: true });
+  await writeFile(
+    join(globalDir, "skills", skill, "SKILL.md"),
+    `---\nname: ${skill}\ndescription: Demo skill ${skill}.\n---\nDemo body.\n`,
+  );
+}
 // MET-353: synthetic limit reads that agree with the loop's holds (`limits` below). A held
 // harness reads its 5 h window as full, resetting when its hold ends; one with no hold has
 // room. OpenCode has no read source.
@@ -904,7 +923,7 @@ const studioFixture = (): StudioSnapshot =>
         ],
       };
 let studioSnapshot: StudioSnapshot | undefined;
-// The chain on each Team card (MET-385) reads the harness checks. Cursor is never installed
+// The run chain in each member sheet (MET-385, D-090) reads the harness checks. Cursor is never installed
 // in the demo, so docs shows a not-installed step; the agents without `fallbacks` show the
 // role order.
 const chainContext = () => ({

@@ -16,8 +16,11 @@ import { MOVE_ISSUE_EVENT } from "../components/board/signals.ts";
 
 const css = readFileSync(`${process.cwd()}/app/src/index.css`, "utf8");
 const minute = 60_000;
-const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
-const ahead = (ms: number) => new Date(Date.now() + ms).toISOString();
+// A fixed local daytime clock: the fixtures and the render both read it, so "today" never
+// changes between them and the Done rail test cannot fail just after midnight.
+const NOW = new Date(2026, 11, 2, 13, 0, 0, 0);
+const ago = (ms: number) => new Date(NOW.getTime() - ms).toISOString();
+const ahead = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
 
 const AGENTS = {
   agents: [
@@ -188,6 +191,9 @@ let root: Root | undefined;
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  // Only Date is faked, so timers and frames still run.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
   reads = {
     "/api/agents": AGENTS,
     "/api/board": BOARD,
@@ -228,6 +234,7 @@ afterEach(() => {
   container?.remove();
   container = undefined;
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   location.hash = "";
 });
 
