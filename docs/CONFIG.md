@@ -61,8 +61,43 @@ project = "app"
   Once a Project `config.toml` has any `[agents.*]` table, global `[agents.*]` tables no
   longer join the team merge for that Project, so a global agent added or edited later
   does not reach it. Global agents stay the template for new Projects.
-- **First-start migration.** Moving today's repo state, thread and vault into a Project
-  comes in a later part. This part adds the folder, the lookup and the layer merge only.
+- **Where the Project keeps its files.** With a Project, the loop state (`loop.json`,
+  `metrics.json`, `summary.json`) is in `<project>/state/`, the coordinator thread
+  (`thread.jsonl`, `thread.json`) in `<project>/coordinator/`, and the vault in
+  `<project>/vault/`. The global `paused.json` stays in `<globalDir>/state/`. Task files stay
+  in `<repo>/.harnessd/tasks/` (D-088). With no Project, the old repo paths stay.
+- **Save layers.** `POST /api/team` and `POST /api/limits/token-budget` take `layer:
+  "project"`, the default when a Project lists the repo. `repo` and `global` work as before.
+  A global save edits only the template for new Projects (docs/API.md).
+
+### First-start migration (MET-403)
+
+`harnessd run` moves today's repo into a Project the first time it starts, before the loop
+state, the chat store or the vault opens. It runs in setup too. `harnessd run --once`,
+`doctor` and `sync` never migrate.
+
+1. **The second-start rule.** When a Project already lists the repo (after `realpath`),
+   nothing moves. If a crash left old sources behind, the start logs them in one line and
+   ignores them.
+2. **The name.** The Project name is the repo folder's base name in lower case, with other
+   characters made `-`, cut to 64. For this repo it is `harnessd`. When a Project with that
+   name exists and does not list the repo, nothing moves: one log line, and the old layers run.
+   The migration never merges into or overwrites a Project.
+3. **Backup.** It copies `<repo>/.harnessd/state`, `vault`, `config.toml` and `agents/`, and
+   `<globalDir>/coordinator/<repo id>/`, to `<globalDir>/backups/<ISO time>-migrate-<name>/`
+   (`repo/` and `coordinator/` inside). Backups are never deleted automatically. A failed
+   backup stops the migration, and the old layout runs.
+4. **Build.** It writes `projects/.<name>.tmp/`: `config.toml` with `repos` = the repo's
+   `realpath`, the team, and the repo's `[linear]`, `task_source` and `[limits]` as written;
+   plus `agents/*.md`, `state/`, `vault/` and `coordinator/`. The team is the merged roster
+   of the old global and repo layers in the roster-copy form, so the merged config stays the
+   same; with no repo team it is the plain roster copy. A field or the instructions that a
+   moved `agents/<name>.md` sets stay in that file only.
+5. **Rename.** It renames the temp folder into place under the add lock.
+6. **Remove.** It removes the moved sources and takes `[agents.*]`, `[linear]`, `task_source`
+   and `[limits]` out of `<repo>/.harnessd/config.toml` with the config text editor. Every
+   comment, `[qa]`, `[merge]` and every other table stays. In the harnessd repo this edit of
+   a tracked file is a kept local change, so a self-update does not block on it (D-042).
 
 ### `harnessd project add` and `harnessd project list`
 

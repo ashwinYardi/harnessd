@@ -1,6 +1,6 @@
 # Memory
 
-Two Obsidian-compatible markdown vaults (D-005): `~/.harnessd/vault/` (global, or `$HARNESSD_HOME/vault/`) for what holds across repos, and `<repo>/.harnessd/vault/` (workspace) for the repo, committed with the rest of `.harnessd/`. A note is a `.md` file; folders are fine, the file name is the title, and YAML frontmatter is optional. Either folder can be opened in Obsidian as a vault. There is no index or database: search reads the files.
+Two Obsidian-compatible markdown vaults (D-005): `~/.harnessd/vault/` (global, or `$HARNESSD_HOME/vault/`) for what holds across repos, and the Project vault `<project>/vault/` (scope `project`; `workspace` is an alias) for the Project that lists the repo (D-091). With no Project it is `<repo>/.harnessd/vault/`, committed with the rest of `.harnessd/`. A note is a `.md` file; folders are fine, the file name is the title, and YAML frontmatter is optional. Either folder can be opened in Obsidian as a vault. There is no index or database: search reads the files.
 
 ## MCP server
 `harnessd mcp memory [--workspace <dir>]` serves both vaults over stdio (newline-delimited JSON-RPC 2.0, hand-rolled per D-002). `harnessd sync` registers it as `harnessd-memory` for Claude Code and Codex. Without `--workspace` it uses the nearest folder above the working directory that has a `.harnessd/`; with none, only `scope: "global"` works.

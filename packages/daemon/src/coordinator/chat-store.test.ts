@@ -3,7 +3,14 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { coordinatorRepoId, META_FILE, openThreadStore, THREAD_FILE } from "./chat-store.ts";
+import {
+  coordinatorRepoId,
+  coordinatorThreadDir,
+  legacyCoordinatorThreadDir,
+  META_FILE,
+  openThreadStore,
+  THREAD_FILE,
+} from "./chat-store.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -304,4 +311,29 @@ test("the thread folder sits under <home>/coordinator/<repo id>", async () => {
   assert.equal(store.threadPath, join(store.dir, THREAD_FILE));
   assert.equal(store.metaPath, join(store.dir, META_FILE));
   assert.equal(await readFile(join(store.dir, ".gitignore"), "utf8"), "*\n");
+});
+
+test("with a Project, the thread lives in <project>/coordinator and keeps the repo cwd (D-074)", async () => {
+  const home = await temp();
+  const projectDir = join(home, "projects", "harnessd");
+  assert.equal(
+    coordinatorThreadDir({ home, repoDir: "/repo", projectDir }),
+    join(projectDir, "coordinator"),
+  );
+  assert.equal(
+    coordinatorThreadDir({ home, repoDir: "/repo", repoName: "harnessd" }),
+    legacyCoordinatorThreadDir({ home, repoDir: "/repo", repoName: "harnessd" }),
+  );
+  const store = openThreadStore({
+    home,
+    repoDir: "/repo",
+    repoName: "harnessd",
+    projectDir,
+    now: at,
+  });
+  await store.load();
+  await store.append({ type: "user", turnId: "t1", text: "hello" });
+  assert.equal(store.threadPath, join(projectDir, "coordinator", THREAD_FILE));
+  const meta = JSON.parse(await readFile(join(projectDir, "coordinator", META_FILE), "utf8"));
+  assert.equal(meta.cwd, "/repo");
 });

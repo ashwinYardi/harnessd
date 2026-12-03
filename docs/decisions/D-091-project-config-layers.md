@@ -1,6 +1,6 @@
 # D-091 A Project is a folder with its own config layer
 
-Status: accepted 2026-12-03. Issue: MET-402, part of MET-357. Amends D-004. Follows D-005, D-010, D-022, D-086 and D-089. Follows D-011.
+Status: accepted 2026-12-03. Issues: MET-402 and MET-403, parts of MET-357. Amends D-004. Follows D-005, D-010, D-022, D-042, D-074, D-086, D-088 and D-089. Follows D-011.
 
 Owner decision, 2026-12-01: a harnessd **Project** is one product made of a group of repos. Each Project has its own team, coordinator, task source, vault and limits. "Workspace" is no longer a term.
 
@@ -42,9 +42,39 @@ Once a Project `config.toml` has any `[agents.*]` table, global `[agents.*]` tab
 
 `harnessd project list` prints the name and then its repo paths, one Project per line. With no Projects it prints nothing and exits 0.
 
+## Paths on the Project (MET-403)
+
+With a Project, the daemon keeps its files in the Project folder:
+
+- Loop state: `<project>/state/loop.json`, `metrics.json` and `summary.json`. The global `paused.json` stays global.
+- The coordinator thread: `<project>/coordinator/thread.jsonl` and `thread.json`. `thread.json` keeps the repo cwd (D-074).
+- The vault: `<project>/vault/` (D-005). The memory MCP scope `project` reads it, and `workspace` stays its alias. Grill term notes and decision drafts go there (D-022).
+- Task files stay in `<repo>/.harnessd/tasks/` (D-088).
+
+With no Project, every path stays where it was.
+
+## Save layers (MET-403)
+
+`POST /api/team` and `POST /api/limits/token-budget` take a new `layer` value, `project`. When a Project lists the repo, `project` is the default. `repo` and `global` work as before. A global save edits only the template for new Projects. The response shape does not change, and the UI shows no label for it.
+
+## The first-start migration (MET-403)
+
+`harnessd run` migrates before the loop state, the chat store or the vault opens, in setup too. `doctor`, `sync` and `run --once` never migrate.
+
+1. A Project that already lists the repo (after `realpath`) means nothing moves. Sources a crash left behind are logged in one line and ignored.
+2. The name is the repo folder's base name, normalized to the name pattern. A Project with that name that does not list the repo means nothing moves: one log line, and the old layers run. The migration never merges into or overwrites a Project.
+3. Backup: `<repo>/.harnessd/state`, `vault`, `config.toml`, `agents/` and `<home>/coordinator/<repo id>/` are copied to `<home>/backups/<ISO time>-migrate-<name>/`. Backups are never deleted automatically. A failed backup stops the migration, and the old layout runs.
+4. Build `projects/.<name>.tmp`: `config.toml` with `repos`, the team, and the repo's `[linear]`, `task_source` and `[limits]`; plus `agents/*.md`, `state/`, `vault/` and `coordinator/`.
+5. Rename the temp folder into place, under the add lock.
+6. Remove the moved sources, and take `[agents.*]`, `[linear]`, `task_source` and `[limits]` out of the repo `config.toml` with the config text editor. Every comment, `[qa]` and `[merge]` stay.
+
+The team in the Project is the merged roster of the old global and repo layers, in the roster-copy form, not the repo tables as written. A Project with agents leaves the global agent tables out of its merge, so a verbatim copy would lose what the global layer gave each agent. The merged roster keeps the merged config the same. A field or the instructions that a moved `agents/<name>.md` sets stay in that file only, so the Project layer never sets them twice.
+
+The edit of the tracked `.harnessd/config.toml` in the harnessd repo is a kept local change, so self-update does not block on it (D-042). The PR does not remove `[agents.*]` from the tracked file: the first start after the merge would then find no team to move. A human commits the slimmer repo config later.
+
 ## Out of scope
 
-The first-start migration, moving loop state, the coordinator thread and the vault onto the Project folder, the memory MCP `project` scope, and the `project` layer value of `POST /api/team` and `POST /api/limits/token-budget` come in a later part (D-005, D-022). There is no UI change.
+Running more than one Project in one daemon. A UI label for the `project` save layer.
 
 ## No escalation
 

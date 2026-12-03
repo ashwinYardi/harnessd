@@ -21,9 +21,12 @@ export interface DecisionSink {
   draft?(note: DraftNote): Promise<string | undefined>;
 }
 
-/** `<repo>/.harnessd/vault`, the workspace vault. */
-export function workspaceVaultDir(repoDir: string): string {
-  return join(repoDir, ".harnessd", "vault");
+/**
+ * The vault the memory MCP serves as `project` (alias `workspace`): `<project>/vault` when a
+ * Project lists the repo (D-005, D-091), else the old `<repo>/.harnessd/vault`.
+ */
+export function workspaceVaultDir(repoDir: string, projectDir?: string): string {
+  return projectDir === undefined ? join(repoDir, ".harnessd", "vault") : join(projectDir, "vault");
 }
 
 /**

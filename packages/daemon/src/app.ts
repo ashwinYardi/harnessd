@@ -1,6 +1,6 @@
 // The daemon's app: every object and every route that `harnessd run` serves (MET-281). The
 // CLI passes its seams in, then starts the HTTP server with `routes`. See docs/ARCHITECTURE.md.
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import {
   type AgentsSnapshot,
   type BoardSnapshot,
@@ -21,7 +21,7 @@ import { createCodexAdapter } from "./adapters/codex.ts";
 import { createLimitReader, harnessLimitSources, type LimitReader } from "./adapters/limit-read.ts";
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { saveMissingCharacters } from "./config/characters.ts";
-import { loadConfigForRepo } from "./config/project.ts";
+import { findProjectForRepo, loadConfigForRepo } from "./config/project.ts";
 import {
   createFilePauseStore,
   createPauseController,
@@ -55,6 +55,7 @@ import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
+import { repoNameFor } from "./project/migrate.ts";
 import { secretRoutes } from "./secrets/routes.ts";
 import { createSecretStore, SecretError, type SecretStore } from "./secrets/store.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
@@ -67,7 +68,6 @@ import { HttpError, JsonResult, type Route } from "./server/router.ts";
 import { staticRoutes } from "./server/static.ts";
 import { agentsView, type BoardReader, createBoardSource, createUiApi } from "./server/ui.ts";
 import { emptyBody, type SetupRunner, setupRoutes } from "./setup/routes.ts";
-import { execFile } from "./status/detect.ts";
 import { statusRoutes } from "./status/route.ts";
 import { type Check, isBlocking, type StatusOptions } from "./status/status.ts";
 import {
@@ -430,8 +430,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     ...(deps.taskSources ? { taskSources: deps.taskSources } : {}),
   };
   const github = deps.github ?? createGhCli({ cwd: deps.repoDir });
+  // The Project that lists the repo (D-091): its folder holds the state, the thread and the
+  // vault. With none, or a config the lookup cannot read, the old repo paths stay.
+  const projectDir = (await findProjectForRepo(deps.globalDir, deps.repoDir).catch(() => undefined))
+    ?.dir;
+  const inProject = projectDir === undefined ? {} : { projectDir };
   // Per-ticket metrics (MET-288): built in setup too, so GET /api/metrics reads the file.
-  const metrics = createMetricsRecorder({ store: createFileMetricsStore(deps.repoDir), log });
+  const metrics = createMetricsRecorder({
+    store: createFileMetricsStore(deps.repoDir, projectDir),
+    log,
+  });
   /** The latest status checks, held for the loop's harness order (D-048). */
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
@@ -474,14 +482,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   let setupBlocking: string[] = [];
 
-  const origin = await execFile("git", ["config", "--get", "remote.origin.url"], {
-    cwd: deps.repoDir,
-    timeoutMs: 2_000,
-  });
-  const repoName =
-    /^(?:https?:\/\/(?:[^/@\s]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)[\w.-]+\/([\w.-]+)\/?$/i
-      .exec(origin.stdout.trim())?.[1]
-      ?.replace(/\.git$/i, "") || basename(deps.repoDir);
+  const repoName = await repoNameFor(deps.repoDir);
 
   const agentsSnapshot = (): AgentsSnapshot =>
     agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT, {
@@ -596,6 +597,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       webhookUrl: () => secrets.value("slack.webhook_url"),
       slack: config.slack,
       repoDir: deps.repoDir,
+      ...inProject,
       inProgress: () => (loop?.running() ?? []).map((key) => ({ key })),
       releaseExpiredHolds: () => loop?.releaseExpiredHolds(),
       metrics: () => metrics.snapshot(),
@@ -612,8 +614,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         root: join(deps.globalDir, "worktrees"),
       }),
       github,
-      store: createFileLoopStore(deps.repoDir),
+      store: createFileLoopStore(deps.repoDir, projectDir),
       repoDir: deps.repoDir,
+      ...inProject,
       skillsDir: join(deps.globalDir, "skills"),
       // Each part and QA run gets the synced harness files and the vaults (MET-55).
       globalDir: deps.globalDir,
@@ -682,11 +685,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         globalDir: deps.globalDir,
         repoDir: deps.repoDir,
       });
+      // New characters go to the layer that holds the team: the Project when one lists the repo.
       setupConfig = await saveMissingCharacters(
         deps.globalDir,
-        workspaceDir,
+        projectDir ?? workspaceDir,
         config,
         deps.characterRandom,
+        deps.repoDir,
       );
       warnUnknownCharacters(setupConfig);
     } catch (error) {
@@ -814,6 +819,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     home: deps.globalDir,
     repoDir: deps.repoDir,
     repoName,
+    ...inProject,
     cwd: deps.repoDir,
     log,
   });
@@ -840,6 +846,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     repoDir: deps.repoDir,
     globalDir: deps.globalDir,
     repoName,
+    ...inProject,
     skillsDir: join(deps.globalDir, "skills"),
     taskSource: () => resolveTaskSource(runningConfig()),
     config: runningConfig,

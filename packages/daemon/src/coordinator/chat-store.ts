@@ -66,6 +66,8 @@ export interface ThreadStoreOptions {
   repoDir: string;
   /** The repo name the daemon already shows; defaults to the path's base name. */
   repoName?: string;
+  /** The Project folder when a Project lists the repo: the thread lives in its coordinator/. */
+  projectDir?: string;
   /** The fixed run cwd. Defaults to `repoDir`. */
   cwd?: string;
   now?: () => Date;
@@ -102,8 +104,22 @@ export function coordinatorRepoId(repoDir: string, repoName = basename(repoDir))
   return `${slug}-${createHash("sha256").update(repoDir).digest("hex").slice(0, 8)}`;
 }
 
-/** `<home>/coordinator/<repo id>`. */
+/**
+ * `<project>/coordinator` when a Project lists the repo (D-074, D-091), else the old
+ * `<home>/coordinator/<repo id>`.
+ */
 export function coordinatorThreadDir(options: {
+  home: string;
+  repoDir: string;
+  repoName?: string;
+  projectDir?: string | undefined;
+}): string {
+  if (options.projectDir !== undefined) return join(options.projectDir, "coordinator");
+  return legacyCoordinatorThreadDir(options);
+}
+
+/** `<home>/coordinator/<repo id>`: the thread folder before Projects (D-074). */
+export function legacyCoordinatorThreadDir(options: {
   home: string;
   repoDir: string;
   repoName?: string;
@@ -228,7 +244,7 @@ function parseLine(line: string): ParsedLine {
 }
 
 /** A line that is safe to use: an object of this format with the required strings. */
-/** Opens the thread at `<home>/coordinator/<repo id>/`. Reads it on `load`. */
+/** Opens the thread in {@link coordinatorThreadDir}. Reads it on `load`. */
 export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
   const now = options.now ?? (() => new Date());
   const dir = coordinatorThreadDir(options);

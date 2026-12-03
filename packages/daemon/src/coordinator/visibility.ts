@@ -11,8 +11,10 @@ export interface VisibilityOptions {
   /** The webhook url: the secret store's lookup (saved, reference, then the env var). */
   webhookUrl: () => Promise<string | undefined>;
   slack: SlackConfig;
-  /** summary.json goes to `<repo>/.harnessd/state/`. */
+  /** summary.json goes to `<project>/state/`, or `<repo>/.harnessd/state/` with no Project. */
   repoDir: string;
+  /** The Project folder when a Project lists the repo (D-091). */
+  projectDir?: string;
   /** Work running now, for the summary. */
   inProgress: () => NoticeIssue[];
   /** Records hold expirations before the summary reads the hold history. */
@@ -60,7 +62,7 @@ export function createVisibility(options: VisibilityOptions): Visibility {
     ...(options.fetch ? { fetch: options.fetch } : {}),
   });
   const summary = createDailySummary({
-    store: options.store ?? createFileSummaryStore(options.repoDir),
+    store: options.store ?? createFileSummaryStore(options.repoDir, options.projectDir),
     now: options.now ?? (() => new Date()),
     timeZone: slack.time_zone,
     time: slack.summary_time,

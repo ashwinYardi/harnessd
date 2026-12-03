@@ -67,14 +67,14 @@ test("tools/list returns search_notes, read_note and write_note with schemas", a
   for (const t of tools) assert.equal(t.inputSchema.type, "object");
 });
 
-test("tools/call writes, reads and searches per scope, workspace by default", async () => {
+test("tools/call writes, reads and searches per scope, project by default", async () => {
   const v = await vaults();
   const w = await tool(v, "write_note", {
     path: "notes/build",
     content: "Run pnpm build first.",
     frontmatter: { tags: ["ci"] },
   });
-  assert.deepEqual(w.json, { scope: "workspace", path: "notes/build.md", written: true });
+  assert.deepEqual(w.json, { scope: "project", path: "notes/build.md", written: true });
   assert.equal(
     await readFile(join(v.workspace ?? "", "notes/build.md"), "utf8"),
     "---\ntags:\n  - ci\n---\n\nRun pnpm build first.\n",
@@ -107,7 +107,36 @@ test("tool errors come back as isError results", async () => {
   assert.ok((await tool(v, "search_notes", { query: "x", scope: "team" })).isError);
   assert.ok((await tool(v, "search_notes", { query: "x", limit: 0 })).isError);
   const noWorkspace = await tool({ global: v.global }, "read_note", { path: "a" });
-  assert.match(noWorkspace.text, /no workspace vault/);
+  assert.match(noWorkspace.text, /no project vault/);
+});
+
+test("scope workspace is an alias of project and reads the same vault (D-091)", async () => {
+  const v = await vaults();
+  await tool(v, "write_note", { path: "terms/loop", content: "The loop polls.", scope: "project" });
+  const viaAlias = await tool(v, "read_note", { path: "terms/loop", scope: "workspace" });
+  assert.equal(viaAlias.json.scope, "workspace");
+  assert.match(viaAlias.json.content, /The loop polls/);
+  const viaProject = await tool(v, "search_notes", { query: "polls", scope: "project" });
+  assert.deepEqual(
+    viaProject.json.results.map((h: { path: string }) => h.path),
+    ["terms/loop.md"],
+  );
+  assert.equal(
+    await readFile(join(v.workspace ?? "", "terms/loop.md"), "utf8"),
+    "The loop polls.\n",
+  );
+});
+
+test("tools/list names project, global and workspace as scopes, project by default", async () => {
+  const { result } = await call(await vaults(), "tools/list");
+  const tools = (result as { tools: typeof MEMORY_TOOLS }).tools;
+  for (const t of tools) {
+    const scope = (
+      t.inputSchema.properties as Record<string, { enum?: string[]; default?: string }>
+    ).scope;
+    assert.deepEqual(scope?.enum, ["project", "global", "workspace"]);
+    assert.equal(scope?.default, "project");
+  }
 });
 
 test("protocol errors use JSON-RPC codes", async () => {

@@ -146,7 +146,7 @@ function tomlInline(value: unknown): string {
  * stays a pair, so the D-085 role order still applies; OpenCode permissions stay;
  * and a model the global layer cleared from the built-in roster stays cleared.
  */
-function agentTable(name: string, agent: Agent): string[] {
+export function agentTable(name: string, agent: Agent): string[] {
   const lines = [
     `[agents.${tomlKey(name)}]`,
     `role = ${tomlString(agent.role)}`,
@@ -201,7 +201,7 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /** How long an add waits for another add to release the lock (review R3). */
-const LOCK_WAIT_MS = 10_000;
+export const LOCK_WAIT_MS = 10_000;
 const LOCK_POLL_MS = 25;
 
 function isAlive(pid: number): boolean {
@@ -231,7 +231,11 @@ async function lockHeldError(lock: string): Promise<Error> {
  * can race with a new owner. An add waits at most LOCK_WAIT_MS, then fails and writes
  * nothing. A lock that a stopped process left must be removed by hand; the error says so.
  */
-async function withAddLock<T>(parent: string, waitMs: number, fn: () => Promise<T>): Promise<T> {
+export async function withAddLock<T>(
+  parent: string,
+  waitMs: number,
+  fn: () => Promise<T>,
+): Promise<T> {
   const lock = join(parent, ".add.lock");
   const deadline = Date.now() + waitMs;
   for (;;) {

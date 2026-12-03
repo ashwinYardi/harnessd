@@ -35,10 +35,10 @@ const INTERNAL_ERROR = -32603;
 
 const scopeSchema = {
   type: "string",
-  enum: ["global", "workspace"],
-  default: "workspace",
+  enum: ["project", "global", "workspace"],
+  default: "project",
   description:
-    "global: ~/.harnessd/vault, shared by every repo. workspace: this repo's .harnessd/vault.",
+    "project: this Project's vault (~/.harnessd/projects/<name>/vault, or the repo's .harnessd/vault when no Project lists it). global: ~/.harnessd/vault, shared by every repo. workspace: an alias of project.",
 };
 
 export const MEMORY_TOOLS = [
@@ -109,15 +109,23 @@ class ParamsError extends Error {}
 
 type Args = Record<string, unknown>;
 
+/** The scope a call names: `project` by default; `workspace` is its alias (D-091). */
+function scopeOf(args: Args): string {
+  return (args.scope as string | undefined) ?? "project";
+}
+
 function vaultFor(vaults: Vaults, args: Args): string {
-  const scope = args.scope ?? "workspace";
-  if (scope !== "global" && scope !== "workspace") {
-    throw new VaultError(`scope must be "global" or "workspace", got ${JSON.stringify(scope)}`);
+  const scope = args.scope ?? "project";
+  if (scope !== "global" && scope !== "project" && scope !== "workspace") {
+    throw new VaultError(
+      `scope must be "project", "global" or "workspace", got ${JSON.stringify(scope)}`,
+    );
   }
-  const dir = vaults[scope as VaultScope];
+  const key: VaultScope = scope === "global" ? "global" : "workspace";
+  const dir = vaults[key];
   if (dir === undefined) {
     throw new VaultError(
-      'no workspace vault: start the server inside a repo with .harnessd/, or use scope "global"',
+      'no project vault: start the server inside a repo with .harnessd/, or use scope "global"',
     );
   }
   return dir;
@@ -136,13 +144,13 @@ async function callTool(vaults: Vaults, name: string, args: Args): Promise<unkno
       if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 50) {
         throw new VaultError("limit must be an integer from 1 to 50");
       }
-      const scope = args.scope ?? "workspace";
+      const scope = scopeOf(args);
       const results = await searchNotes(vaultFor(vaults, args), stringArg(args, "query"), limit);
       return { scope, results };
     }
     case "read_note":
       return {
-        scope: args.scope ?? "workspace",
+        scope: scopeOf(args),
         ...(await readNote(vaultFor(vaults, args), stringArg(args, "path"))),
       };
     case "write_note": {
@@ -156,7 +164,7 @@ async function callTool(vaults: Vaults, name: string, args: Args): Promise<unkno
         stringArg(args, "content"),
         fm as Record<string, FrontmatterValue> | undefined,
       );
-      return { scope: args.scope ?? "workspace", path, written: true };
+      return { scope: scopeOf(args), path, written: true };
     }
     default:
       throw new ParamsError(`unknown tool ${JSON.stringify(name)}`);

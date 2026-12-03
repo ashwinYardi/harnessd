@@ -225,9 +225,11 @@ export interface CoordinatorLoopOptions {
   clock?: LoopClock;
   /** The repo: grill and plan runs read it, and its docs are the spec context. */
   repoDir: string;
+  /** The Project folder when a Project lists the repo: its vault holds the notes (D-091). */
+  projectDir?: string;
   /** Which Ready issues are ours. */
   notifier?: Notifier;
-  /** Default: the workspace vault. */
+  /** Default: the Project vault, or the repo's `.harnessd/vault` with no Project. */
   decisions?: DecisionSink;
   /** Default: loadGrillContext(repoDir, { skillsDir }), read once per tick that has issues to split. */
   context?: () => Promise<GrillContext>;
@@ -819,9 +821,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const { metrics } = options;
   // Every notice the loop or its modules send is also a metrics event (MET-288).
   const notifier = withMetrics(options.notifier ?? new NullNotifier(), metrics);
-  const decisions = options.decisions ?? createFileDecisionSink(workspaceVaultDir(repoDir));
+  // D-022, D-091: grill notes, terms and drafts go to the Project vault when a Project lists the repo.
+  const vaultDir = workspaceVaultDir(repoDir, options.projectDir);
+  const decisions = options.decisions ?? createFileDecisionSink(vaultDir);
   const loadContext =
-    options.context ?? (() => loadGrillContext(repoDir, { skillsDir: options.skillsDir }));
+    options.context ??
+    (() => loadGrillContext(repoDir, { skillsDir: options.skillsDir, vaultDir }));
   const log = options.log ?? (() => {});
   const pid = options.pid ?? process.pid;
   const intervalMs = options.intervalMs ?? DEFAULT_LOOP_INTERVAL_MS;
@@ -863,7 +868,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const memory: AgentMemory | undefined =
     globalDir === undefined
       ? undefined
-      : { workspaceVault: workspaceVaultDir(repoDir), globalVault: join(globalDir, "vault") };
+      : { workspaceVault: vaultDir, globalVault: join(globalDir, "vault") };
 
   /** Adds one run's tokens to its parent's sum and logs the one-line usage report (D-040). */
   function recordUsage(

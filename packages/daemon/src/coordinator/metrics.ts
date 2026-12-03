@@ -21,6 +21,7 @@ import {
 } from "@harnessd/shared";
 import { writeJsonAtomic } from "../control/files.ts";
 import type { Notice, Notifier } from "./notifier.ts";
+import { loopStateDir } from "./state.ts";
 import { STUDIO_MERGE_KEEP_MS } from "./studio.ts";
 
 /**
@@ -551,8 +552,9 @@ export function withMetrics(inner: Notifier, metrics: MetricsRecorder | undefine
   };
 }
 
-export function metricsStatePath(repoDir: string): string {
-  return join(repoDir, ".harnessd", "state", "metrics.json");
+/** `<project>/state/metrics.json`, or `<repo>/.harnessd/state/metrics.json` with no Project. */
+export function metricsStatePath(repoDir: string, projectDir?: string): string {
+  return join(loopStateDir(repoDir, projectDir), "metrics.json");
 }
 
 const count = (v: unknown): number =>
@@ -641,8 +643,8 @@ function isStudioMerge(value: unknown): value is StoredStudioMerge {
 }
 
 /** `<repo>/.harnessd/state/metrics.json`. A missing file is empty; an unreadable one is moved aside. */
-export function createFileMetricsStore(repoDir: string): MetricsStore {
-  const file = metricsStatePath(repoDir);
+export function createFileMetricsStore(repoDir: string, projectDir?: string): MetricsStore {
+  const file = metricsStatePath(repoDir, projectDir);
   return {
     async load() {
       let text: string;

@@ -83,6 +83,8 @@ const BUILT_IN_METHOD: GrillMethod = { source: "built-in", text: BUILT_IN_GRILL_
 export interface LoadGrillContextOptions {
   /** Where the skill pack is installed, e.g. `~/.harnessd/skills`. Without it the method is not loaded. */
   skillsDir?: string | undefined;
+  /** The vault whose glossary joins the context. Default `<repo>/.harnessd/vault`. */
+  vaultDir?: string | undefined;
 }
 
 /**
@@ -110,7 +112,7 @@ export async function loadGrillContext(
   const context: GrillContext = { spec: spec.trim(), decisions };
   const glossary = (await readIfPresent(join(repoDir, "GLOSSARY.md")))?.trim();
   if (glossary) context.glossary = glossary;
-  const vaultGlossary = await readGlossary(join(repoDir, ".harnessd", "vault"));
+  const vaultGlossary = await readGlossary(options.vaultDir ?? join(repoDir, ".harnessd", "vault"));
   if (vaultGlossary.length > 0) context.vaultGlossary = vaultGlossary;
   if (options.skillsDir !== undefined) context.method = await loadGrillMethod(options.skillsDir);
   return context;

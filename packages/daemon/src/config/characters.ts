@@ -11,6 +11,8 @@ export async function saveMissingCharacters(
   workspaceDir: string,
   config: MergedConfig,
   random = Math.random,
+  /** The repo, when `workspaceDir` is a Project folder rather than `<repo>/.harnessd`. */
+  repoDir = dirname(workspaceDir),
 ): Promise<MergedConfig> {
   const agents = Object.values(config.agents);
   const missing = agents.filter((agent) => agent.character === undefined);
@@ -19,11 +21,13 @@ export async function saveMissingCharacters(
   const workspace = await stat(workspaceDir, { throwIfNoEntry: false });
   const dir = workspace?.isDirectory() ? workspaceDir : globalDir;
   const path = join(dir, "config.toml");
+  // A Project config.toml holds `repos`, which only the project scope reads (D-091).
+  const scope = dir === workspaceDir && repoDir !== dirname(workspaceDir) ? "project" : "global";
   const text = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return "";
     throw error;
   });
-  const local = parseConfigText(text, path).agents ?? {};
+  const local = parseConfigText(text, path, scope).agents ?? {};
   const used = agents.flatMap((agent) => (agent.character === undefined ? [] : [agent.character]));
   const picks = new Map<string, string>();
   for (const agent of missing) {
@@ -36,7 +40,7 @@ export async function saveMissingCharacters(
   if (picks.size > 0) {
     const updated = insertCharacters(text, picks);
     if (updated === text) return config;
-    parseConfigText(updated, path);
+    parseConfigText(updated, path, scope);
     if (dir === globalDir) await mkdir(dir, { recursive: true });
     const temp = `${path}.${randomUUID()}.tmp`;
     try {
@@ -46,5 +50,5 @@ export async function saveMissingCharacters(
       await rm(temp, { force: true });
     }
   }
-  return loadConfigForRepo({ globalDir, repoDir: dirname(workspaceDir) });
+  return loadConfigForRepo({ globalDir, repoDir });
 }

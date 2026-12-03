@@ -281,3 +281,166 @@ function bracketDepth(line: string): number {
   }
   return depth;
 }
+
+/** One statement of config.toml text: a blank, a comment, a header or a key with its value. */
+interface Statement {
+  kind: "blank" | "comment" | "header" | "key";
+  lines: string[];
+  /** The first segment of the key or the table name, without quotes. */
+  root?: string;
+}
+
+const FIRST_SEGMENT = /^\s*\[{0,2}\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))/;
+
+function firstSegment(line: string): string | undefined {
+  const m = FIRST_SEGMENT.exec(line);
+  return m === null ? undefined : (m[1] ?? m[2] ?? m[3]);
+}
+
+/**
+ * Splits TOML text into statements. A value that spans lines (a multi-line string, array or
+ * inline table) stays in one statement, so a `#` or `[` inside it is never read as a
+ * comment or a header.
+ */
+function statements(text: string): Statement[] {
+  const lines = text === "" ? [] : text.replace(/\n$/, "").split("\n");
+  const out: Statement[] = [];
+  let open: Statement | undefined;
+  let multi: '"""' | "'''" | undefined;
+  let depth = 0;
+  const scan = (line: string): void => {
+    let i = 0;
+    while (i < line.length) {
+      if (multi !== undefined) {
+        if (multi === '"""' && line[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (line.startsWith(multi, i)) {
+          i += 3;
+          multi = undefined;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      const c = line[i];
+      if (c === "#") return;
+      if (line.startsWith('"""', i) || line.startsWith("'''", i)) {
+        multi = line.slice(i, i + 3) as '"""' | "'''";
+        i += 3;
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        i++;
+        while (i < line.length && line[i] !== c) i += c === '"' && line[i] === "\\" ? 2 : 1;
+        i++;
+        continue;
+      }
+      if (c === "[" || c === "{") depth++;
+      else if (c === "]" || c === "}") depth--;
+      i++;
+    }
+  };
+  for (const line of lines) {
+    if (open !== undefined) {
+      open.lines.push(line);
+      scan(line);
+      if (multi === undefined && depth <= 0) open = undefined;
+      continue;
+    }
+    const trimmed = line.trim();
+    if (trimmed === "") out.push({ kind: "blank", lines: [line] });
+    else if (trimmed.startsWith("#")) out.push({ kind: "comment", lines: [line] });
+    else if (trimmed.startsWith("[")) {
+      const root = firstSegment(line);
+      out.push({ kind: "header", lines: [line], ...(root === undefined ? {} : { root }) });
+    } else {
+      const root = firstSegment(line);
+      const statement: Statement = {
+        kind: "key",
+        lines: [line],
+        ...(root === undefined ? {} : { root }),
+      };
+      out.push(statement);
+      depth = 0;
+      multi = undefined;
+      scan(line);
+      if (multi !== undefined || depth > 0) open = statement;
+    }
+  }
+  return out;
+}
+
+/** What {@link removeConfigRoots} took out of config.toml text. */
+export interface RemovedRoots {
+  /** The text with the roots gone and every comment, blank and other table kept. */
+  text: string;
+  /** The removed top-level keys (before the first table), whole, in file order. */
+  rootKeys: { root: string; lines: string[] }[];
+  /** The removed tables, header and key lines, in file order, by root name. */
+  tables: { root: string; lines: string[] }[];
+}
+
+/**
+ * Takes every top-level key, table and sub-table whose first name segment is in `roots` out
+ * of config.toml text (MET-403): `[agents.backend]`, `[limits.token_budget]`, a root
+ * `task_source = ...` or `linear.team_id = ...`. Every comment and every other table stays,
+ * in place. The result must parse to the old file without those roots, else this throws a
+ * TeamEditError and the caller keeps the file as it was.
+ */
+export function removeConfigRoots(text: string, roots: readonly string[]): RemovedRoots {
+  let before: TomlTable;
+  try {
+    before = parse(text);
+  } catch (e) {
+    throw new TeamEditError(`config.toml does not parse: ${(e as Error).message}`);
+  }
+  const drop = new Set(roots);
+  const kept: string[] = [];
+  const rootKeys: { root: string; lines: string[] }[] = [];
+  const tables: { root: string; lines: string[] }[] = [];
+  let table: { root: string; lines: string[] } | undefined;
+  let inTable = false;
+  for (const s of statements(text)) {
+    if (s.kind === "blank" || s.kind === "comment") {
+      kept.push(...s.lines);
+      continue;
+    }
+    if (s.kind === "header") {
+      inTable = true;
+      if (s.root !== undefined && drop.has(s.root)) {
+        table = { root: s.root, lines: [...s.lines] };
+        tables.push(table);
+      } else {
+        table = undefined;
+        kept.push(...s.lines);
+      }
+      continue;
+    }
+    if (table !== undefined) table.lines.push(...s.lines);
+    else if (!inTable && s.root !== undefined && drop.has(s.root)) {
+      rootKeys.push({ root: s.root, lines: [...s.lines] });
+    } else kept.push(...s.lines);
+  }
+  const out = kept
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .replace(/^\n+/, "")
+    .replace(/\n+$/, "");
+  const next = out === "" ? "" : `${out}\n`;
+  const expected = { ...before };
+  for (const root of drop) delete expected[root];
+  let after: TomlTable;
+  try {
+    after = parse(next);
+  } catch (e) {
+    throw new TeamEditError(`config.toml would not parse after the edit: ${(e as Error).message}`);
+  }
+  if (!isDeepStrictEqual({ ...after }, expected)) {
+    throw new TeamEditError(
+      `config.toml holds ${[...drop].join(", ")} in a form this editor does not move; edit it by hand`,
+    );
+  }
+  return { text: next, rootKeys, tables };
+}
