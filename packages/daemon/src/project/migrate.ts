@@ -242,6 +242,24 @@ interface MigrationMarker {
 
 const MARKER = "migration.json";
 
+/**
+ * The stamp inside the Project folder: the name of the backup folder whose migration built
+ * it. It is written into the temp folder, so the rename publishes it atomically with the
+ * moved files (review R1). Only a Project with a matching stamp is that migration's output.
+ */
+const PROJECT_STAMP = ".migrated-from.json";
+
+/** True when the live Project holds the stamp of this backup folder. */
+async function projectFromBackup(projectDir: string, backup: string): Promise<boolean> {
+  const text = await readOptional(join(projectDir, PROJECT_STAMP));
+  if (text === undefined) return false;
+  try {
+    return (JSON.parse(text) as { backup?: unknown }).backup === basename(backup);
+  } catch {
+    return false;
+  }
+}
+
 async function writeMarker(backup: string, marker: MigrationMarker): Promise<void> {
   await writeAtomic(join(backup, MARKER), `${JSON.stringify(marker, null, 2)}\n`);
 }
@@ -336,8 +354,9 @@ async function migrate(options: MigrateOptions): Promise<MigrateResult> {
   if (listed !== undefined) {
     const real = await realpath(options.repoDir);
     const last = await latestMigration(globalDir, listed.name, real);
-    if (last?.marker.state === "pending") {
-      // An exit came after the Project went live and before step 4 finished: finish it.
+    if (last?.marker.state === "pending" && (await projectFromBackup(listed.dir, last.backup))) {
+      // An exit came after the Project went live and before step 4 finished: finish it. The
+      // stamp proves the live Project holds the moved files, so the sources may go.
       const roots = await finishMove(sources, last.backup, last.marker);
       log(
         `migration: finished the move into Project "${listed.name}"` +
@@ -446,6 +465,11 @@ async function migrate(options: MigrateOptions): Promise<MigrateResult> {
       for (const [agent, text] of planned.markdown) {
         await writeFile(join(temp, "agents", `${agent}.md`), text);
       }
+      // The stamp goes live with the rename, in the same folder (review R1).
+      await writeFile(
+        join(temp, PROJECT_STAMP),
+        `${JSON.stringify({ backup: basename(backup) }, null, 2)}\n`,
+      );
       // The new layer must load before it goes live, with the real loader.
       await loadConfig({ globalDir, projectDir: temp, workspaceDir: sources.layer });
       // The marker goes first: a start after an exit past the rename resumes step 4.

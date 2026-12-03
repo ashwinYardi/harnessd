@@ -557,3 +557,42 @@ test("a CRLF agents/<name>.md keeps no old body bytes when the blocks join (revi
   assert.deepEqual(f.lines, []);
   assert.equal((await backups(f.globalDir)).length, 1);
 });
+
+test("a pending marker with a Project the migration did not publish deletes nothing (review R1, third round)", async () => {
+  const f = await fixture();
+  // An exit leaves a pending marker. Then the owner makes a Project with the same name and
+  // repo by hand: it never received the moved files and has no stamp.
+  await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+    afterPublish: async () => {
+      throw new Error("the process exited");
+    },
+  });
+  const [backupName] = await backups(f.globalDir);
+  const markerPath = join(f.globalDir, "backups", backupName ?? "", "migration.json");
+  assert.equal(JSON.parse(await readFile(markerPath, "utf8")).state, "pending");
+  const dir = projectDir(f.globalDir, "harnessd");
+  assert.ok(await exists(join(dir, ".migrated-from.json")), "the rename published the stamp");
+  await rm(dir, { recursive: true });
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "config.toml"), `repos = [${JSON.stringify(f.repo)}]\n`);
+
+  f.lines.length = 0;
+  const result = await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+  });
+  assert.equal(result.kind, "listed");
+  for (const kept of ["state", "vault", "agents"]) {
+    assert.ok(await exists(join(f.repo, ".harnessd", kept)), `${kept} stays`);
+  }
+  assert.ok(await exists(f.thread), "the thread stays");
+  assert.equal(await readFile(join(f.repo, ".harnessd", "config.toml"), "utf8"), REPO_CONFIG);
+  assert.equal(JSON.parse(await readFile(markerPath, "utf8")).state, "pending");
+  assert.doesNotMatch(f.lines.join("\n"), /finished the move/);
+});

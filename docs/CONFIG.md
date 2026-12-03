@@ -83,7 +83,10 @@ state, the chat store or the vault opens. It runs in setup too. `harnessd run --
    ignores them. A repo `config.toml` that still holds a moved table equal to the backup is
    named in that line too; a finished move never edits it again.
    The backup folder holds `migration.json`: `pending` just before the Project goes live,
-   `done` after step 6. If an exit came between, the next start resumes step 6: it removes
+   `done` after step 6. The build also writes `.migrated-from.json` into the temp folder,
+   naming the backup, so the rename publishes it with the moved files. If an exit came
+   between, and the live Project holds the stamp of that backup, the next start resumes
+   step 6. A Project without that stamp never triggers it. The resume removes
    the moved sources and each moved root that still equals the backup's value, in one atomic
    write, then marks `done`. A root that differs from the backup is a repo override and stays.
    A Project made by hand has no marker, so its repo config is never edited.
