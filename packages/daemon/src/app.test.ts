@@ -72,6 +72,8 @@ async function makeApp(
     linear?: LinearClient;
     setupRunner?: SetupRunner;
     cliBin?: string;
+    /** Files to write before the app starts, by path relative to the temp root. */
+    files?: (root: { repo: string; globalDir: string }) => Record<string, string>;
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-app-"));
@@ -100,6 +102,10 @@ async function makeApp(
     HARNESSD_HOME: globalDir,
     ...(options.key === undefined ? {} : { LINEAR_API_KEY: options.key }),
   };
+  for (const [path, text] of Object.entries(options.files?.({ repo, globalDir }) ?? {})) {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, text);
+  }
   const config = await loadConfig({ globalDir, workspaceDir: join(repo, ".harnessd") });
   const app = await createApp({
     repoDir: repo,
@@ -986,6 +992,68 @@ test("GET /api/metrics serves the rows in metrics.json and the totals, in setup 
     const bad = await fetch(`${daemon.url}/api/metrics?limit=0`);
     assert.equal(bad.status, 400);
     assert.equal(((await bad.json()) as { error: string }).error, "invalid_query");
+  } finally {
+    app.close();
+    await daemon.close();
+  }
+});
+
+test("with a Project, the app reads metrics and the coordinator thread from the Project folder (MET-403)", async () => {
+  const metrics = {
+    version: 1,
+    tickets: {
+      p1: {
+        parentId: "p1",
+        key: "MET-403",
+        pickedAt: "2026-12-03T09:00:00.000Z",
+        runs: { coordinator: 1, builder: 1, reviewer: 0, qa: 0 },
+        reviewRounds: 0,
+        qaRounds: 0,
+        prs: [],
+        needsInput: 0,
+        humanActions: 0,
+        stalls: 0,
+        stops: {},
+      },
+    },
+    links: {},
+  };
+  const { app } = await makeApp({
+    files: ({ repo, globalDir }) => {
+      const project = join(globalDir, "projects", "harnessd");
+      return {
+        [join(project, "config.toml")]: `repos = [${JSON.stringify(repo)}]\n`,
+        [join(project, "state", "metrics.json")]: JSON.stringify(metrics),
+        [join(project, "coordinator", "thread.json")]: JSON.stringify({
+          threadId: "thread-in-project",
+          version: 1,
+          cwd: repo,
+          nextSeq: 1,
+          contextTokens: 0,
+        }),
+        // The old repo paths hold other data, which the app must not read.
+        [join(repo, ".harnessd", "state", "metrics.json")]: JSON.stringify({
+          version: 1,
+          tickets: {},
+          links: {},
+        }),
+      };
+    },
+  });
+  await app.prepare();
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const body = (await (await fetch(`${daemon.url}/api/metrics`)).json()) as {
+      tickets: Array<{ key: string }>;
+    };
+    assert.deepEqual(
+      body.tickets.map((t) => t.key),
+      ["MET-403"],
+    );
+    const thread = (await (await fetch(`${daemon.url}/api/coordinator/messages`)).json()) as {
+      threadId: string;
+    };
+    assert.equal(thread.threadId, "thread-in-project");
   } finally {
     app.close();
     await daemon.close();

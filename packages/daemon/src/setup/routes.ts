@@ -12,6 +12,7 @@ import {
   type Check,
   ConfigError,
   type ConfigLayer,
+  type ConfigScope,
   DEFAULT_AGENTS,
   type HarnessAction,
   type HarnessCapabilities,
@@ -55,7 +56,7 @@ import { applyRootKey, applyTableKey, applyTokenBudget, withFileLock } from "../
 import { parseFrontmatter } from "../config/frontmatter.ts";
 import { loadConfig, loadLayer } from "../config/load.ts";
 import { resolveFallbacks } from "../config/merge.ts";
-import { findProjectForRepo } from "../config/project.ts";
+import { findProjectForRepo, type Project } from "../config/project.ts";
 import {
   applyAgentBody,
   applyTeam,
@@ -90,6 +91,9 @@ export type { HarnessAction, JobView };
 
 const ACTIONS: readonly HarnessAction[] = ["install", "update", "signin"];
 
+/** The config layer a Team or limits save writes (MET-387, D-086, D-089, D-091). */
+type SaveLayer = "global" | "project" | "repo";
+
 /** The team's revision: a short hash of its rows (review R1). A save carries the revision
  *  its read returned, and the route rejects a save whose revision is no longer current. */
 /**
@@ -97,7 +101,7 @@ const ACTIONS: readonly HarnessAction[] = ["install", "update", "signin"];
  * uses the stored values, not the merged ones, so a global save changes it even when the
  * repo overrides the same key.
  */
-function limitsRevision(globalText: string, repoText: string): string {
+function limitsRevision(globalText: string, repoText: string, projectText?: string): string {
   const stored = (text: string) => {
     try {
       const l = (parse(text).limits ?? {}) as Record<string, unknown>;
@@ -107,7 +111,14 @@ function limitsRevision(globalText: string, repoText: string): string {
     }
   };
   return createHash("sha256")
-    .update(JSON.stringify({ global: stored(globalText), repo: stored(repoText) }))
+    .update(
+      JSON.stringify({
+        global: stored(globalText),
+        repo: stored(repoText),
+        // Only with a Project, so a revision read before D-091 stays valid without one.
+        ...(projectText === undefined ? {} : { project: stored(projectText) }),
+      }),
+    )
     .digest("hex")
     .slice(0, 16);
 }
@@ -330,9 +341,9 @@ function serial() {
 }
 
 /** Checks a whole config file before it is written; a problem is a 400 that names it. */
-function validateConfigText(text: string, file: string): void {
+function validateConfigText(text: string, file: string, scope: ConfigScope = "global"): void {
   try {
-    parseConfigFile(parse(text), file);
+    parseConfigFile(parse(text), file, scope);
   } catch (e) {
     const message = e instanceof ConfigError || e instanceof Error ? e.message : String(e);
     throw new HttpError(400, "invalid_body", message);
@@ -764,8 +775,16 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     /** The workspace's parsed tables, to find the fields it shadows. */
     workspaceAgents: Record<string, object>;
     skills: string[];
+    /** The `[agents.*]` tables of the Project config.toml, when a Project lists the repo. */
+    projectTables: Set<string>;
+    /** The Project that lists the repo, if any (D-091). */
+    project: Project | undefined;
     /** The own block of each layer, by agent name, and how each is stored (MET-395). */
-    own: { global: Map<string, OwnBlock>; repo: Map<string, OwnBlock> };
+    own: {
+      global: Map<string, OwnBlock>;
+      project: Map<string, OwnBlock>;
+      repo: Map<string, OwnBlock>;
+    };
     limits: TeamLimits;
     /** The installed, enabled skills and the roles that keep each (MET-396). */
     skillRoles: TeamSkill[];
@@ -780,7 +799,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
 
   async function readTeam() {
     const project = await findProjectForRepo(options.globalDir, options.repoDir);
-    const [merged, base, file, globalText] = await Promise.all([
+    const [merged, base, file, globalText, projectText] = await Promise.all([
       loadConfig({
         globalDir: options.globalDir,
         ...(project === undefined ? {} : { projectDir: project.dir }),
@@ -789,6 +808,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       loadConfig({ globalDir: options.globalDir }),
       readText(workspaceFile),
       readText(globalFile),
+      project === undefined
+        ? Promise.resolve(undefined)
+        : readText(join(project.dir, "config.toml")),
     ]);
     const tables =
       file === "" ? {} : (parseConfigFile(parse(file), ".harnessd/config.toml").agents ?? {});
@@ -796,12 +818,14 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       globalText === ""
         ? {}
         : (parseConfigFile(parse(globalText), "~/.harnessd/config.toml").agents ?? {});
-    const [globalLayer, repoLayer] = await Promise.all([
+    const [globalLayer, projectLayer, repoLayer] = await Promise.all([
       loadLayer(options.globalDir, "global"),
+      project === undefined ? Promise.resolve(undefined) : loadLayer(project.dir, "project"),
       loadLayer(join(options.repoDir, ".harnessd"), "repo"),
     ]);
     const own = {
       global: ownBlocks(globalLayer),
+      project: projectLayer === undefined ? new Map<string, OwnBlock>() : ownBlocks(projectLayer),
       repo: ownBlocks(repoLayer),
     };
     const agents: TeamAgent[] = Object.values(merged.agents).map((a) => ({
@@ -850,10 +874,12 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     const limits: TeamLimits = {
       token_budget: { S: budget.S, M: budget.M },
       cached_token_weight: weight,
-      revision: limitsRevision(globalText, file),
+      revision: limitsRevision(globalText, file, projectText),
     };
     return {
       own,
+      project,
+      projectTables: new Set(Object.keys(projectLayer?.agents ?? {})),
       limits,
       agents,
       revision: teamRevision(agents),
@@ -919,7 +945,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       throw new HttpError(
         400,
         "invalid_body",
-        'send { "agents": [{ "name", "role", "harness", "model"?, "effort"?, "skills"?, "instructions"?, "fallbacks"? }], "revision"?, "layer"?: "repo" | "global" }',
+        'send { "agents": [{ "name", "role", "harness", "model"?, "effort"?, "skills"?, "instructions"?, "fallbacks"? }], "revision"?, "layer"?: "project" | "repo" | "global" }',
       );
     }
     return (agents as TeamRow[]).map((a) => ({
@@ -973,21 +999,71 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     );
   }
 
-  /** The layer a save writes; a missing value means the repo (MET-387). */
-  function layerOf(body: unknown): "repo" | "global" {
+  /**
+   * The layer a save writes (MET-387, D-086, D-089). A missing value means the Project when
+   * one lists the repo (D-091), else the repo. `project` with no Project is a 400.
+   */
+  function layerOf(body: unknown, project: Project | undefined): SaveLayer {
     const layer = (body as { layer?: unknown } | null)?.layer;
-    if (layer === undefined || layer === "repo") return "repo";
-    if (layer === "global") return "global";
-    throw new HttpError(400, "invalid_body", 'layer must be "repo" or "global".');
+    if (layer === undefined) return project === undefined ? "repo" : "project";
+    if (layer === "repo" || layer === "global") return layer;
+    if (layer === "project") {
+      if (project === undefined) {
+        throw new HttpError(
+          400,
+          "invalid_body",
+          "No Project lists this repo, so there is no project layer.",
+        );
+      }
+      return "project";
+    }
+    throw new HttpError(400, "invalid_body", 'layer must be "project", "repo" or "global".');
+  }
+
+  /** The file, folder, label and scope one save layer writes. */
+  function layerTarget(
+    layer: SaveLayer,
+    project: Project | undefined,
+  ): { file: string; dir: string; label: string; scope: ConfigScope } {
+    if (layer === "global") {
+      return {
+        file: globalFile,
+        dir: options.globalDir,
+        label: "~/.harnessd/config.toml",
+        scope: "global",
+      };
+    }
+    if (layer === "project" && project !== undefined) {
+      return {
+        file: join(project.dir, "config.toml"),
+        dir: project.dir,
+        label: `Project ${project.name} config.toml`,
+        scope: "project",
+      };
+    }
+    return {
+      file: workspaceFile,
+      dir: join(options.repoDir, ".harnessd"),
+      label: ".harnessd/config.toml",
+      scope: "repo",
+    };
   }
 
   async function saveTeam(body: unknown) {
     const rows = rowsOf(body);
-    const layer = layerOf(body);
-    const global = layer === "global";
     const current = await teamState();
-    const layerTables = global ? current.globalTables : current.tables;
-    const layerFile = global ? "~/.harnessd/config.toml" : ".harnessd/config.toml";
+    const layer = layerOf(body, current.project);
+    const global = layer === "global";
+    // The global and Project layers both hold a whole roster, so they share the rules below.
+    const roster = layer !== "repo";
+    const layerTables =
+      layer === "global"
+        ? current.globalTables
+        : layer === "project"
+          ? current.projectTables
+          : current.tables;
+    const targetLayer = layerTarget(layer, current.project);
+    const layerFile = targetLayer.label;
     const fields = validateTeam(rows, { skills: current.skills });
     if (Object.keys(fields).length > 0) {
       throw new HttpError(400, "invalid_body", Object.values(fields)[0] ?? "invalid team", fields);
@@ -1015,7 +1091,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
             ? "is a default agent"
             : global
               ? "is set outside the global config.toml"
-              : "is set outside this repo's config.toml";
+              : layer === "project"
+                ? "is set outside the Project config.toml"
+                : "is set outside this repo's config.toml";
         throw new HttpError(
           400,
           "invalid_body",
@@ -1032,7 +1110,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     const departing = current.agents.filter(
       (agent) =>
         !wanted.has(agent.name) &&
-        (global ? layerTables.has(agent.name) && !(agent.name in DEFAULT_AGENTS) : agent.removable),
+        (roster ? layerTables.has(agent.name) && !(agent.name in DEFAULT_AGENTS) : agent.removable),
     );
     const excluded = departing.flatMap((agent) =>
       agent.character === undefined ? [] : [agent.character],
@@ -1043,7 +1121,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     let addition = 0;
     /** Own blocks the layer keeps in agents/<name>.md: only the body is rewritten (MET-395). */
     const bodies = new Map<string, string>();
-    const ownOf = global ? current.own.global : current.own.repo;
+    const ownOf = current.own[layer];
     for (const row of rows) {
       const now = merged.get(row.name);
       const block = ownOf.get(row.name);
@@ -1112,8 +1190,8 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     if (Object.keys(change.set).length === 0 && change.remove.length === 0 && bodies.size === 0) {
       return { ...(await team()), synced: [] as string[] };
     }
-    const target = global ? globalFile : workspaceFile;
-    const layerDir = global ? options.globalDir : join(options.repoDir, ".harnessd");
+    const target = targetLayer.file;
+    const layerDir = targetLayer.dir;
     const write = async (): Promise<void> => {
       let text: string | undefined;
       if (Object.keys(change.set).length > 0 || change.remove.length > 0) {
@@ -1123,7 +1201,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
           if (e instanceof TeamEditError) throw new HttpError(400, "invalid_body", e.message);
           throw e;
         }
-        validateConfigText(text, layerFile);
+        validateConfigText(text, layerFile, targetLayer.scope);
       }
       // MET-395: rewrite the body of each agents/<name>.md and keep its frontmatter.
       const files = new Map<string, string>();
@@ -1148,11 +1226,12 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       if (text !== undefined) await writeAtomic(target, text);
     };
     // The secret store edits the global file too; the lock keeps either from losing the other.
-    if (global) await withFileLock(globalFile, write);
+    if (roster) await withFileLock(target, write);
     else await write();
-    // The repo's own keys that hide a global write: the merge order is global, workspace, agent.
+    // The repo's own keys that hide a global or Project write: the merge order is global,
+    // Project, repo, agent (D-091).
     const shadowed: Record<string, string[]> = {};
-    if (global) {
+    if (roster) {
       for (const [name, entry] of Object.entries(change.set)) {
         const repo = current.workspaceAgents[name] as Record<string, unknown> | undefined;
         if (repo === undefined) continue;
@@ -1208,10 +1287,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       throw new HttpError(
         400,
         "invalid_body",
-        'send { "S"?, "M"?, "layer"?: "repo" | "global", "revision" }',
+        'send { "S"?, "M"?, "layer"?: "project" | "repo" | "global", "revision" }',
       );
     }
-    const layer = layerOf(body);
+    const project = await findProjectForRepo(options.globalDir, options.repoDir);
+    const layer = layerOf(body, project);
     const fields = validateTokenBudget(b);
     if (Object.keys(fields).length > 0) {
       throw new HttpError(400, "invalid_body", Object.values(fields)[0] ?? "invalid", fields);
@@ -1220,11 +1300,16 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       ...(b.S === undefined ? {} : { S: b.S as number }),
       ...(b.M === undefined ? {} : { M: b.M as number }),
     };
-    const global = layer === "global";
-    const target = global ? globalFile : workspaceFile;
+    const targetLayer = layerTarget(layer, project);
+    const target = targetLayer.file;
+    const projectFile = project === undefined ? undefined : join(project.dir, "config.toml");
     const write = async (): Promise<void> => {
       // Checked under the same lock as the write, so two saves cannot both pass.
-      const now = limitsRevision(await readText(globalFile), await readText(workspaceFile));
+      const now = limitsRevision(
+        await readText(globalFile),
+        await readText(workspaceFile),
+        projectFile === undefined ? undefined : await readText(projectFile),
+      );
       if (b.revision !== now) {
         throw new HttpError(
           409,
@@ -1239,10 +1324,10 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         if (e instanceof TeamEditError) throw new HttpError(400, "invalid_body", e.message);
         throw e;
       }
-      validateConfigText(text, global ? "~/.harnessd/config.toml" : ".harnessd/config.toml");
+      validateConfigText(text, targetLayer.label, targetLayer.scope);
       await writeAtomic(target, text);
     };
-    if (global) await withFileLock(globalFile, write);
+    if (layer !== "repo") await withFileLock(target, write);
     else await write();
     return (await teamState()).limits;
   }

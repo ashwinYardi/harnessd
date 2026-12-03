@@ -2548,3 +2548,141 @@ test("Recheck answers 404 for an unknown harness and 400 for a body with options
     await s.close();
   }
 });
+
+// --- MET-403: the 'project' save layer (D-086, D-089, D-091) ------------------------
+
+const PROJECT_FILE = (repo: string) => `repos = [${JSON.stringify(repo)}]
+
+# The Project team.
+[agents.backend]
+role = "backend"
+harness = "claude-code"
+
+[limits]
+token_budget = { S = 3000000, M = 6000000 }
+`;
+
+/** A Project folder that lists the served repo. */
+async function withProject(s: { globalDir: string; repoDir: string }): Promise<string> {
+  const dir = join(s.globalDir, "projects", "harnessd");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "config.toml"), PROJECT_FILE(s.repoDir));
+  return join(dir, "config.toml");
+}
+
+test("with a Project, a Team save with no layer writes the Project config.toml (MET-403)", async () => {
+  const s = await serve();
+  try {
+    const projectFile = await withProject(s);
+    const repoFile = join(s.repoDir, ".harnessd", "config.toml");
+    const globalFile = join(s.globalDir, "config.toml");
+    const [repoBefore, globalBefore] = await Promise.all([
+      readFile(repoFile, "utf8"),
+      readFile(globalFile, "utf8"),
+    ]);
+    const res = await s.post("/api/team", { agents: WITH_DOCS });
+    assert.equal(res.status, 200, await res.clone().text());
+    const body = (await res.json()) as LayerBody & { synced: string[] };
+    // The response shape does not change.
+    assert.ok(Array.isArray(body.agents) && typeof body.revision === "string");
+    assert.deepEqual(body.synced, ["AGENTS.md"]);
+    assert.equal(await readFile(repoFile, "utf8"), repoBefore, "the repo file is untouched");
+    assert.equal(await readFile(globalFile, "utf8"), globalBefore, "the global file is untouched");
+    const file = await readFile(projectFile, "utf8");
+    assert.match(file, /^repos = \[/);
+    assert.match(
+      file,
+      /# The Project team\.\n\[agents\.backend\]\nrole = "backend"\nharness = "codex"\nmodel = "gpt-5"\n/,
+    );
+    assert.equal(body.agents.find((a) => a.name === "backend")?.model, "gpt-5");
+  } finally {
+    await s.close();
+  }
+});
+
+test('with a Project, layer "repo" and "global" still write their own files (MET-403)', async () => {
+  const s = await serve();
+  try {
+    const projectFile = await withProject(s);
+    const projectBefore = await readFile(projectFile, "utf8");
+    const rows = WITH_DOCS.map((r) => (r.name === "docs" ? { ...r, model: "opus" } : r));
+    const repo = await s.post("/api/team", { agents: rows, layer: "repo" });
+    assert.equal(repo.status, 200, await repo.clone().text());
+    assert.match(
+      await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"),
+      /\[agents\.docs\]\nrole = "frontend"\nharness = "claude-code"\nmodel = "opus"/,
+    );
+    const global = await s.post("/api/team", {
+      agents: rows.map((r) => (r.name === "qa" ? { ...r, model: "sonnet" } : r)),
+      layer: "global",
+    });
+    assert.equal(global.status, 200, await global.clone().text());
+    assert.match(await readFile(join(s.globalDir, "config.toml"), "utf8"), /\[agents\.qa\]/);
+    assert.equal(
+      await readFile(projectFile, "utf8"),
+      projectBefore,
+      "the Project file is untouched",
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+test('layer "project" with no Project is a 400 that writes nothing (MET-403)', async () => {
+  const s = await serve();
+  try {
+    const repoFile = join(s.repoDir, ".harnessd", "config.toml");
+    const before = await readFile(repoFile, "utf8");
+    const res = await s.post("/api/team", { agents: WITH_DOCS, layer: "project" });
+    assert.equal(res.status, 400);
+    assert.match(((await res.json()) as { message: string }).message, /No Project lists this repo/);
+    const budget = await s.post("/api/limits/token-budget", {
+      S: 1,
+      layer: "project",
+      revision: ((await s.get("/api/team")) as LayerBody).limits.revision,
+    });
+    assert.equal(budget.status, 400);
+    assert.equal(await readFile(repoFile, "utf8"), before);
+    assert.deepEqual(s.syncs, []);
+  } finally {
+    await s.close();
+  }
+});
+
+test("with a Project, a token budget save with no layer writes the Project file; repo still works (MET-403)", async () => {
+  const s = await serve();
+  try {
+    const projectFile = await withProject(s);
+    const repoFile = join(s.repoDir, ".harnessd", "config.toml");
+    const repoBefore = await readFile(repoFile, "utf8");
+    const read = (await s.get("/api/team")) as LayerBody;
+    assert.deepEqual(read.limits.token_budget, { S: 3_000_000, M: 6_000_000 });
+    const res = await s.post("/api/limits/token-budget", {
+      M: 7_000_000,
+      revision: read.limits.revision,
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const answer = (await res.json()) as LayerBody["limits"];
+    assert.deepEqual(answer.token_budget, { S: 3_000_000, M: 7_000_000 });
+    assert.match(
+      await readFile(projectFile, "utf8"),
+      /token_budget = \{ S = 3000000, M = 7000000 \}/,
+    );
+    assert.equal(await readFile(repoFile, "utf8"), repoBefore);
+    // The revision covers the Project file: the old one is stale now.
+    const stale = await s.post("/api/limits/token-budget", {
+      S: 1,
+      revision: read.limits.revision,
+    });
+    assert.equal(stale.status, 409);
+    const repo = await s.post("/api/limits/token-budget", {
+      S: 1_500_000,
+      layer: "repo",
+      revision: answer.revision,
+    });
+    assert.equal(repo.status, 200, await repo.clone().text());
+    assert.match(await readFile(repoFile, "utf8"), /S = 1500000/);
+  } finally {
+    await s.close();
+  }
+});

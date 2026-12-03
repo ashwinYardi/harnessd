@@ -23,6 +23,7 @@ import {
   slackIssue,
   slackNoticeText,
 } from "./notifier.ts";
+import { loopStateDir } from "./state.ts";
 
 export interface SummaryState {
   version: 1;
@@ -301,8 +302,9 @@ export function createDailySummary(options: DailySummaryOptions): DailySummary {
   };
 }
 
-export function summaryStatePath(repoDir: string): string {
-  return join(repoDir, ".harnessd", "state", "summary.json");
+/** `<project>/state/summary.json`, or `<repo>/.harnessd/state/summary.json` with no Project. */
+export function summaryStatePath(repoDir: string, projectDir?: string): string {
+  return join(loopStateDir(repoDir, projectDir), "summary.json");
 }
 
 function isHoldEvent(value: unknown): value is HoldEvent {
@@ -334,8 +336,8 @@ function isNotice(value: unknown): value is { at: string; notice: Notice } {
 }
 
 /** `<repo>/.harnessd/state/summary.json`. A missing file is empty; an unreadable one is moved aside. */
-export function createFileSummaryStore(repoDir: string): SummaryStore {
-  const file = summaryStatePath(repoDir);
+export function createFileSummaryStore(repoDir: string, projectDir?: string): SummaryStore {
+  const file = summaryStatePath(repoDir, projectDir);
   return {
     async load() {
       let text: string;

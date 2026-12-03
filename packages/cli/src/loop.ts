@@ -15,11 +15,13 @@ import {
   detectSelfUpdate,
   failedByTimeout,
   failedTransiently,
+  findProjectForRepo,
   type GitHub,
   headCommit,
   isBlocking,
   loadConfigForRepo,
   mergeLayers,
+  migrateRepoToProject,
   originHeadBranch,
   removeDaemonInfo,
   runStatus,
@@ -255,6 +257,8 @@ export async function createSelfUpdate(options: {
   detection: Detection;
   github: GitHub;
   repoDir: string;
+  /** The Project folder when a Project lists the repo: loop.json lives there (D-091). */
+  projectDir?: string;
   log: (line: string) => void;
   runner?: SelfUpdateRunner;
 }): Promise<SelfUpdater | undefined> {
@@ -264,7 +268,7 @@ export async function createSelfUpdate(options: {
     (await options.github.defaultBranch().catch(() => undefined)) ??
     (await originHeadBranch(detection.installRoot, options.runner)) ??
     "main";
-  const store = createFileLoopStore(options.repoDir);
+  const store = createFileLoopStore(options.repoDir, options.projectDir);
   const runningCommit = await headCommit(detection.installRoot, options.runner);
   return createSelfUpdater({
     ...(runningCommit ? { runningCommit } : {}),
@@ -305,6 +309,10 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
   const globalDir = defaultGlobalDir(env);
   const checks = io.checks ?? runStatus;
   const log = (line: string) => io.out(`${new Date().toISOString()} ${line}`);
+
+  // MET-403: the first start moves the repo into its Project before the loop state, the chat
+  // store or the vault opens. It runs in setup too; `--once` never migrates. It never throws.
+  if (!parsed.once) await migrateRepoToProject({ globalDir, repoDir, log });
 
   // The port is read on its own, so a missing key or team still serves the app.
   let port: number;
@@ -365,10 +373,12 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
       app.selfUpdateRunner,
     );
     if (detection.kind === "on") selfUpdateLine = "Self-update detected the install clone.";
+    const project = await findProjectForRepo(globalDir, repoDir).catch(() => undefined);
     selfUpdater ??= await createSelfUpdate({
       detection,
       github: app.github,
       repoDir,
+      ...(project === undefined ? {} : { projectDir: project.dir }),
       log: app.log,
       ...(app.selfUpdateRunner ? { runner: app.selfUpdateRunner } : {}),
     });

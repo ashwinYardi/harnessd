@@ -1,6 +1,12 @@
 import { resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { defaultGlobalDir, findRepoRoot, serveMemory, syncRepo, vaultDirs } from "@harnessd/daemon";
+import {
+  defaultGlobalDir,
+  findRepoRoot,
+  serveMemory,
+  syncRepo,
+  vaultDirsForRepo,
+} from "@harnessd/daemon";
 import { ConfigError, VERSION } from "@harnessd/shared";
 import { runCtl } from "./ctl.ts";
 import { type RunChecks, runDoctor } from "./doctor.ts";
@@ -93,7 +99,8 @@ async function mcp(args: readonly string[], io: CliIO): Promise<number> {
   const repoDir =
     workspace === undefined ? await findRepoRoot(cwd, globalDir) : resolve(cwd, workspace);
   await serveMemory({
-    vaults: vaultDirs(globalDir, repoDir),
+    // The Project vault when a Project lists the repo (D-091).
+    vaults: await vaultDirsForRepo(globalDir, repoDir),
     input: io.stdin ?? process.stdin,
     output: io.stdout ?? process.stdout,
   });

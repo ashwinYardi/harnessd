@@ -1,4 +1,5 @@
-// Loop state at `<repo>/.harnessd/state/loop.json`. Linear stays the source of truth;
+// Loop state at `<project>/state/loop.json`, or `<repo>/.harnessd/state/loop.json` when no
+// Project lists the repo (D-091). Linear stays the source of truth;
 // this only remembers what a crash would otherwise lose. See docs/LOOP.md.
 import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
@@ -540,8 +541,16 @@ export interface LoopStore {
   save(state: LoopState): Promise<void>;
 }
 
-export function loopStatePath(repoDir: string): string {
-  return join(repoDir, ".harnessd", "state", "loop.json");
+/**
+ * The folder that holds the loop state: `<project>/state` when a Project lists the repo
+ * (D-091), else the old `<repo>/.harnessd/state`.
+ */
+export function loopStateDir(repoDir: string, projectDir?: string): string {
+  return projectDir === undefined ? join(repoDir, ".harnessd", "state") : join(projectDir, "state");
+}
+
+export function loopStatePath(repoDir: string, projectDir?: string): string {
+  return join(loopStateDir(repoDir, projectDir), "loop.json");
 }
 
 function isRun(value: unknown): value is InFlightRun {
@@ -1428,8 +1437,8 @@ export function parseLoopState(text: string): LoopState {
  * state; an unreadable one is moved aside to `loop.json.corrupt-<ts>` and the loop
  * starts empty, since Linear holds the real state. The folder gets a `.gitignore`.
  */
-export function createFileLoopStore(repoDir: string): LoopStore {
-  const file = loopStatePath(repoDir);
+export function createFileLoopStore(repoDir: string, projectDir?: string): LoopStore {
+  const file = loopStatePath(repoDir, projectDir);
   return {
     async load() {
       let text: string;

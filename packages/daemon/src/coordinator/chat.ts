@@ -82,6 +82,8 @@ export interface CoordinatorChatOptions {
   globalDir: string;
   /** The repo name the daemon shows; defaults to the path's base name. */
   repoName?: string;
+  /** The Project folder when a Project lists the repo: the thread lives there (D-091). */
+  projectDir?: string;
   skillsDir?: string;
   /** The active task source, named in the base prompt (MET-392). Default `linear`. */
   taskSource?: () => TaskSourceId;
@@ -291,7 +293,12 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-function ctlShimPath(input: { home: string; repoDir: string; repoName?: string }): {
+function ctlShimPath(input: {
+  home: string;
+  repoDir: string;
+  repoName?: string;
+  projectDir?: string | undefined;
+}): {
   dir: string;
   shim: string;
 } {
@@ -300,6 +307,7 @@ function ctlShimPath(input: { home: string; repoDir: string; repoName?: string }
       home: input.home,
       repoDir: input.repoDir,
       ...(input.repoName === undefined ? {} : { repoName: input.repoName }),
+      projectDir: input.projectDir,
     }),
     "bin",
   );
@@ -311,6 +319,7 @@ function ensureCtlShim(input: {
   home: string;
   repoDir: string;
   repoName?: string;
+  projectDir?: string | undefined;
   node: string;
   bin: string;
 }): CtlCommand {
@@ -345,6 +354,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         home: options.globalDir,
         repoDir: options.repoDir,
         ...(options.repoName === undefined ? {} : { repoName: options.repoName }),
+        projectDir: options.projectDir,
         ...resolved,
       });
     } catch (error) {
@@ -352,6 +362,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         home: options.globalDir,
         repoDir: options.repoDir,
         ...(options.repoName === undefined ? {} : { repoName: options.repoName }),
+        projectDir: options.projectDir,
       });
       shimError = `could not write ${shim}: ${(error as Error).message}`;
       options.log(`coordinator chat: the ctl shim is unavailable: ${shimError}`);
@@ -370,6 +381,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         home: options.globalDir,
         repoDir: options.repoDir,
         ...(options.repoName === undefined ? {} : { repoName: options.repoName }),
+        ...(options.projectDir === undefined ? {} : { projectDir: options.projectDir }),
         cwd: options.repoDir,
         now,
         log: options.log,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmodSync, existsSync, readdirSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -8,7 +8,10 @@ import { fileURLToPath } from "node:url";
 import {
   agentForRole,
   type Check,
+  createFileLoopStore,
   createFilePauseStore,
+  emptyLoopState,
+  findProjectForRepo,
   type GitHub,
   harnessForRun,
   type LinearClient,
@@ -309,7 +312,9 @@ test("run serves the UI and its read routes next to the pause API", async () => 
     },
   });
   assert.equal(code, 0);
-  assert.match(s.out[0] ?? "", /^harnessd run: UI and API at http:\/\/127\.0\.0\.1:\d+$/);
+  // The first start logs the Project migration first (MET-403), then the API line.
+  assert.match(s.out[0] ?? "", / migration: moved this repo into Project "repo" /);
+  assert.match(s.out[1] ?? "", /^harnessd run: UI and API at http:\/\/127\.0\.0\.1:\d+$/);
   assert.equal(page, "<!doctype html><title>harnessd</title>");
   assert.deepEqual(
     (agents as { agents: { name: string }[] }).agents.map((a) => a.name),
@@ -1160,4 +1165,41 @@ test("GET /api/status may cache the worktree-write check; POST /api/start checks
     [true, false, true],
     "run and Start check afresh; GET /api/status may use the cache",
   );
+});
+
+test("the first run moves the repo into its Project; --once never migrates (MET-403)", async () => {
+  const s = await setup({ LINEAR_API_KEY: "k" }, PAUSED_CONFIG);
+  await createFilePauseStore(s.home).pause();
+  const state = join(s.repo, ".harnessd", "state");
+  await mkdir(state, { recursive: true });
+  const loop = `${JSON.stringify({ ...emptyLoopState(), attempts: { "issue-1": 1 } })}\n`;
+  await writeFile(join(state, "loop.json"), loop);
+
+  // --once runs on the old layout and moves nothing.
+  assert.equal(await run(["run", "--once"], s.io), 0);
+  assert.equal(await findProjectForRepo(s.home, s.repo), undefined);
+  assert.equal(existsSync(join(s.home, "backups")), false);
+  assert.equal(await readFile(join(state, "loop.json"), "utf8"), loop);
+
+  // The first `harnessd run` migrates before the loop state opens.
+  let attempts: unknown;
+  const code = await runLoop([], {
+    ...s.io,
+    stopSignal: async () => {
+      const project = await findProjectForRepo(s.home, s.repo);
+      attempts = (await createFileLoopStore(s.repo, project?.dir).load()).attempts;
+      return "SIGTERM";
+    },
+  });
+  assert.equal(code, 0);
+  const project = await findProjectForRepo(s.home, s.repo);
+  assert.equal(project?.name, "repo");
+  assert.deepEqual(attempts, { "issue-1": 1 }, "the loop loads the same loop.json content");
+  assert.equal(existsSync(state), false);
+  assert.equal(readdirSync(join(s.home, "backups")).length, 1);
+  assert.ok(s.out.some((l) => l.includes('moved this repo into Project "repo"')));
+
+  // The second run moves nothing and writes no second backup.
+  assert.equal(await runLoop([], { ...s.io, stopSignal: async () => "SIGTERM" }), 0);
+  assert.equal(readdirSync(join(s.home, "backups")).length, 1);
 });

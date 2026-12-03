@@ -1190,3 +1190,19 @@ test("a hold a limit read ended survives a reload, and an old limits key still l
     "claude-code": { until: "2026-11-21T10:00:00.000Z", since: "2026-11-21T09:00:00.000Z" },
   });
 });
+
+test("with a Project, loop state lives in <project>/state (D-091); without one, in the repo", async () => {
+  const dir = await repo();
+  const project = join(dir, "home", "projects", "harnessd");
+  assert.equal(loopStatePath(dir, project), join(project, "state", "loop.json"));
+  assert.equal(loopStatePath(dir, undefined), join(dir, ".harnessd", "state", "loop.json"));
+  const store = createFileLoopStore(dir, project);
+  await store.save({ ...emptyLoopState(), lastPollAt: "2026-12-03T09:00:00.000Z" });
+  assert.equal(
+    (await createFileLoopStore(dir, project).load()).lastPollAt,
+    "2026-12-03T09:00:00.000Z",
+  );
+  // The repo path holds nothing: the Project folder is the one store.
+  assert.deepEqual(await createFileLoopStore(dir).load(), emptyLoopState());
+  assert.ok((await readdir(join(project, "state"))).includes("loop.json"));
+});

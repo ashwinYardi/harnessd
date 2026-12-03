@@ -1783,7 +1783,7 @@ const layerRadios = (): HTMLInputElement[] => [
   ...document.querySelectorAll<HTMLInputElement>('input[name="team-layer"]'),
 ];
 
-test("the layer control starts on This repo with its file path, and a save sends layer repo", async () => {
+test("the layer control starts on This repo with its file path, and a save sends no layer", async () => {
   await renderTeam();
   const [repo, all] = layerRadios();
   expect(repo?.checked).toBe(true);
@@ -1792,6 +1792,21 @@ test("the layer control starts on This repo with its file path, and a save sends
   expect(document.querySelector('[data-slot="team-layer-file"]')?.textContent).toBe(
     ".harnessd/config.toml",
   );
+  await openMenu(trigger(card("frontend") as HTMLElement, "Model of frontend"));
+  await pick("opus");
+  // No pick: the daemon's default applies, the Project when one lists the repo (MET-403).
+  expect(((posts[0]?.body ?? {}) as { layer?: string }).layer).toBeUndefined();
+});
+
+test("picking This repo after All repos sends layer repo with the next save (MET-403)", async () => {
+  await renderTeam();
+  const [repo, all] = layerRadios();
+  await act(async () => {
+    all?.click();
+  });
+  await act(async () => {
+    repo?.click();
+  });
   await openMenu(trigger(card("frontend") as HTMLElement, "Model of frontend"));
   await pick("opus");
   expect(((posts[0]?.body ?? {}) as { layer?: string }).layer).toBe("repo");

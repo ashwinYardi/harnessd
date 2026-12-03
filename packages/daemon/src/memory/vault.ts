@@ -3,21 +3,39 @@
 import type { Dirent } from "node:fs";
 import { mkdir, readdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { findProjectForRepo } from "../config/project.ts";
 import { yamlString } from "../sync/format.ts";
 
 export type VaultScope = "global" | "workspace";
 
-/** Vault folders by scope. `workspace` is missing outside a repo with `.harnessd/`. */
+/**
+ * Vault folders by scope. `workspace` is the Project vault (scope name `project`, alias
+ * `workspace`, D-091); it is missing outside a repo with `.harnessd/`.
+ */
 export interface Vaults {
   global: string;
   workspace?: string;
 }
 
-/** `<globalDir>/vault` and, for a repo, `<repo>/.harnessd/vault`. */
-export function vaultDirs(globalDir: string, repoDir?: string): Vaults {
+/**
+ * `<globalDir>/vault` and, for a repo, its Project's `<project>/vault` (D-005, D-091).
+ * With no Project the repo keeps the old `<repo>/.harnessd/vault`.
+ */
+export function vaultDirs(globalDir: string, repoDir?: string, projectDir?: string): Vaults {
   const vaults: Vaults = { global: join(globalDir, "vault") };
-  if (repoDir !== undefined) vaults.workspace = join(repoDir, ".harnessd", "vault");
+  if (projectDir !== undefined) vaults.workspace = join(projectDir, "vault");
+  else if (repoDir !== undefined) vaults.workspace = join(repoDir, ".harnessd", "vault");
   return vaults;
+}
+
+/**
+ * {@link vaultDirs} with the Project looked up: the Project that lists `repoDir`. A
+ * config the lookup cannot read falls back to the repo's own vault.
+ */
+export async function vaultDirsForRepo(globalDir: string, repoDir?: string): Promise<Vaults> {
+  if (repoDir === undefined) return vaultDirs(globalDir);
+  const project = await findProjectForRepo(globalDir, repoDir).catch(() => undefined);
+  return vaultDirs(globalDir, repoDir, project?.dir);
 }
 
 /**
