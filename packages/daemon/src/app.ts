@@ -61,6 +61,7 @@ import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
 import {
   createLoopGroup,
+  createTeamAliases,
   isProjectCheck,
   type LoopGroup,
   type ProjectLoopSpec,
@@ -394,10 +395,12 @@ interface Built {
   config: MergedConfig;
   visibility: Visibility;
   /**
-   * The Ready queue this loop polls, from the same config read that built its task source.
-   * The loop claims it at activation (D-087); undefined for markdown.
+   * The task source and the config read that built it. The Ready queue this loop polls,
+   * and so the queue it owns, comes from these two (D-087). `config` can move on with a
+   * team save; these do not.
    */
-  sourceKey: string | undefined;
+  source: string;
+  sourceConfig: MergedConfig;
 }
 
 const isBlocker = (value: Built | LoopBlocker): value is LoopBlocker => !("loop" in value);
@@ -447,11 +450,6 @@ interface Unit {
   active: Built | undefined;
   initial: Built | LoopBlocker | undefined;
   readinessState: LoopReadiness | undefined;
-  /**
-   * The team id the latest linear.team check resolved, and the configured id it resolved
-   * from. A build uses it only when its own config still names that id.
-   */
-  resolvedTeam: { from: string; to: string } | undefined;
   setupConfig: MergedConfig;
   setupBlocking: string[];
   chat: CoordinatorChat;
@@ -552,7 +550,27 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     secrets,
     limits,
     ...(deps.taskSources ? { taskSources: deps.taskSources } : {}),
+    // Each linear.team check teaches the daemon a team's key and id (D-087, MET-406).
+    onLinearTeam: (team) => {
+      teamAliases.learn(team);
+      deps.status.onLinearTeam?.(team);
+    },
   };
+  const teamAliases = createTeamAliases();
+  /**
+   * The Ready queue a source and config read name, with the team key or id made one name.
+   * Every shared-source check and every claim uses it, each time with the latest team facts.
+   */
+  const scopeKey = (source: string, config: MergedConfig): string | undefined => {
+    const teamId = linearScope(config)?.teamId;
+    return sharedSourceKey(
+      source,
+      config,
+      teamId === undefined ? undefined : teamAliases.canonical(teamId),
+    );
+  };
+  /** The queue a running loop owns: the one its task source was built to poll. */
+  const ownedKey = (built: Built): string | undefined => scopeKey(built.source, built.sourceConfig);
   // D-092: one hold store and one scheduler per daemon. Every Project loop shares them.
   const holds = createFileHoldStore(deps.globalDir);
   let globalLimits = {
@@ -654,14 +672,14 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       taskSources,
     });
     if (!ready.ready) return ready;
-    const key = sharedSourceKey(ready.source, ready.config);
+    const key = scopeKey(ready.source, ready.config);
     if (key === undefined) return ready;
     const others: Array<{ name: string; key: string | undefined; active?: boolean }> = [];
     for (const other of units) {
       if (other === unit) continue;
       if (other.active !== undefined) {
         // A running loop owns its claimed scope, whatever its name or its config now.
-        others.push({ name: other.spec.name, key: other.active.sourceKey, active: true });
+        others.push({ name: other.spec.name, key: ownedKey(other.active), active: true });
         continue;
       }
       if (other.spec.name >= unit.spec.name) continue;
@@ -672,7 +690,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         });
         others.push({
           name: other.spec.name,
-          key: sharedSourceKey(resolveTaskSource(config), config),
+          key: scopeKey(resolveTaskSource(config), config),
         });
       } catch {
         // A Project whose config does not load reads no source.
@@ -698,26 +716,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       }),
     );
     const scopes = await Promise.all(
-      units.map(async (unit, index) => {
+      units.map(async (unit) => {
         // A running loop keeps the scope it claimed when it started.
         if (unit.active !== undefined) {
-          return { name: unit.spec.name, key: unit.active.sourceKey, active: true };
+          return { name: unit.spec.name, key: ownedKey(unit.active), active: true };
         }
-        const team = additional[index]?.find(
-          (check) => check.id === "linear.team" && check.state === "ok",
-        );
         const config = await loadConfigForRepo({
           globalDir: deps.globalDir,
           repoDir: unit.spec.repoDir,
         }).catch(() => undefined);
-        // The resolved team id when the team check passed, else the configured one.
-        const from = config === undefined ? undefined : linearScope(config)?.teamId;
-        unit.resolvedTeam =
-          from !== undefined && team?.detail ? { from, to: team.detail } : undefined;
-        const key =
-          config === undefined
-            ? undefined
-            : sharedSourceKey(resolveTaskSource(config), config, team?.detail);
+        const key = config === undefined ? undefined : scopeKey(resolveTaskSource(config), config);
         return { name: unit.spec.name, key };
       }),
     );
@@ -765,10 +773,12 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
    * Ready queue (D-087).
    */
   const claimBlocker = (unit: Unit, built: Built): LoopBlocker | undefined => {
-    const key = built.sourceKey;
+    const key = ownedKey(built);
     if (key === undefined) return undefined;
     const owner = units
-      .filter((other) => other !== unit && other.active?.sourceKey === key)
+      .filter(
+        (other) => other !== unit && other.active !== undefined && ownedKey(other.active) === key,
+      )
       .map((other) => other.spec.name)
       .sort()[0];
     return owner === undefined
@@ -777,7 +787,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   };
 
   /**
-   * Starts a built loop: it claims its queue (`built.sourceKey`), joins the pause list and,
+   * Starts a built loop: it claims its queue (`ownedKey`), joins the pause list and,
    * once the CLI polls, polls too. A stopped loop releases its claim: only a running loop's
    * claim counts.
    */
@@ -820,7 +830,6 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     unit.active = undefined;
     unit.initial = undefined;
     unit.readinessState = undefined;
-    unit.resolvedTeam = undefined;
     unit.setupConfig = setupConfig;
     unit.setupBlocking = [];
 
@@ -1034,13 +1043,18 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         // The D-011 escalations also open a question card in the coordinator chat (MET-315).
         questions: questionFeed,
       });
-      // The queue key comes from this same config read, so the claim names the polled queue.
-      const resolved =
-        unit.resolvedTeam !== undefined && unit.resolvedTeam.from === linearScope(config)?.teamId
-          ? unit.resolvedTeam.to
-          : undefined;
-      const sourceKey = sharedSourceKey(sourceId, config, resolved);
-      return { loop, linear, adapters, team, teamId, config, visibility, sourceKey };
+      // The owned queue comes from this same config read, so the claim names the polled queue.
+      return {
+        loop,
+        linear,
+        adapters,
+        team,
+        teamId,
+        config,
+        visibility,
+        source: sourceId,
+        sourceConfig: config,
+      };
     };
 
     // The board reads the source through its cache; in setup it names the reason it is empty.

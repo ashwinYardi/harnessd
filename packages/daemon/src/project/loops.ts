@@ -94,6 +94,31 @@ export function sharedSourceOwner(
     .sort()[0];
 }
 
+/**
+ * What the daemon knows about Linear team names: a team key and its id name one team. The
+ * linear.team check teaches it each team it finds. These are facts about Linear, not about
+ * one config read, so a config edit cannot pair a team with the wrong id (D-087).
+ */
+export interface TeamAliases {
+  learn(team: { id: string; key: string }): void;
+  /** One name per team: its id when the key or id is known, else the configured value. */
+  canonical(teamId: string): string;
+}
+
+export function createTeamAliases(): TeamAliases {
+  const ids = new Map<string, string>();
+  return {
+    learn({ id, key }) {
+      ids.set(key.trim().toLowerCase(), id.trim().toLowerCase());
+      ids.set(id.trim().toLowerCase(), id.trim().toLowerCase());
+    },
+    canonical(teamId) {
+      const name = teamId.trim().toLowerCase();
+      return ids.get(name) ?? name;
+    },
+  };
+}
+
 /** The tasks.source.shared detail: it names the Project that keeps the source. */
 export function sharedSourceMessage(owner: string): string {
   return `Project "${owner}" already reads the same Linear team and project filter. Set another [linear] team_id or project for this Project.`;

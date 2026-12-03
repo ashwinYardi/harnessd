@@ -512,6 +512,8 @@ test("a Project layer with invalid settings does not prevent other Project loops
   }
 });
 
+const TEAM_UUID = "00112233-4455-6677-8899-aabbccddeeff";
+
 test("a Linear team key and UUID that resolve to the same team share the queue", async () => {
   const { app, fakes } = await threeProjects({
     global: "",
@@ -520,10 +522,11 @@ test("a Linear team key and UUID that resolve to the same team share the queue",
       a: '[linear]\nteam_id = "MET"\nproject = "Test"\n',
       b: '[linear]\nteam_id = "00112233-4455-6677-8899-aabbccddeeff"\nproject = "test"\n',
     },
-    checks: async ({ repoDir }) =>
-      repoDir.endsWith("repo-c")
-        ? []
-        : [{ id: "linear.team", state: "ok", detail: "MET", fix: "" }],
+    checks: async ({ repoDir, onLinearTeam }) => {
+      if (repoDir.endsWith("repo-c")) return [];
+      onLinearTeam?.({ id: TEAM_UUID, key: "MET" });
+      return [{ id: "linear.team", state: "ok", detail: "MET", fix: "" }];
+    },
   });
   try {
     assert.deepEqual(
@@ -714,6 +717,49 @@ test("each Project launches the Codex its checks found: PATH under a blank env, 
     }
     const launched = new Set((await readFile(marker, "utf8")).trim().split("\n"));
     assert.deepEqual([...launched].sort(), [onPath, own].sort());
+  } finally {
+    await close(app, fakes);
+  }
+});
+
+test("Start refuses a team key when a running Project owns the same team by its UUID", async () => {
+  const bad = '[limits]\nmax_concurrent = "wrong type"\n';
+  const { app, fakes, repos, globalDir } = await threeProjects({
+    global: "",
+    env: { LINEAR_API_KEY: "fixture-key" },
+    projectConfig: { a: bad, b: `[linear]\nteam_id = "${TEAM_UUID}"\nproject = "Test"\n` },
+    // Every linear.team check finds the one team: key MET, id TEAM_UUID.
+    checks: async ({ onLinearTeam }) => {
+      onLinearTeam?.({ id: TEAM_UUID, key: "MET" });
+      return [];
+    },
+  });
+  try {
+    assert.deepEqual(
+      app.projects().map(({ state }) => state),
+      ["setup", "running", "running"],
+    );
+    // a is fixed to the same team by its key, and the same project filter.
+    await writeFile(
+      join(globalDir, "projects", "a", "config.toml"),
+      `repos = [${JSON.stringify(repos.a)}]\n[linear]\nteam_id = "MET"\nproject = "test"\n`,
+    );
+    await assert.rejects(app.start(), (error: Error & { status?: number }) => {
+      assert.equal(error.status, 409);
+      assert.match(error.message, /tasks\.source\.shared/);
+      assert.match(error.message, /Project "b" already reads/);
+      return true;
+    });
+    assert.deepEqual(
+      app.projects().map(({ name, state, blocking }) => [name, state, blocking]),
+      [
+        ["a", "setup", ["tasks.source.shared"]],
+        ["b", "running", []],
+        ["c", "running", []],
+      ],
+    );
+    // Only b polls that Ready queue: a has no loop.
+    assert.equal(app.loops.list().length, 2);
   } finally {
     await close(app, fakes);
   }

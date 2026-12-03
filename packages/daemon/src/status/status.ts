@@ -137,6 +137,11 @@ export interface StatusOptions {
    * `harness.<id>.limit` check. Unset: no limit check.
    */
   limits?: LimitReader;
+  /**
+   * Called with each Linear team the linear.team check finds: its id and its key. The
+   * daemon learns from it which team keys and ids name one team (D-087, MET-406).
+   */
+  onLinearTeam?: (team: { id: string; key: string }) => void;
 }
 
 export function isBlocking(check: Check): boolean {
@@ -843,7 +848,9 @@ const LINEAR_TEAM_QUERY = `query HarnessdStatusTeam($filter: TeamFilter) {
 
 interface LinearStatus {
   viewer?: { id: string };
-  teams?: { nodes: Array<{ key: string; states: { nodes: Array<{ name: string }> } }> };
+  teams?: {
+    nodes: Array<{ id: string; key: string; states: { nodes: Array<{ name: string }> } }>;
+  };
 }
 
 function linearGroup(ctx: Ctx): Group {
@@ -945,6 +952,7 @@ function linearGroup(ctx: Ctx): Group {
           notChecked("linear.states", "linear.team"),
         ];
       }
+      ctx.o.onLinearTeam?.({ id: team.id, key: team.key });
       out.push(ok("linear.team", team.key));
       const have = new Set(team.states.nodes.map((s) => s.name.toLowerCase()));
       const missing = REQUIRED_LINEAR_STATES.filter((s) => !have.has(s.toLowerCase()));

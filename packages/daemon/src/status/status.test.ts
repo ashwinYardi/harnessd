@@ -1331,3 +1331,10 @@ test("requiredProviders reads the model of each opencode step of the fallback li
   });
   assert.deepEqual(requiredProviders(config), ["opencode-go", "zen"]);
 });
+
+test("the linear.team check reports the team it found: its id and its key (MET-406)", async () => {
+  const w = await world();
+  const teams: Array<{ id: string; key: string }> = [];
+  await runStatus({ ...w.options, onLinearTeam: (team) => teams.push(team) });
+  assert.deepEqual(teams, [{ id: "t1", key: "MET" }]);
+});

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createProject } from "../config/project.ts";
-import { planProjectLoops, sharedSourceOwner } from "./loops.ts";
+import { createTeamAliases, planProjectLoops, sharedSourceOwner } from "./loops.ts";
 
 test("the plan uses the legacy cwd only when there are no Projects", async (t) => {
   const globalDir = await mkdtemp(join(tmpdir(), "harnessd-project-loops-"));
@@ -36,4 +36,13 @@ test("a running Project owns its shared source, whatever its name (D-087)", () =
   assert.equal(sharedSourceOwner("a", key, [{ name: "b", key, active: true }]), "b");
   // A source with no key (markdown) never collides.
   assert.equal(sharedSourceOwner("a", undefined, [{ name: "b", key, active: true }]), undefined);
+});
+
+test("team aliases give a team key and its id one name", () => {
+  const aliases = createTeamAliases();
+  assert.equal(aliases.canonical("MET"), "met", "an unknown team keeps its own name");
+  aliases.learn({ id: "Team-UUID", key: "MET" });
+  assert.equal(aliases.canonical(" met "), "team-uuid");
+  assert.equal(aliases.canonical("TEAM-UUID"), "team-uuid");
+  assert.equal(aliases.canonical("OPS"), "ops");
 });
