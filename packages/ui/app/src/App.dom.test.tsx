@@ -802,15 +802,39 @@ test("Connections saves the selected Project's Linear key on the Project's route
   }
 });
 
-test("Connections under a Project says the task source is not read here and the checks are shared", async () => {
+test("Connections under a Project reads its own checks and task source (review R1)", async () => {
   READS["/api/projects"] = PROJECTS;
-  location.hash = "#/p/web/settings/connections";
-  await renderApp();
-  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
-  const note = document.querySelector('[data-slot="connections-project"]');
-  expect(note?.textContent).toContain("config.toml");
-  expect(note?.textContent).toContain("not read here");
-  expect(note?.textContent).toContain("shared by all Projects");
+  READS["/api/projects/web/status"] = {
+    checks: [
+      { id: "linear.key", state: "ok", detail: "Key set", fix: "" },
+      { id: "github.push", state: "warn", detail: "demo/web: WRITE", fix: "" },
+    ],
+  };
+  READS["/api/projects/web/task-source"] = { source: "linear", configured: null };
+  try {
+    location.hash = "#/p/web/settings/connections";
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    // The Project's own reads went out, scoped.
+    expect(requested).toContain("/api/projects/web/status");
+    expect(requested).toContain("/api/projects/web/task-source");
+    // The cards describe the Project: the fixture's repo check shows, the daemon-wide
+    // fixture's would not.
+    expect(document.querySelector("main")?.textContent).toContain("demo/web: WRITE");
+    expect(document.querySelector("main")?.textContent).toContain("Key set");
+    // The task source card shows the Project's source, read-only.
+    const card = document.querySelector('[data-slot="task-source"]');
+    const checked = card?.querySelector<HTMLInputElement>("input[type=radio]:checked");
+    expect(checked?.value).toBe("linear");
+    expect(card?.querySelector("fieldset")?.hasAttribute("disabled")).toBe(true);
+    // One plain line names what remains shared, and the header names the Project.
+    const note = document.querySelector('[data-slot="connections-project"]');
+    expect(note?.textContent).toContain("shared by all Projects");
+    expect(document.querySelector("main header")?.textContent).toContain("in web.");
+  } finally {
+    delete READS["/api/projects/web/status"];
+    delete READS["/api/projects/web/task-source"];
+  }
 });
 
 test("the Settings Team save stays in the Project the page read (review R1)", async () => {

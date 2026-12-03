@@ -3,12 +3,15 @@
 // again; the card shows only that a key is saved. The route reads nothing back, so the
 // field starts not knowing: it offers Save, and Remove for a key an earlier session saved.
 // This Project's key takes precedence over the shared Linear key on the daemon's card.
+
+import type { ProjectSecretState } from "@harnessd/shared";
 import { KeyRoundIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../components/ui/button.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import { toast } from "../../components/ui/toast.tsx";
+import type { Check } from "../../lib/checks.ts";
 import { type SecretSpec, savedToast } from "../../lib/secrets.ts";
 import { removeProjectKey, saveProjectKey } from "../../setupApi.ts";
 
@@ -30,12 +33,15 @@ export function ProjectKey({
   project,
   spec,
   title,
+  onSaved,
 }: {
   /** The Project the key belongs to; the route names it, never the mutable selection. */
   project: string;
   spec: SecretSpec;
   /** The card's name, for labels and toasts. */
   title: string;
+  /** Called with the answer's state and the Project's re-run Linear checks (review R1). */
+  onSaved?: (state: ProjectSecretState, checks: Check[]) => void;
 }) {
   const id = useId();
   const [value, setValue] = useState("");
@@ -89,6 +95,7 @@ export function ProjectKey({
       setValue("");
       setReplacing(false);
       setStored(secret.stored);
+      onSaved?.(secret, checks);
       toast.add(savedToast(title, label, "saved", checks));
       setFocus(secret.stored ? "replace" : "input");
     } catch (e) {
@@ -103,10 +110,11 @@ export function ProjectKey({
     setBusy("remove");
     setError(undefined);
     try {
-      const { checks } = await removeProjectKey(project);
+      const { secret, checks } = await removeProjectKey(project);
       setConfirming(false);
       setReplacing(false);
       setStored(false);
+      onSaved?.(secret, checks);
       toast.add(savedToast(title, label, "removed", checks));
       setFocus("input");
     } catch (e) {

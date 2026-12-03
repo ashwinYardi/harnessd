@@ -94,6 +94,11 @@ The global `POST /api/secrets/linear.api_key` and its `/remove` check the global
 | POST `/api/team` | POST `/api/projects/<name>/team` |
 | POST `/api/limits/token-budget` | POST `/api/projects/<name>/limits/token-budget` |
 
+Two reads are scoped only, so the daemon's own answers keep their unscoped form and the old-route rule never turns them into a 409:
+
+- **`GET /api/projects/<name>/status`** answers `{ "checks": Check[] }`, the full check set run with the Project's working repo and name: its config layer, its Linear key chain, and its repo's GitHub push, CI and git checks (MET-410). Unknown name: 404 `unknown_project`. One run runs at a time per Project, like the unscoped status shares one.
+- **`GET /api/projects/<name>/task-source`** answers `{ "source": TaskSourceId, "configured": TaskSourceId \| null }` — the source the Project's config selects, and the Project file's own `task_source` (null when it sets none). Read-only: the add flow or the Project's config.toml sets it. Unknown name: 404 `unknown_project`.
+
 Global routes, one form only: `/health`, `/api/pause`, `/api/resume`, `/api/status`, `/api/logs`, `/api/projects`, `/api/task-source`, every `/api/harnesses…` route (list, models, limits, install, update, sign-in, path, hold end, recheck), every `/api/setup/…` route, every `/api/secrets…` route, and the UI's files. Each body and answer below is the same in both forms.
 
 ## Routes

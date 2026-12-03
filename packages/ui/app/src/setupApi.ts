@@ -196,6 +196,17 @@ export const saveSecret = (id: SecretId, value: string) =>
   post<SecretSaved>(`/api/secrets/${id}`, { value });
 export const removeSecret = (id: SecretId) => post<SecretSaved>(`/api/secrets/${id}/remove`, {});
 /**
+ * The selected Project's own settings reads (MET-410 review R1): the connection checks and
+ * the task source bound to the Project's repo and key chain. The path names the Project, so
+ * a switch while a read is in flight cannot move it.
+ */
+export const readProjectStatus = (project: string) =>
+  request<{ checks: Check[] }>(`/api/projects/${encodeURIComponent(project)}/status`);
+export const readProjectTaskSource = (project: string) =>
+  request<{ source: "linear" | "markdown"; configured: "linear" | "markdown" | null }>(
+    `/api/projects/${encodeURIComponent(project)}/task-source`,
+  );
+/**
  * A Project's own Linear key (MET-409): write-only, and bound to the Project the path names,
  * never the mutable selection, so a switch while a save is in flight cannot move it.
  */

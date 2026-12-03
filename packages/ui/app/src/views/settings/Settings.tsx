@@ -36,7 +36,9 @@ const PAGES: ReadonlyArray<{
     page: "connections",
     title: "Connections",
     about: "Task source, GitHub, Linear, Slack, git, the port and skills.",
-    global: true,
+    // The task source, the Linear checks and the repo checks are the selected Project's
+    // (MET-410, review R1); the shared secret fields say so on the page itself.
+    global: false,
   },
   { page: "team", title: "Team", about: "Each agent's role, harness and model.", global: false },
 ];

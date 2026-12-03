@@ -6,40 +6,48 @@ import { toast } from "../components/ui/toast.tsx";
 import { isBlocking } from "../lib/checks.ts";
 import { mergeChecks } from "../lib/secrets.ts";
 
-export function useStatus() {
+/**
+ * `read` swaps the route the checks come from (MET-410 review R1): Settings under a Project
+ * reads its own scoped route, the shell keeps the daemon-wide one. The reader is stable per
+ * mount; the callers that bind a Project key the component by it.
+ */
+export function useStatus(read: () => Promise<{ checks: Check[] }> = readStatus) {
   const [status, setStatus] = useState<Load<Check[]>>({ status: "loading" });
   const [checking, setChecking] = useState(false);
   /** Counts full runs of the checks; a per-card replace does not count (MET-33). */
   const [loads, setLoads] = useState(0);
-  const load = useCallback(async (announce = false): Promise<boolean> => {
-    setChecking(true);
-    let ok = false;
-    try {
-      const { checks } = await readStatus();
-      setStatus({ status: "ready", data: checks });
-      setLoads((n) => n + 1);
-      ok = true;
-      if (announce) {
-        const bad = checks.filter(isBlocking).length;
-        toast.add(
-          bad === 0
-            ? { type: "success", title: "All required checks pass" }
-            : {
-                type: "warning",
-                title: `${bad} ${bad === 1 ? "check fails" : "checks fail"}`,
-                description: "Each card says how to fix it.",
-              },
-        );
+  const load = useCallback(
+    async (announce = false): Promise<boolean> => {
+      setChecking(true);
+      let ok = false;
+      try {
+        const { checks } = await read();
+        setStatus({ status: "ready", data: checks });
+        setLoads((n) => n + 1);
+        ok = true;
+        if (announce) {
+          const bad = checks.filter(isBlocking).length;
+          toast.add(
+            bad === 0
+              ? { type: "success", title: "All required checks pass" }
+              : {
+                  type: "warning",
+                  title: `${bad} ${bad === 1 ? "check fails" : "checks fail"}`,
+                  description: "Each card says how to fix it.",
+                },
+          );
+        }
+      } catch (e) {
+        const text = e instanceof Error ? e.message : String(e);
+        setStatus((s) => (s.status === "ready" ? s : { status: "error", error: text }));
+        if (announce) toast.add({ type: "error", title: "Check failed", description: text });
+      } finally {
+        setChecking(false);
       }
-    } catch (e) {
-      const text = e instanceof Error ? e.message : String(e);
-      setStatus((s) => (s.status === "ready" ? s : { status: "error", error: text }));
-      if (announce) toast.add({ type: "error", title: "Check failed", description: text });
-    } finally {
-      setChecking(false);
-    }
-    return ok;
-  }, []);
+      return ok;
+    },
+    [read],
+  );
   useEffect(() => {
     void load();
   }, [load]);

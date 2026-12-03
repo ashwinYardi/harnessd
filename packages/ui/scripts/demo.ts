@@ -2075,6 +2075,29 @@ function projectApi(projects: DemoProject[]): Route[] {
       },
     }),
   );
+  // The Project's own settings reads (MET-410 review R1): the demo answers with the same
+  // synthetic checks and workspace task source for every Project.
+  const settings = ["/api/status", "/api/task-source"].flatMap((path): Route[] => {
+    const route = loopApi.find((r) => r.method === "GET" && r.path === path);
+    if (route === undefined) return [];
+    return [
+      {
+        method: "GET",
+        path: `/api/projects/:project${path.slice("/api".length)}`,
+        handler: (request) => {
+          const { project: name = "" } = request.params ?? {};
+          if (!projects.some((p) => p.summary.name === name)) {
+            throw new HttpError(
+              404,
+              "unknown_project",
+              `harnessd runs no Project named "${name}".`,
+            );
+          }
+          return route.handler({ ...request, params: {} });
+        },
+      },
+    ];
+  });
   return [
     {
       method: "GET",
@@ -2083,6 +2106,7 @@ function projectApi(projects: DemoProject[]): Route[] {
     },
     ...scoped,
     ...old,
+    ...settings,
     ...loopApi.filter((r) => !isProjectRoute(r.path)),
   ];
 }
