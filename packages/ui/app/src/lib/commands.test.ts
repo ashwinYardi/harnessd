@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   type Command,
   expandAllCommand,
+  harnessCommands,
   matchCommands,
   needYouCommands,
   nextEnabled,
@@ -175,4 +176,64 @@ test("expand all is a palette command whose title and key follow the state (MET-
   closed.run();
   open.run();
   assert.equal(runs, 2);
+});
+
+test("the Harnesses actions are palette commands, one End hold per held card (MET-400)", () => {
+  const ran: string[] = [];
+  const cmds = harnessCommands(
+    [
+      { id: "claude-code", name: "Claude Code" },
+      { id: "opencode", name: "OpenCode" },
+    ],
+    (id) => ran.push(`end ${id}`),
+    () => ran.push("recheck all"),
+  );
+  assert.deepEqual(
+    cmds.map((c) => [c.id, c.title, c.group]),
+    [
+      ["end-hold-claude-code", "End hold on Claude Code", "Harnesses"],
+      ["end-hold-opencode", "End hold on OpenCode", "Harnesses"],
+      ["recheck-all-harnesses", "Recheck all harnesses", "Harnesses"],
+    ],
+  );
+  // Each carries no new global key, and the words find them.
+  assert.deepEqual(
+    matchCommands(cmds, "hold claude").map((c) => c.id),
+    ["end-hold-claude-code"],
+  );
+  assert.deepEqual(
+    matchCommands(cmds, "recheck all").map((c) => c.id),
+    ["recheck-all-harnesses"],
+  );
+  // A held card's own id is a keyword, so "opencode" finds its End hold alone.
+  assert.deepEqual(
+    matchCommands(cmds, "opencode").map((c) => c.id),
+    ["end-hold-opencode"],
+  );
+  // The caller passes only the held ones, so an unheld card has no command.
+  assert.deepEqual(
+    harnessCommands(
+      [],
+      () => ran.push("none"),
+      () => ran.push("all"),
+    ).map((c) => c.id),
+    ["recheck-all-harnesses"],
+  );
+  // A busy run disables the command it would repeat, without hiding it (review R1).
+  const busy = harnessCommands(
+    [{ id: "claude-code", name: "Claude Code" }],
+    (id) => ran.push(`end ${id}`),
+    () => ran.push("recheck all"),
+    { recheckBusy: true, ending: ["claude-code"] },
+  );
+  assert.deepEqual(
+    busy.map((c) => [c.id, c.disabled === true]),
+    [
+      ["end-hold-claude-code", true],
+      ["recheck-all-harnesses", true],
+    ],
+  );
+  cmds[0]?.run();
+  cmds[2]?.run();
+  assert.deepEqual(ran, ["end claude-code", "recheck all"]);
 });

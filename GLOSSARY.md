@@ -107,6 +107,7 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 **Limited**: the run status when the harness hit a usage or rate limit, not a task failure. A limited run uses no attempt. The result can carry the reset time (MET-70). _Avoid_: failed, rate-limited error.
 
 **Harness hold**: the time a harness gets no new runs after a limited run: until its reset time, or a backoff of 15 minutes that doubles up to 2 hours. Other harnesses keep working. Short form: hold (MET-70). _Avoid_: pause (a pause stops every run), cooldown.
+**Recheck fact**: one thing a harness card's Recheck refreshes: the CLI check, the sign-in, the model list, the effort list or the limits. Each fact shows its state, one detail line and a Changed mark when its value moved (MET-400). _Avoid_: check (a check is the status engine's line), probe (the probe is one limits-fact read on a held harness with no live limit read).
 
 **Fallback harness**: the harness and model an agent runs on while a hold is on its own harness, set by `fallback_harness` and `fallback_model`. A held fallback is not used (MET-81). _Avoid_: backup harness, secondary.
 
