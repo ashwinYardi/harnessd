@@ -78,26 +78,44 @@ export function isProjectCheck(id: string): boolean {
 export const SHARED_SOURCE_CHECK = "tasks.source.shared";
 
 /**
- * The tasks.source.shared check: the Project that keeps the source `name` would read, or
- * undefined. A running Project with the same queue keeps it, whatever its name: its loop
- * already owns that Ready queue. Else the first Project by name keeps it; every later one
- * with the same queue stays in setup. A source with no queue (markdown) never collides.
- * `same` says when two keys name one queue; default plain equality.
+ * The tasks.source.shared check (D-087): for each Project kept in setup, the Project that
+ * owns the queue it would read. Owners are chosen as the queue claims are made: running
+ * loops first, whatever their names, then each eligible Project in name order claims its
+ * queue unless a claimer already holds one it may share. A Project that is refused, or not
+ * eligible (its own checks fail), claims nothing, so it is never another Project's owner.
+ * A source with no queue (markdown) never collides. `same` says when two keys may name one
+ * queue; it need not be transitive. Default plain equality.
  */
-export function sharedSourceOwner<K>(
-  name: string,
-  key: K | undefined,
-  others: ReadonlyArray<{ name: string; key: K | undefined; active?: boolean }>,
+export function sharedSourceOwners<K>(
+  entries: ReadonlyArray<{
+    name: string;
+    key: K | undefined;
+    active?: boolean;
+    eligible?: boolean;
+  }>,
   same: (a: K, b: K) => boolean = (a, b) => a === b,
-): string | undefined {
-  if (key === undefined) return undefined;
-  const matching = others.filter(
-    (other) => other.name !== name && other.key !== undefined && same(key, other.key),
-  );
-  const running = matching.filter((other) => other.active === true);
-  return (running.length > 0 ? running : matching.filter((other) => other.name < name))
-    .map((other) => other.name)
-    .sort()[0];
+): Map<string, string> {
+  const claimers: Array<{ name: string; key: K }> = [];
+  for (const entry of entries) {
+    if (entry.active === true && entry.key !== undefined) {
+      claimers.push({ name: entry.name, key: entry.key });
+    }
+  }
+  const owners = new Map<string, string>();
+  const waiting = entries
+    .filter((entry) => entry.active !== true)
+    .sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
+  for (const entry of waiting) {
+    const key = entry.key;
+    if (key === undefined) continue;
+    const owner = claimers
+      .filter((claimer) => same(key, claimer.key))
+      .map((claimer) => claimer.name)
+      .sort()[0];
+    if (owner !== undefined) owners.set(entry.name, owner);
+    else if (entry.eligible !== false) claimers.push({ name: entry.name, key });
+  }
+  return owners;
 }
 
 /**

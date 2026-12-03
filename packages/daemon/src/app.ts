@@ -74,7 +74,7 @@ import {
   samePath,
   sameQueue,
   sharedSourceMessage,
-  sharedSourceOwner,
+  sharedSourceOwners,
 } from "./project/loops.ts";
 import { repoNameFor } from "./project/migrate.ts";
 import { secretRoutes } from "./secrets/routes.ts";
@@ -453,6 +453,8 @@ interface Unit {
   active: Built | undefined;
   initial: Built | LoopBlocker | undefined;
   readinessState: LoopReadiness | undefined;
+  /** True when this Project's own checks failed at the last check run: it claims no queue. */
+  ownChecksBlocked: boolean;
   setupConfig: MergedConfig;
   setupBlocking: string[];
   chat: CoordinatorChat;
@@ -659,6 +661,40 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const ownerName = (): string | undefined =>
     updateOwner ?? units[primaryIndex]?.spec.name ?? specs[primaryIndex]?.name;
 
+  /**
+   * The tasks.source.shared owners (D-087), one rule for readinessOf and the start checks: a
+   * running loop's queue is the one its task source polls; any other Project's comes from
+   * its config now, or from `known` when the caller just read it. A Project whose own checks
+   * failed last time claims nothing, so it is no one's owner.
+   */
+  const sharedOwners = async (
+    known: ReadonlyMap<Unit, QueueScope | undefined> = new Map(),
+  ): Promise<Map<string, string>> => {
+    const entries = await Promise.all(
+      units.map(async (unit) => {
+        const name = unit.spec.name;
+        if (unit.active !== undefined) {
+          return { name, key: ownedScope(unit.active), active: true };
+        }
+        if (known.has(unit)) {
+          return { name, key: known.get(unit), eligible: !unit.ownChecksBlocked };
+        }
+        const config = await loadConfigForRepo({
+          globalDir: deps.globalDir,
+          repoDir: unit.spec.repoDir,
+        }).catch(() => undefined);
+        // A Project whose config does not load reads no source.
+        if (config === undefined) return { name, key: undefined, eligible: false };
+        return {
+          name,
+          key: queueScope(resolveTaskSource(config), config),
+          eligible: !unit.ownChecksBlocked,
+        };
+      }),
+    );
+    return sharedSourceOwners(entries, sameScope);
+  };
+
   /** Readiness of one Project: findLoopBlocker for its working repo, then tasks.source.shared. */
   const readinessOf = async (unit: Unit): Promise<LoopReadiness> => {
     const ready = await findLoopBlocker({
@@ -670,29 +706,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     if (!ready.ready) return ready;
     const key = queueScope(ready.source, ready.config);
     if (key === undefined) return ready;
-    const others: Array<{ name: string; key: QueueScope | undefined; active?: boolean }> = [];
-    for (const other of units) {
-      if (other === unit) continue;
-      if (other.active !== undefined) {
-        // A running loop owns its claimed scope, whatever its name or its config now.
-        others.push({ name: other.spec.name, key: ownedScope(other.active), active: true });
-        continue;
-      }
-      if (other.spec.name >= unit.spec.name) continue;
-      try {
-        const config = await loadConfigForRepo({
-          globalDir: deps.globalDir,
-          repoDir: other.spec.repoDir,
-        });
-        others.push({
-          name: other.spec.name,
-          key: queueScope(resolveTaskSource(config), config),
-        });
-      } catch {
-        // A Project whose config does not load reads no source.
-      }
-    }
-    const owner = sharedSourceOwner(unit.spec.name, key, others, sameScope);
+    const owner = (await sharedOwners(new Map([[unit, key]]))).get(unit.spec.name);
     if (owner === undefined) return ready;
     return { ready: false, check: SHARED_SOURCE_CHECK, message: sharedSourceMessage(owner) };
   };
@@ -711,23 +725,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         });
       }),
     );
-    const scopes = await Promise.all(
-      units.map(async (unit) => {
-        // A running loop keeps the scope it claimed when it started.
-        if (unit.active !== undefined) {
-          return { name: unit.spec.name, key: ownedScope(unit.active), active: true };
-        }
-        const config = await loadConfigForRepo({
-          globalDir: deps.globalDir,
-          repoDir: unit.spec.repoDir,
-        }).catch(() => undefined);
-        const key =
-          config === undefined ? undefined : queueScope(resolveTaskSource(config), config);
-        return { name: unit.spec.name, key };
-      }),
-    );
-    const shared = scopes.map(({ name, key }): LoopBlocker | undefined => {
-      const owner = sharedSourceOwner(name, key, scopes, sameScope);
+    // A Project whose own checks fail claims no queue (D-026, D-087).
+    for (const [index, unit] of units.entries()) {
+      unit.ownChecksBlocked = (additional[index] ?? []).some(
+        (c) => isProjectCheck(c.id) && isBlocking(c),
+      );
+    }
+    const owners = await sharedOwners();
+    const shared = units.map((unit): LoopBlocker | undefined => {
+      if (unit.active !== undefined) return undefined;
+      const owner = owners.get(unit.spec.name);
       return owner === undefined
         ? undefined
         : {
@@ -819,6 +826,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     unit.active = undefined;
     unit.initial = undefined;
     unit.readinessState = undefined;
+    unit.ownChecksBlocked = false;
     unit.setupConfig = setupConfig;
     unit.setupBlocking = [];
 

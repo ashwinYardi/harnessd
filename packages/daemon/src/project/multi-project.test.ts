@@ -789,3 +789,34 @@ test("loops built with a team key and an unchecked UUID never both start", async
     await close(app, fakes);
   }
 });
+
+test("an unknown team id waits behind one team, but does not block a third Project's team", async () => {
+  // No check reports a team: the UUID may be MET or OPS, but MET and OPS are two teams.
+  const { app, fakes, logs } = await threeProjects({
+    global: "",
+    env: { LINEAR_API_KEY: "fixture-key" },
+    projectConfig: {
+      a: '[linear]\nteam_id = "MET"\nproject = "Test"\n',
+      b: `[linear]\nteam_id = "${TEAM_UUID}"\nproject = "test"\n`,
+      c: '[linear]\nteam_id = "OPS"\nproject = "test"\n',
+    },
+  });
+  const view = () =>
+    app.projects().map(({ name, state, blocking }) => [name, state, blocking] as const);
+  const expected = [
+    ["a", "running", []],
+    ["b", "setup", ["tasks.source.shared"]],
+    ["c", "running", []],
+  ];
+  try {
+    assert.deepEqual(view(), expected);
+    assert.ok(logs.some((line) => /^b: .*Project "a" already reads/.test(line)));
+    assert.equal(app.loops.list().length, 2);
+    // Start reads each Project's readiness again, with the same owner rule: no change.
+    await app.start();
+    assert.deepEqual(view(), expected);
+    assert.equal(app.loops.list().length, 2);
+  } finally {
+    await close(app, fakes);
+  }
+});

@@ -9,7 +9,7 @@ import {
   createTeamAliases,
   planProjectLoops,
   sameQueue,
-  sharedSourceOwner,
+  sharedSourceOwners,
 } from "./loops.ts";
 
 test("the plan uses the legacy cwd only when there are no Projects", async (t) => {
@@ -36,12 +36,53 @@ test("the plan uses the legacy cwd only when there are no Projects", async (t) =
 test("a running Project owns its shared source, whatever its name (D-087)", () => {
   const key = '["met","test"]';
   // No loop runs: the first Project by name keeps the source.
-  assert.equal(sharedSourceOwner("b", key, [{ name: "a", key }]), "a");
-  assert.equal(sharedSourceOwner("a", key, [{ name: "b", key }]), undefined);
+  assert.deepEqual(
+    sharedSourceOwners([
+      { name: "b", key },
+      { name: "a", key },
+    ]),
+    new Map([["b", "a"]]),
+  );
   // b's loop runs: a, though first by name, waits for it.
-  assert.equal(sharedSourceOwner("a", key, [{ name: "b", key, active: true }]), "b");
+  assert.deepEqual(
+    sharedSourceOwners([
+      { name: "a", key },
+      { name: "b", key, active: true },
+    ]),
+    new Map([["a", "b"]]),
+  );
   // A source with no key (markdown) never collides.
-  assert.equal(sharedSourceOwner("a", undefined, [{ name: "b", key, active: true }]), undefined);
+  assert.deepEqual(
+    sharedSourceOwners([
+      { name: "a", key: undefined },
+      { name: "b", key, active: true },
+    ]),
+    new Map(),
+  );
+  // A Project whose own checks fail claims nothing, so it is no one's owner.
+  assert.deepEqual(
+    sharedSourceOwners([
+      { name: "a", key, eligible: false },
+      { name: "b", key },
+    ]),
+    new Map(),
+  );
+});
+
+test("a refused Project is no one's owner, though its team may match both others", () => {
+  // MET and OPS are two teams; an unknown id may be either. Not transitive.
+  const may = (x: string, y: string) => x === y || x === "uuid" || y === "uuid";
+  assert.deepEqual(
+    sharedSourceOwners(
+      [
+        { name: "a", key: "met" },
+        { name: "b", key: "uuid" },
+        { name: "c", key: "ops" },
+      ],
+      may,
+    ),
+    new Map([["b", "a"]]),
+  );
 });
 
 test("team aliases give a team key and its id one name", () => {
