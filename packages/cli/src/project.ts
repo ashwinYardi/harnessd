@@ -1,5 +1,6 @@
 // `harnessd project add` and `harnessd project list`: Projects without a daemon (D-091).
 import { execFile } from "node:child_process";
+import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -21,8 +22,11 @@ export interface ProjectIO {
   err: (line: string) => void;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
-  /** Checks a git work tree. Defaults to `git rev-parse`. Tests may replace it. */
-  isGitWorkTree?: (dir: string) => Promise<boolean>;
+  /**
+   * The git worktree root that holds `dir`, or undefined when `dir` is not in a git
+   * work tree. Defaults to `git rev-parse --show-toplevel`. Tests may replace it.
+   */
+  gitRoot?: (dir: string) => Promise<string | undefined>;
 }
 
 export interface AddArgs {
@@ -48,15 +52,14 @@ export function parseAddArgs(args: readonly string[]): AddArgs | string {
 
 const execFileAsync = promisify(execFile);
 
-/** True when `dir` is inside a git work tree. */
-async function isGitWorkTree(dir: string): Promise<boolean> {
+/** The root of the git work tree that holds `dir`, or undefined outside one. */
+async function gitRoot(dir: string): Promise<string | undefined> {
   try {
-    const { stdout } = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
-      cwd: dir,
-    });
-    return stdout.trim() === "true";
+    const { stdout } = await execFileAsync("git", ["-C", dir, "rev-parse", "--show-toplevel"]);
+    const root = stdout.trim();
+    return root === "" ? undefined : root;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -79,13 +82,19 @@ async function add(args: readonly string[], io: ProjectIO): Promise<number> {
     return 2;
   }
   const cwd = io.cwd ?? process.cwd();
-  const repos = parsed.repos.map((path) => resolve(cwd, path));
-  const check = io.isGitWorkTree ?? isGitWorkTree;
-  for (const repo of repos) {
-    if (!(await check(repo))) {
-      io.err(`harnessd project add: ${repo} is not a git work tree`);
+  // Store each repo as its canonical worktree root, so a subdirectory or a symlink
+  // still matches the daemon's realpath lookup from the repo root (review R2).
+  const rootOf = io.gitRoot ?? gitRoot;
+  const repos: string[] = [];
+  for (const path of parsed.repos) {
+    const input = resolve(cwd, path);
+    const root = await rootOf(input);
+    if (root === undefined) {
+      io.err(`harnessd project add: ${input} is not a git work tree`);
       return 1;
     }
+    const canonical = await realpath(root).catch(() => resolve(root));
+    if (!repos.includes(canonical)) repos.push(canonical);
   }
   try {
     const project = await createProject({

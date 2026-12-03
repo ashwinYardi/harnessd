@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { projectDir } from "@harnessd/daemon";
+import { findProjectForRepo, projectDir } from "@harnessd/daemon";
 import { parseAddArgs, runProject } from "./project.ts";
 
 const roots: string[] = [];
@@ -12,7 +13,7 @@ after(async () => {
 });
 
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), "harnessd-project-cli-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "harnessd-project-cli-")));
   roots.push(root);
   const home = join(root, "home");
   const repoA = join(root, "repos", "a");
@@ -48,7 +49,7 @@ test("project add creates the Project and project list prints it", async () => {
       ...c.io,
       cwd: f.root,
       env: f.env,
-      isGitWorkTree: async () => true,
+      gitRoot: async (dir: string) => dir,
     }),
     0,
   );
@@ -86,7 +87,7 @@ test("project list prints Projects in name order", async () => {
       await runProject(["add", name, "--repo", repo], {
         ...c.io,
         env: f.env,
-        isGitWorkTree: async () => true,
+        gitRoot: async (dir: string) => dir,
       }),
       0,
     );
@@ -101,7 +102,7 @@ test("a missing name, a missing repo or a bad name is a usage error and writes n
   for (const args of [["add"], ["add", "app"], ["add", "Bad Name", "--repo", f.repoA]]) {
     const c = capture();
     assert.equal(
-      await runProject(args, { ...c.io, env: f.env, isGitWorkTree: async () => true }),
+      await runProject(args, { ...c.io, env: f.env, gitRoot: async (dir: string) => dir }),
       2,
       args.join(" "),
     );
@@ -123,7 +124,7 @@ test("an existing name exits 1 and leaves the Project as it was", async () => {
     await runProject(["add", "app", "--repo", f.repoA], {
       ...first.io,
       env: f.env,
-      isGitWorkTree: async () => true,
+      gitRoot: async (dir: string) => dir,
     }),
     0,
   );
@@ -133,7 +134,7 @@ test("an existing name exits 1 and leaves the Project as it was", async () => {
     await runProject(["add", "app", "--repo", f.repoB], {
       ...again.io,
       env: f.env,
-      isGitWorkTree: async () => true,
+      gitRoot: async (dir: string) => dir,
     }),
     1,
   );
@@ -149,7 +150,7 @@ test("a repo listed in another Project exits 1 and writes nothing", async () => 
     await runProject(["add", "alpha", "--repo", f.repoA], {
       ...first.io,
       env: f.env,
-      isGitWorkTree: async () => true,
+      gitRoot: async (dir: string) => dir,
     }),
     0,
   );
@@ -158,7 +159,7 @@ test("a repo listed in another Project exits 1 and writes nothing", async () => 
     await runProject(["add", "beta", "--repo", f.repoA], {
       ...second.io,
       env: f.env,
-      isGitWorkTree: async () => true,
+      gitRoot: async (dir: string) => dir,
     }),
     1,
   );
@@ -186,4 +187,64 @@ test("a path that is not a git work tree exits 1 and writes nothing", async () =
     ),
     false,
   );
+});
+
+function gitInit(dir: string): void {
+  execFileSync("git", ["init", "-q", dir]);
+}
+
+test("a --repo subdirectory stores the worktree root, and the lookup from the root finds it", async () => {
+  const f = await fixture();
+  gitInit(f.repoA);
+  const sub = join(f.repoA, "packages", "x");
+  await mkdir(sub, { recursive: true });
+  const c = capture();
+  assert.equal(await runProject(["add", "app", "--repo", sub], { ...c.io, env: f.env }), 0);
+  assert.deepEqual(c.err, []);
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.deepEqual(list.out, [`app  ${f.repoA}`]);
+  assert.equal((await findProjectForRepo(f.home, f.repoA))?.name, "app");
+});
+
+test("a --repo symlink stores the real worktree root, and the lookup from the root finds it", async () => {
+  const f = await fixture();
+  gitInit(f.repoA);
+  const link = join(f.root, "link-a");
+  await symlink(f.repoA, link);
+  const c = capture();
+  assert.equal(
+    await runProject(["add", "app", "--repo", link, "--repo", f.repoA], { ...c.io, env: f.env }),
+    0,
+  );
+  assert.deepEqual(c.err, []);
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.deepEqual(list.out, [`app  ${f.repoA}`]);
+  assert.equal((await findProjectForRepo(f.home, f.repoA))?.name, "app");
+});
+
+test("two concurrent adds of one repo: exactly one wins, the other exits 1", async () => {
+  const f = await fixture();
+  const a = capture();
+  const b = capture();
+  const codes = await Promise.all([
+    runProject(["add", "alpha", "--repo", f.repoA], {
+      ...a.io,
+      env: f.env,
+      gitRoot: async (dir: string) => dir,
+    }),
+    runProject(["add", "beta", "--repo", f.repoA], {
+      ...b.io,
+      env: f.env,
+      gitRoot: async (dir: string) => dir,
+    }),
+  ]);
+  assert.deepEqual([...codes].sort(), [0, 1]);
+  const loser = codes[0] === 1 ? a : b;
+  assert.equal(loser.err.length, 1);
+  assert.match(loser.err[0] ?? "", /already listed in Project/);
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.equal(list.out.length, 1);
 });

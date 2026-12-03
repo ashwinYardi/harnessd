@@ -30,7 +30,9 @@ The daemon runs the one Project whose `repos` holds the daemon's repo, compared 
 
 ## The roster copy
 
-A new Project gets its own copy of the global default roster: `DEFAULT_AGENTS` merged with the global `[agents.*]` tables at the moment of `project add`. The copy writes every resolved field of each agent as a full `[agents.<name>]` table: `role`, `harness`, `model`, `effort`, `fallbacks`, `skills` and `character` (D-079, D-085).
+A new Project gets its own copy of the global default roster: `DEFAULT_AGENTS` merged with the global `[agents.*]` tables at the moment of `project add`. The copy writes each agent as a full `[agents.<name>]` table: `role`, `harness`, `model`, `effort`, the fallbacks, `opencode_permission`, `skills`, `character`, `avatar` and the agent's own instructions (D-079, D-085). Each field keeps the form the global layer gave it, so the team behaves the same after the copy. A legacy `fallback_harness` pair stays a pair, so the D-085 role fallback order still applies. A built-in model the global layer cleared stays `model = ""`.
+
+`project add` stores each repo as its canonical git worktree root. It holds one lock, `projects/.add.lock`, across the name check, the repo check and the rename, so two adds never claim one repo.
 
 Once a Project `config.toml` has any `[agents.*]` table, global `[agents.*]` tables no longer join the team merge for that Project. A global agent added or edited later does not reach it. Global agents stay the template for new Projects (D-086, D-089). Global settings, rules, skills and `AGENTS.md` still merge.
 

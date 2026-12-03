@@ -3,10 +3,9 @@
 import type { Dirent } from "node:fs";
 import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { type Agent, ConfigError, type MergedConfig } from "@harnessd/shared";
+import { type Agent, ConfigError, DEFAULT_AGENTS, type MergedConfig } from "@harnessd/shared";
 import { tomlKey, tomlString, tomlStringArray } from "../sync/format.ts";
 import { loadConfig, parseConfigText } from "./load.ts";
-import { resolveAgentConfig, resolveFallbacks } from "./merge.ts";
 
 /** A Project name: lowercase letters, digits, dot, underscore and dash (D-091). */
 export const PROJECT_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -128,40 +127,56 @@ export interface CreateProjectOptions {
   home?: string;
 }
 
-/** One inline `fallbacks` list, resolved (D-085). */
-function inlineFallbacks(steps: readonly { harness: string; model?: string }[]): string {
-  return `[${steps
-    .map((step) =>
-      step.model === undefined
-        ? `{ harness = ${tomlString(step.harness)} }`
-        : `{ harness = ${tomlString(step.harness)}, model = ${tomlString(step.model)} }`,
-    )
-    .join(", ")}]`;
+/** One inline TOML value: a string, a string array, a table or an array of tables. */
+function tomlInline(value: unknown): string {
+  if (typeof value === "string") return tomlString(value);
+  if (Array.isArray(value)) return `[${value.map(tomlInline).join(", ")}]`;
+  const entries = Object.entries(value as Record<string, unknown>).filter(
+    ([, v]) => v !== undefined,
+  );
+  return `{ ${entries.map(([k, v]) => `${tomlKey(k)} = ${tomlInline(v)}`).join(", ")} }`;
 }
 
-/** One full `[agents.<name>]` table of the roster copy (D-079, D-085, D-091). */
-function agentTable(name: string, agent: Agent, merged: MergedConfig): string[] {
-  const resolved = resolveAgentConfig(merged, name);
+/**
+ * One full `[agents.<name>]` table of the roster copy (D-079, D-085, D-091). The
+ * Project tables replace the global ones in the team merge, so the copy keeps each
+ * field in the form the global layer gave it (review R1): the legacy fallback pair
+ * stays a pair, so the D-085 role order still applies; OpenCode permissions stay;
+ * and a model the global layer cleared from the built-in roster stays cleared.
+ */
+function agentTable(name: string, agent: Agent): string[] {
   const lines = [
     `[agents.${tomlKey(name)}]`,
-    `role = ${tomlString(resolved.role)}`,
-    `harness = ${tomlString(resolved.harness)}`,
+    `role = ${tomlString(agent.role)}`,
+    `harness = ${tomlString(agent.harness)}`,
   ];
-  if (resolved.model !== undefined && resolved.model !== "") {
-    lines.push(`model = ${tomlString(resolved.model)}`);
+  if (agent.model !== undefined) {
+    lines.push(`model = ${tomlString(agent.model)}`);
+  } else if (DEFAULT_AGENTS[name]?.model !== undefined) {
+    // Without this, the Project merge would start from the built-in model again.
+    lines.push(`model = ""`);
   }
-  if (resolved.effort !== undefined && resolved.effort !== "") {
-    lines.push(`effort = ${tomlString(resolved.effort)}`);
-  }
+  if (agent.effort !== undefined) lines.push(`effort = ${tomlString(agent.effort)}`);
   if (agent.fallbacks !== undefined) {
-    lines.push(`fallbacks = ${inlineFallbacks(agent.fallbacks)}`);
-  } else if (agent.fallback_harness !== undefined) {
-    lines.push(`fallbacks = ${inlineFallbacks(resolveFallbacks(resolved).steps)}`);
+    lines.push(`fallbacks = ${tomlInline(agent.fallbacks)}`);
+  }
+  if (agent.fallback_harness !== undefined) {
+    lines.push(`fallback_harness = ${tomlString(agent.fallback_harness)}`);
+  }
+  if (agent.fallback_model !== undefined) {
+    lines.push(`fallback_model = ${tomlString(agent.fallback_model)}`);
+  }
+  if (agent.opencode_permission !== undefined) {
+    lines.push(`opencode_permission = ${tomlInline(agent.opencode_permission)}`);
   }
   if (agent.skills !== undefined) lines.push(`skills = ${tomlStringArray(agent.skills)}`);
-  if (resolved.character !== undefined) {
-    lines.push(`character = ${tomlString(resolved.character)}`);
-  }
+  if (agent.character !== undefined) lines.push(`character = ${tomlString(agent.character)}`);
+  if (agent.avatar !== undefined) lines.push(`avatar = ${tomlString(agent.avatar)}`);
+  const own = agent.instructions
+    .map((block) => block.text.trim())
+    .filter((text) => text !== "")
+    .join("\n\n");
+  if (own !== "") lines.push(`instructions = ${tomlString(own)}`);
   return lines;
 }
 
@@ -171,7 +186,7 @@ export function projectConfigText(repos: readonly string[], merged: MergedConfig
   for (const name of Object.keys(merged.agents).sort()) {
     const agent = merged.agents[name];
     if (agent === undefined) continue;
-    lines.push(...agentTable(name, agent, merged), "");
+    lines.push(...agentTable(name, agent), "");
   }
   return `${lines.join("\n").trimEnd()}\n`;
 }
@@ -183,10 +198,66 @@ async function exists(path: string): Promise<boolean> {
   );
 }
 
+/** A lock older than this is stale, whatever its owner (review R3). */
+const LOCK_STALE_MS = 30_000;
+const LOCK_WAIT_MS = 10_000;
+const LOCK_POLL_MS = 25;
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** True when the lock's owner is gone or the lock is older than LOCK_STALE_MS. */
+async function isStale(lock: string): Promise<boolean> {
+  const info = await stat(lock).catch(() => undefined);
+  if (info === undefined) return false;
+  if (Date.now() - info.mtimeMs > LOCK_STALE_MS) return true;
+  const pid = Number.parseInt((await readOptional(join(lock, "pid")))?.trim() ?? "", 10);
+  return Number.isInteger(pid) && pid > 0 && !isAlive(pid);
+}
+
+/**
+ * Runs `fn` while holding `<projects>/.add.lock`, so two Project adds never both pass
+ * the repo check before either publishes (review R3). A lock left by a dead process
+ * or older than 30 seconds is taken over.
+ */
+async function withAddLock<T>(parent: string, fn: () => Promise<T>): Promise<T> {
+  const lock = join(parent, ".add.lock");
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      await mkdir(lock);
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      if (await isStale(lock)) {
+        await rm(lock, { recursive: true, force: true });
+        continue;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`another Project add holds ${lock}; try again`);
+      }
+      await new Promise((r) => setTimeout(r, LOCK_POLL_MS));
+    }
+  }
+  try {
+    await writeFile(join(lock, "pid"), `${process.pid}\n`);
+    return await fn();
+  } finally {
+    await rm(lock, { recursive: true, force: true });
+  }
+}
+
 /**
  * Creates a Project folder: config.toml with `repos` and the global roster copy, an
  * AGENTS.md, and empty vault/, state/ and coordinator/ folders. It builds in a temp
- * folder and renames it into place, so a failure leaves no half Project (D-091).
+ * folder and renames it into place, so a failure leaves no half Project (D-091). The
+ * name and repo checks and the rename run under one lock (review R3).
  */
 export async function createProject(options: CreateProjectOptions): Promise<Project> {
   const { globalDir, name } = options;
@@ -198,35 +269,36 @@ export async function createProject(options: CreateProjectOptions): Promise<Proj
   const repos = [...new Set(options.repos.map((repo) => resolve(repo)))];
   if (repos.length === 0) throw new Error("at least one repo is required");
 
-  const dir = projectDir(globalDir, name);
-  if (await exists(dir)) throw new Error(`Project "${name}" already exists at ${dir}`);
-  for (const repo of repos) {
-    const other = await findProjectForRepo(globalDir, repo);
-    if (other !== undefined) {
-      throw new Error(`${repo} is already listed in Project "${other.name}"`);
-    }
-  }
-
   const merged = await loadConfig({
     globalDir,
     ...(options.home === undefined ? {} : { home: options.home }),
   });
   const config = projectConfigText(repos, merged);
 
+  const dir = projectDir(globalDir, name);
   const parent = projectsDir(globalDir);
   await mkdir(parent, { recursive: true });
-  const temp = join(parent, `.${name}.tmp`);
-  await rm(temp, { recursive: true, force: true });
-  try {
-    await mkdir(join(temp, "vault"), { recursive: true });
-    await mkdir(join(temp, "state"), { recursive: true });
-    await mkdir(join(temp, "coordinator"), { recursive: true });
-    await writeFile(join(temp, "config.toml"), config);
-    await writeFile(join(temp, "AGENTS.md"), `# ${name}\n`);
-    await rename(temp, dir);
-  } catch (e) {
+  return withAddLock(parent, async () => {
+    if (await exists(dir)) throw new Error(`Project "${name}" already exists at ${dir}`);
+    for (const repo of repos) {
+      const other = await findProjectForRepo(globalDir, repo);
+      if (other !== undefined) {
+        throw new Error(`${repo} is already listed in Project "${other.name}"`);
+      }
+    }
+    const temp = join(parent, `.${name}.tmp`);
     await rm(temp, { recursive: true, force: true });
-    throw e;
-  }
-  return { name, dir, repos };
+    try {
+      await mkdir(join(temp, "vault"), { recursive: true });
+      await mkdir(join(temp, "state"), { recursive: true });
+      await mkdir(join(temp, "coordinator"), { recursive: true });
+      await writeFile(join(temp, "config.toml"), config);
+      await writeFile(join(temp, "AGENTS.md"), `# ${name}\n`);
+      await rename(temp, dir);
+    } catch (e) {
+      await rm(temp, { recursive: true, force: true });
+      throw e;
+    }
+    return { name, dir, repos };
+  });
 }

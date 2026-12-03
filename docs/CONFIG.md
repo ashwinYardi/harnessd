@@ -53,8 +53,11 @@ project = "app"
   the old two layers with the repo as the repo layer.
 - **The roster copy.** A new Project gets its own copy of the global default roster:
   `DEFAULT_AGENTS` merged with the global `[agents.*]` tables at the moment of `project
-  add`. The copy writes every resolved field of each agent as a full `[agents.<name>]`
-  table: `role`, `harness`, `model`, `effort`, `fallbacks`, `skills` and `character`.
+  add`. The copy writes each agent as a full `[agents.<name>]` table: `role`, `harness`,
+  `model`, `effort`, the fallbacks, `opencode_permission`, `skills`, `character`, `avatar`
+  and the agent's own instructions. Each field keeps the form the global layer gave it, so
+  the team behaves the same after the copy: a legacy `fallback_harness` pair stays a pair
+  and keeps the role fallback order (D-085), and a cleared built-in model stays `model = ""`.
   Once a Project `config.toml` has any `[agents.*]` table, global `[agents.*]` tables no
   longer join the team merge for that Project, so a global agent added or edited later
   does not reach it. Global agents stay the template for new Projects.
@@ -70,11 +73,15 @@ harnessd project list
 
 Both work without a running daemon and write files only.
 
-- `add` resolves each `--repo` path and checks that it is a git work tree with `git
-  rev-parse`. At least one `--repo` is required. A missing `--repo` or a bad name exits 2.
+- `add` stores each `--repo` path as its git worktree root (`git rev-parse
+  --show-toplevel`, then `realpath`), so a subdirectory or a symlink still matches the
+  lookup from the repo root. At least one `--repo` is required. A missing `--repo` or a bad name exits 2.
   A name that exists, a repo another Project lists, or a path that is not a git repo exits
   1 with one message and writes nothing.
 - `add` builds the folder in `<globalDir>/projects/.<name>.tmp` and renames it into place.
+  It holds the lock `<globalDir>/projects/.add.lock` for the name check, the repo check and
+  the rename, so two adds never claim one repo. A lock from a dead process, or older than
+  30 seconds, is taken over.
   It writes `config.toml` with `repos` and the roster copy, an `AGENTS.md` with a heading,
   and empty `vault/`, `state/` and `coordinator/` folders.
 - `list` prints one line per Project in name order: the name, then its repo paths. With no
