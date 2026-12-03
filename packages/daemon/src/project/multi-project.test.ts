@@ -3,6 +3,7 @@
 // test controls. No real harness, network or GitHub call runs.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +26,7 @@ import type { SelfUpdater } from "../selfupdate/index.ts";
 import { startDaemon } from "../server/daemon.ts";
 import { locateHarness } from "../status/status.ts";
 import { MarkdownTaskSource } from "../tasks/markdown.ts";
+import { defaultTaskSources, type TaskSourceRegistry } from "../tasks/registry.ts";
 
 after(cleanupRoots);
 
@@ -73,6 +75,7 @@ async function threeProjects(options: {
   onRunStart?: (active: ReadonlyMap<string, number>) => void;
   /** Projects that dispatch through the daemon's own adapters, not a fake. */
   realAdapters?: string[];
+  taskSources?: TaskSourceRegistry;
 }) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-multi-"));
   roots.push(root);
@@ -149,6 +152,7 @@ async function threeProjects(options: {
       };
     },
     ...(options.selfUpdater ? { selfUpdater: options.selfUpdater } : {}),
+    ...(options.taskSources ? { taskSources: options.taskSources } : {}),
     // No CLI limit read: only the runs report a limit.
     limits: {
       has: () => false,
@@ -614,6 +618,102 @@ test("Start refuses a fixed Project whose Linear scope a running Project already
       ],
     );
     assert.equal(app.loops.list().length, 2);
+  } finally {
+    await close(app, fakes);
+  }
+});
+
+test("a loop claims the queue its own build read, even when the config changed after the checks", async () => {
+  const bad = '[limits]\nmax_concurrent = "wrong type"\n';
+  const scope = (project: string) => `[linear]\nteam_id = "MET"\nproject = "${project}"\n`;
+  // One hook: the first Linear readiness read after `arm` rewrites b's config, so the
+  // Start's scope read sees "One" and its build reads "Two".
+  let arm: (() => void) | undefined;
+  const sources = defaultTaskSources();
+  const has = sources.has.bind(sources);
+  sources.has = (id: string) => {
+    if (id === "linear" && arm !== undefined) {
+      const fire = arm;
+      arm = undefined;
+      fire();
+    }
+    return has(id);
+  };
+  const { app, fakes, repos, globalDir } = await threeProjects({
+    global: "",
+    env: { LINEAR_API_KEY: "fixture-key" },
+    projectConfig: { b: bad, c: bad },
+    taskSources: sources,
+  });
+  const write = (name: string, body: string) =>
+    writeFileSync(
+      join(globalDir, "projects", name, "config.toml"),
+      `repos = [${JSON.stringify(repos[name])}]\n${body}`,
+    );
+  try {
+    write("b", scope("One"));
+    arm = () => write("b", scope("Two"));
+    await app.start();
+    assert.equal(arm, undefined, "the hook fired during Start");
+    assert.deepEqual(
+      app.projects().map(({ state }) => state),
+      ["running", "running", "setup"],
+    );
+    // b polls "Two". c, fixed to "Two", must not start next to it.
+    write("c", scope("Two"));
+    await app.start();
+    assert.deepEqual(
+      app.projects().map(({ name, state, blocking }) => [name, state, blocking]),
+      [
+        ["a", "running", []],
+        ["b", "running", []],
+        ["c", "setup", ["tasks.source.shared"]],
+      ],
+    );
+    assert.equal(app.loops.list().length, 2);
+  } finally {
+    await close(app, fakes);
+  }
+});
+
+test("each Project launches the Codex its checks found: PATH under a blank env, or its own bin", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-bins-"));
+  roots.push(dir);
+  const marker = join(dir, "launched.log");
+  await mkdir(join(dir, "path"));
+  const onPath = await fakeCli(join(dir, "path"), "codex", marker);
+  const own = await fakeCli(dir, "codex-c", marker);
+  // A blank HARNESSD_CODEX_BIN: the checks trim it and look on PATH.
+  const env = { HARNESSD_CODEX_BIN: "  ", PATH: `${join(dir, "path")}:${process.env.PATH}` };
+  const codexTeam =
+    '[agents.coordinator]\nharness = "codex"\n[agents.backend]\nharness = "codex"\n';
+  const { app, fakes, repos, globalDir, logs } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    env,
+    realAdapters: ["b", "c"],
+    projectConfig: {
+      b: codexTeam,
+      c: `[harnesses.codex]\nbin = ${JSON.stringify(own)}\n${codexTeam}`,
+    },
+  });
+  try {
+    // The checks: b finds the PATH codex, c its own bin.
+    const found: Record<string, unknown> = {};
+    for (const name of ["b", "c"]) {
+      const config = await loadConfigForRepo({ globalDir, repoDir: repos[name] as string });
+      found[name] = await locateHarness("codex", { config, env });
+    }
+    assert.deepEqual(found, { b: { path: onPath }, c: { path: own } });
+    // The dispatch: each Project's run launches that same binary.
+    await tick(app);
+    for (const name of ["b", "c"]) {
+      assert.ok(
+        logs.some((line) => line.startsWith(`${name}: T-1: grill failed`)),
+        `${name}'s grill ran and ended`,
+      );
+    }
+    const launched = new Set((await readFile(marker, "utf8")).trim().split("\n"));
+    assert.deepEqual([...launched].sort(), [onPath, own].sort());
   } finally {
     await close(app, fakes);
   }
