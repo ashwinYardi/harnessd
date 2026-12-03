@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type MergedConfig, pickCharacter } from "@harnessd/shared";
-import { loadConfig, parseConfigText } from "./load.ts";
+import { parseConfigText } from "./load.ts";
+import { loadConfigForRepo } from "./project.ts";
 import { insertCharacters } from "./team.ts";
 
 export async function saveMissingCharacters(
@@ -45,5 +46,5 @@ export async function saveMissingCharacters(
       await rm(temp, { force: true });
     }
   }
-  return loadConfig({ globalDir, workspaceDir });
+  return loadConfigForRepo({ globalDir, repoDir: dirname(workspaceDir) });
 }

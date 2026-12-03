@@ -67,7 +67,7 @@ test("scalars override and tables deep-merge, later layer winning", () => {
         linear: { team_id: "MET" },
       },
     }),
-    layer("workspace", {
+    layer("repo", {
       settings: { limits: { budget_minutes: { M: 60 } }, linear: { project: "harnessd" } },
     }),
   ]);
@@ -95,7 +95,7 @@ test("limits merge per key, the cached weight included", () => {
         },
       },
     }),
-    layer("workspace", {
+    layer("repo", {
       settings: { limits: { cached_token_weight: 0.05, max_turns: { M: 90 } } },
     }),
   ]);
@@ -114,7 +114,7 @@ test("limits merge per key, the cached weight included", () => {
 test("max_review_rounds merges per layer, the workspace winning", () => {
   const merged = mergeLayers([
     layer("global", { settings: { limits: { max_review_rounds: 4 } } }),
-    layer("workspace", { settings: { limits: { max_review_rounds: 8 } } }),
+    layer("repo", { settings: { limits: { max_review_rounds: 8 } } }),
   ]);
   assert.equal(merged.limits.max_review_rounds, 8);
   assert.equal(merged.limits.qa_max_failures, 2, "the QA cap keeps its own value");
@@ -123,7 +123,7 @@ test("max_review_rounds merges per layer, the workspace winning", () => {
 test("max_parents merges per layer, the workspace winning", () => {
   const merged = mergeLayers([
     layer("global", { settings: { limits: { max_parents: 2 } } }),
-    layer("workspace", { settings: { limits: { max_parents: 3 } } }),
+    layer("repo", { settings: { limits: { max_parents: 3 } } }),
   ]);
   assert.equal(merged.limits.max_parents, 3);
   assert.equal(merged.limits.max_concurrent, 1);
@@ -134,14 +134,14 @@ test("qa commands default to pnpm and merge per key", () => {
     setup_command: "pnpm install --frozen-lockfile --prefer-offline",
     test_command: "pnpm test",
   });
-  const merged = mergeLayers([layer("workspace", { settings: { qa: { setup_command: "" } } })]);
+  const merged = mergeLayers([layer("repo", { settings: { qa: { setup_command: "" } } })]);
   assert.deepEqual(merged.qa, { setup_command: "", test_command: "pnpm test" });
 });
 
 test("arrays replace rather than concatenate", () => {
   const merged = mergeLayers([
     layer("global", { settings: { merge: { protected_paths: ["a/**"] } } }),
-    layer("workspace", { settings: { merge: { protected_paths: ["b/**"] } } }),
+    layer("repo", { settings: { merge: { protected_paths: ["b/**"] } } }),
   ]);
   assert.deepEqual(merged.merge.protected_paths, ["b/**"]);
 });
@@ -171,7 +171,7 @@ test("agent fields override per layer and instructions accumulate", () => {
         },
       },
     }),
-    layer("workspace", {
+    layer("repo", {
       agents: {
         backend: {
           harness: "codex",
@@ -197,7 +197,7 @@ test("agent fields override per layer and instructions accumulate", () => {
 
 test("a layer overrides the reviewer's harness, model and fallbacks (MET-222)", () => {
   const merged = mergeLayers([
-    layer("workspace", {
+    layer("repo", {
       agents: {
         reviewer: {
           harness: "claude-code",
@@ -226,7 +226,7 @@ test("a harness change with no model drops the inherited model (review R2)", () 
   // model, the model the built-in roster or a lower layer set for the old harness must
   // not reach the new harness. 'Harness default' wins over the inherited model.
   const roster = mergeLayers([
-    layer("workspace", {
+    layer("repo", {
       agents: { reviewer: { harness: "claude-code", label: "w", keyPrefix: "" } },
     }),
   ]);
@@ -244,7 +244,7 @@ test("a harness change with no model drops the inherited model (review R2)", () 
         },
       },
     }),
-    layer("workspace", {
+    layer("repo", {
       agents: { backend: { harness: "codex", label: "w", keyPrefix: "" } },
     }),
   ]);
@@ -263,7 +263,7 @@ test("a harness change with no model drops the inherited model (review R2)", () 
         },
       },
     }),
-    layer("workspace", {
+    layer("repo", {
       agents: { backend: { harness: "opencode", label: "w", keyPrefix: "" } },
     }),
   ]);
@@ -274,7 +274,7 @@ test("a harness change with no model drops the inherited model (review R2)", () 
     layer("global", {
       agents: { backend: { harness: "claude-code", model: "opus", label: "g", keyPrefix: "" } },
     }),
-    layer("workspace", {
+    layer("repo", {
       agents: { backend: { harness: "codex", model: "gpt-5", label: "w", keyPrefix: "" } },
     }),
   ]);
@@ -315,7 +315,7 @@ test("rules and skills merge by name, later layer winning", () => {
       ],
       skills: [{ name: "deploy", dir: "g/deploy", source: "g/deploy/SKILL.md", body: "g" }],
     }),
-    layer("workspace", {
+    layer("repo", {
       rules: [{ name: "style", source: "w/style.md", text: "ws style" }],
       skills: [
         { name: "deploy", dir: "w/deploy", source: "w/deploy/SKILL.md", body: "w" },
@@ -352,7 +352,7 @@ test("a skill turned off in a later layer is dropped, and a later layer can turn
   });
   const merged = mergeLayers([
     global,
-    layer("workspace", {
+    layer("repo", {
       skillSettings: {
         research: { enabled: false },
         prototype: { enabled: true },
@@ -383,7 +383,7 @@ test("resolveAgentConfig concatenates global, workspace, then agent instructions
       },
       rules: [{ name: "r", source: "g/r.md", text: "rule" }],
     }),
-    layer("workspace", {
+    layer("repo", {
       instructions: { source: "w/AGENTS.md", text: "WORKSPACE" },
       agents: {
         qa: {
@@ -416,7 +416,7 @@ test("fallback_harness and fallback_model override per layer and resolve", () =>
         backend: { fallback_harness: "codex", fallback_model: "gpt-5", label: "g", keyPrefix: "" },
       },
     }),
-    layer("workspace", {
+    layer("repo", {
       agents: { backend: { fallback_model: "gpt-5-codex", label: "w", keyPrefix: "" } },
     }),
   ]);
@@ -440,7 +440,7 @@ test("mcp servers merge by name and a later layer replaces the whole entry", () 
         docs: { command: "docs", args: ["--global"], env: { A: "1" } },
       },
     }),
-    layer("workspace", { mcp: { docs: { command: "docs-local" }, alpha: { command: "alpha" } } }),
+    layer("repo", { mcp: { docs: { command: "docs-local" }, alpha: { command: "alpha" } } }),
   ]);
   assert.deepEqual(Object.keys(merged.mcp), ["alpha", "docs", "zeta"]);
   assert.deepEqual(merged.mcp.docs, { command: "docs-local" });
@@ -451,7 +451,7 @@ test("effort and skills merge per layer like model (MET-343)", () => {
     layer("global", {
       agents: { backend: { effort: "high", skills: ["tdd"], label: "g", keyPrefix: "" } },
     }),
-    layer("workspace", {
+    layer("repo", {
       agents: {
         backend: { skills: ["tdd", "codebase-design"], label: "w", keyPrefix: "" },
         qa: { effort: "low", label: "w", keyPrefix: "" },
@@ -464,7 +464,7 @@ test("effort and skills merge per layer like model (MET-343)", () => {
   // An empty effort clears a lower layer's effort.
   const cleared = mergeLayers([
     layer("global", { agents: { qa: { effort: "high", label: "g", keyPrefix: "" } } }),
-    layer("workspace", { agents: { qa: { effort: "", label: "w", keyPrefix: "" } } }),
+    layer("repo", { agents: { qa: { effort: "", label: "w", keyPrefix: "" } } }),
   ]);
   assert.equal("effort" in (cleared.agents.qa ?? {}), false);
 });
@@ -472,7 +472,7 @@ test("effort and skills merge per layer like model (MET-343)", () => {
 test("a harness change with no effort drops the inherited effort (MET-343)", () => {
   const merged = mergeLayers([
     layer("global", { agents: { backend: { effort: "max", label: "g", keyPrefix: "" } } }),
-    layer("workspace", { agents: { backend: { harness: "codex", label: "w", keyPrefix: "" } } }),
+    layer("repo", { agents: { backend: { harness: "codex", label: "w", keyPrefix: "" } } }),
   ]);
   assert.equal("effort" in (merged.agents.backend ?? {}), false);
 });
@@ -543,7 +543,7 @@ test("fallbacks merge as one whole value: the highest layer that sets either for
   const global = layer("global", {
     agents: { backend: entry({ fallback_harness: "codex", fallback_model: "gpt-5" }) },
   });
-  const list = layer("workspace", {
+  const list = layer("repo", {
     agents: { backend: entry({ fallbacks: [{ harness: "opencode", model: "a/b" }] }) },
   });
   const merged = mergeLayers([global, list]).agents.backend;
@@ -553,15 +553,13 @@ test("fallbacks merge as one whole value: the highest layer that sets either for
   // The other way round: a legacy pair on top replaces a lower list; nothing concatenates.
   const back = mergeLayers([
     list,
-    layer("workspace", { agents: { backend: entry({ fallback_harness: "codex" }) } }),
+    layer("repo", { agents: { backend: entry({ fallback_harness: "codex" }) } }),
   ]).agents.backend;
   assert.equal(back?.fallbacks, undefined);
   assert.equal(back?.fallback_harness, "codex");
   // Two lists: the later one replaces the earlier one whole.
-  const two = mergeLayers([
-    list,
-    layer("workspace", { agents: { backend: entry({ fallbacks: [] }) } }),
-  ]).agents.backend;
+  const two = mergeLayers([list, layer("repo", { agents: { backend: entry({ fallbacks: [] }) } })])
+    .agents.backend;
   assert.deepEqual(two?.fallbacks, []);
 });
 
@@ -585,12 +583,12 @@ test("resolveFallbacks gives the steps and their source, and drops a step equal 
 test("task_source merges per layer: the workspace layer wins, and the default follows [linear] (D-087)", () => {
   assert.equal(mergeLayers([]).task_source, undefined);
   const global = layer("global", { settings: { task_source: "linear" } });
-  const workspace = layer("workspace", { settings: { task_source: "markdown" } });
+  const workspace = layer("repo", { settings: { task_source: "markdown" } });
   assert.equal(mergeLayers([global, workspace]).task_source, "markdown");
   assert.equal(mergeLayers([global]).task_source, "linear");
   assert.equal(mergeLayers([workspace, global]).task_source, "linear");
   // The default reads the merged linear table: a key in either layer selects Linear.
   const team = layer("global", { settings: { linear: { team_id: "MET" } } });
-  assert.equal(resolveTaskSource(mergeLayers([team, layer("workspace")])), "linear");
-  assert.equal(resolveTaskSource(mergeLayers([layer("global"), layer("workspace")])), "markdown");
+  assert.equal(resolveTaskSource(mergeLayers([team, layer("repo")])), "linear");
+  assert.equal(resolveTaskSource(mergeLayers([layer("global"), layer("repo")])), "markdown");
 });

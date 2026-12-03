@@ -1,0 +1,279 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { findProjectForRepo, projectDir } from "@harnessd/daemon";
+import { parseAddArgs, runProject } from "./project.ts";
+
+const roots: string[] = [];
+after(async () => {
+  for (const root of roots) await rm(root, { recursive: true, force: true });
+});
+
+async function fixture() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "harnessd-project-cli-")));
+  roots.push(root);
+  const home = join(root, "home");
+  const repoA = join(root, "repos", "a");
+  const repoB = join(root, "repos", "b");
+  await mkdir(repoA, { recursive: true });
+  await mkdir(repoB, { recursive: true });
+  return { root, home, repoA, repoB, env: { HARNESSD_HOME: home } };
+}
+
+function capture() {
+  const out: string[] = [];
+  const err: string[] = [];
+  return { out, err, io: { out: (l: string) => out.push(l), err: (l: string) => err.push(l) } };
+}
+
+test("parseAddArgs takes a name and one or more --repo paths", () => {
+  assert.deepEqual(parseAddArgs(["app", "--repo", "a", "--repo", "b"]), {
+    name: "app",
+    repos: ["a", "b"],
+  });
+  assert.equal(parseAddArgs([]), "expected a Project name");
+  assert.equal(parseAddArgs(["-x"]), "expected a Project name");
+  assert.equal(parseAddArgs(["app"]), "at least one --repo is required");
+  assert.equal(parseAddArgs(["app", "--repo"]), "--repo: expected a path");
+  assert.equal(parseAddArgs(["app", "--repo", "a", "extra"]), 'unexpected argument "extra"');
+});
+
+test("project add creates the Project and project list prints it", async () => {
+  const f = await fixture();
+  const c = capture();
+  assert.equal(
+    await runProject(["add", "app", "--repo", "repos/a", "--repo", "repos/b"], {
+      ...c.io,
+      cwd: f.root,
+      env: f.env,
+      gitRoot: async (dir: string) => dir,
+    }),
+    0,
+  );
+  assert.deepEqual(c.err, []);
+  assert.match(c.out[0] ?? "", /Created Project "app"/);
+  const dir = projectDir(f.home, "app");
+  const text = await readFile(join(dir, "config.toml"), "utf8");
+  assert.match(text, new RegExp(`repos = \\["${f.repoA}", "${f.repoB}"\\]`));
+  assert.equal((await stat(join(dir, "vault"))).isDirectory(), true);
+  assert.equal((await stat(join(dir, "state"))).isDirectory(), true);
+  assert.equal((await stat(join(dir, "coordinator"))).isDirectory(), true);
+
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.deepEqual(list.out, [`app  ${f.repoA} ${f.repoB}`]);
+  assert.deepEqual(list.err, []);
+});
+
+test("project list is empty and exits 0 with no Projects", async () => {
+  const f = await fixture();
+  const c = capture();
+  assert.equal(await runProject(["list"], { ...c.io, env: f.env }), 0);
+  assert.deepEqual(c.out, []);
+  assert.deepEqual(c.err, []);
+});
+
+test("project list prints Projects in name order", async () => {
+  const f = await fixture();
+  for (const [name, repo] of [
+    ["beta", f.repoB],
+    ["alpha", f.repoA],
+  ] as const) {
+    const c = capture();
+    assert.equal(
+      await runProject(["add", name, "--repo", repo], {
+        ...c.io,
+        env: f.env,
+        gitRoot: async (dir: string) => dir,
+      }),
+      0,
+    );
+  }
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.deepEqual(list.out, [`alpha  ${f.repoA}`, `beta  ${f.repoB}`]);
+});
+
+test("a missing name, a missing repo or a bad name is a usage error and writes nothing", async () => {
+  const f = await fixture();
+  for (const args of [["add"], ["add", "app"], ["add", "Bad Name", "--repo", f.repoA]]) {
+    const c = capture();
+    assert.equal(
+      await runProject(args, { ...c.io, env: f.env, gitRoot: async (dir: string) => dir }),
+      2,
+      args.join(" "),
+    );
+    assert.equal(c.err.length, 2);
+  }
+  assert.equal(
+    await stat(join(f.home, "projects")).then(
+      () => true,
+      () => false,
+    ),
+    false,
+  );
+});
+
+test("an existing name exits 1 and leaves the Project as it was", async () => {
+  const f = await fixture();
+  const first = capture();
+  assert.equal(
+    await runProject(["add", "app", "--repo", f.repoA], {
+      ...first.io,
+      env: f.env,
+      gitRoot: async (dir: string) => dir,
+    }),
+    0,
+  );
+  const before = await readFile(join(projectDir(f.home, "app"), "config.toml"), "utf8");
+  const again = capture();
+  assert.equal(
+    await runProject(["add", "app", "--repo", f.repoB], {
+      ...again.io,
+      env: f.env,
+      gitRoot: async (dir: string) => dir,
+    }),
+    1,
+  );
+  assert.equal(again.err.length, 1);
+  assert.match(again.err[0] ?? "", /Project "app" already exists/);
+  assert.equal(await readFile(join(projectDir(f.home, "app"), "config.toml"), "utf8"), before);
+});
+
+test("a repo listed in another Project exits 1 and writes nothing", async () => {
+  const f = await fixture();
+  const first = capture();
+  assert.equal(
+    await runProject(["add", "alpha", "--repo", f.repoA], {
+      ...first.io,
+      env: f.env,
+      gitRoot: async (dir: string) => dir,
+    }),
+    0,
+  );
+  const second = capture();
+  assert.equal(
+    await runProject(["add", "beta", "--repo", f.repoA], {
+      ...second.io,
+      env: f.env,
+      gitRoot: async (dir: string) => dir,
+    }),
+    1,
+  );
+  assert.equal(second.err.length, 1);
+  assert.match(second.err[0] ?? "", /already listed in Project "alpha"/);
+  assert.equal(
+    await stat(projectDir(f.home, "beta")).then(
+      () => true,
+      () => false,
+    ),
+    false,
+  );
+});
+
+test("a path that is not a git work tree exits 1 and writes nothing", async () => {
+  const f = await fixture();
+  const c = capture();
+  assert.equal(await runProject(["add", "app", "--repo", f.repoA], { ...c.io, env: f.env }), 1);
+  assert.equal(c.err.length, 1);
+  assert.match(c.err[0] ?? "", /is not a git work tree/);
+  assert.equal(
+    await stat(projectDir(f.home, "app")).then(
+      () => true,
+      () => false,
+    ),
+    false,
+  );
+});
+
+function gitInit(dir: string): void {
+  execFileSync("git", ["init", "-q", dir]);
+}
+
+test("a --repo subdirectory stores the worktree root, and the lookup from the root finds it", async () => {
+  const f = await fixture();
+  gitInit(f.repoA);
+  const sub = join(f.repoA, "packages", "x");
+  await mkdir(sub, { recursive: true });
+  const c = capture();
+  assert.equal(await runProject(["add", "app", "--repo", sub], { ...c.io, env: f.env }), 0);
+  assert.deepEqual(c.err, []);
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.deepEqual(list.out, [`app  ${f.repoA}`]);
+  assert.equal((await findProjectForRepo(f.home, f.repoA))?.name, "app");
+});
+
+test("a --repo symlink stores the real worktree root, and the lookup from the root finds it", async () => {
+  const f = await fixture();
+  gitInit(f.repoA);
+  const link = join(f.root, "link-a");
+  await symlink(f.repoA, link);
+  const c = capture();
+  assert.equal(
+    await runProject(["add", "app", "--repo", link, "--repo", f.repoA], { ...c.io, env: f.env }),
+    0,
+  );
+  assert.deepEqual(c.err, []);
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.deepEqual(list.out, [`app  ${f.repoA}`]);
+  assert.equal((await findProjectForRepo(f.home, f.repoA))?.name, "app");
+});
+
+test("two concurrent adds of one repo: exactly one wins, the other exits 1", async () => {
+  const f = await fixture();
+  const a = capture();
+  const b = capture();
+  const codes = await Promise.all([
+    runProject(["add", "alpha", "--repo", f.repoA], {
+      ...a.io,
+      env: f.env,
+      gitRoot: async (dir: string) => dir,
+    }),
+    runProject(["add", "beta", "--repo", f.repoA], {
+      ...b.io,
+      env: f.env,
+      gitRoot: async (dir: string) => dir,
+    }),
+  ]);
+  assert.deepEqual([...codes].sort(), [0, 1]);
+  const loser = codes[0] === 1 ? a : b;
+  assert.equal(loser.err.length, 1);
+  assert.match(loser.err[0] ?? "", /already listed in Project/);
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.equal(list.out.length, 1);
+});
+
+test("a worktree root whose name ends in a space is stored and listed unchanged (review R2)", async () => {
+  const f = await fixture();
+  const repo = join(f.root, "repos", "spaced ");
+  await mkdir(repo, { recursive: true });
+  gitInit(repo);
+  const c = capture();
+  assert.equal(await runProject(["add", "app", "--repo", repo], { ...c.io, env: f.env }), 0);
+  assert.deepEqual(c.err, []);
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.deepEqual(list.out, [`app  ${repo}`]);
+  assert.equal((await findProjectForRepo(f.home, repo))?.name, "app");
+});
+
+test("a git root that does not exist as printed is not a git work tree, and nothing is written", async () => {
+  const f = await fixture();
+  const c = capture();
+  assert.equal(
+    await runProject(["add", "app", "--repo", f.repoA], {
+      ...c.io,
+      env: f.env,
+      gitRoot: async (dir: string) => `${dir} `,
+    }),
+    1,
+  );
+  assert.match(c.err[0] ?? "", /is not a git work tree/);
+  assert.equal(await stat(projectDir(f.home, "app")).catch(() => null), null);
+});

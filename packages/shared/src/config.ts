@@ -253,7 +253,9 @@ export interface ConfigFile extends DeepPartial<Settings> {
   agents?: Record<string, AgentSettings>;
   mcp?: Record<string, McpServerConfig>;
   skills?: Record<string, SkillSettings>;
-  /** Global file only; the loader refuses it in a workspace (MET-33). */
+  /** A Project config.toml only: absolute, resolved repo paths. */
+  repos?: string[];
+  /** Global file only; the loader refuses it in a repo layer (MET-33). */
   secrets?: SecretReferences;
 }
 
@@ -339,9 +341,10 @@ export interface AgentLayerEntry {
   keyPrefix: string;
 }
 
-export type ConfigScope = "global" | "workspace";
+/** The three config layers, plus the per-agent layer they each carry (D-004, D-091). */
+export type ConfigScope = "global" | "project" | "repo";
 
-/** Everything loaded from one `.harnessd/` folder. */
+/** Everything loaded from one `.harnessd/` folder or a Project folder. */
 export interface ConfigLayer {
   scope: ConfigScope;
   dir: string;
@@ -353,6 +356,8 @@ export interface ConfigLayer {
   mcp: Record<string, McpServerConfig>;
   /** `[skills.<name>]` tables from config.toml. */
   skillSettings: Record<string, SkillSettings>;
+  /** A Project layer's `repos` list, absolute and resolved. */
+  repos?: string[];
   /** The folder's AGENTS.md, if present and non-empty. */
   instructions?: InstructionBlock;
 }
@@ -380,7 +385,7 @@ export interface Agent {
   skills?: string[];
 }
 
-/** The result of merging global → workspace. */
+/** The result of merging global → Project → repo. */
 export interface MergedConfig extends Settings {
   agents: Record<string, Agent>;
   /** Sorted by name. */
@@ -405,7 +410,7 @@ export interface ResolvedAgentConfig {
   opencode_permission?: OpenCodePermission;
   avatar?: string;
   character?: string;
-  /** Global AGENTS.md, workspace AGENTS.md, then the agent's own instructions. */
+  /** Global AGENTS.md, Project AGENTS.md, repo AGENTS.md, then the agent's own instructions. */
   instructions: string;
   rules: Rule[];
   /** The merged skills, narrowed by the agent's `skills` key when it has one. */
@@ -863,8 +868,16 @@ export function resolveTaskSource(config: {
   return team_id !== undefined || project !== undefined ? "linear" : "markdown";
 }
 
-/** Validates a parsed config.toml. Unknown keys are errors, so typos never pass silently. */
-export function parseConfigFile(value: unknown, file: string): ConfigFile {
+/**
+ * Validates a parsed config.toml. Unknown keys are errors, so typos never pass silently.
+ * `scope` is the layer the file belongs to (D-004, D-091): `repos` is valid only in a
+ * Project file, and a Project file may not set the keys that stay global or in the repo.
+ */
+export function parseConfigFile(
+  value: unknown,
+  file: string,
+  scope: ConfigScope = "global",
+): ConfigFile {
   const c = new Checker(file);
   const root = c.table(value, "", [
     "limits",
@@ -879,8 +892,35 @@ export function parseConfigFile(value: unknown, file: string): ConfigFile {
     "mcp",
     "skills",
     "task_source",
+    "repos",
   ]);
   const out: ConfigFile = {};
+
+  if (root.repos !== undefined) {
+    if (scope !== "project") {
+      c.fail("repos", "only valid in a Project config.toml");
+    }
+    const repos = c.stringArray(root.repos, "repos");
+    for (const [i, path] of repos.entries()) {
+      if (!path.startsWith("/")) {
+        c.fail(`repos[${i}]`, `expected an absolute path, got ${describe(path)}`);
+      }
+    }
+    out.repos = repos;
+  }
+
+  if (scope === "project") {
+    for (const key of ["secrets", "qa", "merge"] as const) {
+      if (root[key] === undefined) continue;
+      const why =
+        key === "secrets"
+          ? "secrets stay global (D-030)"
+          : key === "qa"
+            ? "[qa] stays in the repo layer"
+            : "the merge gate stays in the repo layer";
+      c.fail(key, `not allowed in a Project config.toml; ${why}`);
+    }
+  }
 
   if (root.task_source !== undefined) {
     out.task_source = c.oneOf(root.task_source, "task_source", TASK_SOURCES, isTaskSourceId);

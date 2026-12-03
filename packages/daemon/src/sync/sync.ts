@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { OpenCodePermission } from "@harnessd/shared";
 import { loadConfig } from "../config/load.ts";
+import { findProjectForRepo } from "../config/project.ts";
 import {
   CLAUDE_AGENTS_DIR,
   GENERATED_NOTE,
@@ -164,8 +165,10 @@ export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
   const ownLayer = join(options.repoDir, ".harnessd");
   const workspaceDir = options.workspaceDir ?? ownLayer;
   await assertWorkspaceLayer(workspaceDir);
+  const project = await findProjectForRepo(options.globalDir, dirname(resolve(workspaceDir)));
   const config = await loadConfig({
     globalDir: options.globalDir,
+    ...(project === undefined ? {} : { projectDir: project.dir }),
     workspaceDir,
     ...(options.home === undefined ? {} : { home: options.home }),
   });

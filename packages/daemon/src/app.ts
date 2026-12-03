@@ -21,7 +21,7 @@ import { createCodexAdapter } from "./adapters/codex.ts";
 import { createLimitReader, harnessLimitSources, type LimitReader } from "./adapters/limit-read.ts";
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { saveMissingCharacters } from "./config/characters.ts";
-import { loadConfig } from "./config/load.ts";
+import { loadConfigForRepo } from "./config/project.ts";
 import {
   createFilePauseStore,
   createPauseController,
@@ -126,7 +126,7 @@ export async function findLoopBlocker(deps: {
   let config: MergedConfig | undefined;
   let configError: string | undefined;
   try {
-    config = await loadConfig({ globalDir, workspaceDir: join(repoDir, ".harnessd") });
+    config = await loadConfigForRepo({ globalDir, repoDir });
   } catch (e) {
     configError = (e as Error).message;
   }
@@ -417,11 +417,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       sources: harnessLimitSources({
         env: deps.env,
         cwd: deps.repoDir,
-        config: () =>
-          loadConfig({
-            globalDir: deps.globalDir,
-            workspaceDir: join(deps.repoDir, ".harnessd"),
-          }),
+        config: () => loadConfigForRepo({ globalDir: deps.globalDir, repoDir: deps.repoDir }),
         ...(deps.status.isExecutable ? { isExecutable: deps.status.isExecutable } : {}),
         ...(deps.status.exec ? { exec: deps.status.exec } : {}),
       }),
@@ -682,7 +678,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     if (readinessState !== undefined && initial !== undefined) return readinessState;
     try {
       const workspaceDir = join(deps.repoDir, ".harnessd");
-      const config = await loadConfig({ globalDir: deps.globalDir, workspaceDir });
+      const config = await loadConfigForRepo({
+        globalDir: deps.globalDir,
+        repoDir: deps.repoDir,
+      });
       setupConfig = await saveMissingCharacters(
         deps.globalDir,
         workspaceDir,
@@ -926,9 +925,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
    */
   const refreshLoopAgents = async (): Promise<void> => {
     try {
-      const merged = await loadConfig({
+      const merged = await loadConfigForRepo({
         globalDir: deps.globalDir,
-        workspaceDir: join(deps.repoDir, ".harnessd"),
+        repoDir: deps.repoDir,
       });
       setupConfig = merged;
       warnUnknownCharacters(merged);

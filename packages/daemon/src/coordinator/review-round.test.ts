@@ -870,7 +870,7 @@ test("a retried review decision waits for a free run slot (MET-243)", async () =
   ];
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 1 } },
       agents: {},
@@ -1366,7 +1366,7 @@ test("a re-review checks only the saved findings and sends back only the open on
   state.reviewFailures = { [part.id]: 1 };
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 1, qa_max_failures: 3 } },
       agents: {},
@@ -1536,7 +1536,7 @@ test("an escalated review's moved head gets a full first review, not a delta (ME
   // The escalation deleted the failure count; a human moved the part back to In Review.
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 1 } },
       agents: {},
@@ -1646,7 +1646,7 @@ test("the review after a fix round is still a re-review (MET-243, D-061)", async
   state.reviewFailures = { [part.id]: 1 };
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 1 } },
       agents: {},
@@ -1759,7 +1759,7 @@ test("a legacy confirmed send-back still gets a re-review on its next head (MET-
 
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 1 } },
       agents: {},
@@ -2039,7 +2039,7 @@ test("a saved fix replays as a send-back after the cap is lowered (MET-244, D-06
   };
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 1, max_review_rounds: 3 } },
       agents: {},

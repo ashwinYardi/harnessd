@@ -1305,7 +1305,7 @@ test("requiredProviders reads the model of each opencode step of the fallback li
   const layer = (agents: Record<string, object>) =>
     mergeLayers([
       {
-        scope: "workspace",
+        scope: "repo",
         dir: "/w",
         settings: {},
         agents: Object.fromEntries(

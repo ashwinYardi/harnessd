@@ -718,7 +718,7 @@ test("an unusable plan runs once more, then moves the issue to Needs input", asy
   // Two parents in flight, so both grill on the same tick (MET-174).
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3, max_parents: 2 } },
       agents: {},
@@ -1247,7 +1247,7 @@ test("a re-split keeps the record's first at and stays admitted ahead of a later
   const time = manualClock("2026-11-26T10:00:00.000Z");
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3, max_parents: 1 } },
       agents: {},
@@ -1499,7 +1499,7 @@ test("an equal sortOrder falls back to priority", async () => {
 test("a split parent in Needs input holds its slot: no grill, no part and one wait line (D-057)", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: {
         limits: { max_concurrent: 3, max_parents: 1, token_budget: { S: 100, M: 100 } },
@@ -1572,7 +1572,7 @@ test("a split parent in Needs input holds its slot: no grill, no part and one wa
 test("a split parent in Needs input releases its slot once it is Done or Canceled", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3, max_parents: 1 } },
       agents: {},
@@ -1620,7 +1620,7 @@ test("a split parent in Needs input releases its slot once it is Done or Cancele
 test("a waiting parent logs one wait line, and again only when the in-flight set changes", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3, max_parents: 2 } },
       agents: {},
@@ -1670,7 +1670,7 @@ test("a waiting parent logs one wait line, and again only when the in-flight set
 test("the wait line names Needs-input holders, joins two, and mixes them with in flight", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3, max_parents: 2 } },
       agents: {},
@@ -1718,7 +1718,7 @@ test("the wait line names Needs-input holders, joins two, and mixes them with in
 test("only the oldest split records are admitted; a part of the others logs the wait line", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3, max_parents: 1 } },
       agents: {},
@@ -1802,7 +1802,7 @@ test("a part of a parent in Needs input does not dispatch", async () => {
 test("at most 3 agents run at once; a finished run frees a slot", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3 } },
       agents: {},
@@ -1846,7 +1846,7 @@ test("at most 3 agents run at once; a finished run frees a slot", async () => {
 test("max_concurrent and budget_minutes come from the config", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 1, budget_minutes: { S: 5, M: 50 } } },
       agents: {},
@@ -1881,7 +1881,7 @@ test("an L issue is never run: L parts or a rejected plan go to Needs input", as
   // Three parents in flight, so all three grill on the same tick (MET-174).
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3, max_parents: 3 } },
       agents: {},
@@ -1993,7 +1993,7 @@ test("a turn-capped part counts one attempt and is not shipped", async () => {
 test("limits.max_turns reaches the task for a size that sets it, and no cap for one that does not (D-070)", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3, max_turns: { S: 20 } } },
       agents: {},
@@ -2060,7 +2060,7 @@ function manualClock(start = "2026-11-20T17:37:00.000Z") {
 /** The frontend agent runs on Codex; every other agent on Claude Code. */
 const FRONTEND_ON_CODEX = mergeLayers([
   {
-    scope: "workspace",
+    scope: "repo",
     dir: "/repo/.harnessd",
     settings: { limits: { max_concurrent: 3 } },
     agents: { frontend: { harness: "codex", label: "frontend", keyPrefix: "agents.frontend" } },
@@ -2073,7 +2073,7 @@ const FRONTEND_ON_CODEX = mergeLayers([
 
 const BACKEND_ON_OPENCODE = mergeLayers([
   {
-    scope: "workspace",
+    scope: "repo",
     dir: "/repo/.harnessd",
     settings: { limits: { max_concurrent: 3 } },
     agents: { backend: { harness: "opencode", label: "backend", keyPrefix: "agents.backend" } },
@@ -2087,7 +2087,7 @@ const BACKEND_ON_OPENCODE = mergeLayers([
 /** The backend agent runs on Codex; every other agent on Claude Code. */
 const BACKEND_ON_CODEX = mergeLayers([
   {
-    scope: "workspace",
+    scope: "repo",
     dir: "/repo/.harnessd",
     settings: { limits: { max_concurrent: 3 } },
     agents: { backend: { harness: "codex", label: "backend", keyPrefix: "agents.backend" } },
@@ -2633,7 +2633,7 @@ test("three failed Linear ticks in a row reset the connections once (MET-213)", 
 /** The backend agent runs on Claude Code with opus, and on Codex with gpt-5 while Claude Code is held. */
 const BACKEND_WITH_FALLBACK = mergeLayers([
   {
-    scope: "workspace",
+    scope: "repo",
     dir: "/repo/.harnessd",
     settings: { limits: { max_concurrent: 3 } },
     agents: {
@@ -2745,7 +2745,7 @@ test("refreshAgents swaps the agent table, so the next dispatch runs on the new 
   const codex = fakeAdapter({ id: "codex" });
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 1 } },
       agents: {},
@@ -2818,7 +2818,7 @@ function midGrillFixture(codexOptions: Parameters<typeof fakeAdapter>[0] = {}) {
   });
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3 } },
       agents: {},
@@ -4142,7 +4142,7 @@ test("a send-back on another harness than the stored session starts cold and log
   state.sessions = { [backend.id]: storedSession(backend, "claude-code") };
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { max_concurrent: 3 } },
       agents: { backend: { harness: "codex", label: "backend", keyPrefix: "agents.backend" } },
@@ -4474,7 +4474,7 @@ test("the delta review starts after a slow checkout (MET-252 QA)", async () => {
 test("a refused merge waits for a human; the merge method and label come from [merge]", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { merge: { method: "rebase", label: "hold" } },
       agents: {},
@@ -7600,7 +7600,7 @@ test("a Codex run with real usage logs it and grows the parent's weighted budget
 test("at or over the token budget nothing starts and the parent goes to Needs input", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { token_budget: { S: 100, M: 100 } } },
       agents: {},
@@ -7646,7 +7646,7 @@ test("at or over the token budget nothing starts and the parent goes to Needs in
 test("a second budget escalation counts from its own point after the human moves it back", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { token_budget: { S: 100, M: 100 } } },
       agents: {},
@@ -7713,7 +7713,7 @@ test("a second budget escalation counts from its own point after the human moves
 test("the budget weighs cached tokens, so the parent escalates once at the weighted sum", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { token_budget: { S: 200, M: 200 } } },
       agents: {},
@@ -8207,7 +8207,7 @@ test("a send-back whose label changes the harness runs cold", async () => {
 test("refreshLimits gives the next budget check the new token budget without a restart (MET-395, D-040)", async () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { token_budget: { S: 100, M: 100 } } },
       agents: {},
@@ -8359,7 +8359,7 @@ test("the next run uses the saved own instructions and the narrowed skills (MET-
 /** The backend agent runs on OpenCode with Codex as its fallback. */
 const BACKEND_ON_OPENCODE_WITH_FALLBACK = mergeLayers([
   {
-    scope: "workspace",
+    scope: "repo",
     dir: "/repo/.harnessd",
     settings: { limits: { max_concurrent: 3 } },
     agents: {

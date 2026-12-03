@@ -7,6 +7,7 @@ import { type RunChecks, runDoctor } from "./doctor.ts";
 import { type InitSystem, runInit } from "./init.ts";
 import { type LoopIO, runLoop } from "./loop.ts";
 import { runPause, runResume } from "./pause.ts";
+import { runProject } from "./project.ts";
 
 export interface CliIO extends Pick<LoopIO, "cliUrl" | "selfUpdateRunner"> {
   out: (line: string) => void;
@@ -46,6 +47,9 @@ Commands:
   ctl <command>
                Read or write the board through the running daemon: board, show,
                move, create, edit, comment, pause, resume and status (docs/CTL.md)
+  project add <name> --repo <path>...
+               Create a Project folder with its own team, config and vault
+  project list Print each Project and its repo paths
   mcp memory [--workspace <dir>]
                Serve the memory vaults over MCP on stdio (sync registers it)
   version      Print the version
@@ -116,6 +120,8 @@ export async function run(argv: readonly string[], io: CliIO): Promise<number> {
       return runResume(rest, io);
     case "ctl":
       return runCtl(rest, io);
+    case "project":
+      return runProject(rest, io);
     case "version":
     case "--version":
     case "-v":

@@ -403,7 +403,7 @@ test("d011 asks the owner once with the trigger, the question and the options", 
 
 const BACKEND_ON_OPENCODE = mergeLayers([
   {
-    scope: "workspace",
+    scope: "repo",
     dir: "/repo/.harnessd",
     settings: { limits: { max_concurrent: 3 } },
     agents: { backend: { harness: "opencode", label: "backend", keyPrefix: "agents.backend" } },

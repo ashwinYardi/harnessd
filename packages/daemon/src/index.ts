@@ -25,6 +25,7 @@ export * from "./app.ts";
 export { applyRootKey } from "./config/edit.ts";
 export * from "./config/load.ts";
 export * from "./config/merge.ts";
+export * from "./config/project.ts";
 export * from "./config/team.ts";
 export * from "./control/daemon-file.ts";
 export * from "./control/files.ts";

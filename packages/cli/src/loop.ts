@@ -1,5 +1,5 @@
 // `harnessd run`: the autonomy loop in the foreground. See docs/LOOP.md.
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import {
   type Check,
   checkForUpdate as checkSelfUpdate,
@@ -18,7 +18,7 @@ import {
   type GitHub,
   headCommit,
   isBlocking,
-  loadConfig,
+  loadConfigForRepo,
   mergeLayers,
   originHeadBranch,
   removeDaemonInfo,
@@ -311,10 +311,7 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
   let fallback: MergedConfig;
   let selfUpdate: boolean | undefined;
   try {
-    fallback = await loadConfig({
-      globalDir,
-      workspaceDir: join(repoDir, ".harnessd"),
-    });
+    fallback = await loadConfigForRepo({ globalDir, repoDir });
     port = fallback.daemon.port;
     selfUpdate = fallback.daemon.self_update;
   } catch (e) {

@@ -51,12 +51,16 @@ interface AgentDraft extends Omit<Agent, "role"> {
 const keyOf = (prefix: string, key: string) => (prefix === "" ? key : `${prefix}.${key}`);
 
 /**
- * Merges layers in order (global, then workspace) over the defaults.
+ * Merges layers in order (global, Project, repo) over the defaults.
  * Scalars override, tables deep-merge, rules, skills and MCP servers merge by
  * name with the later layer winning (a server is replaced whole, not deep-merged),
  * and instruction text accumulates in layer order. A layer that changes an agent's
  * harness without a model drops the model the roster or a lower layer set for the
  * old harness (review R2): a model id belongs to one harness.
+ *
+ * Once a Project layer defines any agent, the global agent tables stop joining the
+ * team merge for that Project (D-091): the roster copy is independent of later global
+ * agent edits. Global settings, rules, skills and AGENTS.md still merge.
  */
 export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
   let settings: Settings = structuredClone(DEFAULT_SETTINGS);
@@ -66,7 +70,11 @@ export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
   for (const [name, def] of Object.entries(DEFAULT_AGENTS)) {
     drafts.set(name, { name, ...def, instructions: [] });
   }
+  const projectHasAgents = layers.some(
+    (layer) => layer.scope === "project" && Object.keys(layer.agents).length > 0,
+  );
   for (const layer of layers) {
+    if (projectHasAgents && layer.scope === "global") continue;
     for (const [name, entry] of Object.entries(layer.agents)) {
       let draft = drafts.get(name);
       if (draft === undefined) {
@@ -213,7 +221,7 @@ export function resolveFallbacks(
   return { steps: [], source: "role" };
 }
 
-/** The effective config for one agent: global → workspace → agent. */
+/** The effective config for one agent: global → Project → repo → agent. */
 export function resolveAgentConfig(merged: MergedConfig, agentName: string): ResolvedAgentConfig {
   const agent = merged.agents[agentName];
   if (agent === undefined) {

@@ -458,7 +458,7 @@ const DEMO_CHARACTERS = {
 
 const config = mergeLayers([
   {
-    scope: "workspace",
+    scope: "repo",
     dir: "/repo/.harnessd",
     settings: { limits: { max_concurrent: 3 } },
     // Matches the scratch config.toml below, so the cards and GET /api/team agree (MET-305).

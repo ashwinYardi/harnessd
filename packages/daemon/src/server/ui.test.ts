@@ -568,7 +568,7 @@ test("agentsView omits the run budget without a split record (MET-330)", () => {
 test("agentsView gives the chain, the next step and skip reasons with until (D-085)", () => {
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/w",
       settings: {},
       agents: {
