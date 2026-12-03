@@ -13,8 +13,8 @@
 |---|---|
 | 400 | `invalid_query` (a query value the route rejects), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
 | 403 | `forbidden_host` |
-| 404 | `not_found` |
-| 409 | `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
+| 404 | `not_found`, `unknown_project` (a name under `/api/projects/<name>/` that fails the D-091 pattern or that no running Project has) |
+| 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
 | 405 | `method_not_allowed`, with an `Allow` header |
 | 413 | `payload_too_large` |
 | 415 | `unsupported_media_type` |
@@ -22,6 +22,52 @@
 | 502 | `linear_error` (a Linear failure other than `not_found`; the message comes from Linear) |
 | 502 | `task_source_error` (a markdown source failure other than `not_found`; the message names the file or git step) |
 | 503 | `ctl_unavailable` (the coordinator chat's own `harnessd` shim could not be written) |
+
+## Projects (MET-407)
+One daemon runs one loop per Project (D-091). Each Project route is served under `/api/projects/<name>/`, and also in its old unscoped form. The global routes have one form only.
+
+```mermaid
+flowchart LR
+  R["request"] --> S{"/api/projects/&lt;name&gt;/…?"}
+  S -- yes --> N{"name valid and running?"}
+  N -- yes --> P["that Project answers"]
+  N -- no --> E404["404 unknown_project"]
+  S -- "no, a Project route" --> C{"how many Projects?"}
+  C -- "0 (legacy loop)" --> L["the legacy loop answers"]
+  C -- "1" --> O["the only Project answers"]
+  C -- "2 or more" --> E409["409 project_required, nothing changes"]
+```
+
+- **List.** `GET /api/projects` answers `{ "projects": [{ "name", "repos": string[], "workingRepo", "state": "running" | "setup" }] }`, in name order. `workingRepo` is the first of `repos`: the repo the loop works in. With the legacy single-repo loop the list is empty.
+- **Names.** A name must match `^[a-z0-9][a-z0-9._-]{0,63}$` (D-091). A name that fails it, or that no running Project has, is 404 `unknown_project`. The legacy loop is not a Project, so it has no scoped routes.
+- **Old routes.** With exactly one Project, each old Project route answers for that Project, as before. With no Project, it answers for the legacy loop. With two or more, it answers 409 `{ "error": "project_required", "message", "projects": string[] }` and changes nothing. `POST /api/start` follows the same rule. `GET /api/events` is the one exception (see Events).
+- **Start.** `POST /api/projects/<name>/start` starts that Project only. The CLI's startup still starts every Project whose checks pass.
+- **Holds stay global.** A hold belongs to the harness account (D-034), so hold end and Recheck have no Project prefix.
+
+| Project route (old form) | Scoped form |
+|---|---|
+| GET `/api/board` | GET `/api/projects/<name>/board` |
+| GET `/api/agents` | GET `/api/projects/<name>/agents` |
+| GET `/api/studio` | GET `/api/projects/<name>/studio` |
+| GET `/api/events` | GET `/api/projects/<name>/events` |
+| POST `/api/issues` | POST `/api/projects/<name>/issues` |
+| POST `/api/issues/<key>/edit` | POST `/api/projects/<name>/issues/<key>/edit` |
+| POST `/api/issues/<key>/move` | POST `/api/projects/<name>/issues/<key>/move` |
+| POST `/api/issues/<key>/comment` | POST `/api/projects/<name>/issues/<key>/comment` |
+| GET `/api/issues/<key>` | GET `/api/projects/<name>/issues/<key>` |
+| POST `/api/coordinator/messages` | POST `/api/projects/<name>/coordinator/messages` |
+| GET `/api/coordinator/messages` | GET `/api/projects/<name>/coordinator/messages` |
+| POST `/api/coordinator/stop` | POST `/api/projects/<name>/coordinator/stop` |
+| POST `/api/coordinator/questions/:id/answer` | POST `/api/projects/<name>/coordinator/questions/:id/answer` |
+| GET `/api/coordinator/state` | GET `/api/projects/<name>/coordinator/state` |
+| GET `/api/loop` | GET `/api/projects/<name>/loop` |
+| POST `/api/start` | POST `/api/projects/<name>/start` |
+| GET `/api/metrics` | GET `/api/projects/<name>/metrics` |
+| GET `/api/team` | GET `/api/projects/<name>/team` |
+| POST `/api/team` | POST `/api/projects/<name>/team` |
+| POST `/api/limits/token-budget` | POST `/api/projects/<name>/limits/token-budget` |
+
+Global routes, one form only: `/health`, `/api/pause`, `/api/resume`, `/api/status`, `/api/logs`, `/api/projects`, `/api/task-source`, every `/api/harnesses…` route (list, models, limits, install, update, sign-in, path, hold end, recheck), every `/api/setup/…` route, every `/api/secrets…` route, and the UI's files. Each body and answer below is the same in both forms.
 
 ## Routes
 | Method | Path | Body | Response |
@@ -65,6 +111,13 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
 - **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and the coordinator chat's stored `coordinator.message`, `coordinator.tool`, `coordinator.reasoning`, `coordinator.turn`, `coordinator.compaction`, `coordinator.question` and `coordinator.answer`) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`, `studio`, `coordinator.state`, the chat's streamed `coordinator.delta` and `coordinator.usage`, and `recheck`) is state: it has no `id:`, is never replayed, and each new one replaces the old. A chat delta is live only: the durable assistant message at the turn's end is the record. A delta with `kind: "reasoning"` (D-083) streams reasoning text; its `id` names the block. The finished block is the durable `coordinator.reasoning` item (`type: "reasoning"`, `text`, optional `headline`), one per block, and a reconnect replays only those. `coordinator.usage` (`turnId`, `input`, `output`) carries the running turn's token totals, cached tokens left out; it is never stored. A stored tool item may carry `kind`, `label`, `todos` and `parentId` (D-083); an old item has none and reads as kind `other`. `coordinator.question` and `coordinator.answer` are the thread's question and answer items (MET-315); `coordinator.state` is the coordinator's live state, and a new client gets its latest value first on connect. `recheck` (MET-399) is one fact of a running harness Recheck, `{ "harness", "fact", "state", "detail", "changed" }`, sent as the fact finishes; it is live only, never stored or replayed, and the Recheck route's answer is the record.
 
   On every connect, with or without `Last-Event-ID`, the stream first sends the current snapshots in this order: `pause`, `agents`, `board`, `loop`, `studio`, `coordinator.state`. The board is refreshed through its 15 s cache before the snapshots go out, so a reconnect gets the current board before the replay; a failed read keeps the last good one. A first connect (no `Last-Event-ID`) then sends every current setup job as `job` state, without an `id:`. Otherwise it replays the durable events after `Last-Event-ID`. Once the state and any replay are fully sent, the stream sends one ephemeral `caught-up` frame, ordered before any live event, so a client can tell the catch-up from what follows it: the 15 s heartbeat comment is skipped while the response is backed up, so it proves nothing (MET-293). When the id is unusable, comes from another daemon process, is in the future, or is older than the 1,000-event ring, the stream sends `snapshot-required` with `reason` `invalid-id`, `from-another-process` or `too-old` in place of replay. Clients can use that signal to refetch the read routes. The job frames join the same ordered queue as the snapshots, so a stalled write holds them and waits for drain like any other frame.
+
+  **Project streams (MET-407).** There is one event bus. Each Project event (`agents`, `board`, `loop`, `studio`, every `coordinator.*` event) carries a `project` field in its `data`, set to the Project name. A global event (`pause`, `log`, `job`, `recheck`) has none. `GET /api/projects/<name>/events` sends that Project's events and the global ones. `GET /api/events` keeps its behaviour with one Project or none: no event has a `project` field. With two or more Projects it sends every event, and each Project event keeps its `project` field; each Project has its own snapshots. Each stream has its own seq, replay ring and `snapshot-required`, so a `Last-Event-ID` from another stream gets `snapshot-required` with `from-another-process`. The log is global: unit log lines name their Project with a `<name>: ` prefix when there are two or more.
+
+  ```text
+  event: board
+  data: {"fetchedAt":"…","issues":[…],"project":"alpha"}
+  ```
 
   A client that stops reading keeps at most 256 live frames. Past that the daemon drops the response, and its reconnect replays or asks for a snapshot. The board alone keeps a poll at 15 s (`BOARD_TTL_MS`), because Linear gives no change signal (D-024); every other event is published when it changes. A comment line goes out every 15 s, so idle connections stay open.
 

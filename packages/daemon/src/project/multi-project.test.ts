@@ -76,13 +76,15 @@ async function threeProjects(options: {
   /** Projects that dispatch through the daemon's own adapters, not a fake. */
   realAdapters?: string[];
   taskSources?: TaskSourceRegistry;
+  /** The Project names. Default a, b and c. */
+  names?: string[];
 }) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-multi-"));
   roots.push(root);
   const globalDir = join(root, "home");
   await mkdir(globalDir, { recursive: true });
   await writeFile(join(globalDir, "config.toml"), options.global);
-  const names = ["a", "b", "c"];
+  const names = options.names ?? ["a", "b", "c"];
   const fakes: Record<string, Fake> = {};
   const repos: Record<string, string> = {};
   for (const name of names) {
@@ -122,12 +124,13 @@ async function threeProjects(options: {
   const uiDir = join(root, "ui");
   await mkdir(uiDir);
   const env = { ...options.env, HARNESSD_HOME: globalDir };
+  const first = repos[names[0] as string] as string;
   const app = await createApp({
-    repoDir: repos.a as string,
+    repoDir: first,
     globalDir,
     env,
     config: await loadConfig({ globalDir }),
-    status: { repoDir: repos.a as string, globalDir, env },
+    status: { repoDir: first, globalDir, env },
     checks: options.checks ?? (async () => []),
     log: (line) => logs.push(line),
     github: fakeGitHub().github,
@@ -818,5 +821,206 @@ test("an unknown team id waits behind one team, but does not block a third Proje
     assert.equal(app.loops.list().length, 2);
   } finally {
     await close(app, fakes);
+  }
+});
+
+// MET-407: the Project routes under /api/projects/<name>/, the old-route rule and the
+// project field on events, over HTTP against the daemon the Projects run in.
+
+type Frame = { id?: string; event: string; data: Record<string, unknown> };
+
+/** Reads server-sent events until `until` holds, then closes the stream. */
+async function readEvents(res: Response, until: (events: Frame[]) => boolean): Promise<Frame[]> {
+  const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  const events: Frame[] = [];
+  let buffer = "";
+  while (!until(events)) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let end = buffer.indexOf("\n\n");
+    while (end !== -1) {
+      const frame = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      const id = /^id: (.*)$/m.exec(frame)?.[1];
+      const event = /^event: (.*)$/m.exec(frame)?.[1];
+      const data = /^data: (.*)$/m.exec(frame)?.[1];
+      if (event && data) {
+        const parsed = JSON.parse(data) as Record<string, unknown>;
+        events.push(id === undefined ? { event, data: parsed } : { id, event, data: parsed });
+      }
+      end = buffer.indexOf("\n\n");
+    }
+  }
+  await reader.cancel();
+  return events;
+}
+
+async function call(
+  base: string,
+  method: "GET" | "POST",
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const res = await fetch(new URL(path, base), {
+    method,
+    signal: AbortSignal.timeout(10_000),
+    ...(method === "POST"
+      ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body ?? {}) }
+      : {}),
+  });
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+}
+
+const titles = (board: Record<string, unknown>): string[] =>
+  (board.issues as Array<{ title: string }>).map((issue) => issue.title).sort();
+
+test("each Project answers under /api/projects/<name>/; the old routes answer 409 with two or more", async () => {
+  const { app, fakes, repos } = await threeProjects({ global: "[limits]\nmax_projects = 3\n" });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    const list = await call(daemon.url, "GET", "/api/projects");
+    assert.equal(list.status, 200);
+    assert.deepEqual(list.body, {
+      projects: ["a", "b", "c"].map((name) => ({
+        name,
+        repos: [repos[name]],
+        workingRepo: repos[name],
+        state: "running",
+      })),
+    });
+
+    // Each Project's board, loop and team are its own.
+    assert.deepEqual(titles((await call(daemon.url, "GET", "/api/projects/a/board")).body), [
+      "repo-a task 1",
+    ]);
+    assert.deepEqual(titles((await call(daemon.url, "GET", "/api/projects/b/board")).body), [
+      "repo-b task 1",
+    ]);
+    const loop = await call(daemon.url, "GET", "/api/projects/c/loop");
+    assert.equal(loop.status, 200);
+    assert.equal(loop.body.state, "running");
+    assert.equal(loop.body.repo, "repo-c");
+    assert.equal((await call(daemon.url, "GET", "/api/projects/b/team")).status, 200);
+
+    // An issue write goes to the named Project's task source only.
+    const created = await call(daemon.url, "POST", "/api/projects/b/issues", {
+      title: "written to b",
+      idempotencyKey: "met-407-create-b",
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    assert.deepEqual(titles((await call(daemon.url, "GET", "/api/projects/b/board")).body), [
+      "repo-b task 1",
+      "written to b",
+    ]);
+    assert.deepEqual(titles((await call(daemon.url, "GET", "/api/projects/a/board")).body), [
+      "repo-a task 1",
+    ]);
+
+    // Old routes: 409 project_required with the names, and nothing changes.
+    for (const [method, path] of [
+      ["GET", "/api/board"],
+      ["GET", "/api/loop"],
+      ["POST", "/api/start"],
+      ["POST", "/api/issues"],
+      ["GET", "/api/team"],
+    ] as const) {
+      const answer = await call(daemon.url, method, path, {
+        title: "must not land",
+        idempotencyKey: "met-407-old-route",
+      });
+      assert.equal(answer.status, 409, `${method} ${path}`);
+      assert.equal(answer.body.error, "project_required");
+      assert.deepEqual(answer.body.projects, ["a", "b", "c"]);
+    }
+    for (const name of ["a", "b", "c"]) {
+      const board = (await call(daemon.url, "GET", `/api/projects/${name}/board`)).body;
+      assert.ok(!titles(board).includes("must not land"), `${name} got no write`);
+    }
+
+    // An unknown or malformed name is 404 unknown_project.
+    for (const name of ["zzz", "A", "_x", "a..%2F"]) {
+      const answer = await call(daemon.url, "GET", `/api/projects/${name}/board`);
+      assert.equal(answer.status, 404, name);
+      assert.equal(answer.body.error, "unknown_project", name);
+    }
+
+    // The global routes keep their unprefixed paths.
+    assert.equal((await call(daemon.url, "GET", "/api/pause")).status, 200);
+    assert.equal((await call(daemon.url, "GET", "/api/logs")).status, 200);
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("a Project stream carries its own events and the global ones; /api/events carries all with project fields", async () => {
+  const { app, fakes } = await threeProjects({ global: "[limits]\nmax_projects = 3\n" });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    const caughtUp = (events: Frame[]) => events.some((e) => e.event === "caught-up");
+    const scoped = await readEvents(
+      await fetch(new URL("/api/projects/b/events", daemon.url)),
+      caughtUp,
+    );
+    const boards = scoped.filter((e) => e.event === "board");
+    assert.deepEqual(
+      boards.map((e) => e.data.project),
+      ["b"],
+    );
+    assert.deepEqual(titles(boards[0]?.data ?? {}), ["repo-b task 1"]);
+    const loops = scoped.filter((e) => e.event === "loop");
+    assert.deepEqual(
+      loops.map((e) => e.data.project),
+      ["b"],
+    );
+    // The pause flag is global: it reaches every stream, with no project field.
+    const pause = scoped.find((e) => e.event === "pause");
+    assert.ok(pause, "the pause state is on the Project stream");
+    assert.equal(pause.data.project, undefined);
+
+    const all = await readEvents(await fetch(new URL("/api/events", daemon.url)), caughtUp);
+    assert.deepEqual(
+      all
+        .filter((e) => e.event === "board")
+        .map((e) => e.data.project)
+        .sort(),
+      ["a", "b", "c"],
+    );
+    assert.equal(all.find((e) => e.event === "pause")?.data.project, undefined);
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("with one Project, the old routes and /api/events answer for it as before", async () => {
+  const { app, fakes, repos } = await threeProjects({ global: "", names: ["solo"] });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    assert.deepEqual(titles((await call(daemon.url, "GET", "/api/board")).body), [
+      "repo-solo task 1",
+    ]);
+    assert.equal((await call(daemon.url, "GET", "/api/loop")).body.state, "running");
+    assert.deepEqual(titles((await call(daemon.url, "GET", "/api/projects/solo/board")).body), [
+      "repo-solo task 1",
+    ]);
+    assert.deepEqual((await call(daemon.url, "GET", "/api/projects")).body, {
+      projects: [{ name: "solo", repos: [repos.solo], workingRepo: repos.solo, state: "running" }],
+    });
+    const caughtUp = (events: Frame[]) => events.some((e) => e.event === "caught-up");
+    const old = await readEvents(await fetch(new URL("/api/events", daemon.url)), caughtUp);
+    const board = old.find((e) => e.event === "board");
+    assert.ok(board, "the old stream sends the board");
+    assert.equal("project" in board.data, false, "the old stream has no project field");
+    const scoped = await readEvents(
+      await fetch(new URL("/api/projects/solo/events", daemon.url)),
+      caughtUp,
+    );
+    assert.equal(scoped.find((e) => e.event === "board")?.data.project, "solo");
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
   }
 });

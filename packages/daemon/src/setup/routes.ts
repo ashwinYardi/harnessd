@@ -387,7 +387,12 @@ function withCurrentJobs(bus: EventBus, current: () => Iterable<JobView>): Event
   };
 }
 
-export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: EventBus } {
+export function setupRoutes(options: SetupOptions): {
+  routes: Route[];
+  bus: EventBus;
+  /** The current setup jobs as the frames a first connect gets (MET-407). */
+  jobFrames: () => ServerEvent[];
+} {
   const runner = options.runner ?? spawnRunner;
   const isExec = options.isExecutable ?? isExecutableFile;
   const sync = options.sync ?? syncRepo;
@@ -1753,5 +1758,9 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
       handler: ({ body, params }) => providerSignin(params?.provider, body),
     },
   );
-  return { routes, bus: withCurrentJobs(options.bus, () => jobs.values()) };
+  return {
+    routes,
+    bus: withCurrentJobs(options.bus, () => jobs.values()),
+    jobFrames: () => [...jobs.values()].map(jobFrame),
+  };
 }

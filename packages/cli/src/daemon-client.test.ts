@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { writeDaemonInfo } from "@harnessd/daemon";
-import { createDaemonClient, DAEMON_REQUEST_TIMEOUT_MS, DaemonError } from "./daemon-client.ts";
+import {
+  createDaemonClient,
+  DAEMON_REQUEST_TIMEOUT_MS,
+  DaemonError,
+  projectPath,
+} from "./daemon-client.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -278,4 +283,14 @@ test("the default timeout is 20 s and every request carries it", async () => {
   });
   await client.get("/api/status");
   assert.ok(signal instanceof AbortSignal);
+});
+
+test("projectPath puts a Project route under /api/projects/<name>/ (MET-407)", () => {
+  assert.equal(projectPath("alpha", "/api/board"), "/api/projects/alpha/board");
+  assert.equal(
+    projectPath("a.b-c_1", "/api/issues/T-1/move"),
+    "/api/projects/a.b-c_1/issues/T-1/move",
+  );
+  assert.equal(projectPath(undefined, "/api/board"), "/api/board");
+  assert.throws(() => projectPath("Bad", "/api/board"), /not a Project name/);
 });

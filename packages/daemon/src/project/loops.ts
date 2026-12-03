@@ -16,6 +16,8 @@ export interface ProjectLoopSpec {
   repoDir: string;
   /** The Project folder; undefined for the legacy loop. */
   projectDir?: string;
+  /** Every repo the Project lists; undefined for the legacy loop (MET-407). */
+  repos?: string[];
 }
 
 async function realOrResolve(path: string): Promise<string> {
@@ -54,7 +56,12 @@ export async function planProjectLoops(options: {
       continue;
     }
     if (others.length > 0) log(`${project.name}: works in ${working}, other repos not used yet`);
-    specs.push({ name: project.name, repoDir: resolve(working), projectDir: project.dir });
+    specs.push({
+      name: project.name,
+      repoDir: resolve(working),
+      projectDir: project.dir,
+      repos: [...project.repos],
+    });
   }
   if (specs.length > 0) return specs;
   return [{ name: basename(options.repoDir), repoDir: options.repoDir }];

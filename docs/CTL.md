@@ -6,9 +6,12 @@
 over the same route as the Team view (MET-343). It is also the coordinator chat's one
 tool (MET-309, D-074).
 
-Inside the chat, `harnessd` on `PATH` is a per-repo shim that runs the running daemon's own
-node and CLI `bin.js`. That keeps `harnessd ctl` on the same daemon and install even when
-the daemon was started through a wrapper such as `~/.local/bin/harnessd`.
+Inside the chat, `harnessd` on `PATH` is a shim that runs the running daemon's own node and
+CLI `bin.js`. That keeps `harnessd ctl` on the same daemon and install even when the daemon
+was started through a wrapper such as `~/.local/bin/harnessd`. Each Project's chat has its
+own shim at `<project>/coordinator/bin/harnessd`. It exports `HARNESSD_PROJECT=<name>`, so
+every ctl command in that chat acts on its Project. The legacy single-repo loop keeps its
+per-repo shim, with no Project.
 
 ```sh
 harnessd ctl board
@@ -36,6 +39,31 @@ When no daemon is running, every command prints:
 
 and exits 1. `ctl pause` and `ctl resume` only call the API; they do not write the pause
 flag file. `harnessd pause` stays the kill switch that works with no daemon (D-014).
+
+## Choosing the Project (MET-407)
+
+```sh
+harnessd ctl --project alpha board
+HARNESSD_PROJECT=alpha harnessd ctl board
+```
+
+One daemon runs many Projects. ctl picks the Project in this order:
+
+1. `--project <name>`, at any place on the command line. It wins over the variable.
+2. `HARNESSD_PROJECT`. An empty value counts as unset.
+3. Neither: ctl uses the old routes. They answer for the only Project, or for the legacy
+   loop. With two or more Projects they answer 409 `project_required`, and ctl prints it
+   and exits 1.
+
+With a Project, ctl adds the `/api/projects/<name>` prefix to the Project routes: `board`,
+`show`, `move`, `create`, `edit`, `comment`, `cancel`, `team` and the loop half of
+`status`. `pause`, `resume` and `hold end` stay global: the pause is one daemon-wide
+switch (D-014), and a hold belongs to the harness account (D-034). `status` reads the
+Project's loop and the global pause flag.
+
+A name must match `^[a-z0-9][a-z0-9._-]{0,63}$` (D-091). A name that fails it, from the flag
+or the variable, is a usage error: exit 2 and `{ "error": "usage", "message" }`. ctl sends
+nothing. A valid name that no running Project has answers 404 `unknown_project` (exit 1).
 
 ## `board`
 

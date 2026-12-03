@@ -1,7 +1,20 @@
 // The CLI's one client for the daemon's loopback API (D-024). `pause`, `resume` and
 // `ctl` use it; it reads where the daemon listens from daemon.json, the file the
 // daemon writes when it starts (control/daemon-file.ts).
-import { readDaemonInfo } from "@harnessd/daemon";
+import { isProjectName, readDaemonInfo } from "@harnessd/daemon";
+
+/** The variable that names the Project for ctl; each Project's chat shim sets it (MET-407). */
+export const PROJECT_ENV = "HARNESSD_PROJECT";
+
+/**
+ * A Project route's path for `project`: `/api/board` → `/api/projects/<name>/board`. With no
+ * Project the old route is used, which answers for the only Project (MET-407).
+ */
+export function projectPath(project: string | undefined, path: string): string {
+  if (project === undefined) return path;
+  if (!isProjectName(project)) throw new Error(`"${project}" is not a Project name.`);
+  return `/api/projects/${project}${path.slice("/api".length)}`;
+}
 
 /** Long enough for a SIGKILL after the 5 s grace, plus the Linear updates. */
 export const DAEMON_REQUEST_TIMEOUT_MS = 20_000;

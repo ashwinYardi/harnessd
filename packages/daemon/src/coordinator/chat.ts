@@ -88,6 +88,8 @@ export interface CoordinatorChatOptions {
   repoName?: string;
   /** The Project folder when a Project lists the repo: the thread lives there (D-091). */
   projectDir?: string;
+  /** The Project name; the chat's shim exports it as HARNESSD_PROJECT (MET-407). */
+  project?: string;
   skillsDir?: string;
   /** The active task source, named in the base prompt (MET-392). Default `linear`. */
   taskSource?: () => TaskSourceId;
@@ -320,18 +322,35 @@ function ctlShimPath(input: {
   return { dir, shim: join(dir, "harnessd") };
 }
 
-/** Writes the per-repo `harnessd` shim that runs this daemon's own node and bin.js. */
+/** The shim's text: it names the Project, when there is one, then runs the daemon's CLI. */
+export function ctlShimText(input: { node: string; bin: string; project?: string }): string {
+  const project =
+    input.project === undefined
+      ? ""
+      : `HARNESSD_PROJECT=${shellQuote(input.project)}\nexport HARNESSD_PROJECT\n`;
+  return `#!/bin/sh\n${project}exec ${shellQuote(input.node)} ${shellQuote(input.bin)} "$@"\n`;
+}
+
+/**
+ * Writes the `harnessd` shim that runs this daemon's own node and bin.js: per Project in
+ * `<project>/coordinator/bin`, where it sets HARNESSD_PROJECT (MET-407), else per repo.
+ */
 function ensureCtlShim(input: {
   home: string;
   repoDir: string;
   repoName?: string;
   projectDir?: string | undefined;
+  project?: string | undefined;
   node: string;
   bin: string;
 }): CtlCommand {
   const { dir, shim } = ctlShimPath(input);
   mkdirSync(dir, { recursive: true });
-  const content = `#!/bin/sh\nexec ${shellQuote(input.node)} ${shellQuote(input.bin)} "$@"\n`;
+  const content = ctlShimText({
+    node: input.node,
+    bin: input.bin,
+    ...(input.project === undefined ? {} : { project: input.project }),
+  });
   let current: string | undefined;
   try {
     current = readFileSync(shim, "utf8");
@@ -361,6 +380,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         repoDir: options.repoDir,
         ...(options.repoName === undefined ? {} : { repoName: options.repoName }),
         projectDir: options.projectDir,
+        project: options.projectDir === undefined ? undefined : options.project,
         ...resolved,
       });
     } catch (error) {
@@ -694,6 +714,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
             repoDir: options.repoDir,
             ...(options.taskSource === undefined ? {} : { taskSource: options.taskSource() }),
             ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
+            ...(options.project === undefined || options.projectDir === undefined
+              ? {}
+              : { project: options.project }),
             ...(summary === undefined || summary === "" ? {} : { summary }),
           })}\n## Owner message\n\n${text}\n`
         : text;

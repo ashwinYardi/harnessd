@@ -14,6 +14,7 @@ import {
   type MergedConfig,
   type MetricsView,
   resolveTaskSource,
+  type ServerEvent,
   type StudioSnapshot,
 } from "@harnessd/shared";
 import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
@@ -77,17 +78,25 @@ import {
   sharedSourceOwners,
 } from "./project/loops.ts";
 import { repoNameFor } from "./project/migrate.ts";
+import { type ProjectSummary, projectRoutes } from "./project/routes.ts";
 import { secretRoutes } from "./secrets/routes.ts";
 import { createSecretStore, SecretError, type SecretStore } from "./secrets/store.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
 import type { SelfUpdater } from "./selfupdate/index.ts";
 import { createBoardWriter, issueRoutes, withLinearErrors } from "./server/board-writer.ts";
 import { type BodySpec, parseBody } from "./server/body.ts";
-import { createEventBus } from "./server/events.ts";
+import { createEventHub, type EventBus } from "./server/events.ts";
 import { createLogBuffer, type LogBuffer } from "./server/logs.ts";
 import { HttpError, JsonResult, type Route } from "./server/router.ts";
 import { staticRoutes } from "./server/static.ts";
-import { agentsView, type BoardReader, createBoardSource, createUiApi } from "./server/ui.ts";
+import {
+  agentsView,
+  type BoardReader,
+  createBoardSource,
+  createUiApi,
+  streamOf,
+  type UiApi,
+} from "./server/ui.ts";
 import { emptyBody, type SetupRunner, setupRoutes } from "./setup/routes.ts";
 import { statusRoutes } from "./status/route.ts";
 import {
@@ -447,6 +456,10 @@ function parseAnswerBody(body: unknown): {
 interface Unit {
   spec: ProjectLoopSpec;
   primary: boolean;
+  /** The Project's stream on the one bus: its events carry the project field (MET-407). */
+  bus: EventBus;
+  /** The board, agents, studio and events routes of this Project. */
+  ui: UiApi;
   repoName: string;
   github: GitHub;
   metrics: ReturnType<typeof createMetricsRecorder>;
@@ -474,8 +487,23 @@ interface Unit {
 
 /** Builds every object and every route of one daemon. */
 export async function createApp(deps: AppDeps): Promise<DaemonApp> {
+  const logs = createLogBuffer();
+  // The CLI prints each line; the app pushes the same line to the buffer of the UI.
+  const log = (line: string) => {
+    deps.log(line);
+    logs.push(line);
+  };
+  // MET-406: the cwd's Project remains the primary view, even if it works in another repo.
+  const specs = await planProjectLoops({ globalDir: deps.globalDir, repoDir: deps.repoDir, log });
+  /** The Projects: every spec but the legacy loop's, which has no Project folder. */
+  const projectNames = specs.filter((spec) => spec.projectDir !== undefined).map((s) => s.name);
   // One bus for every published event: pause, agents, loop, board and log (D-024, MET-264).
-  const bus = createEventBus();
+  // Each Project has its own stream on it, with its own seq and replay (MET-407).
+  let setupJobFrames: () => ServerEvent[] = () => [];
+  const hub = createEventHub({ projects: projectNames, connectState: () => setupJobFrames() });
+  const bus = hub.root;
+  // The log is global: each line goes out once, to every stream.
+  const offLog = logs.subscribe((line) => bus.publish({ type: "log", data: line }));
   const pauseStore = createFilePauseStore(deps.globalDir);
   let publishedPause: string | undefined;
   /**
@@ -515,14 +543,6 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     loops,
     onChange: publishPause,
   });
-  const logs = createLogBuffer();
-  // The CLI prints each line; the app pushes the same line to the buffer of the UI.
-  const log = (line: string) => {
-    deps.log(line);
-    logs.push(line);
-  };
-  // MET-406: the cwd's Project remains the primary view, even if it works in another repo.
-  const specs = await planProjectLoops({ globalDir: deps.globalDir, repoDir: deps.repoDir, log });
   const cwdProject = await findProjectForRepo(deps.globalDir, deps.repoDir).catch(() => undefined);
   const primaryIndex = Math.max(
     0,
@@ -796,8 +816,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   async function createUnit(spec: ProjectLoopSpec, index: number): Promise<Unit> {
     const primary = index === primaryIndex;
-    // Part 3 adds the Project to each event. Until then only the primary unit publishes.
-    const unitBus = primary ? bus : { ...bus, publish: () => undefined };
+    // MET-407: each Project publishes on its own stream; its events carry the project field.
+    const unitBus = (spec.projectDir === undefined ? undefined : hub.project(spec.name)) ?? bus;
     const projectDir = spec.projectDir;
     const inProject = projectDir === undefined ? {} : { projectDir };
     const unitLog =
@@ -820,6 +840,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     }
     // Filled in below; the closures read it through this holder.
     const unit = { spec, primary } as Unit;
+    unit.bus = unitBus;
     unit.repoName = repoName;
     unit.github = github;
     unit.metrics = metrics;
@@ -1111,6 +1132,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       globalDir: deps.globalDir,
       repoName,
       ...inProject,
+      // A Project chat's shim exports HARNESSD_PROJECT, so its ctl acts on this Project.
+      ...(projectDir === undefined ? {} : { project: spec.name }),
       skillsDir: join(deps.globalDir, "skills"),
       taskSource: () => resolveTaskSource(runningConfig()),
       config: runningConfig,
@@ -1149,7 +1172,17 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ready: () => unit.active !== undefined,
       log: unitLog,
     });
+    // The board, agents, studio and events routes; the log goes out once, from the app.
+    unit.ui = createUiApi({
+      bus: unitBus,
+      board: boardSource,
+      agents: unit.agentsSnapshot,
+      studio: publishStudio,
+      logs,
+      publishLogs: false,
+    });
     unit.close = () => {
+      unit.ui.close();
       unit.chat.close();
     };
     return unit;
@@ -1273,11 +1306,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     } catch {
       // The status route reports an unreadable pause flag.
     }
-    bus.publish({
-      type: "board",
-      data: primary.boardSource.cached?.() ?? { fetchedAt: null, issues: [] },
-    });
-    for (const unit of units) unit.publishOnChange();
+    for (const unit of units) {
+      unit.bus.publish({
+        type: "board",
+        data: unit.boardSource.cached?.() ?? { fetchedAt: null, issues: [] },
+      });
+      unit.publishOnChange();
+    }
   };
 
   /**
@@ -1310,24 +1345,26 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     return out;
   };
 
-  /** The primary unit's blocking ids, as GET /api/loop and hold/end name them. */
-  const currentBlocking = async (fresh = false) =>
-    (await refreshBlocking(fresh)).get(primary) ?? { blocking: [] };
+  /** A unit's blocking ids (default the primary's), as GET /api/loop and hold/end name them. */
+  const currentBlocking = async (fresh = false, unit: Unit = primary) =>
+    (await refreshBlocking(fresh)).get(unit) ?? { blocking: [] };
 
   /**
-   * Start (D-026): every Project in setup whose checks pass starts. The answer is the primary
-   * Project's view; a 409 names what still keeps it in setup.
+   * Start (D-026): every unit of `targets` in setup whose checks pass starts. The answer is
+   * the view of `report`; a 409 names what still keeps it in setup. The CLI starts every
+   * Project; POST /api/projects/<name>/start starts that one (MET-407).
    */
-  const start = async (): Promise<LoopView> => {
-    if (units.every((u) => u.active)) return primary.currentLoopView();
+  const startUnits = async (targets: readonly Unit[], report: Unit): Promise<LoopView> => {
+    if (targets.every((u) => u.active)) return report.currentLoopView();
     let now = await refreshBlocking(true);
     // A blocker may be old or a one-time timeout. Run the checks once more and use that result.
-    if ((now.get(primary)?.blocking.length ?? 0) > 0) now = await refreshBlocking(true);
-    let primaryError: HttpError | undefined;
+    if ((now.get(report)?.blocking.length ?? 0) > 0) now = await refreshBlocking(true);
+    let reportError: HttpError | undefined;
     for (const [unit, state] of now) {
+      if (!targets.includes(unit)) continue;
       if (state.blocking.length > 0) {
-        if (unit === primary) {
-          primaryError = new HttpError(
+        if (unit === report) {
+          reportError = new HttpError(
             409,
             "setup_incomplete",
             `Fix these first: ${state.blocking.join(", ")}.${state.blocker ? ` ${state.blocker.message}` : ""}`,
@@ -1338,8 +1375,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       const next = await unit.buildLoop(await readinessOf(unit));
       if (isBlocker(next)) {
         unit.setupBlocking = [next.check];
-        if (unit === primary) {
-          primaryError = new HttpError(
+        if (unit === report) {
+          reportError = new HttpError(
             409,
             "setup_incomplete",
             `Fix these first: ${next.check}. ${next.message}`,
@@ -1353,8 +1390,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       if (taken !== undefined) {
         unit.setupBlocking = [taken.check];
         unit.publishLoop();
-        if (unit === primary) {
-          primaryError = new HttpError(
+        if (unit === report) {
+          reportError = new HttpError(
             409,
             "setup_incomplete",
             `Fix these first: ${taken.check}. ${taken.message}`,
@@ -1367,9 +1404,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       unit.publishOnChange();
       resolveStarted();
     }
-    if (primaryError !== undefined) throw primaryError;
-    return primary.currentLoopView();
+    if (reportError !== undefined) throw reportError;
+    return report.currentLoopView();
   };
+  const start = (): Promise<LoopView> => startUnits(units, primary);
 
   /**
    * A team save (MET-305): after the write, each running loop's agent table takes its merged
@@ -1402,36 +1440,19 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const holdLoop = () => runningLoop() ?? group.list()[0];
   const runningLinear = () => primary.active?.linear;
 
-  const questionRoutes: Route[] = [
-    {
-      method: "POST",
-      path: "/api/coordinator/questions/:id/answer",
-      handler: ({ body, params }) =>
-        withLinearErrors(
-          async () =>
-            new JsonResult(
-              200,
-              await primary.questionAnswerer.answer(parseQuestionId(params), parseAnswerBody(body)),
-            ),
-        ),
-    },
-    {
-      method: "GET",
-      path: "/api/coordinator/state",
-      handler: (): CoordinatorStateView => primary.coordinatorState.view(),
-    },
-  ];
-
-  // Setup jobs publish on the same bus. Its first-connect job frames go before live events,
-  // so the UI subscribes through the setup bus and gets the current cards at once.
-  const setup = setupRoutes({
-    repoDir: statusRepo,
+  const setupOptions = {
     globalDir: deps.globalDir,
     env: deps.env,
     bus,
-    checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
+    checks: (o: Partial<StatusOptions>) => deps.checks({ ...options, ...o, servingPort: true }),
     ...(deps.setupRunner ? { runner: deps.setupRunner } : {}),
     limits,
+  };
+  // The global setup routes: harnesses, setup, jobs and Recheck. Setup jobs publish on the
+  // one bus; every stream's first connect gets the current job cards (MET-407).
+  const setup = setupRoutes({
+    ...setupOptions,
+    repoDir: statusRepo,
     hold: (harness) =>
       holdLoop()
         ?.snapshot()
@@ -1448,30 +1469,54 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       }
     },
   });
+  setupJobFrames = setup.jobFrames;
 
-  const setupRoutesWithTeamRefresh: Route[] = setup.routes.map((route) =>
-    route.method === "POST" &&
-    (route.path === "/api/team" || route.path === "/api/limits/token-budget")
-      ? {
-          ...route,
-          handler: async (request) => {
-            const saved = await route.handler(request);
-            await refreshLoopAgents();
-            return saved;
-          },
-        }
-      : route,
-  );
+  /** The team routes are a Project's own: each saves to its Project's config (MET-407). */
+  const isTeamRoute = (route: Route): boolean =>
+    route.path === "/api/team" || route.path === "/api/limits/token-budget";
 
-  const ui = createUiApi({
-    bus: setup.bus,
-    board: primary.boardSource,
-    agents: primary.agentsSnapshot,
-    studio: primary.publishStudio,
-    logs,
-  });
+  /** One unit's team routes; a save refreshes every running loop's agents (MET-305). */
+  const teamRoutes = (unit: Unit): Route[] =>
+    setupRoutes({ ...setupOptions, repoDir: unit.spec.repoDir })
+      .routes.filter(isTeamRoute)
+      .map((route) =>
+        route.method === "POST"
+          ? {
+              ...route,
+              handler: async (request) => {
+                const saved = await route.handler(request);
+                await refreshLoopAgents();
+                return saved;
+              },
+            }
+          : route,
+      );
 
-  const loopRoutes: Route[] = [
+  /**
+   * Every route of one unit, in its unscoped form: the board, agents, studio and events, the
+   * issue writes, the coordinator, the loop, Start, metrics and the team (MET-407).
+   */
+  const unitRoutes = (unit: Unit): Route[] => [
+    ...unit.ui.routes.filter((route) => route.path !== "/api/logs"),
+    ...issueRoutes(unit.boardWriter),
+    ...coordinatorRoutes(unit.chat),
+    {
+      method: "POST",
+      path: "/api/coordinator/questions/:id/answer",
+      handler: ({ body, params }) =>
+        withLinearErrors(
+          async () =>
+            new JsonResult(
+              200,
+              await unit.questionAnswerer.answer(parseQuestionId(params), parseAnswerBody(body)),
+            ),
+        ),
+    },
+    {
+      method: "GET",
+      path: "/api/coordinator/state",
+      handler: (): CoordinatorStateView => unit.coordinatorState.view(),
+    },
     {
       method: "GET",
       path: "/api/loop",
@@ -1479,18 +1524,70 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       // shows at once (D-026). It never starts the loop. `selfUpdate` is the last
       // self-update, once there was one (docs/API.md).
       handler: async (): Promise<LoopView> => {
-        if (!runningLoop()) {
+        if (!unit.active) {
           return {
             state: "setup",
-            blocking: (await currentBlocking()).blocking,
-            repo: primary.repoName,
+            blocking: (await currentBlocking(false, unit)).blocking,
+            repo: unit.repoName,
           };
         }
-        return primary.currentLoopView();
+        return unit.currentLoopView();
       },
     },
-    { method: "POST", path: "/api/start", handler: start },
-    // MET-399: the owner ends a hold. The harness comes from the path; the body is {}.
+    { method: "POST", path: "/api/start", handler: () => startUnits([unit], unit) },
+    // Per-ticket rows and the totals next to their targets (MET-288, docs/API.md).
+    {
+      method: "GET",
+      path: "/api/metrics",
+      handler: (request): Promise<MetricsView> => {
+        const raw = request.query?.get("limit");
+        if (raw === null || raw === undefined) return unit.metrics.snapshot();
+        if (!/^[1-9]\d{0,3}$/.test(raw)) {
+          throw new HttpError(400, "invalid_query", "limit must be a whole number from 1 to 9999");
+        }
+        return unit.metrics.snapshot({ limit: Number(raw) });
+      },
+    },
+    ...teamRoutes(unit),
+  ];
+
+  const routesByUnit = new Map(units.map((unit) => [unit, unitRoutes(unit)]));
+  const projectUnits = units.filter((unit) => unit.spec.projectDir !== undefined);
+  const projectApi = projectRoutes({
+    templates: routesByUnit.get(primary) ?? [],
+    projects: () =>
+      projectUnits.map((unit) => ({ name: unit.spec.name, routes: routesByUnit.get(unit) ?? [] })),
+    legacy: () => (projectUnits.length === 0 ? routesByUnit.get(primary) : undefined),
+    list: () =>
+      projectUnits.map(
+        (unit): ProjectSummary => ({
+          name: unit.spec.name,
+          repos: unit.spec.repos ?? [unit.spec.repoDir],
+          workingRepo: unit.spec.repoDir,
+          state: unit.active ? "running" : "setup",
+        }),
+      ),
+    // GET /api/events is not a 409 with two or more Projects: it sends every event.
+  }).filter((route) => route.path !== "/api/events");
+
+  /** The global routes: the shared stream, the log, the hold end and the setup routes. */
+  const globalRoutes: Route[] = [
+    {
+      method: "GET",
+      path: "/api/events",
+      // Every Project's event, and the global ones. Each board is read through its TTL cache
+      // first, so the snapshots carry the current boards (R2).
+      handler: async () => {
+        await Promise.all(units.map((unit) => unit.ui.refresh()));
+        return streamOf(
+          bus,
+          units.map((unit) => unit.ui.watch),
+        );
+      },
+    },
+    { method: "GET", path: "/api/logs", handler: () => ({ lines: logs.tail() }) },
+    // MET-399: the owner ends a hold. The harness comes from the path; the body is {}. A hold
+    // belongs to the harness account, so the route is global (D-034).
     {
       method: "POST",
       path: "/api/harnesses/:id/hold/end",
@@ -1520,19 +1617,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         }
       },
     },
-    // Per-ticket rows and the totals next to their targets (MET-288, docs/API.md).
-    {
-      method: "GET",
-      path: "/api/metrics",
-      handler: (request): Promise<MetricsView> => {
-        const raw = request.query?.get("limit");
-        if (raw === null || raw === undefined) return primary.metrics.snapshot();
-        if (!/^[1-9]\d{0,3}$/.test(raw)) {
-          throw new HttpError(400, "invalid_query", "limit must be a whole number from 1 to 9999");
-        }
-        return primary.metrics.snapshot({ limit: Number(raw) });
-      },
-    },
+    ...setup.routes.filter((route) => !isTeamRoute(route)),
   ];
 
   // GET /api/status polls often, so it reuses the worktree-write result for ten minutes.
@@ -1552,17 +1637,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   return {
     get routes() {
-      return [
-        ...ui.routes,
-        ...issueRoutes(primary.boardWriter),
-        ...coordinatorRoutes(primary.chat),
-        ...questionRoutes,
-        ...status,
-        ...loopRoutes,
-        ...setupRoutesWithTeamRefresh,
-        ...secretApi,
-        ...(page ?? []),
-      ];
+      return [...projectApi, ...globalRoutes, ...status, ...secretApi, ...(page ?? [])];
     },
     loop: runningLoop,
     loops: group,
@@ -1600,7 +1675,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     },
     close: () => {
       group.stop();
-      ui.close();
+      offLog();
       for (const unit of units) {
         unit.close();
         // The loops stopped: each releases the queue it owned.

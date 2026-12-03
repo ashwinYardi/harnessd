@@ -23,7 +23,7 @@ import {
   harnessSteps,
 } from "../coordinator/limits.ts";
 import { type LoopSnapshot, subtractSums, tokenBudgetFor } from "../coordinator/loop.ts";
-import type { EventBus, SendServerEvent } from "./events.ts";
+import { type EventBus, eventData, type SendServerEvent } from "./events.ts";
 import type { LogBuffer } from "./logs.ts";
 import { EventStream, type Route } from "./router.ts";
 
@@ -294,10 +294,19 @@ export interface UiApiOptions {
   logs: LogBuffer;
   /** Default BOARD_TTL_MS. Linear has no change signal, so the board keeps a poll (D-024). */
   boardPollMs?: number;
+  /**
+   * Publishes each log line on `bus`. Default true. With Projects the app publishes the log
+   * once, as a global event, and each Project's UI API leaves it out (MET-407).
+   */
+  publishLogs?: boolean;
 }
 
 export interface UiApi {
   routes: Route[];
+  /** Reads the board through the TTL cache once, as the event route does before it opens. */
+  refresh(): Promise<void>;
+  /** Counts one open stream, which keeps the board poll running; returns its release. */
+  watch(): () => void;
   /** Stops the board poll and the log subscription. Open streams end when the bus closes. */
   close(): void;
 }
@@ -315,7 +324,10 @@ export function createUiApi(options: UiApiOptions): UiApi {
   let polling: Promise<void> | undefined;
 
   // The log buffer is the source; each line is durable on the bus and replays on reconnect.
-  const offLog = options.logs.subscribe((line) => bus.publish({ type: "log", data: line }));
+  const offLog =
+    options.publishLogs === false
+      ? () => undefined
+      : options.logs.subscribe((line) => bus.publish({ type: "log", data: line }));
 
   async function readBoard(): Promise<BoardSnapshot> {
     const board = await options.board.read();
@@ -354,24 +366,19 @@ export function createUiApi(options: UiApiOptions): UiApi {
     timer = undefined;
   }
 
-  const events = (): EventStream =>
-    new EventStream((send, lastEventId) => {
-      const forward: SendServerEvent = Object.assign(
-        (event: ServerEvent, id?: string) => send(event.type, event.data, id),
-        {
-          onDrain: (listener: () => void) => send.onDrain(listener),
-          close: () => send.close(),
-        },
-      );
-      const unsubscribe = bus.subscribe(lastEventId, forward);
-      clients += 1;
-      if (clients === 1) start();
-      return () => {
-        unsubscribe();
-        clients = Math.max(0, clients - 1);
-        if (clients === 0) stop();
-      };
-    });
+  function watch(): () => void {
+    clients += 1;
+    if (clients === 1) start();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      clients = Math.max(0, clients - 1);
+      if (clients === 0) stop();
+    };
+  }
+
+  const events = (): EventStream => streamOf(bus, [watch]);
 
   return {
     routes: [
@@ -403,9 +410,34 @@ export function createUiApi(options: UiApiOptions): UiApi {
         },
       },
     ],
+    refresh: pollBoard,
+    watch,
     close() {
       stop();
       offLog();
     },
   };
+}
+
+/**
+ * An SSE stream of `bus`. Each `watchers` entry is called when the stream opens and its
+ * release when it ends, so the boards it shows keep their poll. A Project event's frame
+ * carries its `project` field (MET-407).
+ */
+export function streamOf(bus: EventBus, watchers: ReadonlyArray<() => () => void>): EventStream {
+  return new EventStream((send, lastEventId) => {
+    const forward: SendServerEvent = Object.assign(
+      (event: ServerEvent, id?: string) => send(event.type, eventData(event), id),
+      {
+        onDrain: (listener: () => void) => send.onDrain(listener),
+        close: () => send.close(),
+      },
+    );
+    const unsubscribe = bus.subscribe(lastEventId, forward);
+    const releases = watchers.map((watch) => watch());
+    return () => {
+      unsubscribe();
+      for (const release of releases) release();
+    };
+  });
 }

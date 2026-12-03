@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -221,6 +221,8 @@ function makeChat(options: {
   ready?: boolean;
   path?: string;
   taskSource?: "linear" | "markdown";
+  /** A Project chat: its folder and name (MET-407). */
+  project?: { dir: string; name: string };
 }): Harness {
   const fake = fakeAdapter(options.harness ?? "claude-code");
   const bus = createEventBus({ instanceId: "test" });
@@ -241,6 +243,9 @@ function makeChat(options: {
     repoDir: options.repo,
     globalDir: options.home,
     repoName: "harnessd",
+    ...(options.project === undefined
+      ? {}
+      : { projectDir: options.project.dir, project: options.project.name }),
     ...(options.taskSource === undefined
       ? {}
       : { taskSource: () => options.taskSource ?? "linear" }),
@@ -446,6 +451,39 @@ test("a chat whose ctl shim cannot be written rejects before spawn or history", 
   }
   assert.equal(h.fake.runs.length, 0, "no harness spawn");
   assert.deepEqual((await h.chat.history()).items, [], "no history line");
+});
+
+test("a Project chat's shim sits in <project>/coordinator/bin and exports HARNESSD_PROJECT (MET-407)", async () => {
+  const { home, repo } = await tempRoot();
+  const dir = join(home, "projects", "alpha");
+  const h = makeChat({ home, repo, project: { dir, name: "alpha" } });
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-project-shim" });
+  const run = await waitFor(() => h.fake.runs[0]);
+  const path = run.task.env?.PATH?.split(delimiter) ?? [];
+  assert.equal(path[0], join(dir, "coordinator", "bin"));
+  const shim = await readFile(join(dir, "coordinator", "bin", "harnessd"), "utf8");
+  assert.equal(
+    shim,
+    `#!/bin/sh\nHARNESSD_PROJECT='alpha'\nexport HARNESSD_PROJECT\nexec '${process.execPath}' '${realpathSync(join(home, "cli", "bin.js"))}' "$@"\n`,
+  );
+  // The chat prompt names the Project in its ctl usage.
+  assert.match(run.task.prompt, /This chat belongs to the Project `alpha`/);
+  assert.match(run.task.prompt, /HARNESSD_PROJECT=alpha/);
+  run.finish({ text: "Hi.", sessionId: "s-alpha" });
+  await idle(h.chat);
+});
+
+test("a chat with no Project keeps the per-repo shim with no HARNESSD_PROJECT", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-legacy-shim" });
+  const run = await waitFor(() => h.fake.runs[0]);
+  const path = run.task.env?.PATH?.split(delimiter) ?? [];
+  const shim = await readFile(join(path[0] ?? "", "harnessd"), "utf8");
+  assert.doesNotMatch(shim, /HARNESSD_PROJECT/);
+  assert.doesNotMatch(run.task.prompt, /This chat belongs to the Project/);
+  run.finish({ text: "Hi.", sessionId: "s-legacy" });
+  await idle(h.chat);
 });
 
 for (const harness of ["codex", "opencode"] as const) {

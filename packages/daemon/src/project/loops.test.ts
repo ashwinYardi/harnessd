@@ -27,8 +27,8 @@ test("the plan uses the legacy cwd only when there are no Projects", async (t) =
   const alpha = await createProject({ globalDir, name: "alpha", repos: [first, other] });
 
   assert.deepEqual(await planProjectLoops(options), [
-    { name: "alpha", repoDir: first, projectDir: alpha.dir },
-    { name: "beta", repoDir: later, projectDir: beta.dir },
+    { name: "alpha", repoDir: first, projectDir: alpha.dir, repos: [first, other] },
+    { name: "beta", repoDir: later, projectDir: beta.dir, repos: [later] },
   ]);
   assert.deepEqual(lines, [`alpha: works in ${first}, other repos not used yet`]);
 });
