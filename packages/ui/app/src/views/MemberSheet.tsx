@@ -446,6 +446,10 @@ export function MemberSheet({
 
   // The save layer: "This repo" by default, never remembered across loads (D-086).
   const [layer, setLayer] = useState<TeamLayer>("repo");
+  // A save sends a layer only after the owner picks one. Until then the daemon's default
+  // applies: the Project when one lists the repo, else the repo (MET-403, D-091).
+  const [layerPicked, setLayerPicked] = useState(false);
+  const sentLayer = layerPicked ? layer : undefined;
   const [notice, setNotice] = useState<Notice>();
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -525,7 +529,7 @@ export function MemberSheet({
             : { name: row.name, role: row.role, harness: row.harness, model: row.model },
         );
       try {
-        const res = await saveTeam(rowsFor(read, change), read.revision, layer);
+        const res = await saveTeam(rowsFor(read, change), read.revision, sentLayer);
         done?.();
         await load();
         setNotice({
@@ -549,7 +553,7 @@ export function MemberSheet({
         setPick(undefined);
       }
     },
-    [agentName, layer, load, onChanged, read],
+    [agentName, sentLayer, load, onChanged, read],
   );
 
   const saveInstructions = useCallback(() => {
@@ -582,7 +586,11 @@ export function MemberSheet({
     setBusy(true);
     setNotice({ kind: "saving", what: "token budget" });
     try {
-      await saveTokenBudget({ ...budgetChanged, layer, revision: limits.revision });
+      await saveTokenBudget({
+        ...budgetChanged,
+        ...(sentLayer === undefined ? {} : { layer: sentLayer }),
+        revision: limits.revision,
+      });
       setBudgetDraft({});
       setNotice({ kind: "saved", what: "token budget" });
       await load();
@@ -599,7 +607,7 @@ export function MemberSheet({
       busyRef.current = false;
       setBusy(false);
     }
-  }, [budgetChanged, budgetInvalid, layer, limits, load, onChanged]);
+  }, [budgetChanged, budgetInvalid, limits, load, onChanged, sentLayer]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
@@ -733,7 +741,10 @@ export function MemberSheet({
           disabled={busy}
           layer={layer}
           name="member-sheet-layer"
-          onLayer={setLayer}
+          onLayer={(next) => {
+            setLayer(next);
+            setLayerPicked(true);
+          }}
           inline
           slot="sheet-layer"
         />

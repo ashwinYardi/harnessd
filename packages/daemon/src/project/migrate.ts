@@ -2,9 +2,21 @@
 // coordinator thread, team and vault into a Project named after the repo. It backs up
 // first, builds the Project in a temp folder, renames it into place, then removes the
 // moved sources. A second start finds the Project that lists the repo and moves nothing.
-import { cp, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { basename, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { type Agent, ConfigError, type MergedConfig } from "@harnessd/shared";
+import { parse } from "smol-toml";
 import { removeConfigRoots } from "../config/edit.ts";
 import { parseFrontmatter } from "../config/frontmatter.ts";
 import { loadConfig } from "../config/load.ts";
@@ -118,11 +130,19 @@ function sourcesFor(options: MigrateOptions, repoName: string): Sources {
  * The Project team: the merged roster of the old global and repo layers, in the roster-copy
  * form (D-091). A Project with agents leaves the global tables out of the team merge, so the
  * copy carries what the global layer gave each agent too: the team stays the same. A field
- * or the instructions that the moved `agents/<name>.md` sets stay in that file only, else the
- * Project layer would set them twice.
+ * that the moved `agents/<name>.md` sets stays in that file only, else the Project layer would
+ * set it twice. The same holds for instructions: one layer takes one instruction source, so
+ * when the Markdown file has a body, every block joins that body in merge order (review R1):
+ * the blocks from lower layers first, then the repo body. The Project config.toml then has
+ * no `instructions` key for that agent.
  */
-async function rosterTables(merged: MergedConfig, agentsDir: string): Promise<string[]> {
+async function rosterTables(
+  merged: MergedConfig,
+  agentsDir: string,
+): Promise<{ lines: string[]; markdown: Map<string, string> }> {
   const lines: string[] = [];
+  /** The new text of each moved `agents/<name>.md` whose body takes the other blocks. */
+  const markdown = new Map<string, string>();
   for (const name of Object.keys(merged.agents).sort()) {
     const agent = merged.agents[name];
     if (agent === undefined) continue;
@@ -134,7 +154,13 @@ async function rosterTables(merged: MergedConfig, agentsDir: string): Promise<st
       const { data, body } = parseFrontmatter(md, mdPath);
       skip = new Set(Object.keys(data));
       if (body.trim() !== "") {
-        copy = { ...agent, instructions: agent.instructions.filter((b) => b.source !== mdPath) };
+        const others = agent.instructions.filter((b) => b.source !== mdPath);
+        copy = { ...agent, instructions: [] };
+        if (others.length > 0) {
+          const head = md.slice(0, md.length - body.length);
+          const blocks = [...others.map((b) => b.text.trim()), body.trim()];
+          markdown.set(name, `${head}${blocks.join("\n\n")}\n`);
+        }
       }
     }
     const table = agentTable(name, copy).filter((line, i) => {
@@ -143,7 +169,7 @@ async function rosterTables(merged: MergedConfig, agentsDir: string): Promise<st
     });
     lines.push(...table, "");
   }
-  return lines;
+  return { lines, markdown };
 }
 
 /** The Project config.toml: `repos`, the moved settings and the team (MET-403). */
@@ -152,17 +178,22 @@ async function projectConfig(
   repoText: string,
   merged: MergedConfig,
   agentsDir: string,
-): Promise<{ text: string; repoText: string }> {
+): Promise<{ text: string; repoText: string; markdown: Map<string, string> }> {
   const removed = removeConfigRoots(repoText, MOVED_ROOTS);
   const lines = [`repos = ${tomlStringArray([repo])}`];
   for (const key of removed.rootKeys) if (COPIED_ROOTS.has(key.root)) lines.push(...key.lines);
   lines.push("");
-  lines.push(...(await rosterTables(merged, agentsDir)));
+  const roster = await rosterTables(merged, agentsDir);
+  lines.push(...roster.lines);
   for (const table of removed.tables) {
     if (!COPIED_ROOTS.has(table.root)) continue;
     lines.push(...table.lines, "");
   }
-  return { text: `${lines.join("\n").trimEnd()}\n`, repoText: removed.text };
+  return {
+    text: `${lines.join("\n").trimEnd()}\n`,
+    repoText: removed.text,
+    markdown: roster.markdown,
+  };
 }
 
 async function writeAtomic(path: string, text: string): Promise<void> {
@@ -173,6 +204,61 @@ async function writeAtomic(path: string, text: string): Promise<void> {
   } finally {
     await rm(temp, { force: true });
   }
+}
+
+function parseOptional(text: string | undefined): Record<string, unknown> | undefined {
+  if (text === undefined) return undefined;
+  try {
+    return parse(text) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The repo config.toml of the newest migration backup of one Project, if any. */
+async function backupConfig(globalDir: string, name: string): Promise<string | undefined> {
+  const dir = join(globalDir, "backups");
+  const names = await readdir(dir).catch(() => [] as string[]);
+  const last = names
+    .filter((n) => n.endsWith(`-migrate-${name}`))
+    .sort()
+    .at(-1);
+  return last === undefined ? undefined : readOptional(join(dir, last, "repo", "config.toml"));
+}
+
+/**
+ * Finishes a cleanup that an exit cut short (review R2). A start can stop after the Project
+ * went live and before the repo config.toml lost the moved tables. Those tables would still
+ * win over the Project, so later Project saves would change nothing. On each start with a
+ * Project, a moved root (`[agents.*]`, `[linear]`, `task_source`, `[limits]`) that still
+ * equals the backup's value, or the Project's own value, leaves the repo config through the
+ * text editor and an atomic write. A root that differs is a real repo override and stays.
+ */
+async function finishConfigCleanup(
+  globalDir: string,
+  project: Project,
+  configPath: string,
+  log: (line: string) => void,
+): Promise<void> {
+  const text = await readOptional(configPath);
+  const repo = parseOptional(text);
+  if (text === undefined || repo === undefined) return;
+  const present = MOVED_ROOTS.filter((root) => repo[root] !== undefined);
+  if (present.length === 0) return;
+  const backup = parseOptional(await backupConfig(globalDir, project.name));
+  const own = parseOptional(await readOptional(join(project.dir, "config.toml")));
+  const migrated = present.filter(
+    (root) =>
+      (backup !== undefined && isDeepStrictEqual(repo[root], backup[root])) ||
+      // The Project team is the roster form, never the repo tables as written.
+      (root !== "agents" && own !== undefined && isDeepStrictEqual(repo[root], own[root])),
+  );
+  if (migrated.length === 0) return;
+  const next = removeConfigRoots(text, migrated).text;
+  await writeAtomic(configPath, next);
+  log(
+    `migration: ${configPath} still held ${migrated.join(", ")} from the move into Project "${project.name}"; removed them, and the Project values apply`,
+  );
 }
 
 /** `2026-12-03T09-49-08.123Z`: an ISO time that is a safe folder name. */
@@ -202,6 +288,7 @@ async function migrate(options: MigrateOptions): Promise<MigrateResult> {
   // The second start: a Project lists the repo, so nothing moves.
   const listed = await findProjectForRepo(globalDir, options.repoDir);
   if (listed !== undefined) {
+    await finishConfigCleanup(globalDir, listed, sources.config, log);
     const left: string[] = [];
     for (const path of [sources.state, sources.vault, sources.agents, sources.thread]) {
       if (await exists(path)) left.push(path);
@@ -284,6 +371,9 @@ async function migrate(options: MigrateOptions): Promise<MigrateResult> {
         else if (!to.endsWith("agents")) await mkdir(to, { recursive: true });
       }
       await writeFile(join(temp, "config.toml"), planned.text);
+      for (const [agent, text] of planned.markdown) {
+        await writeFile(join(temp, "agents", `${agent}.md`), text);
+      }
       // The new layer must load before it goes live.
       await loadConfig({ globalDir, projectDir: temp, workspaceDir: sources.layer });
       await rename(temp, dir);

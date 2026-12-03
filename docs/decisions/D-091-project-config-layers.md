@@ -55,7 +55,7 @@ With no Project, every path stays where it was.
 
 ## Save layers (MET-403)
 
-`POST /api/team` and `POST /api/limits/token-budget` take a new `layer` value, `project`. When a Project lists the repo, `project` is the default. `repo` and `global` work as before. A global save edits only the template for new Projects. The response shape does not change, and the UI shows no label for it.
+`POST /api/team` and `POST /api/limits/token-budget` take a new `layer` value, `project`. When a Project lists the repo, `project` is the default. `repo` and `global` work as before. A global save edits only the template for new Projects. The response shape does not change, and the UI shows no label for it. The Team view and the member sheet send no `layer` until the owner picks This repo or All repos, so their ordinary saves take the default.
 
 ## The first-start migration (MET-403)
 
@@ -68,7 +68,9 @@ With no Project, every path stays where it was.
 5. Rename the temp folder into place, under the add lock.
 6. Remove the moved sources, and take `[agents.*]`, `[linear]`, `task_source` and `[limits]` out of the repo `config.toml` with the config text editor. Every comment, `[qa]` and `[merge]` stay.
 
-The team in the Project is the merged roster of the old global and repo layers, in the roster-copy form, not the repo tables as written. A Project with agents leaves the global agent tables out of its merge, so a verbatim copy would lose what the global layer gave each agent. The merged roster keeps the merged config the same. A field or the instructions that a moved `agents/<name>.md` sets stay in that file only, so the Project layer never sets them twice.
+The team in the Project is the merged roster of the old global and repo layers, in the roster-copy form, not the repo tables as written. A Project with agents leaves the global agent tables out of its merge, so a verbatim copy would lose what the global layer gave each agent. The merged roster keeps the merged config the same. A field that a moved `agents/<name>.md` sets stays in that file only, so the Project layer never sets it twice. The loader takes one instruction source per agent in a layer, so when that file has a body, the agent's other blocks join it in merge order (global first, then the repo body), and the Project `config.toml` has no `instructions` key for it.
+
+An exit can come after the rename and before the repo `config.toml` loses the moved tables. Those tables would still win over the Project. So each start with a Project finishes the edit: a moved root that still equals the backup's value, or for `[linear]`, `task_source` and `[limits]` the Project's own value, leaves the repo file in one atomic write and one log line. A root that differs is a real repo override and stays.
 
 The edit of the tracked `.harnessd/config.toml` in the harnessd repo is a kept local change, so self-update does not block on it (D-042). The PR does not remove `[agents.*]` from the tracked file: the first start after the merge would then find no team to move. A human commits the slimmer repo config later.
 

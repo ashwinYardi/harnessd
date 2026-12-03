@@ -675,8 +675,9 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
   const [saves, setSaves] = useState<Record<string, CardSave>>({});
   // The config file a save writes. Not remembered across loads: the repo stays the default.
   const [layer, setLayer] = useState<TeamLayer>("repo");
-  const layerRef = useRef(layer);
-  layerRef.current = layer;
+  // A save sends a layer only after the owner picks one; until then the daemon's default
+  // applies: the Project when one lists the repo, else the repo (MET-403, D-091).
+  const layerRef = useRef<TeamLayer | undefined>(undefined);
   // The fields the repo's config.toml still sets after a global save (MET-387).
   const [shadowNote, setShadowNote] = useState<string>();
   const noteShadowed = useCallback((shadowed: Record<string, string[]> | undefined) => {
@@ -868,6 +869,7 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
           layer={layer}
           onLayer={(next) => {
             setLayer(next);
+            layerRef.current = next;
             setShadowNote(undefined);
           }}
         />

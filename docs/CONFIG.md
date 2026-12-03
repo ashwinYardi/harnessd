@@ -68,7 +68,9 @@ project = "app"
   in `<repo>/.harnessd/tasks/` (D-088). With no Project, the old repo paths stay.
 - **Save layers.** `POST /api/team` and `POST /api/limits/token-budget` take `layer:
   "project"`, the default when a Project lists the repo. `repo` and `global` work as before.
-  A global save edits only the template for new Projects (docs/API.md).
+  A global save edits only the template for new Projects (docs/API.md). The Team view and
+  the member sheet send no `layer` until the owner picks This repo or All repos, so their
+  saves reach the Project.
 
 ### First-start migration (MET-403)
 
@@ -78,7 +80,10 @@ state, the chat store or the vault opens. It runs in setup too. `harnessd run --
 
 1. **The second-start rule.** When a Project already lists the repo (after `realpath`),
    nothing moves. If a crash left old sources behind, the start logs them in one line and
-   ignores them.
+   ignores them. If an exit came before the repo `config.toml` lost its moved tables, the
+   start finishes that edit: a moved root that still equals the backup's value (or, for
+   `[linear]`, `task_source` and `[limits]`, the Project's value) leaves the repo file in one
+   atomic write, with one log line. A root that differs is a real repo override and stays.
 2. **The name.** The Project name is the repo folder's base name in lower case, with other
    characters made `-`, cut to 64. For this repo it is `harnessd`. When a Project with that
    name exists and does not list the repo, nothing moves: one log line, and the old layers run.
@@ -91,8 +96,10 @@ state, the chat store or the vault opens. It runs in setup too. `harnessd run --
    `realpath`, the team, and the repo's `[linear]`, `task_source` and `[limits]` as written;
    plus `agents/*.md`, `state/`, `vault/` and `coordinator/`. The team is the merged roster
    of the old global and repo layers in the roster-copy form, so the merged config stays the
-   same; with no repo team it is the plain roster copy. A field or the instructions that a
-   moved `agents/<name>.md` sets stay in that file only.
+   same; with no repo team it is the plain roster copy. A field that a moved
+   `agents/<name>.md` sets stays in that file only. A layer takes one instruction source, so
+   when that file has a body, the agent's other blocks join it in merge order (global first,
+   then the repo body) and the Project `config.toml` has no `instructions` key for it.
 5. **Rename.** It renames the temp folder into place under the add lock.
 6. **Remove.** It removes the moved sources and takes `[agents.*]`, `[linear]`, `task_source`
    and `[limits]` out of `<repo>/.harnessd/config.toml` with the config text editor. Every

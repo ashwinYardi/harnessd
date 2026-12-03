@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
 import type { MergedConfig } from "@harnessd/shared";
+import { applyTableKey } from "../config/edit.ts";
 import { loadConfig } from "../config/load.ts";
 import { resolveFallbacks } from "../config/merge.ts";
 import { findProjectForRepo, loadConfigForRepo, projectDir } from "../config/project.ts";
@@ -347,4 +348,109 @@ test("a repo with no team gets the roster copy, and the merged team stays the sa
   assert.equal(await readFile(join(f.repo, ".harnessd", "config.toml"), "utf8"), plain);
   const after = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repo });
   assert.deepEqual(view(after).agents, view(before).agents);
+});
+
+test("global instructions and a repo agents/<name>.md body become one Project source, in order (review R1)", async () => {
+  const f = await fixture();
+  // The fixture's repo frontend.md has a body; the global layer adds its own block.
+  await writeFile(
+    join(f.globalDir, "config.toml"),
+    `${GLOBAL_CONFIG}\n[agents.frontend]\ninstructions = "Global frontend rule."\n`,
+  );
+  const before = await loadConfig({
+    globalDir: f.globalDir,
+    workspaceDir: join(f.repo, ".harnessd"),
+  });
+  assert.deepEqual(
+    before.agents.frontend?.instructions.map((b) => b.text),
+    ["Global frontend rule.", "Keep the Studio bar."],
+  );
+
+  const result = await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+  });
+  assert.equal(result.kind, "migrated", f.lines.join("\n"));
+  const dir = projectDir(f.globalDir, "harnessd");
+  assert.equal(
+    await exists(join(f.repo, ".harnessd", "state")),
+    false,
+    "no fallback to the old layout",
+  );
+
+  // One source: the Project agents/frontend.md holds both blocks, and config.toml none.
+  const md = await readFile(join(dir, "agents", "frontend.md"), "utf8");
+  assert.equal(md, "---\nharness: opencode\n---\nGlobal frontend rule.\n\nKeep the Studio bar.\n");
+  const config = await readFile(join(dir, "config.toml"), "utf8");
+  const frontend = config.slice(config.indexOf("[agents.frontend]")).split("\n\n")[0] ?? "";
+  assert.doesNotMatch(frontend, /instructions|harness/);
+
+  const after = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repo });
+  assert.deepEqual(
+    after.agents.frontend?.instructions.map((b) => b.text),
+    ["Global frontend rule.\n\nKeep the Studio bar."],
+  );
+  assert.deepEqual(view(after), view(before));
+});
+
+test("a start after an exit before the repo config rewrite finishes the cleanup and keeps real overrides (review R2)", async () => {
+  const f = await fixture();
+  const first = await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+  });
+  assert.equal(first.kind, "migrated");
+  const dir = projectDir(f.globalDir, "harnessd");
+  const repoFile = join(f.repo, ".harnessd", "config.toml");
+  // The exit: the repo config still holds every moved table. One table differs from the
+  // backup, as a real repo override would.
+  const leftover = REPO_CONFIG.replace("max_concurrent = 1", "max_concurrent = 3");
+  await writeFile(repoFile, leftover);
+
+  f.lines.length = 0;
+  const second = await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+  });
+  assert.equal(second.kind, "listed");
+  assert.equal((await backups(f.globalDir)).length, 1, "no second backup");
+  assert.match(
+    f.lines.join("\n"),
+    /config\.toml still held agents, linear, task_source from the move into Project "harnessd"; removed them/,
+  );
+  const repoText = await readFile(repoFile, "utf8");
+  assert.doesNotMatch(repoText, /\[agents\.|\[linear\]|task_source/);
+  assert.match(repoText, /\[limits\]\n# Owner: one ticket at a time\.\nmax_concurrent = 3/);
+  assert.match(repoText, /\[qa\]\nkind = "web"/);
+  assert.match(repoText, /\[merge\]/);
+
+  // The real override still wins, and a later Project team save changes the effective value.
+  const merged = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repo });
+  assert.equal(merged.limits.max_concurrent, 3);
+  assert.equal(merged.agents.backend?.model, "opencode-go/glm-5.3");
+  const projectFile = join(dir, "config.toml");
+  await writeFile(
+    projectFile,
+    applyTableKey(await readFile(projectFile, "utf8"), "agents.backend", "model", "gpt-6.2-sol"),
+  );
+  const saved = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repo });
+  assert.equal(saved.agents.backend?.model, "gpt-6.2-sol");
+
+  // A third start finds nothing left to clean and logs nothing about the config.
+  f.lines.length = 0;
+  await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+  });
+  assert.equal(await readFile(repoFile, "utf8"), repoText);
+  assert.deepEqual(f.lines, []);
+  assert.equal((await backups(f.globalDir)).length, 1);
 });

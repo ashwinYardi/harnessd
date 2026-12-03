@@ -253,7 +253,7 @@ test("an older daemon with no layers shows the joined text as one own block", as
   expect(sheet()?.textContent).toContain("This daemon does not send the token budget.");
 });
 
-test("Cmd+S saves only the edited layer's text with the revision and layer", async () => {
+test("Cmd+S saves only the edited layer's text with the revision and no layer by default", async () => {
   await renderTeam();
   await openSheet();
   const field = textarea();
@@ -263,11 +263,12 @@ test("Cmd+S saves only the edited layer's text with the revision and layer", asy
   expect(teamPosts()).toHaveLength(1);
   const body = teamPosts()[0]?.body as {
     revision: string;
-    layer: string;
+    layer?: string;
     agents: Array<Record<string, unknown>>;
   };
   expect(body.revision).toBe("r1");
-  expect(body.layer).toBe("repo");
+  // No pick: the daemon's default applies, the Project when one lists the repo (MET-403).
+  expect(body.layer).toBeUndefined();
   const backend = body.agents.find((a) => a.name === "backend");
   expect(backend?.instructions).toBe("Own, this repo, edited.");
   const other = body.agents.find((a) => a.name === "coordinator");
@@ -391,7 +392,7 @@ test("turning every skill on clears the list when only the picked layer narrows 
   reads["/api/team"] = narrowed({ repo: ["codebase-design"] });
   await turnOnTdd();
   expect(teamPosts().length).toBe(1);
-  expect(sentBody().layer).toBe("repo");
+  expect(sentBody().layer).toBeUndefined();
   expect(sentBody().revision).toBe("r1");
   expect(backendSkills()).toBeNull();
 });
@@ -476,7 +477,8 @@ test("the token budget shows S and M, the label and the cached weight, and saves
   });
   await tick();
   const post = posts.find((p) => p.path === "/api/limits/token-budget");
-  expect(post?.body).toEqual({ M: 8_000_000, layer: "repo", revision: "l1" });
+  // No pick: the daemon's default layer applies (MET-403).
+  expect(post?.body).toEqual({ M: 8_000_000, revision: "l1" });
 });
 
 test("a 409 stale_limits shows a reload message", async () => {
