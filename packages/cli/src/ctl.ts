@@ -4,8 +4,8 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { defaultGlobalDir } from "@harnessd/daemon";
-import { createDaemonClient, DaemonError } from "./daemon-client.ts";
+import { defaultGlobalDir, isProjectName } from "@harnessd/daemon";
+import { createDaemonClient, DaemonError, PROJECT_ENV, projectPath } from "./daemon-client.ts";
 
 export interface CtlIO {
   out: (line: string) => void;
@@ -14,7 +14,10 @@ export interface CtlIO {
   fetch?: typeof fetch;
 }
 
-export const CTL_USAGE = `Usage: harnessd ctl <command>
+export const CTL_USAGE = `Usage: harnessd ctl [--project <name>] <command>
+
+  --project <name>              The Project to act on. Default: $HARNESSD_PROJECT, else
+                                the only Project. pause, resume and hold end are global.
 
 Commands:
   board                         The board snapshot
@@ -98,6 +101,42 @@ function parseArgs(args: readonly string[], allowed: ReadonlySet<string>): Parse
   return { positionals, flags };
 }
 
+/**
+ * Takes `--project <name>` out of the arguments, at any place. The flag wins over
+ * HARNESSD_PROJECT; an empty variable is unset. A name that fails the D-091 pattern is a
+ * usage error (MET-407).
+ */
+function takeProject(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): { project: string | undefined; rest: string[] } {
+  const rest: string[] = [];
+  let flagged: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (arg !== "--project") {
+      rest.push(arg);
+      continue;
+    }
+    const value = args[i + 1];
+    if (value === undefined || value.startsWith("--")) {
+      throw new UsageError("--project needs a value.");
+    }
+    if (flagged !== undefined) throw new UsageError("--project was given twice.");
+    flagged = value;
+    i += 1;
+  }
+  const fromEnv = env[PROJECT_ENV];
+  const project = flagged ?? (fromEnv === undefined || fromEnv === "" ? undefined : fromEnv);
+  if (project !== undefined && !isProjectName(project)) {
+    const source = flagged === undefined ? PROJECT_ENV : "--project";
+    throw new UsageError(
+      `${source} must be a Project name: lower-case letters, digits, ".", "_" or "-", up to 64.`,
+    );
+  }
+  return { project, rest };
+}
+
 function flag(parsed: Parsed, name: string): string | undefined {
   const value = parsed.flags.get(name);
   return typeof value === "string" ? value : undefined;
@@ -139,7 +178,10 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
   };
 
   try {
-    const [command = "help", ...rest] = args;
+    const { project, rest: commandArgs } = takeProject(args, io.env ?? process.env);
+    /** A Project route, under the Project's prefix when one is selected. */
+    const scoped = (path: string): string => projectPath(project, path);
+    const [command = "help", ...rest] = commandArgs;
     const needsDaemon = (body: unknown): number => {
       if (body === undefined) {
         print({ error: "daemon_not_running", message: NO_DAEMON });
@@ -152,13 +194,15 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
     switch (command) {
       case "board": {
         one(parseArgs(rest, new Set()), "no arguments", 0);
-        return needsDaemon(await createClient(io).get("/api/board"));
+        return needsDaemon(await createClient(io).get(scoped("/api/board")));
       }
       case "show": {
         const parsed = parseArgs(rest, new Set());
         one(parsed, "<key>");
         const key = parsed.positionals[0] ?? "";
-        return needsDaemon(await createClient(io).get(`/api/issues/${encodeURIComponent(key)}`));
+        return needsDaemon(
+          await createClient(io).get(scoped(`/api/issues/${encodeURIComponent(key)}`)),
+        );
       }
       case "move": {
         const parsed = parseArgs(rest, new Set(["--after", "--top", "--idempotency-key"]));
@@ -176,7 +220,7 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
         if (parsed.flags.has("--top")) body.after = null;
         else if (flag(parsed, "--after") !== undefined) body.after = flag(parsed, "--after");
         return needsDaemon(
-          await createClient(io).post(`/api/issues/${encodeURIComponent(key)}/move`, body),
+          await createClient(io).post(scoped(`/api/issues/${encodeURIComponent(key)}/move`), body),
         );
       }
       case "create": {
@@ -217,7 +261,7 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
           }
           body.priority = Number(priority);
         }
-        return needsDaemon(await createClient(io).post("/api/issues", body));
+        return needsDaemon(await createClient(io).post(scoped("/api/issues"), body));
       }
       case "edit": {
         const parsed = parseArgs(
@@ -267,7 +311,7 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
           );
         }
         return needsDaemon(
-          await createClient(io).post(`/api/issues/${encodeURIComponent(key)}/edit`, body),
+          await createClient(io).post(scoped(`/api/issues/${encodeURIComponent(key)}/edit`), body),
         );
       }
       case "comment": {
@@ -288,7 +332,10 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
         };
         if (body.body.trim() === "") throw new UsageError("The comment must not be empty.");
         return needsDaemon(
-          await createClient(io).post(`/api/issues/${encodeURIComponent(key)}/comment`, body),
+          await createClient(io).post(
+            scoped(`/api/issues/${encodeURIComponent(key)}/comment`),
+            body,
+          ),
         );
       }
       case "cancel": {
@@ -297,14 +344,14 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
         one(parsed, "<key>");
         const key = parsed.positionals[0] ?? "";
         return needsDaemon(
-          await createClient(io).post(`/api/issues/${encodeURIComponent(key)}/move`, {
+          await createClient(io).post(scoped(`/api/issues/${encodeURIComponent(key)}/move`), {
             state: CANCELED_STATE,
             idempotencyKey: idempotencyKey(parsed),
           }),
         );
       }
       case "team":
-        return await team(rest, io, print, needsDaemon);
+        return await team(rest, io, print, needsDaemon, scoped);
       case "pause": {
         const parsed = parseArgs(rest, new Set(["--reason", "--idempotency-key"]));
         one(parsed, "no positional arguments", 0);
@@ -331,7 +378,7 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
       case "status": {
         one(parseArgs(rest, new Set()), "no arguments", 0);
         const [loop, pause] = await Promise.all([
-          createClient(io).get("/api/loop"),
+          createClient(io).get(scoped("/api/loop")),
           createClient(io).get("/api/pause"),
         ]);
         if (loop === undefined || pause === undefined) {
@@ -379,10 +426,11 @@ async function team(
   io: CtlIO,
   print: (body: unknown) => void,
   needsDaemon: (body: unknown) => number,
+  scoped: (path: string) => string,
 ): Promise<number> {
   const [sub, ...rest] = args;
   const client = createClient(io);
-  if (sub === undefined) return needsDaemon(await client.get("/api/team"));
+  if (sub === undefined) return needsDaemon(await client.get(scoped("/api/team")));
   if (sub !== "set" && sub !== "remove") {
     throw new UsageError(`Unknown team command "${sub}". Use team, team set or team remove.`);
   }
@@ -397,7 +445,7 @@ async function team(
   // Read the file before the daemon, so a bad path changes nothing.
   const file = flag(parsed, "--instructions-file");
   const instructions = file === undefined ? undefined : await readText(io, file);
-  const current = (await client.get("/api/team")) as
+  const current = (await client.get(scoped("/api/team"))) as
     | { agents: TeamMember[]; revision: string }
     | undefined;
   if (current === undefined) return needsDaemon(undefined);
@@ -417,7 +465,9 @@ async function team(
       return 1;
     }
     const agents = current.agents.filter((a) => a.name !== name).map(rowOf);
-    return needsDaemon(await client.post("/api/team", { agents, revision: current.revision }));
+    return needsDaemon(
+      await client.post(scoped("/api/team"), { agents, revision: current.revision }),
+    );
   }
 
   const role = flag(parsed, "--role") ?? found?.role;
@@ -442,7 +492,9 @@ async function team(
     a.name === name ? row : rowOf(a),
   );
   if (found === undefined) agents.push(row);
-  return needsDaemon(await client.post("/api/team", { agents, revision: current.revision }));
+  return needsDaemon(
+    await client.post(scoped("/api/team"), { agents, revision: current.revision }),
+  );
 }
 
 /** The ctl help text, shared with the top-level command list. */

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ServerEvent } from "@harnessd/shared";
-import { createEventBus, formatEventId, type SendServerEvent } from "./events.ts";
+import {
+  createEventBus,
+  createEventHub,
+  eventData,
+  formatEventId,
+  type SendServerEvent,
+} from "./events.ts";
 
 const log = (text: string): ServerEvent => ({
   type: "log",
@@ -350,4 +356,130 @@ test("an unsubscribed or closed bus sends nothing", () => {
       .map((f) => (f.event.data as { text: string }).text),
     ["one"],
   );
+});
+
+// MET-407: one bus, one stream per Project plus the old /api/events stream.
+
+test("a Project stream gets its own events and the global ones, each with the project field", () => {
+  const hub = createEventHub({ projects: ["a", "b"], instanceId: "hub" });
+  const a = recorder();
+  const b = recorder();
+  const all = recorder();
+  hub.project("a")?.subscribe(undefined, a.send);
+  hub.project("b")?.subscribe(undefined, b.send);
+  hub.root.subscribe(undefined, all.send);
+  hub.project("a")?.publish(log("from a"));
+  hub.project("b")?.publish(log("from b"));
+  hub.root.publish(pause(true));
+
+  const live = (r: ReturnType<typeof recorder>) =>
+    r.frames.filter((f) => f.event.type !== "caught-up");
+  assert.deepEqual(
+    live(a).map((f) => [f.event.type, f.event.project]),
+    [
+      ["log", "a"],
+      ["pause", undefined],
+    ],
+  );
+  assert.deepEqual(
+    live(b).map((f) => [f.event.type, f.event.project]),
+    [
+      ["log", "b"],
+      ["pause", undefined],
+    ],
+  );
+  // Two or more Projects: /api/events sends every event with its project field.
+  assert.deepEqual(
+    live(all).map((f) => [f.event.type, f.event.project]),
+    [
+      ["log", "a"],
+      ["log", "b"],
+      ["pause", undefined],
+    ],
+  );
+  // Each stream keeps its own seq: a's log is its first durable event, and so is b's.
+  assert.equal(live(a)[0]?.id?.endsWith(":1"), true);
+  assert.equal(live(b)[0]?.id?.endsWith(":1"), true);
+  assert.equal(live(all)[1]?.id?.endsWith(":2"), true);
+  hub.close();
+});
+
+test("with one Project, /api/events keeps its old frames: no project field", () => {
+  const hub = createEventHub({ projects: ["solo"], instanceId: "hub" });
+  const all = recorder();
+  const solo = recorder();
+  hub.root.subscribe(undefined, all.send);
+  hub.project("solo")?.subscribe(undefined, solo.send);
+  hub.project("solo")?.publish(log("hello"));
+  assert.equal(all.frames.find((f) => f.event.type === "log")?.event.project, undefined);
+  assert.equal(solo.frames.find((f) => f.event.type === "log")?.event.project, "solo");
+  hub.close();
+});
+
+test("each Project keeps its own state snapshots on the shared stream", () => {
+  const hub = createEventHub({ projects: ["a", "b"], instanceId: "hub" });
+  hub.project("a")?.publish(board("board of a"));
+  hub.project("b")?.publish(board("board of b"));
+  const all = recorder();
+  hub.root.subscribe(undefined, all.send);
+  const boards = all.frames.filter((f) => f.event.type === "board");
+  assert.deepEqual(
+    boards.map((f) => f.event.project),
+    ["a", "b"],
+  );
+  const a = recorder();
+  hub.project("a")?.subscribe(undefined, a.send);
+  assert.deepEqual(
+    a.frames.filter((f) => f.event.type === "board").map((f) => f.event.project),
+    ["a"],
+  );
+  hub.close();
+});
+
+test("a Project stream replays its own events and asks a cursor from another stream for a snapshot", () => {
+  const hub = createEventHub({ projects: ["a", "b"], instanceId: "hub" });
+  const first = recorder();
+  hub.project("a")?.subscribe(undefined, first.send);
+  hub.project("a")?.publish(log("one"));
+  hub.project("b")?.publish(log("b only"));
+  hub.project("a")?.publish(log("two"));
+  const cursor = first.frames.find((f) => f.event.type === "log")?.id as string;
+
+  const again = recorder();
+  hub.project("a")?.subscribe(cursor, again.send);
+  assert.deepEqual(
+    again.frames
+      .filter((f) => f.event.type === "log")
+      .map((f) => (f.event.data as { text: string }).text),
+    ["two"],
+  );
+
+  // A cursor from the shared stream means nothing to a Project stream.
+  const all = recorder();
+  hub.root.subscribe(undefined, all.send);
+  hub.root.publish(log("global"));
+  const allCursor = all.frames.find((f) => f.event.type === "log")?.id as string;
+  const wrong = recorder();
+  hub.project("a")?.subscribe(allCursor, wrong.send);
+  assert.deepEqual(wrong.frames.find((f) => f.event.type === "snapshot-required")?.event.data, {
+    reason: "from-another-process",
+  });
+  hub.close();
+});
+
+test("a first connect on any stream gets the connect state, such as the setup jobs", () => {
+  const job = log("job card");
+  const hub = createEventHub({ projects: ["a"], instanceId: "hub", connectState: () => [job] });
+  const a = recorder();
+  hub.project("a")?.subscribe(undefined, a.send);
+  assert.ok(a.frames.some((f) => f.event === job));
+  const all = recorder();
+  hub.root.subscribe(undefined, all.send);
+  assert.ok(all.frames.some((f) => f.event === job));
+  hub.close();
+});
+
+test("eventData puts the project field into the payload the SSE frame carries", () => {
+  assert.deepEqual(eventData({ ...pause(false), project: "a" }), { paused: false, project: "a" });
+  assert.deepEqual(eventData(pause(false)), { paused: false });
 });

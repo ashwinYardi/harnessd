@@ -46,6 +46,7 @@ async function run(
     fetch?: (url: string, init?: RequestInit) => Promise<Response>;
     cwd?: string;
     calls?: Call[];
+    env?: NodeJS.ProcessEnv;
   } = {},
 ) {
   const home = options.home ?? (await homeWithDaemon());
@@ -62,7 +63,7 @@ async function run(
   const lines: string[] = [];
   const code = await runCtl(args, {
     out: (line) => lines.push(line),
-    env: { HARNESSD_HOME: home },
+    env: { HARNESSD_HOME: home, ...options.env },
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     fetch: fetchImpl,
   });
@@ -712,4 +713,115 @@ test("ctl hold end with a missing or extra argument prints usage and exits 2 (ME
     assert.equal((result.body as { error: string }).error, "usage");
     assert.equal(result.calls.length, 0, "no route call");
   }
+});
+
+// MET-407: ctl --project and HARNESSD_PROJECT select the Project's routes.
+
+test("ctl --project <name> sends each Project command under /api/projects/<name>/", async () => {
+  const cases: Array<[string[], string, string]> = [
+    [["board"], "GET", "/api/projects/alpha/board"],
+    [["show", "T-1"], "GET", "/api/projects/alpha/issues/T-1"],
+    [["move", "T-1", "Done"], "POST", "/api/projects/alpha/issues/T-1/move"],
+    [["create", "--title", "x"], "POST", "/api/projects/alpha/issues"],
+    [["edit", "T-1", "--title", "y"], "POST", "/api/projects/alpha/issues/T-1/edit"],
+    [["comment", "T-1", "hi"], "POST", "/api/projects/alpha/issues/T-1/comment"],
+    [["cancel", "T-1"], "POST", "/api/projects/alpha/issues/T-1/move"],
+    [["team"], "GET", "/api/projects/alpha/team"],
+  ];
+  for (const [args, method, path] of cases) {
+    for (const argv of [
+      ["--project", "alpha", ...args],
+      [...args, "--project", "alpha"],
+    ]) {
+      const result = await run(argv);
+      assert.equal(result.code, 0, argv.join(" "));
+      assert.deepEqual(
+        result.calls.map((c) => `${c.method} ${c.url}`),
+        [`${method} ${URL_BASE}${path}`],
+        argv.join(" "),
+      );
+    }
+  }
+});
+
+test("ctl --project keeps the global routes unprefixed: pause, resume and hold end", async () => {
+  for (const [args, path] of [
+    [["pause"], "/api/pause"],
+    [["resume"], "/api/resume"],
+    [["hold", "end", "codex"], "/api/harnesses/codex/hold/end"],
+  ] as const) {
+    const result = await run(["--project", "alpha", ...args]);
+    assert.equal(result.code, 0);
+    assert.deepEqual(
+      result.calls.map((c) => c.url),
+      [`${URL_BASE}${path}`],
+    );
+  }
+  // ctl status reads the Project's loop and the global pause flag.
+  const status = await run(["--project", "alpha", "status"]);
+  assert.deepEqual(status.calls.map((c) => c.url).sort(), [
+    `${URL_BASE}/api/pause`,
+    `${URL_BASE}/api/projects/alpha/loop`,
+  ]);
+});
+
+test("ctl reads HARNESSD_PROJECT without the flag, and the flag wins over it", async () => {
+  const fromEnv = await run(["board"], { env: { HARNESSD_PROJECT: "beta" } });
+  assert.deepEqual(
+    fromEnv.calls.map((c) => c.url),
+    [`${URL_BASE}/api/projects/beta/board`],
+  );
+  const flagWins = await run(["--project", "alpha", "board"], {
+    env: { HARNESSD_PROJECT: "beta" },
+  });
+  assert.deepEqual(
+    flagWins.calls.map((c) => c.url),
+    [`${URL_BASE}/api/projects/alpha/board`],
+  );
+  // Without either, ctl uses the old routes.
+  const old = await run(["board"]);
+  assert.deepEqual(
+    old.calls.map((c) => c.url),
+    [`${URL_BASE}/api/board`],
+  );
+  // An empty variable counts as unset.
+  const empty = await run(["board"], { env: { HARNESSD_PROJECT: "" } });
+  assert.deepEqual(
+    empty.calls.map((c) => c.url),
+    [`${URL_BASE}/api/board`],
+  );
+});
+
+test("ctl with a malformed Project name prints usage and exits 2, and sends nothing", async () => {
+  for (const [argv, env] of [
+    [["--project", "Alpha", "board"], {}],
+    [["--project", "../x", "board"], {}],
+    [["--project", "x".repeat(65), "board"], {}],
+    [["--project"], {}],
+    [["board", "--project"], {}],
+    [["--project", "a", "--project", "b", "board"], {}],
+    [["board"], { HARNESSD_PROJECT: "Bad Name" }],
+  ] as Array<[string[], NodeJS.ProcessEnv]>) {
+    const result = await run(argv, { env });
+    assert.equal(result.code, 2, argv.join(" "));
+    assert.equal(result.body.error, "usage", argv.join(" "));
+    assert.deepEqual(result.calls, [], argv.join(" "));
+  }
+});
+
+test("ctl prints project_required from the old routes with two or more Projects", async () => {
+  const result = await run(["board"], {
+    fetch: async () =>
+      json(
+        {
+          error: "project_required",
+          message: "Name a Project. Projects: alpha, beta.",
+          projects: ["alpha", "beta"],
+        },
+        409,
+      ),
+  });
+  assert.equal(result.code, 1);
+  assert.equal(result.body.error, "project_required");
+  assert.equal(result.body.status, 409);
 });

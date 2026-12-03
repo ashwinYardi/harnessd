@@ -107,6 +107,11 @@ export type ServerEventType = keyof ServerEventPayloads;
 export type ServerEventOf<T extends ServerEventType> = {
   type: T;
   data: ServerEventPayloads[T];
+  /**
+   * The Project the event belongs to (MET-407). Unset for a global event (pause, holds,
+   * jobs, status) and on the old /api/events stream while there is one Project or none.
+   */
+  project?: string;
 };
 
 /** Everything the one GET /api/events stream can carry. */

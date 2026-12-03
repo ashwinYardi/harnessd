@@ -119,6 +119,11 @@ function parseEventId(instanceId: string, raw: string): ParsedEventId {
   return Number.isSafeInteger(seq) ? { kind: "current", seq } : { kind: "invalid" };
 }
 
+/** One state channel: the type, per Project (MET-407). */
+function snapshotKey(type: SnapshotEventType, project: string | undefined): string {
+  return project === undefined ? type : `${type}\u0000${project}`;
+}
+
 function snapshotRequired(reason: SnapshotRequiredReason): ServerEvent {
   return { type: "snapshot-required", data: { reason } };
 }
@@ -130,9 +135,9 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
 
   const ring: RingEntry[] = [];
   const subscribers = new Set<Subscriber>();
-  // The newest payload of each state channel, and its JSON for dedup.
-  const snapshots = new Map<SnapshotEventType, ServerEvent>();
-  const snapshotJson = new Map<SnapshotEventType, string>();
+  // The newest payload of each state channel, per Project, and its JSON for dedup.
+  const snapshots = new Map<string, ServerEvent>();
+  const snapshotJson = new Map<string, string>();
   let seq = 0;
   let closed = false;
 
@@ -218,10 +223,11 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
         for (const sub of subscribers) deliver(sub, { event });
         return;
       }
+      const key = snapshotKey(event.type, event.project);
       const json = JSON.stringify(event.data);
-      if (snapshotJson.get(event.type) === json) return;
-      snapshotJson.set(event.type, json);
-      snapshots.set(event.type, event);
+      if (snapshotJson.get(key) === json) return;
+      snapshotJson.set(key, json);
+      snapshots.set(key, event);
       for (const sub of subscribers) deliver(sub, { event });
       return;
     }
@@ -241,8 +247,9 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
     const sub: Subscriber = { send, initial: [], live: [], blocked: false, caughtUp: false };
     // The state first, in one order, before any replay or live event can overtake it.
     for (const type of SNAPSHOT_EVENT_TYPES) {
-      const snapshot = snapshots.get(type);
-      if (snapshot !== undefined) sub.initial.push({ event: snapshot });
+      for (const snapshot of snapshots.values()) {
+        if (snapshot.type === type) sub.initial.push({ event: snapshot });
+      }
     }
     // State the caller keeps itself, such as the setup jobs on a first connect. It goes
     // through the same queue and pump, so it waits for drain like every other frame.
@@ -291,6 +298,99 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
     },
     publish,
     subscribe,
+    close,
+  };
+}
+
+/**
+ * The payload an SSE frame carries: the event's data, with its `project` field when the
+ * event has one (MET-407). Every payload is an object.
+ */
+export function eventData(event: ServerEvent): unknown {
+  if (event.project === undefined) return event.data;
+  return { ...(event.data as object), project: event.project };
+}
+
+function withoutProject(event: ServerEvent): ServerEvent {
+  if (event.project === undefined) return event;
+  const { project: _project, ...rest } = event;
+  return rest as ServerEvent;
+}
+
+export interface EventHubOptions extends EventBusOptions {
+  /** The Projects this daemon runs; empty for the legacy single-repo loop. */
+  projects: readonly string[];
+  /** Frames every stream sends on a first connect after the snapshots: the setup jobs. */
+  connectState?: () => Iterable<ServerEvent>;
+}
+
+/**
+ * The one bus of a daemon with Projects (D-024, MET-407). Every event goes in through one
+ * publish; each stream is a bus of its own, so it keeps its own seq, replay ring and
+ * snapshot-required. A Project stream gets its Project's events and the global ones. The
+ * root stream, GET /api/events, gets every event: with two or more Projects each Project
+ * event keeps its `project` field; with one Project or none it goes out as before.
+ */
+export interface EventHub {
+  /** The stream behind GET /api/events. Its publish sends a global event to every stream. */
+  readonly root: EventBus;
+  /** One Project's stream. Its publish tags the event with the Project. */
+  project(name: string): EventBus | undefined;
+  /** Stops every stream. */
+  close(): void;
+}
+
+export function createEventHub(options: EventHubOptions): EventHub {
+  const { projects, connectState, ...busOptions } = options;
+  const rootBus = createEventBus(busOptions);
+  const streams = new Map<string, EventBus>(
+    projects.map((name) => [
+      name,
+      createEventBus({
+        ...busOptions,
+        // Each stream has its own seq, so a cursor from another stream must not match.
+        instanceId: `${rootBus.instanceId}.${name}`,
+      }),
+    ]),
+  );
+  const tagRoot = projects.length >= 2;
+
+  const publishGlobal = (event: ServerEvent): void => {
+    const plain = withoutProject(event);
+    rootBus.publish(plain);
+    for (const stream of streams.values()) stream.publish(plain);
+  };
+  const publishFor = (name: string, event: ServerEvent): void => {
+    const tagged: ServerEvent = { ...event, project: name };
+    streams.get(name)?.publish(tagged);
+    rootBus.publish(tagRoot ? tagged : withoutProject(tagged));
+  };
+  const close = (): void => {
+    rootBus.close();
+    for (const stream of streams.values()) stream.close();
+  };
+  const view = (bus: EventBus, publish: (event: ServerEvent) => void): EventBus => ({
+    instanceId: bus.instanceId,
+    queueSize: bus.queueSize,
+    get subscriberCount() {
+      return bus.subscriberCount;
+    },
+    publish,
+    subscribe(lastEventId, send, extra) {
+      // A first connect gets the connect state; a reconnect replays instead.
+      if (lastEventId !== undefined || connectState === undefined) {
+        return bus.subscribe(lastEventId, send, extra);
+      }
+      return bus.subscribe(lastEventId, send, [...connectState(), ...(extra ?? [])]);
+    },
+    close,
+  });
+  const views = new Map<string, EventBus>(
+    [...streams].map(([name, bus]) => [name, view(bus, (event) => publishFor(name, event))]),
+  );
+  return {
+    root: view(rootBus, publishGlobal),
+    project: (name) => views.get(name),
     close,
   };
 }
