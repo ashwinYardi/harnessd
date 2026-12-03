@@ -13,7 +13,7 @@ import { findProjectForRepo, loadConfigForRepo, projectDir } from "../config/pro
 import { coordinatorThreadDir, legacyCoordinatorThreadDir } from "../coordinator/chat-store.ts";
 import { createFileLoopStore, emptyLoopState, loopStatePath } from "../coordinator/state.ts";
 import { vaultDirsForRepo } from "../memory/vault.ts";
-import { migrateRepoToProject, migrationProjectName } from "./migrate.ts";
+import { frontmatterHead, migrateRepoToProject, migrationProjectName } from "./migrate.ts";
 
 const git = promisify(execFileCb);
 const roots: string[] = [];
@@ -273,7 +273,7 @@ test("a second start moves nothing and writes no second backup", async () => {
   assert.equal(f.lines.length, 1);
   assert.match(
     f.lines[0] ?? "",
-    /old sources are left in .*\.harnessd\/state and harnessd ignores them/,
+    /old sources are left in .*\.harnessd\/state; harnessd ignores the folders$/,
   );
   assert.equal(await readFile(join(dir, "state", "loop.json"), "utf8"), LOOP_JSON);
   assert.equal((await backups(f.globalDir)).length, 1);
@@ -395,21 +395,29 @@ test("global instructions and a repo agents/<name>.md body become one Project so
   assert.deepEqual(view(after), view(before));
 });
 
-test("a start after an exit before the repo config rewrite finishes the cleanup and keeps real overrides (review R2)", async () => {
+test("a start after an exit between the Project going live and the cleanup resumes the cleanup (review R2)", async () => {
   const f = await fixture();
+  const repoFile = join(f.repo, ".harnessd", "config.toml");
   const first = await migrateRepoToProject({
     globalDir: f.globalDir,
     repoDir: f.repo,
     repoName: "harnessd",
     log: f.log,
+    afterPublish: async () => {
+      throw new Error("the process exited");
+    },
   });
-  assert.equal(first.kind, "migrated");
+  // The exit: the Project is live, the sources and the repo config are as they were.
+  assert.equal(first.kind, "skipped");
   const dir = projectDir(f.globalDir, "harnessd");
-  const repoFile = join(f.repo, ".harnessd", "config.toml");
-  // The exit: the repo config still holds every moved table. One table differs from the
-  // backup, as a real repo override would.
-  const leftover = REPO_CONFIG.replace("max_concurrent = 1", "max_concurrent = 3");
-  await writeFile(repoFile, leftover);
+  assert.equal((await findProjectForRepo(f.globalDir, f.repo))?.name, "harnessd");
+  assert.equal(await readFile(repoFile, "utf8"), REPO_CONFIG);
+  assert.ok(await exists(join(f.repo, ".harnessd", "state", "loop.json")));
+  const [backupName] = await backups(f.globalDir);
+  const markerPath = join(f.globalDir, "backups", backupName ?? "", "migration.json");
+  assert.equal(JSON.parse(await readFile(markerPath, "utf8")).state, "pending");
+  // A repo-only override that differs from the backup, as an owner edit in the gap.
+  await writeFile(repoFile, REPO_CONFIG.replace("max_concurrent = 1", "max_concurrent = 3"));
 
   f.lines.length = 0;
   const second = await migrateRepoToProject({
@@ -422,15 +430,18 @@ test("a start after an exit before the repo config rewrite finishes the cleanup 
   assert.equal((await backups(f.globalDir)).length, 1, "no second backup");
   assert.match(
     f.lines.join("\n"),
-    /config\.toml still held agents, linear, task_source from the move into Project "harnessd"; removed them/,
+    /finished the move into Project "harnessd"; took agents, linear, task_source out of .*config\.toml/,
   );
+  assert.equal(JSON.parse(await readFile(markerPath, "utf8")).state, "done");
   const repoText = await readFile(repoFile, "utf8");
   assert.doesNotMatch(repoText, /\[agents\.|\[linear\]|task_source/);
   assert.match(repoText, /\[limits\]\n# Owner: one ticket at a time\.\nmax_concurrent = 3/);
   assert.match(repoText, /\[qa\]\nkind = "web"/);
   assert.match(repoText, /\[merge\]/);
+  assert.equal(await exists(join(f.repo, ".harnessd", "state")), false);
+  assert.equal(await exists(f.thread), false);
 
-  // The real override still wins, and a later Project team save changes the effective value.
+  // The override still wins, and a later Project team save changes the effective value.
   const merged = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repo });
   assert.equal(merged.limits.max_concurrent, 3);
   assert.equal(merged.agents.backend?.model, "opencode-go/glm-5.3");
@@ -442,7 +453,34 @@ test("a start after an exit before the repo config rewrite finishes the cleanup 
   const saved = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repo });
   assert.equal(saved.agents.backend?.model, "gpt-6.2-sol");
 
-  // A third start finds nothing left to clean and logs nothing about the config.
+  // A third start resumes nothing: the cleanup is idempotent.
+  f.lines.length = 0;
+  const third = await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+  });
+  assert.equal(third.kind, "listed");
+  assert.equal(await readFile(repoFile, "utf8"), repoText);
+  assert.deepEqual(f.lines, []);
+  assert.equal((await backups(f.globalDir)).length, 1);
+});
+
+test("after a finished move, a repo key equal to the backup stays and the restart names config.toml (review R2)", async () => {
+  const f = await fixture();
+  const first = await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+  });
+  assert.equal(first.kind, "migrated");
+  const repoFile = join(f.repo, ".harnessd", "config.toml");
+  // The owner puts the old [linear] back on purpose: it equals the backup.
+  const restored = `${await readFile(repoFile, "utf8")}\n[linear]\nteam_id = "MET"\nproject = "harnessd"\n`;
+  await writeFile(repoFile, restored);
+
   f.lines.length = 0;
   await migrateRepoToProject({
     globalDir: f.globalDir,
@@ -450,7 +488,72 @@ test("a start after an exit before the repo config rewrite finishes the cleanup 
     repoName: "harnessd",
     log: f.log,
   });
-  assert.equal(await readFile(repoFile, "utf8"), repoText);
+  assert.equal(await readFile(repoFile, "utf8"), restored, "a finished move never edits it");
+  assert.equal(f.lines.length, 1);
+  assert.match(f.lines[0] ?? "", /old sources are left in .*config\.toml \(linear\)/);
+});
+
+test("a Project made by hand never edits the repo config (review R2)", async () => {
+  const f = await fixture();
+  const dir = projectDir(f.globalDir, "harnessd");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "config.toml"), `repos = [${JSON.stringify(f.repo)}]\n`);
+  const result = await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+  });
+  assert.equal(result.kind, "listed");
+  assert.equal(await readFile(join(f.repo, ".harnessd", "config.toml"), "utf8"), REPO_CONFIG);
+  assert.deepEqual(await backups(f.globalDir), []);
+});
+
+test("a CRLF agents/<name>.md keeps no old body bytes when the blocks join (review R1)", async () => {
+  const f = await fixture();
+  await writeFile(
+    join(f.globalDir, "config.toml"),
+    `${GLOBAL_CONFIG}\n[agents.frontend]\ninstructions = "Global rule."\n`,
+  );
+  await writeFile(
+    join(f.repo, ".harnessd", "agents", "frontend.md"),
+    "---\r\nharness: opencode\r\n---\r\nLine one.\r\nLine two.\r\n",
+  );
+  assert.equal(
+    frontmatterHead("---\r\nharness: opencode\r\n---\r\nLi"),
+    "---\nharness: opencode\n---\n",
+  );
+  assert.equal(frontmatterHead("No frontmatter.\r\n"), "");
+  const result = await migrateRepoToProject({
+    globalDir: f.globalDir,
+    repoDir: f.repo,
+    repoName: "harnessd",
+    log: f.log,
+  });
+  assert.equal(result.kind, "migrated", f.lines.join("\n"));
+  const dir = projectDir(f.globalDir, "harnessd");
+  assert.equal(
+    await readFile(join(dir, "agents", "frontend.md"), "utf8"),
+    "---\nharness: opencode\n---\nGlobal rule.\n\nLine one.\nLine two.\n",
+  );
+  const after = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repo });
+  assert.deepEqual(
+    after.agents.frontend?.instructions.map((b) => b.text),
+    ["Global rule.\n\nLine one.\nLine two."],
+  );
+  // A second start stays a no-op.
+  f.lines.length = 0;
+  assert.equal(
+    (
+      await migrateRepoToProject({
+        globalDir: f.globalDir,
+        repoDir: f.repo,
+        repoName: "harnessd",
+        log: f.log,
+      })
+    ).kind,
+    "listed",
+  );
   assert.deepEqual(f.lines, []);
   assert.equal((await backups(f.globalDir)).length, 1);
 });

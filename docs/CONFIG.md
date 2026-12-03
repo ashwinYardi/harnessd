@@ -80,10 +80,13 @@ state, the chat store or the vault opens. It runs in setup too. `harnessd run --
 
 1. **The second-start rule.** When a Project already lists the repo (after `realpath`),
    nothing moves. If a crash left old sources behind, the start logs them in one line and
-   ignores them. If an exit came before the repo `config.toml` lost its moved tables, the
-   start finishes that edit: a moved root that still equals the backup's value (or, for
-   `[linear]`, `task_source` and `[limits]`, the Project's value) leaves the repo file in one
-   atomic write, with one log line. A root that differs is a real repo override and stays.
+   ignores them. A repo `config.toml` that still holds a moved table equal to the backup is
+   named in that line too; a finished move never edits it again.
+   The backup folder holds `migration.json`: `pending` just before the Project goes live,
+   `done` after step 6. If an exit came between, the next start resumes step 6: it removes
+   the moved sources and each moved root that still equals the backup's value, in one atomic
+   write, then marks `done`. A root that differs from the backup is a repo override and stays.
+   A Project made by hand has no marker, so its repo config is never edited.
 2. **The name.** The Project name is the repo folder's base name in lower case, with other
    characters made `-`, cut to 64. For this repo it is `harnessd`. When a Project with that
    name exists and does not list the repo, nothing moves: one log line, and the old layers run.

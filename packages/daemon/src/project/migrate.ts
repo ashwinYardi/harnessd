@@ -52,6 +52,8 @@ export interface MigrateOptions {
   copy?: (from: string, to: string) => Promise<void>;
   /** Runs `git`. Default: the real machine. */
   exec?: Exec;
+  /** Runs after the Project goes live, before step 4. Tests throw here to act as an exit. */
+  afterPublish?: () => Promise<void>;
 }
 
 export type MigrateResult =
@@ -127,6 +129,18 @@ function sourcesFor(options: MigrateOptions, repoName: string): Sources {
 }
 
 /**
+ * The frontmatter of an `agents/<name>.md`, fences included, with LF line ends, or "" when it
+ * has none. It splits lines as parseFrontmatter does, so a CRLF file keeps no body bytes.
+ */
+export function frontmatterHead(md: string): string {
+  const lines = md.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const fence = /^---\s*$/;
+  if (!fence.test(lines[0] ?? "")) return "";
+  const end = lines.findIndex((line, i) => i > 0 && fence.test(line));
+  return end === -1 ? "" : `${lines.slice(0, end + 1).join("\n")}\n`;
+}
+
+/**
  * The Project team: the merged roster of the old global and repo layers, in the roster-copy
  * form (D-091). A Project with agents leaves the global tables out of the team merge, so the
  * copy carries what the global layer gave each agent too: the team stays the same. A field
@@ -157,9 +171,8 @@ async function rosterTables(
         const others = agent.instructions.filter((b) => b.source !== mdPath);
         copy = { ...agent, instructions: [] };
         if (others.length > 0) {
-          const head = md.slice(0, md.length - body.length);
           const blocks = [...others.map((b) => b.text.trim()), body.trim()];
-          markdown.set(name, `${head}${blocks.join("\n\n")}\n`);
+          markdown.set(name, `${frontmatterHead(md)}${blocks.join("\n\n")}\n`);
         }
       }
     }
@@ -215,50 +228,83 @@ function parseOptional(text: string | undefined): Record<string, unknown> | unde
   }
 }
 
-/** The repo config.toml of the newest migration backup of one Project, if any. */
-async function backupConfig(globalDir: string, name: string): Promise<string | undefined> {
+/** The marker a migration keeps in its backup folder (review R2). */
+interface MigrationMarker {
+  project: string;
+  /** The repo, after realpath. */
+  repo: string;
+  /**
+   * `pending`: the Project is about to go live and the cleanup has not finished.
+   * `done`: the moves and the repo config edit finished. `abandoned`: the build failed.
+   */
+  state: "pending" | "done" | "abandoned";
+}
+
+const MARKER = "migration.json";
+
+async function writeMarker(backup: string, marker: MigrationMarker): Promise<void> {
+  await writeAtomic(join(backup, MARKER), `${JSON.stringify(marker, null, 2)}\n`);
+}
+
+/** The newest backup folder of this Project and repo that has a marker, if any. */
+async function latestMigration(
+  globalDir: string,
+  project: string,
+  repo: string,
+): Promise<{ backup: string; marker: MigrationMarker } | undefined> {
   const dir = join(globalDir, "backups");
-  const names = await readdir(dir).catch(() => [] as string[]);
-  const last = names
-    .filter((n) => n.endsWith(`-migrate-${name}`))
+  const names = (await readdir(dir).catch(() => [] as string[]))
+    .filter((n) => n.endsWith(`-migrate-${project}`))
     .sort()
-    .at(-1);
-  return last === undefined ? undefined : readOptional(join(dir, last, "repo", "config.toml"));
+    .reverse();
+  for (const name of names) {
+    const text = await readOptional(join(dir, name, MARKER));
+    if (text === undefined) continue;
+    let marker: MigrationMarker;
+    try {
+      marker = JSON.parse(text) as MigrationMarker;
+    } catch {
+      continue;
+    }
+    if (marker.project === project && marker.repo === repo) {
+      return { backup: join(dir, name), marker };
+    }
+  }
+  return undefined;
+}
+
+/** The moved roots the repo config still holds with the same value as in the backup. */
+function movedRootsLeft(repoText: string | undefined, backupText: string | undefined): string[] {
+  const repo = parseOptional(repoText);
+  const backup = parseOptional(backupText);
+  if (repo === undefined || backup === undefined) return [];
+  return MOVED_ROOTS.filter(
+    (root) => repo[root] !== undefined && isDeepStrictEqual(repo[root], backup[root]),
+  );
 }
 
 /**
- * Finishes a cleanup that an exit cut short (review R2). A start can stop after the Project
- * went live and before the repo config.toml lost the moved tables. Those tables would still
- * win over the Project, so later Project saves would change nothing. On each start with a
- * Project, a moved root (`[agents.*]`, `[linear]`, `task_source`, `[limits]`) that still
- * equals the backup's value, or the Project's own value, leaves the repo config through the
- * text editor and an atomic write. A root that differs is a real repo override and stays.
+ * Step 4, shared by the first start and a resumed one (review R2): removes the moved
+ * sources, then takes out of the repo config.toml each moved root that still equals the
+ * backup's value, with the text editor and an atomic write. A root that differs from the
+ * backup, or that the backup never had, is a repo override and stays. Then the marker says
+ * `done`, so no later start edits the repo config again. Running it twice changes nothing.
  */
-async function finishConfigCleanup(
-  globalDir: string,
-  project: Project,
-  configPath: string,
-  log: (line: string) => void,
-): Promise<void> {
-  const text = await readOptional(configPath);
-  const repo = parseOptional(text);
-  if (text === undefined || repo === undefined) return;
-  const present = MOVED_ROOTS.filter((root) => repo[root] !== undefined);
-  if (present.length === 0) return;
-  const backup = parseOptional(await backupConfig(globalDir, project.name));
-  const own = parseOptional(await readOptional(join(project.dir, "config.toml")));
-  const migrated = present.filter(
-    (root) =>
-      (backup !== undefined && isDeepStrictEqual(repo[root], backup[root])) ||
-      // The Project team is the roster form, never the repo tables as written.
-      (root !== "agents" && own !== undefined && isDeepStrictEqual(repo[root], own[root])),
-  );
-  if (migrated.length === 0) return;
-  const next = removeConfigRoots(text, migrated).text;
-  await writeAtomic(configPath, next);
-  log(
-    `migration: ${configPath} still held ${migrated.join(", ")} from the move into Project "${project.name}"; removed them, and the Project values apply`,
-  );
+async function finishMove(
+  sources: Sources,
+  backup: string,
+  marker: MigrationMarker,
+): Promise<string[]> {
+  for (const path of [sources.state, sources.vault, sources.agents, sources.thread]) {
+    await rm(path, { recursive: true, force: true });
+  }
+  const text = await readOptional(sources.config);
+  const roots = movedRootsLeft(text, await readOptional(join(backup, "repo", "config.toml")));
+  if (text !== undefined && roots.length > 0) {
+    await writeAtomic(sources.config, removeConfigRoots(text, roots).text);
+  }
+  await writeMarker(backup, { ...marker, state: "done" });
+  return roots;
 }
 
 /** `2026-12-03T09-49-08.123Z`: an ISO time that is a safe folder name. */
@@ -288,14 +334,38 @@ async function migrate(options: MigrateOptions): Promise<MigrateResult> {
   // The second start: a Project lists the repo, so nothing moves.
   const listed = await findProjectForRepo(globalDir, options.repoDir);
   if (listed !== undefined) {
-    await finishConfigCleanup(globalDir, listed, sources.config, log);
+    const real = await realpath(options.repoDir);
+    const last = await latestMigration(globalDir, listed.name, real);
+    if (last?.marker.state === "pending") {
+      // An exit came after the Project went live and before step 4 finished: finish it.
+      const roots = await finishMove(sources, last.backup, last.marker);
+      log(
+        `migration: finished the move into Project "${listed.name}"` +
+          (roots.length > 0 ? `; took ${roots.join(", ")} out of ${sources.config}` : ""),
+      );
+      return { kind: "listed", project: listed };
+    }
     const left: string[] = [];
     for (const path of [sources.state, sources.vault, sources.agents, sources.thread]) {
       if (await exists(path)) left.push(path);
     }
+    if (last !== undefined) {
+      // After a finished move, never edit the repo config again: name what still overrides.
+      const roots = movedRootsLeft(
+        await readOptional(sources.config),
+        await readOptional(join(last.backup, "repo", "config.toml")),
+      );
+      if (roots.length > 0) left.push(`${sources.config} (${roots.join(", ")})`);
+    }
     if (left.length > 0) {
+      const config = left.some((l) => l.startsWith(sources.config));
+      const folders = left.length > (config ? 1 : 0);
+      const why = [
+        ...(folders ? ["harnessd ignores the folders"] : []),
+        ...(config ? ["the config.toml keys still override the Project"] : []),
+      ];
       log(
-        `migration: Project "${listed.name}" lists this repo; old sources are left in ${left.join(", ")} and harnessd ignores them`,
+        `migration: Project "${listed.name}" lists this repo; old sources are left in ${left.join(", ")}; ${why.join(", and ")}`,
       );
     }
     return { kind: "listed", project: listed };
@@ -350,6 +420,8 @@ async function migrate(options: MigrateOptions): Promise<MigrateResult> {
     return { kind: "skipped", reason };
   }
 
+  const marker: MigrationMarker = { project: name, repo, state: "pending" };
+
   // Steps 2 and 3: build projects/.<name>.tmp and rename it into place, under the add lock.
   const parent = projectsDir(globalDir);
   await mkdir(parent, { recursive: true });
@@ -374,11 +446,14 @@ async function migrate(options: MigrateOptions): Promise<MigrateResult> {
       for (const [agent, text] of planned.markdown) {
         await writeFile(join(temp, "agents", `${agent}.md`), text);
       }
-      // The new layer must load before it goes live.
+      // The new layer must load before it goes live, with the real loader.
       await loadConfig({ globalDir, projectDir: temp, workspaceDir: sources.layer });
+      // The marker goes first: a start after an exit past the rename resumes step 4.
+      await writeMarker(backup, { ...marker, state: "pending" });
       await rename(temp, dir);
     } catch (e) {
       await rm(temp, { recursive: true, force: true });
+      await writeMarker(backup, { ...marker, state: "abandoned" }).catch(() => undefined);
       throw e;
     }
     return { name, dir, repos: [repo] };
@@ -388,12 +463,11 @@ async function migrate(options: MigrateOptions): Promise<MigrateResult> {
     return { kind: "skipped", reason: project };
   }
 
+  await options.afterPublish?.();
+
   // Step 4: remove the moved sources. The repo config keeps every comment, [qa] and
   // [merge]; this edit stays a kept local change of the tracked file (D-042).
-  for (const path of [sources.state, sources.vault, sources.agents, sources.thread]) {
-    await rm(path, { recursive: true, force: true });
-  }
-  if (planned.repoText !== repoText) await writeAtomic(sources.config, planned.repoText);
+  await finishMove(sources, backup, marker);
   log(`migration: moved this repo into Project "${name}" at ${dir}; backup at ${backup}`);
   return { kind: "migrated", project, backup };
 }
