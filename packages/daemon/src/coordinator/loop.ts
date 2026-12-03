@@ -272,6 +272,12 @@ export interface CoordinatorLoopOptions {
    */
   holds?: HoldStore;
   /**
+   * The first-start import of every Project's legacy loop.json holds into `holds` (D-092).
+   * The loop awaits it before its first tick does any work. While it fails, each tick logs one
+   * line, retries it and dispatches nothing, so no harness starts work before the import ends.
+   */
+  importHolds?: () => Promise<void>;
+  /**
    * This Project's view of the daemon-wide scheduler (D-092): Project slots under
    * `limits.max_projects` and run slots under `limits.max_runs`. Unset: only this loop's own
    * `max_parents` and `max_concurrent` limit it.
@@ -1181,6 +1187,29 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /** Saves are chained so a slow write never lands after a newer one. */
   function save(): Promise<void> {
     return saveOrFail().catch((error) => log(`could not save loop state: ${message(error)}`));
+  }
+
+  /** True once the first-start hold import finished (D-092); no import given is done. */
+  let importDone = options.importHolds === undefined;
+  /** The import's last error, so a retry that fails the same way logs once. */
+  let importError: string | undefined;
+
+  /** Runs the first-start hold import until it succeeds (D-092). False: dispatch nothing. */
+  async function holdsImported(): Promise<boolean> {
+    if (importDone) return true;
+    try {
+      await options.importHolds?.();
+      importDone = true;
+      importError = undefined;
+      return true;
+    } catch (error) {
+      const text = message(error);
+      if (importError !== text) {
+        importError = text;
+        log(`could not import the loop.json holds, dispatching nothing: ${text}`);
+      }
+      return false;
+    }
   }
 
   /** The harness holds: the global store's record (D-092), else this loop's loop.json. */
@@ -4470,8 +4499,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   // --- tick ---------------------------------------------------------------
 
   async function pass(): Promise<TickReport> {
-    const s = await init();
-    studioBoard = await options.studioBoard?.();
     const report: TickReport = {
       paused: false,
       requeued: [],
@@ -4480,6 +4507,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       dispatched: [],
       merged: [],
     };
+    // D-092: no work starts until every Project's legacy holds are in the global store.
+    if (!(await holdsImported())) return report;
+    const s = await init();
+    studioBoard = await options.studioBoard?.();
     await requeue(s, report);
     await readHeldLimits();
     await releaseHolds(s);

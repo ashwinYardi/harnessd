@@ -8,6 +8,7 @@ import {
   createMemoryHoldStore,
   holdsPath,
   importLegacyHolds,
+  legacyHoldFiles,
   mergeHold,
 } from "./holds.ts";
 import type { HarnessHold } from "./state.ts";
@@ -110,4 +111,60 @@ test("importLegacyHolds merges every Project's loop.json holds once and empties 
   // A second start finds nothing to move and keeps the merged hold.
   await importLegacyHolds(store, files);
   assert.deepEqual((await store.load()).codex, merged);
+});
+
+/** Writes `<globalDir>/projects/<name>/state/loop.json` with these legacy holds. */
+async function legacyFile(dir: string, name: string, limits: object): Promise<string> {
+  const file = join(dir, "projects", name, "state", "loop.json");
+  await mkdir(join(dir, "projects", name, "state"), { recursive: true });
+  await writeFile(file, JSON.stringify({ version: 1, inFlight: [], limits }));
+  return file;
+}
+
+test("legacyHoldFiles lists every Project folder, config or not, and the repo layer", async () => {
+  const dir = await globalDir();
+  await mkdir(join(dir, "projects", "b"), { recursive: true });
+  await mkdir(join(dir, "projects", "a"), { recursive: true });
+  await mkdir(join(dir, "projects", ".add.lock"), { recursive: true });
+  assert.deepEqual(await legacyHoldFiles(dir), [
+    join(dir, "projects", "a", "state", "loop.json"),
+    join(dir, "projects", "b", "state", "loop.json"),
+  ]);
+  assert.deepEqual(await legacyHoldFiles(join(dir, "none"), "/repo"), [
+    join("/repo", ".harnessd", "state", "loop.json"),
+  ]);
+});
+
+test("two Projects' active holds on one harness merge with the store's own hold", async () => {
+  const dir = await globalDir();
+  await legacyFile(dir, "app", { codex: early });
+  await legacyFile(dir, "other", { codex: late });
+  const store = createFileHoldStore(dir);
+  const own: HarnessHold = {
+    until: "2026-12-01T10:30:00.000Z",
+    since: early.since,
+    backoffMs: 7_200_000,
+  };
+  (await store.load()).codex = own;
+  await importLegacyHolds(store, await legacyHoldFiles(dir));
+  assert.deepEqual((await createFileHoldStore(dir).load()).codex, {
+    ...late,
+    backoffMs: 7_200_000,
+  });
+});
+
+test("a failed holds.json save throws and leaves every legacy hold in its file", async () => {
+  const dir = await globalDir();
+  const app = await legacyFile(dir, "app", { codex: early });
+  const other = await legacyFile(dir, "other", { codex: late });
+  // A file where the state folder must go: the atomic write cannot create holds.json.
+  await writeFile(join(dir, "state"), "not a folder");
+  const store = createFileHoldStore(dir);
+  await assert.rejects(importLegacyHolds(store, [app, other]));
+  for (const [file, hold] of [
+    [app, early],
+    [other, late],
+  ] as const) {
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")).limits, { codex: hold });
+  }
 });

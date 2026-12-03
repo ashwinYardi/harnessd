@@ -2,7 +2,8 @@
 // accounts, so a limited run in any Project holds that harness for every Project. The
 // file is `<globalDir>/state/holds.json`; each loop, the limit reader's answers and the
 // hold end and Recheck routes change the same in-memory record.
-import { readFile, rename } from "node:fs/promises";
+import type { Dirent } from "node:fs";
+import { readdir, readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import type { HarnessId } from "@harnessd/shared";
 import { writeJsonAtomic } from "../control/files.ts";
@@ -106,19 +107,51 @@ export function createFileHoldStore(globalDir: string): HoldStore {
 }
 
 /**
+ * Every loop.json that may hold legacy holds (D-092): `<project>/state/loop.json` of each
+ * folder under `<globalDir>/projects`, read from the folder list, not from the Project
+ * configs, so a broken config.toml hides no hold. `repoDir` adds the repo-layer
+ * `<repo>/.harnessd/state/loop.json` of a repo no Project lists.
+ */
+export async function legacyHoldFiles(globalDir: string, repoDir?: string): Promise<string[]> {
+  const root = join(globalDir, "projects");
+  let entries: Dirent[] = [];
+  try {
+    entries = await readdir(root, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+  }
+  const files = entries
+    .filter((ent) => ent.isDirectory() && !ent.name.startsWith("."))
+    .map((ent) => join(root, ent.name, "state", "loop.json"))
+    .sort();
+  if (repoDir !== undefined) files.push(join(repoDir, ".harnessd", "state", "loop.json"));
+  return files;
+}
+
+/**
  * The first-start import (D-092): moves the legacy `limits` holds of every given loop.json
- * into the store, then empties that key in each file. Pass every Project's loop.json, not
- * only the one this daemon runs, so a hold another Project started is in force before the
- * first dispatch. The store is saved before any file is changed, so a crash loses no hold.
- * It is idempotent: a second run finds empty keys and changes nothing. A missing or
- * unreadable file is skipped; the loop's own load handles it.
+ * into the store. It reads every file first and merges them all, with the holds the store
+ * already has, per harness: the latest end and the largest backoff step. It saves the store
+ * once, and only after that save empties the key in each file, so a failed save loses no
+ * hold and throws: the caller must not dispatch until a retry succeeds. It is idempotent: a
+ * second run finds empty keys and changes nothing. A missing or unparsable file is skipped;
+ * the loop's own load handles it. Any other read error throws.
  */
 export async function importLegacyHolds(store: HoldStore, files: readonly string[]): Promise<void> {
-  const found: Array<{ file: string; raw: Record<string, unknown> }> = [];
+  const found: Array<{ file: string; raw: Record<string, unknown>; holds: Holds }> = [];
   for (const file of new Set(files)) {
+    let text: string;
+    try {
+      text = await readFile(file, "utf8");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") continue;
+      throw error;
+    }
     let raw: unknown;
     try {
-      raw = JSON.parse(await readFile(file, "utf8"));
+      raw = JSON.parse(text);
     } catch {
       continue;
     }
@@ -126,9 +159,16 @@ export async function importLegacyHolds(store: HoldStore, files: readonly string
     const record = raw as Record<string, unknown>;
     const holds = parseHolds(record.limits);
     if (Object.keys(holds).length === 0) continue;
-    await store.adopt(holds);
-    found.push({ file, raw: record });
+    found.push({ file, raw: record, holds });
   }
+  if (found.length === 0) return;
+  const merged: Holds = {};
+  for (const { holds } of found) {
+    for (const [harness, hold] of Object.entries(holds) as Array<[HarnessId, HarnessHold]>) {
+      merged[harness] = mergeHold(merged[harness], hold);
+    }
+  }
+  await store.adopt(merged);
   for (const { file, raw } of found) {
     await writeJsonAtomic(file, { ...raw, limits: {} });
   }

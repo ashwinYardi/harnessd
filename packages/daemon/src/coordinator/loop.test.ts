@@ -31,7 +31,7 @@ import { createEventBus } from "../server/events.ts";
 import type { ApiRequest } from "../server/router.ts";
 import { setupRoutes } from "../setup/routes.ts";
 import { createGitWorktrees } from "../worktrees/index.ts";
-import { createMemoryHoldStore, importLegacyHolds } from "./holds.ts";
+import { createMemoryHoldStore, importLegacyHolds, legacyHoldFiles } from "./holds.ts";
 import { FIRST_BACKOFF_MS, type HoldEvent } from "./limits.ts";
 import {
   type CoordinatorLoop,
@@ -8960,14 +8960,16 @@ test("with max_concurrent 1 a tick that dispatches a builder starts no grill (D-
   assert.deepEqual(grilled(t), [next.key], "the grill starts once the slot is free");
 });
 
-test("the first start imports every Project's loop.json holds before dispatch (D-092)", async () => {
+test("the loop imports every Project's loop.json holds before its first dispatch (D-092)", async () => {
   const time = manualClock();
   const dir = await mkdtemp(join(tmpdir(), "harnessd-legacy-holds-"));
   roots.push(dir);
-  const fileOf = (name: string) => join(dir, "projects", name, "state", "loop.json");
   const write = async (name: string, hold: object) => {
     await mkdir(join(dir, "projects", name, "state"), { recursive: true });
-    await writeFile(fileOf(name), JSON.stringify({ ...emptyLoopState(), limits: hold }));
+    await writeFile(
+      join(dir, "projects", name, "state", "loop.json"),
+      JSON.stringify({ ...emptyLoopState(), limits: hold }),
+    );
   };
   await write("app", {
     "claude-code": { until: time.at(30 * MINUTE), since: time.at(0), backoffMs: 60 * MINUTE },
@@ -8976,19 +8978,39 @@ test("the first start imports every Project's loop.json holds before dispatch (D
     "claude-code": { until: time.at(90 * MINUTE), since: time.at(0), backoffMs: 15 * MINUTE },
   });
   const holds = createMemoryHoldStore();
-  await importLegacyHolds(holds, [fileOf("app"), fileOf("other")]);
-  assert.deepEqual((await holds.load())["claude-code"], {
-    until: time.at(90 * MINUTE),
-    since: time.at(0),
-    backoffMs: 60 * MINUTE,
-  });
-
-  // The daemon runs only the app Project's loop: its part still waits for the other's hold.
-  const t = setup({ extra: { clock: time.clock, holds } });
+  // The first try fails, as a failed holds.json write would; the second one succeeds.
+  let fail = true;
+  const importHolds = async () => {
+    if (fail) {
+      fail = false;
+      throw new Error("disk full");
+    }
+    await importLegacyHolds(holds, await legacyHoldFiles(dir));
+  };
+  // The daemon runs only the app Project's loop; its own loop.json holds nothing.
+  const t = setup({ extra: { clock: time.clock, holds, importHolds } });
   const parent = t.linear.add({ title: "P", state: "In Progress" });
   const a = part(t, parent.id, "backend", "A");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [], "no dispatch before the import");
+  assert.equal(t.adapter.runs().length, 0);
+  assert.ok(
+    t.logs.includes("could not import the loop.json holds, dispatching nothing: disk full"),
+    t.logs.join("\n"),
+  );
+
   time.advance(45 * MINUTE);
-  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.deepEqual((await t.loop.tick()).dispatched, [], "the other Project's hold is in force");
+  assert.deepEqual((await holds.load())["claude-code"], {
+    until: time.at(45 * MINUTE),
+    since: time.at(-45 * MINUTE),
+    backoffMs: 60 * MINUTE,
+  });
   assert.equal(a.state, "Ready");
   assert.equal(t.adapter.runs().length, 0);
+
+  time.advance(45 * MINUTE);
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key], "the merged end has passed");
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
 });
