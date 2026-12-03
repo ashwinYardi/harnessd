@@ -9,6 +9,7 @@ import {
   type CoordinatorStateView,
   type HarnessAdapter,
   type HarnessId,
+  type HarnessLimit,
   type HoldEndAnswer,
   type LoopView,
   type MergedConfig,
@@ -602,17 +603,33 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
    * a Project whose loop has not ticked yet still shows a hold another Project started.
    */
   let sharedHolds: Holds | undefined;
-  holds.load().then(
-    (record) => {
-      sharedHolds = record;
-    },
-    () => undefined,
-  );
+  /**
+   * Reads the shared record. A failed read is not kept: the store reads holds.json again on
+   * the next call, so a later loop change loads it (MET-407 review R1).
+   */
+  const loadSharedHolds = (): Promise<void> =>
+    holds.load().then(
+      (record) => {
+        sharedHolds = record;
+      },
+      () => undefined,
+    );
+  void loadSharedHolds();
+  /** The holds in force from the shared record, or undefined before it loaded. */
+  const sharedLimits = (): HarnessLimit[] | undefined =>
+    sharedHolds === undefined ? undefined : activeLimits(sharedHolds, new Date());
   /** A loop's snapshot, with the holds in force from the shared record (MET-407 review R3). */
   const viewSnapshot = (loop: CoordinatorLoop): LoopSnapshot => {
     const snapshot = loop.snapshot();
-    if (sharedHolds === undefined) return snapshot;
-    return { ...snapshot, limits: activeLimits(sharedHolds, new Date()) };
+    const limits = sharedLimits();
+    return limits === undefined ? snapshot : { ...snapshot, limits };
+  };
+  /** The snapshot of a Project in setup: no runs, and the holds in force (D-092). */
+  const setupSnapshot = (): LoopSnapshot => ({ ...EMPTY_SNAPSHOT, limits: sharedLimits() ?? [] });
+  /** The setup loop view's holds: set only while a hold is in force. */
+  const setupLimits = (): { limits?: HarnessLimit[] } => {
+    const limits = sharedLimits() ?? [];
+    return limits.length > 0 ? { limits } : {};
   };
   let globalLimits = {
     maxProjects: daemonConfig.limits.max_projects,
@@ -695,15 +712,21 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
    * Project publishes its agents and loop views again: each reads the one hold store, so
    * each stream gets the new hold, or its end, at once (D-092).
    */
-  const publishHolds = (from: Unit, limits: readonly unknown[]): void => {
-    const json = JSON.stringify(limits);
-    if (json === publishedHolds) return;
-    publishedHolds = json;
-    for (const other of units) {
-      if (other === from) continue;
-      other.publishAgents();
-      other.publishLoop();
-    }
+  const publishHolds = (from: Unit, loop: CoordinatorLoop): void => {
+    const fanOut = (): void => {
+      const json = JSON.stringify(viewSnapshot(loop).limits);
+      if (json === publishedHolds) return;
+      publishedHolds = json;
+      // Every Project, running or in setup, with or without a harness switch to clear.
+      for (const other of units) {
+        if (other === from) continue;
+        other.publishAgents();
+        other.publishLoop();
+      }
+    };
+    // A first read that failed is read again now; the reporting loop has loaded it.
+    if (sharedHolds === undefined) void loadSharedHolds().then(fanOut);
+    else fanOut();
   };
   // The shared manifest is recovered once before any loop starts work.
   let recoveringWorktrees: Promise<void> | undefined;
@@ -898,7 +921,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     const runningConfig = () => unit.active?.config ?? unit.setupConfig;
 
     unit.agentsSnapshot = (): AgentsSnapshot =>
-      agentsView(runningConfig(), unit.active ? viewSnapshot(unit.active.loop) : EMPTY_SNAPSHOT, {
+      agentsView(runningConfig(), unit.active ? viewSnapshot(unit.active.loop) : setupSnapshot(), {
         checks: latestChecks,
         adapters:
           unit.active === undefined
@@ -919,7 +942,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           ...(selfUpdate ? { selfUpdate } : {}),
         };
       }
-      return { state: "setup", blocking: unit.setupBlocking, repo: repoName };
+      return { state: "setup", blocking: unit.setupBlocking, repo: repoName, ...setupLimits() };
     };
 
     unit.publishAgents = (): void => {
@@ -1083,7 +1106,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         onChange: () => {
           unit.publishOnChange();
           // The hold store is global: a hold that starts, moves or ends shows on every stream.
-          if (loop !== undefined) publishHolds(unit, viewSnapshot(loop).limits);
+          if (loop !== undefined) publishHolds(unit, loop);
           // Tool-action changes can be frequent. Let the outstanding read finish first.
           requestStudio();
           unit.coordinatorState.refresh();
@@ -1580,6 +1603,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             state: "setup",
             blocking: (await currentBlocking(false, unit)).blocking,
             repo: unit.repoName,
+            ...setupLimits(),
           };
         }
         return unit.currentLoopView();

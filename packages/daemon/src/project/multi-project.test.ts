@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -78,6 +78,8 @@ async function threeProjects(options: {
   taskSources?: TaskSourceRegistry;
   /** The Project names. Default a, b and c. */
   names?: string[];
+  /** Runs right before createApp, with the temp home. */
+  beforeApp?: (globalDir: string) => Promise<void>;
 }) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-multi-"));
   roots.push(root);
@@ -125,6 +127,7 @@ async function threeProjects(options: {
   await mkdir(uiDir);
   const env = { ...options.env, HARNESSD_HOME: globalDir };
   const first = repos[names[0] as string] as string;
+  await options.beforeApp?.(globalDir);
   const app = await createApp({
     repoDir: first,
     globalDir,
@@ -1157,6 +1160,63 @@ test("review R3: a hold A starts, and its end, reach B's Project stream", async 
     await stream.until((events) =>
       events.slice(after).some((e) => e.event === "agents" && e.data.project === "b" && !held(e)),
     );
+  } finally {
+    await stream.close();
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("review R1: a hold A starts and ends reaches B in setup, even when the first hold read failed", async () => {
+  const holdsFile = (home: string) => join(home, "state", "holds.json");
+  const { app, fakes, globalDir } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    names: ["a", "b"],
+    // b's invalid layer keeps it in setup: it has no loop, no state and no harness switch.
+    projectConfig: { b: '[limits]\nmax_concurrent = "wrong type"\n' },
+    // A folder where holds.json belongs makes the daemon's first hold read fail.
+    beforeApp: (home) => mkdir(holdsFile(home), { recursive: true }).then(() => undefined),
+  });
+  // The read works again before a's loop starts.
+  await rm(holdsFile(globalDir), { recursive: true, force: true });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  const stream = openStream(await fetch(new URL("/api/projects/b/events", daemon.url)));
+  try {
+    assert.deepEqual(
+      app.projects().map((p) => [p.name, p.state]),
+      [
+        ["a", "running"],
+        ["b", "setup"],
+      ],
+    );
+    await stream.until((events) => events.some((e) => e.event === "caught-up"));
+    const [loopA] = app.loops.list();
+    assert.ok(loopA);
+    await loopA.tick();
+    await settle();
+    finish(fakes.a as Fake, 0, "limited", new Date(Date.now() + 3_600_000).toISOString());
+    await loopA.idle();
+
+    const held = (e: Frame) =>
+      ((e.data.limits as Array<{ harness: string }> | undefined) ?? []).some(
+        (l) => l.harness === "claude-code",
+      );
+    const start = stream.events.length;
+    const fromB = (from: number, type: string, want: boolean) => (events: Frame[]) =>
+      events
+        .slice(from)
+        .some((e) => e.event === type && e.data.project === "b" && held(e) === want);
+    await stream.until(fromB(start, "agents", true));
+    await stream.until(fromB(start, "loop", true));
+    const loopView = await call(daemon.url, "GET", "/api/projects/b/loop");
+    assert.equal(loopView.body.state, "setup");
+    assert.ok(held({ event: "loop", data: loopView.body }), "GET loop in setup shows the hold");
+
+    const ended = await call(daemon.url, "POST", "/api/harnesses/claude-code/hold/end", {});
+    assert.equal(ended.body.ended, true);
+    const after = stream.events.length;
+    await stream.until(fromB(after, "agents", false));
+    await stream.until(fromB(after, "loop", false));
   } finally {
     await stream.close();
     await close(app, fakes);
