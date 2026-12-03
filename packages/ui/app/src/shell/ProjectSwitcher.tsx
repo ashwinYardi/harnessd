@@ -22,6 +22,7 @@ import {
 import { Kbd, KbdGroup } from "../components/ui/kbd.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
 import { cn } from "../lib/cn.ts";
+import { LAMP_SHAPES } from "./lamps.ts";
 
 export interface ProjectSwitcherProps {
   /** GET /api/projects: loading, failed, or the list in name order (empty: the legacy loop). */
@@ -41,10 +42,10 @@ export interface ProjectSwitcherProps {
   drawer?: boolean;
 }
 
-/** The loop lamp's shapes (AppSidebar): a still shape per state, never a pulsing dot. */
+/** The loop lamp's shapes (lamps.ts): a still shape per state, never a pulsing dot. */
 const LAMP: Record<ProjectSummary["state"], string> = {
-  running: "rounded-full bg-success",
-  setup: "rotate-45 rounded-[2px] bg-warning",
+  running: LAMP_SHAPES.running,
+  setup: LAMP_SHAPES.setup,
 };
 const LAMP_WORD: Record<ProjectSummary["state"], string> = {
   running: "Running",
@@ -111,6 +112,9 @@ function TriggerFace({
         ) : (
           <>
             <span className="flex w-full min-w-0 items-center gap-2">
+              {/* The Project's loop lamp on the row (docs/DESIGN.md "The shell"): the same
+                  still shape the rail reads, before the name. */}
+              {current && <Lamp state={current.state} />}
               <span className="truncate font-semibold text-sidebar-foreground text-sm">
                 {name ?? "harnessd"}
               </span>
@@ -228,10 +232,14 @@ export function ProjectSwitcher({
           </>
         )}
         {projects.status === "ready" && list.length === 0 && (
-          // The legacy loop: one repo and no Project. It shows the repo name only.
+          // The legacy loop: one repo and no Project. The repo name, then the one visible
+          // sentence the empty state offers (critique A): what Add Project changes.
           <p className="px-2 pb-1.5 text-muted-foreground text-xs" data-slot="project-legacy">
             <span className="block truncate font-medium text-foreground text-sm">
               {repo ?? "This repo"}
+            </span>
+            <span className="block" data-slot="project-legacy-line">
+              No Project yet. Add one to give this repo its own team and tasks.
             </span>
           </p>
         )}

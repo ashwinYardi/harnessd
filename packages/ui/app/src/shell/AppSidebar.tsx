@@ -34,6 +34,7 @@ import { clockTime } from "../lib/format.ts";
 import type { PauseView } from "../lib/pause.ts";
 import { hrefFor, type View } from "../lib/route.ts";
 import { ROUTES } from "../routes.tsx";
+import { LAMP_SHAPES } from "./lamps.ts";
 import { PauseButton } from "./PauseButton.tsx";
 import { ProjectSwitcher, type ProjectSwitcherProps } from "./ProjectSwitcher.tsx";
 
@@ -66,13 +67,9 @@ const TRANSPORT: Record<Connection, string> = {
   reconnecting: "Reconnecting",
 };
 
-/** The loop lamp (personas.md): a shape per state, still, never a pulsing dot. */
-const LOOP_LAMP = {
-  running: "rounded-full bg-success",
-  paused: "rounded-full border-2 border-warning",
-  // Setup needs the owner: the checks that block the start are a needs-you fact.
-  setup: "rotate-45 rounded-[2px] bg-error",
-} as const;
+/** The loop lamp (personas.md): a shape per state, still, never a pulsing dot. The shapes
+ * live in lamps.ts, so the rail and the Project switcher keep one lamp per state (D-082). */
+const LOOP_LAMP = LAMP_SHAPES;
 
 export function AppSidebar({
   view,

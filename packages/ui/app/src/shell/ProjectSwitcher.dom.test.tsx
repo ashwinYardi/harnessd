@@ -147,11 +147,15 @@ test("legacy loop: the repo name only, no lamp, and Add Project", async () => {
   expect(addEntry()).not.toBeNull();
 });
 
-test("one Project: its name and working repo on the trigger, and its lamp in the menu", async () => {
+test("one Project: its name and working repo on the trigger with its lamp, and its lamp in the menu", async () => {
   await render({ status: "ready", data: [project("solo")] }, { selected: "solo" });
   expect(trigger()?.textContent).toContain("solo");
   expect(trigger()?.textContent).toContain("solo-repo");
   expect(trigger()?.getAttribute("title")).toBe("solo · /work/solo-repo (G then P)");
+  // The row carries the Project's loop lamp (docs/DESIGN.md "The shell").
+  expect(trigger()?.querySelector('[data-slot="project-lamp"]')?.getAttribute("data-state")).toBe(
+    "running",
+  );
   expect(items()).toHaveLength(1);
   expect(items()[0]?.getAttribute("aria-checked")).toBe("true");
 });
@@ -236,7 +240,10 @@ test("each Project shows its working repo even when it matches the Project name"
   );
   const lines = items().map((r) => r.querySelector(".text-xs")?.textContent);
   expect(lines).toEqual(["/work/docs-site · Setup", "/work/harnessd · Running"]);
-  // The trigger carries no state: the rail's loop card says it.
+  // The trigger carries the state in its lamp's shape, never a word: the row keeps its one
+  // line and the lamp speaks for it (D-082).
   expect(trigger()?.textContent).not.toContain("Running");
-  expect(trigger()?.querySelector('[data-slot="project-lamp"]')).toBeNull();
+  expect(trigger()?.querySelector('[data-slot="project-lamp"]')?.getAttribute("data-state")).toBe(
+    "running",
+  );
 });

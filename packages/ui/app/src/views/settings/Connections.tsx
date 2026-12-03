@@ -107,15 +107,13 @@ export function Connections({
   return (
     <div className="grid gap-3 sm:grid-cols-2">
       {project !== undefined && (
-        <div
-          className="grid gap-0.5 text-muted-foreground text-xs sm:col-span-2"
+        <p
+          className="text-pretty text-muted-foreground text-xs sm:col-span-2"
           data-slot="connections-project"
         >
-          <p>This Project’s task source is set in its config.toml and is not read here.</p>
-          <p>
-            The checks below run for the daemon’s primary repo; they are shared by all Projects.
-          </p>
-        </div>
+          This Project’s task source is set in its config.toml and is not read here; the checks
+          below are the daemon’s primary repo, shared by all Projects.
+        </p>
       )}
       {project !== undefined && linear && (
         <Card className="shadow-[var(--shadow-1)]">
