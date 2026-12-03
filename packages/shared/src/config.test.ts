@@ -17,9 +17,9 @@ import {
 
 const FILE = "~/.harnessd/config.toml";
 
-function rejects(value: unknown, message: string) {
+function rejects(value: unknown, message: string, scope?: "global" | "project" | "repo") {
   assert.throws(
-    () => parseConfigFile(value, FILE),
+    () => parseConfigFile(value, FILE, scope),
     (e: unknown) => e instanceof ConfigError && e.message === message,
   );
 }
@@ -126,7 +126,7 @@ test("unknown keys are rejected with their path", () => {
   );
   rejects(
     { colour: "red" },
-    `${FILE}: colour: unknown key, expected one of limits, linear, slack, merge, qa, daemon, harnesses, secrets, agents, mcp, skills, task_source`,
+    `${FILE}: colour: unknown key, expected one of limits, linear, slack, merge, qa, daemon, harnesses, secrets, agents, mcp, skills, task_source, repos`,
   );
   rejects(
     { limits: { budget_minutes: { L: 300 } } },
@@ -679,6 +679,51 @@ test("task_source parses linear and markdown, and rejects any other value (D-087
     `${FILE}: task_source: expected one of linear, markdown, got "jira"`,
   );
   rejects({ task_source: 3 }, `${FILE}: task_source: expected one of linear, markdown, got 3`);
+});
+
+test("repos is a Project-only list of absolute, resolved paths (D-091)", () => {
+  assert.deepEqual(parseConfigFile({ repos: ["/work/app", "/work/api"] }, FILE, "project"), {
+    repos: ["/work/app", "/work/api"],
+  });
+  for (const scope of ["global", "repo"] as const) {
+    rejects({ repos: ["/work/app"] }, `${FILE}: repos: only valid in a Project config.toml`, scope);
+  }
+  rejects(
+    { repos: ["work/app"] },
+    `${FILE}: repos[0]: expected an absolute path, got "work/app"`,
+    "project",
+  );
+  rejects(
+    { repos: "work/app" },
+    `${FILE}: repos: expected an array of strings, got "work/app"`,
+    "project",
+  );
+  rejects({ repos: ["/work/app", 3] }, `${FILE}: repos[1]: expected a string, got 3`, "project");
+});
+
+test("a Project config.toml may not set secrets, qa or merge (D-030, D-013, D-091)", () => {
+  rejects(
+    { secrets: { linear: { api_key: "env:MY_KEY" } } },
+    `${FILE}: secrets: not allowed in a Project config.toml; secrets stay global (D-030)`,
+    "project",
+  );
+  rejects(
+    { qa: { test_command: "pnpm test" } },
+    `${FILE}: qa: not allowed in a Project config.toml; [qa] stays in the repo layer`,
+    "project",
+  );
+  rejects(
+    { merge: { method: "merge" } },
+    `${FILE}: merge: not allowed in a Project config.toml; the merge gate stays in the repo layer`,
+    "project",
+  );
+  // The same tables still parse in the global and repo layers.
+  assert.deepEqual(parseConfigFile({ qa: { test_command: "pnpm test" } }, FILE, "repo"), {
+    qa: { test_command: "pnpm test" },
+  });
+  assert.deepEqual(parseConfigFile({ merge: { method: "merge" } }, FILE, "global"), {
+    merge: { method: "merge" },
+  });
 });
 
 test("resolveTaskSource: explicit wins, else linear with a team_id or project, else markdown", () => {

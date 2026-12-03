@@ -18,8 +18,8 @@ import {
   windowLength,
 } from "@harnessd/shared";
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
-import { loadConfig } from "../config/load.ts";
 import { resolveFallbacks } from "../config/merge.ts";
+import { loadConfigForRepo } from "../config/project.ts";
 import { LinearClient, LinearError } from "../linear/client.ts";
 import {
   createSecretStore,
@@ -1243,9 +1243,9 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
   let config: MergedConfig | undefined;
   let configCheck: Check;
   try {
-    config = await loadConfig({
+    config = await loadConfigForRepo({
       globalDir: options.globalDir,
-      workspaceDir: join(options.repoDir, ".harnessd"),
+      repoDir: options.repoDir,
     });
     configCheck = ok("config", `${Object.keys(config.agents).length} agents`);
   } catch (e) {

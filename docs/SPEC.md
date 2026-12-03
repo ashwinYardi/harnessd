@@ -19,15 +19,16 @@ A coordinator plus three persistent agents (Backend, Frontend, QA) take Ready is
 | UI | React + Vite, served by the daemon; Electron wrapper |
 | CLI | `npx @harnessd/cli` → `harnessd` command |
 | Installer | `curl -fsSL https://…/install.sh \| sh`: installs Node, harness CLIs, the daemon and launchd service |
-| Memory | Obsidian-compatible markdown vaults (global + per workspace), exposed via a built-in MCP server. No DB in v1 |
+| Memory | Obsidian-compatible markdown vaults (global + per Project), exposed via a built-in MCP server. No DB in v1 |
 
 ## Config layout
 ```
 ~/.harnessd/              global: config.toml, skills/, rules/, agents/, AGENTS.md, vault/
-<repo>/.harnessd/         workspace: same shape, overrides global
+~/.harnessd/projects/<name>/   Project: config.toml (repos, team, task source, limits), AGENTS.md, vault/, state/, coordinator/
+<repo>/.harnessd/         repo layer: same shape, overrides global and Project
 <repo>/AGENTS.md          generated; CLAUDE.md -> AGENTS.md (symlink)
 ```
-Instruction layers merge in this order: global → workspace → agent (schema and merge rules: docs/CONFIG.md). Native files (`.claude/`, `.codex/`, `opencode.json`, `.cursor/rules`, …) are generated on `harnessd sync` (docs/SYNC.md).
+Config merges in this order: global → Project → repo → agent (schema and merge rules: docs/CONFIG.md, D-091). Native files (`.claude/`, `.codex/`, `opencode.json`, `.cursor/rules`, …) are generated on `harnessd sync` (docs/SYNC.md).
 
 ## The team
 - **Coordinator**: always on. Pulls Ready issues, grills the issue against the spec and decisions, and only escalates when needed (see D-011). Plans each issue as one backend or frontend sub-issue by default, and splits it only for a stated reason (D-071). A QA sub-issue depends on the parts. Assigns them, watches budgets, keeps the board honest.

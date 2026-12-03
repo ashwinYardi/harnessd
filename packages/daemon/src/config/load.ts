@@ -26,7 +26,9 @@ import { mergeLayers } from "./merge.ts";
 export interface LoadConfigOptions {
   /** The global folder, usually `~/.harnessd` (see `defaultGlobalDir`). */
   globalDir: string;
-  /** The workspace folder, `<repo>/.harnessd`. Omit outside a repo. */
+  /** The Project folder, `<globalDir>/projects/<name>`. Omit when no Project lists the repo. */
+  projectDir?: string;
+  /** The repo layer, `<repo>/.harnessd`. Omit outside a repo. */
   workspaceDir?: string;
   /** Only used to print paths under it as `~/...` in errors. Defaults to os.homedir(). */
   home?: string;
@@ -41,12 +43,18 @@ export function defaultGlobalDir(env: NodeJS.ProcessEnv = process.env): string {
   return override ? resolve(override) : join(homedir(), ".harnessd");
 }
 
-/** Loads the global and workspace folders and merges them. Missing folders and files are fine. */
+/**
+ * Loads global, Project and repo layers and merges them in that order (D-004, D-091).
+ * Missing folders and files are fine.
+ */
 export async function loadConfig(options: LoadConfigOptions): Promise<MergedConfig> {
   const home = options.home ?? homedir();
   const layers = [await loadLayer(options.globalDir, "global", home)];
+  if (options.projectDir !== undefined) {
+    layers.push(await loadLayer(options.projectDir, "project", home));
+  }
   if (options.workspaceDir !== undefined) {
-    layers.push(await loadLayer(options.workspaceDir, "workspace", home));
+    layers.push(await loadLayer(options.workspaceDir, "repo", home));
   }
   return mergeLayers(layers);
 }
@@ -187,11 +195,15 @@ function parseToml(text: string, label: string): unknown {
 }
 
 /** Parses and validates config.toml text. `label` names the file in errors. */
-export function parseConfigText(text: string, label: string): ConfigFile {
-  return parseConfigFile(parseToml(text, label), label);
+export function parseConfigText(
+  text: string,
+  label: string,
+  scope: ConfigScope = "global",
+): ConfigFile {
+  return parseConfigFile(parseToml(text, label), label, scope);
 }
 
-/** Loads one `.harnessd/` folder. See docs/CONFIG.md for the layout. */
+/** Loads one `.harnessd/` folder or Project folder. See docs/CONFIG.md for the layout. */
 export async function loadLayer(
   dir: string,
   scope: ConfigScope,
@@ -214,9 +226,13 @@ export async function loadLayer(
   const configText = await readOptional(configPath);
   if (configText !== undefined) {
     const label = show(configPath);
-    const { agents, mcp, skills, secrets, ...settings } = parseConfigText(configText, label);
+    const { agents, mcp, skills, secrets, repos, ...settings } = parseConfigText(
+      configText,
+      label,
+      scope,
+    );
     // A repo must not point the owner's secrets elsewhere (MET-33).
-    if (secrets !== undefined && scope === "workspace") {
+    if (secrets !== undefined && scope === "repo") {
       throw new ConfigError(
         label,
         "secrets",
@@ -226,6 +242,7 @@ export async function loadLayer(
     layer.settings = settings;
     layer.mcp = mcp ?? {};
     layer.skillSettings = skills ?? {};
+    if (repos !== undefined) layer.repos = repos;
     for (const [name, def] of Object.entries(agents ?? {})) {
       const { instructions, ...rest } = def;
       const entry: AgentLayerEntry = { ...rest, label, keyPrefix: `agents.${name}` };

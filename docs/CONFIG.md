@@ -1,16 +1,84 @@
 # Config reference
 
-harnessd reads two folders with the same shape (D-004): `~/.harnessd/` (global, or `$HARNESSD_HOME` when set) and `<repo>/.harnessd/` (workspace). Either may be missing. Types and the validator live in `packages/shared/src/config.ts`; loading and merging in `packages/daemon/src/config/`.
+Config merges in four layers (D-004, D-091): **global**, then **Project**, then **repo**, then the **agent** layer. The first three are folders with the same shape; the agent layer is each layer's `[agents.<name>]` tables and `agents/<name>.md` files, merged last per agent. Any folder may be missing. Types and the validator live in `packages/shared/src/config.ts`; loading and merging in `packages/daemon/src/config/`.
 
 ```
-.harnessd/
-  config.toml           settings, all optional
-  AGENTS.md             instructions for every agent
-  rules/<name>.md       one rule per file; the name is the file name
-  skills/<folder>/SKILL.md  plus any other files the skill uses
-  agents/<name>.md      one agent per file
-  vault/                memory notes, served over MCP (docs/MEMORY.md)
+~/.harnessd/                         global (or $HARNESSD_HOME when set)
+  config.toml                        settings, all optional
+  AGENTS.md                          instructions for every agent
+  rules/<name>.md                    one rule per file; the name is the file name
+  skills/<folder>/SKILL.md           plus any other files the skill uses
+  agents/<name>.md                   one agent per file
+  vault/                             memory notes, served over MCP (docs/MEMORY.md)
+  projects/<name>/                   one Project
+    config.toml                      repos, team, task source and limits
+    AGENTS.md                        Project instructions
+    vault/                           the Project's memory notes
+    state/                           the Project's loop state
+    coordinator/                     the coordinator thread
+
+<repo>/.harnessd/                    the repo layer
+  config.toml                        repo settings, such as [qa] and [merge]
+  AGENTS.md                          repo instructions
+  rules/, skills/, agents/           as in the global folder
 ```
+
+## Project folder (D-091)
+
+A **Project** is one product made of a group of repos. It lives at
+`<globalDir>/projects/<name>/`, where `globalDir` is `$HARNESSD_HOME` or `~/.harnessd`.
+A name matches `^[a-z0-9][a-z0-9._-]{0,63}$`; any other name is a usage error and writes
+nothing.
+
+A Project `config.toml` holds a top-level `repos` array of absolute, resolved repo paths,
+plus the same tables a repo layer takes today: `[agents.*]`, `[linear]`, `task_source`,
+`[limits]`, `[harnesses]`, `[skills]` and `[mcp]`.
+
+```toml
+repos = ["/Users/you/Projects/app", "/Users/you/Projects/api"]
+
+[linear]
+team_id = "MET"
+project = "app"
+```
+
+- **`repos` is Project-only.** In the global file or a repo `.harnessd/config.toml` it is a
+  config error. Paths must be absolute; `project add` resolves them.
+- **A Project may not set `[secrets.*]`, `[qa]` or `[merge]`.** Secrets stay global
+  (D-030). `[qa]` and the merge-gate config stay in the repo layer (D-013), so the gate
+  config does not move and no protected path changes.
+- **The Project lookup.** The daemon runs the one Project whose `repos` holds its repo,
+  compared after `realpath`. A repo listed in two Projects is a config error. When no
+  Project lists the repo, `harnessd run`, `doctor`, `sync` and `loop --once` fall back to
+  the old two layers with the repo as the repo layer.
+- **The roster copy.** A new Project gets its own copy of the global default roster:
+  `DEFAULT_AGENTS` merged with the global `[agents.*]` tables at the moment of `project
+  add`. The copy writes every resolved field of each agent as a full `[agents.<name>]`
+  table: `role`, `harness`, `model`, `effort`, `fallbacks`, `skills` and `character`.
+  Once a Project `config.toml` has any `[agents.*]` table, global `[agents.*]` tables no
+  longer join the team merge for that Project, so a global agent added or edited later
+  does not reach it. Global agents stay the template for new Projects.
+- **First-start migration.** Moving today's repo state, thread and vault into a Project
+  comes in a later part. This part adds the folder, the lookup and the layer merge only.
+
+### `harnessd project add` and `harnessd project list`
+
+```
+harnessd project add <name> --repo <path>...
+harnessd project list
+```
+
+Both work without a running daemon and write files only.
+
+- `add` resolves each `--repo` path and checks that it is a git work tree with `git
+  rev-parse`. At least one `--repo` is required. A missing `--repo` or a bad name exits 2.
+  A name that exists, a repo another Project lists, or a path that is not a git repo exits
+  1 with one message and writes nothing.
+- `add` builds the folder in `<globalDir>/projects/.<name>.tmp` and renames it into place.
+  It writes `config.toml` with `repos` and the roster copy, an `AGENTS.md` with a heading,
+  and empty `vault/`, `state/` and `coordinator/` folders.
+- `list` prints one line per Project in name order: the name, then its repo paths. With no
+  Projects it prints nothing and exits 0.
 
 ## config.toml
 ```toml
@@ -100,9 +168,9 @@ Setting `protected_paths` replaces the whole list, so copy the defaults you want
 `task_source` is a top-level key. It takes `"linear"` or `"markdown"`. Any other value is a config error.
 
 - **Default.** An explicit `task_source` always wins. Without it, the source is `linear` when the merged `[linear]` table has a `team_id` or a `project` in any layer, else `markdown`.
-- **Layers.** It merges like the other scalar keys: the workspace file wins over the global file.
+- **Layers.** It merges like the other scalar keys: the repo file wins over the Project and global files.
 - **Linear checks.** `linear.key`, `linear.team` and `linear.states` run only for the `linear` source. For another source they are left out, and the loop needs no Linear key or team.
-- **Picking it.** Settings, Connections writes it through `POST /api/task-source` (docs/API.md) to the workspace `.harnessd/config.toml`, as a text edit that keeps comments. `harnessd init` writes `task_source = "markdown"` to the global config when no Linear key is found (docs/INSTALL.md). A change applies when the loop is next built, at daemon start or Start. Tasks are not copied between sources.
+- **Picking it.** Settings, Connections writes it through `POST /api/task-source` (docs/API.md) to the repo `.harnessd/config.toml`, as a text edit that keeps comments. `harnessd init` writes `task_source = "markdown"` to the global config when no Linear key is found (docs/INSTALL.md). A change applies when the loop is next built, at daemon start or Start. Tasks are not copied between sources.
 - **Factory.** Both sources have a factory (docs/LOOP.md "The markdown source"). A selected source with none gives the blocking check `tasks.source`.
 
 The interface and how to add a source are in docs/LOOP.md "Task source".
@@ -110,9 +178,9 @@ The interface and how to add a source are in docs/LOOP.md "Task source".
 ## Limits and token spend
 `limits.max_concurrent` defaults to **1** (D-040). A user may set 1 to 3 (D-014 cap). Parallel parts of one parent touched the same files, and each merge sent the next PR back for another build and QA round. With 1, a ticket's parts run one after another: one part, one PR, one QA pass at a time.
 
-`limits.max_parents` defaults to **1** and caps the parents in flight (D-050). A parent is in flight from its grill until it is Done, Canceled or Needs input. It is a positive integer that merges per layer like the other `limits` keys, so a workspace layer overrides the global one. Zero, a negative number or a non-integer is a config error. It sits next to `max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at the same time, and both limits hold.
+`limits.max_parents` defaults to **1** and caps the parents in flight (D-050). A parent is in flight from its grill until it is Done, Canceled or Needs input. It is a positive integer that merges per layer like the other `limits` keys, so a repo layer overrides a Project or global one. Zero, a negative number or a non-integer is a config error. It sits next to `max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at the same time, and both limits hold.
 
-`limits.max_review_rounds` defaults to **6** and caps `changes_requested` reviews of one part (D-062). It counts in `reviewFailures[part.id]`, a counter separate from the `reviewRunFailures` that caps failed review runs; at or over the cap the loop starts no coordinator run, posts one parent comment with the open findings, moves the part and the parent to Needs input, and sends one notice with the reason `review round cap reached`. It is a positive integer that merges per layer like the other `limits` keys, so a workspace layer overrides the global one. Zero, a negative number or a non-integer is a config error. It does not replace `qa_max_failures`: that key still caps QA, the merge gate and a review run that gives no verdict.
+`limits.max_review_rounds` defaults to **6** and caps `changes_requested` reviews of one part (D-062). It counts in `reviewFailures[part.id]`, a counter separate from the `reviewRunFailures` that caps failed review runs; at or over the cap the loop starts no coordinator run, posts one parent comment with the open findings, moves the part and the parent to Needs input, and sends one notice with the reason `review round cap reached`. It is a positive integer that merges per layer like the other `limits` keys, so a repo layer overrides a Project or global one. Zero, a negative number or a non-integer is a config error. It does not replace `qa_max_failures`: that key still caps QA, the merge gate and a review run that gives no verdict.
 
 `limits.token_budget` is the **weighted** tokens one parent may spend across its grill, plan, part and QA runs, keyed by size like `budget_minutes`: `S = 3000000`, `M = 6000000`. An unknown size counts as M, and so does L, which never runs.
 
@@ -184,7 +252,7 @@ Live QA is off by default. `qa.kind` turns it on: harnessd starts the product th
 
 Every kind requires `start`. `web` and `api` also require `url` and `health`. `cli` forbids `url`. Optional commands are non-empty strings when set.
 
-harnessd reads this table from the **main checkout's** workspace layer, never from the PR head's `.harnessd/config.toml`. QA runs before the merge gate, so a PR must not be able to change the commands harnessd runs. The PR's code still builds and runs, through `setup_command`, `build`, `start` and `test_command`.
+harnessd reads this table from the **main checkout's** repo layer, never from the PR head's `.harnessd/config.toml`. QA runs before the merge gate, so a PR must not be able to change the commands harnessd runs. The PR's code still builds and runs, through `setup_command`, `build`, `start` and `test_command`.
 
 A web app:
 ```toml
@@ -239,7 +307,7 @@ A value and a reference are never both set: saving one removes the other.
 **References.** `op://vault/item/field` (or `op://vault/item/section/field`) is read with `op read --no-newline <reference>`, with no shell, at use time. `env:NAME` reads the variable `NAME`; `NAME` is letters, digits and `_`. A reference that cannot be read is an error, not a fall-through to the next step: `linear.key` fails and names the reason.
 
 **Rules.**
-- `[secrets]` is allowed only in the global config.toml. In a workspace config.toml it is an error, so a repo cannot point your secrets elsewhere.
+- `[secrets]` is allowed only in the global config.toml. In a Project or repo config.toml it is an error, so a Project or repo cannot point your secrets elsewhere.
 - A value in `[secrets]` that is not a reference is an error. The error never repeats the value.
 - `webhook_url` under `[slack]` is still an unknown-key error.
 
@@ -262,7 +330,7 @@ fallback_model = "gpt-5"
 - `fallback_harness` and `fallback_model` still work. They are a one-item list that the role order follows, as before.
 - One `[agents.<name>]` table that sets `fallbacks` and `fallback_harness` or `fallback_model` is an error.
 - A harness twice in one list is an error. An unknown key in a step, a missing or unknown `harness`, and a `model` that is not a string are errors. A step equal to the agent's own `harness` (it can come from another layer) is dropped with no error.
-- Layers: the highest layer that sets either form wins as a whole. Lists are never joined. A workspace `fallbacks` overrides a global `fallback_harness`, and a workspace `fallback_harness` overrides a global `fallbacks`.
+- Layers: the highest layer that sets either form wins as a whole. Lists are never joined. A repo `fallbacks` overrides a Project or global `fallback_harness`, and a repo `fallback_harness` overrides a Project or global `fallbacks`.
 ```toml
 [agents.backend]
 harness = "claude-code"
@@ -298,9 +366,9 @@ names against the installed pack.
 
 **Old configs.** All three keys are optional. A config without them loads as before.
 
-Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the workspace file and nothing else; comments and other tables stay (D-026). They write `role`, `harness`, `model`, `effort`, `skills` and `instructions`, and assign `character` to new teammates. Instructions go in as a TOML multi-line string. They can remove the workspace table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name. The UI renders the saved `character` preset, with the agent name as the seed when the ID is missing or unknown. The `avatar` field is reserved for an image path or URL. Any other agent name must set `role`. MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
+Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the repo file and nothing else; comments and other tables stay (D-026). A Project's copied roster lives in its own `config.toml`, so a later global agent edit does not reach it (D-091). They write `role`, `harness`, `model`, `effort`, `skills` and `instructions`, and assign `character` to new teammates. Instructions go in as a TOML multi-line string. They can remove the repo table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name. The UI renders the saved `character` preset, with the agent name as the seed when the ID is missing or unknown. The `avatar` field is reserved for an image path or URL. Any other agent name must set `role`. MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
 
-At startup the daemon fills missing `character` values with mixed random picks from `peep-01` through `peep-12`. It saves the picks to the workspace config when the workspace already has a `.harnessd/` folder, or to the global config otherwise. Startup adds picks to regular agent tables, dotted keys, and inline agent definitions while preserving existing values and comments. Renaming a teammate gives it a different preset even when all twelve are in use. Unknown IDs are accepted and logged once per daemon process.
+At startup the daemon fills missing `character` values with mixed random picks from `peep-01` through `peep-12`. It saves the picks to the repo config when the repo already has a `.harnessd/` folder, or to the global config otherwise. Startup adds picks to regular agent tables, dotted keys, and inline agent definitions while preserving existing values and comments. Renaming a teammate gives it a different preset even when all twelve are in use. Unknown IDs are accepted and logged once per daemon process.
 
 **Reviewer.** The reviewer role reads a PR's code like a senior developer. Its default is Codex on `gpt-6.2-sol`. Each `[agents.<name>]` layer can override `harness`, `model`, `fallback_harness` and `fallback_model`, as for every role (D-035). The role's harness order is `codex`, then `claude-code` (D-048). `gpt-6.2-sol` goes only to Codex; another harness gets no `--model`.
 ```toml
@@ -360,7 +428,7 @@ websearch = "deny"
 bash = { "npm publish *" = "deny" }
 ```
 
-Each tool takes `"allow"`, `"deny"`, or a table of patterns with those actions. Config rejects `"ask"`. Workspace values override global values. Pattern tables merge by pattern. Worktree sync merges the result over the defaults. A plain `harnessd sync` uses the defaults.
+Each tool takes `"allow"`, `"deny"`, or a table of patterns with those actions. Config rejects `"ask"`. Repo values override Project and global values. Pattern tables merge by pattern. Worktree sync merges the result over the defaults. A plain `harnessd sync` uses the defaults.
 
 ## skills/<folder>/SKILL.md
 Optional frontmatter with `name` (defaults to the folder name) and `description`. Sync copies other frontmatter keys (such as `disable-model-invocation`) as they are. The frontmatter is flat `key: value` lines; indented lines continue the previous value. Sync copies every other file in the folder too.
@@ -389,15 +457,16 @@ They are part of the skill folder, so the pin covers them. Sync merges the hooks
 
 **Your own folders.** A folder in `~/.harnessd/skills/` without the marker is yours. init never changes it and gives it no pin.
 
-**Turn a skill off.** Set `enabled = false` in `[skills.<name>]`. A later layer can set `enabled = true` again. Use the workspace file to turn off a default skill in one repo. A table for a skill that is not installed is not an error, because the global pack can differ between machines.
+**Turn a skill off.** Set `enabled = false` in `[skills.<name>]`. A later layer can set `enabled = true` again. Use the repo file to turn off a default skill in one repo, or the Project file for every repo in the Project. A table for a skill that is not installed is not an error, because the global pack can differ between machines.
 
 `[skills.<name>]` keys: `enabled` (true or false), `upstream`, `commit` and `version` (strings). Each key is optional.
 
 ## Merge rules
-Order: defaults, then global, then workspace, then the agent.
+Order: defaults, then global, then Project, then repo, then the agent.
 - Scalars override. Arrays (such as `protected_paths`) replace. Tables deep-merge.
 - Agent fields (`role`, `harness`, `model`, `effort`, `skills`, `fallback_harness`, `fallback_model`, `fallbacks`, `avatar`, `character`) override per layer. An empty `model` or `effort` clears a lower layer's value. A layer that changes `harness` without `effort` drops the inherited effort, as for `model`.
-- Rules, skills and MCP servers merge by name; the workspace wins. A skill with `enabled = false` in the last layer that sets `enabled` is dropped. An `[mcp.<name>]` table is replaced whole, not deep-merged.
-- An agent's instruction text is global AGENTS.md, workspace AGENTS.md, then the agent's own instructions from global and then workspace, joined by blank lines.
+- Rules, skills and MCP servers merge by name; the repo wins. A skill with `enabled = false` in the last layer that sets `enabled` is dropped. An `[mcp.<name>]` table is replaced whole, not deep-merged.
+- An agent's instruction text is global AGENTS.md, Project AGENTS.md, repo AGENTS.md, then the agent's own instructions from each layer, joined by blank lines.
+- Once a Project defines any `[agents.*]` table, the global agent tables stop joining that Project's team merge (D-091). Global settings, rules, skills and AGENTS.md still merge.
 
 Errors name the file and the key: `~/.harnessd/config.toml: agents.backend.harness: expected one of claude-code, codex, antigravity, opencode, cursor, grok, got "vim"`.

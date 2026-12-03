@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { ConfigError } from "@harnessd/shared";
+import { loadConfig } from "./load.ts";
+import {
+  createProject,
+  findProjectForRepo,
+  isProjectName,
+  listProjects,
+  loadConfigForRepo,
+  PROJECT_NAME,
+  projectConfigText,
+  projectDir,
+  projectsDir,
+} from "./project.ts";
+
+const roots: string[] = [];
+after(async () => {
+  for (const root of roots) await rm(root, { recursive: true, force: true });
+});
+
+async function fixture(files: Record<string, string> = {}) {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-project-"));
+  roots.push(root);
+  for (const [rel, text] of Object.entries(files)) {
+    const path = join(root, rel);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, text);
+  }
+  return {
+    root,
+    home: join(root, "home"),
+    globalDir: join(root, "home", ".harnessd"),
+    repoA: join(root, "repos", "a"),
+    repoB: join(root, "repos", "b"),
+  };
+}
+
+function configError(message: string | RegExp) {
+  return (e: unknown) =>
+    e instanceof ConfigError &&
+    (typeof message === "string" ? e.message === message : message.test(e.message));
+}
+
+test("a Project name is lowercase and starts with a letter or digit (D-091)", () => {
+  assert.equal(PROJECT_NAME.test("harnessd"), true);
+  for (const name of ["a", "a.b_c-d", "0", "x".repeat(64)]) assert.equal(isProjectName(name), true);
+  for (const name of ["", "-a", ".a", "A", "a/b", "a b", "x".repeat(65)]) {
+    assert.equal(isProjectName(name), false, name);
+  }
+});
+
+test("Project folders live under <globalDir>/projects", async () => {
+  const f = await fixture();
+  assert.equal(projectsDir(f.globalDir), join(f.globalDir, "projects"));
+  assert.equal(projectDir(f.globalDir, "app"), join(f.globalDir, "projects", "app"));
+});
+
+test("createProject writes config.toml, AGENTS.md, vault, state and coordinator", async () => {
+  const f = await fixture({
+    "home/.harnessd/config.toml": [
+      "[agents.backend]",
+      'model = "opus"',
+      'character = "peep-07"',
+      'skills = ["tdd"]',
+      'fallback_harness = "codex"',
+      'fallback_model = "gpt-5"',
+    ].join("\n"),
+  });
+  await mkdir(f.repoA, { recursive: true });
+  const project = await createProject({
+    globalDir: f.globalDir,
+    name: "app",
+    repos: [f.repoA],
+  });
+  assert.equal(project.dir, projectDir(f.globalDir, "app"));
+  for (const rel of ["config.toml", "AGENTS.md", "vault", "state", "coordinator"]) {
+    assert.equal(
+      (await stat(join(project.dir, rel))).isDirectory(),
+      rel !== "config.toml" && rel !== "AGENTS.md",
+    );
+  }
+  assert.equal(await readFile(join(project.dir, "AGENTS.md"), "utf8"), "# app\n");
+
+  const text = await readFile(join(project.dir, "config.toml"), "utf8");
+  assert.match(text, new RegExp(`^repos = \\["${f.repoA}"\\]$`, "m"));
+  // The roster copy has every resolved field of every agent.
+  assert.match(
+    text,
+    /\[agents\.backend\]\nrole = "backend"\nharness = "claude-code"\nmodel = "opus"\nfallbacks = \[\{ harness = "codex", model = "gpt-5" \}\]\nskills = \["tdd"\]\ncharacter = "peep-07"/,
+  );
+  assert.match(
+    text,
+    /\[agents\.reviewer\]\nrole = "reviewer"\nharness = "codex"\nmodel = "gpt-6\.2-sol"/,
+  );
+  assert.match(text, /\[agents\.coordinator\]/);
+});
+
+test("projectConfigText writes the repos key and the default roster", async () => {
+  const merged = await loadConfig({ globalDir: join(tmpdir(), "harnessd-no-such-home") });
+  const text = projectConfigText(["/work/app"], merged);
+  assert.match(text, /^repos = \["\/work\/app"\]$/m);
+  assert.doesNotMatch(text, /fallbacks =/);
+});
+
+test("findProjectForRepo compares after realpath and returns none without a match", async () => {
+  const f = await fixture({
+    "home/.harnessd/projects/alpha/config.toml": `repos = ["${join("ROOT", "repos", "a")}"]\n`,
+    "home/.harnessd/projects/beta/config.toml": `repos = ["${join("ROOT", "repos", "b")}"]\n`,
+  });
+  const alpha = await readFile(join(f.globalDir, "projects", "alpha", "config.toml"), "utf8");
+  const beta = await readFile(join(f.globalDir, "projects", "beta", "config.toml"), "utf8");
+  await writeFile(
+    join(f.globalDir, "projects", "alpha", "config.toml"),
+    alpha.replaceAll("ROOT", f.root),
+  );
+  await writeFile(
+    join(f.globalDir, "projects", "beta", "config.toml"),
+    beta.replaceAll("ROOT", f.root),
+  );
+  await mkdir(f.repoA, { recursive: true });
+  await mkdir(f.repoB, { recursive: true });
+
+  assert.equal((await findProjectForRepo(f.globalDir, f.repoA))?.name, "alpha");
+  assert.equal((await findProjectForRepo(f.globalDir, join(f.repoA, ".")))?.name, "alpha");
+  assert.equal((await findProjectForRepo(f.globalDir, f.repoB))?.name, "beta");
+  assert.equal(await findProjectForRepo(f.globalDir, join(f.root, "repos", "none")), undefined);
+});
+
+test("a repo listed in two Projects is a config error", async () => {
+  const f = await fixture({
+    "home/.harnessd/projects/alpha/config.toml": `repos = ["${join("ROOT", "repos", "a")}"]\n`,
+    "home/.harnessd/projects/beta/config.toml": `repos = ["${join("ROOT", "repos", "a")}"]\n`,
+  });
+  for (const name of ["alpha", "beta"]) {
+    const path = join(f.globalDir, "projects", name, "config.toml");
+    await writeFile(path, (await readFile(path, "utf8")).replaceAll("ROOT", f.root));
+  }
+  await mkdir(f.repoA, { recursive: true });
+  await assert.rejects(
+    findProjectForRepo(f.globalDir, f.repoA),
+    configError(/repos: .*repos\/a is listed in both Project "alpha" and Project "beta"/),
+  );
+});
+
+test("listProjects sorts by name and skips folders without config.toml", async () => {
+  const f = await fixture({
+    "home/.harnessd/projects/beta/config.toml": `repos = ["/work/b"]\n`,
+    "home/.harnessd/projects/alpha/config.toml": `repos = ["/work/a"]\n`,
+    "home/.harnessd/projects/empty/AGENTS.md": "# empty\n",
+  });
+  assert.deepEqual(
+    (await listProjects(f.globalDir)).map((p) => [p.name, p.repos]),
+    [
+      ["alpha", ["/work/a"]],
+      ["beta", ["/work/b"]],
+    ],
+  );
+  assert.deepEqual(await listProjects(join(f.root, "missing")), []);
+});
+
+test("a Project config.toml with [qa] is a config error when listed or loaded", async () => {
+  const f = await fixture({
+    "home/.harnessd/projects/alpha/config.toml":
+      'repos = ["/work/a"]\n[qa]\ntest_command = "pnpm test"\n',
+  });
+  await assert.rejects(
+    listProjects(f.globalDir),
+    configError(/config\.toml: qa: not allowed in a Project config\.toml/),
+  );
+});
+
+test("createProject refuses an existing name and a repo in another Project, writing nothing", async () => {
+  const f = await fixture({
+    "home/.harnessd/projects/alpha/config.toml": `repos = ["${"/work/a"}"]\n`,
+  });
+  await mkdir(f.repoA, { recursive: true });
+  await mkdir(f.repoB, { recursive: true });
+
+  await createProject({ globalDir: f.globalDir, name: "app", repos: [f.repoB] });
+  const before = await readFile(join(projectDir(f.globalDir, "app"), "config.toml"), "utf8");
+  await assert.rejects(
+    createProject({ globalDir: f.globalDir, name: "app", repos: [f.repoA] }),
+    /Project "app" already exists/,
+  );
+  await assert.rejects(
+    createProject({ globalDir: f.globalDir, name: "other", repos: [f.repoB] }),
+    /is already listed in Project "app"/,
+  );
+  assert.equal(await readFile(join(projectDir(f.globalDir, "app"), "config.toml"), "utf8"), before);
+  await assert.rejects(
+    createProject({ globalDir: f.globalDir, name: "bad name", repos: [f.repoA] }),
+    /invalid Project name/,
+  );
+});
+
+test("a global agent changed after the copy does not reach the Project (D-091)", async () => {
+  const f = await fixture({
+    "home/.harnessd/config.toml": '[agents.backend]\nmodel = "opus"\n',
+  });
+  await mkdir(f.repoA, { recursive: true });
+  await createProject({ globalDir: f.globalDir, name: "app", repos: [f.repoA] });
+
+  await writeFile(
+    join(f.globalDir, "config.toml"),
+    [
+      "[agents.backend]",
+      'model = "sonnet"',
+      "",
+      "[agents.docs]",
+      'role = "backend"',
+      'harness = "codex"',
+    ].join("\n"),
+  );
+
+  const merged = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repoA });
+  assert.equal(merged.agents.backend?.model, "opus");
+  assert.equal(merged.agents.docs, undefined);
+});

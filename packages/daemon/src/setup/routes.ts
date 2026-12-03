@@ -55,6 +55,7 @@ import { applyRootKey, applyTableKey, applyTokenBudget, withFileLock } from "../
 import { parseFrontmatter } from "../config/frontmatter.ts";
 import { loadConfig, loadLayer } from "../config/load.ts";
 import { resolveFallbacks } from "../config/merge.ts";
+import { findProjectForRepo } from "../config/project.ts";
 import {
   applyAgentBody,
   applyTeam,
@@ -400,15 +401,20 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
     options.bus.publish(jobFrame(job));
   };
 
-  const mergedConfig = () =>
-    loadConfig({
-      globalDir: options.globalDir,
-      workspaceDir: join(options.repoDir, ".harnessd"),
-    }).catch((e: unknown) => {
+  const mergedConfig = async () => {
+    try {
+      const project = await findProjectForRepo(options.globalDir, options.repoDir);
+      return await loadConfig({
+        globalDir: options.globalDir,
+        ...(project === undefined ? {} : { projectDir: project.dir }),
+        workspaceDir: join(options.repoDir, ".harnessd"),
+      });
+    } catch (e) {
       // A broken config is named, not hidden behind "no agent uses it".
       if (e instanceof ConfigError) throw new HttpError(400, "invalid_config", e.message);
       throw e;
-    });
+    }
+  };
 
   async function harnesses(): Promise<{ harnesses: HarnessCard[] }> {
     const [checks, config] = await Promise.all([
@@ -773,9 +779,11 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
   }
 
   async function readTeam() {
+    const project = await findProjectForRepo(options.globalDir, options.repoDir);
     const [merged, base, file, globalText] = await Promise.all([
       loadConfig({
         globalDir: options.globalDir,
+        ...(project === undefined ? {} : { projectDir: project.dir }),
         workspaceDir: join(options.repoDir, ".harnessd"),
       }),
       loadConfig({ globalDir: options.globalDir }),
@@ -790,7 +798,7 @@ export function setupRoutes(options: SetupOptions): { routes: Route[]; bus: Even
         : (parseConfigFile(parse(globalText), "~/.harnessd/config.toml").agents ?? {});
     const [globalLayer, repoLayer] = await Promise.all([
       loadLayer(options.globalDir, "global"),
-      loadLayer(join(options.repoDir, ".harnessd"), "workspace"),
+      loadLayer(join(options.repoDir, ".harnessd"), "repo"),
     ]);
     const own = {
       global: ownBlocks(globalLayer),

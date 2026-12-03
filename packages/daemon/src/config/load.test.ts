@@ -161,6 +161,67 @@ test("global and workspace folders load and merge", async () => {
   assert.equal(docs.harness, "opencode");
 });
 
+test("config merges global, then the Project, then the repo (D-091)", async () => {
+  const f = await fixture({
+    "home/.harnessd/config.toml": [
+      "[limits]",
+      "max_concurrent = 1",
+      "max_parents = 2",
+      "[agents.backend]",
+      'model = "opus"',
+    ].join("\n"),
+    "home/.harnessd/projects/app/config.toml": [
+      "[limits]",
+      "max_concurrent = 3",
+      "max_parents = 4",
+      "[agents.backend]",
+      'model = "sonnet"',
+    ].join("\n"),
+    "repo/.harnessd/config.toml": [
+      "[limits]",
+      "max_concurrent = 5",
+      "[agents.backend]",
+      'model = "gpt-5"',
+    ].join("\n"),
+  });
+  const projectDir = join(f.globalDir, "projects", "app");
+  const merged = await loadConfig({
+    globalDir: f.globalDir,
+    projectDir,
+    workspaceDir: f.workspaceDir,
+    home: f.home,
+  });
+  // The repo wins over the Project, and the Project wins over global.
+  assert.equal(merged.limits.max_concurrent, 5);
+  assert.equal(merged.limits.max_parents, 4);
+  assert.equal(resolveAgentConfig(merged, "backend").model, "gpt-5");
+
+  const projectOnly = await loadConfig({ globalDir: f.globalDir, projectDir, home: f.home });
+  assert.equal(projectOnly.limits.max_concurrent, 3);
+  assert.equal(projectOnly.limits.max_parents, 4);
+  assert.equal(resolveAgentConfig(projectOnly, "backend").model, "sonnet");
+});
+
+test("instruction layers are global, Project, repo, then the agent block", async () => {
+  const f = await fixture({
+    "home/.harnessd/AGENTS.md": "GLOBAL",
+    "home/.harnessd/projects/app/AGENTS.md": "PROJECT",
+    "home/.harnessd/projects/app/agents/backend.md": "PROJECT BACKEND",
+    "repo/.harnessd/AGENTS.md": "REPO",
+    "repo/.harnessd/agents/backend.md": "REPO BACKEND",
+  });
+  const merged = await loadConfig({
+    globalDir: f.globalDir,
+    projectDir: join(f.globalDir, "projects", "app"),
+    workspaceDir: f.workspaceDir,
+    home: f.home,
+  });
+  assert.equal(
+    resolveAgentConfig(merged, "backend").instructions,
+    "GLOBAL\n\nPROJECT\n\nREPO\n\nPROJECT BACKEND\n\nREPO BACKEND",
+  );
+});
+
 test("an invalid harness names the file with ~ and the key", async () => {
   const f = await fixture({ "home/.harnessd/config.toml": '[agents.backend]\nharness = "vim"\n' });
   await assert.rejects(
@@ -274,7 +335,7 @@ test("a bad .harnessd-native/hooks.json is a config error", async () => {
 
 test("a [skills.<name>] table loads into the layer", async () => {
   const f = await fixture({ "repo/.harnessd/config.toml": "[skills.tdd]\nenabled = false\n" });
-  const layer = await loadLayer(f.workspaceDir, "workspace", f.home);
+  const layer = await loadLayer(f.workspaceDir, "repo", f.home);
   assert.deepEqual(layer.skillSettings, { tdd: { enabled: false } });
 });
 

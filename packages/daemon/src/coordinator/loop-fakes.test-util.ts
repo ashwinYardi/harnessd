@@ -643,7 +643,7 @@ export function setup(
     options.config ??
     mergeLayers([
       {
-        scope: "workspace",
+        scope: "repo",
         dir: "/repo/.harnessd",
         settings: { limits: { max_concurrent: 3 } },
         agents: {},
@@ -856,7 +856,7 @@ export function reviewFixture(options: { partSize?: string; withQa?: boolean } =
 
 export const ONE_AT_A_TIME = mergeLayers([
   {
-    scope: "workspace",
+    scope: "repo",
     dir: "/repo/.harnessd",
     settings: { limits: { max_concurrent: 1 } },
     agents: {},

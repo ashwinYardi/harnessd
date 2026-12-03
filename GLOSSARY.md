@@ -2,6 +2,10 @@
 
 Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
+**Project**: one product made of a group of repos. It lives at `~/.harnessd/projects/<name>/` and holds its own team, coordinator thread, task source, vault and limits (D-091). _Avoid_: workspace.
+
+**Repo layer**: the config in `<repo>/.harnessd/`. It merges over the global and Project config, and it holds repo things such as `[qa]` and `[merge]` (D-004, D-091). _Avoid_: workspace layer.
+
 **Default skill pack**: the skills every harnessd user gets from `harnessd init` (D-016, D-020). The list is in `.claude/skills/VENDORED.md` and `packages/cli/src/pack.ts`.
 
 **Pin**: the `commit` in a `[skills.<name>]` table of `~/.harnessd/config.toml`. init installs a default skill only at its pin. _Avoid_: version lock.
@@ -22,7 +26,7 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
 **Daily summary**: one message a day, at the summary time, that lists the merges and blocks since the last daily summary and the work in progress. _Avoid_: digest, report, recap.
 
-**Workspace glossary**: the term notes in `<repo>/.harnessd/vault/glossary/`. The coordinator grill writes new terms there. _Avoid_: vault glossary file.
+**Project glossary**: the term notes in `~/.harnessd/projects/<name>/vault/glossary/`. The coordinator grill writes new terms there. _Avoid_: vault glossary file.
 
 **Draft decision record**: a decision record that the grill wrote to `<repo>/.harnessd/vault/decision-drafts/`, numbered `D-NNN` until a docs PR accepts it. _Avoid_: proposed ADR.
 
@@ -98,7 +102,7 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
 **Self-update**: harnessd pulls, rebuilds and restarts its own install after a merge to its own repo's default branch (MET-63, docs/LOOP.md "Self-update"). _Avoid_: auto-upgrade, `harnessd update` (that updates a harness CLI).
 
-**Kept local change**: a local change in the install clone under a path harnessd writes: the output of `harnessd sync`, `.harnessd/vault/` or `.harnessd/config.toml`. A self-update stashes it, fast-forwards, pops it and syncs again; it never blocks the update (D-042). Any other local change blocks. _Avoid_: dirty file, ignored change.
+**Kept local change**: a local change in the install clone under a path harnessd writes: the output of `harnessd sync`, `.harnessd/vault/` or the repo config `<repo>/.harnessd/config.toml`. A self-update stashes it, fast-forwards, pops it and syncs again; it never blocks the update (D-042). Any other local change blocks. _Avoid_: dirty file, ignored change.
 
 **Safe point**: the first tick with no run in flight while a self-update waits. Only then is the update applied. _Avoid_: idle point.
 

@@ -182,7 +182,7 @@ function config(
 ): ReturnType<typeof mergeLayers> {
   return mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: {},
       agents: {

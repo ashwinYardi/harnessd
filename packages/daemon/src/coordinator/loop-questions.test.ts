@@ -148,7 +148,7 @@ test("a review-decision escalate appends a question for the parent and the part"
   const t = setup({
     config: mergeLayers([
       {
-        scope: "workspace",
+        scope: "repo",
         dir: "/repo/.harnessd",
         settings: { limits: { max_concurrent: 1 } },
         agents: {},
@@ -348,7 +348,7 @@ test("a token-budget stop asks no question and records nothing", async () => {
   const qs = await questions();
   const config = mergeLayers([
     {
-      scope: "workspace",
+      scope: "repo",
       dir: "/repo/.harnessd",
       settings: { limits: { token_budget: { S: 200, M: 200 } } },
       agents: {},
