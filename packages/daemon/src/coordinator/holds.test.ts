@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -153,18 +153,45 @@ test("two Projects' active holds on one harness merge with the store's own hold"
   });
 });
 
-test("a failed holds.json save throws and leaves every legacy hold in its file", async () => {
+test("a failed holds.json write throws and leaves every legacy hold in its file", async () => {
   const dir = await globalDir();
   const app = await legacyFile(dir, "app", { codex: early });
   const other = await legacyFile(dir, "other", { codex: late });
-  // A file where the state folder must go: the atomic write cannot create holds.json.
-  await writeFile(join(dir, "state"), "not a folder");
-  const store = createFileHoldStore(dir);
-  await assert.rejects(importLegacyHolds(store, [app, other]));
-  for (const [file, hold] of [
-    [app, early],
-    [other, late],
-  ] as const) {
-    assert.deepEqual(JSON.parse(await readFile(file, "utf8")).limits, { codex: hold });
+  // The state folder exists and holds.json is missing, so the read succeeds with no holds.
+  // The folder is read-only, so the atomic write of holds.json fails.
+  await mkdir(join(dir, "state"));
+  await chmod(join(dir, "state"), 0o555);
+  try {
+    const store = createFileHoldStore(dir);
+    assert.deepEqual(await store.load(), {}, "the read succeeds");
+    await assert.rejects(importLegacyHolds(store, [app, other]), { code: "EACCES" });
+    for (const [file, hold] of [
+      [app, early],
+      [other, late],
+    ] as const) {
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")).limits, { codex: hold });
+    }
+  } finally {
+    await chmod(join(dir, "state"), 0o755);
   }
+});
+
+test("a failed holds.json read is retried: the same store imports once the file reads (D-092)", async () => {
+  const dir = await globalDir();
+  const app = await legacyFile(dir, "app", { codex: early });
+  const store = createFileHoldStore(dir);
+  await store.adopt({ "claude-code": late });
+  // A transient read error: holds.json cannot be read for a moment.
+  await chmod(holdsPath(dir), 0o000);
+  const again = createFileHoldStore(dir);
+  try {
+    await assert.rejects(importLegacyHolds(again, [app]), { code: "EACCES" });
+    assert.deepEqual(JSON.parse(await readFile(app, "utf8")).limits, { codex: early });
+  } finally {
+    await chmod(holdsPath(dir), 0o644);
+  }
+  // The same store reads holds.json again: its own hold stays and the legacy one comes in.
+  await importLegacyHolds(again, [app]);
+  assert.deepEqual(await again.load(), { "claude-code": late, codex: early });
+  assert.deepEqual(JSON.parse(await readFile(app, "utf8")).limits, {});
 });

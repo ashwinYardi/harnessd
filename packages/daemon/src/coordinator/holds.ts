@@ -49,7 +49,15 @@ function createStore(io: {
   let writing: Promise<void> = Promise.resolve();
   const listeners = new Set<(harness: HarnessId) => void>();
   const load = (): Promise<Holds> => {
-    loaded ??= io.read();
+    if (loaded === undefined) {
+      const reading = io.read();
+      loaded = reading;
+      // Cache only a pending or a finished read. A failed read (EACCES, EIO) is forgotten, so
+      // the next load reads holds.json again instead of failing for the life of the daemon.
+      reading.catch(() => {
+        if (loaded === reading) loaded = undefined;
+      });
+    }
     return loaded;
   };
   const save = async (): Promise<void> => {

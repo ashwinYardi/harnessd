@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -31,11 +31,18 @@ import { createEventBus } from "../server/events.ts";
 import type { ApiRequest } from "../server/router.ts";
 import { setupRoutes } from "../setup/routes.ts";
 import { createGitWorktrees } from "../worktrees/index.ts";
-import { createMemoryHoldStore, importLegacyHolds, legacyHoldFiles } from "./holds.ts";
+import {
+  createFileHoldStore,
+  createMemoryHoldStore,
+  holdsPath,
+  importLegacyHolds,
+  legacyHoldFiles,
+} from "./holds.ts";
 import { FIRST_BACKOFF_MS, type HoldEvent } from "./limits.ts";
 import {
   type CoordinatorLoop,
   checkNormalizedDoneWhen,
+  HoldImportPendingError,
   LIMIT_MESSAGE_MAX,
   type LoopSelfUpdate,
   type LoopSnapshot,
@@ -9013,4 +9020,64 @@ test("the loop imports every Project's loop.json holds before its first dispatch
   assert.deepEqual((await t.loop.tick()).dispatched, [a.key], "the merged end has passed");
   t.adapter.pending[0]?.finish("ok");
   await t.loop.idle();
+});
+
+test("hold end waits for the legacy hold import and changes nothing while it fails (D-092)", async () => {
+  const time = manualClock();
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-hold-end-import-"));
+  roots.push(dir);
+  const otherFile = join(dir, "projects", "other", "state", "loop.json");
+  await mkdir(join(dir, "projects", "other", "state"), { recursive: true });
+  await writeFile(
+    otherFile,
+    JSON.stringify({
+      ...emptyLoopState(),
+      limits: {
+        "claude-code": { until: time.at(90 * MINUTE), since: time.at(0), backoffMs: 15 * MINUTE },
+      },
+    }),
+  );
+  // The app Project's own loop.json has an active hold of its own.
+  const state = emptyLoopState();
+  state.limits["claude-code"] = { until: time.at(30 * MINUTE), since: time.at(0) };
+  const store = memoryStore(state);
+  const holds = createFileHoldStore(dir);
+  const events: HoldEvent[] = [];
+  const t = setup({
+    store,
+    extra: {
+      clock: time.clock,
+      holds,
+      importHolds: async () => importLegacyHolds(holds, await legacyHoldFiles(dir)),
+      onHold: (event) => events.push(event),
+    },
+  });
+
+  // The other Project's file cannot be read: the end fails and touches nothing.
+  await chmod(otherFile, 0o000);
+  try {
+    await assert.rejects(t.loop.endHold("claude-code"), HoldImportPendingError);
+    const probe = await t.loop.probeHold("claude-code");
+    assert.equal(probe.kind, "failed");
+    assert.deepEqual((await t.loop.tick()).dispatched, []);
+  } finally {
+    await chmod(otherFile, 0o644);
+  }
+  await assert.rejects(readFile(holdsPath(dir), "utf8"), { code: "ENOENT" }, "no holds.json");
+  assert.deepEqual(store.state.limits, state.limits, "the app's own hold is not adopted");
+  assert.equal(events.length, 0, "no hold is reported as ended");
+
+  // The file reads again: the retry imports every hold, and the end succeeds.
+  const answer = await t.loop.endHold("claude-code");
+  assert.equal(answer.ended, true);
+  assert.deepEqual(JSON.parse(await readFile(otherFile, "utf8")).limits, {});
+  assert.deepEqual(store.state.limits, {});
+  const kept = (await holds.load())["claude-code"];
+  assert.equal(kept?.until, time.at(90 * MINUTE), "the other Project's later end came in");
+  assert.equal(kept?.backoffMs, 15 * MINUTE);
+  assert.ok(kept?.endedAt !== undefined, "kept for its backoff step, marked ended");
+  assert.deepEqual(
+    events.map((e) => e.kind),
+    ["end"],
+  );
 });

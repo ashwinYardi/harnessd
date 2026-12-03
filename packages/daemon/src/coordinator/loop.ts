@@ -193,6 +193,22 @@ export type HoldProbe =
   /** Sign-in, timeout or any other error: the hold is as it was. */
   | { kind: "failed"; reason: string };
 
+/** The text of a hold action refused before the legacy hold import finished (D-092). */
+export function importPendingReason(reason: string | undefined): string {
+  return `the loop.json holds are not imported yet${reason === undefined ? "" : `: ${reason}`}`;
+}
+
+/**
+ * A hold end before every Project's legacy holds reached the global store (D-092). Nothing
+ * was adopted, cleared or ended; the route answers 503 and the owner may retry.
+ */
+export class HoldImportPendingError extends Error {
+  constructor(reason: string | undefined) {
+    super(importPendingReason(reason));
+    this.name = "HoldImportPendingError";
+  }
+}
+
 /** How often the pause flag is re-read while runs are in flight (MET-15: stop within 10 s). */
 export const DEFAULT_PAUSE_WATCH_MS = 1_000;
 
@@ -1149,7 +1165,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   function init(): Promise<LoopState> {
-    ready ??= (async () => {
+    if (ready !== undefined) return ready;
+    const starting = (async () => {
       try {
         await worktrees.recover();
       } catch (error) {
@@ -1181,7 +1198,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       return state;
     })();
-    return ready;
+    ready = starting;
+    // A failed start, such as a holds.json read error, is not cached: the next call retries.
+    starting.catch(() => {
+      if (ready === starting) ready = undefined;
+    });
+    return starting;
   }
 
   /** Saves are chained so a slow write never lands after a newer one. */
@@ -1197,20 +1219,27 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /** Runs the first-start hold import until it succeeds (D-092). False: dispatch nothing. */
   async function holdsImported(): Promise<boolean> {
     if (importDone) return true;
-    try {
-      await options.importHolds?.();
-      importDone = true;
-      importError = undefined;
-      return true;
-    } catch (error) {
-      const text = message(error);
-      if (importError !== text) {
-        importError = text;
-        log(`could not import the loop.json holds, dispatching nothing: ${text}`);
+    // A tick and a hold route may ask at once: they share one import run.
+    importing ??= (async () => {
+      try {
+        await options.importHolds?.();
+        importDone = true;
+        importError = undefined;
+        return true;
+      } catch (error) {
+        const text = message(error);
+        if (importError !== text) {
+          importError = text;
+          log(`could not import the loop.json holds, dispatching nothing: ${text}`);
+        }
+        return false;
+      } finally {
+        importing = undefined;
       }
-      return false;
-    }
+    })();
+    return importing;
   }
+  let importing: Promise<boolean> | undefined;
 
   /** The harness holds: the global store's record (D-092), else this loop's loop.json. */
   function holdMap(): Holds {
@@ -1389,8 +1418,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
   let stopReleases = options.holds?.onRelease(onReleased);
 
-  /** The owner ends a hold in force (MET-399). No hold: nothing is written, logged or sent. */
+  /**
+   * The owner ends a hold in force (MET-399). No hold: nothing is written, logged or sent.
+   * Until every Project's legacy holds are in the global store it acts on nothing and throws
+   * {@link HoldImportPendingError} (D-092).
+   */
   async function endHold(harness: HarnessId): Promise<HoldEndAnswer> {
+    if (!(await holdsImported())) throw new HoldImportPendingError(importError);
     const s = await init();
     const now = clock.now();
     const prev = holdMap()[harness];
@@ -1439,6 +1473,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   async function runProbe(harness: HarnessId): Promise<HoldProbe> {
+    // D-092: a probe acts on the global store, so it waits for the legacy hold import too.
+    if (!(await holdsImported())) {
+      return { kind: "failed", reason: importPendingReason(importError) };
+    }
     const s = await init();
     const captured = holdMap()[harness];
     if (captured === undefined || !isHeld(captured, clock.now())) return { kind: "not_held" };
@@ -4821,6 +4859,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       config = { ...config, limits };
     },
     async releaseExpiredHolds() {
+      if (!(await holdsImported())) return;
       await releaseHolds(await init());
     },
     endHold,

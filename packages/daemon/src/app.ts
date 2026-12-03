@@ -43,6 +43,7 @@ import { createFileHoldStore, importLegacyHolds, legacyHoldFiles } from "./coord
 import {
   type CoordinatorLoop,
   createCoordinatorLoop,
+  HoldImportPendingError,
   type LoopSnapshot,
 } from "./coordinator/loop.ts";
 import { createFileMetricsStore, createMetricsRecorder } from "./coordinator/metrics.ts";
@@ -1025,7 +1026,15 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
               : "The loop has not started. Finish setup in Settings.",
           );
         }
-        return running.endHold(harness);
+        try {
+          return await running.endHold(harness);
+        } catch (error) {
+          // D-092: the legacy holds are not in the global store yet; nothing was ended.
+          if (error instanceof HoldImportPendingError) {
+            throw new HttpError(503, "holds_not_imported", `${error.message}. Try again.`);
+          }
+          throw error;
+        }
       },
     },
     // Per-ticket rows and the totals next to their targets (MET-288, docs/API.md).
