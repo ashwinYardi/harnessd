@@ -764,3 +764,28 @@ test("Start refuses a team key when a running Project owns the same team by its 
     await close(app, fakes);
   }
 });
+
+test("loops built with a team key and an unchecked UUID never both start", async () => {
+  // No check reports a team, so harnessd cannot tell whether MET and the UUID are one team.
+  const { app, fakes } = await threeProjects({
+    global: "",
+    env: { LINEAR_API_KEY: "fixture-key" },
+    projectConfig: {
+      a: '[linear]\nteam_id = "MET"\nproject = "Test"\n',
+      b: `[linear]\nteam_id = "${TEAM_UUID}"\nproject = "test"\n`,
+    },
+  });
+  try {
+    assert.deepEqual(
+      app.projects().map(({ name, state, blocking }) => [name, state, blocking]),
+      [
+        ["a", "running", []],
+        ["b", "setup", ["tasks.source.shared"]],
+        ["c", "running", []],
+      ],
+    );
+    assert.equal(app.loops.list().length, 2);
+  } finally {
+    await close(app, fakes);
+  }
+});

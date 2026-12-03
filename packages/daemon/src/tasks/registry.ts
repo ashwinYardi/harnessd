@@ -70,20 +70,3 @@ export function defaultTaskSources(): Map<string, TaskSourceEntry> {
     [markdownEntry.id, markdownEntry],
   ]);
 }
-
-/**
- * The key two Projects collide on when they read the same Linear issues: the team id and
- * the project filter (D-087). Undefined for a source with no shared remote, such as
- * markdown: each repo is in one Project, so its task folder is its own.
- */
-export function sharedSourceKey(
-  source: string,
-  config: MergedConfig,
-  resolvedTeam?: string,
-): string | undefined {
-  if (source !== "linear") return undefined;
-  const scope = linearScope(config);
-  if (scope === undefined) return undefined;
-  const filter = (scope.projectId ?? scope.projectName ?? "").toLowerCase();
-  return JSON.stringify([(resolvedTeam ?? scope.teamId).toLowerCase(), filter]);
-}

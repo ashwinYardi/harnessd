@@ -61,14 +61,18 @@ import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
 import {
   createLoopGroup,
+  createQueueClaims,
   createTeamAliases,
   isProjectCheck,
   type LoopGroup,
   type ProjectLoopSpec,
   planProjectLoops,
   projectPrefix,
+  type QueueScope,
+  queueScope,
   SHARED_SOURCE_CHECK,
   samePath,
+  sameQueue,
   sharedSourceMessage,
   sharedSourceOwner,
 } from "./project/loops.ts";
@@ -96,7 +100,6 @@ import {
 import {
   defaultTaskSources,
   linearScope,
-  sharedSourceKey,
   type TaskSourceEntry,
   type TaskSourceRegistry,
 } from "./tasks/registry.ts";
@@ -557,20 +560,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     },
   };
   const teamAliases = createTeamAliases();
-  /**
-   * The Ready queue a source and config read name, with the team key or id made one name.
-   * Every shared-source check and every claim uses it, each time with the latest team facts.
-   */
-  const scopeKey = (source: string, config: MergedConfig): string | undefined => {
-    const teamId = linearScope(config)?.teamId;
-    return sharedSourceKey(
-      source,
-      config,
-      teamId === undefined ? undefined : teamAliases.canonical(teamId),
-    );
-  };
+  /** One owner per Linear Ready queue, claimed when a loop starts (D-087). */
+  const queueClaims = createQueueClaims(teamAliases);
+  /** Two scopes that may poll one queue, with the latest team facts. */
+  const sameScope = (a: QueueScope, b: QueueScope) => sameQueue(a, b, teamAliases);
   /** The queue a running loop owns: the one its task source was built to poll. */
-  const ownedKey = (built: Built): string | undefined => scopeKey(built.source, built.sourceConfig);
+  const ownedScope = (built: Built): QueueScope | undefined =>
+    queueScope(built.source, built.sourceConfig);
   // D-092: one hold store and one scheduler per daemon. Every Project loop shares them.
   const holds = createFileHoldStore(deps.globalDir);
   let globalLimits = {
@@ -672,14 +668,14 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       taskSources,
     });
     if (!ready.ready) return ready;
-    const key = scopeKey(ready.source, ready.config);
+    const key = queueScope(ready.source, ready.config);
     if (key === undefined) return ready;
-    const others: Array<{ name: string; key: string | undefined; active?: boolean }> = [];
+    const others: Array<{ name: string; key: QueueScope | undefined; active?: boolean }> = [];
     for (const other of units) {
       if (other === unit) continue;
       if (other.active !== undefined) {
         // A running loop owns its claimed scope, whatever its name or its config now.
-        others.push({ name: other.spec.name, key: ownedKey(other.active), active: true });
+        others.push({ name: other.spec.name, key: ownedScope(other.active), active: true });
         continue;
       }
       if (other.spec.name >= unit.spec.name) continue;
@@ -690,13 +686,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         });
         others.push({
           name: other.spec.name,
-          key: scopeKey(resolveTaskSource(config), config),
+          key: queueScope(resolveTaskSource(config), config),
         });
       } catch {
         // A Project whose config does not load reads no source.
       }
     }
-    const owner = sharedSourceOwner(unit.spec.name, key, others);
+    const owner = sharedSourceOwner(unit.spec.name, key, others, sameScope);
     if (owner === undefined) return ready;
     return { ready: false, check: SHARED_SOURCE_CHECK, message: sharedSourceMessage(owner) };
   };
@@ -719,18 +715,19 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       units.map(async (unit) => {
         // A running loop keeps the scope it claimed when it started.
         if (unit.active !== undefined) {
-          return { name: unit.spec.name, key: ownedKey(unit.active), active: true };
+          return { name: unit.spec.name, key: ownedScope(unit.active), active: true };
         }
         const config = await loadConfigForRepo({
           globalDir: deps.globalDir,
           repoDir: unit.spec.repoDir,
         }).catch(() => undefined);
-        const key = config === undefined ? undefined : scopeKey(resolveTaskSource(config), config);
+        const key =
+          config === undefined ? undefined : queueScope(resolveTaskSource(config), config);
         return { name: unit.spec.name, key };
       }),
     );
     const shared = scopes.map(({ name, key }): LoopBlocker | undefined => {
-      const owner = sharedSourceOwner(name, key, scopes);
+      const owner = sharedSourceOwner(name, key, scopes, sameScope);
       return owner === undefined
         ? undefined
         : {
@@ -767,29 +764,21 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   }
 
   /**
-   * The tasks.source.shared blocker when another running loop already owns the queue `built`
-   * polls. It reads the key bound to the built loop, and runs with no await before
-   * `activate`, so the check and the claim are one step: two Starts cannot both claim one
-   * Ready queue (D-087).
+   * Claims the queue `built` polls for `unit` (D-087), or answers the tasks.source.shared
+   * blocker when another running loop owns a queue it may poll. The scope comes from the
+   * config read that built the loop's task source, so the claim names the polled queue. The
+   * claim is one synchronous step and runs right before `activate`, with no await between.
    */
-  const claimBlocker = (unit: Unit, built: Built): LoopBlocker | undefined => {
-    const key = ownedKey(built);
-    if (key === undefined) return undefined;
-    const owner = units
-      .filter(
-        (other) => other !== unit && other.active !== undefined && ownedKey(other.active) === key,
-      )
-      .map((other) => other.spec.name)
-      .sort()[0];
+  const claimQueue = (unit: Unit, built: Built): LoopBlocker | undefined => {
+    const owner = queueClaims.claim(unit.spec.name, ownedScope(built));
     return owner === undefined
       ? undefined
       : { ready: false, check: SHARED_SOURCE_CHECK, message: sharedSourceMessage(owner) };
   };
 
   /**
-   * Starts a built loop: it claims its queue (`ownedKey`), joins the pause list and,
-   * once the CLI polls, polls too. A stopped loop releases its claim: only a running loop's
-   * claim counts.
+   * Starts a built loop whose queue `claimQueue` claimed: it joins the pause list and, once
+   * the CLI polls, polls too. The claim is released when the loops stop.
    */
   const activate = (unit: Unit, built: Built): void => {
     unit.active = built;
@@ -1253,7 +1242,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       const { blocker, blocking } = states[index] as StartState;
       const claimed =
         blocking.length === 0 && initial !== undefined && !isBlocker(initial)
-          ? claimBlocker(unit, initial)
+          ? claimQueue(unit, initial)
           : undefined;
       if (claimed !== undefined) {
         unit.setupBlocking = [claimed.check];
@@ -1352,7 +1341,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       }
       if (unit.active) continue;
       // The scope check and the claim run with no await between them (D-087).
-      const taken = claimBlocker(unit, next);
+      const taken = claimQueue(unit, next);
       if (taken !== undefined) {
         unit.setupBlocking = [taken.check];
         unit.publishLoop();
@@ -1604,7 +1593,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     close: () => {
       group.stop();
       ui.close();
-      for (const unit of units) unit.close();
+      for (const unit of units) {
+        unit.close();
+        // The loops stopped: each releases the queue it owned.
+        queueClaims.release(unit.spec.name);
+      }
       bus.close();
     },
   };

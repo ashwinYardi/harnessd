@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createProject } from "../config/project.ts";
-import { createTeamAliases, planProjectLoops, sharedSourceOwner } from "./loops.ts";
+import {
+  createQueueClaims,
+  createTeamAliases,
+  planProjectLoops,
+  sameQueue,
+  sharedSourceOwner,
+} from "./loops.ts";
 
 test("the plan uses the legacy cwd only when there are no Projects", async (t) => {
   const globalDir = await mkdtemp(join(tmpdir(), "harnessd-project-loops-"));
@@ -45,4 +51,43 @@ test("team aliases give a team key and its id one name", () => {
   assert.equal(aliases.canonical(" met "), "team-uuid");
   assert.equal(aliases.canonical("TEAM-UUID"), "team-uuid");
   assert.equal(aliases.canonical("OPS"), "ops");
+});
+
+const UUID_A = "00112233-4455-6677-8899-aabbccddeeff";
+const UUID_B = "ffeeddcc-bbaa-9988-7766-554433221100";
+const scope = (team: string, filter = "test") => ({ team: team.toLowerCase(), filter });
+
+test("sameQueue: two keys or two ids that differ are two teams; an unknown key and id may be one", () => {
+  const aliases = createTeamAliases();
+  assert.equal(sameQueue(scope("MET"), scope("met"), aliases), true);
+  assert.equal(sameQueue(scope("MET"), scope("MET", "other"), aliases), false);
+  assert.equal(sameQueue(scope("MET"), scope("OPS"), aliases), false);
+  assert.equal(sameQueue(scope(UUID_A), scope(UUID_B), aliases), false);
+  // No check found either: harnessd cannot tell, so it keeps one owner.
+  assert.equal(sameQueue(scope("MET"), scope(UUID_A), aliases), true);
+  aliases.learn({ id: UUID_B, key: "MET" });
+  assert.equal(sameQueue(scope("MET"), scope(UUID_B), aliases), true);
+  // MET is UUID_B, so it is not UUID_A.
+  assert.equal(sameQueue(scope("MET"), scope(UUID_A), aliases), false);
+  // OPS is unknown, but UUID_B is MET, so OPS is not UUID_B.
+  assert.equal(sameQueue(scope("OPS"), scope(UUID_B), aliases), false);
+});
+
+test("queue claims: one owner per queue until it releases, then the next Project claims it", () => {
+  const aliases = createTeamAliases();
+  aliases.learn({ id: UUID_A, key: "MET" });
+  const claims = createQueueClaims(aliases);
+  assert.equal(claims.claim("b", scope(UUID_A)), undefined);
+  // a, first by name, is refused: b's running loop owns the queue, by key or by id.
+  assert.equal(claims.claim("a", scope("MET")), "b");
+  assert.equal(claims.owner("a", scope("MET")), "b");
+  assert.equal(claims.claim("a", scope("MET", "other")), undefined, "another filter is free");
+  claims.release("a");
+  // Markdown has no queue and never collides.
+  assert.equal(claims.claim("c", undefined), undefined);
+  // b stops: its queue is free, and a claims it.
+  claims.release("b");
+  assert.equal(claims.owner("a", scope("MET")), undefined);
+  assert.equal(claims.claim("a", scope("MET")), undefined);
+  assert.equal(claims.claim("b", scope(UUID_A)), "a");
 });

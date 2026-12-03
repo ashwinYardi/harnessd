@@ -3,8 +3,10 @@
 // The app builds each loop; this file holds the rules, so they test without a daemon.
 import { realpath } from "node:fs/promises";
 import { basename, resolve } from "node:path";
+import type { MergedConfig } from "@harnessd/shared";
 import { listProjects } from "../config/project.ts";
 import type { CoordinatorLoop, TickReport } from "../coordinator/loop.ts";
+import { linearScope } from "../tasks/registry.ts";
 
 /** One loop the daemon runs: a Project, or the old single-repo loop when no Project exists. */
 export interface ProjectLoopSpec {
@@ -77,19 +79,23 @@ export const SHARED_SOURCE_CHECK = "tasks.source.shared";
 
 /**
  * The tasks.source.shared check: the Project that keeps the source `name` would read, or
- * undefined. A running Project with the same key keeps it, whatever its name: its loop
+ * undefined. A running Project with the same queue keeps it, whatever its name: its loop
  * already owns that Ready queue. Else the first Project by name keeps it; every later one
- * with the same key stays in setup. A source with no key (markdown) never collides.
+ * with the same queue stays in setup. A source with no queue (markdown) never collides.
+ * `same` says when two keys name one queue; default plain equality.
  */
-export function sharedSourceOwner(
+export function sharedSourceOwner<K>(
   name: string,
-  key: string | undefined,
-  others: ReadonlyArray<{ name: string; key: string | undefined; active?: boolean }>,
+  key: K | undefined,
+  others: ReadonlyArray<{ name: string; key: K | undefined; active?: boolean }>,
+  same: (a: K, b: K) => boolean = (a, b) => a === b,
 ): string | undefined {
   if (key === undefined) return undefined;
-  const same = others.filter((other) => other.name !== name && other.key === key);
-  const running = same.filter((other) => other.active === true);
-  return (running.length > 0 ? running : same.filter((other) => other.name < name))
+  const matching = others.filter(
+    (other) => other.name !== name && other.key !== undefined && same(key, other.key),
+  );
+  const running = matching.filter((other) => other.active === true);
+  return (running.length > 0 ? running : matching.filter((other) => other.name < name))
     .map((other) => other.name)
     .sort()[0];
 }
@@ -103,11 +109,16 @@ export interface TeamAliases {
   learn(team: { id: string; key: string }): void;
   /** One name per team: its id when the key or id is known, else the configured value. */
   canonical(teamId: string): string;
+  /** True when a check has found the team by this key or id. */
+  known(teamId: string): boolean;
 }
 
 export function createTeamAliases(): TeamAliases {
   const ids = new Map<string, string>();
   return {
+    known(teamId) {
+      return ids.has(teamId.trim().toLowerCase());
+    },
     learn({ id, key }) {
       ids.set(key.trim().toLowerCase(), id.trim().toLowerCase());
       ids.set(id.trim().toLowerCase(), id.trim().toLowerCase());
@@ -115,6 +126,81 @@ export function createTeamAliases(): TeamAliases {
     canonical(teamId) {
       const name = teamId.trim().toLowerCase();
       return ids.get(name) ?? name;
+    },
+  };
+}
+
+/** The Linear Ready queue one loop polls: its team as configured, and its project filter. */
+export interface QueueScope {
+  /** The configured team key or id, lower case. */
+  team: string;
+  /** The project id or name filter, lower case; empty for the whole team. */
+  filter: string;
+}
+
+/**
+ * The queue a source and config read name, or undefined when the source has no shared remote
+ * (markdown: each repo is in one Project, so its task folder is its own).
+ */
+export function queueScope(source: string, config: MergedConfig): QueueScope | undefined {
+  if (source !== "linear") return undefined;
+  const scope = linearScope(config);
+  if (scope === undefined) return undefined;
+  return {
+    team: scope.teamId.trim().toLowerCase(),
+    filter: (scope.projectId ?? scope.projectName ?? "").trim().toLowerCase(),
+  };
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * True when two scopes may poll one Ready queue (D-087). Team keys are unique, and so are team
+ * ids: two keys, or two ids, that differ name two teams. A key and an id name one team when
+ * the checks found them as one. When no check has found either of them, harnessd cannot tell,
+ * so it treats them as one queue: a wrong refusal can be fixed, a doubled queue cannot.
+ */
+export function sameQueue(a: QueueScope, b: QueueScope, aliases: TeamAliases): boolean {
+  if (a.filter !== b.filter) return false;
+  if (aliases.canonical(a.team) === aliases.canonical(b.team)) return true;
+  if (UUID.test(a.team) === UUID.test(b.team)) return false;
+  // A key and an id. A found one names its other form, which is not the other side.
+  return !aliases.known(a.team) && !aliases.known(b.team);
+}
+
+/**
+ * Which Project owns each Linear Ready queue (D-087). One owner per queue: `claim` checks and
+ * records in one synchronous step, so two Starts cannot both claim one queue. A loop's claim
+ * stays until `release`, when the loop stops.
+ */
+export interface QueueClaims {
+  /** The Project, other than `name`, that owns a queue `scope` may poll, or undefined. */
+  owner(name: string, scope: QueueScope | undefined): string | undefined;
+  /** Claims `scope` for `name`: undefined when it is claimed, else the owner that refuses it. */
+  claim(name: string, scope: QueueScope | undefined): string | undefined;
+  release(name: string): void;
+}
+
+export function createQueueClaims(aliases: TeamAliases): QueueClaims {
+  const claims = new Map<string, QueueScope>();
+  const owner = (name: string, scope: QueueScope | undefined): string | undefined => {
+    if (scope === undefined) return undefined;
+    return [...claims]
+      .filter(([other, claimed]) => other !== name && sameQueue(scope, claimed, aliases))
+      .map(([other]) => other)
+      .sort()[0];
+  };
+  return {
+    owner,
+    claim(name, scope) {
+      const taken = owner(name, scope);
+      if (taken !== undefined) return taken;
+      if (scope === undefined) claims.delete(name);
+      else claims.set(name, scope);
+      return undefined;
+    },
+    release(name) {
+      claims.delete(name);
     },
   };
 }
