@@ -1,7 +1,7 @@
 // One-off evidence captures for the MET-410 evidence round: the Project switcher and the
 // per-Project Connections page at 1280x800 and 390x844, against a demo server already
 // started with --projects 2. Modeled on screenshots.ts; drives the same installed Chrome.
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { chromium } from "playwright-core";
 
 const URL = process.argv[2] ?? "http://127.0.0.1:4177";
@@ -115,6 +115,49 @@ try {
     const page = await context.newPage();
     await shoot(page, "#/p/harnessd/logs", "Logs", "logs-project-desktop.png");
     await context.close();
+  }
+  // The task source's loading and error states (review R1): the scoped read is intercepted.
+  for (const [mode, tag] of [
+    ["loading", "task-source-loading"],
+    ["error", "task-source-error"],
+  ] as const) {
+    for (const [width, height, size] of [
+      [1280, 800, "desktop"],
+      [390, 844, "mobile"],
+    ] as const) {
+      const context = await browser.newContext({
+        deviceScaleFactor: 2,
+        reducedMotion: "reduce",
+        viewport: { width, height },
+      });
+      await context.addInitScript(() => localStorage.clear());
+      const page = await context.newPage();
+      await page.route("**/api/projects/*/task-source", async (route) => {
+        if (mode === "loading") {
+          // Held past the capture, so the card shows its loading shape.
+          await new Promise(() => {});
+        }
+        return route.fulfill({
+          status: 404,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: "unknown_project",
+            message: "the demo could not read this Project's task source",
+          }),
+        });
+      });
+      await page.goto(`${URL}/#/p/harnessd/settings/connections`, { waitUntil: "load" });
+      await settle(page, "Settings");
+      const wait =
+        mode === "loading"
+          ? page.locator('[data-slot="task-source-loading"]').waitFor({ timeout: 20_000 })
+          : page.getByText("Could not read the task source.").waitFor({ timeout: 20_000 });
+      await wait;
+      await page.evaluate("document.fonts.ready");
+      await page.screenshot({ path: `${OUT}/connections-${tag}-${size}.png` });
+      console.log(`wrote ${OUT}/connections-${tag}-${size}.png`);
+      await context.close();
+    }
   }
   // The dark default theme: the switcher, its menu and Connections (finish review,
   // material fix 3).

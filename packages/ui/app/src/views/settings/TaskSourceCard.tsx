@@ -11,10 +11,12 @@ import {
   CardHeader,
   CardTitle,
 } from "../../components/ui/card.tsx";
+import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { toast } from "../../components/ui/toast.tsx";
 import type { TaskSourceState } from "../../hooks/useTaskSource.ts";
 import { cn } from "../../lib/cn.ts";
 import { SWITCH_NOTE, TASK_SOURCE_CHOICES, type TaskSource } from "../../lib/task-source.ts";
+import { StudioErrorState } from "../common.tsx";
 import { CheckLine } from "./parts.tsx";
 
 export function TaskSourceCard({
@@ -23,7 +25,8 @@ export function TaskSourceCard({
   readOnly = false,
 }: {
   /** The whole state on the daemon's page; the Project's page passes its read's slice. */
-  taskSource: Pick<TaskSourceState, "source" | "error"> & Partial<Pick<TaskSourceState, "save">>;
+  taskSource: Pick<TaskSourceState, "source" | "error" | "loading" | "retry"> &
+    Partial<Pick<TaskSourceState, "save">>;
   /** The tasks.* checks: a failing one blocks Start, so its fix shows here. */
   checks?: readonly Check[];
   /** True under a Project: the source is read-only, set in the Project's config.toml. */
@@ -31,7 +34,7 @@ export function TaskSourceCard({
 }) {
   const name = useId();
   const [busy, setBusy] = useState(false);
-  const { source, error } = taskSource;
+  const { source, error, loading, retry } = taskSource;
   const choose = async (next: TaskSource) => {
     const { save } = taskSource;
     if (save === undefined || busy || next === source) return;
@@ -49,6 +52,17 @@ export function TaskSourceCard({
       setBusy(false);
     }
   };
+  // The read is in flight: the card's shape, never the disabled, unselected choices.
+  if (loading) {
+    return (
+      <Skeleton
+        aria-hidden="true"
+        className="h-36 sm:col-span-2"
+        data-slot="task-source-loading"
+        shape="card"
+      />
+    );
+  }
   return (
     <Card className="shadow-[var(--shadow-1)] sm:col-span-2" data-slot="task-source">
       <CardHeader className="pb-1">
@@ -59,9 +73,10 @@ export function TaskSourceCard({
       </CardHeader>
       <CardContent>
         {error && source === undefined ? (
-          <p className="py-2 text-destructive-foreground text-xs" role="alert">
-            Could not read the task source. {error}
-          </p>
+          <StudioErrorState
+            onRetry={() => retry()}
+            text={`Could not read the task source. ${error}`}
+          />
         ) : (
           <fieldset
             className="grid gap-2 sm:grid-cols-2"
@@ -92,11 +107,13 @@ export function TaskSourceCard({
             ))}
           </fieldset>
         )}
-        <p className="mt-2 text-muted-foreground text-xs">
-          {readOnly
-            ? "Set in this Project’s config.toml; the add flow or the file changes it."
-            : SWITCH_NOTE}
-        </p>
+        {source !== undefined && (
+          <p className="mt-2 text-muted-foreground text-xs">
+            {readOnly
+              ? "Set in this Project’s config.toml; the add flow or the file changes it."
+              : SWITCH_NOTE}
+          </p>
+        )}
         {checks.length > 0 && (
           <ul className="mt-2 divide-y">
             {checks.map((c) => (

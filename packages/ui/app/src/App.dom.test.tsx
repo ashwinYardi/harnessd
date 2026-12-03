@@ -57,6 +57,18 @@ const streams: Array<{ url: string; signal: AbortSignal | undefined }> = [];
 /** "/api/projects/<name>/board" reads the same fixture as "/api/board". */
 const unscoped = (url: string) => url.replace(/^\/api\/projects\/[^/]+\//, "/api/");
 
+/** When set, the scoped task-source read is held until the test releases it (review R1). */
+let taskSourceGate: { promise: Promise<void>; open: () => void } | undefined;
+const holdTaskSource = (): void => {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  taskSourceGate = { promise, open };
+};
+/** When true, the scoped task-source read answers 404 (review R1's error state). */
+let failTaskSource = false;
+
 const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   requested.push(url);
@@ -72,6 +84,15 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
         headers: { "content-type": "text/event-stream" },
       },
     );
+  }
+  if (url.endsWith("/task-source") && url.includes("/api/projects/")) {
+    if (taskSourceGate) await taskSourceGate.promise;
+    if (failTaskSource) {
+      return new Response(
+        JSON.stringify({ error: "unknown_project", message: `no Project runs at ${url}` }),
+        { status: 404, headers: { "content-type": "application/json" } },
+      );
+    }
   }
   return new Response(JSON.stringify(READS[url] ?? READS[unscoped(url)] ?? {}), {
     headers: { "content-type": "application/json" },
@@ -100,6 +121,8 @@ beforeEach(() => {
   requested.length = 0;
   streams.length = 0;
   localStorage.clear();
+  taskSourceGate = undefined;
+  failTaskSource = false;
 });
 
 afterEach(() => {
@@ -861,6 +884,107 @@ test("the Settings Team save stays in the Project the page read (review R1)", as
   } finally {
     delete READS["/api/projects/api/team"];
     selectProject(undefined);
+  }
+});
+
+test("Connections under a Project: a pending task-source read shows the loading shape, not the disabled choices (review R1)", async () => {
+  READS["/api/projects"] = PROJECTS;
+  READS["/api/projects/web/status"] = { checks: [] };
+  READS["/api/projects/web/task-source"] = { source: "linear", configured: null };
+  holdTaskSource();
+  try {
+    location.hash = "#/p/web/settings/connections";
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    // The status read landed; the task-source read is still held.
+    expect(requested).toContain("/api/projects/web/status");
+    // The card slot is the loading shape, with no fieldset and no radios.
+    expect(document.querySelector('[data-slot="task-source-loading"]')).not.toBeNull();
+    expect(document.querySelector('[data-slot="task-source"]')).toBeNull();
+    taskSourceGate?.open();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    // The read lands and the choices show, with the Project's source checked.
+    const card = document.querySelector('[data-slot="task-source"]');
+    expect(card?.querySelector<HTMLInputElement>("input[type=radio]:checked")?.value).toBe(
+      "linear",
+    );
+    expect(card?.querySelector("fieldset")?.hasAttribute("disabled")).toBe(true);
+  } finally {
+    delete READS["/api/projects/web/status"];
+    delete READS["/api/projects/web/task-source"];
+  }
+});
+
+test("Connections under a Project: a failed task-source read shows Retry, which loads the choices (review R1)", async () => {
+  READS["/api/projects"] = PROJECTS;
+  READS["/api/projects/web/status"] = { checks: [] };
+  READS["/api/projects/web/task-source"] = { source: "linear", configured: null };
+  failTaskSource = true;
+  try {
+    location.hash = "#/p/web/settings/connections";
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    const card = document.querySelector('[data-slot="task-source"]');
+    expect(card?.textContent).toContain("Could not read the task source.");
+    const retry = [...(card?.querySelectorAll("button") ?? [])].find(
+      (button) => button.textContent === "Retry",
+    );
+    expect(retry).toBeDefined();
+    // The read works now; Retry runs the same scoped read once more.
+    failTaskSource = false;
+    await act(async () => retry?.click());
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(
+      requested.filter((url) => url === "/api/projects/web/task-source").length,
+    ).toBeGreaterThanOrEqual(2);
+    const loaded = document.querySelector('[data-slot="task-source"]');
+    expect(loaded?.querySelector<HTMLInputElement>("input[type=radio]:checked")?.value).toBe(
+      "linear",
+    );
+    expect(loaded?.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    delete READS["/api/projects/web/status"];
+    delete READS["/api/projects/web/task-source"];
+  }
+});
+
+test("a Project switch reads the new Project's task source again (review R1)", async () => {
+  READS["/api/projects"] = PROJECTS;
+  READS["/api/projects/web/status"] = { checks: [] };
+  READS["/api/projects/api/status"] = { checks: [] };
+  READS["/api/projects/web/task-source"] = { source: "linear", configured: null };
+  READS["/api/projects/api/task-source"] = { source: "markdown", configured: "markdown" };
+  try {
+    location.hash = "#/p/web/settings/connections";
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(requested).toContain("/api/projects/web/task-source");
+    const switcher = document.querySelector<HTMLElement>('[data-slot="project-switcher"]');
+    await act(async () => {
+      switcher?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const api = [...document.querySelectorAll<HTMLElement>('[data-slot="project-item"]')].find(
+      (row) => row.textContent?.includes("api"),
+    );
+    await act(async () => {
+      api?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(location.hash).toBe("#/p/api/settings/connections");
+    expect(requested).toContain("/api/projects/api/task-source");
+    const card = document.querySelector('[data-slot="task-source"]');
+    expect(card?.querySelector<HTMLInputElement>("input[type=radio]:checked")?.value).toBe(
+      "markdown",
+    );
+  } finally {
+    delete READS["/api/projects/web/status"];
+    delete READS["/api/projects/api/status"];
+    delete READS["/api/projects/web/task-source"];
+    delete READS["/api/projects/api/task-source"];
   }
 });
 

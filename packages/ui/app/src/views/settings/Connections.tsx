@@ -6,7 +6,6 @@
 // shared secret fields stay, and one plain line names what remains shared.
 import { RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Load } from "../../api.ts";
 import { ServiceLogo } from "../../components/service-logo.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import {
@@ -20,12 +19,12 @@ import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import type { Status } from "../../hooks/useStatus.ts";
 import { useStatus } from "../../hooks/useStatus.ts";
-import type { TaskSourceState } from "../../hooks/useTaskSource.ts";
+import { type TaskSourceState, useTaskSource } from "../../hooks/useTaskSource.ts";
 import { type SecretId, type SecretSpec, type SecretState, secretFor } from "../../lib/secrets.ts";
 import { connectionService } from "../../lib/services.ts";
 import { connectionCards } from "../../lib/setup.ts";
-import { checksFor, type TaskSourceView } from "../../lib/task-source.ts";
-import { readProjectStatus, readProjectTaskSource, readSecrets } from "../../setupApi.ts";
+import { checksFor } from "../../lib/task-source.ts";
+import { readProjectStatus, readSecrets } from "../../setupApi.ts";
 import { StudioEmptyState, StudioErrorState } from "../common.tsx";
 import { ProjectKey } from "./ProjectKey.tsx";
 import { CheckLine, StateBadge } from "./parts.tsx";
@@ -204,28 +203,18 @@ function GlobalConnections({
 /** The selected Project's page (MET-410, review R1): its task source, its key and its checks. */
 function ProjectConnections({ project, spec }: { project: string; spec: SecretSpec }) {
   const scoped = useStatus(useCallback(() => readProjectStatus(project), [project]));
-  const [source, setSource] = useState<Load<TaskSourceView>>({ status: "loading" });
-  const loadSource = useCallback(() => {
-    readProjectTaskSource(project).then(
-      (view) => setSource({ status: "ready", data: view }),
-      (e) =>
-        setSource({
-          status: "error",
-          error: e instanceof Error ? e.message : String(e),
-        }),
-    );
-  }, [project]);
-  useEffect(() => {
-    void loadSource();
-  }, [loadSource]);
+  // The hook reads this Project's scoped task-source route (review R1); the owner is keyed
+  // by the Project, so a switch rebuilds it and the three states reset.
+  const taskSource = useTaskSource(undefined, true);
   const { secrets, put, retry } = useSecrets();
   const s = scoped.status;
   const linearChecks = s.status === "ready" ? s.data.filter((c) => c.id.startsWith("linear.")) : [];
+  // The card filter stays on the task source (review R1): while the read is loading or
+  // failed the source is unknown, so the linear checks pass through unfiltered and the
+  // Project's own answer never moves a card.
   const cards =
     s.status === "ready"
-      ? connectionCards(
-          checksFor(s.data, source.status === "ready" ? source.data.source : undefined) ?? [],
-        ).filter((c) => c.id !== "linear")
+      ? connectionCards(checksFor(s.data, taskSource.source) ?? []).filter((c) => c.id !== "linear")
       : [];
   const byOrder = useCardOrder(scoped.loads, () =>
     [...cards].sort((a, b) => Number(a.state === "ok") - Number(b.state === "ok")).map((c) => c.id),
@@ -253,10 +242,7 @@ function ProjectConnections({ project, spec }: { project: string; spec: SecretSp
       <TaskSourceCard
         checks={s.status === "ready" ? s.data.filter((c) => c.id.startsWith("tasks.")) : []}
         readOnly
-        taskSource={{
-          source: source.status === "ready" ? source.data.source : undefined,
-          error: source.status === "error" ? source.error : undefined,
-        }}
+        taskSource={taskSource}
       />
       <Card className="shadow-[var(--shadow-1)]">
         <CardHeader className="pb-1">
