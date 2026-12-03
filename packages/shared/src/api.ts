@@ -5,6 +5,7 @@ import type { TodoItem, ToolCallStatus, ToolKind } from "./adapter.ts";
 import type { AgentRole } from "./config.ts";
 import type { CoordinatorQuestionThreadItem, CoordinatorStateView } from "./coordinator.ts";
 import type { HarnessId } from "./index.ts";
+import type { ProjectSecretState } from "./secrets.ts";
 
 /** Where a self-update stands (MET-63, docs/LOOP.md "Self-update"). */
 export type SelfUpdateState = "pending" | "applying" | "done" | "blocked" | "failed";
@@ -496,4 +497,47 @@ export interface StudioSnapshot {
   lanes: StudioLane[];
   merges: StudioMerge[];
   at: string;
+}
+
+/** One row of GET /api/projects (MET-407). */
+export interface ProjectSummary {
+  name: string;
+  /** Every repo the Project lists. */
+  repos: string[];
+  /** The repo its loop works in: the first of `repos`. */
+  workingRepo: string;
+  state: "running" | "setup";
+}
+
+/** GET /api/projects, and the `projects` event after a live add (MET-409). */
+export interface ProjectsView {
+  projects: ProjectSummary[];
+}
+
+/** Where a new Project reads its tasks (D-087, D-088): Linear, or local markdown tasks. */
+export type ProjectTaskSource = "linear" | "markdown";
+
+/** POST /api/projects (MET-409). Unknown keys answer 400 invalid_body. */
+export interface AddProjectRequest {
+  /** The D-091 name: ^[a-z0-9][a-z0-9._-]{0,63}$. */
+  name: string;
+  /** Absolute repo paths; each is stored as its git work tree root. At least one. */
+  repos: string[];
+  taskSource: ProjectTaskSource;
+  /** Required with taskSource "linear"; refused with "markdown". */
+  linear?: { teamId: string; project?: string };
+}
+
+/** The 201 answer of POST /api/projects: the new Project, in setup. */
+export type AddProjectAnswer = ProjectSummary;
+
+/** POST /api/projects/<name>/secrets/linear.api_key: write-only (MET-409, D-030). */
+export interface ProjectSecretBody {
+  value: string;
+}
+
+/** The answer of a Project key save or remove: the state and the Linear checks, masked. */
+export interface ProjectSecretAnswer {
+  secret: ProjectSecretState;
+  checks: Check[];
 }

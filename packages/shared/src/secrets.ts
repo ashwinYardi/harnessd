@@ -37,3 +37,27 @@ export const ENV_REFERENCE = /^env:[A-Za-z_][A-Za-z0-9_]*$/;
 export function isSecretReference(value: string): boolean {
   return OP_REFERENCE.test(value) || ENV_REFERENCE.test(value);
 }
+
+/**
+ * The secrets a Project may save for itself (MET-409). Its own value goes to
+ * `<globalDir>/secrets/project.<name>.<id>`; references stay global only (D-091).
+ */
+export const PROJECT_SECRET_IDS = ["linear.api_key"] as const;
+export type ProjectSecretId = (typeof PROJECT_SECRET_IDS)[number];
+
+export function isProjectSecretId(id: string): id is ProjectSecretId {
+  return (PROJECT_SECRET_IDS as readonly string[]).includes(id);
+}
+
+/** Where a Project's lookup found a secret: its own saved value, or the global lookup. */
+export type ProjectSecretSource = "saved (Project)" | SecretSource;
+
+/** What the API may say about a Project's secret: never its value. */
+export interface ProjectSecretState {
+  project: string;
+  id: ProjectSecretId;
+  set: boolean;
+  source: ProjectSecretSource | null;
+  /** The Project's own value is saved, so Remove applies; false when the global lookup answers. */
+  stored: boolean;
+}

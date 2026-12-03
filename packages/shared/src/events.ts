@@ -14,6 +14,7 @@ import type {
   JobView,
   LoopView,
   PauseState,
+  ProjectsView,
   RecheckEvent,
   StudioSnapshot,
 } from "./api.ts";
@@ -99,6 +100,11 @@ export interface ServerEventPayloads {
   "coordinator.state": CoordinatorStateView;
   /** One fact of a running harness Recheck, as it finishes (MET-399). Never stored. */
   recheck: RecheckEvent;
+  /**
+   * The Project list, as GET /api/projects answers it, after a Project is added while the
+   * daemon runs (MET-409). Global: sent on the unscoped stream and every Project stream.
+   */
+  projects: ProjectsView;
 }
 
 export type ServerEventType = keyof ServerEventPayloads;
@@ -149,6 +155,7 @@ export const SERVER_EVENT_DURABILITY = {
   "coordinator.answer_progress": "durable",
   "coordinator.state": "ephemeral",
   recheck: "ephemeral",
+  projects: "ephemeral",
 } as const satisfies Record<ServerEventType, Durability>;
 
 export type DurableEventType = {

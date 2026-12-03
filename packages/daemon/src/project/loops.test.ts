@@ -8,6 +8,7 @@ import {
   createQueueClaims,
   createTeamAliases,
   planProjectLoops,
+  projectLoopSpec,
   sameQueue,
   sharedSourceOwners,
 } from "./loops.ts";
@@ -31,6 +32,23 @@ test("the plan uses the legacy cwd only when there are no Projects", async (t) =
     { name: "beta", repoDir: later, projectDir: beta.dir, repos: [later] },
   ]);
   assert.deepEqual(lines, [`alpha: works in ${first}, other repos not used yet`]);
+});
+
+test("projectLoopSpec: a live-added Project works in its first repo; one with no repo runs no loop (MET-409)", () => {
+  const lines: string[] = [];
+  const log = (line: string) => lines.push(line);
+  assert.deepEqual(
+    projectLoopSpec({ name: "app", dir: "/home/projects/app", repos: ["/w/a", "/w/b"] }, log),
+    { name: "app", repoDir: "/w/a", projectDir: "/home/projects/app", repos: ["/w/a", "/w/b"] },
+  );
+  assert.equal(
+    projectLoopSpec({ name: "none", dir: "/home/projects/none", repos: [] }, log),
+    undefined,
+  );
+  assert.deepEqual(lines, [
+    "app: works in /w/a, other repos not used yet",
+    "none: lists no repo, so it runs no loop",
+  ]);
 });
 
 test("a running Project owns its shared source, whatever its name (D-087)", () => {

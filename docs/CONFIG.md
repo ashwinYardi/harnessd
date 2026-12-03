@@ -136,6 +136,22 @@ Both work without a running daemon and write files only.
 - `list` prints one line per Project in name order: the name, then its repo paths. With no
   Projects it prints nothing and exits 0.
 
+The daemon's `POST /api/projects` (docs/API.md, MET-409) runs the same add, so the name,
+repo, lock and rename rules above hold for both. It also takes the task source and writes it
+to the new Project `config.toml`, after `repos`:
+
+```toml
+repos = ["/Users/me/code/app"]
+task_source = "linear"   # or "markdown": local tasks in <repo>/.harnessd/tasks/ (D-088)
+
+[linear]                 # only with task_source = "linear"
+team_id = "MET"
+project = "harnessd"     # optional
+```
+
+With `task_source = "markdown"` it writes no `[linear]` table. `project add` on the command
+line writes neither key, as before. These keys are valid in the Project layer today.
+
 ## config.toml
 ```toml
 # task_source = "linear"   # "linear" or "markdown" (D-087); see "Task source" below
@@ -361,6 +377,12 @@ The Linear key and the Slack webhook url are secrets (D-030). Settings, Connecti
 1. A saved value in `~/.harnessd/secrets/<id>` (folder `0700`, file `0600`).
 2. Else a reference in `[secrets.<service>]` of `~/.harnessd/config.toml`.
 3. Else the fallback variable.
+
+**A Project's own Linear key (MET-409).** A Project may save its own `linear.api_key` value in
+`~/.harnessd/secrets/project.<name>.linear.api_key` (same folder and modes), through
+`POST /api/projects/<name>/secrets/linear.api_key`. For that Project's loop and checks, it
+comes before step 1. It is a value only: references stay global, and a Project layer may not
+set `[secrets.*]` (D-091). Status names its source `saved (Project)`.
 
 A value and a reference are never both set: saving one removes the other.
 

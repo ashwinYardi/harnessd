@@ -1,8 +1,11 @@
 // The Project routes (MET-407, D-073, D-091): each Project route is served under
 // /api/projects/<name>/, and its old unscoped form follows one rule. With exactly one Project
 // it answers for that Project; with no Project, for the legacy loop; with two or more it
-// answers 409 project_required and changes nothing. See docs/API.md.
-import { isProjectName } from "../config/project.ts";
+// answers 409 project_required and changes nothing. See docs/API.md. POST /api/projects adds
+// a Project while the daemon runs (MET-409).
+import { isAbsolute } from "node:path";
+import type { AddProjectRequest, ProjectSummary } from "@harnessd/shared";
+import { isProjectName, ProjectAddError } from "../config/project.ts";
 import { type ApiRequest, HttpError, JsonResult, type Route } from "../server/router.ts";
 
 /** The prefix of every Project-scoped route. */
@@ -14,15 +17,7 @@ export interface ProjectRouteTarget {
   routes: readonly Route[];
 }
 
-/** One row of GET /api/projects. */
-export interface ProjectSummary {
-  name: string;
-  /** Every repo the Project lists. */
-  repos: string[];
-  /** The repo its loop works in: the first of `repos`. */
-  workingRepo: string;
-  state: "running" | "setup";
-}
+export type { ProjectSummary } from "@harnessd/shared";
 
 /** `/api/board` → `/api/projects/<name>/board`. */
 export function scopedPath(name: string, path: string): string {
@@ -59,6 +54,87 @@ export interface ProjectRoutesOptions {
   legacy: () => readonly Route[] | undefined;
   /** The rows of GET /api/projects. */
   list: () => ProjectSummary[];
+  /**
+   * Adds a Project and builds its loop in setup (MET-409). Throws ProjectAddError for a
+   * refusal. Unset: POST /api/projects is not served.
+   */
+  add?: (input: AddProjectRequest) => Promise<ProjectSummary>;
+}
+
+const ADD_HINT =
+  'send { "name": "app", "repos": ["/abs/repo"], "taskSource": "linear" | "markdown", "linear"?: { "teamId": "MET", "project"?: "…" } }';
+
+function invalid(message: string): HttpError {
+  return new HttpError(400, "invalid_body", `${message}; ${ADD_HINT}`);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The POST /api/projects body, checked key by key; anything else is 400 invalid_body. */
+export function parseAddBody(body: unknown): AddProjectRequest {
+  if (!isPlainObject(body)) throw invalid("the body is not an object");
+  for (const key of Object.keys(body)) {
+    if (!["name", "repos", "taskSource", "linear"].includes(key)) {
+      throw invalid(`unknown key "${key}"`);
+    }
+  }
+  const { name, repos, taskSource, linear } = body;
+  if (typeof name !== "string" || !isProjectName(name)) {
+    throw invalid(
+      "name must use lowercase letters, digits, dot, underscore or dash, starting with a letter or digit",
+    );
+  }
+  if (!Array.isArray(repos) || repos.length === 0)
+    throw invalid("repos must list at least one repo");
+  for (const repo of repos) {
+    // The daemon has no cwd of the caller's, so a relative path has no meaning here.
+    if (typeof repo !== "string" || !isAbsolute(repo)) {
+      throw invalid("each repo must be an absolute path");
+    }
+  }
+  if (taskSource !== "linear" && taskSource !== "markdown") {
+    throw invalid('taskSource must be "linear" or "markdown"');
+  }
+  const out: AddProjectRequest = { name, repos: [...(repos as string[])], taskSource };
+  if (taskSource === "markdown") {
+    if (linear !== undefined) throw invalid('linear is only for taskSource "linear"');
+    return out;
+  }
+  if (!isPlainObject(linear)) throw invalid('taskSource "linear" needs linear.teamId');
+  for (const key of Object.keys(linear)) {
+    if (key !== "teamId" && key !== "project") throw invalid(`unknown key "linear.${key}"`);
+  }
+  if (typeof linear.teamId !== "string" || linear.teamId.trim() === "") {
+    throw invalid('taskSource "linear" needs linear.teamId');
+  }
+  if (linear.project !== undefined && typeof linear.project !== "string") {
+    throw invalid("linear.project must be a string");
+  }
+  out.linear = {
+    teamId: linear.teamId,
+    ...(linear.project === undefined ? {} : { project: linear.project }),
+  };
+  return out;
+}
+
+/** A refused add, with the status and code the CLI case maps to (MET-409). */
+export function addRefusal(error: ProjectAddError): HttpError {
+  switch (error.code) {
+    case "invalid_name":
+    case "no_repo":
+    case "invalid_task_source":
+      return new HttpError(400, "invalid_body", error.message);
+    case "not_a_repo":
+      return new HttpError(400, "not_a_repo", error.message);
+    case "project_exists":
+      return new HttpError(409, "project_exists", error.message);
+    case "repo_in_project":
+      return new HttpError(409, "repo_in_project", error.message);
+    case "lock_held":
+      return new HttpError(409, "add_locked", error.message);
+  }
 }
 
 /**
@@ -93,8 +169,26 @@ export function projectRoutes(options: ProjectRoutesOptions): Route[] {
       },
     }),
   );
+  const add = options.add;
   return [
     { method: "GET", path: PROJECTS_PATH, handler: () => ({ projects: options.list() }) },
+    ...(add === undefined
+      ? []
+      : [
+          {
+            method: "POST" as const,
+            path: PROJECTS_PATH,
+            handler: async ({ body }: ApiRequest) => {
+              const input = parseAddBody(body);
+              try {
+                return new JsonResult(201, await add(input));
+              } catch (error) {
+                if (error instanceof ProjectAddError) throw addRefusal(error);
+                throw error;
+              }
+            },
+          },
+        ]),
     ...scoped,
     ...old,
   ];

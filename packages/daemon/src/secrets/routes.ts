@@ -1,7 +1,9 @@
 // Settings routes for secrets (MET-33, D-030). Write-only: no route returns a value. Each
 // id has its own fixed route, so no request text names a file. Errors, log lines and the
-// re-run checks never hold a value.
-import { ConfigError } from "@harnessd/shared";
+// re-run checks never hold a value. A Project's own Linear key has its own fixed routes under
+// /api/projects/<name>/secrets/ (MET-409); the name must name a Project the daemon runs.
+import { ConfigError, PROJECT_SECRET_IDS, type ProjectSecretState } from "@harnessd/shared";
+import { isProjectName } from "../config/project.ts";
 import { HttpError, type Route } from "../server/router.ts";
 import type { Check, StatusOptions } from "../status/status.ts";
 import { SECRET_IDS, SecretError, type SecretId, type SecretStore } from "./store.ts";
@@ -11,6 +13,8 @@ export interface SecretRoutesOptions {
   /** The status engine, with options merged over the daemon's own. */
   checks: (options: Partial<StatusOptions>) => Promise<Check[]>;
   log?: (line: string) => void;
+  /** The Projects the daemon runs, read on each request, with their working repo (MET-409). */
+  projects?: () => ReadonlyArray<{ name: string; repoDir: string }>;
 }
 
 const CONNECTION: Record<SecretId, "linear" | "slack"> = {
@@ -63,6 +67,27 @@ export function secretRoutes(options: SecretRoutesOptions): Route[] {
     return { secret, checks: masked(checks, store.known()) };
   }
 
+  /** The Project the path names; 404 unless it passes the D-091 pattern and the daemon runs it. */
+  function projectOf(params: Record<string, string> | undefined): {
+    name: string;
+    repoDir: string;
+  } {
+    const name = params?.project ?? "";
+    const found = isProjectName(name)
+      ? options.projects?.().find((project) => project.name === name)
+      : undefined;
+    if (found === undefined) {
+      throw new HttpError(404, "unknown_project", `harnessd runs no Project named "${name}".`);
+    }
+    return found;
+  }
+
+  /** The Linear check again, in the Project's working repo, so its key is the one checked. */
+  async function afterProject(repoDir: string, secret: ProjectSecretState) {
+    const checks = await options.checks({ connectionsOnly: ["linear"], repoDir });
+    return { secret, checks: masked(checks, store.known()) };
+  }
+
   const routes: Route[] = [
     {
       method: "GET",
@@ -94,6 +119,33 @@ export function secretRoutes(options: SecretRoutesOptions): Route[] {
             const secret = await store.remove(id);
             log(`settings: removed ${id}`);
             return after(id, secret);
+          }),
+      },
+    );
+  }
+  for (const id of PROJECT_SECRET_IDS) {
+    routes.push(
+      {
+        method: "POST",
+        path: `/api/projects/:project/secrets/${id}`,
+        handler: ({ body, params }) =>
+          guard(async () => {
+            const project = projectOf(params);
+            const secret = await store.saveProject(project.name, id, bodyValue(body));
+            log(`settings: saved ${id} for Project ${project.name}`);
+            return afterProject(project.repoDir, secret);
+          }),
+      },
+      {
+        method: "POST",
+        path: `/api/projects/:project/secrets/${id}/remove`,
+        handler: ({ body, params }) =>
+          guard(async () => {
+            const project = projectOf(params);
+            emptyBody(body);
+            const secret = await store.removeProject(project.name, id);
+            log(`settings: removed ${id} for Project ${project.name}`);
+            return afterProject(project.repoDir, secret);
           }),
       },
     );

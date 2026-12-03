@@ -416,6 +416,32 @@ test("with one Project, /api/events keeps its old frames: no project field", () 
   hub.close();
 });
 
+test("a Project added live gets its own stream, and the root tags events once there are two (MET-409)", () => {
+  const hub = createEventHub({ projects: ["solo"], instanceId: "hub" });
+  const all = recorder();
+  hub.root.subscribe(undefined, all.send);
+  const added = hub.addProject("next");
+  assert.equal(hub.project("next"), added);
+  assert.equal(hub.addProject("next"), added, "adding twice returns the same stream");
+  const next = recorder();
+  const solo = recorder();
+  added.subscribe(undefined, next.send);
+  hub.project("solo")?.subscribe(undefined, solo.send);
+  added.publish(log("from next"));
+  hub.root.publish(log("global"));
+  const logs = (r: ReturnType<typeof recorder>) =>
+    r.frames.filter((f) => f.event.type === "log").map((f) => [f.event.data, f.event.project]);
+  assert.deepEqual(logs(all).at(-2)?.[1], "next");
+  assert.deepEqual(
+    logs(next).map(([, p]) => p),
+    ["next", undefined],
+  );
+  // The other Project's stream never gets the new Project's events.
+  assert.equal(logs(solo).length, 1);
+  assert.notEqual(added.instanceId, hub.project("solo")?.instanceId);
+  hub.close();
+});
+
 test("each Project keeps its own state snapshots on the shared stream", () => {
   const hub = createEventHub({ projects: ["a", "b"], instanceId: "hub" });
   hub.project("a")?.publish(board("board of a"));

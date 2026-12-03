@@ -2,6 +2,7 @@
 // CLI passes its seams in, then starts the HTTP server with `routes`. See docs/ARCHITECTURE.md.
 import { join } from "node:path";
 import {
+  type AddProjectRequest,
   type AgentsSnapshot,
   type BoardSnapshot,
   CHARACTERS,
@@ -67,6 +68,7 @@ import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
+import { addProject } from "./project/add.ts";
 import {
   createLoopGroup,
   createQueueClaims,
@@ -75,6 +77,7 @@ import {
   type LoopGroup,
   type ProjectLoopSpec,
   planProjectLoops,
+  projectLoopSpec,
   projectPrefix,
   type QueueScope,
   queueScope,
@@ -159,6 +162,8 @@ export async function findLoopBlocker(deps: {
   globalDir: string;
   secrets: SecretStore;
   taskSources?: TaskSourceRegistry;
+  /** The Project whose own Linear key comes first (MET-409); unset for the legacy loop. */
+  project?: string;
 }): Promise<LoopReadiness> {
   const { repoDir, globalDir, secrets } = deps;
   const blocked = (check: LoopBlocker["check"], message: string): LoopBlocker => ({
@@ -175,9 +180,9 @@ export async function findLoopBlocker(deps: {
   }
   const source = config ? resolveTaskSource(config) : "linear";
   if (source === "linear") {
-    // Saved value or reference first, then LINEAR_API_KEY (D-030).
+    // The Project's own key, then the saved value or reference, then LINEAR_API_KEY (D-030).
     try {
-      if ((await secrets.value("linear.api_key")) === undefined) {
+      if ((await secrets.value("linear.api_key", deps.project)) === undefined) {
         return blocked(
           "linear.key",
           `No Linear key is saved and ${LINEAR_API_KEY_ENV} is not set. Paste a Linear personal API key in Settings, Connections, Linear.`,
@@ -785,6 +790,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       globalDir: deps.globalDir,
       secrets,
       taskSources,
+      ...(unit.spec.projectDir === undefined ? {} : { project: unit.spec.name }),
     });
     if (!ready.ready) return ready;
     const key = queueScope(ready.source, ready.config);
@@ -880,7 +886,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   async function createUnit(spec: ProjectLoopSpec, index: number): Promise<Unit> {
     const primary = index === primaryIndex;
     // MET-407: each Project publishes on its own stream; its events carry the project field.
-    const unitBus = (spec.projectDir === undefined ? undefined : hub.project(spec.name)) ?? bus;
+    // A Project added while the daemon runs opens its stream here (MET-409).
+    const unitBus = spec.projectDir === undefined ? bus : hub.addProject(spec.name);
     const projectDir = spec.projectDir;
     const inProject = projectDir === undefined ? {} : { projectDir };
     const unitLog =
@@ -1027,7 +1034,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         (sourceId === "linear" ? deps.linear : undefined) ??
         (entry as TaskSourceEntry).create({
           config,
-          linearKey: () => secrets.value("linear.api_key"),
+          // The Project's own key first (MET-409); read on each request, so a save needs no restart.
+          linearKey: () =>
+            secrets.value("linear.api_key", projectDir === undefined ? undefined : spec.name),
           repoDir: spec.repoDir,
           log: unitLog,
         });
@@ -1627,21 +1636,71 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   ];
 
   const routesByUnit = new Map(units.map((unit) => [unit, unitRoutes(unit)]));
-  const projectUnits = units.filter((unit) => unit.spec.projectDir !== undefined);
+  /** The Project units, in name order; read on each request, so a live add shows (MET-409). */
+  const projectUnits = (): Unit[] =>
+    units
+      .filter((unit) => unit.spec.projectDir !== undefined)
+      .sort((x, y) => (x.spec.name < y.spec.name ? -1 : x.spec.name > y.spec.name ? 1 : 0));
+  const summaryOf = (unit: Unit): ProjectSummary => ({
+    name: unit.spec.name,
+    repos: unit.spec.repos ?? [unit.spec.repoDir],
+    workingRepo: unit.spec.repoDir,
+    state: unit.active ? "running" : "setup",
+  });
+  const listProjectSummaries = (): ProjectSummary[] => projectUnits().map(summaryOf);
+
+  /**
+   * POST /api/projects (MET-409): the one add (D-091), then the Project's loop is built in
+   * place, in setup. It joins the loop group, the D-092 slots and round robin and the shared
+   * hold store through the same unit code as a start-time Project, gets its own routes and
+   * stream, and the new list goes out on the unscoped stream. It starts only on its own
+   * POST /api/projects/<name>/start. The daemon never restarts.
+   */
+  const addLive = async (input: AddProjectRequest): Promise<ProjectSummary> => {
+    if (projectUnits().length === 0) {
+      // MET-406: a legacy loop never runs next to Project loops.
+      throw new HttpError(
+        409,
+        "legacy_loop",
+        "This daemon runs the single-repo loop, which never runs next to a Project. Add the Project with harnessd project add; it runs from the next start.",
+      );
+    }
+    const project = await addProject({
+      globalDir: deps.globalDir,
+      name: input.name,
+      repos: input.repos,
+      taskSource: input.taskSource,
+      ...(input.linear === undefined ? {} : { linear: input.linear }),
+    });
+    const spec = projectLoopSpec(project, log);
+    if (spec === undefined) throw new Error(`Project "${project.name}" lists no repo`);
+    specs.push(spec);
+    const unit = await createUnit(spec, specs.length - 1);
+    units.push(unit);
+    routesByUnit.set(unit, unitRoutes(unit));
+    // Its readiness and setup loop, as harnessd run prepares each Project before begin.
+    const ready = await prepareUnit(unit);
+    unit.setupBlocking = ready.ready ? [] : [ready.check];
+    log(`${spec.name}: added in setup; Start runs its checks`);
+    unit.bus.publish({
+      type: "board",
+      data: unit.boardSource.cached?.() ?? { fetchedAt: null, issues: [] },
+    });
+    unit.publishOnChange();
+    bus.publish({ type: "projects", data: { projects: listProjectSummaries() } });
+    return summaryOf(unit);
+  };
+
   const projectApi = projectRoutes({
     templates: routesByUnit.get(primary) ?? [],
     projects: () =>
-      projectUnits.map((unit) => ({ name: unit.spec.name, routes: routesByUnit.get(unit) ?? [] })),
-    legacy: () => (projectUnits.length === 0 ? routesByUnit.get(primary) : undefined),
-    list: () =>
-      projectUnits.map(
-        (unit): ProjectSummary => ({
-          name: unit.spec.name,
-          repos: unit.spec.repos ?? [unit.spec.repoDir],
-          workingRepo: unit.spec.repoDir,
-          state: unit.active ? "running" : "setup",
-        }),
-      ),
+      projectUnits().map((unit) => ({
+        name: unit.spec.name,
+        routes: routesByUnit.get(unit) ?? [],
+      })),
+    legacy: () => (projectUnits().length === 0 ? routesByUnit.get(primary) : undefined),
+    list: listProjectSummaries,
+    add: addLive,
     // GET /api/events is not a 409 with two or more Projects: it sends every event.
   }).filter((route) => route.path !== "/api/events");
 
@@ -1706,6 +1765,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   );
   const secretApi = secretRoutes({
     store: secrets,
+    // A Project's own key routes name a Project this daemon runs (MET-409).
+    projects: () =>
+      projectUnits().map((unit) => ({ name: unit.spec.name, repoDir: unit.spec.repoDir })),
     checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
     log,
   });

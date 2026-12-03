@@ -4,7 +4,7 @@
 import { realpath } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import type { MergedConfig } from "@harnessd/shared";
-import { listProjects } from "../config/project.ts";
+import { listProjects, type Project } from "../config/project.ts";
 import type { CoordinatorLoop, TickReport } from "../coordinator/loop.ts";
 import { linearScope } from "../tasks/registry.ts";
 
@@ -34,6 +34,28 @@ export async function samePath(a: string, b: string): Promise<boolean> {
 }
 
 /**
+ * The loop spec of one Project: it works in the first of its repos. A Project with no repo
+ * runs no loop, so it has no spec. `harnessd run` and a live add (MET-409) both use it.
+ */
+export function projectLoopSpec(
+  project: Project,
+  log: (line: string) => void,
+): ProjectLoopSpec | undefined {
+  const [working, ...others] = project.repos;
+  if (working === undefined) {
+    log(`${project.name}: lists no repo, so it runs no loop`);
+    return undefined;
+  }
+  if (others.length > 0) log(`${project.name}: works in ${working}, other repos not used yet`);
+  return {
+    name: project.name,
+    repoDir: resolve(working),
+    projectDir: project.dir,
+    repos: [...project.repos],
+  };
+}
+
+/**
  * The loops `harnessd run` builds: one per Project from `listProjects`, in name order. A
  * Project with no repo runs no loop. With no Project, the old single-repo loop for `repoDir`
  * runs alone; `harnessd run` logs `legacyLoopLine` for it. A legacy loop never runs next to
@@ -50,18 +72,8 @@ export async function planProjectLoops(options: {
   );
   const specs: ProjectLoopSpec[] = [];
   for (const project of projects) {
-    const [working, ...others] = project.repos;
-    if (working === undefined) {
-      log(`${project.name}: lists no repo, so it runs no loop`);
-      continue;
-    }
-    if (others.length > 0) log(`${project.name}: works in ${working}, other repos not used yet`);
-    specs.push({
-      name: project.name,
-      repoDir: resolve(working),
-      projectDir: project.dir,
-      repos: [...project.repos],
-    });
+    const spec = projectLoopSpec(project, log);
+    if (spec !== undefined) specs.push(spec);
   }
   if (specs.length > 0) return specs;
   return [{ name: basename(options.repoDir), repoDir: options.repoDir }];

@@ -25,10 +25,14 @@ async function serve(env: NodeJS.ProcessEnv = {}) {
   const asked: Array<Partial<StatusOptions>> = [];
   const routes = secretRoutes({
     store,
+    projects: () => [{ name: "app", repoDir: "/work/app" }],
     log: (line) => logs.push(line),
     checks: async (o) => {
       asked.push(o);
-      const value = await store.value("linear.api_key");
+      const value = await store.value(
+        "linear.api_key",
+        o.repoDir === "/work/app" ? "app" : undefined,
+      );
       const check: Check = {
         id: o.connectionsOnly?.[0] === "slack" ? "slack.webhook" : "linear.key",
         state: value ? "ok" : "missing",
@@ -187,6 +191,100 @@ test("a broken config.toml is a 400 invalid_config, and nothing is written", asy
       await readFile(join(s.globalDir, "config.toml"), "utf8"),
       "[secrets.linear]\napi_key = 3\n",
     );
+  } finally {
+    await s.close();
+  }
+});
+
+// MET-409: a Project's own Linear key, through fixed write-only routes.
+const PROJECT_KEY = "lin_api_ROUTEVALUEPROJECT987654";
+
+test("POST /api/projects/<name>/secrets/linear.api_key saves the Project key, write-only", async () => {
+  const s = await serve();
+  try {
+    const saved = await s.post("/api/projects/app/secrets/linear.api_key", { value: PROJECT_KEY });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.body.secret, {
+      project: "app",
+      id: "linear.api_key",
+      set: true,
+      source: "saved (Project)",
+      stored: true,
+    });
+    // The Linear check re-runs in the Project's working repo; its echo is masked.
+    assert.deepEqual(s.asked.at(-1), { connectionsOnly: ["linear"], repoDir: "/work/app" });
+    assert.deepEqual(saved.body.checks, [
+      { id: "linear.key", state: "ok", detail: "accepted ***", fix: "" },
+    ]);
+    const file = join(s.globalDir, "secrets", "project.app.linear.api_key");
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    assert.equal(await readFile(file, "utf8"), PROJECT_KEY);
+    // The global list does not name the Project key, and the global key stays unset.
+    assert.deepEqual((await s.get("/api/secrets")).body, {
+      secrets: [
+        { id: "linear.api_key", set: false, source: null, stored: false },
+        { id: "slack.webhook_url", set: false, source: null, stored: false },
+      ],
+    });
+    assert.deepEqual(s.logs, ["settings: saved linear.api_key for Project app"]);
+
+    const removed = await s.post("/api/projects/app/secrets/linear.api_key/remove", {});
+    assert.equal(removed.status, 200);
+    assert.deepEqual(removed.body.secret, {
+      project: "app",
+      id: "linear.api_key",
+      set: false,
+      source: null,
+      stored: false,
+    });
+    assert.equal(await stat(file).catch(() => null), null);
+    for (const text of s.texts) assert.doesNotMatch(text, VALUES);
+    for (const line of s.logs) assert.doesNotMatch(line, VALUES);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a Project key route answers 404 for an unknown or malformed Project, and writes nothing", async () => {
+  const s = await serve();
+  try {
+    for (const name of ["other", "BAD", "x%20y", "a%2Fb", ".app", "app.."]) {
+      const res = await s.post(`/api/projects/${name}/secrets/linear.api_key`, {
+        value: PROJECT_KEY,
+      });
+      assert.equal(res.status, 404, name);
+      assert.equal(res.body.error, "unknown_project", name);
+      const off = await s.post(`/api/projects/${name}/secrets/linear.api_key/remove`, {});
+      assert.equal(off.status, 404, name);
+    }
+    assert.equal(await stat(join(s.globalDir, "secrets")).catch(() => null), null);
+  } finally {
+    await s.close();
+  }
+});
+
+test("a Project key route refuses a reference, a bad body and options on remove", async () => {
+  const s = await serve();
+  try {
+    for (const body of [
+      { value: "op://vault/linear/key" },
+      { value: "env:LINEAR_API_KEY" },
+      { value: "" },
+      { value: PROJECT_KEY, extra: 1 },
+      { key: PROJECT_KEY },
+      [PROJECT_KEY],
+    ]) {
+      const res = await s.post("/api/projects/app/secrets/linear.api_key", body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal(res.body.error, "invalid_body");
+    }
+    const off = await s.post("/api/projects/app/secrets/linear.api_key/remove", { all: true });
+    assert.equal(off.status, 400);
+    // No GET route returns a Project value.
+    assert.equal((await s.get("/api/projects/app/secrets/linear.api_key")).status, 405);
+    assert.equal(await stat(join(s.globalDir, "secrets")).catch(() => null), null);
+    assert.equal(await stat(join(s.globalDir, "config.toml")).catch(() => null), null);
+    for (const text of s.texts) assert.doesNotMatch(text, VALUES);
   } finally {
     await s.close();
   }

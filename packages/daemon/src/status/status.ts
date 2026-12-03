@@ -19,7 +19,7 @@ import {
 } from "@harnessd/shared";
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { resolveFallbacks } from "../config/merge.ts";
-import { loadConfigForRepo } from "../config/project.ts";
+import { findProjectForRepo, loadConfigForRepo } from "../config/project.ts";
 import { LinearClient, LinearError } from "../linear/client.ts";
 import {
   createSecretStore,
@@ -124,6 +124,11 @@ export interface StatusOptions {
   connectionsOnly?: readonly ("linear" | "slack")[];
   /** Where the Linear key and the Slack webhook come from. Default: the store in globalDir. */
   secrets?: SecretStore;
+  /**
+   * The Project whose own Linear key comes first (MET-409). Default: the Project that lists
+   * repoDir, if any.
+   */
+  project?: string;
   /** The worktrees root to check. Default `<globalDir>/worktrees`, as the loop uses. */
   worktreesRoot?: string;
   /** False: reuse a cached worktree-write result for ten minutes. Default true (D-023). */
@@ -166,6 +171,8 @@ interface Ctx {
   timeoutMs: number;
   config: MergedConfig | undefined;
   secrets: SecretStore;
+  /** The Project of repoDir; its own Linear key comes first (MET-409). */
+  project: string | undefined;
 }
 
 /** A secret, or why it could not be read. The reason never holds the value. */
@@ -174,7 +181,7 @@ async function lookup(
   id: SecretId,
 ): Promise<ResolvedSecret | { error: string; reference: boolean } | undefined> {
   try {
-    return await ctx.secrets.resolve(id);
+    return await ctx.secrets.resolve(id, id === "linear.api_key" ? ctx.project : undefined);
   } catch (e) {
     if (e instanceof SecretError) return { error: e.message, reference: true };
     if (e instanceof ConfigError) return { error: e.message, reference: false };
@@ -1273,6 +1280,9 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
     env,
     timeoutMs,
     config,
+    project:
+      options.project ??
+      (await findProjectForRepo(options.globalDir, options.repoDir).catch(() => undefined))?.name,
     secrets:
       options.secrets ??
       createSecretStore({

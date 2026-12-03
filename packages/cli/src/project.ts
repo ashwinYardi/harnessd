@@ -1,14 +1,12 @@
 // `harnessd project add` and `harnessd project list`: Projects without a daemon (D-091).
-import { execFile } from "node:child_process";
-import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
-import { promisify } from "node:util";
 import {
-  createProject,
+  addProject,
   defaultGlobalDir,
+  invalidNameMessage,
   isProjectName,
   listProjects,
   type Project,
+  ProjectAddError,
 } from "@harnessd/daemon";
 
 export const PROJECT_USAGE = `Usage: harnessd project add <name> --repo <path>...
@@ -50,20 +48,6 @@ export function parseAddArgs(args: readonly string[]): AddArgs | string {
   return { name, repos };
 }
 
-const execFileAsync = promisify(execFile);
-
-/** The root of the git work tree that holds `dir`, or undefined outside one. */
-async function gitRoot(dir: string): Promise<string | undefined> {
-  try {
-    const { stdout } = await execFileAsync("git", ["-C", dir, "rev-parse", "--show-toplevel"]);
-    // Strip only git's line end: a folder name may start or end with a space (review R2).
-    const root = stdout.replace(/\r?\n$/, "");
-    return root === "" ? undefined : root;
-  } catch {
-    return undefined;
-  }
-}
-
 function line(project: Project): string {
   return project.repos.length === 0 ? project.name : `${project.name}  ${project.repos.join(" ")}`;
 }
@@ -76,38 +60,28 @@ async function add(args: readonly string[], io: ProjectIO): Promise<number> {
     return 2;
   }
   if (!isProjectName(parsed.name)) {
-    io.err(
-      `harnessd project add: invalid Project name "${parsed.name}": use lowercase letters, digits, dot, underscore or dash, starting with a letter or digit`,
-    );
+    io.err(`harnessd project add: ${invalidNameMessage(parsed.name)}`);
     io.err(PROJECT_ADD_USAGE);
     return 2;
   }
-  const cwd = io.cwd ?? process.cwd();
-  // Store each repo as its canonical worktree root, so a subdirectory or a symlink
-  // still matches the daemon's realpath lookup from the repo root (review R2).
-  const rootOf = io.gitRoot ?? gitRoot;
-  const repos: string[] = [];
-  for (const path of parsed.repos) {
-    const input = resolve(cwd, path);
-    const root = await rootOf(input);
-    // The root must exist as git printed it; never fall back to the input path.
-    const canonical = root === undefined ? undefined : await realpath(root).catch(() => undefined);
-    if (canonical === undefined) {
-      io.err(`harnessd project add: ${input} is not a git work tree`);
-      return 1;
-    }
-    if (!repos.includes(canonical)) repos.push(canonical);
-  }
+  // One add for the CLI and POST /api/projects (MET-409): name, git root, lock, rename, roster.
   try {
-    const project = await createProject({
+    const project = await addProject({
       globalDir: defaultGlobalDir(io.env),
       name: parsed.name,
-      repos,
+      repos: parsed.repos,
+      cwd: io.cwd ?? process.cwd(),
+      ...(io.gitRoot === undefined ? {} : { gitRoot: io.gitRoot }),
     });
     io.out(`Created Project "${project.name}" at ${project.dir}`);
     for (const repo of project.repos) io.out(`  ${repo}`);
     return 0;
   } catch (e) {
+    if (e instanceof ProjectAddError && e.code === "invalid_name") {
+      io.err(`harnessd project add: ${e.message}`);
+      io.err(PROJECT_ADD_USAGE);
+      return 2;
+    }
     io.err(`harnessd project add: ${e instanceof Error ? e.message : String(e)}`);
     return 1;
   }
