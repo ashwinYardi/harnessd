@@ -227,7 +227,14 @@ test("createApp holds every method and path of the routes runLoop served", async
     );
     assert.deepEqual(
       served.filter((route) => !OLD_ROUTES.includes(route)).sort(),
-      ["GET /api/projects", ...scoped].sort(),
+      [
+        "GET /api/projects",
+        // MET-409: the live add and a Project's own Linear key.
+        "POST /api/projects",
+        "POST /api/projects/:project/secrets/linear.api_key",
+        "POST /api/projects/:project/secrets/linear.api_key/remove",
+        ...scoped,
+      ].sort(),
     );
     assert.equal(new Set(served).size, served.length, "each route is served once");
   } finally {

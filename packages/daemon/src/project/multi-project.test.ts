@@ -4,9 +4,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { createApp, type DaemonApp, type RunChecks } from "../app.ts";
 import { loadConfig } from "../config/load.ts";
@@ -80,6 +80,8 @@ async function threeProjects(options: {
   names?: string[];
   /** Runs right before createApp, with the temp home. */
   beforeApp?: (globalDir: string) => Promise<void>;
+  /** The board poll and cache time of open streams. */
+  boardPollMs?: number;
 }) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-multi-"));
   roots.push(root);
@@ -138,6 +140,7 @@ async function threeProjects(options: {
     log: (line) => logs.push(line),
     github: fakeGitHub().github,
     intervalMs: 3_600_000,
+    ...(options.boardPollMs === undefined ? {} : { boardPollMs: options.boardPollMs }),
     permissionMode: "default",
     uiDir,
     adapters: ({ name }) => {
@@ -1219,6 +1222,255 @@ test("review R1: a hold A starts and ends reaches B in setup, even when the firs
     await stream.until(fromB(after, "loop", false));
   } finally {
     await stream.close();
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("POST /api/projects adds a Project live in setup; it starts only on its Start (MET-409)", async () => {
+  const { app, fakes, globalDir, repos } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    names: ["a"],
+    realAdapters: ["fresh"],
+  });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    const repo = await realpath(await repoWithTasks(dirname(globalDir), "repo-fresh", 1));
+    const events = await fetch(new URL("/api/events", daemon.url));
+    const seen = readEvents(events, (frames) => frames.some((f) => f.event === "projects"));
+
+    // A subfolder of the repo is stored as its git root.
+    const added = await call(daemon.url, "POST", "/api/projects", {
+      name: "fresh",
+      repos: [join(repo, ".harnessd")],
+      taskSource: "markdown",
+    });
+    assert.equal(added.status, 201, JSON.stringify(added.body));
+    const fresh = { name: "fresh", repos: [repo], workingRepo: repo, state: "setup" };
+    assert.deepEqual(added.body, fresh);
+    const text = await readFile(join(globalDir, "projects", "fresh", "config.toml"), "utf8");
+    assert.match(text, /^task_source = "markdown"$/m);
+
+    // The unscoped stream gets the new list; GET /api/projects shows it, with no restart.
+    const a = { name: "a", repos: [repos.a], workingRepo: repos.a, state: "running" };
+    const frame = (await seen).find((f) => f.event === "projects");
+    assert.deepEqual(frame?.data, { projects: [a, fresh] });
+    assert.deepEqual((await call(daemon.url, "GET", "/api/projects")).body, {
+      projects: [a, fresh],
+    });
+
+    // Its own routes and stream answer; it is in setup and no loop of it runs.
+    const loop = await call(daemon.url, "GET", "/api/projects/fresh/loop");
+    assert.equal(loop.status, 200);
+    assert.equal(loop.body.state, "setup");
+    assert.deepEqual(titles((await call(daemon.url, "GET", "/api/projects/fresh/board")).body), []);
+    const scoped = await readEvents(
+      await fetch(new URL("/api/projects/fresh/events", daemon.url)),
+      (frames) => frames.some((f) => f.event === "caught-up"),
+    );
+    assert.deepEqual(
+      scoped.filter((f) => f.event === "loop").map((f) => [f.data.project, f.data.state]),
+      [["fresh", "setup"]],
+    );
+    assert.equal(app.loops.list().length, 1);
+    assert.equal(app.projects().find((p) => p.name === "fresh")?.state, "setup");
+
+    // Start runs its checks, then starts it in the loop group.
+    const started = await call(daemon.url, "POST", "/api/projects/fresh/start");
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    assert.equal(started.body.state, "running");
+    assert.equal(app.loops.list().length, 2);
+    assert.deepEqual(
+      (
+        (await call(daemon.url, "GET", "/api/projects")).body.projects as Array<{ state: string }>
+      ).map((p) => p.state),
+      ["running", "running"],
+    );
+
+    // The CLI's error cases.
+    const again = await call(daemon.url, "POST", "/api/projects", {
+      name: "fresh",
+      repos: [repo],
+      taskSource: "markdown",
+    });
+    assert.equal(again.status, 409);
+    assert.equal(again.body.error, "project_exists");
+    const taken = await call(daemon.url, "POST", "/api/projects", {
+      name: "other",
+      repos: [repo],
+      taskSource: "markdown",
+    });
+    assert.equal(taken.status, 409);
+    assert.equal(taken.body.error, "repo_in_project");
+    const plain = join(dirname(globalDir), "not-a-repo");
+    await mkdir(plain);
+    const notRepo = await call(daemon.url, "POST", "/api/projects", {
+      name: "other",
+      repos: [plain],
+      taskSource: "markdown",
+    });
+    assert.equal(notRepo.status, 400);
+    assert.equal(notRepo.body.error, "not_a_repo");
+    const bad = await call(daemon.url, "POST", "/api/projects", {
+      name: "other",
+      repos: [repo],
+      taskSource: "linear",
+    });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.error, "invalid_body");
+    // A refused add adds nothing.
+    assert.equal(
+      ((await call(daemon.url, "GET", "/api/projects")).body.projects as unknown[]).length,
+      2,
+    );
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("a Project added live keeps its own Linear key: saved, used first, then removed (MET-409)", async () => {
+  const { app, fakes, globalDir } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    names: ["a"],
+  });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    const repo = await realpath(await repoWithTasks(dirname(globalDir), "repo-lin", 0));
+    const added = await call(daemon.url, "POST", "/api/projects", {
+      name: "lin",
+      repos: [repo],
+      taskSource: "linear",
+      linear: { teamId: "MET", project: "harnessd" },
+    });
+    assert.equal(added.status, 201, JSON.stringify(added.body));
+    const text = await readFile(join(globalDir, "projects", "lin", "config.toml"), "utf8");
+    assert.match(
+      text,
+      /^task_source = "linear"\n\n\[linear\]\nteam_id = "MET"\nproject = "harnessd"$/m,
+    );
+    // No key resolves, so linear.key keeps it in setup.
+    const before = await call(daemon.url, "GET", "/api/projects/lin/loop");
+    assert.equal(before.body.state, "setup");
+    assert.ok(
+      (before.body.blocking as string[]).includes("linear.key"),
+      JSON.stringify(before.body),
+    );
+
+    const key = "lin_api_LIVEPROJECTKEY0123";
+    const saved = await call(daemon.url, "POST", "/api/projects/lin/secrets/linear.api_key", {
+      value: key,
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    assert.equal((saved.body.secret as { source: string }).source, "saved (Project)");
+    assert.doesNotMatch(JSON.stringify(saved.body), /LIVEPROJECTKEY/);
+    assert.equal(await app.secrets.value("linear.api_key", "lin"), key);
+    assert.equal(await app.secrets.value("linear.api_key"), undefined);
+    // The loop reads it on each request: the blocker is gone with no restart.
+    const after = await call(daemon.url, "GET", "/api/projects/lin/loop");
+    assert.ok(
+      !(after.body.blocking as string[]).includes("linear.key"),
+      JSON.stringify(after.body),
+    );
+
+    assert.equal(
+      (await call(daemon.url, "POST", "/api/projects/zzz/secrets/linear.api_key", { value: key }))
+        .status,
+      404,
+    );
+    const removed = await call(
+      daemon.url,
+      "POST",
+      "/api/projects/lin/secrets/linear.api_key/remove",
+    );
+    assert.equal(removed.status, 200);
+    assert.equal(await app.secrets.value("linear.api_key", "lin"), undefined);
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("review R1: a live add whose loop build fails keeps nothing, and the same add works again", async () => {
+  // "boom" has no fake adapter until it joins realAdapters, so its first loop build throws.
+  const realAdapters: string[] = [];
+  const { app, fakes, globalDir } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    names: ["a"],
+    realAdapters,
+  });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    const repo = await realpath(await repoWithTasks(dirname(globalDir), "repo-boom", 0));
+    const body = { name: "boom", repos: [repo], taskSource: "markdown" };
+    const failed = await call(daemon.url, "POST", "/api/projects", body);
+    assert.equal(failed.status, 500);
+    assert.equal(
+      await readFile(join(globalDir, "projects", "boom", "config.toml"), "utf8").catch(() => null),
+      null,
+      "no Project folder is left",
+    );
+    assert.deepEqual(
+      (
+        (await call(daemon.url, "GET", "/api/projects")).body.projects as Array<{ name: string }>
+      ).map((p) => p.name),
+      ["a"],
+    );
+    assert.equal((await call(daemon.url, "GET", "/api/projects/boom/loop")).status, 404);
+    assert.equal(
+      app.projects().some((p) => p.name === "boom"),
+      false,
+    );
+
+    realAdapters.push("boom");
+    const retried = await call(daemon.url, "POST", "/api/projects", body);
+    assert.equal(retried.status, 201, JSON.stringify(retried.body));
+    assert.equal((await call(daemon.url, "GET", "/api/projects/boom/loop")).body.state, "setup");
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("review R2: an unscoped stream open before a live add gets the new Project's board changes", async () => {
+  const { app, fakes, globalDir } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    names: ["a"],
+    realAdapters: ["fresh"],
+    boardPollMs: 50,
+  });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  const controller = new AbortController();
+  try {
+    const repo = await realpath(await repoWithTasks(dirname(globalDir), "repo-fresh", 0));
+    const events = await fetch(new URL("/api/events", daemon.url), { signal: controller.signal });
+    const titleOf = (f: Frame) =>
+      f.event === "board" && f.data.project === "fresh" ? titles(f.data) : [];
+    const seen = readEvents(events, (frames) =>
+      frames.some((f) => titleOf(f).includes("written outside")),
+    );
+    const added = await call(daemon.url, "POST", "/api/projects", {
+      name: "fresh",
+      repos: [repo],
+      taskSource: "markdown",
+    });
+    assert.equal(added.status, 201);
+    assert.equal((await call(daemon.url, "POST", "/api/projects/fresh/start")).status, 200);
+    // A change outside the daemon: only the board poll can find it.
+    await new MarkdownTaskSource({ repoDir: repo }).createIssue({
+      title: "written outside",
+      description: BODY("S"),
+      state: "Ready",
+    });
+    const frames = await Promise.race([
+      seen,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("no board event for the new Project")), 5_000),
+      ),
+    ]);
+    assert.ok(frames.some((f) => titleOf(f).includes("written outside")));
+  } finally {
+    controller.abort();
     await close(app, fakes);
     await daemon.close();
   }

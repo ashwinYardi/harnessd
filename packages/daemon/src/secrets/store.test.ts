@@ -246,3 +246,127 @@ test("writing a reference keeps config.toml's own mode", async () => {
   await store.save("linear.api_key", "env:MY_KEY");
   assert.equal((await stat(join(dir, "config.toml"))).mode & 0o777, 0o600);
 });
+
+// MET-409: a Project's own Linear key (D-030, D-091).
+const PROJECT_KEY = "lin_api_projectkey0123456789";
+
+test("a Project key is one 0600 file, project.<name>.linear.api_key, in the 0700 folder", async () => {
+  const dir = await home();
+  const store = createSecretStore({ globalDir: dir, env: {} });
+  assert.deepEqual(await store.projectState("app", "linear.api_key"), {
+    project: "app",
+    id: "linear.api_key",
+    set: false,
+    source: null,
+    stored: false,
+  });
+  const saved = await store.saveProject("app", "linear.api_key", ` ${PROJECT_KEY}\n`);
+  assert.deepEqual(saved, {
+    project: "app",
+    id: "linear.api_key",
+    set: true,
+    source: "saved (Project)",
+    stored: true,
+  });
+  const folder = join(dir, "secrets");
+  assert.equal((await stat(folder)).mode & 0o777, 0o700);
+  const file = join(folder, "project.app.linear.api_key");
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.equal(await readFile(file, "utf8"), PROJECT_KEY);
+  // Written through a temp file and a rename: nothing else is left in the folder.
+  assert.deepEqual(await readdir(folder), ["project.app.linear.api_key"]);
+  // The global key is not touched.
+  assert.equal(await store.resolve("linear.api_key"), undefined);
+});
+
+test("Project lookup: its own key, then the global saved key or reference, then LINEAR_API_KEY", async () => {
+  const dir = await home();
+  let ran = 0;
+  const exec: Exec = async () => {
+    ran++;
+    return { code: 0, stdout: "lin_api_from_op", stderr: "" };
+  };
+  const store = createSecretStore({
+    globalDir: dir,
+    env: { LINEAR_API_KEY: "lin_api_fromenv" },
+    exec,
+  });
+  assert.deepEqual(await store.resolve("linear.api_key", "app"), {
+    value: "lin_api_fromenv",
+    source: "env",
+  });
+  assert.deepEqual(await store.projectState("app", "linear.api_key"), {
+    project: "app",
+    id: "linear.api_key",
+    set: true,
+    source: "env",
+    stored: false,
+  });
+  await store.save("linear.api_key", "op://vault/linear/key");
+  assert.deepEqual(await store.resolve("linear.api_key", "app"), {
+    value: "lin_api_from_op",
+    source: "1Password",
+  });
+  assert.equal(ran, 1);
+  await store.save("linear.api_key", KEY);
+  assert.deepEqual(await store.resolve("linear.api_key", "app"), { value: KEY, source: "saved" });
+  await store.saveProject("app", "linear.api_key", PROJECT_KEY);
+  assert.deepEqual(await store.resolve("linear.api_key", "app"), {
+    value: PROJECT_KEY,
+    source: "saved (Project)",
+  });
+  assert.equal(await store.value("linear.api_key", "app"), PROJECT_KEY);
+  // Another Project, and the global lookup, never see this Project's key.
+  assert.deepEqual(await store.resolve("linear.api_key", "other"), { value: KEY, source: "saved" });
+  assert.deepEqual(await store.resolve("linear.api_key"), { value: KEY, source: "saved" });
+  assert.ok(store.known().includes(PROJECT_KEY));
+
+  const removed = await store.removeProject("app", "linear.api_key");
+  assert.deepEqual(removed, {
+    project: "app",
+    id: "linear.api_key",
+    set: true,
+    source: "saved",
+    stored: false,
+  });
+  assert.deepEqual(await store.resolve("linear.api_key", "app"), { value: KEY, source: "saved" });
+  // The global key stays after a Project remove.
+  assert.deepEqual(await readdir(join(dir, "secrets")), ["linear.api_key"]);
+});
+
+test("a Project key is a value only: a reference is refused and writes nothing", async () => {
+  const dir = await home();
+  const store = createSecretStore({ globalDir: dir, env: {} });
+  for (const text of ["op://vault/linear/key", "env:LINEAR_API_KEY", "", "two words"]) {
+    await assert.rejects(
+      store.saveProject("app", "linear.api_key", text),
+      (e: unknown) => e instanceof SecretError && e.code === "invalid",
+      text,
+    );
+  }
+  assert.equal(await stat(join(dir, "secrets")).catch(() => null), null);
+  assert.equal(await stat(join(dir, "config.toml")).catch(() => null), null);
+});
+
+test("a Project name that fails the D-091 pattern never names a file", async () => {
+  const dir = await home();
+  const store = createSecretStore({ globalDir: dir, env: {} });
+  for (const name of ["../x", "A", "", ".hidden", "a/b"]) {
+    await assert.rejects(
+      store.saveProject(name, "linear.api_key", PROJECT_KEY),
+      (e: unknown) => e instanceof SecretError && e.code === "invalid",
+      name,
+    );
+    await assert.rejects(store.resolve("linear.api_key", name), SecretError, name);
+  }
+  assert.equal(await stat(join(dir, "secrets")).catch(() => null), null);
+});
+
+test("a Project key file others can read is refused, and its state still counts as stored", async () => {
+  const dir = await home();
+  const store = createSecretStore({ globalDir: dir, env: {} });
+  await store.saveProject("app", "linear.api_key", PROJECT_KEY);
+  await chmod(join(dir, "secrets", "project.app.linear.api_key"), 0o644);
+  await assert.rejects(store.resolve("linear.api_key", "app"), /can be read by others/);
+  assert.equal((await store.projectState("app", "linear.api_key")).stored, true);
+});

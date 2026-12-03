@@ -55,6 +55,7 @@ export * from "./memory/decisions.ts";
 export * from "./memory/glossary.ts";
 export * from "./memory/server.ts";
 export * from "./memory/vault.ts";
+export * from "./project/add.ts";
 export * from "./project/loops.ts";
 export * from "./project/migrate.ts";
 export * from "./secrets/routes.ts";

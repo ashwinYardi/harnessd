@@ -1,6 +1,8 @@
 // MET-407: the Project routes under /api/projects/<name>/ and the old-route rule.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { AddProjectRequest } from "@harnessd/shared";
+import { ProjectAddError, type ProjectAddErrorCode } from "../config/project.ts";
 import {
   type ApiRequest,
   HttpError,
@@ -142,4 +144,129 @@ test("GET /api/projects lists each Project's name, repos, working repo and state
   ];
   const call = api({ projects: [], legacy: routesOf("legacy"), list });
   assert.deepEqual(await call("GET", "/api/projects"), { status: 200, body: { projects: list } });
+});
+
+// MET-409: POST /api/projects, with the body checks and the CLI's error cases.
+function addApi(add: (input: AddProjectRequest) => Promise<ProjectSummary>) {
+  const routes = projectRoutes({
+    templates: routesOf("template"),
+    projects: () => [],
+    legacy: () => undefined,
+    list: () => [],
+    add,
+  });
+  return async (body: unknown): Promise<{ status: number; body: unknown }> => {
+    const route = matchRoute(routes, "POST", "/api/projects");
+    assert.ok(!(route instanceof HttpError));
+    try {
+      const result = await route.handler({ method: "POST", path: "/api/projects", body });
+      if (result instanceof JsonResult) return { status: result.status, body: result.body };
+      return { status: 200, body: result };
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      return { status: error.status, body: { error: error.code } };
+    }
+  };
+}
+
+const SUMMARY: ProjectSummary = {
+  name: "app",
+  repos: ["/work/app"],
+  workingRepo: "/work/app",
+  state: "setup",
+};
+
+test("POST /api/projects answers 201 with the new Project, and passes the body on", async () => {
+  const seen: AddProjectRequest[] = [];
+  const call = addApi(async (input) => {
+    seen.push(input);
+    return SUMMARY;
+  });
+  assert.deepEqual(
+    await call({
+      name: "app",
+      repos: ["/work/app"],
+      taskSource: "linear",
+      linear: { teamId: "MET", project: "harnessd" },
+    }),
+    { status: 201, body: SUMMARY },
+  );
+  assert.deepEqual(await call({ name: "app", repos: ["/work/app"], taskSource: "markdown" }), {
+    status: 201,
+    body: SUMMARY,
+  });
+  assert.deepEqual(seen, [
+    {
+      name: "app",
+      repos: ["/work/app"],
+      taskSource: "linear",
+      linear: { teamId: "MET", project: "harnessd" },
+    },
+    { name: "app", repos: ["/work/app"], taskSource: "markdown" },
+  ]);
+});
+
+test("POST /api/projects answers 400 invalid_body for a bad body, and never adds", async () => {
+  let added = 0;
+  const call = addApi(async () => {
+    added++;
+    return SUMMARY;
+  });
+  const ok = { name: "app", repos: ["/work/app"], taskSource: "markdown" };
+  for (const body of [
+    undefined,
+    [],
+    "app",
+    { ...ok, name: "Bad Name" },
+    { ...ok, name: 7 },
+    { ...ok, repos: [] },
+    { ...ok, repos: "/work/app" },
+    { ...ok, repos: [""] },
+    { ...ok, repos: ["relative/path"] },
+    { ...ok, taskSource: "jira" },
+    { name: "app", repos: ["/work/app"] },
+    { ...ok, taskSource: "linear" },
+    { ...ok, taskSource: "linear", linear: {} },
+    { ...ok, taskSource: "linear", linear: { teamId: " " } },
+    { ...ok, taskSource: "linear", linear: { teamId: "MET", extra: 1 } },
+    { ...ok, taskSource: "linear", linear: { teamId: "MET", project: 3 } },
+    { ...ok, taskSource: "markdown", linear: { teamId: "MET" } },
+    { ...ok, unknown: true },
+  ]) {
+    const res = await call(body);
+    assert.deepEqual(res, { status: 400, body: { error: "invalid_body" } }, JSON.stringify(body));
+  }
+  assert.equal(added, 0);
+});
+
+test("POST /api/projects maps each add refusal as the CLI names it", async () => {
+  const cases: Array<[ProjectAddErrorCode, number, string]> = [
+    ["invalid_name", 400, "invalid_body"],
+    ["no_repo", 400, "invalid_body"],
+    ["invalid_task_source", 400, "invalid_body"],
+    ["project_exists", 409, "project_exists"],
+    ["repo_in_project", 409, "repo_in_project"],
+    ["not_a_repo", 400, "not_a_repo"],
+    ["lock_held", 409, "add_locked"],
+  ];
+  for (const [code, status, error] of cases) {
+    const call = addApi(async () => {
+      throw new ProjectAddError(code, `refused: ${code}`);
+    });
+    assert.deepEqual(
+      await call({ name: "app", repos: ["/work/app"], taskSource: "markdown" }),
+      { status, body: { error } },
+      code,
+    );
+  }
+});
+
+test("POST /api/projects is not served when the daemon gives no add", async () => {
+  const routes = projectRoutes({
+    templates: routesOf("template"),
+    projects: () => [],
+    legacy: () => undefined,
+    list: () => [],
+  });
+  assert.ok(matchRoute(routes, "POST", "/api/projects") instanceof HttpError);
 });

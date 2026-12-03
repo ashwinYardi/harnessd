@@ -42,8 +42,34 @@ flowchart LR
 - **Names.** A name must match `^[a-z0-9][a-z0-9._-]{0,63}$` (D-091). A name that fails it, or that no running Project has, is 404 `unknown_project`. The legacy loop is not a Project, so it has no scoped routes.
 - **Old routes.** With exactly one Project, each old Project route answers for that Project, as before. With no Project, it answers for the legacy loop. With two or more, it answers 409 `{ "error": "project_required", "message", "projects": string[] }` and changes nothing. `POST /api/start` follows the same rule. `GET /api/events` is the one exception (see Events).
 - **Start.** `POST /api/projects/<name>/start` starts that Project only. The CLI's startup still starts every Project whose checks pass.
+- **Add (MET-409).** `POST /api/projects` adds a Project while the daemon runs, with the same add as `harnessd project add` (docs/CONFIG.md). See "Add a Project" below.
 - **Holds stay global.** A hold belongs to the harness account (D-034), so hold end and Recheck have no Project prefix. A hold that one Project starts or ends goes out on every Project stream, running or in setup: each `loop` and `agents` view reads the one hold store. A Project in setup shows `limits` on its `loop` view while a hold is in force.
 - **Team saves keep their Project.** `POST /api/projects/<name>/team` and `/limits/token-budget` write to that Project's layer. When the working repo no longer belongs to that Project, they answer 409 `project_changed` and write nothing. Every config save of the daemon goes through one write queue, so two saves to one `config.toml` never lose an edit.
+
+### Add a Project (MET-409)
+`POST /api/projects` is a global route. Its body is `AddProjectRequest` (`packages/shared/src/api.ts`):
+
+```json
+{ "name": "app", "repos": ["/abs/path/to/repo"], "taskSource": "linear", "linear": { "teamId": "MET", "project": "harnessd" } }
+```
+
+- `name` follows the D-091 pattern. `repos` lists at least one absolute path; each is stored as its git work tree root. `taskSource` is `"linear"` or `"markdown"` (local tasks in `<repo>/.harnessd/tasks/`, D-088). `linear.teamId` is required with `"linear"`; `linear.project` is optional. `linear` with `"markdown"`, or any other key, is refused.
+- The new `config.toml` gets `repos`, `task_source`, `[linear]` for Linear, and the roster copy (docs/CONFIG.md).
+- **201** answers the new Project in the `GET /api/projects` row shape, with `"state": "setup"`.
+- **Live, in setup.** The daemon builds the Project's loop in place. It joins the loop group, the D-092 slots and round robin, and the shared hold store. Its `/api/projects/<name>/…` routes and its own event stream answer at once. The unscoped stream gets a `projects` event with `{ "projects": [...] }`, the same body as `GET /api/projects`. The Project does not start. `POST /api/projects/<name>/start` runs its checks first, including the shared-source check, and answers 409 `setup_incomplete` on a blocker (D-026). The daemon never restarts.
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `invalid_body` | a bad name, an empty `repos`, a relative path, a missing `linear.teamId` with `"linear"`, or an unknown key |
+| 400 | `not_a_repo` | a path that is not in a git work tree |
+| 409 | `project_exists` | the name is taken |
+| 409 | `repo_in_project` | another Project lists the repo |
+| 409 | `add_locked` | another add held `projects/.add.lock` for 10 seconds |
+| 409 | `legacy_loop` | the daemon runs the single-repo loop; a legacy loop never runs next to a Project (MET-406) |
+
+A refused add writes nothing. The live build runs inside the add, under `projects/.add.lock`. When it fails, the daemon closes what it opened, removes the folder under the same lock, and answers 500; a retry with the same name works. No other add can make that rollback wait. An open `GET /api/events` stream also keeps the new Project's board poll until it closes.
+
+The global `POST /api/secrets/linear.api_key` and its `/remove` check the global key chain only (saved value or reference, then `LINEAR_API_KEY`). A Project's own key never answers for them.
 
 | Project route (old form) | Scoped form |
 |---|---|
@@ -113,7 +139,7 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
 
   On every connect, with or without `Last-Event-ID`, the stream first sends the current snapshots in this order: `pause`, `agents`, `board`, `loop`, `studio`, `coordinator.state`. The board is refreshed through its 15 s cache before the snapshots go out, so a reconnect gets the current board before the replay; a failed read keeps the last good one. A first connect (no `Last-Event-ID`) then sends every current setup job as `job` state, without an `id:`. Otherwise it replays the durable events after `Last-Event-ID`. Once the state and any replay are fully sent, the stream sends one ephemeral `caught-up` frame, ordered before any live event, so a client can tell the catch-up from what follows it: the 15 s heartbeat comment is skipped while the response is backed up, so it proves nothing (MET-293). When the id is unusable, comes from another daemon process, is in the future, or is older than the 1,000-event ring, the stream sends `snapshot-required` with `reason` `invalid-id`, `from-another-process` or `too-old` in place of replay. Clients can use that signal to refetch the read routes. The job frames join the same ordered queue as the snapshots, so a stalled write holds them and waits for drain like any other frame.
 
-  **Project streams (MET-407).** There is one event bus. Each Project event (`agents`, `board`, `loop`, `studio`, every `coordinator.*` event) carries a `project` field in its `data`, set to the Project name. A global event (`pause`, `log`, `job`, `recheck`) has none. `GET /api/projects/<name>/events` sends that Project's events and the global ones. `GET /api/events` keeps its behaviour with one Project or none: no event has a `project` field. With two or more Projects it sends every event, and each Project event keeps its `project` field; each Project has its own snapshots. Each stream has its own seq, replay ring and `snapshot-required`, so a `Last-Event-ID` from another stream gets `snapshot-required` with `from-another-process`. The log is global: unit log lines name their Project with a `<name>: ` prefix when there are two or more.
+  **Project streams (MET-407).** There is one event bus. Each Project event (`agents`, `board`, `loop`, `studio`, every `coordinator.*` event) carries a `project` field in its `data`, set to the Project name. A global event (`pause`, `log`, `job`, `recheck`, `projects`) has none. A `projects` event goes out after a live add (MET-409). `GET /api/projects/<name>/events` sends that Project's events and the global ones. `GET /api/events` keeps its behaviour with one Project or none: no event has a `project` field. With two or more Projects it sends every event, and each Project event keeps its `project` field; each Project has its own snapshots. Each stream has its own seq, replay ring and `snapshot-required`, so a `Last-Event-ID` from another stream gets `snapshot-required` with `from-another-process`. The log is global: unit log lines name their Project with a `<name>: ` prefix when there are two or more.
 
   ```text
   event: board
@@ -363,6 +389,20 @@ Settings, Connections saves the Linear key and the Slack webhook url with these 
 - **Fixed ids.** Each id has its own route, so no text from a request names a file. Any other path is 404.
 - **Errors.** A bad body or a value the store refuses is 400 `invalid_body`. A broken global config.toml is 400 `invalid_config`, and nothing is written. No error, response, log line or event repeats a value. The log gets one line per change, such as `settings: saved linear.api_key (saved)`.
 - The routes pass the same checks as every other route: loopback Host (403), `content-type: application/json` (415), 64 KiB (413).
+
+### A Project's own Linear key (MET-409)
+A Project may keep its own Linear key. It has two fixed, write-only routes:
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| POST | `/api/projects/<name>/secrets/linear.api_key` | `{ "value": "…" }` | `{ "secret": ProjectSecretState, "checks": Check[] }` |
+| POST | `/api/projects/<name>/secrets/linear.api_key/remove` | `{}` | the same |
+
+- **ProjectSecretState** is `{ "project", "id", "set": boolean, "source": "saved (Project)" | "saved" | "1Password" | "env" | null, "stored": boolean }`. `stored` is true when the Project's own value is saved.
+- The value goes to `~/.harnessd/secrets/project.<name>.linear.api_key`, in the same `0700` folder, mode `0600`, through a temp file and a rename. A reference (`op://`, `env:`) is refused with 400 `invalid_body`: references stay global only, and a Project layer may not set `[secrets.*]` (D-091).
+- `<name>` must match the D-091 pattern and name a Project the daemon runs; else 404 `unknown_project`. No request text names a file.
+- `checks` are the `linear.*` checks of that Project's working repo, run again, with values masked.
+- **Lookup for a Project's loop and checks:** its own saved key, then the global `linear.api_key` (saved value or reference), then `LINEAR_API_KEY`. The loop reads the key on each Linear request, so a save needs no restart. The status engine names the Project's own key `saved (Project)`. When a Project uses Linear and no key resolves, `linear.key` keeps that Project in setup.
 
 ```sh
 curl -s -X POST -H 'content-type: application/json' -d '{"value":"op://Private/Linear/credential"}' http://127.0.0.1:4747/api/secrets/linear.api_key

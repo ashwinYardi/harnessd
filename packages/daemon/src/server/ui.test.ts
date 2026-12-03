@@ -10,7 +10,7 @@ import { startDaemon } from "./daemon.ts";
 import { createEventBus } from "./events.ts";
 import { createLogBuffer } from "./logs.ts";
 import { staticRoutes } from "./static.ts";
-import { agentsView, buildBoard, createBoardSource, createUiApi } from "./ui.ts";
+import { agentsView, buildBoard, createBoardSource, createUiApi, streamOf } from "./ui.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -636,4 +636,49 @@ test("agentsView carries a run's model and effort, and leaves both out when the 
   const none = bare.agents.find((a) => a.name === "backend")?.runs[0];
   assert.equal("model" in (none ?? {}), false);
   assert.equal("effort" in (none ?? {}), false);
+});
+
+test("a watcher attached to an open stream is held until that stream closes (MET-409 review R2)", async () => {
+  const bus = createEventBus({ instanceId: "live" });
+  let held = 0;
+  const watch = () => {
+    held += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      held -= 1;
+    };
+  };
+  const attaches = new Set<(w: () => () => void) => void>();
+  const daemon = await startDaemon({
+    routes: [
+      {
+        method: "GET",
+        path: "/api/events",
+        handler: () =>
+          streamOf(bus, [], (attach) => {
+            attaches.add(attach);
+            return () => attaches.delete(attach);
+          }),
+      },
+    ],
+  });
+  try {
+    const res = await fetch(`${daemon.url}/api/events`);
+    const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+    await reader.read();
+    assert.equal(attaches.size, 1, "the open stream can take a later watcher");
+    for (const attach of attaches) attach(watch);
+    assert.equal(held, 1);
+    await reader.cancel();
+    for (let i = 0; i < 100 && (held > 0 || attaches.size > 0); i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(held, 0, "closing the stream releases the watcher it gained later");
+    assert.equal(attaches.size, 0, "a closed stream takes no more watchers");
+  } finally {
+    await daemon.close();
+    bus.close();
+  }
 });

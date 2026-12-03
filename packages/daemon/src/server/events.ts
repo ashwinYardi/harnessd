@@ -336,6 +336,13 @@ export interface EventHub {
   readonly root: EventBus;
   /** One Project's stream. Its publish tags the event with the Project. */
   project(name: string): EventBus | undefined;
+  /**
+   * Opens the stream of a Project added while the daemon runs (MET-409), or returns the
+   * one it has. From then on the root stream tags Project events as the Project count says.
+   */
+  addProject(name: string): EventBus;
+  /** Closes and forgets a stream addProject opened, when a live add rolls back (review R1). */
+  removeProject(name: string): void;
   /** Stops every stream. */
   close(): void;
 }
@@ -343,17 +350,15 @@ export interface EventHub {
 export function createEventHub(options: EventHubOptions): EventHub {
   const { projects, connectState, ...busOptions } = options;
   const rootBus = createEventBus(busOptions);
-  const streams = new Map<string, EventBus>(
-    projects.map((name) => [
-      name,
-      createEventBus({
-        ...busOptions,
-        // Each stream has its own seq, so a cursor from another stream must not match.
-        instanceId: `${rootBus.instanceId}.${name}`,
-      }),
-    ]),
-  );
-  const tagRoot = projects.length >= 2;
+  const streamFor = (name: string): EventBus =>
+    createEventBus({
+      ...busOptions,
+      // Each stream has its own seq, so a cursor from another stream must not match.
+      instanceId: `${rootBus.instanceId}.${name}`,
+    });
+  const streams = new Map<string, EventBus>(projects.map((name) => [name, streamFor(name)]));
+  // Read on each publish: a Project added live can make the count two (MET-409).
+  const tagRoot = (): boolean => streams.size >= 2;
 
   const publishGlobal = (event: ServerEvent): void => {
     const plain = withoutProject(event);
@@ -363,7 +368,7 @@ export function createEventHub(options: EventHubOptions): EventHub {
   const publishFor = (name: string, event: ServerEvent): void => {
     const tagged: ServerEvent = { ...event, project: name };
     streams.get(name)?.publish(tagged);
-    rootBus.publish(tagRoot ? tagged : withoutProject(tagged));
+    rootBus.publish(tagRoot() ? tagged : withoutProject(tagged));
   };
   const close = (): void => {
     rootBus.close();
@@ -391,6 +396,19 @@ export function createEventHub(options: EventHubOptions): EventHub {
   return {
     root: view(rootBus, publishGlobal),
     project: (name) => views.get(name),
+    addProject(name) {
+      const known = views.get(name);
+      if (known !== undefined) return known;
+      streams.set(name, streamFor(name));
+      const added = view(streams.get(name) as EventBus, (event) => publishFor(name, event));
+      views.set(name, added);
+      return added;
+    },
+    removeProject(name) {
+      streams.get(name)?.close();
+      streams.delete(name);
+      views.delete(name);
+    },
     close,
   };
 }

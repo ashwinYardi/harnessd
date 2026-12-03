@@ -37,6 +37,8 @@ test("the durability map marks log, job and stored chat items durable", () => {
     "coordinator.state": "ephemeral",
     // A Recheck's per-fact progress is state for the running press only (MET-399).
     recheck: "ephemeral",
+    // The Project list after a live add is state: newest wins (MET-409).
+    projects: "ephemeral",
   });
 });
 

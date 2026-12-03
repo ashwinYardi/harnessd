@@ -2,7 +2,9 @@
 // `<HARNESSD_HOME>/secrets/`, written through a temp file and a rename. A secret can be a
 // reference instead: `op://…`, read with the 1Password CLI at use time, or `env:NAME`.
 // config.toml holds only the reference. Lookup: saved value or reference, then the
-// environment variable. No value ever reaches an error, a state or a log line.
+// environment variable. No value ever reaches an error, a state or a log line. A Project may
+// save its own Linear key as `project.<name>.linear.api_key` (MET-409); its lookup tries that
+// file first, then the global lookup. References stay global only (D-091).
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -10,6 +12,9 @@ import {
   hasControlChar,
   isSecretReference,
   OP_REFERENCE,
+  type ProjectSecretId,
+  type ProjectSecretSource,
+  type ProjectSecretState,
   SECRET_ENV,
   type SecretId,
   type SecretReferences,
@@ -18,6 +23,7 @@ import {
 } from "@harnessd/shared";
 import { applyTableKey, withFileLock } from "../config/edit.ts";
 import { parseConfigText } from "../config/load.ts";
+import { isProjectName } from "../config/project.ts";
 import { type Exec, execFile } from "../status/detect.ts";
 
 export {
@@ -31,7 +37,8 @@ export {
 
 export interface ResolvedSecret {
   value: string;
-  source: SecretSource;
+  /** `saved (Project)` only for a Project's own value (MET-409). */
+  source: ProjectSecretSource;
 }
 
 /** `invalid`: a value or reference to save was refused. `unreadable`: a lookup failed. */
@@ -59,9 +66,18 @@ export interface SecretStoreOptions {
 export interface SecretStore {
   /** Set or not, and where from. Never runs `op`. */
   state(id: SecretId): Promise<SecretState>;
-  /** The value and its source, or undefined when nothing is set. Throws SecretError. */
-  resolve(id: SecretId): Promise<ResolvedSecret | undefined>;
-  value(id: SecretId): Promise<string | undefined>;
+  /**
+   * The value and its source, or undefined when nothing is set. Throws SecretError. With a
+   * Project, that Project's own saved value comes first (MET-409).
+   */
+  resolve(id: SecretId, project?: string): Promise<ResolvedSecret | undefined>;
+  value(id: SecretId, project?: string): Promise<string | undefined>;
+  /** A Project's lookup: set or not, and where from. Never runs `op`. */
+  projectState(project: string, id: ProjectSecretId): Promise<ProjectSecretState>;
+  /** Saves a Project's own value. A reference is refused: references are global only. */
+  saveProject(project: string, id: ProjectSecretId, text: string): Promise<ProjectSecretState>;
+  /** Removes a Project's own value; its lookup falls back to the global one. */
+  removeProject(project: string, id: ProjectSecretId): Promise<ProjectSecretState>;
   /** Saves a value, or a reference when the text is `op://…` or `env:NAME`. */
   save(id: SecretId, text: string): Promise<SecretState>;
   /** Removes the saved value and the reference. The environment variable still applies. */
@@ -90,6 +106,14 @@ async function readOptional(path: string): Promise<string | undefined> {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw e;
   }
+}
+
+/** The file name of a Project's own secret. The name is checked, so no request text names a file. */
+function projectFile(project: string, id: ProjectSecretId): string {
+  if (!isProjectName(project)) {
+    throw new SecretError("invalid", "Use a Project name: lowercase letters, digits, . _ or -.");
+  }
+  return `project.${project}.${id}`;
 }
 
 /** Refuses a value without repeating it. */
@@ -135,7 +159,8 @@ export function createSecretStore(options: SecretStoreOptions): SecretStore {
     return next;
   }
 
-  const fileOf = (id: SecretId) => join(folder, id);
+  /** `id` is a fixed SecretId or the checked projectFile name. */
+  const fileOf = (id: string) => join(folder, id);
 
   async function references(): Promise<SecretReferences> {
     const text = await readOptional(configFile);
@@ -163,7 +188,7 @@ export function createSecretStore(options: SecretStoreOptions): SecretStore {
   }
 
   /** A saved value, read only from a plain owner-only file. */
-  async function savedOf(id: SecretId): Promise<string | undefined> {
+  async function savedOf(id: string): Promise<string | undefined> {
     if (!(await checkFolder())) return undefined;
     let info: Awaited<ReturnType<typeof lstat>>;
     try {
@@ -228,12 +253,15 @@ export function createSecretStore(options: SecretStoreOptions): SecretStore {
     return value;
   }
 
-  async function state(id: SecretId): Promise<SecretState> {
-    // A file that cannot be used still counts as saved, so Replace and Remove reach it.
-    const saved = await savedOf(id).catch((e: unknown) => {
+  /** A saved file, or "" when it exists but cannot be used, so Replace and Remove reach it. */
+  const storedOf = (file: string) =>
+    savedOf(file).catch((e: unknown) => {
       if (e instanceof SecretError) return "";
       throw e;
     });
+
+  async function state(id: SecretId): Promise<SecretState> {
+    const saved = await storedOf(id);
     if (saved !== undefined) return { id, set: true, source: "saved", stored: true };
     const reference = await referenceOf(id);
     if (reference !== undefined) {
@@ -245,7 +273,20 @@ export function createSecretStore(options: SecretStoreOptions): SecretStore {
       : { id, set: false, source: null, stored: false };
   }
 
-  async function resolve(id: SecretId): Promise<ResolvedSecret | undefined> {
+  async function projectState(project: string, id: ProjectSecretId): Promise<ProjectSecretState> {
+    const own = await storedOf(projectFile(project, id));
+    if (own !== undefined) {
+      return { project, id, set: true, source: "saved (Project)", stored: true };
+    }
+    const global = await state(id);
+    return { project, id, set: global.set, source: global.source, stored: false };
+  }
+
+  async function resolve(id: SecretId, project?: string): Promise<ResolvedSecret | undefined> {
+    if (project !== undefined && id === "linear.api_key") {
+      const own = await savedOf(projectFile(project, id));
+      if (own !== undefined) return { value: remember(own), source: "saved (Project)" };
+    }
     const saved = await savedOf(id);
     if (saved !== undefined) return { value: remember(saved), source: "saved" };
     const reference = await referenceOf(id);
@@ -283,7 +324,7 @@ export function createSecretStore(options: SecretStoreOptions): SecretStore {
     });
   }
 
-  async function writeValue(id: SecretId, value: string): Promise<void> {
+  async function writeValue(id: string, value: string): Promise<void> {
     if (!(await checkFolder())) await mkdir(folder, { recursive: true, mode: 0o700 });
     await chmod(folder, 0o700);
     const tmp = join(folder, `.${id}.${process.pid}.${randomUUID()}.tmp`);
@@ -299,8 +340,32 @@ export function createSecretStore(options: SecretStoreOptions): SecretStore {
   return {
     state,
     resolve,
-    async value(id) {
-      return (await resolve(id))?.value;
+    async value(id, project) {
+      return (await resolve(id, project))?.value;
+    },
+    projectState,
+    saveProject(project, id, raw) {
+      return serial(async () => {
+        const file = projectFile(project, id);
+        const text = raw.trim();
+        if (isSecretReference(text)) {
+          throw new SecretError(
+            "invalid",
+            "A Project key is a value. Save an op:// or env: reference in Settings, Connections; it applies to every Project.",
+          );
+        }
+        checkValue(id, text);
+        remember(text);
+        await writeValue(file, text);
+        cache.clear();
+        return projectState(project, id);
+      });
+    },
+    removeProject(project, id) {
+      return serial(async () => {
+        await rm(fileOf(projectFile(project, id)), { force: true });
+        return projectState(project, id);
+      });
     },
     save(id, raw) {
       return serial(async () => {

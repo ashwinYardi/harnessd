@@ -145,6 +145,37 @@ export async function loadConfigForRepo(options: {
   });
 }
 
+/**
+ * Why a Project add was refused (D-091). The CLI prints the message; POST /api/projects maps
+ * the code to its HTTP error (MET-409).
+ */
+export type ProjectAddErrorCode =
+  | "invalid_name"
+  | "no_repo"
+  | "invalid_task_source"
+  | "project_exists"
+  | "repo_in_project"
+  | "not_a_repo"
+  | "lock_held";
+
+export class ProjectAddError extends Error {
+  readonly code: ProjectAddErrorCode;
+
+  constructor(code: ProjectAddErrorCode, message: string) {
+    super(message);
+    this.name = "ProjectAddError";
+    this.code = code;
+  }
+}
+
+/**
+ * The task source a new Project selects (D-087, D-088): Linear with its team and optional
+ * project filter, or the markdown tasks in <repo>/.harnessd/tasks/.
+ */
+export type NewProjectTaskSource =
+  | { source: "linear"; teamId: string; project?: string }
+  | { source: "markdown" };
+
 export interface CreateProjectOptions {
   globalDir: string;
   name: string;
@@ -154,6 +185,14 @@ export interface CreateProjectOptions {
   home?: string;
   /** How long to wait for another add's lock. Defaults to 10 seconds; tests shorten it. */
   lockWaitMs?: number;
+  /** Written as `task_source` and `[linear]`; unset writes neither (the CLI add). */
+  taskSource?: NewProjectTaskSource;
+  /**
+   * Runs after the rename, while the add still holds the lock: the daemon's live start
+   * (MET-409 review R1). When it throws, the folder is removed under the same lock and the
+   * error goes on, so a failed start never leaves a Project on disk and never waits for a lock.
+   */
+  onCreated?: (project: Project) => Promise<void>;
 }
 
 /** One inline TOML value: a string, a string array, a table or an array of tables. */
@@ -209,9 +248,20 @@ export function agentTable(name: string, agent: Agent): string[] {
   return lines;
 }
 
-/** The Project config.toml: `repos` plus the roster copy. */
-export function projectConfigText(repos: readonly string[], merged: MergedConfig): string {
-  const lines = [`repos = ${tomlStringArray(repos)}`, ""];
+/** The Project config.toml: `repos`, the task source when one is given, and the roster copy. */
+export function projectConfigText(
+  repos: readonly string[],
+  merged: MergedConfig,
+  taskSource?: NewProjectTaskSource,
+): string {
+  const lines = [`repos = ${tomlStringArray(repos)}`];
+  if (taskSource !== undefined) lines.push(`task_source = ${tomlString(taskSource.source)}`);
+  lines.push("");
+  if (taskSource?.source === "linear") {
+    lines.push("[linear]", `team_id = ${tomlString(taskSource.teamId)}`);
+    if (taskSource.project !== undefined) lines.push(`project = ${tomlString(taskSource.project)}`);
+    lines.push("");
+  }
   for (const name of Object.keys(merged.agents).sort()) {
     const agent = merged.agents[name];
     if (agent === undefined) continue;
@@ -244,11 +294,12 @@ function isAlive(pid: number): boolean {
 async function lockHeldError(lock: string): Promise<Error> {
   const pid = Number.parseInt((await readOptional(join(lock, "pid")))?.trim() ?? "", 10);
   if (Number.isInteger(pid) && pid > 0 && !isAlive(pid)) {
-    return new Error(
+    return new ProjectAddError(
+      "lock_held",
       `${lock} is left by process ${pid}, which has stopped; remove it and try again`,
     );
   }
-  return new Error(`another Project add holds ${lock}; try again`);
+  return new ProjectAddError("lock_held", `another Project add holds ${lock}; try again`);
 }
 
 /**
@@ -285,6 +336,17 @@ export async function withAddLock<T>(
 }
 
 /**
+ * Removes a folder this add just made. The caller holds the add lock. It renames the folder
+ * to `.<name>.rollback` first (a dot folder is never listed as a Project), then deletes it.
+ */
+async function removeCreated(parent: string, project: Project): Promise<void> {
+  const trash = join(parent, `.${project.name}.rollback`);
+  await rm(trash, { recursive: true, force: true });
+  await rename(project.dir, trash);
+  await rm(trash, { recursive: true, force: true });
+}
+
+/**
  * Creates a Project folder: config.toml with `repos` and the global roster copy, an
  * AGENTS.md, and empty vault/, state/ and coordinator/ folders. It builds in a temp
  * folder and renames it into place, so a failure leaves no half Project (D-091). The
@@ -293,28 +355,34 @@ export async function withAddLock<T>(
 export async function createProject(options: CreateProjectOptions): Promise<Project> {
   const { globalDir, name } = options;
   if (!isProjectName(name)) {
-    throw new Error(
+    throw new ProjectAddError(
+      "invalid_name",
       `invalid Project name "${name}": use lowercase letters, digits, dot, underscore or dash, starting with a letter or digit`,
     );
   }
   const repos = [...new Set(options.repos.map((repo) => resolve(repo)))];
-  if (repos.length === 0) throw new Error("at least one repo is required");
+  if (repos.length === 0) throw new ProjectAddError("no_repo", "at least one repo is required");
 
   const merged = await loadConfig({
     globalDir,
     ...(options.home === undefined ? {} : { home: options.home }),
   });
-  const config = projectConfigText(repos, merged);
+  const config = projectConfigText(repos, merged, options.taskSource);
 
   const dir = projectDir(globalDir, name);
   const parent = projectsDir(globalDir);
   await mkdir(parent, { recursive: true });
   return withAddLock(parent, options.lockWaitMs ?? LOCK_WAIT_MS, async () => {
-    if (await exists(dir)) throw new Error(`Project "${name}" already exists at ${dir}`);
+    if (await exists(dir)) {
+      throw new ProjectAddError("project_exists", `Project "${name}" already exists at ${dir}`);
+    }
     for (const repo of repos) {
       const other = await findProjectForRepo(globalDir, repo);
       if (other !== undefined) {
-        throw new Error(`${repo} is already listed in Project "${other.name}"`);
+        throw new ProjectAddError(
+          "repo_in_project",
+          `${repo} is already listed in Project "${other.name}"`,
+        );
       }
     }
     const temp = join(parent, `.${name}.tmp`);
@@ -330,6 +398,15 @@ export async function createProject(options: CreateProjectOptions): Promise<Proj
       await rm(temp, { recursive: true, force: true });
       throw e;
     }
-    return { name, dir, repos };
+    const project: Project = { name, dir, repos };
+    if (options.onCreated !== undefined) {
+      try {
+        await options.onCreated(project);
+      } catch (e) {
+        await removeCreated(parent, project);
+        throw e;
+      }
+    }
+    return project;
   });
 }

@@ -850,6 +850,52 @@ test("Linear and Slack read through the secret store and name the source, never 
   assert.equal(byId(env, "slack.webhook").detail, "set (env)");
 });
 
+test("a Project's own Linear key is used first and named 'saved (Project)', masked (MET-409)", async () => {
+  const w = await world();
+  const own = "lin_api_PROJECTOWNKEY123456";
+  const global = "lin_api_GLOBALSAVED654321";
+  await mkdir(join(w.globalDir, "projects", "app"), { recursive: true });
+  await writeFile(
+    join(w.globalDir, "projects", "app", "config.toml"),
+    `repos = [${JSON.stringify(w.repoDir)}]\n`,
+  );
+  const store = createSecretStore({ globalDir: w.globalDir, env: w.options.env });
+  await store.save("linear.api_key", global);
+  await store.saveProject("app", "linear.api_key", own);
+  const seen: string[] = [];
+  const fetchLinear = (async (url: string | URL | Request, init?: RequestInit) => {
+    seen.push(String(new Headers(init?.headers).get("authorization")));
+    return (w.options.fetch as typeof fetch)(url, init);
+  }) as typeof fetch;
+  const checks = await runStatus({ ...w.options, fetch: fetchLinear, connectionsOnly: ["linear"] });
+  assert.equal(byId(checks, "linear.key").detail, "accepted (saved (Project))");
+  assert.ok(seen.length > 0, "Linear was asked");
+  assert.ok(
+    seen.every((auth) => auth.includes(own)),
+    "the Project key reaches Linear",
+  );
+  assert.doesNotMatch(JSON.stringify(checks), /PROJECTOWNKEY|GLOBALSAVED/);
+
+  // A repo in no Project, or a Project with no own key, uses the global lookup.
+  await store.removeProject("app", "linear.api_key");
+  const after = await runStatus({ ...w.options, connectionsOnly: ["linear"] });
+  assert.equal(byId(after, "linear.key").detail, "accepted (saved)");
+});
+
+test("a Project on Linear with no key resolving keeps linear.key as a setup blocker (MET-409)", async () => {
+  const w = await world();
+  await mkdir(join(w.globalDir, "projects", "app"), { recursive: true });
+  await writeFile(
+    join(w.globalDir, "projects", "app", "config.toml"),
+    `repos = [${JSON.stringify(w.repoDir)}]\ntask_source = "linear"\n\n[linear]\nteam_id = "MET"\n`,
+  );
+  const env = { ...w.options.env, LINEAR_API_KEY: "" };
+  const checks = await runStatus({ ...w.options, env, projectChecks: true });
+  const key = byId(checks, "linear.key");
+  assert.equal(key.state, "missing");
+  assert.equal(isBlocking(key), true);
+});
+
 test("a reference that cannot be read fails linear.key with the reason, and warns for Slack", async () => {
   const w = await world();
   await writeFile(
