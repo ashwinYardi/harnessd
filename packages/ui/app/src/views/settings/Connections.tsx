@@ -1,6 +1,8 @@
 // Settings → Connections (MET-28): GitHub, Linear, Slack, git, the port and the skill pack,
 // each with its doctor checks, the fix for a failure and Check again. Linear and Slack take
-// their secret in a write-only field (MET-33). No secret is ever shown.
+// their secret in a write-only field (MET-33). No secret is ever shown. Under a Project
+// (MET-410), the page also holds the Project's own Linear key (MET-409); the daemon-wide
+// checks and the task source stay the daemon's, and the page says so in plain lines.
 import { RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ServiceLogo } from "../../components/service-logo.tsx";
@@ -22,6 +24,7 @@ import { connectionCards } from "../../lib/setup.ts";
 import { checksFor } from "../../lib/task-source.ts";
 import { readSecrets } from "../../setupApi.ts";
 import { StudioEmptyState, StudioErrorState } from "../common.tsx";
+import { ProjectKey } from "./ProjectKey.tsx";
 import { CheckLine, StateBadge } from "./parts.tsx";
 import { SecretField } from "./SecretField.tsx";
 import { TaskSourceCard } from "./TaskSourceCard.tsx";
@@ -73,7 +76,6 @@ export function Connections({
   taskSource?: TaskSourceState | undefined;
 }) {
   const s = status.status;
-  const [projectKey, setProjectKey] = useState<SecretState | "unchecked">("unchecked");
   const linear = secretFor("linear");
   const { secrets, put, retry } = useSecrets();
   const cards =
@@ -105,9 +107,15 @@ export function Connections({
   return (
     <div className="grid gap-3 sm:grid-cols-2">
       {project !== undefined && (
-        <p className="text-muted-foreground text-xs sm:col-span-2">
-          Task source is configured in this Project’s config.toml.
-        </p>
+        <div
+          className="grid gap-0.5 text-muted-foreground text-xs sm:col-span-2"
+          data-slot="connections-project"
+        >
+          <p>This Project’s task source is set in its config.toml and is not read here.</p>
+          <p>
+            The checks below run for the daemon’s primary repo; they are shared by all Projects.
+          </p>
+        </div>
       )}
       {project !== undefined && linear && (
         <Card className="shadow-[var(--shadow-1)]">
@@ -118,16 +126,7 @@ export function Connections({
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <SecretField
-              onSaved={(state) => {
-                setProjectKey(state);
-                void status.retry();
-              }}
-              project={project}
-              spec={linear}
-              state={projectKey}
-              title={`${project} Linear`}
-            />
+            <ProjectKey project={project} spec={linear} title={`${project} Linear`} />
           </CardContent>
         </Card>
       )}

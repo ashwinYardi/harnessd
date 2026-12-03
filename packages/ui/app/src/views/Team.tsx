@@ -563,7 +563,9 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
   >({ status: "loading" });
   const loadTeam = useCallback(async () => {
     try {
-      const { agents: rows, revision } = await readTeam();
+      // The read names the Project it runs for (review R1): the one selected at this call,
+      // not the mutable one a switch moves while the read is in flight.
+      const { agents: rows, revision } = await readTeam(selectedProject());
       // An older daemon answers without a list; the cards then show what the snapshot has.
       setTeam({ status: "ready", agents: rows ?? [], ...(revision ? { revision } : {}) });
     } catch (e) {
@@ -717,6 +719,9 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
     async (agent: AgentView, next: Draft, sendEffort = false) => {
       if (saving.current) return;
       saving.current = true;
+      // The edit began in this Project (review R1): the read, the write and the retry all
+      // stay here, even if a Project switch lands while the read is in flight.
+      const at = selectedProject();
       setSavePending(true);
       setLatestSaveName(agent.name);
       setDrafts((d) => ({ ...d, [agent.name]: next }));
@@ -731,7 +736,7 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
           let fresh: TeamAgent[];
           let revision: string | undefined;
           try {
-            const read = await readTeam();
+            const read = await readTeam(at);
             fresh = read.agents ?? [];
             revision = read.revision;
           } catch (e) {
@@ -756,7 +761,7 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
               : { name: row.name, role: row.role, harness: row.harness, model: row.model },
           );
           try {
-            const res = await saveTeam(rows, revision, layerRef.current);
+            const res = await saveTeam(rows, revision, layerRef.current, at);
             setTeam({ status: "ready", agents: res.agents ?? [] });
             noteShadowed(res.shadowed);
 
@@ -768,7 +773,7 @@ export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext
               },
             }));
             // The saved rows remain usable if the follow-up read fails.
-            await readTeam().then(
+            await readTeam(at).then(
               (saved) =>
                 setTeam({
                   status: "ready",

@@ -6,6 +6,7 @@ import type { CoordinatorAnswerItem, CoordinatorItem } from "@harnessd/shared";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { selectProject } from "../lib/projects.ts";
 import { CoordinatorComposer, coordinatorHarnessOptions } from "./coordinator-composer.tsx";
 import { CoordinatorThread, OPEN_ISSUE_EVENT } from "./coordinator-thread.tsx";
 
@@ -135,6 +136,15 @@ let posts: Array<{ url: string; body: unknown }> = [];
 let postAnswer: { status: number; body: unknown } | undefined;
 /** When set, POST answers are held until the test releases them (review R2's race). */
 let postGate: Promise<void> | undefined;
+/** When set, the read of this path is held until the test releases it (review R1's race). */
+let heldRead: { path: string; promise: Promise<void>; open: () => void } | undefined;
+const holdRead = (path: string): void => {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  heldRead = { path, promise, open };
+};
 let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
 
 const pushFrame = (type: string, data: unknown): void => {
@@ -175,7 +185,10 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
         | { threadId: string; version: number; items: CoordinatorItem[] }
         | undefined) ?? { threadId: "demo", version: 1, items: THREAD })
     : READS[url];
-  return new Response(JSON.stringify(thread ?? {}), {
+  if (heldRead?.path === url) await heldRead.promise;
+  // A Project-scoped read answers with its own fixture, or its unscoped one (review R1).
+  const read = thread ?? READS[url.replace(/^\/api\/projects\/[^/]+\//, "/api/")];
+  return new Response(JSON.stringify(read ?? {}), {
     headers: { "content-type": "application/json" },
   });
 };
@@ -201,6 +214,7 @@ beforeEach(() => {
   posts = [];
   postAnswer = undefined;
   postGate = undefined;
+  heldRead = undefined;
 });
 
 afterEach(() => {
@@ -380,6 +394,58 @@ test("the composer's model menu lists Claude Code's live models and the effort m
     ],
   });
   expect(composerTrigger("Effort of coordinator")?.textContent).toContain("high");
+});
+
+test("the composer's picker save stays in the Project the pick happened in (review R1)", async () => {
+  selectProject("api");
+  READS["/api/projects/api/team"] = {
+    agents: [{ name: "coordinator", role: "coordinator", harness: "claude-code", model: "" }],
+    revision: "r1",
+  };
+  // The other Project's roster differs, so a save that resolved it is detectable.
+  READS["/api/projects/web/team"] = {
+    agents: [{ name: "coordinator", role: "coordinator", harness: "codex", model: "gpt-5" }],
+    revision: "w1",
+  };
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    // The save's pre-write read is held, and the selection moves while it is in flight.
+    holdRead("/api/projects/api/team");
+    postAnswer = { status: 200, body: { agents: [], synced: [] } };
+    const effort = composerTrigger("Effort of coordinator");
+    await act(async () => {
+      effort?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const high = [...document.querySelectorAll('[data-slot="select-item"]')].find(
+      (el) => el.textContent === "high",
+    );
+    await mousedown(high);
+    selectProject("web");
+    heldRead?.open();
+    await flush();
+    // The write went to the Project the pick happened in, with that Project's roster.
+    const save = posts.find((p) => p.url.endsWith("/api/team"));
+    expect(save?.url).toBe("/api/projects/api/team");
+    expect(save?.body).toEqual({
+      agents: [
+        {
+          name: "coordinator",
+          role: "coordinator",
+          harness: "claude-code",
+          model: "",
+          effort: "high",
+        },
+      ],
+      revision: "r1",
+    });
+    expect(posts.some((p) => p.url.includes("/projects/web/"))).toBe(false);
+  } finally {
+    delete READS["/api/projects/api/team"];
+    delete READS["/api/projects/web/team"];
+    selectProject(undefined);
+  }
 });
 
 test("a failed model list in the composer shows the reason and still takes a typed model", async () => {

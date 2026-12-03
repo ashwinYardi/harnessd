@@ -60,7 +60,7 @@ import {
 import { sharedEvents } from "../lib/events.ts";
 import { newIdempotencyKey, type WriteFailure, writeFailure } from "../lib/issue-writes.ts";
 import { renderMarkdown } from "../lib/markdown.tsx";
-import { projectPath } from "../lib/projects.ts";
+import { projectPath, selectedProject } from "../lib/projects.ts";
 import { isExpandAllShortcut, isStopShortcut } from "../lib/shortcut.ts";
 import { coordinatorCardState, localClock, mergesToday } from "../lib/studio.ts";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
@@ -505,7 +505,8 @@ export function useCoordinatorPickers() {
 
   const loadTeam = useCallback(async () => {
     try {
-      const read = await readTeam();
+      // The read names the Project it runs for (review R1): the one selected at this call.
+      const read = await readTeam(selectedProject());
       setRows(read.agents ?? []);
       setTeamError(undefined);
     } catch (e) {
@@ -574,12 +575,15 @@ export function useCoordinatorPickers() {
       setSaving(true);
       setError(undefined);
       setDraft(next);
+      // The edit began in this Project (review R1): the read, the write and the retry all
+      // stay here, even if a Project switch lands while the read is in flight.
+      const at = selectedProject();
       try {
         for (let attempt = 0; ; attempt++) {
           let fresh: TeamAgent[];
           let revision: string | undefined;
           try {
-            const read = await readTeam();
+            const read = await readTeam(at);
             fresh = read.agents ?? [];
             revision = read.revision;
           } catch (e) {
@@ -603,7 +607,7 @@ export function useCoordinatorPickers() {
               : { name: agent.name, role: agent.role, harness: agent.harness, model: agent.model },
           );
           try {
-            const saved = await saveTeam(sent, revision);
+            const saved = await saveTeam(sent, revision, undefined, at);
             setRows(saved.agents ?? fresh);
             return;
           } catch (e) {

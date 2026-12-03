@@ -11,6 +11,7 @@ import type {
   Job,
   JobView,
   LoopView,
+  ProjectSecretAnswer,
   RecheckAnswer,
   SetupHarnessId,
   TeamAgent,
@@ -23,7 +24,7 @@ import { SETUP_HARNESSES } from "@harnessd/shared";
 import { post, request } from "./api.ts";
 import type { EventsClient } from "./lib/events.ts";
 import { jobKey } from "./lib/opencode.ts";
-import { projectPath } from "./lib/projects.ts";
+import { projectPath, scopedPath } from "./lib/projects.ts";
 import type { SecretId, SecretState } from "./lib/secrets.ts";
 
 /**
@@ -103,8 +104,14 @@ export const readOpencodeModels = () => request<OpencodeModels>("/api/setup/open
 /** The path value must be a provider the daemon listed; the body is always `{}`. */
 export const signinOpencodeProvider = (provider: string) =>
   post<Job>(`/api/setup/opencode/providers/${encodeURIComponent(provider)}/signin`, {});
-/** GET /api/team also answers with a revision: the picker save carries it (review R1). */
-export const readTeam = () =>
+/**
+ * GET /api/team also answers with a revision: the picker save carries it (review R1).
+ * `project` binds the route to the Project the edit began in (review R1, send-back): the
+ * mutable selection moves when a Project switch lands while a read is in flight, so a save
+ * that resolved it could read and write another Project's roster. Undefined is the legacy
+ * loop, which keeps the unscoped route.
+ */
+export const readTeam = (project?: string | undefined) =>
   request<{
     agents: TeamAgent[];
     revision?: string;
@@ -112,10 +119,10 @@ export const readTeam = () =>
     limits?: TeamLimits;
     /** The installed, enabled skills and the roles that keep each (MET-396). */
     skills?: TeamSkill[];
-  }>(projectPath("/api/team"));
+  }>(scopedPath("/api/team", project));
 /** POST /api/limits/token-budget (D-089): a 409 `stale_limits` means the revision is old. */
-export const saveTokenBudget = (body: TokenBudgetBody) =>
-  post<TokenBudgetAnswer>(projectPath("/api/limits/token-budget"), body);
+export const saveTokenBudget = (body: TokenBudgetBody, project?: string | undefined) =>
+  post<TokenBudgetAnswer>(scopedPath("/api/limits/token-budget", project), body);
 /** A row's `fallbacks` is the new list, or null for the role default (D-085). */
 export type TeamSaveRow = Omit<
   TeamAgent,
@@ -128,14 +135,20 @@ export type TeamSaveRow = Omit<
 };
 /** The config file a Team save writes: this repo's, or the global one for every repo (MET-387). */
 export type TeamLayer = "repo" | "global";
-export const saveTeam = (agents: TeamSaveRow[], revision?: string, layer?: TeamLayer) =>
+/** `project` binds the save to the Project the edit began in (review R1, send-back). */
+export const saveTeam = (
+  agents: TeamSaveRow[],
+  revision?: string,
+  layer?: TeamLayer,
+  project?: string | undefined,
+) =>
   post<{
     agents: TeamAgent[];
     synced: string[];
     syncError?: string;
     /** On a global save: the fields the repo's config.toml still sets, by agent. */
     shadowed?: Record<string, string[]>;
-  }>(projectPath("/api/team"), {
+  }>(scopedPath("/api/team", project), {
     agents,
     ...(layer ? { layer } : {}),
     // A save against a roster that changed since the read is rejected with a 409 (R1).
@@ -182,3 +195,16 @@ export const readSecrets = () => request<{ secrets: SecretState[] }>("/api/secre
 export const saveSecret = (id: SecretId, value: string) =>
   post<SecretSaved>(`/api/secrets/${id}`, { value });
 export const removeSecret = (id: SecretId) => post<SecretSaved>(`/api/secrets/${id}/remove`, {});
+/**
+ * A Project's own Linear key (MET-409): write-only, and bound to the Project the path names,
+ * never the mutable selection, so a switch while a save is in flight cannot move it.
+ */
+export const saveProjectKey = (project: string, value: string) =>
+  post<ProjectSecretAnswer>(`/api/projects/${encodeURIComponent(project)}/secrets/linear.api_key`, {
+    value,
+  });
+export const removeProjectKey = (project: string) =>
+  post<ProjectSecretAnswer>(
+    `/api/projects/${encodeURIComponent(project)}/secrets/linear.api_key/remove`,
+    {},
+  );

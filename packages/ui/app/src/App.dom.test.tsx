@@ -9,6 +9,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App.tsx";
 import { toast } from "./components/ui/toast.tsx";
+import { selectProject } from "./lib/projects.ts";
 import { VIEWS } from "./lib/views.ts";
 import { ROUTES } from "./routes.tsx";
 
@@ -715,6 +716,13 @@ test("the legacy loop's Settings pages carry no Project line", async () => {
   location.hash = "#/settings/harnesses";
   await renderApp();
   expect(document.querySelector('[data-slot="settings-shared"]')).toBeNull();
+  // Connections too: no Project note, no task-source line.
+  const connections = document.querySelector<HTMLAnchorElement>('a[href="#/settings/connections"]');
+  await act(async () => {
+    connections?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('[data-slot="connections-project"]')).toBeNull();
 });
 
 test("Connections can remove the selected Project's Linear key without touching the global key", async () => {
@@ -748,6 +756,87 @@ test("Connections can remove the selected Project's Linear key without touching 
   } finally {
     delete READS[endpoint];
     READS["/api/status"] = previous;
+  }
+});
+
+test("Connections saves the selected Project's Linear key on the Project's route", async () => {
+  READS["/api/projects"] = PROJECTS;
+  const endpoint = "/api/projects/web/secrets/linear.api_key";
+  READS[endpoint] = {
+    secret: {
+      project: "web",
+      id: "linear.api_key",
+      set: true,
+      stored: true,
+      source: "saved (Project)",
+    },
+    checks: [],
+  };
+  try {
+    location.hash = "#/p/web/settings/connections";
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    const form = document.querySelector('form[aria-label="web Linear API key"]');
+    const input = form?.querySelector<HTMLInputElement>("input");
+    expect(input).not.toBeNull();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+        input,
+        "lin_api_abc",
+      );
+      input?.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const save = [...(form?.querySelectorAll("button") ?? [])].find(
+      (button) => button.textContent === "Save",
+    );
+    await act(async () => save?.click());
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(requested).toContain(endpoint);
+    // The global key's routes stay out of a Project key save.
+    expect(requested).not.toContain("/api/secrets/linear.api_key");
+    // The field reports the key as saved and hides the value again.
+    expect(form?.querySelector("input")).toBeNull();
+    expect(form?.querySelector('[role="status"]')?.textContent).toContain("this Project");
+  } finally {
+    delete READS[endpoint];
+  }
+});
+
+test("Connections under a Project says the task source is not read here and the checks are shared", async () => {
+  READS["/api/projects"] = PROJECTS;
+  location.hash = "#/p/web/settings/connections";
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  const note = document.querySelector('[data-slot="connections-project"]');
+  expect(note?.textContent).toContain("config.toml");
+  expect(note?.textContent).toContain("not read here");
+  expect(note?.textContent).toContain("shared by all Projects");
+});
+
+test("the Settings Team save stays in the Project the page read (review R1)", async () => {
+  READS["/api/projects"] = PROJECTS;
+  READS["/api/projects/api/team"] = {
+    agents: [{ name: "coordinator", role: "coordinator", harness: "claude-code", model: "" }],
+    revision: "r1",
+  };
+  try {
+    location.hash = "#/p/api/settings/team";
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    // The selection moves while the page is open; the save keeps the page's Project.
+    selectProject("web");
+    const save = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === "Save and sync",
+    );
+    expect(save).toBeDefined();
+    await act(async () => save?.click());
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(requested).toContain("/api/projects/api/team");
+    // No read or write reached the other Project: the page never re-routes.
+    expect(requested.filter((url) => url.startsWith("/api/projects/web/"))).toEqual([]);
+  } finally {
+    delete READS["/api/projects/api/team"];
+    selectProject(undefined);
   }
 });
 
