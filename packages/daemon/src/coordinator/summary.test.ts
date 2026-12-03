@@ -11,6 +11,7 @@ import {
   type DailySummaryOptions,
   lastSummarySlot,
   limitedTime,
+  postDailySummaries,
   type SummaryState,
   type SummaryStore,
 } from "./summary.ts";
@@ -370,4 +371,22 @@ test("a metrics view that never loaded leaves the line out and logs it (MET-289)
   assert.equal(await h.summary.check(), true);
   assert.doesNotMatch(h.posts[0] ?? "", /Loop metrics/);
   assert.deepEqual(h.logs, ["summary: the metrics file has not loaded; line left out"]);
+});
+
+test("due summaries post together with one section per Project", async () => {
+  const alpha = harness("2026-11-20T14:00:00Z", undefined, { project: () => "alpha" });
+  const beta = harness("2026-11-20T14:00:00Z", undefined, { project: () => "beta" });
+  const posts: string[] = [];
+  const check = () =>
+    postDailySummaries([alpha.summary.check, beta.summary.check], (text) => posts.push(text));
+  await check();
+  await alpha.notifier.notify(merged);
+  await beta.notifier.notify(blocked);
+  alpha.at("2026-11-20T16:00:00Z");
+  beta.at("2026-11-20T16:00:00Z");
+  await check();
+  await check();
+  assert.equal(posts.length, 1);
+  assert.match(posts[0] ?? "", /alpha[\s\S]*MET-2[\s\S]*beta[\s\S]*MET-5/);
+  assert.deepEqual([...alpha.posts, ...beta.posts], []);
 });

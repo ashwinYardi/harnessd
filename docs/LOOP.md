@@ -1,6 +1,6 @@
 # The autonomy loop
 
-`harnessd run` polls Linear, splits Ready issues into sub-issues, runs one agent per sub-issue, has QA review every PR and merges what passes the gate (SPEC "Autonomy loop" steps 1 to 7, D-010, D-012, D-013, D-014). Code: `packages/daemon/src/coordinator/loop.ts`.
+`harnessd run` polls each Project’s task source, splits Ready issues into sub-issues, runs one agent per sub-issue, has QA review every PR and merges what passes the gate (SPEC "Autonomy loop" steps 1 to 7, D-010, D-012, D-013, D-014). Code: `packages/daemon/src/coordinator/loop.ts`.
 
 Agents and the coordinator talk through typed messages: see docs/PROTOCOL.md (D-065). The loop writes its `triage` messages as Linear comments (D-068).
 
@@ -14,9 +14,34 @@ harnessd run [dir] [--once] [--interval <seconds>] [--permission-mode <mode>]
 - **Checks at start.** Before the loop starts, `harnessd run` runs the checks of `harnessd doctor` (docs/INSTALL.md). A `warn` is printed and the loop starts (D-023). A blocking check that failed by timeout runs the checks again, up to 3 runs in total with a 15 s limit; a check that passes on a retry starts the loop with no Start press (D-042). On any other `fail` or `missing`, or without a Linear key or `linear.team_id`, it prints each blocker with its fix. Then it serves the app in **setup** and waits: the loop starts when every required check passes and the owner presses Start in the app (`POST /api/start`, D-026). With `--once` it exits 1 instead.
 - The loop ticks every 30 s by default. `--once` runs one tick and waits for its runs to finish.
 - Agents run with `--permission-mode auto` by default: nobody is there to approve prompts, and auto mode still screens risky actions. Each agent works in its own worktree (D-012), which keeps branches apart but is not a sandbox. `--permission-mode` overrides the default.
-- The local API and the web UI (docs/API.md) start with the loop on `127.0.0.1:<daemon.port>` (default 4747). Open that url in a browser to see the board. Its url goes to `~/.harnessd/state/daemon.json`, which is removed on a clean stop. A port already in use stops the command with an error; give a second loop its own `daemon.port`.
+- The local API and the web UI (docs/API.md) start with the loop on `127.0.0.1:<daemon.port>` (default 4747). Open that url in a browser to see the board. Its url goes to `~/.harnessd/state/daemon.json`, which is removed on a clean stop. A port already in use stops the command with an error. Every Project loop in the daemon shares the port.
 - Slack goes through `HARNESSD_SLACK_WEBHOOK_URL` (docs/INSTALL.md "Slack"). Without it, the start lines include one warning and nothing is posted. A due daily summary is checked at start and every minute.
 - SIGINT or SIGTERM stops the polling. Runs already started are allowed to finish. Queued Slack posts get up to 5 s.
+
+### Projects
+
+On startup, `harnessd run` first migrates the cwd repo into a Project when applicable (D-091).
+It then builds a loop for each Project in name order. If there are no Projects, it logs that
+the legacy cwd loop will run on its own. A Project works in its first listed repo. Startup
+names that repo once when the Project lists additional repos.
+
+Each loop merges the global, Project and working repo layers in that order. The working repo
+supplies worktrees, `[qa]`, `[merge]`, markdown tasks under `.harnessd/tasks` and the
+coordinator chat cwd. The Project owns its team, Ready queue, task source, coordinator thread
+and session, vault, and `state/loop.json`, metrics and summary files. Worktree sync uses
+these same layers. The memory MCP `project` scope and grill notes and drafts use the Project vault.
+
+A blocking harness check keeps all Projects in setup. A failed config or task-source check
+affects its own Project. The `tasks.source.shared` check keeps later Projects in setup when
+they select the same Linear team and project filter. Its detail names the first Project by name.
+Markdown queues live in their working repos and do not collide.
+
+The scheduler shares the global `limits.max_projects` (default 2) and `limits.max_runs`
+(default 4) caps across the daemon. Each Project also has `max_parents` and `max_concurrent`
+(both default 1). A harness hold applies in every Project. One pause flag and the pause API
+stop runs across the daemon. Slack uses one webhook, prefixes notices with the Project name
+when there are two or more Projects, and groups the daily summary by Project.
+
 
 ## One tick
 1. **Re-queue.** Any run recorded in `loop.json` that this process does not own was left by a previous process. Its worktree is removed unless it holds unshipped work; then it is kept and the sub-issue resumes in it. Its sub-issue goes back to Ready, with no attempt counted. A run a pause had already marked keeps its worktree (see Pause).
@@ -722,19 +747,19 @@ The merge gate (D-013). Code: `packages/daemon/src/coordinator/merge.ts`. A PR m
 - `merge.method` (default `squash`) picks `--squash`, `--merge` or `--rebase`.
 
 ## Self-update
-When harnessd merges into its own repo, it rebuilds and restarts itself (MET-63). Code: `packages/daemon/src/selfupdate/` (the updater) and `packages/daemon/src/coordinator/loop.ts` (when it runs). `[daemon] self_update = false` turns it off (docs/CONFIG.md). The rules are in D-033 and D-042. `harnessd run` builds the updater when the start detection finds the install clone. It asks GitHub for the default branch, falls back to `origin/HEAD`, then to `main` when the remote sets no HEAD.
+When harnessd merges into its own repo, it rebuilds and restarts itself (MET-63). Code: `packages/daemon/src/selfupdate/` (the updater) and `packages/daemon/src/coordinator/loop.ts` (when it runs). `[daemon] self_update = false` turns it off (docs/CONFIG.md). The rules are in D-033 and D-042. `harnessd run` builds the updater when the start detection finds the install clone. Only the Project whose working repo is the install clone owns the updater and supplies the merge trigger. It asks GitHub for the default branch, falls back to `origin/HEAD`, then to `main` when the remote sets no HEAD.
 
 ```
 merge (harnessd or a human) ─┐
 daemon start and loop ticks ──┴─► check ─► pending ─► safe point ─► apply ─┬─► ok: restart, new process logs from -> to
-                                             │      (inFlight empty)       └─► blocked / failed: old build kept,
+                                             │      (all loops and chat idle)       └─► blocked / failed: old build kept,
                                   no dispatch, grill, split or merge                paused, Needs input, one notice
 ```
 
 - **Check.** The loop asks the updater for a target after each tick where the merge gate saw a PR merged, by harnessd or by a human. A pause in the same pass keeps the check for the first tick after resume. The merged part's parent is the **trigger issue**. The loop also checks at daemon start and on active ticks before it dispatches more work, so it finds merges outside the merge queue. A check that finds a new target outside the merge queue has no trigger issue. The updater finds no target when the repo is not the install clone, or the install already runs the default branch head. A `pending` record with no target left is dropped.
 - **Kept local changes.** A check does not block on the files harnessd writes itself: every path `harnessd sync` owns (`AGENTS.md`, `CLAUDE.md`, `.claude/settings.json`, `.claude/agents/`, the generated `.claude/skills/` and `.agents/` folders, `.mcp.json`, `.codex/`, `opencode.json`), the workspace vault `.harnessd/vault/`, and `.harnessd/config.toml`. Any other local change blocks the update. The check logs one line, `self-update: not updating: <reason>`, such as `self-update: not updating: Local changes in the install clone: src/x.ts`. It logs the same reason only once, and again when the reason changes or a target appears. A blocked check before a target exists does not pause the loop, send a notice or ask for input.
-- **Pending.** A target is recorded as `selfUpdate` in `loop.json` with the state `pending`. While it is pending, a tick dispatches nothing and skips grills, splits and merges. Runs in flight, grill and plan runs included, finish normally.
-- **Safe point.** The first tick with `inFlight` empty. A run that has run longer than its size budget (D-014: S 30 min, M 2 h) while the update waits is stopped like a paused run: its worktree is kept, it is listed under `interrupted` with the reason `self-update`, it goes back to Ready, and it counts no attempt. If the move to Ready fails, the run stays in `inFlight` and the next tick tries the move again. The run starts again in the same worktree after the restart.
+- **Pending.** A target is recorded as `selfUpdate` in `loop.json` with the state `pending`. While it is pending, every Project loop holds dispatch and skips grills, splits and merges. Runs in flight, grill and plan runs included, finish normally.
+- **Safe point.** The first tick with no run in flight in any Project and no active coordinator chat turn. A run that has run longer than its size budget (D-014: S 30 min, M 2 h) while the update waits is stopped like a paused run: its worktree is kept, it is listed under `interrupted` with the reason `self-update`, it goes back to Ready, and it counts no attempt. If the move to Ready fails, the run stays in `inFlight` and the next tick tries the move again. The run starts again in the same worktree after the restart.
 - **Apply.** The state becomes `applying` and is saved. The updater stashes the kept tracked changes under `harnessd self-update <from7>`, fast-forwards the install clone, and pops the stash. The kept untracked paths stay in place; a fast-forward that would add one of them is refused. It runs `pnpm install --frozen-lockfile` and `pnpm build` with the service's Node, then `harnessd sync` with the new build, and restarts through launchd. If the pop conflicts, it resets to `from` and pops the stash there; the update ends `blocked` and names the conflicting paths. A stash is never dropped before a clean pop. Until the restart, the old process dispatches nothing. The new process reads the `applying` record. If its build commit matches the target, it logs `self-update: <from7> -> <to7>` and sets the state to `done`. Otherwise, it changes the state to `pending` and checks for a target on the next unpaused tick.
 - **A race with the default branch.** When the default branch moves after the update check, the apply stops before it changes anything (the error `The origin commit changed after the update check.`). The loop then checks again once and applies the new target. If the branch still moves, the loop keeps the old build, drops the pending record, does not pause, sends no notice, and logs `self-update: <from7> -> <to7>: ... again; update dropped, runs stopped for it run again; the old build keeps running, no pause, the next check tries again`. "again" appears only when a second apply ran; if the second check failed or found no target, the line says `no second apply ran` and why. The dropped update keeps its trigger issue, so a later notice still reaches it, and runs the safe point stopped for the update run again. The next safe point, or the next merge, checks again. A real failure (a failed build, a local change that blocks) still pauses as below.
 - **Blocked or failed.** A local change that harnessd did not write blocks the update; harnessd never discards it. A failed pull, install, build or sync keeps the old build; harnessd never restarts into a broken build. Either way:

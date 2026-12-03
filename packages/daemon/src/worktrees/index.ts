@@ -7,6 +7,7 @@
  * a record that `recoverOnStartup` can reconcile.
  */
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -311,6 +312,25 @@ export async function resolveWorktreeRepo(cwd: string): Promise<{ repoDir: strin
   return { repoDir, name: basename(repoDir) };
 }
 
+/** Retains a repo's existing checkout and disambiguates identical branch paths across repos. */
+function ownedPath(
+  root: string,
+  name: string,
+  folder: string,
+  repoDir: string,
+  manifest: Manifest,
+): string {
+  const usual = join(root, name, folder);
+  const suffix = createHash("sha256").update(repoDir).digest("hex").slice(0, 12);
+  const distinct = join(root, `${name}-${suffix}`, folder);
+  if (manifest.entries.some((entry) => entry.path === distinct && entry.repoDir === repoDir)) {
+    return distinct;
+  }
+  return manifest.entries.some((entry) => entry.path === usual && entry.repoDir !== repoDir)
+    ? distinct
+    : usual;
+}
+
 /**
  * Creates `<root>/<repo-name>/<branch>` on a new branch from `base`. If the branch
  * already exists (a resumed task) it is checked out as is; if the worktree itself
@@ -320,10 +340,10 @@ export async function createWorktree(options: CreateWorktreeOptions): Promise<Wo
   const root = resolve(options.root ?? defaultWorktreesRoot());
   const { repoDir, name } = await resolveWorktreeRepo(options.repoDir);
   const branch = branchName(options.issueKey, options.title);
-  const path = join(root, name, branch);
   const pid = options.pid ?? process.pid;
 
   return updateManifest(root, async (manifest) => {
+    const path = ownedPath(root, name, branch, repoDir, manifest);
     const previous = manifest.entries.find((e) => e.path === path);
     const entry: WorktreeEntry = {
       issueKey: options.issueKey,
@@ -416,7 +436,6 @@ export async function checkoutWorktree(options: CheckoutWorktreeOptions): Promis
   const { repoDir, name } = await resolveWorktreeRepo(options.repoDir);
   const suffix = options.suffix === undefined ? "" : slugify(options.suffix);
   const folder = branchName(options.issueKey, options.title) + (suffix === "" ? "" : `-${suffix}`);
-  const path = join(root, name, folder);
   const remote = options.remote ?? "origin";
 
   let fetchError: unknown;
@@ -432,6 +451,7 @@ export async function checkoutWorktree(options: CheckoutWorktreeOptions): Promis
   }
 
   return updateManifest(root, async (manifest) => {
+    const path = ownedPath(root, name, folder, repoDir, manifest);
     await git(repoDir, ["worktree", "prune"]);
     const registered = await registeredWorktrees(repoDir);
     const registeredPath = await canonical(path);

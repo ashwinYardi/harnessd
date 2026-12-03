@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatNotice, type Notice, slackNoticeText } from "./notifier.ts";
+import { formatNotice, type Notice, slackNoticeText, withProject } from "./notifier.ts";
 
 const parent = { key: "MET-1", url: "https://linear.test/MET-1" };
 const pr7 = { number: 7, url: "https://github.test/pull/7" };
@@ -68,4 +68,16 @@ test("the Slack text links the issue and the PR, and escapes the free text", () 
     slackNoticeText(humanPr),
     "MET-2 needs a human (touches a protected path): <https://github.test/pull/7|PR #7> (<https://linear.test/MET-1|MET-1>)",
   );
+});
+
+test("a Project notice prefixes the existing Slack text", async () => {
+  const sent: string[] = [];
+  const poster = {
+    notify: async (notice: Notice) => {
+      sent.push(slackNoticeText(notice));
+    },
+  };
+  await withProject(poster, () => "alpha").notify(merged);
+  await withProject(poster, () => undefined).notify(merged);
+  assert.deepEqual(sent, [`alpha: ${slackNoticeText(merged)}`, slackNoticeText(merged)]);
 });

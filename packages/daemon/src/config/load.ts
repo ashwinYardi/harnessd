@@ -178,7 +178,7 @@ async function skillFiles(dir: string): Promise<string[]> {
   return out.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-function parseToml(text: string, label: string): unknown {
+export function parseToml(text: string, label: string): unknown {
   try {
     return parse(text);
   } catch (e) {

@@ -3,7 +3,7 @@
 // Settings works with no restart. Without one nothing is posted, and `status` says so.
 import type { MetricsView, SlackConfig } from "@harnessd/shared";
 import type { HoldEvent } from "./limits.ts";
-import type { NoticeIssue, Notifier } from "./notifier.ts";
+import { type NoticeIssue, type Notifier, withProject } from "./notifier.ts";
 import { createSlackNotifier, SLACK_WEBHOOK_ENV, type SlackFetch } from "./slack.ts";
 import { createDailySummary, createFileSummaryStore, type SummaryStore } from "./summary.ts";
 
@@ -26,6 +26,11 @@ export interface VisibilityOptions {
   now?: () => Date;
   /** Default the file store in the repo. */
   store?: SummaryStore;
+  /**
+   * The Project name for notices and the summary head, or undefined with one Project
+   * (D-021, MET-406).
+   */
+  project?: () => string | undefined;
 }
 
 export interface Visibility {
@@ -36,7 +41,8 @@ export interface Visibility {
   /** Records a harness hold's start or end for the daily summary (MET-82). Never throws. */
   hold(event: HoldEvent): Promise<void>;
   /** Sends the daily summary when one is due. Never throws. */
-  checkSummary(): Promise<void>;
+  checkSummary(collect?: (text: string) => void): Promise<void>;
+  postSummary(text: string): void;
   /** Waits for queued Slack posts, at most `ms`. */
   flush(ms: number): Promise<void>;
 }
@@ -69,8 +75,10 @@ export function createVisibility(options: VisibilityOptions): Visibility {
     post: (text) => poster.post(text),
     inProgress: options.inProgress,
     ...(options.metrics ? { metrics: options.metrics } : {}),
+    ...(options.project ? { project: options.project } : {}),
     log,
   });
+  const project = options.project;
   return {
     async status() {
       const w = await webhook();
@@ -78,14 +86,16 @@ export function createVisibility(options: VisibilityOptions): Visibility {
         ? `slack: posting notices to ${slack.channel}, daily summary at ${slack.summary_time} ${slack.time_zone}`
         : `slack: ${w.why}, so harnessd posts no Slack notices or daily summary (docs/INSTALL.md)`;
     },
-    notifier: summary.wrap(poster),
+    // The summary records the notice as is; only the posted line gets the Project name.
+    notifier: summary.wrap(project ? withProject(poster, project) : poster),
     hold: (event) => summary.hold(event),
-    async checkSummary() {
+    postSummary: (text) => poster.post(text),
+    async checkSummary(collect) {
       try {
         // No webhook yet: the summary waits, and goes out once a webhook is saved.
         if (!("url" in (await webhook()))) return;
         await options.releaseExpiredHolds?.();
-        await summary.check();
+        await summary.check(collect);
       } catch (error) {
         log(`summary: check failed: ${(error as Error).message}`);
       }

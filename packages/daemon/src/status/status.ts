@@ -92,6 +92,8 @@ export const REQUIRED_LINEAR_STATES = [
 export interface StatusOptions {
   /** The registered task sources. Default: Linear only (D-087). */
   taskSources?: TaskSourceRegistry;
+  /** The working repo’s task-source checks and the harnesses its team uses. */
+  projectChecks?: boolean;
   repoDir: string;
   globalDir: string;
   env: NodeJS.ProcessEnv;
@@ -1305,14 +1307,21 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
 
   const source = config ? resolveTaskSource(config) : "linear";
   const registry = options.taskSources ?? defaultTaskSources();
+  const sourceGroups = [
+    ...(source === "linear" ? [linearGroup(ctx)] : []),
+    ...(source === "markdown" && registry.has(source) ? [markdownGroup(ctx)] : []),
+    ...(registry.has(source) ? [] : [missingSourceGroup(source)]),
+  ];
+  if (options.projectChecks) {
+    const groups = [...harnesses.map((h) => harnessGroup(ctx, h)), ...sourceGroups];
+    const results = await Promise.all(groups.map((g) => guarded(g, timeoutMs)));
+    return [configCheck, ...results.flat()].map(clean);
+  }
   const groups: Group[] = [
     nodeGroup(ctx),
     ...harnesses.flatMap((h) => [harnessGroup(ctx, h), ...limitGroups(ctx, h)]),
     githubGroup(ctx),
-    // The Linear checks run for the linear source only (D-087, D-023).
-    ...(source === "linear" ? [linearGroup(ctx)] : []),
-    ...(source === "markdown" && registry.has(source) ? [markdownGroup(ctx)] : []),
-    ...(registry.has(source) ? [] : [missingSourceGroup(source)]),
+    ...sourceGroups,
     slackGroup(ctx),
     gitGroup(ctx),
     portGroup(ctx),

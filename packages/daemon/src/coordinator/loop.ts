@@ -312,6 +312,16 @@ export interface CoordinatorLoopOptions {
    * for loop runs (MET-309).
    */
   chatRunning?: () => boolean;
+  /**
+   * True while another Project loop has a run in flight (MET-406, D-033). The safe point of
+   * the loop that owns the self-update waits for it as it waits for its own runs.
+   */
+  busyElsewhere?: () => boolean;
+  /**
+   * True while another Project loop's self-update waits or restarts (MET-406, D-033). This
+   * loop then dispatches, grills and merges nothing; its runs in flight keep going.
+   */
+  updateWaiting?: () => boolean;
   /** Recorded as the owner of runs. Default this process. */
   pid?: number;
   /** Not set when `[daemon] self_update = false`: then the loop never updates itself. */
@@ -449,6 +459,8 @@ export interface CoordinatorLoop {
   idle(): Promise<void>;
   /** Keys of the sub-issues running in this process. */
   running(): string[];
+  /** True during dispatch preparation or while an agent or gate round is in flight. */
+  busy(): boolean;
   /**
    * Replaces the agent table (harness and model per agent) from a fresh merged config
    * (MET-305). The next dispatch resolves it; a run in flight keeps its harness and model.
@@ -892,6 +904,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     kind: "grill" | "part" | "review" | "qa",
     inSlots = true,
   ): boolean {
+    if (options.updateWaiting?.()) return false;
     if (options.scheduler === undefined) return true;
     if (s.inFlight.length >= config.limits.max_concurrent) return false;
     if (inSlots && !projectAllows(kind === "grill")) return false;
@@ -1074,7 +1087,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   ): Promise<Record<string, string> | undefined> {
     if (globalDir === undefined) return undefined;
     try {
-      return (await syncWorktree({ repoDir, globalDir, worktree, runId, agent })).env;
+      return (
+        await syncWorktree({
+          repoDir,
+          globalDir,
+          worktree,
+          runId,
+          agent,
+          ...(options.projectDir ? { projectDir: options.projectDir } : {}),
+        })
+      ).env;
     } catch (error) {
       throw new Error(`harnessd sync into the worktree failed: ${message(error)}`);
     }
@@ -1101,6 +1123,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const unsavedReady = new Set<string>();
   /** Grill and plan runs in flight; a pause cancels them too. */
   const coordinatorRuns = new Set<AdapterRun>();
+  let dispatching = false;
   const studioPlans = new Map<string, StudioRun>();
   const studioStops = new Map<string, StudioStop>();
   const studioRoles = new Map<string, SubIssueRole>();
@@ -2952,7 +2975,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (globalDir !== undefined) {
         // Save the guard's excludes path before sync writes anything, so a crash between
         // the two does not make synced files look like uncommitted work.
-        entry.excludesFile = excludesFileFor(globalDir, id);
+        entry.excludesFile = excludesFileFor(globalDir, id, options.projectDir);
         await save();
       }
       // Before the agent starts, never in the adapter (D-002). A failure fails the run.
@@ -2972,6 +2995,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (resumeSessionId !== undefined) {
         task.resumeSessionId = resumeSessionId;
         resumed = true;
+      }
+      const paused = await readPaused();
+      if (paused || pausedNow) {
+        entry.pausedAt = clock.now().toISOString();
+        await finish(s, entry, {
+          status: "cancelled",
+          exitCode: null,
+          durationMs: 0,
+          tokens: emptyTokenUsage(),
+        });
+        return;
       }
       if (held(agent.harness)) {
         // Keep a previously paused worktree available for the eventual retry.
@@ -3137,7 +3171,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               : {
                   // runQa wraps a throw in the same "sync failed" message as a part run.
                   prepare: async (worktree, runId) =>
-                    (await syncWorktree({ repoDir, globalDir, worktree, runId, agent })).env,
+                    (
+                      await syncWorktree({
+                        repoDir,
+                        globalDir,
+                        worktree,
+                        runId,
+                        agent,
+                        ...(options.projectDir ? { projectDir: options.projectDir } : {}),
+                      })
+                    ).env,
                 }),
             ...(memory ? { memory } : {}),
             log,
@@ -4406,6 +4449,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (s.inFlight.length > 0) return;
     // A chat turn is outside loop accounting (D-074), but a self-update still waits for it.
     if (options.chatRunning?.() === true) return;
+    // MET-406: every Project loop's runs count, not only this loop's.
+    if (options.busyElsewhere?.() === true) return;
     await applyUpdate(s, up);
   }
 
@@ -4609,6 +4654,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       report.paused = pausedNow;
       return report;
     }
+    // MET-406: another Project's self-update waits for a safe point; this loop holds dispatch.
+    if (options.updateWaiting?.() === true) {
+      await save();
+      return report;
+    }
     await advanceUnqaParts(s);
     if (s.merges.length > 0) {
       const studioMetrics = await metrics?.studio?.();
@@ -4710,18 +4760,28 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         return report;
       }
     }
+    // MET-406: the owner's update may have started to wait while this tick merged.
+    if (options.updateWaiting?.() === true) {
+      await save();
+      return report;
+    }
     const waiting = new Set<string>();
     const gateAttempts = new Set<string>();
-    // D-092: this tick's turn in the daemon-wide scheduler starts with a fresh claim.
-    options.scheduler?.beginTick();
-    await reportBuilding(s);
-    // The review of an In Review part starts before QA sees the same head (MET-224).
-    await reviewRound.dispatchReviews(s, report);
-    // One parent read per tick for the unfinished-split check (MET-289).
-    const parentStates = new Map<string, boolean>();
-    await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
-    await splitReady(report, waiting);
-    await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
+    dispatching = true;
+    try {
+      // D-092: this tick's turn in the daemon-wide scheduler starts with a fresh claim.
+      options.scheduler?.beginTick();
+      await reportBuilding(s);
+      // The review of an In Review part starts before QA sees the same head (MET-224).
+      await reviewRound.dispatchReviews(s, report);
+      // One parent read per tick for the unfinished-split check (MET-289).
+      const parentStates = new Map<string, boolean>();
+      await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
+      await splitReady(report, waiting);
+      await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
+    } finally {
+      dispatching = false;
+    }
     clearWaits(waiting);
     await save();
     report.paused = pausedNow;
@@ -4894,6 +4954,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     running() {
       return [...live.values()].map((l) => l.key);
     },
+    busy: () => dispatching || live.size > 0 || coordinatorRuns.size > 0,
     shippedPrs() {
       const prs: Record<string, string> = {};
       for (const [id, record] of Object.entries(state?.shipped ?? {})) prs[id] = record.prUrl;

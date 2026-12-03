@@ -24,11 +24,29 @@ export interface Notice {
   reason?: string;
   /** One line of detail, e.g. the question for the human. */
   detail?: string;
+  /**
+   * The Project the notice is about, set only when the daemon runs two or more Projects
+   * (D-021, MET-406). The line then starts with `<project>: `.
+   */
+  project?: string;
 }
 
 /** Sends notices, e.g. to Slack #harnessd. It must never throw into the loop or wait on the network. */
 export interface Notifier {
   notify(notice: Notice): Promise<void>;
+}
+
+/**
+ * Sets `project` on each notice before `inner` gets it, while `project()` names one (D-021,
+ * MET-406). With one Project it names none, so the text does not change.
+ */
+export function withProject(inner: Notifier, project: () => string | undefined): Notifier {
+  return {
+    notify(notice) {
+      const name = project();
+      return inner.notify(name === undefined ? notice : { ...notice, project: name });
+    },
+  };
 }
 
 /** Drops every notice. Used when no Slack webhook is configured. */
@@ -65,7 +83,8 @@ function render(n: Notice, style: Style): string {
   for (const pr of n.prs) parts.push(style.link(pr.url, `PR #${pr.number}`));
   const tail = style.tail(n.issue, n.part !== undefined);
   if (tail !== undefined) parts.push(tail);
-  return `${subject} ${VERBS[n.kind]}${reason}${parts.length > 0 ? `: ${parts.join(" ")}` : ""}`;
+  const project = n.project === undefined ? "" : `${style.text(n.project)}: `;
+  return `${project}${subject} ${VERBS[n.kind]}${reason}${parts.length > 0 ? `: ${parts.join(" ")}` : ""}`;
 }
 
 const PLAIN: Style = {

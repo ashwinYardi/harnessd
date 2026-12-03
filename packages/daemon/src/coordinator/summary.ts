@@ -60,13 +60,18 @@ export interface DailySummaryOptions {
    */
   metrics?: () => Promise<Pick<MetricsView, "loaded" | "totals">>;
   log?: (line: string) => void;
+  /**
+   * The Project this summary is for, read at each send. Set with two or more Projects: the
+   * head names it, so each Project's lines come as one group (D-021, MET-406).
+   */
+  project?: () => string | undefined;
 }
 
 export interface DailySummary {
   /** A notifier that records each notice for the summary, then hands it to `inner`. */
   wrap(inner: Notifier): Notifier;
   /** Sends the summary when a summary time has passed since the last one. True if sent. */
-  check(): Promise<boolean>;
+  check(send?: (text: string) => void): Promise<boolean>;
   /** Records a hold's start or end, for the limited time. Never throws. */
   hold(event: HoldEvent): Promise<void>;
 }
@@ -173,8 +178,13 @@ export function formatSummary(
   inProgress: NoticeIssue[],
   limited: ReadonlyMap<HarnessId, number> = new Map(),
   metrics?: MetricsTotals,
+  project?: string,
 ): string {
-  const head = `*harnessd daily summary*${since ? ` since ${localLabel(since, timeZone)}` : ""} (${slackEscape(timeZone)})`;
+  const title =
+    project === undefined
+      ? "harnessd daily summary"
+      : `${slackEscape(project)}: harnessd daily summary`;
+  const head = `*${title}*${since ? ` since ${localLabel(since, timeZone)}` : ""} (${slackEscape(timeZone)})`;
   const section = (title: string, items: Notice[]): string[] =>
     items.length === 0
       ? [`*${title}*: none`]
@@ -199,6 +209,24 @@ export function formatSummary(
     ...(metrics === undefined ? [] : [slackEscape(formatTotalsLine(metrics))]),
     running,
   ].join("\n");
+}
+
+/** Collects due Project sections in order and posts them through the one webhook. */
+export async function postDailySummaries(
+  checks: ReadonlyArray<(collect: (text: string) => void) => Promise<unknown>>,
+  post: (text: string) => void,
+): Promise<void> {
+  const groups = await Promise.all(
+    checks.map(async (check) => {
+      let section: string | undefined;
+      await check((text) => {
+        section = text;
+      });
+      return section;
+    }),
+  );
+  const text = groups.filter((group) => group !== undefined).join("\n\n");
+  if (text) post(text);
 }
 
 export function createDailySummary(options: DailySummaryOptions): DailySummary {
@@ -246,7 +274,7 @@ export function createDailySummary(options: DailySummaryOptions): DailySummary {
     await save(s);
   }
 
-  async function check(): Promise<boolean> {
+  async function check(send: (text: string) => void): Promise<boolean> {
     const s = await current();
     const at = now();
     if (s.lastSentAt === undefined) {
@@ -273,13 +301,14 @@ export function createDailySummary(options: DailySummaryOptions): DailySummary {
       options.inProgress(),
       limited.held,
       metrics,
+      options.project?.(),
     );
     // Recorded before it is sent: a crash loses one summary rather than repeating it.
     s.lastSentAt = sentAt;
     s.notices = [];
     s.holdEvents = limited.open.map((harness) => ({ harness, kind: "start", at: sentAt }));
     await save(s);
-    post(text);
+    send(text);
     return true;
   }
 
@@ -294,7 +323,7 @@ export function createDailySummary(options: DailySummaryOptions): DailySummary {
         },
       };
     },
-    check: () => serial(check),
+    check: (send = post) => serial(() => check(send)),
     hold: (event) =>
       serial(() => recordHold(event)).catch((error) =>
         log(`summary: could not record a hold: ${(error as Error).message}`),
