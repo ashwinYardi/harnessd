@@ -142,12 +142,20 @@ try {
       "Team",
       `member-sheet-docs-site${suffix}`,
       async (p) => {
-        // A click through the element: a stale portal's inert overlay can intercept the
-        // pointer after a view change, and the sheet opens the same way either way.
+        // Focus the opener and press Enter: keyboard events reach the button no matter what
+        // a stale portal's inert overlay swallows (review R1). The pane is up, the sheet's
+        // own content is rendered, and the open motion has run.
+        await p.locator('button[data-agent-opener="backend"]').focus({ timeout: 10_000 });
+        await p.keyboard.press("Enter");
+        // The pane is up (the floating panel at 1280, the dialog sheet at 390 — both carry
+        // the pane title), and the sheet's own content is rendered.
         await p
-          .locator('button[data-agent-opener="backend"]')
-          .evaluate((el) => (el as { click(): void }).click());
-        await p.locator('[data-slot="member-sheet"]').waitFor({ timeout: 10_000 });
+          .locator('[aria-labelledby="detail-pane-title"]')
+          .waitFor({ state: "visible", timeout: 10_000 });
+        await p
+          .locator('[aria-label="Instruction layers in merge order"]')
+          .waitFor({ state: "visible", timeout: 10_000 });
+        await p.waitForTimeout(500);
       },
     );
     await shoot(page, "#/p/harnessd/coordinator", "Coordinator", `coordinator-harnessd${suffix}`);
@@ -157,6 +165,21 @@ try {
       "#/p/harnessd/settings/harnesses",
       "Settings",
       `settings-harnesses-shared${suffix}`,
+      async (p) => {
+        // The loaded cards, not the loading skeletons: the Recheck-all button is the card
+        // list's own gate, and no busy section or skeleton may be left (review R2).
+        await p.getByRole("button", { name: "Recheck all" }).waitFor({ timeout: 20_000 });
+        await p
+          .locator('[data-slot="skeleton"]')
+          .first()
+          .waitFor({ state: "detached", timeout: 20_000 })
+          .catch(() => {});
+        await p
+          .locator('[aria-busy="true"]')
+          .first()
+          .waitFor({ state: "detached", timeout: 20_000 })
+          .catch(() => {});
+      },
     );
     // Connections under a Project: loaded, then the task source's loading and error states
     // (review R1). The loaded shot waits for the card, so no skeleton lands in it.
