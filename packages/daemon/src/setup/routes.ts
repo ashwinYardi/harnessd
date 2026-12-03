@@ -169,6 +169,18 @@ export type SetupRunner = (
 
 export interface SetupOptions {
   repoDir: string;
+  /**
+   * The config write queue. Every setupRoutes instance of one daemon shares it, so two saves
+   * to the same config.toml never read and write over each other (MET-407 review R1).
+   * Default: a queue of this instance's own.
+   */
+  writeQueue?: WriteQueue;
+  /**
+   * The Project these routes serve (MET-407 review R2). The team and token-budget routes
+   * write to its layer, and answer 409 project_changed when the repo no longer belongs to
+   * it. Unset: the Project is the one that lists the repo now.
+   */
+  project?: { name: string; dir: string };
   globalDir: string;
   env: NodeJS.ProcessEnv;
   /** The one bus behind GET /api/events (D-024, MET-264). */
@@ -330,8 +342,11 @@ async function writeAtomic(path: string, text: string): Promise<void> {
   await rename(tmp, path);
 }
 
+/** Runs config edits one at a time. */
+export type WriteQueue = <T>(task: () => Promise<T>) => Promise<T>;
+
 /** Runs config edits one at a time, so two saves never read and write over each other. */
-function serial() {
+export function createWriteQueue(): WriteQueue {
   let last: Promise<unknown> = Promise.resolve();
   return <T>(task: () => Promise<T>): Promise<T> => {
     const next = last.then(task, task);
@@ -411,7 +426,24 @@ export function setupRoutes(options: SetupOptions): {
   /** Claude Code and Codex lists, kept as long as OpenCode's (MET-343). */
   const liveCache = new Map<SetupHarnessId, { at: number; seq: number; answer: HarnessModels }>();
   const codexModels = options.codexModels ?? codexModelList;
-  const queue = serial();
+  const queue = options.writeQueue ?? createWriteQueue();
+  /**
+   * The Project that holds the repo's project layer. Bound routes keep their Project: when
+   * the repo moved to another Project, they answer 409 project_changed and write nothing.
+   */
+  const projectFor = async (): Promise<Project | undefined> => {
+    const found = await findProjectForRepo(options.globalDir, options.repoDir);
+    const bound = options.project;
+    if (bound === undefined) return found;
+    if (found === undefined || found.name !== bound.name) {
+      throw new HttpError(
+        409,
+        "project_changed",
+        `This repo no longer belongs to Project "${bound.name}". Reload and try again.`,
+      );
+    }
+    return found;
+  };
   // Each change is durable on the one bus: it gets a seq, becomes the SSE id and replays.
   const emit = (job: JobView): void => {
     options.bus.publish(jobFrame(job));
@@ -803,7 +835,7 @@ export function setupRoutes(options: SetupOptions): {
   }
 
   async function readTeam() {
-    const project = await findProjectForRepo(options.globalDir, options.repoDir);
+    const project = await projectFor();
     const [merged, base, file, globalText, projectText] = await Promise.all([
       loadConfig({
         globalDir: options.globalDir,
@@ -1198,6 +1230,8 @@ export function setupRoutes(options: SetupOptions): {
     const target = targetLayer.file;
     const layerDir = targetLayer.dir;
     const write = async (): Promise<void> => {
+      // The repo still belongs to the bound Project, checked again right before the write.
+      await projectFor();
       let text: string | undefined;
       if (Object.keys(change.set).length > 0 || change.remove.length > 0) {
         try {
@@ -1295,7 +1329,7 @@ export function setupRoutes(options: SetupOptions): {
         'send { "S"?, "M"?, "layer"?: "project" | "repo" | "global", "revision" }',
       );
     }
-    const project = await findProjectForRepo(options.globalDir, options.repoDir);
+    const project = await projectFor();
     const layer = layerOf(body, project);
     const fields = validateTokenBudget(b);
     if (Object.keys(fields).length > 0) {
@@ -1309,6 +1343,8 @@ export function setupRoutes(options: SetupOptions): {
     const target = targetLayer.file;
     const projectFile = project === undefined ? undefined : join(project.dir, "config.toml");
     const write = async (): Promise<void> => {
+      // The repo still belongs to the bound Project, checked again right before the write.
+      await projectFor();
       // Checked under the same lock as the write, so two saves cannot both pass.
       const now = limitsRevision(
         await readText(globalFile),

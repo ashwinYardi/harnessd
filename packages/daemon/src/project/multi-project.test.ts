@@ -1024,3 +1024,142 @@ test("with one Project, the old routes and /api/events answer for it as before",
     await daemon.close();
   }
 });
+
+/** One open SSE stream, read frame by frame across several waits. */
+function openStream(res: Response) {
+  const reader = (res.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  const events: Frame[] = [];
+  let buffer = "";
+  return {
+    events,
+    /** Reads until `until` holds for the frames read so far. */
+    async until(until: (events: Frame[]) => boolean): Promise<Frame[]> {
+      while (!until(events)) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("the stream ended");
+        buffer += decoder.decode(value, { stream: true });
+        let end = buffer.indexOf("\n\n");
+        while (end !== -1) {
+          const frame = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          const event = /^event: (.*)$/m.exec(frame)?.[1];
+          const data = /^data: (.*)$/m.exec(frame)?.[1];
+          if (event && data) events.push({ event, data: JSON.parse(data) });
+          end = buffer.indexOf("\n\n");
+        }
+      }
+      return events;
+    },
+    close: () => reader.cancel(),
+  };
+}
+
+test("review R1: a global task-source save and a Project token-budget save on one repo keep both edits", async () => {
+  const { app, fakes, repos } = await threeProjects({ global: "", names: ["solo"] });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    const team = await call(daemon.url, "GET", "/api/projects/solo/team");
+    const revision = (team.body.limits as { revision: string }).revision;
+    const [source, budget] = await Promise.all([
+      call(daemon.url, "POST", "/api/task-source", { source: "markdown" }),
+      call(daemon.url, "POST", "/api/projects/solo/limits/token-budget", {
+        S: 123_456,
+        layer: "repo",
+        revision,
+      }),
+    ]);
+    assert.equal(source.status, 200, JSON.stringify(source.body));
+    assert.equal(budget.status, 200, JSON.stringify(budget.body));
+    const text = await readFile(join(repos.solo as string, ".harnessd", "config.toml"), "utf8");
+    assert.match(text, /task_source = "markdown"/, "the task-source edit is kept");
+    assert.match(text, /S = 123456/, "the token-budget edit is kept");
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("review R2: a team save for Project A answers 409 project_changed once A's repo moved to B", async () => {
+  const { app, fakes, repos, globalDir } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+  });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    const team = await call(daemon.url, "GET", "/api/projects/a/team");
+    assert.equal(team.status, 200);
+    // The repo moves from a to b while the daemon runs.
+    const aFile = join(globalDir, "projects", "a", "config.toml");
+    const bFile = join(globalDir, "projects", "b", "config.toml");
+    await writeFile(aFile, "repos = []\n");
+    await writeFile(bFile, `repos = ${JSON.stringify([repos.b, repos.a])}\n`);
+    const bBefore = await readFile(bFile, "utf8");
+
+    const agents = (team.body.agents as Array<Record<string, unknown>>).map((agent) => ({
+      name: agent.name,
+      role: agent.role,
+      harness: agent.harness,
+      model: agent.model,
+    }));
+    const saved = await call(daemon.url, "POST", "/api/projects/a/team", {
+      agents: [...agents, { name: "extra", role: "backend", harness: "claude-code" }],
+      revision: team.body.revision,
+    });
+    assert.equal(saved.status, 409, JSON.stringify(saved.body));
+    assert.equal(saved.body.error, "project_changed");
+    const budget = await call(daemon.url, "POST", "/api/projects/a/limits/token-budget", {
+      S: 222_222,
+      revision: (team.body.limits as { revision: string }).revision,
+    });
+    assert.equal(budget.status, 409);
+    assert.equal(budget.body.error, "project_changed");
+    assert.equal(await readFile(bFile, "utf8"), bBefore, "b's config is unchanged");
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("review R3: a hold A starts, and its end, reach B's Project stream", async () => {
+  const { app, fakes } = await threeProjects({ global: "[limits]\nmax_projects = 3\n" });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  const res = await fetch(new URL("/api/projects/b/events", daemon.url));
+  const stream = openStream(res);
+  try {
+    await stream.until((events) => events.some((e) => e.event === "caught-up"));
+    const [loopA] = app.loops.list();
+    assert.ok(loopA);
+    await loopA.tick();
+    await settle();
+    const resetAt = new Date(Date.now() + 3_600_000).toISOString();
+    finish(fakes.a as Fake, 0, "limited", resetAt);
+    await loopA.idle();
+
+    const held = (e: Frame) =>
+      ((e.data.limits as Array<{ harness: string }> | undefined) ?? []).some(
+        (l) => l.harness === "claude-code",
+      );
+    const start = stream.events.length;
+    await stream.until((events) =>
+      events.slice(start).some((e) => e.event === "loop" && e.data.project === "b" && held(e)),
+    );
+    await stream.until((events) =>
+      events.slice(start).some((e) => e.event === "agents" && e.data.project === "b" && held(e)),
+    );
+
+    const ended = await call(daemon.url, "POST", "/api/harnesses/claude-code/hold/end", {});
+    assert.equal(ended.status, 200, JSON.stringify(ended.body));
+    assert.equal(ended.body.ended, true);
+    const after = stream.events.length;
+    await stream.until((events) =>
+      events.slice(after).some((e) => e.event === "loop" && e.data.project === "b" && !held(e)),
+    );
+    await stream.until((events) =>
+      events.slice(after).some((e) => e.event === "agents" && e.data.project === "b" && !held(e)),
+    );
+  } finally {
+    await stream.close();
+    await close(app, fakes);
+    await daemon.close();
+  }
+});

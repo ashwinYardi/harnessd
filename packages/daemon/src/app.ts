@@ -41,7 +41,13 @@ import {
   type CoordinatorStatePublisher,
   createCoordinatorStatePublisher,
 } from "./coordinator/coordinator-state.ts";
-import { createFileHoldStore, importLegacyHolds, legacyHoldFiles } from "./coordinator/holds.ts";
+import {
+  createFileHoldStore,
+  type Holds,
+  importLegacyHolds,
+  legacyHoldFiles,
+} from "./coordinator/holds.ts";
+import { activeLimits } from "./coordinator/limits.ts";
 import {
   type CoordinatorLoop,
   createCoordinatorLoop,
@@ -97,7 +103,7 @@ import {
   streamOf,
   type UiApi,
 } from "./server/ui.ts";
-import { emptyBody, type SetupRunner, setupRoutes } from "./setup/routes.ts";
+import { createWriteQueue, emptyBody, type SetupRunner, setupRoutes } from "./setup/routes.ts";
 import { statusRoutes } from "./status/route.ts";
 import {
   type Check,
@@ -591,6 +597,23 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     queueScope(built.source, built.sourceConfig);
   // D-092: one hold store and one scheduler per daemon. Every Project loop shares them.
   const holds = createFileHoldStore(deps.globalDir);
+  /**
+   * The one hold record every loop shares once it loaded it. The views read it directly, so
+   * a Project whose loop has not ticked yet still shows a hold another Project started.
+   */
+  let sharedHolds: Holds | undefined;
+  holds.load().then(
+    (record) => {
+      sharedHolds = record;
+    },
+    () => undefined,
+  );
+  /** A loop's snapshot, with the holds in force from the shared record (MET-407 review R3). */
+  const viewSnapshot = (loop: CoordinatorLoop): LoopSnapshot => {
+    const snapshot = loop.snapshot();
+    if (sharedHolds === undefined) return snapshot;
+    return { ...snapshot, limits: activeLimits(sharedHolds, new Date()) };
+  };
   let globalLimits = {
     maxProjects: daemonConfig.limits.max_projects,
     maxRuns: daemonConfig.limits.max_runs,
@@ -665,6 +688,23 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   };
 
   const units: Unit[] = [];
+  /** The hold view last sent to every Project's stream (MET-407 review R3). */
+  let publishedHolds: string | undefined;
+  /**
+   * A loop reported a change. When its holds differ from the ones last sent, every other
+   * Project publishes its agents and loop views again: each reads the one hold store, so
+   * each stream gets the new hold, or its end, at once (D-092).
+   */
+  const publishHolds = (from: Unit, limits: readonly unknown[]): void => {
+    const json = JSON.stringify(limits);
+    if (json === publishedHolds) return;
+    publishedHolds = json;
+    for (const other of units) {
+      if (other === from) continue;
+      other.publishAgents();
+      other.publishLoop();
+    }
+  };
   // The shared manifest is recovered once before any loop starts work.
   let recoveringWorktrees: Promise<void> | undefined;
   const worktreeRoot = join(deps.globalDir, "worktrees");
@@ -858,7 +898,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     const runningConfig = () => unit.active?.config ?? unit.setupConfig;
 
     unit.agentsSnapshot = (): AgentsSnapshot =>
-      agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT, {
+      agentsView(runningConfig(), unit.active ? viewSnapshot(unit.active.loop) : EMPTY_SNAPSHOT, {
         checks: latestChecks,
         adapters:
           unit.active === undefined
@@ -870,7 +910,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     unit.currentLoopView = (): LoopView => {
       const built = unit.active;
       if (built !== undefined) {
-        const { limits, selfUpdate } = built.loop.snapshot();
+        const { limits, selfUpdate } = viewSnapshot(built.loop);
         return {
           state: "running",
           blocking: [],
@@ -1042,6 +1082,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         // A run start or end, a lastAction, a hold or a self-update publishes the views.
         onChange: () => {
           unit.publishOnChange();
+          // The hold store is global: a hold that starts, moves or ends shows on every stream.
+          if (loop !== undefined) publishHolds(unit, viewSnapshot(loop).limits);
           // Tool-action changes can be frequent. Let the outstanding read finish first.
           requestStudio();
           unit.coordinatorState.refresh();
@@ -1441,6 +1483,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const runningLinear = () => primary.active?.linear;
 
   const setupOptions = {
+    // One write queue for every setup instance, so saves to one config.toml never race.
+    writeQueue: createWriteQueue(),
     globalDir: deps.globalDir,
     env: deps.env,
     bus,
@@ -1477,7 +1521,14 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   /** One unit's team routes; a save refreshes every running loop's agents (MET-305). */
   const teamRoutes = (unit: Unit): Route[] =>
-    setupRoutes({ ...setupOptions, repoDir: unit.spec.repoDir })
+    setupRoutes({
+      ...setupOptions,
+      repoDir: unit.spec.repoDir,
+      // Bound to the Project the URL names: a moved repo answers 409, never writes elsewhere.
+      ...(unit.spec.projectDir === undefined
+        ? {}
+        : { project: { name: unit.spec.name, dir: unit.spec.projectDir } }),
+    })
       .routes.filter(isTeamRoute)
       .map((route) =>
         route.method === "POST"

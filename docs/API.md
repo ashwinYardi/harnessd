@@ -14,7 +14,7 @@
 | 400 | `invalid_query` (a query value the route rejects), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
 | 403 | `forbidden_host` |
 | 404 | `not_found`, `unknown_project` (a name under `/api/projects/<name>/` that fails the D-091 pattern or that no running Project has) |
-| 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
+| 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `project_changed` (a Project's team route after its working repo moved to another Project), `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
 | 405 | `method_not_allowed`, with an `Allow` header |
 | 413 | `payload_too_large` |
 | 415 | `unsupported_media_type` |
@@ -42,7 +42,8 @@ flowchart LR
 - **Names.** A name must match `^[a-z0-9][a-z0-9._-]{0,63}$` (D-091). A name that fails it, or that no running Project has, is 404 `unknown_project`. The legacy loop is not a Project, so it has no scoped routes.
 - **Old routes.** With exactly one Project, each old Project route answers for that Project, as before. With no Project, it answers for the legacy loop. With two or more, it answers 409 `{ "error": "project_required", "message", "projects": string[] }` and changes nothing. `POST /api/start` follows the same rule. `GET /api/events` is the one exception (see Events).
 - **Start.** `POST /api/projects/<name>/start` starts that Project only. The CLI's startup still starts every Project whose checks pass.
-- **Holds stay global.** A hold belongs to the harness account (D-034), so hold end and Recheck have no Project prefix.
+- **Holds stay global.** A hold belongs to the harness account (D-034), so hold end and Recheck have no Project prefix. A hold that one Project starts or ends goes out on every Project stream: each `loop` and `agents` view reads the one hold store.
+- **Team saves keep their Project.** `POST /api/projects/<name>/team` and `/limits/token-budget` write to that Project's layer. When the working repo no longer belongs to that Project, they answer 409 `project_changed` and write nothing. Every config save of the daemon goes through one write queue, so two saves to one `config.toml` never lose an edit.
 
 | Project route (old form) | Scoped form |
 |---|---|
