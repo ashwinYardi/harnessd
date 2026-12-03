@@ -31,6 +31,10 @@ One shared run-slot counter in the daemon is checked before each start, next to 
 
 These runs count: grill, plan, builder part, reviewer, QA agent, review decision and triage. These do not count: the coordinator chat (D-074), a tests-only QA round with no agent (D-053), the QA app process, limit reads and the Recheck probe.
 
+One loop function admits every start: the Project's `max_concurrent` against its active runs, its Project slot and a run slot. A grill counts against `max_concurrent` too, so a tick that dispatches a builder in a Project at its cap starts no grill there.
+
+A QA round that starts a QA agent takes its own run slot at admission. It keeps the slot through its checkout and its agent run, and gives it back when the round ends. With no free slot the round waits for a later tick. A tests-only round takes no slot and runs while `max_runs` is full.
+
 A plan after its grill, and a review decision or triage run after the run it follows, start with no new check. They count, so they may go over the cap for a moment.
 
 ## Round robin
@@ -45,7 +49,7 @@ Harness holds move from each `loop.json` to one file, `<globalDir>/state/holds.j
 
 A limited run in any Project holds that harness for every Project. The D-034 rule that several limited runs during one active hold count as one now applies across Projects.
 
-The first start moves holds from each Project's `loop.json` `limits` key into `holds.json`. Per harness, it keeps the latest end and the largest backoff step. After that the key stays empty and is ignored; an old file still loads.
+The first start moves holds from the `loop.json` `limits` key of **every** Project into `holds.json`, before any loop dispatches, even when the daemon runs one loop. Per harness, it keeps the latest end and the largest backoff step. The store is saved before any file changes. After that the key stays empty and is ignored, so the import is idempotent; an old file still loads.
 
 `harnessSwitch` stays per issue in each Project's `loop.json` (D-048). `harnessForRun` reads the global hold store (D-035, D-048). When a hold ends, every Project loop clears its own usage-limit switches from that harness. The hold end and Recheck routes stay global, with no Project prefix, because a hold belongs to the harness account.
 

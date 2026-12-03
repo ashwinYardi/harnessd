@@ -31,7 +31,7 @@ import { createEventBus } from "../server/events.ts";
 import type { ApiRequest } from "../server/router.ts";
 import { setupRoutes } from "../setup/routes.ts";
 import { createGitWorktrees } from "../worktrees/index.ts";
-import { createMemoryHoldStore } from "./holds.ts";
+import { createMemoryHoldStore, importLegacyHolds } from "./holds.ts";
 import { FIRST_BACKOFF_MS, type HoldEvent } from "./limits.ts";
 import {
   type CoordinatorLoop,
@@ -8859,4 +8859,136 @@ test("a Project with no Project slot grills nothing and logs one wait line (D-09
   await t.loop.tick();
   assert.deepEqual(grilled(t), [a.key]);
   assert.deepEqual(scheduler.holders(), ["app"]);
+});
+
+/** A part QA checks from its Verify commands alone, with no QA agent (D-053). */
+const TESTS_ONLY_PART = [
+  partMarker("backend"),
+  "",
+  "**Done when**",
+  "- [ ] Works",
+  "",
+  "**Verify**",
+  "- `pnpm test` → passes",
+  "",
+  "**QA**: tests",
+  "",
+  "**Size**: S",
+].join("\n");
+
+test("a tests-only QA round runs while max_runs is full: it takes no run slot (D-092)", async () => {
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 2, maxRuns: 1 }) });
+  const other = scheduler.project("other").acquire();
+  assert.ok(other, "another Project takes the only run slot");
+  const t = setup({ extra: { scheduler: scheduler.project("app") } });
+  const { backend, qa } = qaFixture(t);
+  backend.description = TESTS_ONLY_PART;
+  t.gh.open(backend.key, 7);
+  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
+  await t.loop.idle();
+  assert.equal(t.adapter.runs().length, 0, "no QA agent ran");
+  assert.equal(t.gh.reviews.length, 1, "the Verify commands judged the PR");
+  assert.equal(scheduler.running(), 1, "only the other Project's run counts");
+  other.release();
+});
+
+test("an agent QA keeps its run slot through a slow checkout, never above max_runs (D-092)", async () => {
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 2, maxRuns: 1 }) });
+  const wt = fakeWorktrees();
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const t = setup({
+    worktrees: {
+      ...wt.worktrees,
+      async checkout(input) {
+        await wait;
+        return wt.worktrees.checkout(input);
+      },
+    },
+    extra: { scheduler: scheduler.project("app") },
+  });
+  const { backend, qa } = qaFixture(t);
+  t.gh.open(backend.key, 7);
+
+  // No free slot: the agent QA round waits for a later tick.
+  const held = scheduler.project("other").acquire();
+  assert.ok(held);
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  held.release();
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
+  // The tick is over and the checkout still runs: the round keeps its slot.
+  assert.equal(scheduler.running(), 1);
+  assert.equal(scheduler.project("other").acquire(), undefined, "max_runs stays full");
+  release();
+  const run = await nextRun(t.adapter);
+  assert.equal(scheduler.running(), 1, "the QA agent start takes no second slot");
+  run.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+  assert.equal(scheduler.running(), 0, "the slot goes back when the round ends");
+});
+
+test("with max_concurrent 1 a tick that dispatches a builder starts no grill (D-092)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 1, max_parents: 2 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 2, maxRuns: 4 }) });
+  const linear = new FakeLinear();
+  const next = linear.add({ title: "Next", labels: ["ui"], description: BODY("S") });
+  const adapter = fakeAdapter({ plans: { [next.key]: plan(["backend", "S", "Next API"]) } });
+  const t = setup({ config, linear, adapter, extra: { scheduler: scheduler.project("app") } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  assert.deepEqual(grilled(t), [], "the builder holds the only max_concurrent slot");
+  assert.equal(next.state, "Ready");
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+  await t.loop.tick();
+  assert.deepEqual(grilled(t), [next.key], "the grill starts once the slot is free");
+});
+
+test("the first start imports every Project's loop.json holds before dispatch (D-092)", async () => {
+  const time = manualClock();
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-legacy-holds-"));
+  roots.push(dir);
+  const fileOf = (name: string) => join(dir, "projects", name, "state", "loop.json");
+  const write = async (name: string, hold: object) => {
+    await mkdir(join(dir, "projects", name, "state"), { recursive: true });
+    await writeFile(fileOf(name), JSON.stringify({ ...emptyLoopState(), limits: hold }));
+  };
+  await write("app", {
+    "claude-code": { until: time.at(30 * MINUTE), since: time.at(0), backoffMs: 60 * MINUTE },
+  });
+  await write("other", {
+    "claude-code": { until: time.at(90 * MINUTE), since: time.at(0), backoffMs: 15 * MINUTE },
+  });
+  const holds = createMemoryHoldStore();
+  await importLegacyHolds(holds, [fileOf("app"), fileOf("other")]);
+  assert.deepEqual((await holds.load())["claude-code"], {
+    until: time.at(90 * MINUTE),
+    since: time.at(0),
+    backoffMs: 60 * MINUTE,
+  });
+
+  // The daemon runs only the app Project's loop: its part still waits for the other's hold.
+  const t = setup({ extra: { clock: time.clock, holds } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+  time.advance(45 * MINUTE);
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(a.state, "Ready");
+  assert.equal(t.adapter.runs().length, 0);
 });

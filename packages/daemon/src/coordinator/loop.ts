@@ -104,6 +104,7 @@ import {
   type PrReview,
   postQaReview,
   type QaRunResult,
+  qaNeedsAgent,
   runQa,
   settleQa,
 } from "./qa.ts";
@@ -330,6 +331,12 @@ interface QaContext {
   approvedHeads: Record<string, string>;
   /** The effective QA scope per part id (D-084). */
   scopes: Record<string, PartQa>;
+  /**
+   * The run slot of a round that starts a QA agent (D-092). Taken at admission, it stays with
+   * the round through its checkout and agent run, and goes back when the round ends. A
+   * tests-only round has none.
+   */
+  slot?: { lease: RunLease; taken: boolean };
 }
 
 /** A sub-issue run as the UI shows it (MET-18). */
@@ -849,6 +856,40 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const gate = slots.gate(grill);
     if (!gate.ok && gate.line !== undefined) log(gate.line);
     return gate.ok;
+  }
+
+  /**
+   * The one admission check of every start with a scheduler (D-092): the Project's
+   * `max_concurrent`, its Project slot and a daemon run slot. `max_parents` is checked by the
+   * grill and dispatch code before it. A part of a parent with no split record (`inSlots`
+   * false) runs outside the Project slots. QA takes its own lease (`admitQa`), so here it
+   * needs only the Project checks. With no scheduler every start is admitted, as before.
+   */
+  function admitRun(
+    s: LoopState,
+    kind: "grill" | "part" | "review" | "qa",
+    inSlots = true,
+  ): boolean {
+    if (options.scheduler === undefined) return true;
+    if (s.inFlight.length >= config.limits.max_concurrent) return false;
+    if (inSlots && !projectAllows(kind === "grill")) return false;
+    if (kind === "qa") return true;
+    return runSlotFree();
+  }
+
+  /**
+   * A QA round's own run slot (D-092). A tests-only round needs none. A round that starts a QA
+   * agent takes a lease now and keeps it until the round ends; with no free slot it waits for
+   * a later tick (false).
+   */
+  function admitQa(qa: QaContext): boolean {
+    const slots = options.scheduler;
+    if (slots === undefined) return true;
+    if (!qa.parts.some((part) => qaNeedsAgent(part, qa.scopes[part.id]))) return true;
+    const lease = slots.acquire();
+    if (lease === undefined) return false;
+    qa.slot = { lease, taken: false };
+    return true;
   }
 
   /** Tells the scheduler whether this Project is building, and since when (D-050, D-057). */
@@ -1608,7 +1649,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     inFlightParents,
     admittedParents,
     tracked,
-    runSlot: () => projectAllows(false) && runSlotFree(),
+    runSlot: () => state === undefined || admitRun(state, "review"),
     follow,
     syncWatch,
     deferWhileHeld,
@@ -2945,6 +2986,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   ): void {
     const maxRounds = config.limits.qa_max_failures;
     const abort = new AbortController();
+    // D-092: the round's own lease counts its QA agent, so the agent starts on the raw adapter
+    // and never takes a tick reservation or goes over max_runs.
+    const slot = qa.slot;
+    if (slot !== undefined) slot.taken = true;
+    const inner = slot === undefined ? adapter : (options.adapters[adapter.id] ?? adapter);
     /** The QA agent's last run result, to tell a harness failure from a bad verdict (D-048). */
     let agentResult: RunResult | undefined;
     const l: LiveRun = {
@@ -2966,7 +3012,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       start(task, cwd) {
         const deferred = deferWhileHeld(adapter.id);
         if (deferred !== undefined) return deferred;
-        const run = adapter.start(task, cwd);
+        const run = inner.start(task, cwd);
         const recordFailure = trackFailure(entry.agent, issue.key);
         l.run = run;
         follow(l, run);
@@ -3146,6 +3192,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       await save();
     })().finally(() => {
+      slot?.lease.release();
       live.delete(issue.id);
       syncWatch();
       options.onChange?.();
@@ -3517,8 +3564,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       // D-092: a part or QA round needs the Project's slot and a daemon run slot. A part of a
       // parent with no split record runs as before D-050, outside the Project slots.
-      if ((parentRecord !== undefined && !projectAllows(false)) || !runSlotFree()) continue;
-      await dispatch(s, issue, marker.role, qa, report);
+      if (!admitRun(s, qa === undefined ? "part" : "qa", parentRecord !== undefined)) continue;
+      if (qa !== undefined && !admitQa(qa)) continue;
+      try {
+        await dispatch(s, issue, marker.role, qa, report);
+      } finally {
+        // A round that did not start gives its slot back at once.
+        if (qa?.slot !== undefined && !qa.slot.taken) qa.slot.lease.release();
+      }
     }
   }
 
@@ -4074,8 +4127,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           waitingParents.push({ id: item.issue.id, key: item.issue.key });
           continue;
         }
-        // D-092: a new grill starts building, so it needs a Project slot and a run slot.
-        if (!projectAllows(true) || !runSlotFree()) continue;
+        // D-092: a new grill starts building, so it needs room under the Project's
+        // max_concurrent, a Project slot and a run slot.
+        if (state !== undefined && !admitRun(state, "grill")) continue;
         started++;
       }
       try {

@@ -21,7 +21,7 @@ import { createCodexAdapter } from "./adapters/codex.ts";
 import { createLimitReader, harnessLimitSources, type LimitReader } from "./adapters/limit-read.ts";
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { saveMissingCharacters } from "./config/characters.ts";
-import { findProjectForRepo, loadConfigForRepo } from "./config/project.ts";
+import { findProjectForRepo, listProjects, loadConfigForRepo } from "./config/project.ts";
 import {
   createFilePauseStore,
   createPauseController,
@@ -39,7 +39,7 @@ import {
   type CoordinatorStatePublisher,
   createCoordinatorStatePublisher,
 } from "./coordinator/coordinator-state.ts";
-import { createFileHoldStore } from "./coordinator/holds.ts";
+import { createFileHoldStore, importLegacyHolds } from "./coordinator/holds.ts";
 import {
   type CoordinatorLoop,
   createCoordinatorLoop,
@@ -53,7 +53,7 @@ import {
 } from "./coordinator/questions.ts";
 import { createScheduler } from "./coordinator/scheduler.ts";
 import type { SlackFetch } from "./coordinator/slack.ts";
-import { createFileLoopStore } from "./coordinator/state.ts";
+import { createFileLoopStore, loopStatePath } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
@@ -439,6 +439,17 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const inProject = projectDir === undefined ? {} : { projectDir };
   // D-092: one hold store and one scheduler per daemon. Every Project loop shares them.
   const holds = createFileHoldStore(deps.globalDir);
+  // The first start imports the legacy holds of every Project's loop.json, not only this
+  // one, before any loop dispatches: Projects share the harness accounts.
+  const legacyHoldFiles = [
+    ...(await listProjects(deps.globalDir).catch(() => [])).map((p) =>
+      loopStatePath(deps.repoDir, p.dir),
+    ),
+    loopStatePath(deps.repoDir, projectDir),
+  ];
+  await importLegacyHolds(holds, legacyHoldFiles).catch((e: unknown) =>
+    log(`could not import the loop.json holds: ${(e as Error).message}`),
+  );
   let globalLimits = { maxProjects: 2, maxRuns: 4 };
   const scheduler = createScheduler({ limits: () => globalLimits });
   const projectName = basename(projectDir ?? deps.repoDir);

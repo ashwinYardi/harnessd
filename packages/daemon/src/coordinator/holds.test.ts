@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createFileHoldStore, createMemoryHoldStore, holdsPath, mergeHold } from "./holds.ts";
+import {
+  createFileHoldStore,
+  createMemoryHoldStore,
+  holdsPath,
+  importLegacyHolds,
+  mergeHold,
+} from "./holds.ts";
 import type { HarnessHold } from "./state.ts";
 
 const roots: string[] = [];
@@ -76,4 +82,32 @@ test("a release reaches every listener, so each loop clears its switches", async
   stop();
   store.released("opencode");
   assert.deepEqual(heard, ["one:codex", "two:codex", "two:opencode"]);
+});
+
+test("importLegacyHolds merges every Project's loop.json holds once and empties each key", async () => {
+  const dir = await globalDir();
+  const fileOf = (name: string) => join(dir, "projects", name, "state", "loop.json");
+  for (const [name, hold] of [
+    ["app", early],
+    ["other", late],
+  ] as const) {
+    await mkdir(join(dir, "projects", name, "state"), { recursive: true });
+    await writeFile(
+      fileOf(name),
+      JSON.stringify({ version: 1, inFlight: [], limits: { codex: hold } }),
+    );
+  }
+  const files = [fileOf("app"), fileOf("other"), fileOf("missing")];
+  const store = createFileHoldStore(dir);
+  await importLegacyHolds(store, files);
+  const merged = { ...late, backoffMs: 3_600_000 };
+  assert.deepEqual((await createFileHoldStore(dir).load()).codex, merged);
+  for (const name of ["app", "other"]) {
+    const saved = JSON.parse(await readFile(fileOf(name), "utf8"));
+    assert.deepEqual(saved.limits, {}, "the key is emptied");
+    assert.deepEqual(saved.inFlight, [], "the rest of loop.json stays");
+  }
+  // A second start finds nothing to move and keeps the merged hold.
+  await importLegacyHolds(store, files);
+  assert.deepEqual((await store.load()).codex, merged);
 });

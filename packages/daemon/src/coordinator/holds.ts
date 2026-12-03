@@ -105,6 +105,35 @@ export function createFileHoldStore(globalDir: string): HoldStore {
   });
 }
 
+/**
+ * The first-start import (D-092): moves the legacy `limits` holds of every given loop.json
+ * into the store, then empties that key in each file. Pass every Project's loop.json, not
+ * only the one this daemon runs, so a hold another Project started is in force before the
+ * first dispatch. The store is saved before any file is changed, so a crash loses no hold.
+ * It is idempotent: a second run finds empty keys and changes nothing. A missing or
+ * unreadable file is skipped; the loop's own load handles it.
+ */
+export async function importLegacyHolds(store: HoldStore, files: readonly string[]): Promise<void> {
+  const found: Array<{ file: string; raw: Record<string, unknown> }> = [];
+  for (const file of new Set(files)) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(await readFile(file, "utf8"));
+    } catch {
+      continue;
+    }
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const record = raw as Record<string, unknown>;
+    const holds = parseHolds(record.limits);
+    if (Object.keys(holds).length === 0) continue;
+    await store.adopt(holds);
+    found.push({ file, raw: record });
+  }
+  for (const { file, raw } of found) {
+    await writeJsonAtomic(file, { ...raw, limits: {} });
+  }
+}
+
 /** An in-memory store, for tests and a loop run with no global folder. */
 export function createMemoryHoldStore(initial: Holds = {}): HoldStore {
   return createStore({ read: async () => initial, write: async () => undefined });

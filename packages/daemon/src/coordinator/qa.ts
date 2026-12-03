@@ -785,6 +785,15 @@ function partVerifyComplete(part: LinkedIssue): boolean {
 }
 
 /**
+ * True when QA of this part starts a QA agent run. A `verify` part with a backticked command
+ * on every Verify line runs tests only, with no agent (D-053), so it takes no run slot (D-092).
+ */
+export function qaNeedsAgent(part: LinkedIssue, scope: PartQa | undefined): boolean {
+  const mode = scope ?? partQaMode(part);
+  return !(mode === "verify" && partVerifyComplete(part));
+}
+
+/**
  * What QA checks for one part (MET-162): the part's own "Done when" items, plus one last
  * item "Verify". A body without those sections falls back to the parent's checklist.
  */
