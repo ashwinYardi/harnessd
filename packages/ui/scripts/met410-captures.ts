@@ -245,8 +245,6 @@ try {
     });
     await context.addInitScript(() => localStorage.clear());
     const page = await context.newPage();
-    const frame = (label: string): Promise<{ label: string; shot: Buffer }> =>
-      page.screenshot().then((shot) => ({ label, shot }));
     await page.goto(`${URL}/#/p/harnessd/board`, { waitUntil: "load" });
     await settle(page, "Board", "board");
 
