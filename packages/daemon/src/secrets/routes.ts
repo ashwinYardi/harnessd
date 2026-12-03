@@ -63,7 +63,8 @@ export function secretRoutes(options: SecretRoutesOptions): Route[] {
   }
 
   async function after(id: SecretId, secret: Awaited<ReturnType<SecretStore["state"]>>) {
-    const checks = await options.checks({ connectionsOnly: [CONNECTION[id]] });
+    // The global chain only: a Project's own key must not answer for the global one (R3).
+    const checks = await options.checks({ connectionsOnly: [CONNECTION[id]], project: null });
     return { secret, checks: masked(checks, store.known()) };
   }
 
@@ -83,8 +84,11 @@ export function secretRoutes(options: SecretRoutesOptions): Route[] {
   }
 
   /** The Linear check again, in the Project's working repo, so its key is the one checked. */
-  async function afterProject(repoDir: string, secret: ProjectSecretState) {
-    const checks = await options.checks({ connectionsOnly: ["linear"], repoDir });
+  async function afterProject(
+    { name: project, repoDir }: { name: string; repoDir: string },
+    secret: ProjectSecretState,
+  ) {
+    const checks = await options.checks({ connectionsOnly: ["linear"], repoDir, project });
     return { secret, checks: masked(checks, store.known()) };
   }
 
@@ -133,7 +137,7 @@ export function secretRoutes(options: SecretRoutesOptions): Route[] {
             const project = projectOf(params);
             const secret = await store.saveProject(project.name, id, bodyValue(body));
             log(`settings: saved ${id} for Project ${project.name}`);
-            return afterProject(project.repoDir, secret);
+            return afterProject(project, secret);
           }),
       },
       {
@@ -145,7 +149,7 @@ export function secretRoutes(options: SecretRoutesOptions): Route[] {
             emptyBody(body);
             const secret = await store.removeProject(project.name, id);
             log(`settings: removed ${id} for Project ${project.name}`);
-            return afterProject(project.repoDir, secret);
+            return afterProject(project, secret);
           }),
       },
     );

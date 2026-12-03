@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { startDaemon } from "../server/daemon.ts";
-import type { Check, StatusOptions } from "../status/status.ts";
+import { type Check, runStatus, type StatusOptions } from "../status/status.ts";
 import { secretRoutes } from "./routes.ts";
 import { createSecretStore } from "./store.ts";
 
@@ -29,10 +29,12 @@ async function serve(env: NodeJS.ProcessEnv = {}) {
     log: (line) => logs.push(line),
     checks: async (o) => {
       asked.push(o);
-      const value = await store.value(
-        "linear.api_key",
-        o.repoDir === "/work/app" ? "app" : undefined,
-      );
+      // Like status: null is the global chain; unset infers the Project of repoDir.
+      const project =
+        o.project === null
+          ? undefined
+          : (o.project ?? (o.repoDir === "/work/app" ? "app" : undefined));
+      const value = await store.value("linear.api_key", project);
       const check: Check = {
         id: o.connectionsOnly?.[0] === "slack" ? "slack.webhook" : "linear.key",
         state: value ? "ok" : "missing",
@@ -93,7 +95,7 @@ test("POST saves a value, re-runs that connection's checks and never echoes the 
       secret: { id: "linear.api_key", set: true, source: "saved", stored: true },
       checks: [{ id: "linear.key", state: "ok", detail: "accepted ***", fix: "" }],
     });
-    assert.deepEqual(s.asked, [{ connectionsOnly: ["linear"] }]);
+    assert.deepEqual(s.asked, [{ connectionsOnly: ["linear"], project: null }]);
     assert.equal((await stat(join(s.globalDir, "secrets", "linear.api_key"))).mode & 0o777, 0o600);
 
     const ref = await s.post("/api/secrets/slack.webhook_url", {
@@ -212,7 +214,11 @@ test("POST /api/projects/<name>/secrets/linear.api_key saves the Project key, wr
       stored: true,
     });
     // The Linear check re-runs in the Project's working repo; its echo is masked.
-    assert.deepEqual(s.asked.at(-1), { connectionsOnly: ["linear"], repoDir: "/work/app" });
+    assert.deepEqual(s.asked.at(-1), {
+      connectionsOnly: ["linear"],
+      repoDir: "/work/app",
+      project: "app",
+    });
     assert.deepEqual(saved.body.checks, [
       { id: "linear.key", state: "ok", detail: "accepted ***", fix: "" },
     ]);
@@ -287,5 +293,65 @@ test("a Project key route refuses a reference, a bad body and options on remove"
     for (const text of s.texts) assert.doesNotMatch(text, VALUES);
   } finally {
     await s.close();
+  }
+});
+
+test("review R3: a global Linear save or remove checks the global key, not a Project's own", async () => {
+  const globalDir = await mkdtemp(join(tmpdir(), "harnessd-secret-routes-r3-"));
+  roots.push(globalDir);
+  const repoDir = join(globalDir, "repo");
+  await mkdir(join(globalDir, "projects", "app"), { recursive: true });
+  await writeFile(
+    join(globalDir, "projects", "app", "config.toml"),
+    `repos = [${JSON.stringify(repoDir)}]\n`,
+  );
+  const store = createSecretStore({ globalDir, env: {} });
+  // Linear accepts the Project's own key only.
+  const fetchLinear = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const auth = new Headers(init?.headers).get("authorization");
+    return auth === PROJECT_KEY
+      ? Response.json({ data: { viewer: { id: "u1" } } })
+      : Response.json({ errors: [{ message: "bad key" }] }, { status: 401 });
+  }) as typeof fetch;
+  const routes = secretRoutes({
+    store,
+    projects: () => [{ name: "app", repoDir }],
+    // The daemon's checks run in the primary Project's repo, as createApp does.
+    checks: (o) =>
+      runStatus({ repoDir, globalDir, env: {}, secrets: store, fetch: fetchLinear, ...o }),
+  });
+  const daemon = await startDaemon({ routes });
+  const post = async (path: string, body: unknown) => {
+    const res = await fetch(daemon.url + path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return (await res.json()) as { secret: Record<string, unknown>; checks: Check[] };
+  };
+  const linearKey = (answer: { checks: Check[] }) =>
+    answer.checks.find((c) => c.id === "linear.key");
+  try {
+    const own = await post("/api/projects/app/secrets/linear.api_key", { value: PROJECT_KEY });
+    assert.equal(linearKey(own)?.state, "ok");
+    assert.equal(linearKey(own)?.detail, "accepted (saved (Project))");
+
+    const saved = await post("/api/secrets/linear.api_key", { value: "lin_api_INVALIDGLOBAL0000" });
+    assert.equal(saved.secret.source, "saved");
+    assert.equal(linearKey(saved)?.state, "fail", JSON.stringify(saved.checks));
+    assert.match(linearKey(saved)?.detail ?? "", /rejected the key \(saved\)/);
+
+    const removed = await post("/api/secrets/linear.api_key/remove", {});
+    assert.deepEqual(removed.secret, {
+      id: "linear.api_key",
+      set: false,
+      source: null,
+      stored: false,
+    });
+    assert.equal(linearKey(removed)?.state, "missing", JSON.stringify(removed.checks));
+    // The Project's own key is still saved and still used for that Project.
+    assert.equal(await store.value("linear.api_key", "app"), PROJECT_KEY);
+  } finally {
+    await daemon.close();
   }
 });

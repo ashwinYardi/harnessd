@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { resolveTaskSource } from "@harnessd/shared";
 import { loadConfigForRepo, projectDir, projectsDir } from "../config/project.ts";
-import { type AddProjectInput, addProject, ProjectAddError } from "./add.ts";
+import { type AddProjectInput, addProject, ProjectAddError, rollbackProject } from "./add.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -153,4 +153,15 @@ test("concurrent adds of one repo: one wins, the rest get repo_in_project", asyn
     if (r.status === "rejected")
       assert.equal((r.reason as ProjectAddError).code, "repo_in_project");
   }
+});
+
+test("rollbackProject removes the added Project, so the same add works again (review R1)", async () => {
+  const f = await fixture();
+  const project = await f.add({ taskSource: "markdown" });
+  await rollbackProject(f.globalDir, project);
+  assert.deepEqual(await readdir(projectsDir(f.globalDir)), []);
+  // A second rollback of a folder that is gone is fine.
+  await rollbackProject(f.globalDir, project);
+  const again = await f.add({ taskSource: "markdown" });
+  assert.equal(again.dir, project.dir);
 });

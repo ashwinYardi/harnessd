@@ -424,7 +424,16 @@ export function createUiApi(options: UiApiOptions): UiApi {
  * release when it ends, so the boards it shows keep their poll. A Project event's frame
  * carries its `project` field (MET-407).
  */
-export function streamOf(bus: EventBus, watchers: ReadonlyArray<() => () => void>): EventStream {
+export function streamOf(
+  bus: EventBus,
+  watchers: ReadonlyArray<() => () => void>,
+  /**
+   * Called once when the stream opens, with `attach`: each watcher passed to it later is
+   * held by this stream too, and released when it ends (MET-409 review R2). Returns the
+   * call that stops further attaches.
+   */
+  live?: (attach: (watch: () => () => void) => void) => () => void,
+): EventStream {
   return new EventStream((send, lastEventId) => {
     const forward: SendServerEvent = Object.assign(
       (event: ServerEvent, id?: string) => send(event.type, eventData(event), id),
@@ -435,7 +444,13 @@ export function streamOf(bus: EventBus, watchers: ReadonlyArray<() => () => void
     );
     const unsubscribe = bus.subscribe(lastEventId, forward);
     const releases = watchers.map((watch) => watch());
+    let ended = false;
+    const offLive = live?.((watch) => {
+      if (!ended) releases.push(watch());
+    });
     return () => {
+      ended = true;
+      offLive?.();
       unsubscribe();
       for (const release of releases) release();
     };

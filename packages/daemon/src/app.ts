@@ -68,7 +68,7 @@ import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
-import { addProject } from "./project/add.ts";
+import { addProject, rollbackProject } from "./project/add.ts";
 import {
   createLoopGroup,
   createQueueClaims,
@@ -290,6 +290,8 @@ export interface AppDeps {
   /** The GitHub client. Default: the `gh` CLI in the workspace (D-002). */
   github?: GitHub;
   intervalMs: number;
+  /** The board poll and cache time of each open stream. Default BOARD_TTL_MS; tests shorten it. */
+  boardPollMs?: number;
   /** `--permission-mode`; a Claude Code flag (D-032, D-036). */
   permissionMode: string;
   /** The built UI. The CLI passes `io.uiDir ?? UI_DIR`. */
@@ -883,7 +885,15 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     if (group.polling()) built.loop.start();
   };
 
-  async function createUnit(spec: ProjectLoopSpec, index: number): Promise<Unit> {
+  /**
+   * Builds one unit. `undo` gets one step per resource the unit opens (its chat, its pause
+   * entry, its board poll), so a live add that fails can close them (review R1).
+   */
+  async function createUnit(
+    spec: ProjectLoopSpec,
+    index: number,
+    undo: Array<() => void> = [],
+  ): Promise<Unit> {
     const primary = index === primaryIndex;
     // MET-407: each Project publishes on its own stream; its events carry the project field.
     // A Project added while the daemon runs opens its stream here (MET-409).
@@ -1159,6 +1169,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         return client.listBoard();
       },
       loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
+      ...(deps.boardPollMs === undefined ? {} : { ttlMs: deps.boardPollMs }),
     });
     unit.boardSource = boardSource;
 
@@ -1228,14 +1239,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       onTurnChange: () => unit.coordinatorState.refresh(),
       ...(deps.cliBin === undefined ? {} : { cliBin: deps.cliBin }),
     });
+    undo.push(() => unit.chat.close());
     // A turn the previous daemon left open is settled before any message is accepted.
     await unit.chat.recover();
-    loops.push({
+    const pausable: PausableLoop = {
       async pause() {
         await unit.chat.pause();
         return [];
       },
       resume() {},
+    };
+    loops.push(pausable);
+    undo.push(() => {
+      const at = loops.indexOf(pausable);
+      if (at !== -1) loops.splice(at, 1);
     });
 
     // The answer route's three board writes go through the same writer (MET-315, D-073).
@@ -1254,7 +1271,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       studio: publishStudio,
       logs,
       publishLogs: false,
+      ...(deps.boardPollMs === undefined ? {} : { boardPollMs: deps.boardPollMs }),
     });
+    undo.push(() => unit.ui.close());
     unit.close = () => {
       unit.ui.close();
       unit.chat.close();
@@ -1636,6 +1655,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   ];
 
   const routesByUnit = new Map(units.map((unit) => [unit, unitRoutes(unit)]));
+  /** The attach call of each open GET /api/events stream (review R2). */
+  const openStreams = new Set<(watch: () => () => void) => void>();
   /** The Project units, in name order; read on each request, so a live add shows (MET-409). */
   const projectUnits = (): Unit[] =>
     units
@@ -1672,14 +1693,45 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       taskSource: input.taskSource,
       ...(input.linear === undefined ? {} : { linear: input.linear }),
     });
-    const spec = projectLoopSpec(project, log);
-    if (spec === undefined) throw new Error(`Project "${project.name}" lists no repo`);
-    specs.push(spec);
-    const unit = await createUnit(spec, specs.length - 1);
-    units.push(unit);
-    routesByUnit.set(unit, unitRoutes(unit));
-    // Its readiness and setup loop, as harnessd run prepares each Project before begin.
-    const ready = await prepareUnit(unit);
+    // The folder is on disk now. Until the unit is ready, a failure undoes the folder and
+    // every live piece, so the Project is never on disk but absent from the API (review R1).
+    const undo: Array<() => void> = [];
+    let unit: Unit | undefined;
+    let spec: ProjectLoopSpec | undefined;
+    let ready: LoopReadiness;
+    try {
+      spec = projectLoopSpec(project, log);
+      if (spec === undefined) throw new Error(`Project "${project.name}" lists no repo`);
+      specs.push(spec);
+      unit = await createUnit(spec, specs.length - 1, undo);
+      units.push(unit);
+      routesByUnit.set(unit, unitRoutes(unit));
+      // Its readiness and setup loop, as harnessd run prepares each Project before begin.
+      ready = await prepareUnit(unit);
+    } catch (error) {
+      if (unit !== undefined) {
+        routesByUnit.delete(unit);
+        const at = units.indexOf(unit);
+        if (at !== -1) units.splice(at, 1);
+      }
+      const specAt = spec === undefined ? -1 : specs.indexOf(spec);
+      if (specAt !== -1) specs.splice(specAt, 1);
+      for (const step of undo.reverse()) {
+        try {
+          step();
+        } catch {
+          // Each step closes one resource; one that fails does not stop the others.
+        }
+      }
+      hub.removeProject(project.name);
+      try {
+        await rollbackProject(deps.globalDir, project);
+      } catch (rollbackError) {
+        log(`${project.name}: could not remove the Project folder: ${String(rollbackError)}`);
+      }
+      log(`${project.name}: the live add failed, nothing was kept: ${String(error)}`);
+      throw error;
+    }
     unit.setupBlocking = ready.ready ? [] : [ready.check];
     log(`${spec.name}: added in setup; Start runs its checks`);
     unit.bus.publish({
@@ -1687,6 +1739,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       data: unit.boardSource.cached?.() ?? { fetchedAt: null, issues: [] },
     });
     unit.publishOnChange();
+    // Every open unscoped stream holds the new Project's board poll too (review R2).
+    for (const attach of openStreams) attach(unit.ui.watch);
     bus.publish({ type: "projects", data: { projects: listProjectSummaries() } });
     return summaryOf(unit);
   };
@@ -1713,10 +1767,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       // first, so the snapshots carry the current boards (R2).
       handler: async () => {
         await Promise.all(units.map((unit) => unit.ui.refresh()));
-        return streamOf(
-          bus,
-          units.map((unit) => unit.ui.watch),
-        );
+        // The watchers are taken when the stream opens, and a Project added later joins
+        // every open stream, so its board keeps its poll (review R2).
+        return streamOf(bus, [], (attach) => {
+          for (const unit of units) attach(unit.ui.watch);
+          openStreams.add(attach);
+          return () => openStreams.delete(attach);
+        });
       },
     },
     { method: "GET", path: "/api/logs", handler: () => ({ lines: logs.tail() }) },

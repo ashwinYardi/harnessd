@@ -341,6 +341,8 @@ export interface EventHub {
    * one it has. From then on the root stream tags Project events as the Project count says.
    */
   addProject(name: string): EventBus;
+  /** Closes and forgets a stream addProject opened, when a live add rolls back (review R1). */
+  removeProject(name: string): void;
   /** Stops every stream. */
   close(): void;
 }
@@ -401,6 +403,11 @@ export function createEventHub(options: EventHubOptions): EventHub {
       const added = view(streams.get(name) as EventBus, (event) => publishFor(name, event));
       views.set(name, added);
       return added;
+    },
+    removeProject(name) {
+      streams.get(name)?.close();
+      streams.delete(name);
+      views.delete(name);
     },
     close,
   };

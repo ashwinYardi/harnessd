@@ -80,6 +80,8 @@ async function threeProjects(options: {
   names?: string[];
   /** Runs right before createApp, with the temp home. */
   beforeApp?: (globalDir: string) => Promise<void>;
+  /** The board poll and cache time of open streams. */
+  boardPollMs?: number;
 }) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-multi-"));
   roots.push(root);
@@ -138,6 +140,7 @@ async function threeProjects(options: {
     log: (line) => logs.push(line),
     github: fakeGitHub().github,
     intervalMs: 3_600_000,
+    ...(options.boardPollMs === undefined ? {} : { boardPollMs: options.boardPollMs }),
     permissionMode: "default",
     uiDir,
     adapters: ({ name }) => {
@@ -1383,6 +1386,91 @@ test("a Project added live keeps its own Linear key: saved, used first, then rem
     assert.equal(removed.status, 200);
     assert.equal(await app.secrets.value("linear.api_key", "lin"), undefined);
   } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("review R1: a live add whose loop build fails keeps nothing, and the same add works again", async () => {
+  // "boom" has no fake adapter until it joins realAdapters, so its first loop build throws.
+  const realAdapters: string[] = [];
+  const { app, fakes, globalDir } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    names: ["a"],
+    realAdapters,
+  });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    const repo = await realpath(await repoWithTasks(dirname(globalDir), "repo-boom", 0));
+    const body = { name: "boom", repos: [repo], taskSource: "markdown" };
+    const failed = await call(daemon.url, "POST", "/api/projects", body);
+    assert.equal(failed.status, 500);
+    assert.equal(
+      await readFile(join(globalDir, "projects", "boom", "config.toml"), "utf8").catch(() => null),
+      null,
+      "no Project folder is left",
+    );
+    assert.deepEqual(
+      (
+        (await call(daemon.url, "GET", "/api/projects")).body.projects as Array<{ name: string }>
+      ).map((p) => p.name),
+      ["a"],
+    );
+    assert.equal((await call(daemon.url, "GET", "/api/projects/boom/loop")).status, 404);
+    assert.equal(
+      app.projects().some((p) => p.name === "boom"),
+      false,
+    );
+
+    realAdapters.push("boom");
+    const retried = await call(daemon.url, "POST", "/api/projects", body);
+    assert.equal(retried.status, 201, JSON.stringify(retried.body));
+    assert.equal((await call(daemon.url, "GET", "/api/projects/boom/loop")).body.state, "setup");
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("review R2: an unscoped stream open before a live add gets the new Project's board changes", async () => {
+  const { app, fakes, globalDir } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    names: ["a"],
+    realAdapters: ["fresh"],
+    boardPollMs: 50,
+  });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  const controller = new AbortController();
+  try {
+    const repo = await realpath(await repoWithTasks(dirname(globalDir), "repo-fresh", 0));
+    const events = await fetch(new URL("/api/events", daemon.url), { signal: controller.signal });
+    const titleOf = (f: Frame) =>
+      f.event === "board" && f.data.project === "fresh" ? titles(f.data) : [];
+    const seen = readEvents(events, (frames) =>
+      frames.some((f) => titleOf(f).includes("written outside")),
+    );
+    const added = await call(daemon.url, "POST", "/api/projects", {
+      name: "fresh",
+      repos: [repo],
+      taskSource: "markdown",
+    });
+    assert.equal(added.status, 201);
+    assert.equal((await call(daemon.url, "POST", "/api/projects/fresh/start")).status, 200);
+    // A change outside the daemon: only the board poll can find it.
+    await new MarkdownTaskSource({ repoDir: repo }).createIssue({
+      title: "written outside",
+      description: BODY("S"),
+      state: "Ready",
+    });
+    const frames = await Promise.race([
+      seen,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("no board event for the new Project")), 5_000),
+      ),
+    ]);
+    assert.ok(frames.some((f) => titleOf(f).includes("written outside")));
+  } finally {
+    controller.abort();
     await close(app, fakes);
     await daemon.close();
   }

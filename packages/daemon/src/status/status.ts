@@ -126,9 +126,10 @@ export interface StatusOptions {
   secrets?: SecretStore;
   /**
    * The Project whose own Linear key comes first (MET-409). Default: the Project that lists
-   * repoDir, if any.
+   * repoDir, if any. `null` checks the global chain only (saved, reference, env), with no
+   * Project key: a global key save or remove checks the key it changed (review R3).
    */
-  project?: string;
+  project?: string | null;
   /** The worktrees root to check. Default `<globalDir>/worktrees`, as the loop uses. */
   worktreesRoot?: string;
   /** False: reuse a cached worktree-write result for ten minutes. Default true (D-023). */
@@ -1281,8 +1282,11 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
     timeoutMs,
     config,
     project:
-      options.project ??
-      (await findProjectForRepo(options.globalDir, options.repoDir).catch(() => undefined))?.name,
+      options.project === null
+        ? undefined
+        : (options.project ??
+          (await findProjectForRepo(options.globalDir, options.repoDir).catch(() => undefined))
+            ?.name),
     secrets:
       options.secrets ??
       createSecretStore({
