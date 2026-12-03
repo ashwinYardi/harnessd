@@ -92,6 +92,8 @@ export const REQUIRED_LINEAR_STATES = [
 export interface StatusOptions {
   /** The registered task sources. Default: Linear only (D-087). */
   taskSources?: TaskSourceRegistry;
+  /** The working repo’s task-source checks and the harnesses its team uses. */
+  projectChecks?: boolean;
   repoDir: string;
   globalDir: string;
   env: NodeJS.ProcessEnv;
@@ -135,6 +137,11 @@ export interface StatusOptions {
    * `harness.<id>.limit` check. Unset: no limit check.
    */
   limits?: LimitReader;
+  /**
+   * Called with each Linear team the linear.team check finds: its id and its key. The
+   * daemon learns from it which team keys and ids name one team (D-087, MET-406).
+   */
+  onLinearTeam?: (team: { id: string; key: string }) => void;
 }
 
 export function isBlocking(check: Check): boolean {
@@ -841,7 +848,9 @@ const LINEAR_TEAM_QUERY = `query HarnessdStatusTeam($filter: TeamFilter) {
 
 interface LinearStatus {
   viewer?: { id: string };
-  teams?: { nodes: Array<{ key: string; states: { nodes: Array<{ name: string }> } }> };
+  teams?: {
+    nodes: Array<{ id: string; key: string; states: { nodes: Array<{ name: string }> } }>;
+  };
 }
 
 function linearGroup(ctx: Ctx): Group {
@@ -943,6 +952,7 @@ function linearGroup(ctx: Ctx): Group {
           notChecked("linear.states", "linear.team"),
         ];
       }
+      ctx.o.onLinearTeam?.({ id: team.id, key: team.key });
       out.push(ok("linear.team", team.key));
       const have = new Set(team.states.nodes.map((s) => s.name.toLowerCase()));
       const missing = REQUIRED_LINEAR_STATES.filter((s) => !have.has(s.toLowerCase()));
@@ -1305,14 +1315,21 @@ export async function runStatus(options: StatusOptions): Promise<Check[]> {
 
   const source = config ? resolveTaskSource(config) : "linear";
   const registry = options.taskSources ?? defaultTaskSources();
+  const sourceGroups = [
+    ...(source === "linear" ? [linearGroup(ctx)] : []),
+    ...(source === "markdown" && registry.has(source) ? [markdownGroup(ctx)] : []),
+    ...(registry.has(source) ? [] : [missingSourceGroup(source)]),
+  ];
+  if (options.projectChecks) {
+    const groups = [...harnesses.map((h) => harnessGroup(ctx, h)), ...sourceGroups];
+    const results = await Promise.all(groups.map((g) => guarded(g, timeoutMs)));
+    return [configCheck, ...results.flat()].map(clean);
+  }
   const groups: Group[] = [
     nodeGroup(ctx),
     ...harnesses.flatMap((h) => [harnessGroup(ctx, h), ...limitGroups(ctx, h)]),
     githubGroup(ctx),
-    // The Linear checks run for the linear source only (D-087, D-023).
-    ...(source === "linear" ? [linearGroup(ctx)] : []),
-    ...(source === "markdown" && registry.has(source) ? [markdownGroup(ctx)] : []),
-    ...(registry.has(source) ? [] : [missingSourceGroup(source)]),
+    ...sourceGroups,
     slackGroup(ctx),
     gitGroup(ctx),
     portGroup(ctx),

@@ -3,9 +3,16 @@
 import type { Dirent } from "node:fs";
 import { mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { type Agent, ConfigError, DEFAULT_AGENTS, type MergedConfig } from "@harnessd/shared";
+import {
+  type Agent,
+  ConfigError,
+  DEFAULT_AGENTS,
+  isRecord,
+  type MergedConfig,
+  parseConfigFile,
+} from "@harnessd/shared";
 import { tomlKey, tomlString, tomlStringArray } from "../sync/format.ts";
-import { loadConfig, parseConfigText } from "./load.ts";
+import { loadConfig, parseConfigText, parseToml } from "./load.ts";
 
 /** A Project name: lowercase letters, digits, dot, underscore and dash (D-091). */
 export const PROJECT_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -49,7 +56,10 @@ async function realpathOrResolve(path: string): Promise<string> {
 }
 
 /** Every Project folder with a config.toml, sorted by name. Missing folders are fine. */
-export async function listProjects(globalDir: string): Promise<Project[]> {
+export async function listProjects(
+  globalDir: string,
+  onUnreadable?: (name: string, error: unknown) => void,
+): Promise<Project[]> {
   const dir = projectsDir(globalDir);
   let entries: Dirent[];
   try {
@@ -64,10 +74,27 @@ export async function listProjects(globalDir: string): Promise<Project[]> {
     if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
     const path = join(dir, ent.name);
     const configPath = join(path, "config.toml");
-    const text = await readOptional(configPath);
-    if (text === undefined) continue;
-    const config = parseConfigText(text, configPath, "project");
-    projects.push({ name: ent.name, dir: path, repos: config.repos ?? [] });
+    try {
+      const text = await readOptional(configPath);
+      if (text === undefined) continue;
+      if (onUnreadable === undefined) {
+        const config = parseConfigText(text, configPath, "project");
+        projects.push({ name: ent.name, dir: path, repos: config.repos ?? [] });
+        continue;
+      }
+      // Discover repo membership even if the Project's other settings are invalid.
+      // The merged config read reports those errors only to the affected Project.
+      const raw = parseToml(text, configPath);
+      const config = parseConfigFile(
+        isRecord(raw) && raw.repos !== undefined ? { repos: raw.repos } : {},
+        configPath,
+        "project",
+      );
+      projects.push({ name: ent.name, dir: path, repos: config.repos ?? [] });
+    } catch (error) {
+      if (onUnreadable === undefined) throw error;
+      onUnreadable(ent.name, error);
+    }
   }
   return projects.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
@@ -83,7 +110,7 @@ export async function findProjectForRepo(
 ): Promise<Project | undefined> {
   const target = await realpathOrResolve(repoDir);
   let found: Project | undefined;
-  for (const project of await listProjects(globalDir)) {
+  for (const project of await listProjects(globalDir, () => undefined)) {
     for (const listed of project.repos) {
       if ((await realpathOrResolve(listed)) !== target) continue;
       if (found !== undefined && found.name !== project.name) {

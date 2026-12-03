@@ -80,6 +80,10 @@ export interface CtlCommand {
 export interface CoordinatorChatOptions {
   repoDir: string;
   globalDir: string;
+  /** Reads the daemon-wide pause flag while a turn is active. */
+  paused?: () => Promise<boolean>;
+  /** A pending daemon update holds new turns until a safe point. */
+  updateWaiting?: () => boolean;
   /** The repo name the daemon shows; defaults to the path's base name. */
   repoName?: string;
   /** The Project folder when a Project lists the repo: the thread lives there (D-091). */
@@ -123,6 +127,8 @@ export interface CoordinatorChat {
   recover(): Promise<void>;
   /** True while a turn or its compaction runs. A self-update waits for it (D-033). */
   running(): boolean;
+  /** Cancels an admitted turn or compaction when the daemon is paused. */
+  pause(): Promise<void>;
   /** The running turn's id, for diagnostics. */
   turnId(): string | undefined;
   close(): void;
@@ -709,6 +715,12 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         ...(live.effort === undefined ? {} : { effort: live.effort }),
         ...(resume === undefined ? {} : { resumeSessionId: resume }),
       };
+      const paused = await options.paused?.();
+      if (live.stopRequested || paused) {
+        live.stopRequested = true;
+        await finishTurn(t, live);
+        return;
+      }
       const run = live.adapter.start(task, options.repoDir);
       live.run = run;
       for await (const event of run.events) {
@@ -753,7 +765,11 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         ...(sessionId === undefined ? {} : { sessionId }),
         contextTokens: live.contextTokens ?? t.meta.contextTokens,
       });
-      if (live.contextTokens !== undefined && live.contextTokens >= CONTEXT_BUDGET) {
+      if (
+        !live.stopRequested &&
+        live.contextTokens !== undefined &&
+        live.contextTokens >= CONTEXT_BUDGET
+      ) {
         try {
           await compact(t, live);
         } catch (error) {
@@ -821,7 +837,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     let text: string | undefined;
     let result: RunResult | undefined;
     try {
+      if (live.stopRequested) return undefined;
       const run = live.adapter.start(task, options.repoDir);
+      live.run = run;
       for await (const event of run.events) {
         if (event.type === "end") result = event.result;
       }
@@ -894,6 +912,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         "A coordinator chat turn is running. Send again when it ends.",
       );
     }
+    if (options.updateWaiting?.()) {
+      throw new HttpError(409, "self_update_pending", "The daemon is waiting to apply an update.");
+    }
     const chosen = chooseHarness();
     const turnId = randomUUID();
     let resolveAnswer: (answer: CoordinatorMessageAccepted) => void = () => {};
@@ -924,7 +945,21 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       current = live;
       options.onTurnChange?.(true);
       resolveAnswer(answer);
-      void runTurn(t, live, text);
+      const watch =
+        options.paused === undefined
+          ? undefined
+          : setInterval(() => {
+              void options
+                .paused?.()
+                .then((paused) => {
+                  if (paused && current === live) return pause();
+                })
+                .catch((error: unknown) =>
+                  options.log(`coordinator chat: pause check failed: ${String(error)}`),
+                );
+            }, 1_000);
+      watch?.unref();
+      void runTurn(t, live, text).finally(() => clearInterval(watch));
       return answer;
     } catch (error) {
       rejectAnswer(error);
@@ -943,6 +978,22 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     };
   }
 
+  async function cancelTurn(live: LiveTurn): Promise<void> {
+    if (live.stopRequested) return live.done;
+    live.stopRequested = true;
+    if (live.pid !== undefined) {
+      // D-048: the turn's process tree goes, grace included; the adapter settles the run.
+      void killProcessTree(live.pid, 5_000).catch(() => undefined);
+    }
+    await live.run?.cancel();
+    await live.done;
+  }
+
+  async function pause(): Promise<void> {
+    if (admission !== undefined) await admission.answer.catch(() => undefined);
+    if (current !== undefined) await cancelTurn(current);
+  }
+
   async function stop(input: CoordinatorStopRequest): Promise<{ turnId: string; stopped: true }> {
     const live = current;
     if (live === undefined || live.turnId !== input.turnId || live.ended) {
@@ -954,13 +1005,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     if (live.stopRequested) {
       throw new HttpError(409, "not_running", "That coordinator chat turn is already stopping.");
     }
-    live.stopRequested = true;
-    if (live.pid !== undefined) {
-      // D-048: the turn's process tree goes, grace included; the adapter settles the run.
-      void killProcessTree(live.pid, 5_000).catch(() => undefined);
-    }
-    await live.run?.cancel();
-    await live.done;
+    await cancelTurn(live);
     return { turnId: live.turnId, stopped: true };
   }
 
@@ -1005,7 +1050,8 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     stop,
     ctlCommand: () => ctlCommand,
     recover,
-    running: () => current !== undefined,
+    running: () => admission !== undefined || current !== undefined,
+    pause,
     turnId: () => current?.turnId,
     close: () => {
       current = undefined;

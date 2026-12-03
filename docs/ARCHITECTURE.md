@@ -18,7 +18,7 @@ package. The UI app imports the shared types. Its demo server can use the daemon
 
 ## Request flow
 
-The CLI starts one process. That process serves the app and runs the loop. The server listens
+The CLI starts one process. That process serves the app and runs one loop per Project. The server listens
 on `127.0.0.1` only. It has no auth, so the router refuses a Host that is not a loopback name.
 
 ```text
@@ -27,7 +27,7 @@ CLI: harnessd run                         Browser: the UI
   read the port                                 /api/logs, /api/events, /api/status
   createApp                                 GET /api/loop
   detect the install clone                  POST /api/start, /api/harnesses/…,
-  prepare (read the config, build the loop)     /api/team, /api/secrets/…,
+  prepare (read configs, build the loops)     /api/team, /api/secrets/…,
   run the start checks                          /api/setup/opencode/…
   begin (read the pages, apply the checks)
   startDaemon
@@ -65,19 +65,33 @@ CLI: harnessd run                         Browser: the UI
 the same checks as `harnessd doctor`. The static routes come from `packages/ui/dist/app` at
 start, and each file is one exact GET route (D-024).
 
-`createApp` builds every part: the Linear client, the harness adapters, the board source, the
-coordinator loop with its visibility, the UI API and the routes. It returns accessors. In
-setup the loop does not exist, so the accessors for the loop, the Linear client, the adapters
-and the board answer `undefined`. After the self-update work, the CLI calls `prepare`.
-`prepare` reads the config once and builds the loop from that read. The CLI then runs the start
-checks and calls `begin`. `begin` reads the built UI and starts the loop when nothing blocks
-it, before the server starts. `POST /api/start` runs the checks again and then builds the loop
-(D-026).
+After the cwd migration, `createApp` prepares one loop per Project in name order. It uses
+the first listed repo as the working repo and merges the global, Project and working repo
+layers. The working repo supplies the GitHub client, worktrees, QA and merge settings, local
+markdown tasks and coordinator chat cwd. If no Project exists, the daemon uses only the
+legacy cwd loop.
+
+| One per Project | One per daemon |
+|---|---|
+| Coordinator loop, team, chat, thread, vault | HTTP server, port, `daemon.json`, status engine, secret store |
+| Task source, Ready queue, board cache | Scheduler, limit reader, harness holds, pause flag |
+| Loop state, metrics, Slack summary state | Webhook, event bus, harness adapters, process registry, self-updater |
+
+The CLI calls `prepare`, checks setup, then calls `begin` before it starts the server.
+A daemon-wide harness or sign-in failure blocks every loop. Each Project's own config and
+task-source failures leave that Project in setup. The `tasks.source.shared` check names
+the first Project by name that uses a Linear team and project filter and blocks later
+Projects with that scope. Markdown tasks use separate repo folders. Start rechecks setup.
+
+All Project loops use the shared scheduler and hold store. The global limits cap active
+Projects and agent runs, while each Project caps its own parents and concurrency.
+The install-clone Project owns self-update and its merge trigger. Every loop holds dispatch
+while an update waits for all in-flight runs and coordinator chat turns to finish.
 
 ## Event flow
 
-Today the loop writes to one log buffer. The UI reads the buffer and one server-sent event
-stream. There is no event bus and no replay.
+The loops share one log buffer and one event bus. The UI reads the buffer and the server-sent
+event stream.
 
 ```text
 harness CLI (claude, codex, opencode)
@@ -103,7 +117,7 @@ GET /api/events (text/event-stream)  --->  the UI
 checks the pause state and the agents every second, and the board every 15 s. A new log line
 goes out at once. A comment line goes out every 15 s, so an idle stream stays open (D-024).
 
-The event bus is the next ticket (MET-264). It will add one typed stream with replay.
+The event bus carries typed events and supports replay on reconnect.
 
 ## Patterns from other agent products
 

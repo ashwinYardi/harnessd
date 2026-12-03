@@ -5,6 +5,7 @@ import {
   checkForUpdate as checkSelfUpdate,
   createApp,
   createFileLoopStore,
+  createGhCli,
   createSelfUpdater,
   type Daemon,
   type DaemonApp,
@@ -15,14 +16,15 @@ import {
   detectSelfUpdate,
   failedByTimeout,
   failedTransiently,
-  findProjectForRepo,
   type GitHub,
   headCommit,
   isBlocking,
+  legacyLoopLine,
   loadConfigForRepo,
   mergeLayers,
   migrateRepoToProject,
   originHeadBranch,
+  postDailySummaries,
   removeDaemonInfo,
   runStatus,
   type SelfUpdateRunner,
@@ -31,6 +33,7 @@ import {
   type SetupRunner,
   type SlackFetch,
   type StatusOptions,
+  samePath,
   startDaemon,
   type TaskSource,
   writeDaemonInfo,
@@ -290,7 +293,7 @@ export async function createSelfUpdate(options: {
 }
 
 /**
- * Runs the coordinator loop for one repo. The Linear key comes from the secret store,
+ * Runs the coordinator loops for the configured Projects. The Linear key comes from the secret store,
  * then `LINEAR_API_KEY` (D-030), and the team from `linear.team_id` in the config.
  *
  * With `--once`, a missing key, team or a blocking check stops it with exit 1. Without
@@ -341,6 +344,7 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
       config: fallback,
       status: statusOptions(repoDir, env),
       checks,
+      startChecks: (options) => startChecksWithRetry(checks, options, log),
       log,
       intervalMs: parsed.intervalMs,
       permissionMode: parsed.permissionMode,
@@ -357,37 +361,66 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
     return 1;
   }
 
+  // MET-406: with no Project after the migration, the old single-repo loop runs alone.
+  if (!parsed.once && app.projects().every((p) => p.projectDir === undefined)) {
+    app.log(legacyLoopLine(repoDir));
+  }
+
   // Find the install clone once, so the loop can update itself from the first tick (MET-137).
+  // D-033, MET-406: one updater per daemon, owned by the Project whose working repo is the
+  // install clone. The first Project in name order that detection accepts owns it.
   let selfUpdateLine = "Self-update is off. Cannot read the daemon config.";
   let selfUpdater = io.selfUpdater;
-  if (selfUpdate !== undefined) {
+  let updateOwner: string | undefined;
+  const projects = app.projects();
+  const primary = projects.find((project) => project.primary);
+  for (const project of projects) {
+    const enabled =
+      project.repoDir === repoDir
+        ? selfUpdate
+        : (await loadConfigForRepo({ globalDir, repoDir: project.repoDir }).catch(() => undefined))
+            ?.daemon.self_update;
+    if (enabled === undefined) continue;
     const detection = await detectSelfUpdate(
       {
         cliUrl: io.cliUrl ?? import.meta.url,
-        workspace: repoDir,
-        selfUpdate,
+        workspace: project.repoDir,
+        selfUpdate: enabled,
         log: (line) => {
-          selfUpdateLine = line;
+          if (project === primary) selfUpdateLine = line;
         },
       },
       app.selfUpdateRunner,
     );
-    if (detection.kind === "on") selfUpdateLine = "Self-update detected the install clone.";
-    const project = await findProjectForRepo(globalDir, repoDir).catch(() => undefined);
+    if (detection.kind === "off") continue;
+    if (
+      project.projectDir !== undefined &&
+      !(await samePath(project.repoDir, detection.installRoot))
+    ) {
+      if (project === primary)
+        selfUpdateLine = "Self-update is off. The working repo is a different clone.";
+      continue;
+    }
+    selfUpdateLine =
+      projects.length > 1
+        ? `Self-update detected the install clone in Project ${project.name}.`
+        : "Self-update detected the install clone.";
+    updateOwner = project.name;
     selfUpdater ??= await createSelfUpdate({
       detection,
-      github: app.github,
-      repoDir,
-      ...(project === undefined ? {} : { projectDir: project.dir }),
+      github: io.github ?? (project.primary ? app.github : createGhCli({ cwd: project.repoDir })),
+      repoDir: project.repoDir,
+      ...(project.projectDir === undefined ? {} : { projectDir: project.projectDir }),
       log: app.log,
       ...(app.selfUpdateRunner ? { runner: app.selfUpdateRunner } : {}),
     });
+    break;
   }
 
   // Read the config once after the self-update work, then build the loop from it. `--once`
   // stops on a missing key or team with no check run (D-026, D-042); Start reads it again.
-  const readiness = await app.prepare(selfUpdater);
-  if (!readiness.ready && parsed.once) {
+  const readiness = await app.prepare(selfUpdater, updateOwner);
+  if (!readiness.ready && parsed.once && projects.length === 1) {
     io.err(`harnessd run: ${readiness.message}`);
     return 1;
   }
@@ -396,8 +429,19 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
   const startChecks = await startChecksWithRetry(checks, app.options, app.log);
   const startIds = startChecks.filter(isBlocking).map((check) => check.id);
   const blocking = readiness.ready ? startIds : [...new Set([readiness.check, ...startIds])];
-  if (blocking.length > 0 && parsed.once) {
+  // D-026, D-042: every Project's checks, after their retries. `--once` dispatches nothing
+  // and binds no API while any Project still has a blocker.
+  const blocked = (await app.startBlockers(startChecks)).filter((p) => p.blocking.length > 0);
+  if (parsed.once && (blocking.length > 0 || blocked.length > 0)) {
     for (const line of refusalLines(startChecks)) io.err(line);
+    if (projects.length > 1) {
+      for (const project of blocked) {
+        io.err(
+          `harnessd run: ${project.name}: in setup, fix these first: ${project.blocking.join(", ")}.` +
+            (project.message ? ` ${project.message}` : ""),
+        );
+      }
+    }
     return 1;
   }
   if (!readiness.ready) io.err(`harnessd run: ${readiness.message}`);
@@ -438,8 +482,13 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
     const paused = await app.pause.status();
     if (paused.paused) io.out(pausedLine(paused.since, paused.reason));
     app.log(selfUpdateLine);
-    if (blocking.length === 0 && readiness.ready) {
+    // MET-406: any Project loop that left setup is driven; the others start later.
+    if (app.loops.list().length > 0) {
       return await drive(app, parsed, io);
+    }
+    if (parsed.once) {
+      io.err("harnessd run: every Project is in setup");
+      return 1;
     }
     io.out(`harnessd run: Finish setup at ${daemon.url}/#/settings, then press Start.`);
     // Wait for Start or the stop signal, whichever comes first.
@@ -460,7 +509,7 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
       app.started.then(() => ({ stop: "" })),
     ]);
     stopping = true;
-    if (first.stop || !app.loop()) {
+    if (first.stop || app.loops.list().length === 0) {
       io.out(`harnessd run: ${first.stop || "stopped"}, the loop never started`);
       return 0;
     }
@@ -485,21 +534,29 @@ async function drive(
   io: LoopIO,
   stopSignal?: Promise<string>,
 ): Promise<number> {
-  const loop = app.loop();
-  const visibility = app.visibility();
-  const teamId = app.teamId();
-  if (!loop || !visibility) throw new Error("the loop is not running");
-  io.out(`harnessd run: ${await visibility.status()}`);
+  // MET-406: every running Project loop, driven as one. A Project that starts later joins.
+  const loops = app.loops;
+  const first = app.visibilities()[0];
+  if (loops.list().length === 0 || first === undefined) throw new Error("the loop is not running");
+  const teamId = app.projects().length > 1 ? undefined : app.teamId();
+  // One webhook (D-021): the status line is the same for every Project.
+  io.out(`harnessd run: ${await first.status()}`);
+  // Each Project's summary, read each time, so a Project that starts later is included.
+  const checkSummaries = () =>
+    postDailySummaries(
+      app.visibilities().map((visibility) => visibility.checkSummary),
+      first.postSummary,
+    );
   // A summary missed while the daemon was off goes out now, once (D-021).
-  await visibility.checkSummary();
+  await checkSummaries();
   const summaries = parsed.once
     ? undefined
-    : setInterval(() => void visibility.checkSummary(), SUMMARY_CHECK_MS);
+    : setInterval(() => void checkSummaries(), SUMMARY_CHECK_MS);
   try {
     if (parsed.once) {
       try {
-        const report = await loop.tick();
-        await loop.idle();
+        const report = await loops.tick();
+        await loops.idle();
         if (report.paused) {
           io.out("paused: nothing dispatched");
           return 0;
@@ -517,18 +574,18 @@ async function drive(
     io.out(
       `harnessd run: polling ${teamId ?? "the task source"} every ${parsed.intervalMs / 1000}s`,
     );
-    loop.start();
+    loops.start();
     const signal = await (stopSignal ?? (app.stopSignal ?? untilSignal)());
-    loop.stop();
-    const running = loop.running();
+    loops.stop();
+    const running = loops.running();
     io.out(
       `harnessd run: ${signal}, stopped polling` +
         (running.length > 0 ? `; waiting for ${running.join(", ")}` : ""),
     );
-    await loop.idle();
+    await loops.idle();
     return 0;
   } finally {
     clearInterval(summaries);
-    await visibility.flush(SLACK_FLUSH_MS);
+    await Promise.all(app.visibilities().map((visibility) => visibility.flush(SLACK_FLUSH_MS)));
   }
 }

@@ -13,6 +13,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import type { ResolvedAgentConfig } from "@harnessd/shared";
+import { findProjectForRepo } from "../config/project.ts";
 import { globalStateDir } from "../control/files.ts";
 import { RUN_DIR, SKILL_ROOTS, SYNC_OUTPUT_PATHS } from "../sync/generate.ts";
 import { assertWorkspaceLayer, type SyncOptions, syncRepo } from "../sync/sync.ts";
@@ -26,6 +27,8 @@ export const SYNC_GIT_TIMEOUT_MS = 60_000;
 export interface WorktreeSyncInput {
   /** The main repo: its `.harnessd/` is the workspace layer and holds the workspace vault. */
   repoDir: string;
+  /** The Project whose config and state this run uses. */
+  projectDir?: string;
   /** The global folder (`~/.harnessd` or `$HARNESSD_HOME`). The excludes file goes under its state/. */
   globalDir: string;
   /** Where the files are written. */
@@ -88,9 +91,9 @@ export function excludeLine(path: string): string {
 }
 
 /** Where a run's excludes file lives. It needs no sync, so the loop can save it first. */
-export function excludesFileFor(globalDir: string, runId: string): string {
+export function excludesFileFor(globalDir: string, runId: string, projectDir?: string): string {
   return join(
-    globalStateDir(globalDir),
+    projectDir === undefined ? globalStateDir(globalDir) : join(projectDir, "state"),
     "excludes",
     `${runId.replace(/[^A-Za-z0-9._-]/g, "_")}.gitignore`,
   );
@@ -233,7 +236,10 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
   await assertWorkspaceLayer(workspaceDir);
   // MET-286: sync writes no tracked file, so git sees no change to the PR's code.
   const tracked = await trackedOwned(input.worktree, env);
+  const projectDir =
+    input.projectDir ?? (await findProjectForRepo(input.globalDir, input.repoDir))?.dir;
   const options: SyncOptions = {
+    ...(projectDir === undefined ? {} : { projectDir }),
     repoDir: input.worktree,
     workspaceDir,
     globalDir: input.globalDir,
@@ -266,7 +272,7 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
   }
   const untracked = paths.filter((p) => !tracked.has(p));
 
-  const excludesFile = excludesFileFor(input.globalDir, input.runId);
+  const excludesFile = excludesFileFor(input.globalDir, input.runId, projectDir);
   await mkdir(dirname(excludesFile), { recursive: true });
   const lines = untracked.map(excludeLine);
   await writeFile(
@@ -278,6 +284,10 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
     changed,
     removed,
     excludesFile,
-    env: { ...excludesEnv(excludesFile, env), ...skillEnv },
+    env: {
+      ...excludesEnv(excludesFile, env),
+      ...(projectDir === undefined ? {} : { HARNESSD_HOME: input.globalDir }),
+      ...skillEnv,
+    },
   };
 }

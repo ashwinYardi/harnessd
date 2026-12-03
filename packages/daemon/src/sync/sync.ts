@@ -22,6 +22,8 @@ export interface SyncOptions {
    * memory server then reads the vault of the repo that holds it.
    */
   workspaceDir?: string;
+  /** Use the Project already selected by the daemon for this worktree. */
+  projectDir?: string;
   /** The global folder (see `defaultGlobalDir`). Read only: sync never writes to it. */
   globalDir: string;
   /** Only used to print paths as `~/...` in errors. */
@@ -165,10 +167,12 @@ export async function syncRepo(options: SyncOptions): Promise<SyncResult> {
   const ownLayer = join(options.repoDir, ".harnessd");
   const workspaceDir = options.workspaceDir ?? ownLayer;
   await assertWorkspaceLayer(workspaceDir);
-  const project = await findProjectForRepo(options.globalDir, dirname(resolve(workspaceDir)));
+  const projectDir =
+    options.projectDir ??
+    (await findProjectForRepo(options.globalDir, dirname(resolve(workspaceDir))))?.dir;
   const config = await loadConfig({
     globalDir: options.globalDir,
-    ...(project === undefined ? {} : { projectDir: project.dir }),
+    ...(projectDir === undefined ? {} : { projectDir }),
     workspaceDir,
     ...(options.home === undefined ? {} : { home: options.home }),
   });

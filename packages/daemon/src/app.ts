@@ -1,6 +1,6 @@
 // The daemon's app: every object and every route that `harnessd run` serves (MET-281). The
 // CLI passes its seams in, then starts the HTTP server with `routes`. See docs/ARCHITECTURE.md.
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import {
   type AgentsSnapshot,
   type BoardSnapshot,
@@ -25,6 +25,7 @@ import { findProjectForRepo, loadConfigForRepo } from "./config/project.ts";
 import {
   createFilePauseStore,
   createPauseController,
+  type PausableLoop,
   type PauseControl,
   type PauseState,
   type PauseStore,
@@ -58,6 +59,23 @@ import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
+import {
+  createLoopGroup,
+  createQueueClaims,
+  createTeamAliases,
+  isProjectCheck,
+  type LoopGroup,
+  type ProjectLoopSpec,
+  planProjectLoops,
+  projectPrefix,
+  type QueueScope,
+  queueScope,
+  SHARED_SOURCE_CHECK,
+  samePath,
+  sameQueue,
+  sharedSourceMessage,
+  sharedSourceOwners,
+} from "./project/loops.ts";
 import { repoNameFor } from "./project/migrate.ts";
 import { secretRoutes } from "./secrets/routes.ts";
 import { createSecretStore, SecretError, type SecretStore } from "./secrets/store.ts";
@@ -72,7 +90,13 @@ import { staticRoutes } from "./server/static.ts";
 import { agentsView, type BoardReader, createBoardSource, createUiApi } from "./server/ui.ts";
 import { emptyBody, type SetupRunner, setupRoutes } from "./setup/routes.ts";
 import { statusRoutes } from "./status/route.ts";
-import { type Check, isBlocking, type StatusOptions } from "./status/status.ts";
+import {
+  type Check,
+  harnessSetupSpec,
+  isBlocking,
+  locateHarness,
+  type StatusOptions,
+} from "./status/status.ts";
 import {
   defaultTaskSources,
   linearScope,
@@ -91,7 +115,7 @@ export type RunChecks = (options: StatusOptions) => Promise<Check[]>;
 /** Why the loop is not built: the check it stands for, and the line that names the fix. */
 export interface LoopBlocker {
   ready: false;
-  check: "linear.key" | "linear.team" | "tasks.source" | "config";
+  check: "linear.key" | "linear.team" | "tasks.source" | "tasks.source.shared" | "config";
   message: string;
 }
 
@@ -238,6 +262,8 @@ export interface AppDeps {
   status: StatusOptions;
   /** Runs the status checks. */
   checks: RunChecks;
+  /** Startup retries for checks of other working repos. */
+  startChecks?: RunChecks;
   /** Prints one log line. createApp keeps the same line for the UI (MET-18). */
   log: (line: string) => void;
   /** The GitHub client. Default: the `gh` CLI in the workspace (D-002). */
@@ -265,14 +291,51 @@ export interface AppDeps {
   selfUpdater?: SelfUpdater;
   /** The live limit reader (MET-353). Default: the installed CLIs' own no-token reads. */
   limits?: LimitReader;
+  /**
+   * Builds one Project loop's harness adapters. Default, or when it returns undefined:
+   * `harnessAdapters` with the binaries the Project's checks resolve. Tests pass fakes with
+   * controllable run ends (MET-406).
+   */
+  adapters?: (
+    project: { name: string; repoDir: string },
+    config: MergedConfig,
+  ) => Partial<Record<HarnessId, HarnessAdapter>> | undefined;
+}
+
+/** One Project loop as the CLI sees it (MET-406). */
+export interface ProjectLoopView {
+  name: string;
+  /** The working repo. */
+  repoDir: string;
+  projectDir?: string;
+  /** True for the Project the old routes serve. */
+  primary: boolean;
+  state: "running" | "setup";
+  /** What keeps it in setup; empty while it runs. */
+  blocking: string[];
+}
+
+/** One Project's startup blockers (MET-406). */
+export interface ProjectStartBlockers {
+  name: string;
+  /** The blocking check ids; empty when nothing keeps the Project in setup. */
+  blocking: string[];
+  /** The detail of the Project's own blocker, such as a missing key or a shared source. */
+  message?: string;
 }
 
 /** What `createApp` builds for one daemon. */
 export interface DaemonApp {
   /** Every route, except the pause routes and /health. The pages join at `begin`. */
   routes: Route[];
-  /** The running loop, or undefined in setup. */
+  /** The loop of the primary Project (the cwd repo's, else the first), or undefined in setup. */
   loop: () => CoordinatorLoop | undefined;
+  /** Every running Project loop, driven as one (MET-406). */
+  loops: LoopGroup;
+  /** The Project loops this daemon runs, in name order, and each one's setup state. */
+  projects: () => ProjectLoopView[];
+  /** The Slack summary of every running Project loop. */
+  visibilities: () => Visibility[];
   /** The task source of the running loop, or undefined in setup. */
   linear: () => TaskSource | undefined;
   /** The harness adapters of the running loop, or undefined in setup. */
@@ -289,8 +352,18 @@ export interface DaemonApp {
   started: Promise<void>;
   /** The Start route: checks, then builds the loop or answers 409 (D-026). */
   start: () => Promise<LoopView>;
-  /** Reads the readiness after the self-update work and builds the loop from that one read. */
-  prepare: (selfUpdater?: SelfUpdater) => Promise<LoopReadiness>;
+  /**
+   * Reads each Project's readiness after the self-update work and builds its loop from that
+   * one read. `owner` names the Project whose working repo is the install clone (D-033);
+   * default the primary Project. It answers the primary Project's readiness.
+   */
+  prepare: (selfUpdater?: SelfUpdater, owner?: string) => Promise<LoopReadiness>;
+  /**
+   * What keeps each Project in setup at startup, in name order, from the start checks and
+   * each Project's own checks after their retries (D-026, D-042). An empty `blocking` means
+   * the Project can start. `begin` reuses this read for the same start checks.
+   */
+  startBlockers: (startChecks: readonly Check[]) => Promise<ProjectStartBlockers[]>;
   /** Reads the built UI, saves the start checks and starts the loop when nothing blocks it. */
   begin: (startChecks: readonly Check[]) => Promise<void>;
   /** The one secret store, shared by the checks, the Linear client and Settings (D-030). */
@@ -324,6 +397,13 @@ interface Built {
   teamId: string | undefined;
   config: MergedConfig;
   visibility: Visibility;
+  /**
+   * The task source and the config read that built it. The Ready queue this loop polls,
+   * and so the queue it owns, comes from these two (D-087). `config` can move on with a
+   * team save; these do not.
+   */
+  source: string;
+  sourceConfig: MergedConfig;
 }
 
 const isBlocker = (value: Built | LoopBlocker): value is LoopBlocker => !("loop" in value);
@@ -363,6 +443,35 @@ function parseAnswerBody(body: unknown): {
   return out;
 }
 
+/** One Project loop and everything it owns (MET-406). The routes read the primary unit. */
+interface Unit {
+  spec: ProjectLoopSpec;
+  primary: boolean;
+  repoName: string;
+  github: GitHub;
+  metrics: ReturnType<typeof createMetricsRecorder>;
+  active: Built | undefined;
+  initial: Built | LoopBlocker | undefined;
+  readinessState: LoopReadiness | undefined;
+  /** True when this Project's own checks failed at the last check run: it claims no queue. */
+  ownChecksBlocked: boolean;
+  setupConfig: MergedConfig;
+  setupBlocking: string[];
+  chat: CoordinatorChat;
+  boardSource: ReturnType<typeof createBoardSource>;
+  boardWriter: ReturnType<typeof createBoardWriter>;
+  questionAnswerer: ReturnType<typeof createQuestionAnswerer>;
+  coordinatorState: CoordinatorStatePublisher;
+  agentsSnapshot: () => AgentsSnapshot;
+  currentLoopView: () => LoopView;
+  publishAgents: () => void;
+  publishLoop: () => void;
+  publishOnChange: () => void;
+  publishStudio: (board?: BoardSnapshot) => Promise<StudioSnapshot>;
+  buildLoop: (ready: LoopReadiness) => Promise<Built | LoopBlocker>;
+  close: () => void;
+}
+
 /** Builds every object and every route of one daemon. */
 export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   // One bus for every published event: pause, agents, loop, board and log (D-024, MET-264).
@@ -399,7 +508,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       return state;
     },
   };
-  const loops: CoordinatorLoop[] = [];
+  // D-014: one pause for every Project loop. Each loop joins this list when it starts.
+  const loops: PausableLoop[] = [];
   const pause = createPauseController({
     store: watchedPauseStore,
     loops,
@@ -411,6 +521,19 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     deps.log(line);
     logs.push(line);
   };
+  // MET-406: the cwd's Project remains the primary view, even if it works in another repo.
+  const specs = await planProjectLoops({ globalDir: deps.globalDir, repoDir: deps.repoDir, log });
+  const cwdProject = await findProjectForRepo(deps.globalDir, deps.repoDir).catch(() => undefined);
+  const primaryIndex = Math.max(
+    0,
+    specs.findIndex((spec) => spec.projectDir === cwdProject?.dir),
+  );
+  const statusRepo = specs[primaryIndex]?.repoDir ?? deps.repoDir;
+  const daemonConfig = (await samePath(statusRepo, deps.repoDir))
+    ? deps.config
+    : await loadConfigForRepo({ globalDir: deps.globalDir, repoDir: statusRepo }).catch(
+        () => deps.config,
+      );
   // One store for the loop, the checks and Settings, so they share the op cache (D-030).
   const secrets = createSecretStore({ globalDir: deps.globalDir, env: deps.env });
   // MET-353: one limit reader for the loop, the status check and Settings (D-078).
@@ -419,8 +542,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     createLimitReader({
       sources: harnessLimitSources({
         env: deps.env,
-        cwd: deps.repoDir,
-        config: () => loadConfigForRepo({ globalDir: deps.globalDir, repoDir: deps.repoDir }),
+        cwd: statusRepo,
+        config: () => loadConfigForRepo({ globalDir: deps.globalDir, repoDir: statusRepo }),
         ...(deps.status.isExecutable ? { isExecutable: deps.status.isExecutable } : {}),
         ...(deps.status.exec ? { exec: deps.status.exec } : {}),
       }),
@@ -428,49 +551,85 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const taskSources = deps.taskSources ?? defaultTaskSources();
   const options: StatusOptions = {
     ...deps.status,
+    repoDir: statusRepo,
     secrets,
     limits,
     ...(deps.taskSources ? { taskSources: deps.taskSources } : {}),
+    // Each linear.team check teaches the daemon a team's key and id (D-087, MET-406).
+    onLinearTeam: (team) => {
+      teamAliases.learn(team);
+      deps.status.onLinearTeam?.(team);
+    },
   };
-  const github = deps.github ?? createGhCli({ cwd: deps.repoDir });
-  // The Project that lists the repo (D-091): its folder holds the state, the thread and the
-  // vault. With none, or a config the lookup cannot read, the old repo paths stay.
-  const projectDir = (await findProjectForRepo(deps.globalDir, deps.repoDir).catch(() => undefined))
-    ?.dir;
-  const inProject = projectDir === undefined ? {} : { projectDir };
+  const teamAliases = createTeamAliases();
+  /** One owner per Linear Ready queue, claimed when a loop starts (D-087). */
+  const queueClaims = createQueueClaims(teamAliases);
+  /** Two scopes that may poll one queue, with the latest team facts. */
+  const sameScope = (a: QueueScope, b: QueueScope) => sameQueue(a, b, teamAliases);
+  /** The queue a running loop owns: the one its task source was built to poll. */
+  const ownedScope = (built: Built): QueueScope | undefined =>
+    queueScope(built.source, built.sourceConfig);
   // D-092: one hold store and one scheduler per daemon. Every Project loop shares them.
   const holds = createFileHoldStore(deps.globalDir);
-  let globalLimits = { maxProjects: 2, maxRuns: 4 };
+  let globalLimits = {
+    maxProjects: daemonConfig.limits.max_projects,
+    maxRuns: daemonConfig.limits.max_runs,
+  };
+  /**
+   * The adapter sets, by the binaries they launch. Each Project's harness binary is the path
+   * its start checks find (locateHarness: its merged `[harnesses]` bin, then HARNESSD_*_BIN,
+   * then PATH), so its runs launch the binary its checks passed. A binary the checks cannot
+   * find falls back to the plain command name; its failed check keeps the Project in setup.
+   * Projects with the same binaries share one set (MET-406).
+   */
+  const adapterSets = new Map<string, Partial<Record<HarnessId, HarnessAdapter>>>();
+  const adaptersFor = async (
+    config: MergedConfig,
+  ): Promise<Partial<Record<HarnessId, HarnessAdapter>>> => {
+    const harnesses = { ...config.harnesses };
+    for (const harness of HOLD_HARNESSES) {
+      const found = await locateHarness(harness, {
+        config,
+        env: deps.env,
+        ...(deps.status.isExecutable ? { isExecutable: deps.status.isExecutable } : {}),
+      });
+      const bin = "path" in found ? found.path : harnessSetupSpec(harness)?.bin;
+      const { bin: _ignored, ...rest } = harnesses[harness] ?? {};
+      harnesses[harness] = bin === undefined ? rest : { ...rest, bin };
+    }
+    const key = JSON.stringify(HOLD_HARNESSES.map((h) => harnesses[h]?.bin ?? null));
+    let set = adapterSets.get(key);
+    if (set === undefined) {
+      set = harnessAdapters({ ...config, harnesses }, deps.permissionMode);
+      adapterSets.set(key, set);
+    }
+    return set;
+  };
   const scheduler = createScheduler({ limits: () => globalLimits });
-  const projectName = basename(projectDir ?? deps.repoDir);
-  // Per-ticket metrics (MET-288): built in setup too, so GET /api/metrics reads the file.
-  const metrics = createMetricsRecorder({
-    store: createFileMetricsStore(deps.repoDir, projectDir),
-    log,
-  });
-  /** The latest status checks, held for the loop's harness order (D-048). */
+  /** The latest status checks, held for the loop's harness order (D-048). Per daemon. */
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
-  let active: Built | undefined;
-  /** The coordinator chat: one thread and session per repo (MET-309, D-074). */
-  let chat: CoordinatorChat | undefined;
-  /** The loop of the last readiness read, or its blocker. Built before the start checks. */
-  let initial: Built | LoopBlocker | undefined;
-  /** The readiness read that `initial` and the board use. */
-  let readinessState: LoopReadiness | undefined;
+  let holdImport: Promise<void> | undefined;
+  function importHolds(): Promise<void> {
+    holdImport ??= legacyHoldFiles(
+      deps.globalDir,
+      cwdProject === undefined ? deps.repoDir : undefined,
+    )
+      .then((files) => importLegacyHolds(holds, files))
+      .catch((error: unknown) => {
+        holdImport = undefined;
+        throw error;
+      });
+    return holdImport;
+  }
+  /** The Project whose working repo is the install clone (D-033); default the primary. */
+  let updateOwner: string | undefined;
   /** The built page routes. createApp reads no UI file before the `--once` refusals. */
   let page: Route[] | undefined;
   let resolveStarted: () => void = () => undefined;
   const started = new Promise<void>((resolve) => {
     resolveStarted = resolve;
   });
-
-  // The accessors are the one way to the running state. They answer undefined in setup.
-  const runningLoop = () => active?.loop;
-  const runningLinear = () => active?.linear;
-  const runningAdapters = () => active?.adapters;
-  const runningTeam = () => active?.team;
-  let setupConfig = deps.config;
   const warnedCharacters = new Set<string>();
   const warnUnknownCharacters = (config: MergedConfig) => {
     for (const { character } of Object.values(config.agents)) {
@@ -484,263 +643,628 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       log(`warn: unknown teammate character ${JSON.stringify(character)}`);
     }
   };
-  const runningConfig = () => active?.config ?? setupConfig;
-  const runningVisibility = () => active?.visibility;
-  const runningTeamId = () => active?.teamId;
 
-  let setupBlocking: string[] = [];
+  const units: Unit[] = [];
+  // The shared manifest is recovered once before any loop starts work.
+  let recoveringWorktrees: Promise<void> | undefined;
+  const worktreeRoot = join(deps.globalDir, "worktrees");
+  const group = createLoopGroup(() => units.flatMap((u) => (u.active ? [u.active.loop] : [])));
+  /** The Slack prefix: the Project name with two or more Projects, else none (D-021). */
+  const prefixFor = (name: string) => () => projectPrefix(name, specs.length);
 
-  const repoName = await repoNameFor(deps.repoDir);
-
-  const agentsSnapshot = (): AgentsSnapshot =>
-    agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT, {
-      checks: latestChecks,
-      adapters:
-        active === undefined ? undefined : new Set(Object.keys(active.adapters) as HarnessId[]),
-    });
-
-  /** The loop state as GET /api/loop shows it, without running the checks again. */
-  const currentLoopView = (): LoopView => {
-    const built = active;
-    if (built !== undefined) {
-      const { limits, selfUpdate } = built.loop.snapshot();
-      return {
-        state: "running",
-        blocking: [],
-        repo: repoName,
-        limits,
-        ...(selfUpdate ? { selfUpdate } : {}),
-      };
-    }
-    return { state: "setup", blocking: setupBlocking, repo: repoName };
+  /** The owner loop's update record, while it waits or restarts (D-033). */
+  const updateWaiting = (): boolean => {
+    const owner = units.find((u) => u.spec.name === ownerName());
+    const u = owner?.active?.loop.snapshot().selfUpdate;
+    return u?.state === "pending" || u?.state === "applying";
   };
-
-  const publishAgents = (): void => {
-    bus.publish({ type: "agents", data: agentsSnapshot() });
-  };
-  const publishLoop = (): void => {
-    bus.publish({ type: "loop", data: currentLoopView() });
-  };
-  let studioSnapshot: StudioSnapshot | undefined;
-  let publishingStudio: Promise<StudioSnapshot> | undefined;
-  function publishStudio(board?: BoardSnapshot): Promise<StudioSnapshot> {
-    // Queue observations so concurrent board reads and loop callbacks cannot publish out of order.
-    const previous = publishingStudio;
-    const next = (async () => {
-      await previous?.catch(() => undefined);
-      const current = runningLoop();
-      const source = boardSource.cached?.() ?? board ?? { fetchedAt: null, issues: [] };
-      const data = (await current?.studio(source)) ?? {
-        lanes: [],
-        merges: [],
-        at: new Date().toISOString(),
-      };
-      if (
-        studioSnapshot !== undefined &&
-        JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges]) ===
-          JSON.stringify([data.lanes, data.merges])
-      ) {
-        return studioSnapshot;
-      }
-      studioSnapshot = data;
-      bus.publish({ type: "studio", data });
-      return data;
-    })();
-    publishingStudio = next;
-    return next;
-  }
-
-  let studioRequested = false;
-  let observingStudio = false;
-  function requestStudio(): void {
-    studioRequested = true;
-    if (observingStudio) return;
-    observingStudio = true;
-    void (async () => {
-      while (studioRequested) {
-        studioRequested = false;
-        await publishStudio();
-      }
-    })()
-      .catch((error: unknown) => log(`Studio: ${String(error)}`))
-      .finally(() => {
-        observingStudio = false;
-        if (studioRequested) requestStudio();
-      });
-  }
+  const ownerName = (): string | undefined =>
+    updateOwner ?? units[primaryIndex]?.spec.name ?? specs[primaryIndex]?.name;
 
   /**
-   * The loop changed: publish the agents and loop views, and the board from the cache. The
-   * loop's own marks (agent, blocked, tokens) change the board without a Linear read (D-024).
+   * The tasks.source.shared owners (D-087), one rule for readinessOf and the start checks: a
+   * running loop's queue is the one its task source polls; any other Project's comes from
+   * its config now, or from `known` when the caller just read it. A Project whose own checks
+   * failed last time claims nothing, so it is no one's owner.
    */
-  const publishOnChange = (): void => {
-    publishAgents();
-    publishLoop();
-    const board = boardSource.cached?.();
-    if (board !== undefined) bus.publish({ type: "board", data: board });
-  };
-
-  async function buildLoop(ready: LoopReadiness): Promise<Built | LoopBlocker> {
-    if (!ready.ready) return ready;
-    const { config, teamId, team, source: sourceId } = ready;
-    const entry = taskSources.get(sourceId);
-    if (entry === undefined && deps.linear === undefined) {
-      return {
-        ready: false,
-        check: "tasks.source",
-        message: `${sourceId} source is not built yet.`,
-      };
-    }
-    // Read on each request, so a key replaced in Settings is used on the next tick.
-    const linear: TaskSource =
-      (sourceId === "linear" ? deps.linear : undefined) ??
-      (entry as TaskSourceEntry).create({
-        config,
-        linearKey: () => secrets.value("linear.api_key"),
-        repoDir: deps.repoDir,
-        log,
-      });
-    let loop: CoordinatorLoop | undefined;
-    const visibility = createVisibility({
-      webhookUrl: () => secrets.value("slack.webhook_url"),
-      slack: config.slack,
-      repoDir: deps.repoDir,
-      ...inProject,
-      inProgress: () => (loop?.running() ?? []).map((key) => ({ key })),
-      releaseExpiredHolds: () => loop?.releaseExpiredHolds(),
-      metrics: () => metrics.snapshot(),
-      log,
-      ...(deps.fetch ? { fetch: deps.fetch } : {}),
-    });
-    const adapters = harnessAdapters(config, deps.permissionMode);
-    globalLimits = { maxProjects: config.limits.max_projects, maxRuns: config.limits.max_runs };
-    loop = createCoordinatorLoop({
-      config,
-      holds,
-      // D-092: every Project's legacy holds, and this repo's when no Project lists it, reach
-      // the global store before the loop's first tick does any work.
-      importHolds: async () =>
-        importLegacyHolds(
-          holds,
-          await legacyHoldFiles(
-            deps.globalDir,
-            projectDir === undefined ? deps.repoDir : undefined,
-          ),
-        ),
-      scheduler: scheduler.project(projectName),
-      linear,
-      adapters,
-      worktrees: createGitWorktrees({
-        repoDir: deps.repoDir,
-        root: join(deps.globalDir, "worktrees"),
-      }),
-      github,
-      store: createFileLoopStore(deps.repoDir, projectDir),
-      repoDir: deps.repoDir,
-      ...inProject,
-      skillsDir: join(deps.globalDir, "skills"),
-      // Each part and QA run gets the synced harness files and the vaults (MET-55).
-      globalDir: deps.globalDir,
-      intervalMs: deps.intervalMs,
-      paused: async () => (await readPause()).paused,
-      ...(selfUpdater && config.daemon.self_update
-        ? {
-            selfUpdate: {
-              updater: selfUpdater,
-              pause: async (reason: string) => {
-                return watchedPauseStore.pause(reason);
-              },
-            },
-          }
-        : {}),
-      notifier: visibility.notifier,
-      metrics,
-      studioBoard: () => boardSource.read(),
-      onStudio: async () => {
-        await boardSource.read();
-        await publishStudio();
-      },
-      // A harness whose start check failed is skipped in the role order (D-048).
-      harnessChecks: () => latestChecks,
-      // Each hold's start and end goes to the daily summary (MET-82).
-      onHold: (event) => void visibility.hold(event),
-      // Every limit read feeds the holds (MET-353, D-078).
-      limits,
-      env: deps.env,
-      // A run start or end, a lastAction, a hold or a self-update publishes the views.
-      onChange: () => {
-        publishOnChange();
-        // Tool-action changes can be frequent. Let the outstanding read finish first.
-        requestStudio();
-        coordinatorState.refresh();
-      },
-      log,
-      // The coordinator forwards the first event of each tool call to the live log.
-      onAgentEvent: (run, event) => {
-        if (event.type === "tool") {
-          logs.push(`${event.name} ${event.summary}`, {
-            source: run.agent,
-            issueKey: run.issueKey,
-          });
+  const sharedOwners = async (
+    known: ReadonlyMap<Unit, QueueScope | undefined> = new Map(),
+  ): Promise<Map<string, string>> => {
+    const entries = await Promise.all(
+      units.map(async (unit) => {
+        const name = unit.spec.name;
+        if (unit.active !== undefined) {
+          return { name, key: ownedScope(unit.active), active: true };
         }
-      },
-      // D-033: a self-update waits for a running chat turn as it waits for runs.
-      chatRunning: () => chat?.running() === true,
-      // The D-011 escalations also open a question card in the coordinator chat (MET-315).
-      questions: questionFeed,
-    });
-    return { loop, linear, adapters, team, teamId, config, visibility };
-  }
+        if (known.has(unit)) {
+          return { name, key: known.get(unit), eligible: !unit.ownChecksBlocked };
+        }
+        const config = await loadConfigForRepo({
+          globalDir: deps.globalDir,
+          repoDir: unit.spec.repoDir,
+        }).catch(() => undefined);
+        // A Project whose config does not load reads no source.
+        if (config === undefined) return { name, key: undefined, eligible: false };
+        return {
+          name,
+          key: queueScope(resolveTaskSource(config), config),
+          eligible: !unit.ownChecksBlocked,
+        };
+      }),
+    );
+    return sharedSourceOwners(entries, sameScope);
+  };
 
-  /**
-   * Reads what blocks the loop and builds it eagerly from that one config read. The CLI calls
-   * it after the self-update work and before the start checks, so the loop, the board and the
-   * blocker all use the same scope.
-   */
-  const prepare = async (updater?: SelfUpdater): Promise<LoopReadiness> => {
-    if (updater) selfUpdater = updater;
-    if (readinessState !== undefined && initial !== undefined) return readinessState;
-    try {
-      const workspaceDir = join(deps.repoDir, ".harnessd");
-      const config = await loadConfigForRepo({
-        globalDir: deps.globalDir,
-        repoDir: deps.repoDir,
-      });
-      // New characters go to the layer that holds the team: the Project when one lists the repo.
-      setupConfig = await saveMissingCharacters(
-        deps.globalDir,
-        projectDir ?? workspaceDir,
-        config,
-        deps.characterRandom,
-        deps.repoDir,
-      );
-      warnUnknownCharacters(setupConfig);
-    } catch (error) {
-      log(`warn: could not save teammate characters: ${(error as Error).message}`);
-    }
-    readinessState = await findLoopBlocker({
-      repoDir: deps.repoDir,
+  /** Readiness of one Project: findLoopBlocker for its working repo, then tasks.source.shared. */
+  const readinessOf = async (unit: Unit): Promise<LoopReadiness> => {
+    const ready = await findLoopBlocker({
+      repoDir: unit.spec.repoDir,
       globalDir: deps.globalDir,
       secrets,
       taskSources,
     });
-    initial = await buildLoop(readinessState);
-    return readinessState;
+    if (!ready.ready) return ready;
+    const key = queueScope(ready.source, ready.config);
+    if (key === undefined) return ready;
+    const owner = (await sharedOwners(new Map([[unit, key]]))).get(unit.spec.name);
+    if (owner === undefined) return ready;
+    return { ready: false, check: SHARED_SOURCE_CHECK, message: sharedSourceMessage(owner) };
+  };
+
+  async function checksByProject(startChecks: readonly Check[], fresh: boolean, starting = false) {
+    const run = starting ? (deps.startChecks ?? deps.checks) : deps.checks;
+    const additional = await Promise.all(
+      units.map(async (unit) => {
+        if (unit.primary) return startChecks.filter((c) => isProjectCheck(c.id));
+        return run({
+          ...options,
+          repoDir: unit.spec.repoDir,
+          servingPort: true,
+          freshWorktreeWrite: fresh,
+          projectChecks: true,
+        });
+      }),
+    );
+    // A Project whose own checks fail claims no queue (D-026, D-087).
+    for (const [index, unit] of units.entries()) {
+      unit.ownChecksBlocked = (additional[index] ?? []).some(
+        (c) => isProjectCheck(c.id) && isBlocking(c),
+      );
+    }
+    const owners = await sharedOwners();
+    const shared = units.map((unit): LoopBlocker | undefined => {
+      if (unit.active !== undefined) return undefined;
+      const owner = owners.get(unit.spec.name);
+      return owner === undefined
+        ? undefined
+        : {
+            ready: false,
+            check: SHARED_SOURCE_CHECK,
+            message: sharedSourceMessage(owner),
+          };
+    });
+    const global = [
+      ...startChecks.filter((c) => !isProjectCheck(c.id)),
+      ...additional.flatMap((checks) => checks.filter((c) => c.id.startsWith("harness."))),
+    ];
+    const byId = new Map<string, Check>();
+    for (const check of global) {
+      if (!byId.has(check.id) || isBlocking(check)) byId.set(check.id, check);
+    }
+    return {
+      global: [...byId.values()],
+      shared,
+      forUnit: (index: number) => [
+        ...global,
+        ...(additional[index] ?? []).filter((c) => isProjectCheck(c.id)),
+      ],
+    };
+  }
+
+  function blockingFor(checks: readonly Check[], blocker: LoopBlocker | undefined): string[] {
+    return [
+      ...new Set([
+        ...(blocker ? [blocker.check] : []),
+        ...checks.filter(isBlocking).map((c) => c.id),
+      ]),
+    ];
+  }
+
+  /**
+   * Claims the queue `built` polls for `unit` (D-087), or answers the tasks.source.shared
+   * blocker when another running loop owns a queue it may poll. The scope comes from the
+   * config read that built the loop's task source, so the claim names the polled queue. The
+   * claim is one synchronous step and runs right before `activate`, with no await between.
+   */
+  const claimQueue = (unit: Unit, built: Built): LoopBlocker | undefined => {
+    const owner = queueClaims.claim(unit.spec.name, ownedScope(built));
+    return owner === undefined
+      ? undefined
+      : { ready: false, check: SHARED_SOURCE_CHECK, message: sharedSourceMessage(owner) };
+  };
+
+  /**
+   * Starts a built loop whose queue `claimQueue` claimed: it joins the pause list and, once
+   * the CLI polls, polls too. The claim is released when the loops stop.
+   */
+  const activate = (unit: Unit, built: Built): void => {
+    unit.active = built;
+    unit.setupBlocking = [];
+    loops.push(built.loop);
+    if (group.polling()) built.loop.start();
+  };
+
+  async function createUnit(spec: ProjectLoopSpec, index: number): Promise<Unit> {
+    const primary = index === primaryIndex;
+    // Part 3 adds the Project to each event. Until then only the primary unit publishes.
+    const unitBus = primary ? bus : { ...bus, publish: () => undefined };
+    const projectDir = spec.projectDir;
+    const inProject = projectDir === undefined ? {} : { projectDir };
+    const unitLog =
+      specs.length > 1
+        ? (line: string) => log(line.startsWith(`${spec.name} `) ? line : `${spec.name}: ${line}`)
+        : log;
+    const github = deps.github ?? createGhCli({ cwd: spec.repoDir });
+    // Per-ticket metrics (MET-288): built in setup too, so GET /api/metrics reads the file.
+    const metrics = createMetricsRecorder({
+      store: createFileMetricsStore(spec.repoDir, projectDir),
+      log: unitLog,
+    });
+    const repoName = await repoNameFor(spec.repoDir);
+    let setupConfig = daemonConfig;
+    if (!primary) {
+      setupConfig = await loadConfigForRepo({
+        globalDir: deps.globalDir,
+        repoDir: spec.repoDir,
+      }).catch(() => deps.config);
+    }
+    // Filled in below; the closures read it through this holder.
+    const unit = { spec, primary } as Unit;
+    unit.repoName = repoName;
+    unit.github = github;
+    unit.metrics = metrics;
+    unit.active = undefined;
+    unit.initial = undefined;
+    unit.readinessState = undefined;
+    unit.ownChecksBlocked = false;
+    unit.setupConfig = setupConfig;
+    unit.setupBlocking = [];
+
+    const runningLoop = () => unit.active?.loop;
+    const runningLinear = () => unit.active?.linear;
+    const runningAdapters = () => unit.active?.adapters;
+    const runningTeam = () => unit.active?.team;
+    const runningConfig = () => unit.active?.config ?? unit.setupConfig;
+
+    unit.agentsSnapshot = (): AgentsSnapshot =>
+      agentsView(runningConfig(), runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT, {
+        checks: latestChecks,
+        adapters:
+          unit.active === undefined
+            ? undefined
+            : new Set(Object.keys(unit.active.adapters) as HarnessId[]),
+      });
+
+    /** The loop state as GET /api/loop shows it, without running the checks again. */
+    unit.currentLoopView = (): LoopView => {
+      const built = unit.active;
+      if (built !== undefined) {
+        const { limits, selfUpdate } = built.loop.snapshot();
+        return {
+          state: "running",
+          blocking: [],
+          repo: repoName,
+          limits,
+          ...(selfUpdate ? { selfUpdate } : {}),
+        };
+      }
+      return { state: "setup", blocking: unit.setupBlocking, repo: repoName };
+    };
+
+    unit.publishAgents = (): void => {
+      unitBus.publish({ type: "agents", data: unit.agentsSnapshot() });
+    };
+    unit.publishLoop = (): void => {
+      unitBus.publish({ type: "loop", data: unit.currentLoopView() });
+    };
+    let studioSnapshot: StudioSnapshot | undefined;
+    let publishingStudio: Promise<StudioSnapshot> | undefined;
+    function publishStudio(board?: BoardSnapshot): Promise<StudioSnapshot> {
+      // Queue observations so concurrent board reads and loop callbacks cannot publish out of order.
+      const previous = publishingStudio;
+      const next = (async () => {
+        await previous?.catch(() => undefined);
+        const current = runningLoop();
+        const source = boardSource.cached?.() ?? board ?? { fetchedAt: null, issues: [] };
+        const data = (await current?.studio(source)) ?? {
+          lanes: [],
+          merges: [],
+          at: new Date().toISOString(),
+        };
+        if (
+          studioSnapshot !== undefined &&
+          JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges]) ===
+            JSON.stringify([data.lanes, data.merges])
+        ) {
+          return studioSnapshot;
+        }
+        studioSnapshot = data;
+        unitBus.publish({ type: "studio", data });
+        return data;
+      })();
+      publishingStudio = next;
+      return next;
+    }
+    unit.publishStudio = publishStudio;
+
+    let studioRequested = false;
+    let observingStudio = false;
+    function requestStudio(): void {
+      studioRequested = true;
+      if (observingStudio) return;
+      observingStudio = true;
+      void (async () => {
+        while (studioRequested) {
+          studioRequested = false;
+          await publishStudio();
+        }
+      })()
+        .catch((error: unknown) => unitLog(`Studio: ${String(error)}`))
+        .finally(() => {
+          observingStudio = false;
+          if (studioRequested) requestStudio();
+        });
+    }
+
+    /**
+     * The loop changed: publish the agents and loop views, and the board from the cache. The
+     * loop's own marks (agent, blocked, tokens) change the board without a Linear read (D-024).
+     */
+    unit.publishOnChange = (): void => {
+      unit.publishAgents();
+      unit.publishLoop();
+      const board = boardSource.cached?.();
+      if (board !== undefined) unitBus.publish({ type: "board", data: board });
+    };
+
+    unit.buildLoop = async (ready: LoopReadiness): Promise<Built | LoopBlocker> => {
+      if (!ready.ready) return ready;
+      const { config, teamId, team, source: sourceId } = ready;
+      const entry = taskSources.get(sourceId);
+      if (entry === undefined && deps.linear === undefined) {
+        return {
+          ready: false,
+          check: "tasks.source",
+          message: `${sourceId} source is not built yet.`,
+        };
+      }
+      // Read on each request, so a key replaced in Settings is used on the next tick.
+      const linear: TaskSource =
+        (sourceId === "linear" ? deps.linear : undefined) ??
+        (entry as TaskSourceEntry).create({
+          config,
+          linearKey: () => secrets.value("linear.api_key"),
+          repoDir: spec.repoDir,
+          log: unitLog,
+        });
+      let loop: CoordinatorLoop | undefined;
+      const visibility = createVisibility({
+        webhookUrl: () => secrets.value("slack.webhook_url"),
+        slack: specs.length > 1 ? daemonConfig.slack : config.slack,
+        repoDir: spec.repoDir,
+        ...inProject,
+        inProgress: () => (loop?.running() ?? []).map((key) => ({ key })),
+        releaseExpiredHolds: () => loop?.releaseExpiredHolds(),
+        metrics: () => metrics.snapshot(),
+        log: unitLog,
+        project: prefixFor(spec.name),
+        ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      });
+      const adapters =
+        deps.adapters?.({ name: spec.name, repoDir: spec.repoDir }, config) ??
+        (await adaptersFor(config));
+      globalLimits = { maxProjects: config.limits.max_projects, maxRuns: config.limits.max_runs };
+      const owner = spec.name === ownerName();
+      const worktrees = createGitWorktrees({ repoDir: spec.repoDir, root: worktreeRoot });
+      loop = createCoordinatorLoop({
+        config,
+        holds,
+        // D-092: every Project's legacy holds, and this repo's when no Project lists it, reach
+        // the global store before the loop's first tick does any work.
+        importHolds,
+        scheduler: scheduler.project(spec.name),
+        linear,
+        adapters,
+        worktrees: {
+          ...worktrees,
+          recover: () => {
+            recoveringWorktrees ??= worktrees.recover();
+            return recoveringWorktrees;
+          },
+        },
+        github,
+        store: createFileLoopStore(spec.repoDir, projectDir),
+        repoDir: spec.repoDir,
+        ...inProject,
+        skillsDir: join(deps.globalDir, "skills"),
+        // Each part and QA run gets the synced harness files and the vaults (MET-55).
+        globalDir: deps.globalDir,
+        intervalMs: deps.intervalMs,
+        paused: async () => (await readPause()).paused,
+        // D-033: one updater per daemon, in the loop of the Project that is the install clone.
+        ...(owner && selfUpdater && config.daemon.self_update
+          ? {
+              selfUpdate: {
+                updater: selfUpdater,
+                pause: async (reason: string) => {
+                  return watchedPauseStore.pause(reason);
+                },
+              },
+              busyElsewhere: () =>
+                units.some((u) => u !== unit && u.active !== undefined && u.active.loop.busy()),
+            }
+          : { updateWaiting }),
+        notifier: visibility.notifier,
+        metrics,
+        studioBoard: () => boardSource.read(),
+        onStudio: async () => {
+          await boardSource.read();
+          await publishStudio();
+        },
+        // A harness whose start check failed is skipped in the role order (D-048).
+        harnessChecks: () => latestChecks,
+        // Each hold's start and end goes to the daily summary (MET-82).
+        onHold: (event) => void visibility.hold(event),
+        // Every limit read feeds the holds (MET-353, D-078).
+        limits,
+        env: deps.env,
+        // A run start or end, a lastAction, a hold or a self-update publishes the views.
+        onChange: () => {
+          unit.publishOnChange();
+          // Tool-action changes can be frequent. Let the outstanding read finish first.
+          requestStudio();
+          unit.coordinatorState.refresh();
+        },
+        log: unitLog,
+        // The coordinator forwards the first event of each tool call to the live log.
+        onAgentEvent: (run, event) => {
+          if (event.type === "tool") {
+            logs.push(`${event.name} ${event.summary}`, {
+              source: run.agent,
+              issueKey: run.issueKey,
+            });
+          }
+        },
+        // D-033: a self-update waits for a running chat turn in any Project.
+        chatRunning: () => units.some((u) => u.chat.running()),
+        // The D-011 escalations also open a question card in the coordinator chat (MET-315).
+        questions: questionFeed,
+      });
+      // The owned queue comes from this same config read, so the claim names the polled queue.
+      return {
+        loop,
+        linear,
+        adapters,
+        team,
+        teamId,
+        config,
+        visibility,
+        source: sourceId,
+        sourceConfig: config,
+      };
+    };
+
+    // The board reads the source through its cache; in setup it names the reason it is empty.
+    const boardSource = createBoardSource({
+      read: () => {
+        const client = runningLinear();
+        if (!client) {
+          return Promise.reject(new Error("The loop has not started. Finish setup in Settings."));
+        }
+        return client.listBoard();
+      },
+      loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
+    });
+    unit.boardSource = boardSource;
+
+    // Every issue write goes through one serialized writer (MET-307, D-073).
+    unit.boardWriter = createBoardWriter({
+      linear: runningLinear,
+      team: runningTeam,
+      board: boardSource,
+      loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
+      shipped: () => runningLoop()?.shippedPrs() ?? {},
+      bus: unitBus,
+      log: unitLog,
+    });
+
+    // One coordinator thread per Project (MET-309, D-074), shared by the chat and the question
+    // feed: the loop appends the question items, the answer route appends the answers (MET-315).
+    const threadStore = openThreadStore({
+      home: deps.globalDir,
+      repoDir: spec.repoDir,
+      repoName,
+      ...inProject,
+      cwd: spec.repoDir,
+      log: unitLog,
+    });
+    /** The live state, read on each refresh; built before the feed, which signals it. */
+    unit.coordinatorState = createCoordinatorStatePublisher({
+      bus: unitBus,
+      signals: () => ({
+        openQuestions: questionFeed.openQuestions(),
+        coordinatorRun: runningLoop()?.coordinatorRun(),
+        chatRunning: unit.chat.running(),
+        polling: runningLoop()?.polling() ?? false,
+      }),
+    });
+    const questionFeed: QuestionFeed = createQuestionFeed({
+      thread: threadStore,
+      bus: unitBus,
+      log: unitLog,
+      onChange: () => unit.coordinatorState.refresh(),
+    });
+
+    // One long-lived coordinator chat per Project, in its working repo (MET-309, D-074).
+    unit.chat = createCoordinatorChat({
+      repoDir: spec.repoDir,
+      globalDir: deps.globalDir,
+      repoName,
+      ...inProject,
+      skillsDir: join(deps.globalDir, "skills"),
+      taskSource: () => resolveTaskSource(runningConfig()),
+      config: runningConfig,
+      adapters: runningAdapters,
+      bus: unitBus,
+      log: unitLog,
+      ready: () => unit.active !== undefined,
+      updateWaiting,
+      paused: async () => (await readPause()).paused,
+      held: (harness) =>
+        (runningLoop()?.snapshot().limits ?? []).some(
+          (limit) => limit.harness === harness && Date.parse(limit.until) > Date.now(),
+        ),
+      env: deps.env,
+      // The shared thread, so the question items land in the same thread.jsonl (MET-315).
+      store: threadStore,
+      // A turn starting or ending is one of the live state's sources (MET-315).
+      onTurnChange: () => unit.coordinatorState.refresh(),
+      ...(deps.cliBin === undefined ? {} : { cliBin: deps.cliBin }),
+    });
+    // A turn the previous daemon left open is settled before any message is accepted.
+    await unit.chat.recover();
+    loops.push({
+      async pause() {
+        await unit.chat.pause();
+        return [];
+      },
+      resume() {},
+    });
+
+    // The answer route's three board writes go through the same writer (MET-315, D-073).
+    unit.questionAnswerer = createQuestionAnswerer({
+      feed: questionFeed,
+      writer: unit.boardWriter,
+      linear: runningLinear,
+      ready: () => unit.active !== undefined,
+      log: unitLog,
+    });
+    unit.close = () => {
+      unit.chat.close();
+    };
+    return unit;
+  }
+
+  for (const [index, spec] of specs.entries()) units.push(await createUnit(spec, index));
+  const primary = units[primaryIndex] as Unit;
+
+  /** Saves new characters and reads the readiness of one unit, then builds its loop. */
+  const prepareUnit = async (unit: Unit): Promise<LoopReadiness> => {
+    try {
+      const workspaceDir = join(unit.spec.repoDir, ".harnessd");
+      const config = await loadConfigForRepo({
+        globalDir: deps.globalDir,
+        repoDir: unit.spec.repoDir,
+      });
+      // New characters go to the layer that holds the team: the Project when one lists the repo.
+      unit.setupConfig = await saveMissingCharacters(
+        deps.globalDir,
+        unit.spec.projectDir ?? workspaceDir,
+        config,
+        deps.characterRandom,
+        unit.spec.repoDir,
+      );
+      warnUnknownCharacters(unit.setupConfig);
+    } catch (error) {
+      log(`warn: could not save teammate characters: ${(error as Error).message}`);
+    }
+    unit.readinessState = await readinessOf(unit);
+    unit.initial = await unit.buildLoop(unit.readinessState);
+    return unit.readinessState;
+  };
+
+  /**
+   * Reads what blocks each loop and builds it eagerly from that one config read. The CLI calls
+   * it after the self-update work and before the start checks, so the loop, the board and the
+   * blocker all use the same scope.
+   */
+  const prepare = async (updater?: SelfUpdater, owner?: string): Promise<LoopReadiness> => {
+    if (updater) selfUpdater = updater;
+    if (owner !== undefined) updateOwner = owner;
+    for (const unit of units) {
+      if (unit.readinessState !== undefined && unit.initial !== undefined) continue;
+      await prepareUnit(unit);
+    }
+    return primary.readinessState as LoopReadiness;
+  };
+
+  type StartState = { blocker: LoopBlocker | undefined; blocking: string[] };
+  let startRead:
+    | {
+        startChecks: readonly Check[];
+        read: Promise<{
+          checks: Awaited<ReturnType<typeof checksByProject>>;
+          states: StartState[];
+        }>;
+      }
+    | undefined;
+  /** Each Project's startup checks and blockers; one read per set of start checks. */
+  const startStates = (startChecks: readonly Check[]) => {
+    if (startRead?.startChecks !== startChecks) {
+      const read = (async () => {
+        if (units.some((u) => u.initial === undefined)) await prepare();
+        const checks = await checksByProject(startChecks, false, true);
+        const states = units.map((unit, index): StartState => {
+          const initial = unit.initial;
+          const blocker =
+            initial !== undefined && isBlocker(initial) ? initial : checks.shared[index];
+          return { blocker, blocking: blockingFor(checks.forUnit(index), blocker) };
+        });
+        return { checks, states };
+      })();
+      startRead = { startChecks, read };
+    }
+    return startRead.read;
+  };
+
+  const startBlockers = async (startChecks: readonly Check[]): Promise<ProjectStartBlockers[]> => {
+    const { states } = await startStates(startChecks);
+    return units.map((unit, index) => {
+      const { blocker, blocking } = states[index] as StartState;
+      return {
+        name: unit.spec.name,
+        blocking,
+        ...(blocker !== undefined && blocking.length > 0 ? { message: blocker.message } : {}),
+      };
+    });
   };
 
   // The CLI saves its checks here, then starts the server. It does not check here again.
   const begin = async (startChecks: readonly Check[]): Promise<void> => {
     // Read the built UI only after the `--once` refusals, so a UI error cannot hide one.
     page ??= await staticRoutes(deps.uiDir);
-    if (initial === undefined) await prepare();
-    latestChecks = startChecks;
-    if (initial !== undefined && !isBlocker(initial) && !startChecks.some(isBlocking)) {
-      active = initial;
-      loops.push(initial.loop);
-    }
-    setupBlocking = startChecks.filter(isBlocking).map((check) => check.id);
-    if (initial !== undefined && isBlocker(initial)) {
-      setupBlocking = [...new Set([initial.check, ...setupBlocking])];
+    const { checks, states } = await startStates(startChecks);
+    latestChecks = checks.global;
+    for (const [index, unit] of units.entries()) {
+      const initial = unit.initial;
+      const { blocker, blocking } = states[index] as StartState;
+      const claimed =
+        blocking.length === 0 && initial !== undefined && !isBlocker(initial)
+          ? claimQueue(unit, initial)
+          : undefined;
+      if (claimed !== undefined) {
+        unit.setupBlocking = [claimed.check];
+        log(`${unit.spec.name}: in setup, fix these first: ${claimed.check}. ${claimed.message}`);
+      } else if (initial !== undefined && !isBlocker(initial) && blocking.length === 0) {
+        activate(unit, initial);
+      } else {
+        unit.setupBlocking = blocking;
+        if (!unit.primary || blocker?.check === SHARED_SOURCE_CHECK) {
+          log(
+            `${unit.spec.name}: in setup, fix these first: ${blocking.join(", ")}.${blocker ? ` ${blocker.message}` : ""}`,
+          );
+        }
+      }
     }
     // The first frame set, so a client that connects before any change sees current state.
     try {
@@ -749,155 +1273,134 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     } catch {
       // The status route reports an unreadable pause flag.
     }
-    bus.publish({ type: "board", data: boardSource.cached?.() ?? { fetchedAt: null, issues: [] } });
-    publishOnChange();
-  };
-
-  // The blocking ids from the checks as they are now, the loop's own blocker first.
-  // `fresh` re-checks each harness sandbox; Start uses it, GET /api/loop may cache (MET-115).
-  const currentBlocking = async (
-    fresh = false,
-  ): Promise<{ blocking: string[]; blocker?: LoopBlocker }> => {
-    const now = await deps.checks({ ...options, servingPort: true, freshWorktreeWrite: fresh });
-    const before = harnessCheckStates(latestChecks);
-    latestChecks = now;
-    // MET-384: a harness check that changed moves the chain, so the agents event is published.
-    if (before !== harnessCheckStates(now)) publishAgents();
-    const ready = await findLoopBlocker({
-      repoDir: deps.repoDir,
-      globalDir: deps.globalDir,
-      secrets,
-      taskSources,
+    bus.publish({
+      type: "board",
+      data: primary.boardSource.cached?.() ?? { fetchedAt: null, issues: [] },
     });
-    const ids = now.filter(isBlocking).map((check) => check.id);
-    setupBlocking = ready.ready ? ids : [...new Set([ready.check, ...ids])];
-    if (!active) publishLoop();
-    return ready.ready ? { blocking: setupBlocking } : { blocking: setupBlocking, blocker: ready };
+    for (const unit of units) unit.publishOnChange();
   };
 
+  /**
+   * Runs the checks once and sets each unit's setup state (D-026): a blocking global check
+   * keeps every Project in setup, a Project's own check or blocker only that Project.
+   * `fresh` re-checks each harness sandbox; Start uses it, GET /api/loop may cache (MET-115).
+   */
+  const refreshBlocking = async (
+    fresh = false,
+  ): Promise<Map<Unit, { blocking: string[]; blocker?: LoopBlocker }>> => {
+    const now = await deps.checks({ ...options, servingPort: true, freshWorktreeWrite: fresh });
+    const checks = await checksByProject(now, fresh);
+    const before = harnessCheckStates(latestChecks);
+    latestChecks = checks.global;
+    const changed = before !== harnessCheckStates(latestChecks);
+    const out = new Map<Unit, { blocking: string[]; blocker?: LoopBlocker }>();
+    for (const [index, unit] of units.entries()) {
+      // MET-384: a harness check that changed moves the chain, so the agents event is published.
+      if (changed) unit.publishAgents();
+      if (unit.active) continue;
+      const ready = await readinessOf(unit);
+      const blocker = ready.ready ? checks.shared[index] : ready;
+      unit.setupBlocking = blockingFor(checks.forUnit(index), blocker);
+      unit.publishLoop();
+      out.set(
+        unit,
+        blocker ? { blocking: unit.setupBlocking, blocker } : { blocking: unit.setupBlocking },
+      );
+    }
+    return out;
+  };
+
+  /** The primary unit's blocking ids, as GET /api/loop and hold/end name them. */
+  const currentBlocking = async (fresh = false) =>
+    (await refreshBlocking(fresh)).get(primary) ?? { blocking: [] };
+
+  /**
+   * Start (D-026): every Project in setup whose checks pass starts. The answer is the primary
+   * Project's view; a 409 names what still keeps it in setup.
+   */
   const start = async (): Promise<LoopView> => {
-    if (active) return currentLoopView();
-    let now = await currentBlocking(true);
+    if (units.every((u) => u.active)) return primary.currentLoopView();
+    let now = await refreshBlocking(true);
     // A blocker may be old or a one-time timeout. Run the checks once more and use that result.
-    if (now.blocking.length > 0) now = await currentBlocking(true);
-    if (now.blocking.length > 0) {
-      throw new HttpError(
-        409,
-        "setup_incomplete",
-        `Fix these first: ${now.blocking.join(", ")}.${now.blocker ? ` ${now.blocker.message}` : ""}`,
-      );
+    if ((now.get(primary)?.blocking.length ?? 0) > 0) now = await refreshBlocking(true);
+    let primaryError: HttpError | undefined;
+    for (const [unit, state] of now) {
+      if (state.blocking.length > 0) {
+        if (unit === primary) {
+          primaryError = new HttpError(
+            409,
+            "setup_incomplete",
+            `Fix these first: ${state.blocking.join(", ")}.${state.blocker ? ` ${state.blocker.message}` : ""}`,
+          );
+        }
+        continue;
+      }
+      const next = await unit.buildLoop(await readinessOf(unit));
+      if (isBlocker(next)) {
+        unit.setupBlocking = [next.check];
+        if (unit === primary) {
+          primaryError = new HttpError(
+            409,
+            "setup_incomplete",
+            `Fix these first: ${next.check}. ${next.message}`,
+          );
+        }
+        continue;
+      }
+      if (unit.active) continue;
+      // The scope check and the claim run with no await between them (D-087).
+      const taken = claimQueue(unit, next);
+      if (taken !== undefined) {
+        unit.setupBlocking = [taken.check];
+        unit.publishLoop();
+        if (unit === primary) {
+          primaryError = new HttpError(
+            409,
+            "setup_incomplete",
+            `Fix these first: ${taken.check}. ${taken.message}`,
+          );
+        }
+        continue;
+      }
+      activate(unit, next);
+      // Start moved the loop from setup to running (D-026).
+      unit.publishOnChange();
+      resolveStarted();
     }
-    const next = await buildLoop(
-      await findLoopBlocker({
-        repoDir: deps.repoDir,
-        globalDir: deps.globalDir,
-        secrets,
-        taskSources,
-      }),
-    );
-    if (isBlocker(next)) {
-      throw new HttpError(
-        409,
-        "setup_incomplete",
-        `Fix these first: ${next.check}. ${next.message}`,
-      );
-    }
-    if (active) return currentLoopView();
-    active = next;
-    loops.push(next.loop);
-    // Start moved the loop from setup to running (D-026).
-    publishOnChange();
-    resolveStarted();
-    return currentLoopView();
+    if (primaryError !== undefined) throw primaryError;
+    return primary.currentLoopView();
   };
 
-  // The board reads Linear through its cache; in setup it names the reason it is empty.
-  const boardSource = createBoardSource({
-    read: () => {
-      const client = runningLinear();
-      if (!client) {
-        return Promise.reject(new Error("The loop has not started. Finish setup in Settings."));
+  /**
+   * A team save (MET-305): after the write, each running loop's agent table takes its merged
+   * config's harness and model per agent, and the new table goes out as an agents event. The
+   * next dispatch resolves it; a run in flight keeps its harness and model. The save waits
+   * for the refresh, so the views show the new table right after it; a failed merged read is
+   * logged, not a failed save.
+   */
+  const refreshLoopAgents = async (): Promise<void> => {
+    for (const unit of units) {
+      try {
+        const merged = await loadConfigForRepo({
+          globalDir: deps.globalDir,
+          repoDir: unit.spec.repoDir,
+        });
+        unit.setupConfig = merged;
+        warnUnknownCharacters(merged);
+        unit.active?.loop.refreshAgents(merged.agents);
+        unit.active?.loop.refreshLimits(merged.limits);
+        globalLimits = { maxProjects: merged.limits.max_projects, maxRuns: merged.limits.max_runs };
+        if (unit.active !== undefined) unit.active.config = merged;
+        unit.publishAgents();
+      } catch (e) {
+        log(`team save: the loop could not refresh its agents: ${(e as Error).message}`);
       }
-      return client.listBoard();
-    },
-    loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
-  });
+    }
+  };
 
-  // Every issue write goes through one serialized writer (MET-307, D-073).
-  const boardWriter = createBoardWriter({
-    linear: runningLinear,
-    team: runningTeam,
-    board: boardSource,
-    loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
-    shipped: () => runningLoop()?.shippedPrs() ?? {},
-    bus,
-    log,
-  });
-
-  // One coordinator thread per repo (MET-309), shared by the chat and the question feed:
-  // the loop appends the question items, the answer route appends the answers (MET-315).
-  const threadStore = openThreadStore({
-    home: deps.globalDir,
-    repoDir: deps.repoDir,
-    repoName,
-    ...inProject,
-    cwd: deps.repoDir,
-    log,
-  });
-  /** The live state, read on each refresh; built before the feed, which signals it. */
-  const coordinatorState: CoordinatorStatePublisher = createCoordinatorStatePublisher({
-    bus,
-    signals: () => ({
-      openQuestions: questionFeed.openQuestions(),
-      coordinatorRun: runningLoop()?.coordinatorRun(),
-      chatRunning: coordinatorChat.running(),
-      polling: runningLoop()?.polling() ?? false,
-    }),
-  });
-  let questionFeed!: QuestionFeed;
-  questionFeed = createQuestionFeed({
-    thread: threadStore,
-    bus,
-    log,
-    onChange: () => coordinatorState.refresh(),
-  });
-
-  // One long-lived coordinator chat thread per repo, resumed for each message (MET-309).
-  const coordinatorChat = createCoordinatorChat({
-    repoDir: deps.repoDir,
-    globalDir: deps.globalDir,
-    repoName,
-    ...inProject,
-    skillsDir: join(deps.globalDir, "skills"),
-    taskSource: () => resolveTaskSource(runningConfig()),
-    config: runningConfig,
-    adapters: runningAdapters,
-    bus,
-    log,
-    ready: () => active !== undefined,
-    held: (harness) =>
-      (runningLoop()?.snapshot().limits ?? []).some(
-        (limit) => limit.harness === harness && Date.parse(limit.until) > Date.now(),
-      ),
-    env: deps.env,
-    // The shared thread, so the question items land in the same thread.jsonl (MET-315).
-    store: threadStore,
-    // A turn starting or ending is one of the live state's sources (MET-315).
-    onTurnChange: () => coordinatorState.refresh(),
-    ...(deps.cliBin === undefined ? {} : { cliBin: deps.cliBin }),
-  });
-  chat = coordinatorChat;
-  // A turn the previous daemon left open is settled before any message is accepted.
-  await coordinatorChat.recover();
-
-  // The answer route's three board writes go through the same writer (MET-315, D-073).
-  const questionAnswerer = createQuestionAnswerer({
-    feed: questionFeed,
-    writer: boardWriter,
-    linear: runningLinear,
-    ready: () => active !== undefined,
-    log,
-  });
+  const runningLoop = () => primary.active?.loop;
+  const holdLoop = () => runningLoop() ?? group.list()[0];
+  const runningLinear = () => primary.active?.linear;
 
   const questionRoutes: Route[] = [
     {
@@ -908,21 +1411,21 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           async () =>
             new JsonResult(
               200,
-              await questionAnswerer.answer(parseQuestionId(params), parseAnswerBody(body)),
+              await primary.questionAnswerer.answer(parseQuestionId(params), parseAnswerBody(body)),
             ),
         ),
     },
     {
       method: "GET",
       path: "/api/coordinator/state",
-      handler: (): CoordinatorStateView => coordinatorState.view(),
+      handler: (): CoordinatorStateView => primary.coordinatorState.view(),
     },
   ];
 
   // Setup jobs publish on the same bus. Its first-connect job frames go before live events,
   // so the UI subscribes through the setup bus and gets the current cards at once.
   const setup = setupRoutes({
-    repoDir: deps.repoDir,
+    repoDir: statusRepo,
     globalDir: deps.globalDir,
     env: deps.env,
     bus,
@@ -930,44 +1433,21 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     ...(deps.setupRunner ? { runner: deps.setupRunner } : {}),
     limits,
     hold: (harness) =>
-      runningLoop()
+      holdLoop()
         ?.snapshot()
         .limits.find((l) => l.harness === harness),
-    probe: (harness) => runningLoop()?.probeHold(harness),
+    probe: (harness) => holdLoop()?.probeHold(harness),
     checksBefore: () => latestChecks,
     // A Recheck's fresh harness checks replace the held ones, so the harness order uses them.
     onChecks: (fresh) => {
       const ids = new Set(fresh.map((c) => c.id));
       const before = harnessCheckStates(latestChecks);
       latestChecks = [...(latestChecks ?? []).filter((c) => !ids.has(c.id)), ...fresh];
-      if (before !== harnessCheckStates(latestChecks)) publishAgents();
+      if (before !== harnessCheckStates(latestChecks)) {
+        for (const unit of units) unit.publishAgents();
+      }
     },
   });
-
-  /**
-   * A team save (MET-305): after the write, the running loop's agent table takes the merged
-   * config's harness and model per agent, and the new table goes out as an agents event. The
-   * next dispatch resolves it; a run in flight keeps its harness and model. The save waits
-   * for the refresh, so the views show the new table right after it; a failed merged read is
-   * logged, not a failed save.
-   */
-  const refreshLoopAgents = async (): Promise<void> => {
-    try {
-      const merged = await loadConfigForRepo({
-        globalDir: deps.globalDir,
-        repoDir: deps.repoDir,
-      });
-      setupConfig = merged;
-      warnUnknownCharacters(merged);
-      runningLoop()?.refreshAgents(merged.agents);
-      runningLoop()?.refreshLimits(merged.limits);
-      globalLimits = { maxProjects: merged.limits.max_projects, maxRuns: merged.limits.max_runs };
-      if (active !== undefined) active.config = merged;
-      publishAgents();
-    } catch (e) {
-      log(`team save: the loop could not refresh its agents: ${(e as Error).message}`);
-    }
-  };
 
   const setupRoutesWithTeamRefresh: Route[] = setup.routes.map((route) =>
     route.method === "POST" &&
@@ -985,9 +1465,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
 
   const ui = createUiApi({
     bus: setup.bus,
-    board: boardSource,
-    agents: agentsSnapshot,
-    studio: publishStudio,
+    board: primary.boardSource,
+    agents: primary.agentsSnapshot,
+    studio: primary.publishStudio,
     logs,
   });
 
@@ -999,11 +1479,14 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       // shows at once (D-026). It never starts the loop. `selfUpdate` is the last
       // self-update, once there was one (docs/API.md).
       handler: async (): Promise<LoopView> => {
-        const running = runningLoop();
-        if (!running) {
-          return { state: "setup", blocking: (await currentBlocking()).blocking, repo: repoName };
+        if (!runningLoop()) {
+          return {
+            state: "setup",
+            blocking: (await currentBlocking()).blocking,
+            repo: primary.repoName,
+          };
         }
-        return currentLoopView();
+        return primary.currentLoopView();
       },
     },
     { method: "POST", path: "/api/start", handler: start },
@@ -1014,9 +1497,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       handler: async ({ body, params }): Promise<HoldEndAnswer> => {
         const harness = holdHarness(params?.id);
         emptyBody(body);
-        const running = runningLoop();
+        const running = holdLoop();
         if (!running) {
-          // Holds live in loop state; in setup there is no loop, so name what blocks it.
+          // The hold store imports through a running loop. When none is ready, report setup.
           const { blocking } = await currentBlocking();
           throw new HttpError(
             409,
@@ -1043,11 +1526,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       path: "/api/metrics",
       handler: (request): Promise<MetricsView> => {
         const raw = request.query?.get("limit");
-        if (raw === null || raw === undefined) return metrics.snapshot();
+        if (raw === null || raw === undefined) return primary.metrics.snapshot();
         if (!/^[1-9]\d{0,3}$/.test(raw)) {
           throw new HttpError(400, "invalid_query", "limit must be a whole number from 1 to 9999");
         }
-        return metrics.snapshot({ limit: Number(raw) });
+        return primary.metrics.snapshot({ limit: Number(raw) });
       },
     },
   ];
@@ -1071,8 +1554,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     get routes() {
       return [
         ...ui.routes,
-        ...issueRoutes(boardWriter),
-        ...coordinatorRoutes(coordinatorChat),
+        ...issueRoutes(primary.boardWriter),
+        ...coordinatorRoutes(primary.chat),
         ...questionRoutes,
         ...status,
         ...loopRoutes,
@@ -1082,29 +1565,47 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ];
     },
     loop: runningLoop,
+    loops: group,
+    projects: () =>
+      units.map((u) => ({
+        name: u.spec.name,
+        repoDir: u.spec.repoDir,
+        ...(u.spec.projectDir === undefined ? {} : { projectDir: u.spec.projectDir }),
+        primary: u.primary,
+        state: u.active ? "running" : "setup",
+        blocking: u.active ? [] : u.setupBlocking,
+      })),
+    visibilities: () => units.flatMap((u) => (u.active ? [u.active.visibility] : [])),
     linear: runningLinear,
-    adapters: runningAdapters,
-    board: () => (runningLoop() ? boardSource : undefined),
-    visibility: runningVisibility,
-    teamId: runningTeamId,
+    adapters: () => primary.active?.adapters,
+    board: () => (runningLoop() ? primary.boardSource : undefined),
+    visibility: () => primary.active?.visibility,
+    teamId: () => primary.active?.teamId,
     pause,
     started,
     start,
     prepare,
+    startBlockers,
     begin,
     secrets,
     options,
     logs,
-    chat: coordinatorChat,
+    chat: primary.chat,
     log,
-    github,
+    github: primary.github,
     selfUpdateRunner: deps.selfUpdateRunner,
     stopSignal: deps.stopSignal,
     get hasUi() {
       return (page?.length ?? 0) > 0;
     },
     close: () => {
+      group.stop();
       ui.close();
+      for (const unit of units) {
+        unit.close();
+        // The loops stopped: each releases the queue it owned.
+        queueClaims.release(unit.spec.name);
+      }
       bus.close();
     },
   };
