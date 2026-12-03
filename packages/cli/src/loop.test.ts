@@ -30,6 +30,7 @@ import {
   selfUpdateCheck,
   startWhenChecksPass,
 } from "./loop.ts";
+import { runProject } from "./project.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -1202,4 +1203,41 @@ test("the first run moves the repo into its Project; --once never migrates (MET-
   // The second run moves nothing and writes no second backup.
   assert.equal(await runLoop([], { ...s.io, stopSignal: async () => "SIGTERM" }), 0);
   assert.equal(readdirSync(join(s.home, "backups")).length, 1);
+});
+
+test("run --once exits 1 before the API binds when any of two Projects is blocked (MET-406)", async () => {
+  const s = await setup({});
+  await writeFile(join(s.home, "config.toml"), 'task_source = "markdown"\n');
+  const other = join(s.root, "other");
+  await mkdir(join(other, ".harnessd"), { recursive: true });
+  for (const [name, repo] of [
+    ["a", s.repo],
+    ["b", other],
+  ] as const) {
+    const add = await runProject(["add", name, "--repo", repo], {
+      out: () => undefined,
+      err: (l: string) => assert.fail(l),
+      cwd: s.root,
+      env: s.io.env,
+      gitRoot: async (dir: string) => dir,
+    });
+    assert.equal(add, 0);
+  }
+  const code = await run(["run", "--once"], {
+    ...s.io,
+    // Project b's own task check fails; Project a passes every check.
+    checks: async ({ repoDir }) =>
+      repoDir.endsWith("/other")
+        ? [{ id: "tasks.markdown", state: "fail", detail: "tasks unreadable", fix: "" }]
+        : [],
+  });
+  assert.equal(code, 1);
+  assert.ok(
+    s.err.some((l) => l.startsWith("harnessd run: b: in setup, fix these first: tasks.markdown")),
+    s.err.join("\n"),
+  );
+  // No API bind and no tick: no daemon.json, no API line and no dispatch report for a.
+  assert.equal(await readDaemonInfo(s.home), undefined);
+  assert.ok(!s.out.some((l) => l.includes("API at")), s.out.join("\n"));
+  assert.ok(!s.out.some((l) => l.startsWith("split ")), s.out.join("\n"));
 });

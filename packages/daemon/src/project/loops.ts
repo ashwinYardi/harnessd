@@ -76,18 +76,20 @@ export function isProjectCheck(id: string): boolean {
 export const SHARED_SOURCE_CHECK = "tasks.source.shared";
 
 /**
- * The tasks.source.shared check: the earlier Project, by name, that reads the same source
- * as `name`, or undefined. The first Project by name keeps the source; every later one with
- * the same key stays in setup. A source with no key (markdown) never collides.
+ * The tasks.source.shared check: the Project that keeps the source `name` would read, or
+ * undefined. A running Project with the same key keeps it, whatever its name: its loop
+ * already owns that Ready queue. Else the first Project by name keeps it; every later one
+ * with the same key stays in setup. A source with no key (markdown) never collides.
  */
 export function sharedSourceOwner(
   name: string,
   key: string | undefined,
-  others: ReadonlyArray<{ name: string; key: string | undefined }>,
+  others: ReadonlyArray<{ name: string; key: string | undefined; active?: boolean }>,
 ): string | undefined {
   if (key === undefined) return undefined;
-  return others
-    .filter((other) => other.name < name && other.key === key)
+  const same = others.filter((other) => other.name !== name && other.key === key);
+  const running = same.filter((other) => other.active === true);
+  return (running.length > 0 ? running : same.filter((other) => other.name < name))
     .map((other) => other.name)
     .sort()[0];
 }

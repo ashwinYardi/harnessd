@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createProject } from "../config/project.ts";
-import { planProjectLoops } from "./loops.ts";
+import { planProjectLoops, sharedSourceOwner } from "./loops.ts";
 
 test("the plan uses the legacy cwd only when there are no Projects", async (t) => {
   const globalDir = await mkdtemp(join(tmpdir(), "harnessd-project-loops-"));
@@ -25,4 +25,15 @@ test("the plan uses the legacy cwd only when there are no Projects", async (t) =
     { name: "beta", repoDir: later, projectDir: beta.dir },
   ]);
   assert.deepEqual(lines, [`alpha: works in ${first}, other repos not used yet`]);
+});
+
+test("a running Project owns its shared source, whatever its name (D-087)", () => {
+  const key = '["met","test"]';
+  // No loop runs: the first Project by name keeps the source.
+  assert.equal(sharedSourceOwner("b", key, [{ name: "a", key }]), "a");
+  assert.equal(sharedSourceOwner("a", key, [{ name: "b", key }]), undefined);
+  // b's loop runs: a, though first by name, waits for it.
+  assert.equal(sharedSourceOwner("a", key, [{ name: "b", key, active: true }]), "b");
+  // A source with no key (markdown) never collides.
+  assert.equal(sharedSourceOwner("a", undefined, [{ name: "b", key, active: true }]), undefined);
 });

@@ -429,8 +429,19 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
   const startChecks = await startChecksWithRetry(checks, app.options, app.log);
   const startIds = startChecks.filter(isBlocking).map((check) => check.id);
   const blocking = readiness.ready ? startIds : [...new Set([readiness.check, ...startIds])];
-  if (blocking.length > 0 && parsed.once && projects.length === 1) {
+  // D-026, D-042: every Project's checks, after their retries. `--once` dispatches nothing
+  // and binds no API while any Project still has a blocker.
+  const blocked = (await app.startBlockers(startChecks)).filter((p) => p.blocking.length > 0);
+  if (parsed.once && (blocking.length > 0 || blocked.length > 0)) {
     for (const line of refusalLines(startChecks)) io.err(line);
+    if (projects.length > 1) {
+      for (const project of blocked) {
+        io.err(
+          `harnessd run: ${project.name}: in setup, fix these first: ${project.blocking.join(", ")}.` +
+            (project.message ? ` ${project.message}` : ""),
+        );
+      }
+    }
     return 1;
   }
   if (!readiness.ready) io.err(`harnessd run: ${readiness.message}`);

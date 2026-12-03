@@ -3,13 +3,13 @@
 // test controls. No real harness, network or GitHub call runs.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createApp, type DaemonApp, type RunChecks } from "../app.ts";
 import { loadConfig } from "../config/load.ts";
-import { createProject } from "../config/project.ts";
+import { createProject, loadConfigForRepo } from "../config/project.ts";
 import { createFilePauseStore } from "../control/pause.ts";
 import {
   BODY,
@@ -23,6 +23,7 @@ import {
 } from "../coordinator/loop-fakes.test-util.ts";
 import type { SelfUpdater } from "../selfupdate/index.ts";
 import { startDaemon } from "../server/daemon.ts";
+import { locateHarness } from "../status/status.ts";
 import { MarkdownTaskSource } from "../tasks/markdown.ts";
 
 after(cleanupRoots);
@@ -70,6 +71,8 @@ async function threeProjects(options: {
   identicalRepos?: boolean;
   projectConfig?: Record<string, string>;
   onRunStart?: (active: ReadonlyMap<string, number>) => void;
+  /** Projects that dispatch through the daemon's own adapters, not a fake. */
+  realAdapters?: string[];
 }) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-multi-"));
   roots.push(root);
@@ -129,6 +132,7 @@ async function threeProjects(options: {
     permissionMode: "default",
     uiDir,
     adapters: ({ name }) => {
+      if (options.realAdapters?.includes(name)) return undefined;
       const adapter = (fakes[name] as Fake).adapter;
       return {
         "claude-code": {
@@ -526,6 +530,90 @@ test("a Linear team key and UUID that resolve to the same team share the queue",
         ["running", []],
       ],
     );
+  } finally {
+    await close(app, fakes);
+  }
+});
+
+/** A fake harness CLI: it appends its own path to `marker` and exits. */
+async function fakeCli(dir: string, name: string, marker: string): Promise<string> {
+  const bin = join(dir, name);
+  await writeFile(bin, `#!/bin/sh\necho "$0" >> ${JSON.stringify(marker)}\n`);
+  await chmod(bin, 0o755);
+  return bin;
+}
+
+test("a Project's own Codex binary is the one its checks find and its runs launch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-bins-"));
+  roots.push(dir);
+  const marker = join(dir, "launched.log");
+  const own = await fakeCli(dir, "codex-b", marker);
+  const fromEnv = await fakeCli(dir, "codex-env", marker);
+  const env = { HARNESSD_CODEX_BIN: fromEnv };
+  const { app, fakes, repos, globalDir, logs } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    env,
+    realAdapters: ["b"],
+    projectConfig: {
+      b: `[harnesses.codex]\nbin = ${JSON.stringify(own)}\n[agents.coordinator]\nharness = "codex"\n[agents.backend]\nharness = "codex"\n`,
+    },
+  });
+  try {
+    // The checks: b's merged config resolves b's own binary, as its start checks do.
+    const config = await loadConfigForRepo({ globalDir, repoDir: repos.b as string });
+    assert.deepEqual(await locateHarness("codex", { config, env: { ...env, PATH: "" } }), {
+      path: own,
+    });
+    // The dispatch: b's first run launches that same binary, not the env or PATH default.
+    await tick(app);
+    assert.ok(
+      logs.some((line) => line.startsWith("b: T-1: grill failed")),
+      "b's grill ran and ended",
+    );
+    const launched = (await readFile(marker, "utf8")).trim().split("\n");
+    assert.ok(launched.length > 0);
+    assert.deepEqual([...new Set(launched)], [own]);
+  } finally {
+    await close(app, fakes);
+  }
+});
+
+test("Start refuses a fixed Project whose Linear scope a running Project already owns", async () => {
+  const scope = '[linear]\nteam_id = "MET"\nproject = "Test"\n';
+  const { app, fakes, repos, globalDir } = await threeProjects({
+    global: "",
+    env: { LINEAR_API_KEY: "fixture-key" },
+    projectConfig: { a: '[limits]\nmax_concurrent = "wrong type"\n', b: scope },
+  });
+  try {
+    assert.deepEqual(
+      app.projects().map(({ state, blocking }) => [state, blocking]),
+      [
+        ["setup", ["config"]],
+        ["running", []],
+        ["running", []],
+      ],
+    );
+    // a is fixed, but to b's scope. a is first by name, yet b's running loop owns the queue.
+    await writeFile(
+      join(globalDir, "projects", "a", "config.toml"),
+      `repos = [${JSON.stringify(repos.a)}]\n${scope}`,
+    );
+    await assert.rejects(app.start(), (error: Error & { status?: number }) => {
+      assert.equal(error.status, 409);
+      assert.match(error.message, /tasks\.source\.shared/);
+      assert.match(error.message, /Project "b" already reads/);
+      return true;
+    });
+    assert.deepEqual(
+      app.projects().map(({ name, state, blocking }) => [name, state, blocking]),
+      [
+        ["a", "setup", ["tasks.source.shared"]],
+        ["b", "running", []],
+        ["c", "running", []],
+      ],
+    );
+    assert.equal(app.loops.list().length, 2);
   } finally {
     await close(app, fakes);
   }

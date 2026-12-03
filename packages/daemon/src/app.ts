@@ -85,7 +85,12 @@ import { staticRoutes } from "./server/static.ts";
 import { agentsView, type BoardReader, createBoardSource, createUiApi } from "./server/ui.ts";
 import { emptyBody, type SetupRunner, setupRoutes } from "./setup/routes.ts";
 import { statusRoutes } from "./status/route.ts";
-import { type Check, isBlocking, type StatusOptions } from "./status/status.ts";
+import {
+  type Check,
+  configuredHarnessBin,
+  isBlocking,
+  type StatusOptions,
+} from "./status/status.ts";
 import {
   defaultTaskSources,
   linearScope,
@@ -282,13 +287,14 @@ export interface AppDeps {
   /** The live limit reader (MET-353). Default: the installed CLIs' own no-token reads. */
   limits?: LimitReader;
   /**
-   * Builds one Project loop's harness adapters. Default: `harnessAdapters` with the
-   * Project's merged config. Tests pass fakes with controllable run ends (MET-406).
+   * Builds one Project loop's harness adapters. Default, or when it returns undefined:
+   * `harnessAdapters` with the binaries the Project's checks resolve. Tests pass fakes with
+   * controllable run ends (MET-406).
    */
   adapters?: (
     project: { name: string; repoDir: string },
     config: MergedConfig,
-  ) => Partial<Record<HarnessId, HarnessAdapter>>;
+  ) => Partial<Record<HarnessId, HarnessAdapter>> | undefined;
 }
 
 /** One Project loop as the CLI sees it (MET-406). */
@@ -302,6 +308,15 @@ export interface ProjectLoopView {
   state: "running" | "setup";
   /** What keeps it in setup; empty while it runs. */
   blocking: string[];
+}
+
+/** One Project's startup blockers (MET-406). */
+export interface ProjectStartBlockers {
+  name: string;
+  /** The blocking check ids; empty when nothing keeps the Project in setup. */
+  blocking: string[];
+  /** The detail of the Project's own blocker, such as a missing key or a shared source. */
+  message?: string;
 }
 
 /** What `createApp` builds for one daemon. */
@@ -338,6 +353,12 @@ export interface DaemonApp {
    * default the primary Project. It answers the primary Project's readiness.
    */
   prepare: (selfUpdater?: SelfUpdater, owner?: string) => Promise<LoopReadiness>;
+  /**
+   * What keeps each Project in setup at startup, in name order, from the start checks and
+   * each Project's own checks after their retries (D-026, D-042). An empty `blocking` means
+   * the Project can start. `begin` reuses this read for the same start checks.
+   */
+  startBlockers: (startChecks: readonly Check[]) => Promise<ProjectStartBlockers[]>;
   /** Reads the built UI, saves the start checks and starts the loop when nothing blocks it. */
   begin: (startChecks: readonly Check[]) => Promise<void>;
   /** The one secret store, shared by the checks, the Linear client and Settings (D-030). */
@@ -420,6 +441,10 @@ interface Unit {
   active: Built | undefined;
   initial: Built | LoopBlocker | undefined;
   readinessState: LoopReadiness | undefined;
+  /** The Linear scope the latest checks resolved for this Project; undefined for markdown. */
+  sourceKey: string | undefined;
+  /** The scope this Project's running loop owns, claimed at activation (D-087). */
+  claimedKey: string | undefined;
   setupConfig: MergedConfig;
   setupBlocking: string[];
   chat: CoordinatorChat;
@@ -527,7 +552,27 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     maxProjects: daemonConfig.limits.max_projects,
     maxRuns: daemonConfig.limits.max_runs,
   };
-  const sharedAdapters = harnessAdapters(daemonConfig, deps.permissionMode);
+  /**
+   * The adapter sets, by the binaries they launch. Each Project resolves its harness binaries
+   * as its start checks do (its merged `[harnesses]`, then HARNESSD_*_BIN), so its runs use
+   * the binary its checks passed. Projects with the same binaries share one set (MET-406).
+   */
+  const adapterSets = new Map<string, Partial<Record<HarnessId, HarnessAdapter>>>();
+  const adaptersFor = (config: MergedConfig): Partial<Record<HarnessId, HarnessAdapter>> => {
+    const harnesses = { ...config.harnesses };
+    for (const harness of HOLD_HARNESSES) {
+      const bin = configuredHarnessBin(harness, config, deps.env);
+      const { bin: _ignored, ...rest } = harnesses[harness] ?? {};
+      harnesses[harness] = bin === undefined ? rest : { ...rest, bin };
+    }
+    const key = JSON.stringify(HOLD_HARNESSES.map((h) => harnesses[h]?.bin ?? null));
+    let set = adapterSets.get(key);
+    if (set === undefined) {
+      set = harnessAdapters({ ...config, harnesses }, deps.permissionMode);
+      adapterSets.set(key, set);
+    }
+    return set;
+  };
   const scheduler = createScheduler({ limits: () => globalLimits });
   /** The latest status checks, held for the loop's harness order (D-048). Per daemon. */
   let latestChecks: readonly Check[] | undefined;
@@ -595,9 +640,15 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     if (!ready.ready) return ready;
     const key = sharedSourceKey(ready.source, ready.config);
     if (key === undefined) return ready;
-    const others: Array<{ name: string; key: string | undefined }> = [];
+    const others: Array<{ name: string; key: string | undefined; active?: boolean }> = [];
     for (const other of units) {
-      if (other === unit || other.spec.name >= unit.spec.name) continue;
+      if (other === unit) continue;
+      if (other.active !== undefined) {
+        // A running loop owns its claimed scope, whatever its name or its config now.
+        others.push({ name: other.spec.name, key: other.claimedKey, active: true });
+        continue;
+      }
+      if (other.spec.name >= unit.spec.name) continue;
       try {
         const config = await loadConfigForRepo({
           globalDir: deps.globalDir,
@@ -632,18 +683,23 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     );
     const scopes = await Promise.all(
       units.map(async (unit, index) => {
+        // A running loop keeps the scope it claimed when it started.
+        if (unit.active !== undefined) {
+          return { name: unit.spec.name, key: unit.claimedKey, active: true };
+        }
         const team = additional[index]?.find(
           (check) => check.id === "linear.team" && check.state === "ok",
         );
-        let key: string | undefined;
-        if (team !== undefined) {
-          const config = await loadConfigForRepo({
-            globalDir: deps.globalDir,
-            repoDir: unit.spec.repoDir,
-          }).catch(() => undefined);
-          if (config !== undefined)
-            key = sharedSourceKey(resolveTaskSource(config), config, team.detail);
-        }
+        const config = await loadConfigForRepo({
+          globalDir: deps.globalDir,
+          repoDir: unit.spec.repoDir,
+        }).catch(() => undefined);
+        // The resolved team id when the team check passed, else the configured one.
+        const key =
+          config === undefined
+            ? undefined
+            : sharedSourceKey(resolveTaskSource(config), config, team?.detail);
+        unit.sourceKey = key;
         return { name: unit.spec.name, key };
       }),
     );
@@ -684,8 +740,29 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     ];
   }
 
-  /** Starts a built loop: it joins the pause list and, once the CLI polls, polls too. */
+  /**
+   * The tasks.source.shared blocker when another running loop already owns `unit`'s scope.
+   * It runs with no await before `activate`, so the check and the claim are one step: two
+   * Starts cannot both claim one Ready queue (D-087).
+   */
+  const claimBlocker = (unit: Unit): LoopBlocker | undefined => {
+    const key = unit.sourceKey;
+    if (key === undefined) return undefined;
+    const owner = units
+      .filter((other) => other !== unit && other.active !== undefined && other.claimedKey === key)
+      .map((other) => other.spec.name)
+      .sort()[0];
+    return owner === undefined
+      ? undefined
+      : { ready: false, check: SHARED_SOURCE_CHECK, message: sharedSourceMessage(owner) };
+  };
+
+  /**
+   * Starts a built loop: it claims its scope, joins the pause list and, once the CLI polls,
+   * polls too. A stopped loop releases its claim: only a running loop's claim counts.
+   */
   const activate = (unit: Unit, built: Built): void => {
+    unit.claimedKey = unit.sourceKey;
     unit.active = built;
     unit.setupBlocking = [];
     loops.push(built.loop);
@@ -724,6 +801,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     unit.active = undefined;
     unit.initial = undefined;
     unit.readinessState = undefined;
+    unit.sourceKey = undefined;
+    unit.claimedKey = undefined;
     unit.setupConfig = setupConfig;
     unit.setupBlocking = [];
 
@@ -858,7 +937,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         ...(deps.fetch ? { fetch: deps.fetch } : {}),
       });
       const adapters =
-        deps.adapters?.({ name: spec.name, repoDir: spec.repoDir }, config) ?? sharedAdapters;
+        deps.adapters?.({ name: spec.name, repoDir: spec.repoDir }, config) ?? adaptersFor(config);
       globalLimits = { maxProjects: config.limits.max_projects, maxRuns: config.limits.max_runs };
       const owner = spec.name === ownerName();
       const worktrees = createGitWorktrees({ repoDir: spec.repoDir, root: worktreeRoot });
@@ -1083,18 +1162,61 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     return primary.readinessState as LoopReadiness;
   };
 
+  type StartState = { blocker: LoopBlocker | undefined; blocking: string[] };
+  let startRead:
+    | {
+        startChecks: readonly Check[];
+        read: Promise<{
+          checks: Awaited<ReturnType<typeof checksByProject>>;
+          states: StartState[];
+        }>;
+      }
+    | undefined;
+  /** Each Project's startup checks and blockers; one read per set of start checks. */
+  const startStates = (startChecks: readonly Check[]) => {
+    if (startRead?.startChecks !== startChecks) {
+      const read = (async () => {
+        if (units.some((u) => u.initial === undefined)) await prepare();
+        const checks = await checksByProject(startChecks, false, true);
+        const states = units.map((unit, index): StartState => {
+          const initial = unit.initial;
+          const blocker =
+            initial !== undefined && isBlocker(initial) ? initial : checks.shared[index];
+          return { blocker, blocking: blockingFor(checks.forUnit(index), blocker) };
+        });
+        return { checks, states };
+      })();
+      startRead = { startChecks, read };
+    }
+    return startRead.read;
+  };
+
+  const startBlockers = async (startChecks: readonly Check[]): Promise<ProjectStartBlockers[]> => {
+    const { states } = await startStates(startChecks);
+    return units.map((unit, index) => {
+      const { blocker, blocking } = states[index] as StartState;
+      return {
+        name: unit.spec.name,
+        blocking,
+        ...(blocker !== undefined && blocking.length > 0 ? { message: blocker.message } : {}),
+      };
+    });
+  };
+
   // The CLI saves its checks here, then starts the server. It does not check here again.
   const begin = async (startChecks: readonly Check[]): Promise<void> => {
     // Read the built UI only after the `--once` refusals, so a UI error cannot hide one.
     page ??= await staticRoutes(deps.uiDir);
-    if (units.some((u) => u.initial === undefined)) await prepare();
-    const checks = await checksByProject(startChecks, false, true);
+    const { checks, states } = await startStates(startChecks);
     latestChecks = checks.global;
     for (const [index, unit] of units.entries()) {
       const initial = unit.initial;
-      const blocker = initial !== undefined && isBlocker(initial) ? initial : checks.shared[index];
-      const blocking = blockingFor(checks.forUnit(index), blocker);
-      if (initial !== undefined && !isBlocker(initial) && blocking.length === 0) {
+      const { blocker, blocking } = states[index] as StartState;
+      const claimed = blocking.length === 0 ? claimBlocker(unit) : undefined;
+      if (claimed !== undefined) {
+        unit.setupBlocking = [claimed.check];
+        log(`${unit.spec.name}: in setup, fix these first: ${claimed.check}. ${claimed.message}`);
+      } else if (initial !== undefined && !isBlocker(initial) && blocking.length === 0) {
         activate(unit, initial);
       } else {
         unit.setupBlocking = blocking;
@@ -1187,6 +1309,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         continue;
       }
       if (unit.active) continue;
+      // The scope check and the claim run with no await between them (D-087).
+      const taken = claimBlocker(unit);
+      if (taken !== undefined) {
+        unit.setupBlocking = [taken.check];
+        unit.publishLoop();
+        if (unit === primary) {
+          primaryError = new HttpError(
+            409,
+            "setup_incomplete",
+            `Fix these first: ${taken.check}. ${taken.message}`,
+          );
+        }
+        continue;
+      }
       activate(unit, next);
       // Start moved the loop from setup to running (D-026).
       unit.publishOnChange();
@@ -1410,6 +1546,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     started,
     start,
     prepare,
+    startBlockers,
     begin,
     secrets,
     options,

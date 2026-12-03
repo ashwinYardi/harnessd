@@ -204,6 +204,22 @@ function run(
 }
 
 /**
+ * The harness binary a Project's checks look for before PATH: `[harnesses.<id>] bin`, then
+ * the `HARNESSD_*_BIN` variable; undefined means PATH. Dispatch builds its adapters from the
+ * same answer, so a Project's checks and its runs use one binary (MET-406).
+ */
+export function configuredHarnessBin(
+  harness: HarnessId,
+  config: MergedConfig | undefined,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  const configured = config?.harnesses[harness]?.bin;
+  if (configured) return configured;
+  const envBin = HARNESS_SPECS[harness]?.envBin;
+  return (envBin === undefined ? undefined : env[envBin]?.trim()) || undefined;
+}
+
+/**
  * The binary `[harnesses.<id>] bin` names in the config, else the one `envBin` names, else
  * `bin` on PATH; or why there is none.
  */
