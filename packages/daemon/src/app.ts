@@ -68,7 +68,7 @@ import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
-import { addProject, rollbackProject } from "./project/add.ts";
+import { addProject } from "./project/add.ts";
 import {
   createLoopGroup,
   createQueueClaims,
@@ -1686,52 +1686,53 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         "This daemon runs the single-repo loop, which never runs next to a Project. Add the Project with harnessd project add; it runs from the next start.",
       );
     }
-    const project = await addProject({
+    // The live start runs inside the add, under the add lock, right after the rename. When
+    // it fails, it undoes every live piece here, and the add removes the folder under the
+    // same lock: no other add can make the rollback wait, so a retry never meets
+    // project_exists for a Project the API cannot serve (review R1).
+    let started: { unit: Unit; spec: ProjectLoopSpec; ready: LoopReadiness } | undefined;
+    await addProject({
       globalDir: deps.globalDir,
       name: input.name,
       repos: input.repos,
       taskSource: input.taskSource,
       ...(input.linear === undefined ? {} : { linear: input.linear }),
-    });
-    // The folder is on disk now. Until the unit is ready, a failure undoes the folder and
-    // every live piece, so the Project is never on disk but absent from the API (review R1).
-    const undo: Array<() => void> = [];
-    let unit: Unit | undefined;
-    let spec: ProjectLoopSpec | undefined;
-    let ready: LoopReadiness;
-    try {
-      spec = projectLoopSpec(project, log);
-      if (spec === undefined) throw new Error(`Project "${project.name}" lists no repo`);
-      specs.push(spec);
-      unit = await createUnit(spec, specs.length - 1, undo);
-      units.push(unit);
-      routesByUnit.set(unit, unitRoutes(unit));
-      // Its readiness and setup loop, as harnessd run prepares each Project before begin.
-      ready = await prepareUnit(unit);
-    } catch (error) {
-      if (unit !== undefined) {
-        routesByUnit.delete(unit);
-        const at = units.indexOf(unit);
-        if (at !== -1) units.splice(at, 1);
-      }
-      const specAt = spec === undefined ? -1 : specs.indexOf(spec);
-      if (specAt !== -1) specs.splice(specAt, 1);
-      for (const step of undo.reverse()) {
+      onCreated: async (project) => {
+        const undo: Array<() => void> = [];
+        let unit: Unit | undefined;
+        let spec: ProjectLoopSpec | undefined;
         try {
-          step();
-        } catch {
-          // Each step closes one resource; one that fails does not stop the others.
+          spec = projectLoopSpec(project, log);
+          if (spec === undefined) throw new Error(`Project "${project.name}" lists no repo`);
+          specs.push(spec);
+          unit = await createUnit(spec, specs.length - 1, undo);
+          units.push(unit);
+          routesByUnit.set(unit, unitRoutes(unit));
+          // Its readiness and setup loop, as harnessd run prepares each Project before begin.
+          started = { unit, spec, ready: await prepareUnit(unit) };
+        } catch (error) {
+          if (unit !== undefined) {
+            routesByUnit.delete(unit);
+            const at = units.indexOf(unit);
+            if (at !== -1) units.splice(at, 1);
+          }
+          const specAt = spec === undefined ? -1 : specs.indexOf(spec);
+          if (specAt !== -1) specs.splice(specAt, 1);
+          for (const step of undo.reverse()) {
+            try {
+              step();
+            } catch {
+              // Each step closes one resource; one that fails does not stop the others.
+            }
+          }
+          hub.removeProject(project.name);
+          log(`${project.name}: the live add failed, nothing was kept: ${String(error)}`);
+          throw error;
         }
-      }
-      hub.removeProject(project.name);
-      try {
-        await rollbackProject(deps.globalDir, project);
-      } catch (rollbackError) {
-        log(`${project.name}: could not remove the Project folder: ${String(rollbackError)}`);
-      }
-      log(`${project.name}: the live add failed, nothing was kept: ${String(error)}`);
-      throw error;
-    }
+      },
+    });
+    if (started === undefined) throw new Error("the live add did not start the Project");
+    const { unit, spec, ready } = started;
     unit.setupBlocking = ready.ready ? [] : [ready.check];
     log(`${spec.name}: added in setup; Start runs its checks`);
     unit.bus.publish({

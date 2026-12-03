@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { resolveTaskSource } from "@harnessd/shared";
 import { loadConfigForRepo, projectDir, projectsDir } from "../config/project.ts";
-import { type AddProjectInput, addProject, ProjectAddError, rollbackProject } from "./add.ts";
+import { type AddProjectInput, addProject, ProjectAddError } from "./add.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -155,13 +155,48 @@ test("concurrent adds of one repo: one wins, the rest get repo_in_project", asyn
   }
 });
 
-test("rollbackProject removes the added Project, so the same add works again (review R1)", async () => {
+test("a failing onCreated removes the folder under the held lock; the same add works again (review R1)", async () => {
   const f = await fixture();
-  const project = await f.add({ taskSource: "markdown" });
-  await rollbackProject(f.globalDir, project);
-  assert.deepEqual(await readdir(projectsDir(f.globalDir)), []);
-  // A second rollback of a folder that is gone is fine.
-  await rollbackProject(f.globalDir, project);
-  const again = await f.add({ taskSource: "markdown" });
-  assert.equal(again.dir, project.dir);
+  let sawFolder = false;
+  const err = await f
+    .add({
+      taskSource: "markdown",
+      onCreated: async (project) => {
+        sawFolder = await exists(join(project.dir, "config.toml"));
+        // The lock is still held while the live start runs.
+        assert.equal(await exists(join(projectsDir(f.globalDir), ".add.lock")), true);
+        throw new Error("live start failed");
+      },
+    })
+    .then(
+      () => assert.fail("expected the add to fail"),
+      (e: unknown) => e as Error,
+    );
+  assert.equal(err.message, "live start failed");
+  assert.equal(sawFolder, true);
+  assert.deepEqual(await readdir(projectsDir(f.globalDir)), [], "no folder, temp, trash or lock");
+  const again = await f.add({ taskSource: "markdown", onCreated: async () => undefined });
+  assert.equal(again.name, "app");
+});
+
+test("another add waiting on the lock cannot stop the rollback (review R1)", async () => {
+  const f = await fixture();
+  let other: Promise<unknown> | undefined;
+  await assert.rejects(
+    f.add({
+      lockWaitMs: 50,
+      onCreated: async () => {
+        // Another add starts now and waits for the lock longer than its own wait.
+        other = f.add({ name: "other", repos: [f.repoB], lockWaitMs: 5_000 });
+        await new Promise((r) => setTimeout(r, 200));
+        throw new Error("live start failed");
+      },
+    }),
+    /live start failed/,
+  );
+  await other;
+  assert.deepEqual(await readdir(projectsDir(f.globalDir)), ["other"]);
+  // The name is free again: the retry does not answer project_exists.
+  const again = await f.add({});
+  assert.equal(again.name, "app");
 });

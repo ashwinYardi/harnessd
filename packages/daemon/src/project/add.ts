@@ -3,18 +3,15 @@
 // the Project under projects/.add.lock in projects/.<name>.tmp, then renames it into place
 // with the roster copy and, for the API add, the task source keys (D-087, D-088).
 import { execFile } from "node:child_process";
-import { realpath, rename, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   createProject,
   isProjectName,
-  LOCK_WAIT_MS,
   type NewProjectTaskSource,
   type Project,
   ProjectAddError,
-  projectsDir,
-  withAddLock,
 } from "../config/project.ts";
 
 export { ProjectAddError, type ProjectAddErrorCode } from "../config/project.ts";
@@ -44,6 +41,11 @@ export interface AddProjectInput {
   home?: string;
   /** How long to wait for another add's lock. Default 10 seconds. */
   lockWaitMs?: number;
+  /**
+   * The daemon's live start, run under the add lock right after the rename. When it throws,
+   * the folder is removed under that same lock and the error goes on (MET-409 review R1).
+   */
+  onCreated?: (project: Project) => Promise<void>;
 }
 
 const execFileAsync = promisify(execFile);
@@ -112,29 +114,6 @@ export async function addProject(input: AddProjectInput): Promise<Project> {
     ...(taskSource === undefined ? {} : { taskSource }),
     ...(input.home === undefined ? {} : { home: input.home }),
     ...(input.lockWaitMs === undefined ? {} : { lockWaitMs: input.lockWaitMs }),
-  });
-}
-
-/**
- * Undoes an add whose live start failed (review R1), so a retry with the same name works.
- * Under the add lock, it renames the Project folder to `.<name>.rollback` (a dot folder is
- * never listed as a Project), then deletes it. It removes only the folder `project` names.
- */
-export async function rollbackProject(
-  globalDir: string,
-  project: Project,
-  lockWaitMs = LOCK_WAIT_MS,
-): Promise<void> {
-  const parent = projectsDir(globalDir);
-  await withAddLock(parent, lockWaitMs, async () => {
-    const trash = join(parent, `.${project.name}.rollback`);
-    await rm(trash, { recursive: true, force: true });
-    try {
-      await rename(project.dir, trash);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw e;
-    }
-    await rm(trash, { recursive: true, force: true });
+    ...(input.onCreated === undefined ? {} : { onCreated: input.onCreated }),
   });
 }

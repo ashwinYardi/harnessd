@@ -187,6 +187,12 @@ export interface CreateProjectOptions {
   lockWaitMs?: number;
   /** Written as `task_source` and `[linear]`; unset writes neither (the CLI add). */
   taskSource?: NewProjectTaskSource;
+  /**
+   * Runs after the rename, while the add still holds the lock: the daemon's live start
+   * (MET-409 review R1). When it throws, the folder is removed under the same lock and the
+   * error goes on, so a failed start never leaves a Project on disk and never waits for a lock.
+   */
+  onCreated?: (project: Project) => Promise<void>;
 }
 
 /** One inline TOML value: a string, a string array, a table or an array of tables. */
@@ -330,6 +336,17 @@ export async function withAddLock<T>(
 }
 
 /**
+ * Removes a folder this add just made. The caller holds the add lock. It renames the folder
+ * to `.<name>.rollback` first (a dot folder is never listed as a Project), then deletes it.
+ */
+async function removeCreated(parent: string, project: Project): Promise<void> {
+  const trash = join(parent, `.${project.name}.rollback`);
+  await rm(trash, { recursive: true, force: true });
+  await rename(project.dir, trash);
+  await rm(trash, { recursive: true, force: true });
+}
+
+/**
  * Creates a Project folder: config.toml with `repos` and the global roster copy, an
  * AGENTS.md, and empty vault/, state/ and coordinator/ folders. It builds in a temp
  * folder and renames it into place, so a failure leaves no half Project (D-091). The
@@ -381,6 +398,15 @@ export async function createProject(options: CreateProjectOptions): Promise<Proj
       await rm(temp, { recursive: true, force: true });
       throw e;
     }
-    return { name, dir, repos };
+    const project: Project = { name, dir, repos };
+    if (options.onCreated !== undefined) {
+      try {
+        await options.onCreated(project);
+      } catch (e) {
+        await removeCreated(parent, project);
+        throw e;
+      }
+    }
+    return project;
   });
 }

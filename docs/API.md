@@ -67,7 +67,7 @@ flowchart LR
 | 409 | `add_locked` | another add held `projects/.add.lock` for 10 seconds |
 | 409 | `legacy_loop` | the daemon runs the single-repo loop; a legacy loop never runs next to a Project (MET-406) |
 
-A refused add writes nothing. When the live build fails after the folder is made, the daemon closes what it opened, removes the folder, and answers 500; a retry with the same name works. An open `GET /api/events` stream also keeps the new Project's board poll until it closes.
+A refused add writes nothing. The live build runs inside the add, under `projects/.add.lock`. When it fails, the daemon closes what it opened, removes the folder under the same lock, and answers 500; a retry with the same name works. No other add can make that rollback wait. An open `GET /api/events` stream also keeps the new Project's board poll until it closes.
 
 The global `POST /api/secrets/linear.api_key` and its `/remove` check the global key chain only (saved value or reference, then `LINEAR_API_KEY`). A Project's own key never answers for them.
 
