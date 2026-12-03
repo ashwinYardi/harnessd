@@ -284,9 +284,40 @@ test("concurrent adds of one repo under different names: exactly one Project (re
   assert.equal(await stat(join(projectsDir(f.globalDir), ".add.lock")).catch(() => null), null);
 });
 
-test("a stale add lock from a dead process is taken over (review R3)", async () => {
+test("a lock left by a stopped add is never taken over: add fails, names it and writes nothing (review R3)", async () => {
   const f = await fixture({ "home/.harnessd/projects/.add.lock/pid": "999999999\n" });
   await mkdir(f.repoA, { recursive: true });
-  const project = await createProject({ globalDir: f.globalDir, name: "app", repos: [f.repoA] });
-  assert.equal(project.name, "app");
+  await assert.rejects(
+    createProject({ globalDir: f.globalDir, name: "app", repos: [f.repoA], lockWaitMs: 50 }),
+    /\.add\.lock is left by process 999999999, which has stopped; remove it/,
+  );
+  assert.equal(await stat(projectDir(f.globalDir, "app")).catch(() => null), null);
+  assert.equal(
+    await readFile(join(projectsDir(f.globalDir), ".add.lock", "pid"), "utf8"),
+    "999999999\n",
+  );
+});
+
+test("a lock held by a live add makes a second add fail after the wait, writing nothing (review R3)", async () => {
+  const f = await fixture({ "home/.harnessd/projects/.add.lock/pid": `${process.pid}\n` });
+  await mkdir(f.repoA, { recursive: true });
+  await assert.rejects(
+    createProject({ globalDir: f.globalDir, name: "app", repos: [f.repoA], lockWaitMs: 50 }),
+    /another Project add holds .*\.add\.lock/,
+  );
+  assert.equal(await stat(projectDir(f.globalDir, "app")).catch(() => null), null);
+});
+
+test("many concurrent adds of one repo: exactly one Project, the rest fail with the ownership error", async () => {
+  const f = await fixture();
+  await mkdir(f.repoA, { recursive: true });
+  const names = ["a1", "a2", "a3", "a4", "a5", "a6"];
+  const results = await Promise.allSettled(
+    names.map((name) => createProject({ globalDir: f.globalDir, name, repos: [f.repoA] })),
+  );
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  for (const r of results) {
+    if (r.status === "rejected") assert.match(String(r.reason), /already listed in Project/);
+  }
+  assert.equal((await listProjects(f.globalDir)).length, 1);
 });

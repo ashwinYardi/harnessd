@@ -56,7 +56,8 @@ const execFileAsync = promisify(execFile);
 async function gitRoot(dir: string): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync("git", ["-C", dir, "rev-parse", "--show-toplevel"]);
-    const root = stdout.trim();
+    // Strip only git's line end: a folder name may start or end with a space (review R2).
+    const root = stdout.replace(/\r?\n$/, "");
     return root === "" ? undefined : root;
   } catch {
     return undefined;
@@ -89,11 +90,12 @@ async function add(args: readonly string[], io: ProjectIO): Promise<number> {
   for (const path of parsed.repos) {
     const input = resolve(cwd, path);
     const root = await rootOf(input);
-    if (root === undefined) {
+    // The root must exist as git printed it; never fall back to the input path.
+    const canonical = root === undefined ? undefined : await realpath(root).catch(() => undefined);
+    if (canonical === undefined) {
       io.err(`harnessd project add: ${input} is not a git work tree`);
       return 1;
     }
-    const canonical = await realpath(root).catch(() => resolve(root));
     if (!repos.includes(canonical)) repos.push(canonical);
   }
   try {

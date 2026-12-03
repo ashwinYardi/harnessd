@@ -125,6 +125,8 @@ export interface CreateProjectOptions {
   repos: readonly string[];
   /** Only used to print paths as `~/...` in errors. */
   home?: string;
+  /** How long to wait for another add's lock. Defaults to 10 seconds; tests shorten it. */
+  lockWaitMs?: number;
 }
 
 /** One inline TOML value: a string, a string array, a table or an array of tables. */
@@ -198,8 +200,7 @@ async function exists(path: string): Promise<boolean> {
   );
 }
 
-/** A lock older than this is stale, whatever its owner (review R3). */
-const LOCK_STALE_MS = 30_000;
+/** How long an add waits for another add to release the lock (review R3). */
 const LOCK_WAIT_MS = 10_000;
 const LOCK_POLL_MS = 25;
 
@@ -212,39 +213,38 @@ function isAlive(pid: number): boolean {
   }
 }
 
-/** True when the lock's owner is gone or the lock is older than LOCK_STALE_MS. */
-async function isStale(lock: string): Promise<boolean> {
-  const info = await stat(lock).catch(() => undefined);
-  if (info === undefined) return false;
-  if (Date.now() - info.mtimeMs > LOCK_STALE_MS) return true;
+/** The error for a lock that stays held past LOCK_WAIT_MS. */
+async function lockHeldError(lock: string): Promise<Error> {
   const pid = Number.parseInt((await readOptional(join(lock, "pid")))?.trim() ?? "", 10);
-  return Number.isInteger(pid) && pid > 0 && !isAlive(pid);
+  if (Number.isInteger(pid) && pid > 0 && !isAlive(pid)) {
+    return new Error(
+      `${lock} is left by process ${pid}, which has stopped; remove it and try again`,
+    );
+  }
+  return new Error(`another Project add holds ${lock}; try again`);
 }
 
 /**
  * Runs `fn` while holding `<projects>/.add.lock`, so two Project adds never both pass
- * the repo check before either publishes (review R3). A lock left by a dead process
- * or older than 30 seconds is taken over.
+ * the repo check before either publishes (review R3). mkdir is atomic, so only one add
+ * holds the lock. No add ever takes over or deletes a lock it did not make: a takeover
+ * can race with a new owner. An add waits at most LOCK_WAIT_MS, then fails and writes
+ * nothing. A lock that a stopped process left must be removed by hand; the error says so.
  */
-async function withAddLock<T>(parent: string, fn: () => Promise<T>): Promise<T> {
+async function withAddLock<T>(parent: string, waitMs: number, fn: () => Promise<T>): Promise<T> {
   const lock = join(parent, ".add.lock");
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const deadline = Date.now() + waitMs;
   for (;;) {
     try {
       await mkdir(lock);
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      if (await isStale(lock)) {
-        await rm(lock, { recursive: true, force: true });
-        continue;
-      }
-      if (Date.now() > deadline) {
-        throw new Error(`another Project add holds ${lock}; try again`);
-      }
+      if (Date.now() >= deadline) throw await lockHeldError(lock);
       await new Promise((r) => setTimeout(r, LOCK_POLL_MS));
     }
   }
+  // This add made the lock, so only this add removes it.
   try {
     await writeFile(join(lock, "pid"), `${process.pid}\n`);
     return await fn();
@@ -278,7 +278,7 @@ export async function createProject(options: CreateProjectOptions): Promise<Proj
   const dir = projectDir(globalDir, name);
   const parent = projectsDir(globalDir);
   await mkdir(parent, { recursive: true });
-  return withAddLock(parent, async () => {
+  return withAddLock(parent, options.lockWaitMs ?? LOCK_WAIT_MS, async () => {
     if (await exists(dir)) throw new Error(`Project "${name}" already exists at ${dir}`);
     for (const repo of repos) {
       const other = await findProjectForRepo(globalDir, repo);

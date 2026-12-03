@@ -248,3 +248,32 @@ test("two concurrent adds of one repo: exactly one wins, the other exits 1", asy
   assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
   assert.equal(list.out.length, 1);
 });
+
+test("a worktree root whose name ends in a space is stored and listed unchanged (review R2)", async () => {
+  const f = await fixture();
+  const repo = join(f.root, "repos", "spaced ");
+  await mkdir(repo, { recursive: true });
+  gitInit(repo);
+  const c = capture();
+  assert.equal(await runProject(["add", "app", "--repo", repo], { ...c.io, env: f.env }), 0);
+  assert.deepEqual(c.err, []);
+  const list = capture();
+  assert.equal(await runProject(["list"], { ...list.io, env: f.env }), 0);
+  assert.deepEqual(list.out, [`app  ${repo}`]);
+  assert.equal((await findProjectForRepo(f.home, repo))?.name, "app");
+});
+
+test("a git root that does not exist as printed is not a git work tree, and nothing is written", async () => {
+  const f = await fixture();
+  const c = capture();
+  assert.equal(
+    await runProject(["add", "app", "--repo", f.repoA], {
+      ...c.io,
+      env: f.env,
+      gitRoot: async (dir: string) => `${dir} `,
+    }),
+    1,
+  );
+  assert.match(c.err[0] ?? "", /is not a git work tree/);
+  assert.equal(await stat(projectDir(f.home, "app")).catch(() => null), null);
+});

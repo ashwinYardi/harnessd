@@ -74,14 +74,15 @@ harnessd project list
 Both work without a running daemon and write files only.
 
 - `add` stores each `--repo` path as its git worktree root (`git rev-parse
-  --show-toplevel`, then `realpath`), so a subdirectory or a symlink still matches the
+  --show-toplevel`, exactly as git prints it, then `realpath`), so a subdirectory or a symlink still matches the
   lookup from the repo root. At least one `--repo` is required. A missing `--repo` or a bad name exits 2.
   A name that exists, a repo another Project lists, or a path that is not a git repo exits
   1 with one message and writes nothing.
 - `add` builds the folder in `<globalDir>/projects/.<name>.tmp` and renames it into place.
   It holds the lock `<globalDir>/projects/.add.lock` for the name check, the repo check and
-  the rename, so two adds never claim one repo. A lock from a dead process, or older than
-  30 seconds, is taken over.
+  the rename, so two adds never claim one repo. An add waits up to 10 seconds for the lock,
+  then exits 1 and writes nothing. No add takes over a lock it did not make. When a stopped
+  add left the lock, the error names it; remove the folder by hand.
   It writes `config.toml` with `repos` and the roster copy, an `AGENTS.md` with a heading,
   and empty `vault/`, `state/` and `coordinator/` folders.
 - `list` prints one line per Project in name order: the name, then its repo paths. With no
