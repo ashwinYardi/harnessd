@@ -27,9 +27,12 @@ borders, quiet surfaces and the dark default — **not** from larger type: body 
 A left sidebar, a main pane, and an optional detail pane on the right.
 
 - **Sidebar (232 px; a 64 px icon rail below 768 px).** The header shows the 28 px Work lamp
-  tile and the outlined Bricolage Grotesque wordmark, with the repo from GET /api/loop as a secondary
-  label. The full repo name is in its title. The icon rail keeps the tile and the accessible
-  name `harnessd · <repo>`. Board keeps its numeric Needs you badge on the icon rail,
+  tile and the outlined Bricolage Grotesque wordmark. Under it, the Project switcher (MET-410)
+  takes the repo name's place: a rail row with the Project's loop lamp, its name and its
+  working repo. It opens a menu of every Project, each with its lamp (running or setup), then
+  Add Project. G then P opens it. With no Project (the legacy loop) it shows the repo name. On
+  the icon rail the switcher is the brand tile with the Project's first letter. At phone widths,
+  the header opens the sidebar drawer. Board keeps its numeric Needs you badge on the icon rail,
   including on the current row. The current row is the raised fill plus a 2 px lamp bar on
   its left edge, with at least 3:1 contrast against the rail and the raised fill in both
   themes. Then the views: **Coordinator, Board,
@@ -217,7 +220,7 @@ signal (personas.md).
    labels or filler copy. Illustration is welcome where it has a job — identity, an empty
    state or a moment of delight — and it is always original, made for harnessd (D-072).
    Icons come from lucide at 16 px, with a name or a tooltip.
-6. **The shell is the shell.** The sidebar holds the repo name, the views, the loop state and
+6. **The shell is the shell.** The sidebar holds the Project switcher, the views, the loop state and
    the one pause control; the header holds the view title and time-bound context; the detail
    pane is the only right-hand slot, closed by default, an overlay below 1024 px. New views
    are one entry in the routes table (`routes.tsx` and `lib/views.ts`).

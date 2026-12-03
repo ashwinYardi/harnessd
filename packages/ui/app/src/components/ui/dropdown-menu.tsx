@@ -166,7 +166,15 @@ function DropdownMenuRadioGroup(props: MenuPrimitive.RadioGroup.Props) {
   return <MenuPrimitive.RadioGroup data-slot="dropdown-menu-radio-group" {...props} />;
 }
 
-function DropdownMenuRadioItem({ className, children, ...props }: MenuPrimitive.RadioItem.Props) {
+function DropdownMenuRadioItem({
+  className,
+  children,
+  indicator = <CircleIcon className="size-2 fill-current" />,
+  ...props
+}: MenuPrimitive.RadioItem.Props & {
+  /** The mark of the checked item. A list that shows lamps takes a check, not a dot. */
+  indicator?: React.ReactNode;
+}) {
   return (
     <MenuPrimitive.RadioItem
       className={cn(
@@ -177,9 +185,7 @@ function DropdownMenuRadioItem({ className, children, ...props }: MenuPrimitive.
       {...props}
     >
       <span className="absolute right-2 flex size-4 items-center justify-center">
-        <MenuPrimitive.RadioItemIndicator>
-          <CircleIcon className="size-2 fill-current" />
-        </MenuPrimitive.RadioItemIndicator>
+        <MenuPrimitive.RadioItemIndicator>{indicator}</MenuPrimitive.RadioItemIndicator>
       </span>
       {children}
     </MenuPrimitive.RadioItem>

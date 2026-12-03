@@ -51,6 +51,7 @@ import {
 } from "../lib/coordinator.ts";
 import { clockTime, duration, tokens } from "../lib/format.ts";
 import { agentLimit, limitParts, limitText } from "../lib/limits.ts";
+import { selectedProject } from "../lib/projects.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
 import { mergesToday } from "../lib/studio.ts";
 import { ROUTES } from "../routes.tsx";
@@ -178,7 +179,7 @@ function StateLine({
             <a
               className="min-w-0 break-words rounded-sm font-semibold text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
               data-slot="coordinator-waiting-link"
-              href={hrefFor({ view: "coordinator" }, ROUTES)}
+              href={hrefFor({ view: "coordinator" }, ROUTES, selectedProject())}
               title={`${text} — open it in the Coordinator chat`}
               onClick={() => {
                 const id = coordinator?.firstQuestionId;

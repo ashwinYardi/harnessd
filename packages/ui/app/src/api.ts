@@ -14,6 +14,7 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type EventsStatus, sharedEvents } from "./lib/events.ts";
 import { appendLines } from "./lib/log.ts";
+import { projectPath } from "./lib/projects.ts";
 import {
   emptyStudio,
   type StudioState,
@@ -76,12 +77,15 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The reads the stream's refill runs (MET-293). Each rejects on a non-2xx answer or a
     network error, so a failed refill reaches the stream's retry path. */
-export const readBoard = (): Promise<BoardSnapshot> => request<BoardSnapshot>("/api/board");
-export const readAgents = (): Promise<AgentsSnapshot> => request<AgentsSnapshot>("/api/agents");
+export const readBoard = (): Promise<BoardSnapshot> =>
+  request<BoardSnapshot>(projectPath("/api/board"));
+export const readAgents = (): Promise<AgentsSnapshot> =>
+  request<AgentsSnapshot>(projectPath("/api/agents"));
 export const readLogs = (): Promise<LogSnapshot> => request<LogSnapshot>("/api/logs");
 export const readPause = (): Promise<PauseState> => request<PauseState>("/api/pause");
 /** The Studio read model (MET-325): the running order and the merges of the last 48 h. */
-export const readStudio = (): Promise<StudioSnapshot> => request<StudioSnapshot>("/api/studio");
+export const readStudio = (): Promise<StudioSnapshot> =>
+  request<StudioSnapshot>(projectPath("/api/studio"));
 
 /** One read of the stream's refill: the view's state follows the answer, and a failed read
     rejects after the state is set, so the refill goes to the retry path (MET-293). */

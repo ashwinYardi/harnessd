@@ -64,13 +64,17 @@ function useCardOrder(loads: number, ids: () => string[]): (a: string, b: string
 }
 
 export function Connections({
+  project,
   status,
   taskSource,
 }: {
+  project?: string | undefined;
   status: Status;
   taskSource?: TaskSourceState | undefined;
 }) {
   const s = status.status;
+  const [projectKey, setProjectKey] = useState<SecretState | "unchecked">("unchecked");
+  const linear = secretFor("linear");
   const { secrets, put, retry } = useSecrets();
   const cards =
     s.status === "ready"
@@ -95,11 +99,38 @@ export function Connections({
       <StudioErrorState onRetry={status.retry} text={`Could not run the checks. ${s.error}`} />
     );
   }
-  if (cards.length === 0) {
+  if (cards.length === 0 && project === undefined) {
     return <StudioEmptyState>No connection check has run yet.</StudioEmptyState>;
   }
   return (
     <div className="grid gap-3 sm:grid-cols-2">
+      {project !== undefined && (
+        <p className="text-muted-foreground text-xs sm:col-span-2">
+          Task source is configured in this Project’s config.toml.
+        </p>
+      )}
+      {project !== undefined && linear && (
+        <Card className="shadow-[var(--shadow-1)]">
+          <CardHeader className="pb-1">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ServiceLogo service="linear" />
+              Linear for {project}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <SecretField
+              onSaved={(state) => {
+                setProjectKey(state);
+                void status.retry();
+              }}
+              project={project}
+              spec={linear}
+              state={projectKey}
+              title={`${project} Linear`}
+            />
+          </CardContent>
+        </Card>
+      )}
       {taskSource && (
         <TaskSourceCard
           checks={s.status === "ready" ? s.data.filter((c) => c.id.startsWith("tasks.")) : []}

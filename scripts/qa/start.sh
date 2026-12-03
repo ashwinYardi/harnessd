@@ -24,7 +24,8 @@ if [ "$AREA" = "frontend" ]; then
     echo "scripts/qa/start.sh: packages/ui/dist/app is missing; run pnpm build" >&2
     exit 1
   fi
-  exec node packages/ui/scripts/demo.ts --port "$PORT"
+  # Two Projects, one in setup (MET-410): the switcher and every view follow the pick.
+  exec node packages/ui/scripts/demo.ts --port "$PORT" --projects 2
 fi
 
 if [ "$AREA" != "backend" ]; then

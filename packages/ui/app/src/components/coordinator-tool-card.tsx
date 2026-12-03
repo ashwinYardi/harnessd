@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { commandLine, type GroupItem } from "../lib/chatCards.ts";
 import { cn } from "../lib/cn.ts";
 import type { ChatEntry } from "../lib/coordinator.ts";
+import { selectedProject } from "../lib/projects.ts";
 import { hrefFor } from "../lib/route.ts";
 import { ROUTES } from "../routes.tsx";
 import { Spinner } from "./ui/spinner.tsx";
@@ -204,7 +205,7 @@ export function CtlResultCard({
                   "rounded-sm font-mono underline decoration-border underline-offset-2 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
                   HIT_COARSE,
                 )}
-                href={hrefFor({ view: "board" }, ROUTES)}
+                href={hrefFor({ view: "board" }, ROUTES, selectedProject())}
                 onClick={(event) => {
                   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
                   event.preventDefault();

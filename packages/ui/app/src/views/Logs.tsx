@@ -3,13 +3,16 @@
 // face, no mark, no ring): a log line is history, not live state. 'loop' is the
 // coordinator's work; a source the roster does not name keeps an empty slot, so the
 // columns stay aligned. On a phone the character stays before its source on the first row.
-// The tail holds new lines only while scrolled up (lib/log.ts).
+// The tail holds new lines only while scrolled up (lib/log.ts). The log is global (MET-410):
+// with two or more Projects it shows the selected Project's lines and the global lines, and
+// one switch shows every Project.
 import { ArrowDownIcon } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { AgentAvatar } from "../components/agent-avatar.tsx";
 import { Panel, PanelHead } from "../components/studio/panel.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
+import { Switch } from "../components/ui/switch.tsx";
 import { cn } from "../lib/cn.ts";
 import { clockTime } from "../lib/format.ts";
 import {
@@ -17,6 +20,7 @@ import {
   isAtBottom,
   type LogCharacter,
   logCharacter,
+  projectLines,
   scrollTail,
   type Tail,
   tailView,
@@ -68,11 +72,24 @@ function TailChip({ follow }: { follow: boolean }) {
   );
 }
 
-export function Logs({ api }: ShellContext) {
+const NO_NAMES: readonly string[] = [];
+
+export function Logs({ api, projects }: ShellContext) {
   const logs = api.logs;
   const body = useRef<HTMLDivElement>(null);
   const [tail, setTail] = useState<Tail>(FOLLOW);
-  const lines = logs.status === "ready" ? logs.data : [];
+  const [everyProject, setEveryProject] = useState(false);
+  const filterId = useId();
+  const names = projects?.names ?? NO_NAMES;
+  const selected = projects?.selected;
+  // The one filter shows only when the log names Projects: two or more.
+  const filtered = names.length >= 2 && selected !== undefined;
+  const lines = projectLines(
+    logs.status === "ready" ? logs.data : [],
+    names,
+    selected,
+    everyProject,
+  );
   const { follow, lines: shown } = tailView(tail, lines);
   const roster = api.agents.status === "ready" ? api.agents.data.agents : [];
 
@@ -98,11 +115,34 @@ export function Logs({ api }: ShellContext) {
         <div className="flex flex-wrap items-center gap-3 border-b px-4 py-3">
           <PanelHead
             id="log-title"
-            meta={logs.status === "ready" ? `${lines.length} lines` : undefined}
+            meta={
+              logs.status !== "ready"
+                ? undefined
+                : // The scope in words: the switch alone does not say what it hides.
+                  filtered && !everyProject
+                  ? `${lines.length} lines · ${selected} and shared`
+                  : filtered
+                    ? `${lines.length} lines · every Project`
+                    : `${lines.length} lines`
+            }
             title="Live log"
           />
           {logs.status === "ready" && (
-            <span className="ml-auto">
+            <span className="ml-auto flex items-center gap-3">
+              {filtered && (
+                <span className="inline-flex items-center gap-2 text-muted-foreground text-xs">
+                  <Switch
+                    aria-labelledby={filterId}
+                    checked={everyProject}
+                    data-slot="log-every-project"
+                    onCheckedChange={(checked) => {
+                      setEveryProject(checked);
+                      setTail(FOLLOW);
+                    }}
+                  />
+                  <span id={filterId}>Every Project</span>
+                </span>
+              )}
               <TailChip follow={follow} />
             </span>
           )}
@@ -130,7 +170,9 @@ export function Logs({ api }: ShellContext) {
         {logs.status === "ready" && shown.length === 0 && (
           <div className="p-4">
             <StudioEmptyState>
-              No log lines yet. Each loop step and agent tool call shows here.
+              {filtered && !everyProject
+                ? `No log lines for ${selected} yet. Each loop step and agent tool call shows here.`
+                : "No log lines yet. Each loop step and agent tool call shows here."}
             </StudioEmptyState>
           </div>
         )}

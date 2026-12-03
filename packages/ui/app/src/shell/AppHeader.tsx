@@ -20,6 +20,8 @@ import { harnessService } from "../lib/services.ts";
 
 interface AppHeaderProps {
   title: string;
+  navigation?: React.ReactNode;
+  mobileAction?: React.ReactNode;
   pause: PauseView;
   pauseUnknown: string | undefined;
   lastPollAt: string | null | undefined;
@@ -37,6 +39,8 @@ interface AppHeaderProps {
 
 export function AppHeader({
   title,
+  navigation,
+  mobileAction,
   pause,
   pauseUnknown,
   lastPollAt,
@@ -51,12 +55,13 @@ export function AppHeader({
   return (
     <header
       className={cn(
-        "flex h-15 shrink-0 items-center gap-3 px-4 transition-colors duration-(--dur-base) ease-(--ease-out) md:h-18 md:gap-5 md:px-6",
+        "flex h-15 shrink-0 items-center gap-2 px-3 transition-colors duration-(--dur-base) ease-(--ease-out) sm:gap-3 sm:px-4 md:h-18 md:gap-5 md:px-6",
         "border-b",
         paused && "border-warning/50 bg-warning/16 dark:bg-warning/20",
       )}
       data-paused={paused || undefined}
     >
+      {navigation}
       <h1 className="truncate font-display text-[1.75rem] leading-none font-bold tracking-[-0.02em] [font-stretch:82%] md:text-display">
         {title}
       </h1>
@@ -119,6 +124,7 @@ export function AppHeader({
           </span>
         )}
       </div>
+      {mobileAction}
       {boardDown && (
         <Badge variant="warning" size="lg">
           Board not read
@@ -141,7 +147,7 @@ export function AppHeader({
             className="inline-block size-2.5 rounded-full bg-error shadow-[0_0_0_3px_color-mix(in_oklch,var(--error)_22%,transparent)]"
           />
           <span className="tabular-nums">{needsYou}</span>
-          <span>{needsYou === 1 ? "needs you" : "need you"}</span>
+          <span className="max-sm:sr-only">{needsYou === 1 ? "needs you" : "need you"}</span>
         </button>
       )}
       {setup && (

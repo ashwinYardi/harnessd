@@ -209,7 +209,7 @@ async function main(): Promise<void> {
       ) => {
         await page.emulateMedia({ colorScheme: theme });
         await page.goto(`${demo.url}/#/coordinator`, { waitUntil: "load" });
-        await page.getByText("Fresh", { exact: true }).waitFor();
+        await page.locator("[data-app-fresh]").waitFor({ state: "attached" });
         const base = helpers.viewReady("coordinator");
         for (const selector of base.none) {
           await waitNone(page.locator(selector), helpers.SETTLE_TIMEOUT_MS);
@@ -270,7 +270,7 @@ async function main(): Promise<void> {
         await page.goto(`${demo.url}/#${view.path}`, { waitUntil: "load" });
         const main = page.getByRole("main", { name: view.label, exact: true });
         await main.waitFor();
-        await page.getByText("Fresh", { exact: true }).waitFor();
+        await page.locator("[data-app-fresh]").waitFor({ state: "attached" });
         // The view settles before the shot (review R1): no busy marker, no Skeleton
         // placeholder, and for Settings at least one rendered harness card. Each
         // wait is bounded; a timeout throws and the capture exits non-zero.
@@ -322,7 +322,7 @@ async function main(): Promise<void> {
                     ? "team"
                     : "board";
               await page.goto(`${demo.url}/#/${path}`, { waitUntil: "load" });
-              await page.getByText("Fresh", { exact: true }).waitFor();
+              await page.locator("[data-app-fresh]").waitFor({ state: "attached" });
               // The extra waits for its base view to settle too (MET-330): the team
               // capture once each model list has loaded, so no picker shows disabled.
               const base = helpers.viewReady(path);

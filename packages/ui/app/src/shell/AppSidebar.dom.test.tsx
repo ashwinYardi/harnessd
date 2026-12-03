@@ -2,8 +2,21 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
 import { pauseView } from "../lib/pause.ts";
 import { AppSidebar } from "./AppSidebar.tsx";
+import type { ProjectSwitcherProps } from "./ProjectSwitcher.tsx";
 
-test("the rail names harnessd and its repo and marks the current board with its go keys", () => {
+const switcher = (over: Partial<ProjectSwitcherProps> = {}): ProjectSwitcherProps => ({
+  projects: { status: "ready", data: [] },
+  selected: undefined,
+  repo: "a-repo-with-a-long-name",
+  onSelect: () => {},
+  onRetry: () => {},
+  onAddProject: () => {},
+  open: false,
+  onOpenChange: () => {},
+  ...over,
+});
+
+test("the rail names harnessd, the switcher holds the repo, and the current board has its go keys", () => {
   const host = document.createElement("div");
   const repo = "a-repo-with-a-long-name";
   host.innerHTML = renderToStaticMarkup(
@@ -14,7 +27,7 @@ test("the rail names harnessd and its repo and marks the current board with its 
       failingChecks={0}
       onOpenPalette={() => {}}
       modKey="⌘"
-      repo={repo}
+      switcher={switcher({ repo })}
       loopState="running"
       blockers={0}
       pause={pauseView(undefined)}
@@ -25,10 +38,15 @@ test("the rail names harnessd and its repo and marks the current board with its 
     />,
   );
 
-  const brand = host.querySelector(`[aria-label="harnessd · ${repo}"]`);
+  const brand = host.querySelector('[aria-label="harnessd"]');
   expect(brand?.querySelector("svg")?.classList.contains("size-7")).toBe(true);
   expect(brand?.querySelector(".tracking-tight")).toBeNull();
-  expect(brand?.querySelector(`[title="${repo}"]`)?.textContent).toBe(repo);
+  // The switcher takes the repo name's place, at the top of the rail, above the views.
+  const trigger = host.querySelector('[data-slot="project-switcher"]');
+  expect(trigger?.getAttribute("title")).toBe(`${repo} (G then P)`);
+  expect(trigger?.textContent).toContain(repo);
+  const position = trigger?.compareDocumentPosition(host.querySelector("nav") as Node) ?? 0;
+  expect(position & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   const active = host.querySelector('nav [aria-current="page"]');
   expect(active?.textContent).toContain("Board");
   // The current row (D-082): the raised fill and a 2 px lamp bar, no rail-only hairline.
@@ -48,4 +66,38 @@ test("the rail names harnessd and its repo and marks the current board with its 
   expect(
     Array.from(active?.querySelectorAll('[data-slot="kbd"]') ?? [], (key) => key.textContent),
   ).toEqual(["G", "B"]);
+});
+
+test("each view link carries the selected Project's prefix (MET-410)", () => {
+  const host = document.createElement("div");
+  host.innerHTML = renderToStaticMarkup(
+    <AppSidebar
+      view="team"
+      needsYou={0}
+      running={0}
+      failingChecks={0}
+      onOpenPalette={() => {}}
+      modKey="⌘"
+      switcher={switcher({
+        projects: {
+          status: "ready",
+          data: [{ name: "web", repos: ["/r/web"], workingRepo: "/r/web", state: "running" }],
+        },
+        selected: "web",
+      })}
+      loopState="running"
+      blockers={0}
+      pause={pauseView(undefined)}
+      onTogglePause={() => {}}
+      connection="live"
+      fresh
+      coordinator={undefined}
+    />,
+  );
+  const links = Array.from(host.querySelectorAll("nav a"), (a) => a.getAttribute("href"));
+  expect(links).toContain("#/p/web/board");
+  expect(links).toContain("#/p/web/settings/harnesses");
+  expect(links.every((href) => href?.startsWith("#/p/web/"))).toBe(true);
+  // On the icon rail the switcher is the brand tile with the Project's first letter.
+  expect(host.querySelector('[data-slot="project-tile"]')?.textContent).toBe("W");
 });

@@ -8,6 +8,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App.tsx";
+import { toast } from "./components/ui/toast.tsx";
 import { VIEWS } from "./lib/views.ts";
 import { ROUTES } from "./routes.tsx";
 
@@ -42,15 +43,24 @@ const READS: Record<string, unknown> = {
   "/api/loop": { state: "running", blocking: [], repo: "harnessd" },
   "/api/pause": { paused: false },
   "/api/status": { checks: [] },
+  "/api/secrets": { secrets: [] },
   "/api/coordinator/messages": { threadId: "demo", version: 1, items: [] },
   "/api/coordinator/state": { state: "idle", openCount: 0 },
 };
 
 let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+/** Every path the app asked for, and each stream's abort signal, in order (MET-410). */
+const requested: string[] = [];
+const streams: Array<{ url: string; signal: AbortSignal | undefined }> = [];
 
-const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
+/** "/api/projects/<name>/board" reads the same fixture as "/api/board". */
+const unscoped = (url: string) => url.replace(/^\/api\/projects\/[^/]+\//, "/api/");
+
+const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-  if (url.includes("/api/events")) {
+  requested.push(url);
+  if (url.endsWith("/events")) {
+    streams.push({ url, signal: init?.signal ?? undefined });
     return new Response(
       new ReadableStream<Uint8Array>({
         start(controller) {
@@ -62,7 +72,7 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
       },
     );
   }
-  return new Response(JSON.stringify(READS[url] ?? {}), {
+  return new Response(JSON.stringify(READS[url] ?? READS[unscoped(url)] ?? {}), {
     headers: { "content-type": "application/json" },
   });
 };
@@ -86,6 +96,9 @@ beforeEach(() => {
   vi.stubGlobal("EventSource", EventSourceStub);
   vi.stubGlobal("fetch", fetchStub);
   location.hash = "";
+  requested.length = 0;
+  streams.length = 0;
+  localStorage.clear();
 });
 
 afterEach(() => {
@@ -96,6 +109,7 @@ afterEach(() => {
   container?.remove();
   container = undefined;
   vi.unstubAllGlobals();
+  delete READS["/api/projects"];
 });
 
 async function renderApp(): Promise<void> {
@@ -260,7 +274,7 @@ test("the detail pane opens with the selected agent's runs, and Esc closes it", 
 test("Team lists a run under Recent runs as soon as it ends", async () => {
   await renderApp();
   await go("team");
-  const button = document.querySelector<HTMLButtonElement>('button[aria-expanded="false"]');
+  const button = document.querySelector<HTMLButtonElement>('main button[aria-expanded="false"]');
   expect(button).not.toBeNull();
   await act(async () => button?.click());
 
@@ -521,4 +535,240 @@ test("the palette lists the Board rail toggles on the Board, after a switch away
   } finally {
     READS["/api/board"] = board;
   }
+});
+
+// --- Projects (MET-410): the switcher, the scoped routes and the stream swap ---------------
+
+const PROJECTS = {
+  projects: [
+    { name: "web", repos: ["/work/web"], workingRepo: "/work/web", state: "setup" },
+    { name: "api", repos: ["/work/api"], workingRepo: "/work/api", state: "running" },
+  ],
+};
+
+/** The Project routes the app read: none may go out unscoped with two Projects. */
+const PROJECT_READS = /^\/api\/(board|agents|studio|loop|team|coordinator|issues|events)/;
+
+test("with two Projects every Project read and the stream name the first Project, and the hash gets its prefix", async () => {
+  READS["/api/projects"] = PROJECTS;
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(location.hash).toBe("#/p/api/");
+  expect(requested.filter((url) => PROJECT_READS.test(url))).toEqual([]);
+  expect(requested).toContain("/api/projects/api/board");
+  expect(requested).toContain("/api/projects/api/loop");
+  expect(requested).not.toContain("/api/task-source");
+  expect(streams.map((s) => s.url)).toEqual(["/api/projects/api/events"]);
+  // The global reads keep one form.
+  expect(requested).toContain("/api/pause");
+  expect(requested).toContain("/api/logs");
+  const trigger = document.querySelector('[data-slot="project-switcher"]');
+  expect(trigger?.textContent).toContain("api");
+  // The sidebar's view links carry the prefix.
+  expect(document.querySelector('nav a[href="#/p/api/board"]')).not.toBeNull();
+});
+
+test("picking a Project closes the old stream, opens the new one and reads the new Project only", async () => {
+  READS["/api/projects"] = PROJECTS;
+  location.hash = "#/p/web/board";
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  const old = streams[0];
+  expect(old?.url).toBe("/api/projects/web/events");
+  const trigger = document.querySelector<HTMLElement>('[data-slot="project-switcher"]');
+  await act(async () => {
+    trigger?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const rows = [...document.querySelectorAll<HTMLElement>('[data-slot="project-item"]')];
+  expect(rows.find((e) => e.textContent?.includes("web"))?.textContent).toContain("Setup");
+  const api = rows.find((e) => e.textContent?.includes("api"));
+  requested.length = 0;
+  await act(async () => {
+    api?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  // The same view, under the new Project.
+  expect(location.hash).toBe("#/p/api/board");
+  expect(old?.signal?.aborted).toBe(true);
+  expect(streams.at(-1)?.url).toBe("/api/projects/api/events");
+  expect(requested.filter((url) => url.startsWith("/api/projects/web/"))).toEqual([]);
+  expect(requested).toContain("/api/projects/api/board");
+  expect(localStorage.getItem("harnessd.project")).toBe("api");
+  // Focus goes back to the switcher, where the keyboard was.
+  expect(document.activeElement?.getAttribute("data-slot")).toBe("project-switcher");
+});
+
+test("an unknown Project name falls back to the first Project with one toast", async () => {
+  READS["/api/projects"] = PROJECTS;
+  const add = vi.spyOn(toast, "add");
+  location.hash = "#/p/gone/team";
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(location.hash).toBe("#/p/api/team");
+  const fallbacks = add.mock.calls.filter(([t]) => t.title === "No Project named gone");
+  expect(fallbacks).toHaveLength(1);
+  add.mockRestore();
+});
+
+test("the stored pick opens when the hash names no Project", async () => {
+  READS["/api/projects"] = PROJECTS;
+  localStorage.setItem("harnessd.project", "web");
+  location.hash = "#/logs";
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(location.hash).toBe("#/p/web/logs");
+  expect(streams.at(-1)?.url).toBe("/api/projects/web/events");
+});
+
+test("the legacy loop keeps the old routes and the repo name in the switcher", async () => {
+  await renderApp();
+  expect(location.hash).toBe("");
+  expect(requested).toContain("/api/board");
+  expect(streams.map((s) => s.url)).toEqual(["/api/events"]);
+  expect(document.querySelector('[data-slot="project-switcher"]')?.textContent).toContain(
+    "harnessd",
+  );
+});
+
+test("G then P opens the switcher, and the palette lists Switch to and Add Project", async () => {
+  READS["/api/projects"] = PROJECTS;
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  for (const k of ["g", "p"]) {
+    await act(async () => {
+      dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+  expect(document.querySelector('[data-slot="project-menu"]')).not.toBeNull();
+  await act(async () => {
+    document.activeElement?.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await act(async () => {
+    dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, ctrlKey: true, bubbles: true }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const text = document.body.textContent ?? "";
+  expect(text).toContain("Switch to web");
+  expect(text).toContain("Switch to api");
+  expect(text).toContain("Add Project");
+});
+
+test("Logs shows the selected Project's lines and the global lines, and one switch shows every Project", async () => {
+  READS["/api/projects"] = PROJECTS;
+  const before = READS["/api/logs"];
+  const at = new Date().toISOString();
+  READS["/api/logs"] = {
+    lines: [
+      { seq: 1, at, source: "loop", level: "info", text: "api: picked MET-1" },
+      { seq: 2, at, source: "loop", level: "info", text: "web: picked MET-2" },
+      { seq: 3, at, source: "loop", level: "info", text: "paused all agents" },
+    ],
+  };
+  try {
+    location.hash = "#/p/api/logs";
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    const texts = () =>
+      Array.from(document.querySelectorAll('[role="log"] li'), (li) => li.lastChild?.textContent);
+    expect(texts()).toEqual(["api: picked MET-1", "paused all agents"]);
+    const every = document.querySelector<HTMLElement>('[data-slot="log-every-project"]');
+    expect(every?.getAttribute("aria-checked")).toBe("false");
+    await act(async () => {
+      every?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(texts()).toEqual(["api: picked MET-1", "web: picked MET-2", "paused all agents"]);
+  } finally {
+    READS["/api/logs"] = before;
+  }
+});
+
+test("Settings: the global pages say they are shared, and Team names the selected Project", async () => {
+  READS["/api/projects"] = PROJECTS;
+  location.hash = "#/p/web/settings/harnesses";
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(document.querySelector('[data-slot="settings-shared"]')?.textContent).toBe(
+    "Shared by all Projects",
+  );
+  const team = document.querySelector<HTMLAnchorElement>('main a[href="#/p/web/settings/team"]');
+  await act(async () => {
+    team?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('[data-slot="settings-shared"]')).toBeNull();
+  expect(document.querySelector("main header")?.textContent).toContain(
+    "Each agent's role, harness and model in web.",
+  );
+  expect(requested).toContain("/api/projects/web/team");
+});
+
+test("the legacy loop's Settings pages carry no Project line", async () => {
+  location.hash = "#/settings/harnesses";
+  await renderApp();
+  expect(document.querySelector('[data-slot="settings-shared"]')).toBeNull();
+});
+
+test("Connections can remove the selected Project's Linear key without touching the global key", async () => {
+  READS["/api/projects"] = PROJECTS;
+  const previous = READS["/api/status"];
+  READS["/api/status"] = {
+    checks: [{ id: "linear.key", state: "ok", detail: "Key set", fix: "" }],
+  };
+  const endpoint = "/api/projects/web/secrets/linear.api_key/remove";
+  READS[endpoint] = {
+    secret: { project: "web", id: "linear.api_key", set: false, stored: false, source: null },
+    checks: [],
+  };
+  try {
+    location.hash = "#/p/web/settings/connections";
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    const form = document.querySelector('form[aria-label="web Linear API key"]');
+    const clickRemove = async () => {
+      const remove = [...(form?.querySelectorAll("button") ?? [])].find(
+        (button) => button.textContent === "Remove",
+      );
+      expect(remove).toBeDefined();
+      await act(async () => remove?.click());
+    };
+    await clickRemove();
+    expect(requested).not.toContain(endpoint);
+    await clickRemove();
+    expect(requested).toContain(endpoint);
+    expect(requested).not.toContain("/api/secrets/linear.api_key/remove");
+  } finally {
+    delete READS[endpoint];
+    READS["/api/status"] = previous;
+  }
+});
+
+test("phone layout keeps Project identity and one Pause control visible before the drawer opens", async () => {
+  READS["/api/projects"] = PROJECTS;
+  const match = window.matchMedia.bind(window);
+  vi.stubGlobal("matchMedia", (query: string) => {
+    const result = match(query);
+    if (query === "(width < 640px)") Object.defineProperty(result, "matches", { value: true });
+    return result;
+  });
+  await renderApp();
+  const drawerButton = document.querySelector<HTMLButtonElement>(
+    'button[aria-label="Open sidebar · api"]',
+  );
+  expect(drawerButton?.textContent).toContain("api");
+  expect(document.querySelectorAll("[data-pause-control]")).toHaveLength(1);
+  expect(document.querySelector("header [data-pause-control]")).not.toBeNull();
+  await act(async () => drawerButton?.click());
+  expect(
+    document.querySelector('[data-slot="sidebar-drawer"] [data-slot="project-switcher"]'),
+  ).not.toBeNull();
+  expect(document.querySelectorAll("[data-pause-control]")).toHaveLength(1);
 });

@@ -60,6 +60,7 @@ import {
 import { sharedEvents } from "../lib/events.ts";
 import { newIdempotencyKey, type WriteFailure, writeFailure } from "../lib/issue-writes.ts";
 import { renderMarkdown } from "../lib/markdown.tsx";
+import { projectPath } from "../lib/projects.ts";
 import { isExpandAllShortcut, isStopShortcut } from "../lib/shortcut.ts";
 import { coordinatorCardState, localClock, mergesToday } from "../lib/studio.ts";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
@@ -124,7 +125,9 @@ export function useCoordinatorThread() {
     async (after: number, mode: "load" | "refill" | "background" = "load"): Promise<void> => {
       try {
         const view = await request<CoordinatorMessagesView>(
-          after > 0 ? `/api/coordinator/messages?after=${after}` : "/api/coordinator/messages",
+          projectPath(
+            after > 0 ? `/api/coordinator/messages?after=${after}` : "/api/coordinator/messages",
+          ),
         );
         // An older daemon that answers without a list is an empty thread.
         setState((s) => mergeItems(s, view.items ?? []));
@@ -263,7 +266,7 @@ export function useCoordinatorThread() {
     const turnId = runningTurn(stateRef.current);
     if (turnId === undefined) return;
     // A 409 not_started or not_running resolves quietly by the next turn event.
-    request("/api/coordinator/stop", {
+    request(projectPath("/api/coordinator/stop"), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ turnId }),
@@ -418,7 +421,7 @@ function useCoordinatorAgent(name: string | undefined): AgentView | undefined {
 
 /** POST /api/coordinator/messages: the 202 names the message, the turn and its first seq. */
 const postMessageRequest = (text: string, idempotencyKey: string) =>
-  request<CoordinatorMessageAccepted>("/api/coordinator/messages", {
+  request<CoordinatorMessageAccepted>(projectPath("/api/coordinator/messages"), {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ text, idempotencyKey }),
@@ -430,7 +433,7 @@ const answerRequest = (
   idempotencyKey: string,
   input: { option?: string; answer?: string },
 ) =>
-  request<CoordinatorAnswerItem>(`/api/coordinator/questions/${questionId}/answer`, {
+  request<CoordinatorAnswerItem>(projectPath(`/api/coordinator/questions/${questionId}/answer`), {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ ...input, idempotencyKey }),
@@ -455,7 +458,7 @@ export function useCoordinatorState(): CoordinatorStateView | undefined {
   const [state, setState] = useState<CoordinatorStateView | undefined>(undefined);
   useEffect(() => {
     let alive = true;
-    void request<CoordinatorStateView>("/api/coordinator/state").then(
+    void request<CoordinatorStateView>(projectPath("/api/coordinator/state")).then(
       (view) => {
         if (alive && isCoordinatorStateView(view)) setState(view);
       },

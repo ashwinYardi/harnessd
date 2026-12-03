@@ -23,6 +23,7 @@ import { SETUP_HARNESSES } from "@harnessd/shared";
 import { post, request } from "./api.ts";
 import type { EventsClient } from "./lib/events.ts";
 import { jobKey } from "./lib/opencode.ts";
+import { projectPath } from "./lib/projects.ts";
 import type { SecretId, SecretState } from "./lib/secrets.ts";
 
 /**
@@ -111,10 +112,10 @@ export const readTeam = () =>
     limits?: TeamLimits;
     /** The installed, enabled skills and the roles that keep each (MET-396). */
     skills?: TeamSkill[];
-  }>("/api/team");
+  }>(projectPath("/api/team"));
 /** POST /api/limits/token-budget (D-089): a 409 `stale_limits` means the revision is old. */
 export const saveTokenBudget = (body: TokenBudgetBody) =>
-  post<TokenBudgetAnswer>("/api/limits/token-budget", body);
+  post<TokenBudgetAnswer>(projectPath("/api/limits/token-budget"), body);
 /** A row's `fallbacks` is the new list, or null for the role default (D-085). */
 export type TeamSaveRow = Omit<
   TeamAgent,
@@ -134,7 +135,7 @@ export const saveTeam = (agents: TeamSaveRow[], revision?: string, layer?: TeamL
     syncError?: string;
     /** On a global save: the fields the repo's config.toml still sets, by agent. */
     shadowed?: Record<string, string[]>;
-  }>("/api/team", {
+  }>(projectPath("/api/team"), {
     agents,
     ...(layer ? { layer } : {}),
     // A save against a roster that changed since the read is rejected with a 409 (R1).
@@ -167,8 +168,8 @@ export const endHarnessHold = (id: SetupHarnessId) =>
  */
 export const recheckHarness = (id: SetupHarnessId) =>
   post<RecheckAnswer>(`/api/harnesses/${id}/recheck`, {});
-export const readLoop = () => request<LoopView>("/api/loop");
-export const startLoop = () => post<LoopView>("/api/start", {});
+export const readLoop = () => request<LoopView>(projectPath("/api/loop"));
+export const startLoop = () => post<LoopView>(projectPath("/api/start"), {});
 
 /** The answer to a secret save or remove: the new state and that connection's checks. */
 export interface SecretSaved {

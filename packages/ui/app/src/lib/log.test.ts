@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { LogLine } from "@harnessd/shared";
-import { appendLines, FOLLOW, isAtBottom, logCharacter, scrollTail, tailView } from "./log.ts";
+import {
+  appendLines,
+  FOLLOW,
+  isAtBottom,
+  logCharacter,
+  logProject,
+  projectLines,
+  scrollTail,
+  tailView,
+} from "./log.ts";
 
 const line = (seq: number): LogLine => ({
   seq,
@@ -61,4 +70,32 @@ test("logCharacter: loop is the coordinator, a teammate is itself, an unknown so
   assert.equal(logCharacter("someone", roster), undefined);
   // Before the roster loads, the loop still shows the coordinator.
   assert.deepEqual(logCharacter("loop", []), { name: "coordinator", role: "coordinator" });
+});
+
+const textLine = (text: string) => ({ text });
+
+test("logProject reads the '<name>: ' prefix, longest name first", () => {
+  const names = ["web", "web-app"];
+  assert.equal(logProject(textLine("web: picked MET-1"), names), "web");
+  assert.equal(logProject(textLine("web-app: picked MET-2"), names), "web-app");
+  assert.equal(logProject(textLine("harnessd started"), names), undefined);
+  assert.equal(logProject(textLine("website: no prefix"), names), undefined);
+});
+
+test("projectLines shows the selected Project and the global lines, or every Project", () => {
+  const lines = [
+    textLine("api: one"),
+    textLine("web: two"),
+    textLine("paused all agents"),
+    textLine("api: three"),
+  ];
+  const names = ["api", "web"];
+  assert.deepEqual(
+    projectLines(lines, names, "api", false).map((l) => l.text),
+    ["api: one", "paused all agents", "api: three"],
+  );
+  assert.deepEqual(projectLines(lines, names, "api", true), lines);
+  // One Project or none: the log has no prefixes, and every line shows.
+  assert.deepEqual(projectLines(lines, ["api"], "api", false), lines);
+  assert.deepEqual(projectLines(lines, [], undefined, false), lines);
 });

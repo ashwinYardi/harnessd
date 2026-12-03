@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { firstRoute, hrefFor, parseRoute, type RouteEntry } from "./route.ts";
+import {
+  firstRoute,
+  hashProject,
+  hrefFor,
+  parseRoute,
+  projectHref,
+  type RouteEntry,
+  viewHash,
+} from "./route.ts";
 import { VIEWS } from "./views.ts";
 
 /** The routes table's id and path columns, as routes.tsx builds them (MET-303). */
@@ -125,4 +133,39 @@ test("firstRoute opens Settings → Harnesses on first launch while a required c
   );
   assert.equal(firstRoute("", { state: "running", blocking: [] }), undefined);
   assert.equal(firstRoute("", { state: "setup", blocking: [] }), undefined);
+});
+
+test("the Project prefix wraps the view hash: #/p/<name>/<view> (MET-410)", () => {
+  assert.equal(hashProject("#/p/web/board"), "web");
+  assert.equal(hashProject("#/p/web"), "web");
+  assert.equal(hashProject("#/p/web/"), "web");
+  assert.equal(hashProject("#/board"), undefined);
+  assert.equal(hashProject(""), undefined);
+  assert.equal(viewHash("#/p/web/settings/team"), "#/settings/team");
+  assert.equal(viewHash("#/p/web"), "#/");
+  assert.equal(viewHash("#/board"), "#/board");
+  // The routes table stays the one view list: the prefix adds no entries.
+  assert.deepEqual(parseRoute("#/p/web/board", ROUTES), { view: "board" });
+  assert.deepEqual(parseRoute("#/p/web/settings/team", ROUTES), { view: "settings", page: "team" });
+  assert.deepEqual(parseRoute("#/p/web", ROUTES), { view: "studio" });
+  assert.deepEqual(parseRoute("#/p/web/agents", ROUTES), { view: "team" });
+});
+
+test("hrefFor puts the Project prefix before the view, and none for the legacy loop", () => {
+  assert.equal(hrefFor({ view: "board" }, ROUTES, "web"), "#/p/web/board");
+  assert.equal(
+    hrefFor({ view: "settings", page: "connections" }, ROUTES, "web"),
+    "#/p/web/settings/connections",
+  );
+  assert.equal(hrefFor({ view: "board" }, ROUTES, undefined), "#/board");
+  assert.equal(projectHref("#/p/web/team", "api"), "#/p/api/team");
+  assert.equal(projectHref("#/team", "api"), "#/p/api/team");
+  assert.equal(projectHref("", "api"), "#/p/api/");
+});
+
+test("firstRoute treats a hash with only the Project prefix as no view", () => {
+  const loop = { state: "setup", blocking: ["harness.claude"], repo: "r" } as never;
+  assert.deepEqual(firstRoute("#/p/web", loop), { view: "settings", page: "harnesses" });
+  assert.deepEqual(firstRoute("#/p/web/", loop), { view: "settings", page: "harnesses" });
+  assert.equal(firstRoute("#/p/web/board", loop), undefined);
 });

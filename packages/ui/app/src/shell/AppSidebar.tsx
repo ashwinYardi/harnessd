@@ -2,7 +2,8 @@
 // the page ground (a 64 px icon rail below 768 px) with one key hint per view from the
 // routes table's go keys, and the loop lamp that says its state in a shape and a word, with
 // the one pause control above the two separate stream facts — Transport and Data, never
-// folded into one "Live" dot.
+// folded into one "Live" dot. The Project switcher sits at the top, above the views, in
+// place of the repo name (MET-410).
 
 import type { CoordinatorStateView } from "@harnessd/shared";
 import { SearchIcon } from "lucide-react";
@@ -34,16 +35,19 @@ import type { PauseView } from "../lib/pause.ts";
 import { hrefFor, type View } from "../lib/route.ts";
 import { ROUTES } from "../routes.tsx";
 import { PauseButton } from "./PauseButton.tsx";
+import { ProjectSwitcher, type ProjectSwitcherProps } from "./ProjectSwitcher.tsx";
 
 interface AppSidebarProps {
   view: View;
+  drawer?: boolean;
+  onNavigate?: () => void;
   needsYou: number;
   running: number | undefined;
   failingChecks: number;
   onOpenPalette: () => void;
   modKey: string;
-  /** The repo name from GET /api/loop (MET-303). Undefined until the first read lands. */
-  repo: string | undefined;
+  /** The Project switcher (MET-410). Its `selected` Project prefixes every view link. */
+  switcher: ProjectSwitcherProps;
   /** The loop's state: setup, or running (whether or not it is paused). */
   loopState: "setup" | "running";
   /** In setup, how many checks block the start. */
@@ -72,12 +76,14 @@ const LOOP_LAMP = {
 
 export function AppSidebar({
   view,
+  drawer = false,
+  onNavigate,
   needsYou,
   running,
   failingChecks,
   onOpenPalette,
   modKey,
-  repo,
+  switcher,
   loopState,
   blockers,
   pause,
@@ -145,26 +151,21 @@ export function AppSidebar({
   const coordinatorAlso = coordinatorAlsoText(coordinator);
   return (
     // The Studio rail (tokens.md): 232 px at md and up, a 64 px icon rail below.
-    <Sidebar aria-label="Views" className="gap-3 md:gap-5">
-      <SidebarHeader className="px-2 pt-3 pb-0 md:px-3 md:pt-4">
+    <Sidebar
+      aria-label="Views"
+      className={cn("gap-3 md:gap-5", drawer ? "w-full border-0" : "max-sm:hidden")}
+    >
+      <SidebarHeader className="gap-1 px-2 pt-3 pb-0 md:px-3 md:pt-4">
+        {/* The brand lockup at 232 px. On the icon rail the switcher's tile is the brand. */}
         <div
           role="img"
-          aria-label={repo ? `harnessd · ${repo}` : "harnessd"}
-          className="flex min-w-0 items-center justify-center gap-2 py-1 md:justify-start md:px-2"
+          aria-label="harnessd"
+          className={cn("hidden min-w-0 items-center gap-2 px-2 py-1 md:flex", drawer && "flex")}
         >
           <BrandMark className="size-7 shrink-0" tiled />
-          <div className="hidden min-w-0 md:block">
-            <BrandWordmark className="block h-3.5 w-auto" />
-            {repo && (
-              <span
-                className="mt-1 block truncate text-sidebar-faint-foreground text-xs"
-                title={repo}
-              >
-                {repo}
-              </span>
-            )}
-          </div>
+          <BrandWordmark className="block h-3.5 w-auto" />
         </div>
+        <ProjectSwitcher {...switcher} />
       </SidebarHeader>
       <SidebarContent className="px-2 md:px-3">
         <SidebarGroup className="px-0.5 py-1">
@@ -178,8 +179,9 @@ export function AppSidebar({
                       render={
                         <SidebarMenuButton
                           className="group/nav-item"
-                          href={hrefFor({ view: id }, ROUTES)}
+                          href={hrefFor({ view: id }, ROUTES, switcher.selected)}
                           isActive={view === id}
+                          onClick={onNavigate}
                         />
                       }
                     >
@@ -205,7 +207,11 @@ export function AppSidebar({
                           />
                         )}
                       </span>
-                      <span className="sr-only md:not-sr-only">{label}</span>
+                      <span
+                        className={drawer ? "min-w-0 flex-1 truncate" : "sr-only md:not-sr-only"}
+                      >
+                        {label}
+                      </span>
                       {badge[id] && (
                         <SidebarMenuBadge
                           className={cn(
@@ -265,7 +271,7 @@ export function AppSidebar({
                 <a
                   className="truncate rounded-sm font-medium text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
                   data-slot="coordinator-waiting-link"
-                  href={hrefFor({ view: "coordinator" }, ROUTES)}
+                  href={hrefFor({ view: "coordinator" }, ROUTES, switcher.selected)}
                   title={`${coordinatorLabel} — open it in the Coordinator chat`}
                   onClick={() => {
                     const id = coordinator.firstQuestionId;

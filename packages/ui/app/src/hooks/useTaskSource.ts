@@ -6,13 +6,14 @@ import { readTaskSource, saveTaskSource, type TaskSource } from "../lib/task-sou
  * `onSaved` re-reads the checks and the loop and answers whether both landed. Until they do,
  * `settling` is true: Start stays off, because the old checks describe the old source.
  */
-export function useTaskSource(onSaved?: () => Promise<boolean>) {
+export function useTaskSource(onSaved?: () => Promise<boolean>, enabled = true) {
   const [source, setSource] = useState<TaskSource | undefined>();
   const [error, setError] = useState<string | undefined>();
   const [refreshing, setRefreshing] = useState(false);
   const [stale, setStale] = useState(false);
   const busy = useRef(false);
   useEffect(() => {
+    if (!enabled) return;
     let live = true;
     readTaskSource().then(
       (v) => live && setSource(v.source),
@@ -21,7 +22,7 @@ export function useTaskSource(onSaved?: () => Promise<boolean>) {
     return () => {
       live = false;
     };
-  }, []);
+  }, [enabled]);
   // Counts saves. A read that started before a newer save describes the old source, so its
   // answer never clears the settling guard or releases the newer save's hold.
   const gen = useRef(0);

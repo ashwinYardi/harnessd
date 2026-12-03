@@ -1,7 +1,9 @@
 // A write-only secret field for a connection card (MET-33, D-030). The value goes to the
 // daemon once and is never shown again: the card shows only "set" and the source.
+import type { ProjectSecretState } from "@harnessd/shared";
 import { KeyRoundIcon } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
+import { post } from "../../api.ts";
 import { Button } from "../../components/ui/button.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import { Skeleton } from "../../components/ui/skeleton.tsx";
@@ -31,14 +33,16 @@ export function SecretField({
   state,
   onSaved,
   onRetry,
+  project,
 }: {
   /** The connection's name, for labels and toasts. */
   title: string;
   spec: SecretSpec;
   /** Undefined while the states load; "error" when they could not be read. */
-  state: SecretState | "error" | undefined;
+  state: SecretState | "error" | "unchecked" | undefined;
+  project?: string | undefined;
   onSaved: (state: SecretState, checks: Check[]) => void;
-  onRetry: () => void;
+  onRetry?: () => void;
 }) {
   const id = useId();
   const [value, setValue] = useState("");
@@ -68,7 +72,24 @@ export function SecretField({
     );
   }
 
-  const known = state === "error" ? undefined : state;
+  const known = typeof state === "string" ? undefined : state;
+  const projectKeyPath =
+    project === undefined
+      ? undefined
+      : `/api/projects/${encodeURIComponent(project)}/secrets/linear.api_key`;
+  async function changeProjectKey(path: string, body: { value?: string }) {
+    const { secret, checks } = await post<{ secret: ProjectSecretState; checks: Check[] }>(
+      path,
+      body,
+    );
+    return {
+      checks,
+      secret: {
+        ...secret,
+        source: secret.source === "saved (Project)" ? ("saved" as const) : secret.source,
+      },
+    };
+  }
   // A variable fallback can be overridden here but not removed: the variable is the user's.
   const editing = known === undefined || !known.stored || replacing;
   const label = spec.label;
@@ -85,20 +106,25 @@ export function SecretField({
     if (e.key !== "Escape") return;
     e.preventDefault();
     setConfirming(false);
-    setFocus("replace");
+    setFocus(editing ? "input" : "replace");
   }
 
   async function save() {
     const text = value.trim();
     if (text === "") {
-      setError(`Enter the ${label} or a reference.`);
+      setError(
+        project === undefined ? `Enter the ${label} or a reference.` : `Enter the ${label}.`,
+      );
       setFocus("input");
       return;
     }
     setBusy("save");
     setError(undefined);
     try {
-      const res = await saveSecret(spec.id, text);
+      const res =
+        projectKeyPath === undefined
+          ? await saveSecret(spec.id, text)
+          : await changeProjectKey(projectKeyPath, { value: text });
       setValue("");
       setReplacing(false);
       onSaved(res.secret, res.checks);
@@ -116,7 +142,10 @@ export function SecretField({
     setBusy("remove");
     setError(undefined);
     try {
-      const res = await removeSecret(spec.id);
+      const res =
+        projectKeyPath === undefined
+          ? await removeSecret(spec.id)
+          : await changeProjectKey(`${projectKeyPath}/remove`, {});
       setConfirming(false);
       setReplacing(false);
       onSaved(res.secret, res.checks);
@@ -131,17 +160,19 @@ export function SecretField({
 
   // The hint says where the secret lives; while typing, it says what the field takes.
   const hint =
-    known === undefined
-      ? "Paste the value, or a reference: op://vault/item/field or env:NAME."
-      : editing
-        ? known.source === "env" && !known.stored
-          ? `From ${spec.env}. Save a value here to use it instead.`
-          : "Paste the value, or a reference: op://vault/item/field or env:NAME."
-        : known.source === "1Password"
-          ? "Read with the 1Password CLI each time it is used. Only the reference is saved."
-          : known.source === "env"
-            ? "Read from the named environment variable. Only the reference is saved."
-            : "Saved on this Mac in ~/.harnessd/secrets, readable only by you.";
+    project !== undefined
+      ? "This key takes precedence over the shared Linear key."
+      : known === undefined
+        ? "Paste the value, or a reference: op://vault/item/field or env:NAME."
+        : editing
+          ? known.source === "env" && !known.stored
+            ? `From ${spec.env}. Save a value here to use it instead.`
+            : "Paste the value, or a reference: op://vault/item/field or env:NAME."
+          : known.source === "1Password"
+            ? "Read with the 1Password CLI each time it is used. Only the reference is saved."
+            : known.source === "env"
+              ? "Read from the named environment variable. Only the reference is saved."
+              : "Saved on this Mac in ~/.harnessd/secrets, readable only by you.";
 
   return (
     <form
@@ -158,9 +189,9 @@ export function SecretField({
           {label}
         </label>
         <span className="text-muted-foreground" role="status">
-          {known === undefined ? "Could not read" : sourceText(known)}
+          {known ? sourceText(known) : state === "error" ? "Could not read" : null}
         </span>
-        {known === undefined && (
+        {state === "error" && (
           <Button
             className="ms-auto"
             onClick={onRetry}
@@ -172,7 +203,7 @@ export function SecretField({
           </Button>
         )}
       </div>
-      {editing ? (
+      {editing && !confirming ? (
         <div className="flex items-center gap-2">
           <Input
             {...NO_MANAGER}
@@ -202,6 +233,20 @@ export function SecretField({
             {busy === "save" && <Spinner />}
             Save
           </Button>
+          {state === "unchecked" && (
+            <Button
+              disabled={busy !== undefined}
+              onClick={() => {
+                setConfirming(true);
+                setFocus("keep");
+              }}
+              size="sm"
+              type="button"
+              variant="ghost-muted"
+            >
+              Remove
+            </Button>
+          )}
           {replacing && (
             <Button
               disabled={busy !== undefined}
@@ -232,7 +277,7 @@ export function SecretField({
             disabled={busy !== undefined}
             onClick={() => {
               setConfirming(false);
-              setFocus("replace");
+              setFocus(editing ? "input" : "replace");
             }}
             onKeyDown={keepOnEscape}
             ref={keepRef}

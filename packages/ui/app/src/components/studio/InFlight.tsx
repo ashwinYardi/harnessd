@@ -9,6 +9,8 @@ import { CheckIcon, ClockIcon, GitMergeIcon } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
 import { cn } from "../../lib/cn.ts";
 import { tokens } from "../../lib/format.ts";
+import { selectedProject } from "../../lib/projects.ts";
+import { projectHref } from "../../lib/route.ts";
 import {
   holdText,
   type LaneMotion,
@@ -126,7 +128,7 @@ export function InFlightPanel({
       >
         <a
           className="ml-auto inline-flex h-7 items-center gap-2 rounded-md px-2 font-medium text-meta text-muted-foreground outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-          href="#/board"
+          href={projectHref("#/board", selectedProject())}
         >
           Open board
           <KeyHint keys={["G", "B"]} />
