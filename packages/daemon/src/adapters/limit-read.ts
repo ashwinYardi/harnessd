@@ -1,6 +1,7 @@
 // The live limit read of each harness (MET-353, D-078): a CLI call that runs no model turn.
 // One reader serves the loop, the status check and Settings. It shares a read in flight, so
-// one Recheck press starts one CLI process.
+// one Recheck press starts one CLI process. Its reads feed the daemon's one hold store,
+// `<globalDir>/state/holds.json`, which every Project loop shares (D-092).
 import type { HarnessId, LimitRead, MergedConfig } from "@harnessd/shared";
 import { type Exec, execFile } from "../status/detect.ts";
 import { locateHarness, STATUS_TIMEOUT_MS } from "../status/status.ts";

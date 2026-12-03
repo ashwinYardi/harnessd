@@ -122,7 +122,7 @@ test("an unknown fallback_harness names the file and key", () => {
 test("unknown keys are rejected with their path", () => {
   rejects(
     { limits: { max_concurent: 2 } },
-    `${FILE}: limits.max_concurent: unknown key, expected one of max_concurrent, max_parents, budget_minutes, token_budget, cached_token_weight, max_turns, qa_max_failures, max_review_rounds`,
+    `${FILE}: limits.max_concurent: unknown key, expected one of max_projects, max_runs, max_concurrent, max_parents, budget_minutes, token_budget, cached_token_weight, max_turns, qa_max_failures, max_review_rounds`,
   );
   rejects(
     { colour: "red" },

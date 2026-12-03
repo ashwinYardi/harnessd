@@ -25,6 +25,8 @@ function layer(scope: ConfigLayer["scope"], extra: Partial<ConfigLayer> = {}): C
 test("no layers gives the defaults", () => {
   const merged = mergeLayers([]);
   assert.deepEqual(merged.limits, {
+    max_projects: 2,
+    max_runs: 4,
     max_concurrent: 1,
     max_parents: 1,
     budget_minutes: { S: 30, M: 120 },
@@ -72,6 +74,8 @@ test("scalars override and tables deep-merge, later layer winning", () => {
     }),
   ]);
   assert.deepEqual(merged.limits, {
+    max_projects: 2,
+    max_runs: 4,
     max_concurrent: 5,
     max_parents: 1,
     budget_minutes: { S: 10, M: 60 },
@@ -100,6 +104,8 @@ test("limits merge per key, the cached weight included", () => {
     }),
   ]);
   assert.deepEqual(merged.limits, {
+    max_projects: 2,
+    max_runs: 4,
     max_concurrent: 1,
     max_parents: 1,
     budget_minutes: { S: 30, M: 120 },

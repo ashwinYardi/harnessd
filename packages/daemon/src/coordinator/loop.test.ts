@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -31,10 +31,18 @@ import { createEventBus } from "../server/events.ts";
 import type { ApiRequest } from "../server/router.ts";
 import { setupRoutes } from "../setup/routes.ts";
 import { createGitWorktrees } from "../worktrees/index.ts";
-import type { HoldEvent } from "./limits.ts";
+import {
+  createFileHoldStore,
+  createMemoryHoldStore,
+  holdsPath,
+  importLegacyHolds,
+  legacyHoldFiles,
+} from "./holds.ts";
+import { FIRST_BACKOFF_MS, type HoldEvent } from "./limits.ts";
 import {
   type CoordinatorLoop,
   checkNormalizedDoneWhen,
+  HoldImportPendingError,
   LIMIT_MESSAGE_MAX,
   type LoopSelfUpdate,
   type LoopSnapshot,
@@ -72,6 +80,7 @@ import {
   verdict,
 } from "./loop-fakes.test-util.ts";
 import { resetReviewNotJudged } from "./review.ts";
+import { createScheduler } from "./scheduler.ts";
 import { type ShipInput, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import { partMarker } from "./split.ts";
 import {
@@ -8739,4 +8748,336 @@ test("a probe never runs on an unheld harness, and two probes share one run (MET
   assert.equal(probes(s), 1, "one run for two calls");
   s.opencode.pending.at(-1)?.finish("ok");
   assert.deepEqual(await one, await two);
+});
+
+// --- global run and Project slots, global holds (MET-405, D-092) ------------------------
+
+test("a limited run in one Project's loop holds the harness for another Project (D-092)", async () => {
+  const time = manualClock();
+  const holds = createMemoryHoldStore();
+  const one = setup({ extra: { clock: time.clock, holds } });
+  const two = setup({ extra: { clock: time.clock, holds } });
+  const p1 = one.linear.add({ title: "P", state: "In Progress" });
+  const p2 = two.linear.add({ title: "P", state: "In Progress" });
+  const a = part(one, p1.id, "backend", "A");
+  const b = part(two, p2.id, "backend", "B");
+  assert.deepEqual((await one.loop.tick()).dispatched, [a.key]);
+  assert.deepEqual((await two.loop.tick()).dispatched, [b.key]);
+
+  // Both runs hit the limit with no reset time: one hold, one backoff step, across Projects.
+  one.adapter.pending[0]?.finish("limited", "usage limit reached");
+  await settle();
+  await settle();
+  two.adapter.pending[0]?.finish("limited", "usage limit reached");
+  await settle();
+  await settle();
+  const held = await holds.load();
+  assert.deepEqual(held["claude-code"], {
+    until: time.at(FIRST_BACKOFF_MS),
+    since: time.at(0),
+    backoffMs: FIRST_BACKOFF_MS,
+  });
+  assert.deepEqual(one.memory.state.limits, {}, "loop.json keeps no holds");
+  assert.deepEqual(two.memory.state.limits, {}, "loop.json keeps no holds");
+  assert.equal(two.memory.state.harnessSwitch?.[b.id]?.from, "claude-code");
+
+  // A new part in the second Project waits for the hold the first one started.
+  const c = part(two, p2.id, "backend", "C");
+  assert.deepEqual((await two.loop.tick()).dispatched, []);
+  assert.equal(c.state, "Ready");
+  assert.deepEqual(
+    two.loop.snapshot().limits.map((l) => l.harness),
+    ["claude-code"],
+  );
+
+  // The first loop releases it; the second loop's usage-limit switch goes too.
+  time.advance(FIRST_BACKOFF_MS);
+  await one.loop.tick();
+  await settle();
+  assert.equal(two.memory.state.harnessSwitch?.[b.id], undefined);
+  const after = (await holds.load())["claude-code"];
+  assert.equal(after?.endedAt, time.at(0), "kept, marked ended, for its step");
+  assert.ok((await two.loop.tick()).dispatched.length > 0);
+  for (const t of [one, two]) {
+    for (const run of [...t.adapter.pending]) run.finish("ok");
+    await t.loop.idle();
+  }
+});
+
+test("the first start moves loop.json holds into the global store (D-092)", async () => {
+  const time = manualClock();
+  const state = emptyLoopState();
+  state.limits.codex = {
+    until: time.at(30 * MINUTE),
+    since: time.at(0),
+    backoffMs: 60 * MINUTE,
+  };
+  state.limits["claude-code"] = { until: time.at(10 * MINUTE), since: time.at(0) };
+  const holds = createMemoryHoldStore({
+    codex: { until: time.at(90 * MINUTE), since: time.at(0), backoffMs: 15 * MINUTE },
+  });
+  const store = memoryStore(state);
+  const t = setup({ store, extra: { clock: time.clock, holds } });
+  await t.loop.tick();
+  assert.deepEqual(await holds.load(), {
+    codex: { until: time.at(90 * MINUTE), since: time.at(0), backoffMs: 60 * MINUTE },
+    "claude-code": { until: time.at(10 * MINUTE), since: time.at(0) },
+  });
+  assert.deepEqual(store.state.limits, {}, "after the move, loop.json keeps no holds");
+});
+
+test("a loop starts no run while max_runs is full in the daemon (D-092)", async () => {
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 2, maxRuns: 1 }) });
+  const other = scheduler.project("other").acquire();
+  assert.ok(other, "another Project takes the only run slot");
+  const t = setup({ extra: { scheduler: scheduler.project("app") } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(a.state, "Ready");
+
+  other.release();
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  assert.equal(scheduler.running(), 1, "the part run holds the slot");
+  // max_concurrent is 3, but max_runs is 1: a second part waits.
+  const b = part(t, parent.id, "backend", "B");
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(b.state, "Ready");
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+  assert.equal(scheduler.running(), 0, "the slot is free when the run ends");
+});
+
+test("a Project with no Project slot grills nothing and logs one wait line (D-092)", async () => {
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 1, maxRuns: 4 }) });
+  const other = scheduler.project("other");
+  other.setBuilding("2026-11-01T00:00:00.000Z");
+  const linear = new FakeLinear();
+  const a = linear.add({ title: "A", labels: ["ui"], description: BODY("S") });
+  const adapter = fakeAdapter({ plans: { [a.key]: plan(["backend", "S", "A API"]) } });
+  const t = setup({ linear, adapter, extra: { scheduler: scheduler.project("app") } });
+  for (let i = 0; i < 3; i++) await t.loop.tick();
+  assert.deepEqual(grilled(t), [], "no grill while another Project builds");
+  assert.equal(a.state, "Ready");
+  assert.equal(t.logs.filter((l) => l === "app waits, other is building").length, 1);
+
+  // The other Project finishes: the grill takes the free slot and the Project builds.
+  other.setBuilding(undefined);
+  await t.loop.tick();
+  assert.deepEqual(grilled(t), [a.key]);
+  assert.deepEqual(scheduler.holders(), ["app"]);
+});
+
+/** A part QA checks from its Verify commands alone, with no QA agent (D-053). */
+const TESTS_ONLY_PART = [
+  partMarker("backend"),
+  "",
+  "**Done when**",
+  "- [ ] Works",
+  "",
+  "**Verify**",
+  "- `pnpm test` → passes",
+  "",
+  "**QA**: tests",
+  "",
+  "**Size**: S",
+].join("\n");
+
+test("a tests-only QA round runs while max_runs is full: it takes no run slot (D-092)", async () => {
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 2, maxRuns: 1 }) });
+  const other = scheduler.project("other").acquire();
+  assert.ok(other, "another Project takes the only run slot");
+  const t = setup({ extra: { scheduler: scheduler.project("app") } });
+  const { backend, qa } = qaFixture(t);
+  backend.description = TESTS_ONLY_PART;
+  t.gh.open(backend.key, 7);
+  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
+  await t.loop.idle();
+  assert.equal(t.adapter.runs().length, 0, "no QA agent ran");
+  assert.equal(t.gh.reviews.length, 1, "the Verify commands judged the PR");
+  assert.equal(scheduler.running(), 1, "only the other Project's run counts");
+  other.release();
+});
+
+test("an agent QA keeps its run slot through a slow checkout, never above max_runs (D-092)", async () => {
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 2, maxRuns: 1 }) });
+  const wt = fakeWorktrees();
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const t = setup({
+    worktrees: {
+      ...wt.worktrees,
+      async checkout(input) {
+        await wait;
+        return wt.worktrees.checkout(input);
+      },
+    },
+    extra: { scheduler: scheduler.project("app") },
+  });
+  const { backend, qa } = qaFixture(t);
+  t.gh.open(backend.key, 7);
+
+  // No free slot: the agent QA round waits for a later tick.
+  const held = scheduler.project("other").acquire();
+  assert.ok(held);
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  held.release();
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
+  // The tick is over and the checkout still runs: the round keeps its slot.
+  assert.equal(scheduler.running(), 1);
+  assert.equal(scheduler.project("other").acquire(), undefined, "max_runs stays full");
+  release();
+  const run = await nextRun(t.adapter);
+  assert.equal(scheduler.running(), 1, "the QA agent start takes no second slot");
+  run.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+  assert.equal(scheduler.running(), 0, "the slot goes back when the round ends");
+});
+
+test("with max_concurrent 1 a tick that dispatches a builder starts no grill (D-092)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 1, max_parents: 2 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 2, maxRuns: 4 }) });
+  const linear = new FakeLinear();
+  const next = linear.add({ title: "Next", labels: ["ui"], description: BODY("S") });
+  const adapter = fakeAdapter({ plans: { [next.key]: plan(["backend", "S", "Next API"]) } });
+  const t = setup({ config, linear, adapter, extra: { scheduler: scheduler.project("app") } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  assert.deepEqual(grilled(t), [], "the builder holds the only max_concurrent slot");
+  assert.equal(next.state, "Ready");
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+  await t.loop.tick();
+  assert.deepEqual(grilled(t), [next.key], "the grill starts once the slot is free");
+});
+
+test("the loop imports every Project's loop.json holds before its first dispatch (D-092)", async () => {
+  const time = manualClock();
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-legacy-holds-"));
+  roots.push(dir);
+  const write = async (name: string, hold: object) => {
+    await mkdir(join(dir, "projects", name, "state"), { recursive: true });
+    await writeFile(
+      join(dir, "projects", name, "state", "loop.json"),
+      JSON.stringify({ ...emptyLoopState(), limits: hold }),
+    );
+  };
+  await write("app", {
+    "claude-code": { until: time.at(30 * MINUTE), since: time.at(0), backoffMs: 60 * MINUTE },
+  });
+  await write("other", {
+    "claude-code": { until: time.at(90 * MINUTE), since: time.at(0), backoffMs: 15 * MINUTE },
+  });
+  const holds = createMemoryHoldStore();
+  // The first try fails, as a failed holds.json write would; the second one succeeds.
+  let fail = true;
+  const importHolds = async () => {
+    if (fail) {
+      fail = false;
+      throw new Error("disk full");
+    }
+    await importLegacyHolds(holds, await legacyHoldFiles(dir));
+  };
+  // The daemon runs only the app Project's loop; its own loop.json holds nothing.
+  const t = setup({ extra: { clock: time.clock, holds, importHolds } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [], "no dispatch before the import");
+  assert.equal(t.adapter.runs().length, 0);
+  assert.ok(
+    t.logs.includes("could not import the loop.json holds, dispatching nothing: disk full"),
+    t.logs.join("\n"),
+  );
+
+  time.advance(45 * MINUTE);
+  assert.deepEqual((await t.loop.tick()).dispatched, [], "the other Project's hold is in force");
+  assert.deepEqual((await holds.load())["claude-code"], {
+    until: time.at(45 * MINUTE),
+    since: time.at(-45 * MINUTE),
+    backoffMs: 60 * MINUTE,
+  });
+  assert.equal(a.state, "Ready");
+  assert.equal(t.adapter.runs().length, 0);
+
+  time.advance(45 * MINUTE);
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key], "the merged end has passed");
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+});
+
+test("hold end waits for the legacy hold import and changes nothing while it fails (D-092)", async () => {
+  const time = manualClock();
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-hold-end-import-"));
+  roots.push(dir);
+  const otherFile = join(dir, "projects", "other", "state", "loop.json");
+  await mkdir(join(dir, "projects", "other", "state"), { recursive: true });
+  await writeFile(
+    otherFile,
+    JSON.stringify({
+      ...emptyLoopState(),
+      limits: {
+        "claude-code": { until: time.at(90 * MINUTE), since: time.at(0), backoffMs: 15 * MINUTE },
+      },
+    }),
+  );
+  // The app Project's own loop.json has an active hold of its own.
+  const state = emptyLoopState();
+  state.limits["claude-code"] = { until: time.at(30 * MINUTE), since: time.at(0) };
+  const store = memoryStore(state);
+  const holds = createFileHoldStore(dir);
+  const events: HoldEvent[] = [];
+  const t = setup({
+    store,
+    extra: {
+      clock: time.clock,
+      holds,
+      importHolds: async () => importLegacyHolds(holds, await legacyHoldFiles(dir)),
+      onHold: (event) => events.push(event),
+    },
+  });
+
+  // The other Project's file cannot be read: the end fails and touches nothing.
+  await chmod(otherFile, 0o000);
+  try {
+    await assert.rejects(t.loop.endHold("claude-code"), HoldImportPendingError);
+    const probe = await t.loop.probeHold("claude-code");
+    assert.equal(probe.kind, "failed");
+    assert.deepEqual((await t.loop.tick()).dispatched, []);
+  } finally {
+    await chmod(otherFile, 0o644);
+  }
+  await assert.rejects(readFile(holdsPath(dir), "utf8"), { code: "ENOENT" }, "no holds.json");
+  assert.deepEqual(store.state.limits, state.limits, "the app's own hold is not adopted");
+  assert.equal(events.length, 0, "no hold is reported as ended");
+
+  // The file reads again: the retry imports every hold, and the end succeeds.
+  const answer = await t.loop.endHold("claude-code");
+  assert.equal(answer.ended, true);
+  assert.deepEqual(JSON.parse(await readFile(otherFile, "utf8")).limits, {});
+  assert.deepEqual(store.state.limits, {});
+  const kept = (await holds.load())["claude-code"];
+  assert.equal(kept?.until, time.at(90 * MINUTE), "the other Project's later end came in");
+  assert.equal(kept?.backoffMs, 15 * MINUTE);
+  assert.ok(kept?.endedAt !== undefined, "kept for its backoff step, marked ended");
+  assert.deepEqual(
+    events.map((e) => e.kind),
+    ["end"],
+  );
 });

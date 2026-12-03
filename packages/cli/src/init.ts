@@ -52,6 +52,8 @@ export const CONFIG_TEMPLATE = `# harnessd global config. Every key is optional;
 # project = "harnessd"
 
 # [limits]
+# max_projects = 2
+# max_runs = 4
 # max_concurrent = 1
 # max_parents = 1
 
