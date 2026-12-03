@@ -1,6 +1,6 @@
 // The daemon's app: every object and every route that `harnessd run` serves (MET-281). The
 // CLI passes its seams in, then starts the HTTP server with `routes`. See docs/ARCHITECTURE.md.
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   type AgentsSnapshot,
   type BoardSnapshot,
@@ -39,6 +39,7 @@ import {
   type CoordinatorStatePublisher,
   createCoordinatorStatePublisher,
 } from "./coordinator/coordinator-state.ts";
+import { createFileHoldStore } from "./coordinator/holds.ts";
 import {
   type CoordinatorLoop,
   createCoordinatorLoop,
@@ -50,6 +51,7 @@ import {
   createQuestionFeed,
   type QuestionFeed,
 } from "./coordinator/questions.ts";
+import { createScheduler } from "./coordinator/scheduler.ts";
 import type { SlackFetch } from "./coordinator/slack.ts";
 import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
@@ -435,6 +437,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const projectDir = (await findProjectForRepo(deps.globalDir, deps.repoDir).catch(() => undefined))
     ?.dir;
   const inProject = projectDir === undefined ? {} : { projectDir };
+  // D-092: one hold store and one scheduler per daemon. Every Project loop shares them.
+  const holds = createFileHoldStore(deps.globalDir);
+  let globalLimits = { maxProjects: 2, maxRuns: 4 };
+  const scheduler = createScheduler({ limits: () => globalLimits });
+  const projectName = basename(projectDir ?? deps.repoDir);
   // Per-ticket metrics (MET-288): built in setup too, so GET /api/metrics reads the file.
   const metrics = createMetricsRecorder({
     store: createFileMetricsStore(deps.repoDir, projectDir),
@@ -605,8 +612,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ...(deps.fetch ? { fetch: deps.fetch } : {}),
     });
     const adapters = harnessAdapters(config, deps.permissionMode);
+    globalLimits = { maxProjects: config.limits.max_projects, maxRuns: config.limits.max_runs };
     loop = createCoordinatorLoop({
       config,
+      holds,
+      scheduler: scheduler.project(projectName),
       linear,
       adapters,
       worktrees: createGitWorktrees({
@@ -940,6 +950,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       warnUnknownCharacters(merged);
       runningLoop()?.refreshAgents(merged.agents);
       runningLoop()?.refreshLimits(merged.limits);
+      globalLimits = { maxProjects: merged.limits.max_projects, maxRuns: merged.limits.max_runs };
       if (active !== undefined) active.config = merged;
       publishAgents();
     } catch (e) {

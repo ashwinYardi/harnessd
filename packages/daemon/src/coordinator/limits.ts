@@ -49,7 +49,7 @@ export function afterLimited(
 export type ReadOutcome =
   /** The read leaves the hold as it is. */
   | { kind: "same" }
-  /** Room: the hold ended now. `hold` is what stays in loop.json, if anything. */
+  /** Room: the hold ended now. `hold` is what stays in the hold store, if anything. */
   | { kind: "ended"; hold: HarnessHold | undefined; prev: HarnessHold }
   /** Reached: the hold ends at the reset time. */
   | { kind: "moved"; hold: HarnessHold };
@@ -106,7 +106,7 @@ export function releaseExpired(
 }
 
 /**
- * What stays in loop.json once a hold ends, however it ends: its time came, a read showed
+ * What stays in the hold store once a hold ends, however it ends: its time came, a read showed
  * room, a probe passed or the owner ended it (MET-399). A hold with a backoff is kept,
  * marked ended, so the next limit doubles the wait (D-034). Any other hold goes.
  */

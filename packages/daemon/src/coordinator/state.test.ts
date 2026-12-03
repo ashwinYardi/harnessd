@@ -8,6 +8,7 @@ import {
   emptyLoopState,
   type LoopState,
   loopStatePath,
+  parseHolds,
   parseLoopState,
 } from "./state.ts";
 
@@ -1205,4 +1206,20 @@ test("with a Project, loop state lives in <project>/state (D-091); without one, 
   // The repo path holds nothing: the Project folder is the one store.
   assert.deepEqual(await createFileLoopStore(dir).load(), emptyLoopState());
   assert.ok((await readdir(join(project, "state"))).includes("loop.json"));
+});
+
+test("parseHolds keeps well-formed holds only, for loop.json and holds.json (D-092)", () => {
+  const hold = { until: "2026-12-01T10:00:00.000Z", since: "2026-12-01T09:00:00.000Z" };
+  assert.deepEqual(
+    parseHolds({
+      codex: { ...hold, backoffMs: 900_000 },
+      "claude-code": { until: 3 },
+      vim: hold,
+    }),
+    { codex: { ...hold, backoffMs: 900_000 } },
+  );
+  assert.deepEqual(parseHolds(undefined), {});
+  // An old loop.json with holds still loads; the loop moves them to the global store.
+  const old = parseLoopState(JSON.stringify({ inFlight: [], limits: { codex: hold } }));
+  assert.deepEqual(old.limits, { codex: hold });
 });

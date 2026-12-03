@@ -231,6 +231,12 @@ A plan part can carry an optional `ownerGate` when its brief depends on a choice
 - L is never run. If the plan, or the fallback, still contains an L part, the issue goes to Needs input with a comment and one notice. The same happens to an L sub-issue.
 
 ## Dispatch
+- **Project and run slots (D-092).** The daemon has one scheduler for all Projects. `limits.max_projects` (default 2) caps the Projects building at once, and `limits.max_runs` (default 4) caps all agent runs. A start needs a free slot in `max_runs`, the Project's `max_concurrent` and the Project's `max_parents` together.
+  - A Project is building while it has an admitted parent in flight (D-050, D-057). Project slots go oldest first, by the earliest split record time of each Project's admitted in-flight parents. A new grill starts building, so it needs a free Project slot.
+  - A Project without a slot starts no new grill and dispatches no part, review or QA. It logs one wait line per change of the holder set: `<project> waits, <a>, <b> are building`, or `<a> is building` for one holder. A part whose parent has no split record runs outside the Project slots.
+  - Grill, plan, builder part, reviewer, QA agent, review decision and triage runs count toward `max_runs`. The coordinator chat, a tests-only QA round, the QA app, limit reads and the Recheck probe do not. A plan after its grill, and a review decision or triage run after its run, start with no new check; they count, so they may pass the cap for a moment.
+  - Projects share the run slots by round robin. They take turns in name order, starting after the Project that took the last slot. Each turn may start one run, and the round goes on while free slots and eligible work exist. A Project that took a slot less recently goes first. A Project drops its claim at the start of each tick, so a Project with no work left blocks no one.
+  - With no scheduler, as in a test loop, only the Project's own limits apply.
 - `limits.max_concurrent` runs at once (default 1, D-040). Parallel parts of one parent touched the same files, and each merge sent the next PR back for another build and QA round, so the default is serial. A user may still set up to 3 (D-014 cap).
 - At most `limits.max_parents` parents are in flight, and only the admitted parents' parts and QA dispatch (see Split, D-050). Admission is by split record time, oldest first, so parts of the other in-flight parents wait and log `<part key> waits, <in-flight key> is in flight`. A part or QA of a parent in Needs input does not start even when the parent is admitted: it keeps its place with no move and no comment, and logs `<part key> waits, <parent> needs input` (D-057). A marked child whose parent has a split record that does not list its id belongs to an older plan: dispatch leaves it alone, with no move and no comment (MET-217). A part whose parent has no split record was not split by the loop and runs as before, unless the parent is still Ready: then an unfinished split left the part, and it never runs (MET-289). A per-part QA round reviews only the parts the record lists.
 - A part is eligible when it is in Ready and nothing unfinished blocks it. With serial parts, part 2's blocker is part 1 until part 1 is Done (merged).
@@ -615,7 +621,7 @@ A run that ends `limited` hit the harness's usage or rate limit. It is no task f
 - **QA run.** See QA: no review and no QA failure.
 - **Grill or plan run.** Nothing is written, nothing escalates and the issue stays in Ready. A limited plan is not replaced by the fallback plan.
 
-The limit also starts a **hold** on that harness, kept in `loop.json` under `limits`:
+The limit also starts a **hold** on that harness, kept in the daemon's one hold store, `<globalDir>/state/holds.json` (D-092). Projects share the harness accounts, so a limited run in any Project holds that harness for every Project. Several limited runs during one active hold count as one, across Projects. Each Project loop, the limit reader and the hold end and Recheck routes use this one store. The first start moves the holds of each `loop.json` `limits` key into `holds.json`: per harness it keeps the latest end and the largest backoff step. After that the key stays empty and is ignored; an old file still loads. When a hold ends, every Project loop clears its own usage-limit switches from that harness (D-048):
 
 | The harness says | The hold ends |
 |---|---|
@@ -746,6 +752,8 @@ daemon start and loop ticks ──┴─► check ─► pending ─► safe poi
 ```
 
 `pausedAt` is set only on an in-flight run that a pause is cancelling. `stopReason: "self-update"` is set with it when a waiting self-update stops the run. `interrupted[].reason` is `paused`, `self-update`, `uncommitted changes` or `commits not on the remote`; a file from before these reasons loads as `paused`. `excludesFile` is the run's exclude file, so synced files do not count as uncommitted changes; it is optional. `selfUpdate.state` is `pending`, `applying`, `done`, `blocked` or `failed`. `endedAt` is set only on an ended hold kept for its backoff.
+
+`limits` is legacy (D-092). The daemon keeps holds in `<globalDir>/state/holds.json`, as `{ "version": 1, "holds": { "<harness>": { "until": "…", "since": "…", "backoffMs": 900000, "endedAt": "…" } } }`. The first start moves a `limits` key into that file and leaves the key empty. A loop with no hold store, such as a test loop, still keeps its holds there. `harnessSwitch` stays here, per issue.
 
 `pendingQa` is optional and keyed by QA sub-issue id. Each entry holds the parent id, the reviews with their original cases and PR heads, the payloads and status of unfinished review posts, and the completed settlement steps. Older files load without the key. The loader drops malformed records (D-058).
 

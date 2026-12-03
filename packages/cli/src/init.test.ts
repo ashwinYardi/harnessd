@@ -184,6 +184,14 @@ test("fresh Mac with --yes: installs the CLIs, writes config and plist, bootstra
   assert.deepEqual(f.err, []);
 });
 
+test("the global config names the daemon-wide limits as comments (D-092)", async () => {
+  const f = fake();
+  assert.equal(await runInit(["--yes"], f.io, f.sys), 0);
+  const lines = (f.files.get(CONFIG) ?? "").split("\n");
+  assert.ok(lines.includes("# max_projects = 2"));
+  assert.ok(lines.includes("# max_runs = 4"));
+});
+
 test("re-run with nothing changed: no installs, config kept, service left alone", async () => {
   const f = fake({ installed: ALL });
   assert.equal(await runInit([], f.io, f.sys), 0);

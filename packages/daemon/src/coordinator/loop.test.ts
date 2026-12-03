@@ -31,7 +31,8 @@ import { createEventBus } from "../server/events.ts";
 import type { ApiRequest } from "../server/router.ts";
 import { setupRoutes } from "../setup/routes.ts";
 import { createGitWorktrees } from "../worktrees/index.ts";
-import type { HoldEvent } from "./limits.ts";
+import { createMemoryHoldStore } from "./holds.ts";
+import { FIRST_BACKOFF_MS, type HoldEvent } from "./limits.ts";
 import {
   type CoordinatorLoop,
   checkNormalizedDoneWhen,
@@ -72,6 +73,7 @@ import {
   verdict,
 } from "./loop-fakes.test-util.ts";
 import { resetReviewNotJudged } from "./review.ts";
+import { createScheduler } from "./scheduler.ts";
 import { type ShipInput, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import { partMarker } from "./split.ts";
 import {
@@ -8739,4 +8741,122 @@ test("a probe never runs on an unheld harness, and two probes share one run (MET
   assert.equal(probes(s), 1, "one run for two calls");
   s.opencode.pending.at(-1)?.finish("ok");
   assert.deepEqual(await one, await two);
+});
+
+// --- global run and Project slots, global holds (MET-405, D-092) ------------------------
+
+test("a limited run in one Project's loop holds the harness for another Project (D-092)", async () => {
+  const time = manualClock();
+  const holds = createMemoryHoldStore();
+  const one = setup({ extra: { clock: time.clock, holds } });
+  const two = setup({ extra: { clock: time.clock, holds } });
+  const p1 = one.linear.add({ title: "P", state: "In Progress" });
+  const p2 = two.linear.add({ title: "P", state: "In Progress" });
+  const a = part(one, p1.id, "backend", "A");
+  const b = part(two, p2.id, "backend", "B");
+  assert.deepEqual((await one.loop.tick()).dispatched, [a.key]);
+  assert.deepEqual((await two.loop.tick()).dispatched, [b.key]);
+
+  // Both runs hit the limit with no reset time: one hold, one backoff step, across Projects.
+  one.adapter.pending[0]?.finish("limited", "usage limit reached");
+  await settle();
+  await settle();
+  two.adapter.pending[0]?.finish("limited", "usage limit reached");
+  await settle();
+  await settle();
+  const held = await holds.load();
+  assert.deepEqual(held["claude-code"], {
+    until: time.at(FIRST_BACKOFF_MS),
+    since: time.at(0),
+    backoffMs: FIRST_BACKOFF_MS,
+  });
+  assert.deepEqual(one.memory.state.limits, {}, "loop.json keeps no holds");
+  assert.deepEqual(two.memory.state.limits, {}, "loop.json keeps no holds");
+  assert.equal(two.memory.state.harnessSwitch?.[b.id]?.from, "claude-code");
+
+  // A new part in the second Project waits for the hold the first one started.
+  const c = part(two, p2.id, "backend", "C");
+  assert.deepEqual((await two.loop.tick()).dispatched, []);
+  assert.equal(c.state, "Ready");
+  assert.deepEqual(
+    two.loop.snapshot().limits.map((l) => l.harness),
+    ["claude-code"],
+  );
+
+  // The first loop releases it; the second loop's usage-limit switch goes too.
+  time.advance(FIRST_BACKOFF_MS);
+  await one.loop.tick();
+  await settle();
+  assert.equal(two.memory.state.harnessSwitch?.[b.id], undefined);
+  const after = (await holds.load())["claude-code"];
+  assert.equal(after?.endedAt, time.at(0), "kept, marked ended, for its step");
+  assert.ok((await two.loop.tick()).dispatched.length > 0);
+  for (const t of [one, two]) {
+    for (const run of [...t.adapter.pending]) run.finish("ok");
+    await t.loop.idle();
+  }
+});
+
+test("the first start moves loop.json holds into the global store (D-092)", async () => {
+  const time = manualClock();
+  const state = emptyLoopState();
+  state.limits.codex = {
+    until: time.at(30 * MINUTE),
+    since: time.at(0),
+    backoffMs: 60 * MINUTE,
+  };
+  state.limits["claude-code"] = { until: time.at(10 * MINUTE), since: time.at(0) };
+  const holds = createMemoryHoldStore({
+    codex: { until: time.at(90 * MINUTE), since: time.at(0), backoffMs: 15 * MINUTE },
+  });
+  const store = memoryStore(state);
+  const t = setup({ store, extra: { clock: time.clock, holds } });
+  await t.loop.tick();
+  assert.deepEqual(await holds.load(), {
+    codex: { until: time.at(90 * MINUTE), since: time.at(0), backoffMs: 60 * MINUTE },
+    "claude-code": { until: time.at(10 * MINUTE), since: time.at(0) },
+  });
+  assert.deepEqual(store.state.limits, {}, "after the move, loop.json keeps no holds");
+});
+
+test("a loop starts no run while max_runs is full in the daemon (D-092)", async () => {
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 2, maxRuns: 1 }) });
+  const other = scheduler.project("other").acquire();
+  assert.ok(other, "another Project takes the only run slot");
+  const t = setup({ extra: { scheduler: scheduler.project("app") } });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const a = part(t, parent.id, "backend", "A");
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(a.state, "Ready");
+
+  other.release();
+  assert.deepEqual((await t.loop.tick()).dispatched, [a.key]);
+  assert.equal(scheduler.running(), 1, "the part run holds the slot");
+  // max_concurrent is 3, but max_runs is 1: a second part waits.
+  const b = part(t, parent.id, "backend", "B");
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(b.state, "Ready");
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+  assert.equal(scheduler.running(), 0, "the slot is free when the run ends");
+});
+
+test("a Project with no Project slot grills nothing and logs one wait line (D-092)", async () => {
+  const scheduler = createScheduler({ limits: () => ({ maxProjects: 1, maxRuns: 4 }) });
+  const other = scheduler.project("other");
+  other.setBuilding("2026-11-01T00:00:00.000Z");
+  const linear = new FakeLinear();
+  const a = linear.add({ title: "A", labels: ["ui"], description: BODY("S") });
+  const adapter = fakeAdapter({ plans: { [a.key]: plan(["backend", "S", "A API"]) } });
+  const t = setup({ linear, adapter, extra: { scheduler: scheduler.project("app") } });
+  for (let i = 0; i < 3; i++) await t.loop.tick();
+  assert.deepEqual(grilled(t), [], "no grill while another Project builds");
+  assert.equal(a.state, "Ready");
+  assert.equal(t.logs.filter((l) => l === "app waits, other is building").length, 1);
+
+  // The other Project finishes: the grill takes the free slot and the Project builds.
+  other.setBuilding(undefined);
+  await t.loop.tick();
+  assert.deepEqual(grilled(t), [a.key]);
+  assert.deepEqual(scheduler.holders(), ["app"]);
 });

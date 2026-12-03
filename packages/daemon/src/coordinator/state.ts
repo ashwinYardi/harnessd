@@ -476,7 +476,11 @@ export interface LoopState {
   selfUpdateNotices: Record<string, string>;
   /** The last self-update, if any. */
   selfUpdate?: SelfUpdateRecord;
-  /** Harnesses held by a usage limit (MET-70). */
+  /**
+   * Harnesses held by a usage limit (MET-70). Legacy with a global hold store (D-092): the
+   * first start moves these into `<globalDir>/state/holds.json` and leaves the key empty.
+   * A loop with no hold store still keeps its holds here.
+   */
   limits: Partial<Record<HarnessId, HarnessHold>>;
   /** The PR head QA last judged, per part id (D-040). Optional for old files. */
   reviewedHeads?: Record<string, ReviewedHead>;
@@ -814,7 +818,8 @@ function selfUpdate(value: unknown): SelfUpdateRecord | undefined {
   return out;
 }
 
-function holds(value: unknown): Partial<Record<HarnessId, HarnessHold>> {
+/** Reads saved holds, keeping only well-formed ones (loop.json `limits`, holds.json). */
+export function parseHolds(value: unknown): Partial<Record<HarnessId, HarnessHold>> {
   const out: Partial<Record<HarnessId, HarnessHold>> = {};
   if (typeof value !== "object" || value === null) return out;
   for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
@@ -1402,7 +1407,7 @@ export function parseLoopState(text: string): LoopState {
     humanPings: strings(raw.humanPings),
     selfUpdateNotices: strings(raw.selfUpdateNotices),
     ...(update ? { selfUpdate: update } : {}),
-    limits: holds(raw.limits),
+    limits: parseHolds(raw.limits),
     ...(raw.reviewedHeads === undefined ? {} : { reviewedHeads: reviewedHeads(raw.reviewedHeads) }),
     ...(raw.reviewerHeads === undefined ? {} : { reviewerHeads: reviewerHeads(raw.reviewerHeads) }),
     ...(raw.pendingReview === undefined

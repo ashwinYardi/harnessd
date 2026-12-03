@@ -116,6 +116,8 @@ test("global and workspace folders load and merge", async () => {
   });
 
   assert.deepEqual(merged.limits, {
+    max_projects: 2,
+    max_runs: 4,
     max_concurrent: 4,
     max_parents: 1,
     budget_minutes: { S: 20, M: 60 },
@@ -379,6 +381,37 @@ test("secret references load from the global config.toml only (MET-33)", async (
     loadConfig({ globalDir: f.globalDir, workspaceDir: f.workspaceDir, home: f.home }),
     configError(
       `${f.workspaceDir}/config.toml: secrets: secret references belong in ~/.harnessd/config.toml only`,
+    ),
+  );
+});
+
+test("max_projects and max_runs load from the global layer only (D-092)", async () => {
+  const f = await fixture({
+    "home/.harnessd/config.toml": "[limits]\nmax_projects = 3\nmax_runs = 6\n",
+    "home/.harnessd/projects/app/config.toml": "[limits]\nmax_runs = 8\n",
+    "repo/.harnessd/config.toml": "[limits]\nmax_projects = 5\n",
+  });
+  const defaults = await loadConfig({ globalDir: join(f.root, "none"), home: f.home });
+  assert.equal(defaults.limits.max_projects, 2);
+  assert.equal(defaults.limits.max_runs, 4);
+  assert.equal(defaults.limits.max_parents, 1);
+  assert.equal(defaults.limits.max_concurrent, 1);
+
+  const merged = await loadConfig({ globalDir: f.globalDir, home: f.home });
+  assert.equal(merged.limits.max_projects, 3);
+  assert.equal(merged.limits.max_runs, 6);
+
+  const projectDir = join(f.globalDir, "projects", "app");
+  await assert.rejects(
+    loadConfig({ globalDir: f.globalDir, projectDir, home: f.home }),
+    configError(
+      "~/.harnessd/projects/app/config.toml: limits.max_runs: only valid in the global config.toml",
+    ),
+  );
+  await assert.rejects(
+    loadConfig({ globalDir: f.globalDir, workspaceDir: f.workspaceDir, home: f.home }),
+    configError(
+      `${f.workspaceDir}/config.toml: limits.max_projects: only valid in the global config.toml`,
     ),
   );
 });

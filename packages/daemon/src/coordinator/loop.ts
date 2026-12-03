@@ -64,6 +64,7 @@ import {
   maxTurns as maxTurnsFor,
 } from "./dispatch.ts";
 import { grillIssue } from "./grill.ts";
+import type { HoldStore, Holds } from "./holds.ts";
 import {
   activeLimits,
   afterLimited,
@@ -108,6 +109,7 @@ import {
 } from "./qa.ts";
 import { type QuestionFeed, sweepResolvedOutside } from "./questions.ts";
 import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
+import type { ProjectSlots, RunLease } from "./scheduler.ts";
 import { briefFiles } from "./scope.ts";
 import { type EffectiveScope, effectiveScope, readScopeLabels } from "./scope-labels.ts";
 import { type ShipResult, type ShipRun, shipPart } from "./ship.ts";
@@ -263,6 +265,17 @@ export interface CoordinatorLoopOptions {
    * after a run ends limited. Unset: runs alone detect a limit (D-034).
    */
   limits?: LimitReader;
+  /**
+   * The daemon's one harness hold store (D-092). Every Project loop shares it, so a limited
+   * run in any Project holds the harness for all. Unset: the holds stay in loop.json.
+   */
+  holds?: HoldStore;
+  /**
+   * This Project's view of the daemon-wide scheduler (D-092): Project slots under
+   * `limits.max_projects` and run slots under `limits.max_runs`. Unset: only this loop's own
+   * `max_parents` and `max_concurrent` limit it.
+   */
+  scheduler?: ProjectSlots;
   /** Its secret values are masked in a raw limit message. Default process.env. */
   env?: NodeJS.ProcessEnv;
   /**
@@ -769,7 +782,82 @@ function shippedEvidence(s: LoopState): Record<string, string> {
 }
 
 export function createCoordinatorLoop(options: CoordinatorLoopOptions): CoordinatorLoop {
-  const { adapters, worktrees, store, repoDir } = options;
+  const { worktrees, store, repoDir } = options;
+  /**
+   * Run slots this Project reserved in the daemon-wide scheduler for a start it is about to
+   * make (D-092). A start takes one; a tick ends by giving back the ones it did not use.
+   */
+  const reservedRuns: RunLease[] = [];
+  /**
+   * The adapters, each start counted toward `limits.max_runs` (D-092). Every agent run goes
+   * through them: grill, plan, builder part, reviewer, QA agent, review decision and triage.
+   * The Recheck probe uses `options.adapters`, so it takes no slot.
+   */
+  const adapters = countedAdapters(options.adapters);
+
+  function countedAdapters(
+    raw: Partial<Record<HarnessId, HarnessAdapter>>,
+  ): Partial<Record<HarnessId, HarnessAdapter>> {
+    const slots = options.scheduler;
+    if (slots === undefined) return raw;
+    const out: Partial<Record<HarnessId, HarnessAdapter>> = {};
+    for (const [id, adapter] of Object.entries(raw) as Array<[HarnessId, HarnessAdapter]>) {
+      // Object.create keeps every other field, own or inherited, of the real adapter.
+      const counted = Object.create(adapter) as HarnessAdapter;
+      out[id] = Object.assign(counted, {
+        start(task: Task, cwd: string): AdapterRun {
+          const run = adapter.start(task, cwd);
+          // A start with no reservation, such as a plan after its grill or a review decision
+          // after its reviewer, still counts; it may go over the cap for a moment.
+          const lease = reservedRuns.shift() ?? slots.force();
+          run.result.then(
+            () => lease.release(),
+            () => lease.release(),
+          );
+          return run;
+        },
+      });
+    }
+    return out;
+  }
+
+  /**
+   * True when the daemon-wide scheduler lets this Project start one more agent run now
+   * (D-092). It reserves the run slot; the next adapter start takes it.
+   */
+  function runSlotFree(): boolean {
+    const slots = options.scheduler;
+    if (slots === undefined || reservedRuns.length > 0) return true;
+    const lease = slots.acquire();
+    if (lease === undefined) return false;
+    reservedRuns.push(lease);
+    return true;
+  }
+
+  /** Gives back the run slots this tick reserved and did not start (D-092). */
+  function releaseReservedRuns(): void {
+    for (const lease of reservedRuns.splice(0)) lease.release();
+  }
+
+  /**
+   * True when this Project holds a Project slot (D-092). `grill` starts building, so it may
+   * take a free slot. A Project without one logs one wait line per change of the holder set.
+   */
+  function projectAllows(grill: boolean): boolean {
+    const slots = options.scheduler;
+    if (slots === undefined) return true;
+    const gate = slots.gate(grill);
+    if (!gate.ok && gate.line !== undefined) log(gate.line);
+    return gate.ok;
+  }
+
+  /** Tells the scheduler whether this Project is building, and since when (D-050, D-057). */
+  async function reportBuilding(s: LoopState): Promise<void> {
+    const slots = options.scheduler;
+    if (slots === undefined) return;
+    const { parents } = admittedParents(await inFlightParents(s));
+    slots.setBuilding(parents[0]?.at);
+  }
   const headsByKey = new Map<string, string>();
   const headsByBranch = new Map<string, string>();
   const studioMoves = new Map<string, { state: WorkflowStateName; at: number }>();
@@ -930,6 +1018,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   let state: LoopState | undefined;
+  /** The global hold store's record once loaded (D-092). Unset: loop.json `limits` holds them. */
+  let globalHolds: Holds | undefined;
   let ready: Promise<LoopState> | undefined;
   let ticking: Promise<TickReport> | undefined;
   let timer: unknown;
@@ -1019,6 +1109,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`worktree recovery failed: ${message(error)}`);
       }
       state = await store.load();
+      if (options.holds !== undefined) {
+        globalHolds = await options.holds.load();
+        // D-092: the first start moves loop.json holds into holds.json; after that the key
+        // stays empty and is ignored.
+        if (Object.keys(state.limits).length > 0) {
+          await options.holds.adopt(state.limits);
+          state.limits = {};
+          await save();
+        }
+      }
       const u = state.selfUpdate;
       if (u?.state === "applying") {
         if (options.selfUpdate?.updater.runningCommit === u.to) {
@@ -1040,6 +1140,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /** Saves are chained so a slow write never lands after a newer one. */
   function save(): Promise<void> {
     return saveOrFail().catch((error) => log(`could not save loop state: ${message(error)}`));
+  }
+
+  /** The harness holds: the global store's record (D-092), else this loop's loop.json. */
+  function holdMap(): Holds {
+    return globalHolds ?? state?.limits ?? {};
+  }
+
+  /** Saves the holds where they live: holds.json with a global store, else loop.json. */
+  function saveHolds(): Promise<void> {
+    if (options.holds === undefined || globalHolds === undefined) return save();
+    return options.holds
+      .save()
+      .catch((error) => log(`could not save holds.json: ${message(error)}`));
   }
 
   /** A save a caller must know succeeded, such as before a Linear write (MET-232). */
@@ -1070,14 +1183,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   function noteRun(harness: HarnessId, result: RunResult, key?: string): void {
     const s = state;
     if (s === undefined) return;
-    const prev = s.limits[harness];
+    const prev = holdMap()[harness];
     if (result.status === "limited" && result.limitMessage !== undefined) {
       log(limitMessageLine(key ?? "run", harness, result.limitMessage, options.env ?? process.env));
     }
     if (result.status === "limited") {
       const now = clock.now();
       const next = afterLimited(prev, result.resetAt, now);
-      s.limits[harness] = next;
+      holdMap()[harness] = next;
       if (!isHeld(prev, now)) {
         // A hold that expired but was not released yet ends here, at its own end.
         if (prev !== undefined && prev.endedAt === undefined) {
@@ -1093,11 +1206,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     } else if (result.status === "ok" && prev !== undefined) {
       const next = afterOk(prev, clock.now());
-      if (next === undefined) delete s.limits[harness];
-      else s.limits[harness] = next;
+      if (next === undefined) delete holdMap()[harness];
+      else holdMap()[harness] = next;
     }
     // A hold starts, moves or clears, so the agents and loop views change (D-034).
-    if (result.status === "limited" || prev !== undefined) options.onChange?.();
+    if (result.status === "limited" || prev !== undefined) {
+      if (globalHolds !== undefined) void saveHolds();
+      options.onChange?.();
+    }
     // D-078: one read right after a limited run, not throttled. Its answer moves or ends the hold.
     if (result.status === "limited") readLimit(harness);
   }
@@ -1116,9 +1232,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /** Reads each held harness whose last read is 5 minutes old or more. No hold, no read. */
-  async function readHeldLimits(s: LoopState): Promise<void> {
+  async function readHeldLimits(): Promise<void> {
     const now = clock.now();
-    const due = (Object.entries(s.limits) as Array<[HarnessId, HarnessHold]>).filter(
+    const due = (Object.entries(holdMap()) as Array<[HarnessId, HarnessHold]>).filter(
       ([harness, hold]) => {
         if (!isHeld(hold, now)) return false;
         const last = lastLimitRead.get(harness);
@@ -1137,16 +1253,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const s = state;
     if (s === undefined) return;
     const now = clock.now();
-    const prev = s.limits[harness];
+    const prev = holdMap()[harness];
     const out = afterRead(prev, classifyLimit(read), now);
     if (out.kind === "same") return;
     if (out.kind === "ended") {
       void releaseHold(s, harness, out.prev, now.toISOString(), limitRoomLine(harness), now);
       return;
     }
-    s.limits[harness] = out.hold;
+    holdMap()[harness] = out.hold;
     log(limitHoldLine(harness, out.hold.until));
-    void save().catch((e: unknown) => log(`could not save loop.json: ${message(e)}`));
+    void saveHolds();
     options.onChange?.();
   }
 
@@ -1168,27 +1284,46 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   ): Promise<void> {
     // A caller that captured the hold before an await must not release a newer one. The
     // owner may have ended it, or another limited run may have started a new hold (R1).
-    if (s.limits[harness] !== expected) return Promise.resolve();
+    if (holdMap()[harness] !== expected) return Promise.resolve();
     const kept = keptAfterEnd(prev, now);
-    if (kept === undefined) delete s.limits[harness];
-    else s.limits[harness] = kept;
+    if (kept === undefined) delete holdMap()[harness];
+    else holdMap()[harness] = kept;
+    clearLimitSwitches(s, harness);
+    // Every other Project's loop clears its own usage-limit switches too (D-092).
+    options.holds?.released(harness);
+    options.onHold?.({ harness, kind: "end", at, since: prev.since });
+    log(line);
+    const saved = globalHolds === undefined ? save() : Promise.all([save(), saveHolds()]);
+    options.onChange?.();
+    return saved.then(() => undefined);
+  }
+
+  /** Drops each usage-limit switch away from `harness`; other switch reasons stay (D-048). */
+  function clearLimitSwitches(s: LoopState, harness: HarnessId): boolean {
+    let cleared = false;
     for (const [issueId, record] of Object.entries(s.harnessSwitch ?? {})) {
       if (record.from === harness && record.reason === USAGE_LIMIT_SWITCH) {
         delete s.harnessSwitch?.[issueId];
+        cleared = true;
       }
     }
-    options.onHold?.({ harness, kind: "end", at, since: prev.since });
-    log(line);
-    const saved = save();
-    options.onChange?.();
-    return saved;
+    return cleared;
   }
+
+  /** A hold another Project's loop released: clear this loop's switches from it (D-092). */
+  function onReleased(harness: HarnessId): void {
+    const s = state;
+    if (s === undefined || !clearLimitSwitches(s, harness)) return;
+    void save();
+    options.onChange?.();
+  }
+  let stopReleases = options.holds?.onRelease(onReleased);
 
   /** The owner ends a hold in force (MET-399). No hold: nothing is written, logged or sent. */
   async function endHold(harness: HarnessId): Promise<HoldEndAnswer> {
     const s = await init();
     const now = clock.now();
-    const prev = s.limits[harness];
+    const prev = holdMap()[harness];
     if (prev === undefined || !isHeld(prev, now)) {
       return { harness, ended: false, reason: "no_hold" };
     }
@@ -1235,7 +1370,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   async function runProbe(harness: HarnessId): Promise<HoldProbe> {
     const s = await init();
-    const captured = s.limits[harness];
+    const captured = holdMap()[harness];
     if (captured === undefined || !isHeld(captured, clock.now())) return { kind: "not_held" };
     const adapter = options.adapters[harness];
     if (adapter === undefined) {
@@ -1266,7 +1401,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       `${harnessName(harness)} probe: used ${sum.input} input, ${sum.cached} cached, ${sum.output} output tokens`,
     );
     const now = clock.now();
-    const prev = s.limits[harness];
+    const prev = holdMap()[harness];
     // The owner may have ended this hold and a new limit may have started another while the
     // probe ran. Drop the stale result; the newer hold stays (R1).
     if (prev === undefined || prev !== captured || !isHeld(prev, now)) {
@@ -1289,9 +1424,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const reset = result.resetAt === undefined ? Number.NaN : Date.parse(result.resetAt);
       if (reset > now.getTime() && reset !== Date.parse(prev.until)) {
         const hold: HarnessHold = { ...prev, until: new Date(reset).toISOString() };
-        s.limits[harness] = hold;
+        holdMap()[harness] = hold;
         log(limitHoldLine(harness, hold.until));
-        void save();
+        void saveHolds();
         options.onChange?.();
         return { kind: "held", until: hold.until };
       }
@@ -1305,7 +1440,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   /** True while a limit holds the harness: nothing starts on it. */
   function held(harness: HarnessId): boolean {
-    return isHeld(state?.limits[harness], clock.now());
+    return isHeld(holdMap()[harness], clock.now());
   }
 
   /** The hold can start while a task is being prepared. Check at the adapter boundary. */
@@ -1473,6 +1608,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     inFlightParents,
     admittedParents,
     tracked,
+    runSlot: () => projectAllows(false) && runSlotFree(),
     follow,
     syncWatch,
     deferWhileHeld,
@@ -1562,9 +1698,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   async function releaseHolds(s: LoopState): Promise<void> {
     // releaseHold awaits its save. Never act on the snapshot a previous iteration read: the
     // owner or a limited run may have replaced that hold meanwhile (R1). Re-read each one.
-    for (const harness of Object.keys(s.limits) as HarnessId[]) {
+    for (const harness of Object.keys(holdMap()) as HarnessId[]) {
       const now = clock.now();
-      const hold = s.limits[harness];
+      const hold = holdMap()[harness];
       if (hold === undefined) continue;
       const released = releaseExpired(hold, now);
       if (!released.ended) continue;
@@ -3379,6 +3515,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         qa = { parent, parts, approvedHeads, scopes };
       }
+      // D-092: a part or QA round needs the Project's slot and a daemon run slot. A part of a
+      // parent with no split record runs as before D-050, outside the Project slots.
+      if ((parentRecord !== undefined && !projectAllows(false)) || !runSlotFree()) continue;
       await dispatch(s, issue, marker.role, qa, report);
     }
   }
@@ -3935,6 +4074,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           waitingParents.push({ id: item.issue.id, key: item.issue.key });
           continue;
         }
+        // D-092: a new grill starts building, so it needs a Project slot and a run slot.
+        if (!projectAllows(true) || !runSlotFree()) continue;
         started++;
       }
       try {
@@ -3949,6 +4090,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const now = admittedParents(await inFlightParents(state, ready));
       for (const item of waitingParents) noteWait(item.id, item.key, now.parents, waits);
     }
+    if (state !== undefined) await reportBuilding(state);
   }
 
   // --- pause --------------------------------------------------------------
@@ -4285,7 +4427,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       merged: [],
     };
     await requeue(s, report);
-    await readHeldLimits(s);
+    await readHeldLimits();
     await releaseHolds(s);
     if (await readPaused()) {
       report.paused = true;
@@ -4447,6 +4589,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     const waiting = new Set<string>();
     const gateAttempts = new Set<string>();
+    // D-092: this tick's turn in the daemon-wide scheduler starts with a fresh claim.
+    options.scheduler?.beginTick();
+    await reportBuilding(s);
     // The review of an In Review part starts before QA sees the same head (MET-224).
     await reviewRound.dispatchReviews(s, report);
     // One parent read per tick for the unfinished-split check (MET-289).
@@ -4481,6 +4626,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     try {
       return await pass();
     } finally {
+      releaseReservedRuns();
       noteLinearTick();
       // The tick's Linear reads are over: the live state leaves `polling` (MET-315).
       pollingNow = false;
@@ -4504,7 +4650,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const s = state;
     if (s === undefined) return { lanes: [], merges: [], at: now.toISOString() };
     const coordinator = agentForRole(config, "coordinator");
-    const limits = activeLimits(s.limits, now);
+    const limits = activeLimits(holdMap(), now);
     // Loop writes succeed before the cached board sees them. A later board read supersedes them.
     const fetchedAt = Date.parse(board.fetchedAt ?? "");
     for (const [id, move] of studioMoves) {
@@ -4597,6 +4743,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     start() {
       if (timer !== undefined) return;
       stopListening ??= options.limits?.onRead(applyLimitRead);
+      stopReleases ??= options.holds?.onRelease(onReleased);
       // The loop left setup: publish the running view before the first tick (MET-291).
       options.onChange?.();
       timer = clock.setInterval(safeTick, intervalMs);
@@ -4606,6 +4753,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // A stopped loop no longer takes reads; start() listens again.
       stopListening?.();
       stopListening = undefined;
+      stopReleases?.();
+      stopReleases = undefined;
       if (timer === undefined) return;
       clock.clearInterval(timer);
       timer = undefined;
@@ -4669,7 +4818,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             reason: pr.needsHuman ?? "",
           })),
       );
-      const limits = activeLimits(state?.limits ?? {}, clock.now());
+      const limits = activeLimits(holdMap(), clock.now());
       const out: LoopSnapshot = {
         lastPollAt: state?.lastPollAt ?? null,
         runs,

@@ -46,10 +46,12 @@ Config merges in this order: global → Project → repo → agent (schema and m
 ## Merge gate (D-013, D-060)
 A PR auto-merges when **all** of these hold: CI is green, the reviewer approves the current PR head, QA approves every "Done when" item at that head, and no protected path is touched. Protected paths are auth, payments, secrets, release config, and the merge-gate config itself. Protected PRs wait for the human.
 
-## Limits (D-014, D-040, D-043, D-050)
+## Limits (D-014, D-040, D-043, D-050, D-092)
 - Per-task token and time budget by size: S 30 min, M 2 h, L must be split.
 - Per-issue token budget by size: weighted tokens S 3M, M 6M (D-043). At or over it the loop stops and asks the coordinator (Needs input).
-- One agent runs at a time by default (configurable up to 3).
+- One agent runs at a time in a Project by default (`limits.max_concurrent`, configurable up to 3).
+- `limits.max_runs` (default 4) caps all agent runs in the daemon, and `limits.max_projects` (default 2) caps the Projects building at once (D-092). Both are global-only keys. All limits hold together.
+- Harness holds are global: a usage limit in one Project holds that harness for every Project (D-034, D-092).
 - The Ready column is a queue: at most `limits.max_parents` parents are in flight (default 1, D-050), and a parent in Needs input keeps its slot (D-057).
 - Two QA failures → escalate rather than loop.
 - A global kill switch: `harnessd pause`, plus a UI button.

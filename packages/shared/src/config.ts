@@ -22,6 +22,17 @@ export const BUDGET_SIZES = ["S", "M"] as const;
 export type BudgetSize = (typeof BUDGET_SIZES)[number];
 
 export interface LimitsConfig {
+  /**
+   * Projects building at once in the daemon (D-092). Global layer only. A Project is
+   * building while it has an admitted parent in flight (D-050, D-057).
+   */
+  max_projects: number;
+  /**
+   * Agent runs at once across every Project in the daemon (D-092). Global layer only. The
+   * coordinator chat, a tests-only QA round, the QA app and limit reads take no slot.
+   */
+  max_runs: number;
+  /** Agent runs at once in one Project. The D-014 cap of 3 bounds it (D-092). */
   max_concurrent: number;
   /**
    * Parents in flight at once, from a parent's grill until it is Done, Canceled or
@@ -46,6 +57,9 @@ export interface LimitsConfig {
    */
   max_review_rounds: number;
 }
+
+/** The limits only the global config.toml may set: they cap the whole daemon (D-092). */
+export const GLOBAL_ONLY_LIMITS = ["max_projects", "max_runs"] as const;
 
 /** The task sources a config can select (D-087). */
 export const TASK_SOURCES = ["linear", "markdown"] as const;
@@ -425,6 +439,8 @@ export interface ResolvedAgentConfig {
 
 export const DEFAULT_SETTINGS: Settings = {
   limits: {
+    max_projects: 2,
+    max_runs: 4,
     max_concurrent: 1,
     max_parents: 1,
     budget_minutes: { S: 30, M: 120 },
@@ -928,6 +944,8 @@ export function parseConfigFile(
 
   if (root.limits !== undefined) {
     const t = c.table(root.limits, "limits", [
+      "max_projects",
+      "max_runs",
       "max_concurrent",
       "max_parents",
       "budget_minutes",
@@ -938,6 +956,12 @@ export function parseConfigFile(
       "max_review_rounds",
     ]);
     const limits: NonNullable<ConfigFile["limits"]> = {};
+    // The daemon-wide caps belong to the global file only, as `repos` belongs to a Project (D-092).
+    for (const key of GLOBAL_ONLY_LIMITS) {
+      if (t[key] === undefined) continue;
+      if (scope !== "global") c.fail(`limits.${key}`, "only valid in the global config.toml");
+      limits[key] = c.positiveInt(t[key], `limits.${key}`);
+    }
     if (t.max_concurrent !== undefined) {
       limits.max_concurrent = c.positiveInt(t.max_concurrent, "limits.max_concurrent");
     }

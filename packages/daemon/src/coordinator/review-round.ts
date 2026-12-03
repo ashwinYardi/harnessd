@@ -139,6 +139,11 @@ export interface ReviewRoundDeps {
   inFlightParents(s: LoopState | undefined, ready?: Set<string>): Promise<InFlightParent[]>;
   admittedParents(inFlight: InFlightParent[]): { ids: Set<string>; parents: InFlightParent[] };
   tracked(adapter: HarnessAdapter): HarnessAdapter;
+  /**
+   * True when the daemon-wide scheduler lets this Project start one more agent run now
+   * (D-092): a Project slot and a run slot. Unset: only `max_concurrent` limits it.
+   */
+  runSlot?(): boolean;
   follow(l: LiveRun, run: AdapterRun): void;
   syncWatch(): void;
   deferWhileHeld(harness: HarnessId): AdapterRun | undefined;
@@ -552,7 +557,10 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         if (legacySendBack) {
           decision = { decision: "fix", hints: [] };
         } else {
-          if (options.retry === true && s.inFlight.length >= config.limits.max_concurrent) {
+          if (
+            options.retry === true &&
+            (s.inFlight.length >= config.limits.max_concurrent || deps.runSlot?.() === false)
+          ) {
             // A retry does not inherit the reviewer's slot. Keep the round pending until one is
             // free, so the coordinator run never exceeds max_concurrent (MET-243).
             log(`${part.key}: no run slot for the review decision, the settle waits`);
@@ -805,6 +813,8 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       logNoHarness(part.key, part.id, choice.skipped);
       return false;
     }
+    // D-092: the reviewer run needs the Project's slot and a daemon run slot.
+    if (deps.runSlot?.() === false) return false;
     noHarness.delete(part.id);
     startReview(s, part, parent, pr, agent, adapter, budget, report);
     return true;
