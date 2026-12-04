@@ -2116,9 +2116,11 @@ function liveProject(name: string): DemoProject {
 
 /**
  * A running Project with nothing admitted and a Ready issue to dispatch (MET-411, D-092):
- * while the others build, its lane shows the wait reason.
+ * the scheduler denied it a slot, so the log holds its wait line in the scheduler's own
+ * wording, and its lane shows it while the holders build.
  */
 function waitingProject(name: string): DemoProject {
+  logs.push(`${name} waits, harnessd, web are building`);
   const projectBus = createEventBus({ instanceId: `demo-${name}` });
   const idleLoop: LoopSnapshot = {
     lastPollAt: ago(0.3),

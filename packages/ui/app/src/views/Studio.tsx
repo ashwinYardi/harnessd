@@ -209,19 +209,6 @@ export function Studio({
     [prUrls, answer, openIssue],
   );
 
-  // Where 'a' is free (MET-411): All projects takes no single-letter row keys, and on the
-  // Project view 'a' toggles when no row-1 action claims it — a clean board, the first
-  // read, or a blocked row whose actions have no A.
-  const aToggles = useMemo(
-    () =>
-      allAvailable &&
-      (allMode ||
-        rows === undefined ||
-        rows.length === 0 ||
-        !(rows[0] !== undefined && actionsOf(rows[0]).some((action) => action.key === "A"))),
-    [allAvailable, allMode, rows, actionsOf],
-  );
-
   // The palette carries every row action (call 11). All projects registers its own merged
   // rows while it shows, so the single-Project rows stand down here (MET-411).
   useEffect(() => {
@@ -233,24 +220,23 @@ export function Studio({
     );
   }, [rows, actionsOf, setViewCommands, allMode]);
 
-  // A and O act on row 1, Shift+A and Shift+O on row 2: only on Studio, never while a text
-  // field has focus or a dialog is open. 'a' toggles All projects (MET-411) whenever it is
-  // free: in All projects the merged rows take no single-letter keys, and on the Project
-  // view a clean board leaves 'a' to the toggle — with rows needing you, 'a' still answers
-  // row 1, and the toggle control itself takes Enter.
+  // Unmodified 'a' is the All projects toggle (MET-411), checked before any row key. R and
+  // O act on row 1, Shift+R and Shift+O on row 2. Only on Studio, never while a text field
+  // has focus or a dialog (Add Project among them) is open.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
       if (isTypingTarget(e.target as HTMLElement | null)) return;
       if (document.querySelector("[role=dialog]")) return;
       const key = e.key.toUpperCase();
-      if (key !== "A" && key !== "O") return;
-      if (allAvailable && key === "A" && !e.shiftKey && aToggles) {
+      if (key === "A" && !e.shiftKey) {
+        if (!allAvailable) return;
         e.preventDefault();
         setSwapped(true);
         setAllMode((mode) => !mode);
         return;
       }
+      if (key !== "R" && key !== "O") return;
       if (allMode) return;
       const row = rows?.[e.shiftKey ? 1 : 0];
       const action = row ? actionsOf(row).find((a) => a.key === key) : undefined;
@@ -260,7 +246,7 @@ export function Studio({
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [rows, actionsOf, allAvailable, allMode, aToggles]);
+  }, [rows, actionsOf, allAvailable, allMode]);
 
   const motion = useStudioMotion(snapshot, studio.animate);
   // The local day turns over on the shared clock; a new snapshot also refilters.
@@ -341,21 +327,19 @@ export function Studio({
             }}
             value={allMode ? "all" : "project"}
           >
-            <TabsList>
+            <TabsList aria-keyshortcuts="a">
               <TabsTrigger value="project">{projects?.selected ?? "Project"}</TabsTrigger>
               <TabsTrigger value="all">All projects</TabsTrigger>
             </TabsList>
           </Tabs>
-          {/* The hint shows only while 'a' really toggles (fix: every action has a key). */}
-          {aToggles && (
-            <span
-              aria-hidden="true"
-              className="pointer-coarse:hidden flex items-center gap-1 text-meta text-muted-foreground max-md:hidden"
-            >
-              <Kbd>a</Kbd>
-              toggles
-            </span>
-          )}
+          {/* 'a' always toggles, so its hint always shows. */}
+          <span
+            aria-hidden="true"
+            className="pointer-coarse:hidden flex items-center gap-1 text-meta text-muted-foreground max-md:hidden"
+          >
+            <Kbd>a</Kbd>
+            toggles
+          </span>
         </div>
       )}
       {/* The scope swap is a view change (motion.md): it fades in and rises 6 px. */}

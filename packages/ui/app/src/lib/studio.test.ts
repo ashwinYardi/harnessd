@@ -21,9 +21,11 @@ import {
   newTopMerge,
   oldestWait,
   openQuestions,
+  parseWaitLine,
   questionFor,
   STUDIO_STOPS,
   segmentTimes,
+  slotDenials,
   slotWait,
   studioFailed,
   studioLive,
@@ -376,42 +378,82 @@ test("waitLine mirrors the scheduler's wording for one and two builders", () => 
   assert.equal(waitLine("web", ["api", "docs"]), "web waits, api, docs are building");
 });
 
-test("slotWait shows the wait reason for a running Project with no lane that wants to dispatch", () => {
-  // Nothing admitted, a Ready issue to pick up, another Project building: it waits.
+const logLine = (seq: number, text: string) => ({
+  seq,
+  at: new Date(seq * 1000).toISOString(),
+  source: "loop",
+  level: "info" as const,
+  text,
+});
+
+test("parseWaitLine reads the scheduler's own denial line, and nothing else", () => {
+  assert.deepEqual(parseWaitLine("landing waits, api is building"), {
+    project: "landing",
+    holders: ["api"],
+  });
+  assert.deepEqual(parseWaitLine("landing waits, api, web are building"), {
+    project: "landing",
+    holders: ["api", "web"],
+  });
+  assert.equal(parseWaitLine("landing: picked MET-1"), undefined);
+  assert.equal(parseWaitLine("landing waits for review"), undefined);
+});
+
+test("slotDenials keeps each Project's latest denial, by seq, with Object-member names", () => {
+  const denials = slotDenials([
+    logLine(3, "landing waits, api, web are building"),
+    logLine(1, "landing waits, api is building"),
+    logLine(2, "constructor waits, __proto__ is building"),
+    logLine(4, "toString: picked MET-1"),
+  ]);
+  assert.deepEqual(denials.get("landing"), ["api", "web"]);
+  assert.deepEqual(denials.get("constructor"), ["__proto__"]);
+  assert.equal(denials.get("toString"), undefined);
+  assert.equal(denials.get("__proto__"), undefined);
+});
+
+test("slotWait shows only a real slot denial, while a holder still builds", () => {
+  // The scheduler denied a slot, and its holders still build: the Project waits.
   assert.equal(
     slotWait({
       name: "landing",
       state: "running",
       lanes: [],
-      readyCount: 2,
+      denial: ["api", "docs"],
       builders: ["api", "docs"],
     }),
     "landing waits, api, docs are building",
   );
-  // Its own lane holds a slot: not waiting.
+  // max_projects = 2 and one slot held: Ready work and another builder, but no denial.
+  assert.equal(
+    slotWait({
+      name: "landing",
+      state: "running",
+      lanes: [],
+      denial: undefined,
+      builders: ["api"],
+    }),
+    undefined,
+  );
+  // Admitted since the denial: its own lane holds a slot.
   assert.equal(
     slotWait({
       name: "landing",
       state: "running",
       lanes: [lane({ stop: "build" })],
-      readyCount: 2,
+      denial: ["api"],
       builders: ["api"],
     }),
     undefined,
   );
-  // Nothing to dispatch: idle, not waiting (D-092: no grill and nothing in flight).
+  // The holders went idle: the slots are free, so the old denial no longer stands.
   assert.equal(
-    slotWait({ name: "landing", state: "running", lanes: [], readyCount: 0, builders: ["api"] }),
-    undefined,
-  );
-  // Nobody else is building: the slots are free.
-  assert.equal(
-    slotWait({ name: "landing", state: "running", lanes: [], readyCount: 2, builders: [] }),
+    slotWait({ name: "landing", state: "running", lanes: [], denial: ["api"], builders: [] }),
     undefined,
   );
   // A Project in setup never waits for a slot; its blockers are the checks (D-026).
   assert.equal(
-    slotWait({ name: "docs", state: "setup", lanes: [], readyCount: 3, builders: ["api"] }),
+    slotWait({ name: "docs", state: "setup", lanes: [], denial: ["api"], builders: ["api"] }),
     undefined,
   );
   // A read that has not landed yet shows nothing, not a guess.
@@ -420,7 +462,7 @@ test("slotWait shows the wait reason for a running Project with no lane that wan
       name: "landing",
       state: "running",
       lanes: undefined,
-      readyCount: 2,
+      denial: ["api"],
       builders: ["api"],
     }),
     undefined,

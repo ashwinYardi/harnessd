@@ -61,12 +61,12 @@ export interface ViewCommand extends Command {
 /** One Need you row's actions, as the Studio lists them (MET-326, call 11). */
 export interface NeedYouCommandRow {
   issueKey: string;
-  actions: ReadonlyArray<{ id: string; label: string; key: "A" | "O"; run: () => void }>;
+  actions: ReadonlyArray<{ id: string; label: string; key: "R" | "O"; run: () => void }>;
 }
 
 /**
  * The Studio's Need you actions in the palette: one command per row action, such as
- * "Answer MET-16". Row 1 shows its key (A, O), row 2 the Shift key; later rows have none.
+ * "Answer MET-16". Row 1 shows its key (R, O), row 2 the Shift key; later rows have none.
  */
 export function needYouCommands(rows: readonly NeedYouCommandRow[]): ViewCommand[] {
   return rows.flatMap((row, index) =>

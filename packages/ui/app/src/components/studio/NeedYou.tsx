@@ -11,12 +11,15 @@ import { Button } from "../ui/button.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { KeyHint, PanelFault } from "./panel.tsx";
 
-/** One row's actions, in key order: the first takes A, the second O. */
+/**
+ * One row's actions, in key order: the first takes R (reply, or review the PR), the second
+ * O. Unmodified `a` belongs to the Studio's All projects toggle (MET-411).
+ */
 export interface NeedYouAction {
   id: "answer" | "open-pr" | "open-linear" | "open-issue";
   label: string;
-  /** The single key, "A" or "O"; the second row adds Shift. */
-  key: "A" | "O";
+  /** The single key, "R" or "O"; the second row adds Shift. */
+  key: "R" | "O";
   run: () => void;
 }
 
@@ -41,10 +44,10 @@ export function rowActions(
         run: () => run.openUrl(row.issue.url),
       };
   if (row.kind === "needs_input") {
-    return [{ id: "answer", label: "Answer", key: "A", run: () => run.answer(row) }, linear];
+    return [{ id: "answer", label: "Answer", key: "R", run: () => run.answer(row) }, linear];
   }
   if (prUrl !== undefined) {
-    return [{ id: "open-pr", label: "Open PR", key: "A", run: () => run.openUrl(prUrl) }, linear];
+    return [{ id: "open-pr", label: "Open PR", key: "R", run: () => run.openUrl(prUrl) }, linear];
   }
   return [linear];
 }

@@ -319,17 +319,17 @@ test("Need you lists each Needs input or Blocked issue, oldest first, with teamm
   );
   expect(rows[1]?.textContent).toContain("Blocked: touches protected paths");
   expect(rows[1]?.textContent).toContain("held by reviewer");
-  // Row 1 takes A and O, row 2 Shift+A and Shift+O; row 3 has no single-key hint.
+  // Row 1 takes R and O, row 2 Shift+R and Shift+O; row 3 has no single-key hint.
   expect([...(rows[0]?.querySelectorAll("button") ?? [])].map((b) => b.dataset.action)).toEqual([
     "answer",
     "open-linear",
   ]);
-  expect(hints(rows[0])).toEqual(["A", "O"]);
+  expect(hints(rows[0])).toEqual(["R", "O"]);
   expect([...(rows[1]?.querySelectorAll("button") ?? [])].map((b) => b.dataset.action)).toEqual([
     "open-pr",
     "open-linear",
   ]);
-  expect(hints(rows[1])).toEqual(["⇧A", "⇧O"]);
+  expect(hints(rows[1])).toEqual(["⇧R", "⇧O"]);
   expect(hints(rows[2])).toEqual(["", ""]);
   // The cue-filled action keeps white text at 12 px (AA on --cue-fill; CI's contrast scan).
   const primary = rows[0]?.querySelector<HTMLButtonElement>('[data-action="answer"]');
@@ -337,7 +337,7 @@ test("Need you lists each Needs input or Blocked issue, oldest first, with teamm
   expect(primary?.className).toContain("text-xs");
 });
 
-test("Answer with a question card focuses it in the Coordinator chat; the A key does the same", async () => {
+test("Answer with a question card focuses it in the Coordinator chat; the R key does the same", async () => {
   await renderStudio();
   const asked: string[] = [];
   const onFocus = () => asked.push("focus");
@@ -353,19 +353,19 @@ test("Answer with a question card focuses it in the Coordinator chat; the A key 
 
   location.hash = "#/studio";
   await settle();
-  await key("a");
+  await key("r");
   expect(location.hash).toBe("#/coordinator");
 });
 
 test("Answer with no question card opens the issue in Linear; Shift+O and O open Linear", async () => {
   reads["/api/coordinator/messages"] = { threadId: "t", version: 1, items: [] };
   await renderStudio();
-  await key("a");
+  await key("r");
   expect(opened).toEqual(["https://linear.app/demo/issue/MET-16"]);
   expect(location.hash).toBe("");
   await key("O", true);
   expect(opened.at(-1)).toBe("https://linear.app/demo/issue/MET-52");
-  await key("A", true);
+  await key("R", true);
   expect(opened.at(-1)).toBe("https://github.com/demo/harnessd/pull/52");
 });
 
@@ -389,7 +389,7 @@ test("a local task row offers Open task, never Open in Linear, and opens the pan
   expect(row?.textContent).not.toContain("Open in Linear");
   expect(row?.querySelector('[data-action="open-issue"]')?.textContent).toContain("Open task");
   // Answer with no question card opens the pane, not a web address.
-  await key("a");
+  await key("r");
   await settle();
   expect(opened).toEqual([]);
   expect(location.hash).toBe("#/board");
@@ -659,6 +659,26 @@ test("the Studio home toggles to All projects with 'a' on a clean board, and bac
   expect(projectTab()?.hasAttribute("data-active")).toBe(true);
 });
 
+test("'a' toggles All projects even when row 1 has an Answer action, and never answers", async () => {
+  reads["/api/projects"] = TWO_PROJECTS;
+  await renderStudio();
+  // Row 1 is a Needs input issue with an Answer action.
+  expect(needRows()[0]?.querySelector('[data-action="answer"]')).not.toBeNull();
+  const asked: string[] = [];
+  const onFocus = () => asked.push("focus");
+  addEventListener(QUESTION_FOCUS_EVENT, onFocus);
+  await key("a");
+  expect(q('[data-slot="all-projects"]')).not.toBeNull();
+  await key("a");
+  expect(q('[data-slot="all-projects"]')).toBeNull();
+  expect(projectTab()?.hasAttribute("data-active")).toBe(true);
+  removeEventListener(QUESTION_FOCUS_EVENT, onFocus);
+  // Nothing answered: no question focus, no navigation, no new tab.
+  expect(asked).toEqual([]);
+  expect(location.hash).not.toContain("coordinator");
+  expect(opened).toEqual([]);
+});
+
 test("All projects merges the Needs you rows across Projects, each tagged with its Project", async () => {
   scoped["/api/projects/api/board"] = {
     fetchedAt: ago(0),
@@ -685,11 +705,10 @@ test("All projects merges the Needs you rows across Projects, each tagged with i
   expect(q('[data-slot="studio-need-you"]')?.textContent).toContain("oldest waits 21m");
   // The header pill counts what the view lists, so the two numbers agree.
   expect(q("[data-needs-pill]")?.textContent).toContain("2");
-  // In All projects 'a' toggles, so its hint shows.
+  // 'a' always toggles, so its hint always shows.
   expect(q('[data-slot="studio-scope"]')?.textContent).toContain("toggles");
-  // Back on one Project with rows, 'a' answers the first row, so the hint hides.
   await key("a");
-  expect(q('[data-slot="studio-scope"]')?.textContent).not.toContain("toggles");
+  expect(q('[data-slot="studio-scope"]')?.textContent).toContain("toggles");
 });
 
 test("opening an All projects row switches to its Project and opens the issue", async () => {
@@ -716,6 +735,26 @@ test("opening an All projects row switches to its Project and opens the issue", 
   expect(
     document.querySelector('aside[aria-labelledby="detail-pane-title"]')?.textContent,
   ).toContain("Issue MET-53");
+});
+
+test("Projects named like Object members render their own lanes, never a prototype's", async () => {
+  const names = ["__proto__", "constructor", "toString"];
+  reads["/api/projects"] = {
+    projects: names.map((name) => ({
+      name,
+      repos: [`/work/${name}`],
+      workingRepo: `/work/${name}`,
+      state: "running",
+    })),
+  };
+  await renderStudio();
+  await act(async () => {
+    allTab()?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(q('[data-slot="all-projects"]')).not.toBeNull();
+  expect(qa('[data-slot="all-project"]').map((s) => s.getAttribute("data-project"))).toEqual(names);
 });
 
 test("a Project in setup names its state in words on its lane head, never as a fault", async () => {
@@ -765,18 +804,36 @@ test("one Project unavailable: its lane shows the error and the rest render", as
   ).toBeGreaterThan(0);
 });
 
-test("a Project waiting for a slot shows its wait reason in its lane", async () => {
-  // web runs with nothing admitted and a Ready issue to dispatch, while api is building.
+test("a Project the scheduler denied a slot shows the scheduler's wait line in its lane", async () => {
+  // web runs with nothing admitted, api builds, and the log holds the scheduler's denial.
   scoped["/api/projects/web/studio"] = { at: ago(0), lanes: [], merges: [] };
   scoped["/api/projects/web/board"] = {
     fetchedAt: ago(0),
     issues: [issue("MET-90", "Ready")],
+  };
+  reads["/api/logs"] = {
+    lines: [
+      { seq: 7, at: ago(1), source: "loop", level: "info", text: "web waits, api is building" },
+    ],
   };
   await renderAllProjects();
   const web = qa('[data-slot="all-project"]').find((s) => s.getAttribute("data-project") === "web");
   expect(web?.querySelector('[data-slot="all-wait"]')?.textContent).toBe(
     "web waits, api is building",
   );
+});
+
+test("with a free Project slot there is no wait line: Ready work and a builder are not a denial", async () => {
+  // max_projects = 2 and api holds one slot: web has Ready work, but the scheduler denied
+  // nothing, so the log holds no wait line.
+  scoped["/api/projects/web/studio"] = { at: ago(0), lanes: [], merges: [] };
+  scoped["/api/projects/web/board"] = {
+    fetchedAt: ago(0),
+    issues: [issue("MET-90", "Ready")],
+  };
+  reads["/api/logs"] = { lines: [] };
+  await renderAllProjects();
+  expect(q('[data-slot="all-wait"]')).toBeNull();
 });
 
 test("a failed board read is not a clean day: the panel names the failure with one Retry", async () => {

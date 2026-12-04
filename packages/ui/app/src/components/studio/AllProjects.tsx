@@ -10,6 +10,8 @@
 import type {
   BoardSnapshot,
   CoordinatorItem,
+  LogLine,
+  LogSnapshot,
   ProjectSummary,
   StudioLane,
   StudioSnapshot,
@@ -29,6 +31,8 @@ import {
   needYouRows,
   oldestWait,
   openQuestions,
+  parseWaitLine,
+  slotDenials,
   slotWait,
   type TaggedNeedYouRow,
   tagNeedYouRows,
@@ -45,8 +49,8 @@ import {
 import { PanelFault } from "./panel.tsx";
 
 /** The failed board read's own message, for the fault line. */
-function boardErrorOf(data: Readonly<Record<string, ProjectData>>, name: string): string {
-  const board = (data[name] ?? EMPTY).board;
+function boardErrorOf(data: ProjectsData, name: string): string {
+  const board = (data.get(name) ?? EMPTY).board;
   return board.status === "error" ? board.error : "the read failed";
 }
 
@@ -56,6 +60,19 @@ interface ProjectData {
   studio: Load<StudioSnapshot>;
   questions: CoordinatorItem[];
 }
+
+/**
+ * Per-Project state lives in Maps, never in object literals: a Project may be named
+ * `constructor` or `__proto__`, which an object would answer from its prototype.
+ */
+type ProjectsData = ReadonlyMap<string, ProjectData>;
+
+/** A copy of the map with one Project's entry replaced. */
+const withEntry = <V,>(
+  now: ReadonlyMap<string, V>,
+  name: string,
+  value: V,
+): ReadonlyMap<string, V> => new Map(now).set(name, value);
 
 const EMPTY: ProjectData = {
   board: { status: "loading" },
@@ -72,23 +89,17 @@ const NO_MOTION: LaneMotion = {
   from: new Map(),
 };
 
-const withBoard = (
-  now: Readonly<Record<string, ProjectData>>,
-  name: string,
-  board: ProjectData["board"],
-): Record<string, ProjectData> => ({ ...now, [name]: { ...(now[name] ?? EMPTY), board } });
+const withBoard = (now: ProjectsData, name: string, board: ProjectData["board"]): ProjectsData =>
+  withEntry(now, name, { ...(now.get(name) ?? EMPTY), board });
 
-const withStudio = (
-  now: Readonly<Record<string, ProjectData>>,
-  name: string,
-  studio: ProjectData["studio"],
-): Record<string, ProjectData> => ({ ...now, [name]: { ...(now[name] ?? EMPTY), studio } });
+const withStudio = (now: ProjectsData, name: string, studio: ProjectData["studio"]): ProjectsData =>
+  withEntry(now, name, { ...(now.get(name) ?? EMPTY), studio });
 
 const withQuestions = (
-  now: Readonly<Record<string, ProjectData>>,
+  now: ProjectsData,
   name: string,
   questions: CoordinatorItem[],
-): Record<string, ProjectData> => ({ ...now, [name]: { ...(now[name] ?? EMPTY), questions } });
+): ProjectsData => withEntry(now, name, { ...(now.get(name) ?? EMPTY), questions });
 
 /** The thread's items, read first and kept by the stream, deduped by id. */
 const mergeItems = (read: CoordinatorItem[], stream: CoordinatorItem[]): CoordinatorItem[] => {
@@ -108,12 +119,27 @@ const mergeItems = (read: CoordinatorItem[], stream: CoordinatorItem[]): Coordin
  * `project` field, and the view applies only the ones it shows.
  */
 function useAllProjects(names: readonly string[]): {
-  data: Readonly<Record<string, ProjectData>>;
-  motion: Readonly<Record<string, LaneMotion>>;
+  data: ProjectsData;
+  motion: ReadonlyMap<string, LaneMotion>;
+  /** Each Project's latest slot denial: the holders the scheduler named (D-092). */
+  denials: ReadonlyMap<string, readonly string[]>;
   retry: (name: string) => void;
 } {
-  const [data, setData] = useState<Readonly<Record<string, ProjectData>>>({});
-  const [motion, setMotion] = useState<Readonly<Record<string, LaneMotion>>>({});
+  const [data, setData] = useState<ProjectsData>(() => new Map());
+  const [motion, setMotion] = useState<ReadonlyMap<string, LaneMotion>>(() => new Map());
+  // The scheduler's denial lines (D-092), from the global log read and its live lines.
+  const [waitLines, setWaitLines] = useState<readonly LogLine[]>([]);
+  const addWaitLines = (lines: readonly LogLine[]): void => {
+    const waits = lines.filter((line) => parseWaitLine(line.text) !== undefined);
+    if (waits.length === 0) return;
+    setWaitLines((now) => {
+      const seqs = new Set(now.map((line) => line.seq));
+      return [...now, ...waits.filter((line) => !seqs.has(line.seq))];
+    });
+  };
+  const addWaitLinesRef = useRef(addWaitLines);
+  addWaitLinesRef.current = addWaitLines;
+  const denials = useMemo(() => slotDenials(waitLines), [waitLines]);
   // The previous lanes and the marks still playing, per Project, as the home keeps them.
   const lanesRef = useRef<ReadonlyMap<string, readonly StudioLane[]>>(new Map());
   const marksRef = useRef<ReadonlyMap<string, LaneMotion>>(new Map());
@@ -166,12 +192,19 @@ function useAllProjects(names: readonly string[]): {
   // biome-ignore lint/correctness/useExhaustiveDependencies: the list's identity is its shape
   useEffect(() => {
     aliveRef.current = true;
-    setData({});
-    setMotion({});
+    setData(new Map());
+    setMotion(new Map());
     lanesRef.current = new Map();
     marksRef.current = new Map();
     streamItemsRef.current = new Map();
     for (const name of names) read(name);
+    // The global log holds the scheduler's wait lines; a failed read shows no wait line.
+    void request<LogSnapshot>("/api/logs").then(
+      (logs) => {
+        if (aliveRef.current) addWaitLinesRef.current(logs.lines);
+      },
+      () => undefined,
+    );
     return () => {
       aliveRef.current = false;
     };
@@ -217,7 +250,7 @@ function useAllProjects(names: readonly string[]): {
       lanesRef.current = new Map(lanesRef.current).set(name, payload.lanes);
       if (!settled) {
         marksRef.current = new Map(marksRef.current).set(name, NO_MOTION);
-        setMotion((now) => ({ ...now, [name]: NO_MOTION }));
+        setMotion((now) => withEntry(now, name, NO_MOTION));
         return;
       }
       // The marks survive a later snapshot while a lane holds its stop, its landing's
@@ -229,7 +262,7 @@ function useAllProjects(names: readonly string[]): {
         laneMotion(before, payload.lanes),
       );
       marksRef.current = new Map(marksRef.current).set(name, marks);
-      setMotion((now) => ({ ...now, [name]: marks }));
+      setMotion((now) => withEntry(now, name, marks));
     };
     const applyItem = (item: CoordinatorItem & { project?: string }): void => {
       const name = which(item.project);
@@ -238,7 +271,7 @@ function useAllProjects(names: readonly string[]): {
       own.set(item.id, item);
       streamItemsRef.current = new Map(streamItemsRef.current).set(name, own);
       setData((now) =>
-        withQuestions(now, name, mergeItems(now[name]?.questions ?? [], [...own.values()])),
+        withQuestions(now, name, mergeItems(now.get(name)?.questions ?? [], [...own.values()])),
       );
     };
     const off = [
@@ -246,6 +279,7 @@ function useAllProjects(names: readonly string[]): {
       client.subscribe("studio", applyStudio),
       client.subscribe("coordinator.question", applyItem),
       client.subscribe("coordinator.answer", applyItem),
+      client.subscribe("log", (line: LogLine) => addWaitLinesRef.current([line])),
       // A replay gap asks for full reads: the same reads the view first made.
       client.subscribe("snapshot-required", () => {
         for (const name of namesRef.current) retryRef.current(name);
@@ -271,14 +305,14 @@ function useAllProjects(names: readonly string[]): {
         // A refill is a read, not a live diff: it shows with no motion, as the first read does.
         lanesRef.current = new Map(lanesRef.current).set(name, studio.lanes);
         marksRef.current = new Map(marksRef.current).set(name, NO_MOTION);
-        setMotion((now) => ({ ...now, [name]: NO_MOTION }));
+        setMotion((now) => withEntry(now, name, NO_MOTION));
       },
       (e: unknown) =>
         setData((now) => withStudio(now, name, { status: "error", error: message(e) })),
     );
   };
 
-  return { data, motion, retry: (name) => retryRef.current(name) };
+  return { data, motion, denials, retry: (name) => retryRef.current(name) };
 }
 
 export function AllProjects({
@@ -298,12 +332,12 @@ export function AllProjects({
   onNeedsYou?: ((count: number | undefined) => void) | undefined;
 }) {
   const names = useMemo(() => projects.map((p) => p.name), [projects]);
-  const { data, motion, retry } = useAllProjects(names);
+  const { data, motion, denials, retry } = useAllProjects(names);
 
   const perProject = useMemo(
     () =>
       names.map((name) => {
-        const one = data[name] ?? EMPTY;
+        const one = data.get(name) ?? EMPTY;
         const issues = one.board.status === "ready" ? one.board.data.issues : undefined;
         const lanes = one.studio.status === "ready" ? one.studio.data.lanes : undefined;
         const questions = openQuestions(one.questions);
@@ -341,19 +375,18 @@ export function AllProjects({
 
   // The builders: the Projects that hold a slot with an in-flight parent (D-092).
   const builders = names.filter((name) => {
-    const one = data[name];
+    const one = data.get(name);
     return (
       one !== undefined && one.studio.status === "ready" && buildingLanes(one.studio.data.lanes)
     );
   });
   const waitOf = (name: string, project: ProjectSummary): string | undefined => {
-    const one = data[name];
-    const issues = one?.board.status === "ready" ? one.board.data.issues : undefined;
+    const one = data.get(name);
     return slotWait({
       name,
       state: project.state,
       lanes: one?.studio.status === "ready" ? one.studio.data.lanes : undefined,
-      readyCount: issues?.filter((issue) => issue.state.toLowerCase() === "ready").length ?? 0,
+      denial: denials.get(name),
       builders: builders.filter((other) => other !== name),
     });
   };
@@ -382,14 +415,14 @@ export function AllProjects({
   const open = (row: TaggedNeedYouRow): NeedYouAction => ({
     id: "open-issue",
     label: "Open",
-    key: "A",
+    key: "R",
     run: () => onOpenRow(row),
   });
 
   const loading = perProject.some(({ one }) => one.board.status === "loading");
   // A Project whose board read failed has no rows: that is an unknown state, not a clean
   // day, so the panel names the failure instead (DESIGN.md "States").
-  const faulted = names.filter((name) => (data[name] ?? EMPTY).board.status === "error");
+  const faulted = names.filter((name) => (data.get(name) ?? EMPTY).board.status === "error");
   const [firstFaulted] = faulted;
   const retryAllFaulted = () => {
     for (const name of faulted) retry(name);
@@ -490,7 +523,7 @@ export function AllProjects({
               }
               issues={issues ?? []}
               lanes={lanes}
-              motion={motion[name] ?? NO_MOTION}
+              motion={motion.get(name) ?? NO_MOTION}
               now={now}
               readyCount={issues?.filter((issue) => issue.state.toLowerCase() === "ready").length}
             />
