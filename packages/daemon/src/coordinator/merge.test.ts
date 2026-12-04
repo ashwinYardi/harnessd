@@ -86,6 +86,7 @@ function deps(status: Partial<PullRequestStatus>, state: LoopState) {
   const moves: Array<[string, WorkflowStateName]> = [];
   const pings: string[] = [];
   const merged: number[] = [];
+  const files = status.files ?? [{ path: "src/a.ts", additions: 1, deletions: 0 }];
   const d: MergeDeps = {
     github: {
       async prStatus(number) {
@@ -96,10 +97,13 @@ function deps(status: Partial<PullRequestStatus>, state: LoopState) {
           headRefOid: "sha7",
           mergeable: "MERGEABLE",
           checks: [{ name: "t", state: "pass", detail: "SUCCESS" }],
-          files: [{ path: "src/a.ts", additions: 1, deletions: 0 }],
-          changedFiles: 1,
+          files,
+          changedFiles: files.length,
           ...status,
         };
+      },
+      async prFiles() {
+        return files;
       },
       async mergePr(number) {
         merged.push(number);
@@ -115,6 +119,21 @@ function deps(status: Partial<PullRequestStatus>, state: LoopState) {
       },
       async listChildren() {
         return [];
+      },
+      async getIssue() {
+        return {
+          id: "parent",
+          key: "MET-1",
+          title: "P",
+          description: "",
+          priority: 3,
+          state: "In Progress",
+          labels: [],
+          size: undefined,
+          doneWhen: [],
+          url: "https://linear.test/MET-1",
+          blockedBy: [],
+        };
       },
     },
     notifier: {
@@ -209,7 +228,7 @@ test("the gate refuses a merge without both approvals on the same head (MET-226)
   assert.deepEqual(both.merges, []);
 });
 
-test("a PR closed without merging is left to a human: one ping, the approval dropped", async () => {
+test("a PR closed without merging is left to a human: one ping, the approval held", async () => {
   const state = emptyLoopState();
   const { d, moves, pings, merged } = deps({ state: "CLOSED" }, state);
   await advanceMerges(state, d);
@@ -218,7 +237,100 @@ test("a PR closed without merging is left to a human: one ping, the approval dro
   assert.deepEqual(pings, [
     "MET-2 needs a human (closed without merging): PR #7 https://github.test/pull/7 (MET-1 https://linear.test/MET-1)",
   ]);
-  assert.deepEqual(state.merges, []);
+  assert.equal(state.merges.length, 1, "the closed PR stays as a human hold");
+});
+
+test("a closed QA-none part holds the parent when a sibling PR is merged by a human", async () => {
+  const state = emptyLoopState();
+  const { d, moves } = deps({}, state);
+  const first = state.merges[0];
+  assert.ok(first);
+  first.qaId = "";
+  first.qaKey = "";
+  state.merges.push({
+    qaId: "",
+    qaKey: "",
+    parentId: "parent",
+    parentKey: "MET-1",
+    parentUrl: "https://linear.test/MET-1",
+    approvedAt: "2026-11-19T10:00:00.000Z",
+    prs: [
+      {
+        partId: "part-b",
+        partKey: "MET-9",
+        number: 9,
+        url: "https://github.test/pull/9",
+        sha: "sha9",
+        needsHuman: "touches protected paths",
+      },
+    ],
+  });
+  d.github.prStatus = async (number) => ({
+    number,
+    url: `https://github.test/pull/${number}`,
+    state: number === 7 ? "CLOSED" : "MERGED",
+    headRefOid: `sha${number}`,
+    mergeable: "MERGEABLE",
+    checks: [{ name: "t", state: "pass", detail: "SUCCESS" }],
+    files: [{ path: "src/a.ts", additions: 1, deletions: 0 }],
+    changedFiles: 1,
+  });
+  const part = (id: string, key: string, marker: string, partState: string): LinkedIssue =>
+    ({
+      id,
+      key,
+      title: key,
+      description: partMarker(marker),
+      priority: 3,
+      state: partState,
+      labels: [],
+      size: "S",
+      doneWhen: [],
+      url: `https://linear.test/${key}`,
+      blockedBy: [],
+      blockers: [],
+    }) as LinkedIssue;
+  d.linear.listChildren = async () => [
+    part("part", "MET-2", "backend", "In Review"),
+    part("part-b", "MET-9", "backend-2", "Done"),
+  ];
+
+  await advanceMerges(state, d);
+
+  assert.deepEqual(
+    moves.filter(([, to]) => to === "In Progress"),
+    [],
+    "the sibling human merge does not lift the closed hold",
+  );
+  assert.ok(
+    state.merges.some((entry) => entry.prs.some((pr) => pr.partId === "part" && pr.closedAt)),
+    "the closed PR stays as a saved hold",
+  );
+});
+
+test("a failed Needs input move records no hold and retries the closed PR", async () => {
+  const state = emptyLoopState();
+  const { d, moves } = deps({ state: "CLOSED" }, state);
+  const failed = d.linear.moveTo;
+  let attempts = 0;
+  d.linear.moveTo = async (id, to) => {
+    if (id === "parent" && to === "Needs input" && attempts === 0) {
+      attempts += 1;
+      throw new Error("fetch failed");
+    }
+    return failed(id, to);
+  };
+
+  await advanceMerges(state, d);
+
+  assert.equal(state.merges.length, 1);
+  assert.equal(state.merges[0]?.prs[0]?.closedAt, undefined, "no hold is saved before Needs input");
+  assert.equal(state.merges[0]?.prs[0]?.needsHuman, undefined);
+
+  await advanceMerges(state, d);
+
+  assert.equal(state.merges[0]?.prs[0]?.closedAt !== undefined, true, "the retry saves the hold");
+  assert.ok(moves.some(([id, to]) => id === "parent" && to === "Needs input"));
 });
 
 test("a merge-gate send-back writes no cases and counts no gate failure (D-056, D-069)", async () => {
@@ -268,6 +380,142 @@ test("a file list shorter than the PR's changed files is never trusted", async (
   assert.deepEqual(merged, []);
   assert.deepEqual(report.needsHuman, ["MET-2"]);
   assert.match(pings[0] ?? "", /GitHub listed 1 of 3001 changed files/);
+});
+
+test("a 168-file PR with no protected path passes the file check", async () => {
+  const state = emptyLoopState();
+  const files = Array.from({ length: 168 }, (_, i) => ({
+    path: `src/file-${i}.ts`,
+    additions: 1,
+    deletions: 0,
+  }));
+  const { d, merged } = deps({ files: files.slice(0, 100), changedFiles: 168 }, state);
+  let reads = 0;
+  d.github.prFiles = async () => {
+    reads += 1;
+    return files;
+  };
+  const report = await advanceMerges(state, d);
+  assert.deepEqual(merged, [7], "more than 100 files alone is no reason to wait");
+  assert.deepEqual(report.needsHuman, []);
+  assert.equal(reads, 1, "the gate pages the file list");
+});
+
+test("a protected file at index 150 of a 168-file PR is still caught", async () => {
+  const state = emptyLoopState();
+  const files = Array.from({ length: 168 }, (_, i) => ({
+    path: i === 150 ? "src/auth/token.ts" : `src/file-${i}.ts`,
+    additions: 1,
+    deletions: 0,
+  }));
+  const { d, merged } = deps({ files: files.slice(0, 100), changedFiles: 168 }, state);
+  d.github.prFiles = async () => files;
+  const comments: string[] = [];
+  d.linear.comment = async (_id, body) => {
+    comments.push(body);
+    return "c";
+  };
+  const report = await advanceMerges(state, d);
+  assert.deepEqual(merged, []);
+  assert.deepEqual(report.needsHuman, ["MET-2"]);
+  assert.match(comments.join("\n"), /touches protected paths/);
+  assert.match(comments.join("\n"), /src\/auth\/token\.ts/);
+});
+
+test("a MERGED PR settles even when its paged file read would fail", async () => {
+  const state = emptyLoopState();
+  const { d, moves } = deps(
+    {
+      state: "MERGED",
+      files: [{ path: "src/a.ts", additions: 1, deletions: 0 }],
+      changedFiles: 168,
+    },
+    state,
+  );
+  d.github.prFiles = async () => {
+    throw new Error("HTTP 502: Bad Gateway");
+  };
+  const report = await advanceMerges(state, d);
+  assert.deepEqual(report.needsHuman, []);
+  assert.ok(
+    moves.some(([id, to]) => id === "part" && to === "Done"),
+    "the part settles to Done without reading files",
+  );
+});
+
+test("a failed part Done move retries after a restart without repeating the comment or notice", async () => {
+  const first = emptyLoopState();
+  const one = deps({ state: "MERGED" }, first);
+  const entry = first.merges[0];
+  assert.ok(entry);
+  const entryPr = entry.prs[0];
+  assert.ok(entryPr);
+  entryPr.needsHuman = "touches protected paths";
+  const firstComments: string[] = [];
+  one.d.linear.comment = async (_id, body) => {
+    firstComments.push(body);
+    return "c";
+  };
+  let failDone = true;
+  one.d.linear.moveTo = async (id, to) => {
+    if (id === "part" && to === "Done" && failDone) {
+      failDone = false;
+      throw new Error("fetch failed");
+    }
+    one.moves.push([id, to]);
+  };
+
+  await advanceMerges(first, one.d);
+
+  assert.equal(first.merges.length, 1, "the entry stays while the part is not Done");
+  assert.equal(firstComments.length, 1, "one part comment");
+  assert.equal(one.pings.length, 1, "one merge notice");
+  assert.deepEqual(one.moves, [], "the failed Done move is not recorded");
+
+  // The saved state after a restart: mergedAt is set, the part is still In Review.
+  const second = emptyLoopState();
+  const restart = structuredClone(first);
+  const two = deps({}, second);
+  restart.merges = structuredClone(first.merges);
+  const part = (id: string, key: string, marker: string, partState: string): LinkedIssue =>
+    ({
+      id,
+      key,
+      title: key,
+      description: partMarker(marker),
+      priority: 3,
+      state: partState,
+      labels: [],
+      size: "S",
+      doneWhen: [],
+      url: `https://linear.test/${key}`,
+      blockedBy: [],
+      blockers: [],
+    }) as LinkedIssue;
+  two.d.linear.listChildren = async () => [
+    part("part", "MET-2", "backend", "In Review"),
+    part("part-2", "MET-9", "backend-2", "Ready"),
+  ];
+  const getIssue = two.d.linear.getIssue.bind(two.d.linear);
+  two.d.linear.getIssue = async (id) => ({
+    ...(await getIssue(id)),
+    state: "Needs input",
+  });
+  const secondComments: string[] = [];
+  two.d.linear.comment = async (_id, body) => {
+    secondComments.push(body);
+    return "c";
+  };
+
+  await advanceMerges(restart, two.d);
+
+  assert.equal(restart.merges.length, 0, "the approval is dropped after the retry");
+  assert.deepEqual(two.moves, [
+    ["part", "Done"],
+    ["parent", "In Progress"],
+  ]);
+  assert.deepEqual(secondComments, [], "the part comment is not repeated");
+  assert.deepEqual(two.pings, [], "the merge notice is not repeated");
 });
 
 test("an unreadable pause flag never lets a merge through", async () => {

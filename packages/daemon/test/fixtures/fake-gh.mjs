@@ -27,6 +27,19 @@ if (mode === "garbage") {
   process.exit(0);
 }
 
+// Two pages of changed files, as `gh api --paginate` concatenates them: 100 + 68.
+if (argv[0] === "api" && argv.includes("--paginate")) {
+  const files = Array.from({ length: 168 }, (_, i) => ({
+    path: `src/file-${i}.ts`,
+    additions: 1,
+    deletions: 0,
+  }));
+  for (const page of [files.slice(0, 100), files.slice(100)]) {
+    for (const file of page) process.stdout.write(`${JSON.stringify(file)}\n`);
+  }
+  process.exit(0);
+}
+
 const pr = (number, title, branch) => ({
   number,
   title,
@@ -53,6 +66,7 @@ if (cmd === "repo" && sub === "view") {
 } else if (cmd === "pr" && sub === "create") {
   process.stdout.write("https://github.test/o/r/pull/99\n");
 } else if (cmd === "pr" && sub === "view" && argv.at(-1)?.includes("statusCheckRollup")) {
+  const pagedStatus = mode === "paged-status";
   process.stdout.write(
     JSON.stringify({
       number: Number(argv[2]),
@@ -61,7 +75,7 @@ if (cmd === "repo" && sub === "view") {
       headRefOid: `sha${argv[2]}`,
       mergeable: "MERGEABLE",
       mergeStateStatus: "BEHIND",
-      changedFiles: 2,
+      changedFiles: pagedStatus ? 168 : 2,
       files: [
         { path: "src/a.ts", additions: 10, deletions: 2 },
         { path: "src/auth/session.ts", additions: 1, deletions: 0 },

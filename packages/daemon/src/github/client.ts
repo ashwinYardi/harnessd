@@ -140,6 +140,9 @@ export interface GhCliOptions {
 
 const PR_FIELDS = "number,title,url,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository";
 
+/** One JSON object per file, so `gh api --paginate` output stays readable line by line. */
+const PR_FILES_JQ = ".[] | {path: .filename, additions, deletions}";
+
 type Obj = Record<string, unknown>;
 
 function parseJson(text: string, what: string): unknown {
@@ -191,6 +194,26 @@ export function parsePullRequestFiles(text: string): PullRequestFile[] {
       deletions: field<number>(raw, "deletions", "number", what),
     };
   });
+}
+
+/**
+ * Parses the line-delimited JSON from `gh api --paginate ... --jq`: one changed file per
+ * line, as `{path: .filename, additions, deletions}`.
+ */
+export function parsePagedPullRequestFiles(text: string): PullRequestFile[] {
+  const out: PullRequestFile[] = [];
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue;
+    const what = "api files";
+    const raw = parseJson(line, what);
+    if (!isRecord(raw)) throw new GitHubError(`gh ${what}: expected an object per line`);
+    out.push({
+      path: field<string>(raw, "path", "string", what),
+      additions: field<number>(raw, "additions", "number", what),
+      deletions: field<number>(raw, "deletions", "number", what),
+    });
+  }
+  return out;
 }
 
 export const PR_STATUS_FIELDS =
@@ -387,6 +410,21 @@ export function createGhCli(options: GhCliOptions): GitHub {
     });
   }
 
+  /**
+   * Every changed file, past the 100-file list `gh pr view --json files` stops at.
+   * GitHub's REST list itself stops at 3000 files; a shorter result is left to the gate.
+   */
+  async function pagedFiles(number: number): Promise<PullRequestFile[]> {
+    const { stdout } = await gh([
+      "api",
+      "--paginate",
+      `repos/{owner}/{repo}/pulls/${number}/files?per_page=100`,
+      "--jq",
+      PR_FILES_JQ,
+    ]);
+    return parsePagedPullRequestFiles(stdout);
+  }
+
   return {
     async defaultBranch() {
       const { stdout } = await gh(["repo", "view", "--json", "defaultBranchRef"]);
@@ -454,8 +492,7 @@ export function createGhCli(options: GhCliOptions): GitHub {
     },
 
     async prFiles(number) {
-      const { stdout } = await gh(["pr", "view", String(number), "--json", "files"]);
-      return parsePullRequestFiles(stdout);
+      return pagedFiles(number);
     },
 
     async prDiff(number) {
