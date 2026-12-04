@@ -240,6 +240,99 @@ test("a PR closed without merging is left to a human: one ping, the approval hel
   assert.equal(state.merges.length, 1, "the closed PR stays as a human hold");
 });
 
+test("a closed QA-none part holds the parent when a sibling PR is merged by a human", async () => {
+  const state = emptyLoopState();
+  const { d, moves } = deps({}, state);
+  const first = state.merges[0];
+  assert.ok(first);
+  first.qaId = "";
+  first.qaKey = "";
+  state.merges.push({
+    qaId: "",
+    qaKey: "",
+    parentId: "parent",
+    parentKey: "MET-1",
+    parentUrl: "https://linear.test/MET-1",
+    approvedAt: "2026-11-19T10:00:00.000Z",
+    prs: [
+      {
+        partId: "part-b",
+        partKey: "MET-9",
+        number: 9,
+        url: "https://github.test/pull/9",
+        sha: "sha9",
+        needsHuman: "touches protected paths",
+      },
+    ],
+  });
+  d.github.prStatus = async (number) => ({
+    number,
+    url: `https://github.test/pull/${number}`,
+    state: number === 7 ? "CLOSED" : "MERGED",
+    headRefOid: `sha${number}`,
+    mergeable: "MERGEABLE",
+    checks: [{ name: "t", state: "pass", detail: "SUCCESS" }],
+    files: [{ path: "src/a.ts", additions: 1, deletions: 0 }],
+    changedFiles: 1,
+  });
+  const part = (id: string, key: string, marker: string, partState: string): LinkedIssue =>
+    ({
+      id,
+      key,
+      title: key,
+      description: partMarker(marker),
+      priority: 3,
+      state: partState,
+      labels: [],
+      size: "S",
+      doneWhen: [],
+      url: `https://linear.test/${key}`,
+      blockedBy: [],
+      blockers: [],
+    }) as LinkedIssue;
+  d.linear.listChildren = async () => [
+    part("part", "MET-2", "backend", "In Review"),
+    part("part-b", "MET-9", "backend-2", "Done"),
+  ];
+
+  await advanceMerges(state, d);
+
+  assert.deepEqual(
+    moves.filter(([, to]) => to === "In Progress"),
+    [],
+    "the sibling human merge does not lift the closed hold",
+  );
+  assert.ok(
+    state.merges.some((entry) => entry.prs.some((pr) => pr.partId === "part" && pr.closedAt)),
+    "the closed PR stays as a saved hold",
+  );
+});
+
+test("a failed Needs input move records no hold and retries the closed PR", async () => {
+  const state = emptyLoopState();
+  const { d, moves } = deps({ state: "CLOSED" }, state);
+  const failed = d.linear.moveTo;
+  let attempts = 0;
+  d.linear.moveTo = async (id, to) => {
+    if (id === "parent" && to === "Needs input" && attempts === 0) {
+      attempts += 1;
+      throw new Error("fetch failed");
+    }
+    return failed(id, to);
+  };
+
+  await advanceMerges(state, d);
+
+  assert.equal(state.merges.length, 1);
+  assert.equal(state.merges[0]?.prs[0]?.closedAt, undefined, "no hold is saved before Needs input");
+  assert.equal(state.merges[0]?.prs[0]?.needsHuman, undefined);
+
+  await advanceMerges(state, d);
+
+  assert.equal(state.merges[0]?.prs[0]?.closedAt !== undefined, true, "the retry saves the hold");
+  assert.ok(moves.some(([id, to]) => id === "parent" && to === "Needs input"));
+});
+
 test("a merge-gate send-back writes no cases and counts no gate failure (D-056, D-069)", async () => {
   const state = emptyLoopState();
   const saved = [

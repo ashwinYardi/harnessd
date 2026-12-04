@@ -319,12 +319,10 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     await deps.save();
     report.needsHuman.push(pr.partKey);
     log(`${pr.partKey}: PR #${pr.number} needs a human (${reason})`);
-    const closed = pr.closedAt !== undefined;
-    if (!closed) await label(pr);
-    const next = closed
-      ? `harnessd leaves ${entry.parentKey} to a human.`
-      : `It is labelled \`${deps.config.label}\` and harnessd will not merge it. ` +
-        `Once a human merges it, ${pr.partKey} moves to Done and ${entry.parentKey} moves on to its next part.`;
+    await label(pr);
+    const next =
+      `It is labelled \`${deps.config.label}\` and harnessd will not merge it. ` +
+      `Once a human merges it, ${pr.partKey} moves to Done and ${entry.parentKey} moves on to its next part.`;
     const body = [
       `**harnessd merge**: [PR #${pr.number}](${pr.url}) of ${pr.partKey} needs a human (D-013): ${reason}. ${next}`,
       ...(details.length > 0 ? ["", ...details.map((d) => `- ${d}`)] : []),
@@ -341,6 +339,36 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       part: pr.partKey,
       prs: [noticePr(pr)],
       reason,
+    });
+  }
+
+  /**
+   * A PR closed without merging. Move the parent first, then save the hold: a hold saved
+   * before a failed move would look like a human override on the next tick. If the move
+   * fails, nothing is recorded and the next tick reads the closed PR again.
+   */
+  async function closedWithoutMerge(entry: PendingMerge, pr: MergePr): Promise<void> {
+    const moved = await safely(`move ${entry.parentKey} to Needs input`, () =>
+      deps.linear.moveTo(entry.parentId, "Needs input"),
+    );
+    if (!moved) return;
+    pr.closedAt = now().toISOString();
+    pr.needsHuman = "closed without merging";
+    await deps.save();
+    report.needsHuman.push(pr.partKey);
+    log(`${pr.partKey}: PR #${pr.number} needs a human (closed without merging)`);
+    const body =
+      `**harnessd merge**: [PR #${pr.number}](${pr.url}) of ${pr.partKey} needs a human (D-013): closed without merging. ` +
+      `harnessd leaves ${entry.parentKey} to a human.`;
+    await safely(`comment on ${entry.parentKey}`, () =>
+      deps.linear.comment(entry.parentId, `${body}\n`),
+    );
+    await noticeOnce(pr, {
+      kind: "needs_human",
+      issue: parentIssue(entry),
+      part: pr.partKey,
+      prs: [noticePr(pr)],
+      reason: "closed without merging",
     });
   }
 
@@ -658,8 +686,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         continue;
       }
       if (status.state === "CLOSED") {
-        pr.closedAt = now().toISOString();
-        await needsHuman(entry, pr, "closed without merging", []);
+        await closedWithoutMerge(entry, pr);
         continue;
       }
       if (status.headRefOid !== pr.sha) {
