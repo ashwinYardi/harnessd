@@ -160,7 +160,7 @@ export function pendingMergeWithoutQa(
 // --- one pass -------------------------------------------------------------------------
 
 /** The Linear calls the gate makes. A TaskSource satisfies it. */
-export type MergeLinear = Pick<TaskSource, "comment" | "moveTo" | "listChildren">;
+export type MergeLinear = Pick<TaskSource, "comment" | "moveTo" | "listChildren" | "getIssue">;
 
 export interface MergeDeps {
   github: Pick<
@@ -318,7 +318,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     const next = closed
       ? `harnessd leaves ${entry.parentKey} to a human.`
       : `It is labelled \`${deps.config.label}\` and harnessd will not merge it. ` +
-        `Once a human merges it, ${pr.partKey} moves to Done.`;
+        `Once a human merges it, ${pr.partKey} moves to Done and ${entry.parentKey} moves on to its next part.`;
     const body = [
       `**harnessd merge**: [PR #${pr.number}](${pr.url}) of ${pr.partKey} needs a human (D-013): ${reason}. ${next}`,
       ...(details.length > 0 ? ["", ...details.map((d) => `- ${d}`)] : []),
@@ -481,27 +481,77 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     await safely(`re-queue ${entry.qaKey}`, () => deps.linear.moveTo(entry.qaId, "Ready"));
   }
 
+  /**
+   * After a human merges a needs-human PR, move a split parent out of Needs input so its next
+   * part can dispatch (D-013, D-057). The loop never fights a human move, and it waits while
+   * another needs-human PR of the parent or another child still needs input. False means a
+   * read or move failed, so the entry must stay for the next tick.
+   */
+  async function moveParentOn(
+    entry: PendingMerge,
+    children: LinkedIssue[],
+    merged: Set<string>,
+  ): Promise<"moved" | "not-needed" | "failed"> {
+    const human = entry.prs.find((p) => p.needsHuman !== undefined && p.mergedAt !== undefined);
+    if (human === undefined) return "not-needed";
+    const waiting = state.merges.some(
+      (other) =>
+        other !== entry &&
+        other.parentId === entry.parentId &&
+        other.prs.some((p) => p.needsHuman !== undefined && p.mergedAt === undefined),
+    );
+    if (waiting) return "not-needed";
+    const otherNeedsInput = children.some(
+      (child) => !merged.has(child.id) && child.state.toLowerCase() === "needs input",
+    );
+    if (otherNeedsInput) return "not-needed";
+    let parent: Awaited<ReturnType<MergeLinear["getIssue"]>>;
+    try {
+      parent = await deps.linear.getIssue(entry.parentId);
+    } catch (error) {
+      log(`${entry.parentKey}: could not read the parent, retrying next tick: ${message(error)}`);
+      return "failed";
+    }
+    if (parent.state.toLowerCase() !== "needs input") return "not-needed";
+    try {
+      await deps.linear.moveTo(entry.parentId, "In Progress");
+    } catch (error) {
+      log(
+        `${entry.parentKey}: could not move the parent to In Progress, retrying next tick: ${message(error)}`,
+      );
+      return "failed";
+    }
+    log(`${entry.parentKey}: ${human.partKey} merged by a human, back to In Progress`);
+    return "moved";
+  }
+
   /** Every PR merged: QA to Done, and the parent once every part of it is Done. */
   async function finish(entry: PendingMerge): Promise<void> {
-    let parts: LinkedIssue[];
+    let children: LinkedIssue[];
     try {
-      parts = (await deps.linear.listChildren(entry.parentId)).filter(isWorkPart);
+      children = await deps.linear.listChildren(entry.parentId);
     } catch (error) {
       log(`${entry.parentKey}: could not read the parts, retrying next tick: ${message(error)}`);
       return;
     }
+    const parts = children.filter(isWorkPart);
     const merged = new Set(entry.prs.map((p) => p.partId));
     // A canceled part never gets a PR, so it must not hold the parent and QA open (MET-154).
     const open = parts.filter(
       (p) => p.state.toLowerCase() !== "done" && !isCanceledState(p.state) && !merged.has(p.id),
     );
-    drop(entry);
     if (open.length > 0) {
+      // Keep the entry until the parent move has succeeded or is ruled not needed: a failed
+      // read or move retries next tick, and the saved mergedAt keeps the part writes off it.
+      const moved = await moveParentOn(entry, children, merged);
+      if (moved === "failed") return;
+      drop(entry);
+      await deps.save();
       // Per-part QA: the QA sub-issue stays until the last part of the parent is merged.
       log(`${entry.parentKey}: merged, but ${open.map((p) => p.key).join(", ")} not Done yet`);
-      await deps.save();
       return;
     }
+    drop(entry);
     delete state.gateFailures[entry.parentId];
     await deps.save();
     if (entry.qaId !== "") {

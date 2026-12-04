@@ -721,7 +721,7 @@ The merge gate (D-013). Code: `packages/daemon/src/coordinator/merge.ts`. A PR m
 
 | Finding | What happens |
 |---|---|
-| merged on GitHub | A human merged it: the part moves to Done. |
+| merged on GitHub | A human merged it: the part moves to Done, and if other parts remain open and the parent is in Needs input, the parent moves back to In Progress so the next part starts with no human move. |
 | closed, not merged | The parent moves to Needs input, with a comment and one notice. The approval is dropped. |
 | head is not the approved sha | Nothing merges unreviewed. QA moves back to Ready. The delta review runs on the new head, then QA runs after approval. No QA failure is counted. |
 | a changed file matches `merge.protected_paths` | Needs a human (below). |
@@ -741,9 +741,9 @@ The merge gate (D-013). Code: `packages/daemon/src/coordinator/merge.ts`. A PR m
   - Each fix sends the failing part back to Ready. Its next prompt lists the fix lines, like QA feedback, and it pushes to its open PR. QA moves to Ready and runs again once the parts are back in review. The send-back writes no cases, so its next QA is a full round (D-056).
   - A babysit fix counts no D-014 gate failure. A hard bound holds instead: a part gets at most 3 babysit fixes, across heads (`triage.babysitFixes[part id]`). When a part that had 3 still cannot merge, the gate drops the approval, moves QA and the parent to Needs input with one comment and one notice (`babysit fixed <part> 3 times`), logs `<parent>: babysit fixed <part> 3 times, Needs input`, and resets the count, so a human move starts again. A merge also resets it. An honest stop beats an endless loop.
   - `gateFailures` stays in `loop.json` for old files; the gate no longer adds to it.
-- **Done.** Once every PR of an approval is merged, its entry leaves `merges`. When every part of the parent is Done, the QA sub-issue moves to Done and the parent moves to Done too (D-040). A canceled part does not block this: it never gets a PR, so it does not count as an open part.
+- **Done.** Once every PR of an approval is merged and the parent move has finished, its entry leaves `merges`. When every part of the parent is Done, the QA sub-issue moves to Done and the parent moves to Done too (D-040). A canceled part does not block this: it never gets a PR, so it does not count as an open part.
 - **Pause.** No merge happens while paused. The flag is checked at the start of the tick, before each PR is read, and again right before each `gh pr merge`. A pause that lands mid-tick stops the gate before the next merge. The approval stays in `loop.json` for after resume. A flag that cannot be read counts as paused here.
-- **Protected paths** are globs in `merge.protected_paths` (docs/CONFIG.md). They are matched against each changed file's repo path, ignoring case. `**` spans directories, `*` and `?` stay within one directory, and `{a,b}` matches either. A glob without a `/` matches the file name at any depth. GitHub's file list gives a renamed file's new path only.
+- **Protected paths** are globs in `merge.protected_paths` (docs/CONFIG.md). They are matched against each changed file's repo path, ignoring case. `**` spans directories, `*` and `?` stay within one directory, and `{a,b}` matches either. A glob without a `/` matches the file name at any depth. GitHub's file list gives a renamed file's new path only. When `gh pr view --json files` lists fewer files than `changedFiles`, harnessd reads every page with `gh api --paginate repos/{owner}/{repo}/pulls/<n>/files?per_page=100`; GitHub's REST list stops at 3000 files, so a paged list still shorter than `changedFiles` waits for a human.
 - `merge.method` (default `squash`) picks `--squash`, `--merge` or `--rebase`.
 
 ## Self-update

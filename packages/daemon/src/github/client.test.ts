@@ -6,6 +6,7 @@ import { after, before, test } from "node:test";
 import {
   createGhCli,
   GitHubError,
+  parsePagedPullRequestFiles,
   parsePullRequestFiles,
   parsePullRequestStatus,
   parsePullRequests,
@@ -129,13 +130,30 @@ test("createPr sends the title and the body on stdin and returns the PR URL", as
   assert.equal(call?.stdin, "Summary\n\nHow: pnpm test");
 });
 
-test("prFiles reads gh pr view --json files", async () => {
+test("prFiles reads every page with gh api --paginate, past the 100-file list", async () => {
   const { gh, calls } = await client();
-  assert.deepEqual(await gh.prFiles(9), [
-    { path: "src/a.ts", additions: 10, deletions: 2 },
-    { path: "src/a.test.ts", additions: 30, deletions: 0 },
+  const files = await gh.prFiles(9);
+  assert.equal(files.length, 168, "two pages: 100 + 68");
+  assert.deepEqual(files[0], { path: "src/file-0.ts", additions: 1, deletions: 0 });
+  assert.deepEqual(files[150], { path: "src/file-150.ts", additions: 1, deletions: 0 });
+  assert.deepEqual(files.at(-1), { path: "src/file-167.ts", additions: 1, deletions: 0 });
+  assert.deepEqual((await calls())[0]?.argv, [
+    "api",
+    "--paginate",
+    "repos/{owner}/{repo}/pulls/9/files?per_page=100",
+    "--jq",
+    ".[] | {path: .filename, additions, deletions}",
   ]);
-  assert.deepEqual((await calls())[0]?.argv, ["pr", "view", "9", "--json", "files"]);
+});
+
+test("prStatus pages the file list when gh pr view lists fewer than changedFiles", async () => {
+  const { gh, calls } = await client("paged-status");
+  const status = await gh.prStatus(7);
+  assert.equal(status.changedFiles, 168);
+  assert.equal(status.files.length, 168);
+  const argv = (await calls()).map((c) => c.argv);
+  assert.deepEqual(argv[0]?.slice(0, 3), ["pr", "view", "7"]);
+  assert.deepEqual(argv[1]?.slice(0, 2), ["api", "--paginate"]);
 });
 
 test("postReview sends the review as JSON on stdin through gh api and returns its URL", async () => {
@@ -312,6 +330,16 @@ test("the parsers reject wrong shapes", () => {
   assert.throws(() => parsePullRequests("{}"), /expected a JSON array/);
   assert.throws(() => parsePullRequests('[{"number":"1"}]'), /number: expected a number/);
   assert.throws(() => parsePullRequestFiles("[]"), /files array/);
+  assert.deepEqual(
+    parsePagedPullRequestFiles(
+      '{"path":"src/a.ts","additions":1,"deletions":2}\n{"path":"src/b.ts","additions":3,"deletions":0}\n',
+    ),
+    [
+      { path: "src/a.ts", additions: 1, deletions: 2 },
+      { path: "src/b.ts", additions: 3, deletions: 0 },
+    ],
+  );
+  assert.throws(() => parsePagedPullRequestFiles("[]"), /expected an object per line/);
 });
 
 test("titleHasKey matches the key as a whole word", () => {

@@ -116,6 +116,21 @@ function deps(status: Partial<PullRequestStatus>, state: LoopState) {
       async listChildren() {
         return [];
       },
+      async getIssue() {
+        return {
+          id: "parent",
+          key: "MET-1",
+          title: "P",
+          description: "",
+          priority: 3,
+          state: "In Progress",
+          labels: [],
+          size: undefined,
+          doneWhen: [],
+          url: "https://linear.test/MET-1",
+          blockedBy: [],
+        };
+      },
     },
     notifier: {
       async notify(notice) {
@@ -268,6 +283,39 @@ test("a file list shorter than the PR's changed files is never trusted", async (
   assert.deepEqual(merged, []);
   assert.deepEqual(report.needsHuman, ["MET-2"]);
   assert.match(pings[0] ?? "", /GitHub listed 1 of 3001 changed files/);
+});
+
+test("a 168-file PR with no protected path passes the file check", async () => {
+  const state = emptyLoopState();
+  const files = Array.from({ length: 168 }, (_, i) => ({
+    path: `src/file-${i}.ts`,
+    additions: 1,
+    deletions: 0,
+  }));
+  const { d, merged } = deps({ files, changedFiles: 168 }, state);
+  const report = await advanceMerges(state, d);
+  assert.deepEqual(merged, [7], "more than 100 files alone is no reason to wait");
+  assert.deepEqual(report.needsHuman, []);
+});
+
+test("a protected file at index 150 of a 168-file PR is still caught", async () => {
+  const state = emptyLoopState();
+  const files = Array.from({ length: 168 }, (_, i) => ({
+    path: i === 150 ? "src/auth/token.ts" : `src/file-${i}.ts`,
+    additions: 1,
+    deletions: 0,
+  }));
+  const { d, merged } = deps({ files, changedFiles: 168 }, state);
+  const comments: string[] = [];
+  d.linear.comment = async (_id, body) => {
+    comments.push(body);
+    return "c";
+  };
+  const report = await advanceMerges(state, d);
+  assert.deepEqual(merged, []);
+  assert.deepEqual(report.needsHuman, ["MET-2"]);
+  assert.match(comments.join("\n"), /touches protected paths/);
+  assert.match(comments.join("\n"), /src\/auth\/token\.ts/);
 });
 
 test("an unreadable pause flag never lets a merge through", async () => {
