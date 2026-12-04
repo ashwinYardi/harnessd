@@ -32,6 +32,7 @@ import {
   oldestWait,
   openQuestions,
   parseWaitLine,
+  type SlotDenial,
   slotDenials,
   slotWait,
   type TaggedNeedYouRow,
@@ -122,7 +123,7 @@ function useAllProjects(names: readonly string[]): {
   data: ProjectsData;
   motion: ReadonlyMap<string, LaneMotion>;
   /** Each Project's latest slot denial: the holders the scheduler named (D-092). */
-  denials: ReadonlyMap<string, readonly string[]>;
+  denials: ReadonlyMap<string, SlotDenial>;
   retry: (name: string) => void;
 } {
   const [data, setData] = useState<ProjectsData>(() => new Map());
@@ -386,6 +387,7 @@ export function AllProjects({
       name,
       state: project.state,
       lanes: one?.studio.status === "ready" ? one.studio.data.lanes : undefined,
+      merges: one?.studio.status === "ready" ? one.studio.data.merges : undefined,
       denial: denials.get(name),
       builders: builders.filter((other) => other !== name),
     });

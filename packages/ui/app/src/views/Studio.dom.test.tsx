@@ -836,6 +836,29 @@ test("with a free Project slot there is no wait line: Ready work and a builder a
   expect(q('[data-slot="all-wait"]')).toBeNull();
 });
 
+test("an old denial whose holders changed shows no wait line: a slot came free since", async () => {
+  // max_projects = 2: web was denied while api and docs held the slots. docs has released
+  // its slot (it builds nothing now), so the scheduler can admit web: no wait line.
+  scoped["/api/projects/web/studio"] = { at: ago(0), lanes: [], merges: [] };
+  scoped["/api/projects/web/board"] = {
+    fetchedAt: ago(0),
+    issues: [issue("MET-90", "Ready")],
+  };
+  reads["/api/logs"] = {
+    lines: [
+      {
+        seq: 7,
+        at: ago(1),
+        source: "loop",
+        level: "info",
+        text: "web waits, api, docs are building",
+      },
+    ],
+  };
+  await renderAllProjects();
+  expect(q('[data-slot="all-wait"]')).toBeNull();
+});
+
 test("a failed board read is not a clean day: the panel names the failure with one Retry", async () => {
   // web's board read fails; its studio is empty, so there are no rows to show. The other
   // Project's board is clean, so nothing needs you is otherwise true.
