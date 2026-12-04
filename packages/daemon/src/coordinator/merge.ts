@@ -165,7 +165,13 @@ export type MergeLinear = Pick<TaskSource, "comment" | "moveTo" | "listChildren"
 export interface MergeDeps {
   github: Pick<
     GitHub,
-    "prStatus" | "mergePr" | "addLabel" | "updateBranch" | "rerunFailed" | "openReviewThreads"
+    | "prStatus"
+    | "prFiles"
+    | "mergePr"
+    | "addLabel"
+    | "updateBranch"
+    | "rerunFailed"
+    | "openReviewThreads"
   >;
   linear: MergeLinear;
   notifier: Notifier;
@@ -342,7 +348,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     entry: PendingMerge,
     pr: MergePr,
     by: "harnessd" | "a human",
-  ): Promise<void> {
+  ): Promise<boolean> {
     pr.mergedAt = now().toISOString();
     if (by === "harnessd") deps.onMerged?.(entry, pr, pr.mergedAt);
     // A merged part needs no more babysitting.
@@ -360,7 +366,10 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     await safely(`comment on ${pr.partKey}`, () =>
       deps.linear.comment(pr.partId, `**harnessd merge**: [PR #${pr.number}](${pr.url}) ${how}.\n`),
     );
-    await safely(`move ${pr.partKey} to Done`, () => deps.linear.moveTo(pr.partId, "Done"));
+    // The part stays in the entry if this fails, so finish() retries only the Done move.
+    const moved = await safely(`move ${pr.partKey} to Done`, () =>
+      deps.linear.moveTo(pr.partId, "Done"),
+    );
     // The part is done: its session is no longer needed for a send-back (MET-156).
     if (state.sessions !== undefined) delete state.sessions[pr.partId];
     // D-015: one line per merge.
@@ -372,6 +381,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         prs: [noticePr(pr)],
       }),
     );
+    return moved;
   }
 
   /** QA approved another commit: QA runs again on the new head. No failure is counted. */
@@ -482,6 +492,34 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
   }
 
   /**
+   * A PR closed without merging keeps the parent in Needs input. Drop its approval once a
+   * human has acted: the parent left Needs input, or the closed part left In Review. A read
+   * error keeps the hold for the next tick. False means the entry is still a hold record.
+   */
+  async function releaseClosedHold(entry: PendingMerge): Promise<boolean> {
+    const closed = entry.prs.filter((p) => p.closedAt !== undefined && p.mergedAt === undefined);
+    if (closed.length === 0) return false;
+    let parent: Awaited<ReturnType<MergeLinear["getIssue"]>>;
+    try {
+      parent = await deps.linear.getIssue(entry.parentId);
+    } catch (error) {
+      log(`${entry.parentKey}: could not read the parent, retrying next tick: ${message(error)}`);
+      return false;
+    }
+    if (parent.state.toLowerCase() !== "needs input") return true;
+    let children: LinkedIssue[];
+    try {
+      children = await deps.linear.listChildren(entry.parentId);
+    } catch (error) {
+      log(`${entry.parentKey}: could not read the parts, retrying next tick: ${message(error)}`);
+      return false;
+    }
+    return !closed.some(
+      (pr) => children.find((child) => child.id === pr.partId)?.state.toLowerCase() === "in review",
+    );
+  }
+
+  /**
    * After a human merges a needs-human PR, move a split parent out of Needs input so its next
    * part can dispatch (D-013, D-057). The loop never fights a human move, and it waits while
    * another needs-human PR of the parent or another child still needs input. False means a
@@ -498,7 +536,10 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       (other) =>
         other !== entry &&
         other.parentId === entry.parentId &&
-        other.prs.some((p) => p.needsHuman !== undefined && p.mergedAt === undefined),
+        other.prs.some(
+          (p) =>
+            p.mergedAt === undefined && (p.closedAt !== undefined || p.needsHuman !== undefined),
+        ),
     );
     if (waiting) return "not-needed";
     const otherNeedsInput = children.some(
@@ -533,6 +574,19 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     } catch (error) {
       log(`${entry.parentKey}: could not read the parts, retrying next tick: ${message(error)}`);
       return;
+    }
+    // A merge saved before its part's Done move failed: retry only that move, with no second
+    // part comment or notice, before the parent resumes.
+    for (const pr of entry.prs) {
+      if (pr.mergedAt === undefined) continue;
+      const part = children.find((child) => child.id === pr.partId);
+      if (part === undefined || part.state.toLowerCase() === "done") continue;
+      try {
+        await deps.linear.moveTo(pr.partId, "Done");
+      } catch (error) {
+        log(`${pr.partKey}: could not move it to Done, retrying next tick: ${message(error)}`);
+        return;
+      }
     }
     const parts = children.filter(isWorkPart);
     const merged = new Set(entry.prs.map((p) => p.partId));
@@ -573,6 +627,12 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
 
   /** One recorded approval. Returns false when a pause stopped it. */
   async function advance(entry: PendingMerge): Promise<boolean> {
+    if (await releaseClosedHold(entry)) {
+      drop(entry);
+      await deps.save();
+      log(`${entry.parentKey}: closed PR hold released`);
+      return true;
+    }
     const failures: GateFailure[] = [];
     const capped: Array<{ pr: MergePr; count: number; failing: string[] }> = [];
     for (const pr of entry.prs) {
@@ -594,7 +654,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         continue;
       }
       if (status.state === "MERGED") {
-        await merged(entry, pr, "a human");
+        if (!(await merged(entry, pr, "a human"))) return true;
         continue;
       }
       if (status.state === "CLOSED") {
@@ -610,8 +670,21 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         await label(pr);
         continue;
       }
+      // The embedded GraphQL list stops at 100 files. Read every page only now, after the
+      // MERGED, CLOSED, head-moved and needs-human checks, so a files error never hides a state.
+      let files = status.files;
+      if (files.length < status.changedFiles) {
+        try {
+          files = await deps.github.prFiles(pr.number);
+        } catch (error) {
+          log(
+            `${pr.partKey}: could not read all changed files of PR #${pr.number}, retrying next tick: ${message(error)}`,
+          );
+          continue;
+        }
+      }
       const touched = protectedFiles(
-        status.files.map((f) => f.path),
+        files.map((f) => f.path),
         deps.config.protected_paths,
       );
       if (touched.length > 0) {
@@ -620,11 +693,11 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         await needsHuman(entry, pr, "touches protected paths", shown);
         continue;
       }
-      if (status.files.length < status.changedFiles) {
+      if (files.length < status.changedFiles) {
         await needsHuman(
           entry,
           pr,
-          `GitHub listed ${status.files.length} of ${status.changedFiles} changed files, so the protected paths could not be checked`,
+          `GitHub listed ${files.length} of ${status.changedFiles} changed files, so the protected paths could not be checked`,
           [],
         );
         continue;
@@ -756,7 +829,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         await needsHuman(entry, pr, "GitHub refused the merge", [oneLine(message(error))]);
         continue;
       }
-      await merged(entry, pr, "harnessd");
+      if (!(await merged(entry, pr, "harnessd"))) return true;
     }
     if (capped.length > 0) {
       await babysitCapped(entry, capped);
@@ -768,9 +841,8 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     }
     if (entry.prs.every((p) => p.mergedAt !== undefined)) await finish(entry);
     else if (entry.prs.every((p) => p.mergedAt !== undefined || p.closedAt !== undefined)) {
-      // A human closed a PR: the parent is theirs now (it is in Needs input).
-      drop(entry);
-      await deps.save();
+      // A PR closed without merging is the human's hold: keep the entry, and release it only
+      // when a human acts (R2).
     }
     return true;
   }

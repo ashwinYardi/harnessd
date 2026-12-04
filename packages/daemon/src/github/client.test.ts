@@ -146,14 +146,15 @@ test("prFiles reads every page with gh api --paginate, past the 100-file list", 
   ]);
 });
 
-test("prStatus pages the file list when gh pr view lists fewer than changedFiles", async () => {
+test("prStatus stays one gh pr view even when the embedded file list is short", async () => {
   const { gh, calls } = await client("paged-status");
   const status = await gh.prStatus(7);
   assert.equal(status.changedFiles, 168);
-  assert.equal(status.files.length, 168);
-  const argv = (await calls()).map((c) => c.argv);
-  assert.deepEqual(argv[0]?.slice(0, 3), ["pr", "view", "7"]);
-  assert.deepEqual(argv[1]?.slice(0, 2), ["api", "--paginate"]);
+  assert.equal(status.files.length, 2, "a files read is left to the gate, after state checks");
+  assert.deepEqual(
+    (await calls()).map((c) => c.argv.slice(0, 3)),
+    [["pr", "view", "7"]],
+  );
 });
 
 test("postReview sends the review as JSON on stdin through gh api and returns its URL", async () => {

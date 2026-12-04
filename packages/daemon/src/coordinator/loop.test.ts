@@ -4525,6 +4525,141 @@ test("a failed parent move keeps the entry and retries on the next tick", async 
   assert.equal(t.pings.length, pings, "the merge notice is not repeated");
 });
 
+test("a failed part Done move retries after a restart without repeating the comment or notice", async () => {
+  const fx = humanMergeFixture();
+  const store = memoryStore(fx.state);
+  const first = setup({ linear: fx.linear, store });
+  first.gh.open(fx.first.key, 7);
+  first.gh.statuses[7] = { state: "MERGED" };
+  const moveTo = fx.linear.moveTo.bind(fx.linear);
+  let failDone = true;
+  fx.linear.moveTo = async (id, state) => {
+    if (id === fx.first.id && state === "Done" && failDone) {
+      failDone = false;
+      throw new Error("fetch failed");
+    }
+    return moveTo(id, state);
+  };
+
+  await first.loop.tick();
+
+  assert.equal(fx.first.state, "In Review");
+  assert.equal(fx.parent.state, "Needs input");
+  assert.equal(store.state.merges.length, 1, "the entry stays while the part is not Done");
+  assert.equal(first.linear.comments.filter((c) => c.key === fx.first.key).length, 1);
+  assert.equal(first.pings.length, 1);
+
+  // A restart from loop.json: mergedAt is saved, the part is not Done.
+  fx.linear.moveTo = moveTo;
+  const restarted = setup({ linear: fx.linear, store });
+  restarted.gh.open(fx.first.key, 7);
+  restarted.gh.statuses[7] = { state: "MERGED" };
+  const report = await restarted.loop.tick();
+
+  assert.equal(fx.first.state, "Done");
+  assert.equal(fx.parent.state, "In Progress");
+  assert.ok(report.dispatched.includes(fx.second.key));
+  assert.equal(store.state.merges.length, 0);
+  assert.equal(
+    restarted.linear.comments.filter((c) => c.key === fx.first.key).length,
+    1,
+    "the part comment is not repeated after the restart",
+  );
+  assert.deepEqual(restarted.pings, [], "the merge notice is not repeated");
+});
+
+test("a closed parallel part keeps the parent in Needs input after a sibling human merge", async () => {
+  const linear = new FakeLinear();
+  const parent = linear.add({
+    title: "Parallel parent",
+    state: "In Progress",
+    labels: ["qa:none"],
+    description: BODY("M"),
+  });
+  const first = linear.add({
+    title: "Part A",
+    parentId: parent.id,
+    state: "In Review",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const second = linear.add({
+    title: "Part B",
+    parentId: parent.id,
+    state: "In Review",
+    description: `${partMarker("backend-2")}\n**Size**: S`,
+  });
+  const state = emptyLoopState();
+  state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [first.id, second.id],
+      at: "2026-11-23T10:00:00.000Z",
+    },
+  };
+  state.merges = [first, second].map((part, i) => ({
+    qaId: "",
+    qaKey: "",
+    parentId: parent.id,
+    parentKey: parent.key,
+    parentUrl: `https://linear.test/${parent.key}`,
+    approvedAt: "2026-11-23T10:00:00.000Z",
+    prs: [
+      {
+        partId: part.id,
+        partKey: part.key,
+        number: 7 + i,
+        url: `https://github.test/o/r/pull/${7 + i}`,
+        sha: `sha${7 + i}`,
+        needsHuman: "touches protected paths",
+      },
+    ],
+  }));
+  const store = memoryStore(state);
+  const t = setup({ linear, store });
+  t.gh.open(first.key, 7);
+  t.gh.open(second.key, 8);
+  t.gh.statuses[7] = { state: "CLOSED" };
+
+  await t.loop.tick();
+
+  assert.equal(parent.state, "Needs input");
+  assert.equal(
+    store.state.merges.filter((entry) => entry.prs.some((pr) => pr.partId === first.id)).length,
+    1,
+    "part A's closed PR stays as a hold",
+  );
+
+  // Part B's PR is merged by a human while part A's hold stands.
+  t.gh.statuses[8] = { state: "MERGED" };
+  await t.loop.tick();
+
+  assert.equal(second.state, "Done");
+  assert.equal(parent.state, "Needs input", "the sibling merge does not lift A's hold");
+  assert.equal(
+    store.state.merges.filter((entry) => entry.prs.some((pr) => pr.partId === first.id)).length,
+    1,
+  );
+
+  // The hold survives a restart from loop.json.
+  const restarted = setup({ linear, store });
+  restarted.gh.open(first.key, 7);
+  restarted.gh.statuses[7] = { state: "CLOSED" };
+  await restarted.loop.tick();
+
+  assert.equal(parent.state, "Needs input");
+  assert.equal(first.state, "In Review");
+  assert.equal(
+    store.state.merges.filter((entry) => entry.prs.some((pr) => pr.partId === first.id)).length,
+    1,
+    "the restarted loop keeps the hold",
+  );
+
+  // A human moves the closed part out of In Review: the hold is released.
+  first.state = "Done";
+  await restarted.loop.tick();
+  assert.deepEqual(store.state.merges, [], "the hold is released once the part leaves In Review");
+});
+
 test("a ping already recorded in loop.json is not sent again after a restart", async () => {
   const t = setup();
   await approved(t);

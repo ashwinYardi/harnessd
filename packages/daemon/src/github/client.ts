@@ -516,10 +516,7 @@ export function createGhCli(options: GhCliOptions): GitHub {
 
     async prStatus(number) {
       const { stdout } = await gh(["pr", "view", String(number), "--json", PR_STATUS_FIELDS]);
-      const status = parsePullRequestStatus(stdout);
-      // The embedded GraphQL list stops at 100 files; read every page when it fell short.
-      if (status.files.length < status.changedFiles) status.files = await pagedFiles(number);
-      return status;
+      return parsePullRequestStatus(stdout);
     },
 
     async mergePr(number, input) {
