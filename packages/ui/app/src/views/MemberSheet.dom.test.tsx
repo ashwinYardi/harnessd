@@ -5,6 +5,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App.tsx";
+import { selectProject } from "../lib/projects.ts";
 
 const AGENTS = {
   agents: [
@@ -106,7 +107,9 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
       headers: { "content-type": "application/json" },
     });
   }
-  return new Response(JSON.stringify(reads[path] ?? {}), {
+  // A Project-scoped read answers with its own fixture, or its unscoped one (review R1).
+  const scoped = path.replace(/^\/api\/projects\/[^/]+\//, "/api/");
+  return new Response(JSON.stringify(reads[path] ?? reads[scoped] ?? {}), {
     headers: { "content-type": "application/json" },
   });
 };
@@ -153,6 +156,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   location.hash = "";
+  selectProject(undefined);
 });
 
 const tick = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
@@ -273,6 +277,40 @@ test("Cmd+S saves only the edited layer's text with the revision and no layer by
   expect(backend?.instructions).toBe("Own, this repo, edited.");
   const other = body.agents.find((a) => a.name === "coordinator");
   expect(other?.instructions).toBeUndefined();
+});
+
+test("a selection change under the sheet keeps its save in the Project it read (review R1)", async () => {
+  reads["/api/projects"] = {
+    projects: [
+      { name: "api", repos: ["/work/api"], workingRepo: "/work/api", state: "running" },
+      { name: "web", repos: ["/work/web"], workingRepo: "/work/web", state: "running" },
+    ],
+  };
+  // The other Project's roster differs, so a save that resolved it is detectable.
+  reads["/api/projects/web/team"] = {
+    agents: [row("coordinator", "coordinator"), row("scout", "backend")],
+    revision: "w1",
+  };
+  location.hash = "#/p/api/team";
+  await renderTeam();
+  await openSheet();
+  // The sheet read api's roster; now the selection moves underneath it.
+  selectProject("web");
+  const field = textarea();
+  expect(field).not.toBeNull();
+  await typeInto(field as HTMLTextAreaElement, "Own, this repo, edited.");
+  await press("s", { metaKey: true }, field);
+  const sent = posts.filter((p) => p.path === "/api/projects/api/team");
+  expect(sent).toHaveLength(1);
+  const body = sent[0]?.body as { revision: string; agents: Array<Record<string, unknown>> };
+  expect(body.revision).toBe("r1");
+  expect(body.agents.find((a) => a.name === "backend")?.instructions).toBe(
+    "Own, this repo, edited.",
+  );
+  // No write reached the other Project.
+  expect(posts.some((p) => p.path.startsWith("/api/projects/web/"))).toBe(false);
+  delete reads["/api/projects"];
+  delete reads["/api/projects/web/team"];
 });
 
 test("All repos edits the all-repos block and saves with layer global", async () => {

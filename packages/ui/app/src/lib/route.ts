@@ -53,6 +53,11 @@ export interface ShellContext {
   holds: readonly HarnessLimit[];
   /** The coordinator's live state (MET-315). Undefined until the first read lands. */
   coordinator: CoordinatorStateView | undefined;
+  /**
+   * The Projects (MET-410): their names in name order and the selected one. Empty names and
+   * no selection for the legacy loop.
+   */
+  projects?: { names: readonly string[]; selected: string | undefined } | undefined;
   /** Puts the active view's own commands in the palette, such as Studio's Need you keys. */
   setViewCommands?: (commands: readonly ViewCommand[]) => void;
 }
@@ -70,9 +75,39 @@ export interface RouteEntry {
   component: ComponentType<ShellContext>;
 }
 
-/** The path a hash names: without the "#/", a query string and trailing slashes. */
+/** The Project prefix of a hash (MET-410): "#/p/<name>", then a "/", a "?" or the end. */
+const PROJECT_PREFIX = /^#\/p\/([^/?]+)(?=[/?]|$)/;
+
+/** The Project a hash names with its "#/p/<name>" prefix, or undefined when it names none. */
+export function hashProject(hash: string): string | undefined {
+  const name = PROJECT_PREFIX.exec(hash)?.[1];
+  if (name === undefined) return undefined;
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
+/** The hash without its Project prefix: "#/p/web/board" is "#/board". */
+export function viewHash(hash: string): string {
+  const prefix = PROJECT_PREFIX.exec(hash)?.[0];
+  if (prefix === undefined) return hash;
+  const rest = hash.slice(prefix.length);
+  return rest.startsWith("/") ? `#${rest}` : `#/${rest}`;
+}
+
+/** The same view under another Project: the prefix wraps the view hash. */
+export function projectHref(hash: string, project: string | undefined): string {
+  const view = viewHash(hash);
+  const path = view.startsWith("#/") ? view.slice(1) : "/";
+  return project === undefined ? `#${path}` : `#/p/${encodeURIComponent(project)}${path}`;
+}
+
+/** The path a hash names: without the Project prefix, the "#/", a query string and trailing slashes. */
 function hashPath(hash: string): string {
-  const raw = hash.startsWith("#/") ? (hash.slice(2).split("?")[0] ?? "") : "";
+  const view = viewHash(hash);
+  const raw = view.startsWith("#/") ? (view.slice(2).split("?")[0] ?? "") : "";
   return `/${raw}`.replace(/\/+$/, "");
 }
 
@@ -119,18 +154,23 @@ export function parseRoute(
   }
   return { view: DEFAULT_VIEW };
 }
+/**
+ * The link to a view. With a Project it carries the "#/p/<name>" prefix (MET-410), so a
+ * link opens the right Project; the routes table stays the one view list.
+ */
 export function hrefFor(
   route: Route | { view: View },
   routes: ReadonlyArray<Pick<RouteEntry, "id" | "path">>,
+  project?: string | undefined,
 ): string {
   const row = routes.find((r) => r.id === route.view);
-  if (!row) return "#/";
   // The settings view's link names its page after the row's path.
-  if (row.id === "settings") {
-    const page = "page" in route ? route.page : DEFAULT_SETTINGS_PAGE;
-    return `#${row.path}/${page}`;
-  }
-  return `#${row.path}`;
+  const path = !row
+    ? "/"
+    : row.id === "settings"
+      ? `${row.path}/${"page" in route ? route.page : DEFAULT_SETTINGS_PAGE}`
+      : row.path;
+  return projectHref(`#${path}`, project);
 }
 
 /**
@@ -138,7 +178,8 @@ export function hrefFor(
  * chose in the URL stays.
  */
 export function firstRoute(hash: string, loop: LoopView): Route | undefined {
-  if (hash !== "" && hash !== "#" && hash !== "#/") return undefined;
+  const view = viewHash(hash);
+  if (view !== "" && view !== "#" && view !== "#/") return undefined;
   if (loop.state !== "setup" || loop.blocking.length === 0) return undefined;
   return { view: "settings", page: "harnesses" };
 }

@@ -19,6 +19,7 @@
 // retry, so the requirement is carried to the next connection and the refill runs again
 // there, until a full refill of every read succeeds.
 import type { ServerEventPayloads, ServerEventType } from "@harnessd/shared";
+import { eventsUrl, selectedProject } from "./projects.ts";
 
 /** The transport's state: opening, open, or down and retrying. */
 export type Connection = "connecting" | "live" | "reconnecting";
@@ -333,6 +334,7 @@ export function connectEvents(options: ConnectEventsOptions = {}): EventsClient 
 }
 
 let shared: EventsClient | undefined;
+let sharedUrl: string | undefined;
 let refetch: ConnectEventsOptions["refetch"] | undefined;
 
 /**
@@ -343,6 +345,19 @@ let refetch: ConnectEventsOptions["refetch"] | undefined;
  */
 export function sharedEvents(options?: ConnectEventsOptions): EventsClient {
   if (options?.refetch !== undefined) refetch = options.refetch;
-  shared ??= connectEvents({ ...options, refetch: (reason) => Promise.resolve(refetch?.(reason)) });
+  // One stream per Project (D-024, MET-410): the selected Project's, or /api/events for the
+  // legacy loop. A Project change closes the old stream before the new one opens, so no
+  // event of the old Project reaches a view of the new one.
+  const url = options?.url ?? eventsUrl(selectedProject());
+  if (shared !== undefined && sharedUrl !== url) {
+    shared.close();
+    shared = undefined;
+  }
+  sharedUrl = url;
+  shared ??= connectEvents({
+    ...options,
+    url,
+    refetch: (reason) => Promise.resolve(refetch?.(reason)),
+  });
   return shared;
 }

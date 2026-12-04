@@ -226,6 +226,15 @@ let nextPost: PostAnswer | undefined;
 // One POST is answered 409 stale_team: a Settings save lands between the picker's read
 // and its post, so the roster gains a teammate and the revision moves (review R1).
 let conflictOnce = false;
+/** When set, the read of this path is held until the test releases it (review R1's race). */
+let heldRead: { path: string; promise: Promise<void>; open: () => void } | undefined;
+const holdRead = (path: string): void => {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  heldRead = { path, promise, open };
+};
 let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
 
 const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -240,14 +249,15 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
       { headers: { "content-type": "text/event-stream" } },
     );
   }
-  if (init?.method === "POST" && url.includes("/api/team")) {
+  const path = url.replace(/^https?:\/\/[^/]+/, "");
+  if (init?.method === "POST" && path.endsWith("/api/team")) {
     const body = JSON.parse(String(init.body)) as { agents: TeamAgent[] };
-    posts.push({ path: url, body });
+    posts.push({ path, body });
     if (conflictOnce) {
       conflictOnce = false;
       // A Settings save lands between the picker's read and its post: the roster gains a
-      // teammate and the revision moves.
-      READS["/api/team"] = {
+      // teammate and the revision moves. The retry re-reads the same Project's route.
+      READS[path] = {
         agents: [
           ...TEAM.agents,
           { name: "scout", role: "backend", harness: "claude-code", model: "" },
@@ -270,9 +280,12 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
       headers: { "content-type": "application/json" },
     });
   }
-  const path = url.replace(/^https?:\/\/[^/]+/, "");
-  if (path === "/api/team" && posts.length > 0) readsAfterPost++;
-  const read = path === "/api/team" && savedRows ? { agents: savedRows } : READS[path];
+  if (heldRead?.path === path) await heldRead.promise;
+  if (path.endsWith("/api/team") && posts.length > 0) readsAfterPost++;
+  // A Project-scoped read answers with its own fixture, or its unscoped one (review R1).
+  const scoped = path.replace(/^\/api\/projects\/[^/]+\//, "/api/");
+  const read =
+    path === "/api/team" && savedRows ? { agents: savedRows } : (READS[path] ?? READS[scoped]);
   return new Response(JSON.stringify(read ?? {}), {
     headers: { "content-type": "application/json" },
   });
@@ -298,6 +311,7 @@ beforeEach(() => {
   savedRows = undefined;
   nextPost = undefined;
   conflictOnce = false;
+  heldRead = undefined;
   // The stream client is a module singleton: its held controller from the first mount
   // stays the one the tests push through, so it is not reset here.
   vi.stubGlobal("EventSource", EventSourceStub);
@@ -1084,6 +1098,82 @@ test("a picker save caught by a stale-revision 409 retries with the fresh roster
     expect(document.querySelector('[aria-label="Team"]')?.textContent).toContain("Saved backend");
   } finally {
     READS["/api/team"] = TEAM;
+  }
+});
+
+// --- Two Projects (review R1): the picker save stays in the Project the edit began in -----
+
+const PROJECTS = {
+  projects: [
+    { name: "api", repos: ["/work/api"], workingRepo: "/work/api", state: "running" },
+    { name: "web", repos: ["/work/web"], workingRepo: "/work/web", state: "running" },
+  ],
+};
+
+test("a Project switch during the picker's read keeps the read, write and retry in that Project (review R1)", async () => {
+  READS["/api/projects"] = PROJECTS;
+  READS["/api/projects/api/team"] = { agents: TEAM.agents, revision: "r1" };
+  // The other Project's roster differs, so a save that resolved it is detectable.
+  READS["/api/projects/web/team"] = {
+    agents: [{ name: "coordinator", role: "coordinator", harness: "codex", model: "gpt-5" }],
+    revision: "w1",
+  };
+  location.hash = "#/p/api/team";
+  await renderTeam();
+  await settle();
+  try {
+    // The picker's pre-save read is held, so the Project switch lands while it is in flight.
+    holdRead("/api/projects/api/team");
+    // One post answers 409 stale_team, so the retry reads again: it must read api, not web.
+    conflictOnce = true;
+    const backendCard = card("backend") as HTMLElement;
+    const modelTrigger = trigger(backendCard, "Model of backend");
+    await act(async () => {
+      modelTrigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const item = openItems().find((el) => el.textContent?.includes("deepseek"));
+    await act(async () => {
+      item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      item?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(posts).toEqual([]);
+    // The owner switches to web while the save's read is still in flight.
+    const switcher = document.querySelector<HTMLElement>('[data-slot="project-switcher"]');
+    await act(async () => {
+      switcher?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const web = [...document.querySelectorAll<HTMLElement>('[data-slot="project-item"]')].find(
+      (row) => row.textContent?.includes("web"),
+    );
+    await act(async () => {
+      web?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    heldRead?.open();
+    await settle();
+    await settle();
+    // Both the first post and the retry after the 409 went to api, with api's roster:
+    // web's roster never applied, and no write reached web.
+    expect(posts.length).toBe(2);
+    expect(posts.map((p) => p.path)).toEqual(["/api/projects/api/team", "/api/projects/api/team"]);
+    const first = posts[0]?.body as {
+      agents: Array<{ name: string; model: string }>;
+      revision?: string;
+    };
+    expect(first.revision).toBe("r1");
+    expect(first.agents).toHaveLength(5);
+    expect(first.agents.find((a) => a.name === "backend")?.model).toBe("deepseek/deepseek-chat");
+    const second = posts[1]?.body as { agents: Array<{ name: string }>; revision?: string };
+    expect(second.revision).toBe("r2");
+    expect(second.agents.some((a) => a.name === "scout")).toBe(true);
+    expect(posts.some((p) => p.path.startsWith("/api/projects/web/"))).toBe(false);
+  } finally {
+    delete READS["/api/projects"];
+    delete READS["/api/projects/api/team"];
+    delete READS["/api/projects/web/team"];
   }
 });
 

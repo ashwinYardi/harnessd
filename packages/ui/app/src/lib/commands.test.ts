@@ -8,6 +8,7 @@ import {
   needYouCommands,
   nextEnabled,
   OPEN_COORDINATOR_PANEL,
+  projectCommands,
   railCommands,
 } from "./commands.ts";
 
@@ -236,4 +237,38 @@ test("the Harnesses actions are palette commands, one End hold per held card (ME
   cmds[0]?.run();
   cmds[2]?.run();
   assert.deepEqual(ran, ["end claude-code", "recheck all"]);
+});
+
+test("projectCommands lists 'Switch to <name>' per Project, then 'Add Project' (MET-410)", () => {
+  const calls: string[] = [];
+  const commands = projectCommands(
+    [{ name: "api" }, { name: "web" }],
+    "api",
+    (name) => calls.push(`switch ${name}`),
+    () => calls.push("add"),
+  );
+  assert.deepEqual(
+    commands.map((c) => [c.title, c.disabled ?? false]),
+    [
+      ["Switch to api", true],
+      ["Switch to web", false],
+      ["Add Project", false],
+    ],
+  );
+  assert.deepEqual(
+    matchCommands(commands, "switch web").map((c) => c.id),
+    ["project-web"],
+  );
+  for (const c of commands) c.run();
+  assert.deepEqual(calls, ["switch api", "switch web", "add"]);
+  // The legacy loop has no Project to switch to, and still offers Add Project.
+  assert.deepEqual(
+    projectCommands(
+      [],
+      undefined,
+      () => {},
+      () => {},
+    ).map((c) => c.title),
+    ["Add Project"],
+  );
 });

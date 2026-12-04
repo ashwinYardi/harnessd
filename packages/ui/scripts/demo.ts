@@ -1,12 +1,16 @@
 // Serves the built UI with synthetic data, so the UI can be checked without Linear or a
 // harness. The data is made up. Usage, after `pnpm build`:
 //   node scripts/demo.ts [--port 4848] [--empty] [--broken] [--slow] [--setup] [--static]
-//   [--limited] [--self-update pending|done|failed|blocked]
+//   [--limited] [--self-update pending|done|failed|blocked] [--projects 1|2]
 // --setup makes the harness checks fail, as on a fresh machine.
 // --self-update <pending|done|failed|blocked> adds the last self-update to GET /api/loop (MET-67).
 // --limited holds Claude Code until an hour from now and Codex on a backoff (MET-70).
 // --busy makes one Ready issue report as running, so a move of it answers 409 busy and the
 // board shows the rollback toast (MET-311). The three In Progress issues always answer busy.
+// --projects <1|2> serves GET /api/projects and the Project routes under
+// /api/projects/<name>/ (MET-410). With 2, the old Project routes answer 409
+// project_required as the daemon's do, and the second Project, docs-site, is in setup with
+// its own stream, an empty board and one blocker. With 1, the old routes answer too.
 // --static serves no live event stream. The page's client retries with backoff, with waits
 // that grow from 1 s to a jittered 30 s at most, and a page scanner such as
 // `impeccable detect <url>` sees a page that loads its data once and shows the stream as
@@ -52,10 +56,12 @@ import type {
   HarnessLimit,
   HoldEndAnswer,
   LoopView,
+  ProjectSummary,
   SetupHarnessId,
   StudioSnapshot,
 } from "@harnessd/shared";
 import { SETUP_HARNESSES } from "@harnessd/shared";
+import { isProjectRoute } from "../app/src/lib/projects.ts";
 
 const UI_DIR = fileURLToPath(new URL("../dist/app/", import.meta.url));
 const args = process.argv.slice(2);
@@ -1887,38 +1893,227 @@ const chatRoutes: Route[] = [
   },
 ];
 
+// The demo's routes as one loop serves them. --projects puts the Project routes under
+// /api/projects/<name>/ below (MET-410).
+const loopApi: Route[] = [
+  // A 503 ends the stream: the page's client backs off and retries it, so a scanner sees
+  // an idle network between the attempts.
+  ...ui.routes.map((route) =>
+    staticMode && route.path === "/api/events"
+      ? {
+          ...route,
+          handler: () => {
+            throw new HttpError(503, "static_demo", "the static demo has no event stream");
+          },
+        }
+      : route,
+  ),
+  ...statusRoutes(async () => {
+    await sleep(400);
+    return fresh();
+  }),
+  ...setupApi.routes,
+  ...secretRoutes({
+    store: secrets,
+    checks: async (o) => {
+      await sleep(300);
+      return connections(o.connectionsOnly);
+    },
+  }),
+  ...loopRoutes,
+  ...issueWrites,
+  ...chatRoutes,
+];
+
+// --- MET-410: Projects -------------------------------------------------------------------
+const projectCount = args.includes("--projects")
+  ? Number(args[args.indexOf("--projects") + 1]) || 0
+  : 0;
+
+/** One demo Project: its row of GET /api/projects and its routes in their unscoped form. */
+interface DemoProject {
+  summary: ProjectSummary;
+  routes: Route[];
+}
+
+/**
+ * The second Project, in setup: its own bus and stream, so its loop state stays setup and
+ * its board stays empty. The global events (pause, log, job, recheck) reach both streams.
+ */
+function setupProject(): DemoProject {
+  const projectBus = createEventBus({ instanceId: "demo-docs-site" });
+  const loopState: LoopView = { state: "setup", blocking: ["linear.key"], repo: "docs-site" };
+  const idleLoop: LoopSnapshot = {
+    lastPollAt: null,
+    runs: [],
+    blocked: [],
+    limits: SNAPSHOT.limits,
+    usage: {},
+  };
+  const idleAgents = agentsView(config, idleLoop, chainContext());
+  const projectUi = createUiApi({
+    bus: projectBus,
+    board: createBoardSource({ read: async () => [], loop: () => idleLoop }),
+    agents: () => idleAgents,
+    logs,
+    publishLogs: false,
+    studio: async () => ({ lanes: [], merges: [], at: new Date().toISOString() }),
+  });
+  const publish = bus.publish.bind(bus);
+  bus.publish = (event) => {
+    publish(event);
+    if (["pause", "log", "job", "recheck"].includes(event.type)) projectBus.publish(event);
+  };
+  projectBus.publish({ type: "pause", data: paused });
+  projectBus.publish({ type: "loop", data: loopState });
+  projectBus.publish({
+    type: "agents",
+    data: idleAgents,
+  });
+  const own: Route[] = [
+    ...projectUi.routes,
+    { method: "GET", path: "/api/loop", handler: () => loopState },
+    // Its own coordinator thread: empty, so no question of harnessd shows under docs-site.
+    {
+      method: "GET",
+      path: "/api/coordinator/state",
+      handler: (): CoordinatorStateView => ({ state: "idle", openCount: 0 }),
+    },
+    {
+      method: "GET",
+      path: "/api/coordinator/messages",
+      handler: () => ({ threadId: "demo-docs-site", version: 1, items: [] }),
+    },
+    {
+      method: "POST",
+      path: "/api/start",
+      handler: () => {
+        throw new HttpError(409, "setup_incomplete", "Fix these first: linear.key.");
+      },
+    },
+  ];
+  const ownKey = new Set(own.map((r) => `${r.method} ${r.path}`));
+  return {
+    summary: {
+      name: "docs-site",
+      repos: ["/work/docs-site"],
+      workingRepo: "/work/docs-site",
+      state: "setup",
+    },
+    routes: [...own, ...loopApi.filter((r) => !ownKey.has(`${r.method} ${r.path}`))],
+  };
+}
+
+// With two Projects the daemon prefixes each Project's log lines with "<name>: " (MET-407),
+// so the Logs filter has lines to show and to hide.
+if (projectCount >= 2) {
+  logs.push("harnessd: picked MET-41 for backend", { source: "loop", issueKey: "MET-41" });
+  logs.push("docs-site: setup waits for linear.key", { source: "loop" });
+  logs.push("docs-site: read 0 Ready issues", { source: "loop" });
+  logs.push("harnessd: opened PR #36 for MET-36", { source: "loop", issueKey: "MET-36" });
+}
+
+const demoProjects: DemoProject[] =
+  projectCount <= 0
+    ? []
+    : [
+        {
+          summary: {
+            name: "harnessd",
+            repos: ["/work/harnessd"],
+            workingRepo: "/work/harnessd",
+            state: started ? "running" : "setup",
+          },
+          routes: loopApi,
+        },
+        ...(projectCount >= 2 ? [setupProject()] : []),
+      ];
+
+/**
+ * GET /api/projects, each Project route under /api/projects/:project/, and the old form:
+ * with one Project it answers for it, with two it answers 409 project_required (docs/API.md).
+ */
+function projectApi(projects: DemoProject[]): Route[] {
+  if (projects.length === 0) {
+    return [
+      ...loopApi,
+      { method: "GET", path: "/api/projects", handler: () => ({ projects: [] }) },
+    ];
+  }
+  const templates = loopApi.filter((r) => isProjectRoute(r.path));
+  const find = (routes: Route[], template: Route) =>
+    routes.find((r) => r.method === template.method && r.path === template.path);
+  const scoped = templates.map(
+    (template): Route => ({
+      method: template.method,
+      path: `/api/projects/:project${template.path.slice("/api".length)}`,
+      handler: (request) => {
+        const { project: name = "", ...params } = request.params ?? {};
+        const target = projects.find((p) => p.summary.name === name);
+        if (target === undefined) {
+          throw new HttpError(404, "unknown_project", `harnessd runs no Project named "${name}".`);
+        }
+        const route = find(target.routes, template);
+        if (route === undefined) throw new HttpError(404, "not_found", "no route");
+        return route.handler({ ...request, params });
+      },
+    }),
+  );
+  const old = templates.map(
+    (template): Route => ({
+      ...template,
+      handler: (request) => {
+        if (projects.length >= 2) {
+          const names = projects.map((p) => p.summary.name);
+          return new JsonResult(409, {
+            error: "project_required",
+            message: `Name a Project. Projects: ${names.join(", ")}.`,
+            projects: names,
+          });
+        }
+        return template.handler(request);
+      },
+    }),
+  );
+  // The Project's own settings reads (MET-410 review R1): the demo answers with the same
+  // synthetic checks and workspace task source for every Project.
+  const settings = ["/api/status", "/api/task-source"].flatMap((path): Route[] => {
+    const route = loopApi.find((r) => r.method === "GET" && r.path === path);
+    if (route === undefined) return [];
+    return [
+      {
+        method: "GET",
+        path: `/api/projects/:project${path.slice("/api".length)}`,
+        handler: (request) => {
+          const { project: name = "" } = request.params ?? {};
+          if (!projects.some((p) => p.summary.name === name)) {
+            throw new HttpError(
+              404,
+              "unknown_project",
+              `harnessd runs no Project named "${name}".`,
+            );
+          }
+          return route.handler({ ...request, params: {} });
+        },
+      },
+    ];
+  });
+  return [
+    {
+      method: "GET",
+      path: "/api/projects",
+      handler: () => ({ projects: projects.map((p) => p.summary) }),
+    },
+    ...scoped,
+    ...old,
+    ...settings,
+    ...loopApi.filter((r) => !isProjectRoute(r.path)),
+  ];
+}
+
 const daemon = await startDaemon({
   port,
   pause,
-  routes: [
-    // A 503 ends the stream: the page's client backs off and retries it, so a scanner sees
-    // an idle network between the attempts.
-    ...ui.routes.map((route) =>
-      staticMode && route.path === "/api/events"
-        ? {
-            ...route,
-            handler: () => {
-              throw new HttpError(503, "static_demo", "the static demo has no event stream");
-            },
-          }
-        : route,
-    ),
-    ...statusRoutes(async () => {
-      await sleep(400);
-      return fresh();
-    }),
-    ...setupApi.routes,
-    ...secretRoutes({
-      store: secrets,
-      checks: async (o) => {
-        await sleep(300);
-        return connections(o.connectionsOnly);
-      },
-    }),
-    ...loopRoutes,
-    ...issueWrites,
-    ...chatRoutes,
-    ...(await staticRoutes(UI_DIR)),
-  ],
+  routes: [...projectApi(demoProjects), ...(await staticRoutes(UI_DIR))],
 });
 console.log(`harnessd demo: ${daemon.url} (synthetic data${staticMode ? ", static" : ""})`);

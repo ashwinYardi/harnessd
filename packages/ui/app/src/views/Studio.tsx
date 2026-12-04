@@ -24,6 +24,7 @@ import { needYouCommands } from "../lib/commands.ts";
 import { requestQuestionFocus } from "../lib/coordinator.ts";
 import { sharedEvents } from "../lib/events.ts";
 import { readIssueDetail } from "../lib/issue-writes.ts";
+import { projectPath, selectedProject } from "../lib/projects.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
 import {
@@ -47,7 +48,7 @@ function useOpenQuestions() {
   const [items, setItems] = useState<CoordinatorItem[]>([]);
   useEffect(() => {
     let alive = true;
-    void request<{ items?: CoordinatorItem[] }>("/api/coordinator/messages").then(
+    void request<{ items?: CoordinatorItem[] }>(projectPath("/api/coordinator/messages")).then(
       (view) => {
         if (alive) setItems((now) => mergeById(view.items ?? [], now));
       },
@@ -173,7 +174,7 @@ export function Studio({
     (row: NeedYouRow) => {
       if (row.questionId !== undefined) {
         requestQuestionFocus(row.questionId);
-        location.hash = hrefFor({ view: "coordinator" }, VIEWS);
+        location.hash = hrefFor({ view: "coordinator" }, VIEWS, selectedProject());
         return;
       }
       // A local task has no web page: its pane is the way in.

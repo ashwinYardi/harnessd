@@ -1,5 +1,7 @@
 // The Task source choice (MET-393): Linear or Local tasks. Local tasks need no Linear key
-// or team, so the Linear card leaves the page. A save writes the workspace config.
+// or team, so the Linear card leaves the page. A save writes the workspace config. Under a
+// Project (MET-410) the card reads: the Project's config.toml sets its source, so the page
+// shows it with the Project's checks and no switch.
 import type { Check } from "@harnessd/shared";
 import { useId, useState } from "react";
 import {
@@ -9,28 +11,36 @@ import {
   CardHeader,
   CardTitle,
 } from "../../components/ui/card.tsx";
+import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { toast } from "../../components/ui/toast.tsx";
 import type { TaskSourceState } from "../../hooks/useTaskSource.ts";
 import { cn } from "../../lib/cn.ts";
 import { SWITCH_NOTE, TASK_SOURCE_CHOICES, type TaskSource } from "../../lib/task-source.ts";
+import { StudioErrorState } from "../common.tsx";
 import { CheckLine } from "./parts.tsx";
 
 export function TaskSourceCard({
   taskSource,
   checks = [],
+  readOnly = false,
 }: {
-  taskSource: TaskSourceState;
+  /** The whole state on the daemon's page; the Project's page passes its read's slice. */
+  taskSource: Pick<TaskSourceState, "source" | "error" | "loading" | "retry"> &
+    Partial<Pick<TaskSourceState, "save">>;
   /** The tasks.* checks: a failing one blocks Start, so its fix shows here. */
   checks?: readonly Check[];
+  /** True under a Project: the source is read-only, set in the Project's config.toml. */
+  readOnly?: boolean;
 }) {
   const name = useId();
   const [busy, setBusy] = useState(false);
-  const { source, error } = taskSource;
+  const { source, error, loading, retry } = taskSource;
   const choose = async (next: TaskSource) => {
-    if (busy || next === source) return;
+    const { save } = taskSource;
+    if (save === undefined || busy || next === source) return;
     setBusy(true);
     try {
-      await taskSource.save(next);
+      await save(next);
       toast.add({ type: "success", title: "Task source saved", description: SWITCH_NOTE });
     } catch (e) {
       toast.add({
@@ -42,6 +52,17 @@ export function TaskSourceCard({
       setBusy(false);
     }
   };
+  // The read is in flight: the card's shape, never the disabled, unselected choices.
+  if (loading) {
+    return (
+      <Skeleton
+        aria-hidden="true"
+        className="h-36 sm:col-span-2"
+        data-slot="task-source-loading"
+        shape="card"
+      />
+    );
+  }
   return (
     <Card className="shadow-[var(--shadow-1)] sm:col-span-2" data-slot="task-source">
       <CardHeader className="pb-1">
@@ -52,11 +73,15 @@ export function TaskSourceCard({
       </CardHeader>
       <CardContent>
         {error && source === undefined ? (
-          <p className="py-2 text-destructive-foreground text-xs" role="alert">
-            Could not read the task source. {error}
-          </p>
+          <StudioErrorState
+            onRetry={() => retry()}
+            text={`Could not read the task source. ${error}`}
+          />
         ) : (
-          <fieldset className="grid gap-2 sm:grid-cols-2" disabled={busy || source === undefined}>
+          <fieldset
+            className="grid gap-2 sm:grid-cols-2"
+            disabled={busy || readOnly || source === undefined}
+          >
             <legend className="sr-only">Task source</legend>
             {TASK_SOURCE_CHOICES.map((c) => (
               <label
@@ -82,7 +107,13 @@ export function TaskSourceCard({
             ))}
           </fieldset>
         )}
-        <p className="mt-2 text-muted-foreground text-xs">{SWITCH_NOTE}</p>
+        {source !== undefined && (
+          <p className="mt-2 text-muted-foreground text-xs">
+            {readOnly
+              ? "Set in this Project’s config.toml; the add flow or the file changes it."
+              : SWITCH_NOTE}
+          </p>
+        )}
         {checks.length > 0 && (
           <ul className="mt-2 divide-y">
             {checks.map((c) => (

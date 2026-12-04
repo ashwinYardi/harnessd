@@ -73,3 +73,31 @@ export function logCharacter(
   const agent = agents.find((a) => a.name === source);
   return agent === undefined ? undefined : { name: agent.name, role: agent.role };
 }
+
+/** The Project a log line names with its "<name>: " prefix, or undefined for a global line. */
+export function logProject(
+  line: Pick<LogLine, "text">,
+  names: readonly string[],
+): string | undefined {
+  // The longest name first, so "web-app: " never reads as a Project named "web".
+  return [...names]
+    .sort((a, b) => b.length - a.length)
+    .find((name) => line.text.startsWith(`${name}: `));
+}
+
+/**
+ * The lines Logs shows (MET-410). The log is global. With two or more Projects it shows the
+ * selected Project's lines and the global lines by default; `all` shows every Project.
+ */
+export function projectLines<T extends Pick<LogLine, "text">>(
+  lines: readonly T[],
+  names: readonly string[],
+  project: string | undefined,
+  all: boolean,
+): readonly T[] {
+  if (all || project === undefined || names.length < 2) return lines;
+  return lines.filter((line) => {
+    const owner = logProject(line, names);
+    return owner === undefined || owner === project;
+  });
+}

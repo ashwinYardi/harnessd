@@ -1,35 +1,60 @@
 // The app shell: a left sidebar of views with the loop state and the one pause control, a
 // header with the live context, the optional detail pane, and the command palette (Cmd+K)
-// that runs every action.
+// that runs every action. The root reads the Projects first (MET-410): the shell below is
+// keyed by the selected Project, so a switch drops the old Project's view state, closes its
+// stream and opens the new one before any view of the new Project reads.
 
-import type { AgentView, RunView } from "@harnessd/shared";
+import type { AgentView, ProjectSummary, RunView } from "@harnessd/shared";
+import { PanelLeftIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHarnessd } from "./api.ts";
 import { IssueDetailPane } from "./components/board/IssueDetailPane.tsx";
 import { signalNewIssue } from "./components/board/signals.ts";
+import { BrandMark, BrandWordmark } from "./components/brand-mark.tsx";
 import {
   CoordinatorThread,
   OPEN_ISSUE_EVENT,
   useCoordinatorState,
 } from "./components/coordinator-thread.tsx";
+import { Button } from "./components/ui/button.tsx";
 import { CommandPalette } from "./components/ui/command.tsx";
-import { SidebarInset } from "./components/ui/sidebar.tsx";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "./components/ui/dialog.tsx";
+import { Sidebar, SidebarHeader, SidebarInset } from "./components/ui/sidebar.tsx";
+import { Skeleton } from "./components/ui/skeleton.tsx";
 import { useLoop } from "./hooks/useLoop.ts";
 import { usePause } from "./hooks/usePause.ts";
+import { requestAddProject, useProjects, useSelectedProject } from "./hooks/useProjects.ts";
 import { useRoute } from "./hooks/useRoute.ts";
 import { useStatus } from "./hooks/useStatus.ts";
 import { useTaskSource } from "./hooks/useTaskSource.ts";
 import { type Theme, useTheme } from "./hooks/useTheme.ts";
 import { needsYou } from "./lib/board.ts";
-import { type Command, OPEN_COORDINATOR_PANEL, type ViewCommand } from "./lib/commands.ts";
+import {
+  type Command,
+  OPEN_COORDINATOR_PANEL,
+  projectCommands,
+  SWITCHER_GO_KEY,
+  type ViewCommand,
+} from "./lib/commands.ts";
+import { sharedEvents } from "./lib/events.ts";
 import { activeLimits } from "./lib/limits.ts";
-import { firstRoute, type SettingsPage, type ShellContext, type View } from "./lib/route.ts";
+import { projectLines } from "./lib/log.ts";
+import {
+  firstRoute,
+  type Route,
+  type SettingsPage,
+  type ShellContext,
+  type View,
+} from "./lib/route.ts";
 import { blockingAreas, startState } from "./lib/setup.ts";
 import { goToView, isPaletteShortcut, isTypingTarget } from "./lib/shortcut.ts";
 import { GO_CHORD, ROUTES } from "./routes.tsx";
 import { AppHeader } from "./shell/AppHeader.tsx";
 import { AppSidebar } from "./shell/AppSidebar.tsx";
 import { type Detail, DetailPane, DetailPaneProvider } from "./shell/DetailPane.tsx";
+import { PauseButton } from "./shell/PauseButton.tsx";
+import { ProjectSwitcher, type ProjectSwitcherProps } from "./shell/ProjectSwitcher.tsx";
+import { StudioErrorState } from "./views/common.tsx";
 
 /** One clock for every elapsed time on the page, so they tick together. */
 function useNow(ms = 1000): Date {
@@ -44,15 +69,117 @@ function useNow(ms = 1000): Date {
 type AppCommand = Command & { run: () => void };
 
 const NO_COMMANDS: readonly ViewCommand[] = [];
+const NO_PROJECTS: readonly ProjectSummary[] = [];
 
+const PHONE_QUERY = "(width < 640px)";
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
-export function App() {
+export interface AppProps {
+  /** Opens the Add Project flow (the next part fills it). Default: the add event. */
+  onAddProject?: () => void;
+}
+
+/**
+ * The root: the Projects and the selected one, then the shell for that Project. Until the
+ * list answers, the rail shows the switcher's loading state and no view reads, because an
+ * unscoped Project route answers 409 with two or more Projects.
+ */
+export function App({ onAddProject = requestAddProject }: AppProps = {}) {
+  const { route, project: hashName, go, goProject } = useRoute();
+  const { projects, retry, apply } = useProjects();
+  const selection = useSelectedProject(projects, hashName, goProject);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  // A switch rebuilds the rail: focus goes back to the switcher, where the keyboard was.
+  const switched = useRef(false);
+  const select = useCallback(
+    (name: string) => {
+      setSwitcherOpen(false);
+      switched.current = true;
+      goProject(name);
+    },
+    [goProject],
+  );
+  const switcher: Omit<ProjectSwitcherProps, "repo"> = {
+    projects,
+    selected: selection.name,
+    onSelect: select,
+    onRetry: retry,
+    onAddProject,
+    open: switcherOpen,
+    onOpenChange: setSwitcherOpen,
+    focusOnMount: switched.current,
+  };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each new Project clears the flag
+  useEffect(() => {
+    switched.current = false;
+  }, [selection.name]);
+  if (!selection.settled) return <PendingShell switcher={switcher} />;
+  return (
+    <ProjectShell
+      key={selection.name ?? ""}
+      applyProjects={apply}
+      go={go}
+      route={route}
+      switcher={switcher}
+    />
+  );
+}
+
+/** The shell while GET /api/projects is in flight: the rail with the switcher loading. */
+function PendingShell({ switcher }: { switcher: Omit<ProjectSwitcherProps, "repo"> }) {
+  return (
+    <div className="flex h-full overflow-hidden" data-slot="projects-pending">
+      <Sidebar aria-label="Views" className="gap-3 md:gap-5">
+        <SidebarHeader className="gap-1 px-2 pt-3 pb-0 md:px-3 md:pt-4">
+          <div
+            role="img"
+            aria-label="harnessd"
+            className="hidden min-w-0 items-center gap-2 px-2 py-1 md:flex"
+          >
+            <BrandMark className="size-7 shrink-0" tiled />
+            <BrandWordmark className="block h-3.5 w-auto" />
+          </div>
+          <ProjectSwitcher {...switcher} repo={undefined} />
+        </SidebarHeader>
+        <div aria-hidden="true" className="grid gap-1.5 px-3 md:px-4">
+          {ROUTES.map((r) => (
+            <Skeleton className="h-6 md:h-5" key={r.id} />
+          ))}
+        </div>
+      </Sidebar>
+      <SidebarInset>
+        <main
+          aria-busy={switcher.projects.status === "loading"}
+          aria-label="Projects"
+          className="flex flex-1 flex-col p-4 md:p-6"
+          id="main"
+        >
+          {switcher.projects.status === "error" && (
+            <StudioErrorState
+              onRetry={switcher.onRetry}
+              text={`Could not read the Projects. ${switcher.projects.error}`}
+            />
+          )}
+        </main>
+      </SidebarInset>
+    </div>
+  );
+}
+
+interface ProjectShellProps {
+  route: Route;
+  go: (next: Route | { view: View }) => void;
+  switcher: Omit<ProjectSwitcherProps, "repo">;
+  /** The `projects` event after a live add (MET-409). */
+  applyProjects: (view: { projects: ProjectSummary[] }) => void;
+}
+
+/** The shell of one Project: every read, the stream and the view state belong to it. */
+function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps) {
   const loop = useLoop();
   // The third callback refills the loop state when the stream asks for a snapshot (MET-293).
   const api = useHarnessd(loop.applyLive, loop.applySnapshot, loop.refresh);
   const now = useNow();
-  const { route, go } = useRoute();
   const { theme, setTheme } = useTheme();
   const pause = usePause(api.pause, api.setPause);
   const status = useStatus();
@@ -69,7 +196,10 @@ export function App() {
     ]);
     return checksRead && loopRead;
   }, [refreshStatus, refreshLoop]);
-  const taskSource = useTaskSource(afterSourceSave);
+  const taskSource = useTaskSource(
+    afterSourceSave,
+    switcher.selected === undefined && switcher.projects.status === "ready",
+  );
   // A save whose refresh failed settles on the next full read of the checks, once the loop
   // reads too: the loop's blockers belong to the new source as much as the checks do.
   const { settle: settleSource, stale: sourceStale } = taskSource;
@@ -101,6 +231,24 @@ export function App() {
   useEffect(() => {
     if (checks.status === "ready") void refreshLoop();
   }, [checks, refreshLoop]);
+  const [phone, setPhone] = useState(() => matchMedia(PHONE_QUERY).matches);
+  const [showDrawer, setDrawerOpen] = useState(false);
+  const drawerOpen = phone && showDrawer;
+  useEffect(() => {
+    const media = matchMedia(PHONE_QUERY);
+    const resize = () => {
+      setPhone(media.matches);
+      if (!media.matches) setDrawerOpen(false);
+    };
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+  const drawerTrigger = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (switcher.focusOnMount && phone) {
+      drawerTrigger.current?.focus({ preventScroll: true });
+    }
+  }, [switcher.focusOnMount, phone]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   // The active view's own palette commands (MET-326). They are keyed to the view that set
   // them, so a view change drops stale ones with no effect-order race (MET-328): a child's
@@ -150,6 +298,9 @@ export function App() {
   }, [route.view]);
 
   const goTo = useCallback((view: View) => go({ view }), [go]);
+  const { onOpenChange: openSwitcher, onSelect: selectProject, onAddProject } = switcher;
+  const projectList = switcher.projects.status === "ready" ? switcher.projects.data : NO_PROJECTS;
+  const projectNames = useMemo(() => projectList.map((p) => p.name), [projectList]);
 
   useEffect(() => {
     let prev: { key: string; at: number } | undefined;
@@ -161,13 +312,27 @@ export function App() {
       }
       if (
         isTypingTarget(e.target as HTMLElement | null) ||
-        document.querySelector("[role=dialog]")
+        document.querySelector("[role=dialog]:not([data-slot=sidebar-drawer])")
       ) {
         return;
       }
       // "G then B" within a second goes to Board; likewise S, C, T, L and the comma. The
       // chord is the routes table's go keys.
       const fresh = prev && Date.now() - prev.at < 1000 ? prev.key : undefined;
+      // "G then P" opens the Project switcher (MET-410).
+      if (
+        fresh === "g" &&
+        e.key.toLowerCase() === SWITCHER_GO_KEY &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        e.preventDefault();
+        if (phone) setDrawerOpen(true);
+        openSwitcher(true);
+        prev = undefined;
+        return;
+      }
       const view = goToView(e, fresh, GO_CHORD);
       prev = { key: e.key.toLowerCase(), at: Date.now() };
       if (view) {
@@ -178,7 +343,10 @@ export function App() {
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [goTo]);
+  }, [goTo, openSwitcher, phone]);
+
+  // A Project added while the daemon runs joins the switcher at once (MET-409).
+  useEffect(() => sharedEvents().subscribe("projects", applyProjects), [applyProjects]);
 
   // The coordinator chat over the board (MET-313): the pane the palette command and the
   // Board header button open. The pane holds one detail, so an issue detail replaces it
@@ -235,6 +403,7 @@ export function App() {
         }),
       ),
       ...viewCommands,
+      ...projectCommands(projectList, switcher.selected, selectProject, onAddProject),
       ...(["harnesses", "connections", "team"] as const).map(
         (page): AppCommand => ({
           id: `settings-${page}`,
@@ -335,6 +504,10 @@ export function App() {
     api.retry,
     openCoordinatorPanel,
     viewCommands,
+    projectList,
+    switcher.selected,
+    selectProject,
+    onAddProject,
   ]);
 
   const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;
@@ -370,7 +543,16 @@ export function App() {
   }, [agents]);
 
   const shell: ShellContext = {
-    api,
+    api:
+      route.view !== "logs" && api.logs.status === "ready"
+        ? {
+            ...api,
+            logs: {
+              status: "ready",
+              data: [...projectLines(api.logs.data, projectNames, switcher.selected, false)],
+            },
+          }
+        : api,
     holds,
     loop,
     now,
@@ -381,6 +563,7 @@ export function App() {
     taskSource,
     coordinator,
     setViewCommands,
+    projects: { names: projectNames, selected: switcher.selected },
   };
   const Active = ROUTES.find((r) => r.id === route.view)?.component;
   const [detail, setDetail] = useState<Detail | undefined>(undefined);
@@ -418,31 +601,40 @@ export function App() {
     setClosingDetail(undefined);
   }, [panedView]);
 
+  const sidebar = (props: { drawer?: boolean; onNavigate?: () => void }) => (
+    <AppSidebar
+      blockers={loop.loop?.blocking.length ?? 0}
+      connection={api.connection}
+      coordinator={coordinator}
+      failingChecks={failingChecks}
+      fresh={api.fresh}
+      loopState={loop.loop?.state ?? "running"}
+      modKey={IS_MAC ? "⌘" : "Ctrl"}
+      needsYou={waiting}
+      onOpenPalette={() => setPaletteOpen(true)}
+      onTogglePause={pause.toggle}
+      pause={pause.view}
+      {...props}
+      switcher={{
+        ...switcher,
+        open: switcher.open && (props.drawer ?? !drawerOpen),
+        repo: loop.loop?.repo,
+        drawer: props.drawer ?? false,
+      }}
+      running={running}
+      view={route.view}
+    />
+  );
   return (
     <DetailPaneProvider value={detailPane}>
-      <div className="flex h-full overflow-hidden">
+      <div className="flex h-full overflow-hidden" data-app-fresh={api.fresh || undefined}>
         <a
           className="sr-only z-50 rounded-md bg-background px-3 py-2 text-sm focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:ring-2 focus:ring-ring"
           href="#main"
         >
           Skip to content
         </a>
-        <AppSidebar
-          blockers={loop.loop?.blocking.length ?? 0}
-          connection={api.connection}
-          coordinator={coordinator}
-          failingChecks={failingChecks}
-          fresh={api.fresh}
-          loopState={loop.loop?.state ?? "running"}
-          modKey={IS_MAC ? "⌘" : "Ctrl"}
-          needsYou={waiting}
-          onOpenPalette={() => setPaletteOpen(true)}
-          onTogglePause={pause.toggle}
-          pause={pause.view}
-          repo={loop.loop?.repo}
-          running={running}
-          view={route.view}
-        />
+        {!phone && sidebar({})}
         <SidebarInset>
           <AppHeader
             boardDown={boardDown}
@@ -458,7 +650,11 @@ export function App() {
               loop.loop?.state === "setup" && route.view !== "settings"
                 ? {
                     ready: startState(
-                      status.status.status === "ready" ? status.status.data : undefined,
+                      switcher.selected !== undefined
+                        ? []
+                        : status.status.status === "ready"
+                          ? status.status.data
+                          : undefined,
                       loop.loop,
                       taskSource.source,
                       taskSource.settling,
@@ -470,6 +666,55 @@ export function App() {
                 : undefined
             }
             title={title}
+            mobileAction={
+              phone &&
+              !drawerOpen && (
+                <div className="shrink-0 sm:hidden">
+                  <PauseButton onToggle={pause.toggle} status={title} view={pause.view} />
+                </div>
+              )
+            }
+            navigation={
+              phone && (
+                <Dialog
+                  open={drawerOpen}
+                  onOpenChange={(open) => {
+                    setDrawerOpen(open);
+                    if (!open) openSwitcher(false);
+                  }}
+                >
+                  <DialogTrigger
+                    render={
+                      <Button
+                        aria-label={
+                          switcher.selected ? `Open sidebar · ${switcher.selected}` : "Open sidebar"
+                        }
+                        className="max-w-28 shrink-0 gap-1.5 px-1.5 sm:hidden"
+                        ref={drawerTrigger}
+                        size="sm"
+                        variant="ghost"
+                      />
+                    }
+                  >
+                    <PanelLeftIcon aria-hidden="true" />
+                    {switcher.selected && <span className="truncate">{switcher.selected}</span>}
+                  </DialogTrigger>
+                  <DialogContent
+                    className="inset-y-0 left-0 h-full max-h-none w-[232px] -translate-x-0 translate-y-0 rounded-none bg-sidebar transition-[translate,opacity] duration-(--dur-view) data-ending-style:-translate-x-full data-starting-style:-translate-x-full motion-reduce:transition-none sm:hidden"
+                    data-slot="sidebar-drawer"
+                  >
+                    <DialogTitle className="sr-only">Sidebar</DialogTitle>
+                    {sidebar({
+                      drawer: true,
+                      onNavigate: () => {
+                        setDrawerOpen(false);
+                        openSwitcher(false);
+                      },
+                    })}
+                  </DialogContent>
+                </Dialog>
+              )
+            }
           />
           <main
             aria-label={title}
@@ -477,7 +722,16 @@ export function App() {
             id="main"
             tabIndex={-1}
           >
-            {Active ? <Active {...shell} /> : null}
+            {/* The view change (motion.md): the view fades in and rises 6 px over 260 ms.
+                A Project switch rebuilds the shell, so the new Project's view plays it too.
+                Reduced motion shows it at once. */}
+            <div
+              className="flex min-h-0 flex-1 flex-col motion-safe:animate-chat-entry"
+              data-slot="view-enter"
+              key={route.view}
+            >
+              {Active ? <Active {...shell} /> : null}
+            </div>
           </main>
         </SidebarInset>
         {/* The pane stays mounted while the view changes away from a pane with an edit that asked to stay. */}

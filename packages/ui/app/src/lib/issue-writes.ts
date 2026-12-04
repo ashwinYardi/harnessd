@@ -3,6 +3,7 @@
 // a retry of the same action reuses it, a new action makes a new one.
 import type { BoardIssue, IssueDetail } from "@harnessd/shared";
 import { ApiError, post, request } from "../api.ts";
+import { projectPath } from "./projects.ts";
 
 /** A fresh idempotency key, as the routes require (8 to 128 characters). */
 export function newIdempotencyKey(): string {
@@ -73,7 +74,7 @@ export async function moveIssue(
   keys: IdempotencyKeys,
 ): Promise<BoardIssue> {
   const fingerprint = moveFingerprint(key, input);
-  const issue = await post<BoardIssue>(`/api/issues/${encodeURIComponent(key)}/move`, {
+  const issue = await post<BoardIssue>(projectPath(`/api/issues/${encodeURIComponent(key)}/move`), {
     state: input.state,
     ...(input.after === undefined ? {} : { after: input.after }),
     idempotencyKey: keys.take(fingerprint),
@@ -95,7 +96,7 @@ const createFingerprint = (input: CreateInput): string =>
 /** Creates an issue through `POST /api/issues`; no state, so it starts in Backlog. */
 export async function createIssue(input: CreateInput, keys: IdempotencyKeys): Promise<BoardIssue> {
   const fingerprint = createFingerprint(input);
-  const issue = await post<BoardIssue>("/api/issues", {
+  const issue = await post<BoardIssue>(projectPath("/api/issues"), {
     title: input.title,
     ...(input.description === undefined ? {} : { description: input.description }),
     ...(input.milestone === undefined ? {} : { milestone: input.milestone }),
@@ -121,7 +122,7 @@ export async function editIssue(
   keys: IdempotencyKeys,
 ): Promise<BoardIssue> {
   const fingerprint = editFingerprint(key, input);
-  const issue = await post<BoardIssue>(`/api/issues/${encodeURIComponent(key)}/edit`, {
+  const issue = await post<BoardIssue>(projectPath(`/api/issues/${encodeURIComponent(key)}/edit`), {
     ...(input.title === undefined ? {} : { title: input.title }),
     ...(input.description === undefined ? {} : { description: input.description }),
     idempotencyKey: keys.take(fingerprint),
@@ -139,7 +140,7 @@ export async function commentIssue(
   keys: IdempotencyKeys,
 ): Promise<void> {
   const fingerprint = commentFingerprint(key, body);
-  await post(`/api/issues/${encodeURIComponent(key)}/comment`, {
+  await post(projectPath(`/api/issues/${encodeURIComponent(key)}/comment`), {
     body,
     idempotencyKey: keys.take(fingerprint),
   });
@@ -148,5 +149,5 @@ export async function commentIssue(
 
 /** Reads one issue through `GET /api/issues/<key>` for the detail pane. */
 export function readIssueDetail(key: string): Promise<IssueDetail> {
-  return request<IssueDetail>(`/api/issues/${encodeURIComponent(key)}`);
+  return request<IssueDetail>(projectPath(`/api/issues/${encodeURIComponent(key)}`));
 }

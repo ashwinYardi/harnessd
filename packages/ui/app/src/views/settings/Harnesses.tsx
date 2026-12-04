@@ -42,6 +42,7 @@ import { harnessCommands, type ViewCommand } from "../../lib/commands.ts";
 import { sharedEvents } from "../../lib/events.ts";
 import { resetClock } from "../../lib/limits.ts";
 import { jobKey, providerList, providerRow } from "../../lib/opencode.ts";
+import { selectedProject } from "../../lib/projects.ts";
 import { hrefFor } from "../../lib/route.ts";
 import { harnessService } from "../../lib/services.ts";
 import { harnessSummary } from "../../lib/setup.ts";
@@ -444,7 +445,7 @@ function OpencodeProviderList({
             <code className="font-mono">deepseek/deepseek-chat</code> in{" "}
             <a
               className="rounded-sm text-foreground underline underline-offset-4 outline-ring focus-visible:outline-2"
-              href={hrefFor({ view: "settings", page: "team" }, ROUTES)}
+              href={hrefFor({ view: "settings", page: "team" }, ROUTES, selectedProject())}
             >
               Team
             </a>

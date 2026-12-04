@@ -8,6 +8,7 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import type { Check } from "@harnessd/shared";
 import { createApp, type DaemonApp, type RunChecks } from "../app.ts";
 import { loadConfig } from "../config/load.ts";
 import { createProject, loadConfigForRepo } from "../config/project.ts";
@@ -955,6 +956,62 @@ test("each Project answers under /api/projects/<name>/; the old routes answer 40
     // The global routes keep their unprefixed paths.
     assert.equal((await call(daemon.url, "GET", "/api/pause")).status, 200);
     assert.equal((await call(daemon.url, "GET", "/api/logs")).status, 200);
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
+
+test("review R1: each Project's task-source and status answer under /api/projects/<name>/, bound to it", async () => {
+  const seen: Array<{ repoDir: string; project?: string | null | undefined }> = [];
+  const projectChecksFixture: Check[] = [
+    { id: "linear.key", state: "ok", detail: "Key set", fix: "" },
+  ];
+  const { app, fakes, repos } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    projectConfig: { a: 'task_source = "markdown"\n' },
+    checks: async (o) => {
+      seen.push({ repoDir: o.repoDir, project: o.project });
+      return o.project === undefined ? [] : projectChecksFixture;
+    },
+  });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    // The Project's task source: a's own config layer sets markdown; b sets none.
+    const a = await call(daemon.url, "GET", "/api/projects/a/task-source");
+    assert.equal(a.status, 200);
+    assert.deepEqual(a.body, { source: "markdown", configured: "markdown" });
+    const b = await call(daemon.url, "GET", "/api/projects/b/task-source");
+    assert.equal(b.status, 200);
+    assert.equal((b.body as { configured: string | null }).configured, null);
+    assert.ok(
+      (b.body as { source: string }).source === "linear" ||
+        (b.body as { source: string }).source === "markdown",
+    );
+
+    // The Project's status runs with the Project's repo and name, and answers with them.
+    const status = await call(daemon.url, "GET", "/api/projects/a/status");
+    assert.equal(status.status, 200);
+    assert.deepEqual(status.body, { checks: projectChecksFixture });
+    assert.equal(seen.at(-1)?.project, "a");
+    assert.equal(seen.at(-1)?.repoDir, repos.a);
+    // One run at a time per Project: a second call shares the first's run.
+    const before = seen.length;
+    await call(daemon.url, "GET", "/api/projects/a/status");
+    assert.equal(seen.length, before + 1);
+
+    // The unscoped status keeps answering for the daemon, with no Project binding.
+    const wide = await call(daemon.url, "GET", "/api/status");
+    assert.equal(wide.status, 200);
+    assert.deepEqual(wide.body, { checks: [] });
+    assert.equal(seen.at(-1)?.project, undefined);
+
+    // An unknown name is 404 unknown_project, on both reads.
+    for (const path of ["/api/projects/zzz/status", "/api/projects/zzz/task-source"]) {
+      const answer = await call(daemon.url, "GET", path);
+      assert.equal(answer.status, 404, path);
+      assert.equal(answer.body.error, "unknown_project", path);
+    }
   } finally {
     await close(app, fakes);
     await daemon.close();

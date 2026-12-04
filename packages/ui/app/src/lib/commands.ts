@@ -193,3 +193,37 @@ export function harnessCommands(
     },
   ];
 }
+
+/** The second key of "G then P", which opens the Project switcher (MET-410). */
+export const SWITCHER_GO_KEY = "p";
+
+/**
+ * The palette's Project commands (MET-410): "Switch to <name>" for each Project, in the
+ * order given, then "Add Project". The selected Project's switch is disabled.
+ */
+export function projectCommands(
+  projects: readonly { name: string }[],
+  selected: string | undefined,
+  switchTo: (name: string) => void,
+  addProject: () => void,
+): ViewCommand[] {
+  return [
+    ...projects.map(
+      ({ name }): ViewCommand => ({
+        id: `project-${name}`,
+        title: `Switch to ${name}`,
+        group: "Projects",
+        keywords: ["project", "switch", "open"],
+        disabled: name === selected,
+        run: () => switchTo(name),
+      }),
+    ),
+    {
+      id: "add-project",
+      title: "Add Project",
+      group: "Projects",
+      keywords: ["new", "create", "project", "repo"],
+      run: addProject,
+    },
+  ];
+}

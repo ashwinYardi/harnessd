@@ -23,6 +23,7 @@ import { Spinner } from "../../components/ui/spinner.tsx";
 import { toast } from "../../components/ui/toast.tsx";
 import { cn } from "../../lib/cn.ts";
 import { modelField } from "../../lib/opencode.ts";
+import { selectedProject } from "../../lib/projects.ts";
 import { type OpencodeModels, readOpencodeModels, readTeam, saveTeam } from "../../setupApi.ts";
 import { StudioErrorState } from "../common.tsx";
 import { byRoleOrder, ROLE_OPTIONS } from "./team.ts";
@@ -117,11 +118,17 @@ export function Team() {
   const [tried, setTried] = useState(false);
   const [saving, setSaving] = useState(false);
   const [models, setModels] = useState<Load<OpencodeModels>>({ status: "loading" });
+  // The Project the roster was read from (review R1): the save stays bound to it, even when
+  // the selection moves while the page is open.
+  const projectRef = useRef<string | undefined>(undefined);
   const usesOpencode = rows.some((r) => r.harness === "opencode");
 
   const load = useCallback(async () => {
+    // The read and the save that follows stay in the Project the rows came from (review R1).
+    const at = selectedProject();
     try {
-      const { agents } = await readTeam();
+      const { agents } = await readTeam(at);
+      projectRef.current = at;
       setSaved({ status: "ready", data: agents });
       setRows(toRows(agents));
     } catch (e) {
@@ -189,7 +196,7 @@ export function Team() {
     }
     setSaving(true);
     try {
-      const res = await saveTeam(strip(rows));
+      const res = await saveTeam(strip(rows), undefined, undefined, projectRef.current);
       setSaved({ status: "ready", data: res.agents });
       setRows(toRows(res.agents));
       setTried(false);

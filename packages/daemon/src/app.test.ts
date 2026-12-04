@@ -233,6 +233,9 @@ test("createApp holds every method and path of the routes runLoop served", async
         "POST /api/projects",
         "POST /api/projects/:project/secrets/linear.api_key",
         "POST /api/projects/:project/secrets/linear.api_key/remove",
+        // MET-410 review R1: the Project's own settings reads, scoped only.
+        "GET /api/projects/:project/status",
+        "GET /api/projects/:project/task-source",
         ...scoped,
       ].sort(),
     );

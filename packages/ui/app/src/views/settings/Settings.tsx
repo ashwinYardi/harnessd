@@ -1,12 +1,15 @@
 // Settings (MET-28): Harnesses, Connections and Team, under one sub-nav.
 // While the loop is in setup, a banner says what blocks it, or offers Start.
-// After a self-update (MET-63), one quiet line names the old and new commit.
+// After a self-update (MET-63), one quiet line names the old and new commit. With Projects
+// (MET-410, D-091, D-092), Team is the selected Project's; Harnesses and Connections are
+// global, and each says so in one plain line.
 import type { Check } from "@harnessd/shared";
 import { PlayIcon } from "lucide-react";
 import { Button } from "../../components/ui/button.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import type { Loop } from "../../hooks/useLoop.ts";
 import { cn } from "../../lib/cn.ts";
+import { selectedProject } from "../../lib/projects.ts";
 import { hrefFor, type SettingsPage, type ShellContext } from "../../lib/route.ts";
 import { type SelfUpdate, selfUpdateLine } from "../../lib/selfUpdate.ts";
 import { startState, worst } from "../../lib/setup.ts";
@@ -16,14 +19,28 @@ import { Connections } from "./Connections.tsx";
 import { Harnesses } from "./Harnesses.tsx";
 import { Team } from "./Team.tsx";
 
-const PAGES: ReadonlyArray<{ page: SettingsPage; title: string; about: string }> = [
-  { page: "harnesses", title: "Harnesses", about: "The coding CLIs your agents run on." },
+const PAGES: ReadonlyArray<{
+  page: SettingsPage;
+  title: string;
+  about: string;
+  /** Shared by every Project (D-092), or the selected Project's own (D-091). */
+  global: boolean;
+}> = [
+  {
+    page: "harnesses",
+    title: "Harnesses",
+    about: "The coding CLIs your agents run on.",
+    global: true,
+  },
   {
     page: "connections",
     title: "Connections",
     about: "Task source, GitHub, Linear, Slack, git, the port and skills.",
+    // The task source, the Linear checks and the repo checks are the selected Project's
+    // (MET-410, review R1); the shared secret fields say so on the page itself.
+    global: false,
   },
-  { page: "team", title: "Team", about: "Each agent's role, harness and model." },
+  { page: "team", title: "Team", about: "Each agent's role, harness and model.", global: false },
 ];
 
 /** "Updated 1a2b3c4 -> 5d6e7f8, 14:02". Renders nothing when the loop has no self-update. */
@@ -106,7 +123,15 @@ function StartBanner({
   );
 }
 
-export function Settings({ loop, status, route, taskSource, setViewCommands }: ShellContext) {
+export function Settings({
+  loop,
+  status,
+  route,
+  taskSource,
+  setViewCommands,
+  projects,
+}: ShellContext) {
+  const project = projects?.selected;
   const page: SettingsPage = route.view === "settings" ? route.page : "harnesses";
   const checks =
     (status.status.status === "ready"
@@ -133,7 +158,7 @@ export function Settings({ loop, status, route, taskSource, setViewCommands }: S
               <a
                 aria-current={p.page === page ? "page" : undefined}
                 className="flex h-9 items-center gap-2 rounded-lg border border-transparent px-3 font-medium text-muted-foreground text-sm outline-none transition-[background-color,border-color,color] duration-(--dur-hover) ease-(--ease-out) hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset aria-[current=page]:border-border aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:shadow-[var(--shadow-1)]"
-                href={hrefFor({ view: "settings", page: p.page }, ROUTES)}
+                href={hrefFor({ view: "settings", page: p.page }, ROUTES, selectedProject())}
               >
                 {p.title}
                 {stateOf[p.page] && stateOf[p.page] !== "ok" && (
@@ -160,7 +185,7 @@ export function Settings({ loop, status, route, taskSource, setViewCommands }: S
               <a
                 aria-current={p.page === page ? "page" : undefined}
                 className="inline-flex min-h-9 items-center rounded-lg border border-transparent px-3 font-medium text-muted-foreground text-sm outline-none transition-[background-color,border-color,color] duration-(--dur-hover) ease-(--ease-out) focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:border-border aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:shadow-[var(--shadow-1)]"
-                href={hrefFor({ view: "settings", page: p.page }, ROUTES)}
+                href={hrefFor({ view: "settings", page: p.page }, ROUTES, selectedProject())}
                 key={p.page}
               >
                 {p.title}
@@ -168,19 +193,40 @@ export function Settings({ loop, status, route, taskSource, setViewCommands }: S
             ))}
           </nav>
           <StartBanner
-            checks={status.status.status === "ready" ? status.status.data : undefined}
+            checks={
+              project !== undefined
+                ? []
+                : status.status.status === "ready"
+                  ? status.status.data
+                  : undefined
+            }
             loop={loop}
             source={taskSource?.source}
             settling={taskSource?.settling ?? false}
           />
           <header className="mb-4 grid gap-1">
             <h2 className="studio-h2">{current?.title}</h2>
-            <p className="text-muted-foreground text-sm">{current?.about}</p>
+            <p className="text-muted-foreground text-sm">
+              {current?.global === false && project !== undefined
+                ? `${current.about.slice(0, -1)} in ${project}.`
+                : current?.about}
+            </p>
+            {current?.global && project !== undefined && (
+              <p className="text-muted-foreground text-xs" data-slot="settings-shared">
+                Shared by all Projects
+              </p>
+            )}
           </header>
           {page === "harnesses" && (
             <Harnesses onChecksChanged={status.retry} setViewCommands={setViewCommands} />
           )}
-          {page === "connections" && <Connections status={status} taskSource={taskSource} />}
+          {page === "connections" && (
+            <Connections
+              project={project}
+              status={status}
+              taskSource={project === undefined ? taskSource : undefined}
+            />
+          )}
           {page === "team" && <Team />}
         </div>
       </div>

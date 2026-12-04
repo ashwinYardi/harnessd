@@ -12,6 +12,7 @@ import { SendHorizontalIcon } from "lucide-react";
 import { type FormEvent, type KeyboardEvent, useRef, useState } from "react";
 import { cn } from "../lib/cn.ts";
 import type { WriteFailure } from "../lib/issue-writes.ts";
+import { selectedProject } from "../lib/projects.ts";
 import { hrefFor } from "../lib/route.ts";
 import { ROUTES } from "../routes.tsx";
 import { EffortMenu, type ModelList, ModelMenu } from "./model-menus.tsx";
@@ -99,7 +100,7 @@ function InlineError({ error }: { error: WriteFailure }) {
       </span>{" "}
       <a
         className="text-foreground underline decoration-border underline-offset-2 outline-none hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
-        href={hrefFor({ view: "team" }, ROUTES)}
+        href={hrefFor({ view: "team" }, ROUTES, selectedProject())}
       >
         Open the Team view
       </a>

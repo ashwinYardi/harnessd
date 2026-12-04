@@ -15,6 +15,7 @@ import {
 } from "../api.ts";
 import { registerHarnessRefill } from "../setupApi.ts";
 import { connectEvents, type EventsStatus, sharedEvents } from "./events.ts";
+import { selectProject } from "./projects.ts";
 
 const test = (name: string, fn: (t: TestContext) => Promise<void>) =>
   runTest(name, { timeout: 2_000 }, fn);
@@ -665,6 +666,37 @@ test("the shared client takes a refetch registered after it was made", async () 
   await statuses.next((s) => s.fresh);
   assert.deepEqual(reasons, ["snapshot-required"], "the late refetch is the one that runs");
   client.close();
+});
+
+test("a Project change closes the old stream and opens the selected Project's (MET-410)", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const first = server.respond();
+  selectProject("api");
+  const client = sharedEvents({ fetch: server.fetch, timers });
+  const seen: string[] = [];
+  client.subscribe("pause", () => seen.push("old"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(server.requests.at(-1)?.url, "/api/projects/api/events");
+  assert.equal(sharedEvents(), client, "the same Project keeps the one stream");
+
+  server.respond();
+  selectProject("web");
+  const next = sharedEvents({ fetch: server.fetch, timers });
+  assert.notEqual(next, client, "a new Project gets a new stream");
+  assert.equal(first.closed, true, "the old Project's stream is closed");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(server.requests.at(-1)?.url, "/api/projects/web/events");
+  // No event of the old stream reaches a handler: its subscribers are gone with it.
+  assert.deepEqual(seen, []);
+
+  // The legacy loop keeps the old stream.
+  server.respond();
+  selectProject(undefined);
+  const legacy = sharedEvents({ fetch: server.fetch, timers });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(server.requests.at(-1)?.url, "/api/events");
+  legacy.close();
 });
 
 test("through the production reads: a reconnect with zero replay frames stays not fresh until the stream proves it", async () => {

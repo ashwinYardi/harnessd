@@ -41,6 +41,7 @@ import { Spinner } from "../components/ui/spinner.tsx";
 import { Switch } from "../components/ui/switch.tsx";
 import { cn } from "../lib/cn.ts";
 import { tokens } from "../lib/format.ts";
+import { selectedProject } from "../lib/projects.ts";
 import type { ShellContext } from "../lib/route.ts";
 import {
   readHarnesses,
@@ -151,6 +152,8 @@ interface Loaded {
   revision: string | undefined;
   limits: TeamLimits | undefined;
   skills: TeamSkill[] | undefined;
+  /** The Project the roster came from (review R1): every save below stays bound to it. */
+  project: string | undefined;
 }
 
 type Read =
@@ -377,24 +380,29 @@ export function MemberSheet({
   const agentView = snapshot?.agents.find((a) => a.name === agentName);
 
   const [read, setRead] = useState<Read>({ status: "loading" });
-  const load = useCallback(async (): Promise<Loaded | undefined> => {
-    try {
-      const res = await readTeam();
-      const agents = res.agents ?? [];
-      const loaded: Loaded = {
-        agents,
-        member: agents.find((a) => a.name === agentName),
-        revision: res.revision,
-        limits: res.limits,
-        skills: res.skills,
-      };
-      setRead({ status: "ready", ...loaded });
-      return loaded;
-    } catch (e) {
-      setRead({ status: "error", error: message(e) });
-      return undefined;
-    }
-  }, [agentName]);
+  // `at` binds the read to one Project (review R1); a later save of these rows stays there.
+  const load = useCallback(
+    async (at = selectedProject()): Promise<Loaded | undefined> => {
+      try {
+        const res = await readTeam(at);
+        const agents = res.agents ?? [];
+        const loaded: Loaded = {
+          agents,
+          member: agents.find((a) => a.name === agentName),
+          revision: res.revision,
+          limits: res.limits,
+          skills: res.skills,
+          project: at,
+        };
+        setRead({ status: "ready", ...loaded });
+        return loaded;
+      } catch (e) {
+        setRead({ status: "error", error: message(e) });
+        return undefined;
+      }
+    },
+    [agentName],
+  );
   useEffect(() => {
     void load();
   }, [load]);
@@ -529,9 +537,10 @@ export function MemberSheet({
             : { name: row.name, role: row.role, harness: row.harness, model: row.model },
         );
       try {
-        const res = await saveTeam(rowsFor(read, change), read.revision, sentLayer);
+        // The save stays in the Project the sheet read (review R1), not the selection now.
+        const res = await saveTeam(rowsFor(read, change), read.revision, sentLayer, read.project);
         done?.();
-        await load();
+        await load(read.project);
         setNotice({
           kind: "saved",
           what,
@@ -585,15 +594,20 @@ export function MemberSheet({
     busyRef.current = true;
     setBusy(true);
     setNotice({ kind: "saving", what: "token budget" });
+    // The save stays in the Project the sheet read (review R1), not the selection now.
+    const at = read.status === "ready" ? read.project : undefined;
     try {
-      await saveTokenBudget({
-        ...budgetChanged,
-        ...(sentLayer === undefined ? {} : { layer: sentLayer }),
-        revision: limits.revision,
-      });
+      await saveTokenBudget(
+        {
+          ...budgetChanged,
+          ...(sentLayer === undefined ? {} : { layer: sentLayer }),
+          revision: limits.revision,
+        },
+        at,
+      );
       setBudgetDraft({});
       setNotice({ kind: "saved", what: "token budget" });
-      await load();
+      await load(at);
       onChanged();
     } catch (e) {
       if (e instanceof ApiError && e.status === 409 && e.code === "stale_limits") {
@@ -607,7 +621,7 @@ export function MemberSheet({
       busyRef.current = false;
       setBusy(false);
     }
-  }, [budgetChanged, budgetInvalid, limits, load, onChanged, sentLayer]);
+  }, [budgetChanged, budgetInvalid, limits, load, onChanged, read, sentLayer]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {

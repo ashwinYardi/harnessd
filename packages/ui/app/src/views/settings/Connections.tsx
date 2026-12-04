@@ -1,6 +1,9 @@
 // Settings → Connections (MET-28): GitHub, Linear, Slack, git, the port and the skill pack,
 // each with its doctor checks, the fix for a failure and Check again. Linear and Slack take
-// their secret in a write-only field (MET-33). No secret is ever shown.
+// their secret in a write-only field (MET-33). No secret is ever shown. Under a Project
+// (MET-410), the page shows the Project's own task source and its connection checks, read
+// through its scoped routes (review R1), and its own Linear key card (MET-409); the daemon's
+// shared secret fields stay, and one plain line names what remains shared.
 import { RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ServiceLogo } from "../../components/service-logo.tsx";
@@ -15,13 +18,15 @@ import {
 import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import type { Status } from "../../hooks/useStatus.ts";
-import type { TaskSourceState } from "../../hooks/useTaskSource.ts";
-import { type SecretId, type SecretState, secretFor } from "../../lib/secrets.ts";
+import { useStatus } from "../../hooks/useStatus.ts";
+import { type TaskSourceState, useTaskSource } from "../../hooks/useTaskSource.ts";
+import { type SecretId, type SecretSpec, type SecretState, secretFor } from "../../lib/secrets.ts";
 import { connectionService } from "../../lib/services.ts";
 import { connectionCards } from "../../lib/setup.ts";
 import { checksFor } from "../../lib/task-source.ts";
-import { readSecrets } from "../../setupApi.ts";
+import { readProjectStatus, readSecrets } from "../../setupApi.ts";
 import { StudioEmptyState, StudioErrorState } from "../common.tsx";
+import { ProjectKey } from "./ProjectKey.tsx";
 import { CheckLine, StateBadge } from "./parts.tsx";
 import { SecretField } from "./SecretField.tsx";
 import { TaskSourceCard } from "./TaskSourceCard.tsx";
@@ -64,6 +69,25 @@ function useCardOrder(loads: number, ids: () => string[]): (a: string, b: string
 }
 
 export function Connections({
+  project,
+  status,
+  taskSource,
+}: {
+  project?: string | undefined;
+  status: Status;
+  taskSource?: TaskSourceState | undefined;
+}) {
+  const linear = secretFor("linear");
+  // The selected Project's page reads its own scoped routes; it is keyed by the Project, so
+  // a switch rebuilds it and no data from the old one shows (MET-410, review R1).
+  if (project !== undefined && linear !== undefined) {
+    return <ProjectConnections key={project} project={project} spec={linear} />;
+  }
+  return <GlobalConnections status={status} taskSource={taskSource} />;
+}
+
+/** The daemon's page: the workspace checks, the global Linear and Slack keys (MET-33). */
+function GlobalConnections({
   status,
   taskSource,
 }: {
@@ -160,6 +184,145 @@ export function Connections({
                         ? secrets
                         : (secrets[spec.id] ?? {
                             id: spec.id,
+                            set: false,
+                            source: null,
+                            stored: false,
+                          })
+                    }
+                    title={card.title}
+                  />
+                )}
+              </CardContent>
+            </Card>
+          );
+        })}
+    </div>
+  );
+}
+
+/** The selected Project's page (MET-410, review R1): its task source, its key and its checks. */
+function ProjectConnections({ project, spec }: { project: string; spec: SecretSpec }) {
+  const scoped = useStatus(useCallback(() => readProjectStatus(project), [project]));
+  // The hook reads this Project's scoped task-source route (review R1); the owner is keyed
+  // by the Project, so a switch rebuilds it and the three states reset.
+  const taskSource = useTaskSource(undefined, true);
+  const { secrets, put, retry } = useSecrets();
+  const s = scoped.status;
+  const linearChecks = s.status === "ready" ? s.data.filter((c) => c.id.startsWith("linear.")) : [];
+  // The card filter stays on the task source (review R1): while the read is loading or
+  // failed the source is unknown, so the linear checks pass through unfiltered and the
+  // Project's own answer never moves a card.
+  const cards =
+    s.status === "ready"
+      ? connectionCards(checksFor(s.data, taskSource.source) ?? []).filter((c) => c.id !== "linear")
+      : [];
+  const byOrder = useCardOrder(scoped.loads, () =>
+    [...cards].sort((a, b) => Number(a.state === "ok") - Number(b.state === "ok")).map((c) => c.id),
+  );
+  if (s.status === "loading") {
+    return (
+      <div className="grid gap-3 sm:grid-cols-2" aria-hidden="true">
+        {["a", "b", "c", "d", "e", "f"].map((k) => (
+          <Skeleton className="h-36" key={k} shape="card" />
+        ))}
+      </div>
+    );
+  }
+  if (s.status === "error") {
+    return (
+      <StudioErrorState onRetry={scoped.retry} text={`Could not run the checks. ${s.error}`} />
+    );
+  }
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      <p className="text-muted-foreground text-xs sm:col-span-2" data-slot="connections-project">
+        The GitHub sign-in, the Slack webhook, the port and the skill pack are the daemon’s, shared
+        by all Projects.
+      </p>
+      <TaskSourceCard
+        checks={s.status === "ready" ? s.data.filter((c) => c.id.startsWith("tasks.")) : []}
+        readOnly
+        taskSource={taskSource}
+      />
+      <Card className="shadow-[var(--shadow-1)]">
+        <CardHeader className="pb-1">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ServiceLogo service="linear" />
+            Linear for {project}
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <ProjectKey
+            onSaved={(_state, checks) => scoped.replace("linear.", checks)}
+            project={project}
+            spec={spec}
+            title={`${project} Linear`}
+          />
+          {linearChecks.length > 0 && (
+            <ul className="divide-y">
+              {linearChecks.map((c) => (
+                <CheckLine check={c} key={c.id} />
+              ))}
+            </ul>
+          )}
+        </CardContent>
+      </Card>
+      {[...cards]
+        .sort((a, b) => byOrder(a.id, b.id))
+        .map((card) => {
+          // Only the Slack webhook is a daemon-wide secret; the Project's Linear key has its
+          // card above, and GitHub takes no secret here.
+          const specOf = card.id === "slack" ? secretFor(card.id) : undefined;
+          const logo = connectionService(card.id);
+          return (
+            <Card className="shadow-[var(--shadow-1)]" key={card.id}>
+              <CardHeader className="pb-1">
+                <div className="min-w-0 flex-1">
+                  <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+                    {logo && <ServiceLogo service={logo} />}
+                    {card.title}
+                    <StateBadge state={card.state}>{LABEL[card.state]}</StateBadge>
+                  </CardTitle>
+                  <CardDescription>{card.about}</CardDescription>
+                </div>
+                {card.state !== "ok" && (
+                  <Button
+                    aria-label={`Check ${card.title} again`}
+                    disabled={scoped.checking}
+                    onClick={() => void scoped.recheck()}
+                    size="sm"
+                    variant="ghost-muted"
+                  >
+                    {scoped.checking ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
+                    Check again
+                  </Button>
+                )}
+              </CardHeader>
+              <CardContent>
+                {card.checks.length === 0 ? (
+                  <p className="py-2 text-muted-foreground text-xs">
+                    No check ran for this connection.
+                  </p>
+                ) : (
+                  <ul className="divide-y">
+                    {card.checks.map((c) => (
+                      <CheckLine check={c} key={c.id} />
+                    ))}
+                  </ul>
+                )}
+                {specOf && (
+                  <SecretField
+                    onSaved={(state, checks) => {
+                      put(state);
+                      scoped.replace(specOf.prefix, checks);
+                    }}
+                    onRetry={retry}
+                    spec={specOf}
+                    state={
+                      secrets === undefined || secrets === "error"
+                        ? secrets
+                        : (secrets[specOf.id] ?? {
+                            id: specOf.id,
                             set: false,
                             source: null,
                             stored: false,

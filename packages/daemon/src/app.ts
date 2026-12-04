@@ -1,5 +1,7 @@
 // The daemon's app: every object and every route that `harnessd run` serves (MET-281). The
 // CLI passes its seams in, then starts the HTTP server with `routes`. See docs/ARCHITECTURE.md.
+
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type AddProjectRequest,
@@ -12,19 +14,22 @@ import {
   type HarnessId,
   type HarnessLimit,
   type HoldEndAnswer,
+  isTaskSourceId,
   type LoopView,
   type MergedConfig,
   type MetricsView,
   resolveTaskSource,
   type ServerEvent,
   type StudioSnapshot,
+  type TaskSourceId,
 } from "@harnessd/shared";
+import { parse as parseToml } from "smol-toml";
 import { createClaudeCodeAdapter } from "./adapters/claude-code.ts";
 import { createCodexAdapter } from "./adapters/codex.ts";
 import { createLimitReader, harnessLimitSources, type LimitReader } from "./adapters/limit-read.ts";
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { saveMissingCharacters } from "./config/characters.ts";
-import { findProjectForRepo, loadConfigForRepo } from "./config/project.ts";
+import { findProjectForRepo, isProjectName, loadConfigForRepo } from "./config/project.ts";
 import {
   createFilePauseStore,
   createPauseController,
@@ -1830,9 +1835,78 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     log,
   });
 
+  // The selected Project's own settings reads (MET-410 review R1): its connection checks and
+  // its task source, bound to the Project's repo and key chain. Scoped only, so the unscoped
+  // /api/status and /api/task-source keep answering for the daemon and the old-route rule
+  // never turns them into a 409.
+  const projectChecks = new Map<string, Promise<Check[]>>();
+  const projectUnitOf = (name: string | undefined): Unit => {
+    const found = isProjectName(name ?? "")
+      ? projectUnits().find((unit) => unit.spec.name === name)
+      : undefined;
+    if (found === undefined) {
+      throw new HttpError(404, "unknown_project", `harnessd runs no Project named "${name}".`);
+    }
+    return found;
+  };
+  const projectSettings: Route[] = [
+    {
+      method: "GET",
+      path: "/api/projects/:project/task-source",
+      handler: async ({ params }) => {
+        const unit = projectUnitOf(params?.project);
+        const merged = await loadConfigForRepo({
+          globalDir: deps.globalDir,
+          repoDir: unit.spec.repoDir,
+        });
+        // The Project file's own value, or null when it sets none (the global route's shape).
+        let configured: TaskSourceId | null = null;
+        if (unit.spec.projectDir !== undefined) {
+          try {
+            const text = await readFile(join(unit.spec.projectDir, "config.toml"), "utf8");
+            const value = (parseToml(text) as { task_source?: unknown }).task_source;
+            if (typeof value === "string" && isTaskSourceId(value)) configured = value;
+          } catch {
+            // An absent or broken file reads as "the Project sets none".
+          }
+        }
+        return { source: resolveTaskSource(merged), configured };
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/projects/:project/status",
+      handler: async ({ params }) => {
+        const unit = projectUnitOf(params?.project);
+        // One run at a time per Project, like GET /api/status shares one run (the checks
+        // reuse the worktree write and the limit reads).
+        const name = unit.spec.name;
+        const run =
+          projectChecks.get(name) ??
+          deps
+            .checks({
+              ...options,
+              repoDir: unit.spec.repoDir,
+              project: name,
+              servingPort: true,
+            })
+            .finally(() => projectChecks.delete(name));
+        projectChecks.set(name, run);
+        return { checks: await run };
+      },
+    },
+  ];
+
   return {
     get routes() {
-      return [...projectApi, ...globalRoutes, ...status, ...secretApi, ...(page ?? [])];
+      return [
+        ...projectApi,
+        ...globalRoutes,
+        ...status,
+        ...secretApi,
+        ...projectSettings,
+        ...(page ?? []),
+      ];
     },
     loop: runningLoop,
     loops: group,
