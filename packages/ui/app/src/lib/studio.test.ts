@@ -15,6 +15,7 @@ import {
   holdText,
   laneMotion,
   laneStopIndex,
+  mergeNeedYouRows,
   mergesToday,
   needYouRows,
   newTopMerge,
@@ -23,10 +24,13 @@ import {
   questionFor,
   STUDIO_STOPS,
   segmentTimes,
+  slotWait,
   studioFailed,
   studioLive,
   studioRead,
+  tagNeedYouRows,
   teamWorking,
+  waitLine,
 } from "./studio.ts";
 
 const issue = (over: Partial<BoardIssue>): BoardIssue => ({
@@ -322,4 +326,103 @@ test("the studio state keeps the last good snapshot on a failure, and only a set
 
 test("teamWorking counts the working teammates", () => {
   assert.equal(teamWorking(["working", "idle", "working", "limited"]), 2);
+});
+
+// --- All projects (MET-411, D-075) --------------------------------------------
+
+test("tagNeedYouRows tags each row with its Project's name", () => {
+  const rows = needYouRows([issue({ key: "MET-16", state: "Needs input" })], AGENTS, []);
+  const tagged = tagNeedYouRows("web", rows);
+  assert.deepEqual(
+    tagged.map((r) => r.project),
+    ["web"],
+  );
+  assert.equal(tagged[0]?.issue.key, "MET-16");
+});
+
+test("mergeNeedYouRows is one list across Projects, oldest wait first", () => {
+  const early = tagNeedYouRows(
+    "web",
+    needYouRows(
+      [issue({ key: "MET-3", state: "Needs input", updatedAt: "2026-11-30T09:00:00.000Z" })],
+      AGENTS,
+      [],
+    ),
+  );
+  const late = tagNeedYouRows(
+    "docs",
+    needYouRows(
+      [
+        issue({
+          key: "MET-9",
+          state: "In Progress",
+          blocked: "gate",
+          updatedAt: "2026-11-30T11:00:00.000Z",
+        }),
+      ],
+      AGENTS,
+      [],
+    ),
+  );
+  const merged = mergeNeedYouRows([late, early]);
+  assert.deepEqual(
+    merged.map((r) => `${r.project}:${r.issue.key}`),
+    ["web:MET-3", "docs:MET-9"],
+  );
+});
+
+test("waitLine mirrors the scheduler's wording for one and two builders", () => {
+  assert.equal(waitLine("web", ["api"]), "web waits, api is building");
+  assert.equal(waitLine("web", ["api", "docs"]), "web waits, api, docs are building");
+});
+
+test("slotWait shows the wait reason for a running Project with no lane that wants to dispatch", () => {
+  // Nothing admitted, a Ready issue to pick up, another Project building: it waits.
+  assert.equal(
+    slotWait({
+      name: "landing",
+      state: "running",
+      lanes: [],
+      readyCount: 2,
+      builders: ["api", "docs"],
+    }),
+    "landing waits, api, docs are building",
+  );
+  // Its own lane holds a slot: not waiting.
+  assert.equal(
+    slotWait({
+      name: "landing",
+      state: "running",
+      lanes: [lane({ stop: "build" })],
+      readyCount: 2,
+      builders: ["api"],
+    }),
+    undefined,
+  );
+  // Nothing to dispatch: idle, not waiting (D-092: no grill and nothing in flight).
+  assert.equal(
+    slotWait({ name: "landing", state: "running", lanes: [], readyCount: 0, builders: ["api"] }),
+    undefined,
+  );
+  // Nobody else is building: the slots are free.
+  assert.equal(
+    slotWait({ name: "landing", state: "running", lanes: [], readyCount: 2, builders: [] }),
+    undefined,
+  );
+  // A Project in setup never waits for a slot; its blockers are the checks (D-026).
+  assert.equal(
+    slotWait({ name: "docs", state: "setup", lanes: [], readyCount: 3, builders: ["api"] }),
+    undefined,
+  );
+  // A read that has not landed yet shows nothing, not a guess.
+  assert.equal(
+    slotWait({
+      name: "landing",
+      state: "running",
+      lanes: undefined,
+      readyCount: 2,
+      builders: ["api"],
+    }),
+    undefined,
+  );
 });

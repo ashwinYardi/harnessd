@@ -60,10 +60,19 @@ export function NeedYouPanel({
   rows,
   actions,
   waited,
+  tagRow,
+  keyed = true,
 }: {
   rows: readonly NeedYouRow[];
   actions: (row: NeedYouRow) => NeedYouAction[];
   waited: string | undefined;
+  /** Names the Project each row came from (MET-411): a 4 px tag before the issue key. */
+  tagRow?: (row: NeedYouRow) => string | undefined;
+  /**
+   * The single-letter row keys (A, O, Shift) apply to one Project's rows only. The merged
+   * All projects list drops them: its rows open by button, and 'a' toggles the view.
+   */
+  keyed?: boolean;
 }) {
   return (
     <section
@@ -84,9 +93,19 @@ export function NeedYouPanel({
         )}
       </div>
       <ul className="grid px-2 pb-2">
-        {rows.map((row, index) => (
-          <NeedYouItem actions={actions(row)} index={index} key={row.issue.key} row={row} />
-        ))}
+        {rows.map((row, index) => {
+          const tag = tagRow?.(row);
+          return (
+            <NeedYouItem
+              actions={actions(row)}
+              index={index}
+              key={`${tag ?? "solo"}-${row.issue.key}`}
+              keyed={keyed}
+              row={row}
+              tag={tag}
+            />
+          );
+        })}
       </ul>
     </section>
   );
@@ -96,10 +115,15 @@ function NeedYouItem({
   row,
   index,
   actions,
+  keyed,
+  tag,
 }: {
   row: NeedYouRow;
   index: number;
   actions: NeedYouAction[];
+  keyed: boolean;
+  /** The Project the row came from, when the panel merges Projects (MET-411). */
+  tag: string | undefined;
 }) {
   return (
     <li
@@ -120,6 +144,18 @@ function NeedYouItem({
           {row.issue.title}
         </p>
         <p className="truncate font-[550] text-(--cue-text) text-meta max-md:whitespace-normal">
+          {tag !== undefined && (
+            <>
+              <span
+                className="rounded-sm border border-(--cue-line) px-1 py-px"
+                data-slot="need-tag"
+              >
+                {tag}
+              </span>
+              <span aria-hidden="true"> · </span>
+              <span className="sr-only">, from {tag}, </span>
+            </>
+          )}
           <span className="font-mono">{row.issue.key}</span>
           <span aria-hidden="true"> · </span>
           <span className="sr-only">, </span>
@@ -129,7 +165,7 @@ function NeedYouItem({
       </div>
       <div className="flex flex-wrap gap-2 max-md:col-start-2 max-md:mt-2">
         {actions.map((action, i) => {
-          const keys = actionKeys(action, index);
+          const keys = keyed ? actionKeys(action, index) : undefined;
           const primary = i === 0 && action.id !== "open-linear" && action.id !== "open-issue";
           return (
             <Button

@@ -2,7 +2,13 @@
 // One routes table (routes.tsx) names the views: this module types it, reads it, and keeps
 // the settings sub-pages, whose routing stays here (MET-301).
 
-import type { CoordinatorStateView, HarnessLimit, LoopView, RunView } from "@harnessd/shared";
+import type {
+  CoordinatorStateView,
+  HarnessLimit,
+  LoopView,
+  ProjectSummary,
+  RunView,
+} from "@harnessd/shared";
 import type { LucideIcon } from "lucide-react";
 import type { ComponentType } from "react";
 import type { useHarnessd } from "../api.ts";
@@ -55,9 +61,20 @@ export interface ShellContext {
   coordinator: CoordinatorStateView | undefined;
   /**
    * The Projects (MET-410): their names in name order and the selected one. Empty names and
-   * no selection for the legacy loop.
+   * no selection for the legacy loop. The whole rows feed the All projects view (MET-411).
    */
-  projects?: { names: readonly string[]; selected: string | undefined } | undefined;
+  projects?:
+    | {
+        names: readonly string[];
+        selected: string | undefined;
+        summaries: readonly ProjectSummary[];
+      }
+    | undefined;
+  /**
+   * Sets the header and rail's needs-you count while a view shows more than this Project,
+   * such as All projects (MET-411); undefined gives the count back to this Project's board.
+   */
+  setNeedsYou?: (count: number | undefined) => void;
   /** Puts the active view's own commands in the palette, such as Studio's Need you keys. */
   setViewCommands?: (commands: readonly ViewCommand[]) => void;
 }

@@ -159,6 +159,8 @@ const QUESTIONS = {
 };
 
 let reads: Record<string, unknown>;
+/** Per-Project reads, keyed by their scoped path (MET-411). */
+let scoped: Record<string, unknown>;
 /** A read path the stub never answers, so its view stays loading. */
 let hang: Set<string>;
 /** A read path the stub answers 503. */
@@ -183,7 +185,8 @@ const fetchStub = async (input: RequestInfo | URL): Promise<Response> => {
   const path = url.replace(/^https?:\/\/[^/]+/, "");
   if (hang.has(path)) return new Promise<Response>(() => {});
   if (failing.has(path)) return json({ message: "the daemon is restarting" }, 503);
-  return json(reads[path] ?? {});
+  const unscopedPath = path.replace(/^\/api\/projects\/[^/]+\//, "/api/");
+  return json(scoped[path] ?? reads[path] ?? reads[unscopedPath] ?? {});
 };
 
 class EventSourceStub {
@@ -226,6 +229,7 @@ beforeEach(() => {
     "/api/pause": { paused: false },
     "/api/status": { checks: [] },
   };
+  scoped = {};
   hang = new Set();
   failing = new Set();
   opened = [];
@@ -601,4 +605,199 @@ test("reduced motion shows each end state at once: the page rule stops every ani
   // The leaving mark ends hidden and the lane ends open, so the end states hold at 0.01 ms.
   expect(css).toMatch(/\.studio-leaving\s*{\s*animation:[^;]*forwards/);
   expect(css).toMatch(/studio-lane-grow[^}]*from[^}]*0fr[^}]*}[^}]*to[^}]*1fr/);
+});
+
+// --- All projects (MET-411, D-075) --------------------------------------------
+
+const TWO_PROJECTS = {
+  projects: [
+    { name: "api", repos: ["/work/api"], workingRepo: "/work/api", state: "running" },
+    { name: "web", repos: ["/work/web"], workingRepo: "/work/web", state: "running" },
+  ],
+};
+
+/** The toggle trigger for "All projects". */
+const allTab = () => qa('[data-slot="tabs-trigger"]').find((t) => t.textContent === "All projects");
+const projectTab = () =>
+  qa('[data-slot="tabs-trigger"]').find((t) => t.textContent !== "All projects");
+
+async function renderAllProjects(): Promise<void> {
+  reads["/api/projects"] = TWO_PROJECTS;
+  await renderStudio();
+  await act(async () => {
+    allTab()?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+}
+
+test("the Studio home toggles to All projects with 'a' on a clean board, and back", async () => {
+  reads["/api/projects"] = TWO_PROJECTS;
+  reads["/api/board"] = CLEAN_BOARD;
+  reads["/api/studio"] = { at: ago(0), lanes: [], merges: [] };
+  await renderStudio();
+  // The toggle shows with two or more Projects, naming the selected Project.
+  expect(q('[data-slot="studio-scope"]')?.textContent).toContain("api");
+  expect(q('[data-slot="studio-scope"]')?.textContent).toContain("All projects");
+  expect(q('[data-slot="all-projects"]')).toBeNull();
+  // The shell's view entrance covers the first mount; the scope plays its own only on a swap.
+  expect(q('[data-slot="studio-scope-view"]')?.className).not.toContain("animate-chat-entry");
+  await key("a");
+  expect(q('[data-slot="all-projects"]')).not.toBeNull();
+  expect(q('[data-slot="studio-scope-view"]')?.className).toContain(
+    "motion-safe:animate-chat-entry",
+  );
+  // With one Project there is nothing to gather, and the view shows that one Project.
+  expect(qa('[data-slot="all-project"]')).toHaveLength(2);
+  expect(qa('[data-slot="all-project"]').map((s) => s.getAttribute("data-project"))).toEqual([
+    "api",
+    "web",
+  ]);
+  expect(q('[data-slot="studio-clean-day"]')?.textContent).toContain("Nothing needs you");
+  await key("a");
+  expect(q('[data-slot="all-projects"]')).toBeNull();
+  expect(projectTab()?.hasAttribute("data-active")).toBe(true);
+});
+
+test("All projects merges the Needs you rows across Projects, each tagged with its Project", async () => {
+  scoped["/api/projects/api/board"] = {
+    fetchedAt: ago(0),
+    issues: [issue("MET-16", "Needs input", { updatedAt: ago(21 * minute) })],
+  };
+  scoped["/api/projects/web/board"] = {
+    fetchedAt: ago(0),
+    issues: [
+      issue("MET-52", "In Review", {
+        parentKey: "MET-50",
+        blocked: "touches protected paths",
+        updatedAt: ago(12 * minute),
+      }),
+    ],
+  };
+  await renderAllProjects();
+  const rows = qa('[data-slot="studio-need-row"]');
+  expect(rows.map((r) => r.getAttribute("data-issue"))).toEqual(["MET-16", "MET-52"]);
+  const tags = rows.map((r) => r.querySelector('[data-slot="need-tag"]')?.textContent);
+  expect(tags).toEqual(["api", "web"]);
+  // The merged rows take no single-letter keys: 'a' stays with the toggle.
+  expect(rows[0]?.querySelector('[data-slot="kbd-group"]')).toBeNull();
+  // The oldest wait spans the Projects.
+  expect(q('[data-slot="studio-need-you"]')?.textContent).toContain("oldest waits 21m");
+  // The header pill counts what the view lists, so the two numbers agree.
+  expect(q("[data-needs-pill]")?.textContent).toContain("2");
+  // In All projects 'a' toggles, so its hint shows.
+  expect(q('[data-slot="studio-scope"]')?.textContent).toContain("toggles");
+  // Back on one Project with rows, 'a' answers the first row, so the hint hides.
+  await key("a");
+  expect(q('[data-slot="studio-scope"]')?.textContent).not.toContain("toggles");
+});
+
+test("opening an All projects row switches to its Project and opens the issue", async () => {
+  // web holds its own blocked issue, distinct from the api fixture's MET-52.
+  const met53 = issue("MET-53", "In Review", {
+    parentKey: "MET-50",
+    blocked: "touches protected paths",
+    updatedAt: ago(12 * minute),
+  });
+  scoped["/api/projects/web/board"] = { fetchedAt: ago(0), issues: [met53] };
+  reads["/api/issues/MET-53"] = { issue: met53, description: "", doneWhen: [], parts: [] };
+  await renderAllProjects();
+  const row = qa('[data-slot="studio-need-row"]').find(
+    (r) => r.getAttribute("data-issue") === "MET-53",
+  );
+  await act(async () => {
+    row?.querySelector<HTMLButtonElement>('[data-action="open-issue"]')?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  await settle();
+  // The switch happened, and the issue's detail opened over that Project's board.
+  expect(location.hash).toBe("#/p/web/board");
+  expect(
+    document.querySelector('aside[aria-labelledby="detail-pane-title"]')?.textContent,
+  ).toContain("Issue MET-53");
+});
+
+test("a Project in setup names its state in words on its lane head, never as a fault", async () => {
+  reads["/api/projects"] = {
+    projects: [
+      TWO_PROJECTS.projects[0],
+      { name: "web", repos: ["/work/web"], workingRepo: "/work/web", state: "setup" },
+    ],
+  };
+  await renderStudio();
+  await act(async () => {
+    allTab()?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  const lane = (name: string) =>
+    qa('[data-slot="all-project"]').find((s) => s.getAttribute("data-project") === name);
+  expect(lane("web")?.querySelector('[data-slot="all-setup"]')?.textContent).toBe("Setup");
+  expect(lane("api")?.querySelector('[data-slot="all-setup"]')).toBeNull();
+});
+
+test("one Project unavailable: its lane shows the error and the rest render", async () => {
+  failing = new Set(["/api/projects/web/studio"]);
+  await renderAllProjects();
+  const web = qa('[data-slot="all-project"]').find((s) => s.getAttribute("data-project") === "web");
+  const api = qa('[data-slot="all-project"]').find((s) => s.getAttribute("data-project") === "api");
+  expect(web?.querySelector('[data-slot="studio-fault"]')?.textContent).toContain(
+    "The running order read failed: the daemon is restarting",
+  );
+  // The failed lane keeps its retry, and the other Project's lanes render.
+  expect(web?.querySelector('[data-slot="studio-fault"] button')?.textContent).toContain("Retry");
+  // With no good read, the lane shows the error alone: a skeleton would claim it still loads.
+  expect(web?.querySelector('[data-slot="flight-skeleton"]')).toBeNull();
+  expect(api?.querySelectorAll('[data-slot="studio-lane"]').length).toBeGreaterThan(0);
+
+  // A retry that succeeds clears the line and shows the lane.
+  failing = new Set();
+  await act(async () => {
+    web?.querySelector<HTMLButtonElement>('[data-slot="studio-fault"] button')?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(
+    qa('[data-slot="all-project"]')
+      .find((s) => s.getAttribute("data-project") === "web")
+      ?.querySelectorAll('[data-slot="studio-lane"]').length,
+  ).toBeGreaterThan(0);
+});
+
+test("a Project waiting for a slot shows its wait reason in its lane", async () => {
+  // web runs with nothing admitted and a Ready issue to dispatch, while api is building.
+  scoped["/api/projects/web/studio"] = { at: ago(0), lanes: [], merges: [] };
+  scoped["/api/projects/web/board"] = {
+    fetchedAt: ago(0),
+    issues: [issue("MET-90", "Ready")],
+  };
+  await renderAllProjects();
+  const web = qa('[data-slot="all-project"]').find((s) => s.getAttribute("data-project") === "web");
+  expect(web?.querySelector('[data-slot="all-wait"]')?.textContent).toBe(
+    "web waits, api is building",
+  );
+});
+
+test("a failed board read is not a clean day: the panel names the failure with one Retry", async () => {
+  // web's board read fails; its studio is empty, so there are no rows to show. The other
+  // Project's board is clean, so nothing needs you is otherwise true.
+  reads["/api/board"] = CLEAN_BOARD;
+  failing = new Set(["/api/projects/web/board"]);
+  scoped["/api/projects/web/studio"] = { at: ago(0), lanes: [], merges: [] };
+  await renderAllProjects();
+  expect(q('[data-slot="studio-clean-day"]')).toBeNull();
+  const fault = q('[data-slot="studio-fault"]');
+  expect(fault?.textContent).toContain("The board read failed for web: the daemon is restarting");
+  expect(fault?.querySelector("button")?.textContent).toContain("Retry");
+
+  // A retry that succeeds clears the line: the clean day can then show.
+  failing = new Set();
+  await act(async () => {
+    fault?.querySelector<HTMLButtonElement>("button")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(q('[data-slot="studio-fault"]')).toBeNull();
+  expect(q('[data-slot="studio-clean-day"]')?.textContent).toContain("Nothing needs you");
 });

@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ProjectSummary } from "@harnessd/shared";
 import {
+  addFieldErrors,
   byName,
   eventsUrl,
   fallbackToast,
   isProjectRoute,
+  nameRuleError,
   pickProject,
   projectPath,
   scopedPath,
@@ -110,4 +112,86 @@ test("pickProject falls back to the first Project for an unknown or removed name
 
 test("pickProject has no Project for the legacy loop", () => {
   assert.deepEqual(pickProject([], "web", "api"), { name: undefined, missing: undefined });
+});
+
+test("nameRuleError checks the D-091 pattern as the user types", () => {
+  // Valid names pass with no error, empty waits for typing.
+  for (const name of ["", "a", "web", "docs-site", "web_2.app", "0", "x".repeat(64)]) {
+    assert.equal(nameRuleError(name), undefined, name);
+  }
+  for (const name of ["-web", ".web", "Web", "web site", "wéi", "web/site"]) {
+    assert.match(nameRuleError(name) ?? "", /lowercase/, name);
+  }
+  assert.match(nameRuleError("a".repeat(65)) ?? "", /64 characters/);
+});
+
+test("addFieldErrors puts each add error on its own field", () => {
+  const repos = ["/work/web", "/work/docs"];
+  // 409 project_exists names the Project: the name field.
+  assert.deepEqual(
+    addFieldErrors(
+      { code: "project_exists", message: 'harnessd already runs a Project named "web".' },
+      repos,
+    ),
+    { name: 'harnessd already runs a Project named "web".' },
+  );
+  // 400 not_a_repo and 409 repo_in_project name a path: that repo field.
+  const repoMsg = "/work/docs is not a git work tree";
+  assert.deepEqual(addFieldErrors({ code: "not_a_repo", message: repoMsg }, repos), {
+    repos: { 1: repoMsg },
+  });
+  const taken = "/work/docs is already in Project docs-site";
+  assert.deepEqual(addFieldErrors({ code: "repo_in_project", message: taken }, repos), {
+    repos: { 1: taken },
+  });
+  // A path the fields don't list falls to the first repo field.
+  assert.deepEqual(
+    addFieldErrors({ code: "not_a_repo", message: "/elsewhere is not a git work tree" }, repos),
+    { repos: { 0: "/elsewhere is not a git work tree" } },
+  );
+  // 400 invalid_body names its part: the name, the repos, or a form line.
+  assert.deepEqual(
+    addFieldErrors(
+      {
+        code: "invalid_body",
+        message:
+          "name must use lowercase letters, digits, dot, underscore or dash, starting with a letter or digit; send { ... }",
+      },
+      repos,
+    ),
+    {
+      name: "name must use lowercase letters, digits, dot, underscore or dash, starting with a letter or digit.",
+    },
+  );
+  assert.deepEqual(
+    addFieldErrors(
+      { code: "invalid_body", message: "repos must list at least one repo; send { ... }" },
+      repos,
+    ),
+    { repos: { 0: "Add at least one repo." } },
+  );
+  assert.deepEqual(
+    addFieldErrors(
+      { code: "invalid_body", message: "each repo must be an absolute path; send { ... }" },
+      repos,
+    ),
+    {
+      repos: { 0: "each repo must be an absolute path.", 1: "each repo must be an absolute path." },
+    },
+  );
+  assert.deepEqual(
+    addFieldErrors(
+      { code: "invalid_body", message: 'taskSource must be "linear" or "markdown"' },
+      repos,
+    ),
+    { form: 'taskSource must be "linear" or "markdown"' },
+  );
+  // Per-field messages the daemon answers with land on their own fields (MET-409 review).
+  assert.deepEqual(
+    addFieldErrors(
+      { message: "the body is invalid", fields: { name: "Taken.", "repos.1": "Not a repo." } },
+      repos,
+    ),
+    { name: "Taken.", repos: { 1: "Not a repo." } },
+  );
 });

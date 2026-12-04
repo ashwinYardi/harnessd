@@ -9,6 +9,7 @@ import type {
   CoordinatorItem,
   CoordinatorQuestionItem,
   CoordinatorStateView,
+  ProjectSummary,
   StudioLane,
   StudioMerge,
   StudioSnapshot,
@@ -371,4 +372,51 @@ export function coordinatorCardState(view: CoordinatorStateView | undefined): Ag
     default:
       return "idle";
   }
+}
+
+// --- All projects (MET-411, D-075) --------------------------------------------
+
+/** A Need you row tagged with the Project it came from. */
+export type TaggedNeedYouRow = NeedYouRow & { project: string };
+
+/** Tags each row with its Project's name, so one list can name where it came from. */
+export function tagNeedYouRows(project: string, rows: readonly NeedYouRow[]): TaggedNeedYouRow[] {
+  return rows.map((row) => ({ ...row, project }));
+}
+
+/** The one Needs you list across Projects, oldest wait first (MET-411). */
+export function mergeNeedYouRows(lists: readonly TaggedNeedYouRow[][]): TaggedNeedYouRow[] {
+  return lists.flat().sort((a, b) => Date.parse(a.issue.updatedAt) - Date.parse(b.issue.updatedAt));
+}
+
+/** The D-092 wait line, in the scheduler's own wording. */
+export function waitLine(project: string, builders: readonly string[]): string {
+  const verb = builders.length === 1 ? "is" : "are";
+  return `${project} waits, ${builders.join(", ")} ${verb} building`;
+}
+
+/**
+ * A Project waits for a Project slot (D-092) when it runs with no lane of its own and
+ * wants to dispatch (a Ready issue waits on its board), while another Project holds a
+ * slot by building. The Project slot cap (`limits.max_projects`) is in no view yet, so
+ * the line mirrors the scheduler's wording with the builders the view can see; the
+ * backend part can hand the real holders over.
+ */
+export function slotWait(input: {
+  name: string;
+  state: ProjectSummary["state"];
+  lanes: readonly StudioLane[] | undefined;
+  readyCount: number;
+  /** The other Projects' names with at least one parent in flight. */
+  builders: readonly string[];
+}): string | undefined {
+  if (input.state !== "running") return undefined;
+  if (input.lanes === undefined || buildingLanes(input.lanes)) return undefined;
+  if (input.readyCount === 0 || input.builders.length === 0) return undefined;
+  return waitLine(input.name, input.builders);
+}
+
+/** A Project is building while it has an admitted parent in flight (D-092). */
+export function buildingLanes(lanes: readonly StudioLane[]): boolean {
+  return lanes.some((lane) => lane.stop !== "merged");
 }

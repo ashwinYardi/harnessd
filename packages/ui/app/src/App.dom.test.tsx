@@ -57,6 +57,19 @@ const streams: Array<{ url: string; signal: AbortSignal | undefined }> = [];
 /** "/api/projects/<name>/board" reads the same fixture as "/api/board". */
 const unscoped = (url: string) => url.replace(/^\/api\/projects\/[^/]+\//, "/api/");
 
+/** What the daemon answers on its write routes while the tests run (MET-411). */
+let POSTS: Record<string, unknown> = {};
+
+/** When set, a POST .../start is held until the test releases it (MET-411). */
+let startGate: { promise: Promise<void>; open: () => void } | undefined;
+const holdStart = (): void => {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  startGate = { promise, open };
+};
+
 /** When set, the scoped task-source read is held until the test releases it (review R1). */
 let taskSourceGate: { promise: Promise<void>; open: () => void } | undefined;
 const holdTaskSource = (): void => {
@@ -94,6 +107,12 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
       );
     }
   }
+  if (init?.method === "POST") {
+    if (startGate && url.endsWith("/start")) await startGate.promise;
+    return new Response(JSON.stringify(POSTS[url] ?? READS[url] ?? READS[unscoped(url)] ?? {}), {
+      headers: { "content-type": "application/json" },
+    });
+  }
   return new Response(JSON.stringify(READS[url] ?? READS[unscoped(url)] ?? {}), {
     headers: { "content-type": "application/json" },
   });
@@ -122,6 +141,8 @@ beforeEach(() => {
   streams.length = 0;
   localStorage.clear();
   taskSourceGate = undefined;
+  startGate = undefined;
+  POSTS = {};
   failTaskSource = false;
 });
 
@@ -573,6 +594,54 @@ const PROJECTS = {
 /** The Project routes the app read: none may go out unscoped with two Projects. */
 const PROJECT_READS = /^\/api\/(board|agents|studio|loop|team|coordinator|issues|events)/;
 
+test("in All projects the header pill counts every Project, and the Board badge keeps the selected one", async () => {
+  // Names no other test uses: the page's shared stream client outlives a test (D-024).
+  READS["/api/projects"] = {
+    projects: [
+      { name: "docs", repos: ["/work/docs"], workingRepo: "/work/docs", state: "running" },
+      { name: "site", repos: ["/work/site"], workingRepo: "/work/site", state: "running" },
+    ],
+  };
+  const board = READS["/api/board"];
+  const studio = READS["/api/studio"];
+  READS["/api/studio"] = { at: new Date().toISOString(), lanes: [], merges: [] };
+  // Each Project reads the same board here: one issue in Needs input.
+  READS["/api/board"] = {
+    fetchedAt: new Date().toISOString(),
+    issues: [
+      {
+        id: "demo-16",
+        key: "MET-16",
+        title: "Slack pings go to #harnessd with the run link",
+        state: "Needs input",
+        priority: 3,
+        labels: [],
+        url: "https://linear.app/demo/issue/MET-16",
+        blockedBy: [],
+        updatedAt: new Date().toISOString(),
+      },
+    ],
+  };
+  try {
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    const all = [...document.querySelectorAll<HTMLElement>('[data-slot="tabs-trigger"]')].find(
+      (t) => t.textContent === "All projects",
+    );
+    await act(async () => {
+      all?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(document.querySelector("[data-needs-pill]")?.textContent).toContain("2");
+    const boardLink = document.querySelector('nav a[href="#/p/docs/board"]');
+    expect(boardLink?.textContent).toContain("1 need you");
+  } finally {
+    READS["/api/board"] = board;
+    READS["/api/studio"] = studio;
+  }
+});
+
 test("with two Projects every Project read and the stream name the first Project, and the hash gets its prefix", async () => {
   READS["/api/projects"] = PROJECTS;
   await renderApp();
@@ -1008,4 +1077,158 @@ test("phone layout keeps Project identity and one Pause control visible before t
     document.querySelector('[data-slot="sidebar-drawer"] [data-slot="project-switcher"]'),
   ).not.toBeNull();
   expect(document.querySelectorAll("[data-pause-control]")).toHaveLength(1);
+});
+
+test("the switcher's Add Project entry and the palette's command open the Add Project dialog (MET-411)", async () => {
+  READS["/api/projects"] = PROJECTS;
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  // The palette's Add Project command opens the three-step dialog.
+  await act(async () => {
+    dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, ctrlKey: true, bubbles: true }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await act(async () => {
+    [...document.querySelectorAll('[role="option"]')]
+      .find((el) => el.textContent === "Add Project")
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('[data-slot="add-dialog"]')).not.toBeNull();
+  expect(document.querySelector('[data-slot="add-name"]')).not.toBeNull();
+  expect(document.querySelector('[data-slot="add-name-rule"]')?.textContent).toContain(
+    "Lowercase letters",
+  );
+  // The dialog closes, and the switcher's entry opens it again.
+  await act(async () => {
+    document
+      .querySelector('[data-slot="dialog-close"]')
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('[data-slot="add-dialog"]')).toBeNull();
+  await act(async () => {
+    document
+      .querySelector('[data-slot="project-switcher"]')
+      ?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    document
+      .querySelector('[data-slot="project-add"]')
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('[data-slot="add-dialog"]')).not.toBeNull();
+});
+
+/** Types into an input the way a person does: the value, then an input event. */
+async function typeInto(selector: string, text: string): Promise<void> {
+  const el = document.querySelector<HTMLInputElement>(selector);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(el, text);
+    el?.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+/** Clicks the element a selector names, inside act. */
+async function clickSlot(selector: string): Promise<void> {
+  await act(async () => {
+    document.querySelector<HTMLElement>(selector)?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+/** Adds a local-tasks Project through the dialog, up to the saved state. */
+async function addLocalProject(name: string): Promise<void> {
+  await clickSlot('[data-slot="project-switcher"]');
+  await act(async () => {
+    document
+      .querySelector('[data-slot="project-switcher"]')
+      ?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    document.querySelector<HTMLElement>('[data-slot="project-add"]')?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await typeInto('[data-slot="add-name"]', name);
+  await clickSlot('[data-slot="add-next"]');
+  await typeInto('[data-slot="add-repo"]', `/work/${name}`);
+  await clickSlot('[data-slot="add-next"]');
+  await clickSlot('[data-slot="add-source-local"]');
+  await clickSlot('[data-slot="add-next"]');
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+}
+
+test("Start selects the new Project, and the row the stream has since sent wins over the answer's (MET-411)", async () => {
+  READS["/api/projects"] = PROJECTS;
+  POSTS["/api/projects"] = {
+    name: "shop",
+    repos: ["/work/shop"],
+    workingRepo: "/work/shop",
+    state: "setup",
+  };
+  POSTS["/api/projects/shop/start"] = { state: "running", blocking: [], repo: "shop" };
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  await addLocalProject("shop");
+  expect(document.querySelector('[data-slot="add-saved"]')?.textContent).toContain("shop");
+
+  // Start is in flight while the daemon's `projects` event lands: the new Project runs.
+  holdStart();
+  await clickSlot('[data-slot="add-start"]');
+  await pushFrame("projects", {
+    projects: [
+      ...PROJECTS.projects,
+      { name: "shop", repos: ["/work/shop"], workingRepo: "/work/shop", state: "running" },
+    ],
+  });
+  startGate?.open();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  expect(document.querySelector('[data-slot="add-dialog"]')).toBeNull();
+  expect(location.hash).toBe("#/p/shop/");
+  // The switcher shows the Project Start left running, not the setup row the add answered.
+  expect(
+    document.querySelector('[data-slot="project-switcher"]')?.getAttribute("aria-label"),
+  ).toContain("Project: shop, running");
+});
+
+test("on a phone the drawer closes behind the Add Project dialog (MET-411)", async () => {
+  READS["/api/projects"] = PROJECTS;
+  const match = window.matchMedia.bind(window);
+  vi.stubGlobal("matchMedia", (query: string) => {
+    const result = match(query);
+    if (query === "(width < 640px)") Object.defineProperty(result, "matches", { value: true });
+    return result;
+  });
+  await renderApp();
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+  await clickSlot('button[aria-label="Open sidebar · api"]');
+  expect(
+    document.querySelector('[data-slot="sidebar-drawer"] [data-slot="project-switcher"]'),
+  ).not.toBeNull();
+  await act(async () => {
+    document
+      .querySelector('[data-slot="sidebar-drawer"] [data-slot="project-switcher"]')
+      ?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('[data-slot="project-menu"]')).not.toBeNull();
+  await act(async () => {
+    // The menu is portalled, so its Add Project entry is not inside the drawer element.
+    document
+      .querySelector('[data-slot="project-add"]')
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(document.querySelector('[data-slot="add-dialog"]')).not.toBeNull();
+  // One layer at a time: the drawer is gone, so the dialog owns the screen.
+  expect(document.querySelector('[data-slot="sidebar-drawer"]')).toBeNull();
 });
