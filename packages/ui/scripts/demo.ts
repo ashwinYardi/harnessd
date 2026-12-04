@@ -32,6 +32,7 @@ import {
   createSecretStore,
   createUiApi,
   HttpError,
+  isProjectName,
   issueRoutes,
   JsonResult,
   type LinearClient,
@@ -49,6 +50,7 @@ import {
 } from "@harnessd/daemon";
 import type {
   BoardIssue,
+  BoardSnapshot,
   CoordinatorItem,
   CoordinatorMessageAccepted,
   CoordinatorStateView,
@@ -1940,7 +1942,7 @@ interface DemoProject {
  * The second Project, in setup: its own bus and stream, so its loop state stays setup and
  * its board stays empty. The global events (pause, log, job, recheck) reach both streams.
  */
-function setupProject(): DemoProject {
+function setupProject(failStudio = false): DemoProject {
   const projectBus = createEventBus({ instanceId: "demo-docs-site" });
   const loopState: LoopView = { state: "setup", blocking: ["linear.key"], repo: "docs-site" };
   const idleLoop: LoopSnapshot = {
@@ -1957,7 +1959,11 @@ function setupProject(): DemoProject {
     agents: () => idleAgents,
     logs,
     publishLogs: false,
-    studio: async () => ({ lanes: [], merges: [], at: new Date().toISOString() }),
+    studio: failStudio
+      ? async (): Promise<StudioSnapshot> => {
+          throw new HttpError(503, "studio_down", "the running order source is down");
+        }
+      : async () => ({ lanes: [], merges: [], at: new Date().toISOString() }),
   });
   const publish = bus.publish.bind(bus);
   bus.publish = (event) => {
@@ -2013,6 +2019,243 @@ if (projectCount >= 2) {
   logs.push("harnessd: opened PR #36 for MET-36", { source: "loop", issueKey: "MET-36" });
 }
 
+/**
+ * A running Project with its own lanes and board (MET-411): web builds, so the All
+ * projects view has one lane per Project and a merged Needs you list to gather.
+ */
+function liveProject(name: string): DemoProject {
+  const projectBus = createEventBus({ instanceId: `demo-${name}` });
+  const issue = (key: string, state: string, extra: Partial<BoardIssue> = {}): BoardIssue => ({
+    id: `demo-${name}-${key}`,
+    key,
+    title: `${key}: ${name} shows its own board`,
+    state,
+    priority: 3,
+    labels: [],
+    url: `https://linear.app/demo/issue/${key}`,
+    blockedBy: [],
+    updatedAt: ago(20),
+    ...extra,
+  });
+  const board: BoardSnapshot = {
+    fetchedAt: ago(0),
+    issues: [
+      issue("WEB-10", "Needs input", { updatedAt: ago(30) }),
+      issue("WEB-12", "Ready", { updatedAt: ago(5) }),
+    ],
+  };
+  const studio: StudioSnapshot = {
+    at: nowIso(),
+    lanes: [
+      {
+        key: "WEB-11",
+        title: `${name}: card travel lands between columns`,
+        stop: "build",
+        agent: "frontend",
+        needsInput: false,
+        blocked: false,
+        stops: { plan: ago(38), build: ago(24) },
+        admittedAt: ago(38),
+      },
+      {
+        key: "WEB-9",
+        title: `${name}: the merge gate settles the PR`,
+        stop: "review",
+        agent: "reviewer",
+        needsInput: false,
+        blocked: false,
+        stops: { plan: ago(70), build: ago(62), review: ago(18) },
+        admittedAt: ago(70),
+      },
+    ],
+    merges: [],
+  };
+  const idleLoop: LoopSnapshot = {
+    lastPollAt: ago(0.3),
+    runs: [],
+    blocked: [],
+    limits: [],
+    usage: {},
+  };
+  const idleAgents = agentsView(config, idleLoop, chainContext());
+  const projectUi = createUiApi({
+    bus: projectBus,
+    board: createBoardSource({ read: async () => board.issues, loop: () => idleLoop }),
+    agents: () => idleAgents,
+    logs,
+    publishLogs: false,
+    studio: async () => studio,
+  });
+  projectBus.publish({ type: "pause", data: paused });
+  projectBus.publish({ type: "loop", data: { state: "running", blocking: [], repo: name } });
+  projectBus.publish({ type: "agents", data: idleAgents });
+  return {
+    summary: {
+      name,
+      repos: [`/work/${name}`],
+      workingRepo: `/work/${name}`,
+      state: "running",
+    },
+    routes: [
+      ...projectUi.routes,
+      {
+        method: "GET",
+        path: "/api/loop",
+        handler: () => ({ state: "running", blocking: [], repo: name }),
+      },
+      {
+        method: "POST",
+        path: "/api/start",
+        handler: () => {
+          throw new HttpError(409, "already_running", `${name} is already running.`);
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * A running Project with nothing admitted and a Ready issue to dispatch (MET-411, D-092):
+ * the scheduler denied it a slot, so the log holds its wait line in the scheduler's own
+ * wording, and its lane shows it while the holders build.
+ */
+function waitingProject(name: string): DemoProject {
+  logs.push(`${name} waits, harnessd, web are building`);
+  const projectBus = createEventBus({ instanceId: `demo-${name}` });
+  const idleLoop: LoopSnapshot = {
+    lastPollAt: ago(0.3),
+    runs: [],
+    blocked: [],
+    limits: [],
+    usage: {},
+  };
+  const idleAgents = agentsView(config, idleLoop, chainContext());
+  const board: BoardIssue[] = [
+    {
+      id: `demo-${name}-LND-40`,
+      key: "LND-40",
+      title: `${name}: the pricing page answers the owner's three questions`,
+      state: "Ready",
+      priority: 2,
+      labels: [],
+      url: `https://linear.app/demo/issue/LND-40`,
+      blockedBy: [],
+      updatedAt: ago(6),
+    },
+  ];
+  const projectUi = createUiApi({
+    bus: projectBus,
+    board: createBoardSource({ read: async () => board, loop: () => idleLoop }),
+    agents: () => idleAgents,
+    logs,
+    publishLogs: false,
+    studio: async () => ({ lanes: [], merges: [], at: new Date().toISOString() }),
+  });
+  projectBus.publish({ type: "pause", data: paused });
+  projectBus.publish({ type: "loop", data: { state: "running", blocking: [], repo: name } });
+  projectBus.publish({ type: "agents", data: idleAgents });
+  return {
+    summary: { name, repos: [`/work/${name}`], workingRepo: `/work/${name}`, state: "running" },
+    routes: [
+      ...projectUi.routes,
+      {
+        method: "GET",
+        path: "/api/loop",
+        handler: () => ({ state: "running", blocking: [], repo: name }),
+      },
+      {
+        method: "POST",
+        path: "/api/start",
+        handler: () => {
+          throw new HttpError(409, "already_running", `${name} is already running.`);
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * A Project the add flow can create at runtime (MET-411): its loop builds in setup, its
+ * key route saves or refuses, and its Start runs the checks. Nothing starts on its own.
+ */
+const projectKeys = new Map<string, string>();
+function runtimeProject(
+  name: string,
+  repos: string[],
+  taskSource: "linear" | "markdown",
+): DemoProject {
+  const projectBus = createEventBus({ instanceId: `demo-${name}` });
+  let state: "running" | "setup" = "setup";
+  const idleLoop: LoopSnapshot = {
+    lastPollAt: null,
+    runs: [],
+    blocked: [],
+    limits: [],
+    usage: {},
+  };
+  const idleAgents = agentsView(config, idleLoop, chainContext());
+  const projectUi = createUiApi({
+    bus: projectBus,
+    board: createBoardSource({ read: async () => [], loop: () => idleLoop }),
+    agents: () => idleAgents,
+    logs,
+    publishLogs: false,
+    studio: async () => ({ lanes: [], merges: [], at: new Date().toISOString() }),
+  });
+  const blocking = () =>
+    state === "setup" && taskSource === "linear" && !projectKeys.has(name) ? ["linear.key"] : [];
+  const loopState = (): LoopView => ({
+    state,
+    blocking: blocking(),
+    repo: name,
+  });
+  const summary: ProjectSummary = {
+    name,
+    repos,
+    workingRepo: repos[0] ?? "",
+    state,
+  };
+  const publish = bus.publish.bind(bus);
+  bus.publish = (event) => {
+    publish(event);
+    if (["pause", "log", "job", "recheck", "projects"].includes(event.type))
+      projectBus.publish(event);
+  };
+  projectBus.publish({ type: "pause", data: paused });
+  projectBus.publish({ type: "loop", data: loopState() });
+  projectBus.publish({ type: "agents", data: idleAgents });
+  const own: Route[] = [
+    ...projectUi.routes,
+    { method: "GET", path: "/api/loop", handler: () => loopState() },
+    {
+      method: "GET",
+      path: "/api/coordinator/state",
+      handler: (): CoordinatorStateView => ({ state: "idle", openCount: 0 }),
+    },
+    {
+      method: "GET",
+      path: "/api/coordinator/messages",
+      handler: () => ({ threadId: `demo-${name}`, version: 1, items: [] }),
+    },
+    {
+      method: "POST",
+      path: "/api/start",
+      handler: async () => {
+        await sleep(400);
+        const blockers = blocking();
+        if (blockers.length > 0)
+          throw new HttpError(409, "setup_incomplete", `Fix these first: ${blockers.join(", ")}.`);
+        state = "running";
+        summary.state = state;
+        publishProjects();
+        projectBus.publish({ type: "loop", data: loopState() });
+        return loopState();
+      },
+    },
+  ];
+  return { summary, routes: own };
+}
+
 const demoProjects: DemoProject[] =
   projectCount <= 0
     ? []
@@ -2026,8 +2269,16 @@ const demoProjects: DemoProject[] =
           },
           routes: loopApi,
         },
-        ...(projectCount >= 2 ? [setupProject()] : []),
+        ...(projectCount >= 2 ? [setupProject(projectCount >= 4)] : []),
+        ...(projectCount >= 3 ? [liveProject("web")] : []),
+        ...(projectCount >= 4 ? [waitingProject("landing")] : []),
       ];
+
+/** The `projects` event after an add or a Start: the switcher and the All projects view follow. */
+const publishProjects = (): void => {
+  bus.publish({ type: "projects", data: { projects: demoProjects.map((p) => p.summary) } });
+};
+publishProjects();
 
 /**
  * GET /api/projects, each Project route under /api/projects/:project/, and the old form:
@@ -2098,12 +2349,125 @@ function projectApi(projects: DemoProject[]): Route[] {
       },
     ];
   });
-  return [
+  // MET-411: POST /api/projects adds a Project while the daemon runs, with the daemon's
+  // refusals the dialog shows inline, and the Project's own write-only key route.
+  const names = (): string[] => projects.map((p) => p.summary.name);
+  const add: Route[] = [
     {
       method: "GET",
       path: "/api/projects",
       handler: () => ({ projects: projects.map((p) => p.summary) }),
     },
+    {
+      method: "POST",
+      path: "/api/projects",
+      handler: async ({ body }) => {
+        await sleep(600);
+        if (typeof body !== "object" || body === null || Array.isArray(body))
+          throw new HttpError(400, "invalid_body", "the body is not an object");
+        const raw = body as Record<string, unknown>;
+        for (const key of Object.keys(raw))
+          if (!["name", "repos", "taskSource", "linear"].includes(key))
+            throw new HttpError(400, "invalid_body", `unknown key "${key}"`);
+        const name = raw.name;
+        if (typeof name !== "string" || !isProjectName(name))
+          throw new HttpError(
+            400,
+            "invalid_body",
+            "name must use lowercase letters, digits, dot, underscore or dash, starting with a letter or digit",
+          );
+        const repos = raw.repos;
+        if (!Array.isArray(repos) || repos.length === 0)
+          throw new HttpError(400, "invalid_body", "repos must list at least one repo");
+        for (const repo of repos)
+          if (typeof repo !== "string" || !repo.startsWith("/"))
+            throw new HttpError(400, "invalid_body", "each repo must be an absolute path");
+        const taskSource = raw.taskSource;
+        if (taskSource !== "linear" && taskSource !== "markdown")
+          throw new HttpError(400, "invalid_body", 'taskSource must be "linear" or "markdown"');
+        if (taskSource === "markdown" && raw.linear !== undefined)
+          throw new HttpError(400, "invalid_body", 'linear is only for taskSource "linear"');
+        if (taskSource === "linear") {
+          const linear = raw.linear;
+          if (typeof linear !== "object" || linear === null)
+            throw new HttpError(400, "invalid_body", 'taskSource "linear" needs linear.teamId');
+          if (typeof (linear as { teamId?: unknown }).teamId !== "string")
+            throw new HttpError(400, "invalid_body", 'taskSource "linear" needs linear.teamId');
+        }
+        if (names().includes(name))
+          throw new HttpError(
+            409,
+            "project_exists",
+            `harnessd already runs a Project named "${name}".`,
+          );
+        const taken = repos.findIndex((repo: string) =>
+          projects.some((p) => p.summary.repos.includes(repo)),
+        );
+        if (taken !== -1)
+          throw new HttpError(
+            409,
+            "repo_in_project",
+            `${repos[taken]} is already in Project ${
+              projects.find((p) => p.summary.repos.includes(repos[taken]))?.summary.name
+            }`,
+          );
+        const bad = repos.findIndex((repo: string) => repo.includes("not-a-repo"));
+        if (bad !== -1)
+          throw new HttpError(400, "not_a_repo", `${repos[bad]} is not a git work tree`);
+        const project = runtimeProject(
+          name,
+          [...(repos as string[])],
+          taskSource as "linear" | "markdown",
+        );
+        projects.push(project);
+        publishProjects();
+        return new JsonResult(201, project.summary);
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/projects/:project/secrets/linear.api_key",
+      handler: async ({ params, body }) => {
+        await sleep(500);
+        const name = String(params?.project ?? "");
+        const value = String((body as { value?: unknown } | undefined)?.value ?? "");
+        if (!names().includes(name))
+          throw new HttpError(404, "unknown_project", `harnessd runs no Project named "${name}".`);
+        // A key that contains "bad" is refused, so the dialog's key-failed state can be driven.
+        if (value.includes("bad"))
+          throw new HttpError(
+            500,
+            "key_refused",
+            "the secret store refused the write for a key that contains 'bad'",
+          );
+        projectKeys.set(name, value);
+        return {
+          secret: {
+            project: name,
+            id: "linear.api_key",
+            set: true,
+            source: "saved (Project)",
+            stored: true,
+          },
+          checks: [],
+        };
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/projects/:project/secrets/linear.api_key/remove",
+      handler: ({ params }) => {
+        const name = String(params?.project ?? "");
+        projectKeys.delete(name);
+        return {
+          secret: { project: name, id: "linear.api_key", set: false, source: null, stored: false },
+          checks: [],
+        };
+      },
+    },
+  ];
+  return [
+    ...add,
     ...scoped,
     ...old,
     ...settings,

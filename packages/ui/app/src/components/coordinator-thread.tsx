@@ -97,6 +97,20 @@ export const signalOpenIssue = (key: string): void => {
   window.dispatchEvent(new CustomEvent(OPEN_ISSUE_EVENT, { detail: { key } }));
 };
 
+// An All projects row (MET-411) opens in its own Project: the row holds the key, and the
+// shell opens the issue's detail once that Project's board has read.
+let pendingIssue: string | undefined;
+
+export const holdOpenIssue = (key: string): void => {
+  pendingIssue = key;
+};
+
+export const takeOpenIssue = (): string | undefined => {
+  const key = pendingIssue;
+  pendingIssue = undefined;
+  return key;
+};
+
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 type ChatStatus = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready" };

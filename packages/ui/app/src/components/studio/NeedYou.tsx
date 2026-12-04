@@ -11,12 +11,15 @@ import { Button } from "../ui/button.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { KeyHint, PanelFault } from "./panel.tsx";
 
-/** One row's actions, in key order: the first takes A, the second O. */
+/**
+ * One row's actions, in key order: the first takes R (reply, or review the PR), the second
+ * O. Unmodified `a` belongs to the Studio's All projects toggle (MET-411).
+ */
 export interface NeedYouAction {
   id: "answer" | "open-pr" | "open-linear" | "open-issue";
   label: string;
-  /** The single key, "A" or "O"; the second row adds Shift. */
-  key: "A" | "O";
+  /** The single key, "R" or "O"; the second row adds Shift. */
+  key: "R" | "O";
   run: () => void;
 }
 
@@ -41,10 +44,10 @@ export function rowActions(
         run: () => run.openUrl(row.issue.url),
       };
   if (row.kind === "needs_input") {
-    return [{ id: "answer", label: "Answer", key: "A", run: () => run.answer(row) }, linear];
+    return [{ id: "answer", label: "Answer", key: "R", run: () => run.answer(row) }, linear];
   }
   if (prUrl !== undefined) {
-    return [{ id: "open-pr", label: "Open PR", key: "A", run: () => run.openUrl(prUrl) }, linear];
+    return [{ id: "open-pr", label: "Open PR", key: "R", run: () => run.openUrl(prUrl) }, linear];
   }
   return [linear];
 }
@@ -60,10 +63,19 @@ export function NeedYouPanel({
   rows,
   actions,
   waited,
+  tagRow,
+  keyed = true,
 }: {
   rows: readonly NeedYouRow[];
   actions: (row: NeedYouRow) => NeedYouAction[];
   waited: string | undefined;
+  /** Names the Project each row came from (MET-411): a 4 px tag before the issue key. */
+  tagRow?: (row: NeedYouRow) => string | undefined;
+  /**
+   * The single-letter row keys (A, O, Shift) apply to one Project's rows only. The merged
+   * All projects list drops them: its rows open by button, and 'a' toggles the view.
+   */
+  keyed?: boolean;
 }) {
   return (
     <section
@@ -84,9 +96,19 @@ export function NeedYouPanel({
         )}
       </div>
       <ul className="grid px-2 pb-2">
-        {rows.map((row, index) => (
-          <NeedYouItem actions={actions(row)} index={index} key={row.issue.key} row={row} />
-        ))}
+        {rows.map((row, index) => {
+          const tag = tagRow?.(row);
+          return (
+            <NeedYouItem
+              actions={actions(row)}
+              index={index}
+              key={`${tag ?? "solo"}-${row.issue.key}`}
+              keyed={keyed}
+              row={row}
+              tag={tag}
+            />
+          );
+        })}
       </ul>
     </section>
   );
@@ -96,10 +118,15 @@ function NeedYouItem({
   row,
   index,
   actions,
+  keyed,
+  tag,
 }: {
   row: NeedYouRow;
   index: number;
   actions: NeedYouAction[];
+  keyed: boolean;
+  /** The Project the row came from, when the panel merges Projects (MET-411). */
+  tag: string | undefined;
 }) {
   return (
     <li
@@ -120,6 +147,18 @@ function NeedYouItem({
           {row.issue.title}
         </p>
         <p className="truncate font-[550] text-(--cue-text) text-meta max-md:whitespace-normal">
+          {tag !== undefined && (
+            <>
+              <span
+                className="rounded-sm border border-(--cue-line) px-1 py-px"
+                data-slot="need-tag"
+              >
+                {tag}
+              </span>
+              <span aria-hidden="true"> · </span>
+              <span className="sr-only">, from {tag}, </span>
+            </>
+          )}
           <span className="font-mono">{row.issue.key}</span>
           <span aria-hidden="true"> · </span>
           <span className="sr-only">, </span>
@@ -129,7 +168,7 @@ function NeedYouItem({
       </div>
       <div className="flex flex-wrap gap-2 max-md:col-start-2 max-md:mt-2">
         {actions.map((action, i) => {
-          const keys = actionKeys(action, index);
+          const keys = keyed ? actionKeys(action, index) : undefined;
           const primary = i === 0 && action.id !== "open-linear" && action.id !== "open-issue";
           return (
             <Button

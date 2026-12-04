@@ -107,11 +107,7 @@ export function InFlightPanel({
   readyCount: number | undefined;
   fault?: ReactNode;
 }) {
-  const working = new Set(
-    (lanes ?? []).flatMap((l) =>
-      l.agent !== undefined && !l.needsInput && !l.blocked && !l.hold ? [l.agent] : [],
-    ),
-  ).size;
+  const working = workingOn(lanes);
   return (
     <section aria-labelledby="studio-flight-h" className="min-w-0" data-slot="studio-in-flight">
       <PanelHead
@@ -134,9 +130,55 @@ export function InFlightPanel({
           <KeyHint keys={["G", "B"]} />
         </a>
       </PanelHead>
+      <FlightBody
+        agents={agents}
+        fault={fault}
+        issues={issues}
+        lanes={lanes}
+        motion={motion}
+        now={now}
+        readyCount={readyCount}
+      />
+    </section>
+  );
+}
+
+/** How many teammates a lane list keeps working, for the head's fact. */
+export function workingOn(lanes: readonly StudioLane[] | undefined): number {
+  return new Set(
+    (lanes ?? []).flatMap((l) =>
+      l.agent !== undefined && !l.needsInput && !l.blocked && !l.hold ? [l.agent] : [],
+    ),
+  ).size;
+}
+
+/**
+ * The running order's own body: the lanes table, its empty line and its skeleton. The
+ * All projects view draws one per Project, under its own Project name header (MET-411).
+ */
+export function FlightBody({
+  lanes,
+  agents,
+  issues,
+  now,
+  motion,
+  readyCount,
+  fault,
+}: {
+  lanes: readonly StudioLane[] | undefined;
+  agents: readonly AgentView[];
+  issues: readonly BoardIssue[];
+  now: Date;
+  motion: LaneMotion;
+  readyCount: number | undefined;
+  fault?: ReactNode;
+}) {
+  return (
+    <>
       {fault}
       {lanes === undefined ? (
-        <FlightSkeleton />
+        // A fault with no good read stands alone: a skeleton under it would claim a load.
+        fault === undefined && <FlightSkeleton />
       ) : lanes.length === 0 ? (
         <Panel
           aria-label="Nothing in flight"
@@ -182,7 +224,7 @@ export function InFlightPanel({
           </ol>
         </Panel>
       )}
-    </section>
+    </>
   );
 }
 
@@ -360,7 +402,7 @@ function Pending({ merge }: { merge: boolean }) {
 
 function FlightSkeleton() {
   return (
-    <Panel aria-hidden="true" className="grid gap-0 overflow-hidden">
+    <Panel aria-hidden="true" className="grid gap-0 overflow-hidden" data-slot="flight-skeleton">
       <div className="h-10 border-b" />
       {[0, 1, 2].map((i) => (
         <div

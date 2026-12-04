@@ -26,7 +26,7 @@ function TabsList({ className, children, ...props }: TabsPrimitive.List.Props) {
     >
       {children}
       <TabsPrimitive.Indicator
-        className="absolute top-0.5 left-0 -z-1 h-[calc(100%-4px)] w-(--active-tab-width) translate-x-(--active-tab-left) rounded-md bg-background shadow-sm/5 transition-[width,translate] duration-150 ease-out dark:bg-input"
+        className="absolute top-0.5 left-0 -z-1 h-[calc(100%-4px)] w-(--active-tab-width) translate-x-(--active-tab-left) rounded-md bg-background shadow-sm/5 transition-[width,translate] duration-(--dur-hover) ease-(--ease-out) dark:bg-input"
         data-slot="tabs-indicator"
       />
     </TabsPrimitive.List>
@@ -37,7 +37,7 @@ function TabsTrigger({ className, ...props }: TabsPrimitive.Tab.Props) {
   return (
     <TabsPrimitive.Tab
       className={cn(
-        "inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 font-medium text-sm outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-active:text-foreground data-disabled:pointer-events-none data-disabled:opacity-64 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
+        "inline-flex h-7 flex-1 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 font-medium text-sm outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-active:text-foreground data-disabled:pointer-events-none data-disabled:opacity-64 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         className,
       )}
       data-slot="tabs-trigger"

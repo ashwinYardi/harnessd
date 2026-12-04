@@ -48,7 +48,24 @@ export function useProjects() {
     (view: ProjectsView) => setProjects({ status: "ready", data: byName(view.projects) }),
     [],
   );
-  return { projects, retry, apply };
+  /**
+   * Adds one Project's row, or keeps the row the list already holds (MET-411). Start's
+   * answer carries the row as it stood when the Project was added, so a row the `projects`
+   * event has since sent (the Project now runs) must not be overwritten by it.
+   */
+  const upsert = useCallback((project: ProjectSummary) => {
+    setProjects((now) => {
+      const known = now.status === "ready" ? now.data : [];
+      return {
+        status: "ready",
+        data: byName([
+          ...known.filter((p) => p.name !== project.name),
+          known.find((p) => p.name === project.name) ?? project,
+        ]),
+      };
+    });
+  }, []);
+  return { projects, retry, apply, upsert };
 }
 
 function storedProject(): string | undefined {

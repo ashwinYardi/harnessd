@@ -14,8 +14,10 @@ import { BrandMark, BrandWordmark } from "./components/brand-mark.tsx";
 import {
   CoordinatorThread,
   OPEN_ISSUE_EVENT,
+  takeOpenIssue,
   useCoordinatorState,
 } from "./components/coordinator-thread.tsx";
+import { AddProjectDialog } from "./components/projects/AddProjectDialog.tsx";
 import { Button } from "./components/ui/button.tsx";
 import { CommandPalette } from "./components/ui/command.tsx";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "./components/ui/dialog.tsx";
@@ -23,7 +25,7 @@ import { Sidebar, SidebarHeader, SidebarInset } from "./components/ui/sidebar.ts
 import { Skeleton } from "./components/ui/skeleton.tsx";
 import { useLoop } from "./hooks/useLoop.ts";
 import { usePause } from "./hooks/usePause.ts";
-import { requestAddProject, useProjects, useSelectedProject } from "./hooks/useProjects.ts";
+import { ADD_PROJECT_EVENT, useProjects, useSelectedProject } from "./hooks/useProjects.ts";
 import { useRoute } from "./hooks/useRoute.ts";
 import { useStatus } from "./hooks/useStatus.ts";
 import { useTaskSource } from "./hooks/useTaskSource.ts";
@@ -75,7 +77,7 @@ const PHONE_QUERY = "(width < 640px)";
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 export interface AppProps {
-  /** Opens the Add Project flow (the next part fills it). Default: the add event. */
+  /** Opens the Add Project flow. Default: the app's own three-step dialog (MET-411). */
   onAddProject?: () => void;
 }
 
@@ -84,11 +86,33 @@ export interface AppProps {
  * list answers, the rail shows the switcher's loading state and no view reads, because an
  * unscoped Project route answers 409 with two or more Projects.
  */
-export function App({ onAddProject = requestAddProject }: AppProps = {}) {
+export function App({ onAddProject }: AppProps = {}) {
   const { route, project: hashName, go, goProject } = useRoute();
-  const { projects, retry, apply } = useProjects();
+  const { projects, retry, apply, upsert } = useProjects();
   const selection = useSelectedProject(projects, hashName, goProject);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  // The Add Project dialog (MET-411): the switcher's entry, the palette's command and the
+  // add event all open it. A Project the daemon added selects itself in the switcher.
+  const [addOpen, setAddOpen] = useState(false);
+  const openAdd = useCallback(() => setAddOpen(true), []);
+  const addProject = onAddProject ?? openAdd;
+  useEffect(() => {
+    const onAdd = (e: Event) => {
+      e.preventDefault();
+      setAddOpen(true);
+    };
+    addEventListener(ADD_PROJECT_EVENT, onAdd);
+    return () => removeEventListener(ADD_PROJECT_EVENT, onAdd);
+  }, []);
+  const onAdded = useCallback(
+    (project: ProjectSummary) => {
+      // The row the list already holds wins: Start's `projects` event may have sent a
+      // fresher one (the Project now runs) than the answer read when it was added.
+      upsert(project);
+      goProject(project.name);
+    },
+    [upsert, goProject],
+  );
   // A switch rebuilds the rail: focus goes back to the switcher, where the keyboard was.
   const switched = useRef(false);
   const select = useCallback(
@@ -104,7 +128,7 @@ export function App({ onAddProject = requestAddProject }: AppProps = {}) {
     selected: selection.name,
     onSelect: select,
     onRetry: retry,
-    onAddProject,
+    onAddProject: addProject,
     open: switcherOpen,
     onOpenChange: setSwitcherOpen,
     focusOnMount: switched.current,
@@ -115,13 +139,18 @@ export function App({ onAddProject = requestAddProject }: AppProps = {}) {
   }, [selection.name]);
   if (!selection.settled) return <PendingShell switcher={switcher} />;
   return (
-    <ProjectShell
-      key={selection.name ?? ""}
-      applyProjects={apply}
-      go={go}
-      route={route}
-      switcher={switcher}
-    />
+    <>
+      <ProjectShell
+        key={selection.name ?? ""}
+        applyProjects={apply}
+        go={go}
+        route={route}
+        switcher={switcher}
+      />
+      {/* The Add Project dialog (MET-411) sits over either shell, and outlives a Project
+          switch, so an add started before a switch landed still finishes. */}
+      <AddProjectDialog onAdded={onAdded} onOpenChange={setAddOpen} open={addOpen} />
+    </>
   );
 }
 
@@ -264,7 +293,13 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
   const viewCommands = ownCommands.view === route.view ? ownCommands.commands : NO_COMMANDS;
   const { recheck } = status;
 
-  const waiting = api.board.status === "ready" ? api.board.data.issues.filter(needsYou).length : 0;
+  // All projects (MET-411) sets the count it shows, so the pill and its panel agree.
+  const [needsOverride, setNeedsYou] = useState<number | undefined>(undefined);
+  // The sidebar's Board badge counts the selected Project's board; only the header pill
+  // follows All projects.
+  const boardWaiting =
+    api.board.status === "ready" ? api.board.data.issues.filter(needsYou).length : 0;
+  const waiting = needsOverride ?? boardWaiting;
   const boardDown =
     api.board.status === "error" ||
     (api.board.status === "ready" && api.board.data.fetchedAt === null && !!api.board.data.error);
@@ -298,7 +333,11 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
   }, [route.view]);
 
   const goTo = useCallback((view: View) => go({ view }), [go]);
-  const { onOpenChange: openSwitcher, onSelect: selectProject, onAddProject } = switcher;
+  const {
+    onOpenChange: openSwitcher,
+    onSelect: selectProject,
+    onAddProject: addCommand,
+  } = switcher;
   const projectList = switcher.projects.status === "ready" ? switcher.projects.data : NO_PROJECTS;
   const projectNames = useMemo(() => projectList.map((p) => p.name), [projectList]);
 
@@ -362,10 +401,11 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
     });
   }, [route.view, go]);
 
-  // A thread's MET-<n> link opens the issue's detail over the board, from any view.
+  // A thread's MET-<n> link opens the issue's detail over the board, from any view; an All
+  // projects row (MET-411) holds its key, and the shell opens it once this Project's board
+  // has read.
   useEffect(() => {
-    const onOpenIssue = (event: Event) => {
-      const key = (event as CustomEvent<{ key: string }>).detail.key;
+    const openDetail = (key: string) => {
       const issue =
         api.board.status === "ready"
           ? api.board.data.issues.find((item) => item.key === key)
@@ -378,7 +418,14 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
         render: (shell) => <IssueDetailPane issueKey={key} key={key} shell={shell} />,
       });
     };
+    const onOpenIssue = (event: Event) => {
+      openDetail((event as CustomEvent<{ key: string }>).detail.key);
+    };
     addEventListener(OPEN_ISSUE_EVENT, onOpenIssue);
+    if (api.board.status === "ready") {
+      const held = takeOpenIssue();
+      if (held !== undefined) openDetail(held);
+    }
     return () => removeEventListener(OPEN_ISSUE_EVENT, onOpenIssue);
   }, [api.board, go, route.view]);
 
@@ -403,7 +450,7 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
         }),
       ),
       ...viewCommands,
-      ...projectCommands(projectList, switcher.selected, selectProject, onAddProject),
+      ...projectCommands(projectList, switcher.selected, selectProject, addCommand),
       ...(["harnesses", "connections", "team"] as const).map(
         (page): AppCommand => ({
           id: `settings-${page}`,
@@ -507,7 +554,7 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
     projectList,
     switcher.selected,
     selectProject,
-    onAddProject,
+    addCommand,
   ]);
 
   const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;
@@ -563,7 +610,8 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
     taskSource,
     coordinator,
     setViewCommands,
-    projects: { names: projectNames, selected: switcher.selected },
+    setNeedsYou,
+    projects: { names: projectNames, selected: switcher.selected, summaries: projectList },
   };
   const Active = ROUTES.find((r) => r.id === route.view)?.component;
   const [detail, setDetail] = useState<Detail | undefined>(undefined);
@@ -610,7 +658,7 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
       fresh={api.fresh}
       loopState={loop.loop?.state ?? "running"}
       modKey={IS_MAC ? "⌘" : "Ctrl"}
-      needsYou={waiting}
+      needsYou={boardWaiting}
       onOpenPalette={() => setPaletteOpen(true)}
       onTogglePause={pause.toggle}
       pause={pause.view}
@@ -620,6 +668,13 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
         open: switcher.open && (props.drawer ?? !drawerOpen),
         repo: loop.loop?.repo,
         drawer: props.drawer ?? false,
+        // One layer at a time: the Add Project dialog takes the screen, so the drawer and
+        // the switcher's menu go (MET-411).
+        onAddProject: () => {
+          setDrawerOpen(false);
+          openSwitcher(false);
+          switcher.onAddProject();
+        },
       }}
       running={running}
       view={route.view}

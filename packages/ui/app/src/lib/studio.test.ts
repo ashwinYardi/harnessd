@@ -15,18 +15,24 @@ import {
   holdText,
   laneMotion,
   laneStopIndex,
+  mergeNeedYouRows,
   mergesToday,
   needYouRows,
   newTopMerge,
   oldestWait,
   openQuestions,
+  parseWaitLine,
   questionFor,
   STUDIO_STOPS,
   segmentTimes,
+  slotDenials,
+  slotWait,
   studioFailed,
   studioLive,
   studioRead,
+  tagNeedYouRows,
   teamWorking,
+  waitLine,
 } from "./studio.ts";
 
 const issue = (over: Partial<BoardIssue>): BoardIssue => ({
@@ -322,4 +328,205 @@ test("the studio state keeps the last good snapshot on a failure, and only a set
 
 test("teamWorking counts the working teammates", () => {
   assert.equal(teamWorking(["working", "idle", "working", "limited"]), 2);
+});
+
+// --- All projects (MET-411, D-075) --------------------------------------------
+
+test("tagNeedYouRows tags each row with its Project's name", () => {
+  const rows = needYouRows([issue({ key: "MET-16", state: "Needs input" })], AGENTS, []);
+  const tagged = tagNeedYouRows("web", rows);
+  assert.deepEqual(
+    tagged.map((r) => r.project),
+    ["web"],
+  );
+  assert.equal(tagged[0]?.issue.key, "MET-16");
+});
+
+test("mergeNeedYouRows is one list across Projects, oldest wait first", () => {
+  const early = tagNeedYouRows(
+    "web",
+    needYouRows(
+      [issue({ key: "MET-3", state: "Needs input", updatedAt: "2026-11-30T09:00:00.000Z" })],
+      AGENTS,
+      [],
+    ),
+  );
+  const late = tagNeedYouRows(
+    "docs",
+    needYouRows(
+      [
+        issue({
+          key: "MET-9",
+          state: "In Progress",
+          blocked: "gate",
+          updatedAt: "2026-11-30T11:00:00.000Z",
+        }),
+      ],
+      AGENTS,
+      [],
+    ),
+  );
+  const merged = mergeNeedYouRows([late, early]);
+  assert.deepEqual(
+    merged.map((r) => `${r.project}:${r.issue.key}`),
+    ["web:MET-3", "docs:MET-9"],
+  );
+});
+
+test("waitLine mirrors the scheduler's wording for one and two builders", () => {
+  assert.equal(waitLine("web", ["api"]), "web waits, api is building");
+  assert.equal(waitLine("web", ["api", "docs"]), "web waits, api, docs are building");
+});
+
+const logLine = (seq: number, text: string) => ({
+  seq,
+  at: new Date(seq * 1000).toISOString(),
+  source: "loop",
+  level: "info" as const,
+  text,
+});
+
+test("parseWaitLine reads the scheduler's own denial line, and nothing else", () => {
+  assert.deepEqual(parseWaitLine("landing waits, api is building"), {
+    project: "landing",
+    holders: ["api"],
+  });
+  assert.deepEqual(parseWaitLine("landing waits, api, web are building"), {
+    project: "landing",
+    holders: ["api", "web"],
+  });
+  assert.equal(parseWaitLine("landing: picked MET-1"), undefined);
+  assert.equal(parseWaitLine("landing waits for review"), undefined);
+});
+
+test("slotDenials keeps each Project's latest denial, by seq, with Object-member names", () => {
+  const denials = slotDenials([
+    logLine(3, "landing waits, api, web are building"),
+    logLine(1, "landing waits, api is building"),
+    logLine(2, "constructor waits, __proto__ is building"),
+    logLine(4, "toString: picked MET-1"),
+  ]);
+  assert.deepEqual(denials.get("landing"), {
+    at: logLine(3, "").at,
+    holders: ["api", "web"],
+  });
+  assert.deepEqual(denials.get("constructor")?.holders, ["__proto__"]);
+  assert.equal(denials.get("toString"), undefined);
+  assert.equal(denials.get("__proto__"), undefined);
+});
+
+const DENIED_AT = "2026-12-04T10:00:00.000Z";
+const BEFORE = "2026-12-04T09:00:00.000Z";
+const AFTER = "2026-12-04T11:00:00.000Z";
+
+test("slotWait: max_projects = 2, one other Project in flight, Ready work and no wait log: no line", () => {
+  assert.equal(
+    slotWait({
+      name: "c",
+      state: "running",
+      lanes: [],
+      merges: [],
+      denial: undefined,
+      builders: ["a"],
+    }),
+    undefined,
+  );
+});
+
+test("slotWait: a logged 'c waits, a, b are building' names a and b while both still build", () => {
+  assert.equal(
+    slotWait({
+      name: "c",
+      state: "running",
+      lanes: [],
+      merges: [],
+      denial: { at: DENIED_AT, holders: ["a", "b"] },
+      builders: ["a", "b"],
+    }),
+    "c waits, a, b are building",
+  );
+});
+
+test("slotWait: the wait clears once c has an in-flight lane", () => {
+  assert.equal(
+    slotWait({
+      name: "c",
+      state: "running",
+      lanes: [lane({ stop: "build", admittedAt: AFTER })],
+      merges: [],
+      denial: { at: DENIED_AT, holders: ["a", "b"] },
+      builders: ["a", "b"],
+    }),
+    undefined,
+  );
+});
+
+test("slotWait: a holder that released its slot makes the denial stale, so no line", () => {
+  // max_projects = 2: c was denied while a and b held the slots; b has since gone idle. The
+  // scheduler would admit c or log a new line, so the old one no longer stands.
+  assert.equal(
+    slotWait({
+      name: "c",
+      state: "running",
+      lanes: [],
+      merges: [],
+      denial: { at: DENIED_AT, holders: ["a", "b"] },
+      builders: ["a"],
+    }),
+    undefined,
+  );
+});
+
+test("slotWait: work admitted or merged after the denial makes it stale, so no line", () => {
+  const base = {
+    name: "c",
+    state: "running" as const,
+    denial: { at: DENIED_AT, holders: ["a"] },
+    builders: ["a"],
+  };
+  // c was admitted after the denial and its parent has merged: it is idle, not waiting.
+  assert.equal(
+    slotWait({
+      ...base,
+      lanes: [lane({ stop: "merged", admittedAt: AFTER })],
+      merges: [],
+    }),
+    undefined,
+  );
+  assert.equal(
+    slotWait({
+      ...base,
+      lanes: [],
+      merges: [{ pr: 1, key: "C-1", title: "t", mergedAt: AFTER, author: "x", roles: [] }],
+    }),
+    undefined,
+  );
+  // Work from before the denial does not clear it.
+  assert.equal(
+    slotWait({
+      ...base,
+      lanes: [lane({ stop: "merged", admittedAt: BEFORE })],
+      merges: [{ pr: 1, key: "C-1", title: "t", mergedAt: BEFORE, author: "x", roles: [] }],
+    }),
+    "c waits, a is building",
+  );
+});
+
+test("slotWait: a Project in setup, or a read not yet landed, shows no line", () => {
+  const denial = { at: DENIED_AT, holders: ["a"] };
+  assert.equal(
+    slotWait({ name: "c", state: "setup", lanes: [], merges: [], denial, builders: ["a"] }),
+    undefined,
+  );
+  assert.equal(
+    slotWait({
+      name: "c",
+      state: "running",
+      lanes: undefined,
+      merges: [],
+      denial,
+      builders: ["a"],
+    }),
+    undefined,
+  );
 });

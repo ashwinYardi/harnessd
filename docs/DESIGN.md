@@ -250,8 +250,8 @@ All six main views, light and dark, from the demo server. The same images live i
 
 The home view (MET-326, D-075): an empty or unknown hash opens it, and `G` then `S` goes
 to it (Settings moved to `G` then `,`). Need you lists every Needs input or Blocked issue,
-oldest first, with its teammate, its reason and its actions; row 1 takes `A` and `O`, row 2
-`Shift+A` and `Shift+O`. With nothing open it shows the clean day: two happy faces and one
+oldest first, with its teammate, its reason and its actions; row 1 takes `R` and `O`, row 2
+`Shift+R` and `Shift+O`. Unmodified `A` is the All projects toggle (MET-411), never a row key. With nothing open it shows the clean day: two happy faces and one
 sentence from real counts. In flight is the running order from `GET /api/studio`; Team
 and Merged today sit on the side, and below 1180 px the panels stack in one column.
 

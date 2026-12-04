@@ -92,7 +92,7 @@ test("the Need you actions are palette commands with their keys (MET-326)", () =
   const ran: string[] = [];
   const row = (
     issueKey: string,
-    ids: Array<["answer" | "open-pr" | "open-linear", "A" | "O"]>,
+    ids: Array<["answer" | "open-pr" | "open-linear", "R" | "O"]>,
   ) => ({
     issueKey,
     actions: ids.map(([id, key]) => ({
@@ -104,11 +104,11 @@ test("the Need you actions are palette commands with their keys (MET-326)", () =
   });
   const cmds = needYouCommands([
     row("MET-16", [
-      ["answer", "A"],
+      ["answer", "R"],
       ["open-linear", "O"],
     ]),
     row("MET-52", [
-      ["open-pr", "A"],
+      ["open-pr", "R"],
       ["open-linear", "O"],
     ]),
     row("MET-60", [["open-linear", "O"]]),
@@ -116,9 +116,9 @@ test("the Need you actions are palette commands with their keys (MET-326)", () =
   assert.deepEqual(
     cmds.map((c) => [c.title, c.shortcut]),
     [
-      ["Answer MET-16", "A"],
+      ["Answer MET-16", "R"],
       ["Open MET-16 in Linear", "O"],
-      ["Open the PR of MET-52", "Shift A"],
+      ["Open the PR of MET-52", "Shift R"],
       ["Open MET-52 in Linear", "Shift O"],
       ["Open MET-60 in Linear", undefined],
     ],
