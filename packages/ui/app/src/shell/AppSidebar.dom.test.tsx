@@ -126,25 +126,28 @@ const render = (over: Partial<Parameters<typeof AppSidebar>[0]> = {}) => {
   return host;
 };
 
-test("the loop panel shows the Linear limit with a hold lamp, never cue red (MET-424)", () => {
+test("the loop panel shows the Linear limit as plain text, with no lamp of its own (MET-424)", () => {
   const host = render({ linearLimit: "Linear limited until 13:30" });
   const line = host.querySelector('[data-slot="linear-limit"]');
   expect(line?.textContent).toBe("Linear limited until 13:30");
-  expect(line?.getAttribute("title")).toBe("Linear limited until 13:30");
   expect(line?.getAttribute("role")).toBe("status");
-  // The hold treatment: the shared hollow amber lamp and the words.
-  const lamp = line?.querySelector('[data-slot="agent-state-lamp"]');
-  expect(lamp?.getAttribute("class")).toContain("border-warning");
-  expect(line?.querySelector('[data-slot="agent-state"]')?.getAttribute("data-state")).toBe(
-    "limited",
-  );
-  expect(line?.outerHTML).not.toMatch(/\b(bg|text)-error/);
-  // The icon rail draws no second lamp; a screen reader still hears the line.
+  // In the loop panel, after the loop lamp and its word.
+  const lampWord = host.querySelector('[title^="Running"] > [aria-hidden="true"]')?.parentElement;
+  expect(lampWord?.textContent).toBe("Running");
+  const panel = line?.parentElement;
+  expect(panel?.contains(lampWord as Node)).toBe(true);
+  expect(
+    (lampWord?.compareDocumentPosition(line as Node) ?? 0) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  // D-082: no second lamp, no shape, no cue red; the loop lamp stays the only state signal.
+  expect(line?.children).toHaveLength(0);
+  expect(line?.outerHTML).not.toMatch(/border-warning|rounded-full|\b(bg|text)-error/);
+  expect(host.querySelectorAll('[data-slot="agent-state-lamp"]')).toHaveLength(0);
+  // The icon rail hides the line visually and folds it into the loop lamp's title.
   const cls = line?.getAttribute("class") ?? "";
   expect(cls).toContain("sr-only");
   expect(cls).toContain("md:not-sr-only");
-  // The loop panel and the pause control's status name the limit too.
-  expect(host.querySelector('[title^="Running. Linear limited until 13:30"]')).not.toBeNull();
+  expect(lampWord?.getAttribute("title")).toBe("Running. Linear limited until 13:30");
 });
 
 test("the loop panel says nothing of Linear while it is not limited (MET-424)", () => {

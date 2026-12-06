@@ -7,7 +7,6 @@
 
 import type { CoordinatorStateView } from "@harnessd/shared";
 import { SearchIcon } from "lucide-react";
-import { AgentStateLamp } from "../components/agent-avatar.tsx";
 import { BrandMark, BrandWordmark } from "../components/brand-mark.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Kbd, KbdGroup } from "../components/ui/kbd.tsx";
@@ -313,7 +312,7 @@ export function AppSidebar({
                 loopKind === "paused" && "text-warning-foreground",
                 loopKind === "setup" && "text-error-foreground",
               )}
-              title={loopLine}
+              title={loopTitle}
             >
               <span
                 aria-hidden="true"
@@ -334,17 +333,21 @@ export function AppSidebar({
               {reason ?? ""}
             </p>
           )}
-          {/* The Linear limit (MET-424, D-082): the hold's hollow amber lamp and its words,
-              never the cue red. The icon rail shows no second lamp beside the loop's: a
-              screen reader hears the line, and the pause control's tooltip names it. */}
+          {/* The Linear limit (MET-424, D-082): a plain secondary line under the loop lamp
+              and its word, with no lamp of its own, so the loop lamp stays the rail's only
+              state signal. The icon rail folds it into the loop lamp's title; a screen
+              reader still hears the line. */}
           {linearLimit && (
             <p
-              className={cn("min-w-0 px-0.5", drawer ? "flex" : "sr-only md:not-sr-only md:flex")}
+              className={cn(
+                "truncate px-0.5 text-sidebar-muted-foreground text-xs tabular-nums",
+                drawer ? "block" : "sr-only md:not-sr-only md:block",
+              )}
               data-slot="linear-limit"
               role="status"
               title={linearLimit}
             >
-              <AgentStateLamp className="tabular-nums" state="limited" text={linearLimit} />
+              {linearLimit}
             </p>
           )}
           {inSetup && (
