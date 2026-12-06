@@ -43,6 +43,10 @@ async function makeRepo(root: string, name: string, tag: string) {
   const remote = join(root, `${name}.git`);
   execFileSync("git", ["init", "-q", "--bare", remote]);
   execFileSync("git", ["init", "-q", "-b", "main", dir]);
+  // shipPart commits without -c identity flags, so the fixture repo needs its own identity
+  // (CI has no global git user).
+  git(dir, "config", "user.name", "Test Owner");
+  git(dir, "config", "user.email", "owner@example.test");
   await writeFile(join(dir, "README.md"), `${name}\n`);
   git(dir, "add", ".");
   git(dir, "commit", "-q", "-m", "init");
