@@ -26,12 +26,22 @@ export interface ChatNoticeSinkOptions {
 }
 
 /**
- * The dedup key: issue id + kind + reason + the first PR url (the PR head's stable stand-in),
- * or the notice time bucket when no PR is known.
+ * The dedup key: Project, issue id, kind and reason, plus the PR head sha (or the first PR url
+ * when an older caller names no head), or the notice time bucket when no PR is known. A later
+ * head of the same PR is a new stop.
  */
 export function noticeKey(notice: Notice, now: Date): string {
-  const pr = notice.prs[0]?.url ?? `bucket-${Math.floor(now.getTime() / NOTICE_BUCKET_MS)}`;
-  return [notice.issue.id ?? notice.issue.key, notice.kind, notice.reason ?? "", pr].join("|");
+  const subject =
+    notice.headSha ??
+    notice.prs[0]?.url ??
+    `bucket-${Math.floor(now.getTime() / NOTICE_BUCKET_MS)}`;
+  return [
+    notice.project ?? "",
+    notice.issue.id ?? notice.issue.key,
+    notice.kind,
+    notice.reason ?? "",
+    subject,
+  ].join("|");
 }
 
 function message(error: unknown): string {
@@ -78,6 +88,7 @@ export function createChatNoticeSink(options: ChatNoticeSinkOptions): Notifier {
       kind: notice.kind,
       reason: notice.reason ?? notice.kind,
       prLinks: notice.prs.map((pr) => pr.url),
+      ...(notice.headSha === undefined ? {} : { headSha: notice.headSha }),
       nextStep: nextStepFor(notice),
       ...(notice.resolved === undefined ? {} : { resolved: { ...notice.resolved } }),
       ...(notice.source === undefined ? { source: "loop" as const } : { source: notice.source }),

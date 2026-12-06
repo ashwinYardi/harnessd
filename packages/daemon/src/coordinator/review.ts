@@ -24,7 +24,11 @@ import type { TaskSource } from "../tasks/source.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentPromptHeader, partBrief } from "./dispatch.ts";
 import { runForReply } from "./grill.ts";
-import { clearAutoResolved, resolveReviewTurnCap } from "./notice-resolvers.ts";
+import {
+  autoResolvedTurnCap,
+  clearAutoResolved,
+  resolveReviewTurnCap,
+} from "./notice-resolvers.ts";
 import type { Notifier } from "./notifier.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { cutDiff, describeCi, MAX_PROMPT_DIFF, parseStrictJson, partItems } from "./qa.ts";
@@ -1382,6 +1386,7 @@ export async function settleReview(
         kind: "needs_input",
         issue: { key: parent.key, url: parent.url },
         prs: [{ number: pr.number, url: pr.url }],
+        headSha: pr.headRefOid,
         reason,
         detail,
       }),
@@ -1396,6 +1401,7 @@ export async function settleReview(
       delete state.harnessSwitch[parent.id];
     }
     clearNotJudged(part.id);
+    clearAutoResolved(state, part.id);
     log(`${part.key}: ${detail}, Needs input`);
     return "escalated";
   };
@@ -1460,6 +1466,7 @@ export async function settleReview(
           issue: { key: parent.key, url: parent.url, id: parent.id },
           part: part.key,
           prs: [{ number: pr.number, url: pr.url }],
+          headSha: pr.headRefOid,
           reason: "review not judged on a turn cap",
           detail: `${part.key}: ${resolved.action}`,
           resolved: { action: resolved.action },
@@ -1483,6 +1490,12 @@ export async function settleReview(
 
   if (input.notJudged !== undefined) {
     const reason = notJudgedReason(input.notJudged, input.error);
+    // Resolver 1 already re-queued this part and head once (D-095). A later not-judged result
+    // on that same head goes to Needs input instead of starting another retry, even after a
+    // restart: the persisted bound is the guard, not the in-memory retry marker.
+    if (autoResolvedTurnCap(state, part.id, pr.headRefOid)) {
+      return await escalateNotJudged([reason]);
+    }
     const retry = turnCapRetryAt(part.id, pr.headRefOid);
     if (input.notJudged === "turn_cap") {
       if (retry === undefined) {

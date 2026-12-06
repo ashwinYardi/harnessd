@@ -18,6 +18,8 @@ export interface IdleParent {
   state: string;
   /** The states of its parts and QA, lower case, in a stable order. */
   childStates: readonly string[];
+  /** The Linear ids of its parts and QA, for run and pending-record activity checks. */
+  childIds?: readonly string[];
   /** The keys of its parts and QA, for matching the log ring. */
   childKeys?: readonly string[];
 }

@@ -291,17 +291,19 @@ reconnect. A merged notice posts nothing.
   "kind": "needs_input",
   "reason": "QA failed twice",
   "prLinks": ["https://github.com/o/r/pull/7"],
+  "headSha": "…",
   "nextStep": "Move it to Ready to retry",
   "resolved": { "action": "Closed MET-11 and moved MET-9 to Done" },
   "source": "loop"
 }
 ```
 
-`kind` is `needs_input`, `needs_human` or `notice`. `nextStep` is the fixed line for the reason.
+`kind` is `needs_input`, `needs_human` or `notice`. `headSha` names the PR head the stop is about when it has one. `nextStep` is the fixed line for the reason.
 `resolved` is set when a deterministic resolver settled the stop (a turn-capped review, a
 merged-before-QA parent, an empty QA round); `source` is `idle` for the 30-minute idle watchdog.
-The dedup key lives in `thread.json` metadata, so a replayed settle posts once. An old
-`thread.jsonl` with no notice items still loads.
+The dedup key includes the head sha, so a later head of the same PR posts its own notice. It
+lives in `thread.json` metadata, so a replayed settle posts once. An old `thread.jsonl` with no
+notice items still loads.
 
 ### Question routes (MET-315, D-073)
 

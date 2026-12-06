@@ -177,6 +177,25 @@ test("a replayed notice posts once: the key lives in the thread metadata", async
   assert.ok(thread.meta.noticeKeys?.[key], "the key is kept in thread.json metadata");
 });
 
+test("a later head of the same PR posts its own notice", async () => {
+  const { thread, sink } = await fixture();
+  const atHead = (headSha: string): Notice =>
+    notice({
+      reason: "QA failed twice",
+      prs: [{ number: 7, url: "https://github.test/pull/7" }],
+      headSha,
+    });
+  await sink.notify(atHead("sha1"));
+  await sink.notify(atHead("sha1"));
+  await sink.notify(atHead("sha2"));
+  const items = thread.items.filter((item) => item.type === "notice");
+  assert.equal(items.length, 2, "one item per head, and none repeated for a replayed head");
+  assert.deepEqual(
+    items.map((item) => (item.type === "notice" ? item.headSha : undefined)),
+    ["sha1", "sha2"],
+  );
+});
+
 test("a notice with a question card adds no second item", async () => {
   const { thread, sink } = await fixture({ questionCards: true });
   await thread.append({

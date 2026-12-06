@@ -214,6 +214,8 @@ export interface CoordinatorNoticeItem {
   reason: string;
   /** The PR urls the stop links. */
   prLinks: string[];
+  /** The PR head sha the stop is about, when it has one (D-095). Optional for old items. */
+  headSha?: string;
   /** The fixed next line for the owner. */
   nextStep: string;
   /** What the coordinator did itself, when a resolver settled the stop (D-068, D-095). */

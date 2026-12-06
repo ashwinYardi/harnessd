@@ -106,6 +106,38 @@ test("a harness hold or Linear limit still counts as idle and the message names 
   assert.match(fx.notices[0]?.reason ?? "", /harness hold/);
 });
 
+test("an active child is matched by its Linear id, not by its key", async () => {
+  let now = new Date("2026-12-06T10:00:00.000Z");
+  const notices: Notice[] = [];
+  const parent: IdleParent = {
+    id: "p1",
+    key: "MET-100",
+    state: "in progress",
+    childStates: ["in review"],
+    childIds: ["id-101"],
+    childKeys: ["MET-101"],
+  };
+  const watchdog = createIdleWatchdog({
+    now: () => now,
+    reasonFor: () => undefined,
+    busy: (p) => p.childIds?.includes("id-101") === true,
+    running: () => true,
+    notify: async (notice) => {
+      notices.push(notice);
+    },
+  });
+  await watchdog.check([parent]);
+  now = new Date(now.getTime() + IDLE_PARENT_MS + 1);
+  await watchdog.check([parent]);
+  assert.equal(notices.length, 0, "the child run keyed by id keeps the parent active");
+
+  const quiet = { ...parent, childIds: [], childKeys: ["MET-101"] };
+  await watchdog.check([quiet]);
+  now = new Date(now.getTime() + IDLE_PARENT_MS + 1);
+  await watchdog.check([quiet]);
+  assert.equal(notices.length, 1, "with no child activity it posts once");
+});
+
 test("a paused loop posts nothing", async () => {
   const fx = fixture();
   fx.setRunning(false);

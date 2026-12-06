@@ -23,6 +23,11 @@ export interface Notice {
   issue: NoticeIssue;
   part?: string;
   prs: NoticePr[];
+  /**
+   * The PR head sha the stop is about, when it has one. The chat dedup key uses it, so a
+   * later head of the same PR gets its own notice (D-095).
+   */
+  headSha?: string;
   /** Why it blocks: a D-011 trigger, "QA failed 2 times". Not set for a merge. */
   reason?: string;
   /** One line of detail, e.g. the question for the human. */

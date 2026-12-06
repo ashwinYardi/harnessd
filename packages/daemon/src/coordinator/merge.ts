@@ -338,6 +338,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       issue: parentIssue(entry),
       part: pr.partKey,
       prs: [noticePr(pr)],
+      headSha: pr.sha,
       reason,
     });
   }
@@ -368,6 +369,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       issue: parentIssue(entry),
       part: pr.partKey,
       prs: [noticePr(pr)],
+      headSha: pr.sha,
       reason: "closed without merging",
     });
   }
@@ -474,6 +476,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         kind: "needs_input",
         issue: parentIssue(entry),
         prs: capped.map(({ pr }) => noticePr(pr)),
+        ...(capped[0] === undefined ? {} : { headSha: capped[0].pr.sha }),
         reason,
       }),
     );

@@ -1087,7 +1087,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     now: () => clock.now(),
     running: () => !pausedNow && !restarting && s0?.selfUpdate?.state !== "pending",
     busy: (parent) => {
-      const ids = new Set([parent.id, ...(parent.childKeys ?? [])]);
+      const ids = new Set([parent.id, ...(parent.childIds ?? [])]);
       if (s0?.inFlight.some((run) => ids.has(run.issueId))) return true;
       const keys = Object.keys(s0?.pendingQa ?? {});
       if (keys.some((id) => ids.has(id))) return true;
@@ -2139,6 +2139,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         url: parent.url,
         state: parent.state.toLowerCase(),
         childStates: children.map((child) => child.state.toLowerCase()),
+        childIds: children.map((child) => child.id),
         childKeys: children.map((child) => child.key),
       });
     }
