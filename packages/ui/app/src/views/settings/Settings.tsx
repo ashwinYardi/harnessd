@@ -130,6 +130,7 @@ export function Settings({
   taskSource,
   setViewCommands,
   projects,
+  now,
 }: ShellContext) {
   const project = projects?.selected;
   const page: SettingsPage = route.view === "settings" ? route.page : "harnesses";
@@ -222,6 +223,8 @@ export function Settings({
           )}
           {page === "connections" && (
             <Connections
+              linear={loop.loop?.linear}
+              now={now}
               project={project}
               status={status}
               taskSource={project === undefined ? taskSource : undefined}

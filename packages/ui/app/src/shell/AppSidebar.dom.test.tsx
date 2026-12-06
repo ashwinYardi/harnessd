@@ -101,3 +101,57 @@ test("each view link carries the selected Project's prefix (MET-410)", () => {
   // On the icon rail the switcher is the brand tile with the Project's first letter.
   expect(host.querySelector('[data-slot="project-tile"]')?.textContent).toBe("W");
 });
+
+const render = (over: Partial<Parameters<typeof AppSidebar>[0]> = {}) => {
+  const host = document.createElement("div");
+  host.innerHTML = renderToStaticMarkup(
+    <AppSidebar
+      view="board"
+      needsYou={0}
+      running={0}
+      failingChecks={0}
+      onOpenPalette={() => {}}
+      modKey="⌘"
+      switcher={switcher()}
+      loopState="running"
+      blockers={0}
+      pause={pauseView(undefined)}
+      onTogglePause={() => {}}
+      connection="live"
+      fresh
+      coordinator={undefined}
+      {...over}
+    />,
+  );
+  return host;
+};
+
+test("the loop panel shows the Linear limit as plain text, with no lamp of its own (MET-424)", () => {
+  const host = render({ linearLimit: "Linear limited until 13:30" });
+  const line = host.querySelector('[data-slot="linear-limit"]');
+  expect(line?.textContent).toBe("Linear limited until 13:30");
+  expect(line?.getAttribute("role")).toBe("status");
+  // In the loop panel, after the loop lamp and its word.
+  const lampWord = host.querySelector('[title^="Running"] > [aria-hidden="true"]')?.parentElement;
+  expect(lampWord?.textContent).toBe("Running");
+  const panel = line?.parentElement;
+  expect(panel?.contains(lampWord as Node)).toBe(true);
+  expect(
+    (lampWord?.compareDocumentPosition(line as Node) ?? 0) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  // D-082: no second lamp, no shape, no cue red; the loop lamp stays the only state signal.
+  expect(line?.children).toHaveLength(0);
+  expect(line?.outerHTML).not.toMatch(/border-warning|rounded-full|\b(bg|text)-error/);
+  expect(host.querySelectorAll('[data-slot="agent-state-lamp"]')).toHaveLength(0);
+  // The icon rail hides the line visually and folds it into the loop lamp's title.
+  const cls = line?.getAttribute("class") ?? "";
+  expect(cls).toContain("sr-only");
+  expect(cls).toContain("md:not-sr-only");
+  expect(lampWord?.getAttribute("title")).toBe("Running. Linear limited until 13:30");
+});
+
+test("the loop panel says nothing of Linear while it is not limited (MET-424)", () => {
+  const host = render();
+  expect(host.querySelector('[data-slot="linear-limit"]')).toBeNull();
+  expect(host.textContent).not.toContain("Linear limited");
+});

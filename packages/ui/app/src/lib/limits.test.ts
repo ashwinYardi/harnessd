@@ -10,6 +10,8 @@ import {
   emptyLoop,
   limitParts,
   limitText,
+  linearLimitText,
+  linearUsageText,
   resetClock,
 } from "./limits.ts";
 
@@ -164,4 +166,47 @@ test("resetClock shows a reset today as HH:MM, another day with its short day (M
   assert.equal(resetClock(new Date(2026, 11, 3, 8, 30).toISOString(), now), "Thu 08:30");
   // A week away names the date, so it never reads as today's weekday.
   assert.equal(resetClock(new Date(2026, 11, 8, 5, 37).toISOString(), now), "Tue 8 05:37");
+});
+
+test("linearLimitText names the Linear limit end in local time (MET-424)", () => {
+  const now = new Date(2026, 11, 6, 13, 0);
+  const until = new Date(2026, 11, 6, 13, 30).toISOString();
+  assert.equal(linearLimitText({ limitedUntil: until }, now), "Linear limited until 13:30");
+  // Another day keeps its short day, so a late-night reset never reads as today.
+  const tomorrow = new Date(2026, 11, 7, 0, 5).toISOString();
+  assert.equal(linearLimitText({ limitedUntil: tomorrow }, now), "Linear limited until Mon 00:05");
+});
+
+test("linearLimitText says nothing with no limit, a past end or a bad time (MET-424)", () => {
+  const now = new Date(2026, 11, 6, 13, 0);
+  assert.equal(linearLimitText(undefined, now), undefined);
+  assert.equal(linearLimitText({ remaining: 4000, limit: 5000 }, now), undefined);
+  assert.equal(
+    linearLimitText({ limitedUntil: new Date(2026, 11, 6, 12, 59).toISOString() }, now),
+    undefined,
+  );
+  assert.equal(linearLimitText({ limitedUntil: now.toISOString() }, now), undefined);
+  assert.equal(linearLimitText({ limitedUntil: "not a time" }, now), undefined);
+});
+
+test("linearUsageText shows the remaining and the limit when both are present (MET-424)", () => {
+  assert.equal(linearUsageText({ remaining: 0, limit: 5000 }), "0 of 5,000 requests left");
+  assert.equal(linearUsageText({ remaining: 1234, limit: 5000 }), "1,234 of 5,000 requests left");
+  assert.equal(linearUsageText({ remaining: 12 }), undefined);
+  assert.equal(linearUsageText(undefined), undefined);
+});
+
+test("a loop snapshot with no linear clears the limit, even against a slower read (MET-424)", () => {
+  const limited: LoopView = {
+    state: "running",
+    blocking: [],
+    linear: { limitedUntil: at(18, 0), remaining: 0, limit: 5000 },
+  };
+  const s = applyLoopSnapshot(emptyLoop, limited, 1);
+  assert.deepEqual(s.loop?.linear, limited.linear);
+  const cleared = applyLoopSnapshot(s, { state: "running", blocking: [] }, 2);
+  assert.equal(cleared.loop?.linear, undefined);
+  // A read that left before the snapshot still carries the old limit; the snapshot wins.
+  const late = applyLoopRead(cleared, limited, 1);
+  assert.equal(late.loop?.linear, undefined);
 });

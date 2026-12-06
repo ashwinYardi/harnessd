@@ -39,7 +39,7 @@ import {
   type ViewCommand,
 } from "./lib/commands.ts";
 import { sharedEvents } from "./lib/events.ts";
-import { activeLimits } from "./lib/limits.ts";
+import { activeLimits, linearLimitText } from "./lib/limits.ts";
 import { projectLines } from "./lib/log.ts";
 import {
   firstRoute,
@@ -656,6 +656,7 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
       coordinator={coordinator}
       failingChecks={failingChecks}
       fresh={api.fresh}
+      linearLimit={linearLimitText(loop.loop?.linear, now)}
       loopState={loop.loop?.state ?? "running"}
       modKey={IS_MAC ? "⌘" : "Ctrl"}
       needsYou={boardWaiting}
