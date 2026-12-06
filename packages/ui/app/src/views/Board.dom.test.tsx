@@ -529,9 +529,12 @@ test("each card shows the avatar row, the held or elapsed time, the prio mark an
     "needs_you",
   );
   expect(asking?.querySelector('[data-slot="card-time"]')).toBeNull();
-  expect(asking?.querySelector('[data-slot="card-why"]')?.textContent).toContain(
-    "Needs input: answer in Linear",
+  // MET-16 has no loop record: the no-record line, and no next step (MET-440).
+  expect(asking?.querySelector('[data-slot="card-why"]')?.textContent).toBe(
+    "Needs input. No reason recorded; read the issue comments.",
   );
+  expect(asking?.querySelector('[data-slot="card-next"]')).toBeNull();
+  expect(document.body.textContent).not.toContain("answer in Linear");
   const blocked = q('li[data-issue-key="MET-52"]');
   expect(blocked?.querySelector('[data-slot="card-why"]')?.textContent).toContain(
     "Blocked: touches protected paths",
@@ -629,6 +632,67 @@ test("a card click opens the detail pane, and Esc closes it and returns focus", 
   });
   expect(q('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
   expect(document.activeElement).toBe(opener);
+});
+
+// --- the Needs input record (MET-440) ------------------------------------------------
+
+const WHY = {
+  reason:
+    "Review was not judged twice on MET-430 PR #7 at abc1234: turn cap (30 turns); turn cap (60 turns)",
+  next: "Move MET-430 to In Review to retry.",
+  at: ago(12 * minute),
+};
+
+test("a Needs input card shows the reason, then the next step, each clamped to 2 lines", async () => {
+  reads["/api/board"] = {
+    ...BOARD,
+    issues: BOARD.issues.map((i) => (i.key === "MET-16" ? { ...i, needsInput: WHY } : i)),
+  };
+  await renderBoard();
+  const card = q('li[data-issue-key="MET-16"]');
+  const why = card?.querySelector('[data-slot="card-why"]');
+  expect(why?.textContent).toBe(`Needs input: ${WHY.reason}`);
+  expect(why?.querySelector(".line-clamp-2")).not.toBeNull();
+  expect(why?.querySelector("svg")).not.toBeNull();
+  const next = card?.querySelector('[data-slot="card-next"]');
+  expect(next?.textContent).toBe(`Next step: ${WHY.next}`);
+  expect(next?.querySelector(".line-clamp-2")).not.toBeNull();
+  expect(card?.textContent).not.toContain("answer in Linear");
+  // The merge gate's Blocked line is unchanged.
+  expect(q('li[data-issue-key="MET-52"] [data-slot="card-why"]')?.textContent).toBe(
+    "Blocked: touches protected paths",
+  );
+});
+
+test("the detail pane shows the full reason, the next step and when, with the ISO time", async () => {
+  const card = { ...BOARD.issues[0], needsInput: WHY };
+  reads["/api/board"] = { ...BOARD, issues: [card, ...BOARD.issues.slice(1)] };
+  reads["/api/issues/MET-16"] = { issue: card, description: "Why.", doneWhen: [], parts: [] };
+  await renderBoard();
+  await click(q('button[data-opener="MET-16"]'));
+  const block = q('aside[aria-labelledby="detail-pane-title"] [data-slot="needs-input-why"]');
+  expect(block?.textContent).toContain(`Needs input: ${WHY.reason}`);
+  expect(block?.querySelector('[data-slot="needs-input-next"]')?.textContent).toBe(
+    `Next: ${WHY.next}`,
+  );
+  const at = block?.querySelector<HTMLElement>('[data-slot="needs-input-at"]');
+  expect(at?.getAttribute("datetime")).toBe(WHY.at);
+  expect(at?.textContent).toBe("12m ago");
+  expect(at?.tabIndex).toBe(0);
+});
+
+test("the detail pane shows the no-record line when the loop recorded no reason", async () => {
+  reads["/api/issues/MET-16"] = {
+    issue: BOARD.issues[0],
+    description: "Why.",
+    doneWhen: [],
+    parts: [],
+  };
+  await renderBoard();
+  await click(q('button[data-opener="MET-16"]'));
+  const block = q('aside[aria-labelledby="detail-pane-title"] [data-slot="needs-input-why"]');
+  expect(block?.textContent).toBe("Needs input. No reason recorded; read the issue comments.");
+  expect(block?.querySelector('[data-slot="needs-input-next"]')).toBeNull();
 });
 
 // --- the card travel (MET-328, motion.md "Card travel") ---------------------------

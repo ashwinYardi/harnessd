@@ -1223,3 +1223,39 @@ test("parseHolds keeps well-formed holds only, for loop.json and holds.json (D-0
   const old = parseLoopState(JSON.stringify({ inFlight: [], limits: { codex: hold } }));
   assert.deepEqual(old.limits, { codex: hold });
 });
+
+test("needsInput round-trips, an old file loads without it, and a malformed entry is dropped (MET-440)", async () => {
+  const dir = await repo();
+  const store = createFileLoopStore(dir);
+  const withRecord: LoopState = {
+    ...emptyLoopState(),
+    needsInput: {
+      "id-1": {
+        reason: "QA failed twice",
+        next: "Fix or answer, then move MET-9 to Ready.",
+        at: "2026-12-06T10:00:00.000Z",
+      },
+    },
+  };
+  await store.save(withRecord);
+  assert.deepEqual(await store.load(), withRecord);
+
+  await store.save(emptyLoopState());
+  const plain = await store.load();
+  assert.equal(plain.needsInput, undefined);
+  assert.deepEqual(plain, emptyLoopState());
+
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      needsInput: {
+        good: { reason: "Plan rejected twice", next: "Edit it.", at: "2026-12-06T10:00:00.000Z" },
+        noNext: { reason: "x", at: "2026-12-06T10:00:00.000Z" },
+        badTime: { reason: "x", next: "y", at: "soon" },
+        nothing: null,
+      },
+    }),
+  );
+  assert.deepEqual(Object.keys(parsed.needsInput ?? {}), ["good"]);
+  assert.equal(parseLoopState('{"inFlight":[],"needsInput":[]}').needsInput, undefined);
+});

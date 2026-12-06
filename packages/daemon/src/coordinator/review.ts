@@ -24,6 +24,7 @@ import type { TaskSource } from "../tasks/source.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentPromptHeader, partBrief } from "./dispatch.ts";
 import { runForReply } from "./grill.ts";
+import { NEXT_STEP, needsInputRecorder, upperFirst } from "./needs-input.ts";
 import {
   autoResolvedTurnCap,
   clearAutoResolved,
@@ -1143,6 +1144,8 @@ export interface ReviewSettleInput {
 
 export interface ReviewSettleDeps {
   linear: ReviewLinear;
+  /** The clock of the Needs input record and resolver 1 (MET-440, D-095). Default: wall clock. */
+  now?: () => Date;
   notifier: Notifier;
   /**
    * `limits.qa_max_failures`: failed review runs before a human is asked (D-014). It no
@@ -1170,8 +1173,7 @@ export interface ReviewSettleDeps {
     parentId: string;
     movedIssueIds: string[];
   }) => Promise<void>;
-  /** Resolver 1's clock and reviewer order; defaults to the fixed D-048 order and now (D-095). */
-  now?: () => Date;
+  /** Resolver 1's reviewer order; defaults to the fixed D-048 order (D-095). */
   reviewerOrder?: readonly HarnessId[];
 }
 
@@ -1303,7 +1305,7 @@ function hintFor(decision: ReviewDecision | undefined, id: string): string | und
  * loop keeps the record for a retry and skips the steps already done (D-058).
  */
 export async function settleReview(
-  state: Pick<LoopState, "reviewFailures" | "reviewRunFailures" | "qaFeedback"> & {
+  state: Pick<LoopState, "reviewFailures" | "reviewRunFailures" | "qaFeedback" | "needsInput"> & {
     harnessSwitch?: LoopState["harnessSwitch"];
     triage?: LoopState["triage"];
   },
@@ -1341,6 +1343,12 @@ export async function settleReview(
     }
     await mark(what);
   };
+  /** Every move to Needs input goes through the recorder (MET-440). */
+  const toNeedsInput = needsInputRecorder({
+    moveTo: (id, to) => deps.linear.moveTo(id, to),
+    state: () => state,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+  });
   const escalate = async (
     reason: string,
     detail: string,
@@ -1355,12 +1363,13 @@ export async function settleReview(
     await safely(`comment on ${parent.key}`, () =>
       deps.linear.comment(parent.id, `**harnessd review**: ${comment}\n`),
     );
-    await safely(`move ${parent.key} to Needs input`, () =>
-      deps.linear.moveTo(parent.id, "Needs input"),
-    );
-    await safely(`move ${part.key} to Needs input`, () =>
-      deps.linear.moveTo(part.id, "Needs input"),
-    );
+    // The record names the part, so the parent's reason names its child (MET-440).
+    const why = {
+      reason: upperFirst(detail),
+      next: question === undefined ? NEXT_STEP.reviewRetry(part.key, parent.key) : NEXT_STEP.answer,
+    };
+    await safely(`move ${parent.key} to Needs input`, () => toNeedsInput(parent, why));
+    await safely(`move ${part.key} to Needs input`, () => toNeedsInput(part, why));
     if (stopped) return "pending";
     // The escalate decision's question becomes a card in the coordinator chat (MET-315,
     // D-062). It runs once per settle and before the notice, so the chat sink sees the card
@@ -1490,13 +1499,14 @@ export async function settleReview(
 
   if (input.notJudged !== undefined) {
     const reason = notJudgedReason(input.notJudged, input.error);
+    const retry = turnCapRetryAt(part.id, pr.headRefOid);
     // Resolver 1 already re-queued this part and head once (D-095). A later not-judged result
     // on that same head goes to Needs input instead of starting another retry, even after a
     // restart: the persisted bound is the guard, not the in-memory retry marker.
     if (autoResolvedTurnCap(state, part.id, pr.headRefOid)) {
-      return await escalateNotJudged([reason]);
+      const reasons = retry !== undefined && !retry.used ? [retry.reason, reason] : [reason];
+      return await escalateNotJudged(reasons);
     }
-    const retry = turnCapRetryAt(part.id, pr.headRefOid);
     if (input.notJudged === "turn_cap") {
       if (retry === undefined) {
         // The base cap was hit: retry this head once at double the cap, with no count (D-094).

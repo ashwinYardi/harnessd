@@ -234,6 +234,19 @@ test("external backs off, counts no D-052 round, and stops after 6 tries at one 
   assert.equal(parent.state, "Needs input");
   assert.equal(t.pings.length, 1);
   assert.match(t.pings[0] ?? "", /QA external 6 times at sha7/);
+  // The parent's record names the QA issue it moved first, and both moves (MET-440 R1, R3).
+  const records = t.memory.state.needsInput ?? {};
+  assert.equal(
+    records[parent.id]?.reason,
+    `QA ${qa.key} needs input: QA external 6 times at sha7 on ${backend.key}`,
+  );
+  assert.equal(records[qa.id]?.reason, `QA external 6 times at sha7 on ${backend.key}`);
+  for (const id of [parent.id, qa.id]) {
+    assert.equal(
+      records[id]?.next,
+      `Check the outside service, then move ${qa.key} to Ready and ${parent.key} to In Progress.`,
+    );
+  }
   assert.equal(t.memory.state.triage?.intakePause, undefined, "not permanent");
   await t.loop.pause();
 });

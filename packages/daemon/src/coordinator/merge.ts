@@ -20,6 +20,7 @@ import type {
 } from "../github/client.ts";
 import type { TaskSource } from "../tasks/source.ts";
 import { BABYSIT_MAX_FIXES, BEHIND_LINE, babysitStep, describeCheck } from "./babysit.ts";
+import { NEXT_STEP, needsInputRecorder, qaParentReason } from "./needs-input.ts";
 import type { Notice, NoticeIssue, NoticePr, Notifier } from "./notifier.ts";
 import type { PrReview } from "./qa.ts";
 import { isCanceledState, isWorkPart } from "./split.ts";
@@ -215,6 +216,7 @@ export interface MergeReport {
 
 type GateState = Pick<
   LoopState,
+  | "needsInput"
   | "merges"
   | "gateFailures"
   | "humanPings"
@@ -274,6 +276,12 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       return false;
     }
   };
+  /** Every move to Needs input goes through the recorder (MET-440). */
+  const toNeedsInput = needsInputRecorder({
+    moveTo: (id, to) => deps.linear.moveTo(id, to),
+    state: () => state,
+    now,
+  });
   const paused = async (): Promise<boolean> => {
     try {
       if (await deps.paused()) report.paused = true;
@@ -331,7 +339,13 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       deps.linear.comment(entry.parentId, `${body}\n`),
     );
     await safely(`move ${entry.parentKey} to Needs input`, () =>
-      deps.linear.moveTo(entry.parentId, "Needs input"),
+      toNeedsInput(
+        { id: entry.parentId, key: entry.parentKey },
+        {
+          reason: `${pr.partKey} PR #${pr.number} needs a human: ${reason}`,
+          next: NEXT_STEP.pr(`PR #${pr.number}`),
+        },
+      ),
     );
     await noticeOnce(pr, {
       kind: "needs_human",
@@ -350,7 +364,13 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
    */
   async function closedWithoutMerge(entry: PendingMerge, pr: MergePr): Promise<void> {
     const moved = await safely(`move ${entry.parentKey} to Needs input`, () =>
-      deps.linear.moveTo(entry.parentId, "Needs input"),
+      toNeedsInput(
+        { id: entry.parentId, key: entry.parentKey },
+        {
+          reason: `${pr.partKey} PR #${pr.number} closed without merging`,
+          next: NEXT_STEP.readComment,
+        },
+      ),
     );
     if (!moved) return;
     pr.closedAt = now().toISOString();
@@ -463,13 +483,18 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         `**harnessd merge**: ${reason} and it still cannot merge (D-069). ${entry.qaId === "" ? entry.parentKey : `${entry.qaKey} and ${entry.parentKey}`} ${entry.qaId === "" ? "is" : "are"} in Needs input, and nothing is sent back again.\n\n${lines.join("\n")}\n`,
       ),
     );
+    const next =
+      entry.qaId === "" ? NEXT_STEP.mergeGate(keys) : NEXT_STEP.qa(entry.qaKey, entry.parentKey);
     if (entry.qaId !== "") {
       await safely(`move ${entry.qaKey} to Needs input`, () =>
-        deps.linear.moveTo(entry.qaId, "Needs input"),
+        toNeedsInput({ id: entry.qaId, key: entry.qaKey }, { reason, next }),
       );
     }
     await safely(`move ${entry.parentKey} to Needs input`, () =>
-      deps.linear.moveTo(entry.parentId, "Needs input"),
+      toNeedsInput(
+        { id: entry.parentId, key: entry.parentKey },
+        { reason: entry.qaId === "" ? reason : qaParentReason(entry.qaKey, reason), next },
+      ),
     );
     await safely("send the notice", () =>
       deps.notifier.notify({

@@ -30,7 +30,10 @@ import { EventStream, type Route } from "./router.ts";
 /** How long a read of Linear serves the board (D-024). */
 export const BOARD_TTL_MS = 15_000;
 
-/** Marks the issues the loop is running, and the parts whose PR waits for a human. */
+/**
+ * Marks the issues the loop is running, the parts whose PR waits for a human, and why an
+ * issue is in Needs input.
+ */
 export function buildBoard(issues: readonly BoardIssue[], loop: LoopSnapshot): BoardIssue[] {
   const agents = new Map(loop.runs.map((r) => [r.issueKey, r.agent]));
   const blocked = new Map(loop.blocked.map((b) => [b.issueKey, b.reason]));
@@ -42,6 +45,11 @@ export function buildBoard(issues: readonly BoardIssue[], loop: LoopSnapshot): B
     if (reason !== undefined) out.blocked = reason;
     const tokens = loop.usage[issue.id];
     if (tokens !== undefined) out.tokens = tokens;
+    // Only while the issue is in Needs input, so a stale record never shows (MET-440).
+    const why = loop.needsInput?.[issue.id];
+    if (why !== undefined && issue.state.toLowerCase() === "needs input") {
+      out.needsInput = { ...why };
+    }
     return out;
   });
 }

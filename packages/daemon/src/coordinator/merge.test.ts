@@ -693,6 +693,16 @@ test("babysit: at most 3 fixes per part across heads, then Needs input with one 
   assert.deepEqual(state.merges, [], "the approval is dropped");
   assert.equal(fourth.pings.length, 1);
   assert.match(fourth.pings[0] ?? "", /needs input \(babysit fixed MET-2 3 times\)/);
+  // The parent's record names the QA issue it moved, and both moves (MET-440 R1, R3).
+  assert.equal(
+    state.needsInput?.parent?.reason,
+    "QA MET-3 needs input: babysit fixed MET-2 3 times",
+  );
+  assert.equal(state.needsInput?.qa?.reason, "babysit fixed MET-2 3 times");
+  assert.equal(
+    state.needsInput?.parent?.next,
+    "Fix or answer, then move MET-3 to Ready and MET-1 to In Progress.",
+  );
   assert.ok(
     fourth.logs.includes("MET-1: babysit fixed MET-2 3 times, Needs input"),
     fourth.logs.join("\n"),

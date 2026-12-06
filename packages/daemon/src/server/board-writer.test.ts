@@ -364,6 +364,38 @@ test("GET /api/issues/:key returns a part's own shipped PR", async () => {
   assert.deepEqual(detail.parts, []);
 });
 
+test("GET /api/issues/:key carries the Needs input record, as the board does (MET-440)", async () => {
+  const base = fakeLinear();
+  const inState = (state: string) =>
+    fakeLinear({
+      readIssue: async (key) => {
+        const r = (await base.client.readIssue(key)) as {
+          issue: { state: string };
+          board: BoardIssue;
+        };
+        r.issue.state = state;
+        r.board = { ...r.board, state };
+        return r;
+      },
+    }).client;
+  const why = {
+    reason: "QA failed twice: MET-13 could not approve MET-12",
+    next: "Fix or answer, then move MET-13 to Ready.",
+    at: "2026-12-06T10:00:00.000Z",
+  };
+  const loop: LoopSnapshot = { ...idle, needsInput: { "id-MET-12": why } };
+
+  const waiting = await serve(
+    makeWriter({ linear: inState("Needs input"), team: scope, loop }).writer,
+  );
+  const shown = (await (await fetch(`${waiting.url}/api/issues/MET-12`)).json()) as IssueDetail;
+  assert.deepEqual(shown.issue.needsInput, why);
+
+  const moved = await serve(makeWriter({ linear: inState("Ready"), team: scope, loop }).writer);
+  const hidden = (await (await fetch(`${moved.url}/api/issues/MET-12`)).json()) as IssueDetail;
+  assert.equal(hidden.issue.needsInput, undefined, "a stale record never shows");
+});
+
 test("POST /api/issues/:key/edit changes title, description and priority once", async () => {
   const { client, sent } = fakeLinear();
   const { writer, events } = makeWriter({ linear: client, team: scope });

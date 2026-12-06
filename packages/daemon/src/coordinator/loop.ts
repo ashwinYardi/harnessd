@@ -29,6 +29,7 @@ import {
   limitHoldLine,
   limitRoomLine,
   type MergedConfig,
+  type NeedsInputReason,
   type ResolvedAgentConfig,
   type RunResult,
   type SelfUpdateView,
@@ -95,6 +96,13 @@ import {
   withMetrics,
 } from "./metrics.ts";
 import { modelOverrideFor, runClause, withModelOverride } from "./model-label.ts";
+import {
+  clearNeedsInput,
+  type EscalationRecord,
+  NEXT_STEP,
+  needsInputRecorder,
+  upperFirst,
+} from "./needs-input.ts";
 import {
   clearAutoResolved,
   mergedBeforeQaNotice,
@@ -463,6 +471,8 @@ export interface LoopSnapshot {
   usage: Record<string, TokenSum>;
   /** Each parent's sum at its last budget escalation; the budget counts from it (D-043). */
   usageBaseline?: Record<string, TokenSum>;
+  /** Why each issue went to Needs input, per issue id (MET-440). The board shows it in that state only. */
+  needsInput?: Record<string, NeedsInputReason>;
 }
 
 export interface TickReport {
@@ -1441,6 +1451,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
   }
 
+  /**
+   * Every move to Needs input goes through this recorder (MET-440): it moves the issue, then
+   * writes its loop.json record. A failed move throws and records nothing.
+   */
+  const toNeedsInput = needsInputRecorder({
+    moveTo: (id, to) => linear.moveTo(id, to),
+    state: () => state,
+    now: () => clock.now(),
+    env: { ...process.env, ...options.env },
+  });
+
   // --- usage limits (MET-70) ---------------------------------------------
 
   /** Records what a run's end says about its harness: a limit starts a hold, ok clears the backoff. */
@@ -1943,6 +1964,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     recordSwitch,
     tracked,
     escalate,
+    needsInput: toNeedsInput,
     outcomeFor,
   });
 
@@ -2591,12 +2613,31 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   // --- dispatch -----------------------------------------------------------
 
+  /**
+   * Drops the Needs input record of every issue this tick's board shows in another state
+   * (MET-440). The tick read serves a Linear source; a source with no tick read, such as the
+   * markdown source, uses the board read the tick already made. Neither adds a request. A
+   * board read older than a record never clears it.
+   */
+  async function reconcileNeedsInput(s: LoopState): Promise<void> {
+    if (s.needsInput === undefined) return;
+    const cleared =
+      tickRead !== undefined
+        ? clearNeedsInput(s, tickRead.boards())
+        : studioBoard?.fetchedAt != null
+          ? clearNeedsInput(s, studioBoard.issues, studioBoard.fetchedAt)
+          : false;
+    if (cleared) await save();
+  }
+
   /** Needs input: one comment, the state move and one ping (D-011, D-014). */
   async function escalate(
     target: { id: string; key: string; url?: string },
     reason: string,
     summary: string,
     comment: string,
+    /** The next step and reason the Needs input record keeps (MET-440). */
+    record: EscalationRecord,
     /**
      * The D-011 question the escalation asks, when it asks one (MET-315): a triage d011
      * passes it, and the question card is recorded after the escalation's writes, and
@@ -2614,7 +2655,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     clearSwitch(target.id);
     await safely(`comment on ${target.key}`, () => linear.comment(target.id, comment));
     const moved = await safely(`move ${target.key} to Needs input`, () =>
-      linear.moveTo(target.id, "Needs input"),
+      toNeedsInput(target, {
+        reason: record.reason ?? `${upperFirst(reason)}: ${summary}`,
+        next: record.next,
+      }),
     );
     const issue = target.url ? { key: target.key, url: target.url } : { key: target.key };
     // Record the question card before the notice, so the chat sink sees the card and adds no
@@ -2669,6 +2713,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         `(${used.input} input + ${used.cached} cached × ${weight} → ${Math.round(used.cached * weight)} weighted + ${used.output} output), ` +
         "so the loop starts no new run. " +
         "Move it back to Ready to continue with a fresh count (D-040, D-043).",
+      { next: NEXT_STEP.tokenBudget },
     );
     // usageSince subtracts this from the parent's cumulative sum, so store the sum, not the
     // delta since the last escalation. A second escalation must count from its own point too.
@@ -3030,6 +3075,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           "builder reports no changes",
           detail,
           `**harnessd**: ${detail}`,
+          { next: NEXT_STEP.readComment },
         );
         log(`${entry.issueKey}: builder reports no changes (${noChangesReason}), Needs input`);
       } else if (
@@ -3110,6 +3156,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             "run failed",
             `the ${entry.agent} run failed twice (${why})`,
             `**harnessd**: the ${entry.agent} run failed twice (${why}), so this needs a human (D-014).`,
+            { next: NEXT_STEP.readComment },
           );
           log(`${entry.issueKey}: failed twice (${why}), Needs input`);
         } else {
@@ -3158,6 +3205,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         "size L",
         "L issues are split, never run",
         `**harnessd**: ${issue.key} is size L. L issues are split, never run (D-014): split it into S or M parts.`,
+        { next: "Split it into S or M parts, then move them to Ready." },
       );
       report.escalated.push(issue.key);
       return;
@@ -3806,7 +3854,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       stage = "commented";
     }
     if (stage === "commented") {
-      if (issue.state.toLowerCase() === "ready") await linear.moveTo(issue.id, "Needs input");
+      if (issue.state.toLowerCase() === "ready") {
+        await toNeedsInput(issue, {
+          reason: `Owner answer required: ${gate.question}`,
+          next: NEXT_STEP.answer,
+        });
+      }
       await feed.savePlanGateStage(question.id, "moved");
       stage = "moved";
     }
@@ -4086,6 +4139,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         notifier,
         decisions,
         maxTurns: maxTurnsFor("coordinator", issue.size, config.limits),
+        needsInput: toNeedsInput,
       });
       grillCalls = grill.calls;
       if (state !== undefined) {
@@ -4278,6 +4332,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           "split",
           planRejectionDetail(checks, errors),
           planRejectionComment(issue, errors, checks, normalizedProposal),
+          {
+            reason: `Plan rejected twice: ${planRejectionDetail(checks, errors)}`,
+            next: NEXT_STEP.plan,
+          },
         );
         report.escalated.push(issue.key);
         return;
@@ -4290,6 +4348,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           "split",
           "an L issue did not split into S or M parts",
           `**Coordinator split**: needs input. ${issue.key} must be split into S or M parts before it runs (D-014), but ${why}. Split it by hand or reword it so it splits.`,
+          { reason: `Plan rejected: ${why}`, next: NEXT_STEP.plan },
         );
         report.escalated.push(issue.key);
         return;
@@ -4895,9 +4954,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const trigger = u.trigger;
     if (trigger !== undefined) {
       await safely(`comment on ${trigger.key}`, () => linear.comment(trigger.id, `${body}\n`));
-      await safely(`move ${trigger.key} to Needs input`, () =>
-        linear.moveTo(trigger.id, "Needs input"),
+      const moved = await safely(`move ${trigger.key} to Needs input`, () =>
+        toNeedsInput(trigger, { reason: upperFirst(reason), next: NEXT_STEP.selfUpdate }),
       );
+      if (moved) await save();
     }
     const issue = trigger
       ? { key: trigger.key, ...(trigger.url ? { url: trigger.url } : {}) }
@@ -4979,6 +5039,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     }
     studioBoard = await options.studioBoard?.();
+    await reconcileNeedsInput(s);
     await requeue(s, report);
     await readHeldLimits();
     await releaseHolds(s);
@@ -5448,6 +5509,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         usage: state?.usage ?? {},
       };
       if (failed.size > 0) out.failed = Object.fromEntries(failed);
+      if (state?.needsInput !== undefined) out.needsInput = { ...state.needsInput };
       if (state?.usageBaseline !== undefined) {
         out.usageBaseline = Object.fromEntries(
           Object.entries(state.usageBaseline).map(([id, b]) => [

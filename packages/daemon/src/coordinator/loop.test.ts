@@ -82,6 +82,13 @@ import {
   verdict,
 } from "./loop-fakes.test-util.ts";
 import { createLinearTickMetrics, type LinearTickRecorder } from "./metrics.ts";
+import {
+  clearNeedsInput,
+  NEXT_STEP,
+  qaParentReason,
+  recordNeedsInput,
+  upperFirst,
+} from "./needs-input.ts";
 import { resetReviewNotJudged } from "./review.ts";
 import { createScheduler } from "./scheduler.ts";
 import { type ShipInput, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
@@ -9981,4 +9988,97 @@ test("canceled parts missing from the tick read fall back to a direct child read
     "a canceled child does not look like a stale read",
   );
   assert.equal(report.paused, false);
+});
+
+// --- MET-440: the Needs input record ---------------------------------------------------
+
+test("plan rejected twice records why, and the tick read clears it once the issue leaves Needs input (MET-440)", async () => {
+  const linear = new CountingLinear();
+  const t = setup({ linear });
+  const issue = linear.add({ title: "Board API", labels: ["infra"], description: BODY("S") });
+  const waiting = linear.add({
+    title: "Owner decides",
+    state: "Needs input",
+    description: BODY("S"),
+  });
+
+  await t.loop.tick();
+
+  assert.equal(issue.state, "Needs input");
+  const records = (await t.memory.load()).needsInput ?? {};
+  const record = records[issue.id];
+  assert.match(record?.reason ?? "", /^Plan rejected twice: /);
+  assert.doesNotMatch(record?.reason ?? "", /\n/, "one line");
+  assert.ok((record?.reason.length ?? 0) <= 300, "cut to 300 characters");
+  assert.equal(record?.next, "Edit the ticket's Done when or brief, then move it to Ready.");
+  assert.ok(!Number.isNaN(Date.parse(record?.at ?? "")), "an ISO time");
+  assert.equal(records[waiting.id], undefined, "a human move records nothing");
+
+  // The owner moves it on: the next tick read shows another state and drops the record.
+  issue.state = "Backlog";
+  await t.loop.tick();
+  assert.equal((await t.memory.load()).needsInput?.[issue.id], undefined);
+});
+
+test("a token budget escalation records the count and the fresh-count next step (MET-440)", () => {
+  // The record's text comes from the escalation's reason and summary.
+  const state: Pick<LoopState, "needsInput"> = {};
+  recordNeedsInput(
+    state,
+    "id-1",
+    {
+      reason: `${upperFirst("token budget")}: 6200000 of 6000000 weighted tokens`,
+      next: NEXT_STEP.tokenBudget,
+    },
+    new Date("2026-12-06T10:00:00.000Z"),
+    { GH_TOKEN: "ghp_secretvalue123" },
+  );
+  assert.deepEqual(state.needsInput?.["id-1"], {
+    reason: "Token budget: 6200000 of 6000000 weighted tokens",
+    next: "Move it to Ready to continue with a fresh count.",
+    at: "2026-12-06T10:00:00.000Z",
+  });
+  recordNeedsInput(
+    state,
+    "id-1",
+    { reason: `run failed:\n token ghp_secretvalue123 ${"x".repeat(400)}`, next: "n" },
+    new Date("2026-12-06T11:00:00.000Z"),
+    { GH_TOKEN: "ghp_secretvalue123" },
+  );
+  const replaced = state.needsInput?.["id-1"];
+  assert.equal(replaced?.at, "2026-12-06T11:00:00.000Z", "a new move replaces the record");
+  assert.doesNotMatch(replaced?.reason ?? "", /ghp_secretvalue123|\n/);
+  assert.equal(replaced?.reason.length, 300);
+});
+
+test("a board read older than a record never clears it (MET-440)", () => {
+  const state: Pick<LoopState, "needsInput"> = {
+    needsInput: { a: { reason: "r", next: "n", at: "2026-12-06T10:00:05.000Z" } },
+  };
+  assert.equal(
+    clearNeedsInput(state, [{ id: "a", state: "Ready" }], "2026-12-06T10:00:00.000Z"),
+    false,
+  );
+  assert.ok(state.needsInput?.a, "a cached board from before the move keeps the record");
+  assert.equal(
+    clearNeedsInput(state, [{ id: "a", state: "Ready" }], "2026-12-06T10:00:09.000Z"),
+    true,
+  );
+  assert.equal(state.needsInput, undefined);
+});
+
+test("the QA parent reason keeps the QA key when the text is cut (MET-440 R3)", () => {
+  const state: Pick<LoopState, "needsInput"> = {};
+  recordNeedsInput(
+    state,
+    "p",
+    { reason: qaParentReason("MET-9", "x".repeat(500)), next: NEXT_STEP.qa("MET-9", "MET-8") },
+    new Date("2026-12-06T10:00:00.000Z"),
+  );
+  assert.ok(state.needsInput?.p?.reason.startsWith("QA MET-9 needs input: "));
+  assert.equal(state.needsInput?.p?.reason.length, 300);
+  assert.equal(
+    state.needsInput?.p?.next,
+    "Fix or answer, then move MET-9 to Ready and MET-8 to In Progress.",
+  );
 });

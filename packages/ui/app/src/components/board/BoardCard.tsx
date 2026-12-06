@@ -2,14 +2,15 @@
 // mark and the size badge on one top row, the title clamped at three lines, and the
 // avatar row (the teammate on the issue, then the held or elapsed text) as the foot
 // (lib/board.ts cardFoot, joined from the agents stream). A needs-you card shows the
-// waiting face and the why line instead of a time. The card is a button that opens the
+// waiting face and the why line instead of a time: the loop's Needs input reason, then the
+// owner's next step on its own line (MET-440). The card is a button that opens the
 // shell's detail pane, and draggable to another column or a new place in Ready; touch has
 // no drag — the card menu is the way to move a card there.
 import type { BoardIssue } from "@harnessd/shared";
-import { CircleAlertIcon } from "lucide-react";
+import { CircleAlertIcon, CornerDownRightIcon } from "lucide-react";
 import type { DragEvent, ReactNode } from "react";
 import type { RowProps } from "../../hooks/usePin.ts";
-import { type CardFoot, needsYou } from "../../lib/board.ts";
+import { type CardFoot, needsYou, whyLine } from "../../lib/board.ts";
 import { cn } from "../../lib/cn.ts";
 import { AgentAvatar } from "../agent-avatar.tsx";
 
@@ -124,7 +125,22 @@ export function BoardCard({
             data-slot="card-why"
           >
             <CircleAlertIcon aria-hidden="true" className="mt-px size-3.5 shrink-0" />
-            {issue.blocked ? `Blocked: ${issue.blocked}` : "Needs input: answer in Linear"}
+            <span className="line-clamp-2 min-w-0">{whyLine(issue)}</span>
+          </span>
+        )}
+        {loud && issue.needsInput !== undefined && (
+          <span
+            className="flex items-start gap-2 text-foreground text-xs leading-[1.35]"
+            data-slot="card-next"
+          >
+            <CornerDownRightIcon
+              aria-hidden="true"
+              className="mt-px size-3.5 shrink-0 text-error-foreground"
+            />
+            <span className="line-clamp-2 min-w-0">
+              <span className="sr-only">Next step: </span>
+              {issue.needsInput.next}
+            </span>
           </span>
         )}
         {!loud && issue.blockedBy.length > 0 && (

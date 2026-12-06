@@ -26,6 +26,7 @@ import { HARNESS_ORDER, switchWhy } from "./limits.ts";
 import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
 import type { MetricsRecorder } from "./metrics.ts";
 import { runClause } from "./model-label.ts";
+import type { EscalationRecord } from "./needs-input.ts";
 import { autoResolvedTurnCap, clearAutoResolved } from "./notice-resolvers.ts";
 import type { Notifier } from "./notifier.ts";
 import type { AgentMemory } from "./prompt.ts";
@@ -156,6 +157,8 @@ export interface ReviewRoundDeps {
     reason: string,
     summary: string,
     comment: string,
+    /** The next step and reason the Needs input record keeps (MET-440). */
+    record: EscalationRecord,
     question?: {
       trigger: EscalationTrigger;
       options?: string[];
