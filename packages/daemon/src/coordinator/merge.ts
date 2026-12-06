@@ -352,6 +352,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       issue: parentIssue(entry),
       part: pr.partKey,
       prs: [noticePr(pr)],
+      headSha: pr.sha,
       reason,
     });
   }
@@ -388,6 +389,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       issue: parentIssue(entry),
       part: pr.partKey,
       prs: [noticePr(pr)],
+      headSha: pr.sha,
       reason: "closed without merging",
     });
   }
@@ -499,6 +501,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         kind: "needs_input",
         issue: parentIssue(entry),
         prs: capped.map(({ pr }) => noticePr(pr)),
+        ...(capped[0] === undefined ? {} : { headSha: capped[0].pr.sha }),
         reason,
       }),
     );
@@ -616,6 +619,18 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       return "failed";
     }
     log(`${entry.parentKey}: ${human.partKey} merged by a human, back to In Progress`);
+    await safely("send the resolved notice", () =>
+      deps.notifier.notify({
+        kind: "notice",
+        issue: { ...parentIssue(entry), id: entry.parentId },
+        part: human.partKey,
+        prs: [],
+        reason: "part merged by a human",
+        detail: `${human.partKey} merged by a human; ${entry.parentKey} is back In Progress.`,
+        resolved: { action: `Moved ${entry.parentKey} back to In Progress` },
+        nextStep: "No action needed; the coordinator moved the parent on.",
+      }),
+    );
     return "moved";
   }
 

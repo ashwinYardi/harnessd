@@ -88,6 +88,31 @@ test("a webhook saved while the daemon runs is used on the next post, with no re
   assert.doesNotMatch(s.logs.join("\n"), /fake-token/);
 });
 
+test("with no webhook the chat sink still gets every notice (D-095)", async () => {
+  const chat: Array<string> = [];
+  const v = createVisibility({
+    webhookUrl: async () => undefined,
+    slack: DEFAULT_SETTINGS.slack,
+    chat: {
+      async notify(notice) {
+        chat.push(`${notice.kind}:${notice.issue.key}`);
+      },
+    },
+    repoDir: "/nonexistent",
+    store: memoryStore({ version: 1, lastSentAt: "2026-11-18T15:30:00.000Z", notices: [] }),
+    now: () => new Date("2026-11-20T16:00:00Z"),
+    inProgress: () => [],
+    log: () => {},
+  });
+  await v.notifier.notify({
+    kind: "needs_input",
+    issue: { key: "MET-1" },
+    prs: [],
+    reason: "budget",
+  });
+  assert.deepEqual(chat, ["needs_input:MET-1"]);
+});
+
 test("with a webhook url, notices go to Slack and a due summary goes out", async () => {
   const s = setup(URL);
   assert.equal(

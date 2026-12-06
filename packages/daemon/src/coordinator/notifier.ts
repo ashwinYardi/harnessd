@@ -1,9 +1,12 @@
 // Notices: one line to the owner per merge or block (D-015, D-021). See GLOSSARY.md.
+import { isEscalationTrigger } from "@harnessd/shared";
 
 /** A Linear issue a notice links. */
 export interface NoticeIssue {
   key: string;
   url?: string;
+  /** The Linear id, when the caller knows it; the chat notice item carries it (D-095). */
+  id?: string;
 }
 
 export interface NoticePr {
@@ -20,10 +23,24 @@ export interface Notice {
   issue: NoticeIssue;
   part?: string;
   prs: NoticePr[];
+  /**
+   * The PR head sha the stop is about, when it has one. The chat dedup key uses it, so a
+   * later head of the same PR gets its own notice (D-095).
+   */
+  headSha?: string;
   /** Why it blocks: a D-011 trigger, "QA failed 2 times". Not set for a merge. */
   reason?: string;
   /** One line of detail, e.g. the question for the human. */
   detail?: string;
+  /**
+   * What the coordinator did itself, when a deterministic resolver settled the stop
+   * (D-068, D-095). The chat item carries it as `resolved` and asks nothing of the owner.
+   */
+  resolved?: { action: string };
+  /** An explicit next step, for a notice whose reason has no fixed line (the idle watchdog). */
+  nextStep?: string;
+  /** `idle` for the idle watchdog; unset means a loop stop (D-095). */
+  source?: "loop" | "idle";
   /**
    * The Project the notice is about, set only when the daemon runs two or more Projects
    * (D-021, MET-406). The line then starts with `<project>: `.
@@ -34,6 +51,47 @@ export interface Notice {
 /** Sends notices, e.g. to Slack #harnessd. It must never throw into the loop or wait on the network. */
 export interface Notifier {
   notify(notice: Notice): Promise<void>;
+}
+
+/**
+ * The fixed next line the owner reads for a stop (D-095). Plain text, no emoji. A reason with
+ * no mapped line says how to read the comment and retry.
+ */
+export function nextStepFor(notice: Notice): string {
+  if (notice.nextStep !== undefined) return notice.nextStep;
+  if (notice.resolved !== undefined) return "No action needed; the coordinator resolved it.";
+  const reason = notice.reason ?? "";
+  if (isEscalationTrigger(reason) || reason === "owner answer required") {
+    return "Answer the question card";
+  }
+  if (reason.includes("protected path")) {
+    const number = notice.prs[0]?.number;
+    return number === undefined
+      ? "Merge the PR by hand (protected path)"
+      : `Merge PR #${number} by hand (protected path)`;
+  }
+  if (reason.includes("budget") || reason.includes("token_budget")) {
+    return "Raise limits.token_budget or move the parent to Ready";
+  }
+  if (reason.startsWith("self-update")) {
+    return "Fix the update, then run harnessd resume";
+  }
+  if (reason === "intake paused") {
+    return "Fix the outside service; harnessd resumes intake when a call succeeds";
+  }
+  if (
+    reason.startsWith("run failed") ||
+    reason.startsWith("QA failed") ||
+    reason.startsWith("review failed") ||
+    reason.startsWith("review round cap") ||
+    reason === "review not judged twice" ||
+    reason === "QA not judged twice" ||
+    reason.includes("babysit") ||
+    reason.startsWith("QA external")
+  ) {
+    return "Move it to Ready to retry";
+  }
+  return `Read the comment on ${notice.issue.key} and move it to Ready when fixed`;
 }
 
 /**

@@ -10,6 +10,7 @@ import {
   type CoordinatorAssistantItem,
   type CoordinatorCompactionItem,
   type CoordinatorItem,
+  type CoordinatorNoticeItem,
   type CoordinatorQuestionItem,
   type CoordinatorReasoningItem,
   type CoordinatorToolItem,
@@ -40,6 +41,11 @@ export interface ThreadMeta {
   /** Input + cache read + cache write from the last usage event. */
   contextTokens: number;
   planGateStages?: Record<string, PlanGateStage>;
+  /**
+   * The notice keys already posted, with when, so a replayed settle never posts twice (D-095).
+   * Kept in the metadata: it survives a restart with the thread.
+   */
+  noticeKeys?: Record<string, string>;
 }
 
 /** An item before the store gives it a seq, id and time. */
@@ -57,7 +63,9 @@ export type NewCoordinatorItem =
   | (Omit<CoordinatorAnswerProgressItem, "seq" | "v" | "id" | "at"> & {
       id?: string;
       at?: string;
-    });
+    })
+  // A stop the loop posts to the chat (D-095). Like a question item, it belongs to no turn.
+  | (Omit<CoordinatorNoticeItem, "seq" | "v" | "id" | "at"> & { id?: string; at?: string });
 
 export interface ThreadStoreOptions {
   /** The harnessd home. */
@@ -92,7 +100,7 @@ export interface ThreadStore {
 
 const TURN_ITEM_TYPES = new Set(["user", "assistant", "tool", "reasoning", "turn", "compaction"]);
 const QUESTION_ITEM_TYPES = new Set(["question", "answer", "answer_progress"]);
-const ALL_ITEM_TYPES = new Set([...TURN_ITEM_TYPES, ...QUESTION_ITEM_TYPES]);
+const ALL_ITEM_TYPES = new Set([...TURN_ITEM_TYPES, ...QUESTION_ITEM_TYPES, "notice"]);
 
 /** A stable folder name: the repo name, then a short hash of its path. */
 export function coordinatorRepoId(repoDir: string, repoName = basename(repoDir)): string {
@@ -168,6 +176,15 @@ async function endWithNewline(path: string): Promise<void> {
   }
 }
 
+/** The notice keys seen in the thread metadata: only non-empty keys and times survive. */
+function noticeKeys(value: object): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, at] of Object.entries(value)) {
+    if (key !== "" && typeof at === "string" && at !== "") out[key] = at;
+  }
+  return out;
+}
+
 function parseMeta(text: string | undefined, cwd: string): ThreadMeta {
   const empty: ThreadMeta = {
     threadId: randomUUID(),
@@ -193,6 +210,12 @@ function parseMeta(text: string | undefined, cwd: string): ThreadMeta {
       value.planGateStages !== null &&
       typeof value.planGateStages === "object"
         ? { planGateStages: value.planGateStages }
+        : {}),
+      ...(value.noticeKeys !== undefined &&
+      value.noticeKeys !== null &&
+      typeof value.noticeKeys === "object" &&
+      !Array.isArray(value.noticeKeys)
+        ? { noticeKeys: noticeKeys(value.noticeKeys) }
         : {}),
       ...(typeof value.harness === "string" ? { harness: value.harness as HarnessId } : {}),
       ...(typeof value.sessionId === "string" ? { sessionId: value.sessionId } : {}),

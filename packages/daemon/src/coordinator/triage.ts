@@ -1299,6 +1299,7 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
               issue: parent.url ? { key: parent.key, url: parent.url } : { key: parent.key },
               part: o.part.key,
               prs: [{ number: o.pr.number, url: o.pr.url }],
+              headSha: o.pr.headRefOid,
               reason,
             }),
           );

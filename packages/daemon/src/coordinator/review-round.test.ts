@@ -2502,7 +2502,7 @@ test("a turn-capped review re-queues once at double the cap with no counts (D-09
   await t.loop.idle();
 });
 
-test("a second capped review at the doubled cap goes to Needs input with both caps (D-094)", async () => {
+test("a second capped review at the doubled cap is re-queued once by the resolver (D-095)", async () => {
   const fx = reviewFixture({ withQa: false });
   const store = memoryStore(fx.state);
   const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
@@ -2537,13 +2537,41 @@ test("a second capped review at the doubled cap goes to Needs input with both ca
     );
   await t.loop.idle();
 
+  assert.equal(fx.part.state, "In Review", "the coordinator re-queues it instead of escalating");
+  assert.equal(fx.parent.state, "In Progress");
+  assert.deepEqual(store.state.triage?.autoResolved?.[fx.part.id], {
+    head: "sha7",
+    kind: "review_turn_cap",
+  });
+  assert.ok(
+    t.logs.some((line) =>
+      line.includes("review not judged on a turn cap, coordinator re-queued it"),
+    ),
+    t.logs.join("\n"),
+  );
+  assert.ok(
+    t.pings.some((ping) => ping.includes("review not judged on a turn cap")),
+    t.pings.join("\n"),
+  );
+
+  // A later not-judged run on the same head goes to Needs input as D-052 says.
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
+  t.adapter.pending
+    .at(-1)
+    ?.finish(
+      "error",
+      "turn cap (60 turns)",
+      undefined,
+      undefined,
+      undefined,
+      60,
+      undefined,
+      "turn_cap",
+    );
+  await t.loop.idle();
+
   assert.equal(fx.part.state, "Needs input");
   assert.equal(fx.parent.state, "Needs input");
-  assert.equal(store.state.reviewRunFailures?.[fx.part.id], undefined, "no review run failure");
-  assert.equal(store.state.reviewFailures?.[fx.part.id], undefined, "no review round");
-  const body = t.linear.comments.find((c) => c.key === fx.parent.key)?.body ?? "";
-  assert.match(body, /turn cap \(30 turns\); turn cap \(60 turns\)/);
-  assert.match(body, /No review failure counted/);
   assert.equal(t.pings.filter((ping) => ping.includes("review not judged twice")).length, 1);
   // Both issues carry the reason with both caps, and the part to move (MET-440).
   const records = (await store.load()).needsInput ?? {};
@@ -2560,6 +2588,86 @@ test("a second capped review at the doubled cap goes to Needs input with both ca
     );
     assert.ok(!Number.isNaN(Date.parse(records[id]?.at ?? "")), "an ISO time");
   }
+});
+
+test("a resolver retry that times out on the same head goes to Needs input, not another re-queue (D-095)", async () => {
+  const fx = reviewFixture({ withQa: false });
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish(
+    "error",
+    "turn cap (30 turns)",
+    undefined,
+    undefined,
+    undefined,
+    30,
+    undefined,
+    "turn_cap",
+  );
+  await t.loop.idle();
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
+  t.adapter.pending
+    .at(-1)
+    ?.finish(
+      "error",
+      "turn cap (60 turns)",
+      undefined,
+      undefined,
+      undefined,
+      60,
+      undefined,
+      "turn_cap",
+    );
+  await t.loop.idle();
+  assert.equal(fx.part.state, "In Review", "the resolver re-queued it once");
+  assert.deepEqual(store.state.triage?.autoResolved?.[fx.part.id], {
+    head: "sha7",
+    kind: "review_turn_cap",
+  });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
+  t.adapter.pending.at(-1)?.finish("timeout", "budget of 1000ms exceeded");
+  await t.loop.idle();
+
+  assert.equal(fx.part.state, "Needs input");
+  assert.equal(fx.parent.state, "Needs input");
+  assert.equal(t.pings.filter((ping) => ping.includes("review not judged twice")).length, 1);
+  assert.deepEqual((await t.loop.tick()).dispatched, [], "no second retry starts");
+});
+
+test("after a restart, a turn cap on a bound head goes to Needs input, not another retry (D-095)", async () => {
+  const fx = reviewFixture({ withQa: false });
+  fx.state.triage = {
+    autoResolved: { [fx.part.id]: { head: "sha7", kind: "review_turn_cap" } },
+  };
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  await t.loop.tick();
+  assert.equal(t.adapter.runs().at(-1)?.maxTurns, 60, "the retry still runs at the doubled cap");
+  t.adapter.pending
+    .at(-1)
+    ?.finish(
+      "error",
+      "turn cap (60 turns)",
+      undefined,
+      undefined,
+      undefined,
+      60,
+      undefined,
+      "turn_cap",
+    );
+  await t.loop.idle();
+
+  assert.equal(fx.part.state, "Needs input");
+  assert.equal(fx.parent.state, "Needs input");
+  assert.equal(t.pings.filter((ping) => ping.includes("review not judged twice")).length, 1);
+  assert.deepEqual((await t.loop.tick()).dispatched, [], "no second doubled-cap retry starts");
 });
 
 test("a doubled-cap review that times out is the first D-052 entry (D-094)", async () => {

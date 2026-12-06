@@ -140,7 +140,7 @@ The UI's read models are typed in `packages/shared/src/ui.ts`.
   - `StudioMerge` is one part PR the loop merged in the last 48 hours, newest first: `{ pr, key, title, mergedAt, author, roles }`. `author` is the builder agent whose run shipped the PR. The UI filters to the local day.
   - The `studio` event carries the same snapshot. It is ephemeral and is sent only when the lanes or merges change: after a tick, a board read or a loop change.
 - **Logs.** Each loop log line and each agent tool call, with a `seq` that grows by one. The first `seq` is the daemon start time in ms, so a restarted daemon never reuses one. `level` is `warn` for failures, timeouts and escalations. Each line is a durable `log` event, so it has an SSE `id:` and replays after a reconnect.
-- **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and the coordinator chat's stored `coordinator.message`, `coordinator.tool`, `coordinator.reasoning`, `coordinator.turn`, `coordinator.compaction`, `coordinator.question` and `coordinator.answer`) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`, `studio`, `coordinator.state`, the chat's streamed `coordinator.delta` and `coordinator.usage`, and `recheck`) is state: it has no `id:`, is never replayed, and each new one replaces the old. A chat delta is live only: the durable assistant message at the turn's end is the record. A delta with `kind: "reasoning"` (D-083) streams reasoning text; its `id` names the block. The finished block is the durable `coordinator.reasoning` item (`type: "reasoning"`, `text`, optional `headline`), one per block, and a reconnect replays only those. `coordinator.usage` (`turnId`, `input`, `output`) carries the running turn's token totals, cached tokens left out; it is never stored. A stored tool item may carry `kind`, `label`, `todos` and `parentId` (D-083); an old item has none and reads as kind `other`. `coordinator.question` and `coordinator.answer` are the thread's question and answer items (MET-315); `coordinator.state` is the coordinator's live state, and a new client gets its latest value first on connect. `recheck` (MET-399) is one fact of a running harness Recheck, `{ "harness", "fact", "state", "detail", "changed" }`, sent as the fact finishes; it is live only, never stored or replayed, and the Recheck route's answer is the record.
+- **Events.** One stream per page at `/api/events`. A **durable** event (`log`, `job`, and the coordinator chat's stored `coordinator.message`, `coordinator.tool`, `coordinator.reasoning`, `coordinator.turn`, `coordinator.compaction`, `coordinator.question`, `coordinator.answer` and `coordinator.notice`) gets a bus sequence number in its `id:` line; the daemon keeps the last 1,000 and replays the ones a client missed. An **ephemeral** event (`pause`, `agents`, `board`, `loop`, `studio`, `coordinator.state`, the chat's streamed `coordinator.delta` and `coordinator.usage`, and `recheck`) is state: it has no `id:`, is never replayed, and each new one replaces the old. A chat delta is live only: the durable assistant message at the turn's end is the record. A delta with `kind: "reasoning"` (D-083) streams reasoning text; its `id` names the block. The finished block is the durable `coordinator.reasoning` item (`type: "reasoning"`, `text`, optional `headline`), one per block, and a reconnect replays only those. `coordinator.usage` (`turnId`, `input`, `output`) carries the running turn's token totals, cached tokens left out; it is never stored. A stored tool item may carry `kind`, `label`, `todos` and `parentId` (D-083); an old item has none and reads as kind `other`. `coordinator.question` and `coordinator.answer` are the thread's question and answer items (MET-315); `coordinator.state` is the coordinator's live state, and a new client gets its latest value first on connect. `recheck` (MET-399) is one fact of a running harness Recheck, `{ "harness", "fact", "state", "detail", "changed" }`, sent as the fact finishes; it is live only, never stored or replayed, and the Recheck route's answer is the record.
 
   On every connect, with or without `Last-Event-ID`, the stream first sends the current snapshots in this order: `pause`, `agents`, `board`, `loop`, `studio`, `coordinator.state`. The board is refreshed through its 15 s cache before the snapshots go out, so a reconnect gets the current board before the replay; a failed read keeps the last good one. A first connect (no `Last-Event-ID`) then sends every current setup job as `job` state, without an `id:`. Otherwise it replays the durable events after `Last-Event-ID`. Once the state and any replay are fully sent, the stream sends one ephemeral `caught-up` frame, ordered before any live event, so a client can tell the catch-up from what follows it: the 15 s heartbeat comment is skipped while the response is backed up, so it proves nothing (MET-293). When the id is unusable, comes from another daemon process, is in the future, or is older than the 1,000-event ring, the stream sends `snapshot-required` with `reason` `invalid-id`, `from-another-process` or `too-old` in place of replay. Clients can use that signal to refetch the read routes. The job frames join the same ordered queue as the snapshots, so a stalled write holds them and waits for drain like any other frame.
 
@@ -271,6 +271,39 @@ curl -s -X POST -H 'content-type: application/json' \
   http://127.0.0.1:4747/api/coordinator/messages
 # 202 {"messageId":"…","turnId":"…","seq":1}
 ```
+
+### Notices (D-095)
+
+Every `needs_input`, `needs_human` and `notice` stop appends one `notice` item to the Project's
+coordinator thread and publishes a durable `coordinator.notice` event, so it replays after a
+reconnect. A merged notice posts nothing.
+
+```json
+{
+  "seq": 12,
+  "v": 1,
+  "id": "…",
+  "at": "2026-12-06T10:00:00.000Z",
+  "type": "notice",
+  "issueKey": "MET-9",
+  "issueId": "…",
+  "partKey": "MET-10",
+  "kind": "needs_input",
+  "reason": "QA failed twice",
+  "prLinks": ["https://github.com/o/r/pull/7"],
+  "headSha": "…",
+  "nextStep": "Move it to Ready to retry",
+  "resolved": { "action": "Closed MET-11 and moved MET-9 to Done" },
+  "source": "loop"
+}
+```
+
+`kind` is `needs_input`, `needs_human` or `notice`. `headSha` names the PR head the stop is about when it has one. `nextStep` is the fixed line for the reason.
+`resolved` is set when a deterministic resolver settled the stop (a turn-capped review, a
+merged-before-QA parent, an empty QA round); `source` is `idle` for the 30-minute idle watchdog.
+The dedup key includes the head sha, so a later head of the same PR posts its own notice. It
+lives in `thread.json` metadata, so a replayed settle posts once. An old `thread.jsonl` with no
+notice items still loads.
 
 ### Question routes (MET-315, D-073)
 

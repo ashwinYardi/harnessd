@@ -2202,6 +2202,7 @@ export async function settleQa(
           kind: "needs_input",
           issue: { key: parent.key, url: parent.url },
           prs: twice.pr === undefined ? [] : [{ number: twice.pr.number, url: twice.pr.url }],
+          ...(twice.pr === undefined ? {} : { headSha: twice.pr.headRefOid }),
           reason: "QA not judged twice",
           detail,
         }),
@@ -2240,6 +2241,7 @@ export async function settleQa(
     await safely(`comment on ${parent.key}`, () => deps.linear.comment(parent.id, `${body}\n`));
     const failing = result.reviews.filter((r) => r.decision !== "approve");
     const keys = failing.map((r) => r.part.key);
+    const firstPr = failing.find((r) => r.pr !== undefined)?.pr;
     const why = {
       reason: `QA failed ${times(failures)}: ${qa.key} could not approve ${keys.join(", ") || "the parts"}`,
       next: NEXT_STEP.qa(qa.key, parent.key),
@@ -2253,6 +2255,7 @@ export async function settleQa(
           kind: "needs_input",
           issue: { key: parent.key, url: parent.url },
           prs: failing.flatMap((r) => (r.pr ? [{ number: r.pr.number, url: r.pr.url }] : [])),
+          ...(firstPr === undefined ? {} : { headSha: firstPr.headRefOid }),
           reason: `QA failed ${times(failures)}`,
           detail: `${qa.key} could not approve ${keys.join(", ") || "the parts"}`,
         }),

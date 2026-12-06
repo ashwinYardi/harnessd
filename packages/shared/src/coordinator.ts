@@ -186,6 +186,44 @@ export type CoordinatorQuestionThreadItem =
   | CoordinatorAnswerItem
   | CoordinatorAnswerProgressItem;
 
+/** Why a notice item was posted (D-095). A merge posts no notice item. */
+export type CoordinatorNoticeKind = "needs_input" | "needs_human" | "notice";
+
+/** Where a notice item came from: a loop stop, or the idle watchdog. */
+export type CoordinatorNoticeSource = "loop" | "idle";
+
+/**
+ * One stop as a thread item (D-095). The coordinator chat is the primary sink for every
+ * needs-input and needs-a-human stop, so the owner sees it with or without Slack. The item
+ * is additive: an old thread.jsonl with no notice items still loads.
+ */
+export interface CoordinatorNoticeItem {
+  seq: number;
+  v: 1;
+  id: string;
+  /** ISO time the notice was posted. */
+  at: string;
+  type: "notice";
+  /** The parent issue the notice belongs to. */
+  issueKey: string;
+  issueId: string;
+  /** The sub-issue the stop is about, when it differs from the parent. */
+  partKey?: string;
+  kind: CoordinatorNoticeKind;
+  /** Why it stopped: "QA failed 2 times", a D-011 trigger, "intake paused", … */
+  reason: string;
+  /** The PR urls the stop links. */
+  prLinks: string[];
+  /** The PR head sha the stop is about, when it has one (D-095). Optional for old items. */
+  headSha?: string;
+  /** The fixed next line for the owner. */
+  nextStep: string;
+  /** What the coordinator did itself, when a resolver settled the stop (D-068, D-095). */
+  resolved?: { action: string };
+  /** `loop` for a loop stop; `idle` for the idle watchdog. */
+  source?: CoordinatorNoticeSource;
+}
+
 /** How the coordinator's live work reads in one line (MET-315). */
 export type CoordinatorStateKind = "idle" | "polling" | "working" | "chatting" | "waiting";
 

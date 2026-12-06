@@ -158,6 +158,37 @@ test("the store appends and replays question and answer items (MET-315)", async 
   assert.equal("turnId" in read, false);
 });
 
+test("the store appends and replays a notice item, and an old thread without one still loads (D-095)", async () => {
+  const home = await temp();
+  const store = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });
+  await store.load();
+  await store.append({ type: "user", turnId: "t1", text: "old item" });
+  const notice = await store.append({
+    type: "notice",
+    id: "n-1",
+    issueKey: "MET-12",
+    issueId: "issue-12",
+    partKey: "MET-13",
+    kind: "needs_input",
+    reason: "QA failed twice",
+    prLinks: ["https://github.test/pull/7"],
+    nextStep: "Move it to Ready to retry",
+    resolved: { action: "Re-queued the review" },
+    source: "loop",
+  });
+  assert.equal(notice.seq, 2);
+  const reloaded = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });
+  await reloaded.load();
+  assert.deepEqual(
+    reloaded.items.map((item) => item.type),
+    ["user", "notice"],
+  );
+  const read = reloaded.items[1];
+  assert.ok(read?.type === "notice");
+  assert.equal("turnId" in read, false);
+  assert.deepEqual(read.resolved, { action: "Re-queued the review" });
+});
+
 test("an unknown item type is skipped without a log line", async () => {
   const home = await temp();
   const store = openThreadStore({ home, repoDir: "/repo", repoName: "harnessd", now: at });

@@ -4521,7 +4521,6 @@ test("a failed parent move keeps the entry and retries on the next tick", async 
     t.logs.join("\n"),
   );
   const comments = t.linear.comments.filter((c) => c.key === fx.first.key).length;
-  const pings = t.pings.length;
 
   const report = await t.loop.tick();
 
@@ -4533,7 +4532,16 @@ test("a failed parent move keeps the entry and retries on the next tick", async 
     comments,
     "the part comment is not repeated",
   );
-  assert.equal(t.pings.length, pings, "the merge notice is not repeated");
+  assert.equal(
+    t.pings.filter((ping) => ping.includes("merged by a human")).length,
+    1,
+    "the resolved parent move is posted once",
+  );
+  assert.equal(
+    t.pings.filter((ping) => ping.includes(" merged:")).length,
+    1,
+    "the merge notice is not repeated",
+  );
 });
 
 test("a failed part Done move retries after a restart without repeating the comment or notice", async () => {
@@ -4576,7 +4584,16 @@ test("a failed part Done move retries after a restart without repeating the comm
     1,
     "the part comment is not repeated after the restart",
   );
-  assert.deepEqual(restarted.pings, [], "the merge notice is not repeated");
+  assert.deepEqual(
+    restarted.pings.filter((ping) => ping.includes("merged by a human")).length,
+    1,
+    "one resolved parent move after the restart",
+  );
+  assert.equal(
+    restarted.pings.filter((ping) => ping.includes(" merged:")).length,
+    0,
+    "the merge notice is not repeated",
+  );
 });
 
 /**
@@ -4642,26 +4659,32 @@ test("a split parent whose parts were all merged before QA closes its QA and rea
     t.logs.includes(`${fx.parent.key}: every part merged before QA, ${fx.qa.key} closed, Done`),
     t.logs.join("\n"),
   );
+  assert.ok(
+    t.pings.some((ping) => ping.includes("merged before QA")),
+    t.pings.join("\n"),
+  );
 });
 
 test("a stale split record closes the parent on the first tick after a restart", async () => {
   const fx = mergedBeforeQaFixture();
-  // The first process leaves the parent alone while it is in Needs input.
+  // Resolver 2 (D-095): a Needs-input parent whose parts are all Done or merged is closed
+  // by the coordinator itself on the next tick, with one resolved message.
   fx.parent.state = "Needs input";
   const store = memoryStore(fx.state);
   const before = setup({ linear: fx.linear, store });
   await before.loop.tick();
-  assert.equal(fx.parent.state, "Needs input");
-  assert.ok(store.state.splits?.[fx.parent.id], "the record stays in the file");
-
-  fx.parent.state = "In Progress";
-  const restarted = setup({ linear: fx.linear, store });
-  await restarted.loop.tick();
-
   assert.equal(fx.parent.state, "Done");
   assert.equal(fx.qa.state, "Done");
-  assert.equal(store.state.splits?.[fx.parent.id], undefined, "the stale record is dropped");
-  assert.deepEqual(restarted.pings, [], "no Slack notice");
+  assert.equal(store.state.splits?.[fx.parent.id], undefined, "the record is gone");
+  assert.ok(
+    before.pings.some((ping) => ping.includes("merged before QA")),
+    before.pings.join("\n"),
+  );
+
+  const again = mergedBeforeQaFixture();
+  again.parent.state = "Needs input";
+  await setup({ linear: again.linear, store: memoryStore(again.state) }).loop.tick();
+  assert.equal(again.parent.state, "Done");
 });
 
 test("a QA sub-issue already Done finishes only the parent, with no second QA comment", async () => {
@@ -4700,7 +4723,7 @@ test("a part still In Review keeps the QA round and the parent open", async () =
   );
 });
 
-test("a parent in Needs input whose parts were all merged is left alone", async () => {
+test("a parent in Needs input whose parts were all merged is closed by the resolver (D-095)", async () => {
   const fx = mergedBeforeQaFixture();
   fx.parent.state = "Needs input";
   const store = memoryStore(fx.state);
@@ -4708,10 +4731,17 @@ test("a parent in Needs input whose parts were all merged is left alone", async 
 
   await t.loop.tick();
 
-  assert.equal(fx.parent.state, "Needs input");
-  assert.equal(fx.qa.state, "Ready");
-  assert.deepEqual(t.linear.comments, []);
-  assert.ok(store.state.splits?.[fx.parent.id], "the split record stays");
+  assert.equal(fx.parent.state, "Done");
+  assert.equal(fx.qa.state, "Done");
+  assert.ok(
+    t.linear.comments.some((c) => /every part merged before QA/.test(c.body ?? "")),
+    JSON.stringify(t.linear.comments),
+  );
+  assert.equal(store.state.splits?.[fx.parent.id], undefined, "the record is gone");
+  assert.ok(
+    t.pings.some((ping) => ping.includes("merged before QA")),
+    t.pings.join("\n"),
+  );
 });
 
 test("a parent whose parts are all Canceled is left alone", async () => {
