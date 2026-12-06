@@ -514,6 +514,8 @@ interface Unit {
   publishLoop: () => void;
   publishOnChange: () => void;
   publishStudio: (board?: BoardSnapshot) => Promise<StudioSnapshot>;
+  /** Publishes the studio snapshot again soon, once the outstanding read ends. */
+  requestStudio: () => void;
   buildLoop: (ready: LoopReadiness) => Promise<Built | LoopBlocker>;
   close: () => void;
 }
@@ -691,7 +693,22 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     }
     return set;
   };
-  const scheduler = createScheduler({ limits: () => globalLimits });
+  const scheduler = createScheduler({
+    limits: () => globalLimits,
+    // A change of the holders, a wait or the limits moves every Project's slot wait (MET-446).
+    onChange: () => {
+      for (const unit of units) unit.requestStudio();
+    },
+  });
+  /** Sets the global caps; a change republishes every Project's studio snapshot (MET-446). */
+  const setGlobalLimits = (limits: { max_projects: number; max_runs: number }): void => {
+    const next = { maxProjects: limits.max_projects, maxRuns: limits.max_runs };
+    if (next.maxProjects === globalLimits.maxProjects && next.maxRuns === globalLimits.maxRuns) {
+      return;
+    }
+    globalLimits = next;
+    scheduler.limitsChanged();
+  };
   /** The latest status checks, held for the loop's harness order (D-048). Per daemon. */
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
@@ -1002,15 +1019,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         await previous?.catch(() => undefined);
         const current = runningLoop();
         const source = boardSource.cached?.() ?? board ?? { fetchedAt: null, issues: [] };
-        const data = (await current?.studio(source)) ?? {
+        const read = (await current?.studio(source)) ?? {
           lanes: [],
           merges: [],
           at: new Date().toISOString(),
         };
+        // The slot wait comes from the live admission view, only for a running loop (MET-446).
+        const admission = current === undefined ? undefined : scheduler.admission(spec.name);
+        const data: StudioSnapshot = { ...read };
+        delete data.slotWait;
+        if (admission?.waiting === true) data.slotWait = { holders: admission.holders };
         if (
           studioSnapshot !== undefined &&
-          JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges]) ===
-            JSON.stringify([data.lanes, data.merges])
+          JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges, studioSnapshot.slotWait]) ===
+            JSON.stringify([data.lanes, data.merges, data.slotWait])
         ) {
           return studioSnapshot;
         }
@@ -1022,6 +1044,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       return next;
     }
     unit.publishStudio = publishStudio;
+    unit.requestStudio = () => requestStudio();
 
     let studioRequested = false;
     let observingStudio = false;
@@ -1095,7 +1118,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       const adapters =
         deps.adapters?.({ name: spec.name, repoDir: spec.repoDir }, config) ??
         (await adaptersFor(config));
-      globalLimits = { maxProjects: config.limits.max_projects, maxRuns: config.limits.max_runs };
+      setGlobalLimits(config.limits);
       const owner = spec.name === ownerName();
       const worktrees = createGitWorktrees({ repoDir: spec.repoDir, root: worktreeRoot });
       loop = createCoordinatorLoop({
@@ -1565,7 +1588,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         warnUnknownCharacters(merged);
         unit.active?.loop.refreshAgents(merged.agents);
         unit.active?.loop.refreshLimits(merged.limits);
-        globalLimits = { maxProjects: merged.limits.max_projects, maxRuns: merged.limits.max_runs };
+        setGlobalLimits(merged.limits);
         if (unit.active !== undefined) unit.active.config = merged;
         unit.publishAgents();
       } catch (e) {

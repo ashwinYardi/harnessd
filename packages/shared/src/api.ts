@@ -516,6 +516,11 @@ export interface StudioSnapshot {
   lanes: StudioLane[];
   merges: StudioMerge[];
   at: string;
+  /**
+   * Set only while the Project waits for a Project slot (D-092, MET-446). `holders` are the
+   * building Projects that hold the slots now. An old client ignores it.
+   */
+  slotWait?: { holders: string[] };
 }
 
 /** One row of GET /api/projects (MET-407). */

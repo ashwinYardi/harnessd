@@ -167,3 +167,88 @@ test("project() returns one handle per name", () => {
   const { s } = scheduler(2, 4);
   assert.equal(s.project("a"), s.project("a"));
 });
+
+test("admission: a denied Project waits on the live holders, past hidden log lines", () => {
+  const { s } = scheduler(1, 4);
+  const a = s.project("a");
+  const b = s.project("b");
+  a.setBuilding("2026-11-01T00:00:00Z");
+  assert.deepEqual(s.admission("b"), { waiting: false });
+  b.beginTick();
+  assert.deepEqual(b.gate(true), { ok: false, line: "b waits, a is building" });
+  assert.deepEqual(s.admission("b"), { waiting: true, holders: ["a"] });
+  b.endTick();
+  // Later gate calls the log dedup hides keep the wait, with 500 unrelated lines between.
+  const log: string[] = [];
+  for (let i = 0; i < 500; i++) log.push(`line ${i}`);
+  b.beginTick();
+  assert.deepEqual(b.gate(true), { ok: false, line: undefined });
+  assert.deepEqual(s.admission("b"), { waiting: true, holders: ["a"] });
+  b.endTick();
+  assert.deepEqual(s.admission("b"), { waiting: true, holders: ["a"] });
+  // The holders are the live set, not the set the wait line named.
+  a.setBuilding(undefined);
+  const c = s.project("c");
+  c.setBuilding("2026-11-02T00:00:00Z");
+  assert.deepEqual(s.admission("b"), { waiting: true, holders: ["c"] });
+  assert.deepEqual(s.admission("a"), { waiting: false });
+});
+
+test("admission: a raised maxProjects ends the wait on the next read, with no gate call", () => {
+  const { s, setLimits } = scheduler(1, 4);
+  s.project("a").setBuilding("2026-11-01T00:00:00Z");
+  const b = s.project("b");
+  b.gate(true);
+  assert.equal(s.admission("b").waiting, true);
+  setLimits({ maxProjects: 2, maxRuns: 4 });
+  assert.deepEqual(s.admission("b"), { waiting: false });
+});
+
+test("admission: an idle Project never waits", () => {
+  const { s } = scheduler(1, 4);
+  s.project("a").setBuilding("2026-11-01T00:00:00Z");
+  const b = s.project("b");
+  assert.deepEqual(b.gate(false), { ok: false, line: undefined });
+  assert.deepEqual(s.admission("b"), { waiting: false });
+});
+
+test("admission: an ok gate or a tick with no denial clears the wait", () => {
+  const { s } = scheduler(1, 4);
+  const a = s.project("a");
+  const b = s.project("b");
+  a.setBuilding("2026-11-01T00:00:00Z");
+  b.gate(true);
+  a.setBuilding(undefined);
+  s.project("c").setBuilding("2026-11-02T00:00:00Z");
+  assert.equal(s.admission("b").waiting, true);
+  // A mid-tick read keeps the wait: beginTick alone does not clear it.
+  b.beginTick();
+  assert.equal(s.admission("b").waiting, true);
+  b.endTick();
+  assert.deepEqual(s.admission("b"), { waiting: false });
+  // A denial, then an ok gate, clears it at once.
+  b.gate(true);
+  assert.equal(s.admission("b").waiting, true);
+  s.project("c").setBuilding(undefined);
+  assert.deepEqual(b.gate(true), { ok: true });
+  s.project("c").setBuilding("2026-11-03T00:00:00Z");
+  assert.deepEqual(s.admission("b"), { waiting: false });
+});
+
+test("onChange fires on a building-set change, an admission change and a limits change", () => {
+  let fired = 0;
+  const limits = { maxProjects: 1, maxRuns: 4 };
+  const s = createScheduler({ limits: () => limits, onChange: () => fired++ });
+  const a = s.project("a");
+  const b = s.project("b");
+  a.setBuilding("2026-11-01T00:00:00Z");
+  assert.equal(fired, 1);
+  a.setBuilding("2026-11-01T00:00:00Z");
+  assert.equal(fired, 1, "the same building set fires nothing");
+  b.gate(true);
+  assert.equal(fired, 2, "the wait starts");
+  b.gate(true);
+  assert.equal(fired, 2, "the same wait fires nothing");
+  s.limitsChanged();
+  assert.equal(fired, 3);
+});
