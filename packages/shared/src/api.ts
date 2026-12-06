@@ -3,7 +3,11 @@
 // "UI routes" and "Settings routes" name the routes each view feeds.
 import type { TodoItem, ToolCallStatus, ToolKind } from "./adapter.ts";
 import type { AgentRole } from "./config.ts";
-import type { CoordinatorQuestionThreadItem, CoordinatorStateView } from "./coordinator.ts";
+import type {
+  CoordinatorNoticeItem,
+  CoordinatorQuestionThreadItem,
+  CoordinatorStateView,
+} from "./coordinator.ts";
 import type { HarnessId } from "./index.ts";
 import type { ProjectSecretState } from "./secrets.ts";
 
@@ -428,7 +432,8 @@ export type CoordinatorItem =
   | CoordinatorReasoningItem
   | CoordinatorTurnItem
   | CoordinatorCompactionItem
-  | CoordinatorQuestionThreadItem;
+  | CoordinatorQuestionThreadItem
+  | CoordinatorNoticeItem;
 
 /** GET /api/coordinator/messages?after=<seq>. */
 export interface CoordinatorMessagesView {

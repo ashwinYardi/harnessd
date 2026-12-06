@@ -10,6 +10,7 @@ import {
   type EscalationTrigger,
   emptyTokenUsage,
   type HarnessAdapter,
+  type HarnessId,
   type Issue,
   isRecord,
   type LinkedIssue,
@@ -23,6 +24,7 @@ import type { TaskSource } from "../tasks/source.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentPromptHeader, partBrief } from "./dispatch.ts";
 import { runForReply } from "./grill.ts";
+import { clearAutoResolved, resolveReviewTurnCap } from "./notice-resolvers.ts";
 import type { Notifier } from "./notifier.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { cutDiff, describeCi, MAX_PROMPT_DIFF, parseStrictJson, partItems } from "./qa.ts";
@@ -1131,6 +1133,8 @@ export interface ReviewSettleInput {
   error?: string;
   /** The GitHub review comment, when it was posted. */
   reviewUrl?: string;
+  /** The reviewer harness this run used, so resolver 1 can pick the next one (D-048, D-095). */
+  harness?: HarnessId;
 }
 
 export interface ReviewSettleDeps {
@@ -1162,6 +1166,9 @@ export interface ReviewSettleDeps {
     parentId: string;
     movedIssueIds: string[];
   }) => Promise<void>;
+  /** Resolver 1's clock and reviewer order; defaults to the fixed D-048 order and now (D-095). */
+  now?: () => Date;
+  reviewerOrder?: readonly HarnessId[];
 }
 
 /**
@@ -1294,6 +1301,7 @@ function hintFor(decision: ReviewDecision | undefined, id: string): string | und
 export async function settleReview(
   state: Pick<LoopState, "reviewFailures" | "reviewRunFailures" | "qaFeedback"> & {
     harnessSwitch?: LoopState["harnessSwitch"];
+    triage?: LoopState["triage"];
   },
   input: ReviewSettleInput,
   deps: ReviewSettleDeps,
@@ -1349,18 +1357,10 @@ export async function settleReview(
     await safely(`move ${part.key} to Needs input`, () =>
       deps.linear.moveTo(part.id, "Needs input"),
     );
-    await safely("send the notice", () =>
-      deps.notifier.notify({
-        kind: "needs_input",
-        issue: { key: parent.key, url: parent.url },
-        prs: [{ number: pr.number, url: pr.url }],
-        reason,
-        detail,
-      }),
-    );
     if (stopped) return "pending";
     // The escalate decision's question becomes a card in the coordinator chat (MET-315,
-    // D-062). It runs once per settle: the step is marked, so a retry never records two.
+    // D-062). It runs once per settle and before the notice, so the chat sink sees the card
+    // and does not add a second item (D-095). A retry marks the step, so it never records two.
     if (question !== undefined && !done.has("record the question")) {
       try {
         await deps.onQuestion?.({
@@ -1377,6 +1377,16 @@ export async function settleReview(
       }
       await mark("record the question");
     }
+    await safely("send the notice", () =>
+      deps.notifier.notify({
+        kind: "needs_input",
+        issue: { key: parent.key, url: parent.url },
+        prs: [{ number: pr.number, url: pr.url }],
+        reason,
+        detail,
+      }),
+    );
+    if (stopped) return "pending";
     delete state.reviewFailures[part.id];
     if (state.reviewRunFailures !== undefined) delete state.reviewRunFailures[part.id];
     delete state.qaFeedback[part.id];
@@ -1429,6 +1439,35 @@ export async function settleReview(
    * input (MET-232). A decide that cannot save keeps every write back.
    */
   const escalateNotJudged = async (reasons: readonly string[]): Promise<ReviewSettlement> => {
+    // Resolver 1 (D-095): a turn-capped review is re-queued once per part and head on the
+    // next reviewer harness at the doubled cap, instead of asking the owner. A later
+    // not-judged run on the same head falls through to the D-052 escalation.
+    const resolved = resolveReviewTurnCap({
+      state,
+      partId: part.id,
+      partKey: part.key,
+      head: pr.headRefOid,
+      reasons,
+      ...(input.harness === undefined ? {} : { currentHarness: input.harness }),
+      ...(deps.reviewerOrder === undefined ? {} : { order: deps.reviewerOrder }),
+      now: deps.now?.() ?? new Date(),
+    });
+    if (resolved !== undefined) {
+      log(`${part.key}: ${resolved.action}`);
+      await safely("send the resolved notice", () =>
+        deps.notifier.notify({
+          kind: "notice",
+          issue: { key: parent.key, url: parent.url, id: parent.id },
+          part: part.key,
+          prs: [{ number: pr.number, url: pr.url }],
+          reason: "review not judged on a turn cap",
+          detail: `${part.key}: ${resolved.action}`,
+          resolved: { action: resolved.action },
+          nextStep: "No action needed; the coordinator re-queued the review.",
+        }),
+      );
+      return "requeued";
+    }
     const escalation: ReviewEscalation = { reasons: [...reasons] };
     // Save the decision before the first write, so a restart replays it (MET-232).
     try {
@@ -1493,8 +1532,9 @@ export async function settleReview(
     return "requeued";
   }
 
-  // A judged verdict clears the not-judged count for this part (D-052).
+  // A judged verdict clears the not-judged count for this part (D-052) and any resolver bound.
   clearNotJudged(part.id);
+  clearAutoResolved(state, part.id);
 
   if (input.verdict.decision === "approve") {
     // Keep both counts until the part is Done or escalated (MET-230): an approval does not

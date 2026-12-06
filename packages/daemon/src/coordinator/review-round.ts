@@ -22,10 +22,11 @@ import type { GitHub, PullRequest } from "../github/client.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentForRole, budgetMs } from "./dispatch.ts";
 import type { HarnessSkipReason } from "./limits.ts";
-import { switchWhy } from "./limits.ts";
+import { HARNESS_ORDER, switchWhy } from "./limits.ts";
 import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
 import type { MetricsRecorder } from "./metrics.ts";
 import { runClause } from "./model-label.ts";
+import { autoResolvedTurnCap, clearAutoResolved } from "./notice-resolvers.ts";
 import type { Notifier } from "./notifier.ts";
 import type { AgentMemory } from "./prompt.ts";
 import type { ReviewFinding, ReviewRunResult, ReviewSettleInput } from "./review.ts";
@@ -619,6 +620,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         ...(legacyEscalation ? { legacyEscalation: true } : {}),
         ...(record.error === undefined ? {} : { error: record.error }),
         ...(record.reviewUrl === undefined ? {} : { reviewUrl: record.reviewUrl }),
+        ...(input.harness === undefined ? {} : { harness: input.harness }),
       },
       {
         linear,
@@ -626,6 +628,8 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         maxFailures: config.limits.qa_max_failures,
         maxReviewRounds: config.limits.max_review_rounds,
         log,
+        now: () => clock.now(),
+        reviewerOrder: HARNESS_ORDER.reviewer,
         ...(onQuestion === undefined ? {} : { onQuestion }),
         steps: {
           done: record.done,
@@ -963,8 +967,13 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       // The builder's Evidence from the last ship, for the one-pass review (D-066, D-067).
       const evidence = s.shipped?.[part.id]?.evidence;
       // A turn-capped review retries once at double the cap on the same part and head (D-094).
+      // Resolver 1's re-queue (D-095) also runs at the doubled cap, across a restart.
+      const bound = s.triage?.autoResolved?.[part.id];
+      if (bound !== undefined && bound.head !== pr.headRefOid) clearAutoResolved(s, part.id);
       const reviewerCap = maxTurnsFor("reviewer", part.size, config.limits);
-      const maxTurns = doubledReviewCap(part.id, pr.headRefOid) ? reviewerCap * 2 : reviewerCap;
+      const doubled =
+        doubledReviewCap(part.id, pr.headRefOid) || autoResolvedTurnCap(s, part.id, pr.headRefOid);
+      const maxTurns = doubled ? reviewerCap * 2 : reviewerCap;
       try {
         result = await runReview(
           {
@@ -1059,11 +1068,13 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         await settleReviewPersisted(s, part, parent, pr, {
           notJudged: result.notJudged,
           ...(result.error === undefined ? {} : { error: result.error }),
+          harness: agent.harness,
         });
       } else {
         // A schema error or any other agent error counts a failed review (D-014, D-052).
         await settleReviewPersisted(s, part, parent, pr, {
           ...(result.error === undefined ? {} : { error: result.error }),
+          harness: agent.harness,
         });
         log(
           `${part.key}: review failed (${oneLine(result.error ?? "no verdict")}), retrying next tick`,

@@ -11,6 +11,12 @@ export interface VisibilityOptions {
   /** The webhook url: the secret store's lookup (saved, reference, then the env var). */
   webhookUrl: () => Promise<string | undefined>;
   slack: SlackConfig;
+  /**
+   * The coordinator chat sink of this Project unit (D-091, D-095). It always gets each
+   * notice; Slack is the extra sink, and only when a webhook is set. A getter is read on
+   * each notice, so the unit can build the sink after the visibility.
+   */
+  chat?: Notifier | (() => Notifier | undefined);
   /** summary.json goes to `<project>/state/`, or `<repo>/.harnessd/state/` with no Project. */
   repoDir: string;
   /** The Project folder when a Project lists the repo (D-091). */
@@ -79,6 +85,25 @@ export function createVisibility(options: VisibilityOptions): Visibility {
     log,
   });
   const project = options.project;
+  /** Slack is an extra sink: no webhook means the chat sink alone carries every notice. */
+  async function slackReady(): Promise<boolean> {
+    try {
+      return (await options.webhookUrl())?.trim().startsWith("https://") === true;
+    } catch {
+      return false;
+    }
+  }
+  const slackTarget = project ? withProject(poster, project) : poster;
+  /** The unit may build its chat sink after this visibility; read it on each notice. */
+  const chatSink = (): Notifier | undefined =>
+    typeof options.chat === "function" ? options.chat() : options.chat;
+  const fanout: Notifier = {
+    async notify(notice) {
+      const chat = chatSink();
+      if (chat !== undefined) await chat.notify(notice);
+      if (await slackReady()) await slackTarget.notify(notice);
+    },
+  };
   return {
     async status() {
       const w = await webhook();
@@ -87,7 +112,7 @@ export function createVisibility(options: VisibilityOptions): Visibility {
         : `slack: ${w.why}, so harnessd posts no Slack notices or daily summary (docs/INSTALL.md)`;
     },
     // The summary records the notice as is; only the posted line gets the Project name.
-    notifier: summary.wrap(project ? withProject(poster, project) : poster),
+    notifier: summary.wrap(fanout),
     hold: (event) => summary.hold(event),
     postSummary: (text) => poster.post(text),
     async checkSummary(collect) {

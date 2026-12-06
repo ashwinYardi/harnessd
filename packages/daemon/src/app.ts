@@ -43,6 +43,7 @@ import {
   coordinatorRoutes,
   createCoordinatorChat,
 } from "./coordinator/chat.ts";
+import { createChatNoticeSink } from "./coordinator/chat-notices.ts";
 import { openThreadStore } from "./coordinator/chat-store.ts";
 import {
   type CoordinatorStatePublisher,
@@ -1052,9 +1053,25 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       if (board !== undefined) unitBus.publish({ type: "board", data: board });
     };
 
+    /** The chat presence sink, built with the thread below and read lazily by the visibility. */
+    let chatNotices: ReturnType<typeof createChatNoticeSink> | undefined;
+
     unit.buildLoop = async (ready: LoopReadiness): Promise<Built | LoopBlocker> => {
       if (!ready.ready) return ready;
       const { config, teamId, team, source: sourceId } = ready;
+      const visibility = createVisibility({
+        webhookUrl: () => secrets.value("slack.webhook_url"),
+        slack: specs.length > 1 ? daemonConfig.slack : config.slack,
+        chat: () => chatNotices,
+        repoDir: spec.repoDir,
+        ...inProject,
+        inProgress: () => (loop?.running() ?? []).map((key) => ({ key })),
+        releaseExpiredHolds: () => loop?.releaseExpiredHolds(),
+        metrics: () => metrics.snapshot(),
+        log: unitLog,
+        project: prefixFor(spec.name),
+        ...(deps.fetch ? { fetch: deps.fetch } : {}),
+      });
       const entry = taskSources.get(sourceId);
       if (entry === undefined && deps.linear === undefined) {
         return {
@@ -1075,18 +1092,6 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           log: unitLog,
         });
       let loop: CoordinatorLoop | undefined;
-      const visibility = createVisibility({
-        webhookUrl: () => secrets.value("slack.webhook_url"),
-        slack: specs.length > 1 ? daemonConfig.slack : config.slack,
-        repoDir: spec.repoDir,
-        ...inProject,
-        inProgress: () => (loop?.running() ?? []).map((key) => ({ key })),
-        releaseExpiredHolds: () => loop?.releaseExpiredHolds(),
-        metrics: () => metrics.snapshot(),
-        log: unitLog,
-        project: prefixFor(spec.name),
-        ...(deps.fetch ? { fetch: deps.fetch } : {}),
-      });
       const adapters =
         deps.adapters?.({ name: spec.name, repoDir: spec.repoDir }, config) ??
         (await adaptersFor(config));
@@ -1239,6 +1244,14 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       thread: threadStore,
       bus: unitBus,
       log: unitLog,
+      onChange: () => unit.coordinatorState.refresh(),
+    });
+    // The chat is the primary sink for every stop (D-095); Slack is the optional extra.
+    chatNotices = createChatNoticeSink({
+      thread: threadStore,
+      bus: unitBus,
+      log: unitLog,
+      questionCards: true,
       onChange: () => unit.coordinatorState.refresh(),
     });
 

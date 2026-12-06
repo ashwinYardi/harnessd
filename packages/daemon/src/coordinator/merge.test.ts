@@ -515,7 +515,16 @@ test("a failed part Done move retries after a restart without repeating the comm
     ["parent", "In Progress"],
   ]);
   assert.deepEqual(secondComments, [], "the part comment is not repeated");
-  assert.deepEqual(two.pings, [], "the merge notice is not repeated");
+  assert.equal(
+    two.pings.filter((ping) => ping.includes("merged by a human")).length,
+    1,
+    "the resolved parent move is posted once",
+  );
+  assert.equal(
+    two.pings.filter((ping) => ping.includes(" merged:")).length,
+    0,
+    "the merge notice is not repeated",
+  );
 });
 
 test("an unreadable pause flag never lets a merge through", async () => {

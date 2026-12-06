@@ -97,6 +97,33 @@ test("the state view carries the winner, the also line and the open question", (
   assert.equal(idle.firstQuestionId, undefined);
 });
 
+test("a notice item is a thread item and an old thread without one still reads (D-095)", () => {
+  const notice: CoordinatorItem = {
+    seq: 1,
+    v: 1,
+    id: "n1",
+    at: "2026-01-01T00:00:00.000Z",
+    type: "notice",
+    issueKey: "MET-12",
+    issueId: "issue-12",
+    kind: "needs_input",
+    reason: "QA failed twice",
+    prLinks: [],
+    nextStep: "Move it to Ready to retry",
+  };
+  const old: CoordinatorItem = {
+    seq: 2,
+    v: 1,
+    id: "u1",
+    at: "2026-01-01T00:01:00.000Z",
+    type: "user",
+    turnId: "t1",
+    text: "old item",
+  };
+  assert.equal(notice.type === "notice" && notice.nextStep, "Move it to Ready to retry");
+  assert.equal(old.type, "user");
+});
+
 test("a reasoning item and a labelled tool item are thread items (D-083)", () => {
   const base = { seq: 1, v: 1 as const, at: "2026-01-01T00:00:00.000Z", turnId: "t1" };
   const reasoning: CoordinatorReasoningItem = {

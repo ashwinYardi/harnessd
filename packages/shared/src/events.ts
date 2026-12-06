@@ -21,6 +21,7 @@ import type {
 import type {
   CoordinatorAnswerItem,
   CoordinatorAnswerProgressItem,
+  CoordinatorNoticeItem,
   CoordinatorQuestionItem,
   CoordinatorStateView,
 } from "./coordinator.ts";
@@ -96,6 +97,8 @@ export interface ServerEventPayloads {
   /** The owner's answer, from the chat or from Linear (MET-315). */
   "coordinator.answer": CoordinatorAnswerItem;
   "coordinator.answer_progress": CoordinatorAnswerProgressItem;
+  /** One stop posted to the coordinator chat (D-095). Replays like a question. */
+  "coordinator.notice": CoordinatorNoticeItem;
   /** The coordinator's live state, on each change (MET-315). */
   "coordinator.state": CoordinatorStateView;
   /** One fact of a running harness Recheck, as it finishes (MET-399). Never stored. */
@@ -153,6 +156,7 @@ export const SERVER_EVENT_DURABILITY = {
   "coordinator.question": "durable",
   "coordinator.answer": "durable",
   "coordinator.answer_progress": "durable",
+  "coordinator.notice": "durable",
   "coordinator.state": "ephemeral",
   recheck: "ephemeral",
   projects: "ephemeral",

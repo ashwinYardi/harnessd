@@ -33,6 +33,8 @@ test("the durability map marks log, job and stored chat items durable", () => {
     "coordinator.question": "durable",
     "coordinator.answer": "durable",
     "coordinator.answer_progress": "durable",
+    // A stop posted to the chat is stored in the thread and replays (D-095).
+    "coordinator.notice": "durable",
     // The coordinator's live state is state: newest wins, never replayed.
     "coordinator.state": "ephemeral",
     // A Recheck's per-fact progress is state for the running press only (MET-399).
@@ -49,6 +51,7 @@ test("isDurable names the replayable types", () => {
     "coordinator.answer_progress",
     "coordinator.compaction",
     "coordinator.message",
+    "coordinator.notice",
     "coordinator.question",
     "coordinator.reasoning",
     "coordinator.tool",
@@ -77,6 +80,27 @@ test("a coordinator delta is accepted and stays ephemeral", () => {
   };
   assert.equal(delta.type, "coordinator.delta");
   assert.equal(isDurable(delta.type), false);
+});
+
+test("a coordinator notice is accepted and replays (D-095)", () => {
+  const notice: ServerEvent = {
+    type: "coordinator.notice",
+    data: {
+      seq: 4,
+      v: 1,
+      id: "notice-1",
+      at: "2026-12-06T10:00:00.000Z",
+      type: "notice",
+      issueKey: "MET-1",
+      issueId: "uuid-1",
+      kind: "needs_input",
+      reason: "QA failed twice",
+      prLinks: [],
+      nextStep: "Move it to Ready to retry",
+    },
+  };
+  assert.equal(notice.type, "coordinator.notice");
+  assert.equal(isDurable(notice.type), true);
 });
 
 test("a reasoning delta carries its kind and block id (D-083)", () => {

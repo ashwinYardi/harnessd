@@ -37,11 +37,11 @@ Config merges in this order: global → Project → repo → agent (schema and m
 ## Autonomy loop
 1. The coordinator takes the top Ready issue in Linear's manual order, with priority as tie-break.
 2. It checks the issue for ambiguity. It resolves what it can from the spec, decisions, code and vault, and records the call as a comment and a decision note (contract: docs/COORDINATOR.md).
-3. Escalation happens only when the "worth asking" test passes (D-011). Then the issue moves to **Needs input**, one Slack ping goes out, and the loop moves on to the next issue.
+3. Escalation happens only when the "worth asking" test passes (D-011). Then the issue moves to **Needs input**, one message posts to the coordinator chat, Slack gets one too when a webhook is set, and the loop moves on to the next issue (D-095).
 4. It plans the parts. A ticket is one part by default, because the ticket already is the planned breakdown. The coordinator splits only for a reason it states, for example work that will not fit one part of size M, or independent chunks. A split puts backend before frontend. Each part has a fixed brief and its own Done when (D-049, D-071). Then it assigns and runs each part in its own git worktree and branch. Parts of a split issue run one after another; a part starts only after the one before it is merged (split, dispatch and state file: docs/LOOP.md).
 5. A PR opens and CI runs. For each shipped part in **In Review**, the reviewer reads the diff and relevant code at the PR head in a read-only checkout and posts its verdict. QA then verifies behavior against the "Done when" checklist (D-060).
 6. Auto-merge happens when the gate passes (D-013). Otherwise the PR is sent back once, then escalated.
-7. Issue → Done, then a Slack line. Repeat.
+7. Issue → Done, then one line in the coordinator chat, and Slack when a webhook is set (D-095). Repeat.
 
 ## Merge gate (D-013, D-060)
 A PR auto-merges when **all** of these hold: CI is green, the reviewer approves the current PR head, QA approves every "Done when" item at that head, and no protected path is touched. Protected paths are auth, payments, secrets, release config, and the merge-gate config itself. Protected PRs wait for the human.
@@ -57,7 +57,7 @@ A PR auto-merges when **all** of these hold: CI is green, the reviewer approves 
 - A global kill switch: `harnessd pause`, plus a UI button.
 
 ## Visibility
-Slack **#harnessd**: one line per merge or block, and a 9 PM IST summary. It uses an incoming webhook saved in Settings, or from `HARNESSD_SLACK_WEBHOOK_URL` (D-021, D-030); the summary time and zone are configurable (D-021, docs/INSTALL.md "Slack"). The app shows the live board and per-agent activity. The canvas with personas and avatars comes in v0.2.
+The **coordinator chat is the primary sink**: every needs-input, needs-a-human and notice stop posts one item with the reason and the next step (D-095). It is always on, so the owner hears every stop with or without Slack. Slack **#harnessd** is an extra sink when a webhook is set: one line per merge or block, and a 9 PM IST summary. It uses an incoming webhook saved in Settings, or from `HARNESSD_SLACK_WEBHOOK_URL` (D-021, D-030); the summary time and zone are configurable (D-021, docs/INSTALL.md "Slack"). The app shows the live board and per-agent activity. The canvas with personas and avatars comes in v0.2.
 
 ## Linear filing rules
 - Title is the outcome ("Agents run in isolated worktrees"), not the task.

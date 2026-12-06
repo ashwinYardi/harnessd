@@ -383,6 +383,11 @@ export interface TriageState {
   pausedSignatures?: Record<string, string>;
   /** QA `external` verdicts of a part at one head; at most 6 (D-068). */
   externalTries?: Record<string, TriageRerun>;
+  /**
+   * The coordinator's own auto-resolutions per part id (D-095). A bound: resolver 1 re-queues
+   * a turn-capped review once per part and head. Optional for old files; a malformed entry drops.
+   */
+  autoResolved?: Record<string, { head: string; kind: string }>;
 }
 
 /** One review of a QA round that a network error left to post (MET-213, D-058). */
@@ -1321,6 +1326,15 @@ function triageState(value: unknown): TriageState | undefined {
     externalTries[id] = { head: r.head, count: r.count };
   }
   if (Object.keys(externalTries).length > 0) out.externalTries = externalTries;
+  const autoResolved: Record<string, { head: string; kind: string }> = {};
+  for (const [id, entry] of Object.entries((raw.autoResolved as Record<string, unknown>) ?? {})) {
+    const a = entry as Partial<{ head: string; kind: string }> | null;
+    if (typeof a !== "object" || a === null) continue;
+    if (typeof a.head !== "string" || a.head === "") continue;
+    if (typeof a.kind !== "string" || a.kind === "") continue;
+    autoResolved[id] = { head: a.head, kind: a.kind };
+  }
+  if (Object.keys(autoResolved).length > 0) out.autoResolved = autoResolved;
   const pause = raw.intakePause as Partial<IntakePause> | null | undefined;
   if (
     typeof pause === "object" &&

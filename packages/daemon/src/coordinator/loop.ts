@@ -67,6 +67,7 @@ import {
 } from "./dispatch.ts";
 import { grillIssue } from "./grill.ts";
 import type { HoldStore, Holds } from "./holds.ts";
+import { createIdleWatchdog, type IdleParent } from "./idle-watchdog.ts";
 import {
   activeLimits,
   afterLimited,
@@ -94,6 +95,11 @@ import {
   withMetrics,
 } from "./metrics.ts";
 import { modelOverrideFor, runClause, withModelOverride } from "./model-label.ts";
+import {
+  clearAutoResolved,
+  mergedBeforeQaNotice,
+  qaNothingToCheckNotice,
+} from "./notice-resolvers.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
 import { OWNER_GATE_HEADING, type OwnerGate, readOwnerGate } from "./owner-gate.ts";
 import {
@@ -1069,13 +1075,43 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const { metrics } = options;
   // Every notice the loop or its modules send is also a metrics event (MET-288).
   const notifier = withMetrics(options.notifier ?? new NullNotifier(), metrics);
+  // A bounded ring of recent log lines, so the idle watchdog can name the last reason (D-095).
+  const recentLogs: Array<{ at: number; line: string }> = [];
+  const logBase = options.log ?? (() => {});
+  const log = (line: string): void => {
+    logBase(line);
+    recentLogs.push({ at: clock.now().getTime(), line });
+    if (recentLogs.length > 200) recentLogs.shift();
+  };
+  const idle = createIdleWatchdog({
+    now: () => clock.now(),
+    running: () => !pausedNow && !restarting && s0?.selfUpdate?.state !== "pending",
+    busy: (parent) => {
+      const ids = new Set([parent.id, ...(parent.childKeys ?? [])]);
+      if (s0?.inFlight.some((run) => ids.has(run.issueId))) return true;
+      const keys = Object.keys(s0?.pendingQa ?? {});
+      if (keys.some((id) => ids.has(id))) return true;
+      if (Object.keys(s0?.pendingReview ?? {}).some((id) => ids.has(id))) return true;
+      if (Object.keys(s0?.pendingReviewSettle ?? {}).some((id) => ids.has(id))) return true;
+      if (Object.keys(s0?.pendingRequeue ?? {}).some((id) => ids.has(id))) return true;
+      return [...ids].some((id) => live.has(id));
+    },
+    reasonFor: (parent) => {
+      const keys = [parent.key, ...(parent.childKeys ?? [])];
+      const found = recentLogs.findLast((entry) => keys.some((key) => entry.line.includes(key)));
+      return found?.line;
+    },
+    notify: (notice) => notifier.notify(notice),
+    log,
+  });
+  // The state the current tick reads; the idle check uses the newest one.
+  let s0: LoopState | undefined;
   // D-022, D-091: grill notes, terms and drafts go to the Project vault when a Project lists the repo.
   const vaultDir = workspaceVaultDir(repoDir, options.projectDir);
   const decisions = options.decisions ?? createFileDecisionSink(vaultDir);
   const loadContext =
     options.context ??
     (() => loadGrillContext(repoDir, { skillsDir: options.skillsDir, vaultDir }));
-  const log = options.log ?? (() => {});
   const pid = options.pid ?? process.pid;
   /** An explicit interval keeps a fixed schedule (tests). Default: busy 30 s, idle 120 s. */
   const fixedIntervalMs = options.intervalMs;
@@ -2071,6 +2107,45 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /**
+   * The idle watchdog (D-095): a split parent with no run, no pending record and no state
+   * change on it or its children for 30 minutes gets one chat message. A Needs-input parent
+   * is excluded: its message already went out when it escalated.
+   */
+  async function checkIdleParents(s: LoopState): Promise<void> {
+    if (pausedNow || restarting || s.selfUpdate?.state === "pending") return;
+    const parents: IdleParent[] = [];
+    for (const [id, record] of Object.entries(s.splits ?? {})) {
+      let parent: Issue;
+      try {
+        parent = await linear.getIssue(id);
+      } catch {
+        continue;
+      }
+      const childIds = [...record.parts, ...(record.qa === undefined ? [] : [record.qa])];
+      const children: Issue[] = [];
+      let failed = false;
+      for (const childId of childIds) {
+        try {
+          children.push(await linear.getIssue(childId));
+        } catch {
+          failed = true;
+          break;
+        }
+      }
+      if (failed) continue;
+      parents.push({
+        id,
+        key: parent.key,
+        url: parent.url,
+        state: parent.state.toLowerCase(),
+        childStates: children.map((child) => child.state.toLowerCase()),
+        childKeys: children.map((child) => child.key),
+      });
+    }
+    await idle.check(parents);
+  }
+
+  /**
    * Closes the QA sub-issue and the parent of a split whose parts were all human-merged before
    * QA ran (MET-421). `finish()` in merge.ts only runs for a `merges` entry, and QA dispatch
    * keeps only parts In Review, so such a parent otherwise waits forever and holds its
@@ -2090,7 +2165,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       }
       const parentState = parent.state.toLowerCase();
-      if (parentState !== "in progress" && parentState !== "in review") continue;
+      if (
+        parentState !== "in progress" &&
+        parentState !== "in review" &&
+        parentState !== "needs input"
+      )
+        continue;
       // Read every recorded part by id: listChildren stops at 100, and a historical child can
       // push a recorded part off that page (MET-421, R2).
       const found: Issue[] = [];
@@ -2161,6 +2241,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       if (!(await safely(`move ${record.key} to Done`, () => linear.moveTo(id, "Done")))) continue;
       log(`${record.key}: every part merged before QA, ${qa.key} closed, Done`);
+      await safely("send the resolved notice", () =>
+        notifier.notify(mergedBeforeQaNotice({ parent, qaKey: qa.key })),
+      );
     }
   }
 
@@ -2217,7 +2300,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       }
       const state = issue.state.toLowerCase();
-      if (state === "done" || isCanceledState(state)) clearReviewNotJudged(id);
+      if (state === "done" || isCanceledState(state)) {
+        clearReviewNotJudged(id);
+        clearAutoResolved(s, id);
+      }
     }
   }
 
@@ -2265,6 +2351,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         // Done or Canceled ends any in-memory review state, capped retry included (D-094).
         if (current === "done" || isCanceledState(current)) clearReviewNotJudged(id);
+        // A human move back to Ready or a terminal part drops the resolver bound (D-095).
+        if (current === "ready" || current === "done" || isCanceledState(current)) {
+          clearAutoResolved(s, id);
+        }
         changed = true;
         continue;
       }
@@ -2526,9 +2616,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       linear.moveTo(target.id, "Needs input"),
     );
     const issue = target.url ? { key: target.key, url: target.url } : { key: target.key };
-    await safely("send the notice", () =>
-      notifier.notify({ kind: "needs_input", issue, prs: [], reason, detail: summary }),
-    );
+    // Record the question card before the notice, so the chat sink sees the card and adds no
+    // second item (D-095). The card is still recorded only after the Needs-input move landed.
     if (question !== undefined && moved && options.questions !== undefined) {
       const feed = options.questions;
       await safely("record the question in the coordinator chat", () =>
@@ -2546,6 +2635,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }),
       );
     }
+    await safely("send the notice", () =>
+      notifier.notify({ kind: "needs_input", issue, prs: [], reason, detail: summary }),
+    );
   }
 
   /**
@@ -3117,6 +3209,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       pid,
     };
     s.inFlight.push(entry);
+    idle.reset(qa?.parent.id ?? issue.parentId ?? issue.id);
     if (qa === undefined) partFailure.set(entry, trackFailure(agentName, issue.key));
     const lastEvidence = s.shipped?.[issue.id]?.evidence;
     if (lastEvidence !== undefined) runLastEvidence.set(issue.id, lastEvidence);
@@ -3639,6 +3732,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           // Canceled is no filing-rule state; the client matches the team's state by name.
           await linear.moveTo(qaChild.id, "Canceled" as WorkflowStateName);
           log(`${qaChild.key}: canceled, no part needs QA`);
+          await safely("send the resolved notice", () =>
+            notifier.notify(
+              qaNothingToCheckNotice({
+                parent,
+                qa: qaChild,
+                why: "every remaining part has QA none (D-084)",
+              }),
+            ),
+          );
         } catch (error) {
           log(`could not cancel ${qaChild.key}: ${message(error)}`);
         }
@@ -4834,6 +4936,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // D-092: no work starts until every Project's legacy holds are in the global store.
     if (!(await holdsImported())) return report;
     const s = await init();
+    s0 = s;
     intervalKind = projectIdle(s) ? "idle" : "busy";
     // D-094: while the shared gate is closed a tick does no Linear work at all. No grill,
     // plan, dispatch, settle or repair; runs in flight finish and their writes wait in the
@@ -4914,6 +5017,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Before repairSplits, so the same tick drops the record and records the done metric (D-040).
     await closeMergedParents(s);
     const terminalParents = await repairSplits(s);
+    // The idle watchdog runs after the split cleanup, so it reads only parents still in flight
+    // and a run or state change this tick resets the marker before it can post (D-095).
+    await checkIdleParents(s);
     // Once after start, before dispatch: a previous process's leftover goes back to Ready
     // (MET-214). It starts nothing on its own and runs while a self-update waits.
     await sweepOrphans(s);
