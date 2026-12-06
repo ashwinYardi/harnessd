@@ -59,6 +59,8 @@ interface AppSidebarProps {
   fresh: boolean;
   /** The coordinator's live state, next to the loop's (MET-315). */
   coordinator: CoordinatorStateView | undefined;
+  /** Notice and question items the owner has not seen in the coordinator chat (MET-438). */
+  coordinatorUnread?: number;
   /** "Linear limited until 13:30" while the Linear gate is closed (MET-424), else undefined. */
   linearLimit?: string | undefined;
 }
@@ -90,6 +92,7 @@ export function AppSidebar({
   connection,
   fresh,
   coordinator,
+  coordinatorUnread = 0,
   linearLimit,
 }: AppSidebarProps) {
   const paused = pause.shown.paused;
@@ -129,6 +132,19 @@ export function AppSidebar({
         {running}
         <span className="sr-only"> running</span>
       </span>
+    ),
+    // Unread notices and questions (MET-438): a neutral count, since a resolved notice is
+    // unread too; the waiting lamp below carries the Needs-you red. A word for the screen
+    // reader, never the number alone.
+    coordinator: coordinatorUnread > 0 && (
+      <Badge
+        className="rounded-full max-md:h-4 max-md:min-w-4 max-md:text-2xs max-md:ring-2 max-md:ring-sidebar"
+        data-slot="coordinator-unread"
+        variant="secondary"
+      >
+        {coordinatorUnread}
+        <span className="sr-only"> unread</span>
+      </Badge>
     ),
     settings: failingChecks > 0 && (
       <Badge variant="error">
@@ -222,6 +238,12 @@ export function AppSidebar({
                             view === id && "md:sr-only",
                             id === "board" &&
                               "max-md:absolute max-md:top-0.5 max-md:right-0.5 max-md:inline-flex",
+                            // The icon rail keeps the count at the icon's lower corner, clear
+                            // of the waiting dot at the upper one.
+                            id === "coordinator" && "max-md:inline-flex",
+                            id === "coordinator" &&
+                              !drawer &&
+                              "max-md:absolute max-md:-right-0.5 max-md:-bottom-0.5",
                           )}
                         >
                           {badge[id]}

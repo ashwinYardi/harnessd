@@ -1138,3 +1138,38 @@ test("through the setup read: a job that finished during a gap shows done after 
     restore();
   }
 });
+
+test("a durable coordinator.notice moves the cursor and replays after a reconnect (MET-438)", async () => {
+  const server = fakeFetch();
+  const timers = fakeTimers();
+  const client = connectEvents({ fetch: server.fetch, timers });
+  const statuses = recorder();
+  client.onStatus(statuses.listener);
+  const notice = (seq: number) => ({
+    seq,
+    v: 1,
+    id: `n-${seq}`,
+    at: "2026-12-06T10:00:00.000Z",
+    type: "notice",
+    issueKey: "MET-16",
+    issueId: "issue-16",
+    kind: "needs_input",
+    reason: "QA failed 2 times",
+    prLinks: [],
+    nextStep: "Move it to Ready to retry",
+  });
+  const live = nextEvent(client, "coordinator.notice");
+  const first = server.respond();
+  first.push(frame("coordinator.notice", notice(1), "demo:7"));
+  assert.deepEqual((await live).data, notice(1));
+  first.end();
+  await statuses.next((s) => s.connection === "reconnecting");
+  const replayed = nextEvent(client, "coordinator.notice");
+  const second = server.respond();
+  await timers.advance(timers.delays()[0] ?? 0);
+  await statuses.next((s) => s.connection === "live");
+  assert.equal(server.requests[1]?.headers["last-event-id"], "demo:7");
+  second.push(frame("coordinator.notice", notice(2), "demo:8"));
+  assert.deepEqual((await replayed).data, notice(2));
+  client.close();
+});

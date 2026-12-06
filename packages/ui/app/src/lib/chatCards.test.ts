@@ -276,3 +276,58 @@ test("reasoning and tool calls of one turn share one fold, with the turn's usage
   const items = only[0]?.kind === "group" ? only[0].items.map((i) => i.kind) : [];
   assert.deepEqual(items, ["thinking", "entry"]);
 });
+
+test("chatRows keeps a notice card in seq order next to a question card (MET-438)", () => {
+  const question: ChatEntry = {
+    kind: "question",
+    key: "q1",
+    question: {
+      type: "question",
+      seq: 1,
+      v: 1,
+      id: "q1",
+      at: "2026-12-01T10:00:00.000Z",
+      issueKey: "MET-16",
+      issueId: "i16",
+      trigger: "money",
+      question: "Spend on the paid API?",
+      source: "grill",
+      movedIssueIds: [],
+    },
+  };
+  const notice: ChatEntry = {
+    kind: "notice",
+    key: "n3",
+    notice: {
+      type: "notice",
+      seq: 3,
+      v: 1,
+      id: "n3",
+      at: "2026-12-01T10:01:00.000Z",
+      issueKey: "MET-16",
+      issueId: "i16",
+      kind: "needs_human",
+      reason: "touches protected paths",
+      // A notice's PR is the stop, not a merge: it never pulls in a merge card.
+      prLinks: ["https://github.com/o/r/pull/52"],
+      nextStep: "Merge PR #52 by hand (protected path)",
+    },
+  };
+  const merge: StudioMerge = {
+    pr: 52,
+    key: "MET-52",
+    title: "x",
+    mergedAt: "2026-12-01T10:02:00.000Z",
+    author: "frontend",
+    roles: ["frontend"],
+  };
+  const rows = chatRows([question, say("a2", "ok"), notice], [merge]);
+  assert.equal(rows.length, 1);
+  const group = rows[0];
+  assert.equal(group?.kind, "group");
+  if (group?.kind !== "group") return;
+  assert.deepEqual(
+    group.items.map((item) => item.key),
+    ["q1", "a2", "n3"],
+  );
+});

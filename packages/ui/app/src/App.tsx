@@ -16,6 +16,7 @@ import {
   OPEN_ISSUE_EVENT,
   takeOpenIssue,
   useCoordinatorState,
+  useCoordinatorUnread,
 } from "./components/coordinator-thread.tsx";
 import { AddProjectDialog } from "./components/projects/AddProjectDialog.tsx";
 import { Button } from "./components/ui/button.tsx";
@@ -561,6 +562,9 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
   // The coordinator's live state, read once and kept by the stream (MET-315). The sidebar
   // and the Team card both show it; the open question is one click away from either.
   const coordinator = useCoordinatorState();
+  // The Coordinator row's unread badge: notices and questions the owner has not seen in
+  // this Project's chat (MET-438). The shell is keyed by Project, so a switch reads again.
+  const coordinatorUnread = useCoordinatorUnread();
   const previousAgents = useRef<AgentView[]>([]);
   const [recentRuns, setRecentRuns] = useState<ReadonlyMap<string, readonly RunView[]>>(
     () => new Map(),
@@ -654,6 +658,7 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
       blockers={loop.loop?.blocking.length ?? 0}
       connection={api.connection}
       coordinator={coordinator}
+      coordinatorUnread={coordinatorUnread}
       failingChecks={failingChecks}
       fresh={api.fresh}
       linearLimit={linearLimitText(loop.loop?.linear, now)}

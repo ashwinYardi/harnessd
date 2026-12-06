@@ -12,6 +12,7 @@ import type {
   CoordinatorDelta,
   CoordinatorItem,
   CoordinatorMessageAccepted,
+  CoordinatorNoticeItem,
   CoordinatorQuestionItem,
   CoordinatorStateLine,
   CoordinatorStateView,
@@ -479,6 +480,12 @@ export type ChatEntry =
       progress?: CoordinatorAnswerProgressItem;
       /** The owner's answer still waiting for the route's 200, or its failure. */
       pending?: PendingAnswer;
+    }
+  | {
+      /** One stop the loop posted to the chat (D-095, MET-438). */
+      kind: "notice";
+      key: string;
+      notice: CoordinatorNoticeItem;
     };
 
 /** The running call whose turn has an end record reads as interrupted, never spinning. */
@@ -588,6 +595,9 @@ export function threadView(state: ThreadState): ChatEntry[] {
         });
         break;
       }
+      case "notice":
+        out.push({ kind: "notice", key: item.id, notice: item });
+        break;
       case "answer_progress":
       case "answer":
         // The answer renders inside its question's card.
@@ -722,4 +732,84 @@ export function takeQuestionFocus(): string | undefined {
   const id = pendingQuestionFocus;
   pendingQuestionFocus = undefined;
   return id;
+}
+
+// --- notices and the unread badge (MET-438, D-095, D-091) ------------------
+
+/**
+ * True when the notice waits on the owner: a needs_input or needs_human stop the coordinator
+ * did not settle itself. Only these take the Needs-you treatment and cue red (D-075).
+ */
+export function noticeNeedsYou(notice: CoordinatorNoticeItem): boolean {
+  return (
+    (notice.kind === "needs_input" || notice.kind === "needs_human") &&
+    notice.resolved === undefined
+  );
+}
+
+/** The notice and question items above the last seq the owner saw: the sidebar's badge. */
+export function unreadCount(items: readonly CoordinatorItem[], lastSeen: number): number {
+  let count = 0;
+  for (const item of items) {
+    if ((item.type === "notice" || item.type === "question") && item.seq > lastSeen) count += 1;
+  }
+  return count;
+}
+
+/** The window signal a new last seen seq sends, so the sidebar badge recounts at once. */
+export const LAST_SEEN_EVENT = "harnessd:coordinator-seen";
+
+/** The localStorage key of one Project's last seen seq. Each Project has its own thread. */
+export function lastSeenStorageKey(project: string | undefined): string {
+  return `harnessd.coordinator.lastSeen.${project ?? ""}`;
+}
+
+type SeenStorage = Pick<Storage, "getItem" | "setItem">;
+
+const browserStorage = (): SeenStorage | undefined => {
+  try {
+    return typeof localStorage === "undefined" ? undefined : localStorage;
+  } catch {
+    // A blocked storage (private mode, a sandbox) reads as nothing seen.
+    return undefined;
+  }
+};
+
+/** The last seq the owner saw in this Project's chat; 0 when none is stored. */
+export function readLastSeen(
+  project: string | undefined,
+  storage: SeenStorage | undefined = browserStorage(),
+): number {
+  try {
+    const raw = storage?.getItem(lastSeenStorageKey(project));
+    const seq = raw == null ? 0 : Number(raw);
+    return Number.isSafeInteger(seq) && seq > 0 ? seq : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Moves the Project's last seen seq forward to `seq`. An older seq never moves it back.
+ * Returns true when the stored value changed.
+ */
+export function writeLastSeen(
+  project: string | undefined,
+  seq: number,
+  storage: SeenStorage | undefined = browserStorage(),
+): boolean {
+  if (!Number.isSafeInteger(seq) || seq <= readLastSeen(project, storage)) return false;
+  try {
+    storage?.setItem(lastSeenStorageKey(project), String(seq));
+    return storage !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/** Marks the chat seen up to `seq` and tells the sidebar, when the value moved. */
+export function markChatSeen(project: string | undefined, seq: number): void {
+  if (writeLastSeen(project, seq) && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(LAST_SEEN_EVENT, { detail: { project, seq } }));
+  }
 }

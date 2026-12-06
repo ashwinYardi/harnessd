@@ -9,6 +9,7 @@ import type {
   CoordinatorCompactionItem,
   CoordinatorDelta,
   CoordinatorItem,
+  CoordinatorNoticeItem,
   CoordinatorQuestionItem,
   CoordinatorReasoningItem,
   CoordinatorStateView,
@@ -28,16 +29,21 @@ import {
   expirePendingAnswer,
   failPending,
   failPendingAnswer,
+  lastSeenStorageKey,
   markAccepted,
   mergeAnswerItem,
   mergeItems,
   newThreadState,
+  noticeNeedsYou,
   PENDING_TIMEOUT_MS,
+  readLastSeen,
   retryPending,
   retryPendingAnswer,
   runningTurn,
   threadView,
   unconfirmedAccepted,
+  unreadCount,
+  writeLastSeen,
 } from "./coordinator.ts";
 
 const at = (s: number) => new Date(s * 1000).toISOString();
@@ -661,4 +667,101 @@ test("a tool entry carries kind, label, todos and parent; a missing kind reads a
   assert.equal(settled?.endedAt, at(4));
   assert.equal(byId.get("kid")?.parentId, "new");
   assert.equal(byId.get("kid")?.label, "Read a.ts");
+});
+
+// --- notice items and the unread count (MET-438, D-095) --------------------
+
+const noticeItem = (
+  seq: number,
+  over: Partial<CoordinatorNoticeItem> = {},
+): CoordinatorNoticeItem => ({
+  type: "notice",
+  seq,
+  v: 1,
+  id: `n${seq}`,
+  at: at(seq),
+  issueKey: "MET-16",
+  issueId: "i16",
+  kind: "needs_input",
+  reason: "QA failed 2 times",
+  prLinks: ["https://github.com/o/r/pull/52"],
+  nextStep: "Move it to Ready to retry",
+  ...over,
+});
+
+test("a notice item renders a notice entry in seq order next to a question card", () => {
+  const state = mergeItems(newThreadState(), [noticeItem(3), questionItem(1), assistant(2, "ok")]);
+  const view = threadView(state);
+  assert.deepEqual(
+    view.map((entry) => entry.kind),
+    ["question", "message", "notice"],
+  );
+  const notice = view[2];
+  assert.equal(notice?.kind, "notice");
+  if (notice?.kind === "notice") {
+    assert.equal(notice.key, "n3");
+    assert.equal(notice.notice.reason, "QA failed 2 times");
+  }
+});
+
+test("a replayed notice after a reconnect merges once", () => {
+  let state = mergeItems(newThreadState(), [noticeItem(1)]);
+  state = mergeItems(state, [noticeItem(1)]);
+  assert.equal(threadView(state).filter((entry) => entry.kind === "notice").length, 1);
+  assert.equal(state.lastSeq, 1);
+});
+
+test("noticeNeedsYou: an open needs_input or needs_human notice needs the owner", () => {
+  assert.equal(noticeNeedsYou(noticeItem(1)), true);
+  assert.equal(noticeNeedsYou(noticeItem(1, { kind: "needs_human" })), true);
+  assert.equal(noticeNeedsYou(noticeItem(1, { kind: "notice" })), false);
+  assert.equal(
+    noticeNeedsYou(noticeItem(1, { resolved: { action: "Re-queued the review" } })),
+    false,
+  );
+});
+
+test("unreadCount counts notice and question items above the last seen seq", () => {
+  const items: CoordinatorItem[] = [
+    questionItem(1),
+    user(2, "hi"),
+    noticeItem(3),
+    assistant(4, "ok"),
+    noticeItem(5, { kind: "notice" }),
+  ];
+  assert.equal(unreadCount(items, 0), 3);
+  assert.equal(unreadCount(items, 3), 1);
+  // A new item raises the count; seeing the thread clears it.
+  const more = [...items, noticeItem(6)];
+  assert.equal(unreadCount(more, 3), 2);
+  assert.equal(unreadCount(more, 6), 0);
+});
+
+/** A Map-backed stand-in for localStorage. */
+const memoryStorage = (): Pick<Storage, "getItem" | "setItem"> => {
+  const values = new Map<string, string>();
+  return {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => void values.set(key, value),
+  };
+};
+
+test("the last seen seq is kept per Project and only moves forward", () => {
+  const storage = memoryStorage();
+  assert.equal(readLastSeen("alpha", storage), 0);
+  assert.equal(writeLastSeen("alpha", 5, storage), true);
+  assert.equal(readLastSeen("alpha", storage), 5);
+  // Another Project has its own thread (D-091).
+  assert.equal(readLastSeen("beta", storage), 0);
+  assert.equal(readLastSeen(undefined, storage), 0);
+  // An older seq never moves it back.
+  assert.equal(writeLastSeen("alpha", 3, storage), false);
+  assert.equal(readLastSeen("alpha", storage), 5);
+});
+
+test("readLastSeen treats a missing or malformed value as zero", () => {
+  const storage = memoryStorage();
+  storage.setItem(lastSeenStorageKey("alpha"), "nope");
+  assert.equal(readLastSeen("alpha", storage), 0);
+  assert.equal(readLastSeen("alpha", undefined), 0);
 });
