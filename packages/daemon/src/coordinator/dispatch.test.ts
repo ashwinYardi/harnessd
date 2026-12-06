@@ -397,7 +397,10 @@ test("the part prompt asks for a numbered Evidence section, one entry per Done-w
   }
   assert.deepEqual(briefDoneWhen(briefIssue.description), ["Avatars show"]);
   const old = buildPartPrompt({ agent, issue, branch: "met-41-serve-avatars" });
-  assert.ok(!old.includes("## Evidence"), "a body with no Done-when items asks for none");
+  assert.ok(
+    !old.includes("one numbered entry per Done-when item, in this order"),
+    "a body with no Done-when items asks for none",
+  );
 });
 
 test("an evidence send-back lists the unproven items, cold and resumed (D-066)", () => {
@@ -449,7 +452,7 @@ test("a resumed QA or review send-back also asks for the whole Evidence section 
     );
   }
   const none = buildResumePrompt({ issue, review: { failing: ["x"] } });
-  assert.ok(!none.includes("## Evidence"), "no items, no section");
+  assert.ok(!none.includes("one numbered entry per Done-when item"), "no items, no section");
 });
 
 test("a review send-back that an evidence miss joined lists both, cold and resumed (D-066)", () => {
@@ -513,4 +516,30 @@ test("the builder prompt reserves a no changes report for conditions stated in t
   const prompt = buildPartPrompt({ agent, issue: briefIssue, branch: "met-41" });
   assert.match(prompt, /no changes: <reason>.*only when the brief says to change nothing/);
   assert.match(prompt, /For this outcome, give the reason and omit the Evidence section/);
+});
+
+test("every builder prompt asks for a self-review and a Self-review section (D-095)", () => {
+  const step = /check your own diff against the D-067 block rules: correctness, security, scope/;
+  const section = /`## Self-review` section next to `## Evidence`/;
+  const prompts = [
+    buildPartPrompt({ agent, issue: briefIssue, branch: "met-41" }),
+    buildPartPrompt({
+      agent,
+      issue: briefIssue,
+      branch: "met-41",
+      review: { source: "evidence", failing: ["1. Avatars show"] },
+    }),
+    buildResumePrompt({
+      issue: briefIssue,
+      review: { source: "review", failing: ["R1 (src/api.ts:12) Fix it."] },
+    }),
+    buildResumePrompt({
+      issue: briefIssue,
+      review: { source: "evidence", failing: ["1. Avatars show"] },
+    }),
+  ];
+  for (const prompt of prompts) {
+    assert.match(prompt, step);
+    assert.match(prompt, section);
+  }
 });

@@ -11,6 +11,7 @@ import {
   MAX_COMMIT_BODY,
   missingEvidence,
   prBody,
+  selfReviewSection,
   shipPart,
   shipTitle,
 } from "./ship.ts";
@@ -680,6 +681,54 @@ test("nested sub-items are not entries, but an item named by its text counts (D-
     ["Has tests"],
     "order gives item 1, text gives item 3",
   );
+});
+
+test("a report with no Self-review section logs one line and still ships (D-095)", async () => {
+  const r = await repo();
+  const { github, created } = fakeGithub();
+  await writeFile(join(r.worktree.path, "ship.ts"), "export const shipped = true;\n");
+  const logs: string[] = [];
+  const result = await shipPart({
+    worktree: r.worktree.path,
+    branch: r.worktree.branch,
+    issueKey: "MET-41",
+    title: "Ship it",
+    finalText: "Add the ship step.\n\nChecked with pnpm test.",
+    github,
+    log: (line) => logs.push(line),
+  });
+  assert.equal(result.ok, true, "a missing section never fails the ship");
+  assert.deepEqual(
+    logs.filter((line) => line === "MET-41: report has no Self-review section"),
+    ["MET-41: report has no Self-review section"],
+    "one log line and no send-back",
+  );
+  assert.equal(created.length, 1, "the PR still opens");
+});
+
+test("the Self-review section reads the D-066 heading forms and keeps code fences (D-095)", () => {
+  for (const header of [
+    "## Self-review",
+    "### SELF-REVIEW (rules)",
+    "## Self-review:",
+    "**Self-review**",
+    "**Self-review:**",
+  ]) {
+    const text = [
+      header,
+      "- correctness: checked the diff.",
+      "```",
+      "## not a heading",
+      "```",
+      "## Next",
+      "not this",
+    ].join("\n");
+    const section = selfReviewSection(text);
+    assert.ok(section?.includes("correctness: checked the diff."), header);
+    assert.ok(section?.includes("## not a heading"), header);
+    assert.ok(!section?.includes("not this"), `${header} ends at the next heading`);
+  }
+  assert.equal(selfReviewSection("## Evidence\n1. x"), undefined, "Evidence is not Self-review");
 });
 
 test("the Evidence comment goes out only when the check passes and the section changed (D-066)", async () => {

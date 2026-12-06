@@ -170,6 +170,7 @@ export type LoopLinear = Pick<
   | "listReadyContaining"
   | "listChildren"
   | "createSubIssue"
+  | "createIssue"
   | "createBlocksRelation"
   | "moveTo"
   | "comment"
@@ -2886,6 +2887,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               ? { lastEvidence: runLastEvidence.get(entry.issueId) as string }
               : {}),
             github,
+            log,
           });
         } catch (error) {
           shipped = { ok: false, error: `push failed: ${oneLine(message(error))}` };

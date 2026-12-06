@@ -168,6 +168,43 @@ test("a delta replaces the full diff and earlier blocking findings are listed (M
   assert.ok(prompt.includes("The cache grows without a limit."));
 });
 
+test("the first and delta review prompts ask for every blocking finding in one pass (D-067, D-095)", () => {
+  const rule =
+    "Report every blocking finding you can see in this pass, because a later round may not raise a new blocking finding on code this review saw.";
+  const first = buildReviewPrompt({
+    agent,
+    part,
+    parent,
+    pr: pr(),
+    diff: "diff --git a/src/a.ts b/src/a.ts\n+x",
+  });
+  assert.ok(first.includes(rule), "the first full review");
+  const delta = buildReviewPrompt({
+    agent,
+    part,
+    parent,
+    pr: pr(),
+    diff: "diff --git a/src/a.ts b/src/a.ts\n+x",
+    delta: "diff --git a/src/a.ts b/src/a.ts\n+y",
+  });
+  assert.ok(delta.includes(rule), "the delta review after an approval");
+});
+
+test("the re-review prompt forbids a new blocking finding on code the first review saw (D-061, D-095)", () => {
+  const prompt = buildReReviewPrompt({
+    agent,
+    part,
+    pr: pr(),
+    delta: reReviewDelta,
+    savedFindings,
+  });
+  assert.ok(
+    prompt.includes(
+      "You may block only on a saved finding that is still open, or on a defect the delta causes; you may not raise a new blocking finding on code the first review already saw.",
+    ),
+  );
+});
+
 const savedFindings: ReviewFinding[] = [
   {
     file: "src/cache.ts",

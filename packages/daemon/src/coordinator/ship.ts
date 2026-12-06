@@ -43,6 +43,8 @@ export interface ShipInput {
    */
   doneWhen?: readonly string[];
   github: GitHub;
+  /** One line when the report has no Self-review section (D-095). */
+  log?: (line: string) => void;
   timeoutMs?: number;
 }
 
@@ -232,6 +234,10 @@ const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
 const EVIDENCE_HEADING = /^evidence\b/i;
 /** A bold Evidence line: `**Evidence**`, `**Evidence:**` or `**Evidence**:`, any case. */
 const EVIDENCE_BOLD = /^\s*\*\*\s*evidence\s*:?\s*\*\*\s*:?\s*$/i;
+/** A Self-review heading: `## Self-review`, `## Self-review (…)` or `## Self-review:`, any case. */
+const SELF_REVIEW_HEADING = /^self-review\b/i;
+/** A bold Self-review line, in the D-066 Evidence forms. */
+const SELF_REVIEW_BOLD = /^\s*\*\*\s*self-review\s*:?\s*\*\*\s*:?\s*$/i;
 /** A code fence opens or closes. */
 const FENCE = /^\s*(```|~~~)/;
 /** A list entry: a bullet, `1.`, `1)` or a bold number `**1.**`, with its indent. */
@@ -241,11 +247,14 @@ const TABLE_ROW = /^\s*\|.*\|\s*$/;
 const TABLE_RULE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 
 /**
- * The lines of the report's first Evidence section, from its heading to the next heading of
- * the same or a higher level, outside code fences. A bold Evidence line ends at a level 1 or
- * 2 heading. Undefined when the report has no such section (D-066).
+ * The lines of the report's first section whose heading the level reader names, from its
+ * heading to the next heading of the same or a higher level, outside code fences. A bold
+ * heading line ends at a level 1 or 2 heading. Undefined when the report has no such section.
  */
-function evidenceLines(text: string | undefined): string[] | undefined {
+function sectionLines(
+  text: string | undefined,
+  levelOf: (line: string) => number | undefined,
+): string[] | undefined {
   const lines = (text ?? "").split(/\r?\n/);
   let level: number | undefined;
   let fenced = false;
@@ -253,12 +262,9 @@ function evidenceLines(text: string | undefined): string[] | undefined {
   for (const [i, line] of lines.entries()) {
     if (FENCE.test(line)) fenced = !fenced;
     if (fenced) continue;
-    const heading = HEADING.exec(line);
-    if (heading?.[1] !== undefined && EVIDENCE_HEADING.test(heading[2] ?? "")) {
-      level = heading[1].length;
-    } else if (EVIDENCE_BOLD.test(line)) {
-      level = 2;
-    } else continue;
+    const found = levelOf(line);
+    if (found === undefined) continue;
+    level = found;
     start = i;
     break;
   }
@@ -274,9 +280,40 @@ function evidenceLines(text: string | undefined): string[] | undefined {
   return out;
 }
 
+/** The heading level of an Evidence or bold Evidence line, or undefined (D-066). */
+function evidenceLevel(line: string): number | undefined {
+  const heading = HEADING.exec(line);
+  if (heading?.[1] !== undefined && EVIDENCE_HEADING.test(heading[2] ?? "")) {
+    return heading[1].length;
+  }
+  if (EVIDENCE_BOLD.test(line)) return 2;
+  return undefined;
+}
+
+/** The heading level of a Self-review or bold Self-review line, or undefined (D-095). */
+function selfReviewLevel(line: string): number | undefined {
+  const heading = HEADING.exec(line);
+  if (heading?.[1] !== undefined && SELF_REVIEW_HEADING.test(heading[2] ?? "")) {
+    return heading[1].length;
+  }
+  if (SELF_REVIEW_BOLD.test(line)) return 2;
+  return undefined;
+}
+
+/** The lines of the report's first Evidence section (D-066). */
+function evidenceLines(text: string | undefined): string[] | undefined {
+  return sectionLines(text, evidenceLevel);
+}
+
 /** The text of the report's first Evidence section, trimmed (D-066). */
 export function evidenceSection(text: string | undefined): string | undefined {
   const lines = evidenceLines(text);
+  return lines === undefined ? undefined : lines.join("\n").trim();
+}
+
+/** The text of the report's first Self-review section, trimmed (D-095). */
+export function selfReviewSection(text: string | undefined): string | undefined {
+  const lines = sectionLines(text, selfReviewLevel);
   return lines === undefined ? undefined : lines.join("\n").trim();
 }
 
@@ -407,6 +444,11 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
   const timeoutMs = input.timeoutMs ?? SHIP_TIMEOUT_MS;
   const asError = (error: unknown): string =>
     oneLine(error instanceof Error ? error.message : String(error));
+  // The section is informational (D-095): a missing one never sends the part back or fails
+  // the ship, so one log line is all the loop gets.
+  if (selfReviewSection(input.finalText) === undefined) {
+    input.log?.(`${input.issueKey}: report has no Self-review section`);
+  }
 
   let committed = false;
   let flag: ScopeFlag | undefined;

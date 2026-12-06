@@ -19,6 +19,7 @@ import {
 } from "@harnessd/shared";
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
+import { isNetworkError } from "../net-error.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentForRole, budgetMs } from "./dispatch.ts";
 import type { HarnessSkipReason } from "./limits.ts";
@@ -222,6 +223,57 @@ function message(error: unknown): string {
 
 function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+/** The round from which a blocking verdict files follow-ups instead of a send-back (D-095). */
+export const FOLLOW_UP_ROUND = 2;
+
+/** The `why` values a follow-up may carry; security, a missing why or an unknown one fail closed. */
+const FOLLOW_UP_WHYS = new Set(["correctness", "scope", "done_when"]);
+
+/**
+ * True when a changes_requested verdict at this round files follow-ups instead of a send-back
+ * (D-095). Every open blocking finding needs a non-security `why`; otherwise the verdict keeps
+ * the D-062 path. The finding's kind (code or design) does not matter.
+ */
+export function canFileFollowUps(round: number, findings: readonly ReviewFinding[]): boolean {
+  const blocking = findings.filter((finding) => finding.severity === "blocking");
+  return (
+    round >= FOLLOW_UP_ROUND &&
+    blocking.length > 0 &&
+    blocking.every((finding) => finding.why !== undefined && FOLLOW_UP_WHYS.has(finding.why))
+  );
+}
+
+/** One follow-up issue body: Why, Done when, Spec links and Size (D-095). */
+function followUpBody(parent: Issue, pr: PullRequest, finding: ReviewFinding): string {
+  return [
+    `**Why**\n${finding.text}\n\nWhy: ${finding.why ?? "unknown"}`,
+    `**Done when**\n- [ ] The finding is fixed at ${finding.file}:${finding.line}.`,
+    `**Spec links**\n- ${parent.key}: ${parent.url}\n- PR: ${pr.url}`,
+    "**Size**: S",
+  ].join("\n\n");
+}
+
+/** The one PR comment that lists the follow-ups and says the part goes on to QA (D-095). */
+function followUpNote(
+  part: LinkedIssue,
+  pr: PullRequest,
+  round: number,
+  findings: readonly ReviewFinding[],
+  keys: readonly string[],
+): string {
+  const lines = findings.map((finding, i) => {
+    const key = keys[i] ?? "(not filed)";
+    return `- ${key}: ${finding.file}:${finding.line} (${finding.why ?? "unknown"}) ${finding.text}`;
+  });
+  return [
+    `**harnessd review** (reviewer): round ${round} left ${findings.length} blocking finding(s) on ${part.key}, PR #${pr.number}.`,
+    "",
+    ...lines,
+    "",
+    `${part.key} goes on to QA with these findings filed as follow-ups.`,
+  ].join("\n");
 }
 
 /** A pending review whose verdict is ready to settle (MET-230). */
@@ -468,6 +520,117 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
   }
 
   /**
+   * Files one Backlog follow-up per open blocking finding, posts the one PR note and moves the
+   * part on to QA with an approved reviewer head (D-095). Every created issue key, the note and
+   * the moves are done steps, so a replay after a restart files no issue twice. A network error
+   * leaves the settle pending and counts no review failure (D-058).
+   */
+  async function settleFollowUp(
+    s: LoopState,
+    part: LinkedIssue,
+    parent: Issue,
+    pr: PullRequest,
+    record: PendingReviewSettle,
+    round: number,
+  ): Promise<"done" | "pending"> {
+    const findings = (record.findings ?? []).filter((finding) => finding.severity === "blocking");
+    const steps = new Set(record.done);
+    const keys: string[] = [];
+    let stopped = false;
+    const mark = async (step: string): Promise<void> => {
+      if (steps.has(step)) return;
+      steps.add(step);
+      record.done.push(step);
+      await save();
+    };
+    // The index keeps two findings at the same file:line apart, so each files its own issue.
+    const prefixOf = (index: number, finding: ReviewFinding): string =>
+      `review follow-up ${index + 1} ${finding.file}:${finding.line}`;
+    for (const [index, finding] of findings.entries()) {
+      const prefix = prefixOf(index, finding);
+      const doneStep = record.done.find(
+        (step) => step === prefix || step.startsWith(`${prefix}: `),
+      );
+      if (doneStep !== undefined) {
+        const key = doneStep === prefix ? "" : doneStep.slice(prefix.length + 2);
+        if (key !== "") keys.push(key);
+        continue;
+      }
+      if (stopped) break;
+      try {
+        const created = await linear.createIssue({
+          title: `${parent.key} review follow-up: ${finding.file}:${finding.line}`,
+          description: followUpBody(parent, pr, finding),
+          state: "Backlog",
+        });
+        await mark(`${prefix}: ${created.key}`);
+        keys.push(created.key);
+      } catch (error) {
+        log(
+          `${part.key}: could not file the review follow-up for ${finding.file}:${finding.line}: ${message(error)}`,
+        );
+        if (isNetworkError(error)) {
+          stopped = true;
+          break;
+        }
+      }
+    }
+    // A failed create leaves the settle pending so a later tick can file the rest; a restart
+    // never files an issue whose done step is saved.
+    if (stopped || keys.length !== findings.length) return "pending";
+
+    const noteStep = `note the review follow-ups on PR #${pr.number}`;
+    if (!steps.has(noteStep)) {
+      try {
+        await github.commentPr(pr.number, followUpNote(part, pr, round, findings, keys));
+        await mark(noteStep);
+      } catch (error) {
+        log(
+          `${part.key}: could not note the review follow-ups on PR #${pr.number}: ${message(error)}`,
+        );
+        if (isNetworkError(error)) return "pending";
+        // A failed note never fails the round; the moves still happen (D-095).
+        await mark(noteStep);
+      }
+    }
+
+    const moveStep = `record the review follow-ups on ${part.key}`;
+    if (!steps.has(moveStep)) {
+      const nits = (record.findings ?? []).filter((finding) => finding.severity === "nit");
+      const head: ReviewerHead = {
+        sha: pr.headRefOid,
+        verdict: "approved",
+        findings: nits,
+        followUps: keys,
+        at: clock.now().toISOString(),
+      };
+      s.reviewerHeads ??= {};
+      s.reviewerHeads[part.id] = head;
+      if (s.qaFeedback[part.id]?.source === "review") delete s.qaFeedback[part.id];
+      await mark(moveStep);
+    }
+    log(
+      `${part.key}: review round ${round} left ${findings.length} finding(s), filed as follow-ups, on to QA`,
+    );
+    return "done";
+  }
+
+  /** Drops the pending review records once a follow-up settle finished (D-095). */
+  async function dropFollowUpRecords(s: LoopState, partId: string): Promise<void> {
+    const settles = s.pendingReviewSettle;
+    if (settles !== undefined) {
+      delete settles[partId];
+      if (Object.keys(settles).length === 0) delete s.pendingReviewSettle;
+    }
+    const reviews = s.pendingReview;
+    if (reviews !== undefined) {
+      delete reviews[partId];
+      if (Object.keys(reviews).length === 0) delete s.pendingReview;
+    }
+    await save();
+  }
+
+  /**
    * True when a pending settle from before MET-243 had already escalated: the parent comment
    * went out and no part send-back step did. A legacy fix send-back always posts the part
    * comment first, so its done steps name the part.
@@ -545,10 +708,35 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       record.verdict === "changes_requested" &&
       (record.done.includes(`comment on ${part.key}`) ||
         record.done.includes(`re-queue ${part.key}`));
+    const roundNumber = (s.reviewFailures[part.id] ?? 0) + 1;
+    // From round 2 a blocking verdict whose every finding is a safe follow-up files issues and
+    // moves the part on to QA, before the coordinator decision and the round cap (D-095). A
+    // security finding, a missing why or an unknown one keeps the D-062 path.
     if (
       record.verdict === "changes_requested" &&
       record.decision === undefined &&
       record.roundCap !== true &&
+      record.followUp !== true &&
+      !legacyEscalation &&
+      !legacySendBack &&
+      canFileFollowUps(roundNumber, record.findings ?? [])
+    ) {
+      record.followUp = true;
+      try {
+        // The decision must be durable before the first Linear write, so a restart files no
+        // issue twice (D-058, D-095).
+        await saveRequired();
+      } catch (error) {
+        delete record.followUp;
+        log(`${part.key}: could not save the review follow-up decision: ${message(error)}`);
+        return;
+      }
+    }
+    if (
+      record.verdict === "changes_requested" &&
+      record.decision === undefined &&
+      record.roundCap !== true &&
+      record.followUp !== true &&
       !legacyEscalation
     ) {
       const nextRound = (s.reviewFailures[part.id] ?? 0) + 1;
@@ -600,6 +788,15 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
           return;
         }
       }
+    }
+    if (record.followUp === true) {
+      const done = await settleFollowUp(s, part, parent, pr, record, roundNumber);
+      if (done === "pending") {
+        await save();
+        return;
+      }
+      await dropFollowUpRecords(s, part.id);
+      return;
     }
     const settled = await settleReview(
       s,
