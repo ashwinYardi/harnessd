@@ -61,7 +61,11 @@ import {
   HoldImportPendingError,
   type LoopSnapshot,
 } from "./coordinator/loop.ts";
-import { createFileMetricsStore, createMetricsRecorder } from "./coordinator/metrics.ts";
+import {
+  createFileMetricsStore,
+  createLinearTickMetrics,
+  createMetricsRecorder,
+} from "./coordinator/metrics.ts";
 import {
   createQuestionAnswerer,
   createQuestionFeed,
@@ -482,6 +486,8 @@ interface Unit {
   repoName: string;
   github: GitHub;
   metrics: ReturnType<typeof createMetricsRecorder>;
+  /** The last 60 Linear tick records, in memory only (MET-423, D-094). */
+  linearMetrics: ReturnType<typeof createLinearTickMetrics>;
   active: Built | undefined;
   initial: Built | LoopBlocker | undefined;
   readinessState: LoopReadiness | undefined;
@@ -915,6 +921,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       store: createFileMetricsStore(spec.repoDir, projectDir),
       log: unitLog,
     });
+    // The Linear tick records GET /api/metrics reads; in memory only (MET-423, D-094).
+    const linearMetrics = createLinearTickMetrics();
     const repoName = await repoNameFor(spec.repoDir);
     let setupConfig = daemonConfig;
     if (!primary) {
@@ -929,6 +937,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     unit.repoName = repoName;
     unit.github = github;
     unit.metrics = metrics;
+    unit.linearMetrics = linearMetrics;
     unit.active = undefined;
     unit.initial = undefined;
     unit.readinessState = undefined;
@@ -956,11 +965,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       const built = unit.active;
       if (built !== undefined) {
         const { limits, selfUpdate } = viewSnapshot(built.loop);
+        const linear = built.loop.limitState?.();
         return {
           state: "running",
           blocking: [],
           repo: repoName,
           limits,
+          ...(linear === undefined || Object.keys(linear).length === 0 ? {} : { linear }),
           ...(selfUpdate ? { selfUpdate } : {}),
         };
       }
@@ -1114,6 +1125,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           : { updateWaiting }),
         notifier: visibility.notifier,
         metrics,
+        linearMetrics,
+        project: spec.name,
+        board: boardSource,
         studioBoard: () => boardSource.read(),
         onStudio: async () => {
           await boardSource.read();
@@ -1187,6 +1201,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       shipped: () => runningLoop()?.shippedPrs() ?? {},
       bus: unitBus,
       log: unitLog,
+      // D-094: a board write schedules the next tick at once, so a Ready move is not delayed.
+      onWrite: () => runningLoop()?.wake(),
     });
 
     // One coordinator thread per Project (MET-309, D-074), shared by the chat and the question
@@ -1647,13 +1663,23 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     {
       method: "GET",
       path: "/api/metrics",
-      handler: (request): Promise<MetricsView> => {
+      handler: async (request): Promise<MetricsView> => {
         const raw = request.query?.get("limit");
-        if (raw === null || raw === undefined) return unit.metrics.snapshot();
-        if (!/^[1-9]\d{0,3}$/.test(raw)) {
+        const view =
+          raw === null || raw === undefined
+            ? await unit.metrics.snapshot()
+            : /^[1-9]\d{0,3}$/.test(raw)
+              ? await unit.metrics.snapshot({ limit: Number(raw) })
+              : undefined;
+        if (view === undefined) {
           throw new HttpError(400, "invalid_query", "limit must be a whole number from 1 to 9999");
         }
-        return unit.metrics.snapshot({ limit: Number(raw) });
+        // D-094: the latest tick, the hourly sums and the gate's limit, in memory only.
+        const state = unit.active?.loop.limitState?.();
+        return {
+          ...view,
+          linear: unit.linearMetrics.view(unit.spec.name, state),
+        };
       },
     },
     ...teamRoutes(unit),

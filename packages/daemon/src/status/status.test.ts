@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import type { LimitRead } from "@harnessd/shared";
 import { createLimitReader } from "../adapters/limit-read.ts";
+import { resetSharedLinearLimitGates, sharedLinearLimitGate } from "../linear/limit-gate.ts";
 import { createSecretStore } from "../secrets/store.ts";
 import { createWorktree } from "../worktrees/index.ts";
 import { type ExecOptions, type ExecResult, failedTransiently } from "./detect.ts";
@@ -1383,4 +1384,30 @@ test("the linear.team check reports the team it found: its id and its key (MET-4
   const teams: Array<{ id: string; key: string }> = [];
   await runStatus({ ...w.options, onLinearTeam: (team) => teams.push(team) });
   assert.deepEqual(teams, [{ id: "t1", key: "MET" }]);
+});
+
+test("while the Linear gate is closed the linear checks warn and make no call (D-094)", async () => {
+  const resetAt = Date.now() + 60_000;
+  sharedLinearLimitGate(LINEAR_KEY).observe({
+    status: 429,
+    rateLimited: true,
+    headers: {
+      "x-ratelimit-requests-remaining": "0",
+      "x-ratelimit-requests-reset": String(resetAt),
+    },
+  });
+  try {
+    const w = await world();
+    const checks = await runStatus(w.options);
+    for (const id of ["linear.key", "linear.team", "linear.states"]) {
+      const check = byId(checks, id);
+      assert.equal(check.state, "warn", `${id} must never fail or go missing`);
+      assert.match(check.detail ?? "", /^Linear limited until /);
+      const shown = Date.parse((check.detail ?? "").replace("Linear limited until ", ""));
+      assert.ok(shown >= resetAt, `${id} shows the end at or after the reset`);
+    }
+    assert.equal(w.linearBodies.length, 0, "no Linear call while the gate is closed");
+  } finally {
+    resetSharedLinearLimitGates();
+  }
 });

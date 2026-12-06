@@ -221,6 +221,31 @@ export interface MetricsView {
   loaded: boolean;
   tickets: TicketMetricsRow[];
   totals: MetricsTotals;
+  /** The Linear requests of the latest ticks (MET-423, D-094). */
+  linear?: LinearMetricsView;
+}
+
+/** One tick's Linear use (MET-423, D-094). */
+export interface LinearTickMetric {
+  project: string;
+  requests: number;
+  complexity: number;
+  interval: "busy" | "idle";
+  at: string;
+}
+
+/** The `linear` object of GET /api/metrics (MET-423, D-094). */
+export interface LinearMetricsView {
+  /** The Project's latest tick. */
+  lastTick?: LinearTickMetric;
+  /** Requests and complexity over the last hour. */
+  hourly: { requests: number; complexity: number };
+  /** The latest request window from Linear. */
+  remaining?: number;
+  limit?: number;
+  resetAt?: string;
+  /** Set while the shared gate is closed. */
+  limitedUntil?: string;
 }
 
 /** The fast-loop targets each total is checked against (MET-288). */

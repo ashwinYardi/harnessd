@@ -23,6 +23,18 @@ export interface SelfUpdateView {
   error?: string;
 }
 
+/** The Linear limit as the loop and the app show it (MET-423, D-094). */
+export interface LinearLimitView {
+  /** The gate is closed until this ISO time; every Linear call fails at once until then. */
+  limitedUntil?: string;
+  /** The request window's remaining count from the latest answer. */
+  remaining?: number;
+  /** The request window's limit from the latest answer. */
+  limit?: number;
+  /** The request window's reset time from the latest answer. */
+  resetAt?: string;
+}
+
 /** GET /api/loop and POST /api/start (D-026, MET-82). */
 export interface LoopView {
   state: "setup" | "running";
@@ -35,6 +47,8 @@ export interface LoopView {
   repo?: string;
   /** Harness holds in force, when the loop runs. An expired hold is left out. */
   limits?: HarnessLimit[];
+  /** The latest Linear limit, when there is one (MET-423, D-094). */
+  linear?: LinearLimitView;
   /** The last self-update, once there was one (GET /api/loop only, MET-63). */
   selfUpdate?: SelfUpdateView;
 }

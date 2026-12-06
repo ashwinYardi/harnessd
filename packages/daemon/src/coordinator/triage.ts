@@ -708,8 +708,8 @@ const PERMANENT = [
   /\b(issue|plan) limit\b/i,
 ];
 
-/** Text of an outside error that passes with time: a rate limit or a 429. */
-const TRANSIENT = [/rate limit/i, /\bHTTP\s+429\b/i, /\b429\b.*too many/i];
+/** Text of an outside error that passes with time: a rate limit, a 429, or a closed gate. */
+const TRANSIENT = [/rate limit/i, /\blimited until\b/i, /\bHTTP\s+429\b/i, /\b429\b.*too many/i];
 
 function externalKind(text: string): "permanent" | "transient" | undefined {
   if (text === "") return undefined;

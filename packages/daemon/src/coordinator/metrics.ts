@@ -8,6 +8,8 @@ import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type AgentRole,
+  type LinearMetricsView,
+  type LinearTickMetric,
   METRICS_TARGETS,
   type MetricsRole,
   type MetricsTotals,
@@ -532,6 +534,53 @@ export function createMetricsRecorder(options: MetricsRecorderOptions): MetricsR
         ),
         ...(studioMerges === undefined ? {} : { merges: studioMerges }),
       });
+    },
+  };
+}
+
+/** The last tick records kept in memory (MET-423, D-094). */
+export const LINEAR_TICK_KEEP = 60;
+
+/** The Linear limit numbers a metrics view carries, without importing the gate. */
+export interface LinearLimitNumbers {
+  limitedUntil?: string;
+  remaining?: number;
+  limit?: number;
+  resetAt?: string;
+}
+
+/** Records one Project tick's Linear use, in memory only (MET-423, D-094). */
+export interface LinearTickRecorder {
+  record(metric: LinearTickMetric): void;
+  /** The latest tick and the last hour's sums for one Project. */
+  view(project: string, state?: LinearLimitNumbers, now?: Date): LinearMetricsView;
+}
+
+/** Creates the in-memory tick recorder. It is not stored in metrics.json. */
+export function createLinearTickMetrics(): LinearTickRecorder {
+  const records: LinearTickMetric[] = [];
+  return {
+    record(metric) {
+      records.push(structuredClone(metric));
+      if (records.length > LINEAR_TICK_KEEP) records.splice(0, records.length - LINEAR_TICK_KEEP);
+    },
+    view(project, state = {}, now = new Date()) {
+      const since = now.getTime() - 60 * 60_000;
+      const mine = records.filter((record) => record.project === project);
+      const last = mine.at(-1);
+      const recent = mine.filter((record) => Date.parse(record.at) >= since);
+      const out: LinearMetricsView = {
+        hourly: {
+          requests: recent.reduce((n, record) => n + record.requests, 0),
+          complexity: recent.reduce((n, record) => n + record.complexity, 0),
+        },
+      };
+      if (last !== undefined) out.lastTick = structuredClone(last);
+      if (state.remaining !== undefined) out.remaining = state.remaining;
+      if (state.limit !== undefined) out.limit = state.limit;
+      if (state.resetAt !== undefined) out.resetAt = state.resetAt;
+      if (state.limitedUntil !== undefined) out.limitedUntil = state.limitedUntil;
+      return out;
     },
   };
 }

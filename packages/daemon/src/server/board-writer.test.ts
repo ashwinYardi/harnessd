@@ -486,6 +486,29 @@ test("an unknown issue answers 404 and a Linear failure answers 502", async () =
   assert.deepEqual(await failed.json(), { error: "linear_error", message: "Linear is down." });
 });
 
+test("a limited Linear source answers 502 linear_error and saves no idempotency answer", async () => {
+  let calls = 0;
+  const limited = fakeLinear({
+    readIssue: async () => {
+      calls += 1;
+      throw new LinearError("rate_limited", "Linear limited until 2026-12-06T13:00:00.000Z");
+    },
+  });
+  const daemon = await serve(makeWriter({ linear: limited.client, team: scope }).writer);
+  for (const idempotencyKey of ["limited-write1", "limited-write1"]) {
+    const answer = await post(daemon.url, "/api/issues/MET-12/comment", {
+      body: "hi",
+      idempotencyKey,
+    });
+    assert.equal(answer.status, 502);
+    assert.deepEqual(await answer.json(), {
+      error: "linear_error",
+      message: "Linear limited until 2026-12-06T13:00:00.000Z",
+    });
+  }
+  assert.equal(calls, 2, "a failed write is not saved; the repeat runs again");
+});
+
 test("a markdown source failure answers 502 task_source_error and not_found stays 404", async () => {
   const broken = fakeLinear({
     readIssue: async (key: string) => {

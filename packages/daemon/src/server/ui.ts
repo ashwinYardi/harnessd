@@ -172,6 +172,11 @@ export function agentsView(
 export interface BoardReader {
   read(): Promise<BoardSnapshot>;
   /**
+   * Replaces the cache from a tick read (MET-423, D-094), so the board poll reuses it
+   * within its TTL instead of reading Linear again.
+   */
+  feed?(issues: readonly BoardIssue[], fetchedAt?: string): void;
+  /**
    * Replaces or adds one issue from a write, without a Linear list read (MET-307). The next
    * poll keeps this copy while Linear still returns an older `updatedAt`.
    */
@@ -271,6 +276,14 @@ export function createBoardSource(options: BoardSourceOptions): BoardReader {
         await reading;
       }
       return snapshot();
+    },
+    feed(items, fetched) {
+      const readAtMs = fetched === undefined ? now().getTime() : Date.parse(fetched);
+      const pollSequence = ++sequence;
+      issues = merge([...items], readAtMs, pollSequence);
+      fetchedAt = new Date(readAtMs).toISOString();
+      readAt = readAtMs;
+      error = undefined;
     },
     upsert(issue: BoardIssue) {
       // The sequence decides which side of a poll this write is on; the time bounds retention.

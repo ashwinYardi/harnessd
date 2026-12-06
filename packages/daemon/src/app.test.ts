@@ -967,6 +967,32 @@ test("a team change after createApp is the one the loop and the board use", asyn
   }
 });
 
+test("GET /api/loop shows the Linear limit and its end while the gate is closed", async () => {
+  const limitedUntil = "2026-12-06T13:30:00.000Z";
+  const linear = {
+    ...stubLinear([]),
+    limitState: () => ({ limitedUntil, remaining: 0, limit: 5000 }),
+  } as unknown as LinearClient;
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  try {
+    const readiness = await app.prepare();
+    if (!readiness.ready) assert.fail(readiness.message);
+    await app.begin([]);
+    const daemon = await startDaemon({ routes: app.routes });
+    try {
+      const body = (await (await fetch(`${daemon.url}/api/loop`)).json()) as {
+        linear?: { limitedUntil?: string; remaining?: number };
+      };
+      assert.equal(body.linear?.limitedUntil, limitedUntil);
+      assert.equal(body.linear?.remaining, 0);
+    } finally {
+      await daemon.close();
+    }
+  } finally {
+    app.close();
+  }
+});
+
 test("a team removed after createApp is the blocker the app reports", async () => {
   const { app, repo } = await makeApp({ key: "lin_api_test", team: "OLD" });
   try {
