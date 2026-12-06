@@ -4718,6 +4718,50 @@ test("a parent whose parts are all Canceled is left alone", async () => {
   assert.ok(store.state.splits?.[fx.parent.id], "the split record stays");
 });
 
+test("a Done parent leaves an older Ready child alone after its split record is dropped", async () => {
+  const fx = mergedBeforeQaFixture();
+  const older = fx.linear.add({
+    title: "Old API",
+    parentId: fx.parent.id,
+    state: "Ready",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const store = memoryStore(fx.state);
+  const t = setup({ linear: fx.linear, store });
+  const olderRuns = () => t.adapter.runs().filter((run) => run.id.startsWith(`${older.key}-`));
+
+  await t.loop.tick();
+
+  assert.equal(fx.parent.state, "Done");
+  assert.equal(store.state.splits?.[fx.parent.id], undefined, "the record is dropped");
+  assert.equal(older.state, "Ready", "the older child is not moved");
+  assert.equal(olderRuns().length, 0, "no builder starts for the older child");
+
+  await t.loop.tick();
+
+  assert.equal(older.state, "Ready");
+  assert.equal(olderRuns().length, 0, "a later tick leaves it alone too");
+});
+
+test("a recorded part missing from listChildren is read by id, so the parent still closes", async () => {
+  const fx = mergedBeforeQaFixture();
+  const listChildren = fx.linear.listChildren.bind(fx.linear);
+  fx.linear.listChildren = async (parentId) =>
+    (await listChildren(parentId)).filter((child) => child.id !== fx.second.id);
+  const store = memoryStore(fx.state);
+  const t = setup({ linear: fx.linear, store });
+
+  await t.loop.tick();
+
+  assert.equal(fx.parent.state, "Done");
+  assert.equal(fx.qa.state, "Done");
+  assert.match(
+    t.linear.comments.find((c) => c.key === fx.qa.key)?.body ?? "",
+    /all parts merged before QA; no QA round\./,
+  );
+  assert.equal(store.state.splits?.[fx.parent.id], undefined, "the record is dropped");
+});
+
 /** Two parallel QA-none parts of one parent, each with its own merge entry. */
 function closedParallelFixture() {
   const linear = new FakeLinear();

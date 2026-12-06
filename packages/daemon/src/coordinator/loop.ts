@@ -1985,19 +1985,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       const parentState = parent.state.toLowerCase();
       if (parentState !== "in progress" && parentState !== "in review") continue;
-      let children: LinkedIssue[];
-      try {
-        children = await linear.listChildren(id);
-      } catch (error) {
-        log(
-          `${record.key}: could not read its parts for the merged-before-QA check: ${message(error)}`,
-        );
-        continue;
+      // Read every recorded part by id: listChildren stops at 100, and a historical child can
+      // push a recorded part off that page (MET-421, R2).
+      const found: Issue[] = [];
+      let readFailed = false;
+      for (const partId of record.parts) {
+        try {
+          found.push(await linear.getIssue(partId));
+        } catch (error) {
+          log(
+            `${record.key}: could not read part ${partId} for the merged-before-QA check: ${message(error)}`,
+          );
+          readFailed = true;
+          break;
+        }
       }
-      const parts = record.parts.map((partId) => children.find((child) => child.id === partId));
-      // A part Linear no longer lists is not merged: leave the parent to a human.
-      if (parts.some((part) => part === undefined)) continue;
-      const found = parts as LinkedIssue[];
+      if (readFailed) continue;
       // At least one part merged; every part is Done, or Canceled because it never got a PR.
       if (!found.some((part) => part.state.toLowerCase() === "done")) continue;
       if (
@@ -3512,19 +3515,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const parentReadFailed = new Set<string>();
 
   /**
-   * True when the parent is Ready, read once per tick (`seen` lives for one tick). A read error
-   * fails open: the part runs as before, and the error logs once until a read succeeds.
+   * The parent's state in lower case, read once per tick (`seen` lives for one tick). A read
+   * error fails open: undefined lets the child run as before, and the error logs once until a
+   * read succeeds.
    */
-  async function parentIsReady(
+  async function parentStateCached(
     parentId: string,
     parentKey: string | undefined,
-    seen: Map<string, boolean>,
-  ): Promise<boolean> {
-    const known = seen.get(parentId);
-    if (known !== undefined) return known;
-    let ready = false;
+    seen: Map<string, string | undefined>,
+  ): Promise<string | undefined> {
+    if (seen.has(parentId)) return seen.get(parentId);
+    let state: string | undefined;
     try {
-      ready = (await linear.getIssue(parentId)).state.toLowerCase() === "ready";
+      state = (await linear.getIssue(parentId)).state.toLowerCase();
       parentReadFailed.delete(parentId);
     } catch (error) {
       if (!parentReadFailed.has(parentId)) {
@@ -3532,8 +3535,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`could not read the parent ${parentKey ?? parentId}: ${message(error)}`);
       }
     }
-    seen.set(parentId, ready);
-    return ready;
+    seen.set(parentId, state);
+    return state;
   }
 
   async function askOwnerGate(
@@ -3586,7 +3589,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     s: LoopState,
     report: TickReport,
     waiting: Set<string>,
-    parentStates: Map<string, boolean>,
+    parentStates: Map<string, string | undefined>,
     gateAttempts: Set<string>,
   ): Promise<void> {
     const max = config.limits.max_concurrent;
@@ -3632,13 +3635,18 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       }
       // A part of a Ready parent with no split record is left by a split that never finished:
-      // the next split does not reuse it, so it never runs (MET-289, MET-275).
-      if (
-        parentRecord === undefined &&
-        issue.parentId !== undefined &&
-        (await parentIsReady(issue.parentId, issue.parentKey, parentStates))
-      ) {
-        continue;
+      // the next split does not reuse it, so it never runs (MET-289, MET-275). A child of a
+      // Done or Canceled parent lost its record with the parent: it belongs to an older plan
+      // and is left alone too, with no move and no comment (MET-421).
+      if (parentRecord === undefined && issue.parentId !== undefined) {
+        const parentState = await parentStateCached(issue.parentId, issue.parentKey, parentStates);
+        if (
+          parentState === "done" ||
+          (parentState !== undefined && isCanceledState(parentState)) ||
+          parentState === "ready"
+        ) {
+          continue;
+        }
       }
       // Only an admitted in-flight parent's parts and QA start (D-050). A parent without a
       // split record was not split by the loop, so its parts keep running as before. A part
@@ -4867,8 +4875,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       await reportBuilding(s);
       // The review of an In Review part starts before QA sees the same head (MET-224).
       await reviewRound.dispatchReviews(s, report);
-      // One parent read per tick for the unfinished-split check (MET-289).
-      const parentStates = new Map<string, boolean>();
+      // One parent read per tick for the unfinished-split and older-plan checks (MET-289,
+      // MET-421).
+      const parentStates = new Map<string, string | undefined>();
       await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
       await splitReady(report, waiting);
       await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
