@@ -11,6 +11,7 @@ import type {
   CoordinatorMessageRequest,
   CoordinatorMessagesView,
   CoordinatorNoticeItem,
+  CoordinatorQuestionItem,
   CoordinatorStopRequest,
   CoordinatorToolItem,
   CoordinatorTurnItem,
@@ -102,6 +103,8 @@ export interface CoordinatorChatOptions {
   skillsDir?: string;
   /** The active task source, named in the base prompt (MET-392). Default `linear`. */
   taskSource?: () => TaskSourceId;
+  /** True when a Linear key resolves; the adoption prompt appears even for a Markdown Project. */
+  linearKeyConnected?: () => Promise<boolean> | boolean;
   config: () => MergedConfig;
   adapters: () => Partial<Record<HarnessId, HarnessAdapter>> | undefined;
   bus: EventBus;
@@ -142,6 +145,15 @@ export interface CoordinatorChat {
    * a Project in setup answers 409 setup_incomplete.
    */
   proposeLinear(): Promise<CoordinatorMessageAccepted>;
+  /**
+   * Posts one structured question card in the Project's thread (D-011, MET-460). The proposal
+   * turn calls it through `harnessd ctl question`.
+   */
+  askQuestion(input: {
+    question: string;
+    options?: string[];
+    recommendation?: string;
+  }): Promise<CoordinatorQuestionItem>;
   /** The thread after `after` (all items when undefined), in seq order. */
   history(after?: number): Promise<CoordinatorMessagesView>;
   /** Kills the turn's process tree and keeps the session id (D-048). */
@@ -243,6 +255,58 @@ export function parseMessageBody(body: unknown): CoordinatorMessageRequest {
 
 export function parseStopBody(body: unknown): CoordinatorStopRequest {
   return { turnId: parseBody(body, STOP_BODY).turnId as string };
+}
+
+/** POST /api/coordinator/questions: one structured question card from the chat (MET-460). */
+export function parseQuestionBody(body: unknown): {
+  question: string;
+  options?: string[];
+  recommendation?: string;
+} {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid");
+  }
+  const input = body as Record<string, unknown>;
+  const allowed = new Set(["question", "options", "recommendation"]);
+  for (const key of Object.keys(input)) {
+    if (!allowed.has(key)) {
+      throw new HttpError(400, "invalid_body", "the request body is invalid", {
+        [key]: "Unknown field.",
+      });
+    }
+  }
+  if (typeof input.question !== "string" || input.question.trim() === "") {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      question: "Must be a non-empty string.",
+    });
+  }
+  let options: string[] | undefined;
+  if (input.options !== undefined) {
+    if (
+      !Array.isArray(input.options) ||
+      input.options.some((option) => typeof option !== "string" || option.trim() === "")
+    ) {
+      throw new HttpError(400, "invalid_body", "the request body is invalid", {
+        options: "Must be a list of non-empty strings.",
+      });
+    }
+    options = input.options.map((option) => (option as string).trim());
+  }
+  if (
+    input.recommendation !== undefined &&
+    (typeof input.recommendation !== "string" || input.recommendation.trim() === "")
+  ) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      recommendation: "Must be a non-empty string.",
+    });
+  }
+  return {
+    question: input.question.trim(),
+    ...(options === undefined ? {} : { options }),
+    ...(input.recommendation === undefined
+      ? {}
+      : { recommendation: (input.recommendation as string).trim() }),
+  };
 }
 
 /** GET ?after: a non-negative integer, or undefined for the whole thread. */
@@ -549,6 +613,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         // MET-460: the connect notice reaches open streams as the loop's notices do.
         options.bus.publish({ type: "coordinator.notice", data: item });
         return;
+      case "question":
+        options.bus.publish({ type: "coordinator.question", data: item });
+        return;
     }
   }
 
@@ -736,11 +803,13 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         ? (lastCompactionSummary(t.items) ?? summaryFromItems(t.items))
         : lastCompactionSummary(t.items);
       const cold = meta.sessionId === undefined || switched;
+      const linearConnected = (await options.linearKeyConnected?.()) ?? false;
       const prompt = cold
         ? `${await buildChatPrompt({
             repoDir: options.repoDir,
             ...(options.taskSource === undefined ? {} : { taskSource: options.taskSource() }),
             linear: options.config().linear,
+            linearConnected,
             ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
             ...(options.project === undefined || options.projectDir === undefined
               ? {}
@@ -911,8 +980,13 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     return text === undefined || text === "" ? undefined : text;
   }
 
-  async function post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted> {
-    ready();
+  async function postInternal(
+    input: CoordinatorMessageRequest,
+    adoption: boolean,
+  ): Promise<CoordinatorMessageAccepted> {
+    // MET-460: the adoption conversation runs before the loop starts, because
+    // linear.adopted itself can keep the Project in setup. Dispatch stays blocked.
+    if (!adoption) ready();
     const text = input.text.trim();
     if (text.length === 0 || Buffer.byteLength(text, "utf8") > MAX_MESSAGE_BYTES) {
       throw new HttpError(400, "invalid_body", "the message text is invalid");
@@ -1020,6 +1094,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     }
   }
 
+  async function post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted> {
+    return postInternal(input, false);
+  }
+
   /** The Project (or repo) the connect notice names, since it belongs to no issue. */
   function connectSubject(): string {
     return `project:${options.project ?? options.repoName ?? basename(options.repoDir)}`;
@@ -1046,7 +1124,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     try {
       return {
         notice,
-        turn: await post({ text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() }),
+        turn: await postInternal(
+          { text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() },
+          true,
+        ),
       };
     } catch (error) {
       if (error instanceof HttpError) {
@@ -1058,7 +1139,29 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
   }
 
   async function proposeLinear(): Promise<CoordinatorMessageAccepted> {
-    return post({ text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() });
+    return postInternal({ text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() }, true);
+  }
+
+  async function askQuestion(input: {
+    question: string;
+    options?: string[];
+    recommendation?: string;
+  }): Promise<CoordinatorQuestionItem> {
+    const t = await loaded();
+    const subject = connectSubject();
+    const item = (await append(t, {
+      type: "question",
+      issueKey: subject,
+      issueId: subject,
+      trigger: "taste_no_precedent",
+      question: input.question,
+      ...(input.options === undefined ? {} : { options: [...input.options] }),
+      ...(input.recommendation === undefined ? {} : { recommendation: input.recommendation }),
+      source: "grill",
+      movedIssueIds: [],
+    })) as CoordinatorQuestionItem;
+    options.log(`coordinator chat: question ${item.id} for ${item.issueKey}`);
+    return item;
   }
 
   async function history(after?: number): Promise<CoordinatorMessagesView> {
@@ -1140,6 +1243,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     post,
     linearConnected,
     proposeLinear,
+    askQuestion,
     history,
     stop,
     ctlCommand: () => ctlCommand,
@@ -1166,6 +1270,12 @@ export function coordinatorRoutes(chat: CoordinatorChat): Route[] {
       method: "GET",
       path: "/api/coordinator/messages",
       handler: ({ query }) => chat.history(parseAfter(query)),
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/questions",
+      handler: async ({ body }) =>
+        new JsonResult(201, await chat.askQuestion(parseQuestionBody(body))),
     },
     {
       method: "POST",

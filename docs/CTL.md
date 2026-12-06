@@ -308,8 +308,9 @@ body as compact JSON. `-` reads stdin, so the coordinator can pipe the proposal 
 ```sh
 cat > /tmp/linear-adopt.json <<'JSON'
 {"team_id":"OPS","project":"Atlas","milestone":"Beta",
- "states":{"ready":"Todo","needs_input":"Blocked"},
- "area_labels":["area:api"],"createStates":["needs_input"]}
+ "states":{"backlog":"Backlog","ready":"Todo","in_progress":"Doing","in_review":"In Review","done":"Done","needs_input":"Needs input","canceled":"Canceled"},
+ "area_labels":["area:api"],"createStates":["needs_input"],
+ "title_pattern":"[Area] Title","body_template":"## Goal\n\n## Done when"}
 JSON
 harnessd ctl linear adopt --json /tmp/linear-adopt.json
 {"team_id":"OPS","project":"Atlas",…,"adopted":true,"createdStates":{"needs_input":"Needs input"}}
@@ -319,6 +320,20 @@ It names the Project like `linear survey`. A name the fresh survey lacks is 400
 `invalid_body` with the unknown names in `fields`, and nothing is written. Exit 0 on a save;
 exit 1 when no Project is selected, the JSON is invalid, no key resolves, a name is unknown or
 the Linear call fails. Exit 2 when `--json` is missing or the subcommand is unknown.
+
+## `question`
+
+Arguments: `--text <text>`, optional `--options "Confirm,Change,Not now"` and
+`--recommendation <text>` (MET-460, D-011). It posts one structured question card to the
+Project's coordinator chat and prints the stored `question` item. The proposal turn uses it
+for each unsure point, so the owner answers with buttons instead of free text.
+
+```sh
+harnessd ctl question --text "Needs input has no workspace state. Map it or create it?" \
+  --options "Map to an existing state,Let harnessd create it,Not now" \
+  --recommendation "Let harnessd create it"
+{"id":"…","type":"question","question":"…","options":["Map to an existing state","Let harnessd create it","Not now"],…}
+```
 
 ## `hold end <harness>`
 

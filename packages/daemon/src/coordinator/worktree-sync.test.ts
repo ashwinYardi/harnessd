@@ -416,6 +416,8 @@ test("each role gets only the skills its work needs (D-040, D-043, D-044, MET-22
     "prototype",
     "grill-with-docs",
   ]);
+  // MET-452: the reviewer reads code only, so no UI-craft skill asks it for screenshots.
+  assert.equal(withheldSkills("reviewer").includes("impeccable"), true);
   assert.equal(withheldSkills("qa").includes("code-review"), true);
   assert.equal(withheldSkills("reviewer").includes("code-review"), false);
   assert.equal(withheldSkills("reviewer").includes("domain-modeling"), false);

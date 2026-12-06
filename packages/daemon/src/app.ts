@@ -83,8 +83,9 @@ import {
   createAdoptionStates,
   linearAdoptionView,
   parseLinearAdoptBody,
+  prepareLinearAdoption,
   validateLinearAdoption,
-  writeLinearAdoption,
+  writePreparedConfig,
 } from "./linear/adopt.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
 import { LinearClient, LinearError } from "./linear/client.ts";
@@ -100,6 +101,7 @@ import {
   planProjectLoops,
   projectLoopSpec,
   projectPrefix,
+  projectRepos,
   type QueueScope,
   queueScope,
   SHARED_SOURCE_CHECK,
@@ -513,6 +515,8 @@ interface Unit {
   ownChecksBlocked: boolean;
   setupConfig: MergedConfig;
   setupBlocking: string[];
+  /** Adapters built from setupConfig, so the adoption chat can run before the loop starts. */
+  setupAdapters?: Partial<Record<HarnessId, HarnessAdapter>>;
   chat: CoordinatorChat;
   boardSource: ReturnType<typeof createBoardSource>;
   boardWriter: ReturnType<typeof createBoardWriter>;
@@ -524,6 +528,8 @@ interface Unit {
   publishLoop: () => void;
   publishOnChange: () => void;
   publishStudio: (board?: BoardSnapshot) => Promise<StudioSnapshot>;
+  /** Publishes the studio snapshot again soon, once the outstanding read ends. */
+  requestStudio: () => void;
   buildLoop: (ready: LoopReadiness) => Promise<Built | LoopBlocker>;
   close: () => void;
 }
@@ -701,7 +707,22 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     }
     return set;
   };
-  const scheduler = createScheduler({ limits: () => globalLimits });
+  const scheduler = createScheduler({
+    limits: () => globalLimits,
+    // A change of the holders, a wait or the limits moves every Project's slot wait (MET-446).
+    onChange: () => {
+      for (const unit of units) unit.requestStudio();
+    },
+  });
+  /** Sets the global caps; a change republishes every Project's studio snapshot (MET-446). */
+  const setGlobalLimits = (limits: { max_projects: number; max_runs: number }): void => {
+    const next = { maxProjects: limits.max_projects, maxRuns: limits.max_runs };
+    if (next.maxProjects === globalLimits.maxProjects && next.maxRuns === globalLimits.maxRuns) {
+      return;
+    }
+    globalLimits = next;
+    scheduler.limitsChanged();
+  };
   /** The latest status checks, held for the loop's harness order (D-048). Per daemon. */
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
@@ -1012,15 +1033,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         await previous?.catch(() => undefined);
         const current = runningLoop();
         const source = boardSource.cached?.() ?? board ?? { fetchedAt: null, issues: [] };
-        const data = (await current?.studio(source)) ?? {
+        const read = (await current?.studio(source)) ?? {
           lanes: [],
           merges: [],
           at: new Date().toISOString(),
         };
+        // The slot wait comes from the live admission view, only for a running loop (MET-446).
+        const admission = current === undefined ? undefined : scheduler.admission(spec.name);
+        const data: StudioSnapshot = { ...read };
+        delete data.slotWait;
+        if (admission?.waiting === true) data.slotWait = { holders: admission.holders };
         if (
           studioSnapshot !== undefined &&
-          JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges]) ===
-            JSON.stringify([data.lanes, data.merges])
+          JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges, studioSnapshot.slotWait]) ===
+            JSON.stringify([data.lanes, data.merges, data.slotWait])
         ) {
           return studioSnapshot;
         }
@@ -1032,6 +1058,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       return next;
     }
     unit.publishStudio = publishStudio;
+    unit.requestStudio = () => requestStudio();
 
     let studioRequested = false;
     let observingStudio = false;
@@ -1105,9 +1132,40 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       const adapters =
         deps.adapters?.({ name: spec.name, repoDir: spec.repoDir }, config) ??
         (await adaptersFor(config));
-      globalLimits = { maxProjects: config.limits.max_projects, maxRuns: config.limits.max_runs };
+      setGlobalLimits(config.limits);
       const owner = spec.name === ownerName();
       const worktrees = createGitWorktrees({ repoDir: spec.repoDir, root: worktreeRoot });
+      // MET-454: a part may run in any Project repo. Each repo gets its own worktrees, GitHub
+      // client and merged config, read once. The working repo keeps the loop's own client.
+      const projectRepoList = await projectRepos(spec.repos ?? [spec.repoDir]);
+      const worktreesByRepo = new Map<string, ReturnType<typeof createGitWorktrees>>();
+      const githubByRepo = new Map<string, GitHub>();
+      const configByRepo = new Map<string, Promise<MergedConfig>>();
+      const worktreesForRepo = (repo: string) => {
+        let client = worktreesByRepo.get(repo);
+        if (client === undefined) {
+          client = createGitWorktrees({ repoDir: repo, root: worktreeRoot });
+          worktreesByRepo.set(repo, client);
+        }
+        return client;
+      };
+      const githubForRepo = (repo: string) => {
+        if (deps.github !== undefined) return deps.github;
+        let client = githubByRepo.get(repo);
+        if (client === undefined) {
+          client = createGhCli({ cwd: repo });
+          githubByRepo.set(repo, client);
+        }
+        return client;
+      };
+      const configForRepo = (repo: string) => {
+        let configRead = configByRepo.get(repo);
+        if (configRead === undefined) {
+          configRead = loadConfigForRepo({ globalDir: deps.globalDir, repoDir: repo });
+          configByRepo.set(repo, configRead);
+        }
+        return configRead;
+      };
       loop = createCoordinatorLoop({
         config,
         holds,
@@ -1127,6 +1185,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         github,
         store: createFileLoopStore(spec.repoDir, projectDir),
         repoDir: spec.repoDir,
+        repos: projectRepoList,
+        worktreesFor: worktreesForRepo,
+        githubFor: githubForRepo,
+        configFor: configForRepo,
         ...inProject,
         skillsDir: join(deps.globalDir, "skills"),
         // Each part and QA run gets the synced harness files and the vaults (MET-55).
@@ -1273,10 +1335,17 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ...inProject,
       // A Project chat's shim exports HARNESSD_PROJECT, so its ctl acts on this Project.
       ...(projectDir === undefined ? {} : { project: spec.name }),
+      // A Markdown Project that connects Linear still gets the adoption instructions.
+      ...(projectDir === undefined
+        ? {}
+        : {
+            linearKeyConnected: async () =>
+              (await secrets.value("linear.api_key", spec.name)) !== undefined,
+          }),
       skillsDir: join(deps.globalDir, "skills"),
       taskSource: () => resolveTaskSource(runningConfig()),
       config: runningConfig,
-      adapters: runningAdapters,
+      adapters: () => runningAdapters() ?? unit.setupAdapters,
       bus: unitBus,
       log: unitLog,
       ready: () => unit.active !== undefined,
@@ -1356,6 +1425,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         unit.spec.repoDir,
       );
       warnUnknownCharacters(unit.setupConfig);
+      // MET-460: the adoption chat may run before the loop starts, so it needs an adapter
+      // and a harness from the setup config.
+      unit.setupAdapters =
+        deps.adapters?.({ name: unit.spec.name, repoDir: unit.spec.repoDir }, unit.setupConfig) ??
+        (await adaptersFor(unit.setupConfig));
     } catch (error) {
       log(`warn: could not save teammate characters: ${(error as Error).message}`);
     }
@@ -1575,7 +1649,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         warnUnknownCharacters(merged);
         unit.active?.loop.refreshAgents(merged.agents);
         unit.active?.loop.refreshLimits(merged.limits);
-        globalLimits = { maxProjects: merged.limits.max_projects, maxRuns: merged.limits.max_runs };
+        setGlobalLimits(merged.limits);
         if (unit.active !== undefined) unit.active.config = merged;
         unit.publishAgents();
       } catch (e) {
@@ -1886,18 +1960,38 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       freshLimitRead: false,
     }),
   );
+  // MET-460: wrap the Project key save here, so the protected secrets route is unchanged.
+  // After a successful save the Project's chat posts the connect notice and starts the turn.
+  const projectKeySavePath = "/api/projects/:project/secrets/linear.api_key";
   const secretApi = secretRoutes({
     store: secrets,
     // A Project's own key routes name a Project this daemon runs (MET-409).
     projects: () =>
       projectUnits().map((unit) => ({ name: unit.spec.name, repoDir: unit.spec.repoDir })),
     checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
-    // MET-460: a saved Project key posts the connect notice and starts the survey turn.
-    onProjectKeySaved: async (project) => {
-      const unit = units.find((candidate) => candidate.spec.name === project.name);
-      if (unit !== undefined) await unit.chat.linearConnected();
-    },
     log,
+  }).map((route) => {
+    if (route.method !== "POST" || route.path !== projectKeySavePath) return route;
+    return {
+      ...route,
+      handler: async (request: Parameters<typeof route.handler>[0]) => {
+        const answer = await route.handler(request);
+        const name = request.params?.project;
+        const unit = units.find((candidate) => candidate.spec.name === name);
+        if (unit !== undefined) {
+          try {
+            await unit.chat.linearConnected();
+          } catch (error) {
+            log(
+              `settings: the Linear connect notice did not post: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
+        }
+        return answer;
+      },
+    };
   });
 
   // The selected Project's own settings reads (MET-410 review R1): its connection checks and
@@ -1950,9 +2044,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   };
 
   /**
-   * After an adoption: re-read the merged config, refresh the running loop's `[linear]`
-   * mapping and scope, so the next tick and every write use it and `linear.adopted` is ok
-   * (MET-460, D-096).
+   * After an adoption: transfer the queue claim, then refresh the running loop's source and
+   * `[linear]` mapping, so the next tick and every write use the confirmed structure
+   * (MET-460, D-096). A Markdown Project that adopts Linear gets a rebuilt source.
    */
   const refreshAdoption = async (unit: Unit): Promise<void> => {
     const merged = await loadConfigForRepo({
@@ -1962,13 +2056,36 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     unit.setupConfig = merged;
     const built = unit.active;
     if (built === undefined) return;
-    built.config = merged;
-    built.sourceConfig = merged;
     const scope = linearScope(merged);
-    built.team = scope;
-    built.teamId = merged.linear.team_id;
-    built.loop.refreshLinear(merged.linear);
-    built.linear.refreshMapping?.({
+    const nextScope = queueScope("linear", merged);
+    // The owner check ran before the write; this synchronous claim closes the gap.
+    const taken = queueClaims.claim(unit.spec.name, nextScope);
+    if (taken !== undefined) {
+      throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(taken));
+    }
+    let source: TaskSource = built.linear;
+    if (built.source !== "linear" || built.linear.refreshMapping === undefined) {
+      const entry = taskSources.get("linear");
+      const rebuilt =
+        deps.linear ??
+        entry?.create({
+          config: merged,
+          linearKey: () =>
+            secrets.value(
+              "linear.api_key",
+              unit.spec.projectDir === undefined ? undefined : unit.spec.name,
+            ),
+          repoDir: unit.spec.repoDir,
+          log,
+        });
+      if (rebuilt === undefined) {
+        throw new HttpError(409, "tasks.source", "The Linear source is not built.");
+      }
+      source = rebuilt;
+      built.loop.refreshSource(rebuilt);
+    }
+    // Either branch now uses the merged mapping: a rebuilt source starts from the old config.
+    source.refreshMapping?.({
       ...(scope === undefined ? {} : { teamId: scope.teamId }),
       ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
       ...(scope?.projectName === undefined ? {} : { projectName: scope.projectName }),
@@ -1976,6 +2093,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ...(merged.linear.milestone === undefined ? {} : { milestone: merged.linear.milestone }),
       ...(merged.linear.area_labels === undefined ? {} : { areaLabels: merged.linear.area_labels }),
     });
+    built.linear = source;
+    built.source = "linear";
+    built.sourceConfig = merged;
+    built.config = merged;
+    built.team = scope;
+    built.teamId = merged.linear.team_id;
+    built.loop.refreshLinear(merged.linear);
     unit.publishOnChange();
   };
 
@@ -2050,7 +2174,21 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           globalDir: deps.globalDir,
           repoDir: unit.spec.repoDir,
         });
-        return linearAdoptionView(merged.linear);
+        // The route contract is the status check, not the config alone: a removed key makes
+        // linear.adopted missing even though an old adopted_at is still in the file.
+        const checks = await deps.checks({
+          ...options,
+          repoDir: unit.spec.repoDir,
+          project: unit.spec.name,
+          servingPort: true,
+          connectionsOnly: ["linear"],
+        });
+        const check = checks.find((candidate) => candidate.id === "linear.adopted");
+        return {
+          ...linearAdoptionView(merged.linear),
+          adopted: check?.state === "ok",
+          ...(check === undefined || check.state === "ok" ? {} : { reason: check.detail }),
+        };
       },
     },
     {
@@ -2080,16 +2218,34 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           // A fresh survey checks every name the owner confirmed (D-096).
           const survey = await surveyWorkspace(client);
           const plan = validateLinearAdoption(survey, parsed);
-          const created = await createAdoptionStates(client, plan);
-          // Only the `[linear]` table is written, after the config validator accepts the text.
-          await writeLinearAdoption(join(projectDir, "config.toml"), {
+          const linear = {
             team_id: plan.teamId,
-            ...(plan.project === undefined ? {} : { project: plan.project }),
-            ...(plan.milestone === undefined ? {} : { milestone: plan.milestone }),
+            project: plan.project,
+            milestone: plan.milestone,
             states: plan.states,
-            ...(plan.areaLabels === undefined ? {} : { area_labels: plan.areaLabels }),
+            area_labels: plan.areaLabels,
+            title_pattern: plan.titlePattern,
+            body_template: plan.bodyTemplate,
+          };
+          // R3: check the queue before any remote state or config write. A sibling that owns
+          // the new team/project must not be joined.
+          const current = await loadConfigForRepo({
+            globalDir: deps.globalDir,
+            repoDir: unit.spec.repoDir,
+          });
+          const nextScope = queueScope("linear", { ...current, linear });
+          const owner = queueClaims.owner(unit.spec.name, nextScope);
+          if (owner !== undefined) {
+            throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(owner));
+          }
+          // R8: validate the whole edited config before creating any remote state.
+          const configPath = join(projectDir, "config.toml");
+          const text = await prepareLinearAdoption(configPath, {
+            ...linear,
             adopted_at: new Date().toISOString(),
           });
+          const created = await createAdoptionStates(client, plan);
+          await writePreparedConfig(configPath, text);
           await refreshAdoption(unit);
           const merged = await loadConfigForRepo({
             globalDir: deps.globalDir,

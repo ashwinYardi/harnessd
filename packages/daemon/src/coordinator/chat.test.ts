@@ -222,6 +222,8 @@ function makeChat(options: {
   ready?: boolean;
   path?: string;
   taskSource?: "linear" | "markdown";
+  /** A Markdown Project with a Linear key connected still gets the adoption instructions. */
+  linearKeyConnected?: () => boolean;
   /** A Project chat: its folder and name (MET-407). */
   project?: { dir: string; name: string };
 }): Harness {
@@ -250,6 +252,9 @@ function makeChat(options: {
     ...(options.taskSource === undefined
       ? {}
       : { taskSource: () => options.taskSource ?? "linear" }),
+    ...(options.linearKeyConnected === undefined
+      ? {}
+      : { linearKeyConnected: options.linearKeyConnected }),
     config: () => config(options.harness ?? "claude-code", options.fallback, options.fallbacks),
     ...(options.held === undefined ? {} : { held: options.held }),
     adapters: () => adapters,
@@ -440,6 +445,29 @@ test("linearConnected posts one notice and one survey turn; a busy chat gets onl
   );
 });
 
+test("the adoption turn runs while the Project is in setup; a normal message still 409", async () => {
+  const { home, repo } = await tempRoot();
+  // The same false ready covers a fresh Project in setup and a loop blocked by linear.adopted:
+  // neither has an active loop, and both must still let the owner get the proposal.
+  const h = makeChat({ home, repo, ready: false });
+  await rejectsCode(
+    h.chat.post({ text: "Hello.", idempotencyKey: "key-setup-normal" }),
+    "setup_incomplete",
+  );
+  const connected = await h.chat.linearConnected();
+  assert.ok(connected.turn !== undefined);
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /harnessd ctl linear survey/);
+  run.finish({ text: "Proposal." });
+  await idle(h.chat);
+
+  const proposed = await h.chat.proposeLinear();
+  assert.equal(typeof proposed.turnId, "string");
+  const run2 = await waitFor(() => h.fake.runs[1]);
+  run2.finish({ text: "Proposal again." });
+  await idle(h.chat);
+});
+
 test("proposeLinear starts the survey turn and answers busy while one runs (MET-460)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo });
@@ -472,6 +500,19 @@ test("the base prompt names the active task source and drops Linear wording for 
   await linear.chat.post({ text: "hello", idempotencyKey: "key-ln-0001" });
   const run2 = await waitFor(() => linear.fake.runs[0]);
   assert.match(run2.task.prompt, /The task source is Linear/);
+
+  // A Markdown Project that saved a Linear key still gets the proposal instructions.
+  const { home: home3, repo: repo3 } = await tempRoot();
+  const connected = makeChat({
+    home: home3,
+    repo: repo3,
+    taskSource: "markdown",
+    linearKeyConnected: () => true,
+  });
+  await connected.chat.post({ text: "hello", idempotencyKey: "key-md-0002" });
+  const run3 = await waitFor(() => connected.fake.runs[0]);
+  assert.match(run3.task.prompt, /## Linear workspace/);
+  assert.match(run3.task.prompt, /harnessd ctl linear adopt/);
 });
 
 test("linearAdoptionNote asks for a proposal before adoption and names the adopted pattern after (MET-460)", () => {
@@ -487,12 +528,16 @@ test("linearAdoptionNote asks for a proposal before adoption and names the adopt
     milestone: "Beta",
     states: { ready: "Todo", needs_input: "Blocked" },
     area_labels: ["area:api"],
+    title_pattern: "[Area] Title",
+    body_template: "## Goal\n\n## Done when",
     adopted_at: "2026-12-06T10:00:00.000Z",
   });
   assert.match(after, /adopted the Linear workspace/);
   assert.match(after, /team OPS/);
   assert.match(after, /ready=Todo/);
   assert.match(after, /area labels area:api/);
+  assert.match(after, /New issue titles follow: \[Area\] Title/);
+  assert.match(after, /New issue bodies follow this template:\n\n## Goal/);
   assert.match(after, /File new issues through the task source/);
 });
 

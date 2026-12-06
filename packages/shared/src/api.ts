@@ -118,6 +118,10 @@ export interface LinearAdoptRequest {
   states?: Partial<Record<LinearStateKey, string>>;
   /** The labels that name an area in this workspace. */
   area_labels?: string[];
+  /** The title pattern the owner confirmed; "" means none. */
+  title_pattern?: string;
+  /** The body template the owner confirmed; "" means none. */
+  body_template?: string;
   /** Harnessd states whose mapped state does not exist yet; the route creates them. */
   createStates?: LinearStateKey[];
 }
@@ -129,9 +133,13 @@ export interface LinearAdoption {
   milestone?: string;
   states?: Partial<Record<LinearStateKey, string>>;
   area_labels?: string[];
+  title_pattern?: string;
+  body_template?: string;
   adopted_at?: string;
   /** True when the saved `[linear]` table counts as adopted (linear.adopted is ok). */
   adopted: boolean;
+  /** Why `linear.adopted` is not ok, when the check says so. */
+  reason?: string;
   /** The workflow states the adopt call created, by harnessd key. */
   createdStates?: Partial<Record<LinearStateKey, string>>;
 }
@@ -620,6 +628,11 @@ export interface StudioSnapshot {
   lanes: StudioLane[];
   merges: StudioMerge[];
   at: string;
+  /**
+   * Set only while the Project waits for a Project slot (D-092, MET-446). `holders` are the
+   * building Projects that hold the slots now. An old client ignores it.
+   */
+  slotWait?: { holders: string[] };
 }
 
 /** One row of GET /api/projects (MET-407). */

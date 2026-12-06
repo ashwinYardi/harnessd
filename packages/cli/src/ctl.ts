@@ -44,6 +44,8 @@ Commands:
   status                        The loop and the pause flag
   linear survey                 The Linear workspace the Project's key reaches, read only
   linear adopt --json <file|->  Save the Linear mapping the owner confirmed in chat
+  question --text <text> [--options "A,B"] [--recommendation <text>]
+                                Post a question card in the coordinator chat
   hold end <harness>            End a usage-limit hold: opencode, codex or claude-code`;
 
 const NO_DAEMON = "No harnessd daemon is running. Start it with harnessd run.";
@@ -76,6 +78,9 @@ const VALUE_FLAGS = new Set([
   "--skills",
   "--instructions-file",
   "--json",
+  "--text",
+  "--options",
+  "--recommendation",
 ]);
 const BOOLEAN_FLAGS = new Set(["--top"]);
 
@@ -408,6 +413,25 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
         return needsDaemon(
           await createClient(io).post(`/api/harnesses/${encodeURIComponent(harness)}/hold/end`, {}),
         );
+      }
+      case "question": {
+        const parsed = parseArgs(rest, new Set(["--text", "--options", "--recommendation"]));
+        one(parsed, "no positional arguments", 0);
+        const text = flag(parsed, "--text");
+        if (text === undefined || text.trim() === "") throw new UsageError("--text is required.");
+        const body: Record<string, unknown> = { question: text };
+        const options = flag(parsed, "--options");
+        if (options !== undefined) {
+          const list = options
+            .split(",")
+            .map((option) => option.trim())
+            .filter((option) => option !== "");
+          if (list.length === 0) throw new UsageError("--options needs at least one choice.");
+          body.options = list;
+        }
+        const recommendation = flag(parsed, "--recommendation");
+        if (recommendation !== undefined) body.recommendation = recommendation;
+        return needsDaemon(await createClient(io).post(scoped("/api/coordinator/questions"), body));
       }
       case "status": {
         one(parseArgs(rest, new Set()), "no arguments", 0);

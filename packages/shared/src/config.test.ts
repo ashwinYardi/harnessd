@@ -764,6 +764,36 @@ test("the [linear] mapping keys parse in a Project or repo layer, and an old con
   });
 });
 
+test("the [linear] title pattern and body template parse, and none is an empty string (MET-460)", () => {
+  assert.deepEqual(
+    parseConfigFile(
+      {
+        linear: {
+          title_pattern: "[Area] Title",
+          body_template: "## Goal\n\n## Done when",
+        },
+      },
+      FILE,
+    ),
+    {
+      linear: {
+        title_pattern: "[Area] Title",
+        body_template: "## Goal\n\n## Done when",
+      },
+    },
+  );
+  // An adoption writes "" for a field the owner did not confirm, so it must parse.
+  assert.deepEqual(parseConfigFile({ linear: { title_pattern: "", body_template: "" } }, FILE), {
+    linear: { title_pattern: "", body_template: "" },
+  });
+});
+
+test("an empty [linear] project or milestone is none, so it clears a global value (MET-460 R7)", () => {
+  assert.deepEqual(parseConfigFile({ linear: { project: "", milestone: "" } }, FILE), {
+    linear: { project: "", milestone: "" },
+  });
+});
+
 test("an unknown [linear.states] key or a non-string value is a config error", () => {
   rejects(
     { linear: { states: { blocked: "Blocked" } } },

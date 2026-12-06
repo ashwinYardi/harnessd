@@ -124,6 +124,8 @@ export interface WorkflowState {
   id: string;
   name: string;
   type: string;
+  /** Linear's state color; a state create requires one. */
+  color?: string;
 }
 
 /** The Linear workflow state types a state create accepts (D-096). */
@@ -143,6 +145,8 @@ interface GraphQLError {
 const PAGE_SIZE = 50;
 const DEFAULT_RETRY_MS = 1_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
+/** Linear's own default workflow-state color, when the team has no state of the same type. */
+const DEFAULT_STATE_COLOR = "#e2e2e2";
 
 const ISSUE_FIELDS = `
   id
@@ -213,11 +217,11 @@ const ISSUE_TEAM_QUERY = `query IssueTeam($id: String!) {
 }`;
 
 const TEAM_STATES_QUERY = `query TeamStates($teamId: String!) {
-  team(id: $teamId) { id states(first: 100) { nodes { id name type } } }
+  team(id: $teamId) { id states(first: 100) { nodes { id name type color } } }
 }`;
 
 const STATE_CREATE_MUTATION = `mutation WorkflowStateCreate($input: WorkflowStateCreateInput!) {
-  workflowStateCreate(input: $input) { success state { id name type } }
+  workflowStateCreate(input: $input) { success workflowState { id name type color } }
 }`;
 
 const ISSUE_LABELS_QUERY = `query IssueLabels($id: String!) {
@@ -631,16 +635,19 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
    * adopt call the owner confirmed creates a state.
    */
   async createState(teamId: string, name: string, type: WorkflowStateType): Promise<WorkflowState> {
+    // Linear requires a color. Copy the closest state of the same type, else Linear's default.
+    const states = await this.#statesOf(teamId);
+    const color = states.find((state) => state.type === type)?.color ?? DEFAULT_STATE_COLOR;
     const uuid = await this.#teamUuid(teamId);
     const data: {
-      workflowStateCreate: { success: boolean; state: WorkflowState | null };
+      workflowStateCreate: { success: boolean; workflowState: WorkflowState | null };
     } = await this.request(STATE_CREATE_MUTATION, {
-      input: { teamId: uuid, name, type },
+      input: { teamId: uuid, name, type, color },
     });
-    if (!data.workflowStateCreate?.success || !data.workflowStateCreate.state) {
+    if (!data.workflowStateCreate?.success || !data.workflowStateCreate.workflowState) {
       throw new LinearError("graphql", `Linear did not create the state "${name}".`);
     }
-    const state = data.workflowStateCreate.state;
+    const state = data.workflowStateCreate.workflowState;
     this.#teamStates.get(uuid)?.push(state);
     return state;
   }

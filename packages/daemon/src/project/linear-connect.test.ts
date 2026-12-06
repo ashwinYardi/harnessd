@@ -18,8 +18,8 @@ import { createApp } from "../app.ts";
 import { loadConfigForRepo } from "../config/project.ts";
 import { LinearClient } from "../linear/client.ts";
 import { startDaemon } from "../server/daemon.ts";
-import type { Check } from "../status/status.ts";
-import { runStatus } from "../status/status.ts";
+import { type Check, runStatus, type StatusOptions } from "../status/status.ts";
+import type { TaskSource } from "../tasks/source.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -72,6 +72,7 @@ interface RawIssue {
 interface FixtureFetch {
   fetch: typeof fetch;
   created: Array<{ team: string; name: string; type: string }>;
+  createdIssues: Record<string, unknown>[];
   readyFilters: string[];
   surveys: number;
   queries: string[];
@@ -83,9 +84,13 @@ interface FixtureFetch {
  */
 function fixtureFetch(): FixtureFetch {
   const states = new Map(
-    SURVEY.teams.nodes.map((team) => [team.id, team.states.nodes.map((state) => ({ ...state }))]),
+    SURVEY.teams.nodes.map((team) => [
+      team.id,
+      team.states.nodes.map((state) => ({ ...state, color: "#e2e2e2" })),
+    ]),
   );
   const created: Array<{ team: string; name: string; type: string }> = [];
+  const createdIssues: Record<string, unknown>[] = [];
   const readyFilters: string[] = [];
   const queries: string[] = [];
   let surveys = 0;
@@ -125,19 +130,36 @@ function fixtureFetch(): FixtureFetch {
       });
     }
     if (/mutation WorkflowStateCreate/.test(body.query)) {
-      const input = vars.input as { teamId: string; name: string; type: string };
+      const input = vars.input as {
+        teamId: string;
+        name: string;
+        type: string;
+        color?: string;
+      };
+      // The real schema: the payload field is workflowState, and the input needs a color.
+      if (!/workflowState \{/.test(body.query) || !/success workflowState/.test(body.query)) {
+        throw new Error("WorkflowStateCreate must select workflowState");
+      }
+      if (typeof input.color !== "string" || input.color.trim() === "") {
+        throw new Error("WorkflowStateCreate needs a color");
+      }
       const state = {
         id: `created-${input.name.toLowerCase().replace(/\s+/g, "-")}`,
         name: input.name,
         type: input.type,
+        color: input.color,
         position: (states.get(input.teamId)?.length ?? 0) + 1,
       };
       states.get(input.teamId)?.push(state);
       created.push({ team: input.teamId, name: input.name, type: input.type });
-      return reply({ workflowStateCreate: { success: true, state } });
+      return reply({ workflowStateCreate: { success: true, workflowState: state } });
     }
     if (/query TeamStates/.test(body.query)) {
-      const teamId = String(vars.teamId ?? "");
+      const asked = String(vars.teamId ?? "");
+      const team = SURVEY.teams.nodes.find(
+        (candidate) => candidate.id === asked || candidate.key === asked,
+      );
+      const teamId = team?.id ?? asked;
       return reply({
         team: { id: teamId, states: { nodes: states.get(teamId) ?? [] } },
       });
@@ -162,6 +184,61 @@ function fixtureFetch(): FixtureFetch {
               ],
             }
           : { nodes: [] },
+      });
+    }
+    if (/query ProjectsByName/.test(body.query)) {
+      const name = String(vars.name ?? "");
+      return reply({
+        projects: { nodes: [{ id: "project-atlas", name: name || "Atlas" }] },
+      });
+    }
+    if (/query ProjectMilestones/.test(body.query)) {
+      return reply({
+        project: {
+          id: "project-atlas",
+          projectMilestones: {
+            nodes: [
+              { id: "milestone-beta", name: "Beta" },
+              { id: "milestone-ga", name: "GA" },
+            ],
+          },
+        },
+      });
+    }
+    if (/query TeamLabels/.test(body.query)) {
+      const asked = String(vars.teamId ?? "");
+      const team = SURVEY.teams.nodes.find(
+        (candidate) => candidate.id === asked || candidate.key === asked,
+      );
+      return reply({ team: { id: team?.id ?? asked, labels: team?.labels ?? { nodes: [] } } });
+    }
+    if (/mutation IssueCreate/.test(body.query)) {
+      const input = vars.input as Record<string, unknown>;
+      createdIssues.push(input);
+      const stateId = String(input.stateId ?? "");
+      const stateName =
+        [...states.values()].flat().find((state) => state.id === stateId)?.name ?? "Todo";
+      return reply({
+        issueCreate: {
+          success: true,
+          issue: {
+            id: `issue-${createdIssues.length}`,
+            identifier: `OPS-${100 + createdIssues.length}`,
+            title: input.title,
+            description: input.description ?? "",
+            priority: input.priority ?? 0,
+            sortOrder: 1,
+            url: "https://linear.app/ops/OPS-101",
+            createdAt: "2026-12-06T10:00:00.000Z",
+            state: { name: stateName },
+            team: { id: "team-ops", key: "OPS" },
+            labels: { nodes: [] },
+            project: { id: "project-atlas", name: "Atlas" },
+            projectMilestone: { name: "Beta" },
+            parent: null,
+            inverseRelations: { nodes: [] },
+          },
+        },
       });
     }
     if (/query ReadyIssues/.test(body.query)) {
@@ -194,6 +271,7 @@ function fixtureFetch(): FixtureFetch {
   return {
     fetch: fetchImpl,
     created,
+    createdIssues,
     readyFilters,
     get surveys() {
       return surveys;
@@ -296,12 +374,24 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
       const ops = survey.teams.find((team) => team.key === "OPS");
       assert.ok(ops);
       const hasNeedsInput = ops.states.some((state) => state.name === "Needs input");
+      const asked = await fetch(`${daemonUrl}/api/projects/app/coordinator/questions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          question: hasNeedsInput
+            ? "Confirm this mapping?"
+            : "Needs input has no workspace state. Map it to an existing state, or let harnessd create it?",
+          options: hasNeedsInput
+            ? ["Confirm", "Change", "Not now"]
+            : ["Map to an existing state", "Let harnessd create it", "Not now"],
+          recommendation: hasNeedsInput ? "Confirm" : "Let harnessd create it",
+        }),
+      });
+      assert.equal(asked.status, 201);
       return [
         "Proposal: team OPS; project Atlas; milestone Beta; area label area:api.",
-        "States: backlog=Todo, ready=Todo, in_progress=Doing, in_review=Doing, done=Done, needs_input=Needs input, canceled=Canceled.",
-        hasNeedsInput
-          ? "Ready for your confirmation."
-          : "No state fits Needs input: map it to an existing state, or let harnessd create it. Confirm?",
+        "States: backlog=Backlog, ready=Todo, in_progress=Doing, in_review=Blocked, done=Done, needs_input=Needs input, canceled=Canceled.",
+        "The question card above has the choices.",
       ].join("\n");
     },
   });
@@ -311,7 +401,8 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
     LINEAR_API_KEY: "lin_api_global",
   };
   const config = await loadConfigForRepo({ globalDir, repoDir: repo });
-  const checks = async (): Promise<Check[]> => [];
+  const checks = (statusOptions: StatusOptions): Promise<Check[]> =>
+    runStatus({ ...statusOptions, connectionsOnly: ["linear"] });
   const logs: string[] = [];
   const cliBin = join(root, "bin.js");
   await writeFile(cliBin, "#!/usr/bin/env node\n");
@@ -378,31 +469,41 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
     const assistant = thread.items.find((item) => item.type === "assistant");
     assert.ok(assistant && assistant.type === "assistant");
     assert.match(assistant.text, /team OPS/);
-    assert.match(assistant.text, /Needs input/);
-    assert.match(assistant.text, /Confirm\?/);
+    assert.match(assistant.text, /question card above/);
+    const question = thread.items.find((item) => item.type === "question");
+    assert.ok(question && question.type === "question");
+    assert.match(question.question, /Needs input/);
+    assert.deepEqual(question.options, [
+      "Map to an existing state",
+      "Let harnessd create it",
+      "Not now",
+    ]);
     assert.ok(fake.surveys > 0, "the chat called the survey");
     assert.match(prompts[0] ?? "", /## Linear workspace/);
+    assert.match(prompts[0] ?? "", /harnessd ctl question/);
 
-    // The owner confirms the mapping, creating the missing Needs input state.
+    const mapping = {
+      team_id: "OPS",
+      project: "Atlas",
+      milestone: "Beta",
+      states: {
+        backlog: "Backlog",
+        ready: "Todo",
+        in_progress: "Doing",
+        in_review: "Blocked",
+        done: "Done",
+        needs_input: "Needs input",
+        canceled: "Canceled",
+      },
+      area_labels: ["area:api"],
+      createStates: ["backlog", "needs_input"],
+      title_pattern: "[Area] Title",
+      body_template: "## Goal\n\n## Done when",
+    };
     const adopted = await fetch(`${daemonUrl}/api/projects/app/linear/adopt`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        team_id: "OPS",
-        project: "Atlas",
-        milestone: "Beta",
-        states: {
-          backlog: "Todo",
-          ready: "Todo",
-          in_progress: "Doing",
-          in_review: "Doing",
-          done: "Done",
-          needs_input: "Needs input",
-          canceled: "Canceled",
-        },
-        area_labels: ["area:api"],
-        createStates: ["needs_input"],
-      }),
+      body: JSON.stringify(mapping),
     });
     const answer = (await adopted.json()) as {
       adopted: boolean;
@@ -412,14 +513,22 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
     assert.equal(adopted.status, 200, JSON.stringify(answer));
     assert.equal(answer.adopted, true);
     assert.equal(answer.states.ready, "Todo");
-    assert.deepEqual(answer.createdStates, { needs_input: "Needs input" });
-    assert.deepEqual(fake.created, [{ team: "team-ops", name: "Needs input", type: "started" }]);
+    assert.deepEqual(answer.createdStates, {
+      backlog: "Backlog",
+      needs_input: "Needs input",
+    });
+    assert.deepEqual(fake.created, [
+      { team: "team-ops", name: "Backlog", type: "backlog" },
+      { team: "team-ops", name: "Needs input", type: "started" },
+    ]);
 
     const text = await readFile(configPath, "utf8");
     assert.match(text, /# this comment stays/);
     assert.match(text, /# the owner's current workspace/);
     assert.match(text, /ready = "Todo"/);
     assert.match(text, /area_labels = \["area:api"\]/);
+    assert.match(text, /title_pattern = "\[Area\] Title"/);
+    assert.match(text, /body_template = "## Goal\\n\\n## Done when"/);
     assert.match(text, /adopted_at = "/);
     assert.doesNotMatch(text, /project = "Other"/);
 
@@ -446,6 +555,207 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
       ready?.map((issue) => [issue.key, issue.state]),
       [["OPS-1", "Ready"]],
     );
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("a Markdown Project that adopts Linear swaps its loop and ctl writes to Linear (MET-460 R4)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-linear-markdown-"));
+  roots.push(root);
+  const repo = join(root, "repo");
+  const globalDir = join(root, "global");
+  const uiDir = join(root, "ui");
+  const projectDir = join(globalDir, "projects", "app");
+  await mkdir(join(repo, ".harnessd"), { recursive: true });
+  await mkdir(projectDir, { recursive: true });
+  await mkdir(uiDir, { recursive: true });
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
+  execFileSync("git", ["init", "--quiet"], { cwd: repo });
+  // No task_source and no [linear]: the inferred source is Markdown.
+  const configPath = join(projectDir, "config.toml");
+  await writeFile(configPath, `repos = [${JSON.stringify(repo)}]\n`);
+
+  const fake = fixtureFetch();
+  const loopLinear = new LinearClient({
+    apiKey: async () => "lin_api_project",
+    fetch: fake.fetch,
+    scope: { teamId: "OPS", projectName: "Atlas" },
+  });
+  const env = { HARNESSD_HOME: globalDir, LINEAR_API_KEY: "lin_api_global" };
+  const config = await loadConfigForRepo({ globalDir, repoDir: repo });
+  const app = await createApp({
+    repoDir: repo,
+    globalDir,
+    env,
+    config,
+    status: { repoDir: repo, globalDir, env, fetch: fake.fetch },
+    checks: async () => [],
+    log: () => {},
+    linear: loopLinear,
+    permissionMode: "auto",
+    uiDir,
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    assert.notEqual(app.linear(), loopLinear, "the Project starts on Markdown");
+
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        project: "Atlas",
+        milestone: "Beta",
+        states: {
+          backlog: "Backlog",
+          ready: "Todo",
+          in_progress: "Doing",
+          in_review: "In Review",
+          done: "Done",
+          needs_input: "Needs input",
+          canceled: "Canceled",
+        },
+        area_labels: ["area:api"],
+        createStates: ["backlog", "in_review", "needs_input"],
+        title_pattern: "[Area] Title",
+        body_template: "## Goal",
+      }),
+    });
+    assert.equal(answer.status, 200, await answer.clone().text());
+    assert.equal(app.linear(), loopLinear, "the loop now uses the Linear source");
+
+    const ready = await app.linear()?.listReady();
+    assert.equal(fake.readyFilters.at(-1), "Todo");
+    assert.deepEqual(
+      ready?.map((issue) => [issue.key, issue.state]),
+      [["OPS-1", "Ready"]],
+    );
+
+    // ctl create goes through the board writer onto the new Linear source.
+    const created = await fetch(`${daemon.url}/api/projects/app/issues`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "New after adoption",
+        description: "body",
+        idempotencyKey: "create-after-adopt",
+      }),
+    });
+    assert.equal(created.status, 200, await created.clone().text());
+    const input = fake.createdIssues.at(-1);
+    assert.equal(input?.projectId, "project-atlas");
+    assert.equal(input?.projectMilestoneId, "milestone-beta");
+    assert.deepEqual(input?.labelIds, ["label-api"]);
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("a second Project cannot adopt a queue a sibling already claims (MET-460 R3)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-linear-claim-"));
+  roots.push(root);
+  const globalDir = join(root, "global");
+  const uiDir = join(root, "ui");
+  await mkdir(uiDir, { recursive: true });
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
+  const repoOne = join(root, "one");
+  const repoTwo = join(root, "two");
+  const repos = [repoOne, repoTwo];
+  for (const repo of repos) {
+    await mkdir(join(repo, ".harnessd"), { recursive: true });
+    execFileSync("git", ["init", "--quiet"], { cwd: repo });
+  }
+  const configs = [
+    { name: "one", repo: repoOne, team: "OPS", project: "Atlas" },
+    { name: "two", repo: repoTwo, team: "WEB", project: "" },
+  ];
+  for (const item of configs) {
+    const dir = join(globalDir, "projects", item.name);
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      join(dir, "config.toml"),
+      [
+        `repos = [${JSON.stringify(item.repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        `team_id = "${item.team}"`,
+        ...(item.project === "" ? [] : [`project = "${item.project}"`]),
+        "",
+      ].join("\n"),
+    );
+  }
+  const fake = fixtureFetch();
+  const env = { HARNESSD_HOME: globalDir, LINEAR_API_KEY: "lin_api_global" };
+  const config = await loadConfigForRepo({ globalDir, repoDir: repoOne });
+  const unused = async (): Promise<never> => {
+    throw new Error("the queue test never dispatches");
+  };
+  const source = {
+    listReady: async () => [],
+    listReadyContaining: async () => [],
+    listChildren: async () => [],
+    getIssue: unused,
+    readIssue: unused,
+    createIssue: unused,
+    updateIssue: unused,
+    updateDescription: unused,
+    moveTo: unused,
+    comment: unused,
+    createSubIssue: unused,
+    createBlocksRelation: unused,
+    probe: async () => "viewer",
+    listBoard: async () => [],
+    listBoardChildren: async () => [],
+    readTick: async () => [],
+  } as unknown as TaskSource;
+  const app = await createApp({
+    repoDir: repoOne,
+    globalDir,
+    env,
+    config,
+    status: { repoDir: repoOne, globalDir, env, fetch: fake.fetch },
+    checks: async () => [],
+    log: () => {},
+    linear: source,
+    permissionMode: "auto",
+    uiDir,
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    assert.equal(app.loops.list().length, 2, "both Projects run");
+
+    const answer = await fetch(`${daemon.url}/api/projects/two/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        project: "Atlas",
+        states: {
+          backlog: "Backlog",
+          ready: "Todo",
+          in_progress: "Doing",
+          in_review: "In Review",
+          done: "Done",
+          needs_input: "Needs input",
+          canceled: "Canceled",
+        },
+        createStates: ["backlog", "in_review", "needs_input"],
+      }),
+    });
+    assert.equal(answer.status, 409);
+    const body = (await answer.json()) as { error: string };
+    assert.equal(body.error, "tasks.source.shared");
+    assert.deepEqual(fake.created, [], "nothing was created");
+    const two = await readFile(join(globalDir, "projects", "two", "config.toml"), "utf8");
+    assert.doesNotMatch(two, /adopted_at/);
   } finally {
     await daemon.close();
     app.close();

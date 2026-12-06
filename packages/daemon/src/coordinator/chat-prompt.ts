@@ -98,6 +98,8 @@ export interface ChatPromptOptions {
   taskSource?: TaskSourceId;
   /** The merged `[linear]` table; the base prompt names the adopted structure (D-096). */
   linear?: LinearConfig;
+  /** True when a Linear key resolves, so a Markdown Project still gets the proposal instructions. */
+  linearConnected?: boolean;
   /** The Project this chat belongs to (MET-407); its shim sets HARNESSD_PROJECT. */
   project?: string;
 }
@@ -106,17 +108,23 @@ export interface ChatPromptOptions {
 export function linearAdoptionNote(linear: LinearConfig | undefined): string {
   const proposal = [
     "On connect, run `harnessd ctl linear survey` and propose how this Project will use the workspace: the team, the Linear project and milestone (or none), the state mapping for backlog, ready, in_progress, in_review, done, needs_input and canceled, the area labels, and the pattern for new issues (title style, body sections, labels).",
-    "Ask a question card for each point you are unsure about: more than one team, no state that fits In Review or Needs input (options: map it to an existing state, or let harnessd create it), and any unclear project or milestone.",
-    "After the owner says yes, call `harnessd ctl linear adopt --json <file|->` with the confirmed mapping. Never edit config.toml by hand, and never create a Linear state until the owner picks that option.",
+    'Ask each unsure point with a question card, not only in prose: `harnessd ctl question --text "…" --options "Confirm,Change,Not now"`. The options are Confirm, Change and Not now, or the choices for that field, such as mapping it to an existing state or letting harnessd create it. Ask when there is more than one team, when no state fits In Review or Needs input, or when a project or milestone is unclear.',
+    'After the owner says yes, call `harnessd ctl linear adopt --json <file|->` with the confirmed mapping: team, project and milestone (or ""), the state map, area labels, the confirmed title pattern and body template. Never edit config.toml by hand, and never create a Linear state until the owner picks that option.',
   ];
   if (linear?.adopted_at === undefined) return proposal.join("\n");
   const states = Object.entries(linear?.states ?? {})
     .map(([key, name]) => `${key}=${name}`)
     .join(", ");
   const adopted = [
-    `This Project adopted the Linear workspace: team ${linear?.team_id ?? "(unset)"}, project ${linear?.project ?? "none"}, milestone ${linear?.milestone ?? "none"}, area labels ${linear?.area_labels?.join(", ") ?? "none"}.`,
+    `This Project adopted the Linear workspace: team ${linear?.team_id ?? "(unset)"}, project ${linear?.project?.trim() || "none"}, milestone ${linear?.milestone?.trim() || "none"}, area labels ${linear?.area_labels?.join(", ") || "none"}.`,
     states === "" ? "" : `The adopted state mapping is ${states}.`,
-    "File new issues through the task source with the adopted team, project, milestone and area labels unless the owner overrides them. Follow the title style, body sections and labels of the workspace's existing issues the survey showed. Do not edit the `[linear]` table by hand; a changed mapping goes through `harnessd ctl linear adopt` after the owner confirms it.",
+    linear?.title_pattern === undefined || linear.title_pattern.trim() === ""
+      ? "No title pattern was confirmed; match the workspace's existing titles."
+      : `New issue titles follow: ${linear.title_pattern}`,
+    linear?.body_template === undefined || linear.body_template.trim() === ""
+      ? "No body template was confirmed; match the workspace's existing body sections."
+      : `New issue bodies follow this template:\n\n${linear.body_template}`,
+    "File new issues through the task source with the adopted team, project, milestone and area labels unless the owner overrides them. Do not edit the `[linear]` table by hand; a changed mapping goes through `harnessd ctl linear adopt` after the owner confirms it.",
   ].filter((line) => line !== "");
   return [...proposal, ...adopted].join("\n");
 }
@@ -146,7 +154,9 @@ export async function buildChatPrompt(options: ChatPromptOptions): Promise<strin
     OWNER_PERMISSION,
     "## Task source",
     taskSourceNote(source),
-    ...(source === "linear" ? ["## Linear workspace", linearAdoptionNote(options.linear)] : []),
+    ...(source === "linear" || options.linearConnected === true
+      ? ["## Linear workspace", linearAdoptionNote(options.linear)]
+      : []),
   ];
   if (options.summary !== undefined && options.summary.trim() !== "") {
     sections.push("## Summary of the earlier conversation", options.summary.trim());

@@ -554,18 +554,41 @@ test("createState creates a workflow state in the team through the request path 
     {
       body: {
         data: {
+          team: {
+            id: TEAM_ID,
+            states: {
+              nodes: [{ id: "s-doing", name: "Doing", type: "started", color: "#123456" }],
+            },
+          },
+        },
+      },
+    },
+    {
+      body: {
+        data: {
           workflowStateCreate: {
             success: true,
-            state: { id: "s-new", name: "Needs input", type: "started" },
+            workflowState: {
+              id: "s-new",
+              name: "Needs input",
+              type: "started",
+              color: "#123456",
+            },
           },
         },
       },
     },
   ]);
   const state = await linear.createState(TEAM_ID, "Needs input", "started");
-  assert.match(sent[0]?.query ?? "", /mutation WorkflowStateCreate/);
-  assert.deepEqual(sent[0]?.variables, {
-    input: { teamId: TEAM_ID, name: "Needs input", type: "started" },
+  assert.match(sent[0]?.query ?? "", /query TeamStates/);
+  assert.match(sent[1]?.query ?? "", /mutation WorkflowStateCreate/);
+  assert.match(sent[1]?.query ?? "", /workflowState \{/);
+  assert.doesNotMatch(
+    sent[1]?.query ?? "",
+    /workflowStateCreate\(input: \$input\) \{ success state /,
+  );
+  assert.deepEqual(sent[1]?.variables, {
+    input: { teamId: TEAM_ID, name: "Needs input", type: "started", color: "#123456" },
   });
   assert.equal(state.id, "s-new");
 });

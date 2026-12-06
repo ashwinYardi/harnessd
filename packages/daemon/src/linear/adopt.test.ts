@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import type { LinearSurvey } from "@harnessd/shared";
+import type { LinearAdoptRequest, LinearSurvey } from "@harnessd/shared";
 import { parse as parseToml } from "smol-toml";
+import { loadConfig } from "../config/load.ts";
 import { HttpError } from "../server/router.ts";
 import {
   applyLinearAdoption,
@@ -29,10 +30,12 @@ const SURVEY: LinearSurvey = {
       key: "OPS",
       name: "Operations",
       states: [
-        { id: "s-todo", name: "Todo", type: "unstarted", position: 0 },
-        { id: "s-doing", name: "Doing", type: "started", position: 1 },
-        { id: "s-done", name: "Done", type: "completed", position: 2 },
-        { id: "s-canceled", name: "Canceled", type: "canceled", position: 3 },
+        { id: "s-backlog", name: "Backlog", type: "backlog", position: 0 },
+        { id: "s-todo", name: "Todo", type: "unstarted", position: 1 },
+        { id: "s-doing", name: "Doing", type: "started", position: 2 },
+        { id: "s-review", name: "In Review", type: "started", position: 3 },
+        { id: "s-done", name: "Done", type: "completed", position: 4 },
+        { id: "s-canceled", name: "Canceled", type: "canceled", position: 5 },
       ],
       labels: [
         { id: "l-api", name: "area:api" },
@@ -56,22 +59,24 @@ const SURVEY: LinearSurvey = {
 };
 
 /** The body an owner confirms for the fixture: create the missing Needs input state. */
-const BODY = {
+const BODY: LinearAdoptRequest = {
   team_id: "OPS",
   project: "Atlas",
   milestone: "Beta",
   states: {
-    backlog: "Todo",
+    backlog: "Backlog",
     ready: "Todo",
     in_progress: "Doing",
-    in_review: "Doing",
+    in_review: "In Review",
     done: "Done",
     needs_input: "Needs input",
     canceled: "Canceled",
   },
   area_labels: ["area:api"],
   createStates: ["needs_input"],
-} as const;
+  title_pattern: "[Area] Title",
+  body_template: "## Goal\n\n## Done when",
+};
 
 test("parseLinearAdoptBody checks the shape and never throws away a named state", () => {
   const parsed = parseLinearAdoptBody(BODY);
@@ -98,6 +103,8 @@ test("validateLinearAdoption checks every name against the survey", () => {
   assert.equal(plan.states.ready, "Todo");
   assert.deepEqual(plan.areaLabels, ["area:api"]);
   assert.deepEqual(plan.createStates, ["needs_input"]);
+  assert.equal(plan.titlePattern, "[Area] Title");
+  assert.equal(plan.bodyTemplate, "## Goal\n\n## Done when");
 
   try {
     validateLinearAdoption(SURVEY, {
@@ -114,6 +121,45 @@ test("validateLinearAdoption checks every name against the survey", () => {
     assert.match(error.message, /NOPE/);
     assert.equal(error.fields?.team_id !== undefined, true);
   }
+});
+
+test("canonical values: a team display name saves its key and a milestone UUID saves its name", () => {
+  const plan = validateLinearAdoption(SURVEY, {
+    team_id: "Operations",
+    project: "p-atlas",
+    milestone: "m-beta",
+    states: {
+      backlog: "Backlog",
+      ready: "Todo",
+      in_progress: "Doing",
+      in_review: "In Review",
+      done: "Done",
+      needs_input: "Needs input",
+      canceled: "Canceled",
+    },
+    createStates: ["needs_input"],
+  });
+  assert.equal(plan.teamId, "OPS");
+  assert.equal(plan.project, "Atlas");
+  assert.equal(plan.milestone, "Beta");
+});
+
+test("two harnessd states mapped to one Linear state are refused before any write", () => {
+  assert.throws(
+    () =>
+      validateLinearAdoption(SURVEY, {
+        ...BODY,
+        states: { ...BODY.states, in_review: "Doing" },
+      }),
+    (error: unknown) => {
+      assert.ok(error instanceof HttpError);
+      assert.equal(error.code, "invalid_body");
+      assert.match(error.message, /in_progress/);
+      assert.match(error.message, /in_review/);
+      assert.equal(error.fields?.["states.in_review"] !== undefined, true);
+      return true;
+    },
+  );
 });
 
 test("a missing state is allowed only when the body creates it", () => {
@@ -144,10 +190,10 @@ test("createAdoptionStates creates only the missing states, through the client",
   assert.deepEqual(created, { needs_input: "Needs input" });
   assert.deepEqual(calls, [{ team: "team-ops", name: "Needs input", type: "started" }]);
 
-  const already = validateLinearAdoption(
-    SURVEY,
-    parseLinearAdoptBody({ ...BODY, states: { ...BODY.states, needs_input: "Doing" } }),
-  );
+  const already = {
+    ...plan,
+    states: { ...plan.states, needs_input: "In Review" },
+  };
   assert.deepEqual(await createAdoptionStates(client, already), {});
 });
 
@@ -173,15 +219,17 @@ test("applyLinearAdoption writes only [linear] and keeps every comment and table
     project: "Atlas",
     milestone: "Beta",
     states: {
-      backlog: "Todo",
+      backlog: "Backlog",
       ready: "Todo",
       in_progress: "Doing",
-      in_review: "Doing",
+      in_review: "In Review",
       done: "Done",
       needs_input: "Needs input",
       canceled: "Canceled",
     },
     area_labels: ["area:api", "area:ui"],
+    title_pattern: "[Area] Title",
+    body_template: "## Goal\n\n## Done when",
     adopted_at: "2026-12-06T10:00:00.000Z",
   });
   for (const comment of [
@@ -221,21 +269,75 @@ test("writeLinearAdoption validates the new text before it writes", async () => 
   await writeFile(path, '# keep\n[linear]\nteam_id = "OPS"\n');
   await writeLinearAdoption(path, {
     team_id: "OPS",
-    milestone: "Beta",
+    project: "",
+    milestone: "",
     states: {
-      backlog: "Todo",
+      backlog: "Backlog",
       ready: "Todo",
       in_progress: "Doing",
-      in_review: "Doing",
+      in_review: "In Review",
       done: "Done",
-      needs_input: "Done",
+      needs_input: "Needs input",
       canceled: "Canceled",
     },
+    area_labels: [],
+    title_pattern: "",
+    body_template: "",
     adopted_at: "2026-12-06T10:00:00.000Z",
   });
   const text = await readFile(path, "utf8");
   assert.match(text, /# keep/);
-  assert.match(text, /milestone = "Beta"/);
+  assert.match(text, /project = ""/);
+  assert.match(text, /milestone = ""/);
+  assert.match(text, /area_labels = \[\]/);
+});
+
+test("adopting with none clears inherited global project, milestone and labels (MET-460 R7)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-adopt-none-"));
+  roots.push(root);
+  const globalDir = join(root, "global");
+  const projectDir = join(root, "global", "projects", "app");
+  await mkdir(projectDir, { recursive: true });
+  await writeFile(
+    join(globalDir, "config.toml"),
+    [
+      "[linear]",
+      'team_id = "OLD"',
+      'project = "Other"',
+      'milestone = "Old"',
+      'area_labels = ["area:other"]',
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(projectDir, "config.toml"),
+    ['repos = ["/repo"]', 'task_source = "linear"', "", "[linear]", 'team_id = "OPS"', ""].join(
+      "\n",
+    ),
+  );
+  const linear = {
+    team_id: "OPS",
+    project: "",
+    milestone: "",
+    states: {
+      backlog: "Backlog",
+      ready: "Todo",
+      in_progress: "Doing",
+      in_review: "In Review",
+      done: "Done",
+      needs_input: "Needs input",
+      canceled: "Canceled",
+    },
+    area_labels: [],
+    title_pattern: "",
+    body_template: "",
+    adopted_at: "2026-12-06T10:00:00.000Z",
+  };
+  await writeLinearAdoption(join(projectDir, "config.toml"), linear);
+  const merged = await loadConfig({ globalDir, projectDir });
+  assert.equal(merged.linear.project, "");
+  assert.equal(merged.linear.milestone, "");
+  assert.deepEqual(merged.linear.area_labels, []);
 });
 
 test("isLinearAdopted matches the linear.adopted check", () => {

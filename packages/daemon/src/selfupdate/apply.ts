@@ -349,9 +349,11 @@ export function createSelfUpdater(
     runningCommit?: string;
   },
 ) {
+  const { installRoot } = options;
   const applyUpdate = createUpdateApplier(options);
   return {
     ...(options.runningCommit ? { runningCommit: options.runningCommit } : {}),
+    installRoot,
     checkForUpdate: () => options.checkForUpdate(),
     async applyUpdate(
       target: Target,

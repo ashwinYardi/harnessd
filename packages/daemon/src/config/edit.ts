@@ -35,6 +35,57 @@ export function applyTableKey(
 }
 
 /**
+ * The line after a `key = ...` value, following a multiline array, inline table or
+ * `"""`/`'''` string to its closing line. `start` is the key's zero-based line.
+ */
+function valueEnd(lines: readonly string[], start: number): number {
+  let depth = 0;
+  let multi: '"""' | "'''" | undefined;
+  for (let i = start; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    let j = i === start ? Math.max(0, line.indexOf("=") + 1) : 0;
+    while (j < line.length) {
+      if (multi !== undefined) {
+        if (multi === '"""' && line[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (line.startsWith(multi, j)) {
+          j += 3;
+          multi = undefined;
+          continue;
+        }
+        j++;
+        continue;
+      }
+      const ch = line[j] ?? "";
+      if (ch === "#") break;
+      if (line.startsWith('"""', j) || line.startsWith("'''", j)) {
+        multi = line.slice(j, j + 3) as '"""' | "'''";
+        j += 3;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        j++;
+        while (j < line.length && line[j] !== ch) j += ch === '"' && line[j] === "\\" ? 2 : 1;
+        j++;
+        continue;
+      }
+      if (ch === "[" || ch === "{") depth++;
+      else if (ch === "]" || ch === "}") depth--;
+      j++;
+    }
+    if (multi === undefined && depth <= 0) return i + 1;
+  }
+  return lines.length;
+}
+
+/** The trailing comment of the key line or of the value's last line, outside strings. */
+function valueComment(lines: readonly string[], start: number, end: number): string | undefined {
+  return trailingComment(lines[start] ?? "") ?? trailingComment(lines[end - 1] ?? "");
+}
+
+/**
  * Sets `key` in `[table]` to a preformatted TOML value, or removes it when `value` is null.
  * The caller formats an array, an inline table or a string with its own quotes. Every other
  * line and comment stays, as {@link applyTableKey} keeps them (D-096).
@@ -62,32 +113,28 @@ export function applyTableValue(
     if (line !== undefined) {
       if (at === -1) lines.splice(header + 1, 0, line);
       else {
-        const old = lines[header + 1 + at] ?? "";
-        const comment = trailingComment(old);
-        lines[header + 1 + at] = comment === undefined ? line : `${line} ${comment}`;
+        const start = header + 1 + at;
+        const stop = valueEnd(lines, start);
+        const comment = valueComment(lines, start, stop);
+        lines.splice(start, stop - start, comment === undefined ? line : `${line} ${comment}`);
       }
     } else if (at !== -1) {
-      const old = lines[header + 1 + at] ?? "";
-      const comment = trailingComment(old);
-      if (comment !== undefined) {
-        // Keep the owner's inline comment even though its key goes (D-096).
-        lines[header + 1 + at] = comment;
-      } else {
-        lines.splice(header + 1 + at, 1);
-        end--;
+      const start = header + 1 + at;
+      const stop = valueEnd(lines, start);
+      const comment = valueComment(lines, start, stop);
+      lines.splice(start, stop - start, ...(comment === undefined ? [] : [comment]));
+      end -= stop - start - (comment === undefined ? 0 : 1);
+      if (comment === undefined) {
         const body = lines.slice(header + 1, end);
         if (body.every((l) => /^\s*(#.*)?$/.test(l))) {
-          let start = header;
-          while (start > 0 && (lines[start - 1] ?? "").trim() === "") start--;
-          lines.splice(start, end - start);
+          let from = header;
+          while (from > 0 && (lines[from - 1] ?? "").trim() === "") from--;
+          lines.splice(from, end - from);
         }
       }
     }
   }
-  const out = lines
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/\n+$/, "");
+  const out = lines.join("\n").replace(/\n+$/, "");
   return out === "" ? "" : `${out}\n`;
 }
 

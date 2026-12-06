@@ -32,15 +32,20 @@ export const STATE_CREATE_TYPES: Record<LinearStateKey, WorkflowStateType> = {
 
 /** The owner's confirmed mapping, checked against a fresh survey. */
 export interface LinearAdoptionPlan {
-  /** The team to save; the key or id the body named, trimmed. */
+  /** The canonical team key the Ready and board filters use. */
   teamId: string;
   team: LinearSurveyTeam;
-  project?: string;
+  /** The canonical project name; "" means none. */
+  project: string;
   projectId?: string;
-  milestone?: string;
+  /** The canonical milestone name; "" means none. */
+  milestone: string;
   /** Every harnessd state, whether the body named it or today's name applies. */
   states: Record<LinearStateKey, string>;
-  areaLabels?: string[];
+  /** The confirmed area labels; [] means none. */
+  areaLabels: string[];
+  titlePattern: string;
+  bodyTemplate: string;
   /** The states to create, checked against the survey. */
   createStates: LinearStateKey[];
 }
@@ -69,6 +74,8 @@ const BODY_KEYS = new Set([
   "states",
   "area_labels",
   "createStates",
+  "title_pattern",
+  "body_template",
 ]);
 
 /**
@@ -127,6 +134,14 @@ export function parseLinearAdoptBody(body: unknown): LinearAdoptRequest {
     }
     out.area_labels = [...new Set(body.area_labels.map((label) => (label as string).trim()))];
   }
+  for (const key of ["title_pattern", "body_template"] as const) {
+    if (body[key] !== undefined) {
+      if (typeof body[key] !== "string") {
+        throw invalid(`${key} must be a string`, { [key]: "Enter text, or an empty string." });
+      }
+      out[key] = body[key] as string;
+    }
+  }
   if (body.createStates !== undefined) {
     if (
       !Array.isArray(body.createStates) ||
@@ -171,7 +186,7 @@ export function validateLinearAdoption(
   const create = new Set(createStates);
   const fields: Record<string, string> = {};
 
-  let project: string | undefined;
+  let project = "";
   let projectId: string | undefined;
   if (body.project !== undefined) {
     const found = team.projects.find(
@@ -180,12 +195,13 @@ export function validateLinearAdoption(
     if (found === undefined) {
       fields.project = `Unknown project "${body.project}".`;
     } else {
-      project = body.project;
+      // D-096: save the name the source reads, whichever form the owner gave.
+      project = found.name;
       projectId = found.id;
     }
   }
 
-  let milestone: string | undefined;
+  let milestone = "";
   if (body.milestone !== undefined) {
     if (body.project === undefined || projectId === undefined) {
       fields.milestone = "A milestone needs a project this workspace has.";
@@ -199,7 +215,8 @@ export function validateLinearAdoption(
       if (found === undefined) {
         fields.milestone = `Unknown milestone "${body.milestone}".`;
       } else {
-        milestone = body.milestone;
+        // Issue creation resolves a milestone by name, so save that form.
+        milestone = found.name;
       }
     }
   }
@@ -212,28 +229,47 @@ export function validateLinearAdoption(
     if (!exists && !create.has(key)) fields[`states.${key}`] = `Unknown state "${name}".`;
   }
 
-  if (body.area_labels !== undefined) {
-    const unknown = body.area_labels.filter(
-      (label) => !team.labels.some((candidate) => sameName(candidate.name, label)),
+  // linearStateInverse maps a Linear name back to one harnessd state. Two keys on one name
+  // would make a read come back as whichever key is later, so refuse the ambiguity (D-096).
+  for (const [index, key] of LINEAR_STATE_KEYS.entries()) {
+    const clash = LINEAR_STATE_KEYS.slice(0, index).find((other) =>
+      sameName(states[other], states[key]),
     );
-    if (unknown.length > 0) {
-      fields.area_labels = `Unknown label${unknown.length === 1 ? "" : "s"} ${unknown
-        .map((label) => `"${label}"`)
-        .join(", ")}.`;
+    if (clash !== undefined) {
+      const message = `"${clash}" and "${key}" both map to "${states[key]}".`;
+      fields[`states.${key}`] = message;
+      fields[`states.${clash}`] = message;
     }
+  }
+
+  let areaLabels: string[] = [];
+  if (body.area_labels !== undefined) {
+    const names: string[] = [];
+    for (const label of body.area_labels) {
+      const found = team.labels.find((candidate) => sameName(candidate.name, label));
+      if (found === undefined) {
+        fields.area_labels = `Unknown label "${label}".`;
+      } else if (!names.includes(found.name)) {
+        names.push(found.name);
+      }
+    }
+    areaLabels = names;
   }
 
   if (Object.keys(fields).length > 0) {
     throw invalid("Linear has no such name in this workspace", fields);
   }
   return {
-    teamId: body.team_id,
+    // The Ready and board filters read a non-UUID team id as a key.
+    teamId: team.key,
     team,
-    ...(project === undefined ? {} : { project }),
+    project,
     ...(projectId === undefined ? {} : { projectId }),
-    ...(milestone === undefined ? {} : { milestone }),
+    milestone,
     states,
-    ...(body.area_labels === undefined ? {} : { areaLabels: body.area_labels }),
+    areaLabels,
+    titlePattern: body.title_pattern ?? "",
+    bodyTemplate: body.body_template ?? "",
     createStates,
   };
 }
@@ -258,6 +294,21 @@ export async function createAdoptionStates(
   return created;
 }
 
+/** The `[linear]` values an adoption writes, all canonical and with explicit "none" values. */
+export interface LinearAdoptionWrite {
+  team_id: string;
+  /** "" means no project filter; it clears an inherited global value. */
+  project: string;
+  /** "" means no milestone; it clears an inherited global value. */
+  milestone: string;
+  states: Record<LinearStateKey, string>;
+  /** [] means no area labels; it clears an inherited global value. */
+  area_labels: string[];
+  title_pattern: string;
+  body_template: string;
+  adopted_at: string;
+}
+
 /** A TOML array of strings, as config.toml writes it. */
 function tomlStrings(values: readonly string[]): string {
   return `[${values.map((value) => JSON.stringify(value)).join(", ")}]`;
@@ -265,31 +316,17 @@ function tomlStrings(values: readonly string[]): string {
 
 /**
  * Writes only the `[linear]` table of config.toml text (D-026, D-096): the team, project,
- * milestone, every `[linear.states]` entry, the area labels and `adopted_at`. Every other line
- * and comment stays. The caller validates the result before it writes.
+ * milestone, every `[linear.states]` entry, the area labels, the confirmed issue conventions
+ * and `adopted_at`. `project` and `milestone` are always written, as "" for none, so a global
+ * value the owner did not confirm cannot come back. Every other line and comment stays.
  */
-export function applyLinearAdoption(
-  text: string,
-  linear: {
-    team_id: string;
-    project?: string;
-    milestone?: string;
-    states: Record<LinearStateKey, string>;
-    area_labels?: string[];
-    adopted_at: string;
-  },
-): string {
+export function applyLinearAdoption(text: string, linear: LinearAdoptionWrite): string {
   let next = applyTableKey(text, "linear", "team_id", linear.team_id);
-  next = applyTableKey(next, "linear", "project", linear.project ?? null);
-  next = applyTableKey(next, "linear", "milestone", linear.milestone ?? null);
-  next = applyTableValue(
-    next,
-    "linear",
-    "area_labels",
-    linear.area_labels === undefined || linear.area_labels.length === 0
-      ? null
-      : tomlStrings(linear.area_labels),
-  );
+  next = applyTableKey(next, "linear", "project", linear.project);
+  next = applyTableKey(next, "linear", "milestone", linear.milestone);
+  next = applyTableValue(next, "linear", "area_labels", tomlStrings(linear.area_labels));
+  next = applyTableKey(next, "linear", "title_pattern", linear.title_pattern);
+  next = applyTableKey(next, "linear", "body_template", linear.body_template);
   for (const key of LINEAR_STATE_KEYS) {
     next = applyTableKey(next, "linear.states", key, linear.states[key]);
   }
@@ -297,27 +334,36 @@ export function applyLinearAdoption(
 }
 
 /**
- * Reads one Project config.toml, applies the adoption, runs the config validator on the new
- * text, then writes it under the same lock every config save uses. A failed validation
- * writes nothing.
+ * Reads the Project config, applies the adoption and runs the config validator on the new
+ * text. It returns the text without writing, so the caller can create the Linear states only
+ * after the config is known to be valid (MET-460 R8).
+ */
+export async function prepareLinearAdoption(
+  configPath: string,
+  linear: LinearAdoptionWrite,
+): Promise<string> {
+  const text = await readFile(configPath, "utf8");
+  const next = applyLinearAdoption(text, linear);
+  parseConfigText(next, configPath, "project");
+  return next;
+}
+
+/** Writes text an adoption already validated, under the same lock every config save uses. */
+export async function writePreparedConfig(configPath: string, text: string): Promise<void> {
+  await withFileLock(configPath, () => writeFile(configPath, text));
+}
+
+/**
+ * The whole write for a caller that needs no remote state: prepare, validate, then write.
+ * The adopt route uses {@link prepareLinearAdoption} and {@link writePreparedConfig} so it
+ * creates the Linear states only after validation.
  */
 export async function writeLinearAdoption(
   configPath: string,
-  linear: {
-    team_id: string;
-    project?: string;
-    milestone?: string;
-    states: Record<LinearStateKey, string>;
-    area_labels?: string[];
-    adopted_at: string;
-  },
+  linear: LinearAdoptionWrite,
 ): Promise<void> {
-  await withFileLock(configPath, async () => {
-    const text = await readFile(configPath, "utf8");
-    const next = applyLinearAdoption(text, linear);
-    parseConfigText(next, configPath, "project");
-    await writeFile(configPath, next);
-  });
+  const next = await prepareLinearAdoption(configPath, linear);
+  await writePreparedConfig(configPath, next);
 }
 
 /**
@@ -330,7 +376,9 @@ export function isLinearAdopted(linear: LinearConfig | undefined): boolean {
   return (
     linear.states === undefined &&
     linear.milestone === undefined &&
-    linear.area_labels === undefined
+    linear.area_labels === undefined &&
+    linear.title_pattern === undefined &&
+    linear.body_template === undefined
   );
 }
 
@@ -342,6 +390,8 @@ export function linearAdoptionView(linear: LinearConfig): LinearAdoption {
     ...(linear.milestone === undefined ? {} : { milestone: linear.milestone }),
     ...(linear.states === undefined ? {} : { states: { ...linear.states } }),
     ...(linear.area_labels === undefined ? {} : { area_labels: [...linear.area_labels] }),
+    ...(linear.title_pattern === undefined ? {} : { title_pattern: linear.title_pattern }),
+    ...(linear.body_template === undefined ? {} : { body_template: linear.body_template }),
     ...(linear.adopted_at === undefined ? {} : { adopted_at: linear.adopted_at }),
     adopted: isLinearAdopted(linear),
   };

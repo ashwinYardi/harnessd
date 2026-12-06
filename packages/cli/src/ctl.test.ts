@@ -896,6 +896,37 @@ test("ctl linear adopt --json - reads stdin, and a missing --json is a usage err
   assert.deepEqual(missing.calls, []);
 });
 
+test("ctl question posts one question card with its options (MET-460)", async () => {
+  const card = { id: "q1", type: "question", options: ["Confirm", "Change", "Not now"] };
+  const result = await run(
+    [
+      "--project",
+      "alpha",
+      "question",
+      "--text",
+      "Confirm this mapping?",
+      "--options",
+      "Confirm,Change,Not now",
+      "--recommendation",
+      "Confirm",
+    ],
+    { fetch: async () => json(card) },
+  );
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, card);
+  assert.deepEqual(result.calls, [
+    {
+      url: `${URL_BASE}/api/projects/alpha/coordinator/questions`,
+      method: "POST",
+      body: {
+        question: "Confirm this mapping?",
+        options: ["Confirm", "Change", "Not now"],
+        recommendation: "Confirm",
+      },
+    },
+  ]);
+});
+
 test("ctl linear survey refuses a repo with no Project and an unknown subcommand (MET-459)", async () => {
   const home = await homeWithDaemon();
   const missing = await run(["linear", "survey"], { home });

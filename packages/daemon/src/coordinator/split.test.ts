@@ -13,6 +13,7 @@ import {
   partMarker,
   qaSize,
   readPartMarker,
+  readPartRepo,
   type SplitLinear,
   splitIssue,
 } from "./split.ts";
@@ -122,6 +123,34 @@ test("markers round-trip and number repeated roles", () => {
     "backend-2",
     "backend-3",
   ]);
+});
+
+test("the Repo line is the first brief line before Goal; no line means the working repo (MET-454, D-097)", async () => {
+  const repos = [
+    { name: "api", path: "/w/api", origin: "acme/api" },
+    { name: "web", path: "/w/web" },
+  ];
+  const parts = [plan[0] as PlanPart, { ...(plan[1] as PlanPart), repo: "web" }];
+  const { linear } = fakeLinear();
+  const result = await splitIssue(parent, parts, linear, undefined, [], { repos });
+  const [first, second] = result.parts;
+  assert.ok(first !== undefined && second !== undefined);
+  assert.match(first.description, /\*\*Repo\*\*: api \(acme\/api\)/);
+  assert.match(second.description, /\*\*Repo\*\*: web\n/);
+  assert.ok(first.description.indexOf("**Repo**") < first.description.indexOf("**Goal**"));
+  assert.equal(readPartRepo(first.description), "api");
+  assert.equal(readPartRepo(second.description), "web");
+  assert.equal(
+    readPartRepo(formatPartDescription(parent, plan[0] as PlanPart, "backend")),
+    undefined,
+    "an older body has no Repo line",
+  );
+  const note = formatSplitComment(result, "Two repos.", undefined, {
+    plan: parts,
+    workingRepo: "api",
+  });
+  assert.match(note, /on api:/);
+  assert.match(note, /on web:/);
 });
 
 test("extractSection reads bold and heading sections up to the next one", () => {

@@ -233,6 +233,7 @@ const OLD_ROUTES = [
   "GET /api/issues/:key",
   "POST /api/coordinator/messages",
   "GET /api/coordinator/messages",
+  "POST /api/coordinator/questions",
   "POST /api/coordinator/stop",
   "POST /api/coordinator/questions/:id/answer",
   "GET /api/coordinator/state",
@@ -286,6 +287,7 @@ const PROJECT_ROUTES = [
   "GET /api/issues/:key",
   "POST /api/coordinator/messages",
   "GET /api/coordinator/messages",
+  "POST /api/coordinator/questions",
   "POST /api/coordinator/stop",
   "POST /api/coordinator/questions/:id/answer",
   "GET /api/coordinator/state",
@@ -1531,6 +1533,46 @@ test("GET adoption answers the saved mapping, unadopted before a confirmation (M
       milestone: "Beta",
       adopted: false,
     });
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("GET adoption follows the linear.adopted check, not adopted_at alone (MET-460 R11)", async () => {
+  let state: Check["state"] = "ok";
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
+    [join(globalDir, "projects", "app", "config.toml")]: [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      'adopted_at = "2026-12-06T10:00:00.000Z"',
+      "",
+    ].join("\n"),
+  });
+  const { app } = await makeApp({
+    files,
+    checks: async () => [
+      {
+        id: "linear.adopted",
+        state,
+        detail: state === "ok" ? "workspace adopted" : "no key is saved",
+        fix: state === "ok" ? "" : "Paste a Linear key.",
+      },
+    ],
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const okAnswer = await fetch(`${daemon.url}/api/projects/app/linear/adoption`);
+    assert.equal(((await okAnswer.json()) as { adopted: boolean }).adopted, true);
+
+    state = "missing";
+    const missing = await fetch(`${daemon.url}/api/projects/app/linear/adoption`);
+    const body = (await missing.json()) as { adopted: boolean; reason?: string };
+    assert.equal(body.adopted, false);
+    assert.match(body.reason ?? "", /no key/);
   } finally {
     await daemon.close();
     app.close();
