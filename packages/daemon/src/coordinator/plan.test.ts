@@ -174,6 +174,7 @@ test("parsePlanReply parses qa, and a missing qa means repo", () => {
     ["none", "none"],
     ["verify", "verify"],
     ["repo", "repo"],
+    ["project", "project"],
     ["tests", "verify"],
     ["agent", "repo"],
   ] as const) {
@@ -188,7 +189,8 @@ test("parsePlanReply parses qa, and a missing qa means repo", () => {
   for (const qa of ["test", "human", "", 5, null, true]) {
     const parsed = parsePlanReply(reply([brief({ qa })]));
     assert.equal(parsed.ok, false, JSON.stringify(qa));
-    if (!parsed.ok) assert.match(parsed.error, /parts\[0\]\.qa: expected none, verify or repo/);
+    if (!parsed.ok)
+      assert.match(parsed.error, /parts\[0\]\.qa: expected none, verify, repo or project/);
   }
 });
 
@@ -431,6 +433,43 @@ test("the qa_mode fix says to set qa to repo, even with a Verify command (MET-25
     assert.match(PLAN_RULE_FIXES.qa_mode, /set qa to repo/);
     assert.doesNotMatch(PLAN_RULE_FIXES.qa_mode, /Verify command/);
   }
+});
+
+test("qa_project needs two Project repos with kind and a reason, else use repo (D-084)", () => {
+  const parsed = (fields: Record<string, unknown> = {}) => {
+    const plan = parsePlanReply(reply([brief({ qa: "project", ...fields })]));
+    assert.equal(plan.ok, true);
+    return plan.ok ? plan.parts : [];
+  };
+  const two = {
+    repos: [
+      { name: "app", qa: { kind: "web" } },
+      { name: "api", qa: { kind: "api" } },
+      { name: "docs" },
+    ],
+  };
+  assert.deepEqual(checkPlan(parsed(), issue(), undefined, [], two), []);
+  // A frontend part may use project, because it needs the running product (D-016).
+  const frontend = parsed({ role: "frontend", files: ["packages/ui/app/src/x.tsx"] });
+  assert.deepEqual(checkPlan(frontend, issue(), undefined, [], two), []);
+
+  for (const [project, why] of [
+    [{ repos: [{ name: "app", qa: { kind: "web" } }] }, "one repo"],
+    [{ repos: [{ name: "app", qa: { kind: "web" } }, { name: "docs" }] }, "one live repo"],
+  ] as const) {
+    const errors = checkPlan(parsed(), issue(), undefined, [], project).filter(
+      (error) => error.rule === "qa_project",
+    );
+    assert.equal(errors.length, 1, why);
+    assert.match(text(errors), /use repo/, why);
+    assert.match(PLAN_RULE_FIXES.qa_project, /set qa to repo/, why);
+  }
+
+  const blank = checkPlan(parsed({ scopeReason: "  " }), issue(), undefined, [], two).filter(
+    (error) => error.rule === "qa_project",
+  );
+  assert.equal(blank.length, 1);
+  assert.match(text(blank), /why one repo's app is not enough/);
 });
 
 test("parsePlanReply parses review and qa, with their defaults and aliases (D-084)", () => {

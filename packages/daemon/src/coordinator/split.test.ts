@@ -502,6 +502,30 @@ test("the split note shows each part's review and QA with its reason", async () 
   assert.ok(note.endsWith("Reason: Two areas.\n"), note);
 });
 
+test("a project part writes '**QA**: project' and the note shows its reason (D-096)", async () => {
+  const { linear, creates } = fakeLinear();
+  const parts = scoped([
+    { qa: "project", review: "yes", scopeReason: "The API and the app must run together." },
+    {
+      qa: "repo",
+      review: "yes",
+      scopeReason: "The UI needs its own running app.",
+      role: "frontend",
+      files: ["packages/ui/app/src/x.tsx"],
+    },
+  ]);
+  const result = await splitIssue(parent, parts, linear);
+  assert.ok(
+    creates[0]?.description.includes("**QA**: project\n**Review**: yes\n"),
+    creates[0]?.description,
+  );
+  const note = formatSplitComment(result, "Two apps.", undefined, { plan: parts });
+  assert.ok(
+    note.includes("  Scope: review: yes, QA: project — The API and the app must run together.\n"),
+    note,
+  );
+});
+
 test("a label override reads 'QA: verify (label qa:verify; plan: repo)' in the note", async () => {
   const { linear } = fakeLinear();
   const parts = scoped([

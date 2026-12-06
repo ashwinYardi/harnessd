@@ -30,12 +30,13 @@ function body(lines: { qa?: string; review?: string; files?: string[]; role?: st
   ].join("\n");
 }
 
-test("each of the five labels is read, ignoring case and whitespace", () => {
+test("each of the six labels is read, ignoring case and whitespace", () => {
   assert.deepEqual(readScopeLabels(["review:yes"]), { review: "yes", conflicts: [] });
   assert.deepEqual(readScopeLabels([" Review:No "]), { review: "no", conflicts: [] });
   assert.deepEqual(readScopeLabels(["qa:none"]), { qa: "none", conflicts: [] });
   assert.deepEqual(readScopeLabels(["QA:Verify"]), { qa: "verify", conflicts: [] });
   assert.deepEqual(readScopeLabels(["  qa:repo\t"]), { qa: "repo", conflicts: [] });
+  assert.deepEqual(readScopeLabels(["qa:project"]), { qa: "project", conflicts: [] });
   assert.deepEqual(readScopeLabels(["ui", "p1", "qa: repo", "review"]), { conflicts: [] });
 });
 
@@ -53,6 +54,7 @@ test("the body readers map tests and agent, and default a missing line", () => {
   assert.equal(readPartQa("**QA**: none"), "none");
   assert.equal(readPartQa("**QA**: verify"), "verify");
   assert.equal(readPartQa("**QA**: repo"), "repo");
+  assert.equal(readPartQa("**QA**: project"), "project");
   assert.equal(readPartQa("**QA**: tests"), "verify");
   assert.equal(readPartQa("**QA**: agent"), "repo");
   assert.equal(readPartQa("no line"), "repo");
@@ -101,6 +103,70 @@ test("each label wins over the plan", () => {
     }).review,
     "yes",
   );
+});
+
+test("qa:project wins over the plan when the Project has two live repos (D-096)", () => {
+  const project = {
+    repos: [
+      { name: "app", qa: { kind: "web" } },
+      { name: "api", qa: { kind: "api" } },
+    ],
+  };
+  const scope = effectiveScope({
+    body: body({ qa: "repo" }),
+    labels: ["qa:project"],
+    protectedPaths: PROTECTED,
+    project,
+  });
+  assert.equal(scope.qa, "project");
+  assert.equal(scope.qaLabel, "qa:project");
+  assert.equal(scope.planQa, "repo");
+  assert.deepEqual(scope.notes, []);
+
+  const fromPlan = effectiveScope({
+    body: body({ qa: "project" }),
+    labels: [],
+    protectedPaths: PROTECTED,
+    project,
+  });
+  assert.equal(fromPlan.qa, "project");
+});
+
+test("qa:project falls back to repo with one note where project is not valid (D-096)", () => {
+  const one = { repos: [{ name: "app", qa: { kind: "web" } }] };
+  const labelled = effectiveScope({
+    body: body({ qa: "repo" }),
+    labels: ["qa:project"],
+    protectedPaths: PROTECTED,
+    project: one,
+  });
+  assert.equal(labelled.qa, "repo");
+  assert.equal(labelled.qaLabel, "qa:project");
+  assert.deepEqual(labelled.notes, [
+    "qa:project: project QA needs two Project repos with [qa] kind, using repo",
+  ]);
+
+  const planned = effectiveScope({
+    body: body({ qa: "project" }),
+    labels: [],
+    protectedPaths: PROTECTED,
+    project: one,
+  });
+  assert.equal(planned.qa, "repo");
+  assert.deepEqual(planned.notes, [
+    "plan: project QA needs two Project repos with [qa] kind, using repo",
+  ]);
+
+  // A conflicting qa label cancels the project label before the fallback runs.
+  const cancelled = effectiveScope({
+    body: body({ qa: "repo" }),
+    labels: ["qa:project", "qa:none"],
+    protectedPaths: PROTECTED,
+    project: one,
+  });
+  assert.equal(cancelled.qa, "repo");
+  assert.equal(cancelled.qaLabel, undefined);
+  assert.deepEqual(cancelled.notes, ["conflicting qa labels, plan choice kept"]);
 });
 
 test("a conflicting pair keeps the plan choice and notes it", () => {

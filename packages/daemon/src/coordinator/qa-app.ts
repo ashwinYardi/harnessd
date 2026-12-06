@@ -52,6 +52,10 @@ export interface QaAppInput {
   cwd: string;
   /** `HARNESSD_QA_AREA`: the part's role. */
   area: "backend" | "frontend";
+  /** The port to use, so a project round knows every app's url before it starts one. */
+  port?: number;
+  /** Extra names for build, seed, start and health, such as the other apps' urls (D-096). */
+  extraEnv?: Record<string, string>;
   /** The round's remaining budget, which bounds build, seed and health (D-014). */
   budgetMs?: number;
   /** Where `qa.env` names are read from; default the daemon's environment. */
@@ -131,6 +135,7 @@ export function appEnvironment(
   area: "backend" | "frontend",
   env: NodeJS.ProcessEnv = process.env,
   log?: (line: string) => void,
+  extraEnv: Record<string, string> = {},
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const name of BASE_APP_ENV) {
@@ -145,6 +150,23 @@ export function appEnvironment(
       continue;
     }
     out[name] = value;
+  }
+  return { ...out, ...extraEnv };
+}
+
+/** The env name for one repo's url: the repo name upper case, with `-` as `_` (D-096). */
+export function qaUrlName(repo: string): string {
+  return repo.toUpperCase().replaceAll("-", "_");
+}
+
+/** `HARNESSD_QA_URL_<NAME>` for every started app that has a url (D-096). */
+export function qaUrlEnv(
+  apps: ReadonlyArray<{ name: string; url?: string | undefined }>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const app of apps) {
+    if (app.url === undefined || app.url === "") continue;
+    out[`HARNESSD_QA_URL_${qaUrlName(app.name)}`] = app.url;
   }
   return out;
 }
@@ -530,7 +552,7 @@ export async function startQaApp(input: QaAppInput): Promise<QaAppStart> {
   const graceMs = input.graceMs ?? APP_KILL_GRACE_MS;
   const budget = input.budgetMs ?? APP_STEP_TIMEOUT_MS;
   const deadline = now() + Math.max(budget, 1);
-  const env = appEnvironment(qa, area, daemonEnv, log);
+  const env = appEnvironment(qa, area, daemonEnv, log, input.extraEnv ?? {});
   const noop: QaApp = { ...(kind === undefined ? {} : { kind }), stop: async () => {} };
 
   const failed = (step: QaAppStep, result: CommandResult, timeoutMs: number): QaAppStart => ({
@@ -581,7 +603,7 @@ export async function startQaApp(input: QaAppInput): Promise<QaAppStart> {
   }
   let port: number;
   try {
-    port = await freePort();
+    port = input.port ?? (await freePort());
   } catch (error) {
     return { ok: false, step: "start", detail: "(no output)", error: message(error) };
   }
