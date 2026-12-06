@@ -1965,6 +1965,97 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /**
+   * Closes the QA sub-issue and the parent of a split whose parts were all human-merged before
+   * QA ran (MET-421). `finish()` in merge.ts only runs for a `merges` entry, and QA dispatch
+   * keeps only parts In Review, so such a parent otherwise waits forever and holds its
+   * max_parents slot (D-050). Everything comes from the split record and Linear on each tick,
+   * so a restart or a crash between writes needs no extra state. repairSplits then drops the
+   * record and records the D-040 done metric on the same tick.
+   */
+  async function closeMergedParents(s: LoopState): Promise<void> {
+    for (const [id, record] of Object.entries(s.splits ?? {})) {
+      const qaId = record.qa;
+      if (qaId === undefined) continue;
+      let parent: Issue;
+      try {
+        parent = await linear.getIssue(id);
+      } catch (error) {
+        log(`${record.key}: could not read it for the merged-before-QA check: ${message(error)}`);
+        continue;
+      }
+      const parentState = parent.state.toLowerCase();
+      if (parentState !== "in progress" && parentState !== "in review") continue;
+      let children: LinkedIssue[];
+      try {
+        children = await linear.listChildren(id);
+      } catch (error) {
+        log(
+          `${record.key}: could not read its parts for the merged-before-QA check: ${message(error)}`,
+        );
+        continue;
+      }
+      const parts = record.parts.map((partId) => children.find((child) => child.id === partId));
+      // A part Linear no longer lists is not merged: leave the parent to a human.
+      if (parts.some((part) => part === undefined)) continue;
+      const found = parts as LinkedIssue[];
+      // At least one part merged; every part is Done, or Canceled because it never got a PR.
+      if (!found.some((part) => part.state.toLowerCase() === "done")) continue;
+      if (
+        !found.every((part) => part.state.toLowerCase() === "done" || isCanceledState(part.state))
+      )
+        continue;
+      // A gate entry, an unsettled QA verdict or a review round still owns this parent.
+      if (s.merges.some((entry) => entry.parentId === id)) continue;
+      if (
+        record.parts.some(
+          (partId) =>
+            s.pendingReview?.[partId] !== undefined ||
+            s.pendingReviewSettle?.[partId] !== undefined,
+        )
+      )
+        continue;
+      let qa: Issue;
+      try {
+        qa = await linear.getIssue(qaId);
+      } catch (error) {
+        log(
+          `${record.key}: could not read ${qaId} for the merged-before-QA check: ${message(error)}`,
+        );
+        continue;
+      }
+      const qaState = qa.state.toLowerCase();
+      // A parent or QA in Needs input waits for a human (D-057); never fight that move.
+      if (qaState === "needs input") continue;
+      const qaDone = qaState === "done" || isCanceledState(qa.state);
+      if (!qaDone && qaState !== "backlog" && qaState !== "ready" && qaState !== "in progress")
+        continue;
+      if (s.pendingQa?.[qaId] !== undefined) continue;
+      if (s.inFlight.some((run) => run.issueId === qaId) || live.has(qaId)) continue;
+      // Writes in order, each left to the next tick when it fails.
+      if (!qaDone) {
+        if (
+          !(await safely(`comment on ${qa.key}`, () =>
+            linear.comment(qaId, "**harnessd merge**: all parts merged before QA; no QA round."),
+          ))
+        )
+          continue;
+        if (!(await safely(`move ${qa.key} to Done`, () => linear.moveTo(qaId, "Done")))) continue;
+      }
+      if (
+        !(await safely(`comment on ${record.key}`, () =>
+          linear.comment(
+            id,
+            `**harnessd merge**: every part merged before QA. ${record.key} is Done.`,
+          ),
+        ))
+      )
+        continue;
+      if (!(await safely(`move ${record.key} to Done`, () => linear.moveTo(id, "Done")))) continue;
+      log(`${record.key}: every part merged before QA, ${qa.key} closed, Done`);
+    }
+  }
+
+  /**
    * Drops a split record once Linear shows the parent Done or Canceled (MET-154). The record
    * only guards splitReady against a stale read, so it must not outlive the parent. A read
    * error keeps it, and a later tick sweeps it again.
@@ -4630,6 +4721,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Before dispatch, so QA can start on the same tick: a shipped part Linear moved back to
     // In Progress is In Review again (MET-128). It runs while a self-update waits: it starts nothing.
     await repairShipped(s);
+    // Before repairSplits, so the same tick drops the record and records the done metric (D-040).
+    await closeMergedParents(s);
     await repairSplits(s);
     // Once after start, before dispatch: a previous process's leftover goes back to Ready
     // (MET-214). It starts nothing on its own and runs while a self-update waits.

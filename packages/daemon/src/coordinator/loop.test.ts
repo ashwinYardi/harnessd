@@ -4568,6 +4568,156 @@ test("a failed part Done move retries after a restart without repeating the comm
   assert.deepEqual(restarted.pings, [], "the merge notice is not repeated");
 });
 
+/**
+ * A split parent whose parts a human merged before QA ran (MET-421): both parts Done, the QA
+ * sub-issue still open, and the split record a daemon restart would find.
+ */
+function mergedBeforeQaFixture(linear = new FakeLinear()) {
+  const parent = linear.add({
+    title: "Split parent",
+    state: "In Progress",
+    description: BODY("M"),
+  });
+  const first = linear.add({
+    title: "API",
+    parentId: parent.id,
+    state: "Done",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const second = linear.add({
+    title: "UI",
+    parentId: parent.id,
+    state: "Done",
+    description: `${partMarker("frontend")}\n**Size**: S`,
+  });
+  const qa = linear.add({
+    title: "QA: Split parent",
+    parentId: parent.id,
+    state: "Ready",
+    description: `${partMarker("qa")}\n**Size**: M`,
+  });
+  const state = emptyLoopState();
+  state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [first.id, second.id],
+      qa: qa.id,
+      at: "2026-12-04T10:00:00.000Z",
+    },
+  };
+  return { linear, parent, first, second, qa, state };
+}
+
+test("a split parent whose parts were all merged before QA closes its QA and reaches Done", async () => {
+  const fx = mergedBeforeQaFixture();
+  const store = memoryStore(fx.state);
+  const t = setup({ linear: fx.linear, store });
+
+  await t.loop.tick();
+
+  assert.equal(fx.qa.state, "Done");
+  assert.equal(fx.parent.state, "Done");
+  assert.match(
+    t.linear.comments.find((c) => c.key === fx.qa.key)?.body ?? "",
+    /\*\*harnessd merge\*\*: all parts merged before QA; no QA round\./,
+  );
+  assert.match(
+    t.linear.comments.find((c) => c.key === fx.parent.key)?.body ?? "",
+    new RegExp(`every part merged before QA\\. ${fx.parent.key} is Done\\.`),
+  );
+  assert.equal(store.state.splits?.[fx.parent.id], undefined, "the split record is gone");
+  assert.equal(t.adapter.tasks.length, 0, "no QA run starts");
+  assert.ok(
+    t.logs.includes(`${fx.parent.key}: every part merged before QA, ${fx.qa.key} closed, Done`),
+    t.logs.join("\n"),
+  );
+});
+
+test("a stale split record closes the parent on the first tick after a restart", async () => {
+  const fx = mergedBeforeQaFixture();
+  // The first process leaves the parent alone while it is in Needs input.
+  fx.parent.state = "Needs input";
+  const store = memoryStore(fx.state);
+  const before = setup({ linear: fx.linear, store });
+  await before.loop.tick();
+  assert.equal(fx.parent.state, "Needs input");
+  assert.ok(store.state.splits?.[fx.parent.id], "the record stays in the file");
+
+  fx.parent.state = "In Progress";
+  const restarted = setup({ linear: fx.linear, store });
+  await restarted.loop.tick();
+
+  assert.equal(fx.parent.state, "Done");
+  assert.equal(fx.qa.state, "Done");
+  assert.equal(store.state.splits?.[fx.parent.id], undefined, "the stale record is dropped");
+  assert.deepEqual(restarted.pings, [], "no Slack notice");
+});
+
+test("a QA sub-issue already Done finishes only the parent, with no second QA comment", async () => {
+  const fx = mergedBeforeQaFixture();
+  fx.qa.state = "Done";
+  const store = memoryStore(fx.state);
+  const t = setup({ linear: fx.linear, store });
+
+  await t.loop.tick();
+
+  assert.equal(fx.parent.state, "Done");
+  assert.equal(
+    t.linear.comments.filter((c) => c.key === fx.qa.key).length,
+    0,
+    "the QA step is skipped",
+  );
+  assert.equal(t.linear.comments.filter((c) => c.key === fx.parent.key).length, 1);
+  assert.equal(store.state.splits?.[fx.parent.id], undefined);
+});
+
+test("a part still In Review keeps the QA round and the parent open", async () => {
+  const fx = mergedBeforeQaFixture();
+  fx.second.state = "In Review";
+  const store = memoryStore(fx.state);
+  const t = setup({ linear: fx.linear, store });
+
+  await t.loop.tick();
+
+  assert.notEqual(fx.parent.state, "Done", "the parent stays open");
+  assert.notEqual(fx.qa.state, "Done", "the QA sub-issue keeps its round");
+  assert.ok(store.state.splits?.[fx.parent.id], "the split record stays");
+  assert.equal(
+    t.linear.comments.filter((c) => c.key === fx.parent.key).length,
+    0,
+    "no close comment",
+  );
+});
+
+test("a parent in Needs input whose parts were all merged is left alone", async () => {
+  const fx = mergedBeforeQaFixture();
+  fx.parent.state = "Needs input";
+  const store = memoryStore(fx.state);
+  const t = setup({ linear: fx.linear, store });
+
+  await t.loop.tick();
+
+  assert.equal(fx.parent.state, "Needs input");
+  assert.equal(fx.qa.state, "Ready");
+  assert.deepEqual(t.linear.comments, []);
+  assert.ok(store.state.splits?.[fx.parent.id], "the split record stays");
+});
+
+test("a parent whose parts are all Canceled is left alone", async () => {
+  const fx = mergedBeforeQaFixture();
+  fx.first.state = "Canceled";
+  fx.second.state = "Canceled";
+  const store = memoryStore(fx.state);
+  const t = setup({ linear: fx.linear, store });
+
+  await t.loop.tick();
+
+  assert.equal(fx.parent.state, "In Progress");
+  assert.equal(fx.qa.state, "Ready");
+  assert.deepEqual(t.linear.comments, []);
+  assert.ok(store.state.splits?.[fx.parent.id], "the split record stays");
+});
+
 /** Two parallel QA-none parts of one parent, each with its own merge entry. */
 function closedParallelFixture() {
   const linear = new FakeLinear();
