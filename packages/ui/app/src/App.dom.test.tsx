@@ -1232,3 +1232,91 @@ test("on a phone the drawer closes behind the Add Project dialog (MET-411)", asy
   // One layer at a time: the drawer is gone, so the dialog owns the screen.
   expect(document.querySelector('[data-slot="sidebar-drawer"]')).toBeNull();
 });
+
+// --- the Coordinator row's unread badge (MET-438) ---------------------------
+
+const noticeAt = (seq: number, kind: "needs_input" | "notice" = "needs_input") => ({
+  seq,
+  v: 1,
+  id: `n-${seq}`,
+  at: new Date().toISOString(),
+  type: "notice",
+  issueKey: "MET-16",
+  issueId: "issue-16",
+  kind,
+  reason: "QA failed 2 times",
+  prLinks: ["https://github.com/o/r/pull/52"],
+  nextStep: "Move it to Ready to retry",
+});
+
+test("the Coordinator row counts unread notices and questions, and clears when the chat is open", async () => {
+  const before = READS["/api/coordinator/messages"];
+  READS["/api/coordinator/messages"] = {
+    threadId: "demo",
+    version: 1,
+    items: [
+      {
+        seq: 1,
+        v: 1,
+        id: "q-1",
+        at: new Date().toISOString(),
+        type: "question",
+        issueKey: "MET-12",
+        issueId: "issue-12",
+        trigger: "money",
+        question: "Spend on the paid API?",
+        source: "grill",
+        movedIssueIds: ["issue-12"],
+      },
+      {
+        seq: 2,
+        v: 1,
+        id: "u-2",
+        at: new Date().toISOString(),
+        type: "user",
+        turnId: "t1",
+        text: "hi",
+      },
+      noticeAt(3, "notice"),
+    ],
+  };
+  try {
+    await renderApp();
+    const badge = () => document.querySelector<HTMLElement>('[data-slot="coordinator-unread"]');
+    // A question and a notice; the owner's own message is not counted.
+    expect(badge()?.textContent).toBe("2 unread");
+    // The number carries a word for the screen reader, never the number alone.
+    expect(badge()?.querySelector(".sr-only")?.textContent).toBe(" unread");
+
+    // A new notice raises the count.
+    await pushFrame("coordinator.notice", noticeAt(4));
+    expect(badge()?.textContent).toBe("3 unread");
+    // The daemon's thread now holds it too, so the chat's own read finds it.
+    const view = READS["/api/coordinator/messages"] as { items: unknown[] };
+    view.items.push(noticeAt(4));
+
+    // Opening the chat marks it seen: the badge goes and the Project's last seen seq is kept.
+    await go("coordinator");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(badge()).toBeNull();
+    expect(localStorage.getItem("harnessd.coordinator.lastSeen.")).toBe("4");
+    // The chat shows the notice as a card.
+    expect(document.querySelector('[data-notice-card="n-4"]')).not.toBeNull();
+  } finally {
+    READS["/api/coordinator/messages"] = before;
+  }
+});
+
+test("the Coordinator row shows no badge when every notice was seen", async () => {
+  const before = READS["/api/coordinator/messages"];
+  READS["/api/coordinator/messages"] = { threadId: "demo", version: 1, items: [noticeAt(5)] };
+  localStorage.setItem("harnessd.coordinator.lastSeen.", "5");
+  try {
+    await renderApp();
+    expect(document.querySelector('[data-slot="coordinator-unread"]')).toBeNull();
+  } finally {
+    READS["/api/coordinator/messages"] = before;
+  }
+});

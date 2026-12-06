@@ -42,13 +42,16 @@ import {
   expirePendingAnswer,
   failPending,
   failPendingAnswer,
+  LAST_SEEN_EVENT,
   markAccepted,
+  markChatSeen,
   mergeAnswerItem,
   mergeItems,
   newThreadState,
   PENDING_TIMEOUT_MS,
   pendingErrorText,
   QUESTION_FOCUS_EVENT,
+  readLastSeen,
   retryPending,
   retryPendingAnswer,
   runningTurn,
@@ -56,6 +59,7 @@ import {
   takeQuestionFocus,
   threadView,
   unconfirmedAccepted,
+  unreadCount,
 } from "../lib/coordinator.ts";
 import { sharedEvents } from "../lib/events.ts";
 import { newIdempotencyKey, type WriteFailure, writeFailure } from "../lib/issue-writes.ts";
@@ -71,6 +75,7 @@ import {
   CoordinatorComposer,
   coordinatorHarnessOptions,
 } from "./coordinator-composer.tsx";
+import { CoordinatorNoticeCard } from "./coordinator-notice-card.tsx";
 import { CoordinatorQuestionCard } from "./coordinator-question-card.tsx";
 import {
   CtlResultCard,
@@ -325,6 +330,8 @@ export function useCoordinatorThread() {
       events.subscribe("coordinator.question", merge),
       events.subscribe("coordinator.answer", merge),
       events.subscribe("coordinator.answer_progress", merge),
+      // A stop the loop posted (D-095, MET-438): durable, so a reconnect replays it.
+      events.subscribe("coordinator.notice", merge),
       events.subscribe("coordinator.delta", (delta) => {
         if (alive) setState((s) => applyDelta(s, delta));
       }),
@@ -362,6 +369,71 @@ export function useCoordinatorThread() {
   };
 }
 
+/**
+ * Marks the chat seen up to `lastSeq` while the chat is on screen and the page is visible
+ * (MET-438): the sidebar's unread badge then clears. A hidden tab marks nothing; the mark
+ * lands when the owner comes back to the tab.
+ */
+function useMarkSeen(lastSeq: number, ready: boolean): void {
+  useEffect(() => {
+    if (!ready) return;
+    const mark = () => {
+      if (document.visibilityState === "visible") markChatSeen(selectedProject(), lastSeq);
+    };
+    mark();
+    document.addEventListener("visibilitychange", mark);
+    return () => document.removeEventListener("visibilitychange", mark);
+  }, [lastSeq, ready]);
+}
+
+/**
+ * The sidebar's unread count (MET-438): the notice and question items above the last seq
+ * the owner saw in this Project's chat. One thread read, then the stream keeps it; the last
+ * seen seq lives in localStorage per Project (D-091), so no daemon state is added.
+ */
+export function useCoordinatorUnread(): number {
+  const [items, setItems] = useState<readonly CoordinatorItem[]>([]);
+  const [lastSeen, setLastSeen] = useState(() => readLastSeen(selectedProject()));
+  useEffect(() => {
+    let alive = true;
+    const take = (more: readonly CoordinatorItem[]) => {
+      if (!alive) return;
+      setItems((now) => {
+        const known = new Set(now.map((item) => item.id));
+        const fresh = more.filter(
+          (item) => (item.type === "notice" || item.type === "question") && !known.has(item.id),
+        );
+        return fresh.length === 0 ? now : [...now, ...fresh];
+      });
+    };
+    const read = () =>
+      request<CoordinatorMessagesView>(projectPath("/api/coordinator/messages")).then(
+        (view) => take(view.items ?? []),
+        () => undefined,
+      );
+    void read();
+    const events = sharedEvents();
+    const one = (item: CoordinatorItem) => take([item]);
+    const off = [
+      events.subscribe("coordinator.question", one),
+      events.subscribe("coordinator.notice", one),
+    ];
+    const offRefetch = events.addRefetch(read);
+    const onSeen = () => setLastSeen(readLastSeen(selectedProject()));
+    window.addEventListener(LAST_SEEN_EVENT, onSeen);
+    // Another tab that saw the chat clears this tab's badge too.
+    window.addEventListener("storage", onSeen);
+    return () => {
+      alive = false;
+      for (const unsubscribe of off) unsubscribe();
+      offRefetch();
+      window.removeEventListener(LAST_SEEN_EVENT, onSeen);
+      window.removeEventListener("storage", onSeen);
+    };
+  }, []);
+  return unreadCount(items, lastSeen);
+}
+
 /** The render key a live item enters under (lib/coordinator.ts threadView's keys). */
 function liveKey(item: CoordinatorItem): string | undefined {
   switch (item.type) {
@@ -373,6 +445,7 @@ function liveKey(item: CoordinatorItem): string | undefined {
     case "user":
     case "compaction":
     case "question":
+    case "notice":
       return item.id;
     default:
       return undefined;
@@ -1025,6 +1098,8 @@ function GroupEntry({
           question={entry.question}
         />
       );
+    case "notice":
+      return <CoordinatorNoticeCard notice={entry.notice} onOpenIssue={onOpenIssue} />;
     default:
       return null;
   }
@@ -1224,6 +1299,7 @@ export function CoordinatorThread({
   setViewCommands?: ((commands: readonly ViewCommand[]) => void) | undefined;
 }) {
   const chat = useCoordinatorThread();
+  useMarkSeen(chat.state.lastSeq, chat.status.kind === "ready");
   const pickers = useCoordinatorPickers();
   const agent = useCoordinatorAgent(pickers.row?.name);
   const coordinator = useCoordinatorState();

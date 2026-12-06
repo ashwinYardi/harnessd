@@ -1207,6 +1207,9 @@ const pushChat = (item: NewChatItem): CoordinatorItem => {
     case "answer":
       bus.publish({ type: "coordinator.answer", data: stored });
       break;
+    case "notice":
+      bus.publish({ type: "coordinator.notice", data: stored });
+      break;
   }
   // The state changed: republish the snapshot, so open clients see the new state too.
   bus.publish({ type: "coordinator.state", data: coordinatorState() });
@@ -1502,6 +1505,43 @@ if (!empty) {
     idempotencyKey: "demo-retry-answer",
     commentUrl: "https://linear.app/demo/issue/MET-52/runner#comment-demo-c2",
     movedIssueIds: ["demo-52"],
+  });
+
+  // The stops the loop posted to the chat (MET-438, D-095): one that needs the owner, one
+  // the coordinator resolved itself, and one from the idle watchdog.
+  pushChat({
+    type: "notice",
+    issueKey: "MET-16",
+    issueId: "demo-16",
+    kind: "needs_input",
+    reason: "MET-52 PR #52 needs a human: touches protected paths",
+    prLinks: ["https://github.com/demo/harnessd/pull/52"],
+    nextStep: "Merge or close PR #52, then move it to Ready.",
+    source: "loop",
+    at: ago(21),
+  });
+  pushChat({
+    type: "notice",
+    issueKey: "MET-48",
+    issueId: "demo-48",
+    kind: "needs_input",
+    reason: "Review not judged twice: the reviewer hit its turn cap",
+    prLinks: ["https://github.com/demo/harnessd/pull/39"],
+    nextStep: "Nothing to do: the review runs again",
+    resolved: { action: "Re-queued the review on codex at the doubled turn cap" },
+    source: "loop",
+    at: ago(12),
+  });
+  pushChat({
+    type: "notice",
+    issueKey: "MET-47",
+    issueId: "demo-47",
+    kind: "notice",
+    reason: "No run and no state change for 30 min; no log line names a reason",
+    prLinks: [],
+    nextStep: "Read the comment on MET-47 and move it to Ready when fixed",
+    source: "idle",
+    at: ago(4),
   });
 
   // One plan turn (MET-332): three `harnessd ctl issue create` calls, which the thread folds
