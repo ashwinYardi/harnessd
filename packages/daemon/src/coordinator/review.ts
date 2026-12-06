@@ -486,6 +486,17 @@ function proofSections(ci: PullRequestCheck[] | undefined, evidence: string | un
   ];
 }
 
+/**
+ * The one-pass rule of a first or delta review (D-067, D-095): a later round may not raise a
+ * new blocking finding on code this review already saw, so this pass reports every finding.
+ */
+export const ONE_PASS_REVIEW_RULE =
+  "Report every blocking finding you can see in this pass, because a later round may not raise a new blocking finding on code this review saw.";
+
+/** The re-review rule of D-061 as D-095 amends it: only open saved findings and the delta block. */
+export const RE_REVIEW_NO_NEW_FINDINGS_RULE =
+  "You may block only on a saved finding that is still open, or on a defect the delta causes; you may not raise a new blocking finding on code the first review already saw.";
+
 /** What a review may block on; everything else is a nit (D-067). */
 const BLOCK_RULES = [
   "- Block only on correctness, security, scope, or a Done-when item that the change misses or the Evidence does not prove.",
@@ -605,6 +616,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       "- Judge the change, not the tests alone: a green test run does not excuse a design fault or a hot-path regression.",
       "- A finding names the file and the line closest to the fault. A design finding points at the line where the design breaks.",
       "- Mark a finding `blocking` only when it must be fixed before merge. A `nit` is polish that does not block.",
+      `- ${ONE_PASS_REVIEW_RULE}`,
       ...BLOCK_RULES,
       ...(delta === undefined
         ? []
@@ -687,6 +699,7 @@ export function buildReReviewPrompt(input: ReReviewPromptInput): string {
       "## How to re-review",
       "- This is a re-review after a send-back. Judge only the saved findings above and the delta since the last review.",
       "- Say for each saved finding whether it is fixed or not fixed, with the evidence from this checkout.",
+      `- ${RE_REVIEW_NO_NEW_FINDINGS_RULE}`,
       "- Raise a new blocking finding only for code in the delta that breaks a named Done-when item. Name that item exactly in `item`.",
       "- Mark any other new finding as a nit. It must not block.",
       "- Edit nothing: do not edit files, commit, push, comment or review. This worktree is a detached checkout of the PR head, and harnessd posts the review from your verdict.",

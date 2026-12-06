@@ -1442,7 +1442,7 @@ test("a re-review checks only the saved findings and sends back only the open on
     file: "api.ts",
     line: 1,
     severity: "blocking",
-    why: "correctness",
+    why: "security", // keeps the D-062 path (D-095)
     kind: "code",
     text: "The cache grows without a limit.",
   };
@@ -1974,6 +1974,175 @@ test("a blocking design finding is sent back as a fix with the coordinator's hin
   await t.loop.idle();
 });
 
+test("a round-2 non-security finding files follow-ups and the part goes on to QA (D-095)", async () => {
+  const fx = reviewFixture();
+  fx.state.reviewFailures = { [fx.part.id]: 1 };
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+  await t.loop.tick();
+
+  const findings: ReviewFinding[] = [
+    {
+      file: "src/api.ts",
+      line: 12,
+      severity: "blocking",
+      why: "correctness",
+      kind: "code",
+      text: "The loop reads the file on every tick.",
+    },
+    {
+      file: "src/shape.ts",
+      line: 4,
+      severity: "blocking",
+      why: "scope",
+      kind: "design",
+      text: "This belongs in the review module.",
+    },
+  ];
+  t.adapter.pending[0]?.finish(
+    "ok",
+    undefined,
+    JSON.stringify({ decision: "changes_requested", findings }),
+  );
+  await t.loop.idle();
+
+  assert.equal(fx.part.state, "In Review", "the part stays In Review for QA");
+  assert.equal(fx.parent.state, "In Progress", "the parent does not move");
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.includes("-review-decision-r")).length,
+    0,
+    "no coordinator run starts",
+  );
+  assert.equal(fx.linear.created.length, 2, "one Backlog follow-up per finding");
+  assert.deepEqual(
+    fx.linear.created.map((key) => fx.linear.byKey(key).state),
+    ["Backlog", "Backlog"],
+  );
+  const first = fx.linear.byKey(fx.linear.created[0] as string);
+  assert.equal(first.title, `${fx.parent.key} review follow-up: src/api.ts:12`);
+  assert.match(first.description, /\*\*Why\*\*\nThe loop reads the file on every tick\./);
+  assert.match(first.description, /Why: correctness/);
+  assert.match(
+    first.description,
+    /\*\*Done when\*\*\n- \[ \] The finding is fixed at src\/api\.ts:12\./,
+  );
+  assert.match(first.description, new RegExp(`\\*\\*Spec links\\*\\*\\n- ${fx.parent.key}: `));
+  assert.match(first.description, /- PR: https:\/\/github\.test\/o\/r\/pull\/7/);
+  assert.match(first.description, /\*\*Size\*\*: S/);
+  assert.equal(first.parentId, undefined, "not a sub-issue");
+
+  const head = store.state.reviewerHeads?.[fx.part.id];
+  assert.equal(head?.verdict, "approved", "the reviewer head is approved");
+  assert.equal(head?.sha, "sha7");
+  assert.deepEqual(head?.followUps, fx.linear.created);
+  assert.deepEqual(head?.findings, [], "only nits stay on the head");
+  assert.equal(store.state.reviewFailures?.[fx.part.id], 1, "no review failure is counted");
+
+  const note = t.gh.prComments.at(-1);
+  assert.equal(note?.number, 7);
+  assert.match(
+    note?.body ?? "",
+    new RegExp(`${fx.linear.created[0]}: src/api\\.ts:12 \\(correctness\\) The loop reads`),
+  );
+  assert.match(
+    note?.body ?? "",
+    new RegExp(`${fx.linear.created[1]}: src/shape\\.ts:4 \\(scope\\)`),
+  );
+  assert.match(note?.body ?? "", /goes on to QA with these findings filed as follow-ups/);
+  assert.ok(
+    t.logs.includes(
+      `${fx.part.key}: review round 2 left 2 finding(s), filed as follow-ups, on to QA`,
+    ),
+    t.logs.join("\n"),
+  );
+
+  assert.deepEqual(
+    (await t.loop.tick()).dispatched,
+    [fx.qa?.key],
+    "QA starts on the approved head",
+  );
+  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+});
+
+test("a round-2 security finding keeps the coordinator path and files nothing (D-095)", async () => {
+  const fx = reviewFixture({ withQa: false });
+  fx.state.reviewFailures = { [fx.part.id]: 1 };
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+  await t.loop.tick();
+
+  const blocking: ReviewFinding = {
+    file: "src/auth.ts",
+    line: 9,
+    severity: "blocking",
+    why: "security",
+    kind: "code",
+    text: "The token is logged.",
+  };
+  t.adapter.pending[0]?.finish(
+    "ok",
+    undefined,
+    JSON.stringify({ decision: "changes_requested", findings: [blocking] }),
+  );
+  await t.loop.idle();
+
+  assert.equal(fx.part.state, "Ready", "the coordinator's fix sends the part back");
+  assert.equal(store.state.reviewFailures?.[fx.part.id], 2, "the round is counted");
+  assert.equal(fx.linear.created.length, 0, "no follow-up is filed");
+  assert.equal(t.gh.prComments.length, 0, "no follow-up note is posted");
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.includes("-review-decision-r")).length,
+    1,
+    "the coordinator decides the security finding",
+  );
+  assert.equal(store.state.reviewerHeads?.[fx.part.id]?.verdict, "changes_requested");
+  assert.equal(store.state.reviewerHeads?.[fx.part.id]?.followUps, undefined);
+});
+
+test("a replayed follow-up settle files no duplicate issue after a restart (D-095)", async () => {
+  // No QA sub-issue, so idle does not wait on the QA run the settle unblocks.
+  const fx = reviewFixture({ withQa: false });
+  fx.state.reviewFailures = { [fx.part.id]: 1 };
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+  await t.loop.tick();
+
+  const blocking: ReviewFinding = {
+    file: "src/api.ts",
+    line: 12,
+    severity: "blocking",
+    why: "done_when",
+    kind: "code",
+    text: "The Done-when item has no test.",
+  };
+  // The issue is filed, then the PR note fails in transport: the settle stays pending.
+  t.gh.setCommentError(new Error("fetch failed"));
+  t.adapter.pending[0]?.finish(
+    "ok",
+    undefined,
+    JSON.stringify({ decision: "changes_requested", findings: [blocking] }),
+  );
+  await t.loop.idle();
+
+  assert.equal(fx.linear.created.length, 1, "the issue is filed before the note");
+  assert.equal(store.state.pendingReviewSettle?.[fx.part.id]?.followUp, true);
+  assert.equal(store.state.reviewerHeads?.[fx.part.id]?.verdict, "changes_requested");
+
+  // A restart replays the saved follow-up decision: the done step skips the issue.
+  t.gh.setCommentError(undefined);
+  await t.loop.tick();
+  await t.loop.idle();
+
+  assert.equal(fx.linear.created.length, 1, "no duplicate issue is filed");
+  assert.equal(t.gh.prComments.length, 1, "the note posts once");
+  assert.equal(store.state.reviewerHeads?.[fx.part.id]?.verdict, "approved");
+  assert.equal(store.state.pendingReviewSettle?.[fx.part.id], undefined, "the settle finishes");
+});
+
 test("review round 6 at limits.max_review_rounds escalates with no coordinator run (MET-244, D-062)", async () => {
   const fx = reviewFixture({ withQa: false });
   fx.state.reviewFailures = { [fx.part.id]: 5 };
@@ -1995,7 +2164,7 @@ test("review round 6 at limits.max_review_rounds escalates with no coordinator r
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
-    why: "correctness",
+    why: "security", // keeps the D-062 path (D-095)
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -2055,7 +2224,7 @@ test("a cap escalation whose parent move fails retries with the cap reason (MET-
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
-    why: "correctness",
+    why: "security", // keeps the D-062 path (D-095)
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -2366,7 +2535,7 @@ test("a second failed review asks the coordinator again instead of Needs input (
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
-    why: "correctness",
+    why: "security", // keeps the D-062 path (D-095)
     kind: "code",
     text: "The loop reads the file on every tick.",
   };

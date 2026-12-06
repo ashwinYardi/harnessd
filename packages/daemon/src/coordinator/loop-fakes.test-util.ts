@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import { rm } from "node:fs/promises";
 import {
   type AdapterEvent,
+  type BoardIssue,
   type DecisionNote,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -27,7 +28,7 @@ import type {
   ReviewInput,
 } from "../github/client.ts";
 import { compareQueueOrder, parseLinkedIssue, type RawIssue } from "../linear/parse.ts";
-import type { CreateSubIssueInput } from "../tasks/source.ts";
+import type { CreateIssueInput, CreateSubIssueInput } from "../tasks/source.ts";
 import type { TaskWorktrees, Worktree } from "../worktrees/index.ts";
 import { type CoordinatorLoopOptions, createCoordinatorLoop, type LoopLinear } from "./loop.ts";
 import { formatNotice } from "./notifier.ts";
@@ -212,6 +213,27 @@ export class FakeLinear implements LoopLinear {
 
   async createBlocksRelation(blockerId: string, blockedId: string) {
     this.relations.push({ blocker: blockerId, blocked: blockedId });
+  }
+
+  async createIssue(input: CreateIssueInput): Promise<BoardIssue> {
+    const issue = this.add({
+      title: input.title,
+      description: input.description ?? "",
+      state: input.state,
+      priority: 3,
+    });
+    this.created.push(issue.key);
+    return {
+      id: issue.id,
+      key: issue.key,
+      title: issue.title,
+      state: issue.state,
+      priority: issue.priority,
+      labels: issue.labels,
+      url: `https://linear.test/${issue.key}`,
+      blockedBy: [],
+      updatedAt: issue.createdAt,
+    };
   }
 
   async moveTo(issueId: string, state: WorkflowStateName) {
@@ -481,6 +503,8 @@ export function fakeGitHub() {
   const labels: Array<{ number: number; label: string }> = [];
   const views: number[] = [];
   const createdPrs: CreatePrInput[] = [];
+  const prComments: Array<{ number: number; body: string }> = [];
+  let commentError: Error | undefined;
   let nextPr = 100;
   const github: GitHub = {
     async defaultBranch() {
@@ -540,7 +564,10 @@ export function fakeGitHub() {
     async addLabel(number, label) {
       labels.push({ number, label });
     },
-    async commentPr() {},
+    async commentPr(number, body) {
+      if (commentError !== undefined) throw commentError;
+      prComments.push({ number, body });
+    },
   };
   const open = (key: string, number: number, branch = key.toLowerCase()): PullRequest => {
     const pr: PullRequest = {
@@ -555,7 +582,21 @@ export function fakeGitHub() {
     prs[key] = pr;
     return pr;
   };
-  return { github, prs, reviews, statuses, merges, labels, views, open, createdPrs };
+  return {
+    github,
+    prs,
+    reviews,
+    statuses,
+    merges,
+    labels,
+    views,
+    open,
+    createdPrs,
+    prComments,
+    setCommentError(error: Error | undefined) {
+      commentError = error;
+    },
+  };
 }
 
 export function memoryStore(

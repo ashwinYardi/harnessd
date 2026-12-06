@@ -146,6 +146,14 @@ export const DOCS_RULE =
   "A PR that changes the UI runs `pnpm screenshots` and commits the new images. " +
   "A PR that changes user-facing behaviour updates the README and docs.";
 
+/** The self-review step before the report (D-067, D-095). */
+export const SELF_REVIEW_STEP =
+  "Before you report, check your own diff against the D-067 block rules: correctness, security, scope, and any Done-when item you miss or cannot prove. Fix what you find.";
+
+/** The `## Self-review` report section the ship step reads next to `## Evidence` (D-095). */
+export const SELF_REVIEW_REPORT =
+  "End the report with a `## Self-review` section next to `## Evidence`. The section lists each rule with what you checked or fixed.";
+
 function shipSteps(
   branch: string,
   what: string,
@@ -164,6 +172,8 @@ function shipSteps(
     DOCS_RULE,
     "If you edit a file outside the brief's Files list, add one line per file to your last message: `Scope: <file>: <why>`. " +
       "harnessd flags an edit with no reason for the reviewer (MET-289).",
+    `- ${SELF_REVIEW_STEP}`,
+    `- ${SELF_REVIEW_REPORT}`,
     "End with a last message: a summary of the change, and one line on how you checked it. " +
       "Do not merge. Do not touch protected paths (auth, payments, secrets, release config, merge-gate config).",
     evidenceRule(doneWhen),
@@ -324,6 +334,8 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
           : "- Fix only these findings, run focused tests and the part's Verify commands.",
         "- Run focused tests.",
         `- ${DOCS_RULE}`,
+        `- ${SELF_REVIEW_STEP}`,
+        `- ${SELF_REVIEW_REPORT}`,
         ...evidenceStep(briefDoneWhen(issue.description)),
         "- Do not commit, push or open a PR: harnessd ships the work after your run (D-039).",
       ].join("\n"),
@@ -335,6 +347,8 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
         "- Fix only these items.",
         "- Run focused tests.",
         `- ${DOCS_RULE}`,
+        `- ${SELF_REVIEW_STEP}`,
+        `- ${SELF_REVIEW_REPORT}`,
         ...evidenceStep(briefDoneWhen(issue.description)),
         "- Do not commit, push or open a PR: harnessd ships the work after your run (D-039).",
       ].join("\n"),
@@ -353,6 +367,8 @@ function evidenceResumePrompt(issue: LinkedIssue, review: QaFeedback, where: str
       "## What to do",
       "- Prove each item: run its check, or add the test or the fix it needs.",
       `- ${DOCS_RULE}`,
+      `- ${SELF_REVIEW_STEP}`,
+      `- ${SELF_REVIEW_REPORT}`,
       ...evidenceStep(items),
       "- Each entry is `<n>. <item>: <proof>`: a command and its result, a screenshot path for a UI item, or a short note.",
       "- Do not commit, push or open a PR: harnessd ships the work after your run (D-039).",

@@ -1046,6 +1046,69 @@ test("pendingReviewSettle keeps a saved round cap and drops a malformed one (MET
   });
 });
 
+test("reviewerHeads keeps followUps and pendingReviewSettle keeps a follow-up decision (D-095)", async () => {
+  const at = "2026-12-06T10:00:00.000Z";
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      reviewerHeads: {
+        a: {
+          sha: "sha7",
+          verdict: "approved",
+          findings: [],
+          followUps: ["MET-500", "MET-501"],
+          at,
+        },
+        b: { sha: "sha8", verdict: "approved", findings: [], followUps: ["MET-500", 3], at },
+      },
+      pendingReviewSettle: {
+        a: {
+          partId: "part-1",
+          partKey: "MET-41",
+          parentId: "parent-1",
+          prNumber: 7,
+          prUrl: "https://github.test/pull/7",
+          head: "sha7",
+          verdict: "changes_requested",
+          findings: [],
+          followUp: true,
+          done: ["review follow-up 1 src/a.ts:3: MET-500"],
+        },
+        b: {
+          partId: "part-1",
+          partKey: "MET-41",
+          parentId: "parent-1",
+          prNumber: 7,
+          prUrl: "https://github.test/pull/7",
+          head: "sha7",
+          verdict: "changes_requested",
+          findings: [],
+          followUp: "yes",
+          done: [],
+        },
+      },
+    }),
+  );
+  assert.deepEqual(parsed.reviewerHeads?.a?.followUps, ["MET-500", "MET-501"]);
+  assert.equal(
+    parsed.reviewerHeads?.b?.followUps,
+    undefined,
+    "a malformed followUps drops only the field",
+  );
+  assert.equal(parsed.pendingReviewSettle?.a?.followUp, true);
+  assert.equal(
+    parsed.pendingReviewSettle?.b?.followUp,
+    undefined,
+    "a malformed follow-up decision drops only the field",
+  );
+  assert.equal(parseLoopState('{"inFlight":[]}').reviewerHeads, undefined, "old files still load");
+  assert.equal(
+    parseLoopState('{"inFlight":[]}').pendingReviewSettle,
+    undefined,
+    "old files still load",
+  );
+});
+
 test("scopeNotes keeps each part's noted files and drops a malformed entry (MET-289)", () => {
   assert.equal(parseLoopState('{"inFlight":[]}').scopeNotes, undefined, "old files still load");
   const parsed = parseLoopState(

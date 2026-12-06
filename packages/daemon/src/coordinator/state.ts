@@ -207,6 +207,8 @@ export interface ReviewerHead {
   verdict: "approved" | "changes_requested";
   /** Every finding, blocking and nit, with its file and line. */
   findings: ReviewFinding[];
+  /** The follow-up issue keys filed after round 2 instead of a send-back (D-095). */
+  followUps?: string[];
   at: string;
 }
 
@@ -267,6 +269,11 @@ export interface PendingReviewSettle {
    * escalation as a legacy one.
    */
   roundCap?: true;
+  /**
+   * The round-2 follow-up decision, saved before the first write (D-095). A replay files no
+   * issue twice and moves the part on to QA without a coordinator run.
+   */
+  followUp?: true;
   /** The run's error, for a failed review. */
   error?: string;
   /** The posted review, when there is one. */
@@ -918,7 +925,18 @@ function reviewerHeads(value: unknown): Record<string, ReviewerHead> {
     const findings = reviewFindings(h.findings);
     if (findings === undefined) continue;
     if (typeof h.at !== "string" || h.at === "") continue;
-    out[id] = { sha: h.sha, verdict: h.verdict, findings, at: h.at };
+    const followUps =
+      Array.isArray(h.followUps) &&
+      h.followUps.every((key) => typeof key === "string" && key !== "")
+        ? h.followUps
+        : undefined;
+    out[id] = {
+      sha: h.sha,
+      verdict: h.verdict,
+      findings,
+      ...(followUps === undefined ? {} : { followUps }),
+      at: h.at,
+    };
   }
   return out;
 }
@@ -1011,6 +1029,7 @@ function pendingReviewSettles(value: unknown): Record<string, PendingReviewSettl
       ...(escalation === undefined ? {} : { escalation }),
       ...(decision === undefined ? {} : { decision }),
       ...(r.roundCap === true ? { roundCap: true as const } : {}),
+      ...(r.followUp === true ? { followUp: true as const } : {}),
       ...(r.error === undefined ? {} : { error: r.error }),
       ...(r.reviewUrl === undefined ? {} : { reviewUrl: r.reviewUrl }),
       done: r.done,
