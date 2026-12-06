@@ -20,8 +20,10 @@ export interface BoardIssue {
   /** Human key, e.g. "MET-41". */
   key: string;
   title: string;
-  /** Workflow state name as named in Linear. */
+  /** Workflow state name as harnessd names it. */
   state: string;
+  /** The raw Linear workflow state name the board shows, when the source is Linear (D-096). */
+  linearState?: string;
   priority: Priority;
   labels: string[];
   size?: Size;

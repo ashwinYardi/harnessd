@@ -2,7 +2,13 @@
 // which every step of that tick reads instead of calling getIssue, listChildren, listReady
 // or listReadyContaining. A missing issue, or a step that needs a newer description, falls
 // back to one direct read. Writes feed the read through the D-073 upsert rule.
-import type { BoardIssue, Issue, LinkedIssue, WorkflowStateName } from "@harnessd/shared";
+import type {
+  BoardIssue,
+  Issue,
+  LinearStateInverse,
+  LinkedIssue,
+  WorkflowStateName,
+} from "@harnessd/shared";
 import {
   compareByPriority,
   compareQueueOrder,
@@ -135,6 +141,7 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
         ...row.issue,
         title: issue.title,
         state: issue.state,
+        ...(issue.linearState === undefined ? {} : { linearState: issue.linearState }),
         priority: issue.priority,
         labels: issue.labels,
         ...(issue.sortOrder === undefined ? {} : { sortOrder: issue.sortOrder }),
@@ -144,8 +151,14 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
     applyState(idOrKey, state) {
       const row = find(idOrKey);
       if (row === undefined) return;
-      row.issue = { ...row.issue, state };
-      row.board = { ...row.board, state };
+      // The loop knows only the harnessd name; drop the stale raw Linear name until the
+      // next poll reads it again (D-096).
+      const issue = { ...row.issue, state };
+      delete issue.linearState;
+      const board = { ...row.board, state };
+      delete board.linearState;
+      row.issue = issue;
+      row.board = board;
       row.updatedAt = new Date().toISOString();
     },
     applyDescription(idOrKey, description) {
@@ -167,6 +180,7 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
           url: issue.url,
           blockedBy: issue.blockedBy,
           updatedAt: new Date().toISOString(),
+          ...(issue.linearState === undefined ? {} : { linearState: issue.linearState }),
           ...(issue.sortOrder === undefined ? {} : { sortOrder: issue.sortOrder }),
           ...(issue.parentKey === undefined ? {} : { parentKey: issue.parentKey }),
         },
@@ -186,8 +200,12 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
  * Builds the tick read's rows from the board query's raw nodes. Kept here so the client's
  * `readTick` and a test use the same parsing.
  */
-export function tickIssueOf(raw: RawIssue, board: BoardIssue): TickIssue {
-  const issue = parseLinkedIssue(raw);
+export function tickIssueOf(
+  raw: RawIssue,
+  board: BoardIssue,
+  states?: LinearStateInverse,
+): TickIssue {
+  const issue = parseLinkedIssue(raw, states);
   return {
     issue,
     board,

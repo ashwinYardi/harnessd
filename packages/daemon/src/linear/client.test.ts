@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { LinearStateMap, SecretReader } from "@harnessd/shared";
 import { Agent } from "undici";
+import { createTickRead } from "../coordinator/tick-read.ts";
 import {
   LINEAR_ENDPOINT,
   LinearClient,
@@ -183,6 +184,7 @@ test("listReady parses size, Done when, labels, milestone and finished blockers"
     priority: 2,
     sortOrder: 4,
     state: "Ready",
+    linearState: "Ready",
     labels: ["coordinator"],
     size: "M",
     doneWhen: [
@@ -1083,6 +1085,36 @@ test("runTick counts its requests and X-Complexity; the board poll stays other",
   );
 });
 
+test("a mapped tick read turns Todo into Ready and Blocked into Needs input (D-096)", async () => {
+  const states: LinearStateMap = { ready: "Todo", needs_input: "Blocked" };
+  const todo = rawChild(70, {
+    state: { name: "Todo" },
+    description: "harnessd part: backend",
+  });
+  const blocked = rawChild(71, {
+    state: { name: "Blocked" },
+    description: "harnessd part: backend\n**Owner gate**",
+  });
+  const { linear } = client([{ body: page([todo, blocked]) }], { states });
+  const rows = await linear.readTick({ teamId: "MET" });
+  const read = createTickRead(rows);
+
+  // The loop reads canonical names: a Todo issue is Ready and dispatches.
+  assert.deepEqual(
+    read.ready().map((issue) => [issue.key, issue.state]),
+    [["MET-70", "Ready"]],
+  );
+  assert.deepEqual(
+    read.readyContaining("harnessd part: ", "**Owner gate**").map((issue) => issue.key),
+    ["MET-70", "MET-71"],
+  );
+  // The board card keeps the raw Linear name beside the harnessd state.
+  assert.equal(rows[0]?.board.state, "Ready");
+  assert.equal(rows[0]?.board.linearState, "Todo");
+  assert.equal(rows[1]?.issue.state, "Needs input");
+  assert.equal(rows[1]?.board.linearState, "Blocked");
+});
+
 test("a failed runTick rethrows the original error and endTick keeps its counts", async () => {
   const { linear } = client([{ fixture: "issue", headers: { "x-complexity": "37" } }]);
   const failure = new Error("pass failed");
@@ -1209,6 +1241,7 @@ test("listBoard reads open issues and recent Done ones, sorted by priority then 
     key: "MET-41",
     title: "Work",
     state: "In Progress",
+    linearState: "In Progress",
     priority: 2,
     labels: ["ui"],
     size: "S",

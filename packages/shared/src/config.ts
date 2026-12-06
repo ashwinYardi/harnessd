@@ -129,6 +129,23 @@ export function resolveLinearStateName(states: LinearStateMap | undefined, name:
   return states?.[key] ?? DEFAULT_LINEAR_STATES[key];
 }
 
+/** A lowercased Linear state name to harnessd's own state name (D-096). */
+export type LinearStateInverse = ReadonlyMap<string, string>;
+
+/**
+ * The inverse of `[linear.states]`: every workspace state name, mapped or today's, to its
+ * harnessd name. A Linear read is mapped through this once, so no caller sees a raw name
+ * (D-096).
+ */
+export function linearStateInverse(states: LinearStateMap | undefined): LinearStateInverse {
+  const out = new Map<string, string>();
+  for (const key of LINEAR_STATE_KEYS) {
+    const name = states?.[key] ?? DEFAULT_LINEAR_STATES[key];
+    out.set(name.trim().toLowerCase(), DEFAULT_LINEAR_STATES[key]);
+  }
+  return out;
+}
+
 export interface LinearConfig {
   team_id?: string;
   project?: string;

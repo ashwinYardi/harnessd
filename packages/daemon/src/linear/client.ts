@@ -3,8 +3,10 @@ import {
   type BoardIssue,
   type Issue,
   LINEAR_API_KEY_SECRET,
+  type LinearStateInverse,
   type LinearStateMap,
   type LinkedIssue,
+  linearStateInverse,
   linearStateKeyOf,
   resolveLinearStateName,
   type SecretReader,
@@ -231,6 +233,11 @@ function transportError(cause: unknown): LinearError {
 export class LinearClient implements TaskSource, TaskSourceResolvers {
   #scope: ListReadyOptions | undefined;
   #states: LinearStateMap;
+  /**
+   * The inverse of `[linear.states]`: every raw Linear state name to its harnessd name, so
+   * no caller sees 'Todo' where the loop means Ready (D-096).
+   */
+  #stateInverse: LinearStateInverse;
   #readKey: () => Promise<string | undefined>;
   #fetch: typeof fetch;
   #sleep: (ms: number) => Promise<void>;
@@ -274,6 +281,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#scope = options.scope;
     this.#states = options.states ?? {};
+    this.#stateInverse = linearStateInverse(options.states);
     this.#newDispatcher = options.newDispatcher ?? (() => new Agent());
     this.#dispatcher = this.#newDispatcher();
     this.#injectedGate = options.gate;
@@ -385,7 +393,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     );
     return raws.map((raw) => {
       const issue = this.#remember(raw);
-      return tickIssueOf(raw, toBoardIssue(raw, issue));
+      return tickIssueOf(raw, toBoardIssue(raw, issue), this.#stateInverse);
     });
   }
 
@@ -428,7 +436,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     return raws
       .map((raw) => {
         this.#remember(raw);
-        const issue = parseLinkedIssue(raw);
+        const issue = parseLinkedIssue(raw, this.#stateInverse);
         return { issue, priority: issue.priority, createdAt: raw.createdAt };
       })
       .sort(compareByPriority)
@@ -447,7 +455,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
       .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
       .map((raw) => {
         this.#remember(raw);
-        return parseLinkedIssue(raw);
+        return parseLinkedIssue(raw, this.#stateInverse);
       });
   }
 
@@ -479,7 +487,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
       throw new LinearError("graphql", `Linear did not create the sub-issue of ${parentId}.`);
     }
     this.#remember(data.issueCreate.issue);
-    return parseLinkedIssue(data.issueCreate.issue);
+    return parseLinkedIssue(data.issueCreate.issue, this.#stateInverse);
   }
 
   /** Records that `blockerId` blocks `blockedId` (Linear relation type "blocks"). */
@@ -917,7 +925,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   }
 
   #remember(raw: RawIssue): Issue {
-    const issue = parseIssue(raw);
+    const issue = parseIssue(raw, this.#stateInverse);
     if (raw.team?.id) {
       this.#issueTeams.set(issue.id, raw.team.id);
       this.#issueTeams.set(issue.key, raw.team.id);
@@ -1014,6 +1022,7 @@ function toBoardIssue(raw: RawIssue, issue: Issue): BoardIssue {
     updatedAt: raw.updatedAt ?? raw.createdAt,
   };
   if (issue.size !== undefined) item.size = issue.size;
+  if (issue.linearState !== undefined) item.linearState = issue.linearState;
   if (raw.sortOrder !== undefined && raw.sortOrder !== null) item.sortOrder = raw.sortOrder;
   if (raw.parent?.identifier) item.parentKey = raw.parent.identifier;
   return item;
