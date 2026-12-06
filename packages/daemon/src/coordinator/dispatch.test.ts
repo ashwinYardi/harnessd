@@ -91,10 +91,10 @@ test("turn caps are per size for builders, QA and the reviewer, and fixed for th
   assert.equal(maxTurns("qa", "S", limits), 40);
   assert.equal(maxTurns("qa", "M", limits), 80);
   assert.equal(maxTurns("qa", undefined, limits), 80);
-  assert.equal(maxTurns("reviewer", "S", limits), 15);
-  assert.equal(maxTurns("reviewer", "M", limits), 30);
-  assert.equal(maxTurns("reviewer", undefined, limits), 30);
-  assert.equal(maxTurns("reviewer", "L", limits), 30);
+  assert.equal(maxTurns("reviewer", "S", limits), 30);
+  assert.equal(maxTurns("reviewer", "M", limits), 60);
+  assert.equal(maxTurns("reviewer", undefined, limits), 60);
+  assert.equal(maxTurns("reviewer", "L", limits), 60);
   assert.equal(maxTurns("coordinator", undefined, limits), 50);
   // The config key is read per size.
   const lower = { ...limits, max_turns: { S: 20, M: 30 } };

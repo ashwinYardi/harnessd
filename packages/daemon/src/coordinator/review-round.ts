@@ -29,7 +29,7 @@ import { runClause } from "./model-label.ts";
 import type { Notifier } from "./notifier.ts";
 import type { AgentMemory } from "./prompt.ts";
 import type { ReviewFinding, ReviewRunResult, ReviewSettleInput } from "./review.ts";
-import { runReview, settleReview } from "./review.ts";
+import { doubledReviewCap, runReview, settleReview } from "./review.ts";
 import { decideReview, type ReviewDecision } from "./review-decision.ts";
 import type {
   HarnessSwitch,
@@ -962,6 +962,9 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       const useSince = recorded !== undefined && (recorded.verdict === "approved" || rounds > 0);
       // The builder's Evidence from the last ship, for the one-pass review (D-066, D-067).
       const evidence = s.shipped?.[part.id]?.evidence;
+      // A turn-capped review retries once at double the cap on the same part and head (D-094).
+      const reviewerCap = maxTurnsFor("reviewer", part.size, config.limits);
+      const maxTurns = doubledReviewCap(part.id, pr.headRefOid) ? reviewerCap * 2 : reviewerCap;
       try {
         result = await runReview(
           {
@@ -969,7 +972,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
             parent,
             pr,
             budgetMs: budget,
-            maxTurns: maxTurnsFor("reviewer", part.size, config.limits),
+            maxTurns,
             ...(useSince && recorded !== undefined
               ? { since: { sha: recorded.sha, findings: recorded.findings } }
               : {}),

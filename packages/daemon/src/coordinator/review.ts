@@ -1170,9 +1170,45 @@ export interface ReviewSettleDeps {
  */
 const reviewNotJudgedRuns = new Map<string, { head: string; count: number; reasons: string[] }>();
 
-/** Forgets the counted not-judged reviews; tests start clean with it. */
+/**
+ * The one doubled-cap retry of a turn-capped review, per part and PR head (D-094). It lives
+ * in memory like the not-judged count, so a restart costs at most one extra base-cap review.
+ * `used` marks a retry that already ran: a later capped run on that head then counts as a
+ * normal not-judged run.
+ */
+const reviewTurnCapRetries = new Map<string, { head: string; reason: string; used: boolean }>();
+
+/** The retry marker for this part and head; a marker for another head is a new head, dropped. */
+function turnCapRetryAt(
+  partId: string,
+  head: string,
+): { head: string; reason: string; used: boolean } | undefined {
+  const marker = reviewTurnCapRetries.get(partId);
+  if (marker === undefined) return undefined;
+  if (marker.head !== head) {
+    reviewTurnCapRetries.delete(partId);
+    return undefined;
+  }
+  return marker;
+}
+
+/** True when a review of this part at this head runs at double the reviewer cap (D-094). */
+export function doubledReviewCap(partId: string, head: string): boolean {
+  return turnCapRetryAt(partId, head) !== undefined;
+}
+
+/**
+ * The parts with a capped-retry marker. The loop reads their state on each tick, so a part
+ * that reaches Done clears the marker even without a shipped or split record (D-094).
+ */
+export function reviewTurnCapRetryParts(): string[] {
+  return [...reviewTurnCapRetries.keys()];
+}
+
+/** Forgets the counted not-judged reviews and any capped retry; tests start clean with it. */
 export function resetReviewNotJudged(): void {
   reviewNotJudgedRuns.clear();
+  reviewTurnCapRetries.clear();
 }
 
 function nextNotJudged(
@@ -1191,6 +1227,12 @@ function nextNotJudged(
 
 function clearNotJudged(partId: string): void {
   reviewNotJudgedRuns.delete(partId);
+  reviewTurnCapRetries.delete(partId);
+}
+
+/** Forgets a part's in-memory review state: its not-judged count and its capped retry (D-094). */
+export function clearReviewNotJudged(partId: string): void {
+  clearNotJudged(partId);
 }
 
 function times(n: number): string {
@@ -1238,7 +1280,9 @@ function hintFor(decision: ReviewDecision | undefined, id: string): string | und
  * and each finding's hint, and moves the part to Ready, so its next run resumes the builder
  * with the hints (D-046). A missing decision is sent back as a fix with no hints. An approve
  * sends nothing back and leaves nits only in the PR comment. A failed run with no verdict, or
- * two not-judged reviews on one head, keep the earlier D-014 and D-052 rules.
+ * two not-judged reviews on one head, keep the earlier D-014 and D-052 rules. A review capped
+ * at its base turns re-queues once at double the cap with no count; a second capped run goes
+ * to Needs input with both caps, and no review failure is counted (D-094).
  *
  * A changes_requested round at or over `limits.max_review_rounds` escalates with no
  * coordinator run: one parent comment names the cap and the open findings, both issues move
@@ -1380,28 +1424,60 @@ export async function settleReview(
     );
   }
 
+  /**
+   * Saves a not-judged escalation before its first write, then moves both issues to Needs
+   * input (MET-232). A decide that cannot save keeps every write back.
+   */
+  const escalateNotJudged = async (reasons: readonly string[]): Promise<ReviewSettlement> => {
+    const escalation: ReviewEscalation = { reasons: [...reasons] };
+    // Save the decision before the first write, so a restart replays it (MET-232).
+    try {
+      await steps?.decide?.(escalation);
+    } catch (error) {
+      // Without a saved decision a restart would lose the escalation: write nothing.
+      log(`could not save the not-judged escalation: ${message(error)}`);
+      return "pending";
+    }
+    const saved = notJudgedEscalation(escalation.reasons);
+    return escalate(saved.reason, saved.detail, saved.comment);
+  };
+
   if (input.notJudged !== undefined) {
     const reason = notJudgedReason(input.notJudged, input.error);
-    const counted = nextNotJudged(part.id, pr.headRefOid, reason);
-    if (counted.count >= 2) {
-      const escalation: ReviewEscalation = { reasons: counted.reasons };
-      // Save the decision before the first write, so a restart replays it (MET-232).
-      try {
-        await steps?.decide?.(escalation);
-      } catch (error) {
-        // Without a saved decision a restart would lose the escalation: write nothing.
-        log(`could not save the not-judged escalation: ${message(error)}`);
-        return "pending";
+    const retry = turnCapRetryAt(part.id, pr.headRefOid);
+    if (input.notJudged === "turn_cap") {
+      if (retry === undefined) {
+        // The base cap was hit: retry this head once at double the cap, with no count (D-094).
+        // The doubled run starts a fresh D-052 count: an earlier not-judged run on this head
+        // (for example a timeout) must not carry over into the retry's own result.
+        reviewNotJudgedRuns.delete(part.id);
+        reviewTurnCapRetries.set(part.id, { head: pr.headRefOid, reason, used: false });
+        const turns = /turn cap \((\d+) turns\)/.exec(reason)?.[1];
+        const doubled = turns === undefined ? "double the cap" : `${Number(turns) * 2} turns`;
+        log(`${part.key}: review hit its ${reason}, retrying once at ${doubled}`);
+        return "requeued";
       }
-      const saved = notJudgedEscalation(escalation.reasons);
-      return escalate(saved.reason, saved.detail, saved.comment);
+      if (!retry.used) {
+        // The doubled-cap run was capped too: both caps go to Needs input (D-094).
+        return await escalateNotJudged([retry.reason, reason]);
+      }
+      // After the retry, a capped run on this head counts as a normal not-judged run (D-094).
+    } else if (retry !== undefined && !retry.used) {
+      // The doubled-cap run failed another way: it is the first D-052 entry (D-094).
+      retry.used = true;
     }
+    const counted = nextNotJudged(part.id, pr.headRefOid, reason);
+    if (counted.count >= 2) return await escalateNotJudged(counted.reasons);
     reviewNotJudgedRuns.set(part.id, counted);
     log(`${part.key}: review not judged (${reason}), re-queued`);
     return "requeued";
   }
 
   if (input.verdict === undefined) {
+    // The doubled-cap retry already ran, so a later capped run on this head counts normally
+    // (D-094). A limited or cancelled run returns before the settle and never reaches this.
+    const retry = turnCapRetryAt(part.id, pr.headRefOid);
+    if (retry !== undefined) retry.used = true;
     // A failed run is not a review round: it has its own count and its own cap (D-014, D-062).
     const failures = (state.reviewRunFailures?.[part.id] ?? 0) + 1;
     if (failures >= deps.maxFailures) {

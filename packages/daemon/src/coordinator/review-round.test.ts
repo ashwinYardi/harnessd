@@ -42,7 +42,7 @@ test("a shipped part in In Review gets one review before QA, at its PR head (MET
   assert.equal(run?.id, `${fx.part.key}-review-pr7`);
   assert.equal(run?.readOnly, true, "the reviewer edits nothing");
   assert.equal(run?.role, "reviewer");
-  assert.equal(run?.maxTurns, 15, "the reviewer turn cap for an S part");
+  assert.equal(run?.maxTurns, 30, "the reviewer turn cap for an S part");
   assert.equal(run?.budgetMs, 30 * 60_000, "the part's size budget");
   assert.match(run?.prompt ?? "", /diff --git a\/src\/x\.ts/);
   assert.match(run?.prompt ?? "", /The loop needs it\./, "the parent issue");
@@ -190,6 +190,97 @@ test("a part missing from shipped still gets the review its QA round waits for (
   assert.deepEqual((await t.loop.tick()).dispatched, [qa.key], "QA starts after the approval");
 });
 
+test("a backfill part at Done clears its capped-retry marker (D-094)", async () => {
+  const t = setup({ config: ONE_AT_A_TIME });
+  const { parent, backend, qa } = qaFixture(t);
+  t.memory.state.splits = {
+    [parent.id]: { key: parent.key, parts: [backend.id], qa: qa.id, at: "2026-11-23T10:00:00Z" },
+  };
+  t.memory.state.reviewerHeads = {};
+  delete t.memory.state.shipped;
+  t.gh.open(backend.key, 7);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key], "the review is backfilled");
+  assert.equal(t.adapter.runs().at(-1)?.maxTurns, 30, "the base cap");
+  t.adapter.pending
+    .at(-1)
+    ?.finish(
+      "error",
+      "turn cap (30 turns)",
+      undefined,
+      undefined,
+      undefined,
+      30,
+      undefined,
+      "turn_cap",
+    );
+  await t.loop.idle();
+  assert.equal(backend.state, "In Review", "the same head is re-queued");
+
+  backend.state = "Done";
+  qa.state = "Needs input";
+  await t.loop.tick();
+  backend.state = "In Review";
+  qa.state = "Ready";
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key], "the part is reviewed again");
+  assert.equal(
+    t.adapter.runs().at(-1)?.maxTurns,
+    30,
+    "Done cleared the doubled-cap marker, so the head starts at the base cap",
+  );
+  t.adapter.pending.at(-1)?.finish("cancelled");
+  await t.loop.idle();
+});
+
+test("a capped backfill part with no shipped or split record clears its marker at Done (D-094)", async () => {
+  const t = setup({ config: ONE_AT_A_TIME });
+  const parent = t.linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const part = t.linear.add({
+    title: "API",
+    parentId: parent.id,
+    state: "In Review",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const qa = t.linear.add({
+    title: "QA: P",
+    parentId: parent.id,
+    description: `${partMarker("qa")}\n**Size**: M`,
+  });
+  t.linear.relations.push({ blocker: part.id, blocked: qa.id });
+  t.gh.open(part.key, 7);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key], "the review is backfilled");
+  assert.equal(t.adapter.runs().at(-1)?.maxTurns, 30, "the base cap");
+  t.adapter.pending
+    .at(-1)
+    ?.finish(
+      "error",
+      "turn cap (30 turns)",
+      undefined,
+      undefined,
+      undefined,
+      30,
+      undefined,
+      "turn_cap",
+    );
+  await t.loop.idle();
+  assert.equal(part.state, "In Review", "the same head is re-queued");
+
+  part.state = "Done";
+  await t.loop.tick();
+  part.state = "In Review";
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key], "the part is reviewed again");
+  assert.equal(
+    t.adapter.runs().at(-1)?.maxTurns,
+    30,
+    "Done cleared the marker with no shipped or split record, so the head starts at the base cap",
+  );
+  t.adapter.pending.at(-1)?.finish("cancelled");
+  await t.loop.idle();
+});
+
 test("a part QA already approved still gets the review it never had (MET-233)", async () => {
   const t = setup({ config: ONE_AT_A_TIME });
   const parent = t.linear.add({ title: "P", state: "In Progress", description: BODY("M") });
@@ -283,7 +374,7 @@ test("a review uses the part size's cap and budget (MET-224, D-014)", async () =
   await t.loop.tick();
 
   const run = t.adapter.runs()[0];
-  assert.equal(run?.maxTurns, 30);
+  assert.equal(run?.maxTurns, 60);
   assert.equal(run?.budgetMs, 120 * 60_000);
   t.adapter.pending[0]?.finish("cancelled");
   await t.loop.idle();
@@ -2360,6 +2451,161 @@ test("two not-judged reviews on one head go to Needs input with no review failur
   assert.equal(fx.parent.state, "Needs input");
   assert.equal(store.state.reviewRunFailures?.[fx.part.id], undefined);
   assert.equal(t.pings.filter((ping) => ping.includes("review not judged twice")).length, 1);
+});
+
+test("a turn-capped review re-queues once at double the cap with no counts (D-094)", async () => {
+  const fx = reviewFixture({ withQa: false });
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  await t.loop.tick();
+  assert.equal(t.adapter.runs()[0]?.maxTurns, 30, "the S base cap");
+  t.adapter.pending[0]?.finish(
+    "error",
+    "turn cap (30 turns)",
+    undefined,
+    undefined,
+    undefined,
+    30,
+    undefined,
+    "turn_cap",
+  );
+  await t.loop.idle();
+
+  assert.equal(fx.part.state, "In Review", "the same head is re-queued");
+  assert.equal(store.state.reviewRunFailures?.[fx.part.id], undefined, "no review run failure");
+  assert.equal(store.state.reviewFailures?.[fx.part.id], undefined, "no review round");
+  assert.ok(
+    t.logs.includes(
+      `${fx.part.key}: review hit its turn cap (30 turns), retrying once at 60 turns`,
+    ),
+    t.logs.join("\n"),
+  );
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key], "the review runs again");
+  assert.equal(t.adapter.runs().at(-1)?.maxTurns, 60, "the retry doubles the cap");
+  t.adapter.pending.at(-1)?.finish("cancelled");
+  await t.loop.idle();
+});
+
+test("a second capped review at the doubled cap goes to Needs input with both caps (D-094)", async () => {
+  const fx = reviewFixture({ withQa: false });
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish(
+    "error",
+    "turn cap (30 turns)",
+    undefined,
+    undefined,
+    undefined,
+    30,
+    undefined,
+    "turn_cap",
+  );
+  await t.loop.idle();
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
+  assert.equal(t.adapter.runs().at(-1)?.maxTurns, 60, "the retry doubles the cap");
+  t.adapter.pending
+    .at(-1)
+    ?.finish(
+      "error",
+      "turn cap (60 turns)",
+      undefined,
+      undefined,
+      undefined,
+      60,
+      undefined,
+      "turn_cap",
+    );
+  await t.loop.idle();
+
+  assert.equal(fx.part.state, "Needs input");
+  assert.equal(fx.parent.state, "Needs input");
+  assert.equal(store.state.reviewRunFailures?.[fx.part.id], undefined, "no review run failure");
+  assert.equal(store.state.reviewFailures?.[fx.part.id], undefined, "no review round");
+  const body = t.linear.comments.find((c) => c.key === fx.parent.key)?.body ?? "";
+  assert.match(body, /turn cap \(30 turns\); turn cap \(60 turns\)/);
+  assert.match(body, /No review failure counted/);
+  assert.equal(t.pings.filter((ping) => ping.includes("review not judged twice")).length, 1);
+});
+
+test("a doubled-cap review that times out is the first D-052 entry (D-094)", async () => {
+  const fx = reviewFixture({ withQa: false });
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish(
+    "error",
+    "turn cap (30 turns)",
+    undefined,
+    undefined,
+    undefined,
+    30,
+    undefined,
+    "turn_cap",
+  );
+  await t.loop.idle();
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
+  assert.equal(t.adapter.runs().at(-1)?.maxTurns, 60);
+  t.adapter.pending.at(-1)?.finish("timeout", "budget of 1000ms exceeded");
+  await t.loop.idle();
+
+  assert.equal(fx.part.state, "In Review", "the doubled-cap timeout re-queues");
+  assert.equal(store.state.reviewRunFailures?.[fx.part.id], undefined);
+  assert.ok(
+    t.logs.includes(`${fx.part.key}: review not judged (timed out), re-queued`),
+    t.logs.join("\n"),
+  );
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
+  assert.equal(
+    t.adapter.runs().at(-1)?.maxTurns,
+    60,
+    "after the retry, the head keeps the doubled cap",
+  );
+  t.adapter.pending.at(-1)?.finish("timeout", "budget of 1000ms exceeded");
+  await t.loop.idle();
+
+  assert.equal(fx.part.state, "Needs input", "the second not-judged run escalates");
+  assert.equal(store.state.reviewRunFailures?.[fx.part.id], undefined);
+});
+
+test("a new PR head goes back to the base cap after a capped retry (D-094)", async () => {
+  const fx = reviewFixture({ withQa: false });
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  await t.loop.tick();
+  assert.equal(t.adapter.runs()[0]?.maxTurns, 30);
+  t.adapter.pending[0]?.finish(
+    "error",
+    "turn cap (30 turns)",
+    undefined,
+    undefined,
+    undefined,
+    30,
+    undefined,
+    "turn_cap",
+  );
+  await t.loop.idle();
+
+  const pr = t.gh.prs[fx.part.key];
+  assert.ok(pr);
+  pr.headRefOid = "sha8";
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
+  assert.equal(t.adapter.runs().at(-1)?.maxTurns, 30, "a new head starts at the base cap");
+  t.adapter.pending.at(-1)?.finish("cancelled");
+  await t.loop.idle();
 });
 
 test("a new head after a review reads only the sha..head delta (MET-225, D-060)", async () => {

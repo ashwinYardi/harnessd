@@ -116,6 +116,7 @@ import {
   settleQa,
 } from "./qa.ts";
 import { type QuestionFeed, sweepResolvedOutside } from "./questions.ts";
+import { clearReviewNotJudged, reviewTurnCapRetryParts } from "./review.ts";
 import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
 import type { ProjectSlots, RunLease } from "./scheduler.ts";
 import { briefFiles } from "./scope.ts";
@@ -2200,6 +2201,27 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /**
+   * A part can be reviewed through the QA backfill with no shipped and no split record
+   * (MET-226). When such a part reaches Done or Canceled, drop its capped retry, so a return
+   * to In Review on the same head starts at the base cap (D-094). A shipped part is cleared by
+   * repairShipped, which already reads it for its branch.
+   */
+  async function clearCappedRetriesAtDone(s: LoopState): Promise<void> {
+    for (const id of reviewTurnCapRetryParts()) {
+      if (s.shipped?.[id] !== undefined) continue;
+      let issue: Issue;
+      try {
+        issue = await linear.getIssue(id);
+      } catch (error) {
+        log(`${id}: could not read it for the capped-retry check: ${message(error)}`);
+        continue;
+      }
+      const state = issue.state.toLowerCase();
+      if (state === "done" || isCanceledState(state)) clearReviewNotJudged(id);
+    }
+  }
+
+  /**
    * A Linear GitHub automation can move a part to In Progress when its PR opens, after the
    * ship step moved it to In Review (MET-128). QA then has nothing to review, so on each
    * tick the loop reads every shipped part again: one in In Progress, with an open PR and
@@ -2208,6 +2230,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
    * move to Ready or Needs input is never fought, and a part that runs again is not moved.
    */
   async function repairShipped(s: LoopState): Promise<void> {
+    await clearCappedRetriesAtDone(s);
     if (s.shipped === undefined) return;
     let changed = false;
     for (const [id, record] of Object.entries(s.shipped)) {
@@ -2235,11 +2258,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (current === "in review") continue;
       if (current !== "in progress") {
         delete s.shipped[id];
-        // A part at Done has no review failures or rounds left to cap (MET-225, D-062).
+        // A part at Done has no review failures or rounds left (MET-225, D-062).
         if (current === "done") {
           if (s.reviewFailures !== undefined) delete s.reviewFailures[id];
           if (s.reviewRunFailures !== undefined) delete s.reviewRunFailures[id];
         }
+        // Done or Canceled ends any in-memory review state, capped retry included (D-094).
+        if (current === "done" || isCanceledState(current)) clearReviewNotJudged(id);
         changed = true;
         continue;
       }
