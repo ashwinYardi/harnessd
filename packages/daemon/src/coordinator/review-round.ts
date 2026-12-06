@@ -51,6 +51,13 @@ export interface InFlightParent {
   at: string;
   /** True while Linear shows it in Needs input: it holds its slot but nothing of it starts. */
   needsInput: boolean;
+  /**
+   * The files this parent still holds: its live parts' planned files plus its shipped parts'
+   * changed files, or `all` when an old split record has no `files` (D-096, fail closed).
+   */
+  files: string[] | "all";
+  /** The build-time overlap that keeps it unadmitted, if any (D-096). */
+  hold?: { with: string; files: string[] };
 }
 
 /** A run this process started. */

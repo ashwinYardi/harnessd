@@ -188,7 +188,8 @@ export function runsDaemonTests(run: string): boolean {
 /** The area a repo path belongs to. Docs may sit in a part of either area (MET-161). */
 export type FileArea = "frontend" | "backend" | "docs" | "other";
 
-function repoPath(file: string): string {
+/** A repo-relative path: trimmed, with a leading `./` or `/` removed. One normalizer (D-096). */
+export function repoPath(file: string): string {
   return file.trim().replace(/^(?:\.\/|\/)+/, "");
 }
 
