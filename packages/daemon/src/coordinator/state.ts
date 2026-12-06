@@ -131,6 +131,8 @@ export interface PartSession {
   worktree: string;
   branch: string;
   at: string;
+  /** The absolute repo the part ran in (MET-454, D-096); missing means the working repo. */
+  repo?: string;
 }
 
 /** One PR QA approved, waiting for the merge gate (MET-14). */
@@ -189,6 +191,8 @@ export interface ShippedPart {
   at: string;
   /** The report's Evidence section at this ship, for the reviewer and QA (D-066). */
   evidence?: string;
+  /** The absolute repo the part ran in (MET-454, D-096); missing means the working repo. */
+  repo?: string;
 }
 
 /** What QA decided about one part at one PR head (D-040). */
@@ -1064,6 +1068,8 @@ function shippedParts(value: unknown): Record<string, ShippedPart> {
       prUrl: typeof p.prUrl === "string" ? p.prUrl : "",
       at: typeof p.at === "string" ? p.at : "",
       ...(typeof p.evidence === "string" ? { evidence: p.evidence } : {}),
+      // An old file has no repo: it ran in the working repo. A malformed value drops only it.
+      ...(typeof p.repo === "string" && p.repo !== "" ? { repo: p.repo } : {}),
     };
   }
   return out;
@@ -1244,6 +1250,8 @@ function partSessions(value: unknown): Record<string, PartSession> {
       worktree: s.worktree,
       branch: s.branch,
       at: s.at,
+      // An old file has no repo: it ran in the working repo. A malformed value drops only it.
+      ...(typeof s.repo === "string" && s.repo !== "" ? { repo: s.repo } : {}),
     };
   }
   return out;

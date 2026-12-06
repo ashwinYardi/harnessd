@@ -919,6 +919,46 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
   assert.ok(prompt.includes('"outOfScope"'), prompt);
 });
 
+test("a part names a Project repo, and a name outside the list is a shape error (MET-454, D-096)", () => {
+  const repos = [
+    { name: "api", path: "/w/api" },
+    { name: "web", path: "/w/web", origin: "acme/web" },
+  ];
+  const parsed = parsePlanReply(reply([brief({ repo: "web" })]));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.equal(parsed.parts[0]?.repo, "web");
+  const missing = parsePlanReply(reply([brief()]));
+  assert.equal(missing.ok, true);
+  if (missing.ok) assert.equal(missing.parts[0]?.repo, undefined, "missing means the working repo");
+  const bad = parsePlanReply(reply([brief({ repo: "nope" })]));
+  assert.equal(bad.ok, true);
+  if (bad.ok) {
+    const errors = checkPlan(bad.parts, issue(), undefined, [], repos);
+    assert.ok(
+      errors.some((error) => error.rule === "shape" && /nope/.test(error.text)),
+      text(errors),
+    );
+  }
+  const good = parsePlanReply(reply([brief({ repo: "api" })]));
+  assert.equal(good.ok, true);
+  if (good.ok) assert.deepEqual(checkPlan(good.parts, issue(), undefined, [], repos), []);
+});
+
+test("the plan prompt lists each Project repo with its path and origin (MET-454)", () => {
+  const prompt = buildPlanPrompt({
+    issue: issue(),
+    context: { spec: "", decisions: [] },
+    repos: [
+      { name: "api", path: "/w/api", origin: "acme/api" },
+      { name: "web", path: "/w/web" },
+    ],
+  });
+  assert.match(prompt, /The working repo is api/);
+  assert.match(prompt, /- api: \/w\/api \(acme\/api\)/);
+  assert.match(prompt, /- web: \/w\/web/);
+  assert.match(prompt, /One part is one repo and one PR/);
+});
+
 test("the plan prompt makes one part the default and asks for a stated split reason (D-071)", () => {
   const prompt = buildPlanPrompt({ issue: issue(), context: { spec: "", decisions: [] } });
   assert.match(prompt, /plan ONE part by default/);

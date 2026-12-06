@@ -6,7 +6,63 @@ import { basename, resolve } from "node:path";
 import type { MergedConfig } from "@harnessd/shared";
 import { listProjects, type Project } from "../config/project.ts";
 import type { CoordinatorLoop, TickReport } from "../coordinator/loop.ts";
+import { type Exec, execFile } from "../status/detect.ts";
 import { linearScope } from "../tasks/registry.ts";
+
+/**
+ * One repo of a Project, as the plan and split name it (MET-454, D-096). The name is the
+ * repo folder's base name; two repos with the same base name get -2, -3 in `repos` order.
+ */
+export interface ProjectRepo {
+  name: string;
+  /** Absolute repo path. */
+  path: string;
+  /** The `owner/name` of the repo's `origin`, when it has a GitHub remote. */
+  origin?: string;
+}
+
+/** The name of each repo: its folder base name, disambiguated with -2, -3 (MET-454). */
+export function repoNames(paths: readonly string[]): string[] {
+  const seen = new Map<string, number>();
+  return paths.map((path) => {
+    const base = basename(path);
+    const n = (seen.get(base) ?? 0) + 1;
+    seen.set(base, n);
+    return n === 1 ? base : `${base}-${n}`;
+  });
+}
+
+const GITHUB_ORIGIN =
+  /^(?:https?:\/\/(?:[^/@\s]+@)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([\w.-]+)\/([\w.-]+)\/?$/i;
+
+/** `owner/name` from a GitHub remote url, or undefined for any other remote. */
+export function originSlug(remote: string): string | undefined {
+  const match = GITHUB_ORIGIN.exec(remote.trim());
+  return match?.[1] === undefined
+    ? undefined
+    : `${match[1]}/${match[2]?.replace(/\.git$/i, "")}`.toLowerCase();
+}
+
+/** Every Project repo with its name, absolute path and origin slug (MET-454, D-096). */
+export async function projectRepos(
+  paths: readonly string[],
+  exec: Exec = execFile,
+): Promise<ProjectRepo[]> {
+  const names = repoNames(paths);
+  const repos: ProjectRepo[] = [];
+  for (const [index, path] of paths.entries()) {
+    const resolved = resolve(path);
+    const origin = await exec("git", ["config", "--get", "remote.origin.url"], {
+      cwd: resolved,
+      timeoutMs: 2_000,
+    }).catch(() => undefined);
+    const slug = origin === undefined ? undefined : originSlug(origin.stdout);
+    const repo: ProjectRepo = { name: names[index] ?? basename(resolved), path: resolved };
+    if (slug !== undefined) repo.origin = slug;
+    repos.push(repo);
+  }
+  return repos;
+}
 
 /** One loop the daemon runs: a Project, or the old single-repo loop when no Project exists. */
 export interface ProjectLoopSpec {
@@ -41,12 +97,11 @@ export function projectLoopSpec(
   project: Project,
   log: (line: string) => void,
 ): ProjectLoopSpec | undefined {
-  const [working, ...others] = project.repos;
+  const [working] = project.repos;
   if (working === undefined) {
     log(`${project.name}: lists no repo, so it runs no loop`);
     return undefined;
   }
-  if (others.length > 0) log(`${project.name}: works in ${working}, other repos not used yet`);
   return {
     name: project.name,
     repoDir: resolve(working),

@@ -1410,11 +1410,19 @@ export interface QaRunInput {
 
 export interface QaRunDeps {
   github: GitHub;
+  /** The GitHub client of one repo (MET-454, D-096). Default: `github`. */
+  githubFor?: (repoDir: string) => GitHub;
   worktrees: Pick<TaskWorktrees, "checkout" | "remove">;
+  /** The worktree client of one repo (MET-454, D-096). Default: `worktrees`. */
+  worktreesFor?: (repoDir: string) => Pick<TaskWorktrees, "checkout" | "remove">;
+  /** The absolute repo a part runs in (MET-454, D-096); undefined means the working repo. */
+  repoFor?: (part: LinkedIssue) => string | undefined;
   /** The QA agent's harness. */
   adapter: HarnessAdapter;
   agent: ResolvedAgentConfig;
   commands: QaConfig;
+  /** The repo's own `[qa]` config, when a part runs outside the working repo. */
+  commandsFor?: (repoDir: string) => Promise<QaConfig> | QaConfig;
   runCommand?: CommandRunner;
   /** Starts the product for a live review (MET-178); a test injects one. */
   startApp?: (input: QaAppInput) => Promise<QaAppStart>;
@@ -1425,7 +1433,7 @@ export interface QaRunDeps {
    * Runs after the tests and before the QA agent, in the checkout: the loop syncs the
    * harness files there (MET-55). Returns env for the agent run. A throw is an error review.
    */
-  prepare?: (worktree: string, runId: string) => Promise<Record<string, string>>;
+  prepare?: (worktree: string, runId: string, repo?: string) => Promise<Record<string, string>>;
   /** The vaults, named in the QA prompt. */
   memory?: AgentMemory;
   /**
@@ -1512,9 +1520,14 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     error: "cancelled by harnessd pause",
   });
 
-  async function post(pr: PullRequest, event: ReviewEvent, body: string) {
+  async function post(
+    github: Pick<GitHub, "postReview">,
+    pr: PullRequest,
+    event: ReviewEvent,
+    body: string,
+  ) {
     return postQaReview(
-      deps.github,
+      github,
       qa.key,
       { number: pr.number, head: pr.headRefOid },
       { event, body },
@@ -1523,6 +1536,20 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
   }
 
   async function review(part: LinkedIssue): Promise<PrReview> {
+    const repo = deps.repoFor?.(part);
+    const github = repo === undefined ? deps.github : (deps.githubFor?.(repo) ?? deps.github);
+    const worktrees =
+      repo === undefined ? deps.worktrees : (deps.worktreesFor?.(repo) ?? deps.worktrees);
+    let commands = deps.commands;
+    if (repo !== undefined && deps.commandsFor !== undefined) {
+      try {
+        commands = await deps.commandsFor(repo);
+      } catch (error) {
+        log(
+          `${qa.key}: could not read the ${repo} [qa] config, using the working repo's: ${message(error)}`,
+        );
+      }
+    }
     const checklist = qaChecklist(parent, part);
     // A `QA: tests` part needs a backticked command on every Verify line; otherwise it
     // falls back to the QA agent (D-053).
@@ -1536,7 +1563,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     }
     let pr: PullRequest | undefined;
     try {
-      pr = await deps.github.findPrForIssue(part.key);
+      pr = await github.findPrForIssue(part.key);
     } catch (error) {
       return {
         part,
@@ -1583,7 +1610,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     };
     let path: string;
     try {
-      path = (await deps.worktrees.checkout(checkout)).path;
+      path = (await worktrees.checkout(checkout)).path;
     } catch (error) {
       return {
         part,
@@ -1617,26 +1644,19 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     // The failing Verify command itself, for the daemon-built T1 case (D-054).
     let verifyFailed: VerifyRun | undefined;
     try {
-      const files = await deps.github.prFiles(pr.number).catch((error) => {
+      const files = await github.prFiles(pr.number).catch((error) => {
         log(`${qa.key}: could not list the files of PR #${pr.number}: ${message(error)}`);
         return undefined;
       });
-      const diff = await deps.github.prDiff(pr.number).catch((error) => {
+      const diff = await github.prDiff(pr.number).catch((error) => {
         log(`${qa.key}: could not read the diff of PR #${pr.number}: ${message(error)}`);
         return undefined;
       });
-      const status = await deps.github.prStatus(pr.number).catch((error) => {
+      const status = await github.prStatus(pr.number).catch((error) => {
         log(`${qa.key}: could not read the checks of PR #${pr.number}: ${message(error)}`);
         return undefined;
       });
-      tests = await runQaTests(
-        deps.commands,
-        path,
-        deadline - now(),
-        deps.runCommand,
-        now,
-        deps.signal,
-      );
+      tests = await runQaTests(commands, path, deadline - now(), deps.runCommand, now, deps.signal);
       if (cancelled()) {
         verdict = { ok: false, error: "cancelled by harnessd pause" };
       } else if (testsMode) {
@@ -1661,11 +1681,11 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
       } else {
         // The app starts only once the tests pass: a build broken by the PR is a test result,
         // not a setup error (D-051).
-        if (tests.passed && isLiveQa(deps.commands)) {
+        if (tests.passed && isLiveQa(commands)) {
           const role = readPartMarker(part.description)?.role;
           const area = role === "frontend" ? "frontend" : "backend";
           const started = await (deps.startApp ?? startQaApp)({
-            qa: deps.commands,
+            qa: commands,
             cwd: path,
             area,
             budgetMs: Math.max(deadline - now(), 1),
@@ -1701,7 +1721,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
           let env: Record<string, string> | undefined;
           if (deps.prepare) {
             try {
-              env = await deps.prepare(path, id);
+              env = await deps.prepare(path, id, repo);
             } catch (error) {
               throw new Error(`harnessd sync into the worktree failed: ${message(error)}`);
             }
@@ -1713,9 +1733,9 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
             app === undefined
               ? undefined
               : {
-                  kind: app.kind ?? deps.commands.kind ?? "web",
+                  kind: app.kind ?? commands.kind ?? "web",
                   ...(app.url === undefined ? {} : { url: app.url }),
-                  ...(deps.commands.start === undefined ? {} : { command: deps.commands.start }),
+                  ...(commands.start === undefined ? {} : { command: commands.start }),
                 };
           const prompt =
             reQaCases === undefined
@@ -1818,7 +1838,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
       // A pause keeps the worktree in use for inspection (MET-15); the loop records it.
       if (!cancelled()) {
         // A QA PR-head checkout is never kept, even when it has local changes (D-041).
-        await deps.worktrees.remove(path, { force: true }).catch((error) => {
+        await worktrees.remove(path, { force: true }).catch((error) => {
           log(`${qa.key}: could not remove ${path}: ${message(error)}`);
         });
         deps.onWorktree?.("");
@@ -1856,7 +1876,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     // the head before anything is posted and re-queue with no counted failure.
     let current: PullRequest | undefined;
     try {
-      current = await deps.github.findPrForIssue(part.key);
+      current = await github.findPrForIssue(part.key);
     } catch (error) {
       return {
         part,
@@ -1908,7 +1928,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     }
     const notLive = testsMode
       ? "QA from Verify commands"
-      : isLiveQa(deps.commands)
+      : isLiveQa(commands)
         ? liveOff
         : "no [qa] kind in .harnessd/config.toml";
     const body = formatReviewBody({
@@ -1936,7 +1956,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
       ...(appSetup === undefined ? {} : { appSetup }),
     };
     try {
-      const posted = await post(pr, event, body);
+      const posted = await post(github, pr, event, body);
       result.reviewUrl = posted.url;
       result.postedAs = posted.postedAs;
     } catch (error) {

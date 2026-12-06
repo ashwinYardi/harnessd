@@ -228,6 +228,42 @@ test("parseLoopState keeps only well-formed runs and attempts", () => {
   assert.throws(() => parseLoopState("[]"), /no inFlight array/);
 });
 
+test("shipped and sessions round-trip the part repo, and a malformed repo drops only that key (MET-454, D-096)", () => {
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      shipped: {
+        a: { key: "MET-1", branch: "met-1-api", prUrl: "u", at: "t", repo: "/w/api" },
+        b: { key: "MET-2", branch: "met-2-web", prUrl: "u", at: "t", repo: 7 },
+      },
+      sessions: {
+        a: {
+          harness: "claude-code",
+          sessionId: "s1",
+          worktree: "/wt/a",
+          branch: "met-1-api",
+          at: "t",
+          repo: "/w/api",
+        },
+        b: {
+          harness: "claude-code",
+          sessionId: "s2",
+          worktree: "/wt/b",
+          branch: "met-2-web",
+          at: "t",
+          repo: { path: "/w/web" },
+        },
+      },
+    }),
+  );
+  assert.equal(parsed.shipped?.a?.repo, "/w/api");
+  assert.equal(parsed.shipped?.b?.repo, undefined);
+  assert.equal(parsed.sessions?.a?.repo, "/w/api");
+  assert.equal(parsed.sessions?.b?.repo, undefined);
+  assert.equal(parsed.shipped?.b?.key, "MET-2", "the rest of the entry stays");
+  assert.equal(parsed.sessions?.b?.sessionId, "s2", "the rest of the entry stays");
+});
+
 test("sessions are optional, and a malformed one is dropped", () => {
   assert.equal(parseLoopState('{"inFlight":[]}').sessions, undefined, "old files still load");
   const good = state.sessions?.["id-1"];

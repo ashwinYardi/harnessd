@@ -7,7 +7,7 @@
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   type AdapterEvent,
   type AdapterRun,
@@ -47,6 +47,7 @@ import type { GitHub, PullRequest } from "../github/client.ts";
 import type { LinearLimitState } from "../linear/limit-gate.ts";
 import { replaceDoneWhen } from "../linear/parse.ts";
 import { isNetworkError } from "../net-error.ts";
+import { type ProjectRepo, samePath } from "../project/loops.ts";
 import {
   lastLines,
   type SelfUpdateResult,
@@ -145,6 +146,7 @@ import {
   PART_MARKER_PREFIX,
   partIds,
   readPartMarker,
+  readPartRepo,
   type SubIssueRole,
   splitIssue,
 } from "./split.ts";
@@ -284,6 +286,18 @@ export interface CoordinatorLoopOptions {
   clock?: LoopClock;
   /** The repo: grill and plan runs read it, and its docs are the spec context. */
   repoDir: string;
+  /**
+   * The Project repos and their names (MET-454, D-096). The first entry is the working repo:
+   * the plan, grill, chat, task files and self-update stay there. A part runs in the repo its
+   * body names. Unset: only `repoDir`, named by its folder.
+   */
+  repos?: readonly ProjectRepo[];
+  /** Worktree operations for one repo. Default: the bound `worktrees` client. */
+  worktreesFor?: (repoDir: string) => TaskWorktrees;
+  /** The GitHub client for one repo. Default: the bound `github` client. */
+  githubFor?: (repoDir: string) => GitHub;
+  /** The merged config for one repo. Default: the loop's `config`. */
+  configFor?: (repoDir: string) => Promise<MergedConfig>;
   /** The Project folder when a Project lists the repo: its vault holds the notes (D-091). */
   projectDir?: string;
   /** Which Ready issues are ours. */
@@ -1094,6 +1108,41 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     recentLogs.push({ at: clock.now().getTime(), line });
     if (recentLogs.length > 200) recentLogs.shift();
   };
+  // The Project repos a part may name (MET-454, D-096). The first is the working repo: the
+  // grill, plan, chat and task files stay there, and a part with no Repo line runs there.
+  const projectRepos: readonly ProjectRepo[] =
+    options.repos === undefined || options.repos.length === 0
+      ? [{ name: basename(repoDir), path: repoDir }]
+      : options.repos;
+  const repoByName = new Map(projectRepos.map((repo) => [repo.name, repo]));
+  const workingRepo = projectRepos[0]?.path ?? repoDir;
+  /** The absolute repo a part body names, else the working repo. */
+  function repoOf(description: string): string {
+    const name = readPartRepo(description);
+    return (name === undefined ? undefined : repoByName.get(name)?.path) ?? workingRepo;
+  }
+  /** The worktree client of one repo. The working repo keeps the loop's own client. */
+  function worktreesFor(repo: string): TaskWorktrees {
+    return repo === workingRepo ? worktrees : (options.worktreesFor?.(repo) ?? worktrees);
+  }
+  /** The GitHub client of one repo. The working repo keeps the loop's own client. */
+  function githubFor(repo: string): GitHub {
+    return repo === workingRepo ? github : (options.githubFor?.(repo) ?? github);
+  }
+  const repoConfigs = new Map<string, Promise<MergedConfig>>();
+  /** The merged config of one repo, read once per loop. The working repo uses `config`. */
+  function configFor(repo: string): Promise<MergedConfig> {
+    if (repo === workingRepo) return Promise.resolve(config);
+    if (options.configFor === undefined) return Promise.resolve(config);
+    const cached = repoConfigs.get(repo);
+    if (cached !== undefined) return cached;
+    const next = options.configFor(repo).catch((error: unknown) => {
+      repoConfigs.delete(repo);
+      throw error;
+    });
+    repoConfigs.set(repo, next);
+    return next;
+  }
   const idle = createIdleWatchdog({
     now: () => clock.now(),
     running: () => !pausedNow && !restarting && s0?.selfUpdate?.state !== "pending",
@@ -1144,6 +1193,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runLastEvidence = new Map<string, string>();
   /** The parent issue id per sub-issue id, for the token sum (D-040). */
   const runParents = new Map<string, string>();
+  /** The absolute repo each part run works in (MET-454, D-096), for ship and sessions. */
+  const runRepos = new Map<string, string>();
   /** The parent's size as the dispatch last read it, for the UI's budget meter (MET-330). */
   const parentSizes = new Map<string, Issue["size"]>();
   /** In-memory status belongs to the latest run started by each teammate. */
@@ -1231,12 +1282,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     worktree: string,
     runId: string,
     agent: ResolvedAgentConfig,
+    repo: string = repoDir,
   ): Promise<Record<string, string> | undefined> {
     if (globalDir === undefined) return undefined;
     try {
       return (
         await syncWorktree({
-          repoDir,
+          repoDir: repo,
           globalDir,
           worktree,
           runId,
@@ -1879,7 +1931,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     scopeOf,
     linear,
     github,
+    githubFor: (repo) => githubFor(repo),
     worktrees,
+    worktreesFor: (repo) => worktreesFor(repo),
+    repoFor: (part) => repoOf(part.description),
     adapters,
     clock,
     pid,
@@ -2384,7 +2439,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       let open: boolean;
       try {
-        open = (await github.findPrByHead(record.branch)) !== undefined;
+        open = (await githubFor(record.repo ?? repoDir).findPrByHead(record.branch)) !== undefined;
       } catch (error) {
         log(`${record.key}: could not read its PR for the state check: ${message(error)}`);
         continue;
@@ -2467,7 +2522,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           }
           let current: PullRequest | undefined;
           try {
-            current = await github.findPrForIssue(review.partKey);
+            current = await githubFor(
+              s.shipped?.[review.partId]?.repo ?? s.sessions?.[review.partId]?.repo ?? repoDir,
+            ).findPrForIssue(review.partKey);
           } catch (error) {
             log(
               `${record.qaKey ?? qaId}: could not re-read the PR head of ${review.partKey}: ${message(error)}`,
@@ -2530,7 +2587,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         try {
           const posted = await postQaReview(
-            github,
+            githubFor(
+              s.shipped?.[review.partId]?.repo ?? s.sessions?.[review.partId]?.repo ?? repoDir,
+            ),
             record.qaKey ?? qaId,
             { number: review.prNumber, head: review.head },
             { event: review.event, body: review.body },
@@ -2940,12 +2999,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const harness = runHarnesses.get(entry.issueId);
       if (harness !== undefined && result.sessionId !== undefined && entry.worktree !== "") {
         s.sessions ??= {};
+        const repo = runRepos.get(entry.issueId);
         s.sessions[id] = {
           harness,
           sessionId: result.sessionId,
           worktree: entry.worktree,
           branch: entry.branch,
           at: clock.now().toISOString(),
+          ...(repo === undefined ? {} : { repo }),
         };
       }
       const stopped = entry.pausedAt !== undefined && result.status !== "ok";
@@ -2963,6 +3024,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (result.status === "ok" && entry.role !== "qa" && entry.worktree !== "") {
         const env = runEnvs.get(entry.issueId);
         const title = runTitles.get(entry.issueId) ?? entry.issueKey;
+        const repo = runRepos.get(entry.issueId) ?? repoDir;
         let shipped: ShipResult;
         try {
           shipped = await ship({
@@ -2979,7 +3041,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             ...(runLastEvidence.has(entry.issueId)
               ? { lastEvidence: runLastEvidence.get(entry.issueId) as string }
               : {}),
-            github,
+            github: githubFor(repo),
             log,
           });
         } catch (error) {
@@ -3026,6 +3088,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             branch: entry.branch,
             prUrl: shipped.prUrl,
             at: clock.now().toISOString(),
+            repo,
             ...(shipped.evidence?.section === undefined
               ? {}
               : { evidence: shipped.evidence.section }),
@@ -3068,6 +3131,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       runDoneWhen.delete(entry.issueId);
       runLastEvidence.delete(entry.issueId);
       runParents.delete(entry.issueId);
+      runRepos.delete(entry.issueId);
       runHarnesses.delete(entry.issueId);
       if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
       if (noChangesReason !== undefined) {
@@ -3310,10 +3374,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
     let run: AdapterRun;
     let resumed = false;
+    const repo = repoOf(issue.description);
+    runRepos.set(issue.id, repo);
     try {
       // A paused run's worktree is reused: createWorktree picks it back up on the same branch.
       const kept = s.interrupted.find((e) => e.issueId === issue.id);
-      const worktree = await worktrees.create({ issueKey: issue.key, title: issue.title });
+      const worktree = await worktreesFor(repo).create({ issueKey: issue.key, title: issue.title });
       entry.worktree = worktree.path;
       entry.branch = worktree.branch;
       if (kept !== undefined) {
@@ -3352,7 +3418,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         await save();
       }
       // Before the agent starts, never in the adapter (D-002). A failure fails the run.
-      const env = await prepareWorktree(worktree.path, id, agent);
+      const env = await prepareWorktree(worktree.path, id, agent, repo);
       if (env !== undefined) runEnvs.set(issue.id, env);
       const task: Task = {
         id,
@@ -3528,10 +3594,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           },
           {
             github,
+            githubFor: (repo) => githubFor(repo),
             worktrees,
+            worktreesFor: (repo) => worktreesFor(repo),
             adapter: qaAdapter,
             agent,
             commands: config.qa,
+            commandsFor: async (repo) => (await configFor(repo)).qa,
+            repoFor: (part) => repoOf(part.description),
             signal: abort.signal,
             ...(options.runCommand ? { runCommand: options.runCommand } : {}),
             now: () => clock.now().getTime(),
@@ -3543,10 +3613,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               ? {}
               : {
                   // runQa wraps a throw in the same "sync failed" message as a part run.
-                  prepare: async (worktree, runId) =>
+                  prepare: async (worktree, runId, repo) =>
                     (
                       await syncWorktree({
-                        repoDir,
+                        repoDir: repo ?? repoDir,
                         globalDir,
                         worktree,
                         runId,
@@ -3744,7 +3814,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         const existing = s.merges.find((m) => m.prs.some((p) => p.partId === part.id));
         let pr: PullRequest | undefined;
         try {
-          pr = await github.findPrByHead(info.branch);
+          pr = await githubFor(repoOf(part.description)).findPrByHead(info.branch);
         } catch (error) {
           log(`${part.key}: could not read its PR for the merge: ${message(error)}`);
           continue;
@@ -4020,7 +4090,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           if (scope.qa === "none") continue;
           let pr: PullRequest | undefined;
           try {
-            pr = await github.findPrForIssue(part.key);
+            pr = await githubFor(repoOf(part.description)).findPrForIssue(part.key);
           } catch (error) {
             log(`${issue.key}: could not read the PR of ${part.key}: ${message(error)}`);
             continue;
@@ -4292,6 +4362,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log,
         maxTurns: maxTurnsFor("coordinator", issue.size, config.limits),
         protectedPaths: config.merge.protected_paths,
+        repos: projectRepos,
       });
       if (state !== undefined) {
         recordUsage(
@@ -4379,6 +4450,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     const result = await splitIssue(issue, plan.parts, linear, reuse, grillCalls, {
       protectedPaths: config.merge.protected_paths,
+      repos: projectRepos,
     });
     if (state !== undefined) {
       state.splits ??= {};
@@ -4407,7 +4479,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         : undefined;
       await linear.comment(
         issue.id,
-        formatSplitComment(result, plan.reason, warning?.line, { plan: plan.parts }),
+        formatSplitComment(result, plan.reason, warning?.line, {
+          plan: plan.parts,
+          ...(projectRepos[0] === undefined ? {} : { workingRepo: projectRepos[0].name }),
+        }),
       );
       if (warning !== undefined && state !== undefined) {
         state.qaLiveWarned = warning.warnedAt;
@@ -5117,6 +5192,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const studioMetrics = await metrics?.studio?.();
       const merges = await advanceMerges(s, {
         github,
+        githubFor: (repo) => githubFor(repo),
+        configFor: async (repo) => (await configFor(repo)).merge,
+        repoFor: (pr) => s.shipped?.[pr.partId]?.repo ?? s.sessions?.[pr.partId]?.repo ?? repoDir,
         linear,
         notifier,
         config: config.merge,
@@ -5192,9 +5270,20 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
       }
       // A merge to the default branch, by harnessd or a human, may change harnessd itself.
-      // Remembered first, so a pause in the same pass does not lose it.
+      // Remembered first, so a pause in the same pass does not lose it. Only a merge into the
+      // install clone starts a self-update (D-033, MET-454): the merged repo is compared with
+      // the install clone, not with this loop's working repo.
       const landed = merges.landed.at(-1);
-      if (up !== undefined && landed !== undefined) checkWanted = { trigger: landed };
+      if (up !== undefined && landed !== undefined) {
+        const install = up.updater.installRoot;
+        if (
+          install === undefined ||
+          landed.repo === undefined ||
+          (await samePath(landed.repo, install))
+        ) {
+          checkWanted = { trigger: landed };
+        }
+      }
       if (merges.paused) {
         report.paused = true;
         await pauseRuns();
