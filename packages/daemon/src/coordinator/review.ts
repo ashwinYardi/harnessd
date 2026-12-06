@@ -516,14 +516,62 @@ function reviewBrief(part: LinkedIssue): string {
   return [brief, ...extra].join("\n\n");
 }
 
+/**
+ * The reviewer's scope (MET-452): code only. UI look and behaviour in the browser belong to QA
+ * (D-060, D-067, D-095), so the reviewer opens no image and runs no app.
+ */
+export const REVIEW_SCOPE_RULE =
+  "Scope: read the diff and the code it touches; run tests or type checks only when needed; never open images, screenshots or run the app. UI look and behaviour in the browser belong to QA.";
+
+const IMAGE_OR_BINARY_FILE =
+  /\.(png|jpe?g|gif|webp|avif|bmp|ico|icns|svg|pdf|mp4|mov|webm|woff2?|ttf|otf|zip|gz|bin)$/i;
+
+/**
+ * Drops the blocks of image and binary files from a unified diff and returns their names
+ * (MET-452). The reviewer sees the names only, never an inlined image or SVG body.
+ */
+function stripBinaryBlocks(diff: string): { text: string; names: string[] } {
+  const keep: string[] = [];
+  const names: string[] = [];
+  const lines = diff.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] as string;
+    if (!line.startsWith("diff --git ")) {
+      keep.push(line);
+      i++;
+      continue;
+    }
+    let end = i + 1;
+    while (end < lines.length && !(lines[end] as string).startsWith("diff --git ")) end++;
+    const block = lines.slice(i, end);
+    const path = [...diffFiles(line)][0];
+    const binary = block.some(
+      (l) => /^Binary files .* differ$/.test(l) || l === "GIT binary patch",
+    );
+    if (binary || (path !== undefined && IMAGE_OR_BINARY_FILE.test(path))) {
+      if (path !== undefined) names.push(path);
+    } else {
+      keep.push(...block);
+    }
+    i = end;
+  }
+  return { text: keep.join("\n"), names };
+}
+
 function diffSection(diff: string | undefined, delta: string | undefined): string {
-  const text = delta ?? diff;
-  if (text === undefined) {
+  const raw = delta ?? diff;
+  if (raw === undefined) {
     return "## Diff\n(the daemon could not read it; review the files this PR changes in this checkout.)";
   }
+  const { text, names } = stripBinaryBlocks(raw);
   const cut = cutDiff(text);
   const title = delta === undefined ? "## Diff" : "## Delta since the last review";
-  const body = `\`\`\`diff\n${cut.text || "(empty)"}\n\`\`\``;
+  const listed =
+    names.length === 0
+      ? ""
+      : `\nBinary or image files (not shown): ${names.map((n) => `\`${n}\``).join(", ")}.`;
+  const body = `\`\`\`diff\n${cut.text || "(empty)"}\n\`\`\`${listed}`;
   if (cut.omitted === 0) return `${title}\n${body}`;
   return (
     `${title}\n${body}\nThe diff was cut after ${MAX_PROMPT_DIFF} characters; ` +
@@ -616,6 +664,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       "- Judge the change, not the tests alone: a green test run does not excuse a design fault or a hot-path regression.",
       "- A finding names the file and the line closest to the fault. A design finding points at the line where the design breaks.",
       "- Mark a finding `blocking` only when it must be fixed before merge. A `nit` is polish that does not block.",
+      `- ${REVIEW_SCOPE_RULE}`,
       `- ${ONE_PASS_REVIEW_RULE}`,
       ...BLOCK_RULES,
       ...(delta === undefined
@@ -699,6 +748,7 @@ export function buildReReviewPrompt(input: ReReviewPromptInput): string {
       "## How to re-review",
       "- This is a re-review after a send-back. Judge only the saved findings above and the delta since the last review.",
       "- Say for each saved finding whether it is fixed or not fixed, with the evidence from this checkout.",
+      `- ${REVIEW_SCOPE_RULE}`,
       `- ${RE_REVIEW_NO_NEW_FINDINGS_RULE}`,
       "- Raise a new blocking finding only for code in the delta that breaks a named Done-when item. Name that item exactly in `item`.",
       "- Mark any other new finding as a nit. It must not block.",
