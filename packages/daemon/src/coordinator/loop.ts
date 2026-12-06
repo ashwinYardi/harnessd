@@ -5236,6 +5236,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
     } finally {
       dispatching = false;
+      // A tick with no denied gate call ends the Project's slot wait (MET-446).
+      options.scheduler?.endTick();
     }
     clearWaits(waiting);
     await save();

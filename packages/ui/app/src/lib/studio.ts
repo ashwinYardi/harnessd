@@ -9,7 +9,6 @@ import type {
   CoordinatorItem,
   CoordinatorQuestionItem,
   CoordinatorStateView,
-  LogLine,
   ProjectSummary,
   StudioLane,
   StudioMerge,
@@ -396,67 +395,25 @@ export function waitLine(project: string, builders: readonly string[]): string {
   return `${project} waits, ${builders.join(", ")} ${verb} building`;
 }
 
-/** The scheduler's denial line, as the loop logs it (scheduler.ts, D-092). */
-const WAIT_LINE = /^(\S+) waits, (.+) (?:is|are) building$/;
-
-/** Reads one scheduler denial line: the waiting Project and the slot holders. */
-export function parseWaitLine(text: string): { project: string; holders: string[] } | undefined {
-  const match = WAIT_LINE.exec(text);
-  if (match === null) return undefined;
-  const [, project = "", holders = ""] = match;
-  return { project, holders: holders.split(", ") };
-}
-
-/** A scheduler denial: when it was logged, and the slot holders it named. */
-export interface SlotDenial {
-  at: string;
-  holders: readonly string[];
-}
-
 /**
- * Each Project's latest slot denial from the log, by seq. The scheduler logs one line per
- * change of the holder set. A Map, so a Project named like an Object member
- * (`constructor`) reads its own entry.
- */
-export function slotDenials(lines: readonly LogLine[]): Map<string, SlotDenial> {
-  const out = new Map<string, SlotDenial>();
-  for (const line of [...lines].sort((a, b) => a.seq - b.seq)) {
-    const wait = parseWaitLine(line.text);
-    if (wait !== undefined) out.set(wait.project, { at: line.at, holders: wait.holders });
-  }
-  return out;
-}
-
-/**
- * A Project waits for a Project slot (D-092) only while the scheduler's latest denial still
- * describes the slots. The line names the holders from that denial, and it clears when:
- * - the Project builds (its own lane holds a slot);
- * - any named holder no longer builds (a slot came free, so the scheduler either admits
- *   the Project or logs a new line with the new holders);
- * - the Project was admitted, or merged, after the denial (it got its slot since).
- * With no denial in the log there is no wait line: the view never guesses one.
+ * A Project waits for a Project slot (D-092) only while its studio snapshot says so. The
+ * daemon sets `slotWait` from the scheduler's live admission view, with the Projects that
+ * hold the slots now (MET-446). There is no wait line for a Project in setup, for a read not
+ * yet landed, or for a Project with a building lane: the view never guesses one.
  */
 export function slotWait(input: {
   name: string;
   state: ProjectSummary["state"];
-  lanes: readonly StudioLane[] | undefined;
-  merges: readonly StudioMerge[] | undefined;
-  /** The scheduler's latest denial of this Project, if the log holds one. */
-  denial: SlotDenial | undefined;
-  /** The Projects with at least one parent in flight. */
-  builders: readonly string[];
+  /** The Project's latest studio snapshot, or undefined until the read lands. */
+  studio: Pick<StudioSnapshot, "lanes" | "slotWait"> | undefined;
 }): string | undefined {
-  const { denial, lanes } = input;
-  if (input.state !== "running" || denial === undefined) return undefined;
-  if (lanes === undefined || buildingLanes(lanes)) return undefined;
-  if (!denial.holders.every((holder) => input.builders.includes(holder))) return undefined;
-  const denied = Date.parse(denial.at);
-  const since = [
-    ...lanes.map((lane) => lane.admittedAt),
-    ...(input.merges ?? []).map((merge) => merge.mergedAt),
-  ].some((at) => Date.parse(at) > denied);
-  if (since) return undefined;
-  return waitLine(input.name, denial.holders);
+  const { studio } = input;
+  if (input.state !== "running" || studio === undefined) return undefined;
+  const wait = studio.slotWait;
+  if (wait === undefined || wait.holders.length === 0 || buildingLanes(studio.lanes)) {
+    return undefined;
+  }
+  return waitLine(input.name, wait.holders);
 }
 
 /** A Project is building while it has an admitted parent in flight (D-092). */
