@@ -233,6 +233,54 @@ test("a backfill part at Done clears its capped-retry marker (D-094)", async () 
   await t.loop.idle();
 });
 
+test("a capped backfill part with no shipped or split record clears its marker at Done (D-094)", async () => {
+  const t = setup({ config: ONE_AT_A_TIME });
+  const parent = t.linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const part = t.linear.add({
+    title: "API",
+    parentId: parent.id,
+    state: "In Review",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const qa = t.linear.add({
+    title: "QA: P",
+    parentId: parent.id,
+    description: `${partMarker("qa")}\n**Size**: M`,
+  });
+  t.linear.relations.push({ blocker: part.id, blocked: qa.id });
+  t.gh.open(part.key, 7);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key], "the review is backfilled");
+  assert.equal(t.adapter.runs().at(-1)?.maxTurns, 30, "the base cap");
+  t.adapter.pending
+    .at(-1)
+    ?.finish(
+      "error",
+      "turn cap (30 turns)",
+      undefined,
+      undefined,
+      undefined,
+      30,
+      undefined,
+      "turn_cap",
+    );
+  await t.loop.idle();
+  assert.equal(part.state, "In Review", "the same head is re-queued");
+
+  part.state = "Done";
+  await t.loop.tick();
+  part.state = "In Review";
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key], "the part is reviewed again");
+  assert.equal(
+    t.adapter.runs().at(-1)?.maxTurns,
+    30,
+    "Done cleared the marker with no shipped or split record, so the head starts at the base cap",
+  );
+  t.adapter.pending.at(-1)?.finish("cancelled");
+  await t.loop.idle();
+});
+
 test("a part QA already approved still gets the review it never had (MET-233)", async () => {
   const t = setup({ config: ONE_AT_A_TIME });
   const parent = t.linear.add({ title: "P", state: "In Progress", description: BODY("M") });

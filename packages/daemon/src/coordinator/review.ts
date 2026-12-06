@@ -1197,6 +1197,14 @@ export function doubledReviewCap(partId: string, head: string): boolean {
   return turnCapRetryAt(partId, head) !== undefined;
 }
 
+/**
+ * The parts with a capped-retry marker. The loop reads their state on each tick, so a part
+ * that reaches Done clears the marker even without a shipped or split record (D-094).
+ */
+export function reviewTurnCapRetryParts(): string[] {
+  return [...reviewTurnCapRetries.keys()];
+}
+
 /** Forgets the counted not-judged reviews and any capped retry; tests start clean with it. */
 export function resetReviewNotJudged(): void {
   reviewNotJudgedRuns.clear();
