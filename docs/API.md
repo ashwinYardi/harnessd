@@ -14,7 +14,7 @@
 | 400 | `invalid_query` (a query value the route rejects), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
 | 403 | `forbidden_host` |
 | 404 | `not_found`, `unknown_project` (a name under `/api/projects/<name>/` that fails the D-091 pattern or that no running Project has) |
-| 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `project_changed` (a Project's team route after its working repo moved to another Project), `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
+| 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `project_changed` (a Project's team route after its working repo moved to another Project), `linear_key_missing` (the survey route when no Linear key resolves for the Project), `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
 | 405 | `method_not_allowed`, with an `Allow` header |
 | 413 | `payload_too_large` |
 | 415 | `unsupported_media_type` |
@@ -98,6 +98,7 @@ Two reads are scoped only, so the daemon's own answers keep their unscoped form 
 
 - **`GET /api/projects/<name>/status`** answers `{ "checks": Check[] }`, the full check set run with the Project's working repo and name: its config layer, its Linear key chain, and its repo's GitHub push, CI and git checks (MET-410). Unknown name: 404 `unknown_project`. One run runs at a time per Project, like the unscoped status shares one.
 - **`GET /api/projects/<name>/task-source`** answers `{ "source": TaskSourceId, "configured": TaskSourceId \| null }` — the source the Project's config selects, and the Project file's own `task_source` (null when it sets none). Read-only: the add flow or the Project's config.toml sets it. Unknown name: 404 `unknown_project`.
+- **`GET /api/projects/<name>/linear/survey`** (MET-459, D-096) answers a `LinearSurvey`: the teams the Project's Linear key reaches, and for each team its workflow states (`id`, `name`, `type`, `position`), labels, Linear projects with their milestones, the open-issue count per state and per label, and up to 50 sample open issues (`key`, `title`, `state`, `labels`, `project`, `milestone`, and the markdown `headings` of the body). Read-only: it writes nothing and keeps no copy. The key chain is the Project's own key first, then the global key. Unknown name: 404 `unknown_project`; no key resolves: 409 `linear_key_missing`; a Linear failure or a closed limit gate: 502 `linear_error`. Every call waits on the shared Linear limit gate (D-094).
 
 Global routes, one form only: `/health`, `/api/pause`, `/api/resume`, `/api/status`, `/api/logs`, `/api/projects`, `/api/task-source`, every `/api/harnesses…` route (list, models, limits, install, update, sign-in, path, hold end, recheck), every `/api/setup/…` route, every `/api/secrets…` route, and the UI's files. Each body and answer below is the same in both forms.
 

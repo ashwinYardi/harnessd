@@ -12,6 +12,7 @@ import {
   isLiveQa,
   parseAgentSettings,
   parseConfigFile,
+  resolveLinearStateName,
   resolveTaskSource,
 } from "./index.ts";
 
@@ -736,4 +737,55 @@ test("resolveTaskSource: explicit wins, else linear with a team_id or project, e
   );
   assert.equal(resolveTaskSource({ task_source: "linear", linear: {} }), "linear");
   assert.equal(resolveTaskSource(DEFAULT_SETTINGS), "markdown");
+});
+
+test("the [linear] mapping keys parse in a Project or repo layer, and an old config is unchanged", () => {
+  const input = {
+    linear: {
+      team_id: "MET",
+      project: "harnessd",
+      milestone: "v1",
+      states: {
+        ready: "Todo",
+        in_progress: "Doing",
+        done: "Shipped",
+        needs_input: "Blocked",
+      },
+      area_labels: ["area:api", "area:ui"],
+      adopted_at: "2026-12-06T10:00:00.000Z",
+    },
+  };
+  for (const scope of ["global", "project", "repo"] as const) {
+    assert.deepEqual(parseConfigFile(input, FILE, scope), input, scope);
+  }
+  // None of the new keys: the parsed config is exactly as before.
+  assert.deepEqual(parseConfigFile({ linear: { team_id: "MET" } }, FILE), {
+    linear: { team_id: "MET" },
+  });
+});
+
+test("an unknown [linear.states] key or a non-string value is a config error", () => {
+  rejects(
+    { linear: { states: { blocked: "Blocked" } } },
+    `${FILE}: linear.states.blocked: unknown key, expected one of backlog, ready, in_progress, in_review, done, needs_input, canceled`,
+  );
+  rejects(
+    { linear: { states: { ready: 3 } } },
+    `${FILE}: linear.states.ready: expected a string, got 3`,
+  );
+  rejects(
+    { linear: { states: { ready: "" } } },
+    `${FILE}: linear.states.ready: expected a non-empty string`,
+  );
+  rejects(
+    { linear: { adopted_at: "yesterday" } },
+    `${FILE}: linear.adopted_at: expected an ISO time, got "yesterday"`,
+  );
+});
+
+test("resolveLinearStateName keeps today's name for a missing key and passes another name through", () => {
+  assert.equal(resolveLinearStateName(undefined, "Ready"), "Ready");
+  assert.equal(resolveLinearStateName({ needs_input: "Blocked" }, "Needs input"), "Blocked");
+  assert.equal(resolveLinearStateName({ needs_input: "Blocked" }, "Ready"), "Ready");
+  assert.equal(resolveLinearStateName({ ready: "Todo" }, "Doing"), "Doing");
 });

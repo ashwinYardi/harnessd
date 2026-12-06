@@ -41,7 +41,7 @@ export function linearScope(config: MergedConfig): ListReadyOptions | undefined 
 
 export const linearEntry: TaskSourceEntry = {
   id: "linear",
-  checks: ["linear.key", "linear.team", "linear.states"],
+  checks: ["linear.key", "linear.team", "linear.states", "linear.adopted"],
   create({ config, linearKey }) {
     const scope = linearScope(config);
     return new LinearClient({
@@ -51,6 +51,7 @@ export const linearEntry: TaskSourceEntry = {
         return key;
       },
       ...(scope ? { scope } : {}),
+      ...(config.linear.states === undefined ? {} : { states: config.linear.states }),
     });
   },
 };

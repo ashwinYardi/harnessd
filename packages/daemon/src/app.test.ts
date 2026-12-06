@@ -156,6 +156,8 @@ async function makeApp(
     cliBin?: string;
     /** A fake loop, board and stream timer clock (D-094). */
     clock?: LoopClock;
+    /** The fetch the status engine and the Linear survey route use. */
+    statusFetch?: typeof fetch;
     /** Files to write before the app starts, by path relative to the temp root. */
     files?: (root: { repo: string; globalDir: string }) => Record<string, string>;
   } = {},
@@ -196,7 +198,12 @@ async function makeApp(
     globalDir,
     env,
     config,
-    status: { repoDir: repo, globalDir, env },
+    status: {
+      repoDir: repo,
+      globalDir,
+      env,
+      ...(options.statusFetch === undefined ? {} : { fetch: options.statusFetch }),
+    },
     checks: options.checks ?? (async (): Promise<Check[]> => []),
     log: () => {},
     ...(options.github ? { github: options.github } : {}),
@@ -320,6 +327,8 @@ test("createApp holds every method and path of the routes runLoop served", async
         // MET-410 review R1: the Project's own settings reads, scoped only.
         "GET /api/projects/:project/status",
         "GET /api/projects/:project/task-source",
+        // MET-459: the read-only Linear workspace survey.
+        "GET /api/projects/:project/linear/survey",
         ...scoped,
       ].sort(),
     );
@@ -1311,7 +1320,116 @@ test("GET /api/studio returns an empty snapshot during setup", async () => {
   }
 });
 
-// --- MET-399: POST /api/harnesses/<id>/hold/end ------------------------------------
+// --- MET-459: GET /api/projects/<name>/linear/survey --------------------------------
+
+test("the Project's Linear survey route answers the workspace through its own key (MET-459)", async () => {
+  const seen: string[] = [];
+  const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { query: string };
+    seen.push(body.query);
+    if (/query SurveyIssues/.test(body.query)) {
+      return Response.json({
+        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
+      });
+    }
+    return Response.json({
+      data: {
+        teams: {
+          nodes: [
+            {
+              id: "team-1",
+              key: "OPS",
+              name: "Operations",
+              states: { nodes: [{ id: "s1", name: "Todo", type: "unstarted", position: 0 }] },
+              labels: { nodes: [{ id: "l1", name: "area:api" }] },
+              projects: {
+                nodes: [
+                  {
+                    id: "p1",
+                    name: "Atlas",
+                    projectMilestones: { nodes: [{ id: "m1", name: "Beta" }] },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    });
+  }) as typeof fetch;
+  const { app } = await makeApp({
+    key: "lin_api_project",
+    statusFetch,
+    files: ({ repo, globalDir }) => ({
+      [join(globalDir, "projects", "app", "config.toml")]: [
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n"),
+    }),
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/survey`);
+    assert.equal(answer.status, 200);
+    const body = (await answer.json()) as { teams: Array<{ key: string; states: unknown[] }> };
+    assert.equal(body.teams[0]?.key, "OPS");
+    assert.equal(body.teams[0]?.states.length, 1);
+    assert.match(seen[0] ?? "", /query SurveyTeams/);
+
+    const unknown = await fetch(`${daemon.url}/api/projects/zzz/linear/survey`);
+    assert.equal(unknown.status, 404);
+    assert.equal(((await unknown.json()) as { error: string }).error, "unknown_project");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("the survey route answers 409 linear_key_missing and 502 linear_error (MET-459)", async () => {
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
+    [join(globalDir, "projects", "app", "config.toml")]: [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      "",
+    ].join("\n"),
+  });
+
+  const noKey = await makeApp({ files });
+  const noKeyDaemon = await startDaemon({ routes: noKey.app.routes });
+  try {
+    const answer = await fetch(`${noKeyDaemon.url}/api/projects/app/linear/survey`);
+    assert.equal(answer.status, 409);
+    assert.equal(((await answer.json()) as { error: string }).error, "linear_key_missing");
+  } finally {
+    await noKeyDaemon.close();
+    noKey.app.close();
+  }
+
+  const failing = await makeApp({
+    key: "lin_api_project",
+    files,
+    statusFetch: (async () =>
+      Response.json({ errors: [{ message: "Linear is down." }] })) as unknown as typeof fetch,
+  });
+  const failingDaemon = await startDaemon({ routes: failing.app.routes });
+  try {
+    const answer = await fetch(`${failingDaemon.url}/api/projects/app/linear/survey`);
+    assert.equal(answer.status, 502);
+    const body = (await answer.json()) as { error: string; message: string };
+    assert.equal(body.error, "linear_error");
+    assert.match(body.message, /Linear is down/);
+  } finally {
+    await failingDaemon.close();
+    failing.app.close();
+  }
+});
 
 const postJson = (url: string, body: unknown) =>
   fetch(url, {

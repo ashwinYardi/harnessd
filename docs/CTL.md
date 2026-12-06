@@ -51,13 +51,14 @@ One daemon runs many Projects. ctl picks the Project in this order:
 
 1. `--project <name>`, at any place on the command line. It wins over the variable.
 2. `HARNESSD_PROJECT`. An empty value counts as unset.
-3. Neither: ctl uses the old routes. They answer for the only Project, or for the legacy
+3. For `linear survey`, the Project whose `repos` lists the cwd repo (D-091).
+4. Neither: ctl uses the old routes. They answer for the only Project, or for the legacy
    loop. With two or more Projects they answer 409 `project_required`, and ctl prints it
    and exits 1.
 
 With a Project, ctl adds the `/api/projects/<name>` prefix to the Project routes: `board`,
-`show`, `move`, `create`, `edit`, `comment`, `cancel`, `team` and the loop half of
-`status`. `pause`, `resume` and `hold end` stay global: the pause is one daemon-wide
+`show`, `move`, `create`, `edit`, `comment`, `cancel`, `team`, `linear survey` and the loop
+half of `status`. `pause`, `resume` and `hold end` stay global: the pause is one daemon-wide
 switch (D-014), and a hold belongs to the harness account (D-034). `status` reads the
 Project's loop and the global pause flag.
 
@@ -279,6 +280,24 @@ The optional `loop.linear` object is the shared Linear gate (D-094):
 Linear work. The end is `loop.linear.limitedUntil`.
 
 Exit 0 on both answers; exit 1 if the daemon is not running or either route fails.
+
+## `linear survey`
+
+Arguments: none. Calls `GET /api/projects/<name>/linear/survey` (MET-459, D-096) and prints
+the body. It names the Project with `--project`, `HARNESSD_PROJECT`, or the Project whose
+`repos` lists the cwd repo. Without one it prints
+`{"error":"project_required","message":"…"}` and exits 1. The route is read-only: the survey
+writes nothing and holds no copy.
+
+```sh
+harnessd ctl linear survey
+{"teams":[{"id":"…","key":"OPS","name":"Operations","states":[…],"labels":[…],"projects":[…],"openByState":{"Todo":3},"openByLabel":{"area:api":2},"sampleIssues":[…]}]}
+```
+
+`openByState` and `openByLabel` count the team's open issues. Each team carries up to 50
+`sampleIssues`, with the markdown `headings` of the body. Exit 0 on a survey; exit 1 when no
+Project is selected, no Linear key resolves (409 `linear_key_missing`), or the Linear read
+fails (502 `linear_error`). Exit 2 on an unknown subcommand or an extra argument.
 
 ## `hold end <harness>`
 

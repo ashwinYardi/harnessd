@@ -79,6 +79,8 @@ import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
+import { LinearClient, LinearError } from "./linear/client.ts";
+import { surveyWorkspace } from "./linear/survey.ts";
 import { addProject } from "./project/add.ts";
 import {
   createLoopGroup,
@@ -1966,6 +1968,47 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             .finally(() => projectChecks.delete(name));
         projectChecks.set(name, run);
         return { checks: await run };
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/projects/:project/linear/survey",
+      handler: async ({ params }) => {
+        const unit = projectUnitOf(params?.project);
+        const name = unit.spec.name;
+        // The Project's own key first, then the global chain (MET-409, D-030).
+        let key: string | undefined;
+        try {
+          key = await secrets.value("linear.api_key", name);
+        } catch (error) {
+          if (error instanceof SecretError || error instanceof ConfigError) {
+            throw new HttpError(
+              409,
+              "linear_key_missing",
+              `No Linear key resolves for Project "${name}": ${error.message}`,
+            );
+          }
+          throw error;
+        }
+        if (key === undefined) {
+          throw new HttpError(
+            409,
+            "linear_key_missing",
+            `No Linear key resolves for Project "${name}". Paste one in Settings, Connections, Linear.`,
+          );
+        }
+        const client = new LinearClient({
+          apiKey: async () => key,
+          ...(deps.status.fetch === undefined ? {} : { fetch: deps.status.fetch }),
+        });
+        try {
+          return await surveyWorkspace(client);
+        } catch (error) {
+          if (error instanceof LinearError) {
+            throw new HttpError(502, "linear_error", error.message);
+          }
+          throw error;
+        }
       },
     },
   ];
