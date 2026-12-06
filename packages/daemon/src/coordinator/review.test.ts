@@ -1065,6 +1065,67 @@ test("a not-judged escalation decides before its first write and a replay applie
   assert.equal(calls.length, 0, "no write when the decision did not save");
 });
 
+test("a capped retry starts a fresh D-052 count after an earlier timeout (D-094)", async () => {
+  resetReviewNotJudged();
+  const calls: string[] = [];
+  const deps: ReviewSettleDeps = {
+    linear: {
+      async comment(issueId, _body) {
+        calls.push(`comment ${issueId}`);
+        return "comment-1";
+      },
+      async moveTo(issueId, state) {
+        calls.push(`move ${issueId} ${state}`);
+      },
+    },
+    notifier: {
+      async notify() {
+        calls.push("notice");
+      },
+    },
+    maxFailures: 2,
+    maxReviewRounds: 6,
+  };
+  const state: Parameters<typeof settleReview>[0] = {
+    reviewFailures: {},
+    reviewRunFailures: {},
+    qaFeedback: {},
+  };
+  const head = pr();
+
+  // A base-cap timeout counts one not-judged run on this head.
+  assert.equal(
+    await settleReview(
+      state,
+      { part, parent, pr: head, notJudged: "timeout", error: "timed out" },
+      deps,
+    ),
+    "requeued",
+  );
+  // The base-cap turn cap starts the doubled retry and clears that earlier count.
+  assert.equal(
+    await settleReview(
+      state,
+      { part, parent, pr: head, notJudged: "turn_cap", error: "turn cap (30 turns)" },
+      deps,
+    ),
+    "requeued",
+  );
+  // The doubled run's timeout is the first entry of a fresh D-052 count, so it re-queues
+  // instead of escalating on the earlier timeout (D-094).
+  assert.equal(
+    await settleReview(
+      state,
+      { part, parent, pr: head, notJudged: "timeout", error: "timed out" },
+      deps,
+    ),
+    "requeued",
+  );
+  assert.deepEqual(calls, [], "no Needs-input write");
+  assert.deepEqual(state.reviewRunFailures, {}, "no review failure is counted");
+  assert.deepEqual(state.reviewFailures, {}, "no review round is counted");
+});
+
 test("a design finding takes the coordinator's fix and keeps each hint with its finding (MET-243, D-059)", async () => {
   const comments: Array<{ id: string; body: string }> = [];
   const moves: Array<{ id: string; state: string }> = [];

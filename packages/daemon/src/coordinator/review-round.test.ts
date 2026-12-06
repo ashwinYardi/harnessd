@@ -190,6 +190,49 @@ test("a part missing from shipped still gets the review its QA round waits for (
   assert.deepEqual((await t.loop.tick()).dispatched, [qa.key], "QA starts after the approval");
 });
 
+test("a backfill part at Done clears its capped-retry marker (D-094)", async () => {
+  const t = setup({ config: ONE_AT_A_TIME });
+  const { parent, backend, qa } = qaFixture(t);
+  t.memory.state.splits = {
+    [parent.id]: { key: parent.key, parts: [backend.id], qa: qa.id, at: "2026-11-23T10:00:00Z" },
+  };
+  t.memory.state.reviewerHeads = {};
+  delete t.memory.state.shipped;
+  t.gh.open(backend.key, 7);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key], "the review is backfilled");
+  assert.equal(t.adapter.runs().at(-1)?.maxTurns, 30, "the base cap");
+  t.adapter.pending
+    .at(-1)
+    ?.finish(
+      "error",
+      "turn cap (30 turns)",
+      undefined,
+      undefined,
+      undefined,
+      30,
+      undefined,
+      "turn_cap",
+    );
+  await t.loop.idle();
+  assert.equal(backend.state, "In Review", "the same head is re-queued");
+
+  backend.state = "Done";
+  qa.state = "Needs input";
+  await t.loop.tick();
+  backend.state = "In Review";
+  qa.state = "Ready";
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key], "the part is reviewed again");
+  assert.equal(
+    t.adapter.runs().at(-1)?.maxTurns,
+    30,
+    "Done cleared the doubled-cap marker, so the head starts at the base cap",
+  );
+  t.adapter.pending.at(-1)?.finish("cancelled");
+  await t.loop.idle();
+});
+
 test("a part QA already approved still gets the review it never had (MET-233)", async () => {
   const t = setup({ config: ONE_AT_A_TIME });
   const parent = t.linear.add({ title: "P", state: "In Progress", description: BODY("M") });

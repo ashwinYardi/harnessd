@@ -2191,6 +2191,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${id}: could not read it for the orphan sweep: ${message(error)}`);
         continue;
       }
+      if (issue.state.toLowerCase() === "done") {
+        // A backfill part has no shipped record, so repairShipped never clears its review
+        // state. Clear it here, so a return to In Review on the same head starts at the base
+        // cap (D-094).
+        clearReviewNotJudged(id);
+      }
       if (issue.state.toLowerCase() !== "in progress") continue;
       const moved = await safely(`move ${issue.key} to Ready`, () =>
         linear.moveTo(issue.id, "Ready"),

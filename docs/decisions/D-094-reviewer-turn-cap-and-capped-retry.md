@@ -38,7 +38,9 @@ comment, the two moves and the one notice are the D-052 ones.
 
 When the doubled-cap run ends not judged for another reason (timeout, stall or `not_json`), it
 is the **first** entry in the D-052 not-judged count, because the base-cap run never joined it.
-A later not-judged run on that head then escalates as D-052 says. The retry happens at most once
+Starting the retry also clears any earlier not-judged count for that head, so a timeout before
+the turn cap does not carry into the doubled run. A later not-judged run on that head then
+escalates as D-052 says. The retry happens at most once
 per part and head. After it, a turn-capped run on that head still uses the doubled cap and counts
 as a normal not-judged run. A judged verdict, a new head or an escalation clears the marker, so a
 new head goes back to the base cap.
@@ -50,9 +52,10 @@ head. It is not in `loop.json`, and no public API changes. A restart loses it, w
 one extra base-cap review.
 
 It clears at the same points as the not-judged count: a judged verdict (approve or
-changes_requested), a new PR head, an escalation, a part that reaches Done, and the test reset
-helper. The D-052 rule for timeout, stall and `not_json` at the base cap is unchanged: two
-not-judged runs in a row on one head go to Needs input.
+changes_requested), a new PR head, an escalation, a part that reaches Done (also a part
+reviewed through the QA backfill, which has no shipped record), and the test reset helper. The
+D-052 rule for timeout, stall and `not_json` at the base cap is unchanged: two not-judged runs
+in a row on one head go to Needs input.
 
 ## What does not change
 
@@ -78,6 +81,9 @@ which D-052 treats as not judged.
 - `coordinator/review-round.test.ts`: a base-cap `turn_cap` re-queues with no count and no
   failure; the next dispatch on the same head passes 2x the cap; a second capped run escalates
   with both reasons and no review failure; a new head resets to the base cap; a doubled-cap
-  timeout is the first D-052 entry; a timeout plus a timeout still escalates.
+  timeout is the first D-052 entry; a timeout plus a timeout still escalates; a backfill part
+  at Done clears the marker.
+- `coordinator/review.test.ts`: a timeout before the base-cap turn cap does not carry into the
+  doubled run, which re-queues as the first entry of a fresh D-052 count.
 - `docs/CONFIG.md` "Turn caps and tool output" gives the new role caps, the one doubled retry and
   a turn-capped QA run as not judged.

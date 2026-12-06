@@ -1440,6 +1440,9 @@ export async function settleReview(
     if (input.notJudged === "turn_cap") {
       if (retry === undefined) {
         // The base cap was hit: retry this head once at double the cap, with no count (D-094).
+        // The doubled run starts a fresh D-052 count: an earlier not-judged run on this head
+        // (for example a timeout) must not carry over into the retry's own result.
+        reviewNotJudgedRuns.delete(part.id);
         reviewTurnCapRetries.set(part.id, { head: pr.headRefOid, reason, used: false });
         const turns = /turn cap \((\d+) turns\)/.exec(reason)?.[1];
         const doubled = turns === undefined ? "double the cap" : `${Number(turns) * 2} turns`;
