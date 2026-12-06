@@ -70,6 +70,7 @@ import {
   nextRun,
   ONE_AT_A_TIME,
   plan,
+  planWithFiles,
   planWithoutReason,
   qaFixture,
   reviewFixture,
@@ -1652,10 +1653,10 @@ test("a waiting parent logs one wait line, and again only when the in-flight set
   ]);
   const adapter = fakeAdapter({
     plans: {
-      "MET-100": plan(["backend", "S", "API"]),
-      "MET-101": plan(["backend", "S", "API too"]),
-      "MET-102": plan(["backend", "S", "API three"]),
-      "MET-103": plan(["backend", "S", "API four"]),
+      "MET-100": planWithFiles(["backend", "S", "API", ["src/a.ts"]]),
+      "MET-101": planWithFiles(["backend", "S", "API too", ["src/b.ts"]]),
+      "MET-102": planWithFiles(["backend", "S", "API three", ["src/c.ts"]]),
+      "MET-103": planWithFiles(["backend", "S", "API four", ["src/d.ts"]]),
     },
   });
   const t = setup({ config, adapter });
@@ -1702,8 +1703,8 @@ test("the wait line names Needs-input holders, joins two, and mixes them with in
   ]);
   const adapter = fakeAdapter({
     plans: {
-      "MET-100": plan(["backend", "S", "API"]),
-      "MET-101": plan(["backend", "S", "API too"]),
+      "MET-100": planWithFiles(["backend", "S", "API", ["src/a.ts"]]),
+      "MET-101": planWithFiles(["backend", "S", "API too", ["src/b.ts"]]),
     },
   });
   const t = setup({ config, adapter });
@@ -1790,6 +1791,331 @@ test("only the oldest split records are admitted; a part of the others logs the 
     t.logs.filter((line) => line === `${newerPart.key} waits, ${older.key} is in flight`).length,
     1,
     "the part logs its wait once",
+  );
+});
+
+test("two parents with disjoint files both dispatch their parts (D-096)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": planWithFiles(["backend", "S", "A API", ["src/a.ts"]]),
+      "MET-101": planWithFiles(["backend", "S", "B API", ["src/b.ts"]]),
+    },
+  });
+  const t = setup({ config, adapter });
+  const first = t.linear.add({ title: "First", labels: ["ui"], description: BODY("S") });
+  const second = t.linear.add({ title: "Second", labels: ["ui"], description: BODY("S") });
+
+  const report = await t.loop.tick();
+  const partOf = (parent: FakeIssue) =>
+    t.linear.children(parent).find((child) => roleOf(child) === "backend");
+
+  assert.deepEqual(
+    report.dispatched.sort(),
+    [partOf(first)?.key, partOf(second)?.key].sort(),
+    "both parents build",
+  );
+  assert.deepEqual(t.memory.state.splits?.[first.id]?.files, ["src/a.ts"]);
+  assert.deepEqual(t.memory.state.splits?.[second.id]?.files, ["src/b.ts"]);
+});
+
+test("two parents that share a file do not both dispatch, and the later logs one wait line (D-096)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": planWithFiles(["backend", "S", "A API", ["src/shared.ts"]]),
+      "MET-101": planWithFiles(["backend", "S", "B API", ["src/shared.ts"]]),
+    },
+  });
+  const t = setup({ config, adapter });
+  const first = t.linear.add({ title: "First", labels: ["ui"], description: BODY("S") });
+  const second = t.linear.add({ title: "Second", labels: ["ui"], description: BODY("S") });
+
+  const report = await t.loop.tick();
+  const firstPart = t.linear.children(first).find((child) => roleOf(child) === "backend");
+  const secondPart = t.linear.children(second).find((child) => roleOf(child) === "backend");
+  assert.ok(firstPart && secondPart);
+  assert.deepEqual(report.dispatched, [firstPart.key], "only the earlier parent builds");
+  assert.equal(secondPart.state, "Ready", "the later parent's part waits");
+  const line = `${second.key} waits, overlaps ${first.key} on src/shared.ts`;
+  assert.ok(t.logs.includes(line), `waits with the overlap: ${line}`);
+
+  await t.loop.tick();
+  assert.equal(t.logs.filter((log) => log === line).length, 1, "the same overlap logs once");
+});
+
+test("a folder or glob entry that holds a path counts as an overlap (D-096)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": planWithFiles(["backend", "S", "A API", ["src/"]]),
+      "MET-101": planWithFiles(["backend", "S", "B API", ["src/b.ts"]]),
+    },
+  });
+  const t = setup({ config, adapter });
+  const first = t.linear.add({ title: "First", labels: ["ui"], description: BODY("S") });
+  const second = t.linear.add({ title: "Second", labels: ["ui"], description: BODY("S") });
+
+  const report = await t.loop.tick();
+  const firstPart = t.linear.children(first).find((child) => roleOf(child) === "backend");
+  const secondPart = t.linear.children(second).find((child) => roleOf(child) === "backend");
+  assert.deepEqual(report.dispatched, [firstPart?.key], "only the first part builds");
+  assert.equal(secondPart?.state, "Ready");
+  assert.ok(
+    t.logs.includes(`${second.key} waits, overlaps ${first.key} on src/b.ts`),
+    "the folder entry holds the later file",
+  );
+});
+
+test("a ship whose changed files hit the earlier parent holds the later parent until it is Done (D-096)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const linear = new FakeLinear();
+  const a = linear.add({ title: "A", state: "In Progress" });
+  const b = linear.add({ title: "B", state: "In Progress" });
+  const aPart = linear.add({
+    title: "A part",
+    parentId: a.id,
+    state: "In Review",
+    description: `${partMarker("backend")}\n**Files**\n- src/a.ts\n\n**Size**: S`,
+  });
+  const bPart = linear.add({
+    title: "B part",
+    parentId: b.id,
+    state: "Ready",
+    description: `${partMarker("backend")}\n**Files**\n- src/b.ts\n\n**Size**: S`,
+  });
+  const state = emptyLoopState();
+  state.splits = {
+    [a.id]: {
+      key: a.key,
+      parts: [aPart.id],
+      at: "2026-12-01T10:00:00.000Z",
+      files: ["src/a.ts"],
+    },
+    [b.id]: {
+      key: b.key,
+      parts: [bPart.id],
+      at: "2026-12-01T11:00:00.000Z",
+      files: ["src/b.ts"],
+    },
+  };
+  // The loop reads this object across ticks, so the test can add the held parent's next part.
+  const store: LoopStore = {
+    async load() {
+      return state;
+    },
+    async save() {},
+  };
+  const ship: ShipRun = async () => ({
+    ok: true,
+    committed: true,
+    prUrl: "https://github.test/o/r/pull/9",
+    created: true,
+    changedFiles: ["src/a.ts"],
+  });
+  const t = setup({ config, linear, store, extra: { ship } });
+
+  const first = await t.loop.tick();
+  assert.deepEqual(first.dispatched, [bPart.key], "the later parent builds first");
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+
+  const hold = state.overlapHolds?.[b.id];
+  assert.equal(hold?.with, a.key, "the build-time overlap holds the later parent");
+  assert.deepEqual(hold?.files, ["src/a.ts"]);
+  assert.equal(typeof hold?.at, "string");
+
+  // The later parent has another part and a queued merge, both of which must wait.
+  const bPart2 = linear.add({
+    title: "B part 2",
+    parentId: b.id,
+    state: "Ready",
+    description: `${partMarker("backend-2")}\n**Files**\n- src/c.ts\n\n**Size**: S`,
+  });
+  state.splits = {
+    ...state.splits,
+    [b.id]: {
+      key: b.key,
+      parts: [bPart.id, bPart2.id],
+      at: "2026-12-01T11:00:00.000Z",
+      files: ["src/b.ts", "src/c.ts"],
+    },
+  };
+  b.labels.push("qa:none");
+  t.gh.open(bPart.key, 7);
+  state.reviewerHeads = {
+    [bPart.id]: {
+      sha: "sha7",
+      verdict: "approved",
+      findings: [],
+      at: "2026-12-01T11:05:00.000Z",
+    },
+  };
+  state.merges = [
+    {
+      qaId: "",
+      qaKey: "",
+      parentId: b.id,
+      parentKey: b.key,
+      parentUrl: `https://linear.test/${b.key}`,
+      approvedAt: "2026-12-01T11:05:00.000Z",
+      prs: [
+        {
+          partId: bPart.id,
+          partKey: bPart.key,
+          number: 7,
+          url: "https://github.test/o/r/pull/7",
+          sha: "sha7",
+        },
+      ],
+    },
+  ];
+
+  const held = await t.loop.tick();
+  assert.deepEqual(held.dispatched, [], "no part of the held parent starts");
+  assert.deepEqual(held.merged, [], "no merge of the held parent starts");
+  assert.deepEqual(t.gh.merges, []);
+  assert.equal(bPart2.state, "Ready");
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.includes("-review-")).length,
+    0,
+    "no review of the held parent starts",
+  );
+
+  // The earlier parent Done ends the hold: the later parent's merge and next part go on.
+  a.state = "Done";
+  const resumed = await t.loop.tick();
+  assert.equal(state.overlapHolds, undefined, "the hold is dropped with the earlier parent");
+  assert.deepEqual(resumed.merged, [bPart.key]);
+  assert.deepEqual(resumed.dispatched, [bPart2.key]);
+});
+
+test("an old split record with no files fails closed and blocks a second parent (D-096)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const linear = new FakeLinear();
+  const a = linear.add({ title: "A", state: "In Progress" });
+  const b = linear.add({ title: "B", state: "In Progress" });
+  const aPart = linear.add({
+    title: "A part",
+    parentId: a.id,
+    state: "In Review",
+    description: `${partMarker("backend")}\n**Files**\n- src/a.ts\n\n**Size**: S`,
+  });
+  const bPart = linear.add({
+    title: "B part",
+    parentId: b.id,
+    state: "Ready",
+    description: `${partMarker("backend")}\n**Files**\n- src/b.ts\n\n**Size**: S`,
+  });
+  const state = emptyLoopState();
+  state.splits = {
+    [a.id]: { key: a.key, parts: [aPart.id], at: "2026-12-01T10:00:00.000Z" },
+    [b.id]: {
+      key: b.key,
+      parts: [bPart.id],
+      at: "2026-12-01T11:00:00.000Z",
+      files: ["src/b.ts"],
+    },
+  };
+  const t = setup({ config, linear, store: memoryStore(state) });
+
+  const report = await t.loop.tick();
+  assert.deepEqual(report.dispatched, [], "the old record blocks the second parent");
+  assert.equal(bPart.state, "Ready");
+  assert.ok(
+    t.logs.includes(`${b.key} waits, overlaps ${a.key} on src/b.ts`),
+    "the old record overlaps everything",
+  );
+});
+
+test("with max_parents 1 the overlap gate changes nothing (D-096)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_parents: 1 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": planWithFiles(["backend", "S", "A API", ["src/shared.ts"]]),
+      "MET-101": planWithFiles(["backend", "S", "B API", ["src/shared.ts"]]),
+    },
+  });
+  const t = setup({ config, adapter });
+  const first = t.linear.add({ title: "First", labels: ["ui"], description: BODY("S") });
+  const second = t.linear.add({ title: "Second", labels: ["ui"], description: BODY("S") });
+
+  const report = await t.loop.tick();
+  const firstPart = t.linear.children(first).find((child) => roleOf(child) === "backend");
+  assert.deepEqual(report.split, [first.key], "only one parent splits, as before");
+  assert.deepEqual(report.dispatched, [firstPart?.key]);
+  assert.equal(second.state, "Ready");
+  assert.deepEqual(t.linear.children(second), [], "the second parent is not split");
+  assert.equal(
+    t.logs.some((line) => line.includes(" overlaps ")),
+    false,
+    "the overlap gate does not run with max_parents 1",
   );
 });
 

@@ -192,6 +192,10 @@ export interface MergeDeps {
   maxFailures: number;
   /** The pause flag, re-read before each PR and right before each merge (MET-15). */
   paused: () => boolean | Promise<boolean>;
+  /**
+   * Parent ids the file overlap gate holds: no new merge of their PRs starts (D-096).
+   */
+  skipParents?: ReadonlySet<string>;
   /** Persists the state; called before anything irreversible is reported. */
   save: () => Promise<void>;
   onMerged?: (entry: PendingMerge, pr: MergePr, at: string) => void;
@@ -928,6 +932,8 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
   }
 
   for (const entry of [...state.merges]) {
+    // A build-time overlap holds the later parent: its PRs wait (D-096).
+    if (deps.skipParents?.has(entry.parentId) === true) continue;
     if (!(await advance(entry))) break;
   }
   return report;

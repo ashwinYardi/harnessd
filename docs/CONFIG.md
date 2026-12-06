@@ -159,7 +159,7 @@ line writes neither key, as before. These keys are valid in the Project layer to
 max_projects = 2   # global config.toml only: Projects building at once (D-092)
 max_runs = 4   # global config.toml only: agent runs at once in the daemon (D-092)
 max_concurrent = 1
-max_parents = 1   # parents in flight from grill to Done, Canceled or Needs input (D-050)
+max_parents = 1   # parents in flight from grill to Done or Canceled (D-050, D-057); a second passes the file overlap gate at 2+ (D-096)
 budget_minutes = { S = 30, M = 120 }   # L has no budget: split it (D-014)
 token_budget = { S = 3000000, M = 6000000 }   # weighted; an unknown size counts as M (D-043)
 cached_token_weight = 0.1   # a cached token counts this much of a new input token (D-043)
@@ -252,7 +252,9 @@ The interface and how to add a source are in docs/LOOP.md "Task source".
 ## Limits and token spend
 `limits.max_concurrent` defaults to **1** (D-040). A user may set 1 to 3 (D-014 cap). Parallel parts of one parent touched the same files, and each merge sent the next PR back for another build and QA round. With 1, a ticket's parts run one after another: one part, one PR, one QA pass at a time.
 
-`limits.max_parents` defaults to **1** and caps the parents in flight (D-050). A parent is in flight from its grill until it is Done, Canceled or Needs input. It is a positive integer that merges per layer like the other `limits` keys, so a repo layer overrides a Project or global one. Zero, a negative number or a non-integer is a config error. It sits next to `max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at the same time, and both limits hold.
+`limits.max_parents` defaults to **1** and caps the parents in flight (D-050). A parent is in flight from its grill until it is Done or Canceled. It is a positive integer that merges per layer like the other `limits` keys, so a repo layer overrides a Project or global one. Zero, a negative number or a non-integer is a config error. It sits next to `max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at the same time, and both limits hold.
+
+The file overlap check applies only when `max_parents` is **2 or more** (D-096). A later parent is admitted only when its planned files do not overlap the files an earlier in-flight parent still holds. A folder or glob entry in a Files list counts as an area. A split record with no `files`, from before D-096, counts as overlapping everything and fails closed. A build-time overlap holds the later parent until the earlier one is Done or Canceled. With the default 1 the check does not run.
 
 `limits.max_runs` defaults to **4** and caps every agent run in the daemon, in all Projects (D-092). Grill, plan, builder part, reviewer, QA agent, review decision and triage runs count. The coordinator chat, a tests-only QA round, the QA app and limit reads do not. `limits.max_projects` defaults to **2** and caps the Projects building at once. A Project is building while it has an admitted parent in flight (D-050, D-057). Both keys are valid **only in the global `config.toml`**: a Project or repo layer that sets either one is a config error, `limits.<key>: only valid in the global config.toml`. Both are positive integers; zero, a negative number or a non-integer is a config error with the text `expected an integer >= 1`. They sit next to `max_parents` and `max_concurrent`, which stay per layer, and all four limits hold together.
 
