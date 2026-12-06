@@ -142,6 +142,27 @@ test("the board source caches Linear, keeps the last good read, and serves it wi
   assert.deepEqual(board.cached?.(), stale, "the cached board reports the error too");
 });
 
+test("a tick read feeds the board source so its poll does not read Linear again", async () => {
+  let reads = 0;
+  let now = 0;
+  const board = createBoardSource({
+    read: async () => {
+      reads++;
+      return [issue("MET-41", "In Progress")];
+    },
+    loop: () => idle,
+    ttlMs: 15_000,
+    now: () => new Date(Date.UTC(2026, 10, 20, 10) + now),
+  });
+  board.feed?.([issue("MET-41", "In Review")], "2026-11-20T10:00:00.000Z");
+  const fed = await board.read();
+  assert.equal(reads, 0, "the tick read is still fresh, so no Linear call");
+  assert.equal(fed.issues[0]?.state, "In Review");
+  now = 16_000;
+  await board.read();
+  assert.equal(reads, 1, "after the TTL the board reads Linear again");
+});
+
 test("a write upserts into the cache and survives a poll that is still older (MET-307)", async () => {
   let now = 0;
   const reads: BoardIssue[][] = [

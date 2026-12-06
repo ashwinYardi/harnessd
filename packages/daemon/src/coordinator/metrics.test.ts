@@ -7,6 +7,7 @@ import type { MetricsView, TicketMetrics } from "@harnessd/shared";
 import { BODY, cleanupRoots, fakeAdapter, nextRun, plan, setup } from "./loop-fakes.test-util.ts";
 import {
   createFileMetricsStore,
+  createLinearTickMetrics,
   createMetricsRecorder,
   formatTotalsLine,
   METRICS_KEEP_DAYS,
@@ -695,6 +696,45 @@ test("Studio stop entry times are recorded once and survive reloading", async ()
     build: at(0).toISOString(),
     review: at(5).toISOString(),
   });
+});
+
+test("Linear tick records keep the last 60 in memory and sum the last hour", () => {
+  const metrics = createLinearTickMetrics();
+  for (let i = 0; i < 70; i += 1) {
+    metrics.record({
+      project: "alpha",
+      requests: 1,
+      complexity: 10,
+      interval: "idle",
+      at: new Date(T0 + i * 60_000).toISOString(),
+    });
+  }
+  metrics.record({
+    project: "beta",
+    requests: 9,
+    complexity: 90,
+    interval: "busy",
+    at: at(69).toISOString(),
+  });
+  const view = metrics.view(
+    "alpha",
+    {
+      limitedUntil: at(80).toISOString(),
+      remaining: 12,
+      limit: 5000,
+      resetAt: at(90).toISOString(),
+    },
+    at(69),
+  );
+  assert.equal(view.lastTick?.requests, 1);
+  assert.equal(view.lastTick?.interval, "idle");
+  // The 70th alpha record fell out of the 60-record window; the last hour sums what is left.
+  assert.equal(view.hourly.requests, 59);
+  assert.equal(view.hourly.complexity, 590);
+  assert.equal(view.limitedUntil, at(80).toISOString());
+  assert.equal(view.remaining, 12);
+  assert.equal(view.limit, 5000);
+  assert.equal(view.resetAt, at(90).toISOString());
 });
 
 test("a malformed Studio stops map is dropped and legacy run-stop counters still load", async () => {

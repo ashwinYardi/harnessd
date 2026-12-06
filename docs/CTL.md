@@ -262,8 +262,13 @@ call `GET /api/status`, which runs the checks and is slow.
 
 ```sh
 harnessd ctl status
-{"loop":{"state":"running","blocking":[],"repo":"harnessd","limits":[]},"pause":{"paused":false}}
+{"loop":{"state":"running","blocking":[],"repo":"harnessd","limits":[],"linear":{"limitedUntil":"2026-12-06T13:30:00.000Z","remaining":0,"limit":5000}},"pause":{"paused":false}}
 ```
+
+The optional `loop.linear` object is the shared Linear gate (D-094):
+`{ "limitedUntil"?, "remaining"?, "limit"?, "resetAt"? }`. While it is present and
+`limitedUntil` is in the future, every Linear call fails at once and the loop does no
+Linear work. The end is `loop.linear.limitedUntil`.
 
 Exit 0 on both answers; exit 1 if the daemon is not running or either route fails.
 

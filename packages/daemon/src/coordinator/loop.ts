@@ -11,6 +11,7 @@ import { join } from "node:path";
 import {
   type AdapterEvent,
   type AdapterRun,
+  type BoardIssue,
   type BoardSnapshot,
   type Call,
   type CoordinatorQuestionItem,
@@ -42,6 +43,7 @@ import {
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
+import type { LinearLimitState } from "../linear/limit-gate.ts";
 import { replaceDoneWhen } from "../linear/parse.ts";
 import { isNetworkError } from "../net-error.ts";
 import {
@@ -85,7 +87,12 @@ import {
   USAGE_LIMIT_SWITCH,
 } from "./limits.ts";
 import { advanceMerges, pendingMerge, pendingMergeWithoutQa } from "./merge.ts";
-import { type MetricsRecorder, metricsRoleOf, withMetrics } from "./metrics.ts";
+import {
+  type LinearTickRecorder,
+  type MetricsRecorder,
+  metricsRoleOf,
+  withMetrics,
+} from "./metrics.ts";
 import { modelOverrideFor, runClause, withModelOverride } from "./model-label.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
 import { OWNER_GATE_HEADING, type OwnerGate, readOwnerGate } from "./owner-gate.ts";
@@ -143,6 +150,7 @@ import type {
   SelfUpdateTrigger,
 } from "./state.ts";
 import { deriveStudio, type StudioRun } from "./studio.ts";
+import { createTickRead, type TickIssue, type TickRead } from "./tick-read.ts";
 import { classifyRunFailure, createLoopTriage, waiting as stillWaiting } from "./triage.ts";
 import { excludesFileFor, syncWorktree } from "./worktree-sync.ts";
 
@@ -162,6 +170,20 @@ export type LoopLinear = Pick<
 > & {
   /** Drops the pooled connections after 3 failed ticks (MET-213); a fake may omit it. */
   resetConnections?(): void;
+  /** The one board query a tick shares (MET-423, D-094). A fake may omit it. */
+  readTick?(): Promise<TickIssue[]>;
+  /** The latest Linear limit numbers (MET-423, D-094). */
+  limitState?(): LinearLimitState | undefined;
+  /** The gate's state for the current key, reading it so another client's limit is seen. */
+  limitStateNow?(): Promise<LinearLimitState | undefined>;
+  /** Starts and ends a tick's request count (MET-423, D-094). */
+  beginTick?(): void;
+  endTick?(): { requests: number; complexity: number };
+  /**
+   * Runs one tick in a scoped accounting context: calls inside count toward the tick, and
+   * a board write or status query outside stays 'other' (D-094, review R1).
+   */
+  runTick?<T>(fn: () => Promise<T>): Promise<{ value: T; requests: number; complexity: number }>;
 };
 
 export interface LoopClock {
@@ -177,6 +199,8 @@ export const systemClock: LoopClock = {
 };
 
 export const DEFAULT_LOOP_INTERVAL_MS = 30_000;
+/** A Project with no work in flight polls this often (MET-423, D-094). */
+export const DEFAULT_IDLE_LOOP_INTERVAL_MS = 120_000;
 
 /** The Recheck probe's prompt and time limit (MET-399). */
 export const PROBE_PROMPT = "Reply with the single word ok.";
@@ -339,6 +363,18 @@ export interface CoordinatorLoopOptions {
   ship?: ShipRun;
   /** Per-ticket metrics (MET-288). Each call returns at once and never throws. */
   metrics?: MetricsRecorder;
+  /** The Project name for the per-tick Linear metrics (MET-423, D-094). */
+  project?: string;
+  /** The in-memory Linear tick records GET /api/metrics reads (MET-423, D-094). */
+  linearMetrics?: LinearTickRecorder;
+  /**
+   * The board cache the tick read feeds (MET-423, D-094), so the board poll reuses it
+   * within its TTL instead of reading Linear again.
+   */
+  board?: {
+    feed?(issues: readonly BoardIssue[], fetchedAt?: string): void;
+    upsert?(issue: BoardIssue): void;
+  };
   studioBoard?: () => Promise<BoardSnapshot>;
   onStudio?: () => Promise<unknown>;
   /**
@@ -459,6 +495,8 @@ export interface CoordinatorLoop {
   idle(): Promise<void>;
   /** Keys of the sub-issues running in this process. */
   running(): string[];
+  /** The latest Linear limit numbers, when the source has a gate (MET-423, D-094). */
+  limitState?(): LinearLimitState | undefined;
   /** True during dispatch preparation or while an agent or gate round is in flight. */
   busy(): boolean;
   /**
@@ -478,6 +516,11 @@ export interface CoordinatorLoop {
   pause(): Promise<string[]>;
   /** Allows dispatch again and, once started, ticks now. The `paused` hook still decides each tick. */
   resume(): void;
+  /**
+   * Schedules the next tick at once (D-094): a board write from the app or ctl must not
+   * wait out the idle interval.
+   */
+  wake(): void;
   /** The runs in flight in this process and the PRs that wait for a human. */
   snapshot(): LoopSnapshot;
   studio(board: BoardSnapshot): Promise<StudioSnapshot>;
@@ -769,17 +812,36 @@ export function formatNormalizedDoneWhenComment(
 }
 
 /**
- * Wraps the Linear calls so the loop can count a tick whose transport failed (MET-213, D-058).
- * The error still reaches the caller; `safely` swallows it as before.
+ * Wraps the Linear calls so the loop can count a tick whose transport failed (MET-213, D-058)
+ * and so reads share the tick's one board query (MET-423, D-094). The error still reaches the
+ * caller; `safely` swallows it as before.
  */
 function trackLinearErrors(
   target: LoopLinear,
   onError: () => void,
   onMove: (id: string, state: WorkflowStateName) => void,
+  tickRead: () => TickRead | undefined,
 ): LoopLinear {
   return new Proxy(target, {
     get(object, prop) {
       const value = Reflect.get(object, prop);
+      const read = tickRead();
+      if (read !== undefined) {
+        // Every step of the tick reads the one board query. A tracked issue missing from it
+        // (for example Canceled) falls back to one direct read.
+        if (prop === "listReady") return () => read.ready();
+        if (prop === "listReadyContaining") {
+          return (text: string, needsInputText?: string) =>
+            read.readyContaining(text, needsInputText);
+        }
+        if (prop === "listChildren") {
+          return async (parentId: string) =>
+            read.has(parentId) ? read.children(parentId) : object.listChildren(parentId);
+        }
+        if (prop === "getIssue") {
+          return async (keyOrId: string) => read.get(keyOrId) ?? object.getIssue(keyOrId);
+        }
+      }
       if (prop === "moveTo") {
         return async (id: string, state: WorkflowStateName) => {
           try {
@@ -788,7 +850,22 @@ function trackLinearErrors(
             if (isNetworkError(error)) onError();
             throw error;
           }
+          tickRead()?.applyState(id, state);
           onMove(id, state);
+        };
+      }
+      if (prop === "updateDescription") {
+        return async (id: string, description: string) => {
+          const result = await object.updateDescription(id, description);
+          tickRead()?.applyDescription(id, description);
+          return result;
+        };
+      }
+      if (prop === "createSubIssue") {
+        return async (id: string, input: Parameters<LoopLinear["createSubIssue"]>[1]) => {
+          const child = await object.createSubIssue(id, input);
+          tickRead()?.add(child);
+          return child;
         };
       }
       if (typeof value !== "function" || prop === "resetConnections") return value;
@@ -965,12 +1042,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let linearNetworkThisTick = false;
   /** Ticks in a row with a Linear network error; the pool resets at 3 (MET-213). */
   let linearFailedTicks = 0;
+  /** The one board read of the current tick (MET-423, D-094). */
+  let tickRead: TickRead | undefined;
   const linear = trackLinearErrors(
     linearClient,
     () => {
       linearNetworkThisTick = true;
     },
     (id, next) => {
+      // D-094: the write's own fields reach the tick read and the board source (D-073).
+      const card = tickRead?.boardOf(id);
+      if (card !== undefined) options.board?.upsert?.(card);
       if (options.studioBoard === undefined) return;
       studioMoves.set(id, { state: next, at: clock.now().getTime() });
       if (next === "In Review" && state?.shipped?.[id] !== undefined) {
@@ -980,6 +1062,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         if (parentId !== undefined) recordStudioStop(parentId, "review");
       }
     },
+    () => tickRead,
   );
   const clock = options.clock ?? systemClock;
   const { metrics } = options;
@@ -993,7 +1076,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     (() => loadGrillContext(repoDir, { skillsDir: options.skillsDir, vaultDir }));
   const log = options.log ?? (() => {});
   const pid = options.pid ?? process.pid;
-  const intervalMs = options.intervalMs ?? DEFAULT_LOOP_INTERVAL_MS;
+  /** An explicit interval keeps a fixed schedule (tests). Default: busy 30 s, idle 120 s. */
+  const fixedIntervalMs = options.intervalMs;
+  const idleIntervalMs = DEFAULT_IDLE_LOOP_INTERVAL_MS;
+  /** The next time the timer may run a tick; between them it only wakes and returns. */
+  let nextDue = 0;
   const watchMs = options.pauseWatchMs ?? DEFAULT_PAUSE_WATCH_MS;
   const { globalDir } = options;
   const ship = options.ship ?? shipPart;
@@ -1033,6 +1120,18 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     globalDir === undefined
       ? undefined
       : { workspaceVault: vaultDir, globalVault: join(globalDir, "vault") };
+
+  function projectIdle(s: LoopState): boolean {
+    if (live.size > 0 || coordinatorRuns.size > 0 || dispatching) return false;
+    if (lastTickDispatched > 0) return false;
+    const pending = (value: Record<string, unknown> | undefined): boolean =>
+      value !== undefined && Object.keys(value).length > 0;
+    if (pending(s.pendingQa)) return false;
+    if (pending(s.pendingReview)) return false;
+    if (pending(s.pendingReviewSettle)) return false;
+    if (pending(s.pendingRequeue)) return false;
+    return true;
+  }
 
   /** Adds one run's tokens to its parent's sum and logs the one-line usage report (D-040). */
   function recordUsage(
@@ -1151,6 +1250,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let pausedSeen = false;
   /** True from the tick's first Linear read to its end, for the live state (MET-315). */
   let pollingNow = false;
+  /** The interval kind of the running tick, for the per-tick Linear metric (D-094). */
+  let intervalKind: "busy" | "idle" = "busy";
+  /** True once the loop logged that the gate is closed; the next clean tick logs the end. */
+  let limitedLogged = false;
+  /** The previous tick's dispatch count, part of the idle test (D-094). */
+  let lastTickDispatched = 0;
   /** applyUpdate built the new version and the restart is under way: dispatch nothing. */
   let restarting = false;
 
@@ -3941,7 +4046,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // A failed comment writes nothing, so the next tick retries instead of planning from a
         // saved list whose old/new comment is missing.
         try {
-          const fresh = await linear.getIssue(issue.id);
+          const fresh = await linearClient.getIssue(issue.id);
           if (doneWhenChanged(fresh.doneWhen, issue.doneWhen)) {
             log(
               `${issue.key}: normalized Done when ignored (the checklist changed during the grill)`,
@@ -3954,7 +4059,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           );
           // A newer edit between the comment and the save wins: re-read the description and
           // leave it in place when its checklist changed, rather than overwrite it.
-          const current = await linear.getIssue(issue.id);
+          const current = await linearClient.getIssue(issue.id);
           if (doneWhenChanged(current.doneWhen, fresh.doneWhen)) {
             log(
               `${issue.key}: normalized Done when not saved, the checklist changed while ` +
@@ -3966,7 +4071,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             issue.id,
             replaceDoneWhen(current.description, normalized.items),
           );
-          issue = await linear.getIssue(issue.id);
+          issue = await linearClient.getIssue(issue.id);
           normalizedProposal = { status: "saved", items: [...normalized.items] };
         } catch (error) {
           log(
@@ -4296,6 +4401,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       let children: LinkedIssue[];
       try {
         children = await linear.listChildren(issue.id);
+        const recordedIds = [...record.parts, ...(record.qa === undefined ? [] : [record.qa])];
+        if (recordedIds.some((id) => !children.some((child) => child.id === id))) {
+          // The tick read omits Canceled children and older completed ones. A missing id
+          // there does not prove the read is stale: ask Linear directly, so a canceled set
+          // of parts lets the parent be grilled again (MET-423, D-094).
+          children = await linearClient.listChildren(issue.id);
+        }
       } catch (error) {
         log(`${issue.key}: could not read the children, retrying next tick: ${message(error)}`);
         continue;
@@ -4697,6 +4809,46 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // D-092: no work starts until every Project's legacy holds are in the global store.
     if (!(await holdsImported())) return report;
     const s = await init();
+    intervalKind = projectIdle(s) ? "idle" : "busy";
+    // D-094: while the shared gate is closed a tick does no Linear work at all. No grill,
+    // plan, dispatch, settle or repair; runs in flight finish and their writes wait in the
+    // pending records. The first call after the reset goes out normally.
+    const limitState =
+      linearClient.limitStateNow !== undefined
+        ? await linearClient.limitStateNow()
+        : linearClient.limitState?.();
+    const limitedUntil = limitState?.limitedUntil;
+    if (limitedUntil !== undefined && Date.parse(limitedUntil) > clock.now().getTime()) {
+      // A pause still stops runs in flight; it is not Linear work.
+      if (await readPaused()) {
+        report.paused = true;
+        pausedSeen = true;
+        await pauseRuns();
+      }
+      if (!limitedLogged) {
+        limitedLogged = true;
+        log(`Linear limited until ${clockTime(limitedUntil)}`);
+        options.onChange?.();
+      }
+      return report;
+    }
+    if (limitedLogged) {
+      limitedLogged = false;
+      log("Linear limit over, resuming");
+      options.onChange?.();
+    }
+    // One board query per tick, shared by every step (MET-423, D-094). It also feeds the
+    // board cache, so the poll reuses it within its TTL instead of reading Linear again.
+    if (linearClient.readTick !== undefined) {
+      try {
+        const read = createTickRead(await linearClient.readTick());
+        tickRead = read;
+        options.board?.feed?.(read.boards(), clock.now().toISOString());
+      } catch {
+        // A failed tick read leaves the steps to their own direct reads.
+        tickRead = undefined;
+      }
+    }
     studioBoard = await options.studioBoard?.();
     await requeue(s, report);
     await readHeldLimits();
@@ -4914,13 +5066,42 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   async function runPass(): Promise<TickReport> {
+    let report: TickReport | undefined;
+    let stat: { requests: number; complexity: number } | undefined;
     try {
-      return await pass();
+      if (linearClient.runTick !== undefined) {
+        const out = await linearClient.runTick(pass);
+        report = out.value;
+        stat = { requests: out.requests, complexity: out.complexity };
+      } else {
+        linearClient.beginTick?.();
+        report = await pass();
+        stat = linearClient.endTick?.();
+      }
+      return report;
     } finally {
+      if (report !== undefined) lastTickDispatched = report.dispatched.length;
+      tickRead = undefined;
+      if (stat !== undefined && options.linearMetrics !== undefined) {
+        const at = clock.now().toISOString();
+        options.linearMetrics.record({
+          project: options.project ?? "loop",
+          requests: stat.requests,
+          complexity: stat.complexity,
+          interval: intervalKind,
+          at,
+        });
+        log(
+          `${options.project ?? "loop"}: Linear ${stat.requests} requests, ${stat.complexity} complexity`,
+        );
+      }
       releaseReservedRuns();
       noteLinearTick();
       // The tick's Linear reads are over: the live state leaves `polling` (MET-315).
       pollingNow = false;
+      nextDue =
+        clock.now().getTime() +
+        (state !== undefined && projectIdle(state) ? idleIntervalMs : DEFAULT_LOOP_INTERVAL_MS);
       options.onChange?.();
       if (options.onStudio !== undefined) {
         await safely("publish Studio", options.onStudio);
@@ -5038,7 +5219,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       stopReleases ??= options.holds?.onRelease(onReleased);
       // The loop left setup: publish the running view before the first tick (MET-291).
       options.onChange?.();
-      timer = clock.setInterval(safeTick, intervalMs);
+      if (fixedIntervalMs !== undefined) {
+        timer = clock.setInterval(safeTick, fixedIntervalMs);
+      } else {
+        // D-094: wake every 30 s and run only when due, so an idle Project ticks every 120 s.
+        timer = clock.setInterval(() => {
+          if (clock.now().getTime() >= nextDue) safeTick();
+        }, DEFAULT_LOOP_INTERVAL_MS);
+      }
       safeTick();
     },
     stop() {
@@ -5062,6 +5250,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     running() {
       return [...live.values()].map((l) => l.key);
     },
+    limitState: () => linearClient.limitState?.(),
     busy: () => dispatching || live.size > 0 || coordinatorRuns.size > 0,
     shippedPrs() {
       const prs: Record<string, string> = {};
@@ -5142,6 +5331,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // A tick already under way may have stopped at the pause check: tick again after it.
       void (ticking ?? Promise.resolve()).catch(() => undefined).then(safeTick);
     },
+    wake() {
+      if (timer === undefined) return;
+      nextDue = 0;
+      safeTick();
+    },
     coordinatorRun() {
       for (const work of coordinatorWork.values()) return work;
       return undefined;
@@ -5156,6 +5350,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 /** The issue key in a coordinator task id such as `grill-MET-12-1`, else the id itself. */
 function issueKeyOf(taskId: string): string {
   return /[A-Z][A-Z0-9]*-\d+/.exec(taskId)?.[0] ?? taskId;
+}
+
+/** An ISO time as the local HH:MM the limit log line shows (D-094). */
+export function clockTime(iso: string): string {
+  const at = new Date(iso);
+  return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 }
 
 /** The longest raw limit message the log keeps (MET-353). */

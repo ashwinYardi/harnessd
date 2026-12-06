@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   type BoardIssue,
   type Issue,
@@ -7,6 +8,8 @@ import {
   type WorkflowStateName,
 } from "@harnessd/shared";
 import { Agent, type Dispatcher } from "undici";
+import type { TickIssue } from "../coordinator/tick-read.ts";
+import { tickIssueOf } from "../coordinator/tick-read.ts";
 import { isNetworkError } from "../net-error.ts";
 import {
   type CreateSubIssueInput,
@@ -16,6 +19,11 @@ import {
   TaskSourceError,
   type TaskSourceResolvers,
 } from "../tasks/source.ts";
+import {
+  type LinearLimitGate,
+  type LinearLimitState,
+  sharedLinearLimitGate,
+} from "./limit-gate.ts";
 import {
   compareByPriority,
   compareQueueOrder,
@@ -69,6 +77,11 @@ export interface LinearClientOptions {
   scope?: ListReadyOptions;
   /** Builds a fresh connection pool; a test can count the resets. */
   newDispatcher?: () => Dispatcher;
+  /**
+   * The shared limit gate (D-094). Default: the daemon-wide gate for this API key, so every
+   * client built with the same key waits on one limit. A test passes its own gate.
+   */
+  gate?: LinearLimitGate;
 }
 
 export interface ListReadyOptions {
@@ -217,6 +230,20 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   #timeoutMs: number;
   #newDispatcher: () => Dispatcher;
   #dispatcher: Dispatcher;
+  /** A test's own gate, used for every key. Unset: each key's daemon-wide gate. */
+  #injectedGate: LinearLimitGate | undefined;
+  /** The gate of the last request, for the synchronous limitState() read. */
+  #lastGate: LinearLimitGate | undefined;
+  /**
+   * The Project tick's counters. A scoped wrapper (runTick) keeps them in async context:
+   * a board write or status query started elsewhere is 'other', even while a tick runs.
+   */
+  #tickStore = new AsyncLocalStorage<{ requests: number; complexity: number }>();
+  /** The counters of the last finished tick, for endTick(). */
+  #lastTick: { requests: number; complexity: number } | undefined;
+  /** Board-poll, writer and status requests, tagged 'other' (D-094). */
+  #otherRequests = 0;
+  #otherComplexity = 0;
   /** Issue id or key → team id, filled from every issue the client has read. */
   #issueTeams = new Map<string, string>();
   /** Team id → workflow states. */
@@ -234,6 +261,51 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     this.#scope = options.scope;
     this.#newDispatcher = options.newDispatcher ?? (() => new Agent());
     this.#dispatcher = this.#newDispatcher();
+    this.#injectedGate = options.gate;
+  }
+
+  /** The latest Linear limit numbers, for LoopView and the status checks (D-094). */
+  limitState(): LinearLimitState | undefined {
+    return this.#lastGate?.state();
+  }
+
+  /**
+   * The shared gate's state for this client's current key. Reads the key, so a gate another
+   * client (a status check, the writer) closed is seen before this client's first call.
+   */
+  async limitStateNow(): Promise<LinearLimitState | undefined> {
+    const key = (await this.#readKey())?.trim();
+    if (!key) return this.#lastGate?.state();
+    return this.#limitGate(key).state();
+  }
+
+  /**
+   * Runs one Project tick's Linear calls in their own async scope. Every request made inside
+   * is tagged to the tick; a board write or status query started elsewhere stays 'other'.
+   * This is a scoped wrapper, not a shared mutable current-tick flag (D-094).
+   */
+  async runTick<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ value: T; requests: number; complexity: number }> {
+    const counts = { requests: 0, complexity: 0 };
+    const value = await this.#tickStore.run(counts, fn);
+    this.#lastTick = counts;
+    return { value, requests: counts.requests, complexity: counts.complexity };
+  }
+
+  /** Starts a tick's request count, for a source that has no runTick wrapper. */
+  beginTick(): void {
+    this.#lastTick = undefined;
+  }
+
+  /** Ends a tick's count: the requests and X-Complexity the tick made. */
+  endTick(): { requests: number; complexity: number } {
+    return this.#lastTick ?? { requests: 0, complexity: 0 };
+  }
+
+  /** The requests and complexity tagged 'other' so far, for a test or a debug line. */
+  otherRequests(): { requests: number; complexity: number } {
+    return { requests: this.#otherRequests, complexity: this.#otherComplexity };
   }
 
   /**
@@ -265,13 +337,25 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
    * Done only for the last 7 days. Urgent first, no priority last, then by key number.
    */
   async listBoard(options: ListReadyOptions | undefined = this.#scope): Promise<BoardIssue[]> {
-    const raws = await this.#listIssues(BOARD_ISSUES_QUERY, boardFilter(this.#need(options)));
+    const raws = await this.#listIssues(BOARD_ISSUES_QUERY, boardFilter(this.#need(options)), true);
     return raws
       .map((raw) => {
         const issue = this.#remember(raw);
         return toBoardIssue(raw, issue);
       })
       .sort(compareBoard);
+  }
+
+  /**
+   * The tick read (MET-423, D-094): one paged board query with the fields every step of a
+   * tick needs. The loop shares it across the tick's reads.
+   */
+  async readTick(options: ListReadyOptions | undefined = this.#scope): Promise<TickIssue[]> {
+    const raws = await this.#listIssues(BOARD_ISSUES_QUERY, boardFilter(this.#need(options)));
+    return raws.map((raw) => {
+      const issue = this.#remember(raw);
+      return tickIssueOf(raw, toBoardIssue(raw, issue));
+    });
   }
 
   /**
@@ -400,6 +484,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     const data: { issue: { children: { nodes: RawIssue[] } | null } | null } = await this.request(
       ISSUE_CHILDREN_QUERY,
       { id: parentId },
+      { other: true },
     );
     if (!data.issue) throw new LinearError("not_found", `Linear issue ${parentId} not found.`);
     return (data.issue.children?.nodes ?? [])
@@ -597,25 +682,48 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     return id;
   }
 
-  /** Sends one GraphQL operation. Retries once on rate limiting, honouring Retry-After. */
-  async request<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+  /** Sends one GraphQL operation. Retries once on a rate limit whose wait is 60 s or less. */
+  async request<T>(
+    query: string,
+    variables: Record<string, unknown>,
+    options: { other?: boolean } = {},
+  ): Promise<T> {
     const key = await this.#apiKey();
     for (let attempt = 0; ; attempt++) {
-      const result = await this.#send<T>(key, query, variables);
+      // D-094: #send checks the gate for this request's key before every fetch, a retry
+      // after its sleep included.
+      const result = await this.#send<T>(key, query, variables, options.other === true);
       if (result.ok) return result.data;
       const error = result.error;
       if (error.code !== "rate_limited" || attempt > 0) throw error;
       const waitMs = result.retryAfterMs ?? DEFAULT_RETRY_MS;
+      // D-094: the gate, not a long in-request retry, waits out a limit.
       if (waitMs > this.#maxRetryWaitMs) throw error;
       await this.#sleep(waitMs);
     }
+  }
+
+  /** The gate for the key this request sends with; never the gate of an older key. */
+  #limitGate(key: string): LinearLimitGate {
+    const gate = this.#injectedGate ?? sharedLinearLimitGate(key);
+    this.#lastGate = gate;
+    return gate;
   }
 
   async #send<T>(
     key: string,
     query: string,
     variables: Record<string, unknown>,
+    other = false,
   ): Promise<{ ok: true; data: T } | { ok: false; error: LinearError; retryAfterMs?: number }> {
+    const gate = this.#limitGate(key);
+    const until = gate.limitedUntil();
+    if (until !== undefined) {
+      // D-094: no network request while the gate is closed; the first call after the reset
+      // goes out as normal, so the loop resumes without a restart. The check runs before
+      // every attempt, so a retry that wakes during a closure does not send either.
+      throw new LinearError("rate_limited", `Linear limited until ${until}`);
+    }
     let response: Response;
     try {
       response = await this.#fetch(this.#endpoint, {
@@ -640,11 +748,37 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     }
     const errors = body?.errors ?? [];
     const codes = errors.map((e) => e.extensions?.code ?? "");
+    const rateLimited = status === 429 || codes.includes("RATELIMITED");
+    const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
 
-    if (status === 429 || codes.includes("RATELIMITED")) {
+    // D-094: read the limit headers on every answer, not only on a 429. Only a call made
+    // inside runTick counts toward the Project tick; a board poll, writer or status query
+    // keeps its own 'other' bucket even if it overlaps a running tick.
+    const complexity = readComplexity(response.headers);
+    const tick = other ? undefined : this.#tickStore.getStore();
+    if (tick !== undefined) {
+      tick.requests += 1;
+      tick.complexity += complexity;
+    } else {
+      this.#otherRequests += 1;
+      this.#otherComplexity += complexity;
+    }
+    gate.observe({
+      status,
+      headers: response.headers,
+      rateLimited,
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    });
+
+    if (rateLimited) {
       const error = new LinearError("rate_limited", "Linear rate limit hit.", status);
-      const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
-      return this.#failed(error, retryAfterMs);
+      // The gate's wait is what an in-request retry must cover, Reset included.
+      const gateWait = gate.waitMs();
+      const waitMs =
+        gateWait !== undefined && (retryAfterMs === undefined || gateWait > retryAfterMs)
+          ? gateWait
+          : retryAfterMs;
+      return this.#failed(error, waitMs);
     }
     if (status === 401 || status === 403 || codes.includes("AUTHENTICATION_ERROR")) {
       return this.#failed(
@@ -687,13 +821,17 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     return key;
   }
 
-  async #listIssues(query: string, filter: Record<string, unknown>): Promise<RawIssue[]> {
+  async #listIssues(
+    query: string,
+    filter: Record<string, unknown>,
+    other = false,
+  ): Promise<RawIssue[]> {
     const raws: RawIssue[] = [];
     let after: string | null = null;
     for (;;) {
       const data: {
         issues: { nodes: RawIssue[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
-      } = await this.request(query, { filter, first: PAGE_SIZE, after });
+      } = await this.request(query, { filter, first: PAGE_SIZE, after }, { other });
       if (!data.issues)
         throw new LinearError("invalid_response", "Linear returned no issues field.");
       raws.push(...data.issues.nodes);
@@ -843,4 +981,16 @@ export function parseRetryAfter(value: string | null, now = Date.now()): number 
   if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1000);
   const date = Date.parse(value);
   return Number.isNaN(date) ? undefined : Math.max(0, date - now);
+}
+
+/** The X-Complexity cost of one query, as a non-negative number. */
+function readComplexity(headers: Headers): number {
+  const value = headerValue(headers, "x-complexity");
+  if (value === undefined) return 0;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function headerValue(headers: Headers, name: string): string | undefined {
+  return headers.get(name) ?? undefined;
 }

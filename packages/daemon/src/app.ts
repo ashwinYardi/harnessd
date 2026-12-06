@@ -59,9 +59,14 @@ import {
   type CoordinatorLoop,
   createCoordinatorLoop,
   HoldImportPendingError,
+  type LoopClock,
   type LoopSnapshot,
 } from "./coordinator/loop.ts";
-import { createFileMetricsStore, createMetricsRecorder } from "./coordinator/metrics.ts";
+import {
+  createFileMetricsStore,
+  createLinearTickMetrics,
+  createMetricsRecorder,
+} from "./coordinator/metrics.ts";
 import {
   createQuestionAnswerer,
   createQuestionFeed,
@@ -294,7 +299,13 @@ export interface AppDeps {
   log: (line: string) => void;
   /** The GitHub client. Default: the `gh` CLI in the workspace (D-002). */
   github?: GitHub;
-  intervalMs: number;
+  /**
+   * `--interval <seconds>` when the owner passed it. Unset: the loop's active/idle schedule
+   * (30 s busy, 120 s idle; D-094). The CLI default stays unset so it does not pin 30 s.
+   */
+  intervalMs?: number;
+  /** The loop, board and stream timers; a test passes a fake clock (D-094). */
+  clock?: LoopClock;
   /** The board poll and cache time of each open stream. Default BOARD_TTL_MS; tests shorten it. */
   boardPollMs?: number;
   /** `--permission-mode`; a Claude Code flag (D-032, D-036). */
@@ -482,6 +493,8 @@ interface Unit {
   repoName: string;
   github: GitHub;
   metrics: ReturnType<typeof createMetricsRecorder>;
+  /** The last 60 Linear tick records, in memory only (MET-423, D-094). */
+  linearMetrics: ReturnType<typeof createLinearTickMetrics>;
   active: Built | undefined;
   initial: Built | LoopBlocker | undefined;
   readinessState: LoopReadiness | undefined;
@@ -905,6 +918,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     const unitBus = spec.projectDir === undefined ? bus : hub.addProject(spec.name);
     const projectDir = spec.projectDir;
     const inProject = projectDir === undefined ? {} : { projectDir };
+    const loopClock = deps.clock;
     const unitLog =
       specs.length > 1
         ? (line: string) => log(line.startsWith(`${spec.name} `) ? line : `${spec.name}: ${line}`)
@@ -915,6 +929,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       store: createFileMetricsStore(spec.repoDir, projectDir),
       log: unitLog,
     });
+    // The Linear tick records GET /api/metrics reads; in memory only (MET-423, D-094).
+    const linearMetrics = createLinearTickMetrics();
     const repoName = await repoNameFor(spec.repoDir);
     let setupConfig = daemonConfig;
     if (!primary) {
@@ -929,6 +945,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     unit.repoName = repoName;
     unit.github = github;
     unit.metrics = metrics;
+    unit.linearMetrics = linearMetrics;
     unit.active = undefined;
     unit.initial = undefined;
     unit.readinessState = undefined;
@@ -956,11 +973,13 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       const built = unit.active;
       if (built !== undefined) {
         const { limits, selfUpdate } = viewSnapshot(built.loop);
+        const linear = built.loop.limitState?.();
         return {
           state: "running",
           blocking: [],
           repo: repoName,
           limits,
+          ...(linear === undefined || Object.keys(linear).length === 0 ? {} : { linear }),
           ...(selfUpdate ? { selfUpdate } : {}),
         };
       }
@@ -1097,7 +1116,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         skillsDir: join(deps.globalDir, "skills"),
         // Each part and QA run gets the synced harness files and the vaults (MET-55).
         globalDir: deps.globalDir,
-        intervalMs: deps.intervalMs,
+        ...(deps.intervalMs === undefined ? {} : { intervalMs: deps.intervalMs }),
+        ...(loopClock === undefined ? {} : { clock: loopClock }),
         paused: async () => (await readPause()).paused,
         // D-033: one updater per daemon, in the loop of the Project that is the install clone.
         ...(owner && selfUpdater && config.daemon.self_update
@@ -1114,6 +1134,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           : { updateWaiting }),
         notifier: visibility.notifier,
         metrics,
+        linearMetrics,
+        project: spec.name,
+        board: boardSource,
         studioBoard: () => boardSource.read(),
         onStudio: async () => {
           await boardSource.read();
@@ -1175,6 +1198,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       },
       loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
       ...(deps.boardPollMs === undefined ? {} : { ttlMs: deps.boardPollMs }),
+      ...(loopClock === undefined ? {} : { now: () => loopClock.now() }),
     });
     unit.boardSource = boardSource;
 
@@ -1187,6 +1211,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       shipped: () => runningLoop()?.shippedPrs() ?? {},
       bus: unitBus,
       log: unitLog,
+      // D-094: a board write schedules the next tick at once, so a Ready move is not delayed.
+      onWrite: () => runningLoop()?.wake(),
     });
 
     // One coordinator thread per Project (MET-309, D-074), shared by the chat and the question
@@ -1277,6 +1303,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       logs,
       publishLogs: false,
       ...(deps.boardPollMs === undefined ? {} : { boardPollMs: deps.boardPollMs }),
+      ...(loopClock === undefined ? {} : { clock: loopClock }),
     });
     undo.push(() => unit.ui.close());
     unit.close = () => {
@@ -1647,13 +1674,23 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     {
       method: "GET",
       path: "/api/metrics",
-      handler: (request): Promise<MetricsView> => {
+      handler: async (request): Promise<MetricsView> => {
         const raw = request.query?.get("limit");
-        if (raw === null || raw === undefined) return unit.metrics.snapshot();
-        if (!/^[1-9]\d{0,3}$/.test(raw)) {
+        const view =
+          raw === null || raw === undefined
+            ? await unit.metrics.snapshot()
+            : /^[1-9]\d{0,3}$/.test(raw)
+              ? await unit.metrics.snapshot({ limit: Number(raw) })
+              : undefined;
+        if (view === undefined) {
           throw new HttpError(400, "invalid_query", "limit must be a whole number from 1 to 9999");
         }
-        return unit.metrics.snapshot({ limit: Number(raw) });
+        // D-094: the latest tick, the hourly sums and the gate's limit, in memory only.
+        const state = unit.active?.loop.limitState?.();
+        return {
+          ...view,
+          linear: unit.linearMetrics.view(unit.spec.name, state),
+        };
       },
     },
     ...teamRoutes(unit),

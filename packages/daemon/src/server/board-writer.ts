@@ -162,6 +162,8 @@ export interface BoardWriterOptions {
   /** The one bus behind GET /api/events. */
   bus: EventBus;
   log: (line: string) => void;
+  /** A write landed: the loop may schedule its next tick at once (D-094). */
+  onWrite?: (key: string) => void;
   now?: () => Date;
   ttlMs?: number;
   maxEntries?: number;
@@ -567,6 +569,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         if (previous !== undefined) return previous;
         const answer = await writeCreate(context, input);
         save("create", input.idempotencyKey, hash, answer);
+        options.onWrite?.(answer.key);
         return answer;
       });
     },
@@ -580,6 +583,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         if (previous !== undefined) return previous;
         const answer = await writeEdit(context, key, input);
         save(route, input.idempotencyKey, hash, answer);
+        options.onWrite?.(key);
         return answer;
       });
     },
@@ -593,6 +597,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         if (previous !== undefined) return previous;
         const answer = await writeMove(context, key, input);
         save(route, input.idempotencyKey, hash, answer);
+        options.onWrite?.(key);
         return answer;
       });
     },
@@ -606,6 +611,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         if (previous !== undefined) return previous;
         const answer = await writeComment(context, key, input);
         save(route, input.idempotencyKey, hash, answer.issue);
+        options.onWrite?.(key);
         return answer.issue;
       });
     },
@@ -619,6 +625,7 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         if (previous !== undefined) return previous;
         const answer = await writeComment(context, key, input);
         saveRef(route, input.idempotencyKey, hash, answer);
+        options.onWrite?.(key);
         return answer;
       });
     },

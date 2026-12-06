@@ -21,6 +21,7 @@ import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { resolveFallbacks } from "../config/merge.ts";
 import { findProjectForRepo, loadConfigForRepo } from "../config/project.ts";
 import { LinearClient, LinearError } from "../linear/client.ts";
+import { sharedLinearLimitState } from "../linear/limit-gate.ts";
 import {
   createSecretStore,
   type ResolvedSecret,
@@ -898,6 +899,17 @@ function linearGroup(ctx: Ctx): Group {
       }
       const key = secret.value;
       const source = secret.source;
+      // D-094: while the shared gate is closed the checks make no call, and never fail:
+      // a rate limit must not send the daemon to setup or block a restart.
+      const limited = sharedLinearLimitState(key).limitedUntil;
+      if (limited !== undefined) {
+        const detail = `Linear limited until ${limited}`;
+        return [
+          bad("linear.key", "warn", detail, "Wait for the reset; no Linear call is made."),
+          bad("linear.team", "warn", detail, "Wait for the reset; no Linear call is made."),
+          bad("linear.states", "warn", detail, "Wait for the reset; no Linear call is made."),
+        ];
+      }
       const baseFetch = ctx.o.fetch ?? fetch;
       const client = new LinearClient({
         apiKey: async () => key,

@@ -335,6 +335,21 @@ test("ctl status reads /api/loop and /api/pause, never /api/status", async () =>
   ]);
 });
 
+test("ctl status shows the Linear limit end at loop.linear.limitedUntil (MET-423)", async () => {
+  const limitedUntil = "2026-12-06T13:30:00.000Z";
+  const loop = {
+    state: "running",
+    blocking: [],
+    linear: { limitedUntil, remaining: 0, limit: 5000 },
+  };
+  const result = await run(["status"], {
+    fetch: async (url) => json(url.endsWith("/api/pause") ? { paused: false } : loop),
+  });
+  assert.equal(result.code, 0);
+  assert.equal((result.body as { loop: typeof loop }).loop.linear.limitedUntil, limitedUntil);
+  assert.equal((result.body as { loop: typeof loop }).loop.linear.remaining, 0);
+});
+
 test("ctl prints daemon_not_running when no daemon.json exists", async () => {
   const home = await emptyHome();
   let called = false;

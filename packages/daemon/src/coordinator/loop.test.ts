@@ -29,6 +29,7 @@ import { LinearError } from "../linear/client.ts";
 import type { SelfUpdateResult, SelfUpdateTarget } from "../selfupdate/index.ts";
 import { createEventBus } from "../server/events.ts";
 import type { ApiRequest } from "../server/router.ts";
+import { createBoardSource } from "../server/ui.ts";
 import { setupRoutes } from "../setup/routes.ts";
 import { createGitWorktrees } from "../worktrees/index.ts";
 import {
@@ -79,6 +80,7 @@ import {
   trackShippedPart,
   verdict,
 } from "./loop-fakes.test-util.ts";
+import { createLinearTickMetrics } from "./metrics.ts";
 import { resetReviewNotJudged } from "./review.ts";
 import { createScheduler } from "./scheduler.ts";
 import { type ShipInput, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
@@ -90,6 +92,7 @@ import {
   type LoopStore,
   parseLoopState,
 } from "./state.ts";
+import { tickIssueOf } from "./tick-read.ts";
 
 after(cleanupRoots);
 
@@ -9648,4 +9651,233 @@ test("hold end waits for the legacy hold import and changes nothing while it fai
     events.map((e) => e.kind),
     ["end"],
   );
+});
+
+// --- MET-423: one board read per tick, idle interval and the Linear budget ---
+
+/** A fake Linear that counts the tick read and the board read, and its X-Complexity. */
+class CountingLinear extends FakeLinear {
+  tickRequests = 0;
+  boardRequests = 0;
+  otherReads = 0;
+  complexity = 0;
+  limitedUntil: string | undefined;
+  /** The board query omits Canceled children, as Linear's real board filter does (R3). */
+  hideCanceledInTick = false;
+  #start = { requests: 0, complexity: 0 };
+
+  async readTick() {
+    this.tickRequests += 1;
+    this.complexity += 37;
+    return [...this.issues.values()]
+      .filter((issue) => !this.hideCanceledInTick || issue.state.toLowerCase() !== "canceled")
+      .map((issue) => {
+        const raw = this.raw(issue);
+        return tickIssueOf(raw, {
+          id: issue.id,
+          key: issue.key,
+          title: issue.title,
+          state: issue.state,
+          priority: issue.priority,
+          labels: [...issue.labels],
+          url: `https://linear.test/${issue.key}`,
+          blockedBy: [],
+          updatedAt: raw.updatedAt ?? raw.createdAt,
+          ...(issue.sortOrder === undefined ? {} : { sortOrder: issue.sortOrder }),
+          ...(issue.parentId === undefined
+            ? {}
+            : { parentKey: this.issues.get(issue.parentId)?.key ?? "" }),
+        });
+      });
+  }
+
+  async listBoard() {
+    this.boardRequests += 1;
+    return [...this.issues.values()].map((issue) => ({
+      id: issue.id,
+      key: issue.key,
+      title: issue.title,
+      state: issue.state,
+      priority: issue.priority,
+      labels: [...issue.labels],
+      url: `https://linear.test/${issue.key}`,
+      blockedBy: [],
+      updatedAt: "2026-12-06T10:00:00.000Z",
+    }));
+  }
+
+  limitState() {
+    return this.limitedUntil === undefined ? undefined : { limitedUntil: this.limitedUntil };
+  }
+
+  beginTick() {
+    this.#start = { requests: this.tickRequests + this.boardRequests, complexity: this.complexity };
+  }
+
+  endTick() {
+    return {
+      requests: this.tickRequests + this.boardRequests - this.#start.requests,
+      complexity: this.complexity - this.#start.complexity,
+    };
+  }
+
+  async getIssue(keyOrId: string) {
+    this.otherReads += 1;
+    return super.getIssue(keyOrId);
+  }
+  async listChildren(parentId: string) {
+    this.otherReads += 1;
+    return super.listChildren(parentId);
+  }
+  async listReady() {
+    this.otherReads += 1;
+    return super.listReady();
+  }
+}
+
+function idleSetup(parents: number) {
+  const linear = new CountingLinear();
+  for (let i = 0; i < parents; i += 1) {
+    linear.add({ title: `Waiting ${i}`, state: "Needs input", description: BODY("S") });
+  }
+  let now = Date.parse("2026-12-06T10:00:00.000Z");
+  const clock = {
+    now: () => new Date(now),
+    setInterval: () => 0,
+    clearInterval: () => {},
+  };
+  const linearMetrics = createLinearTickMetrics();
+  const board = createBoardSource({
+    read: () => linear.listBoard(),
+    loop: (): LoopSnapshot => ({
+      lastPollAt: null,
+      runs: [],
+      blocked: [],
+      limits: [],
+      usage: {},
+    }),
+    now: () => new Date(now),
+  });
+  const t = setup({
+    linear,
+    extra: {
+      clock,
+      project: "alpha",
+      linearMetrics,
+      board,
+      studioBoard: () => board.read(),
+    },
+  });
+  return {
+    ...t,
+    linear,
+    clock,
+    board,
+    linearMetrics,
+    advance(ms: number) {
+      now += ms;
+    },
+  };
+}
+
+test("two idle hours stay under 20% of the Linear budget, at most 2 requests per idle tick", async () => {
+  const t = idleSetup(1);
+  // One connected stream client polls the board every 15 s; 120 s between idle ticks.
+  for (let tick = 0; tick < 60; tick += 1) {
+    const report = await t.loop.tick();
+    assert.equal(report.dispatched.length, 0, "an idle tick dispatches nothing");
+    for (let poll = 0; poll < 8; poll += 1) {
+      t.advance(15_000);
+      await t.board.read();
+    }
+  }
+  const total = t.linear.tickRequests + t.linear.boardRequests + t.linear.otherReads;
+  const perHour = total / 2;
+  assert.ok(perHour < 1000, `one idle hour made ${perHour} requests, over 20% of 5,000`);
+  assert.ok(
+    t.linear.tickRequests / 60 <= 2,
+    `an idle tick made ${t.linear.tickRequests / 60} loop requests`,
+  );
+  assert.equal(t.linear.otherReads, 0, "every step read the tick read");
+
+  const view = t.linearMetrics.view("alpha");
+  assert.equal(view.lastTick?.interval, "idle");
+  assert.equal(view.lastTick?.requests, 1);
+  assert.equal(view.lastTick?.complexity, 37);
+  assert.ok(
+    t.logs.some((line) => line.includes("alpha: Linear 1 requests, 37 complexity")),
+    "each tick logs its Linear use",
+  );
+});
+
+test("idle requests per tick do not grow with the number of in-flight parents", async () => {
+  const counts: number[] = [];
+  for (const parents of [1, 20]) {
+    const t = idleSetup(parents);
+    await t.loop.tick();
+    counts.push(t.linear.tickRequests);
+  }
+  assert.deepEqual(counts, [1, 1]);
+});
+
+test("a closed Linear gate skips every Linear step, logs the end, and resumes after the reset", async () => {
+  const t = idleSetup(0);
+  t.linear.add({ title: "Ready work", description: BODY("S") });
+  const until = new Date(Date.parse("2026-12-06T11:00:00.000Z")).toISOString();
+  t.linear.limitedUntil = until;
+
+  const limited = await t.loop.tick();
+  assert.deepEqual(limited.dispatched, [], "no dispatch while limited");
+  assert.deepEqual(limited.split, [], "no grill or plan while limited");
+  assert.equal(t.adapter.tasks.length, 0);
+  assert.equal(t.linear.tickRequests, 0, "no board read while limited");
+  assert.ok(
+    t.logs.some((line) => line.includes("Linear limited until")),
+    "the limit starts with one line",
+  );
+
+  t.linear.limitedUntil = undefined;
+  const resumed = await t.loop.tick();
+  assert.equal(resumed.paused, false);
+  assert.ok(t.adapter.tasks.length > 0, "the grill starts again after the reset");
+  assert.ok(t.logs.some((line) => line.includes("Linear limit over, resuming")));
+});
+
+test("canceled parts missing from the tick read fall back to a direct child read and regrill (R3)", async () => {
+  const t = idleSetup(0);
+  t.linear.hideCanceledInTick = true;
+  const parent = t.linear.add({ title: "Reopened", state: "Ready", description: BODY("S") });
+  const part = t.linear.add({
+    title: "Old part",
+    parentId: parent.id,
+    state: "Canceled",
+    description: partMarker("backend"),
+  });
+  const qa = t.linear.add({
+    title: "Old QA",
+    parentId: parent.id,
+    state: "Canceled",
+    description: partMarker("qa"),
+  });
+  t.memory.state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [part.id],
+      qa: qa.id,
+      at: "2026-12-06T09:00:00.000Z",
+    },
+  };
+
+  const report = await t.loop.tick();
+  assert.ok(
+    grilled(t).includes(parent.key),
+    "the parent is grilled in this one tick, not stuck on a stale read",
+  );
+  assert.equal(t.memory.state.splits[parent.id], undefined, "the old split record is gone");
+  assert.equal(
+    t.logs.some((line) => line.includes("Linear read is stale")),
+    false,
+    "a canceled child does not look like a stale read",
+  );
+  assert.equal(report.paused, false);
 });

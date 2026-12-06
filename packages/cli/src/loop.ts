@@ -53,7 +53,8 @@ export const DEFAULT_PERMISSION_MODE = "auto";
 export interface RunArgs {
   dir?: string;
   once: boolean;
-  intervalMs: number;
+  /** `--interval <seconds>` when passed; unset means the loop's busy/idle schedule (D-094). */
+  intervalMs?: number;
   permissionMode: string;
 }
 
@@ -61,7 +62,6 @@ export interface RunArgs {
 export function parseRunArgs(args: readonly string[]): RunArgs | string {
   const out: RunArgs = {
     once: false,
-    intervalMs: DEFAULT_LOOP_INTERVAL_MS,
     permissionMode: DEFAULT_PERMISSION_MODE,
   };
   for (let i = 0; i < args.length; i++) {
@@ -346,7 +346,7 @@ export async function runLoop(args: readonly string[], io: LoopIO): Promise<numb
       checks,
       startChecks: (options) => startChecksWithRetry(checks, options, log),
       log,
-      intervalMs: parsed.intervalMs,
+      ...(parsed.intervalMs === undefined ? {} : { intervalMs: parsed.intervalMs }),
       permissionMode: parsed.permissionMode,
       uiDir: io.uiDir ?? UI_DIR,
       ...(io.github ? { github: io.github } : {}),
@@ -572,7 +572,9 @@ async function drive(
       }
     }
     io.out(
-      `harnessd run: polling ${teamId ?? "the task source"} every ${parsed.intervalMs / 1000}s`,
+      `harnessd run: polling ${teamId ?? "the task source"} every ${
+        (parsed.intervalMs ?? DEFAULT_LOOP_INTERVAL_MS) / 1000
+      }s${parsed.intervalMs === undefined ? " (120 s idle)" : ""}`,
     );
     loops.start();
     const signal = await (stopSignal ?? (app.stopSignal ?? untilSignal)());

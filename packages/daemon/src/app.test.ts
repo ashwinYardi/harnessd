@@ -10,6 +10,7 @@ import type { JobView, LoopView, StudioSnapshot } from "@harnessd/shared";
 import { createApp } from "./app.ts";
 import { loadConfig } from "./config/load.ts";
 import { resolveCtlCommand } from "./coordinator/chat.ts";
+import type { LoopClock } from "./coordinator/loop.ts";
 import { emptyLoopState } from "./coordinator/state.ts";
 import type { GitHub } from "./github/client.ts";
 import type { LinearClient } from "./linear/client.ts";
@@ -59,6 +60,87 @@ function stubLinear(teams: string[]): LinearClient {
   } as unknown as LinearClient;
 }
 
+/** A Linear stub that counts its board and tick-read requests (R1). */
+function countingLinear(counts: { requests: number }): LinearClient {
+  const unused = async (): Promise<never> => assert.fail("Linear is not used in this test");
+  let tickMark = 0;
+  return {
+    listBoard: async () => {
+      counts.requests += 1;
+      return [];
+    },
+    listBoardChildren: unused,
+    listReady: async () => [],
+    listReadyContaining: async () => [],
+    listChildren: async () => {
+      counts.requests += 1;
+      return [];
+    },
+    getIssue: unused,
+    readIssue: unused,
+    createIssue: unused,
+    updateIssue: unused,
+    updateDescription: unused,
+    moveTo: unused,
+    comment: unused,
+    createSubIssue: unused,
+    createBlocksRelation: unused,
+    probe: unused,
+    readTick: async () => {
+      counts.requests += 1;
+      return [];
+    },
+    limitState: () => undefined,
+    beginTick: () => {
+      tickMark = counts.requests;
+    },
+    endTick: () => ({ requests: counts.requests - tickMark, complexity: 0 }),
+  } as unknown as LinearClient;
+}
+
+/** A fake loop, board and stream clock that fires its timers in order. */
+function fakeClock(start = Date.parse("2026-12-06T10:00:00.000Z")): {
+  clock: LoopClock;
+  advance(ms: number, after?: () => Promise<void>): Promise<void>;
+} {
+  let now = start;
+  let nextId = 0;
+  const timers = new Map<number, { fn: () => void; ms: number; next: number }>();
+  const clock: LoopClock = {
+    now: () => new Date(now),
+    setInterval(fn, ms) {
+      const id = ++nextId;
+      timers.set(id, { fn, ms, next: now + ms });
+      return id;
+    },
+    clearInterval(handle) {
+      timers.delete(handle as number);
+    },
+  };
+  return {
+    clock,
+    async advance(ms, after) {
+      const target = now + ms;
+      for (;;) {
+        let earliest:
+          | { id: number; timer: { fn: () => void; ms: number; next: number } }
+          | undefined;
+        for (const [id, timer] of timers) {
+          if (timer.next > target) continue;
+          if (earliest === undefined || timer.next < earliest.timer.next) earliest = { id, timer };
+        }
+        if (earliest === undefined) break;
+        now = earliest.timer.next;
+        earliest.timer.next += earliest.timer.ms;
+        earliest.timer.fn();
+        await new Promise((resolve) => setImmediate(resolve));
+        await after?.();
+      }
+      now = target;
+    },
+  };
+}
+
 /** One daemon app on a temp workspace. Without a key it is in setup. */
 async function makeApp(
   options: {
@@ -72,6 +154,8 @@ async function makeApp(
     linear?: LinearClient;
     setupRunner?: SetupRunner;
     cliBin?: string;
+    /** A fake loop, board and stream timer clock (D-094). */
+    clock?: LoopClock;
     /** Files to write before the app starts, by path relative to the temp root. */
     files?: (root: { repo: string; globalDir: string }) => Record<string, string>;
   } = {},
@@ -121,7 +205,7 @@ async function makeApp(
     ...(options.linear ? { linear: options.linear } : {}),
     ...(options.setupRunner ? { setupRunner: options.setupRunner } : {}),
     ...(options.cliBin ? { cliBin: options.cliBin } : {}),
-    intervalMs: 30_000,
+    ...(options.clock ? { clock: options.clock } : {}),
     permissionMode: "auto",
     uiDir,
   });
@@ -964,6 +1048,92 @@ test("a team change after createApp is the one the loop and the board use", asyn
     assert.deepEqual(teams, ["scoped"]);
   } finally {
     app.close();
+  }
+});
+
+test("GET /api/loop shows the Linear limit and its end while the gate is closed", async () => {
+  const limitedUntil = "2026-12-06T13:30:00.000Z";
+  const linear = {
+    ...stubLinear([]),
+    limitState: () => ({ limitedUntil, remaining: 0, limit: 5000 }),
+  } as unknown as LinearClient;
+  const { app } = await makeApp({ key: "lin_api_test", team: "MET", linear });
+  try {
+    const readiness = await app.prepare();
+    if (!readiness.ready) assert.fail(readiness.message);
+    await app.begin([]);
+    const daemon = await startDaemon({ routes: app.routes });
+    try {
+      const body = (await (await fetch(`${daemon.url}/api/loop`)).json()) as {
+        linear?: { limitedUntil?: string; remaining?: number };
+      };
+      assert.equal(body.linear?.limitedUntil, limitedUntil);
+      assert.equal(body.linear?.remaining, 0);
+    } finally {
+      await daemon.close();
+    }
+  } finally {
+    app.close();
+  }
+});
+
+test("the default startup schedule stays under the Linear budget with and without a stream (R1)", async () => {
+  const counts = { requests: 0 };
+  const fake = fakeClock();
+  const { app } = await makeApp({
+    key: "lin_api_test",
+    team: "MET",
+    linear: countingLinear(counts),
+    clock: fake.clock,
+  });
+  const readiness = await app.prepare();
+  if (!readiness.ready) assert.fail(readiness.message);
+  await app.begin([]);
+  // The default path: no --interval, so the loop uses 30 s busy / 120 s idle.
+  app.loops.start();
+  const daemon = await startDaemon({ routes: app.routes });
+  const controller = new AbortController();
+  try {
+    const stream = await fetch(`${daemon.url}/api/events`, { signal: controller.signal });
+    assert.equal(stream.status, 200);
+    const reader = stream.body?.getReader();
+    void (async () => {
+      if (reader === undefined) return;
+      for (;;) {
+        const { done } = await reader.read();
+        if (done) return;
+      }
+    })().catch(() => undefined);
+
+    await fake.advance(3_600_000, () => app.loops.idle());
+    await app.loops.idle();
+    const connectedHour = counts.requests;
+    counts.requests = 0;
+
+    controller.abort();
+    await fake.advance(3_600_000, () => app.loops.idle());
+    await app.loops.idle();
+    const idleHour = counts.requests;
+
+    assert.ok(connectedHour <= 1_000, `connected hour made ${connectedHour} requests`);
+    assert.ok(idleHour <= 1_000, `stream-less hour made ${idleHour} requests`);
+    assert.ok(connectedHour > 200, `the connected stream polled the board: ${connectedHour}`);
+    assert.ok(idleHour > 20, `the idle loop ticked: ${idleHour}`);
+    assert.ok(idleHour < connectedHour, "no stream means no 15 s board poll");
+    assert.ok(idleHour <= 60, `120 s idle ticks make ~30 requests an hour, not 120: ${idleHour}`);
+
+    const metrics = (await (await fetch(`${daemon.url}/api/metrics`)).json()) as {
+      linear?: { lastTick?: { requests: number; interval: string } };
+    };
+    assert.ok(
+      (metrics.linear?.lastTick?.requests ?? 99) <= 2,
+      "an idle tick makes at most 2 requests",
+    );
+    assert.equal(metrics.linear?.lastTick?.interval, "idle");
+  } finally {
+    controller.abort();
+    app.close();
+    await daemon.close();
   }
 });
 

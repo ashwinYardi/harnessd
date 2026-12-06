@@ -11,6 +11,7 @@ import {
   parseRetryAfter,
   readyFilter,
 } from "./client.ts";
+import { createLinearLimitGate, resetSharedLinearLimitGates } from "./limit-gate.ts";
 
 const KEY = "lin_api_test_0000";
 const TEAM_ID = "5b3e4a0c-2f1d-4a8e-9c61-7d2b8f0e3a11";
@@ -71,8 +72,20 @@ function secrets(value: string | undefined): SecretReader & { reads: string[] } 
 function client(replies: Reply[], extra: { sleep?: (ms: number) => Promise<void> } = {}) {
   const fake = replay(replies);
   const source = secrets(KEY);
-  const linear = new LinearClient({ apiKey: source, fetch: fake.fetch, ...extra });
-  return { linear, source, ...fake };
+  // A fake clock, so a retry's sleep reaches the gate's reset exactly.
+  let now = Date.now();
+  const gate = createLinearLimitGate({ now: () => now, random: () => 0 });
+  const custom = extra.sleep;
+  const linear = new LinearClient({
+    apiKey: source,
+    fetch: fake.fetch,
+    gate,
+    sleep: async (ms) => {
+      await custom?.(ms);
+      now += ms;
+    },
+  });
+  return { linear, source, gate, ...fake };
 }
 
 test("listReady pages through Ready issues, drops blocked ones and follows Linear's order", async () => {
@@ -795,22 +808,18 @@ test("429 is retried once after Retry-After", async () => {
   assert.deepEqual(sent[0]?.variables, sent[1]?.variables);
 });
 
-test("a second rate limit surfaces as a rate_limited LinearError", async () => {
+test("a 429 with no Reset and no Retry-After closes the gate instead of retrying", async () => {
   const waits: number[] = [];
-  const { linear, sent } = client(
-    [
-      { fixture: "error-ratelimited", status: 429 },
-      { fixture: "error-ratelimited", status: 400 },
-    ],
-    { sleep: async (ms) => void waits.push(ms) },
-  );
+  const { linear, sent } = client([{ fixture: "error-ratelimited", status: 429 }], {
+    sleep: async (ms) => void waits.push(ms),
+  });
   await assert.rejects(linear.comment(MET12_ID, "x"), {
     name: "LinearError",
     code: "rate_limited",
     message: "Linear rate limit hit.",
   });
-  assert.deepEqual(waits, [1000], "no Retry-After falls back to 1 s");
-  assert.equal(sent.length, 2);
+  assert.deepEqual(waits, [], "a 15-minute gate wait is not an in-request retry");
+  assert.equal(sent.length, 1);
 });
 
 test("a Retry-After beyond the cap is not waited out", async () => {
@@ -822,6 +831,197 @@ test("a Retry-After beyond the cap is not waited out", async () => {
   await assert.rejects(linear.comment(MET12_ID, "x"), { code: "rate_limited" });
   assert.deepEqual(waits, []);
   assert.equal(sent.length, 1);
+});
+
+test("every answer's rate-limit headers feed the gate, and Remaining 0 closes it", async () => {
+  let now = Date.parse("2026-12-06T10:00:00.000Z");
+  const headers = JSON.parse(
+    readFileSync(new URL("./fixtures/ratelimit-headers.json", import.meta.url), "utf8"),
+  ).headers as Record<string, string>;
+  const source = secrets(KEY);
+  const gate = createLinearLimitGate({ now: () => now, random: () => 0 });
+  const fake = replay([
+    { body: { data: { viewer: { id: "user-1" } } }, headers },
+    {
+      body: { data: { viewer: { id: "user-1" } } },
+      headers: {
+        "x-ratelimit-requests-limit": "5000",
+        "x-ratelimit-requests-remaining": "0",
+        "x-ratelimit-requests-reset": String(now + 60_000),
+      },
+    },
+    { body: { data: { viewer: { id: "user-1" } } } },
+  ]);
+  const linear = new LinearClient({ apiKey: source, fetch: fake.fetch, gate });
+
+  await linear.viewer();
+  assert.equal(linear.limitState()?.remaining, 4382);
+  assert.equal(linear.limitState()?.limit, 5000);
+  assert.equal(linear.limitState()?.resetAt, new Date(1796282400000).toISOString());
+
+  await linear.viewer();
+  assert.equal(linear.limitState()?.remaining, 0);
+  assert.equal(linear.limitState()?.limitedUntil, new Date(now + 60_000).toISOString());
+
+  await assert.rejects(linear.viewer(), {
+    code: "rate_limited",
+    message: `Linear limited until ${new Date(now + 60_000).toISOString()}`,
+  });
+  assert.equal(fake.sent.length, 2, "a closed gate makes no network request");
+
+  // The reset passes: the first call goes out normally, with no restart.
+  now += 60_001;
+  await linear.viewer();
+  assert.equal(fake.sent.length, 3);
+});
+
+test("a retry that wakes during the closure does not send", async () => {
+  let now = Date.parse("2026-12-06T10:00:00.000Z");
+  const gate = createLinearLimitGate({ now: () => now, random: () => 0 });
+  const fake = replay([
+    { fixture: "error-ratelimited", status: 429, headers: { "Retry-After": "1" } },
+  ]);
+  const linear = new LinearClient({
+    apiKey: secrets(KEY),
+    fetch: fake.fetch,
+    gate,
+    sleep: async () => {
+      now += 500;
+    },
+  });
+  await assert.rejects(linear.comment(MET12_ID, "x"), {
+    code: "rate_limited",
+    message: /^Linear limited until /,
+  });
+  assert.equal(fake.sent.length, 1, "the wake-up was still inside the gate");
+});
+
+test("after a key rotation the new key's gate governs the request", async () => {
+  resetSharedLinearLimitGates();
+  try {
+    let key = "lin_api_rotation_a";
+    const fake = replay([
+      {
+        fixture: "error-ratelimited",
+        status: 429,
+        headers: { "x-ratelimit-requests-reset": String(Date.now() + 120_000) },
+      },
+      { body: { data: { viewer: { id: "u" } } } },
+    ]);
+    const linear = new LinearClient({
+      apiKey: async () => key,
+      fetch: fake.fetch,
+      maxRetryWaitMs: 0,
+    });
+    await assert.rejects(linear.viewer(), { code: "rate_limited" });
+    assert.equal(fake.sent.length, 1);
+
+    key = "lin_api_rotation_b";
+    assert.equal(await linear.viewer(), "u");
+    assert.equal(fake.sent.length, 2, "the old key's closure does not block the new key");
+  } finally {
+    resetSharedLinearLimitGates();
+  }
+});
+
+test("a later answer with an earlier reset does not shorten an active closure", () => {
+  const now = Date.parse("2026-12-06T10:00:00.000Z");
+  const gate = createLinearLimitGate({ now: () => now, random: () => 0 });
+  gate.observe({
+    status: 429,
+    rateLimited: true,
+    headers: { "x-ratelimit-requests-reset": String(now + 120_000) },
+  });
+  gate.observe({
+    status: 429,
+    rateLimited: true,
+    headers: { "x-ratelimit-requests-reset": String(now + 30_000) },
+  });
+  assert.equal(gate.limitedUntil(now), new Date(now + 120_000).toISOString());
+});
+
+test("a 429 with a Reset closes every client for the key until that time", async () => {
+  let now = Date.parse("2026-12-06T10:00:00.000Z");
+  const gate = createLinearLimitGate({ now: () => now, random: () => 0 });
+  const resetAt = now + 120_000;
+  const first = replay([
+    {
+      fixture: "error-ratelimited",
+      status: 429,
+      headers: {
+        "x-ratelimit-requests-remaining": "0",
+        "x-ratelimit-requests-reset": String(resetAt),
+      },
+    },
+  ]);
+  const a = new LinearClient({ apiKey: secrets(KEY), fetch: first.fetch, gate });
+  await assert.rejects(a.comment(MET12_ID, "x"), { code: "rate_limited" });
+  assert.equal(gate.limitedUntil(now), new Date(resetAt).toISOString());
+
+  const second = replay([{ body: { data: { viewer: { id: "u" } } } }]);
+  const b = new LinearClient({ apiKey: secrets(KEY), fetch: second.fetch, gate });
+  await assert.rejects(b.viewer(), {
+    code: "rate_limited",
+    message: `Linear limited until ${new Date(resetAt).toISOString()}`,
+  });
+  assert.equal(second.sent.length, 0, "the shared gate blocks the second client too");
+
+  now = resetAt + 1;
+  await b.viewer();
+  assert.equal(second.sent.length, 1);
+});
+
+test("a board write or status query outside the tick stays other while a tick is open (C1/R1)", async () => {
+  const { linear } = client([
+    { fixture: "issue", headers: { "x-complexity": "37" } },
+    { fixture: "issue", headers: { "x-complexity": "11" } },
+    { fixture: "comment-create", headers: { "x-complexity": "5" } },
+    { body: { data: { viewer: { id: "u" } } }, headers: { "x-complexity": "2" } },
+  ]);
+  let releaseWrite: () => void = () => {};
+  const writeGate = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  // Started outside runTick's async scope, like an app or ctl write on the shared client.
+  const write = (async () => {
+    await writeGate;
+    await linear.getIssue("MET-12");
+    await linear.comment("MET-12", "hi");
+  })();
+
+  const tick = await linear.runTick(async () => {
+    await linear.getIssue("MET-12");
+    releaseWrite();
+    await write;
+  });
+
+  assert.deepEqual(
+    { requests: tick.requests, complexity: tick.complexity },
+    { requests: 1, complexity: 37 },
+    "only the tick's own read counts",
+  );
+  // A status query on the client after the tick is 'other' too.
+  await linear.viewer();
+  assert.deepEqual(linear.otherRequests(), { requests: 3, complexity: 18 });
+});
+
+test("runTick counts its requests and X-Complexity; the board poll stays other", async () => {
+  const empty = {
+    body: { data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } },
+    headers: { "x-complexity": "37" },
+  };
+  const { linear } = client([empty, empty]);
+
+  linear.beginTick();
+  await linear.listBoard({ teamId: TEAM_ID });
+  assert.deepEqual(linear.endTick(), { requests: 0, complexity: 0 });
+  assert.deepEqual(linear.otherRequests(), { requests: 1, complexity: 37 });
+
+  const tick = await linear.runTick(() => linear.readTick({ teamId: TEAM_ID }));
+  assert.deepEqual(
+    { requests: tick.requests, complexity: tick.complexity },
+    { requests: 1, complexity: 37 },
+  );
 });
 
 test("parseRetryAfter reads seconds and HTTP dates", () => {
