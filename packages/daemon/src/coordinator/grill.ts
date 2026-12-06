@@ -21,6 +21,7 @@ import type { TaskSource } from "../tasks/source.ts";
 import type { DecisionSink } from "./decisions.ts";
 import { COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { switchWhy } from "./limits.ts";
+import { type MoveToNeedsInput, NEXT_STEP, needsInputRecorder } from "./needs-input.ts";
 import type { Notice, Notifier } from "./notifier.ts";
 import { buildGrillPrompt, type GrillContext } from "./prompt.ts";
 
@@ -42,6 +43,11 @@ export interface GrillDeps {
   budgetMs?: number;
   /** Turn cap of each attempt. Default `COORDINATOR_MAX_TURNS` (D-045). */
   maxTurns?: number;
+  /**
+   * Moves the issue to Needs input and records why (MET-440). Unset: a plain move with no
+   * record.
+   */
+  needsInput?: MoveToNeedsInput;
 }
 
 export const DEFAULT_GRILL_BUDGET_MS = 10 * 60_000;
@@ -560,7 +566,16 @@ export async function grillIssue(issue: Issue, deps: GrillDeps): Promise<GrillRe
     );
     if (escalation) {
       step = "move the issue to Needs input";
-      await deps.linear.moveTo(issue.id, "Needs input");
+      const toNeedsInput =
+        deps.needsInput ??
+        needsInputRecorder({
+          moveTo: (id, to) => deps.linear.moveTo(id, to),
+          state: () => undefined,
+        });
+      await toNeedsInput(issue, {
+        reason: `Grill asks the owner (${escalation.trigger}): ${oneLine(escalation.question)}`,
+        next: NEXT_STEP.answer,
+      });
       step = "send the notice";
       await deps.notifier.notify(grillNotice(issue, escalation));
     }

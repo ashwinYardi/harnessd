@@ -2776,3 +2776,68 @@ test("partQaMode reads none, verify and repo, maps the old names and defaults to
   assert.equal(mode("**QA**: agent"), "repo");
   assert.equal(mode(""), "repo");
 });
+
+// --- the Needs input record (MET-440) --------------------------------------------------
+
+const NEEDS_INPUT_AT = new Date("2026-12-06T10:00:00.000Z");
+
+test("the QA failure cap records a reason, next step and time for QA and the parent (MET-440)", async () => {
+  resetQaAppFailures();
+  const h = harness({ replies: [verdict([false, true])] });
+  const result = await runQa({ ...h.input, round: 2 }, h.deps);
+  const s = settleDeps();
+  const state = emptyLoopState();
+  state.qaFailures[parent.id] = 1;
+  assert.equal(
+    await settleQa(state, { qa, parent }, result, { ...s.deps, now: () => NEEDS_INPUT_AT }),
+    "escalated",
+  );
+  const record = {
+    reason: "QA failed twice: MET-53 could not approve MET-51",
+    next: "Fix or answer, then move MET-53 to Ready.",
+    at: "2026-12-06T10:00:00.000Z",
+  };
+  assert.deepEqual(state.needsInput, { [parent.id]: record, [qa.id]: record });
+});
+
+test("QA not judged twice records the reasons on QA, and the parent names the QA key (MET-440)", async () => {
+  resetQaAppFailures();
+  const s = settleDeps();
+  const deps = { ...s.deps, now: () => NEEDS_INPUT_AT };
+  const state = emptyLoopState();
+  const first = notJudgedRound("turn_cap", "harness run error: turn cap (80 turns)");
+  assert.equal(await settleQa(state, { qa, parent }, first, deps), "requeued");
+  assert.deepEqual(Object.keys(state.needsInput ?? {}), [], "a re-queue records nothing");
+  const second = notJudgedRound("timeout", "harness run timeout: budget exceeded");
+  assert.equal(await settleQa(state, { qa, parent }, second, deps), "escalated");
+  const reason = "QA not judged twice on MET-51: turn cap (80 turns); timed out";
+  assert.deepEqual(state.needsInput?.[qa.id], {
+    reason,
+    next: "Fix or answer, then move MET-53 to Ready.",
+    at: "2026-12-06T10:00:00.000Z",
+  });
+  assert.equal(state.needsInput?.[parent.id]?.reason, `MET-53 ${reason}`);
+  assert.equal(state.needsInput?.[parent.id]?.next, "Fix or answer, then move MET-53 to Ready.");
+});
+
+test("a failed move to Needs input records nothing for that issue (MET-440)", async () => {
+  resetQaAppFailures();
+  const h = harness({ replies: [verdict([false, true])] });
+  const result = await runQa({ ...h.input, round: 2 }, h.deps);
+  const s = settleDeps();
+  const linear = {
+    ...s.deps.linear,
+    async moveTo(issueId: string, state: WorkflowStateName) {
+      if (issueId === parent.id) throw new Error("Linear said no");
+      await s.deps.linear.moveTo(issueId, state);
+    },
+  };
+  const state = emptyLoopState();
+  state.qaFailures[parent.id] = 1;
+  await settleQa(state, { qa, parent }, result, { ...s.deps, linear, now: () => NEEDS_INPUT_AT });
+  assert.equal(state.needsInput?.[parent.id], undefined);
+  assert.equal(
+    state.needsInput?.[qa.id]?.reason,
+    "QA failed twice: MET-53 could not approve MET-51",
+  );
+});

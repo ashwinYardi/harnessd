@@ -74,6 +74,11 @@ harnessd ctl board
 {"fetchedAt":"2026-11-30T10:00:00.000Z","issues":[{"id":"…","key":"MET-307","title":"Issue write routes","state":"Ready",…}]}
 ```
 
+An issue in Needs input carries `needsInput: { reason, next, at }` when the loop moved it
+there (MET-440). `reason` is the one-line why, `next` is the owner's next step, and `at` is
+the ISO time of the move. Read it to answer why an issue waits, with no Linear call. The
+field is absent in any other state, and after a human move to Needs input.
+
 Exit 0 on a board; exit 1 if the daemon is not running or the route fails.
 
 ## `show <key>`
@@ -86,6 +91,9 @@ shipped PR, and the state.
 harnessd ctl show MET-307
 {"issue":{"key":"MET-307","state":"In Progress",…},"description":"…","doneWhen":[{"text":"…","checked":false}],"parts":[…],"pr":"https://github.com/…/pull/161"}
 ```
+
+`issue.needsInput` is `{ reason, next, at }` on a Needs input issue the loop moved, the
+same record `board` returns (MET-440).
 
 Exit 0 on an issue; exit 1 when the issue is not found or the daemon is not running.
 

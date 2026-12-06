@@ -9,6 +9,7 @@ import {
   isEscalationTrigger,
   isHarnessId,
   isRecord,
+  type NeedsInputReason,
   type SelfUpdateState,
   type SelfUpdateView,
   type TokenSum,
@@ -517,7 +518,16 @@ export interface LoopState {
   qaLiveWarned?: string;
   /** Flaky reruns, outside-error backoffs and the intake pause (D-068). Optional for old files. */
   triage?: TriageState;
+  /**
+   * Why each issue went to Needs input, and the owner's next step, per issue id (MET-440).
+   * Written after the move lands, replaced by a new move, and cleared when the tick read
+   * shows the issue in another state. Optional for old files.
+   */
+  needsInput?: Record<string, NeedsInputRecord>;
 }
+
+/** One Needs input record: a one-line reason, a fixed next step and the ISO time of the move. */
+export type NeedsInputRecord = NeedsInputReason;
 
 export function emptyLoopState(): LoopState {
   return {
@@ -1164,6 +1174,21 @@ function pendingQaRecords(value: unknown): Record<string, PendingQa> {
   return out;
 }
 
+/** A malformed Needs input entry is dropped; the rest of the file still loads (MET-440). */
+function needsInputRecords(value: unknown): Record<string, NeedsInputRecord> {
+  const out: Record<string, NeedsInputRecord> = {};
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return out;
+  for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
+    const r = raw as Partial<NeedsInputRecord> | null;
+    if (typeof r !== "object" || r === null) continue;
+    if (typeof r.reason !== "string" || r.reason === "") continue;
+    if (typeof r.next !== "string" || r.next === "") continue;
+    if (!isoString(r.at)) continue;
+    out[id] = { reason: r.reason, next: r.next, at: r.at };
+  }
+  return out;
+}
+
 /** A half-readable re-queue record is dropped: its move cannot be retried safely. */
 function pendingRequeues(value: unknown): Record<string, PendingRequeue> {
   const out: Record<string, PendingRequeue> = {};
@@ -1392,6 +1417,7 @@ export function parseLoopState(text: string): LoopState {
       : [];
     qaNotJudged[id] = { head: n.head, count: n.count, reasons };
   }
+  const needsInput = needsInputRecords(raw.needsInput);
   return {
     version: 1,
     lastPollAt: typeof raw.lastPollAt === "string" ? raw.lastPollAt : null,
@@ -1434,6 +1460,7 @@ export function parseLoopState(text: string): LoopState {
       : {}),
     ...(triage === undefined ? {} : { triage }),
     ...(Object.keys(qaNotJudged).length > 0 ? { qaNotJudged } : {}),
+    ...(Object.keys(needsInput).length > 0 ? { needsInput } : {}),
   };
 }
 

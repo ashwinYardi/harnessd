@@ -23,6 +23,7 @@ import type { TaskSource } from "../tasks/source.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentPromptHeader, partBrief } from "./dispatch.ts";
 import { runForReply } from "./grill.ts";
+import { NEXT_STEP, needsInputRecorder, upperFirst } from "./needs-input.ts";
 import type { Notifier } from "./notifier.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { cutDiff, describeCi, MAX_PROMPT_DIFF, parseStrictJson, partItems } from "./qa.ts";
@@ -1135,6 +1136,8 @@ export interface ReviewSettleInput {
 
 export interface ReviewSettleDeps {
   linear: ReviewLinear;
+  /** The clock of the Needs input record (MET-440). Default: the wall clock. */
+  now?: () => Date;
   notifier: Notifier;
   /**
    * `limits.qa_max_failures`: failed review runs before a human is asked (D-014). It no
@@ -1292,7 +1295,7 @@ function hintFor(decision: ReviewDecision | undefined, id: string): string | und
  * loop keeps the record for a retry and skips the steps already done (D-058).
  */
 export async function settleReview(
-  state: Pick<LoopState, "reviewFailures" | "reviewRunFailures" | "qaFeedback"> & {
+  state: Pick<LoopState, "reviewFailures" | "reviewRunFailures" | "qaFeedback" | "needsInput"> & {
     harnessSwitch?: LoopState["harnessSwitch"];
   },
   input: ReviewSettleInput,
@@ -1329,6 +1332,12 @@ export async function settleReview(
     }
     await mark(what);
   };
+  /** Every move to Needs input goes through the recorder (MET-440). */
+  const toNeedsInput = needsInputRecorder({
+    moveTo: (id, to) => deps.linear.moveTo(id, to),
+    state: () => state,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+  });
   const escalate = async (
     reason: string,
     detail: string,
@@ -1343,12 +1352,13 @@ export async function settleReview(
     await safely(`comment on ${parent.key}`, () =>
       deps.linear.comment(parent.id, `**harnessd review**: ${comment}\n`),
     );
-    await safely(`move ${parent.key} to Needs input`, () =>
-      deps.linear.moveTo(parent.id, "Needs input"),
-    );
-    await safely(`move ${part.key} to Needs input`, () =>
-      deps.linear.moveTo(part.id, "Needs input"),
-    );
+    // The record names the part, so the parent's reason names its child (MET-440).
+    const why = {
+      reason: upperFirst(detail),
+      next: question === undefined ? NEXT_STEP.reviewRetry(part.key) : NEXT_STEP.answer,
+    };
+    await safely(`move ${parent.key} to Needs input`, () => toNeedsInput(parent, why));
+    await safely(`move ${part.key} to Needs input`, () => toNeedsInput(part, why));
     await safely("send the notice", () =>
       deps.notifier.notify({
         kind: "needs_input",

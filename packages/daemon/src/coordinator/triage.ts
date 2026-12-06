@@ -39,6 +39,13 @@ import { agentForRole, agentPromptHeader, COORDINATOR_MAX_TURNS } from "./dispat
 import { coordinatorTask, runForReply } from "./grill.ts";
 import { switchWhy } from "./limits.ts";
 import { ciVerdict } from "./merge.ts";
+import {
+  type EscalationRecord,
+  type MoveToNeedsInput,
+  NEXT_STEP,
+  needsInputRecorder,
+  upperFirst,
+} from "./needs-input.ts";
 import type { Notifier } from "./notifier.ts";
 import {
   type CommandRunner,
@@ -998,6 +1005,11 @@ export interface LoopTriageDeps {
   /** Runs a write and logs its error instead of throwing. */
   safely(what: string, fn: () => Promise<unknown>): Promise<boolean>;
   /**
+   * Moves one issue to Needs input and records why (MET-440). Unset: a plain move with no
+   * record.
+   */
+  needsInput?: MoveToNeedsInput;
+  /**
    * How many harnesses could run this issue, not counting a sign-in failure on this issue
    * itself (D-048): a harness that just failed sign-in still counts toward the streak bound.
    */
@@ -1024,6 +1036,8 @@ export interface LoopTriageDeps {
     reason: string,
     summary: string,
     comment: string,
+    /** The next step and reason the Needs input record keeps (MET-440). */
+    record: EscalationRecord,
     /**
      * The D-011 question a d011 escalation asks (MET-315): the loop records it as a
      * question card after the escalation's writes. Other escalations leave it unset.
@@ -1085,6 +1099,10 @@ export function coordinatorSwitchKey(partId: string): string {
 
 export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
   const { config, log, safely } = deps;
+  /** Every move to Needs input goes through the recorder (MET-440). */
+  const toNeedsInput: MoveToNeedsInput =
+    deps.needsInput ??
+    needsInputRecorder({ moveTo: (id, to) => deps.linear.moveTo(id, to), state: () => undefined });
 
   async function backOff(
     s: LoopState,
@@ -1266,12 +1284,12 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
               `**harnessd triage**: ${reason} on ${o.part.key}, so this stops here (D-068). ${qaIssue.key} and ${parent.key} are in Needs input.\n\n- Evidence: ${o.triage.evidence}\n`,
             ),
           );
-          await safely(`move ${qaIssue.key} to Needs input`, () =>
-            deps.linear.moveTo(qaIssue.id, "Needs input"),
-          );
-          await safely(`move ${parent.key} to Needs input`, () =>
-            deps.linear.moveTo(parent.id, "Needs input"),
-          );
+          const why = {
+            reason: `${upperFirst(reason)} on ${o.part.key}`,
+            next: NEXT_STEP.external(qaIssue.key),
+          };
+          await safely(`move ${qaIssue.key} to Needs input`, () => toNeedsInput(qaIssue, why));
+          await safely(`move ${parent.key} to Needs input`, () => toNeedsInput(parent, why));
           await safely("send the notice", () =>
             deps.notifier.notify({
               kind: "needs_input",
@@ -1290,8 +1308,12 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
         // both issues sit in Needs input, so an answer in that window cannot move QA
         // back to Ready and close the card while this write still owes it Needs input.
         // A failed move leaves no card and escalates nothing; the next tick asks again.
+        const answer = {
+          reason: `${o.part.key} needs an owner decision (${e.trigger}): ${e.question}`,
+          next: NEXT_STEP.answer,
+        };
         const qaMoved = await safely(`move ${qaIssue.key} to Needs input`, () =>
-          deps.linear.moveTo(qaIssue.id, "Needs input"),
+          toNeedsInput(qaIssue, answer),
         );
         if (!qaMoved) continue;
         await deps.escalate(
@@ -1307,6 +1329,7 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
             `- Evidence: ${o.triage.evidence}`,
             "",
           ].join("\n"),
+          answer,
           // The escalation's question becomes a card in the coordinator chat (MET-315),
           // recorded only after both Linear moves succeeded.
           {
