@@ -42,6 +42,7 @@ import type { TaskSource } from "../tasks/source.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentPromptHeader, briefDoneWhen } from "./dispatch.ts";
 import { extractJson, runForReply } from "./grill.ts";
+import { NEXT_STEP, needsInputRecorder } from "./needs-input.ts";
 import type { Notifier } from "./notifier.ts";
 import type { PartQa } from "./plan.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
@@ -2016,6 +2017,8 @@ export interface QaSettleDeps {
    * A retry skips a done step and a network error leaves the rest for the next tick.
    */
   steps?: QaSettleSteps;
+  /** The clock of the Needs input record (MET-440). Default: the wall clock. */
+  now?: () => Date;
 }
 
 /** The settle writes a retry may skip, kept across ticks (MET-213, D-058). */
@@ -2080,7 +2083,7 @@ function clearSavedCases(
 export async function settleQa(
   state: Pick<
     LoopState,
-    "qaFailures" | "qaFeedback" | "sessions" | "reviewedHeads" | "qaNotJudged"
+    "qaFailures" | "qaFeedback" | "sessions" | "reviewedHeads" | "qaNotJudged" | "needsInput"
   >,
   input: { qa: LinkedIssue; parent: Issue },
   result: QaRunResult,
@@ -2097,6 +2100,12 @@ export async function settleQa(
     done.add(step);
     await steps?.mark(step);
   };
+  /** Every move to Needs input goes through the recorder (MET-440). */
+  const toNeedsInput = needsInputRecorder({
+    moveTo: (id, to) => deps.linear.moveTo(id, to),
+    state: () => state,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+  });
   const safely = async (
     what: string,
     fn: () => Promise<unknown>,
@@ -2178,10 +2187,14 @@ export async function settleQa(
     await safely(`comment on ${parent.key}`, () =>
       deps.linear.comment(parent.id, `**harnessd QA**: ${detail}\n`),
     );
+    const why = {
+      reason: `QA not judged twice on ${twice.part.key}: ${twice.counted.reasons.join("; ")}`,
+      next: NEXT_STEP.qa(qa.key, parent.key),
+    };
     await safely(`move ${parent.key} to Needs input`, () =>
-      deps.linear.moveTo(parent.id, "Needs input"),
+      toNeedsInput(parent, { ...why, reason: `${qa.key} ${why.reason}` }),
     );
-    await safely(`move ${qa.key} to Needs input`, () => deps.linear.moveTo(qa.id, "Needs input"));
+    await safely(`move ${qa.key} to Needs input`, () => toNeedsInput(qa, why));
     await safely(
       "send the notice",
       () =>
@@ -2225,12 +2238,14 @@ export async function settleQa(
       ...lines,
     ].join("\n");
     await safely(`comment on ${parent.key}`, () => deps.linear.comment(parent.id, `${body}\n`));
-    await safely(`move ${parent.key} to Needs input`, () =>
-      deps.linear.moveTo(parent.id, "Needs input"),
-    );
     const failing = result.reviews.filter((r) => r.decision !== "approve");
     const keys = failing.map((r) => r.part.key);
-    await safely(`move ${qa.key} to Needs input`, () => deps.linear.moveTo(qa.id, "Needs input"));
+    const why = {
+      reason: `QA failed ${times(failures)}: ${qa.key} could not approve ${keys.join(", ") || "the parts"}`,
+      next: NEXT_STEP.qa(qa.key, parent.key),
+    };
+    await safely(`move ${parent.key} to Needs input`, () => toNeedsInput(parent, why));
+    await safely(`move ${qa.key} to Needs input`, () => toNeedsInput(qa, why));
     await safely(
       "send the notice",
       () =>

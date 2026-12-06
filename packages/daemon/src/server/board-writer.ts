@@ -639,8 +639,10 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         .map((part) => options.shipped()[part.id])
         .filter((pr): pr is string => pr !== undefined);
       const pr = own ?? (partPrs.length === 0 ? undefined : partPrs.join(", "));
+      // The same decoration as the board, so `ctl show` matches `ctl board` (MET-440, D-073).
+      const [issue = record.board] = buildBoard([record.board], options.loop());
       return {
-        issue: record.board,
+        issue,
         description: record.issue.description,
         doneWhen: record.issue.doneWhen,
         parts,

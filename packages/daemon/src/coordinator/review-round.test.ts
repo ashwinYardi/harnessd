@@ -2093,6 +2093,19 @@ test("a cap escalation whose parent move fails retries with the cap reason (MET-
     "a saved cap decision is never read as a legacy escalation",
   );
   assert.equal((await store.load()).pendingReviewSettle, undefined, "the record goes when done");
+  // The retried move records the cap for both issues (MET-440).
+  const records = (await store.load()).needsInput ?? {};
+  for (const id of [fx.parent.id, fx.part.id]) {
+    assert.match(
+      records[id]?.reason ?? "",
+      new RegExp(`^Review round cap reached on ${fx.part.key}: the review sent it back`),
+    );
+    assert.equal(
+      records[id]?.next,
+      `Move ${fx.part.key} to In Review and ${fx.parent.key} to In Progress to retry.`,
+    );
+    assert.ok(!Number.isNaN(Date.parse(records[id]?.at ?? "")), "an ISO time");
+  }
 });
 
 test("a saved fix replays as a send-back after the cap is lowered (MET-244, D-062)", async () => {
@@ -2532,6 +2545,21 @@ test("a second capped review at the doubled cap goes to Needs input with both ca
   assert.match(body, /turn cap \(30 turns\); turn cap \(60 turns\)/);
   assert.match(body, /No review failure counted/);
   assert.equal(t.pings.filter((ping) => ping.includes("review not judged twice")).length, 1);
+  // Both issues carry the reason with both caps, and the part to move (MET-440).
+  const records = (await store.load()).needsInput ?? {};
+  for (const id of [fx.parent.id, fx.part.id]) {
+    assert.match(
+      records[id]?.reason ?? "",
+      new RegExp(
+        `^Review was not judged twice on ${fx.part.key} PR #7 at \\S*: turn cap \\(30 turns\\); turn cap \\(60 turns\\)`,
+      ),
+    );
+    assert.equal(
+      records[id]?.next,
+      `Move ${fx.part.key} to In Review and ${fx.parent.key} to In Progress to retry.`,
+    );
+    assert.ok(!Number.isNaN(Date.parse(records[id]?.at ?? "")), "an ISO time");
+  }
 });
 
 test("a doubled-cap review that times out is the first D-052 entry (D-094)", async () => {

@@ -40,6 +40,19 @@ export interface BoardIssue {
   tokens?: TokenSum;
   /** Linear's manual list position; a lower value sits higher in the column (D-073). */
   sortOrder?: number;
+  /**
+   * Why the loop moved this issue to Needs input, and the owner's next step (MET-440). Set
+   * only while the issue is in Needs input and the loop recorded the move. Not `blocked`,
+   * which means a PR waits at the merge gate.
+   */
+  needsInput?: NeedsInputReason;
+}
+
+/** The loop's record of a move to Needs input: a one-line reason, a next step, an ISO time. */
+export interface NeedsInputReason {
+  reason: string;
+  next: string;
+  at: string;
 }
 
 /**

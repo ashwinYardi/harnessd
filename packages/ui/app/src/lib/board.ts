@@ -29,6 +29,19 @@ export function needsYou(issue: Pick<BoardIssue, "blocked" | "state">): boolean 
   return issue.blocked !== undefined || issue.state.toLowerCase() === "needs input";
 }
 
+/** The text a Needs input issue shows when the loop recorded no reason (MET-440). */
+export const NO_REASON = "Needs input. No reason recorded; read the issue comments.";
+
+/**
+ * A needs-you card's why line: the merge gate's Blocked reason for a part, else the loop's
+ * Needs input reason, else the no-record line (MET-440).
+ */
+export function whyLine(issue: Pick<BoardIssue, "blocked" | "needsInput">): string {
+  if (issue.needsInput !== undefined) return `Needs input: ${issue.needsInput.reason}`;
+  if (issue.blocked !== undefined) return `Blocked: ${issue.blocked}`;
+  return NO_REASON;
+}
+
 /** One compact count for a card, such as "7.4M tok". */
 export function tokenCount(sum: TokenSum): string {
   return `${tokens(sum.input + sum.cached + sum.output)} tok`;

@@ -250,6 +250,44 @@ test("a triage d011 escalation appends a question for the parent and the QA issu
   await qs.dispose();
 });
 
+test("a triage d011 parent record starts with the QA key, kept when a long question is cut (MET-440 R3)", async () => {
+  const qs = await questions();
+  const long = `Buy the paid plan for the API? ${"Context. ".repeat(60)}`;
+  const adapter = fakeAdapter({
+    triageReply: (prompt) => {
+      const reply = JSON.parse(codeTriageReply(prompt)) as {
+        cases: Array<{ id: string; class: string; evidence: string }>;
+      };
+      for (const c of reply.cases) c.class = "d011";
+      return JSON.stringify({
+        ...reply,
+        escalation: {
+          trigger: "money",
+          question: long,
+          options: ["yes", "no"],
+          recommendation: "no",
+        },
+      });
+    },
+  });
+  const t = setup({ adapter, extra: { questions: qs.feed } });
+  const { parent, backend, qa } = qaFixture(t);
+  t.gh.open(backend.key, 7);
+  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
+  (await nextRun(t.adapter)).finish("ok", undefined, verdict(true, false));
+  await t.loop.idle();
+
+  const records = (await t.memory.load()).needsInput ?? {};
+  const reason = records[parent.id]?.reason ?? "";
+  assert.ok(
+    reason.startsWith(`QA ${qa.key} needs input: ${backend.key} needs an owner decision`),
+    reason,
+  );
+  assert.equal(reason.length, 300, "the long question is cut, the QA key stays");
+  assert.ok(records[qa.id]?.reason.startsWith(`${backend.key} needs an owner decision (money)`));
+  await qs.dispose();
+});
+
 test("a triage d011 records no card when the parent's move to Needs input fails (review R2)", async () => {
   const qs = await questions();
   const adapter = fakeAdapter({

@@ -15,8 +15,10 @@ import {
 } from "@harnessd/shared";
 import type { DecisionSink } from "./decisions.ts";
 import { extractJson, type GrillDeps, grillIssue, parseGrillReply } from "./grill.ts";
+import { needsInputRecorder } from "./needs-input.ts";
 import { formatNotice, type Notifier } from "./notifier.ts";
 import type { GrillContext } from "./prompt.ts";
+import type { LoopState } from "./state.ts";
 
 const issues = JSON.parse(
   readFileSync(new URL("./fixtures/issues.json", import.meta.url), "utf8"),
@@ -605,4 +607,32 @@ test("a limited run ends the grill at once: no retry, no note, no comment, no es
   assert.deepEqual(s.moves, []);
   assert.deepEqual(s.pings, []);
   assert.deepEqual(s.notes, []);
+});
+
+test("a grill escalation records its question and the answer step after the move (MET-440)", async () => {
+  const s = setup([
+    reply({
+      calls: [],
+      escalation: {
+        trigger: "taste_no_precedent",
+        question: "Generated initials or uploaded images for agent avatars?",
+        why: "SPEC puts avatars in v0.2 and sets no style for them.",
+      },
+    }),
+  ]);
+  const state: Pick<LoopState, "needsInput"> = {};
+  const needsInput = needsInputRecorder({
+    moveTo: (id, to) => s.deps.linear.moveTo(id, to),
+    state: () => state,
+    now: () => new Date("2026-12-06T10:00:00.000Z"),
+  });
+  const result = await grillIssue(issues.taste, { ...s.deps, needsInput });
+  assert.equal(result.outcome, "needs_input");
+  assert.deepEqual(s.moves, [{ issueId: issues.taste.id, state: "Needs input" }]);
+  assert.deepEqual(state.needsInput?.[issues.taste.id], {
+    reason:
+      "Grill asks the owner (taste_no_precedent): Generated initials or uploaded images for agent avatars?",
+    next: "Answer the question in the chat, then move it to Ready.",
+    at: "2026-12-06T10:00:00.000Z",
+  });
 });

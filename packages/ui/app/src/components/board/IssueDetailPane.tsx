@@ -2,10 +2,12 @@
 // once and again when a board event changes the issue's updatedAt (D-024), shows the
 // description as markdown, the Done-when checklist, the parts, the shipped PR, the issue's
 // log lines, and the Move to and Comment actions. Open in Linear stays a link.
-import type { BoardIssue, IssueDetail, LogLine } from "@harnessd/shared";
-import { CircleAlertIcon, ExternalLinkIcon, RotateCwIcon } from "lucide-react";
+import type { BoardIssue, IssueDetail, LogLine, NeedsInputReason } from "@harnessd/shared";
+import { CircleAlertIcon, CornerDownRightIcon, ExternalLinkIcon, RotateCwIcon } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { NO_REASON } from "../../lib/board.ts";
 import { cn } from "../../lib/cn.ts";
+import { sinceText } from "../../lib/format.ts";
 import {
   commentIssue,
   editIssue,
@@ -31,6 +33,7 @@ import { Input } from "../ui/input.tsx";
 import { Kbd } from "../ui/kbd.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { toast } from "../ui/toast.tsx";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip.tsx";
 import { MOVE_TARGETS } from "./CardMenu.tsx";
 import { signalMoveIssue } from "./signals.ts";
 
@@ -111,6 +114,60 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
     <section className="flex flex-col gap-1.5">
       <h3 className="font-semibold text-muted-foreground text-xs">{title}</h3>
       {children}
+    </section>
+  );
+}
+
+/**
+ * Why the loop moved the issue to Needs input, and the owner's next step (MET-440): the full
+ * reason, the next step and when, with the ISO time on hover and keyboard focus.
+ */
+function NeedsInputWhy({ why }: { why: NeedsInputReason | undefined }) {
+  return (
+    <section
+      aria-label="Why it needs you"
+      className="flex flex-col gap-2 rounded-lg border border-(--cue-line) bg-(--cue-raised) p-3 text-sm"
+      data-slot="needs-input-why"
+    >
+      <p className="flex items-start gap-2 font-semibold text-error-foreground">
+        <CircleAlertIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+        <span className="min-w-0 break-words">
+          {why === undefined ? NO_REASON : `Needs input: ${why.reason}`}
+        </span>
+      </p>
+      {why !== undefined && (
+        <>
+          <p className="flex items-start gap-2 text-foreground" data-slot="needs-input-next">
+            <CornerDownRightIcon
+              aria-hidden="true"
+              className="mt-0.5 size-4 shrink-0 text-error-foreground"
+            />
+            <span className="min-w-0 break-words">
+              <span className="font-semibold">Next: </span>
+              {why.next}
+            </span>
+          </p>
+          <p className="pl-6 text-muted-foreground text-xs">
+            Moved{" "}
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <time
+                    className="rounded-sm tabular-nums underline decoration-dotted underline-offset-2 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    data-slot="needs-input-at"
+                    dateTime={why.at}
+                    // biome-ignore lint/a11y/noNoninteractiveTabindex: focus shows the ISO time.
+                    tabIndex={0}
+                  />
+                }
+              >
+                {sinceText(why.at, new Date())}
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{why.at}</TooltipContent>
+            </Tooltip>
+          </p>
+        </>
+      )}
     </section>
   );
 }
@@ -238,6 +295,9 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
               )}
             </div>
           </div>
+          {detail.data.issue.state.toLowerCase() === "needs input" && (
+            <NeedsInputWhy why={detail.data.issue.needsInput} />
+          )}
           <Section title="Description">
             {detail.data.description.trim() === "" ? (
               <p className="text-muted-foreground text-sm">No description.</p>

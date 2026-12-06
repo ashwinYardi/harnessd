@@ -382,6 +382,14 @@ const SNAPSHOT: LoopSnapshot = {
     },
   ],
   failed: { docs: { issueKey: "MET-37", at: ago(15) } },
+  // Why MET-16 is in Needs input, as the merge gate records it (MET-440).
+  needsInput: {
+    "demo-16": {
+      reason: "MET-52 PR #52 needs a human: touches protected paths",
+      next: "Merge or close PR #52, then move it to Ready.",
+      at: ago(21),
+    },
+  },
   // Codex is on hold, so qa (no run) shows Limited with its reset time (MET-305).
   limits: [{ harness: "codex", until: ahead(45), backoff: false }],
   usage: {

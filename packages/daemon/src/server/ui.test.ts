@@ -76,6 +76,26 @@ test("buildBoard marks running and blocked issues from the loop", () => {
   assert.equal(board[2]?.blocked, undefined);
 });
 
+test("buildBoard shows the Needs input record only while the issue is in Needs input (MET-440)", () => {
+  const why = {
+    reason: "Plan rejected twice: not JSON",
+    next: "Edit the ticket's Done when or brief, then move it to Ready.",
+    at: "2026-12-06T10:00:00.000Z",
+  };
+  const loop: LoopSnapshot = {
+    ...idle,
+    needsInput: { "id-MET-41": why, "id-MET-42": why },
+  };
+  const board = buildBoard(
+    [issue("MET-41", "Needs input"), issue("MET-42", "Ready"), issue("MET-43", "Needs input")],
+    loop,
+  );
+  assert.deepEqual(board[0]?.needsInput, why);
+  assert.equal(board[0]?.blocked, undefined, "not the merge gate's blocked field");
+  assert.equal(board[1]?.needsInput, undefined, "a stale record never shows");
+  assert.equal(board[2]?.needsInput, undefined, "no record, no field");
+});
+
 test("agentsView lists every agent in role order with its runs", () => {
   const view = agentsView(mergeLayers([]), running);
   assert.deepEqual(
