@@ -5107,18 +5107,25 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     } finally {
       if (report !== undefined) lastTickDispatched = report.dispatched.length;
       tickRead = undefined;
-      if (stat !== undefined && options.linearMetrics !== undefined) {
-        const at = clock.now().toISOString();
-        options.linearMetrics.record({
-          project: options.project ?? "loop",
-          requests: stat.requests,
-          complexity: stat.complexity,
-          interval: intervalKind,
-          at,
-        });
-        log(
-          `${options.project ?? "loop"}: Linear ${stat.requests} requests, ${stat.complexity} complexity`,
-        );
+      // Read the counts and record the metric first, even when the pass threw: a failed
+      // tick still reports the Linear use it made (D-094).
+      try {
+        stat ??= linearClient.endTick?.();
+        if (stat !== undefined && options.linearMetrics !== undefined) {
+          const at = clock.now().toISOString();
+          options.linearMetrics.record({
+            project: options.project ?? "loop",
+            requests: stat.requests,
+            complexity: stat.complexity,
+            interval: intervalKind,
+            at,
+          });
+          log(
+            `${options.project ?? "loop"}: Linear ${stat.requests} requests, ${stat.complexity} complexity`,
+          );
+        }
+      } catch {
+        // A metric failure must not mask the pass error or skip the teardown below.
       }
       releaseReservedRuns();
       noteLinearTick();

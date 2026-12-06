@@ -238,7 +238,12 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
    * The Project tick's counters. A scoped wrapper (runTick) keeps them in async context:
    * a board write or status query started elsewhere is 'other', even while a tick runs.
    */
-  #tickStore = new AsyncLocalStorage<{ requests: number; complexity: number }>();
+  #tickStore = new AsyncLocalStorage<{
+    requests: number;
+    complexity: number;
+    /** False once the tick settles, so late work no longer counts toward it. */
+    open: boolean;
+  }>();
   /** The counters of the last finished tick, for endTick(). */
   #lastTick: { requests: number; complexity: number } | undefined;
   /** Board-poll, writer and status requests, tagged 'other' (D-094). */
@@ -287,10 +292,16 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   async runTick<T>(
     fn: () => Promise<T>,
   ): Promise<{ value: T; requests: number; complexity: number }> {
-    const counts = { requests: 0, complexity: 0 };
-    const value = await this.#tickStore.run(counts, fn);
-    this.#lastTick = counts;
-    return { value, requests: counts.requests, complexity: counts.complexity };
+    const counts = { requests: 0, complexity: 0, open: true };
+    try {
+      const value = await this.#tickStore.run(counts, fn);
+      return { value, requests: counts.requests, complexity: counts.complexity };
+    } finally {
+      // Close the scope before saving, so a request that a callback starts after this tick
+      // settles goes to 'other' instead of a counter the tick already reported (D-094).
+      counts.open = false;
+      this.#lastTick = { requests: counts.requests, complexity: counts.complexity };
+    }
   }
 
   /** Starts a tick's request count, for a source that has no runTick wrapper. */
@@ -756,7 +767,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     // keeps its own 'other' bucket even if it overlaps a running tick.
     const complexity = readComplexity(response.headers);
     const tick = other ? undefined : this.#tickStore.getStore();
-    if (tick !== undefined) {
+    if (tick?.open) {
       tick.requests += 1;
       tick.complexity += complexity;
     } else {
