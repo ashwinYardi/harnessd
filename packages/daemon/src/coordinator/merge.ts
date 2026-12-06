@@ -267,6 +267,11 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     landed: [],
     paused: false,
   };
+  /**
+   * Parents whose Needs input move failed this pass: a sibling human merge must not move them
+   * on, or the failed hold is lifted before the next tick can retry it (D-057).
+   */
+  const heldByFailedMove = new Set<string>();
   const safely = async (what: string, fn: () => Promise<unknown>): Promise<boolean> => {
     try {
       await fn();
@@ -372,7 +377,10 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         },
       ),
     );
-    if (!moved) return;
+    if (!moved) {
+      heldByFailedMove.add(entry.parentId);
+      return;
+    }
     pr.closedAt = now().toISOString();
     pr.needsHuman = "closed without merging";
     await deps.save();
@@ -588,6 +596,11 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
   ): Promise<"moved" | "not-needed" | "failed"> {
     const human = entry.prs.find((p) => p.needsHuman !== undefined && p.mergedAt !== undefined);
     if (human === undefined) return "not-needed";
+    // A closed PR whose Needs input move failed holds the parent for the rest of this pass.
+    if (heldByFailedMove.has(entry.parentId)) {
+      log(`${entry.parentKey}: ${human.partKey} merged by a human, parent held by a closed PR`);
+      return "not-needed";
+    }
     const waiting = state.merges.some(
       (other) =>
         other !== entry &&

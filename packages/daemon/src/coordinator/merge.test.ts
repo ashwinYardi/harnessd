@@ -294,6 +294,15 @@ test("a closed QA-none part holds the parent when a sibling PR is merged by a hu
     part("part", "MET-2", "backend", "In Review"),
     part("part-b", "MET-9", "backend-2", "Done"),
   ];
+  // The parent is in Needs input once the closed PR's move lands, so the sibling hold is the
+  // only guard that keeps moveParentOn from lifting it (the fake used to read In Progress).
+  const getIssue = d.linear.getIssue.bind(d.linear);
+  d.linear.getIssue = async (id) => ({
+    ...(await getIssue(id)),
+    state: moves.some(([target, to]) => target === "parent" && to === "Needs input")
+      ? "Needs input"
+      : "In Progress",
+  });
 
   await advanceMerges(state, d);
 
