@@ -919,6 +919,46 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
   assert.ok(prompt.includes('"outOfScope"'), prompt);
 });
 
+test("a part names a Project repo, and a name outside the list is a shape error (MET-454, D-097)", () => {
+  const repos = [
+    { name: "api", path: "/w/api" },
+    { name: "web", path: "/w/web", origin: "acme/web" },
+  ];
+  const parsed = parsePlanReply(reply([brief({ repo: "web" })]));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.equal(parsed.parts[0]?.repo, "web");
+  const missing = parsePlanReply(reply([brief()]));
+  assert.equal(missing.ok, true);
+  if (missing.ok) assert.equal(missing.parts[0]?.repo, undefined, "missing means the working repo");
+  const bad = parsePlanReply(reply([brief({ repo: "nope" })]));
+  assert.equal(bad.ok, true);
+  if (bad.ok) {
+    const errors = checkPlan(bad.parts, issue(), undefined, [], repos);
+    assert.ok(
+      errors.some((error) => error.rule === "shape" && /nope/.test(error.text)),
+      text(errors),
+    );
+  }
+  const good = parsePlanReply(reply([brief({ repo: "api" })]));
+  assert.equal(good.ok, true);
+  if (good.ok) assert.deepEqual(checkPlan(good.parts, issue(), undefined, [], repos), []);
+});
+
+test("the plan prompt lists each Project repo with its path and origin (MET-454)", () => {
+  const prompt = buildPlanPrompt({
+    issue: issue(),
+    context: { spec: "", decisions: [] },
+    repos: [
+      { name: "api", path: "/w/api", origin: "acme/api" },
+      { name: "web", path: "/w/web" },
+    ],
+  });
+  assert.match(prompt, /The working repo is api/);
+  assert.match(prompt, /- api: \/w\/api \(acme\/api\)/);
+  assert.match(prompt, /- web: \/w\/web/);
+  assert.match(prompt, /One part is one repo and one PR/);
+});
+
 test("the plan prompt makes one part the default and asks for a stated split reason (D-071)", () => {
   const prompt = buildPlanPrompt({ issue: issue(), context: { spec: "", decisions: [] } });
   assert.match(prompt, /plan ONE part by default/);
@@ -1181,6 +1221,65 @@ test("checkPlan rejects a Verify command whose runner the repo does not provide 
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("every part's Verify command is checked against its own repo (MET-454, R1)", async () => {
+  const rootA = await mkdtemp(join(tmpdir(), "harnessd-plan-repo-a-"));
+  const rootB = await mkdtemp(join(tmpdir(), "harnessd-plan-repo-b-"));
+  try {
+    await writeFile(
+      join(rootA, "package.json"),
+      JSON.stringify({ name: "api", scripts: { lint: "eslint ." } }),
+    );
+    await writeFile(
+      join(rootB, "package.json"),
+      JSON.stringify({ name: "web", scripts: { build: "vite build" } }),
+    );
+    const repos = [
+      { name: "api", path: rootA },
+      { name: "web", path: rootB },
+    ];
+    const good = reply(
+      [
+        brief({ repo: "api", verify: [{ run: "npm run lint", expect: "passes" }] }),
+        brief({ repo: "web", verify: [{ run: "npm run build", expect: "passes" }] }),
+      ],
+      "The ticket spans two repos.",
+    );
+    const ok = adapterReplying(good);
+    const planned = await planIssue(issue(), {
+      ...planDeps,
+      cwd: rootA,
+      adapter: ok.adapter,
+      repos,
+    });
+    assert.equal(planned.source, "model", planned.error);
+
+    // Repo B has no lint script; the working repo does. The old check read the working
+    // repo's scripts and let this pass.
+    const bad = reply(
+      [
+        brief({ repo: "api", verify: [{ run: "npm run lint", expect: "passes" }] }),
+        brief({ repo: "web", verify: [{ run: "npm run lint", expect: "passes" }] }),
+      ],
+      "The ticket spans two repos.",
+    );
+    const rejected = adapterReplying(bad);
+    const no = await planIssue(issue(), {
+      ...planDeps,
+      cwd: rootA,
+      adapter: rejected.adapter,
+      repos,
+    });
+    assert.equal(no.source, "bad");
+    assert.ok(
+      no.errors?.some((error) => /parts\[1\]\.verify\[0\].*lint/.test(error)),
+      no.errors?.join("\n"),
+    );
+  } finally {
+    await rm(rootA, { recursive: true, force: true });
+    await rm(rootB, { recursive: true, force: true });
   }
 });
 

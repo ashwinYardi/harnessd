@@ -70,6 +70,7 @@ const state: LoopState = {
           number: 7,
           url: "https://github.test/pull/7",
           sha: "abc123",
+          repo: "/w/api",
           needsHuman: "protected paths",
           labeled: true,
         },
@@ -235,6 +236,42 @@ test("parseLoopState keeps only well-formed runs and attempts", () => {
   );
   assert.deepEqual(parseLoopState('{"inFlight":[]}').interrupted, [], "MET-12 files still load");
   assert.throws(() => parseLoopState("[]"), /no inFlight array/);
+});
+
+test("shipped and sessions round-trip the part repo, and a malformed repo drops only that key (MET-454, D-097)", () => {
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      shipped: {
+        a: { key: "MET-1", branch: "met-1-api", prUrl: "u", at: "t", repo: "/w/api" },
+        b: { key: "MET-2", branch: "met-2-web", prUrl: "u", at: "t", repo: 7 },
+      },
+      sessions: {
+        a: {
+          harness: "claude-code",
+          sessionId: "s1",
+          worktree: "/wt/a",
+          branch: "met-1-api",
+          at: "t",
+          repo: "/w/api",
+        },
+        b: {
+          harness: "claude-code",
+          sessionId: "s2",
+          worktree: "/wt/b",
+          branch: "met-2-web",
+          at: "t",
+          repo: { path: "/w/web" },
+        },
+      },
+    }),
+  );
+  assert.equal(parsed.shipped?.a?.repo, "/w/api");
+  assert.equal(parsed.shipped?.b?.repo, undefined);
+  assert.equal(parsed.sessions?.a?.repo, "/w/api");
+  assert.equal(parsed.sessions?.b?.repo, undefined);
+  assert.equal(parsed.shipped?.b?.key, "MET-2", "the rest of the entry stays");
+  assert.equal(parsed.sessions?.b?.sessionId, "s2", "the rest of the entry stays");
 });
 
 test("sessions are optional, and a malformed one is dropped", () => {
@@ -510,6 +547,30 @@ test("parseLoopState drops a malformed self-update record and keeps a valid one"
     { from: "a", to: "b", at: "t", state: "applying" },
   );
   assert.deepEqual(parseLoopState(JSON.stringify(base)).selfUpdateNotices, {});
+});
+
+test("a merge PR's repo is optional and round-trips without a shipped record (MET-454, R2)", () => {
+  const base = {
+    qaId: "qa-1",
+    qaKey: "MET-43",
+    parentId: "parent-1",
+    parentKey: "MET-40",
+    parentUrl: "https://linear.test/MET-40",
+    approvedAt: "t",
+  };
+  const pr = {
+    partId: "id-1",
+    partKey: "MET-41",
+    number: 7,
+    url: "https://github.test/pull/7",
+    sha: "abc123",
+  };
+  const old = parseLoopState(JSON.stringify({ inFlight: [], merges: [{ ...base, prs: [pr] }] }));
+  assert.equal(old.merges?.[0]?.prs[0]?.repo, undefined, "an old merge entry loads");
+  const next = parseLoopState(
+    JSON.stringify({ inFlight: [], merges: [{ ...base, prs: [{ ...pr, repo: "/w/api" }] }] }),
+  );
+  assert.equal(next.merges?.[0]?.prs[0]?.repo, "/w/api");
 });
 
 test("reviewed heads and usage load additively, and an old file still loads", () => {

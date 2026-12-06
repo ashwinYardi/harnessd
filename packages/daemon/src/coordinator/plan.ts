@@ -11,6 +11,7 @@ import {
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
+import type { ProjectRepo } from "../project/loops.ts";
 import { COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { coordinatorTask, extractJson, type RunReply, runForReply } from "./grill.ts";
 import { type OwnerGate, parseOwnerGate } from "./owner-gate.ts";
@@ -228,6 +229,8 @@ export interface PlanPart {
   doneWhen: number[];
   /** Repo-relative paths the part changes. */
   files: string[];
+  /** The Project repo this part runs in (MET-454, D-097); missing means the working repo. */
+  repo?: string;
   /** Ordered steps, one action each. */
   steps: string[];
   /** The commands that prove the part, and what each must show. */
@@ -292,6 +295,7 @@ export const PLAN_REPLY_SHAPE = `{
     "goal": "one sentence",
     "doneWhen": [1, 2],
     "files": ["repo/relative/path.ts"],
+    "repo": "a repo name from the Project repos list",
     "steps": ["one action"],
     "verify": [{ "run": "command", "expect": "what its output must show" }],
     "qa": "none" | "verify" | "repo",
@@ -325,6 +329,7 @@ const PART_KEYS = [
   "goal",
   "doneWhen",
   "files",
+  "repo",
   "steps",
   "verify",
   "qa",
@@ -401,6 +406,9 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
     if ("error" in doneWhen) return shapeError(doneWhen.error);
     const files = parseStringArray(raw.files, `${path}.files`);
     if ("error" in files) return shapeError(files.error);
+    if (raw.repo !== undefined && (typeof raw.repo !== "string" || raw.repo.trim() === "")) {
+      return shapeError(`${path}.repo: expected a repo name from the Project repos list`);
+    }
     const steps = parseStringArray(raw.steps, `${path}.steps`);
     if ("error" in steps) return shapeError(steps.error);
     const verify = parseVerify(raw.verify, `${path}.verify`);
@@ -430,6 +438,7 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
       review: review.value,
       scopeReason: typeof raw.scopeReason === "string" ? oneLineText(raw.scopeReason) : "",
     };
+    if (typeof raw.repo === "string") part.repo = raw.repo.trim();
     if (decisions.value.length > 0) part.decisions = decisions.value;
     if (calls.value.length > 0) part.calls = calls.value;
     if (raw.ownerGate !== undefined) {
@@ -597,6 +606,8 @@ export function checkPlan(
   parent: Issue,
   repo?: RepoTools,
   protectedPaths: readonly string[] = [],
+  repos?: readonly ProjectRepo[],
+  repoTools?: ReadonlyMap<string, RepoTools>,
 ): PlanCheckError[] {
   const errors: PlanCheckError[] = [];
   const fail = (rule: PlanRule, text: string): void => {
@@ -613,6 +624,17 @@ export function checkPlan(
   const teamKey = parent.key.replace(/-\d+$/, "");
   for (const [i, part] of parts.entries()) {
     const path = `parts[${i}]`;
+    // A part's repo must be one of the Project's repos; a name outside the list is a shape
+    // error and takes the D-049 one-retry rule (MET-454, D-097).
+    if (part.repo !== undefined && repos !== undefined) {
+      const names = repos.map((entry) => entry.name);
+      if (!names.includes(part.repo)) {
+        fail(
+          "shape",
+          `${path}.repo: "${part.repo}" is not a Project repo; use one of: ${names.join(", ")}`,
+        );
+      }
+    }
     if (part.goal.trim() === "") {
       fail("empty_field", `${path}.goal: expected a one-sentence goal`);
     }
@@ -667,10 +689,13 @@ export function checkPlan(
         fail("empty_field", `${path}.verify[${j}]: expected run and expect`);
       }
     }
-    // A Verify command must name a tool the repo itself provides (MET-270).
-    if (repo !== undefined) {
+    // A Verify command must name a tool the part's own repo provides (MET-270, MET-454).
+    // A part with no repo runs in the working repo, whose tools are `repo`. A named repo
+    // uses its own tools; an unknown name is already the shape error above.
+    const partTools = part.repo === undefined ? repo : repoTools?.get(part.repo);
+    if (partTools !== undefined) {
       for (const [j, check] of part.verify.entries()) {
-        for (const unknown of unknownRunners(repo, check.run)) {
+        for (const unknown of unknownRunners(partTools, check.run)) {
           const hint =
             unknown.runner === undefined
               ? ""
@@ -768,6 +793,8 @@ export interface PlanPromptInput {
   calls?: Call[];
   /** The errors that rejected the previous plan; set only on the retry (MET-160). */
   errors?: string[];
+  /** The Project repos a part may name (MET-454, D-097). */
+  repos?: readonly ProjectRepo[];
 }
 
 /** Builds the split prompt for one issue that passed the grill. */
@@ -777,6 +804,7 @@ export function buildPlanPrompt({
   instructions,
   calls,
   errors,
+  repos,
 }: PlanPromptInput): string {
   const decisions =
     context.decisions.length === 0
@@ -790,6 +818,7 @@ export function buildPlanPrompt({
       "- Split rule: plan ONE part by default. The ticket already is the breakdown the owner and the coordinator made while planning. Split only for a reason you state: the work will not fit one part of size M, or it has independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost (cold builder start, PR, CI, review, QA, merge, restart), and parts run one after another. Every part is at most size M (D-071).",
       "- When you split by area, the backend part (shared types, API, daemon) comes first and blocks the frontend part, which builds against the merged contract.",
       "- A part lists the repo paths it changes.",
+      '- Each part names one Project repo in its optional "repo" field, using one of the names in "Project repos" below. A missing field means the working repo. One part is one repo and one PR: a ticket that needs two repos splits into one part per repo, and the split chains them with blocks in plan order (the producer repo first).',
       "- Docs changes go in the part whose code they describe, never in a separate docs part.",
       "A docs-only ticket stays one part.",
       "- Only plan parts with real work. An issue with no UI work gets no frontend part; one with only UI work gets no backend part.",
@@ -817,6 +846,18 @@ export function buildPlanPrompt({
     );
   }
   if (instructions?.trim()) parts.push(`## Coordinator instructions\n${instructions.trim()}`);
+  if (repos !== undefined && repos.length > 0) {
+    const working = repos[0]?.name ?? "(unknown)";
+    parts.push(
+      `## Project repos\nThe working repo is ${working}; a part without a "repo" field runs there.\n` +
+        repos
+          .map(
+            (repo) =>
+              `- ${repo.name}: ${repo.path}${repo.origin === undefined ? "" : ` (${repo.origin})`}`,
+          )
+          .join("\n"),
+    );
+  }
   parts.push(
     `## Issue ${issue.key}: ${issue.title}\nURL: ${issue.url}\nSize: ${issue.size ?? "unknown"}\n` +
       `Labels: ${issue.labels.join(", ") || "(none)"}\n\n` +
@@ -849,6 +890,8 @@ export interface PlanDeps {
   maxTurns?: number;
   /** `merge.protected_paths`: a part that lists one of them keeps review (D-011, D-084). */
   protectedPaths?: readonly string[];
+  /** The Project repos a part may name (MET-454, D-097). */
+  repos?: readonly ProjectRepo[];
 }
 
 export const DEFAULT_PLAN_BUDGET_MS = 10 * 60_000;
@@ -889,6 +932,9 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
   const budgetMs = deps.budgetMs ?? DEFAULT_PLAN_BUDGET_MS;
   // The checkout the plan runs in supplies the repo's scripts and bins (MET-270).
   const repo = await loadRepoTools(deps.cwd);
+  // Each part's own repo supplies its scripts and bins (MET-454): load one tool set per
+  // distinct Project repo, once, and reuse it across the retry.
+  const repoTools = new Map<string, RepoTools>();
   let spent: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   let turns: number | undefined;
   let errors: string[] = [];
@@ -909,6 +955,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       context: deps.context,
       instructions: deps.agent.instructions,
       calls,
+      ...(deps.repos === undefined ? {} : { repos: deps.repos }),
     };
     if (attempt > 1) input.errors = errors;
     const task: Task = {
@@ -964,7 +1011,20 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       checks = [{ rule: parsed.rule, text: parsed.error }];
       continue;
     }
-    const problems = checkPlan(parsed.parts, issue, repo, deps.protectedPaths ?? []);
+    for (const part of parsed.parts) {
+      if (part.repo === undefined || repoTools.has(part.repo)) continue;
+      const named = deps.repos?.find((entry) => entry.name === part.repo);
+      if (named === undefined) continue;
+      repoTools.set(part.repo, await loadRepoTools(named.path));
+    }
+    const problems = checkPlan(
+      parsed.parts,
+      issue,
+      repo,
+      deps.protectedPaths ?? [],
+      deps.repos,
+      repoTools,
+    );
     if (problems.length === 0) {
       return {
         parts: parsed.parts,

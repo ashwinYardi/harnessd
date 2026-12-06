@@ -7,8 +7,11 @@ import { createProject } from "../config/project.ts";
 import {
   createQueueClaims,
   createTeamAliases,
+  originSlug,
   planProjectLoops,
   projectLoopSpec,
+  projectRepos,
+  repoNames,
   sameQueue,
   sharedSourceOwners,
 } from "./loops.ts";
@@ -31,7 +34,7 @@ test("the plan uses the legacy cwd only when there are no Projects", async (t) =
     { name: "alpha", repoDir: first, projectDir: alpha.dir, repos: [first, other] },
     { name: "beta", repoDir: later, projectDir: beta.dir, repos: [later] },
   ]);
-  assert.deepEqual(lines, [`alpha: works in ${first}, other repos not used yet`]);
+  assert.deepEqual(lines, []);
 });
 
 test("projectLoopSpec: a live-added Project works in its first repo; one with no repo runs no loop (MET-409)", () => {
@@ -45,9 +48,40 @@ test("projectLoopSpec: a live-added Project works in its first repo; one with no
     projectLoopSpec({ name: "none", dir: "/home/projects/none", repos: [] }, log),
     undefined,
   );
-  assert.deepEqual(lines, [
-    "app: works in /w/a, other repos not used yet",
-    "none: lists no repo, so it runs no loop",
+  assert.deepEqual(lines, ["none: lists no repo, so it runs no loop"]);
+});
+
+test("the repo name list uses folder names and -2, -3 for a shared base name (MET-454)", () => {
+  assert.deepEqual(repoNames(["/w/api", "/w/web", "/other/api", "/third/api"]), [
+    "api",
+    "web",
+    "api-2",
+    "api-3",
+  ]);
+});
+
+test("the origin slug reads a GitHub remote and refuses another host (MET-454)", () => {
+  assert.equal(originSlug("git@github.com:Owner/Repo.git"), "owner/repo");
+  assert.equal(originSlug("https://github.com/owner/repo"), "owner/repo");
+  assert.equal(originSlug("ssh://git@github.com/owner/repo.git"), "owner/repo");
+  assert.equal(originSlug("git@gitlab.com:owner/repo.git"), undefined);
+});
+
+test("each Project repo carries its name, absolute path and origin (MET-454)", async () => {
+  const origins: Record<string, string> = {
+    "/w/api": "git@github.com:acme/api.git",
+    "/w/web": "https://github.com/acme/web",
+    "/w/none": "",
+  };
+  const exec = async (_cmd: string, _args: readonly string[], options?: { cwd?: string }) => ({
+    code: origins[options?.cwd ?? ""] ? 0 : 1,
+    stdout: origins[options?.cwd ?? ""] ?? "",
+    stderr: "",
+  });
+  assert.deepEqual(await projectRepos(["/w/api", "/w/web", "/w/none"], exec), [
+    { name: "api", path: "/w/api", origin: "acme/api" },
+    { name: "web", path: "/w/web", origin: "acme/web" },
+    { name: "none", path: "/w/none" },
   ]);
 });
 

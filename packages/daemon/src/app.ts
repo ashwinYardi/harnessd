@@ -92,6 +92,7 @@ import {
   planProjectLoops,
   projectLoopSpec,
   projectPrefix,
+  projectRepos,
   type QueueScope,
   queueScope,
   SHARED_SOURCE_CHECK,
@@ -1123,6 +1124,37 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       setGlobalLimits(config.limits);
       const owner = spec.name === ownerName();
       const worktrees = createGitWorktrees({ repoDir: spec.repoDir, root: worktreeRoot });
+      // MET-454: a part may run in any Project repo. Each repo gets its own worktrees, GitHub
+      // client and merged config, read once. The working repo keeps the loop's own client.
+      const projectRepoList = await projectRepos(spec.repos ?? [spec.repoDir]);
+      const worktreesByRepo = new Map<string, ReturnType<typeof createGitWorktrees>>();
+      const githubByRepo = new Map<string, GitHub>();
+      const configByRepo = new Map<string, Promise<MergedConfig>>();
+      const worktreesForRepo = (repo: string) => {
+        let client = worktreesByRepo.get(repo);
+        if (client === undefined) {
+          client = createGitWorktrees({ repoDir: repo, root: worktreeRoot });
+          worktreesByRepo.set(repo, client);
+        }
+        return client;
+      };
+      const githubForRepo = (repo: string) => {
+        if (deps.github !== undefined) return deps.github;
+        let client = githubByRepo.get(repo);
+        if (client === undefined) {
+          client = createGhCli({ cwd: repo });
+          githubByRepo.set(repo, client);
+        }
+        return client;
+      };
+      const configForRepo = (repo: string) => {
+        let configRead = configByRepo.get(repo);
+        if (configRead === undefined) {
+          configRead = loadConfigForRepo({ globalDir: deps.globalDir, repoDir: repo });
+          configByRepo.set(repo, configRead);
+        }
+        return configRead;
+      };
       loop = createCoordinatorLoop({
         config,
         holds,
@@ -1142,6 +1174,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         github,
         store: createFileLoopStore(spec.repoDir, projectDir),
         repoDir: spec.repoDir,
+        repos: projectRepoList,
+        worktreesFor: worktreesForRepo,
+        githubFor: githubForRepo,
+        configFor: configForRepo,
         ...inProject,
         skillsDir: join(deps.globalDir, "skills"),
         // Each part and QA run gets the synced harness files and the vaults (MET-55).
