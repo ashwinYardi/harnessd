@@ -920,7 +920,7 @@ test("the reviewer task is read-only and carries its size cap (MET-223, D-047, D
   });
   assert.equal(task.readOnly, true);
   assert.equal(task.role, "reviewer");
-  assert.equal(task.maxTurns, 15);
+  assert.equal(task.maxTurns, 30);
   assert.equal(task.model, "gpt-6.2-sol");
 });
 

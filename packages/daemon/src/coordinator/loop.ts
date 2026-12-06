@@ -109,6 +109,7 @@ import {
   settleQa,
 } from "./qa.ts";
 import { type QuestionFeed, sweepResolvedOutside } from "./questions.ts";
+import { clearReviewNotJudged } from "./review.ts";
 import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
 import type { ProjectSlots, RunLease } from "./scheduler.ts";
 import { briefFiles } from "./scope.ts";
@@ -2130,10 +2131,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (current === "in review") continue;
       if (current !== "in progress") {
         delete s.shipped[id];
-        // A part at Done has no review failures or rounds left to cap (MET-225, D-062).
+        // A part at Done has no review failures, rounds or capped retry left (MET-225, D-062, D-094).
         if (current === "done") {
           if (s.reviewFailures !== undefined) delete s.reviewFailures[id];
           if (s.reviewRunFailures !== undefined) delete s.reviewRunFailures[id];
+          clearReviewNotJudged(id);
         }
         changed = true;
         continue;

@@ -32,7 +32,7 @@ export function agentForRole(config: MergedConfig, role: AgentRole): string | un
 
 /** Turn caps in code for the roles that do not use the config key (D-045, D-047). */
 export const QA_MAX_TURNS = { S: 40, M: 80 } as const;
-export const REVIEWER_MAX_TURNS = { S: 15, M: 30 } as const;
+export const REVIEWER_MAX_TURNS = { S: 30, M: 60 } as const;
 export const COORDINATOR_MAX_TURNS = 50;
 
 /**
