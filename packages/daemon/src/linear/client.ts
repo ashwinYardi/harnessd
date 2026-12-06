@@ -233,9 +233,12 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   #injectedGate: LinearLimitGate | undefined;
   /** The gate of the last request, for the synchronous limitState() read. */
   #lastGate: LinearLimitGate | undefined;
-  /** Requests made since beginTick, and their X-Complexity sum (D-094). */
-  #requests = 0;
-  #complexity = 0;
+  /** Requests and X-Complexity of the running tick; the board poll stays out (D-094, C1). */
+  #tickRequests = 0;
+  #tickComplexity = 0;
+  /** Board-poll, writer and status requests, tagged 'other' (D-094). */
+  #otherRequests = 0;
+  #otherComplexity = 0;
   #tickStart: { requests: number; complexity: number } | undefined;
   /** Issue id or key → team id, filled from every issue the client has read. */
   #issueTeams = new Map<string, string>();
@@ -274,17 +277,25 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
 
   /** Starts a tick's request count; the loop calls it at the start of a pass. */
   beginTick(): void {
-    this.#tickStart = { requests: this.#requests, complexity: this.#complexity };
+    this.#tickStart = { requests: this.#tickRequests, complexity: this.#tickComplexity };
   }
 
-  /** Ends a tick's count: the requests and X-Complexity sum it made. */
+  /** Ends a tick's count: the requests and X-Complexity sum the Project tick made. */
   endTick(): { requests: number; complexity: number } {
-    const start = this.#tickStart ?? { requests: this.#requests, complexity: this.#complexity };
+    const start = this.#tickStart ?? {
+      requests: this.#tickRequests,
+      complexity: this.#tickComplexity,
+    };
     this.#tickStart = undefined;
     return {
-      requests: this.#requests - start.requests,
-      complexity: this.#complexity - start.complexity,
+      requests: this.#tickRequests - start.requests,
+      complexity: this.#tickComplexity - start.complexity,
     };
+  }
+
+  /** The requests and complexity tagged 'other' so far, for a test or a debug line. */
+  otherRequests(): { requests: number; complexity: number } {
+    return { requests: this.#otherRequests, complexity: this.#otherComplexity };
   }
 
   /**
@@ -316,7 +327,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
    * Done only for the last 7 days. Urgent first, no priority last, then by key number.
    */
   async listBoard(options: ListReadyOptions | undefined = this.#scope): Promise<BoardIssue[]> {
-    const raws = await this.#listIssues(BOARD_ISSUES_QUERY, boardFilter(this.#need(options)));
+    const raws = await this.#listIssues(BOARD_ISSUES_QUERY, boardFilter(this.#need(options)), true);
     return raws
       .map((raw) => {
         const issue = this.#remember(raw);
@@ -463,6 +474,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     const data: { issue: { children: { nodes: RawIssue[] } | null } | null } = await this.request(
       ISSUE_CHILDREN_QUERY,
       { id: parentId },
+      { other: true },
     );
     if (!data.issue) throw new LinearError("not_found", `Linear issue ${parentId} not found.`);
     return (data.issue.children?.nodes ?? [])
@@ -661,12 +673,16 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   }
 
   /** Sends one GraphQL operation. Retries once on a rate limit whose wait is 60 s or less. */
-  async request<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+  async request<T>(
+    query: string,
+    variables: Record<string, unknown>,
+    options: { other?: boolean } = {},
+  ): Promise<T> {
     const key = await this.#apiKey();
     for (let attempt = 0; ; attempt++) {
       // D-094: #send checks the gate for this request's key before every fetch, a retry
       // after its sleep included.
-      const result = await this.#send<T>(key, query, variables);
+      const result = await this.#send<T>(key, query, variables, options.other === true);
       if (result.ok) return result.data;
       const error = result.error;
       if (error.code !== "rate_limited" || attempt > 0) throw error;
@@ -688,6 +704,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     key: string,
     query: string,
     variables: Record<string, unknown>,
+    other = false,
   ): Promise<{ ok: true; data: T } | { ok: false; error: LinearError; retryAfterMs?: number }> {
     const gate = this.#limitGate(key);
     const until = gate.limitedUntil();
@@ -724,9 +741,16 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     const rateLimited = status === 429 || codes.includes("RATELIMITED");
     const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
 
-    // D-094: read the limit headers on every answer, not only on a 429.
-    this.#requests += 1;
-    this.#complexity += readComplexity(response.headers);
+    // D-094: read the limit headers on every answer, not only on a 429. The board poll,
+    // writer and status calls are tagged 'other', so they never count into a Project tick.
+    const complexity = readComplexity(response.headers);
+    if (other) {
+      this.#otherRequests += 1;
+      this.#otherComplexity += complexity;
+    } else {
+      this.#tickRequests += 1;
+      this.#tickComplexity += complexity;
+    }
     gate.observe({
       status,
       headers: response.headers,
@@ -785,13 +809,17 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     return key;
   }
 
-  async #listIssues(query: string, filter: Record<string, unknown>): Promise<RawIssue[]> {
+  async #listIssues(
+    query: string,
+    filter: Record<string, unknown>,
+    other = false,
+  ): Promise<RawIssue[]> {
     const raws: RawIssue[] = [];
     let after: string | null = null;
     for (;;) {
       const data: {
         issues: { nodes: RawIssue[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
-      } = await this.request(query, { filter, first: PAGE_SIZE, after });
+      } = await this.request(query, { filter, first: PAGE_SIZE, after }, { other });
       if (!data.issues)
         throw new LinearError("invalid_response", "Linear returned no issues field.");
       raws.push(...data.issues.nodes);

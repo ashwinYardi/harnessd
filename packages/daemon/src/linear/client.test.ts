@@ -971,6 +971,23 @@ test("a 429 with a Reset closes every client for the key until that time", async
   assert.equal(second.sent.length, 1);
 });
 
+test("a board poll on the shared client is tagged other, not the Project tick (C1)", async () => {
+  const empty = {
+    body: { data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } },
+    headers: { "x-complexity": "37" },
+  };
+  const { linear } = client([empty, empty]);
+
+  linear.beginTick();
+  await linear.listBoard({ teamId: TEAM_ID });
+  assert.deepEqual(linear.endTick(), { requests: 0, complexity: 0 });
+  assert.deepEqual(linear.otherRequests(), { requests: 1, complexity: 37 });
+
+  linear.beginTick();
+  await linear.readTick({ teamId: TEAM_ID });
+  assert.deepEqual(linear.endTick(), { requests: 1, complexity: 37 });
+});
+
 test("beginTick and endTick count requests and X-Complexity per tick", async () => {
   const headers = { "x-complexity": "37" };
   const { linear } = client([
