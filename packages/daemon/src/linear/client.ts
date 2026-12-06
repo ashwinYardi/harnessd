@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   type BoardIssue,
   type Issue,
@@ -233,13 +234,16 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   #injectedGate: LinearLimitGate | undefined;
   /** The gate of the last request, for the synchronous limitState() read. */
   #lastGate: LinearLimitGate | undefined;
-  /** Requests and X-Complexity of the running tick; the board poll stays out (D-094, C1). */
-  #tickRequests = 0;
-  #tickComplexity = 0;
+  /**
+   * The Project tick's counters. A scoped wrapper (runTick) keeps them in async context:
+   * a board write or status query started elsewhere is 'other', even while a tick runs.
+   */
+  #tickStore = new AsyncLocalStorage<{ requests: number; complexity: number }>();
+  /** The counters of the last finished tick, for endTick(). */
+  #lastTick: { requests: number; complexity: number } | undefined;
   /** Board-poll, writer and status requests, tagged 'other' (D-094). */
   #otherRequests = 0;
   #otherComplexity = 0;
-  #tickStart: { requests: number; complexity: number } | undefined;
   /** Issue id or key → team id, filled from every issue the client has read. */
   #issueTeams = new Map<string, string>();
   /** Team id → workflow states. */
@@ -275,22 +279,28 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     return this.#limitGate(key).state();
   }
 
-  /** Starts a tick's request count; the loop calls it at the start of a pass. */
-  beginTick(): void {
-    this.#tickStart = { requests: this.#tickRequests, complexity: this.#tickComplexity };
+  /**
+   * Runs one Project tick's Linear calls in their own async scope. Every request made inside
+   * is tagged to the tick; a board write or status query started elsewhere stays 'other'.
+   * This is a scoped wrapper, not a shared mutable current-tick flag (D-094).
+   */
+  async runTick<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ value: T; requests: number; complexity: number }> {
+    const counts = { requests: 0, complexity: 0 };
+    const value = await this.#tickStore.run(counts, fn);
+    this.#lastTick = counts;
+    return { value, requests: counts.requests, complexity: counts.complexity };
   }
 
-  /** Ends a tick's count: the requests and X-Complexity sum the Project tick made. */
+  /** Starts a tick's request count, for a source that has no runTick wrapper. */
+  beginTick(): void {
+    this.#lastTick = undefined;
+  }
+
+  /** Ends a tick's count: the requests and X-Complexity the tick made. */
   endTick(): { requests: number; complexity: number } {
-    const start = this.#tickStart ?? {
-      requests: this.#tickRequests,
-      complexity: this.#tickComplexity,
-    };
-    this.#tickStart = undefined;
-    return {
-      requests: this.#tickRequests - start.requests,
-      complexity: this.#tickComplexity - start.complexity,
-    };
+    return this.#lastTick ?? { requests: 0, complexity: 0 };
   }
 
   /** The requests and complexity tagged 'other' so far, for a test or a debug line. */
@@ -741,15 +751,17 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     const rateLimited = status === 429 || codes.includes("RATELIMITED");
     const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
 
-    // D-094: read the limit headers on every answer, not only on a 429. The board poll,
-    // writer and status calls are tagged 'other', so they never count into a Project tick.
+    // D-094: read the limit headers on every answer, not only on a 429. Only a call made
+    // inside runTick counts toward the Project tick; a board poll, writer or status query
+    // keeps its own 'other' bucket even if it overlaps a running tick.
     const complexity = readComplexity(response.headers);
-    if (other) {
+    const tick = other ? undefined : this.#tickStore.getStore();
+    if (tick !== undefined) {
+      tick.requests += 1;
+      tick.complexity += complexity;
+    } else {
       this.#otherRequests += 1;
       this.#otherComplexity += complexity;
-    } else {
-      this.#tickRequests += 1;
-      this.#tickComplexity += complexity;
     }
     gate.observe({
       status,

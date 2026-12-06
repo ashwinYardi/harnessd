@@ -179,6 +179,11 @@ export type LoopLinear = Pick<
   /** Starts and ends a tick's request count (MET-423, D-094). */
   beginTick?(): void;
   endTick?(): { requests: number; complexity: number };
+  /**
+   * Runs one tick in a scoped accounting context: calls inside count toward the tick, and
+   * a board write or status query outside stays 'other' (D-094, review R1).
+   */
+  runTick?<T>(fn: () => Promise<T>): Promise<{ value: T; requests: number; complexity: number }>;
 };
 
 export interface LoopClock {
@@ -4728,7 +4733,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       log("Linear limit over, resuming");
       options.onChange?.();
     }
-    linearClient.beginTick?.();
     // One board query per tick, shared by every step (MET-423, D-094). It also feeds the
     // board cache, so the poll reuses it within its TTL instead of reading Linear again.
     if (linearClient.readTick !== undefined) {
@@ -4955,11 +4959,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   async function runPass(): Promise<TickReport> {
     let report: TickReport | undefined;
+    let stat: { requests: number; complexity: number } | undefined;
     try {
-      report = await pass();
+      if (linearClient.runTick !== undefined) {
+        const out = await linearClient.runTick(pass);
+        report = out.value;
+        stat = { requests: out.requests, complexity: out.complexity };
+      } else {
+        linearClient.beginTick?.();
+        report = await pass();
+        stat = linearClient.endTick?.();
+      }
       return report;
     } finally {
-      const stat = linearClient.endTick?.();
       if (report !== undefined) lastTickDispatched = report.dispatched.length;
       tickRead = undefined;
       if (stat !== undefined && options.linearMetrics !== undefined) {

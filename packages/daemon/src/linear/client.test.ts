@@ -971,7 +971,41 @@ test("a 429 with a Reset closes every client for the key until that time", async
   assert.equal(second.sent.length, 1);
 });
 
-test("a board poll on the shared client is tagged other, not the Project tick (C1)", async () => {
+test("a board write or status query outside the tick stays other while a tick is open (C1/R1)", async () => {
+  const { linear } = client([
+    { fixture: "issue", headers: { "x-complexity": "37" } },
+    { fixture: "issue", headers: { "x-complexity": "11" } },
+    { fixture: "comment-create", headers: { "x-complexity": "5" } },
+    { body: { data: { viewer: { id: "u" } } }, headers: { "x-complexity": "2" } },
+  ]);
+  let releaseWrite: () => void = () => {};
+  const writeGate = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  // Started outside runTick's async scope, like an app or ctl write on the shared client.
+  const write = (async () => {
+    await writeGate;
+    await linear.getIssue("MET-12");
+    await linear.comment("MET-12", "hi");
+  })();
+
+  const tick = await linear.runTick(async () => {
+    await linear.getIssue("MET-12");
+    releaseWrite();
+    await write;
+  });
+
+  assert.deepEqual(
+    { requests: tick.requests, complexity: tick.complexity },
+    { requests: 1, complexity: 37 },
+    "only the tick's own read counts",
+  );
+  // A status query on the client after the tick is 'other' too.
+  await linear.viewer();
+  assert.deepEqual(linear.otherRequests(), { requests: 3, complexity: 18 });
+});
+
+test("runTick counts its requests and X-Complexity; the board poll stays other", async () => {
   const empty = {
     body: { data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } },
     headers: { "x-complexity": "37" },
@@ -983,23 +1017,11 @@ test("a board poll on the shared client is tagged other, not the Project tick (C
   assert.deepEqual(linear.endTick(), { requests: 0, complexity: 0 });
   assert.deepEqual(linear.otherRequests(), { requests: 1, complexity: 37 });
 
-  linear.beginTick();
-  await linear.readTick({ teamId: TEAM_ID });
-  assert.deepEqual(linear.endTick(), { requests: 1, complexity: 37 });
-});
-
-test("beginTick and endTick count requests and X-Complexity per tick", async () => {
-  const headers = { "x-complexity": "37" };
-  const { linear } = client([
-    { body: { data: { viewer: { id: "u" } } }, headers },
-    { body: { data: { viewer: { id: "u" } } }, headers },
-  ]);
-  linear.beginTick();
-  await linear.viewer();
-  await linear.viewer();
-  assert.deepEqual(linear.endTick(), { requests: 2, complexity: 74 });
-  linear.beginTick();
-  assert.deepEqual(linear.endTick(), { requests: 0, complexity: 0 });
+  const tick = await linear.runTick(() => linear.readTick({ teamId: TEAM_ID }));
+  assert.deepEqual(
+    { requests: tick.requests, complexity: tick.complexity },
+    { requests: 1, complexity: 37 },
+  );
 });
 
 test("parseRetryAfter reads seconds and HTTP dates", () => {
