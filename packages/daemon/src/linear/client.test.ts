@@ -1024,6 +1024,64 @@ test("runTick counts its requests and X-Complexity; the board poll stays other",
   );
 });
 
+test("a failed runTick rethrows the original error and endTick keeps its counts", async () => {
+  const { linear } = client([{ fixture: "issue", headers: { "x-complexity": "37" } }]);
+  const failure = new Error("pass failed");
+
+  await assert.rejects(
+    linear.runTick(async () => {
+      await linear.getIssue("MET-12");
+      throw failure;
+    }),
+    (error) => error === failure,
+    "the original error object reaches the caller unchanged",
+  );
+  assert.deepEqual(linear.endTick(), { requests: 1, complexity: 37 });
+});
+
+test("a request that finishes after the tick counts as other, not in the tick", async () => {
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  const fakeFetch = (async (_input: string | URL | Request, _init?: RequestInit) => {
+    calls += 1;
+    const call = calls;
+    if (call === 2) await gate;
+    return new Response(JSON.stringify(fixture("issue")), {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "x-complexity": call === 1 ? "37" : "11",
+      },
+    });
+  }) as typeof fetch;
+  const linear = new LinearClient({ apiKey: secrets(KEY), fetch: fakeFetch });
+
+  let late: Promise<unknown> | undefined;
+  const tick = await linear.runTick(async () => {
+    await linear.getIssue("MET-12");
+    // Started in the tick's scope but not awaited: it settles after the tick does.
+    late = linear.getIssue("MET-12");
+    return "done";
+  });
+
+  assert.deepEqual(
+    { requests: tick.requests, complexity: tick.complexity },
+    { requests: 1, complexity: 37 },
+    "the tick reports only the request it awaited",
+  );
+  release();
+  await late;
+  assert.deepEqual(linear.otherRequests(), { requests: 1, complexity: 11 });
+  assert.deepEqual(
+    linear.endTick(),
+    { requests: 1, complexity: 37 },
+    "the late request does not change the finished tick's counts",
+  );
+});
+
 test("parseRetryAfter reads seconds and HTTP dates", () => {
   const now = Date.parse("2026-11-19T10:00:00Z");
   assert.equal(parseRetryAfter("5", now), 5000);

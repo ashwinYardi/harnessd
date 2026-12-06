@@ -11,6 +11,7 @@ import {
   type HarnessAdapter,
   type HarnessId,
   type LimitRead,
+  type LinearTickMetric,
   limitAvailableLine,
   limitHoldLine,
   limitRoomLine,
@@ -80,7 +81,7 @@ import {
   trackShippedPart,
   verdict,
 } from "./loop-fakes.test-util.ts";
-import { createLinearTickMetrics } from "./metrics.ts";
+import { createLinearTickMetrics, type LinearTickRecorder } from "./metrics.ts";
 import { resetReviewNotJudged } from "./review.ts";
 import { createScheduler } from "./scheduler.ts";
 import { type ShipInput, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
@@ -9735,8 +9736,41 @@ class CountingLinear extends FakeLinear {
   }
 }
 
-function idleSetup(parents: number) {
-  const linear = new CountingLinear();
+/** A fake Linear whose tick counts a request, runs the pass, then fails it. */
+class FailingTickLinear extends CountingLinear {
+  readonly failure = new Error("tick failed after a request");
+  lastCounts = { requests: 0, complexity: 0 };
+
+  async runTick<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ value: T; requests: number; complexity: number }> {
+    const before = {
+      requests: this.tickRequests + this.boardRequests,
+      complexity: this.complexity,
+    };
+    this.tickRequests += 1;
+    this.complexity += 37;
+    try {
+      await fn();
+      throw this.failure;
+    } finally {
+      this.lastCounts = {
+        requests: this.tickRequests + this.boardRequests - before.requests,
+        complexity: this.complexity - before.complexity,
+      };
+    }
+  }
+
+  override endTick() {
+    return this.lastCounts;
+  }
+}
+
+function idleSetup(
+  parents: number,
+  options: { linear?: CountingLinear; linearMetrics?: LinearTickRecorder } = {},
+) {
+  const linear = options.linear ?? new CountingLinear();
   for (let i = 0; i < parents; i += 1) {
     linear.add({ title: `Waiting ${i}`, state: "Needs input", description: BODY("S") });
   }
@@ -9746,7 +9780,7 @@ function idleSetup(parents: number) {
     setInterval: () => 0,
     clearInterval: () => {},
   };
-  const linearMetrics = createLinearTickMetrics();
+  const linearMetrics = options.linearMetrics ?? createLinearTickMetrics();
   const board = createBoardSource({
     read: () => linear.listBoard(),
     loop: (): LoopSnapshot => ({
@@ -9807,6 +9841,43 @@ test("two idle hours stay under 20% of the Linear budget, at most 2 requests per
   assert.ok(
     t.logs.some((line) => line.includes("alpha: Linear 1 requests, 37 complexity")),
     "each tick logs its Linear use",
+  );
+});
+
+test("a failed tick records its metric and request line, then rejects with the same error", async () => {
+  const inner = createLinearTickMetrics();
+  const records: LinearTickMetric[] = [];
+  const recorder: LinearTickRecorder = {
+    record(metric) {
+      records.push(metric);
+      inner.record(metric);
+    },
+    view: (project, state, now) => inner.view(project, state, now),
+  };
+  const linear = new FailingTickLinear();
+  const t = idleSetup(1, { linear, linearMetrics: recorder });
+
+  await assert.rejects(
+    t.loop.tick(),
+    (error) => error === linear.failure,
+    "the tick rejects with the pass's own error",
+  );
+  assert.ok(linear.lastCounts.requests >= 1, "the failed tick made at least one request");
+  assert.equal(records.length, 1, "the failed tick records exactly one metric");
+  assert.deepEqual(records[0], {
+    project: "alpha",
+    requests: linear.lastCounts.requests,
+    complexity: linear.lastCounts.complexity,
+    interval: "idle",
+    at: "2026-12-06T10:00:00.000Z",
+  });
+  assert.ok(
+    t.logs.some((line) =>
+      line.includes(
+        `alpha: Linear ${linear.lastCounts.requests} requests, ${linear.lastCounts.complexity} complexity`,
+      ),
+    ),
+    "the failed tick logs its Linear use",
   );
 });
 
