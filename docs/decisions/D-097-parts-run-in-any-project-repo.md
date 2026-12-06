@@ -1,6 +1,6 @@
 # D-097 Parts run in any listed Project repo
 
-Status: accepted 2026-12-06. Issue MET-454, part of MET-360. Amends D-091. Follows D-011, D-013, D-033, D-039, D-040, D-046, D-049, D-069 and D-071.
+Status: accepted 2026-12-06. Issues MET-454 and MET-455, parts of MET-360. Amends D-091, D-084 and D-051. Follows D-011, D-013, D-016, D-033, D-039, D-040, D-041, D-046, D-049, D-053, D-069 and D-071.
 
 Owner decision, 2026-12-01: a Project spans repos, and planning decides which repos a ticket touches.
 
@@ -26,13 +26,35 @@ The split writes `**Repo**: <name> (<origin slug>)` as the first brief line, bef
 - The merge gate reads CI, mergeability, review threads and that repo's `[merge]` protected paths, and runs `gh pr update-branch` and `gh run rerun` there (D-013, D-069). Each repo merges its own PR; there is no cross-repo atomic merge.
 - A merge starts a self-update only when it lands in harnessd's install clone: the updater compares the merged repo with the install clone, not with the working repo (D-033).
 
+## The fourth QA scope: `project`
+
+The QA scopes become `none`, `verify`, `repo` and `project`. `project` is agent QA with the running product, like `repo`, but it starts every Project app that has one.
+
+Plan rule `qa_project` rejects `project` in a one-repo Project, when the Project is not known, and when fewer than two Project repos have `[qa]` with `kind`. Its fix text says to use `repo`. A `project` part also needs a non-empty `scopeReason` that says why one repo's app is not enough. A frontend part may use `project`, because it needs QA of the running product (D-016).
+
+The split writes `**QA**: project` in the part body and shows the part's `scopeReason` next to that part in the split note, like the other scopes. A choice that falls back to `repo` keeps no project reason in the note.
+
+`qa:project` joins the D-084 label set with the same rules: it wins over the plan and over `qa_mode`, and a conflicting `qa` label cancels it. Where `project` is not valid for the Project, or the Project is not known, the label or plan falls back to `repo` with one log line.
+
+## Several apps in one QA round
+
+For a `project` round:
+
+- The part's repo app starts at the PR head, exactly as `repo` does.
+- Every other Project repo with `[qa] kind` is checked out at the head of its default branch in a QA scratch checkout and starts with its own `[qa]` build, seed, start and health steps (D-051). Earlier parts have merged, so that default branch holds their change (D-040).
+- Each app gets its own free port. Ports are picked before the first app starts.
+- Every started app gets `HARNESSD_QA_URL_<NAME>` for every started app, with `NAME` the repo name in upper case and `-` as `_`. The QA prompt lists each url with its repo name.
+- A build, seed, start or health failure in any app is a D-051 setup error whose log line names the repo. The 3-try fallback still runs the review with no live apps.
+- Teardown in every D-051 path stops every app's process tree and removes every scratch checkout (D-041). A QA checkout is never kept.
+- All apps share the QA sub-issue's size budget (D-014).
+
 ## Additive state
 
 `shipped[part]` and `sessions[part]` gain an optional `repo`, the absolute repo path. The merge entry's PR (`merges[].prs[]`) records the same repo when QA or review queues it, so the gate never depends on the short-lived shipped record. A missing key means the working repo, so old `loop.json` files load unchanged, and a malformed value drops only that key. This is the same additive internal pattern as D-046, D-048, D-084 and D-095. It is not a D-011 trigger: no owner choice, no file format change the owner sees, no new data model.
 
 ## Out of scope
 
-The QA scope `project` (several apps in one QA round), parallel cross-repo parts, a cross-repo atomic merge and a board repo chip.
+Parallel cross-repo parts, a cross-repo atomic merge and a board repo chip.
 
 ## No escalation
 

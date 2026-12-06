@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -13,6 +13,7 @@ import {
   emptyTokenUsage,
   type HarnessAdapter,
   type HarnessId,
+  type QaConfig,
   type RunResult,
   type Task,
 } from "@harnessd/shared";
@@ -180,10 +181,15 @@ function agentAdapter(id: HarnessId, plan: string) {
       return { events, result: promise, cancel: async () => undefined };
     },
   };
-  return adapter;
+  return { adapter, tasks };
 }
 
-function part(repo: string, title: string, doneWhen: number | number[]): Record<string, unknown> {
+function part(
+  repo: string,
+  title: string,
+  doneWhen: number | number[],
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
   return {
     role: "backend",
     title,
@@ -196,11 +202,17 @@ function part(repo: string, title: string, doneWhen: number | number[]): Record<
     verify: [{ run: "true", expect: "exits 0" }],
     outOfScope: "The other repo.",
     scopeReason: "Code with a review and repo QA.",
+    ...extra,
   };
 }
 
 /** One Project over the given repos, with a fake GitHub and worktrees per repo. */
-async function world(options: { repos: 1 | 2; plan: string }) {
+async function world(options: {
+  repos: 1 | 2;
+  plan: string;
+  /** The repo layer [qa] of one repo; default: tests only, no live app. */
+  qa?: (repo: "repo-a" | "repo-b") => QaConfig;
+}) {
   resetReviewNotJudged();
   const root = await mkdtemp(join(tmpdir(), "harnessd-multi-repo-"));
   roots.push(root);
@@ -209,6 +221,12 @@ async function world(options: { repos: 1 | 2; plan: string }) {
   const ghA = repoGithub(a);
   const ghB = b === undefined ? undefined : repoGithub(b);
   const created: Array<{ repo: string; path: string }> = [];
+  const checkouts: Array<{
+    repo: string;
+    path: string;
+    input: { issueKey: string; title: string; branch: string; sha: string; suffix?: string };
+  }> = [];
+  const removals: Array<{ repo: string; path: string }> = [];
   const track = (repo: Repo): TaskWorktrees => ({
     ...repo.worktrees,
     create: async (input) => {
@@ -218,8 +236,13 @@ async function world(options: { repos: 1 | 2; plan: string }) {
     },
     checkout: async (input) => {
       const worktree = await repo.worktrees.checkout(input);
+      checkouts.push({ repo: repo.dir, path: worktree.path, input });
       created.push({ repo: repo.dir, path: worktree.path });
       return worktree;
+    },
+    remove: async (path, more) => {
+      removals.push({ repo: repo.dir, path });
+      return repo.worktrees.remove(path, more);
     },
   });
   const worktreesA = track(a);
@@ -228,21 +251,27 @@ async function world(options: { repos: 1 | 2; plan: string }) {
     { name: "repo-a", path: a.dir, origin: "acme/a" },
     ...(b === undefined ? [] : [{ name: "repo-b", path: b.dir, origin: "acme/b" }]),
   ];
-  const config = mergeLayers([
-    {
-      scope: "repo",
-      dir: join(a.dir, ".harnessd"),
-      settings: {
-        limits: { max_concurrent: 3 },
-        qa: { setup_command: "", test_command: "true" },
+  const configForRepo = (repo: Repo) =>
+    mergeLayers([
+      {
+        scope: "repo",
+        dir: join(repo.dir, ".harnessd"),
+        settings: {
+          limits: { max_concurrent: 3 },
+          qa: options.qa?.(repo.tag === "a" ? "repo-a" : "repo-b") ?? {
+            setup_command: "",
+            test_command: "true",
+          },
+        },
+        agents: {},
+        rules: [],
+        skills: [],
+        mcp: {},
+        skillSettings: {},
       },
-      agents: {},
-      rules: [],
-      skills: [],
-      mcp: {},
-      skillSettings: {},
-    },
-  ]);
+    ]);
+  const config = configForRepo(a);
+  const configB = b === undefined ? undefined : configForRepo(b);
   const linear = new FakeLinear();
   const store = memoryStore();
   const logs: string[] = [];
@@ -252,12 +281,12 @@ async function world(options: { repos: 1 | 2; plan: string }) {
   const loop = createCoordinatorLoop({
     config,
     linear,
-    adapters: { "claude-code": claude, codex },
+    adapters: { "claude-code": claude.adapter, codex: codex.adapter },
     worktrees: worktreesA,
     worktreesFor: (repo) => (repo === b?.dir ? (worktreesB as TaskWorktrees) : worktreesA),
     github: ghA.github,
     githubFor: (repo) => (repo === b?.dir && ghB !== undefined ? ghB.github : ghA.github),
-    configFor: async () => config,
+    configFor: async (repo) => (repo === b?.dir && configB !== undefined ? configB : config),
     repos,
     store,
     repoDir: a.dir,
@@ -270,7 +299,22 @@ async function world(options: { repos: 1 | 2; plan: string }) {
     log: (line) => logs.push(line),
     pid: 4242,
   });
-  return { root, a, b, ghA, ghB, created, linear, store, loop, logs, commandCwds };
+  return {
+    root,
+    a,
+    b,
+    ghA,
+    ghB,
+    created,
+    checkouts,
+    removals,
+    linear,
+    store,
+    loop,
+    logs,
+    commandCwds,
+    tasks: claude.tasks,
+  };
 }
 
 /** Ticks until `done`, finishing every run the fake adapter starts. */
@@ -381,6 +425,100 @@ test("a one-repo Project plans, ships and merges exactly as before (MET-454)", a
   assert.ok(
     w.logs.every((line) => !line.includes("other repos not used yet")),
     "the old one-repo log line is gone",
+  );
+});
+
+const LIVE_API = `const http=require("node:http");http.createServer((q,s)=>{s.statusCode=204;s.end()}).listen(Number(process.env.PORT),"127.0.0.1")`;
+
+/** A live api app, so a project round starts a real process for each repo. */
+function liveApi(envFile?: string): QaConfig {
+  const dump =
+    envFile === undefined
+      ? ""
+      : `const fs=require("node:fs");fs.writeFileSync(${JSON.stringify(envFile)},JSON.stringify(process.env));`;
+  return {
+    setup_command: "",
+    test_command: "true",
+    kind: "api",
+    start: `node -e '${dump}${LIVE_API}'`,
+    url: "http://127.0.0.1:{port}",
+    health: "/ok",
+  };
+}
+
+test("a project QA round starts both repo apps with both urls and removes the sibling checkout (D-097)", async () => {
+  const plan = JSON.stringify({
+    parts: [
+      part("repo-a", "Project QA", [1, 2], {
+        qa: "project",
+        scopeReason: "The API and the app must run together.",
+      }),
+    ],
+    reason: "One repo's app cannot prove the item, so project QA runs both.",
+  });
+  const envDir = await mkdtemp(join(tmpdir(), "harnessd-qa-env-"));
+  roots.push(envDir);
+  const envFiles = {
+    "repo-a": join(envDir, "repo-a.json"),
+    "repo-b": join(envDir, "repo-b.json"),
+  };
+  const w = await world({
+    repos: 2,
+    plan,
+    qa: (repo) => liveApi(envFiles[repo]),
+  });
+  const parent = w.linear.add({ title: "Project QA", description: BODY("M") });
+
+  await drive(w.loop, () => parent.state === "Done", w.logs);
+
+  const qaTask = w.tasks.find((task) => task.id.includes("-qa-"));
+  assert.ok(qaTask, "the QA agent ran");
+  const prompt = qaTask.prompt;
+  const appA = /^- repo-a: (http:\/\/127\.0\.0\.1:\d+) \(kind api\)$/m.exec(prompt)?.[1];
+  const appB = /^- repo-b: (http:\/\/127\.0\.0\.1:\d+) \(kind api\)$/m.exec(prompt)?.[1];
+  assert.ok(appA, prompt);
+  assert.ok(appB, prompt);
+  assert.notEqual(new URL(appA).port, new URL(appB).port, "each app gets its own port");
+  assert.match(prompt, /HARNESSD_QA_URL_REPO_A, HARNESSD_QA_URL_REPO_B/);
+  for (const repo of ["repo-a", "repo-b"] as const) {
+    const env = JSON.parse(await readFile(envFiles[repo], "utf8")) as Record<string, string>;
+    assert.equal(env.HARNESSD_QA_URL_REPO_A, appA, `${repo}'s app env has repo-a's url`);
+    assert.equal(env.HARNESSD_QA_URL_REPO_B, appB, `${repo}'s app env has repo-b's url`);
+  }
+
+  const sibling = w.checkouts.find(
+    (entry) => entry.repo === w.b?.dir && entry.input.title.startsWith("project qa"),
+  );
+  assert.ok(sibling, "repo-b is checked out at its default branch for project QA");
+  assert.equal(sibling.input.branch, "main");
+  assert.match(sibling.input.sha, /^[0-9a-f]{40}$/);
+  assert.ok(
+    w.removals.some((entry) => entry.repo === w.b?.dir && entry.path === sibling.path),
+    "the sibling checkout is removed after the round",
+  );
+});
+
+test("a plan choosing project in a one-repo Project is rejected (D-097)", async () => {
+  const plan = JSON.stringify({
+    parts: [
+      part("repo-a", "Project QA", [1, 2], {
+        qa: "project",
+        scopeReason: "The API and the app must run together.",
+      }),
+    ],
+    reason: "Project QA.",
+  });
+  const w = await world({ repos: 1, plan, qa: liveApi });
+  const parent = w.linear.add({ title: "One repo", description: BODY("M") });
+
+  await drive(w.loop, () => parent.state === "Needs input", w.logs);
+
+  assert.equal(parent.state, "Needs input");
+  assert.ok(
+    w.linear.comments.some((comment) =>
+      comment.body.includes("project needs at least two Project repos"),
+    ),
+    w.linear.comments.map((comment) => comment.body).join("\n"),
   );
 });
 

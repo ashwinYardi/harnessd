@@ -214,7 +214,7 @@ export interface ReviewRoundDeps {
   scopeOf?: (
     part: { key: string; description: string; parentKey?: string | undefined },
     labels: readonly string[],
-  ) => { review: "yes" | "no" };
+  ) => { review: "yes" | "no" } | Promise<{ review: "yes" | "no" }>;
 }
 
 /** The loop-side review round. */
@@ -1030,7 +1030,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     main: ResolvedAgentConfig,
   ): Promise<boolean> {
     // A part with review no starts no review run, posts no comment and records no head (D-084).
-    if (deps.scopeOf?.(part, parent.labels).review === "no") return false;
+    if ((await deps.scopeOf?.(part, parent.labels))?.review === "no") return false;
     const budget = budgetMs(part.size, config.limits);
     if (budget === undefined) return false;
     if (await overTokenBudget(s, parent)) return false;
