@@ -4743,6 +4743,37 @@ test("a Done parent leaves an older Ready child alone after its split record is 
   assert.equal(olderRuns().length, 0, "a later tick leaves it alone too");
 });
 
+test("a failed parent read after split cleanup still keeps an older Ready child out", async () => {
+  const fx = mergedBeforeQaFixture();
+  const older = fx.linear.add({
+    title: "Old API",
+    parentId: fx.parent.id,
+    state: "Ready",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const getIssue = fx.linear.getIssue.bind(fx.linear);
+  let doneReads = 0;
+  fx.linear.getIssue = async (keyOrId) => {
+    const issue = await getIssue(keyOrId);
+    if (keyOrId === fx.parent.id && issue.state === "Done") {
+      doneReads += 1;
+      // The first Done read is repairSplits; a dispatch read after cleanup fails.
+      if (doneReads > 1) throw new Error("fetch failed");
+    }
+    return issue;
+  };
+  const store = memoryStore(fx.state);
+  const t = setup({ linear: fx.linear, store });
+  const olderRuns = () => t.adapter.runs().filter((run) => run.id.startsWith(`${older.key}-`));
+
+  await t.loop.tick();
+
+  assert.equal(fx.parent.state, "Done");
+  assert.equal(store.state.splits?.[fx.parent.id], undefined, "the record is dropped");
+  assert.equal(older.state, "Ready");
+  assert.equal(olderRuns().length, 0, "the confirmed Done state keeps the older child out");
+});
+
 test("a recorded part missing from listChildren is read by id, so the parent still closes", async () => {
   const fx = mergedBeforeQaFixture();
   const listChildren = fx.linear.listChildren.bind(fx.linear);

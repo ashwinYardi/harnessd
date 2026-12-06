@@ -2061,10 +2061,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /**
    * Drops a split record once Linear shows the parent Done or Canceled (MET-154). The record
    * only guards splitReady against a stale read, so it must not outlive the parent. A read
-   * error keeps it, and a later tick sweeps it again.
+   * error keeps it, and a later tick sweeps it again. Returns the terminal states it confirmed,
+   * so dispatch keeps an older Ready child out even when a later parent read fails (MET-421).
    */
-  async function repairSplits(s: LoopState): Promise<void> {
-    if (s.splits === undefined) return;
+  async function repairSplits(s: LoopState): Promise<Map<string, string>> {
+    const terminal = new Map<string, string>();
+    if (s.splits === undefined) return terminal;
     let changed = false;
     for (const [id, record] of Object.entries(s.splits)) {
       let issue: Issue;
@@ -2074,12 +2076,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${record.key}: could not read it for the split record check: ${message(error)}`);
         continue;
       }
-      if (issue.state.toLowerCase() === "done" || isCanceledState(issue.state)) {
+      const state = issue.state.toLowerCase();
+      if (state === "done" || isCanceledState(state)) {
         delete s.splits[id];
+        terminal.set(id, state);
         // Done ends any harness switch for the parent (D-048).
         clearSwitch(id);
         metrics?.record(
-          issue.state.toLowerCase() === "done"
+          state === "done"
             ? { type: "done", parentId: id, key: record.key }
             : { type: "canceled", parentId: id },
         );
@@ -2087,6 +2091,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     }
     if (changed) await save();
+    return terminal;
   }
 
   /**
@@ -4731,7 +4736,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     await repairShipped(s);
     // Before repairSplits, so the same tick drops the record and records the done metric (D-040).
     await closeMergedParents(s);
-    await repairSplits(s);
+    const terminalParents = await repairSplits(s);
     // Once after start, before dispatch: a previous process's leftover goes back to Ready
     // (MET-214). It starts nothing on its own and runs while a self-update waits.
     await sweepOrphans(s);
@@ -4876,8 +4881,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // The review of an In Review part starts before QA sees the same head (MET-224).
       await reviewRound.dispatchReviews(s, report);
       // One parent read per tick for the unfinished-split and older-plan checks (MET-289,
-      // MET-421).
-      const parentStates = new Map<string, string | undefined>();
+      // MET-421). Seed the states cleanup already confirmed, so a later failed read cannot
+      // let an older Ready child start after its parent reached Done.
+      const parentStates = new Map<string, string | undefined>(terminalParents);
       await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
       await splitReady(report, waiting);
       await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
