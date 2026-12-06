@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -742,6 +742,7 @@ test("ctl --project <name> sends each Project command under /api/projects/<name>
     [["comment", "T-1", "hi"], "POST", "/api/projects/alpha/issues/T-1/comment"],
     [["cancel", "T-1"], "POST", "/api/projects/alpha/issues/T-1/move"],
     [["team"], "GET", "/api/projects/alpha/team"],
+    [["linear", "survey"], "GET", "/api/projects/alpha/linear/survey"],
   ];
   for (const [args, method, path] of cases) {
     for (const argv of [
@@ -822,6 +823,44 @@ test("ctl with a malformed Project name prints usage and exits 2, and sends noth
     assert.equal(result.body.error, "usage", argv.join(" "));
     assert.deepEqual(result.calls, [], argv.join(" "));
   }
+});
+
+test("ctl linear survey reads the Project of the cwd repo when no flag is given (MET-459)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-ctl-survey-"));
+  roots.push(root);
+  const repo = join(root, "repo");
+  await mkdir(repo, { recursive: true });
+  const home = await homeWithDaemon();
+  await mkdir(join(home, "projects", "app"), { recursive: true });
+  await writeFile(
+    join(home, "projects", "app", "config.toml"),
+    `repos = [${JSON.stringify(repo)}]\n`,
+  );
+  const survey = { teams: [{ key: "OPS", states: [] }] };
+  const result = await run(["linear", "survey"], {
+    home,
+    cwd: repo,
+    fetch: async () => json(survey),
+  });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, survey);
+  assert.deepEqual(
+    result.calls.map((c) => `${c.method} ${c.url}`),
+    [`GET ${URL_BASE}/api/projects/app/linear/survey`],
+  );
+});
+
+test("ctl linear survey refuses a repo with no Project and an unknown subcommand (MET-459)", async () => {
+  const home = await homeWithDaemon();
+  const missing = await run(["linear", "survey"], { home });
+  assert.equal(missing.code, 1);
+  assert.equal((missing.body as { error: string }).error, "project_required");
+  assert.deepEqual(missing.calls, []);
+
+  const unknown = await run(["--project", "alpha", "linear", "status"], { home });
+  assert.equal(unknown.code, 2);
+  assert.equal((unknown.body as { error: string }).error, "usage");
+  assert.deepEqual(unknown.calls, []);
 });
 
 test("ctl prints project_required from the old routes with two or more Projects", async () => {

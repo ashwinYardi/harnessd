@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { defaultGlobalDir, isProjectName } from "@harnessd/daemon";
+import { defaultGlobalDir, findProjectForRepo, isProjectName } from "@harnessd/daemon";
 import { createDaemonClient, DaemonError, PROJECT_ENV, projectPath } from "./daemon-client.ts";
 
 export interface CtlIO {
@@ -39,6 +39,7 @@ Commands:
   pause [--reason <text>]
   resume
   status                        The loop and the pause flag
+  linear survey                 The Linear workspace the Project's key reaches, read only
   hold end <harness>            End a usage-limit hold: opencode, codex or claude-code`;
 
 const NO_DAEMON = "No harnessd daemon is running. Start it with harnessd run.";
@@ -387,6 +388,35 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
         }
         print({ loop, pause });
         return 0;
+      }
+      case "linear": {
+        const parsed = parseArgs(rest, new Set());
+        one(parsed, "linear survey", 1);
+        if (parsed.positionals[0] !== "survey") {
+          throw new UsageError(
+            `Unknown linear command "${parsed.positionals[0]}". Use linear survey.`,
+          );
+        }
+        // The route is scoped only: use --project, else the Project this cwd repo belongs to.
+        const env = io.env ?? process.env;
+        const name =
+          project ??
+          (
+            await findProjectForRepo(defaultGlobalDir(env), io.cwd ?? process.cwd()).catch(
+              () => undefined,
+            )
+          )?.name;
+        if (name === undefined) {
+          print({
+            error: "project_required",
+            message:
+              "No Project runs for this repo. Pass --project <name>, or set HARNESSD_PROJECT.",
+          });
+          return 1;
+        }
+        return needsDaemon(
+          await createClient(io).get(`/api/projects/${encodeURIComponent(name)}/linear/survey`),
+        );
       }
       default:
         throw new UsageError(`Unknown command "${command}". Run "harnessd ctl help".`);

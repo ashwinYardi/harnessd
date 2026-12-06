@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import type { SecretReader } from "@harnessd/shared";
+import type { LinearStateMap, SecretReader } from "@harnessd/shared";
 import { Agent } from "undici";
 import {
   LINEAR_ENDPOINT,
@@ -69,7 +69,10 @@ function secrets(value: string | undefined): SecretReader & { reads: string[] } 
   };
 }
 
-function client(replies: Reply[], extra: { sleep?: (ms: number) => Promise<void> } = {}) {
+function client(
+  replies: Reply[],
+  extra: { sleep?: (ms: number) => Promise<void>; states?: LinearStateMap } = {},
+) {
   const fake = replay(replies);
   const source = secrets(KEY);
   // A fake clock, so a retry's sleep reaches the gate's reset exactly.
@@ -80,6 +83,7 @@ function client(replies: Reply[], extra: { sleep?: (ms: number) => Promise<void>
     apiKey: source,
     fetch: fake.fetch,
     gate,
+    ...(extra.states === undefined ? {} : { states: extra.states }),
     sleep: async (ms) => {
       await custom?.(ms);
       now += ms;
@@ -230,6 +234,61 @@ test("readyFilter takes a team key or UUID and a project id or name", () => {
     state: { name: { eqIgnoreCase: "Ready" } },
     project: { id: { eq: "p" } },
   });
+});
+
+test("a mapped Ready state drives listReady, the Needs input scan and readyFilter (D-096)", async () => {
+  const states: LinearStateMap = { ready: "Todo", needs_input: "Blocked" };
+  assert.deepEqual(readyFilter({ teamId: "MET" }, states), {
+    team: { key: { eqIgnoreCase: "MET" } },
+    state: { name: { eqIgnoreCase: "Todo" } },
+  });
+
+  const ready = client([{ body: page([]) }], { states });
+  await ready.linear.listReady({ teamId: "MET" });
+  const readyFilterSent = (ready.sent[0]?.variables.filter ?? {}) as Record<string, unknown>;
+  assert.deepEqual(readyFilterSent.state, { name: { eqIgnoreCase: "Todo" } });
+
+  const containing = client([{ body: page([]) }], { states });
+  await containing.linear.listReadyContaining({ teamId: "MET" }, "part: ", "gate");
+  const filter = containing.sent[0]?.variables.filter as {
+    or: Array<Record<string, unknown>>;
+  };
+  assert.deepEqual(filter.or[0], { state: { name: { eqIgnoreCase: "Todo" } } });
+  assert.deepEqual(filter.or[1], {
+    state: { name: { eqIgnoreCase: "Blocked" } },
+    description: { contains: "gate" },
+  });
+});
+
+test("a mapped state name drives moveTo, findState and createIssue (D-096)", async () => {
+  const states: LinearStateMap = { in_progress: "Doing", needs_input: "Blocked" };
+  const mapped = {
+    data: {
+      team: {
+        id: TEAM_ID,
+        states: {
+          nodes: [
+            { id: "state-doing", name: "Doing", type: "started" },
+            { id: "state-blocked", name: "Blocked", type: "started" },
+            { id: "state-todo", name: "Todo", type: "unstarted" },
+          ],
+        },
+      },
+    },
+  };
+  const { linear, sent } = client(
+    [{ fixture: "issue-team" }, { body: mapped }, { fixture: "issue-update" }],
+    { states },
+  );
+  await linear.moveTo(MET12_ID, "In Progress");
+  assert.deepEqual(sent[2]?.variables, {
+    id: MET12_ID,
+    input: { stateId: "state-doing" },
+  });
+
+  assert.equal(await linear.findState(TEAM_ID, "Needs input"), "state-blocked");
+  assert.equal(await linear.findState(TEAM_ID, "Todo"), "state-todo");
+  assert.equal(await linear.findState(TEAM_ID, "Doing"), "state-doing");
 });
 
 test("listReadyContaining filters on the description and keeps blocked issues with their blockers", async () => {

@@ -14,6 +14,7 @@ import {
   type HarnessId,
   type LimitRead,
   type MergedConfig,
+  resolveLinearStateName,
   resolveTaskSource,
   windowLength,
 } from "@harnessd/shared";
@@ -863,7 +864,35 @@ interface LinearStatus {
 }
 
 function linearGroup(ctx: Ctx): Group {
-  const ids = ["linear.key", "linear.team", "linear.states"];
+  const ids = ["linear.key", "linear.team", "linear.states", "linear.adopted"];
+  /**
+   * The mapped workspace names the loop needs (D-096): `[linear.states]` sets each, and a
+   * missing key keeps today's name.
+   */
+  const requiredStates = (): string[] =>
+    REQUIRED_LINEAR_STATES.map((name) => resolveLinearStateName(ctx.config?.linear.states, name));
+  /**
+   * The `linear.adopted` check (D-096, D-023): a Project with a key and a team blocks until
+   * the owner confirms the coordinator's proposal. A config that predates the new keys
+   * already counts as adopted, so an existing Project never stops.
+   */
+  const adoptedCheck = (): Check => {
+    const linear = ctx.config?.linear;
+    const teamId = linear?.team_id?.trim();
+    if (linear === undefined || !teamId) return notChecked("linear.adopted", "linear.team");
+    if (linear.adopted_at !== undefined) return ok("linear.adopted", "workspace adopted");
+    const legacy =
+      linear.states === undefined &&
+      linear.milestone === undefined &&
+      linear.area_labels === undefined;
+    if (legacy) return ok("linear.adopted", "workspace adopted before the mapping");
+    return bad(
+      "linear.adopted",
+      "missing",
+      "Linear workspace not adopted yet",
+      "Confirm the Linear proposal in the coordinator chat",
+    );
+  };
   return {
     ids,
     run: async (deadline) => {
@@ -872,6 +901,7 @@ function linearGroup(ctx: Ctx): Group {
       const waiting = [
         notChecked("linear.team", "linear.key"),
         notChecked("linear.states", "linear.key"),
+        notChecked("linear.adopted", "linear.key"),
       ];
       if (secret === undefined) {
         return [
@@ -908,6 +938,7 @@ function linearGroup(ctx: Ctx): Group {
           bad("linear.key", "warn", detail, "Wait for the reset; no Linear call is made."),
           bad("linear.team", "warn", detail, "Wait for the reset; no Linear call is made."),
           bad("linear.states", "warn", detail, "Wait for the reset; no Linear call is made."),
+          bad("linear.adopted", "warn", detail, "Wait for the reset; no Linear call is made."),
         ];
       }
       const baseFetch = ctx.o.fetch ?? fetch;
@@ -919,6 +950,7 @@ function linearGroup(ctx: Ctx): Group {
             signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
           })) as typeof fetch,
         maxRetryWaitMs: 0,
+        ...(ctx.config?.linear.states === undefined ? {} : { states: ctx.config.linear.states }),
       });
       let data: LinearStatus;
       try {
@@ -944,6 +976,7 @@ function linearGroup(ctx: Ctx): Group {
           ),
           notChecked("linear.team", "linear.key"),
           notChecked("linear.states", "linear.key"),
+          notChecked("linear.adopted", "linear.key"),
         ];
       }
       const out: Check[] = [ok("linear.key", `accepted (${source})`)];
@@ -957,6 +990,7 @@ function linearGroup(ctx: Ctx): Group {
             'Add team_id = "MET" (your team key) under [linear] in .harnessd/config.toml.',
           ),
           notChecked("linear.states", "linear.team"),
+          notChecked("linear.adopted", "linear.team"),
         ];
       }
       const team = data.teams?.nodes[0];
@@ -970,15 +1004,17 @@ function linearGroup(ctx: Ctx): Group {
             "Set linear.team_id to a team key or id this key can read.",
           ),
           notChecked("linear.states", "linear.team"),
+          notChecked("linear.adopted", "linear.team"),
         ];
       }
       ctx.o.onLinearTeam?.({ id: team.id, key: team.key });
       out.push(ok("linear.team", team.key));
+      const required = requiredStates();
       const have = new Set(team.states.nodes.map((s) => s.name.toLowerCase()));
-      const missing = REQUIRED_LINEAR_STATES.filter((s) => !have.has(s.toLowerCase()));
+      const missing = required.filter((s) => !have.has(s.toLowerCase()));
       out.push(
         missing.length === 0
-          ? ok("linear.states", REQUIRED_LINEAR_STATES.join(", "))
+          ? ok("linear.states", required.join(", "))
           : bad(
               "linear.states",
               "fail",
@@ -986,6 +1022,7 @@ function linearGroup(ctx: Ctx): Group {
               `Add the states in Linear: Settings, Teams, ${team.key}, Workflow.`,
             ),
       );
+      out.push(adoptedCheck());
       return out;
     },
   };
