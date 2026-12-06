@@ -1965,12 +1965,108 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /**
+   * Closes the QA sub-issue and the parent of a split whose parts were all human-merged before
+   * QA ran (MET-421). `finish()` in merge.ts only runs for a `merges` entry, and QA dispatch
+   * keeps only parts In Review, so such a parent otherwise waits forever and holds its
+   * max_parents slot (D-050). Everything comes from the split record and Linear on each tick,
+   * so a restart or a crash between writes needs no extra state. repairSplits then drops the
+   * record and records the D-040 done metric on the same tick.
+   */
+  async function closeMergedParents(s: LoopState): Promise<void> {
+    for (const [id, record] of Object.entries(s.splits ?? {})) {
+      const qaId = record.qa;
+      if (qaId === undefined) continue;
+      let parent: Issue;
+      try {
+        parent = await linear.getIssue(id);
+      } catch (error) {
+        log(`${record.key}: could not read it for the merged-before-QA check: ${message(error)}`);
+        continue;
+      }
+      const parentState = parent.state.toLowerCase();
+      if (parentState !== "in progress" && parentState !== "in review") continue;
+      // Read every recorded part by id: listChildren stops at 100, and a historical child can
+      // push a recorded part off that page (MET-421, R2).
+      const found: Issue[] = [];
+      let readFailed = false;
+      for (const partId of record.parts) {
+        try {
+          found.push(await linear.getIssue(partId));
+        } catch (error) {
+          log(
+            `${record.key}: could not read part ${partId} for the merged-before-QA check: ${message(error)}`,
+          );
+          readFailed = true;
+          break;
+        }
+      }
+      if (readFailed) continue;
+      // At least one part merged; every part is Done, or Canceled because it never got a PR.
+      if (!found.some((part) => part.state.toLowerCase() === "done")) continue;
+      if (
+        !found.every((part) => part.state.toLowerCase() === "done" || isCanceledState(part.state))
+      )
+        continue;
+      // A gate entry, an unsettled QA verdict or a review round still owns this parent.
+      if (s.merges.some((entry) => entry.parentId === id)) continue;
+      if (
+        record.parts.some(
+          (partId) =>
+            s.pendingReview?.[partId] !== undefined ||
+            s.pendingReviewSettle?.[partId] !== undefined,
+        )
+      )
+        continue;
+      let qa: Issue;
+      try {
+        qa = await linear.getIssue(qaId);
+      } catch (error) {
+        log(
+          `${record.key}: could not read ${qaId} for the merged-before-QA check: ${message(error)}`,
+        );
+        continue;
+      }
+      const qaState = qa.state.toLowerCase();
+      // A parent or QA in Needs input waits for a human (D-057); never fight that move.
+      if (qaState === "needs input") continue;
+      const qaDone = qaState === "done" || isCanceledState(qa.state);
+      if (!qaDone && qaState !== "backlog" && qaState !== "ready" && qaState !== "in progress")
+        continue;
+      if (s.pendingQa?.[qaId] !== undefined) continue;
+      if (s.inFlight.some((run) => run.issueId === qaId) || live.has(qaId)) continue;
+      // Writes in order, each left to the next tick when it fails.
+      if (!qaDone) {
+        if (
+          !(await safely(`comment on ${qa.key}`, () =>
+            linear.comment(qaId, "**harnessd merge**: all parts merged before QA; no QA round."),
+          ))
+        )
+          continue;
+        if (!(await safely(`move ${qa.key} to Done`, () => linear.moveTo(qaId, "Done")))) continue;
+      }
+      if (
+        !(await safely(`comment on ${record.key}`, () =>
+          linear.comment(
+            id,
+            `**harnessd merge**: every part merged before QA. ${record.key} is Done.`,
+          ),
+        ))
+      )
+        continue;
+      if (!(await safely(`move ${record.key} to Done`, () => linear.moveTo(id, "Done")))) continue;
+      log(`${record.key}: every part merged before QA, ${qa.key} closed, Done`);
+    }
+  }
+
+  /**
    * Drops a split record once Linear shows the parent Done or Canceled (MET-154). The record
    * only guards splitReady against a stale read, so it must not outlive the parent. A read
-   * error keeps it, and a later tick sweeps it again.
+   * error keeps it, and a later tick sweeps it again. Returns the terminal states it confirmed,
+   * so dispatch keeps an older Ready child out even when a later parent read fails (MET-421).
    */
-  async function repairSplits(s: LoopState): Promise<void> {
-    if (s.splits === undefined) return;
+  async function repairSplits(s: LoopState): Promise<Map<string, string>> {
+    const terminal = new Map<string, string>();
+    if (s.splits === undefined) return terminal;
     let changed = false;
     for (const [id, record] of Object.entries(s.splits)) {
       let issue: Issue;
@@ -1980,12 +2076,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${record.key}: could not read it for the split record check: ${message(error)}`);
         continue;
       }
-      if (issue.state.toLowerCase() === "done" || isCanceledState(issue.state)) {
+      const state = issue.state.toLowerCase();
+      if (state === "done" || isCanceledState(state)) {
         delete s.splits[id];
+        terminal.set(id, state);
         // Done ends any harness switch for the parent (D-048).
         clearSwitch(id);
         metrics?.record(
-          issue.state.toLowerCase() === "done"
+          state === "done"
             ? { type: "done", parentId: id, key: record.key }
             : { type: "canceled", parentId: id },
         );
@@ -1993,6 +2091,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     }
     if (changed) await save();
+    return terminal;
   }
 
   /**
@@ -3421,19 +3520,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const parentReadFailed = new Set<string>();
 
   /**
-   * True when the parent is Ready, read once per tick (`seen` lives for one tick). A read error
-   * fails open: the part runs as before, and the error logs once until a read succeeds.
+   * The parent's state in lower case, read once per tick (`seen` lives for one tick). A read
+   * error fails open: undefined lets the child run as before, and the error logs once until a
+   * read succeeds.
    */
-  async function parentIsReady(
+  async function parentStateCached(
     parentId: string,
     parentKey: string | undefined,
-    seen: Map<string, boolean>,
-  ): Promise<boolean> {
-    const known = seen.get(parentId);
-    if (known !== undefined) return known;
-    let ready = false;
+    seen: Map<string, string | undefined>,
+  ): Promise<string | undefined> {
+    if (seen.has(parentId)) return seen.get(parentId);
+    let state: string | undefined;
     try {
-      ready = (await linear.getIssue(parentId)).state.toLowerCase() === "ready";
+      state = (await linear.getIssue(parentId)).state.toLowerCase();
       parentReadFailed.delete(parentId);
     } catch (error) {
       if (!parentReadFailed.has(parentId)) {
@@ -3441,8 +3540,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`could not read the parent ${parentKey ?? parentId}: ${message(error)}`);
       }
     }
-    seen.set(parentId, ready);
-    return ready;
+    seen.set(parentId, state);
+    return state;
   }
 
   async function askOwnerGate(
@@ -3495,7 +3594,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     s: LoopState,
     report: TickReport,
     waiting: Set<string>,
-    parentStates: Map<string, boolean>,
+    parentStates: Map<string, string | undefined>,
     gateAttempts: Set<string>,
   ): Promise<void> {
     const max = config.limits.max_concurrent;
@@ -3541,13 +3640,18 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       }
       // A part of a Ready parent with no split record is left by a split that never finished:
-      // the next split does not reuse it, so it never runs (MET-289, MET-275).
-      if (
-        parentRecord === undefined &&
-        issue.parentId !== undefined &&
-        (await parentIsReady(issue.parentId, issue.parentKey, parentStates))
-      ) {
-        continue;
+      // the next split does not reuse it, so it never runs (MET-289, MET-275). A child of a
+      // Done or Canceled parent lost its record with the parent: it belongs to an older plan
+      // and is left alone too, with no move and no comment (MET-421).
+      if (parentRecord === undefined && issue.parentId !== undefined) {
+        const parentState = await parentStateCached(issue.parentId, issue.parentKey, parentStates);
+        if (
+          parentState === "done" ||
+          (parentState !== undefined && isCanceledState(parentState)) ||
+          parentState === "ready"
+        ) {
+          continue;
+        }
       }
       // Only an admitted in-flight parent's parts and QA start (D-050). A parent without a
       // split record was not split by the loop, so its parts keep running as before. A part
@@ -4630,7 +4734,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Before dispatch, so QA can start on the same tick: a shipped part Linear moved back to
     // In Progress is In Review again (MET-128). It runs while a self-update waits: it starts nothing.
     await repairShipped(s);
-    await repairSplits(s);
+    // Before repairSplits, so the same tick drops the record and records the done metric (D-040).
+    await closeMergedParents(s);
+    const terminalParents = await repairSplits(s);
     // Once after start, before dispatch: a previous process's leftover goes back to Ready
     // (MET-214). It starts nothing on its own and runs while a self-update waits.
     await sweepOrphans(s);
@@ -4774,8 +4880,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       await reportBuilding(s);
       // The review of an In Review part starts before QA sees the same head (MET-224).
       await reviewRound.dispatchReviews(s, report);
-      // One parent read per tick for the unfinished-split check (MET-289).
-      const parentStates = new Map<string, boolean>();
+      // One parent read per tick for the unfinished-split and older-plan checks (MET-289,
+      // MET-421). Seed the states cleanup already confirmed, so a later failed read cannot
+      // let an older Ready child start after its parent reached Done.
+      const parentStates = new Map<string, string | undefined>(terminalParents);
       await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
       await splitReady(report, waiting);
       await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
