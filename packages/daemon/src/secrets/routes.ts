@@ -15,6 +15,11 @@ export interface SecretRoutesOptions {
   log?: (line: string) => void;
   /** The Projects the daemon runs, read on each request, with their working repo (MET-409). */
   projects?: () => ReadonlyArray<{ name: string; repoDir: string }>;
+  /**
+   * A Project's own Linear key was saved: the daemon posts the connect notice and starts the
+   * survey turn (MET-460, D-095). A failure here never fails the save.
+   */
+  onProjectKeySaved?: (project: { name: string; repoDir: string }) => void | Promise<void>;
 }
 
 const CONNECTION: Record<SecretId, "linear" | "slack"> = {
@@ -137,6 +142,17 @@ export function secretRoutes(options: SecretRoutesOptions): Route[] {
             const project = projectOf(params);
             const secret = await store.saveProject(project.name, id, bodyValue(body));
             log(`settings: saved ${id} for Project ${project.name}`);
+            // MET-460: a saved key posts one notice and starts the survey turn. The notice and
+            // turn are best effort, so the key save always answers as before.
+            try {
+              await options.onProjectKeySaved?.(project);
+            } catch (error) {
+              log(
+                `settings: the Linear connect notice did not post: ${
+                  error instanceof Error ? error.message : String(error)
+                }`,
+              );
+            }
             return afterProject(project, secret);
           }),
       },

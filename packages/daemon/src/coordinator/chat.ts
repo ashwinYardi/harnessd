@@ -10,6 +10,7 @@ import type {
   CoordinatorMessageAccepted,
   CoordinatorMessageRequest,
   CoordinatorMessagesView,
+  CoordinatorNoticeItem,
   CoordinatorStopRequest,
   CoordinatorToolItem,
   CoordinatorTurnItem,
@@ -54,6 +55,14 @@ export const CHAT_TURN_BUDGET_MS = 30 * 60_000;
 export const CHAT_SUMMARY_BUDGET_MS = 5 * 60_000;
 
 const MAX_MESSAGE_BYTES = 32 * 1024;
+
+/** The one notice a saved Linear key posts to the Project's coordinator thread (D-095, D-096). */
+export const LINEAR_CONNECT_REASON = "A Linear workspace was connected";
+export const LINEAR_CONNECT_NEXT_STEP = "Read the proposal and confirm it in this chat";
+
+/** The daemon-written turn that asks the coordinator to survey and propose the mapping. */
+export const LINEAR_CONNECT_MESSAGE =
+  "A Linear workspace was connected. Run harnessd ctl linear survey and propose how this Project will use it.";
 
 /** True when the chat can run on this harness. */
 export function isChatHarness(harness: HarnessId): boolean {
@@ -119,6 +128,20 @@ export interface CoordinatorChatOptions {
 export interface CoordinatorChat {
   /** Validates, stores the user message and queues the turn. */
   post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted>;
+  /**
+   * Appends the connect notice to the Project's thread and starts one survey turn when the
+   * chat is idle (D-095, D-096). A running turn or setup leaves only the notice. It never
+   * throws, so a key save succeeds even when the proposal cannot start.
+   */
+  linearConnected(): Promise<{
+    notice: CoordinatorNoticeItem;
+    turn?: CoordinatorMessageAccepted;
+  }>;
+  /**
+   * Starts one survey and proposal turn (MET-460, D-074). A running turn answers 409 busy;
+   * a Project in setup answers 409 setup_incomplete.
+   */
+  proposeLinear(): Promise<CoordinatorMessageAccepted>;
   /** The thread after `after` (all items when undefined), in seq order. */
   history(after?: number): Promise<CoordinatorMessagesView>;
   /** Kills the turn's process tree and keeps the session id (D-048). */
@@ -522,6 +545,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       case "compaction":
         options.bus.publish({ type: "coordinator.compaction", data: item });
         return;
+      case "notice":
+        // MET-460: the connect notice reaches open streams as the loop's notices do.
+        options.bus.publish({ type: "coordinator.notice", data: item });
+        return;
     }
   }
 
@@ -713,6 +740,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         ? `${await buildChatPrompt({
             repoDir: options.repoDir,
             ...(options.taskSource === undefined ? {} : { taskSource: options.taskSource() }),
+            linear: options.config().linear,
             ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
             ...(options.project === undefined || options.projectDir === undefined
               ? {}
@@ -992,6 +1020,47 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     }
   }
 
+  /** The Project (or repo) the connect notice names, since it belongs to no issue. */
+  function connectSubject(): string {
+    return `project:${options.project ?? options.repoName ?? basename(options.repoDir)}`;
+  }
+
+  async function linearConnected(): Promise<{
+    notice: CoordinatorNoticeItem;
+    turn?: CoordinatorMessageAccepted;
+  }> {
+    const t = await loaded();
+    const subject = connectSubject();
+    const notice = (await append(t, {
+      type: "notice",
+      issueKey: subject,
+      issueId: subject,
+      kind: "notice",
+      reason: LINEAR_CONNECT_REASON,
+      prLinks: [],
+      nextStep: LINEAR_CONNECT_NEXT_STEP,
+    })) as CoordinatorNoticeItem;
+    // D-096: a running turn or a Project still in setup gets only the notice. The owner asks
+    // for the proposal in chat, or the POST /linear/propose route starts it once free.
+    if (admission !== undefined || current !== undefined) return { notice };
+    try {
+      return {
+        notice,
+        turn: await post({ text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() }),
+      };
+    } catch (error) {
+      if (error instanceof HttpError) {
+        options.log(`coordinator chat: the Linear proposal did not start: ${error.message}`);
+        return { notice };
+      }
+      throw error;
+    }
+  }
+
+  async function proposeLinear(): Promise<CoordinatorMessageAccepted> {
+    return post({ text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() });
+  }
+
   async function history(after?: number): Promise<CoordinatorMessagesView> {
     const t = await loaded();
     return {
@@ -1069,6 +1138,8 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
 
   return {
     post,
+    linearConnected,
+    proposeLinear,
     history,
     stop,
     ctlCommand: () => ctlCommand,

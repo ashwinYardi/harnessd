@@ -329,6 +329,10 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/projects/:project/task-source",
         // MET-459: the read-only Linear workspace survey.
         "GET /api/projects/:project/linear/survey",
+        // MET-460: the saved mapping, the proposal turn and the adopt write.
+        "GET /api/projects/:project/linear/adoption",
+        "POST /api/projects/:project/linear/propose",
+        "POST /api/projects/:project/linear/adopt",
         ...scoped,
       ].sort(),
     );
@@ -1428,6 +1432,108 @@ test("the survey route answers 409 linear_key_missing and 502 linear_error (MET-
   } finally {
     await failingDaemon.close();
     failing.app.close();
+  }
+});
+
+// --- MET-460: the adopt, adoption and propose routes --------------------------------
+
+test("the adopt route answers 400 with the unknown names and writes nothing (MET-460)", async () => {
+  const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { query: string };
+    if (/query SurveyIssues/.test(body.query)) {
+      return Response.json({
+        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
+      });
+    }
+    return Response.json({
+      data: {
+        teams: {
+          nodes: [
+            {
+              id: "team-1",
+              key: "OPS",
+              name: "Operations",
+              states: { nodes: [{ id: "s1", name: "Todo", type: "unstarted", position: 0 }] },
+              labels: { nodes: [{ id: "l1", name: "area:api" }] },
+              projects: { nodes: [{ id: "p1", name: "Atlas", projectMilestones: { nodes: [] } }] },
+            },
+          ],
+        },
+      },
+    });
+  }) as typeof fetch;
+  let configText = "";
+  let configPath = "";
+  const { app } = await makeApp({
+    key: "lin_api_project",
+    statusFetch,
+    files: ({ repo, globalDir }) => {
+      configPath = join(globalDir, "projects", "app", "config.toml");
+      configText = [
+        "# keep",
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n");
+      return { [configPath]: configText };
+    },
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        project: "Nope",
+        states: { ready: "Nowhere" },
+        area_labels: ["area:none"],
+      }),
+    });
+    assert.equal(answer.status, 400);
+    const body = (await answer.json()) as {
+      error: string;
+      fields?: Record<string, string>;
+    };
+    assert.equal(body.error, "invalid_body");
+    assert.equal(body.fields?.project !== undefined, true);
+    assert.equal(body.fields?.["states.ready"] !== undefined, true);
+    assert.equal(body.fields?.area_labels !== undefined, true);
+    assert.equal(readFileSync(configPath, "utf8"), configText, "a refused adopt writes nothing");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("GET adoption answers the saved mapping, unadopted before a confirmation (MET-460)", async () => {
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
+    [join(globalDir, "projects", "app", "config.toml")]: [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      'milestone = "Beta"',
+      "",
+    ].join("\n"),
+  });
+  const { app } = await makeApp({ files });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adoption`);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(await answer.json(), {
+      team_id: "OPS",
+      milestone: "Beta",
+      adopted: false,
+    });
+  } finally {
+    await daemon.close();
+    app.close();
   }
 });
 

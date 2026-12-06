@@ -30,6 +30,7 @@ import { createLimitReader, harnessLimitSources, type LimitReader } from "./adap
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { saveMissingCharacters } from "./config/characters.ts";
 import { findProjectForRepo, isProjectName, loadConfigForRepo } from "./config/project.ts";
+import { TeamEditError } from "./config/team.ts";
 import {
   createFilePauseStore,
   createPauseController,
@@ -78,6 +79,13 @@ import type { SlackFetch } from "./coordinator/slack.ts";
 import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
+import {
+  createAdoptionStates,
+  linearAdoptionView,
+  parseLinearAdoptBody,
+  validateLinearAdoption,
+  writeLinearAdoption,
+} from "./linear/adopt.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
 import { LinearClient, LinearError } from "./linear/client.ts";
 import { surveyWorkspace } from "./linear/survey.ts";
@@ -1884,6 +1892,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     projects: () =>
       projectUnits().map((unit) => ({ name: unit.spec.name, repoDir: unit.spec.repoDir })),
     checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
+    // MET-460: a saved Project key posts the connect notice and starts the survey turn.
+    onProjectKeySaved: async (project) => {
+      const unit = units.find((candidate) => candidate.spec.name === project.name);
+      if (unit !== undefined) await unit.chat.linearConnected();
+    },
     log,
   });
 
@@ -1901,6 +1914,71 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     }
     return found;
   };
+  /**
+   * The Linear key a Project's survey and adopt calls use: its own key first, then the global
+   * chain (MET-409, D-030). 409 when none resolves.
+   */
+  const linearKeyFor = async (unit: Unit): Promise<string> => {
+    const name = unit.spec.name;
+    try {
+      const key = await secrets.value("linear.api_key", name);
+      if (key !== undefined) return key;
+    } catch (error) {
+      if (error instanceof SecretError || error instanceof ConfigError) {
+        throw new HttpError(
+          409,
+          "linear_key_missing",
+          `No Linear key resolves for Project "${name}": ${error.message}`,
+        );
+      }
+      throw error;
+    }
+    throw new HttpError(
+      409,
+      "linear_key_missing",
+      `No Linear key resolves for Project "${name}". Paste one in Settings, Connections, Linear.`,
+    );
+  };
+
+  /** A fresh Linear client for the survey and adopt routes, through the injected fetch. */
+  const surveyClient = async (unit: Unit): Promise<LinearClient> => {
+    const key = await linearKeyFor(unit);
+    return new LinearClient({
+      apiKey: async () => key,
+      ...(deps.status.fetch === undefined ? {} : { fetch: deps.status.fetch }),
+    });
+  };
+
+  /**
+   * After an adoption: re-read the merged config, refresh the running loop's `[linear]`
+   * mapping and scope, so the next tick and every write use it and `linear.adopted` is ok
+   * (MET-460, D-096).
+   */
+  const refreshAdoption = async (unit: Unit): Promise<void> => {
+    const merged = await loadConfigForRepo({
+      globalDir: deps.globalDir,
+      repoDir: unit.spec.repoDir,
+    });
+    unit.setupConfig = merged;
+    const built = unit.active;
+    if (built === undefined) return;
+    built.config = merged;
+    built.sourceConfig = merged;
+    const scope = linearScope(merged);
+    built.team = scope;
+    built.teamId = merged.linear.team_id;
+    built.loop.refreshLinear(merged.linear);
+    built.linear.refreshMapping?.({
+      ...(scope === undefined ? {} : { teamId: scope.teamId }),
+      ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
+      ...(scope?.projectName === undefined ? {} : { projectName: scope.projectName }),
+      ...(merged.linear.states === undefined ? {} : { states: merged.linear.states }),
+      ...(merged.linear.milestone === undefined ? {} : { milestone: merged.linear.milestone }),
+      ...(merged.linear.area_labels === undefined ? {} : { areaLabels: merged.linear.area_labels }),
+    });
+    unit.publishOnChange();
+  };
+
   const projectSettings: Route[] = [
     {
       method: "GET",
@@ -1952,37 +2030,81 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       path: "/api/projects/:project/linear/survey",
       handler: async ({ params }) => {
         const unit = projectUnitOf(params?.project);
-        const name = unit.spec.name;
-        // The Project's own key first, then the global chain (MET-409, D-030).
-        let key: string | undefined;
-        try {
-          key = await secrets.value("linear.api_key", name);
-        } catch (error) {
-          if (error instanceof SecretError || error instanceof ConfigError) {
-            throw new HttpError(
-              409,
-              "linear_key_missing",
-              `No Linear key resolves for Project "${name}": ${error.message}`,
-            );
-          }
-          throw error;
-        }
-        if (key === undefined) {
-          throw new HttpError(
-            409,
-            "linear_key_missing",
-            `No Linear key resolves for Project "${name}". Paste one in Settings, Connections, Linear.`,
-          );
-        }
-        const client = new LinearClient({
-          apiKey: async () => key,
-          ...(deps.status.fetch === undefined ? {} : { fetch: deps.status.fetch }),
-        });
+        const client = await surveyClient(unit);
         try {
           return await surveyWorkspace(client);
         } catch (error) {
           if (error instanceof LinearError) {
             throw new HttpError(502, "linear_error", error.message);
+          }
+          throw error;
+        }
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/projects/:project/linear/adoption",
+      handler: async ({ params }) => {
+        const unit = projectUnitOf(params?.project);
+        const merged = await loadConfigForRepo({
+          globalDir: deps.globalDir,
+          repoDir: unit.spec.repoDir,
+        });
+        return linearAdoptionView(merged.linear);
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/projects/:project/linear/propose",
+      handler: async ({ params }): Promise<JsonResult> => {
+        const unit = projectUnitOf(params?.project);
+        return new JsonResult(202, await unit.chat.proposeLinear());
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/projects/:project/linear/adopt",
+      handler: async ({ body, params }) => {
+        const unit = projectUnitOf(params?.project);
+        const projectDir = unit.spec.projectDir;
+        if (projectDir === undefined) {
+          throw new HttpError(
+            404,
+            "unknown_project",
+            `Project "${unit.spec.name}" has no Project config to adopt into.`,
+          );
+        }
+        const parsed = parseLinearAdoptBody(body);
+        const client = await surveyClient(unit);
+        try {
+          // A fresh survey checks every name the owner confirmed (D-096).
+          const survey = await surveyWorkspace(client);
+          const plan = validateLinearAdoption(survey, parsed);
+          const created = await createAdoptionStates(client, plan);
+          // Only the `[linear]` table is written, after the config validator accepts the text.
+          await writeLinearAdoption(join(projectDir, "config.toml"), {
+            team_id: plan.teamId,
+            ...(plan.project === undefined ? {} : { project: plan.project }),
+            ...(plan.milestone === undefined ? {} : { milestone: plan.milestone }),
+            states: plan.states,
+            ...(plan.areaLabels === undefined ? {} : { area_labels: plan.areaLabels }),
+            adopted_at: new Date().toISOString(),
+          });
+          await refreshAdoption(unit);
+          const merged = await loadConfigForRepo({
+            globalDir: deps.globalDir,
+            repoDir: unit.spec.repoDir,
+          });
+          return {
+            ...linearAdoptionView(merged.linear),
+            ...(Object.keys(created).length === 0 ? {} : { createdStates: created }),
+          };
+        } catch (error) {
+          if (error instanceof LinearError) {
+            throw new HttpError(502, "linear_error", error.message);
+          }
+          if (error instanceof ConfigError || error instanceof TeamEditError) {
+            throw new HttpError(400, "invalid_config", error.message);
           }
           throw error;
         }

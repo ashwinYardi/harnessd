@@ -7,6 +7,20 @@ import { TeamEditError } from "./team.ts";
 
 const escapeRe = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** The `# ...` comment at the end of a line, outside strings, or undefined. */
+function trailingComment(line: string): string | undefined {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i] ?? "";
+    if (quote !== null) {
+      if (ch === "\\" && quote === '"') i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "#") return line.slice(i).trimEnd();
+  }
+  return undefined;
+}
+
 /**
  * Sets `key` in `[table]` to a string, or removes it when `value` is null. A table left
  * with only blank or comment lines is removed. A missing table is added at the end.
@@ -17,12 +31,26 @@ export function applyTableKey(
   key: string,
   value: string | null,
 ): string {
+  return applyTableValue(text, table, key, value === null ? null : JSON.stringify(value));
+}
+
+/**
+ * Sets `key` in `[table]` to a preformatted TOML value, or removes it when `value` is null.
+ * The caller formats an array, an inline table or a string with its own quotes. Every other
+ * line and comment stays, as {@link applyTableKey} keeps them (D-096).
+ */
+export function applyTableValue(
+  text: string,
+  table: string,
+  key: string,
+  value: string | null,
+): string {
   const lines = text === "" ? [] : text.replace(/\n$/, "").split("\n");
   const name = table.split(".").map(escapeRe).join("\\s*\\.\\s*");
   const headerRe = new RegExp(`^\\s*\\[\\s*${name}\\s*\\]`);
   const keyRe = new RegExp(`^\\s*${escapeRe(key)}\\s*=`);
   const header = lines.findIndex((l) => headerRe.test(l));
-  const line = value === null ? undefined : `${key} = ${JSON.stringify(value)}`;
+  const line = value === null ? undefined : `${key} = ${value}`;
   if (header === -1) {
     if (line === undefined) return text;
     const lead = lines.length > 0 && (lines.at(-1) ?? "").trim() !== "" ? [""] : [];
@@ -33,15 +61,26 @@ export function applyTableKey(
     const at = lines.slice(header + 1, end).findIndex((l) => keyRe.test(l));
     if (line !== undefined) {
       if (at === -1) lines.splice(header + 1, 0, line);
-      else lines[header + 1 + at] = line;
+      else {
+        const old = lines[header + 1 + at] ?? "";
+        const comment = trailingComment(old);
+        lines[header + 1 + at] = comment === undefined ? line : `${line} ${comment}`;
+      }
     } else if (at !== -1) {
-      lines.splice(header + 1 + at, 1);
-      end--;
-      const body = lines.slice(header + 1, end);
-      if (body.every((l) => /^\s*(#.*)?$/.test(l))) {
-        let start = header;
-        while (start > 0 && (lines[start - 1] ?? "").trim() === "") start--;
-        lines.splice(start, end - start);
+      const old = lines[header + 1 + at] ?? "";
+      const comment = trailingComment(old);
+      if (comment !== undefined) {
+        // Keep the owner's inline comment even though its key goes (D-096).
+        lines[header + 1 + at] = comment;
+      } else {
+        lines.splice(header + 1 + at, 1);
+        end--;
+        const body = lines.slice(header + 1, end);
+        if (body.every((l) => /^\s*(#.*)?$/.test(l))) {
+          let start = header;
+          while (start > 0 && (lines[start - 1] ?? "").trim() === "") start--;
+          lines.splice(start, end - start);
+        }
       }
     }
   }

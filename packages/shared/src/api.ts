@@ -2,7 +2,7 @@
 // event is pinned by D-024: only the declarations moved here, no payload changed. docs/API.md
 // "UI routes" and "Settings routes" name the routes each view feeds.
 import type { TodoItem, ToolCallStatus, ToolKind } from "./adapter.ts";
-import type { AgentRole } from "./config.ts";
+import type { AgentRole, LinearStateKey } from "./config.ts";
 import type {
   CoordinatorNoticeItem,
   CoordinatorQuestionThreadItem,
@@ -101,6 +101,46 @@ export interface LinearSurveyTeam {
  */
 export interface LinearSurvey {
   teams: LinearSurveyTeam[];
+}
+
+/**
+ * POST /api/projects/<name>/linear/adopt (MET-460, D-096): the mapping the owner confirmed in
+ * chat. The route checks every name against a fresh survey and writes only `[linear]`.
+ */
+export interface LinearAdoptRequest {
+  /** The team UUID or key. */
+  team_id: string;
+  /** A Linear project name or id, when the Project uses one. */
+  project?: string;
+  /** A milestone of that project, when new issues use one. */
+  milestone?: string;
+  /** Each harnessd state to the workspace's state name. A missing key keeps today's name. */
+  states?: Partial<Record<LinearStateKey, string>>;
+  /** The labels that name an area in this workspace. */
+  area_labels?: string[];
+  /** Harnessd states whose mapped state does not exist yet; the route creates them. */
+  createStates?: LinearStateKey[];
+}
+
+/** GET /api/projects/<name>/linear/adoption and the answer of the adopt route (MET-460). */
+export interface LinearAdoption {
+  team_id?: string;
+  project?: string;
+  milestone?: string;
+  states?: Partial<Record<LinearStateKey, string>>;
+  area_labels?: string[];
+  adopted_at?: string;
+  /** True when the saved `[linear]` table counts as adopted (linear.adopted is ok). */
+  adopted: boolean;
+  /** The workflow states the adopt call created, by harnessd key. */
+  createdStates?: Partial<Record<LinearStateKey, string>>;
+}
+
+/** POST /api/projects/<name>/linear/propose answers the chat turn it started (MET-460). */
+export interface LinearProposeAnswer {
+  messageId: string;
+  turnId: string;
+  seq: number;
 }
 
 /** GET /api/loop and POST /api/start (D-026, MET-82). */

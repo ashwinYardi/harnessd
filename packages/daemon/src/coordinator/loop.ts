@@ -527,6 +527,8 @@ export interface CoordinatorLoop {
    * pre-start budget check uses the new token budget. A run in flight is not stopped.
    */
   refreshLimits(limits: MergedConfig["limits"]): void;
+  /** Replaces the `[linear]` mapping from a fresh merged config after an adoption (D-096). */
+  refreshLinear(linear: MergedConfig["linear"]): void;
   /**
    * Stops dispatching and cancels every run in flight, coordinator runs included. Their
    * worktrees are kept. Resolves with the cancelled sub-issue keys once they have exited.
@@ -5408,6 +5410,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     },
     refreshLimits(limits) {
       config = { ...config, limits };
+    },
+    refreshLinear(linear) {
+      config = { ...config, linear };
     },
     async releaseExpiredHolds() {
       if (!(await holdsImported())) return;

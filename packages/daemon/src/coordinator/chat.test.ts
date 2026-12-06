@@ -24,6 +24,7 @@ import {
   createCoordinatorChat,
   summaryFromItems,
 } from "./chat.ts";
+import { linearAdoptionNote } from "./chat-prompt.ts";
 import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
 
 const FAKE_CLAUDE = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
@@ -411,6 +412,46 @@ test("a message in setup answers 409 setup_incomplete", async () => {
   );
 });
 
+test("linearConnected posts one notice and one survey turn; a busy chat gets only the notice", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const first = await h.chat.linearConnected();
+  assert.equal(first.notice.type, "notice");
+  assert.equal(first.notice.reason, "A Linear workspace was connected");
+  assert.equal(first.notice.nextStep, "Read the proposal and confirm it in this chat");
+  assert.ok(first.turn !== undefined);
+
+  // The first survey turn is still running: the second connect appends no second turn.
+  const second = await h.chat.linearConnected();
+  assert.equal(second.turn, undefined);
+
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /Run harnessd ctl linear survey/);
+  run.finish({ text: "Here is the proposal." });
+  await idle(h.chat);
+
+  const history = await h.chat.history();
+  assert.equal(history.items.filter((item) => item.type === "notice").length, 2);
+  assert.equal(
+    history.items.some(
+      (item) => item.type === "assistant" && item.text === "Here is the proposal.",
+    ),
+    true,
+  );
+});
+
+test("proposeLinear starts the survey turn and answers busy while one runs (MET-460)", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const started = await h.chat.proposeLinear();
+  assert.equal(typeof started.turnId, "string");
+  await rejectsCode(h.chat.proposeLinear(), "busy");
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /A Linear workspace was connected/);
+  run.finish({ text: "Proposed." });
+  await idle(h.chat);
+});
+
 test("the base prompt names the active task source and drops Linear wording for markdown (MET-392)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo, taskSource: "markdown" });
@@ -431,6 +472,28 @@ test("the base prompt names the active task source and drops Linear wording for 
   await linear.chat.post({ text: "hello", idempotencyKey: "key-ln-0001" });
   const run2 = await waitFor(() => linear.fake.runs[0]);
   assert.match(run2.task.prompt, /The task source is Linear/);
+});
+
+test("linearAdoptionNote asks for a proposal before adoption and names the adopted pattern after (MET-460)", () => {
+  const before = linearAdoptionNote({ team_id: "OPS" });
+  assert.match(before, /harnessd ctl linear survey/);
+  assert.match(before, /Needs input/);
+  assert.match(before, /harnessd ctl linear adopt --json/);
+  assert.match(before, /Never edit config\.toml by hand/);
+
+  const after = linearAdoptionNote({
+    team_id: "OPS",
+    project: "Atlas",
+    milestone: "Beta",
+    states: { ready: "Todo", needs_input: "Blocked" },
+    area_labels: ["area:api"],
+    adopted_at: "2026-12-06T10:00:00.000Z",
+  });
+  assert.match(after, /adopted the Linear workspace/);
+  assert.match(after, /team OPS/);
+  assert.match(after, /ready=Todo/);
+  assert.match(after, /area labels area:api/);
+  assert.match(after, /File new issues through the task source/);
 });
 
 test("a chat whose ctl shim cannot be written rejects before spawn or history", async () => {

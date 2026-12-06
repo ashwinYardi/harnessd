@@ -1,0 +1,348 @@
+// The adopt route's work (MET-460, D-096): check the owner's confirmed mapping against a
+// fresh survey, create the states the owner chose to create, and write only the Project
+// config.toml `[linear]` table. Every Linear call goes through the same request path, so it
+// waits on the shared limit gate (D-094). See docs/API.md and docs/CONFIG.md.
+import { readFile, writeFile } from "node:fs/promises";
+import {
+  DEFAULT_LINEAR_STATES,
+  LINEAR_STATE_KEYS,
+  type LinearAdoption,
+  type LinearAdoptRequest,
+  type LinearConfig,
+  type LinearStateKey,
+  type LinearStateMap,
+  type LinearSurvey,
+  type LinearSurveyTeam,
+} from "@harnessd/shared";
+import { applyTableKey, applyTableValue, withFileLock } from "../config/edit.ts";
+import { parseConfigText } from "../config/load.ts";
+import { HttpError } from "../server/router.ts";
+import type { LinearClient, WorkflowStateType } from "./client.ts";
+
+/** The Linear type each harnessd state is created as when the owner picks "let harnessd create it". */
+export const STATE_CREATE_TYPES: Record<LinearStateKey, WorkflowStateType> = {
+  backlog: "backlog",
+  ready: "unstarted",
+  in_progress: "started",
+  in_review: "started",
+  done: "completed",
+  needs_input: "started",
+  canceled: "canceled",
+};
+
+/** The owner's confirmed mapping, checked against a fresh survey. */
+export interface LinearAdoptionPlan {
+  /** The team to save; the key or id the body named, trimmed. */
+  teamId: string;
+  team: LinearSurveyTeam;
+  project?: string;
+  projectId?: string;
+  milestone?: string;
+  /** Every harnessd state, whether the body named it or today's name applies. */
+  states: Record<LinearStateKey, string>;
+  areaLabels?: string[];
+  /** The states to create, checked against the survey. */
+  createStates: LinearStateKey[];
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function invalid(message: string, fields?: Record<string, string>): HttpError {
+  return new HttpError(
+    400,
+    "invalid_body",
+    fields === undefined ? message : `${message}: ${Object.values(fields).join(" ")}`,
+    fields,
+  );
+}
+
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+
+const BODY_KEYS = new Set([
+  "team_id",
+  "project",
+  "milestone",
+  "states",
+  "area_labels",
+  "createStates",
+]);
+
+/**
+ * The POST /api/projects/<name>/linear/adopt body, checked for shape only. Unknown keys,
+ * an unknown state key and a non-string value are 400 invalid_body.
+ */
+export function parseLinearAdoptBody(body: unknown): LinearAdoptRequest {
+  if (!isPlainObject(body)) throw invalid("the body must be an object");
+  for (const key of Object.keys(body)) {
+    if (!BODY_KEYS.has(key)) throw invalid(`unknown key "${key}"`, { [key]: "Unknown key." });
+  }
+  const team_id = nonEmpty(body.team_id);
+  if (team_id === undefined) {
+    throw invalid('team_id is required, e.g. "MET"', { team_id: "Enter a team key or id." });
+  }
+  const out: LinearAdoptRequest = { team_id };
+  const project = nonEmpty(body.project);
+  if (body.project !== undefined && project === undefined) {
+    throw invalid("project must be a non-empty string", { project: "Enter a project name or id." });
+  }
+  if (project !== undefined) out.project = project;
+  const milestone = nonEmpty(body.milestone);
+  if (body.milestone !== undefined && milestone === undefined) {
+    throw invalid("milestone must be a non-empty string", {
+      milestone: "Enter a milestone name or id.",
+    });
+  }
+  if (milestone !== undefined) out.milestone = milestone;
+  if (body.states !== undefined) {
+    if (!isPlainObject(body.states)) {
+      throw invalid("states must be an object", { states: "Map each harnessd state to a name." });
+    }
+    const states: LinearStateMap = {};
+    for (const [key, value] of Object.entries(body.states)) {
+      if (!(LINEAR_STATE_KEYS as readonly string[]).includes(key)) {
+        throw invalid(`unknown harnessd state "${key}"`, { [`states.${key}`]: "Unknown state." });
+      }
+      const name = nonEmpty(value);
+      if (name === undefined) {
+        throw invalid(`states.${key} must be a non-empty string`, {
+          [`states.${key}`]: "Enter a workspace state name.",
+        });
+      }
+      states[key as LinearStateKey] = name;
+    }
+    out.states = states;
+  }
+  if (body.area_labels !== undefined) {
+    if (
+      !Array.isArray(body.area_labels) ||
+      body.area_labels.some((label) => nonEmpty(label) === undefined)
+    ) {
+      throw invalid("area_labels must be a list of non-empty names", {
+        area_labels: "List the workspace labels that name an area.",
+      });
+    }
+    out.area_labels = [...new Set(body.area_labels.map((label) => (label as string).trim()))];
+  }
+  if (body.createStates !== undefined) {
+    if (
+      !Array.isArray(body.createStates) ||
+      body.createStates.some(
+        (key) => !(LINEAR_STATE_KEYS as readonly string[]).includes(String(key)),
+      )
+    ) {
+      throw invalid("createStates must list harnessd states", {
+        createStates: `Use ${LINEAR_STATE_KEYS.join(", ")}.`,
+      });
+    }
+    out.createStates = [...new Set(body.createStates as LinearStateKey[])];
+  }
+  return out;
+}
+
+const sameName = (a: string, b: string): boolean =>
+  a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/**
+ * Checks every team, project, milestone, state and label against the survey (MET-460). A name
+ * the workspace lacks is 400 invalid_body and the fields name each one. A state the body asks
+ * to create is allowed to be missing; every other named state must exist.
+ */
+export function validateLinearAdoption(
+  survey: LinearSurvey,
+  body: LinearAdoptRequest,
+): LinearAdoptionPlan {
+  const team = survey.teams.find(
+    (candidate) =>
+      candidate.id === body.team_id ||
+      sameName(candidate.key, body.team_id) ||
+      sameName(candidate.name, body.team_id),
+  );
+  if (team === undefined) {
+    throw invalid(`Linear has no team "${body.team_id}"`, {
+      team_id: `Unknown team "${body.team_id}".`,
+    });
+  }
+
+  const createStates = body.createStates ?? [];
+  const create = new Set(createStates);
+  const fields: Record<string, string> = {};
+
+  let project: string | undefined;
+  let projectId: string | undefined;
+  if (body.project !== undefined) {
+    const found = team.projects.find(
+      (candidate) => candidate.id === body.project || sameName(candidate.name, body.project ?? ""),
+    );
+    if (found === undefined) {
+      fields.project = `Unknown project "${body.project}".`;
+    } else {
+      project = body.project;
+      projectId = found.id;
+    }
+  }
+
+  let milestone: string | undefined;
+  if (body.milestone !== undefined) {
+    if (body.project === undefined || projectId === undefined) {
+      fields.milestone = "A milestone needs a project this workspace has.";
+    } else {
+      const found = team.projects
+        .find((candidate) => candidate.id === projectId)
+        ?.milestones.find(
+          (candidate) =>
+            candidate.id === body.milestone || sameName(candidate.name, body.milestone ?? ""),
+        );
+      if (found === undefined) {
+        fields.milestone = `Unknown milestone "${body.milestone}".`;
+      } else {
+        milestone = body.milestone;
+      }
+    }
+  }
+
+  const states = {} as Record<LinearStateKey, string>;
+  for (const key of LINEAR_STATE_KEYS) {
+    const name = body.states?.[key] ?? DEFAULT_LINEAR_STATES[key];
+    states[key] = name;
+    const exists = team.states.some((state) => sameName(state.name, name));
+    if (!exists && !create.has(key)) fields[`states.${key}`] = `Unknown state "${name}".`;
+  }
+
+  if (body.area_labels !== undefined) {
+    const unknown = body.area_labels.filter(
+      (label) => !team.labels.some((candidate) => sameName(candidate.name, label)),
+    );
+    if (unknown.length > 0) {
+      fields.area_labels = `Unknown label${unknown.length === 1 ? "" : "s"} ${unknown
+        .map((label) => `"${label}"`)
+        .join(", ")}.`;
+    }
+  }
+
+  if (Object.keys(fields).length > 0) {
+    throw invalid("Linear has no such name in this workspace", fields);
+  }
+  return {
+    teamId: body.team_id,
+    team,
+    ...(project === undefined ? {} : { project }),
+    ...(projectId === undefined ? {} : { projectId }),
+    ...(milestone === undefined ? {} : { milestone }),
+    states,
+    ...(body.area_labels === undefined ? {} : { areaLabels: body.area_labels }),
+    createStates,
+  };
+}
+
+/**
+ * Creates each state the owner chose in `createStates`, through the Linear client and its
+ * limit gate (MET-460, D-094). A mapped name the team already has is kept, not created twice.
+ */
+export async function createAdoptionStates(
+  client: LinearClient,
+  plan: LinearAdoptionPlan,
+): Promise<Partial<Record<LinearStateKey, string>>> {
+  const names = new Set(plan.team.states.map((state) => state.name.trim().toLowerCase()));
+  const created: Partial<Record<LinearStateKey, string>> = {};
+  for (const key of plan.createStates) {
+    const name = plan.states[key];
+    if (names.has(name.trim().toLowerCase())) continue;
+    await client.createState(plan.team.id, name, STATE_CREATE_TYPES[key]);
+    names.add(name.trim().toLowerCase());
+    created[key] = name;
+  }
+  return created;
+}
+
+/** A TOML array of strings, as config.toml writes it. */
+function tomlStrings(values: readonly string[]): string {
+  return `[${values.map((value) => JSON.stringify(value)).join(", ")}]`;
+}
+
+/**
+ * Writes only the `[linear]` table of config.toml text (D-026, D-096): the team, project,
+ * milestone, every `[linear.states]` entry, the area labels and `adopted_at`. Every other line
+ * and comment stays. The caller validates the result before it writes.
+ */
+export function applyLinearAdoption(
+  text: string,
+  linear: {
+    team_id: string;
+    project?: string;
+    milestone?: string;
+    states: Record<LinearStateKey, string>;
+    area_labels?: string[];
+    adopted_at: string;
+  },
+): string {
+  let next = applyTableKey(text, "linear", "team_id", linear.team_id);
+  next = applyTableKey(next, "linear", "project", linear.project ?? null);
+  next = applyTableKey(next, "linear", "milestone", linear.milestone ?? null);
+  next = applyTableValue(
+    next,
+    "linear",
+    "area_labels",
+    linear.area_labels === undefined || linear.area_labels.length === 0
+      ? null
+      : tomlStrings(linear.area_labels),
+  );
+  for (const key of LINEAR_STATE_KEYS) {
+    next = applyTableKey(next, "linear.states", key, linear.states[key]);
+  }
+  return applyTableKey(next, "linear", "adopted_at", linear.adopted_at);
+}
+
+/**
+ * Reads one Project config.toml, applies the adoption, runs the config validator on the new
+ * text, then writes it under the same lock every config save uses. A failed validation
+ * writes nothing.
+ */
+export async function writeLinearAdoption(
+  configPath: string,
+  linear: {
+    team_id: string;
+    project?: string;
+    milestone?: string;
+    states: Record<LinearStateKey, string>;
+    area_labels?: string[];
+    adopted_at: string;
+  },
+): Promise<void> {
+  await withFileLock(configPath, async () => {
+    const text = await readFile(configPath, "utf8");
+    const next = applyLinearAdoption(text, linear);
+    parseConfigText(next, configPath, "project");
+    await writeFile(configPath, next);
+  });
+}
+
+/**
+ * True when the saved `[linear]` table counts as adopted (D-096): it has an `adopted_at`, or
+ * it predates the mapping keys and has none of them. A config with no team is not adopted.
+ */
+export function isLinearAdopted(linear: LinearConfig | undefined): boolean {
+  if (linear?.team_id?.trim() === undefined || linear.team_id.trim() === "") return false;
+  if (linear.adopted_at !== undefined) return true;
+  return (
+    linear.states === undefined &&
+    linear.milestone === undefined &&
+    linear.area_labels === undefined
+  );
+}
+
+/** The saved `[linear]` mapping as GET /api/projects/<name>/linear/adoption answers it. */
+export function linearAdoptionView(linear: LinearConfig): LinearAdoption {
+  return {
+    ...(linear.team_id === undefined ? {} : { team_id: linear.team_id }),
+    ...(linear.project === undefined ? {} : { project: linear.project }),
+    ...(linear.milestone === undefined ? {} : { milestone: linear.milestone }),
+    ...(linear.states === undefined ? {} : { states: { ...linear.states } }),
+    ...(linear.area_labels === undefined ? {} : { area_labels: [...linear.area_labels] }),
+    ...(linear.adopted_at === undefined ? {} : { adopted_at: linear.adopted_at }),
+    adopted: isLinearAdopted(linear),
+  };
+}
