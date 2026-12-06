@@ -70,7 +70,8 @@ function repoGithub(repo: Repo) {
   const merges: number[] = [];
   const github: GitHub = {
     async defaultBranch() {
-      return "main";
+      // A sibling's default branch comes from its Git origin, never from `gh`.
+      throw new Error("gh must not resolve a sibling's default branch");
     },
     async findPrByHead(branch) {
       return [...prs.values()].find((pr) => pr.headRefName === branch);
@@ -486,12 +487,17 @@ test("a project QA round starts both repo apps with both urls and removes the si
     assert.equal(env.HARNESSD_QA_URL_REPO_B, appB, `${repo}'s app env has repo-b's url`);
   }
 
+  assert.ok(w.b, "the Project lists repo-b");
   const sibling = w.checkouts.find(
     (entry) => entry.repo === w.b?.dir && entry.input.title.startsWith("project qa"),
   );
   assert.ok(sibling, "repo-b is checked out at its default branch for project QA");
-  assert.equal(sibling.input.branch, "main");
-  assert.match(sibling.input.sha, /^[0-9a-f]{40}$/);
+  assert.equal(sibling.input.branch, "main", "the local bare origin's default branch");
+  assert.equal(
+    sibling.input.sha,
+    git(w.b.remote, "rev-parse", "main"),
+    "the checkout is at the origin default-branch head",
+  );
   assert.ok(
     w.removals.some((entry) => entry.repo === w.b?.dir && entry.path === sibling.path),
     "the sibling checkout is removed after the round",

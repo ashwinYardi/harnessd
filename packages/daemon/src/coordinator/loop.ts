@@ -142,7 +142,7 @@ import { createReviewRound, type InFlightParent, type LiveRun } from "./review-r
 import type { ProjectSlots, RunLease } from "./scheduler.ts";
 import { briefFiles } from "./scope.ts";
 import { type EffectiveScope, effectiveScope, readScopeLabels } from "./scope-labels.ts";
-import { type ShipResult, type ShipRun, shipPart } from "./ship.ts";
+import { defaultBranch, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import {
   formatSplitComment,
   isCanceledState,
@@ -1174,19 +1174,29 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }));
     return projectPlanCache;
   }
+  /** The default branch of a sibling repo, read from its Git origin only. */
+  async function projectDefaultBranch(repo: string): Promise<string> {
+    const fetched = await execFile("git", ["-C", repo, "fetch", "--quiet", "origin"], {
+      timeoutMs: 30_000,
+    });
+    if (fetched.code !== 0) {
+      throw new Error(`git fetch origin failed in ${repo}: ${fetched.stderr.trim()}`);
+    }
+    return defaultBranch(repo, process.env);
+  }
   /** The head of a branch on a repo's origin, for a project QA scratch checkout. */
   async function remoteHead(repo: string, branch: string): Promise<string> {
     const result = await execFile(
       "git",
-      ["-C", repo, "ls-remote", "--heads", "origin", `refs/heads/${branch}`],
+      ["-C", repo, "rev-parse", "--verify", `${"origin"}/${branch}`],
       { timeoutMs: 10_000 },
     );
     if (result.code !== 0) {
-      throw new Error(`git ls-remote failed in ${repo}: ${result.stderr.trim()}`);
+      throw new Error(`origin has no branch ${branch} in ${repo}: ${result.stderr.trim()}`);
     }
-    const sha = result.stdout.trim().split(/\s+/)[0];
-    if (sha === undefined || !/^[0-9a-f]{40}$/.test(sha)) {
-      throw new Error(`origin has no branch ${branch} in ${repo}`);
+    const sha = result.stdout.trim();
+    if (!/^[0-9a-f]{40}$/.test(sha)) {
+      throw new Error(`origin/${branch} is not a commit in ${repo}`);
     }
     return sha;
   }
@@ -1199,7 +1209,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       partRepo: workingRepo,
       deps: {
         qaFor: async (repo) => byPath.get(repo.path) ?? (await configFor(repo.path)).qa,
-        defaultBranch: async (repo) => githubFor(repo.path).defaultBranch(),
+        defaultBranch: async (repo) => projectDefaultBranch(repo.path),
         head: async (repo, branch) => remoteHead(repo.path, branch),
         checkout: async (repo, branch, sha) => {
           const worktree = await worktreesFor(repo.path).checkout({
