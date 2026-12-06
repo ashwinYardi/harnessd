@@ -101,3 +101,54 @@ test("each view link carries the selected Project's prefix (MET-410)", () => {
   // On the icon rail the switcher is the brand tile with the Project's first letter.
   expect(host.querySelector('[data-slot="project-tile"]')?.textContent).toBe("W");
 });
+
+const render = (over: Partial<Parameters<typeof AppSidebar>[0]> = {}) => {
+  const host = document.createElement("div");
+  host.innerHTML = renderToStaticMarkup(
+    <AppSidebar
+      view="board"
+      needsYou={0}
+      running={0}
+      failingChecks={0}
+      onOpenPalette={() => {}}
+      modKey="⌘"
+      switcher={switcher()}
+      loopState="running"
+      blockers={0}
+      pause={pauseView(undefined)}
+      onTogglePause={() => {}}
+      connection="live"
+      fresh
+      coordinator={undefined}
+      {...over}
+    />,
+  );
+  return host;
+};
+
+test("the loop panel shows the Linear limit with a hold lamp, never cue red (MET-424)", () => {
+  const host = render({ linearLimit: "Linear limited until 13:30" });
+  const line = host.querySelector('[data-slot="linear-limit"]');
+  expect(line?.textContent).toBe("Linear limited until 13:30");
+  expect(line?.getAttribute("title")).toBe("Linear limited until 13:30");
+  expect(line?.getAttribute("role")).toBe("status");
+  // The hold treatment: the shared hollow amber lamp and the words.
+  const lamp = line?.querySelector('[data-slot="agent-state-lamp"]');
+  expect(lamp?.getAttribute("class")).toContain("border-warning");
+  expect(line?.querySelector('[data-slot="agent-state"]')?.getAttribute("data-state")).toBe(
+    "limited",
+  );
+  expect(line?.outerHTML).not.toMatch(/\b(bg|text)-error/);
+  // The icon rail draws no second lamp; a screen reader still hears the line.
+  const cls = line?.getAttribute("class") ?? "";
+  expect(cls).toContain("sr-only");
+  expect(cls).toContain("md:not-sr-only");
+  // The loop panel and the pause control's status name the limit too.
+  expect(host.querySelector('[title^="Running. Linear limited until 13:30"]')).not.toBeNull();
+});
+
+test("the loop panel says nothing of Linear while it is not limited (MET-424)", () => {
+  const host = render();
+  expect(host.querySelector('[data-slot="linear-limit"]')).toBeNull();
+  expect(host.textContent).not.toContain("Linear limited");
+});

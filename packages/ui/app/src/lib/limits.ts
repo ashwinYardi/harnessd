@@ -2,7 +2,13 @@
 // reset time. GET /api/loop and the event stream carry them as `limits`. The app shows each
 // one as a quiet status, "Claude Code limited until 18:37", in the header and on agent rows.
 // HarnessLimit is the shared wire type (MET-301).
-import type { AgentView, HarnessId, HarnessLimit, LoopView } from "@harnessd/shared";
+import type {
+  AgentView,
+  HarnessId,
+  HarnessLimit,
+  LinearLimitView,
+  LoopView,
+} from "@harnessd/shared";
 
 const NAMES: Record<HarnessId, string> = {
   "claude-code": "Claude Code",
@@ -117,6 +123,8 @@ export function applyLoopSnapshot(store: LoopStore, next: LoopView, seq: number)
   }
   // The snapshot is full even when it leaves selfUpdate out: stamp that absence too.
   Object.assign(live, { selfUpdate: { seq, value: next.selfUpdate } });
+  // So does the Linear limit: a snapshot with no `linear` means the gate opened (MET-424).
+  Object.assign(live, { linear: { seq, value: next.linear } });
   return { loop: { ...next }, live };
 }
 
@@ -134,4 +142,26 @@ export function resetClock(iso: string, now: Date): string {
   const days = (d.getTime() - now.getTime()) / 86_400_000;
   if (days >= 6) return `${DAYS[d.getDay()]} ${d.getDate()} ${clock}`;
   return `${DAYS[d.getDay()]} ${clock}`;
+}
+
+/**
+ * "Linear limited until 13:30" while the Linear gate is closed (MET-424), in local time; a
+ * reset on another day names its short day. Nothing when there is no end, or it has passed.
+ */
+export function linearLimitText(
+  linear: LinearLimitView | undefined,
+  now: Date,
+): string | undefined {
+  const until = linear?.limitedUntil;
+  if (until === undefined) return undefined;
+  const end = Date.parse(until);
+  if (!(end > now.getTime())) return undefined;
+  return `Linear limited until ${resetClock(until, now)}`;
+}
+
+/** "0 of 5,000 requests left", from the latest Linear answer, when both counts are present. */
+export function linearUsageText(linear: LinearLimitView | undefined): string | undefined {
+  if (linear?.remaining === undefined || linear.limit === undefined) return undefined;
+  const n = (v: number) => v.toLocaleString("en-US");
+  return `${n(linear.remaining)} of ${n(linear.limit)} requests left`;
 }

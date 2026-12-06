@@ -4,8 +4,10 @@
 // (MET-410), the page shows the Project's own task source and its connection checks, read
 // through its scoped routes (review R1), and its own Linear key card (MET-409); the daemon's
 // shared secret fields stay, and one plain line names what remains shared.
+import type { LinearLimitView } from "@harnessd/shared";
 import { RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AgentStateLamp } from "../../components/agent-avatar.tsx";
 import { ServiceLogo } from "../../components/service-logo.tsx";
 import { Button } from "../../components/ui/button.tsx";
 import {
@@ -20,6 +22,7 @@ import { Spinner } from "../../components/ui/spinner.tsx";
 import type { Status } from "../../hooks/useStatus.ts";
 import { useStatus } from "../../hooks/useStatus.ts";
 import { type TaskSourceState, useTaskSource } from "../../hooks/useTaskSource.ts";
+import { linearLimitText, linearUsageText } from "../../lib/limits.ts";
 import { type SecretId, type SecretSpec, type SecretState, secretFor } from "../../lib/secrets.ts";
 import { connectionService } from "../../lib/services.ts";
 import { connectionCards } from "../../lib/setup.ts";
@@ -68,29 +71,57 @@ function useCardOrder(loads: number, ids: () => string[]): (a: string, b: string
   return (a, b) => at(a) - at(b);
 }
 
+/**
+ * The Linear limit on the Linear card (MET-424): "Linear limited until 13:30" with the
+ * hold's hollow amber lamp, never the cue red, and the request counts when the loop has them.
+ */
+function LinearLimit({ linear, now }: { linear: LinearLimitView | undefined; now: Date }) {
+  const limited = linearLimitText(linear, now);
+  if (limited === undefined) return null;
+  const usage = linearUsageText(linear);
+  return (
+    <div
+      className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2"
+      data-slot="linear-limit"
+      role="status"
+    >
+      <AgentStateLamp className="tabular-nums" state="limited" text={limited} />
+      {usage && <span className="text-muted-foreground text-xs tabular-nums">{usage}</span>}
+    </div>
+  );
+}
+
 export function Connections({
   project,
   status,
   taskSource,
+  linear: linearLimit,
+  now = new Date(),
 }: {
   project?: string | undefined;
   status: Status;
   taskSource?: TaskSourceState | undefined;
+  /** The loop's Linear limit (MET-424), shown on the Linear card while it holds. */
+  linear?: LinearLimitView | undefined;
+  now?: Date;
 }) {
   const linear = secretFor("linear");
+  const limit = <LinearLimit linear={linearLimit} now={now} />;
   // The selected Project's page reads its own scoped routes; it is keyed by the Project, so
   // a switch rebuilds it and no data from the old one shows (MET-410, review R1).
   if (project !== undefined && linear !== undefined) {
-    return <ProjectConnections key={project} project={project} spec={linear} />;
+    return <ProjectConnections key={project} limit={limit} project={project} spec={linear} />;
   }
-  return <GlobalConnections status={status} taskSource={taskSource} />;
+  return <GlobalConnections limit={limit} status={status} taskSource={taskSource} />;
 }
 
 /** The daemon's page: the workspace checks, the global Linear and Slack keys (MET-33). */
 function GlobalConnections({
   status,
   taskSource,
+  limit,
 }: {
+  limit: React.ReactNode;
   status: Status;
   taskSource?: TaskSourceState | undefined;
 }) {
@@ -160,6 +191,7 @@ function GlobalConnections({
                 )}
               </CardHeader>
               <CardContent>
+                {card.id === "linear" && limit}
                 {card.checks.length === 0 ? (
                   <p className="py-2 text-muted-foreground text-xs">
                     No check ran for this connection.
@@ -201,7 +233,15 @@ function GlobalConnections({
 }
 
 /** The selected Project's page (MET-410, review R1): its task source, its key and its checks. */
-function ProjectConnections({ project, spec }: { project: string; spec: SecretSpec }) {
+function ProjectConnections({
+  project,
+  spec,
+  limit,
+}: {
+  project: string;
+  spec: SecretSpec;
+  limit: React.ReactNode;
+}) {
   const scoped = useStatus(useCallback(() => readProjectStatus(project), [project]));
   // The hook reads this Project's scoped task-source route (review R1); the owner is keyed
   // by the Project, so a switch rebuilds it and the three states reset.
@@ -252,6 +292,7 @@ function ProjectConnections({ project, spec }: { project: string; spec: SecretSp
           </CardTitle>
         </CardHeader>
         <CardContent>
+          {limit}
           <ProjectKey
             onSaved={(_state, checks) => scoped.replace("linear.", checks)}
             project={project}

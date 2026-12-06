@@ -7,6 +7,7 @@
 
 import type { CoordinatorStateView } from "@harnessd/shared";
 import { SearchIcon } from "lucide-react";
+import { AgentStateLamp } from "../components/agent-avatar.tsx";
 import { BrandMark, BrandWordmark } from "../components/brand-mark.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Kbd, KbdGroup } from "../components/ui/kbd.tsx";
@@ -59,6 +60,8 @@ interface AppSidebarProps {
   fresh: boolean;
   /** The coordinator's live state, next to the loop's (MET-315). */
   coordinator: CoordinatorStateView | undefined;
+  /** "Linear limited until 13:30" while the Linear gate is closed (MET-424), else undefined. */
+  linearLimit?: string | undefined;
 }
 
 const TRANSPORT: Record<Connection, string> = {
@@ -88,6 +91,7 @@ export function AppSidebar({
   connection,
   fresh,
   coordinator,
+  linearLimit,
 }: AppSidebarProps) {
   const paused = pause.shown.paused;
   const since = pause.confirmed.paused ? pause.confirmed.since : undefined;
@@ -104,6 +108,9 @@ export function AppSidebar({
     : showPaused
       ? `Paused${since ? ` since ${clockTime(since)}` : ""}${reason ? `: ${reason}` : ""}`
       : "Running";
+  // The Linear limit rides on the loop's line, so the panel's title and the pause control's
+  // status name it too (MET-424).
+  const loopTitle = linearLimit ? `${loopLine}. ${linearLimit}` : loopLine;
   const loopWord = inSetup ? "Setup" : showPaused ? "Paused" : "Running";
   // The coordinator's waiting fact drives both the badge and the rail dot below it.
   const coordinatorWaiting =
@@ -296,7 +303,7 @@ export function AppSidebar({
             its lamp, so the loop still says itself in 64 px. */}
         <div
           className="grid gap-1 rounded-lg border border-sidebar-border bg-sidebar-row-active p-2 shadow-(--shadow-1) md:gap-3 md:p-3"
-          title={loopLine}
+          title={loopTitle}
         >
           <div className="flex flex-col items-center gap-1 md:items-stretch md:gap-3">
             <span
@@ -317,7 +324,7 @@ export function AppSidebar({
             <PauseButton
               onToggle={onTogglePause}
               view={pause}
-              status={`${loopLine}. Transport: ${TRANSPORT[connection]}. Data: ${fresh ? "Fresh" : "Catching up"}.`}
+              status={`${loopTitle}. Transport: ${TRANSPORT[connection]}. Data: ${fresh ? "Fresh" : "Catching up"}.`}
             />
           </div>
           {showPaused && (since || reason) && (
@@ -325,6 +332,19 @@ export function AppSidebar({
               {since ? `since ${clockTime(since)}` : ""}
               {since && reason ? " · " : ""}
               {reason ?? ""}
+            </p>
+          )}
+          {/* The Linear limit (MET-424, D-082): the hold's hollow amber lamp and its words,
+              never the cue red. The icon rail shows no second lamp beside the loop's: a
+              screen reader hears the line, and the pause control's tooltip names it. */}
+          {linearLimit && (
+            <p
+              className={cn("min-w-0 px-0.5", drawer ? "flex" : "sr-only md:not-sr-only md:flex")}
+              data-slot="linear-limit"
+              role="status"
+              title={linearLimit}
+            >
+              <AgentStateLamp className="tabular-nums" state="limited" text={linearLimit} />
             </p>
           )}
           {inSetup && (

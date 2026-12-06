@@ -5,6 +5,8 @@
 // --setup makes the harness checks fail, as on a fresh machine.
 // --self-update <pending|done|failed|blocked> adds the last self-update to GET /api/loop (MET-67).
 // --limited holds Claude Code until an hour from now and Codex on a backoff (MET-70).
+// The demo's Linear gate is closed for 25 minutes (MET-424), so the rail and the Linear card
+// in Settings, Connections show "Linear limited until HH:MM". --empty leaves it out.
 // --busy makes one Ready issue report as running, so a move of it answers 409 busy and the
 // board shows the rollback toast (MET-311). The three In Progress issues always answer busy.
 // --projects <1|2> serves GET /api/projects and the Project routes under
@@ -1027,6 +1029,10 @@ const limits: HarnessLimit[] = limited
         { harness: "codex", until: inMinutes(45), backoff: false },
         { harness: "opencode", until: inMinutes(30), backoff: false },
       ];
+// The Linear limit (MET-424): the gate is closed until the window resets, with no requests left.
+const linearLimit: LoopView["linear"] = empty
+  ? undefined
+  : { limitedUntil: inMinutes(25), remaining: 0, limit: 5000, resetAt: inMinutes(25) };
 // The demo's loop view. The repo name is neutral: the sidebar shows it (MET-303).
 const loopView = (): LoopView => ({
   state: started ? "running" : "setup",
@@ -1034,6 +1040,7 @@ const loopView = (): LoopView => ({
   repo: "harnessd",
   ...(selfUpdate ? { selfUpdate } : {}),
   ...(limits ? { limits } : {}),
+  ...(linearLimit ? { linear: linearLimit } : {}),
 });
 const publishSnapshots = (): void => {
   bus.publish({ type: "agents", data: agentsView(config, snapshot(), chainContext()) });

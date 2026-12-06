@@ -11,6 +11,8 @@ const json = (body: unknown) =>
 let source: "linear" | "markdown";
 /** Holds the next /api/status answer while set. */
 let loopFails = false;
+/** Extra fields for the /api/loop answer, such as a Linear limit (MET-424). */
+let loopExtra: Record<string, unknown> = {};
 let gate: Promise<void> | undefined;
 let calls: string[];
 let container: HTMLDivElement | undefined;
@@ -40,7 +42,7 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
   }
   if (path === "/api/loop") {
     if (loopFails) return new Response("{}", { status: 503 });
-    return json({ state: "setup", blocking: [], repo: "harnessd" });
+    return json({ state: "setup", blocking: [], repo: "harnessd", ...loopExtra });
   }
   if (path === "/api/loop-unused") return json({ state: "setup", blocking: [], repo: "harnessd" });
   if (path === "/api/secrets") return json({ secrets: [] });
@@ -58,6 +60,7 @@ beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   source = "markdown";
   loopFails = false;
+  loopExtra = {};
   calls = [];
   vi.stubGlobal(
     "EventSource",
@@ -155,4 +158,45 @@ test("a failed loop read after a save keeps Start off, even when the checks read
   expect(calls).toContain("POST /api/task-source");
   // Start is off, or the banner is gone (the loop read fell back to running): never enabled.
   expect(start()?.disabled ?? true).toBe(true);
+});
+
+test("the Linear card and the rail show the Linear limit and its end (MET-424)", async () => {
+  source = "linear";
+  const end = new Date(Date.now() + 30 * 60_000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const clock = `${pad(end.getHours())}:${pad(end.getMinutes())}`;
+  loopExtra = { linear: { limitedUntil: end.toISOString(), remaining: 0, limit: 5000 } };
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<App />);
+  });
+  await settle();
+  await settle();
+  const lines = Array.from(
+    container.querySelectorAll<HTMLElement>('[data-slot="linear-limit"]'),
+    (el) => el.textContent ?? "",
+  );
+  // One line on the Linear card, with the counts, and one next to the loop lamp.
+  expect(
+    lines.some((t) => t.includes(`Linear limited until`) && t.includes("0 of 5,000 requests left")),
+  ).toBe(true);
+  expect(lines.filter((t) => t.includes("Linear limited until")).length).toBeGreaterThanOrEqual(2);
+  // A reset today reads HH:MM; one past midnight names the short day before it.
+  expect(lines.every((t) => t.includes(clock))).toBe(true);
+});
+
+test("with no Linear limit, no page says Linear is limited (MET-424)", async () => {
+  source = "linear";
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<App />);
+  });
+  await settle();
+  await settle();
+  expect(container.querySelector('[data-slot="linear-limit"]')).toBeNull();
+  expect(container.textContent).not.toContain("Linear limited");
 });
