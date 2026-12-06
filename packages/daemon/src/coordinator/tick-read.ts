@@ -34,7 +34,7 @@ export interface TickRead {
   children(parentId: string): LinkedIssue[];
   /** Ready issues that nothing unfinished blocks, in Linear's queue order. */
   ready(): Issue[];
-  /** Ready issues whose description contains `text`, plus Needs input ones when asked. */
+  /** Ready issues whose description contains `text`, blocked or not, plus Needs input ones when asked. */
   readyContaining(text: string, needsInputText?: string): LinkedIssue[];
   /** Applies a write's returned fields; an older updatedAt never replaces a newer copy. */
   applyWrite(issue: BoardIssue): void;
@@ -92,11 +92,10 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
   }
 
   function containing(text: string, needsInputText?: string): TickIssue[] {
+    // Blocked issues stay in, as in the Linear query: a QA sub-issue is blocked by its parts
+    // until they merge, and the dispatch checks a builder part's blockers itself (MET-433).
     const ready = order.filter(
-      (row) =>
-        row.issue.state.toLowerCase() === "ready" &&
-        row.issue.blockedBy.length === 0 &&
-        row.issue.description.includes(text),
+      (row) => row.issue.state.toLowerCase() === "ready" && row.issue.description.includes(text),
     );
     const out =
       needsInputText === undefined

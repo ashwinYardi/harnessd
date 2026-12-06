@@ -86,6 +86,27 @@ test("the tick read serves every read from its one query", () => {
   assert.equal(read.get("missing"), undefined);
 });
 
+test("readyContaining keeps a blocked Ready issue, as the Linear query does (MET-433)", () => {
+  // A QA sub-issue is blocked by its parts until they merge, and must still reach the
+  // dispatch: the dispatch checks a builder part's blockers itself.
+  const read = createTickRead([
+    row("q", "MET-6", { description: "harnessd part: qa", blockedBy: ["MET-7"] }),
+    row("b", "MET-8", { description: "harnessd part: backend" }),
+  ]);
+
+  assert.deepEqual(
+    read
+      .readyContaining("harnessd part:")
+      .map((issue) => issue.key)
+      .sort(),
+    ["MET-6", "MET-8"],
+  );
+  assert.deepEqual(
+    read.ready().map((issue) => issue.key),
+    ["MET-8"],
+  );
+});
+
 test("a write updates the read, and an older updatedAt never replaces a newer copy", () => {
   const read = createTickRead([row("p", "MET-1", { updatedAt: "2026-12-06T10:00:00.000Z" })]);
   read.applyWrite({
