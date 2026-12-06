@@ -1,4 +1,4 @@
-// MET-454, D-096: a ticket spans two Project repos. The plan names one repo per part, each
+// MET-454, D-097: a ticket spans two Project repos. The plan names one repo per part, each
 // part gets its own worktree, ship, PR, review, QA and merge in that repo, and a one-repo
 // Project still runs as before.
 import assert from "node:assert/strict";
@@ -283,7 +283,7 @@ async function drive(
   assert.fail(`the loop did not finish the ticket in 20 ticks:\n${logs.join("\n")}`);
 }
 
-test("a two-repo ticket plans, ships, reviews, QAs and merges one PR per repo (MET-454, D-096)", async () => {
+test("a two-repo ticket plans, ships, reviews, QAs and merges one PR per repo (MET-454, D-097)", async () => {
   const plan = JSON.stringify({
     parts: [part("repo-a", "API change", 1), part("repo-b", "Client change", 2)],
     reason: "The ticket spans two repos, so it splits into one part per repo.",

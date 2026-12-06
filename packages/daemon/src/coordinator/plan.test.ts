@@ -919,7 +919,7 @@ test("buildPlanPrompt carries the brief fields, the rules, the issue and the con
   assert.ok(prompt.includes('"outOfScope"'), prompt);
 });
 
-test("a part names a Project repo, and a name outside the list is a shape error (MET-454, D-096)", () => {
+test("a part names a Project repo, and a name outside the list is a shape error (MET-454, D-097)", () => {
   const repos = [
     { name: "api", path: "/w/api" },
     { name: "web", path: "/w/web", origin: "acme/web" },

@@ -10,7 +10,7 @@ import { type Exec, execFile } from "../status/detect.ts";
 import { linearScope } from "../tasks/registry.ts";
 
 /**
- * One repo of a Project, as the plan and split name it (MET-454, D-096). The name is the
+ * One repo of a Project, as the plan and split name it (MET-454, D-097). The name is the
  * repo folder's base name; two repos with the same base name get -2, -3 in `repos` order.
  */
 export interface ProjectRepo {
@@ -43,7 +43,7 @@ export function originSlug(remote: string): string | undefined {
     : `${match[1]}/${match[2]?.replace(/\.git$/i, "")}`.toLowerCase();
 }
 
-/** Every Project repo with its name, absolute path and origin slug (MET-454, D-096). */
+/** Every Project repo with its name, absolute path and origin slug (MET-454, D-097). */
 export async function projectRepos(
   paths: readonly string[],
   exec: Exec = execFile,

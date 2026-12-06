@@ -100,7 +100,15 @@ const state: LoopState = {
       key: "MET-40",
       parts: ["id-1"],
       qa: "qa-1",
+      files: ["packages/daemon/src/coordinator/loop.ts", "docs/LOOP.md"],
       at: "2026-11-19T10:02:00.000Z",
+    },
+  },
+  overlapHolds: {
+    "parent-2": {
+      with: "MET-40",
+      files: ["packages/daemon/src/coordinator/loop.ts"],
+      at: "2026-11-19T10:03:00.000Z",
     },
   },
   sessions: {
@@ -158,6 +166,7 @@ test("save writes loop.json atomically with a .gitignore, and load reads it back
   assert.deepEqual(loaded.selfUpdate, state.selfUpdate);
   assert.deepEqual(loaded.limits, state.limits, "a harness hold survives a reload");
   assert.deepEqual(loaded.splits, state.splits, "a split record survives a reload");
+  assert.deepEqual(loaded.overlapHolds, state.overlapHolds, "an overlap hold survives a reload");
   assert.deepEqual(loaded.sessions, state.sessions, "a part session survives a reload");
   assert.deepEqual(loaded.pendingQa, state.pendingQa, "a pending QA verdict survives a reload");
   const files = (await readdir(join(dir, ".harnessd", "state"))).sort();
@@ -229,7 +238,7 @@ test("parseLoopState keeps only well-formed runs and attempts", () => {
   assert.throws(() => parseLoopState("[]"), /no inFlight array/);
 });
 
-test("shipped and sessions round-trip the part repo, and a malformed repo drops only that key (MET-454, D-096)", () => {
+test("shipped and sessions round-trip the part repo, and a malformed repo drops only that key (MET-454, D-097)", () => {
   const parsed = parseLoopState(
     JSON.stringify({
       inFlight: [],
@@ -571,6 +580,7 @@ test("reviewed heads and usage load additively, and an old file still loads", ()
   assert.equal(old.usageBaseline, undefined);
   assert.equal(old.shipped, undefined);
   assert.equal(old.splits, undefined);
+  assert.equal(old.overlapHolds, undefined);
 
   const next = parseLoopState(
     JSON.stringify({
@@ -587,6 +597,7 @@ test("reviewed heads and usage load additively, and an old file still loads", ()
           branch: "met-41-ship-it",
           prUrl: "https://github.test/pull/7",
           at: "t",
+          files: ["src/a.ts"],
         },
         "part-2": { key: "", branch: "met-42", prUrl: "", at: "t" },
         "part-3": { key: "MET-43", branch: "", prUrl: "", at: "t" },
@@ -596,10 +607,26 @@ test("reviewed heads and usage load additively, and an old file still loads", ()
           key: "MET-40",
           parts: ["part-1", "part-2"],
           qa: "qa-1",
+          files: ["src/a.ts", "docs/"],
           at: "t",
         },
         "parent-2": { key: "", parts: ["part-3"], qa: "", at: "t" },
         "parent-3": { key: "MET-44", parts: [], qa: "qa-3", at: "t" },
+        "parent-4": {
+          key: "MET-45",
+          parts: ["part-4"],
+          at: "t",
+          files: "src/a.ts",
+        },
+      },
+      overlapHolds: {
+        "parent-2": {
+          with: "MET-40",
+          files: ["src/a.ts"],
+          at: "t",
+        },
+        "parent-3": { with: "", files: ["src/a.ts"], at: "t" },
+        "parent-4": { with: "MET-40", files: [3], at: "t" },
       },
     }),
   );
@@ -621,6 +648,7 @@ test("reviewed heads and usage load additively, and an old file still loads", ()
       branch: "met-41-ship-it",
       prUrl: "https://github.test/pull/7",
       at: "t",
+      files: ["src/a.ts"],
     },
   });
   assert.deepEqual(next.splits, {
@@ -628,8 +656,13 @@ test("reviewed heads and usage load additively, and an old file still loads", ()
       key: "MET-40",
       parts: ["part-1", "part-2"],
       qa: "qa-1",
+      files: ["src/a.ts", "docs/"],
       at: "t",
     },
+    "parent-4": { key: "MET-45", parts: ["part-4"], at: "t" },
+  });
+  assert.deepEqual(next.overlapHolds, {
+    "parent-2": { with: "MET-40", files: ["src/a.ts"], at: "t" },
   });
 });
 

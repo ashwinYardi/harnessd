@@ -189,7 +189,8 @@ export function runsDaemonTests(run: string): boolean {
 /** The area a repo path belongs to. Docs may sit in a part of either area (MET-161). */
 export type FileArea = "frontend" | "backend" | "docs" | "other";
 
-function repoPath(file: string): string {
+/** A repo-relative path: trimmed, with a leading `./` or `/` removed. One normalizer (D-096). */
+export function repoPath(file: string): string {
   return file.trim().replace(/^(?:\.\/|\/)+/, "");
 }
 
@@ -228,7 +229,7 @@ export interface PlanPart {
   doneWhen: number[];
   /** Repo-relative paths the part changes. */
   files: string[];
-  /** The Project repo this part runs in (MET-454, D-096); missing means the working repo. */
+  /** The Project repo this part runs in (MET-454, D-097); missing means the working repo. */
   repo?: string;
   /** Ordered steps, one action each. */
   steps: string[];
@@ -624,7 +625,7 @@ export function checkPlan(
   for (const [i, part] of parts.entries()) {
     const path = `parts[${i}]`;
     // A part's repo must be one of the Project's repos; a name outside the list is a shape
-    // error and takes the D-049 one-retry rule (MET-454, D-096).
+    // error and takes the D-049 one-retry rule (MET-454, D-097).
     if (part.repo !== undefined && repos !== undefined) {
       const names = repos.map((entry) => entry.name);
       if (!names.includes(part.repo)) {
@@ -792,7 +793,7 @@ export interface PlanPromptInput {
   calls?: Call[];
   /** The errors that rejected the previous plan; set only on the retry (MET-160). */
   errors?: string[];
-  /** The Project repos a part may name (MET-454, D-096). */
+  /** The Project repos a part may name (MET-454, D-097). */
   repos?: readonly ProjectRepo[];
 }
 
@@ -889,7 +890,7 @@ export interface PlanDeps {
   maxTurns?: number;
   /** `merge.protected_paths`: a part that lists one of them keeps review (D-011, D-084). */
   protectedPaths?: readonly string[];
-  /** The Project repos a part may name (MET-454, D-096). */
+  /** The Project repos a part may name (MET-454, D-097). */
   repos?: readonly ProjectRepo[];
 }
 

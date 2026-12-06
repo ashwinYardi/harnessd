@@ -1410,12 +1410,12 @@ export interface QaRunInput {
 
 export interface QaRunDeps {
   github: GitHub;
-  /** The GitHub client of one repo (MET-454, D-096). Default: `github`. */
+  /** The GitHub client of one repo (MET-454, D-097). Default: `github`. */
   githubFor?: (repoDir: string) => GitHub;
   worktrees: Pick<TaskWorktrees, "checkout" | "remove">;
-  /** The worktree client of one repo (MET-454, D-096). Default: `worktrees`. */
+  /** The worktree client of one repo (MET-454, D-097). Default: `worktrees`. */
   worktreesFor?: (repoDir: string) => Pick<TaskWorktrees, "checkout" | "remove">;
-  /** The absolute repo a part runs in (MET-454, D-096); undefined means the working repo. */
+  /** The absolute repo a part runs in (MET-454, D-097); undefined means the working repo. */
   repoFor?: (part: LinkedIssue) => string | undefined;
   /** The QA agent's harness. */
   adapter: HarnessAdapter;

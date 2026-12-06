@@ -110,6 +110,7 @@ import {
   qaNothingToCheckNotice,
 } from "./notice-resolvers.ts";
 import { type Notifier, NullNotifier } from "./notifier.ts";
+import { overlapEntries } from "./overlap.ts";
 import { OWNER_GATE_HEADING, type OwnerGate, readOwnerGate } from "./owner-gate.ts";
 import {
   type PartQa,
@@ -118,6 +119,7 @@ import {
   type PlanCheckError,
   type PlanRule,
   planIssue,
+  repoPath,
   type SplitPlan,
 } from "./plan.ts";
 import { type AgentMemory, type GrillContext, loadGrillContext } from "./prompt.ts";
@@ -287,7 +289,7 @@ export interface CoordinatorLoopOptions {
   /** The repo: grill and plan runs read it, and its docs are the spec context. */
   repoDir: string;
   /**
-   * The Project repos and their names (MET-454, D-096). The first entry is the working repo:
+   * The Project repos and their names (MET-454, D-097). The first entry is the working repo:
    * the plan, grill, chat, task files and self-update stay there. A part runs in the repo its
    * body names. Unset: only `repoDir`, named by its folder.
    */
@@ -1108,7 +1110,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     recentLogs.push({ at: clock.now().getTime(), line });
     if (recentLogs.length > 200) recentLogs.shift();
   };
-  // The Project repos a part may name (MET-454, D-096). The first is the working repo: the
+  // The Project repos a part may name (MET-454, D-097). The first is the working repo: the
   // grill, plan, chat and task files stay there, and a part with no Repo line runs there.
   const projectRepos: readonly ProjectRepo[] =
     options.repos === undefined || options.repos.length === 0
@@ -1193,7 +1195,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runLastEvidence = new Map<string, string>();
   /** The parent issue id per sub-issue id, for the token sum (D-040). */
   const runParents = new Map<string, string>();
-  /** The absolute repo each part run works in (MET-454, D-096), for ship and sessions. */
+  /** The absolute repo each part run works in (MET-454, D-097), for ship and sessions. */
   const runRepos = new Map<string, string>();
   /** The parent's size as the dispatch last read it, for the UI's budget meter (MET-330). */
   const parentSizes = new Map<string, Issue["size"]>();
@@ -2334,7 +2336,24 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
    */
   async function repairSplits(s: LoopState): Promise<Map<string, string>> {
     const terminal = new Map<string, string>();
-    if (s.splits === undefined) return terminal;
+    /** Drops every hold whose earlier parent left, or whose later parent has no record (D-096). */
+    const pruneHolds = (): boolean => {
+      if (s.overlapHolds === undefined) return false;
+      const keys = new Set(Object.values(s.splits ?? {}).map((record) => record.key));
+      let dropped = false;
+      for (const [laterId, hold] of Object.entries(s.overlapHolds)) {
+        if (!keys.has(hold.with) || s.splits?.[laterId] === undefined) {
+          delete s.overlapHolds[laterId];
+          dropped = true;
+        }
+      }
+      if (Object.keys(s.overlapHolds).length === 0) delete s.overlapHolds;
+      return dropped;
+    };
+    if (s.splits === undefined) {
+      if (pruneHolds()) await save();
+      return terminal;
+    }
     let changed = false;
     for (const [id, record] of Object.entries(s.splits)) {
       let issue: Issue;
@@ -2359,6 +2378,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
     }
     if (changed) await save();
+    if (pruneHolds()) await save();
     return terminal;
   }
 
@@ -3094,7 +3114,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
             ...(shipped.evidence?.section === undefined
               ? {}
               : { evidence: shipped.evidence.section }),
+            ...(shipped.changedFiles === undefined
+              ? {}
+              : { files: shipped.changedFiles.map(repoPath) }),
           };
+          // A ship can show a build-time overlap the plan did not: hold the later parent
+          // until the earlier one is Done or Canceled (D-096).
+          if (
+            parentId !== undefined &&
+            shipped.changedFiles !== undefined &&
+            shipped.changedFiles.length > 0
+          ) {
+            await holdForBuildOverlap(s, parentId, shipped.changedFiles.map(repoPath));
+          }
           log(`${entry.issueKey}: ${shipped.created ? "opened" : "updated"} PR ${shipped.prUrl}`);
           const scope = shipped.outOfScope;
           if (scope !== undefined && scope.unexplained.length > 0) {
@@ -3791,6 +3823,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
    */
   async function advanceUnqaParts(s: LoopState): Promise<void> {
     for (const [parentId, record] of Object.entries(s.splits ?? {})) {
+      // A build-time overlap holds the later parent: nothing of it starts, merges included.
+      if (s.overlapHolds?.[parentId] !== undefined) continue;
       const shipped = record.parts.filter((id) => s.shipped?.[id] !== undefined);
       if (shipped.length === 0 && record.qa === undefined) continue;
       let parent: Issue;
@@ -4463,10 +4497,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // A re-split keeps the record's first time: admission is oldest first (D-050). Only a
       // new record, after the owner canceled every part, gets a new time (MET-210).
       const at = state.splits[issue.id]?.at ?? clock.now().toISOString();
+      // The union of the plan's Files lists, so a later parent's overlap is known before its
+      // parts start (D-096).
+      const files = [
+        ...new Set(plan.parts.flatMap((part) => part.files.map(repoPath)).filter((f) => f !== "")),
+      ];
       state.splits[issue.id] = {
         key: issue.key,
         parts: result.parts.map((part) => part.id),
         ...(result.qa === undefined ? {} : { qa: result.qa.id }),
+        files,
         at,
       };
       if (result.parts.some((part) => part.state === "Ready" || part.state === "In Progress")) {
@@ -4518,6 +4558,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
    * in Needs input: it keeps its slot until the owner moves it on. repairSplits drops a
    * record at Done or Canceled, and splitReady drops one whose recorded parts were all
    * canceled. Oldest split record first, so the earliest parent holds the first slot.
+   * Each parent carries the files it still holds, for the overlap gate (D-096).
    */
   async function inFlightParents(
     s: LoopState | undefined,
@@ -4526,35 +4567,187 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (s?.splits === undefined) return [];
     const out: InFlightParent[] = [];
     for (const [id, record] of Object.entries(s.splits)) {
-      const parent = { id, key: record.key, at: record.at, needsInput: false };
+      const parent: InFlightParent = {
+        id,
+        key: record.key,
+        at: record.at,
+        needsInput: false,
+        files: "all",
+      };
       // A Ready parent is in flight while its record stands; splitReady dropped an all-canceled
       // record before this read.
-      if (ready?.has(id) === true) {
-        out.push(parent);
-        continue;
-      }
-      let issue: Issue;
-      try {
-        issue = await linear.getIssue(id);
-      } catch {
-        // Its state is unknown: count it, so a grill never overfills the limit.
-        out.push(parent);
-        continue;
-      }
-      if (!endsParentSlot(issue.state)) {
+      if (ready?.has(id) !== true) {
+        let issue: Issue;
+        try {
+          issue = await linear.getIssue(id);
+        } catch {
+          // Its state is unknown: count it, so a grill never overfills the limit.
+          out.push(await withFiles(s, parent, record));
+          continue;
+        }
+        if (endsParentSlot(issue.state)) continue;
         parent.needsInput = issue.state.toLowerCase() === "needs input";
-        out.push(parent);
       }
+      out.push(await withFiles(s, parent, record));
     }
     return out.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.key.localeCompare(b.key));
   }
 
-  /** The parents admitted now: the first max_parents in flight, oldest split record first. */
+  /** A counted file set, or `all` when an old split record has no `files` (D-096). */
+  type CountedFiles = string[] | "all";
+
+  /**
+   * The files a parent still holds: the planned files of its parts that are not Done or
+   * merged, plus the changed files of its shipped parts that are not merged (D-096). A
+   * record from before the key existed fails closed: it overlaps everything.
+   */
+  async function countedFiles(
+    s: LoopState,
+    id: string,
+    record: NonNullable<LoopState["splits"]>[string],
+  ): Promise<CountedFiles> {
+    if (record.files === undefined) return "all";
+    let children: LinkedIssue[];
+    try {
+      children = await linear.listChildren(id);
+    } catch {
+      return "all";
+    }
+    const byId = new Map(children.map((child) => [child.id, child]));
+    const files: string[] = [];
+    for (const partId of record.parts) {
+      // A merged part is on main, and a later worktree is cut from main (D-096).
+      const merged = (s.merges ?? []).some((entry) =>
+        entry.prs.some((pr) => pr.partId === partId && pr.mergedAt !== undefined),
+      );
+      if (merged) continue;
+      const part = byId.get(partId);
+      const state = part?.state.toLowerCase();
+      if (state === "done" || (state !== undefined && isCanceledState(state))) continue;
+      if (part !== undefined) files.push(...briefFiles(part.description).map(repoPath));
+      const shipped = s.shipped?.[partId];
+      if (shipped?.files !== undefined) files.push(...shipped.files.map(repoPath));
+    }
+    return [...new Set(files.filter((file) => file !== ""))];
+  }
+
+  /** Attaches the counted files and any build-time hold to an in-flight parent (D-096). */
+  async function withFiles(
+    s: LoopState,
+    parent: InFlightParent,
+    record: NonNullable<LoopState["splits"]>[string],
+  ): Promise<InFlightParent> {
+    const hold = s.overlapHolds?.[parent.id];
+    return {
+      ...parent,
+      files: await countedFiles(s, parent.id, record),
+      ...(hold === undefined ? {} : { hold: { with: hold.with, files: hold.files } }),
+    };
+  }
+
+  /** The earlier parents a set of files overlaps, and the files they share (D-096). */
+  function sharedFiles(files: CountedFiles, other: CountedFiles): string[] | undefined {
+    if (files === "all" && other === "all") return ["*"];
+    if (files === "all") return other.length > 0 ? [...other] : ["*"];
+    if (other === "all") return files.length > 0 ? [...files] : ["*"];
+    const shared = overlapEntries(files, other);
+    return shared.length > 0 ? shared : undefined;
+  }
+
+  /** The earlier in-flight parent whose files overlap, if any (D-096). */
+  function firstOverlap(
+    parent: InFlightParent,
+    earlier: readonly InFlightParent[],
+  ): { with: string; files: string[] } | undefined {
+    for (const other of earlier) {
+      const files = sharedFiles(parent.files, other.files);
+      if (files !== undefined) return { with: other.key, files };
+    }
+    return undefined;
+  }
+
+  /** The overlap wait lines seen last, so one logs once per change (D-096, D-050). */
+  const overlapWaited = new Map<string, string>();
+
+  /**
+   * Writes a build-time hold when a ship's changed files hit another in-flight parent's files
+   * (D-096). The later parent, by split record time, is held; the earlier one never pauses.
+   * An earlier parent's builder that strays outside its Files list can hold a later parent too.
+   */
+  async function holdForBuildOverlap(
+    s: LoopState,
+    parentId: string,
+    changed: readonly string[],
+  ): Promise<void> {
+    const flights = await inFlightParents(s);
+    const mine = flights.find((parent) => parent.id === parentId);
+    if (mine === undefined) return;
+    const before = Object.keys(s.overlapHolds ?? {}).length;
+    const set = (laterId: string, withKey: string, files: readonly string[]): void => {
+      s.overlapHolds ??= {};
+      if (s.overlapHolds[laterId] !== undefined) return;
+      s.overlapHolds[laterId] = {
+        with: withKey,
+        files: [...new Set(files)].sort(),
+        at: clock.now().toISOString(),
+      };
+    };
+    for (const other of flights) {
+      if (other.id === parentId) continue;
+      const shared = sharedFiles([...changed], other.files);
+      if (shared === undefined) continue;
+      if (Date.parse(other.at) < Date.parse(mine.at)) {
+        // Mine is the later parent: the first earlier overlap is the earliest blocker.
+        set(mine.id, other.key, shared);
+        continue;
+      }
+      // The other parent is later: it waits; mine never pauses.
+      set(other.id, mine.key, shared);
+    }
+    if (Object.keys(s.overlapHolds ?? {}).length !== before) await save();
+  }
+
+  /**
+   * The parents admitted now: within max_parents, no build-time hold and no file overlap
+   * against an earlier parent (D-050, D-096). The overlap gate applies only when
+   * `max_parents` is 2 or more; with the default 1 nothing changes. A later parent that
+   * overlaps is in flight and keeps its slot, but it is not admitted.
+   */
   function admittedParents(inFlight: InFlightParent[]): {
     ids: Set<string>;
     parents: InFlightParent[];
   } {
-    const parents = inFlight.slice(0, config.limits.max_parents);
+    const limit = config.limits.max_parents;
+    if (limit < 2) {
+      overlapWaited.clear();
+      const parents = inFlight.slice(0, limit);
+      return { ids: new Set(parents.map((p) => p.id)), parents };
+    }
+    const parents: InFlightParent[] = [];
+    const earlier: InFlightParent[] = [];
+    const waiting = new Set<string>();
+    for (const [index, parent] of inFlight.entries()) {
+      const within = index < limit;
+      let blocked: { with: string; files: string[] } | undefined;
+      if (within) {
+        const hold =
+          parent.hold !== undefined && earlier.some((other) => other.key === parent.hold?.with)
+            ? parent.hold
+            : undefined;
+        blocked = hold ?? firstOverlap(parent, earlier);
+        if (blocked === undefined) parents.push(parent);
+      }
+      if (within && blocked !== undefined) {
+        waiting.add(parent.id);
+        const next = `${blocked.with}|${[...blocked.files].sort().join("|")}`;
+        if (overlapWaited.get(parent.id) !== next) {
+          overlapWaited.set(parent.id, next);
+          log(`${parent.key} waits, overlaps ${blocked.with} on ${blocked.files.join(", ")}`);
+        }
+      }
+      earlier.push(parent);
+    }
+    for (const id of [...overlapWaited.keys()]) if (!waiting.has(id)) overlapWaited.delete(id);
     return { ids: new Set(parents.map((p) => p.id)), parents };
   }
 
@@ -4702,6 +4895,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // the parent back to Ready on purpose.
       if (state?.splits !== undefined) {
         delete state.splits[issue.id];
+        // Its hold, or a later parent's hold against it, ends with the record (D-096).
+        if (state.overlapHolds !== undefined) {
+          for (const [laterId, hold] of Object.entries(state.overlapHolds)) {
+            if (hold.with === record.key || laterId === issue.id)
+              delete state.overlapHolds[laterId];
+          }
+          if (Object.keys(state.overlapHolds).length === 0) delete state.overlapHolds;
+        }
         await save();
       }
       work.push({ issue, grill: true });
@@ -4737,8 +4938,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (waitingParents.length > 0) {
       // The line names the parents that hold the slots, recomputed so a grill started in this
       // tick is in the set. A parent left waiting logs again only when that set changes (D-050).
-      const now = admittedParents(await inFlightParents(state, ready));
-      for (const item of waitingParents) noteWait(item.id, item.key, now.parents, waits);
+      const now = await inFlightParents(state, ready);
+      for (const item of waitingParents) noteWait(item.id, item.key, now, waits);
     }
     if (state !== undefined) await reportBuilding(state);
   }
@@ -5233,6 +5434,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           }
         },
         maxFailures: config.limits.qa_max_failures,
+        skipParents: new Set(Object.keys(s.overlapHolds ?? {})),
         onMerged(entry, pr, at) {
           // Use the ship observation, which is persisted separately from the transient run.
           const ship = studioMetrics?.tickets[entry.parentId]?.ships?.[pr.partId];
@@ -5331,6 +5533,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       await dispatchEligible(s, report, waiting, parentStates, gateAttempts);
     } finally {
       dispatching = false;
+      // A tick with no denied gate call ends the Project's slot wait (MET-446).
+      options.scheduler?.endTick();
     }
     clearWaits(waiting);
     await save();

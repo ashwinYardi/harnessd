@@ -1,0 +1,22 @@
+# D-096 Admit a second parent only when its planned files do not overlap
+
+Status: accepted 2026-12-06. Issue: MET-448 (parent MET-363). Amends D-050 and D-057. References D-039, D-044, D-069, D-091 and D-092.
+
+D-050 keeps one parent in flight by default. This record adds the rule for a repo that sets `limits.max_parents` to 2 or more. A later split parent runs only when its planned files do not overlap the files an earlier in-flight parent still holds.
+
+- `limits.max_parents` stays the cap and keeps its default of 1. With the default the loop still runs one parent at a time. The overlap gate is an extra gate and applies only when `max_parents` is 2 or more.
+- At split, the split record stores the union of every part's Files list as an optional `files` array. The paths are repo-relative and normalized with `repoPath`. A re-split updates the array. An old file loads without it.
+- Two planned entries overlap after normalization when they name the same path, when one is a folder that holds the other, or when one is a glob that matches the other. A folder entry ends in `/` or is a parent folder of the other path. An "area" means a folder or glob entry in a Files list. It never means the coarse `fileArea` class (backend, frontend, docs, other).
+- Admission stays by split record time, oldest first. A parent is admitted only when it is within `max_parents`, has no `overlapHolds` entry, and its files do not overlap the counted files of any parent with an earlier split record. A later parent that overlaps is in flight and keeps its `max_parents` slot (D-050, D-057), but it is not admitted. Its parts, reviews, QA and merge-gate merges wait through the existing non-admitted path. The grill rule does not change: a second parent may grill and plan when a `max_parents` slot is free.
+- The counted files of an earlier parent are the planned files of its parts that are not Done or merged, plus the changed files of its shipped parts that are not merged. A merged part is on main, and a later worktree is cut from main, so its files no longer count. The shipped record keeps those changed files as an optional `files` list, so a restart counts them.
+- A parent whose split record has no `files`, from before this change, counts as overlapping everything. It fails closed and blocks a second parent until it is Done or Canceled.
+- A parent that waits on an overlap logs one line per change of its blocker set and file list: `<key> waits, overlaps <earlier key> on <file>, <file>`. It reuses the in-memory dedup of the D-050 wait line. It posts no Linear comment, sends no notice and makes no Needs-input move.
+- At each ship step of a part of either parent, the loop takes the files the PR really changes: the diff against the branch point, minus sync output. The ship step already computes them for the MET-289 scope note. The loop compares them with the other in-flight parent's counted files. On an overlap it writes `overlapHolds[<later parent id>] = { with: <earlier key>, files: [...], at }`, by split record time, and saves `loop.json`. The earlier parent never pauses. The check also runs when the earlier parent's builder strays outside its own Files list.
+- While an `overlapHolds` entry stands, the loop does not admit that parent. No new part run, review, QA or merge-gate merge starts for it. A run of it already in flight finishes and ships, and then its PR waits. The hold ends and the entry is deleted when the earlier parent is Done or Canceled. The later parent then goes on, and the babysit step handles a branch that is behind or in conflict (D-069).
+- Parents in different Projects never check each other. The gate lives inside one Project loop's admission (D-091, D-092).
+
+The keys `splits[].files`, `shipped[].files` and `overlapHolds` are additive and optional, and the loader drops a malformed entry. This follows D-044, D-053, D-084 and D-095. No route, config key or protected path changes, so this is no D-011 trigger. The owner decided the behaviour on 2026-12-01.
+
+docs/LOOP.md "Split" and "Dispatch" describe the stored files union, the overlap gate, the wait line and the hold. docs/CONFIG.md describes the `max_parents` rule.
+
+Why: the owner wants a second parent to start in a repo when its work does not overlap the parent in flight. A planned-file check keeps two parents from building the same files. A build-time check catches the case the plan did not show, and it holds the later parent instead of wasting a build and an extra QA round.

@@ -125,7 +125,7 @@ test("markers round-trip and number repeated roles", () => {
   ]);
 });
 
-test("the Repo line is the first brief line before Goal; no line means the working repo (MET-454, D-096)", async () => {
+test("the Repo line is the first brief line before Goal; no line means the working repo (MET-454, D-097)", async () => {
   const repos = [
     { name: "api", path: "/w/api", origin: "acme/api" },
     { name: "web", path: "/w/web" },

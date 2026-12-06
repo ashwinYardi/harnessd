@@ -185,14 +185,14 @@ export interface MergeDeps {
     | "rerunFailed"
     | "openReviewThreads"
   >;
-  /** The GitHub client of one repo (MET-454, D-096). Default: `github`. */
+  /** The GitHub client of one repo (MET-454, D-097). Default: `github`. */
   githubFor?: (repoDir: string) => MergeDeps["github"];
   linear: MergeLinear;
   notifier: Notifier;
   config: MergeConfig;
-  /** The repo's own `[merge]` table (MET-454, D-096). Default: `config`. */
+  /** The repo's own `[merge]` table (MET-454, D-097). Default: `config`. */
   configFor?: (repoDir: string) => Promise<MergeConfig> | MergeConfig;
-  /** The absolute repo a part's PR lives in (MET-454, D-096). */
+  /** The absolute repo a part's PR lives in (MET-454, D-097). */
   repoFor?: (pr: MergePr, entry: PendingMerge) => string | undefined;
   /**
    * True when the part needs a reviewer approval at its head before it merges. Called each
@@ -209,6 +209,10 @@ export interface MergeDeps {
   maxFailures: number;
   /** The pause flag, re-read before each PR and right before each merge (MET-15). */
   paused: () => boolean | Promise<boolean>;
+  /**
+   * Parent ids the file overlap gate holds: no new merge of their PRs starts (D-096).
+   */
+  skipParents?: ReadonlySet<string>;
   /** Persists the state; called before anything irreversible is reported. */
   save: () => Promise<void>;
   onMerged?: (entry: PendingMerge, pr: MergePr, at: string) => void;
@@ -746,7 +750,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         await deps.save();
         return true;
       }
-      // Route every read and write to the part's own repo (MET-454, D-096).
+      // Route every read and write to the part's own repo (MET-454, D-097).
       const repo = deps.repoFor?.(pr, entry);
       const gh = repo === undefined ? deps.github : (deps.githubFor?.(repo) ?? deps.github);
       const mergeConfig =
@@ -963,6 +967,8 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
   }
 
   for (const entry of [...state.merges]) {
+    // A build-time overlap holds the later parent: its PRs wait (D-096).
+    if (deps.skipParents?.has(entry.parentId) === true) continue;
     if (!(await advance(entry))) break;
   }
   return report;

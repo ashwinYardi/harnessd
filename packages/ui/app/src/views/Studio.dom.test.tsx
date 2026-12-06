@@ -804,8 +804,42 @@ test("one Project unavailable: its lane shows the error and the rest render", as
   ).toBeGreaterThan(0);
 });
 
-test("a Project the scheduler denied a slot shows the scheduler's wait line in its lane", async () => {
-  // web runs with nothing admitted, api builds, and the log holds the scheduler's denial.
+test("a fresh view shows the wait from the snapshot, with no wait line in the log", async () => {
+  // web runs with nothing admitted; its snapshot carries the scheduler's live admission view.
+  // The log holds 500 newer lines and no wait line: the view reads no log at all (MET-446).
+  scoped["/api/projects/web/studio"] = {
+    at: ago(0),
+    lanes: [],
+    merges: [],
+    slotWait: { holders: ["api"] },
+  };
+  scoped["/api/projects/web/board"] = {
+    fetchedAt: ago(0),
+    issues: [issue("MET-90", "Ready")],
+  };
+  reads["/api/logs"] = {
+    lines: Array.from({ length: 500 }, (_, i) => ({
+      seq: i + 1,
+      at: ago(0),
+      source: "loop",
+      level: "info",
+      text: `api: line ${i + 1}`,
+    })),
+  };
+  await renderAllProjects();
+  const web = () =>
+    qa('[data-slot="all-project"]').find((s) => s.getAttribute("data-project") === "web");
+  expect(web()?.querySelector('[data-slot="all-wait"]')?.textContent).toBe(
+    "web waits, api is building",
+  );
+  // A later snapshot with no slotWait clears the line: a slot came free.
+  await push("studio", { project: "web", at: ago(0), lanes: [], merges: [] });
+  await settle();
+  expect(web()?.querySelector('[data-slot="all-wait"]')).toBeNull();
+});
+
+test("a wait line in the log with no slotWait in the snapshot shows no wait line", async () => {
+  // The log line is history; only the snapshot's live admission view counts (MET-446).
   scoped["/api/projects/web/studio"] = { at: ago(0), lanes: [], merges: [] };
   scoped["/api/projects/web/board"] = {
     fetchedAt: ago(0),
@@ -817,46 +851,17 @@ test("a Project the scheduler denied a slot shows the scheduler's wait line in i
     ],
   };
   await renderAllProjects();
-  const web = qa('[data-slot="all-project"]').find((s) => s.getAttribute("data-project") === "web");
-  expect(web?.querySelector('[data-slot="all-wait"]')?.textContent).toBe(
-    "web waits, api is building",
-  );
-});
-
-test("with a free Project slot there is no wait line: Ready work and a builder are not a denial", async () => {
-  // max_projects = 2 and api holds one slot: web has Ready work, but the scheduler denied
-  // nothing, so the log holds no wait line.
-  scoped["/api/projects/web/studio"] = { at: ago(0), lanes: [], merges: [] };
-  scoped["/api/projects/web/board"] = {
-    fetchedAt: ago(0),
-    issues: [issue("MET-90", "Ready")],
-  };
-  reads["/api/logs"] = { lines: [] };
-  await renderAllProjects();
   expect(q('[data-slot="all-wait"]')).toBeNull();
-});
-
-test("an old denial whose holders changed shows no wait line: a slot came free since", async () => {
-  // max_projects = 2: web was denied while api and docs held the slots. docs has released
-  // its slot (it builds nothing now), so the scheduler can admit web: no wait line.
-  scoped["/api/projects/web/studio"] = { at: ago(0), lanes: [], merges: [] };
-  scoped["/api/projects/web/board"] = {
-    fetchedAt: ago(0),
-    issues: [issue("MET-90", "Ready")],
-  };
-  reads["/api/logs"] = {
-    lines: [
-      {
-        seq: 7,
-        at: ago(1),
-        source: "loop",
-        level: "info",
-        text: "web waits, api, docs are building",
-      },
-    ],
-  };
-  await renderAllProjects();
-  expect(q('[data-slot="all-wait"]')).toBeNull();
+  // A live snapshot that starts a wait shows it.
+  await push("studio", {
+    project: "web",
+    at: ago(0),
+    lanes: [],
+    merges: [],
+    slotWait: { holders: ["api", "docs"] },
+  });
+  await settle();
+  expect(q('[data-slot="all-wait"]')?.textContent).toBe("web waits, api, docs are building");
 });
 
 test("a failed board read is not a clean day: the panel names the failure with one Retry", async () => {

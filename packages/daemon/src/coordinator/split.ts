@@ -21,12 +21,12 @@ export const PART_MARKER_PREFIX = "harnessd part: ";
 
 const MARKER = /^harnessd part: ((backend|frontend|qa)(?:-(\d+))?)[ \t]*$/m;
 
-/** The repo a part body names: `**Repo**: <name> (<origin slug>)` (MET-454, D-096). */
+/** The repo a part body names: `**Repo**: <name> (<origin slug>)` (MET-454, D-097). */
 const REPO_LINE = /^\s*\*\*Repo\*\*:\s*([^\s(]+)/m;
 
 /**
  * The repo name a part body names. A body with no Repo line runs in the working repo, so an
- * older part still works (MET-454, D-096).
+ * older part still works (MET-454, D-097).
  */
 export function readPartRepo(description: string): string | undefined {
   return REPO_LINE.exec(description)?.[1];
@@ -172,7 +172,7 @@ export function formatPartDescription(
   // A part from before these fields, or a hand-made plan, gets repo QA and a review (D-084).
   const qa: PartQa = part.qa ?? "repo";
   const review: PartReview = part.review ?? "yes";
-  // The repo the part runs in: its plan field, else the working repo (MET-454, D-096).
+  // The repo the part runs in: its plan field, else the working repo (MET-454, D-097).
   const repoName = part.repo ?? repos[0]?.name;
   const repo = repoName === undefined ? undefined : repos.find((entry) => entry.name === repoName);
   const lines = [
@@ -253,7 +253,7 @@ export function formatQaDescription(parent: Issue, parts: readonly LinkedIssue[]
 export interface SplitOptions {
   /** `merge.protected_paths`, for the review floor (D-011, D-084). */
   protectedPaths?: readonly string[];
-  /** The Project repos a part names in its Repo line (MET-454, D-096). */
+  /** The Project repos a part names in its Repo line (MET-454, D-097). */
   repos?: readonly ProjectRepo[];
 }
 

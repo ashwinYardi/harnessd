@@ -51,6 +51,13 @@ export interface InFlightParent {
   at: string;
   /** True while Linear shows it in Needs input: it holds its slot but nothing of it starts. */
   needsInput: boolean;
+  /**
+   * The files this parent still holds: its live parts' planned files plus its shipped parts'
+   * changed files, or `all` when an old split record has no `files` (D-096, fail closed).
+   */
+  files: string[] | "all";
+  /** The build-time overlap that keeps it unadmitted, if any (D-096). */
+  hold?: { with: string; files: string[] };
 }
 
 /** A run this process started. */
@@ -88,12 +95,12 @@ export interface ReviewRoundDeps {
   config: MergedConfig;
   linear: LoopLinear;
   github: GitHub;
-  /** The GitHub client of one repo (MET-454, D-096). Default: `github`. */
+  /** The GitHub client of one repo (MET-454, D-097). Default: `github`. */
   githubFor?: (repoDir: string) => GitHub;
   worktrees: TaskWorktrees;
-  /** The worktree client of one repo (MET-454, D-096). Default: `worktrees`. */
+  /** The worktree client of one repo (MET-454, D-097). Default: `worktrees`. */
   worktreesFor?: (repoDir: string) => TaskWorktrees;
-  /** The absolute repo a part runs in (MET-454, D-096). Default: `repoDir`. */
+  /** The absolute repo a part runs in (MET-454, D-097). Default: `repoDir`. */
   repoFor?: (part: { description: string }) => string;
   adapters: Partial<Record<HarnessId, HarnessAdapter>>;
   clock: LoopClock;
@@ -332,7 +339,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     onQuestion,
   } = deps;
 
-  /** The repo a part runs in (MET-454, D-096). */
+  /** The repo a part runs in (MET-454, D-097). */
   const repoOf = (part: { description: string }): string => deps.repoFor?.(part) ?? repoDir;
   /** The GitHub client of a part's repo. */
   const githubOf = (part: { description: string }): GitHub =>

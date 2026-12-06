@@ -131,7 +131,7 @@ export interface PartSession {
   worktree: string;
   branch: string;
   at: string;
-  /** The absolute repo the part ran in (MET-454, D-096); missing means the working repo. */
+  /** The absolute repo the part ran in (MET-454, D-097); missing means the working repo. */
   repo?: string;
 }
 
@@ -143,7 +143,7 @@ export interface MergePr {
   url: string;
   /** The head QA reviewed and approved. Only this commit is ever merged. */
   sha: string;
-  /** The absolute repo the part's PR lives in (MET-454, D-096); missing means the working repo. */
+  /** The absolute repo the part's PR lives in (MET-454, D-097); missing means the working repo. */
   repo?: string;
   /** Set once the PR is merged, by harnessd or by a human. */
   mergedAt?: string;
@@ -193,8 +193,10 @@ export interface ShippedPart {
   at: string;
   /** The report's Evidence section at this ship, for the reviewer and QA (D-066). */
   evidence?: string;
-  /** The absolute repo the part ran in (MET-454, D-096); missing means the working repo. */
+  /** The absolute repo the part ran in (MET-454, D-097); missing means the working repo. */
   repo?: string;
+  /** The files the PR changed at this ship, for the overlap gate (D-096). Optional. */
+  files?: string[];
 }
 
 /** What QA decided about one part at one PR head (D-040). */
@@ -307,6 +309,21 @@ export interface SplitRecord {
   parts: string[];
   /** The QA sub-issue id. Absent when every part has QA none (D-084). */
   qa?: string;
+  /** The union of the parts' Files lists, repo-relative and normalized (D-096). */
+  files?: string[];
+  at: string;
+}
+
+/**
+ * A later parent held because its work overlaps an earlier parent in flight (D-096). Written
+ * at a ship step when the PR's changed files hit the earlier parent's files. Optional for old
+ * files.
+ */
+export interface OverlapHold {
+  /** The earlier parent's key. */
+  with: string;
+  /** The overlapping files, repo-relative and normalized. */
+  files: string[];
   at: string;
 }
 
@@ -517,6 +534,8 @@ export interface LoopState {
   usageBaseline?: Record<string, UsageBaseline>;
   /** Parents the loop split, per parent issue id (MET-154). Optional for old files. */
   splits?: Record<string, SplitRecord>;
+  /** Later parents held by a build-time file overlap, per later parent id (D-096). */
+  overlapHolds?: Record<string, OverlapHold>;
   /** The last session of each part run, per part id (MET-156). Optional for old files. */
   sessions?: Record<string, PartSession>;
   /** The files the last scope note named, per part id, so a send-back notes a set once (MET-289). */
@@ -1073,6 +1092,9 @@ function shippedParts(value: unknown): Record<string, ShippedPart> {
       ...(typeof p.evidence === "string" ? { evidence: p.evidence } : {}),
       // An old file has no repo: it ran in the working repo. A malformed value drops only it.
       ...(typeof p.repo === "string" && p.repo !== "" ? { repo: p.repo } : {}),
+      ...(Array.isArray(p.files) && p.files.every((f) => typeof f === "string" && f !== "")
+        ? { files: p.files }
+        : {}),
     };
   }
   return out;
@@ -1093,8 +1115,26 @@ function splitRecords(value: unknown): Record<string, SplitRecord> {
       key: s.key,
       parts: s.parts,
       ...(s.qa === undefined ? {} : { qa: s.qa }),
+      ...(Array.isArray(s.files) && s.files.every((f) => typeof f === "string" && f !== "")
+        ? { files: s.files }
+        : {}),
       at: s.at,
     };
+  }
+  return out;
+}
+
+function overlapHoldRecords(value: unknown): Record<string, OverlapHold> {
+  const out: Record<string, OverlapHold> = {};
+  if (typeof value !== "object" || value === null) return out;
+  for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const h = raw as Partial<OverlapHold>;
+    if (typeof h.with !== "string" || h.with === "") continue;
+    if (!Array.isArray(h.files) || !h.files.every((f) => typeof f === "string" && f !== ""))
+      continue;
+    if (typeof h.at !== "string" || h.at === "") continue;
+    out[id] = { with: h.with, files: h.files, at: h.at };
   }
   return out;
 }
@@ -1492,6 +1532,9 @@ export function parseLoopState(text: string): LoopState {
       ? {}
       : { usageBaseline: usageBaselines(raw.usageBaseline) }),
     ...(raw.splits === undefined ? {} : { splits: splitRecords(raw.splits) }),
+    ...(raw.overlapHolds === undefined
+      ? {}
+      : { overlapHolds: overlapHoldRecords(raw.overlapHolds) }),
     ...(raw.sessions === undefined ? {} : { sessions: partSessions(raw.sessions) }),
     ...(raw.scopeNotes === undefined ? {} : { scopeNotes: scopeNotes(raw.scopeNotes) }),
     ...(raw.harnessSwitch === undefined
