@@ -1355,7 +1355,7 @@ export async function settleReview(
     // The record names the part, so the parent's reason names its child (MET-440).
     const why = {
       reason: upperFirst(detail),
-      next: question === undefined ? NEXT_STEP.reviewRetry(part.key) : NEXT_STEP.answer,
+      next: question === undefined ? NEXT_STEP.reviewRetry(part.key, parent.key) : NEXT_STEP.answer,
     };
     await safely(`move ${parent.key} to Needs input`, () => toNeedsInput(parent, why));
     await safely(`move ${part.key} to Needs input`, () => toNeedsInput(part, why));

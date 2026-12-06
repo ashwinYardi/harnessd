@@ -20,7 +20,7 @@ import type {
 } from "../github/client.ts";
 import type { TaskSource } from "../tasks/source.ts";
 import { BABYSIT_MAX_FIXES, BEHIND_LINE, babysitStep, describeCheck } from "./babysit.ts";
-import { NEXT_STEP, needsInputRecorder } from "./needs-input.ts";
+import { NEXT_STEP, needsInputRecorder, qaParentReason } from "./needs-input.ts";
 import type { Notice, NoticeIssue, NoticePr, Notifier } from "./notifier.ts";
 import type { PrReview } from "./qa.ts";
 import { isCanceledState, isWorkPart } from "./split.ts";
@@ -481,14 +481,18 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         `**harnessd merge**: ${reason} and it still cannot merge (D-069). ${entry.qaId === "" ? entry.parentKey : `${entry.qaKey} and ${entry.parentKey}`} ${entry.qaId === "" ? "is" : "are"} in Needs input, and nothing is sent back again.\n\n${lines.join("\n")}\n`,
       ),
     );
-    const next = entry.qaId === "" ? NEXT_STEP.mergeGate(keys) : NEXT_STEP.qa(entry.qaKey);
+    const next =
+      entry.qaId === "" ? NEXT_STEP.mergeGate(keys) : NEXT_STEP.qa(entry.qaKey, entry.parentKey);
     if (entry.qaId !== "") {
       await safely(`move ${entry.qaKey} to Needs input`, () =>
         toNeedsInput({ id: entry.qaId, key: entry.qaKey }, { reason, next }),
       );
     }
     await safely(`move ${entry.parentKey} to Needs input`, () =>
-      toNeedsInput({ id: entry.parentId, key: entry.parentKey }, { reason, next }),
+      toNeedsInput(
+        { id: entry.parentId, key: entry.parentKey },
+        { reason: entry.qaId === "" ? reason : qaParentReason(entry.qaKey, reason), next },
+      ),
     );
     await safely("send the notice", () =>
       deps.notifier.notify({

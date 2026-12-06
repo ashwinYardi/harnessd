@@ -2100,7 +2100,10 @@ test("a cap escalation whose parent move fails retries with the cap reason (MET-
       records[id]?.reason ?? "",
       new RegExp(`^Review round cap reached on ${fx.part.key}: the review sent it back`),
     );
-    assert.equal(records[id]?.next, `Move ${fx.part.key} to In Review to retry.`);
+    assert.equal(
+      records[id]?.next,
+      `Move ${fx.part.key} to In Review and ${fx.parent.key} to In Progress to retry.`,
+    );
     assert.ok(!Number.isNaN(Date.parse(records[id]?.at ?? "")), "an ISO time");
   }
 });
@@ -2551,7 +2554,10 @@ test("a second capped review at the doubled cap goes to Needs input with both ca
         `^Review was not judged twice on ${fx.part.key} PR #7 at \\S*: turn cap \\(30 turns\\); turn cap \\(60 turns\\)`,
       ),
     );
-    assert.equal(records[id]?.next, `Move ${fx.part.key} to In Review to retry.`);
+    assert.equal(
+      records[id]?.next,
+      `Move ${fx.part.key} to In Review and ${fx.parent.key} to In Progress to retry.`,
+    );
     assert.ok(!Number.isNaN(Date.parse(records[id]?.at ?? "")), "an ISO time");
   }
 });

@@ -40,6 +40,14 @@ export function upperFirst(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+/**
+ * The parent's reason when a path also moves its QA sub-issue: the QA key comes first, so the
+ * 300-character cut never drops it (MET-440 R3).
+ */
+export function qaParentReason(qaKey: string, reason: string): string {
+  return `QA ${qaKey} needs input: ${reason}`;
+}
+
 /** Writes or replaces an issue's record. */
 export function recordNeedsInput(
   state: Pick<LoopState, "needsInput">,
@@ -58,19 +66,25 @@ export function recordNeedsInput(
 }
 
 /**
- * Drops the record of every issue the tick read shows outside Needs input. Issues the read
- * does not show keep their record. Returns true when a record was dropped.
+ * Reconciles the records with a board read (MET-440): drops the record of every issue the read
+ * shows outside Needs input. Issues the read does not show keep their record. With `readAt`,
+ * a record written after the read keeps its place, so a cached board from before the move never
+ * clears it. Returns true when a record was dropped.
  */
 export function clearNeedsInput(
   state: Pick<LoopState, "needsInput">,
   seen: Iterable<{ id: string; state: string }>,
+  readAt?: string,
 ): boolean {
   const records = state.needsInput;
   if (records === undefined) return false;
+  const readTime = readAt === undefined ? undefined : Date.parse(readAt);
   let changed = false;
   for (const issue of seen) {
-    if (records[issue.id] === undefined) continue;
+    const record = records[issue.id];
+    if (record === undefined) continue;
     if (issue.state.toLowerCase() === "needs input") continue;
+    if (readTime !== undefined && Date.parse(record.at) > readTime) continue;
     delete records[issue.id];
     changed = true;
   }
@@ -98,14 +112,21 @@ export function needsInputRecorder(deps: {
 
 /** The fixed next steps, so each path names the same owner action (MET-440). */
 export const NEXT_STEP = {
-  reviewRetry: (partKey: string) => `Move ${partKey} to In Review to retry.`,
-  qa: (qaKey: string) => `Fix or answer, then move ${qaKey} to Ready.`,
+  /**
+   * A child of a split parent waits while the parent is in Needs input (review-round.ts and
+   * the loop's dispatch skip it), so the step names both issues and both states (MET-440 R1).
+   */
+  reviewRetry: (partKey: string, parentKey: string) =>
+    `Move ${partKey} to In Review and ${parentKey} to In Progress to retry.`,
+  qa: (qaKey: string, parentKey: string) =>
+    `Fix or answer, then move ${qaKey} to Ready and ${parentKey} to In Progress.`,
   plan: "Edit the ticket's Done when or brief, then move it to Ready.",
   answer: "Answer the question in the chat, then move it to Ready.",
   tokenBudget: "Move it to Ready to continue with a fresh count.",
   readComment: "Read the comment, then move it to Ready.",
   mergeGate: (prOrKey: string) => `Fix ${prOrKey} so it can merge, then move it to Ready.`,
   pr: (pr: string) => `Merge or close ${pr}, then move it to Ready.`,
-  external: (qaKey: string) => `Check the outside service, then move ${qaKey} to Ready.`,
+  external: (qaKey: string, parentKey: string) =>
+    `Check the outside service, then move ${qaKey} to Ready and ${parentKey} to In Progress.`,
   selfUpdate: "Fix the self-update in the comment, then run harnessd resume.",
 } as const;

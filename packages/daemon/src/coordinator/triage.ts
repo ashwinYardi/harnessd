@@ -44,6 +44,7 @@ import {
   type MoveToNeedsInput,
   NEXT_STEP,
   needsInputRecorder,
+  qaParentReason,
   upperFirst,
 } from "./needs-input.ts";
 import type { Notifier } from "./notifier.ts";
@@ -1286,10 +1287,12 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
           );
           const why = {
             reason: `${upperFirst(reason)} on ${o.part.key}`,
-            next: NEXT_STEP.external(qaIssue.key),
+            next: NEXT_STEP.external(qaIssue.key, parent.key),
           };
           await safely(`move ${qaIssue.key} to Needs input`, () => toNeedsInput(qaIssue, why));
-          await safely(`move ${parent.key} to Needs input`, () => toNeedsInput(parent, why));
+          await safely(`move ${parent.key} to Needs input`, () =>
+            toNeedsInput(parent, { ...why, reason: qaParentReason(qaIssue.key, why.reason) }),
+          );
           await safely("send the notice", () =>
             deps.notifier.notify({
               kind: "needs_input",
@@ -1329,7 +1332,7 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
             `- Evidence: ${o.triage.evidence}`,
             "",
           ].join("\n"),
-          answer,
+          { ...answer, reason: qaParentReason(qaIssue.key, answer.reason) },
           // The escalation's question becomes a card in the coordinator chat (MET-315),
           // recorded only after both Linear moves succeeded.
           {

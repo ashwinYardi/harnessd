@@ -197,3 +197,44 @@ test("a grill escalation moves a markdown task to Needs input and the notice nam
   assert.match(t.pings[0] ?? "", /\.harnessd\/tasks\/T-1\.md/);
   assert.match(await taskFile(r.repo, "T-1"), /Drop the table\?/);
 });
+
+test("on markdown tasks, a record clears once a tick sees the issue elsewhere, and a hand move back shows none (MET-440)", async () => {
+  const r = await fixture();
+  // The default adapter replies with unusable plans: the plan is rejected twice.
+  const t = setup({
+    linear: r.source as unknown as FakeLinear,
+    worktrees: r.worktrees,
+    extra: {
+      repoDir: r.repo,
+      globalDir: r.globalDir,
+      ship: shipPart,
+      // The board read the tick already makes for a source with no tick read.
+      studioBoard: async () => ({
+        fetchedAt: new Date().toISOString(),
+        issues: await r.source.listBoard(),
+      }),
+    },
+  });
+  const issue = await r.source.createIssue({
+    title: "Agents show avatars",
+    description: BODY("S"),
+    state: "Ready",
+  });
+
+  await t.loop.tick();
+  assert.equal(await stateOf(r.repo, issue.key), "Needs input");
+  const first = (await t.memory.load()).needsInput?.[issue.id];
+  assert.match(first?.reason ?? "", /^Plan rejected twice: /);
+  assert.equal(t.loop.snapshot().needsInput?.[issue.id]?.at, first?.at, "the board and ctl see it");
+
+  // The owner moves it on; a tick reads the markdown board and drops the record.
+  await r.source.moveTo(issue.id, "Backlog");
+  await t.loop.tick();
+  assert.equal((await t.memory.load()).needsInput?.[issue.id], undefined);
+
+  // A hand move back to Needs input shows no old reason or time.
+  await r.source.moveTo(issue.id, "Needs input");
+  await t.loop.tick();
+  assert.equal((await t.memory.load()).needsInput?.[issue.id], undefined);
+  assert.equal(t.loop.snapshot().needsInput?.[issue.id], undefined, "the board and ctl show none");
+});

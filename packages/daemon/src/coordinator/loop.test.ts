@@ -82,7 +82,13 @@ import {
   verdict,
 } from "./loop-fakes.test-util.ts";
 import { createLinearTickMetrics, type LinearTickRecorder } from "./metrics.ts";
-import { NEXT_STEP, recordNeedsInput, upperFirst } from "./needs-input.ts";
+import {
+  clearNeedsInput,
+  NEXT_STEP,
+  qaParentReason,
+  recordNeedsInput,
+  upperFirst,
+} from "./needs-input.ts";
 import { resetReviewNotJudged } from "./review.ts";
 import { createScheduler } from "./scheduler.ts";
 import { type ShipInput, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
@@ -10013,4 +10019,36 @@ test("a token budget escalation records the count and the fresh-count next step 
   assert.equal(replaced?.at, "2026-12-06T11:00:00.000Z", "a new move replaces the record");
   assert.doesNotMatch(replaced?.reason ?? "", /ghp_secretvalue123|\n/);
   assert.equal(replaced?.reason.length, 300);
+});
+
+test("a board read older than a record never clears it (MET-440)", () => {
+  const state: Pick<LoopState, "needsInput"> = {
+    needsInput: { a: { reason: "r", next: "n", at: "2026-12-06T10:00:05.000Z" } },
+  };
+  assert.equal(
+    clearNeedsInput(state, [{ id: "a", state: "Ready" }], "2026-12-06T10:00:00.000Z"),
+    false,
+  );
+  assert.ok(state.needsInput?.a, "a cached board from before the move keeps the record");
+  assert.equal(
+    clearNeedsInput(state, [{ id: "a", state: "Ready" }], "2026-12-06T10:00:09.000Z"),
+    true,
+  );
+  assert.equal(state.needsInput, undefined);
+});
+
+test("the QA parent reason keeps the QA key when the text is cut (MET-440 R3)", () => {
+  const state: Pick<LoopState, "needsInput"> = {};
+  recordNeedsInput(
+    state,
+    "p",
+    { reason: qaParentReason("MET-9", "x".repeat(500)), next: NEXT_STEP.qa("MET-9", "MET-8") },
+    new Date("2026-12-06T10:00:00.000Z"),
+  );
+  assert.ok(state.needsInput?.p?.reason.startsWith("QA MET-9 needs input: "));
+  assert.equal(state.needsInput?.p?.reason.length, 300);
+  assert.equal(
+    state.needsInput?.p?.next,
+    "Fix or answer, then move MET-9 to Ready and MET-8 to In Progress.",
+  );
 });

@@ -2522,6 +2522,23 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   // --- dispatch -----------------------------------------------------------
 
+  /**
+   * Drops the Needs input record of every issue this tick's board shows in another state
+   * (MET-440). The tick read serves a Linear source; a source with no tick read, such as the
+   * markdown source, uses the board read the tick already made. Neither adds a request. A
+   * board read older than a record never clears it.
+   */
+  async function reconcileNeedsInput(s: LoopState): Promise<void> {
+    if (s.needsInput === undefined) return;
+    const cleared =
+      tickRead !== undefined
+        ? clearNeedsInput(s, tickRead.boards())
+        : studioBoard?.fetchedAt != null
+          ? clearNeedsInput(s, studioBoard.issues, studioBoard.fetchedAt)
+          : false;
+    if (cleared) await save();
+  }
+
   /** Needs input: one comment, the state move and one ping (D-011, D-014). */
   async function escalate(
     target: { id: string; key: string; url?: string },
@@ -4912,14 +4929,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         const read = createTickRead(await linearClient.readTick());
         tickRead = read;
         options.board?.feed?.(read.boards(), clock.now().toISOString());
-        // An issue the read shows outside Needs input drops its record (MET-440).
-        if (clearNeedsInput(s, read.boards())) await save();
       } catch {
         // A failed tick read leaves the steps to their own direct reads.
         tickRead = undefined;
       }
     }
     studioBoard = await options.studioBoard?.();
+    await reconcileNeedsInput(s);
     await requeue(s, report);
     await readHeldLimits();
     await releaseHolds(s);

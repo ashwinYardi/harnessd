@@ -2189,7 +2189,7 @@ export async function settleQa(
     );
     const why = {
       reason: `QA not judged twice on ${twice.part.key}: ${twice.counted.reasons.join("; ")}`,
-      next: NEXT_STEP.qa(qa.key),
+      next: NEXT_STEP.qa(qa.key, parent.key),
     };
     await safely(`move ${parent.key} to Needs input`, () =>
       toNeedsInput(parent, { ...why, reason: `${qa.key} ${why.reason}` }),
@@ -2242,7 +2242,7 @@ export async function settleQa(
     const keys = failing.map((r) => r.part.key);
     const why = {
       reason: `QA failed ${times(failures)}: ${qa.key} could not approve ${keys.join(", ") || "the parts"}`,
-      next: NEXT_STEP.qa(qa.key),
+      next: NEXT_STEP.qa(qa.key, parent.key),
     };
     await safely(`move ${parent.key} to Needs input`, () => toNeedsInput(parent, why));
     await safely(`move ${qa.key} to Needs input`, () => toNeedsInput(qa, why));

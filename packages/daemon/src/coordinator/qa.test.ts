@@ -2794,7 +2794,7 @@ test("the QA failure cap records a reason, next step and time for QA and the par
   );
   const record = {
     reason: "QA failed twice: MET-53 could not approve MET-51",
-    next: "Fix or answer, then move MET-53 to Ready.",
+    next: "Fix or answer, then move MET-53 to Ready and MET-50 to In Progress.",
     at: "2026-12-06T10:00:00.000Z",
   };
   assert.deepEqual(state.needsInput, { [parent.id]: record, [qa.id]: record });
@@ -2813,11 +2813,14 @@ test("QA not judged twice records the reasons on QA, and the parent names the QA
   const reason = "QA not judged twice on MET-51: turn cap (80 turns); timed out";
   assert.deepEqual(state.needsInput?.[qa.id], {
     reason,
-    next: "Fix or answer, then move MET-53 to Ready.",
+    next: "Fix or answer, then move MET-53 to Ready and MET-50 to In Progress.",
     at: "2026-12-06T10:00:00.000Z",
   });
   assert.equal(state.needsInput?.[parent.id]?.reason, `MET-53 ${reason}`);
-  assert.equal(state.needsInput?.[parent.id]?.next, "Fix or answer, then move MET-53 to Ready.");
+  assert.equal(
+    state.needsInput?.[parent.id]?.next,
+    "Fix or answer, then move MET-53 to Ready and MET-50 to In Progress.",
+  );
 });
 
 test("a failed move to Needs input records nothing for that issue (MET-440)", async () => {
