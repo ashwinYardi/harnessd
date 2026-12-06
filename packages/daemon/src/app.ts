@@ -85,7 +85,7 @@ import {
   parseLinearAdoptBody,
   prepareLinearAdoption,
   validateLinearAdoption,
-  writePreparedConfig,
+  writeLinearAdoption,
 } from "./linear/adopt.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
 import { LinearClient, LinearError } from "./linear/client.ts";
@@ -1384,6 +1384,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       writer: unit.boardWriter,
       linear: runningLinear,
       ready: () => unit.active !== undefined,
+      // An adoption card's answer is the owner's confirmation; it starts the next chat turn
+      // even while the Project is in setup (MET-460 R1/R3).
+      onAdoptionAnswer: async (question, answer) => {
+        await unit.chat.postAdoption(`Owner answer to "${question.question}": ${answer}`);
+      },
       log: unitLog,
     });
     // The board, agents, studio and events routes; the log goes out once, from the app.
@@ -2054,9 +2059,23 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       repoDir: unit.spec.repoDir,
     });
     unit.setupConfig = merged;
-    const built = unit.active;
-    if (built === undefined) return;
     const scope = linearScope(merged);
+    const mapping = {
+      ...(scope === undefined ? {} : { teamId: scope.teamId }),
+      ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
+      ...(scope?.projectName === undefined ? {} : { projectName: scope.projectName }),
+      ...(merged.linear.states === undefined ? {} : { states: merged.linear.states }),
+      ...(merged.linear.milestone === undefined ? {} : { milestone: merged.linear.milestone }),
+      ...(merged.linear.area_labels === undefined ? {} : { areaLabels: merged.linear.area_labels }),
+    };
+    const built = unit.active;
+    if (built === undefined) {
+      // No loop runs yet. An injected source (tests, embedders) still takes the new mapping,
+      // and the next Start builds the real source from this config.
+      deps.linear?.refreshMapping?.(mapping);
+      unit.publishOnChange();
+      return;
+    }
     const nextScope = queueScope("linear", merged);
     // The owner check ran before the write; this synchronous claim closes the gap.
     const taken = queueClaims.claim(unit.spec.name, nextScope);
@@ -2085,14 +2104,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       built.loop.refreshSource(rebuilt);
     }
     // Either branch now uses the merged mapping: a rebuilt source starts from the old config.
-    source.refreshMapping?.({
-      ...(scope === undefined ? {} : { teamId: scope.teamId }),
-      ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
-      ...(scope?.projectName === undefined ? {} : { projectName: scope.projectName }),
-      ...(merged.linear.states === undefined ? {} : { states: merged.linear.states }),
-      ...(merged.linear.milestone === undefined ? {} : { milestone: merged.linear.milestone }),
-      ...(merged.linear.area_labels === undefined ? {} : { areaLabels: merged.linear.area_labels }),
-    });
+    source.refreshMapping?.(mapping);
     built.linear = source;
     built.source = "linear";
     built.sourceConfig = merged;
@@ -2214,6 +2226,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         }
         const parsed = parseLinearAdoptBody(body);
         const client = await surveyClient(unit);
+        // R2: reserve the new queue before any remote or config write. The claim is taken in
+        // one synchronous step, so a sibling cannot take the scope during the awaits below.
+        const previous = queueClaims.current(unit.spec.name);
+        let written = false;
         try {
           // A fresh survey checks every name the owner confirmed (D-096).
           const survey = await surveyWorkspace(client);
@@ -2227,25 +2243,27 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             title_pattern: plan.titlePattern,
             body_template: plan.bodyTemplate,
           };
-          // R3: check the queue before any remote state or config write. A sibling that owns
-          // the new team/project must not be joined.
           const current = await loadConfigForRepo({
             globalDir: deps.globalDir,
             repoDir: unit.spec.repoDir,
           });
           const nextScope = queueScope("linear", { ...current, linear });
-          const owner = queueClaims.owner(unit.spec.name, nextScope);
-          if (owner !== undefined) {
-            throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(owner));
+          const taken = queueClaims.claim(unit.spec.name, nextScope);
+          if (taken !== undefined) {
+            throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(taken));
           }
           // R8: validate the whole edited config before creating any remote state.
           const configPath = join(projectDir, "config.toml");
-          const text = await prepareLinearAdoption(configPath, {
+          const write = {
             ...linear,
             adopted_at: new Date().toISOString(),
-          });
+          };
+          await prepareLinearAdoption(configPath, write);
           const created = await createAdoptionStates(client, plan);
-          await writePreparedConfig(configPath, text);
+          // R5: the final edit re-reads and validates under the config lock, so a save that
+          // landed during the remote call survives instead of being overwritten.
+          await writeLinearAdoption(configPath, write);
+          written = true;
           await refreshAdoption(unit);
           const merged = await loadConfigForRepo({
             globalDir: deps.globalDir,
@@ -2256,6 +2274,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             ...(Object.keys(created).length === 0 ? {} : { createdStates: created }),
           };
         } catch (error) {
+          if (!written) {
+            // Nothing reached config.toml: put the old claim back, or release the new one.
+            if (previous === undefined) queueClaims.release(unit.spec.name);
+            else queueClaims.claim(unit.spec.name, previous);
+          }
           if (error instanceof LinearError) {
             throw new HttpError(502, "linear_error", error.message);
           }

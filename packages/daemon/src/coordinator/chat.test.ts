@@ -466,6 +466,14 @@ test("the adoption turn runs while the Project is in setup; a normal message sti
   const run2 = await waitFor(() => h.fake.runs[1]);
   run2.finish({ text: "Proposal again." });
   await idle(h.chat);
+
+  // The owner's confirmation comes back as an adoption turn, still with no active loop.
+  const confirmed = await h.chat.postAdoption('Owner answer to "Confirm this mapping?": Confirm');
+  assert.equal(typeof confirmed.turnId, "string");
+  const run3 = await waitFor(() => h.fake.runs[2]);
+  assert.match(run3.task.prompt, /Owner answer to "Confirm this mapping\?": Confirm/);
+  run3.finish({ text: "Adopted." });
+  await idle(h.chat);
 });
 
 test("proposeLinear starts the survey turn and answers busy while one runs (MET-460)", async () => {

@@ -14,7 +14,7 @@ import {
   type LinearSurvey,
   type LinearSurveyTeam,
 } from "@harnessd/shared";
-import { applyTableKey, applyTableValue, withFileLock } from "../config/edit.ts";
+import { applyRootKey, applyTableKey, applyTableValue, withFileLock } from "../config/edit.ts";
 import { parseConfigText } from "../config/load.ts";
 import { HttpError } from "../server/router.ts";
 import type { LinearClient, WorkflowStateType } from "./client.ts";
@@ -318,10 +318,13 @@ function tomlStrings(values: readonly string[]): string {
  * Writes only the `[linear]` table of config.toml text (D-026, D-096): the team, project,
  * milestone, every `[linear.states]` entry, the area labels, the confirmed issue conventions
  * and `adopted_at`. `project` and `milestone` are always written, as "" for none, so a global
- * value the owner did not confirm cannot come back. Every other line and comment stays.
+ * value the owner did not confirm cannot come back. Every other line and comment stays. The
+ * root `task_source` is set to Linear too, so the saved config keeps the adopted source after
+ * a restart (MET-460 R4).
  */
 export function applyLinearAdoption(text: string, linear: LinearAdoptionWrite): string {
-  let next = applyTableKey(text, "linear", "team_id", linear.team_id);
+  let next = applyRootKey(text, "task_source", "linear");
+  next = applyTableKey(next, "linear", "team_id", linear.team_id);
   next = applyTableKey(next, "linear", "project", linear.project);
   next = applyTableKey(next, "linear", "milestone", linear.milestone);
   next = applyTableValue(next, "linear", "area_labels", tomlStrings(linear.area_labels));
@@ -348,22 +351,22 @@ export async function prepareLinearAdoption(
   return next;
 }
 
-/** Writes text an adoption already validated, under the same lock every config save uses. */
-export async function writePreparedConfig(configPath: string, text: string): Promise<void> {
-  await withFileLock(configPath, () => writeFile(configPath, text));
-}
-
 /**
- * The whole write for a caller that needs no remote state: prepare, validate, then write.
- * The adopt route uses {@link prepareLinearAdoption} and {@link writePreparedConfig} so it
- * creates the Linear states only after validation.
+ * Re-reads the Project config under the same lock every config save uses, applies the
+ * adoption to the fresh text, validates it and writes it. The adopt route calls this after
+ * the remote state creation, so a config save that landed during that await survives
+ * (MET-460 R5); {@link prepareLinearAdoption} only previews the edit before the remote call.
  */
 export async function writeLinearAdoption(
   configPath: string,
   linear: LinearAdoptionWrite,
 ): Promise<void> {
-  const next = await prepareLinearAdoption(configPath, linear);
-  await writePreparedConfig(configPath, next);
+  await withFileLock(configPath, async () => {
+    const text = await readFile(configPath, "utf8");
+    const next = applyLinearAdoption(text, linear);
+    parseConfigText(next, configPath, "project");
+    await writeFile(configPath, next);
+  });
 }
 
 /**

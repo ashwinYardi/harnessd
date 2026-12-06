@@ -270,6 +270,8 @@ export interface QueueClaims {
   owner(name: string, scope: QueueScope | undefined): string | undefined;
   /** Claims `scope` for `name`: undefined when it is claimed, else the owner that refuses it. */
   claim(name: string, scope: QueueScope | undefined): string | undefined;
+  /** The scope `name` currently claims, or undefined. */
+  current(name: string): QueueScope | undefined;
   release(name: string): void;
 }
 
@@ -290,6 +292,9 @@ export function createQueueClaims(aliases: TeamAliases): QueueClaims {
       if (scope === undefined) claims.delete(name);
       else claims.set(name, scope);
       return undefined;
+    },
+    current(name) {
+      return claims.get(name);
     },
     release(name) {
       claims.delete(name);

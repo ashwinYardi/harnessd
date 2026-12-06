@@ -177,6 +177,38 @@ async function seedGrillQuestion(h: Harness): Promise<CoordinatorQuestionItem> {
   });
 }
 
+test("an adoption card answers in setup with no board write and sends the owner's choice (MET-460)", async () => {
+  const h = await harness();
+  const question = await h.feed.record({
+    source: "grill",
+    trigger: "taste_no_precedent",
+    question: "Confirm this mapping?",
+    options: ["Confirm", "Change", "Not now"],
+    recommendation: "Confirm",
+    issueKey: "project:app",
+    issueId: "project:app",
+    movedIssueIds: [],
+  });
+  const answers: string[] = [];
+  const route = answerer(h, {
+    ready: () => false,
+    onAdoptionAnswer: (_card, answer) => {
+      answers.push(answer);
+    },
+  });
+  const item = await route.answer(question.id, {
+    option: "Confirm",
+    idempotencyKey: "key-adopt-answer",
+  });
+  assert.equal(item.answer, "Confirm");
+  assert.deepEqual(answers, ["Confirm"]);
+  assert.deepEqual(h.fake.writes, []);
+  assert.equal(
+    h.events.some((event) => event.type === "coordinator.answer"),
+    true,
+  );
+});
+
 test("an answer posts the comment, appends to the description and moves to Ready, in order", async () => {
   const h = await harness();
   const question = await seedGrillQuestion(h);

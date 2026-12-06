@@ -13,6 +13,7 @@ import {
   isLinearAdopted,
   linearAdoptionView,
   parseLinearAdoptBody,
+  prepareLinearAdoption,
   validateLinearAdoption,
   writeLinearAdoption,
 } from "./adopt.ts";
@@ -241,6 +242,7 @@ test("applyLinearAdoption writes only [linear] and keeps every comment and table
     assert.equal(after.includes(comment), true, comment);
   }
   const toml = parseToml(after) as {
+    task_source: string;
     linear: {
       team_id: string;
       project: string;
@@ -252,6 +254,7 @@ test("applyLinearAdoption writes only [linear] and keeps every comment and table
     agents: { coordinator: { role: string } };
     daemon: { port: number };
   };
+  assert.equal(toml.task_source, "linear");
   assert.equal(toml.linear.team_id, "OPS");
   assert.equal(toml.linear.project, "Atlas");
   assert.equal(toml.linear.milestone, "Beta");
@@ -290,6 +293,40 @@ test("writeLinearAdoption validates the new text before it writes", async () => 
   assert.match(text, /project = ""/);
   assert.match(text, /milestone = ""/);
   assert.match(text, /area_labels = \[\]/);
+});
+
+test("writeLinearAdoption re-reads under the lock, so a concurrent save survives (MET-460 R5)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-adopt-lock-"));
+  roots.push(root);
+  const path = join(root, "config.toml");
+  const linear = {
+    team_id: "OPS",
+    project: "Atlas",
+    milestone: "Beta",
+    states: {
+      backlog: "Backlog",
+      ready: "Todo",
+      in_progress: "Doing",
+      in_review: "In Review",
+      done: "Done",
+      needs_input: "Needs input",
+      canceled: "Canceled",
+    },
+    area_labels: ["area:api"],
+    title_pattern: "",
+    body_template: "",
+    adopted_at: "2026-12-06T10:00:00.000Z",
+  };
+  await writeFile(path, '# keep\n[linear]\nteam_id = "OPS"\n');
+  // The preview reads the file before the remote state calls.
+  await prepareLinearAdoption(path, linear);
+  // A different save lands while those calls are in flight.
+  await writeFile(path, '# keep\n[linear]\nteam_id = "OPS"\n\n[daemon]\nport = 4747\n');
+  await writeLinearAdoption(path, linear);
+  const text = await readFile(path, "utf8");
+  assert.match(text, /port = 4747/);
+  assert.match(text, /project = "Atlas"/);
+  assert.match(text, /adopted_at = "2026-12-06T10:00:00.000Z"/);
 });
 
 test("adopting with none clears inherited global project, milestone and labels (MET-460 R7)", async () => {

@@ -133,18 +133,24 @@ export interface CoordinatorChat {
   post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted>;
   /**
    * Appends the connect notice to the Project's thread and starts one survey turn when the
-   * chat is idle (D-095, D-096). A running turn or setup leaves only the notice. It never
-   * throws, so a key save succeeds even when the proposal cannot start.
+   * chat is idle (D-095, D-096). It runs in setup; a running turn leaves only the notice. It
+   * never throws, so a key save succeeds even when the proposal cannot start.
    */
   linearConnected(): Promise<{
     notice: CoordinatorNoticeItem;
     turn?: CoordinatorMessageAccepted;
   }>;
   /**
-   * Starts one survey and proposal turn (MET-460, D-074). A running turn answers 409 busy;
-   * a Project in setup answers 409 setup_incomplete.
+   * Starts one survey and proposal turn (MET-460, D-074). A running turn answers 409 busy.
+   * It runs while the Project is in setup, because linear.adopted can itself keep it there.
    */
   proposeLinear(): Promise<CoordinatorMessageAccepted>;
+  /**
+   * Sends the owner's answer to an adoption question card (MET-460, D-011). Like the proposal,
+   * it runs while the Project is in setup; the loop still has to pass its own checks before
+   * dispatch.
+   */
+  postAdoption(text: string): Promise<CoordinatorMessageAccepted>;
   /**
    * Posts one structured question card in the Project's thread (D-011, MET-460). The proposal
    * turn calls it through `harnessd ctl question`.
@@ -1142,6 +1148,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     return postInternal({ text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() }, true);
   }
 
+  async function postAdoption(text: string): Promise<CoordinatorMessageAccepted> {
+    return postInternal({ text, idempotencyKey: randomUUID() }, true);
+  }
+
   async function askQuestion(input: {
     question: string;
     options?: string[];
@@ -1243,6 +1253,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     post,
     linearConnected,
     proposeLinear,
+    postAdoption,
     askQuestion,
     history,
     stop,
