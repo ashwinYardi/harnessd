@@ -59,6 +59,7 @@ import {
   type CoordinatorLoop,
   createCoordinatorLoop,
   HoldImportPendingError,
+  type LoopClock,
   type LoopSnapshot,
 } from "./coordinator/loop.ts";
 import {
@@ -298,7 +299,13 @@ export interface AppDeps {
   log: (line: string) => void;
   /** The GitHub client. Default: the `gh` CLI in the workspace (D-002). */
   github?: GitHub;
-  intervalMs: number;
+  /**
+   * `--interval <seconds>` when the owner passed it. Unset: the loop's active/idle schedule
+   * (30 s busy, 120 s idle; D-094). The CLI default stays unset so it does not pin 30 s.
+   */
+  intervalMs?: number;
+  /** The loop, board and stream timers; a test passes a fake clock (D-094). */
+  clock?: LoopClock;
   /** The board poll and cache time of each open stream. Default BOARD_TTL_MS; tests shorten it. */
   boardPollMs?: number;
   /** `--permission-mode`; a Claude Code flag (D-032, D-036). */
@@ -911,6 +918,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     const unitBus = spec.projectDir === undefined ? bus : hub.addProject(spec.name);
     const projectDir = spec.projectDir;
     const inProject = projectDir === undefined ? {} : { projectDir };
+    const loopClock = deps.clock;
     const unitLog =
       specs.length > 1
         ? (line: string) => log(line.startsWith(`${spec.name} `) ? line : `${spec.name}: ${line}`)
@@ -1108,7 +1116,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         skillsDir: join(deps.globalDir, "skills"),
         // Each part and QA run gets the synced harness files and the vaults (MET-55).
         globalDir: deps.globalDir,
-        intervalMs: deps.intervalMs,
+        ...(deps.intervalMs === undefined ? {} : { intervalMs: deps.intervalMs }),
+        ...(loopClock === undefined ? {} : { clock: loopClock }),
         paused: async () => (await readPause()).paused,
         // D-033: one updater per daemon, in the loop of the Project that is the install clone.
         ...(owner && selfUpdater && config.daemon.self_update
@@ -1189,6 +1198,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       },
       loop: () => runningLoop()?.snapshot() ?? EMPTY_SNAPSHOT,
       ...(deps.boardPollMs === undefined ? {} : { ttlMs: deps.boardPollMs }),
+      ...(loopClock === undefined ? {} : { now: () => loopClock.now() }),
     });
     unit.boardSource = boardSource;
 
@@ -1293,6 +1303,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       logs,
       publishLogs: false,
       ...(deps.boardPollMs === undefined ? {} : { boardPollMs: deps.boardPollMs }),
+      ...(loopClock === undefined ? {} : { clock: loopClock }),
     });
     undo.push(() => unit.ui.close());
     unit.close = () => {

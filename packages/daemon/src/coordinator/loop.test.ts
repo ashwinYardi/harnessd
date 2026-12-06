@@ -9437,29 +9437,33 @@ class CountingLinear extends FakeLinear {
   otherReads = 0;
   complexity = 0;
   limitedUntil: string | undefined;
+  /** The board query omits Canceled children, as Linear's real board filter does (R3). */
+  hideCanceledInTick = false;
   #start = { requests: 0, complexity: 0 };
 
   async readTick() {
     this.tickRequests += 1;
     this.complexity += 37;
-    return [...this.issues.values()].map((issue) => {
-      const raw = this.raw(issue);
-      return tickIssueOf(raw, {
-        id: issue.id,
-        key: issue.key,
-        title: issue.title,
-        state: issue.state,
-        priority: issue.priority,
-        labels: [...issue.labels],
-        url: `https://linear.test/${issue.key}`,
-        blockedBy: [],
-        updatedAt: raw.updatedAt ?? raw.createdAt,
-        ...(issue.sortOrder === undefined ? {} : { sortOrder: issue.sortOrder }),
-        ...(issue.parentId === undefined
-          ? {}
-          : { parentKey: this.issues.get(issue.parentId)?.key ?? "" }),
+    return [...this.issues.values()]
+      .filter((issue) => !this.hideCanceledInTick || issue.state.toLowerCase() !== "canceled")
+      .map((issue) => {
+        const raw = this.raw(issue);
+        return tickIssueOf(raw, {
+          id: issue.id,
+          key: issue.key,
+          title: issue.title,
+          state: issue.state,
+          priority: issue.priority,
+          labels: [...issue.labels],
+          url: `https://linear.test/${issue.key}`,
+          blockedBy: [],
+          updatedAt: raw.updatedAt ?? raw.createdAt,
+          ...(issue.sortOrder === undefined ? {} : { sortOrder: issue.sortOrder }),
+          ...(issue.parentId === undefined
+            ? {}
+            : { parentKey: this.issues.get(issue.parentId)?.key ?? "" }),
+        });
       });
-    });
   }
 
   async listBoard() {
@@ -9612,4 +9616,43 @@ test("a closed Linear gate skips every Linear step, logs the end, and resumes af
   assert.equal(resumed.paused, false);
   assert.ok(t.adapter.tasks.length > 0, "the grill starts again after the reset");
   assert.ok(t.logs.some((line) => line.includes("Linear limit over, resuming")));
+});
+
+test("canceled parts missing from the tick read fall back to a direct child read and regrill (R3)", async () => {
+  const t = idleSetup(0);
+  t.linear.hideCanceledInTick = true;
+  const parent = t.linear.add({ title: "Reopened", state: "Ready", description: BODY("S") });
+  const part = t.linear.add({
+    title: "Old part",
+    parentId: parent.id,
+    state: "Canceled",
+    description: partMarker("backend"),
+  });
+  const qa = t.linear.add({
+    title: "Old QA",
+    parentId: parent.id,
+    state: "Canceled",
+    description: partMarker("qa"),
+  });
+  t.memory.state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [part.id],
+      qa: qa.id,
+      at: "2026-12-06T09:00:00.000Z",
+    },
+  };
+
+  const report = await t.loop.tick();
+  assert.ok(
+    grilled(t).includes(parent.key),
+    "the parent is grilled in this one tick, not stuck on a stale read",
+  );
+  assert.equal(t.memory.state.splits[parent.id], undefined, "the old split record is gone");
+  assert.equal(
+    t.logs.some((line) => line.includes("Linear read is stale")),
+    false,
+    "a canceled child does not look like a stale read",
+  );
+  assert.equal(report.paused, false);
 });

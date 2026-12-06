@@ -4292,6 +4292,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       let children: LinkedIssue[];
       try {
         children = await linear.listChildren(issue.id);
+        const recordedIds = [...record.parts, ...(record.qa === undefined ? [] : [record.qa])];
+        if (recordedIds.some((id) => !children.some((child) => child.id === id))) {
+          // The tick read omits Canceled children and older completed ones. A missing id
+          // there does not prove the read is stale: ask Linear directly, so a canceled set
+          // of parts lets the parent be grilled again (MET-423, D-094).
+          children = await linearClient.listChildren(issue.id);
+        }
       } catch (error) {
         log(`${issue.key}: could not read the children, retrying next tick: ${message(error)}`);
         continue;

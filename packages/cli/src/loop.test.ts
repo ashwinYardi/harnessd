@@ -167,7 +167,6 @@ test("run rejects bad arguments with the usage line", async () => {
 test("parseRunArgs reads the dir, --once, --interval and --permission-mode", () => {
   assert.deepEqual(parseRunArgs([]), {
     once: false,
-    intervalMs: 30_000,
     permissionMode: "auto",
   });
   assert.deepEqual(

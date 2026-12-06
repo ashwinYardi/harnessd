@@ -308,6 +308,15 @@ export interface UiApiOptions {
   /** Default BOARD_TTL_MS. Linear has no change signal, so the board keeps a poll (D-024). */
   boardPollMs?: number;
   /**
+   * The board poll's timer and clock (D-094). Default the process timer. A test passes a fake
+   * clock, so it can advance two idle hours without waiting.
+   */
+  clock?: {
+    now(): Date;
+    setInterval(fn: () => void, ms: number): unknown;
+    clearInterval(handle: unknown): void;
+  };
+  /**
    * Publishes each log line on `bus`. Default true. With Projects the app publishes the log
    * once, as a global event, and each Project's UI API leaves it out (MET-407).
    */
@@ -332,8 +341,9 @@ export interface UiApi {
 export function createUiApi(options: UiApiOptions): UiApi {
   const bus = options.bus;
   const boardPollMs = options.boardPollMs ?? BOARD_TTL_MS;
+  const clock = options.clock;
   let clients = 0;
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let timer: unknown;
   let polling: Promise<void> | undefined;
 
   // The log buffer is the source; each line is durable on the bus and replays on reconnect.
@@ -370,12 +380,20 @@ export function createUiApi(options: UiApiOptions): UiApi {
   function start(): void {
     if (timer !== undefined) return;
     // The event route refreshes the board before it opens the stream, so no read here.
-    timer = setInterval(() => void pollBoard(), boardPollMs);
-    timer.unref();
+    if (clock !== undefined) {
+      timer = clock.setInterval(() => void pollBoard(), boardPollMs);
+      return;
+    }
+    const handle = setInterval(() => void pollBoard(), boardPollMs);
+    handle.unref();
+    timer = handle;
   }
 
   function stop(): void {
-    if (timer !== undefined) clearInterval(timer);
+    if (timer !== undefined) {
+      if (clock !== undefined) clock.clearInterval(timer);
+      else clearInterval(timer as ReturnType<typeof setInterval>);
+    }
     timer = undefined;
   }
 

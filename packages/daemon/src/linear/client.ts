@@ -229,7 +229,10 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   #timeoutMs: number;
   #newDispatcher: () => Dispatcher;
   #dispatcher: Dispatcher;
-  #gate: LinearLimitGate | undefined;
+  /** A test's own gate, used for every key. Unset: each key's daemon-wide gate. */
+  #injectedGate: LinearLimitGate | undefined;
+  /** The gate of the last request, for the synchronous limitState() read. */
+  #lastGate: LinearLimitGate | undefined;
   /** Requests made since beginTick, and their X-Complexity sum (D-094). */
   #requests = 0;
   #complexity = 0;
@@ -251,12 +254,12 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     this.#scope = options.scope;
     this.#newDispatcher = options.newDispatcher ?? (() => new Agent());
     this.#dispatcher = this.#newDispatcher();
-    this.#gate = options.gate;
+    this.#injectedGate = options.gate;
   }
 
   /** The latest Linear limit numbers, for LoopView and the status checks (D-094). */
   limitState(): LinearLimitState | undefined {
-    return this.#gate?.state();
+    return this.#lastGate?.state();
   }
 
   /**
@@ -265,7 +268,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
    */
   async limitStateNow(): Promise<LinearLimitState | undefined> {
     const key = (await this.#readKey())?.trim();
-    if (!key) return this.#gate?.state();
+    if (!key) return this.#lastGate?.state();
     return this.#limitGate(key).state();
   }
 
@@ -660,17 +663,9 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   /** Sends one GraphQL operation. Retries once on a rate limit whose wait is 60 s or less. */
   async request<T>(query: string, variables: Record<string, unknown>): Promise<T> {
     const key = await this.#apiKey();
-    const gate = this.#limitGate(key);
     for (let attempt = 0; ; attempt++) {
-      // D-094: no network request while the gate is closed; the first call after the reset
-      // goes out as normal, so the loop resumes without a restart. An in-request retry of a
-      // 429 is not a new gated call.
-      if (attempt === 0) {
-        const until = gate.limitedUntil();
-        if (until !== undefined) {
-          throw new LinearError("rate_limited", `Linear limited until ${until}`);
-        }
-      }
+      // D-094: #send checks the gate for this request's key before every fetch, a retry
+      // after its sleep included.
       const result = await this.#send<T>(key, query, variables);
       if (result.ok) return result.data;
       const error = result.error;
@@ -682,9 +677,11 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     }
   }
 
+  /** The gate for the key this request sends with; never the gate of an older key. */
   #limitGate(key: string): LinearLimitGate {
-    if (this.#gate === undefined) this.#gate = sharedLinearLimitGate(key);
-    return this.#gate;
+    const gate = this.#injectedGate ?? sharedLinearLimitGate(key);
+    this.#lastGate = gate;
+    return gate;
   }
 
   async #send<T>(
@@ -693,6 +690,13 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     variables: Record<string, unknown>,
   ): Promise<{ ok: true; data: T } | { ok: false; error: LinearError; retryAfterMs?: number }> {
     const gate = this.#limitGate(key);
+    const until = gate.limitedUntil();
+    if (until !== undefined) {
+      // D-094: no network request while the gate is closed; the first call after the reset
+      // goes out as normal, so the loop resumes without a restart. The check runs before
+      // every attempt, so a retry that wakes during a closure does not send either.
+      throw new LinearError("rate_limited", `Linear limited until ${until}`);
+    }
     let response: Response;
     try {
       response = await this.#fetch(this.#endpoint, {

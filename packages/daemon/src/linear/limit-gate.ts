@@ -230,9 +230,11 @@ export class LinearLimitGate {
       );
       until = now + (retryAfterMs !== undefined ? retryAfterMs : backoff);
     }
-    // The jitter belongs to a Reset time; a Retry-After is honoured as given.
+    // The jitter belongs to a Reset time; a Retry-After is honoured as given. A late answer
+    // with an earlier reset never shortens a closure that is already in force.
     const jitter = hasReset ? Math.floor(this.#random() * LIMIT_JITTER_MS) : 0;
-    this.#limitedUntil = Math.max(now + 1, until + jitter);
+    const next = Math.max(now + 1, until + jitter);
+    this.#limitedUntil = Math.max(this.#limitedUntil ?? 0, next);
   }
 
   #latestReset(windows: readonly (LimitWindow | undefined)[]): number | undefined {
