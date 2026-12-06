@@ -2664,7 +2664,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       for (const r of reviews) {
         if (r.decision !== "approve" || r.pr === undefined) continue;
         s.merges = s.merges.filter((m) => !m.prs.some((p) => p.partId === r.part.id));
-        s.merges.push(pendingMerge(qa, parent, [r], clock.now()));
+        s.merges.push(
+          pendingMerge(qa, parent, [r], clock.now(), (part) => repoOf(part.description)),
+        );
       }
       log(`${qa.key}: QA verdict posted after retry`);
       await save();
@@ -3741,7 +3743,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       for (const r of result.reviews) {
         if (r.decision !== "approve" || r.pr === undefined) continue;
         s.merges = s.merges.filter((m) => !m.prs.some((p) => p.partId === r.part.id));
-        s.merges.push(pendingMerge(issue, qa.parent, [r], clock.now()));
+        s.merges.push(
+          pendingMerge(issue, qa.parent, [r], clock.now(), (part) => repoOf(part.description)),
+        );
       }
       await save();
     })().finally(() => {
@@ -3827,7 +3831,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           if (reviewer?.verdict !== "approved" || reviewer.sha !== pr.headRefOid) continue;
         }
         s.merges = s.merges.filter((m) => !m.prs.some((p) => p.partId === part.id));
-        s.merges.push(pendingMergeWithoutQa(part, parent, pr, clock.now()));
+        s.merges.push(
+          pendingMergeWithoutQa(part, parent, pr, clock.now(), repoOf(part.description)),
+        );
         log(`${part.key}: QA none, queued for the merge gate`);
         await save();
       }
@@ -5194,7 +5200,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         github,
         githubFor: (repo) => githubFor(repo),
         configFor: async (repo) => (await configFor(repo)).merge,
-        repoFor: (pr) => s.shipped?.[pr.partId]?.repo ?? s.sessions?.[pr.partId]?.repo ?? repoDir,
+        repoFor: (pr) => pr.repo ?? repoDir,
         linear,
         notifier,
         config: config.merge,

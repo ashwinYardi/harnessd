@@ -606,6 +606,7 @@ export function checkPlan(
   repo?: RepoTools,
   protectedPaths: readonly string[] = [],
   repos?: readonly ProjectRepo[],
+  repoTools?: ReadonlyMap<string, RepoTools>,
 ): PlanCheckError[] {
   const errors: PlanCheckError[] = [];
   const fail = (rule: PlanRule, text: string): void => {
@@ -687,10 +688,13 @@ export function checkPlan(
         fail("empty_field", `${path}.verify[${j}]: expected run and expect`);
       }
     }
-    // A Verify command must name a tool the repo itself provides (MET-270).
-    if (repo !== undefined) {
+    // A Verify command must name a tool the part's own repo provides (MET-270, MET-454).
+    // A part with no repo runs in the working repo, whose tools are `repo`. A named repo
+    // uses its own tools; an unknown name is already the shape error above.
+    const partTools = part.repo === undefined ? repo : repoTools?.get(part.repo);
+    if (partTools !== undefined) {
       for (const [j, check] of part.verify.entries()) {
-        for (const unknown of unknownRunners(repo, check.run)) {
+        for (const unknown of unknownRunners(partTools, check.run)) {
           const hint =
             unknown.runner === undefined
               ? ""
@@ -927,6 +931,9 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
   const budgetMs = deps.budgetMs ?? DEFAULT_PLAN_BUDGET_MS;
   // The checkout the plan runs in supplies the repo's scripts and bins (MET-270).
   const repo = await loadRepoTools(deps.cwd);
+  // Each part's own repo supplies its scripts and bins (MET-454): load one tool set per
+  // distinct Project repo, once, and reuse it across the retry.
+  const repoTools = new Map<string, RepoTools>();
   let spent: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   let turns: number | undefined;
   let errors: string[] = [];
@@ -1003,7 +1010,20 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       checks = [{ rule: parsed.rule, text: parsed.error }];
       continue;
     }
-    const problems = checkPlan(parsed.parts, issue, repo, deps.protectedPaths ?? [], deps.repos);
+    for (const part of parsed.parts) {
+      if (part.repo === undefined || repoTools.has(part.repo)) continue;
+      const named = deps.repos?.find((entry) => entry.name === part.repo);
+      if (named === undefined) continue;
+      repoTools.set(part.repo, await loadRepoTools(named.path));
+    }
+    const problems = checkPlan(
+      parsed.parts,
+      issue,
+      repo,
+      deps.protectedPaths ?? [],
+      deps.repos,
+      repoTools,
+    );
     if (problems.length === 0) {
       return {
         parts: parsed.parts,

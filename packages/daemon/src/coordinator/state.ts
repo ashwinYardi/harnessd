@@ -143,6 +143,8 @@ export interface MergePr {
   url: string;
   /** The head QA reviewed and approved. Only this commit is ever merged. */
   sha: string;
+  /** The absolute repo the part's PR lives in (MET-454, D-096); missing means the working repo. */
+  repo?: string;
   /** Set once the PR is merged, by harnessd or by a human. */
   mergedAt?: string;
   /** Why it waits for a human (protected paths, a refused merge), once it does. */
@@ -758,6 +760,7 @@ function isMergePr(value: unknown): value is MergePr {
     optionalString(p.mergedAt) &&
     optionalString(p.needsHuman) &&
     optionalString(p.closedAt) &&
+    optionalString(p.repo) &&
     (p.labeled === undefined || typeof p.labeled === "boolean")
   );
 }

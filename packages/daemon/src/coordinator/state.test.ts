@@ -70,6 +70,7 @@ const state: LoopState = {
           number: 7,
           url: "https://github.test/pull/7",
           sha: "abc123",
+          repo: "/w/api",
           needsHuman: "protected paths",
           labeled: true,
         },
@@ -537,6 +538,30 @@ test("parseLoopState drops a malformed self-update record and keeps a valid one"
     { from: "a", to: "b", at: "t", state: "applying" },
   );
   assert.deepEqual(parseLoopState(JSON.stringify(base)).selfUpdateNotices, {});
+});
+
+test("a merge PR's repo is optional and round-trips without a shipped record (MET-454, R2)", () => {
+  const base = {
+    qaId: "qa-1",
+    qaKey: "MET-43",
+    parentId: "parent-1",
+    parentKey: "MET-40",
+    parentUrl: "https://linear.test/MET-40",
+    approvedAt: "t",
+  };
+  const pr = {
+    partId: "id-1",
+    partKey: "MET-41",
+    number: 7,
+    url: "https://github.test/pull/7",
+    sha: "abc123",
+  };
+  const old = parseLoopState(JSON.stringify({ inFlight: [], merges: [{ ...base, prs: [pr] }] }));
+  assert.equal(old.merges?.[0]?.prs[0]?.repo, undefined, "an old merge entry loads");
+  const next = parseLoopState(
+    JSON.stringify({ inFlight: [], merges: [{ ...base, prs: [{ ...pr, repo: "/w/api" }] }] }),
+  );
+  assert.equal(next.merges?.[0]?.prs[0]?.repo, "/w/api");
 });
 
 test("reviewed heads and usage load additively, and an old file still loads", () => {

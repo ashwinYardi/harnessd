@@ -21,10 +21,10 @@ import type { CreatePrInput, GitHub, PullRequest, PullRequestStatus } from "../g
 import type { ProjectRepo } from "../project/loops.ts";
 import { createGitWorktrees, type TaskWorktrees } from "../worktrees/index.ts";
 import { createCoordinatorLoop } from "./loop.ts";
-import { BODY, FakeLinear, memoryStore } from "./loop-fakes.test-util.ts";
+import { BODY, FakeLinear, fakeGitHub, memoryStore, setup } from "./loop-fakes.test-util.ts";
 import { resetReviewNotJudged } from "./review.ts";
 import { shipPart } from "./ship.ts";
-import { readPartMarker, readPartRepo } from "./split.ts";
+import { partMarker, readPartMarker, readPartRepo } from "./split.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -378,4 +378,69 @@ test("a one-repo Project plans, ships and merges exactly as before (MET-454)", a
     w.logs.every((line) => !line.includes("other repos not used yet")),
     "the old one-repo log line is gone",
   );
+});
+
+test("the merge gate reads a human-merged PR in the part's repo after shipped is gone (MET-454, R2)", async () => {
+  const working = fakeGitHub();
+  const other = fakeGitHub();
+  const t = setup({
+    extra: {
+      repos: [
+        { name: "working", path: "/work" },
+        { name: "other", path: "/other" },
+      ],
+      github: working.github,
+      githubFor: (repo) => (repo === "/other" ? other.github : working.github),
+    },
+  });
+  const parent = t.linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const part = t.linear.add({
+    title: "A",
+    parentId: parent.id,
+    state: "Done",
+    description: `${partMarker("backend")}\n**Repo**: other\n**Size**: S`,
+  });
+  const qa = t.linear.add({
+    title: "QA: P",
+    parentId: parent.id,
+    state: "Ready",
+    description: `${partMarker("qa")}\n**Size**: M`,
+  });
+  t.memory.state.splits = {
+    [parent.id]: { key: parent.key, parts: [part.id], qa: qa.id, at: "2026-11-23T10:00:00.000Z" },
+  };
+  // The state-repair pass already dropped shipped[id], and this part reported no session.
+  other.statuses[7] = { state: "MERGED", headRefOid: "sha7" };
+  t.memory.state.merges = [
+    {
+      qaId: qa.id,
+      qaKey: qa.key,
+      parentId: parent.id,
+      parentKey: parent.key,
+      parentUrl: `https://linear.test/${parent.key}`,
+      approvedAt: "2026-11-23T10:00:00.000Z",
+      prs: [
+        {
+          partId: part.id,
+          partKey: part.key,
+          number: 7,
+          url: "https://github.test/other/pull/7",
+          sha: "sha7",
+          repo: "/other",
+        },
+      ],
+    },
+  ];
+
+  await t.loop.tick();
+
+  assert.deepEqual(
+    other.views,
+    [7],
+    `the gate read PR #7 in the part's repo:\n${t.logs.join("\n")}`,
+  );
+  assert.deepEqual(working.views, [], "the working repo was never read");
+  assert.deepEqual(working.labels, [], "nothing in the working repo was labelled");
+  assert.deepEqual(working.merges, [], "nothing in the working repo was merged");
+  assert.equal(parent.state, "Done");
 });

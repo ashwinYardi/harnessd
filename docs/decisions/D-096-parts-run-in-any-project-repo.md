@@ -28,7 +28,7 @@ The split writes `**Repo**: <name> (<origin slug>)` as the first brief line, bef
 
 ## Additive state
 
-`shipped[part]` and `sessions[part]` gain an optional `repo`, the absolute repo path. A missing key means the working repo, so old `loop.json` files load unchanged, and a malformed value drops only that key. This is the same additive internal pattern as D-046, D-048, D-084 and D-095. It is not a D-011 trigger: no owner choice, no file format change the owner sees, no new data model.
+`shipped[part]` and `sessions[part]` gain an optional `repo`, the absolute repo path. The merge entry's PR (`merges[].prs[]`) records the same repo when QA or review queues it, so the gate never depends on the short-lived shipped record. A missing key means the working repo, so old `loop.json` files load unchanged, and a malformed value drops only that key. This is the same additive internal pattern as D-046, D-048, D-084 and D-095. It is not a D-011 trigger: no owner choice, no file format change the owner sees, no new data model.
 
 ## Out of scope
 

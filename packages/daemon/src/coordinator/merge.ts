@@ -112,16 +112,19 @@ export function pendingMerge(
   parent: Issue,
   reviews: PrReview[],
   now: Date,
+  repoFor?: (part: LinkedIssue) => string | undefined,
 ): PendingMerge {
   const prs: MergePr[] = [];
   for (const r of reviews) {
     if (r.decision !== "approve" || r.pr === undefined) continue;
+    const repo = repoFor?.(r.part);
     prs.push({
       partId: r.part.id,
       partKey: r.part.key,
       number: r.pr.number,
       url: r.pr.url,
       sha: r.pr.headRefOid,
+      ...(repo === undefined ? {} : { repo }),
     });
   }
   return {
@@ -144,6 +147,7 @@ export function pendingMergeWithoutQa(
   parent: Issue,
   pr: { number: number; url: string; headRefOid: string },
   now: Date,
+  repo?: string,
 ): PendingMerge {
   return {
     qaId: "",
@@ -153,7 +157,14 @@ export function pendingMergeWithoutQa(
     parentUrl: parent.url,
     approvedAt: now.toISOString(),
     prs: [
-      { partId: part.id, partKey: part.key, number: pr.number, url: pr.url, sha: pr.headRefOid },
+      {
+        partId: part.id,
+        partKey: part.key,
+        number: pr.number,
+        url: pr.url,
+        sha: pr.headRefOid,
+        ...(repo === undefined ? {} : { repo }),
+      },
     ],
   };
 }

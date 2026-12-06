@@ -1224,6 +1224,65 @@ test("checkPlan rejects a Verify command whose runner the repo does not provide 
   }
 });
 
+test("every part's Verify command is checked against its own repo (MET-454, R1)", async () => {
+  const rootA = await mkdtemp(join(tmpdir(), "harnessd-plan-repo-a-"));
+  const rootB = await mkdtemp(join(tmpdir(), "harnessd-plan-repo-b-"));
+  try {
+    await writeFile(
+      join(rootA, "package.json"),
+      JSON.stringify({ name: "api", scripts: { lint: "eslint ." } }),
+    );
+    await writeFile(
+      join(rootB, "package.json"),
+      JSON.stringify({ name: "web", scripts: { build: "vite build" } }),
+    );
+    const repos = [
+      { name: "api", path: rootA },
+      { name: "web", path: rootB },
+    ];
+    const good = reply(
+      [
+        brief({ repo: "api", verify: [{ run: "npm run lint", expect: "passes" }] }),
+        brief({ repo: "web", verify: [{ run: "npm run build", expect: "passes" }] }),
+      ],
+      "The ticket spans two repos.",
+    );
+    const ok = adapterReplying(good);
+    const planned = await planIssue(issue(), {
+      ...planDeps,
+      cwd: rootA,
+      adapter: ok.adapter,
+      repos,
+    });
+    assert.equal(planned.source, "model", planned.error);
+
+    // Repo B has no lint script; the working repo does. The old check read the working
+    // repo's scripts and let this pass.
+    const bad = reply(
+      [
+        brief({ repo: "api", verify: [{ run: "npm run lint", expect: "passes" }] }),
+        brief({ repo: "web", verify: [{ run: "npm run lint", expect: "passes" }] }),
+      ],
+      "The ticket spans two repos.",
+    );
+    const rejected = adapterReplying(bad);
+    const no = await planIssue(issue(), {
+      ...planDeps,
+      cwd: rootA,
+      adapter: rejected.adapter,
+      repos,
+    });
+    assert.equal(no.source, "bad");
+    assert.ok(
+      no.errors?.some((error) => /parts\[1\]\.verify\[0\].*lint/.test(error)),
+      no.errors?.join("\n"),
+    );
+  } finally {
+    await rm(rootA, { recursive: true, force: true });
+    await rm(rootB, { recursive: true, force: true });
+  }
+});
+
 test("checkPlan rejects a line-continued Verify command (MET-270)", async () => {
   const root = await repoFixture();
   try {
