@@ -14,13 +14,14 @@
 | 400 | `invalid_query` (a query value the route rejects), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
 | 403 | `forbidden_host` |
 | 404 | `not_found`, `unknown_project` (a name under `/api/projects/<name>/` that fails the D-091 pattern or that no running Project has) |
-| 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `project_changed` (a Project's team route after its working repo moved to another Project), `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
+| 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `project_changed` (a Project's team route after its working repo moved to another Project), `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running`, `gate_closed`, `stale_head`, `pr_closed` |
 | 405 | `method_not_allowed`, with an `Allow` header |
 | 413 | `payload_too_large` |
 | 415 | `unsupported_media_type` |
 | 500 | `internal_error` |
 | 502 | `linear_error` (a Linear failure other than `not_found`; the message comes from Linear) |
 | 502 | `task_source_error` (a markdown source failure other than `not_found`; the message names the file or git step) |
+| 502 | `github_error` (a `gh` failure; the message is one masked line) |
 | 503 | `ctl_unavailable` (the coordinator chat's own `harnessd` shim could not be written) |
 
 ## Projects (MET-407)
@@ -83,6 +84,8 @@ The global `POST /api/secrets/linear.api_key` and its `/remove` check the global
 | POST `/api/issues/<key>/comment` | POST `/api/projects/<name>/issues/<key>/comment` |
 | GET `/api/issues/<key>` | GET `/api/projects/<name>/issues/<key>` |
 | GET `/api/issues/<key>/pr` | GET `/api/projects/<name>/issues/<key>/pr` (MET-472) |
+| POST `/api/issues/<key>/pr/comments` | POST `/api/projects/<name>/issues/<key>/pr/comments` (MET-473) |
+| POST `/api/issues/<key>/pr/merge` | POST `/api/projects/<name>/issues/<key>/pr/merge` (MET-473) |
 | POST `/api/coordinator/messages` | POST `/api/projects/<name>/coordinator/messages` |
 | GET `/api/coordinator/messages` | GET `/api/projects/<name>/coordinator/messages` |
 | POST `/api/coordinator/stop` | POST `/api/projects/<name>/coordinator/stop` |
@@ -219,13 +222,14 @@ curl -s -X POST -H 'content-type: application/json' \
 # {"id":"…","key":"MET-308","title":"New issue","state":"Backlog",…}
 ```
 
-## PR diff routes (MET-472)
+## PR diff routes (MET-472, MET-473)
 The part's PR, its diff and what the merge gate reads (`packages/daemon/src/server/pr-diff.ts`). The key is a part key. `gh` runs in the part repo, the same as the ship step (D-002, D-091); no SDK and no direct GitHub HTTP call is made. The wire types are `PrDiffView`, `DiffFile`, `DiffHunk`, `DiffLine`, `PrCheck`, `PrVerdict` and `GateState` in `packages/shared/src/ui.ts`.
 
-| Method | Path | Response |
-|---|---|---|
-| GET | `/api/issues/<key>/pr` | `PrDiffView` |
-| GET | `/api/projects/<name>/issues/<key>/pr` | the same view for that Project (D-091) |
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/issues/<key>/pr` | | `PrDiffView` |
+| POST | `/api/issues/<key>/pr/comments` | `{ "head", "path", "line", "side": "LEFT" \| "RIGHT", "body", "idempotencyKey" }` | `{ "comment": { "id", "url" }, "finding": OwnerFinding, "sentBack": boolean }` |
+| POST | `/api/issues/<key>/pr/merge` | `{ "head", "idempotencyKey" }` | `{ "merged": true, "pr": { "number", "url" }, "head" }` |
 
 `PrDiffView` is `{ "pr": { "number", "url", "state", "head", "base" } \| null, "files": DiffFile[], "tooLarge": boolean, "checks": PrCheck[], "review": PrVerdict, "qa": PrVerdict, "gate": GateState }`.
 
@@ -234,6 +238,10 @@ The part's PR, its diff and what the merge gate reads (`packages/daemon/src/serv
 - **Checks.** `checks` is the PR head's rollup from `prStatus`, through `ciVerdict`: each `{ "name", "state": "pass" | "pending" | "fail", "detail", "url"? }`.
 - **Review and QA.** Each is `{ "verdict", "head", "current" }`. The review verdict comes from `reviewerHeads[part]`, QA from `reviewedHeads[part]`. `current` is true only when `head` is the PR's current head, so a stale verdict never looks current (D-060). A pending post (`pendingReview`, `pendingQa`) shows `"verdict": "posting"`. Review `no` and QA `none` show `"verdict": "not_required"` and are skipped by the gate (D-084).
 - **Gate (D-013).** `gate` is `{ state, reason, protectedFiles? }`, computed by the same exported `gateState` in `merge.ts` that `advanceMerges` calls, so the view and the loop never disagree. Its states are `ready`, `waiting_ci`, `waiting_review`, `waiting_qa`, `ci_failed`, `protected` (with `protectedFiles`), `conflict`, `behind`, `merged` and `closed`. `conflict` and `behind` come from `mergeable` and `mergeStateStatus`, the fields the babysit step reads (D-069). Each state has one line the view can show, and a Merge button acts only on `ready`.
+- **Owner line comment (MET-473, D-061).** `head` is the PR head the view showed; `path`, `line` and `side` name one line in a diff hunk; `body` is non-empty markdown. The route posts one PR review comment, `gh api repos/{owner}/{repo}/pulls/<n>/comments` with `commit_id`, `path`, `line`, `side` and `body`, and saves it as an owner finding. It answers 409 `stale_head` when `head` is not the PR's current head, 409 `pr_closed` when the PR is merged or closed, and 400 `invalid_body` with a `line` field when the line is not inside a diff hunk of that file on that side. A part that waits in In Review with no run in flight gets `qaFeedback` with `source: "owner"` and moves to Ready; a run in flight keeps the finding for its next run. An owner finding counts no review round, review run failure, QA failure or attempt, and it is not added to `reviewerHeads`.
+- **Merge (MET-473, D-013).** The route re-checks the shared `gateState` on the server with the current PR read. It answers 409 `gate_closed` with the gate's one-line reason when the PR is not ready (including a protected path, a conflict, a failure, a missing CI result or an approval), 409 `stale_head` when `head` is not the PR head, and 409 `busy` when the loop already started this merge. A ready merge runs through the loop's own `gh pr merge --squash --match-head-commit <head>` path inside the serialized tick, so `loop.json` and Linear update exactly as on an auto-merge. A protected PR is never ready; the view says to merge it on GitHub after review.
+- **Idempotency (D-073).** Both write routes require `idempotencyKey`, 8 to 128 characters. The answer is kept in memory for 24 hours, at most 1,000 entries. The same key and body return the saved answer and make no `gh` call; a different body answers 409 `idempotency_conflict`. A failed write is not saved. The map does not survive a restart, and `loop.json` gains no key for it.
+- **Write errors.** A `gh` failure answers 502 `github_error` with one masked line. An unknown key or a part with no PR answers 404 `not_found`; in setup a write answers 409 `setup_incomplete`. Each write logs one line, such as `MET-2: owner comment on src/a.ts:12` or `MET-2: merged PR #7 by the owner`.
 - **Freshness and cache.** The parsed diff is cached per PR number and head sha, so a second read at the same head runs no `gh pr diff` call. A new head is a new cache entry; the response always carries `head`, so the view can mark a comment or verdict stale. There is no extra poll: the view reads when it opens and when a board or agents event shows the part changed.
 
 ```sh

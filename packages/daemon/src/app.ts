@@ -1647,15 +1647,18 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const unitRoutes = (unit: Unit): Route[] => [
     ...unit.ui.routes.filter((route) => route.path !== "/api/logs"),
     ...issueRoutes(unit.boardWriter),
-    // The part's PR diff, checks, verdicts and gate (MET-472). `projectRoutes` adds the
-    // Project form, and gh runs in this Project's working repo, as the ship step does.
+    // The part's PR diff, checks, verdicts and gate (MET-472), and the owner's line comment
+    // and gated merge (MET-473). `projectRoutes` adds the Project form, and gh runs in this
+    // Project's working repo, as the ship step does.
     ...prDiffRoutes({
       github: () => unit.github,
-      linear: () => runningLinear(),
-      shipped: () => runningLoop()?.shippedPrs() ?? {},
-      partPosts: (partId) => runningLoop()?.partPrPosts(partId) ?? {},
+      linear: () => unit.active?.linear,
+      shipped: () => unit.active?.loop.shippedPrs() ?? {},
+      partPosts: (partId) => unit.active?.loop.partPrPosts(partId) ?? {},
       protectedPaths: () => (unit.active?.config ?? unit.setupConfig).merge.protected_paths,
       board: () => unit.boardSource.cached?.(),
+      loop: () => unit.active?.loop,
+      log,
     }),
     ...coordinatorRoutes(unit.chat),
     {

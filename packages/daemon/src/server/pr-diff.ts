@@ -2,6 +2,7 @@
 // The part's PR comes from loop.json's shipped record, else from the open PR on the part
 // branch. The diff and its file counts come only through `gh`; the same gateState the loop
 // uses names the merge wait, so the view and the loop cannot disagree.
+import { createHash } from "node:crypto";
 import type {
   BoardSnapshot,
   DiffFile,
@@ -11,14 +12,21 @@ import type {
   PrDiffView,
   PrVerdict,
 } from "@harnessd/shared";
-import type { PartPrPosts } from "../coordinator/loop.ts";
+import type {
+  MergePartResult,
+  OwnerFindingInput,
+  OwnerFindingResult,
+  PartPrPosts,
+} from "../coordinator/loop.ts";
 import { gateState, protectedFiles } from "../coordinator/merge.ts";
 import { type EffectiveScope, effectiveScope } from "../coordinator/scope-labels.ts";
-import type { GitHub } from "../github/client.ts";
+import type { GitHub, PullRequest, PullRequestStatus } from "../github/client.ts";
 import { diffFilesFromList, isDiffTooLarge, parseDiff } from "../github/diff.ts";
+import { maskEnvSecrets } from "../status/status.ts";
 import { type TaskSource, TaskSourceError } from "../tasks/source.ts";
 import { branchName } from "../worktrees/index.ts";
 import { parseIssueKey, withLinearErrors } from "./board-writer.ts";
+import { type BodySpec, parseBody } from "./body.ts";
 import { HttpError, type Route } from "./router.ts";
 
 /** The Linear calls the route makes; a TaskSource satisfies it. */
@@ -37,8 +45,23 @@ export interface PrDiffDeps {
   protectedPaths: () => readonly string[];
   /** The board cache, for the part's parent labels (D-084). */
   board?: () => BoardSnapshot | undefined;
+  /** The running loop: owner findings and the serialized merge path (MET-473). */
+  loop?: () => PrDiffLoop | undefined;
+  /** One log line per successful write. */
+  log?: (line: string) => void;
   /** Parsed diffs kept per PR number and head. Default 64 PR heads. */
   cacheSize?: number;
+  now?: () => Date;
+  /** Write idempotency lifetime and bound (D-073). */
+  ttlMs?: number;
+  maxEntries?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** The loop calls the write routes make (MET-473). */
+export interface PrDiffLoop {
+  ownerFinding(input: OwnerFindingInput): Promise<OwnerFindingResult>;
+  mergePart(input: { key: string; head: string }): Promise<MergePartResult>;
 }
 
 interface CachedDiff {
@@ -99,6 +122,340 @@ function noPrView(scope: EffectiveScope, posts: PartPrPosts): PrDiffView {
     gate: {
       state: "waiting_ci",
       reason: "No PR yet: the builder has not shipped this part.",
+    },
+  };
+}
+
+/** A write idempotency key's lifetime and the most answers kept (D-073). */
+export const PR_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1_000;
+export const PR_IDEMPOTENCY_MAX_ENTRIES = 1_000;
+
+export type CommentSide = "LEFT" | "RIGHT";
+
+/** POST /api/issues/<key>/pr/comments (MET-473). */
+export interface PrCommentBody {
+  head: string;
+  path: string;
+  line: number;
+  side: CommentSide;
+  body: string;
+  idempotencyKey: string;
+}
+
+/** POST /api/issues/<key>/pr/merge (MET-473). */
+export interface PrMergeBody {
+  head: string;
+  idempotencyKey: string;
+}
+
+/** The answer of a posted owner comment. */
+export interface PrCommentAnswer {
+  comment: { id: number; url: string };
+  finding: OwnerFindingResult["finding"];
+  sentBack: boolean;
+}
+
+/** The answer of a ready merge. */
+export interface PrMergeAnswer {
+  merged: true;
+  pr: { number: number; url: string };
+  head: string;
+}
+
+const COMMENT_BODY: BodySpec = {
+  head: { type: "string", required: true, nonEmpty: true, max: 128 },
+  path: { type: "string", required: true, nonEmpty: true, max: 4_096 },
+  line: { type: "integer", required: true, min: 1, max: 1_000_000 },
+  side: { type: "string", required: true, nonEmpty: true, max: 8 },
+  body: { type: "string", required: true, min: 1, max: 65_535 },
+  idempotencyKey: { type: "string", required: true, min: 8, max: 128 },
+};
+
+const MERGE_BODY: BodySpec = {
+  head: { type: "string", required: true, nonEmpty: true, max: 128 },
+  idempotencyKey: { type: "string", required: true, min: 8, max: 128 },
+};
+
+export function parsePrCommentBody(body: unknown): PrCommentBody {
+  const value = parseBody(body, COMMENT_BODY);
+  const side = value.side as string;
+  if (side !== "LEFT" && side !== "RIGHT") {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      side: "Use LEFT or RIGHT.",
+    });
+  }
+  return {
+    head: value.head as string,
+    path: value.path as string,
+    line: value.line as number,
+    side,
+    body: value.body as string,
+    idempotencyKey: value.idempotencyKey as string,
+  };
+}
+
+export function parsePrMergeBody(body: unknown): PrMergeBody {
+  const value = parseBody(body, MERGE_BODY);
+  return { head: value.head as string, idempotencyKey: value.idempotencyKey as string };
+}
+
+/**
+ * True when `line` appears in a hunk of `path` on the given side, so GitHub takes the review
+ * comment there (MET-473). The parser is the read route's own (MET-472).
+ */
+export function lineInDiff(
+  files: readonly DiffFile[],
+  path: string,
+  side: CommentSide,
+  line: number,
+): boolean {
+  for (const file of files) {
+    const filePath = side === "LEFT" ? (file.oldPath ?? file.path) : file.path;
+    if (filePath !== path) continue;
+    for (const hunk of file.hunks) {
+      for (const entry of hunk.lines) {
+        if (side === "LEFT" ? entry.oldLine === line : entry.newLine === line) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function bodyHash(input: object): string {
+  const entries = Object.entries(input)
+    .filter(([, value]) => value !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
+interface SavedAnswer {
+  hash: string;
+  answer: unknown;
+  expiresAt: number;
+}
+
+interface WriteContext {
+  github: GitHub;
+  linear: PrDiffLinear;
+  loop: PrDiffLoop;
+}
+
+/** The two owner write routes, with the D-073 idempotency rule (MET-473). */
+function createPrDiffWriter(deps: PrDiffDeps): {
+  comment(key: string, input: PrCommentBody): Promise<PrCommentAnswer>;
+  merge(key: string, input: PrMergeBody): Promise<PrMergeAnswer>;
+} {
+  const now = deps.now ?? (() => new Date());
+  const ttlMs = deps.ttlMs ?? PR_IDEMPOTENCY_TTL_MS;
+  const maxEntries = deps.maxEntries ?? PR_IDEMPOTENCY_MAX_ENTRIES;
+  const env = deps.env ?? process.env;
+  const log = deps.log ?? (() => {});
+  const saved = new Map<string, SavedAnswer>();
+  let queue: Promise<unknown> = Promise.resolve();
+
+  function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const result = queue.then(task, task);
+    queue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  function repeat(route: string, key: string, hash: string): SavedAnswer | undefined {
+    const entry = saved.get(`${route}:${key}`);
+    if (entry === undefined) return undefined;
+    if (entry.expiresAt <= now().getTime()) {
+      saved.delete(`${route}:${key}`);
+      return undefined;
+    }
+    if (entry.hash !== hash) {
+      throw new HttpError(
+        409,
+        "idempotency_conflict",
+        "This idempotency key was already used with a different body.",
+      );
+    }
+    return entry;
+  }
+
+  function save(route: string, key: string, hash: string, answer: unknown): void {
+    const at = now().getTime();
+    saved.set(`${route}:${key}`, { hash, answer, expiresAt: at + ttlMs });
+    for (const [stored, entry] of saved) {
+      if (entry.expiresAt <= at) saved.delete(stored);
+    }
+    while (saved.size > maxEntries) {
+      const oldest = saved.keys().next().value;
+      if (oldest === undefined) break;
+      saved.delete(oldest);
+    }
+  }
+
+  function context(): WriteContext {
+    const github = deps.github();
+    const linear = deps.linear();
+    const loop = deps.loop?.();
+    if (github === undefined || linear === undefined || loop === undefined) {
+      throw new HttpError(
+        409,
+        "setup_incomplete",
+        "The loop has not started. Finish setup in Settings.",
+      );
+    }
+    return { github, linear, loop };
+  }
+
+  function githubError(error: unknown): HttpError {
+    const text = maskEnvSecrets(
+      oneLine(error instanceof Error ? error.message : String(error)),
+      env,
+    );
+    return new HttpError(502, "github_error", text.slice(0, 300) || "GitHub failed.");
+  }
+
+  /** An open PR first, then a closed or merged one for the `pr_closed` answer. */
+  async function findPr(github: GitHub, key: string): Promise<PullRequest | undefined> {
+    const open = await github.findPrForIssue(key);
+    if (open !== undefined) return open;
+    if (github.findPrForIssueAnyState === undefined) return undefined;
+    return github.findPrForIssueAnyState(key);
+  }
+
+  async function postComment(
+    key: string,
+    input: PrCommentBody,
+    write: WriteContext,
+  ): Promise<PrCommentAnswer> {
+    let part: Issue;
+    try {
+      part = await write.linear.getIssue(key);
+    } catch (error) {
+      if (error instanceof TaskSourceError && error.code === "not_found") {
+        throw new HttpError(404, "not_found", `Linear has no issue ${key}.`);
+      }
+      throw new HttpError(
+        502,
+        "linear_error",
+        oneLine(error instanceof Error ? error.message : String(error)),
+      );
+    }
+    let pr: PullRequest | undefined;
+    let status: PullRequestStatus;
+    try {
+      pr = await findPr(write.github, key);
+      if (pr === undefined) throw new HttpError(404, "not_found", `GitHub has no PR for ${key}.`);
+      status = await write.github.prStatus(pr.number);
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw githubError(error);
+    }
+    if (status.state !== "OPEN") throw new HttpError(409, "pr_closed", "The PR is closed.");
+    if (status.headRefOid !== input.head) {
+      throw new HttpError(409, "stale_head", "The PR head moved. Reload the diff and try again.");
+    }
+    let files: DiffFile[];
+    try {
+      files = parseDiff(await write.github.prDiff(pr.number));
+    } catch (error) {
+      throw githubError(error);
+    }
+    if (!lineInDiff(files, input.path, input.side, input.line)) {
+      throw new HttpError(400, "invalid_body", "the request body is invalid", {
+        line: `Line ${input.line} is not inside a diff hunk of ${input.path} on ${input.side}.`,
+      });
+    }
+    if (write.github.postPrLineComment === undefined) {
+      throw new HttpError(502, "github_error", "This GitHub client cannot post a PR comment.");
+    }
+    let posted: { id: number; url: string };
+    try {
+      posted = await write.github.postPrLineComment(pr.number, {
+        commitId: input.head,
+        path: input.path,
+        line: input.line,
+        side: input.side,
+        body: input.body,
+      });
+    } catch (error) {
+      throw githubError(error);
+    }
+    let threadId = String(posted.id);
+    if (write.github.openReviewThreads !== undefined) {
+      try {
+        const threads = await write.github.openReviewThreads(pr.number);
+        const found = threads.find(
+          (thread) =>
+            thread.path === input.path &&
+            thread.line === input.line &&
+            oneLine(thread.body) === oneLine(input.body),
+        );
+        if (found !== undefined) threadId = found.id;
+      } catch {
+        // The comment is posted; the id is only for the D-069 skip. Keep the comment id.
+      }
+    }
+    const result = await write.loop.ownerFinding({
+      partId: part.id,
+      key,
+      prUrl: pr.url,
+      path: input.path,
+      line: input.line,
+      body: input.body,
+      head: input.head,
+      commentId: String(posted.id),
+      threadId,
+      partState: part.state,
+    });
+    log(`${key}: owner comment on ${input.path}:${input.line}`);
+    return {
+      comment: { id: posted.id, url: posted.url },
+      finding: result.finding,
+      sentBack: result.sentBack,
+    };
+  }
+
+  async function merge(key: string, input: PrMergeBody, loop: PrDiffLoop): Promise<PrMergeAnswer> {
+    const result = await loop.mergePart({ key, head: input.head });
+    if (result.kind === "merged") {
+      log(`${key}: merged PR #${result.number} by the owner`);
+      return { merged: true, pr: { number: result.number, url: result.url }, head: result.head };
+    }
+    if (result.kind === "stale_head") {
+      throw new HttpError(409, "stale_head", "The PR head moved. Reload the diff and try again.");
+    }
+    if (result.kind === "busy") {
+      throw new HttpError(409, "busy", `${key}'s merge is already running.`);
+    }
+    if (result.kind === "no_pr") {
+      throw new HttpError(404, "not_found", `GitHub has no PR for ${key}.`);
+    }
+    throw new HttpError(409, "gate_closed", result.reason);
+  }
+
+  return {
+    comment(key, input) {
+      const route = `pr-comment:${key}`;
+      const hash = bodyHash(input);
+      return enqueue(async () => {
+        const previous = repeat(route, input.idempotencyKey, hash);
+        if (previous !== undefined) return previous.answer as PrCommentAnswer;
+        const answer = await postComment(key, input, context());
+        save(route, input.idempotencyKey, hash, answer);
+        return answer;
+      });
+    },
+    merge(key, input) {
+      const route = `pr-merge:${key}`;
+      const hash = bodyHash(input);
+      return enqueue(async () => {
+        const previous = repeat(route, input.idempotencyKey, hash);
+        if (previous !== undefined) return previous.answer as PrMergeAnswer;
+        const loop = context().loop;
+        const answer = await merge(key, input, loop);
+        save(route, input.idempotencyKey, hash, answer);
+        return answer;
+      });
     },
   };
 }
@@ -237,14 +594,26 @@ export function createPrDiffReader(deps: PrDiffDeps): (key: string) => Promise<P
   };
 }
 
-/** `GET /api/issues/<key>/pr`; the Project form is added by `projectRoutes` (D-091). */
+/** `GET /api/issues/<key>/pr`, its owner line comment and its gated merge (MET-472, MET-473). */
 export function prDiffRoutes(deps: PrDiffDeps): Route[] {
   const reader = createPrDiffReader(deps);
+  const writer = createPrDiffWriter(deps);
   return [
     {
       method: "GET",
       path: "/api/issues/:key/pr",
       handler: ({ params }) => reader(parseIssueKey(params)),
+    },
+    {
+      method: "POST",
+      path: "/api/issues/:key/pr/comments",
+      handler: ({ body, params }) =>
+        writer.comment(parseIssueKey(params), parsePrCommentBody(body)),
+    },
+    {
+      method: "POST",
+      path: "/api/issues/:key/pr/merge",
+      handler: ({ body, params }) => writer.merge(parseIssueKey(params), parsePrMergeBody(body)),
     },
   ];
 }

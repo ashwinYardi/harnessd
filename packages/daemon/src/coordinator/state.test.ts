@@ -3,11 +3,17 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { babysitStep } from "./babysit.ts";
 import {
+  addOwnerFinding,
+  addSentThread,
+  beginOwnerSendBack,
+  clearOwnerFindings,
   createFileLoopStore,
   emptyLoopState,
   type LoopState,
   loopStatePath,
+  ownerFindingLine,
   parseHolds,
   parseLoopState,
 } from "./state.ts";
@@ -1321,4 +1327,114 @@ test("needsInput round-trips, an old file loads without it, and a malformed entr
   );
   assert.deepEqual(Object.keys(parsed.needsInput ?? {}), ["good"]);
   assert.equal(parseLoopState('{"inFlight":[],"needsInput":[]}').needsInput, undefined);
+});
+
+test("ownerFindings: an old file loads unchanged, and a malformed entry drops (MET-473)", () => {
+  const old = parseLoopState('{"inFlight":[]}');
+  assert.equal(old.ownerFindings, undefined, "a file from before the key still loads");
+
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      ownerFindings: {
+        part: [
+          {
+            id: "O1",
+            path: "src/a.ts",
+            line: 12,
+            body: "Rename this.",
+            head: "sha7",
+            commentId: "77",
+          },
+          { id: "O2", path: "src/a.ts", line: 0, body: "Bad line", head: "sha7", commentId: "78" },
+          { id: "O3", path: "src/a.ts", line: 3, body: "", head: "sha7", commentId: "79" },
+          { id: "x", path: "src/a.ts", line: 3, body: "Bad id", head: "sha7", commentId: "80" },
+        ],
+        other: "not a list",
+      },
+    }),
+  );
+  assert.deepEqual(Object.keys(parsed.ownerFindings ?? {}), ["part"]);
+  assert.deepEqual(
+    parsed.ownerFindings?.part?.map((finding) => finding.id),
+    ["O1"],
+    "a malformed entry drops and the rest stay",
+  );
+});
+
+test("owner findings count no attempt, QA failure or review round (MET-473)", () => {
+  const state = emptyLoopState();
+  state.attempts.part = 1;
+  state.qaFailures.parent = 2;
+  state.reviewFailures.part = 3;
+  state.reviewRunFailures = { part: 1 };
+
+  const first = addOwnerFinding(state, "part", {
+    path: "src/a.ts",
+    line: 4,
+    body: "This leaks a token.",
+    head: "sha7",
+    commentId: "70",
+  });
+  const second = addOwnerFinding(state, "part", {
+    path: "src/b.ts",
+    line: 9,
+    body: "Cover this branch.",
+    head: "sha7",
+    commentId: "71",
+  });
+  assert.equal(first.id, "O1");
+  assert.equal(second.id, "O2");
+  assert.equal(ownerFindingLine(first), "O1 (src/a.ts:4) This leaks a token.");
+  assert.deepEqual(state.attempts, { part: 1 });
+  assert.deepEqual(state.qaFailures, { parent: 2 });
+  assert.deepEqual(state.reviewFailures, { part: 3 });
+  assert.deepEqual(state.reviewRunFailures, { part: 1 });
+
+  state.reviewerHeads = {
+    part: { sha: "sha7", verdict: "approved", findings: [], at: "2026-12-07T10:00:00.000Z" },
+  };
+  beginOwnerSendBack(state, "part", "https://github.test/pull/7");
+  assert.equal(state.qaFeedback.part?.source, "owner");
+  assert.deepEqual(state.qaFeedback.part?.failing, [
+    "O1 (src/a.ts:4) This leaks a token.",
+    "O2 (src/b.ts:9) Cover this branch.",
+  ]);
+  assert.deepEqual(state.attempts, { part: 1 }, "an owner send-back counts no attempt");
+  assert.deepEqual(state.qaFailures, { parent: 2 }, "and no QA failure");
+  assert.deepEqual(state.reviewFailures, { part: 3 }, "and no review round");
+  assert.equal(state.reviewerHeads.part?.verdict, "approved", "the reviewer contract is unchanged");
+
+  clearOwnerFindings(state, "part", [first.id]);
+  assert.deepEqual(
+    state.ownerFindings?.part?.map((finding) => finding.id),
+    ["O2"],
+    "an ok run clears only the findings it was given",
+  );
+  clearOwnerFindings(state, "part", [second.id]);
+  assert.equal(state.ownerFindings, undefined);
+});
+
+test("a posted owner thread is marked sent, so babysit does not send it again (MET-473)", () => {
+  const state = emptyLoopState();
+  addSentThread(state, "https://github.test/pull/7", "PRRT_owner");
+  const status = {
+    number: 7,
+    url: "https://github.test/pull/7",
+    state: "OPEN" as const,
+    headRefOid: "sha7",
+    mergeable: "MERGEABLE",
+    checks: [{ name: "t", state: "pass" as const, detail: "SUCCESS" }],
+    files: [{ path: "src/a.ts", additions: 1, deletions: 0 }],
+    changedFiles: 1,
+  };
+  const step = babysitStep({
+    status,
+    threads: [{ id: "PRRT_owner", path: "src/a.ts", line: 4, body: "Rename this." }],
+    sentThreads: state.triage?.threads?.["https://github.test/pull/7"] ?? [],
+    flakyChecks: {},
+    canUpdateBranch: false,
+    canRerun: false,
+  });
+  assert.deepEqual(step, { kind: "ready" }, "the owner's own thread is skipped");
 });

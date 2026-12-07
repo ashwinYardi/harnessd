@@ -11,7 +11,26 @@ import {
   DOCS_RULE,
   maxTurns,
 } from "./dispatch.ts";
-import type { QaFeedback } from "./state.ts";
+import type { OwnerFinding, QaFeedback } from "./state.ts";
+
+const ownerFindings: OwnerFinding[] = [
+  {
+    id: "O1",
+    path: "packages/daemon/src/api.ts",
+    line: 12,
+    body: "This returns the email; drop it.",
+    head: "sha7",
+    commentId: "70",
+  },
+  {
+    id: "O2",
+    path: "packages/daemon/src/api.ts",
+    line: 30,
+    body: "Cover the missing branch.",
+    head: "sha7",
+    commentId: "71",
+  },
+];
 
 const limits = mergeLayers([]).limits;
 
@@ -542,4 +561,58 @@ test("every builder prompt asks for a self-review and a Self-review section (D-0
     assert.match(prompt, step);
     assert.match(prompt, section);
   }
+});
+
+test("a cold owner send-back lists each owner finding as O<n> (path:line) body (MET-473)", () => {
+  const review: QaFeedback = {
+    source: "owner",
+    prUrl: "https://github.test/pull/7",
+    failing: ownerFindings.map((f) => `${f.id} (${f.path}:${f.line}) ${f.body}`),
+  };
+  const prompt = buildPartPrompt({
+    agent,
+    issue: briefIssue,
+    branch: "met-41",
+    review,
+    ownerFindings,
+  });
+  assert.match(prompt, /## Owner send-back/);
+  assert.match(prompt, /Fix each one on this branch\./);
+  for (const finding of ownerFindings) {
+    assert.ok(
+      prompt.includes(`${finding.id} (${finding.path}:${finding.line}) ${finding.body}`),
+      prompt,
+    );
+  }
+});
+
+test("a resumed owner send-back lists each owner finding too (MET-473)", () => {
+  const review: QaFeedback = {
+    source: "owner",
+    prUrl: "https://github.test/pull/7",
+    failing: ownerFindings.map((f) => `${f.id} (${f.path}:${f.line}) ${f.body}`),
+  };
+  const prompt = buildResumePrompt({ issue: briefIssue, review, ownerFindings });
+  assert.match(prompt, /## Owner send-back/);
+  for (const finding of ownerFindings) {
+    assert.ok(
+      prompt.includes(`${finding.id} (${finding.path}:${finding.line}) ${finding.body}`),
+      prompt,
+    );
+  }
+});
+
+test("owner findings join a review send-back next to its findings (MET-473)", () => {
+  const review: QaFeedback = {
+    source: "review",
+    prUrl: "https://github.test/pull/7",
+    failing: ["R1 (src/a.ts:2) wrong"],
+  };
+  const cold = buildPartPrompt({ agent, issue: briefIssue, branch: "b", review, ownerFindings });
+  assert.match(cold, /R1 \(src\/a.ts:2\) wrong/);
+  assert.match(cold, /## Owner findings/);
+  assert.match(cold, /O1 \(packages\/daemon\/src\/api\.ts:12\) This returns the email; drop it\./);
+  const resume = buildResumePrompt({ issue: briefIssue, review, ownerFindings });
+  assert.match(resume, /R1 \(src\/a.ts:2\) wrong/);
+  assert.match(resume, /O2 \(packages\/daemon\/src\/api\.ts:30\) Cover the missing branch\./);
 });

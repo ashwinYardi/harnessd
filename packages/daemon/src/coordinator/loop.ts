@@ -43,7 +43,7 @@ import {
 } from "@harnessd/shared";
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { resolveAgentConfig } from "../config/merge.ts";
-import type { GitHub, PullRequest } from "../github/client.ts";
+import type { GitHub, PullRequest, PullRequestStatus } from "../github/client.ts";
 import type { LinearLimitState } from "../linear/limit-gate.ts";
 import { replaceDoneWhen } from "../linear/parse.ts";
 import { isNetworkError } from "../net-error.ts";
@@ -88,7 +88,14 @@ import {
   switchWhy,
   USAGE_LIMIT_SWITCH,
 } from "./limits.ts";
-import { advanceMerges, pendingMerge, pendingMergeWithoutQa } from "./merge.ts";
+import {
+  advanceMerges,
+  gateState,
+  type MergeDeps,
+  pendingMerge,
+  pendingMergeWithoutQa,
+  protectedFiles,
+} from "./merge.ts";
 import {
   type LinearTickRecorder,
   type MetricsRecorder,
@@ -148,21 +155,27 @@ import {
   type SubIssueRole,
   splitIssue,
 } from "./split.ts";
-import type {
-  HarnessHold,
-  HarnessSwitch,
-  InFlightRun,
-  InterruptedReason,
-  InterruptedRun,
-  LoopState,
-  LoopStore,
-  PartSession,
-  PendingQa,
-  PendingQaReview,
-  QaFeedback,
-  ReviewedHead,
-  SelfUpdateRecord,
-  SelfUpdateTrigger,
+import {
+  addOwnerFinding,
+  addSentThread,
+  beginOwnerSendBack,
+  clearOwnerFindings,
+  type HarnessHold,
+  type HarnessSwitch,
+  type InFlightRun,
+  type InterruptedReason,
+  type InterruptedRun,
+  type LoopState,
+  type LoopStore,
+  type OwnerFinding,
+  type PartSession,
+  type PendingQa,
+  type PendingQaReview,
+  pendingOwnerFindings,
+  type QaFeedback,
+  type ReviewedHead,
+  type SelfUpdateRecord,
+  type SelfUpdateTrigger,
 } from "./state.ts";
 import { deriveStudio, type StudioRun } from "./studio.ts";
 import { createTickRead, type TickIssue, type TickRead } from "./tick-read.ts";
@@ -501,6 +514,38 @@ export interface TickReport {
   merged: string[];
 }
 
+/** A posted owner line comment, ready to save as an owner finding (MET-473). */
+export interface OwnerFindingInput {
+  partId: string;
+  /** The part key, for the log line and the Linear move. */
+  key: string;
+  prUrl: string;
+  path: string;
+  line: number;
+  body: string;
+  head: string;
+  commentId: string;
+  /** The GraphQL review thread id when the client could find it, else the comment id. */
+  threadId: string;
+  /** The part's Linear state the caller read, so a waiting In Review part is sent back. */
+  partState: string;
+}
+
+/** What saving an owner finding did. */
+export interface OwnerFindingResult {
+  finding: OwnerFinding;
+  /** True when the part waited in In Review and moved to Ready. */
+  sentBack: boolean;
+}
+
+/** What the owner's Merge route did (MET-473, D-013). */
+export type MergePartResult =
+  | { kind: "merged"; number: number; url: string; head: string }
+  | { kind: "gate_closed"; reason: string }
+  | { kind: "stale_head" }
+  | { kind: "busy" }
+  | { kind: "no_pr" };
+
 export interface CoordinatorLoop {
   /** One poll and dispatch pass. Concurrent calls share the running pass. */
   tick(): Promise<TickReport>;
@@ -555,6 +600,18 @@ export interface CoordinatorLoop {
   studio(board: BoardSnapshot): Promise<StudioSnapshot>;
   /** The PR url of each shipped part, keyed by issue id (MET-307). */
   shippedPrs(): Record<string, string>;
+  /**
+   * Saves a posted owner line comment as an owner finding (MET-473). A part that waits in
+   * In Review with no run in flight sets `qaFeedback` with source `owner` and moves to Ready.
+   * Counts no attempt, QA failure or review round.
+   */
+  ownerFinding(input: OwnerFindingInput): Promise<OwnerFindingResult>;
+  /**
+   * Merges one part's PR through the same gate path as an auto-merge (MET-473, D-013).
+   * Runs inside the loop's serialized tick, so `loop.json` and the task source update as
+   * they do on an auto-merge.
+   */
+  mergePart(input: { key: string; head: string }): Promise<MergePartResult>;
   /** The review, QA and pending post records of one part, for the diff view (MET-472). */
   partPrPosts(partId: string): PartPrPosts;
   /**
@@ -1267,6 +1324,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let globalHolds: Holds | undefined;
   let ready: Promise<LoopState> | undefined;
   let ticking: Promise<TickReport> | undefined;
+  /** Serializes ticks with the owner's comment and merge writes (MET-473). */
+  let tickLock: Promise<unknown> = Promise.resolve();
+  /** Part keys whose owner merge is in flight, so a second click answers `busy`. */
+  const ownerMerging = new Set<string>();
+  /** Owner finding ids each run was given, per part id, cleared after its ok run (MET-473). */
+  const runOwnerFindings = new Map<string, string[]>();
   let timer: unknown;
   let saving: Promise<void> = Promise.resolve();
   /** Runs started by this process, by sub-issue id. */
@@ -1398,6 +1461,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   /** Saves are chained so a slow write never lands after a newer one. */
   function save(): Promise<void> {
     return saveOrFail().catch((error) => log(`could not save loop state: ${message(error)}`));
+  }
+
+  /**
+   * Runs one task after every earlier task. A tick and an owner write share this lock, so a
+   * comment or a merge never writes `loop.json` in the middle of a tick (MET-473).
+   */
+  function withTickLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = tickLock.then(task, task);
+    tickLock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   /** True once the first-start hold import finished (D-092); no import given is done. */
@@ -3082,6 +3158,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       runLastEvidence.delete(entry.issueId);
       runParents.delete(entry.issueId);
       runHarnesses.delete(entry.issueId);
+      runOwnerFindings.delete(entry.issueId);
       if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
       if (noChangesReason !== undefined) {
         const detail = `Builder reports no changes: "${noChangesReason}"`;
@@ -3108,6 +3185,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         log(`${entry.issueKey}: resume failed (${why}), cold next`);
       } else if (outcome.status === "ok" && evidenceBack !== undefined) {
         // The builder's run worked, so no attempt counts; its next run is a send-back (D-066).
+        clearOwnerFindings(s, id, runOwnerFindings.get(entry.issueId) ?? []);
         delete s.attempts[id];
         clearSwitch(id);
         s.qaFeedback[id] = evidenceBack;
@@ -3123,6 +3201,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           `${entry.issueKey}: PR has no evidence for ${items.length} Done-when item(s), back for one fix`,
         );
       } else if (outcome.status === "ok") {
+        clearOwnerFindings(s, id, runOwnerFindings.get(entry.issueId) ?? []);
         delete s.attempts[id];
         delete s.qaFeedback[id];
         if (s.triage?.backoff !== undefined) delete s.triage.backoff[id];
@@ -3346,14 +3425,26 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           ? undefined
           : resumeColdReason(stored, agent.harness, worktree, adapter);
       const resumeSessionId = coldReason === undefined ? stored?.sessionId : undefined;
+      const ownerFindings = pendingOwnerFindings(s, issue.id);
+      if (ownerFindings.length > 0) {
+        runOwnerFindings.set(
+          issue.id,
+          ownerFindings.map((finding) => finding.id),
+        );
+      }
       let prompt =
         resumeSessionId !== undefined && review !== undefined
-          ? buildResumePrompt({ issue, review })
+          ? buildResumePrompt({
+              issue,
+              review,
+              ...(ownerFindings.length > 0 ? { ownerFindings } : {}),
+            })
           : buildPartPrompt({
               agent,
               issue,
               branch: worktree.branch,
               ...(review ? { review } : {}),
+              ...(ownerFindings.length > 0 ? { ownerFindings } : {}),
               ...(memory ? { memory } : {}),
             });
       if (kept?.worktree === worktree.path) prompt += `\n\n${RESUMED_RUN_NOTE}`;
@@ -4743,6 +4834,54 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /**
+   * The one merge-gate dependency set (D-013, D-084). The tick and the owner's Merge route
+   * use it, so both read labels and write `loop.json` and Linear the same way (MET-473).
+   */
+  function mergeDepsFor(onMerged?: MergeDeps["onMerged"]): MergeDeps {
+    return {
+      github,
+      linear,
+      notifier,
+      config: config.merge,
+      async reviewRequired(pr, merge) {
+        // The labels are read at the gate, so one added after the split applies (D-084).
+        try {
+          const [part, parent] = await Promise.all([
+            linear.getIssue(pr.partId),
+            linear.getIssue(merge.parentId),
+          ]);
+          return scopeOf({ ...part, parentKey: merge.parentKey }, parent.labels).review === "yes";
+        } catch (error) {
+          log(
+            `${pr.partKey}: could not read the review scope, requiring a review: ${message(error)}`,
+          );
+          return true;
+        }
+      },
+      async qaRequired(pr, merge) {
+        // A qa label added after the entry was queued applies at the gate (D-084).
+        try {
+          const [part, parent] = await Promise.all([
+            linear.getIssue(pr.partId),
+            linear.getIssue(merge.parentId),
+          ]);
+          return scopeOf({ ...part, parentKey: merge.parentKey }, parent.labels).qa !== "none";
+        } catch (error) {
+          log(`${pr.partKey}: could not read the QA scope, keeping the entry: ${message(error)}`);
+          return false;
+        }
+      },
+      maxFailures: config.limits.qa_max_failures,
+      ...(onMerged === undefined ? {} : { onMerged }),
+      // Re-read before every merge, so a pause stops merges too (MET-15).
+      paused: readPaused,
+      save,
+      now: () => clock.now(),
+      log,
+    };
+  }
+
+  /**
    * Cancels every run in flight for a pause and waits until each has exited and been
    * recorded. Returns the keys this call cancelled.
    */
@@ -5128,41 +5267,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     await advanceUnqaParts(s);
     if (s.merges.length > 0) {
       const studioMetrics = await metrics?.studio?.();
-      const merges = await advanceMerges(s, {
-        github,
-        linear,
-        notifier,
-        config: config.merge,
-        async reviewRequired(pr, entry) {
-          // The labels are read at the gate, so one added after the split applies (D-084).
-          try {
-            const [part, parent] = await Promise.all([
-              linear.getIssue(pr.partId),
-              linear.getIssue(entry.parentId),
-            ]);
-            return scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels).review === "yes";
-          } catch (error) {
-            log(
-              `${pr.partKey}: could not read the review scope, requiring a review: ${message(error)}`,
-            );
-            return true;
-          }
-        },
-        async qaRequired(pr, entry) {
-          // A qa label added after the entry was queued applies at the gate (D-084).
-          try {
-            const [part, parent] = await Promise.all([
-              linear.getIssue(pr.partId),
-              linear.getIssue(entry.parentId),
-            ]);
-            return scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels).qa !== "none";
-          } catch (error) {
-            log(`${pr.partKey}: could not read the QA scope, keeping the entry: ${message(error)}`);
-            return false;
-          }
-        },
-        maxFailures: config.limits.qa_max_failures,
-        onMerged(entry, pr, at) {
+      const merges = await advanceMerges(
+        s,
+        mergeDepsFor((entry, pr, at) => {
           // Use the ship observation, which is persisted separately from the transient run.
           const ship = studioMetrics?.tickets[entry.parentId]?.ships?.[pr.partId];
           const part = studioBoard?.issues.find((issue) => issue.id === pr.partId);
@@ -5180,13 +5287,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               roles: role === undefined ? ["reviewer", "qa"] : [role, "reviewer", "qa"],
             },
           });
-        },
-        // Re-read before every merge, so a pause stops merges too (MET-15).
-        paused: readPaused,
-        save,
-        now: () => clock.now(),
-        log,
-      });
+        }),
+      );
       report.merged = merges.merged;
       for (const key of merges.done) {
         const parent = Object.entries(s.splits ?? {}).find(([, split]) => split.key === key);
@@ -5405,13 +5507,129 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     return snapshot;
   }
 
+  /**
+   * Saves one posted owner line comment as an owner finding (MET-473, D-061). A part that
+   * waits in In Review with no run in flight goes back to Ready with the owner send-back.
+   */
+  async function ownerFinding(input: OwnerFindingInput): Promise<OwnerFindingResult> {
+    return withTickLock(async () => {
+      const s = await init();
+      const finding = addOwnerFinding(s, input.partId, {
+        path: input.path,
+        line: input.line,
+        body: input.body,
+        head: input.head,
+        commentId: input.commentId,
+      });
+      if (input.threadId !== "") addSentThread(s, input.prUrl, input.threadId);
+      let sentBack = false;
+      const running = s.inFlight.some(
+        (run) => run.issueId === input.partId || run.issueKey === input.key,
+      );
+      if (!running && input.partState.toLowerCase() === "in review") {
+        beginOwnerSendBack(s, input.partId, input.prUrl);
+        await saveRequired();
+        sentBack = await safely(`move ${input.key} to Ready`, () =>
+          linear.moveTo(input.partId, "Ready"),
+        );
+        if (sentBack) log(`${input.key}: owner comment, back to Ready`);
+        else log(`${input.key}: owner comment saved, could not move it to Ready`);
+      } else {
+        await saveRequired();
+      }
+      options.onChange?.();
+      return { finding, sentBack };
+    });
+  }
+
+  /**
+   * Merges a part's PR through the gate, inside the serialized tick, when the gate is ready
+   * (MET-473, D-013). A protected PR is never ready, and a busy merge answers `busy`.
+   */
+  async function mergePart(input: { key: string; head: string }): Promise<MergePartResult> {
+    if (ownerMerging.has(input.key)) return { kind: "busy" };
+    ownerMerging.add(input.key);
+    try {
+      return await withTickLock(async () => {
+        const s = await init();
+        const entry = s.merges.find((merge) => merge.prs.some((pr) => pr.partKey === input.key));
+        if (entry === undefined) {
+          // A PR that exists but is not queued is a closed gate; no PR at all is 404.
+          const found = await github.findPrForIssue(input.key);
+          return found === undefined
+            ? { kind: "no_pr" }
+            : { kind: "gate_closed", reason: "This PR is not queued for merge (D-013)." };
+        }
+        const pr = entry.prs.find((item) => item.partKey === input.key);
+        if (pr === undefined) return { kind: "no_pr" };
+        if (pr.mergedAt !== undefined) {
+          return { kind: "gate_closed", reason: "The PR is already merged." };
+        }
+        if (pr.closedAt !== undefined) {
+          return { kind: "gate_closed", reason: "The PR is closed." };
+        }
+        const status: PullRequestStatus = await github.prStatus(pr.number);
+        if (status.state === "MERGED") {
+          return { kind: "gate_closed", reason: "The PR is already merged." };
+        }
+        if (status.state === "CLOSED") {
+          return { kind: "gate_closed", reason: "The PR is closed." };
+        }
+        if (status.headRefOid !== input.head) return { kind: "stale_head" };
+        let files = status.files;
+        if (files.length < status.changedFiles && github.prFiles !== undefined) {
+          try {
+            files = await github.prFiles(pr.number);
+          } catch (error) {
+            log(
+              `${pr.partKey}: could not read all changed files of PR #${pr.number}: ${message(error)}`,
+            );
+          }
+        }
+        const deps = mergeDepsFor();
+        const touched = protectedFiles(
+          files.map((file) => file.path),
+          config.merge.protected_paths,
+        );
+        const qaRequired = await (deps.qaRequired?.(pr, entry) ?? false);
+        if (entry.qaId === "" && qaRequired) {
+          return { kind: "gate_closed", reason: "QA is now required for this PR (D-084)." };
+        }
+        const gate = gateState({
+          state: status.state,
+          head: status.headRefOid,
+          checks: status.checks,
+          mergeable: status.mergeable,
+          ...(status.mergeState === undefined ? {} : { mergeStateStatus: status.mergeState }),
+          ...(s.reviewerHeads?.[pr.partId] === undefined
+            ? {}
+            : { review: s.reviewerHeads[pr.partId] }),
+          reviewRequired: await (deps.reviewRequired?.(pr, entry) ?? true),
+          ...(entry.qaId === "" ? {} : { qa: { sha: pr.sha, verdict: "approved" as const } }),
+          qaRequired,
+          protectedFiles: touched,
+        });
+        if (gate.state !== "ready") {
+          return { kind: "gate_closed", reason: gate.reason };
+        }
+        await advanceMerges(s, deps);
+        if (pr.mergedAt !== undefined) {
+          return { kind: "merged", number: pr.number, url: pr.url, head: input.head };
+        }
+        return { kind: "gate_closed", reason: "The merge gate did not merge the PR." };
+      });
+    } finally {
+      ownerMerging.delete(input.key);
+    }
+  }
+
   const safeTick = (): void => {
     loop.tick().catch((error) => log(`tick failed: ${message(error)}`));
   };
 
   const loop: CoordinatorLoop = {
     tick() {
-      ticking ??= runPass().finally(() => {
+      ticking ??= withTickLock(runPass).finally(() => {
         ticking = undefined;
       });
       return ticking;
@@ -5472,6 +5690,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       for (const [id, record] of Object.entries(state?.shipped ?? {})) prs[id] = record.prUrl;
       return prs;
     },
+    ownerFinding,
+    mergePart,
     partPrPosts(partId) {
       const out: PartPrPosts = {};
       const review = state?.reviewerHeads?.[partId];

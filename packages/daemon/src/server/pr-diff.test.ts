@@ -4,6 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { DEFAULT_SETTINGS, type Issue, type PrDiffView } from "@harnessd/shared";
+import type {
+  MergePartResult,
+  OwnerFindingInput,
+  OwnerFindingResult,
+} from "../coordinator/loop.ts";
 import { createGhCli, type GitHub } from "../github/client.ts";
 import { projectRoutes } from "../project/routes.ts";
 import { TaskSourceError } from "../tasks/source.ts";
@@ -468,4 +473,262 @@ test("the Project form serves the same read", async () => {
 
   const view = await getView(daemon.url, "/api/projects/alpha/issues/MET-2/pr");
   assert.equal(view.pr?.number, 7);
+});
+
+// --- owner line comments and the gated merge (MET-473) ----------------------
+
+const LIST_PR = JSON.stringify([
+  {
+    number: 7,
+    title: "MET-2: Serve avatars",
+    url: PR_URL,
+    headRefName: "met-2-serve-avatars",
+    headRefOid: "sha7",
+    baseRefName: "main",
+    isDraft: false,
+  },
+]);
+
+interface WriteCalls {
+  owner: OwnerFindingInput[];
+  merge: Array<{ key: string; head: string }>;
+}
+
+function fakeWriteLoop(
+  calls: WriteCalls,
+  result: MergePartResult = { kind: "merged", number: 7, url: PR_URL, head: "sha7" },
+): {
+  ownerFinding(input: OwnerFindingInput): Promise<OwnerFindingResult>;
+  mergePart(input: { key: string; head: string }): Promise<MergePartResult>;
+} {
+  return {
+    async ownerFinding(input) {
+      calls.owner.push(input);
+      return {
+        finding: {
+          id: "O1",
+          path: input.path,
+          line: input.line,
+          body: input.body,
+          head: input.head,
+          commentId: input.commentId,
+        },
+        sentBack: false,
+      };
+    },
+    async mergePart(input) {
+      calls.merge.push(input);
+      return result;
+    },
+  };
+}
+
+async function commentWorld(calls: WriteCalls, fail = false) {
+  const { github, record } = await ghFixture(
+    {
+      "view.json": viewJson(),
+      "status.json": statusJson(),
+      "diff.patch": PATCH,
+      "list.json": LIST_PR,
+    },
+    fail ? { FAKE_GH_PR_DIFF_FAIL: "1" } : {},
+  );
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const loop = fakeWriteLoop(calls);
+  const url = await serve(depsFor(github, linear, { loop: () => loop, env: {} }));
+  return { url, record };
+}
+
+function postJson(url: string, path: string, body: unknown): Promise<Response> {
+  return fetch(`${url}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+const COMMENT = {
+  head: "sha7",
+  path: "src/added.ts",
+  line: 2,
+  side: "RIGHT",
+  body: "Rename this.",
+  idempotencyKey: "comment-key-1",
+};
+
+test("POST /api/issues/:key/pr/comments posts one PR review comment (MET-473)", async () => {
+  const calls: WriteCalls = { owner: [], merge: [] };
+  const { url, record } = await commentWorld(calls);
+  const response = await postJson(url, "/api/issues/MET-2/pr/comments", COMMENT);
+  assert.equal(response.status, 200);
+  const answer = (await response.json()) as {
+    comment: { id: number; url: string };
+    finding: { id: string };
+    sentBack: boolean;
+  };
+  assert.deepEqual(answer.comment, { id: 99, url: `${PR_URL}#discussion_r99` });
+  assert.equal(answer.finding.id, "O1");
+  assert.equal(answer.sentBack, false);
+  assert.equal(calls.owner[0]?.key, "MET-2");
+  assert.equal(calls.owner[0]?.partId, "id-MET-2");
+  assert.equal(calls.owner[0]?.commentId, "99");
+  const argv = (await readFile(record, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => (JSON.parse(line) as { argv: string[] }).argv);
+  assert.deepEqual(
+    argv.find((args) => args[0] === "api" && args[1]?.endsWith("/comments")),
+    [
+      "api",
+      "repos/{owner}/{repo}/pulls/7/comments",
+      "-f",
+      "commit_id=sha7",
+      "-f",
+      "path=src/added.ts",
+      "-F",
+      "line=2",
+      "-f",
+      "side=RIGHT",
+      "-f",
+      "body=Rename this.",
+    ],
+  );
+});
+
+test("a stale head is 409 stale_head and posts nothing (MET-473)", async () => {
+  const calls: WriteCalls = { owner: [], merge: [] };
+  const { url } = await commentWorld(calls);
+  const response = await postJson(url, "/api/issues/MET-2/pr/comments", {
+    ...COMMENT,
+    head: "sha6",
+  });
+  assert.equal(response.status, 409);
+  assert.equal(((await response.json()) as { error: string }).error, "stale_head");
+  assert.equal(calls.owner.length, 0);
+});
+
+test("a closed or merged PR is 409 pr_closed (MET-473)", async () => {
+  for (const state of ["CLOSED", "MERGED"]) {
+    const calls: WriteCalls = { owner: [], merge: [] };
+    const { github } = await ghFixture({
+      "view.json": viewJson({ state }),
+      "status.json": statusJson({ state }),
+      "diff.patch": PATCH,
+      "list.json": LIST_PR,
+    });
+    const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+    const url = await serve(depsFor(github, linear, { loop: () => fakeWriteLoop(calls) }));
+    const response = await postJson(url, "/api/issues/MET-2/pr/comments", COMMENT);
+    assert.equal(response.status, 409, state);
+    assert.equal(((await response.json()) as { error: string }).error, "pr_closed");
+    assert.equal(calls.owner.length, 0);
+  }
+});
+
+test("a line outside a diff hunk is 400 invalid_body (MET-473)", async () => {
+  const calls: WriteCalls = { owner: [], merge: [] };
+  const { url } = await commentWorld(calls);
+  for (const bad of [
+    { path: "src/added.ts", line: 9, side: "RIGHT" },
+    { path: "src/old.ts", line: 3, side: "LEFT" },
+    { path: "src/new-name.ts", line: 3, side: "RIGHT" },
+  ]) {
+    const response = await postJson(url, "/api/issues/MET-2/pr/comments", {
+      ...COMMENT,
+      ...bad,
+    });
+    assert.equal(response.status, 400, JSON.stringify(bad));
+    const body = (await response.json()) as { error: string; fields: Record<string, string> };
+    assert.equal(body.error, "invalid_body");
+    assert.match(body.fields.line ?? "", /not inside a diff hunk/);
+  }
+  assert.equal(calls.owner.length, 0);
+});
+
+test("the same key replays the saved answer; a changed body conflicts (MET-473)", async () => {
+  const calls: WriteCalls = { owner: [], merge: [] };
+  const { url, record } = await commentWorld(calls);
+  const first = await postJson(url, "/api/issues/MET-2/pr/comments", COMMENT);
+  const firstBody = await first.json();
+  const replay = await postJson(url, "/api/issues/MET-2/pr/comments", COMMENT);
+  assert.equal(replay.status, 200);
+  assert.deepEqual(await replay.json(), firstBody);
+  assert.equal(calls.owner.length, 1, "a replay saves nothing again");
+  assert.equal(
+    (await readFile(record, "utf8"))
+      .trim()
+      .split("\n")
+      .filter((line) => line.includes("/comments")).length,
+    1,
+    "a replay makes no second gh api comment call",
+  );
+
+  const conflict = await postJson(url, "/api/issues/MET-2/pr/comments", {
+    ...COMMENT,
+    body: "A different comment.",
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(((await conflict.json()) as { error: string }).error, "idempotency_conflict");
+  assert.equal(calls.owner.length, 1);
+});
+
+test("a gh failure is 502 github_error on one masked line (MET-473)", async () => {
+  const calls: WriteCalls = { owner: [], merge: [] };
+  const { url } = await commentWorld(calls, true);
+  const response = await postJson(url, "/api/issues/MET-2/pr/comments", COMMENT);
+  assert.equal(response.status, 502);
+  const body = (await response.json()) as { error: string; message: string };
+  assert.equal(body.error, "github_error");
+  assert.equal(body.message.includes("\n"), false);
+});
+
+test("POST /api/issues/:key/pr/merge maps gate_closed, stale_head, busy and not_found (MET-473)", async () => {
+  const cases: Array<{ result: MergePartResult; status: number; code: string }> = [
+    {
+      result: { kind: "gate_closed", reason: "Waiting for CI: test." },
+      status: 409,
+      code: "gate_closed",
+    },
+    { result: { kind: "stale_head" }, status: 409, code: "stale_head" },
+    { result: { kind: "busy" }, status: 409, code: "busy" },
+    { result: { kind: "no_pr" }, status: 404, code: "not_found" },
+  ];
+  for (const item of cases) {
+    const calls: WriteCalls = { owner: [], merge: [] };
+    const loop = fakeWriteLoop(calls, item.result);
+    const url = await serve(
+      depsFor({} as GitHub, fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") }), {
+        loop: () => loop,
+      }),
+    );
+    const response = await postJson(url, "/api/issues/MET-2/pr/merge", {
+      head: "sha7",
+      idempotencyKey: "merge-key-1",
+    });
+    assert.equal(response.status, item.status, JSON.stringify(item.result));
+    const body = (await response.json()) as { error: string; message: string };
+    assert.equal(body.error, item.code);
+    if (item.result.kind === "gate_closed") assert.equal(body.message, item.result.reason);
+  }
+});
+
+test("a ready merge runs through the loop's own merge path (MET-473)", async () => {
+  const calls: WriteCalls = { owner: [], merge: [] };
+  const url = await serve(
+    depsFor({} as GitHub, fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") }), {
+      loop: () => fakeWriteLoop(calls),
+    }),
+  );
+  const body = { head: "sha7", idempotencyKey: "merge-key-2" };
+  const response = await postJson(url, "/api/issues/MET-2/pr/merge", body);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {
+    merged: true,
+    pr: { number: 7, url: PR_URL },
+    head: "sha7",
+  });
+  assert.deepEqual(calls.merge, [{ key: "MET-2", head: "sha7" }]);
+  const replay = await postJson(url, "/api/issues/MET-2/pr/merge", body);
+  assert.equal(replay.status, 200);
+  assert.equal(calls.merge.length, 1, "a replay merges nothing again");
 });

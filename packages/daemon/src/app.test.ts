@@ -276,6 +276,8 @@ const PROJECT_ROUTES = [
   "POST /api/issues/:key/edit",
   "POST /api/issues/:key/move",
   "POST /api/issues/:key/comment",
+  "POST /api/issues/:key/pr/comments",
+  "POST /api/issues/:key/pr/merge",
   "GET /api/issues/:key",
   "GET /api/issues/:key/pr",
   "POST /api/coordinator/messages",
@@ -315,6 +317,9 @@ test("createApp holds every method and path of the routes runLoop served", async
       [
         "GET /api/issues/:key/pr",
         "GET /api/projects",
+        // MET-473: the PR diff write routes in both forms.
+        "POST /api/issues/:key/pr/comments",
+        "POST /api/issues/:key/pr/merge",
         // MET-409: the live add and a Project's own Linear key.
         "POST /api/projects",
         "POST /api/projects/:project/secrets/linear.api_key",

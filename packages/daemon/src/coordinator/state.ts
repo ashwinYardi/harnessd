@@ -95,13 +95,14 @@ export interface QaCase {
   actual: string;
 }
 
-/** What QA or the reviewer asked a part to fix; its next run's prompt carries it. */
+/** What QA, the reviewer or the owner asked a part to fix; its next run's prompt carries it. */
 export interface QaFeedback {
   /**
-   * Who sent the part back: QA by default, `review` for a reviewer send-back (MET-225), and
-   * `evidence` for a PR body that misses Done-when evidence (D-066).
+   * Who sent the part back: QA by default, `review` for a reviewer send-back (MET-225),
+   * `evidence` for a PR body that misses Done-when evidence (D-066), and `owner` for an owner
+   * line comment (D-061, MET-473).
    */
-  source?: "qa" | "review" | "evidence";
+  source?: "qa" | "review" | "evidence" | "owner";
   /** The part's PR, when one was found. */
   prUrl?: string;
   /** The request-changes review, when it was posted. */
@@ -210,6 +211,21 @@ export interface ReviewerHead {
   /** The follow-up issue keys filed after round 2 instead of a send-back (D-095). */
   followUps?: string[];
   at: string;
+}
+
+/**
+ * An owner's line comment on a part's PR, saved so the builder's next run fixes it like a
+ * review finding (D-061, MET-473). The id is `O1`, `O2`, … within one part.
+ */
+export interface OwnerFinding {
+  id: string;
+  path: string;
+  line: number;
+  body: string;
+  /** The PR head the owner commented on, so a stale comment is visible. */
+  head: string;
+  /** The posted PR review comment id. */
+  commentId: string;
 }
 
 /**
@@ -499,6 +515,12 @@ export interface LoopState {
   reviewedHeads?: Record<string, ReviewedHead>;
   /** The PR head the reviewer last judged, per part id (MET-224, D-060). */
   reviewerHeads?: Record<string, ReviewerHead>;
+  /**
+   * Owner line comments a builder run has not fixed yet, per part id (D-061, MET-473).
+   * Optional: a file from before the key loads unchanged, and the loader drops a malformed
+   * entry. Each entry is listed on the part's next builder run.
+   */
+  ownerFindings?: Record<string, OwnerFinding[]>;
   /** Review comments a failed post left to send, per part id (MET-224, D-058). */
   pendingReview?: Record<string, PendingReview>;
   /** Review settlements a network error left unfinished, per part id (MET-230, D-058). */
@@ -559,6 +581,68 @@ export function emptyLoopState(): LoopState {
     selfUpdateNotices: {},
     limits: {},
   };
+}
+
+/** The line an owner finding shows on, in the builder prompt and its send-back list. */
+export function ownerFindingLine(finding: OwnerFinding): string {
+  return `${finding.id} (${finding.path}:${finding.line}) ${finding.body}`;
+}
+
+/** The part's pending owner findings, in the order the owner posted them. */
+export function pendingOwnerFindings(state: LoopState, partId: string): OwnerFinding[] {
+  return state.ownerFindings?.[partId] ?? [];
+}
+
+/**
+ * Saves one posted owner comment as an owner finding (MET-473). The id counts up within
+ * the part; counters such as attempts, QA failures and review rounds are untouched.
+ */
+export function addOwnerFinding(
+  state: LoopState,
+  partId: string,
+  input: Omit<OwnerFinding, "id">,
+): OwnerFinding {
+  state.ownerFindings ??= {};
+  const list = state.ownerFindings[partId] ?? [];
+  const next =
+    list.reduce((max, finding) => Math.max(max, Number(finding.id.slice(1)) || 0), 0) + 1;
+  const finding: OwnerFinding = { id: `O${next}`, ...input };
+  state.ownerFindings[partId] = [...list, finding];
+  return finding;
+}
+
+/** Removes the owner findings a builder run was given, after its ok run (MET-473). */
+export function clearOwnerFindings(state: LoopState, partId: string, ids: readonly string[]): void {
+  const list = state.ownerFindings?.[partId];
+  if (list === undefined) return;
+  const kept = list.filter((finding) => !ids.includes(finding.id));
+  state.ownerFindings ??= {};
+  if (kept.length > 0) state.ownerFindings[partId] = kept;
+  else delete state.ownerFindings[partId];
+  if (Object.keys(state.ownerFindings).length === 0) delete state.ownerFindings;
+}
+
+/**
+ * Marks an owner thread as sent, so the D-069 babysit step never sends the same review
+ * thread back as an open one (MET-473).
+ */
+export function addSentThread(state: LoopState, prUrl: string, threadId: string): void {
+  state.triage ??= {};
+  const sent = state.triage.threads?.[prUrl] ?? [];
+  state.triage.threads = {
+    ...state.triage.threads,
+    [prUrl]: [...new Set([...sent, threadId])],
+  };
+}
+
+/**
+ * Sets the owner send-back and drops a pending merge for the part, so a comment posted just
+ * after QA approved still reaches the builder. No attempt, QA failure or review round counts.
+ */
+export function beginOwnerSendBack(state: LoopState, partId: string, prUrl: string): void {
+  const failing = pendingOwnerFindings(state, partId).map(ownerFindingLine);
+  state.qaFeedback[partId] = { source: "owner", prUrl, failing };
+  state.merges = state.merges.filter((entry) => !entry.prs.some((pr) => pr.partId === partId));
 }
 
 /** Where the loop keeps its state. */
@@ -717,7 +801,12 @@ function feedback(value: unknown): Record<string, QaFeedback> {
     const f = raw as Partial<QaFeedback> | null;
     if (typeof f !== "object" || f === null || !Array.isArray(f.failing)) continue;
     const entry: QaFeedback = { failing: f.failing.filter((l) => typeof l === "string") };
-    if (f.source === "qa" || f.source === "review" || f.source === "evidence") {
+    if (
+      f.source === "qa" ||
+      f.source === "review" ||
+      f.source === "evidence" ||
+      f.source === "owner"
+    ) {
       entry.source = f.source;
     }
     if (typeof f.prUrl === "string") entry.prUrl = f.prUrl;
@@ -910,6 +999,42 @@ function reviewFindings(value: unknown): ReviewFinding[] | undefined {
     const finding = reviewFinding(raw);
     if (finding === undefined) return undefined;
     out.push(finding);
+  }
+  return out;
+}
+
+/** One owner finding, or undefined when a required field is missing or malformed (MET-473). */
+function ownerFinding(value: unknown): OwnerFinding | undefined {
+  const f = value as Partial<OwnerFinding> | null;
+  if (typeof f !== "object" || f === null) return undefined;
+  if (typeof f.id !== "string" || !/^O[1-9]\d*$/.test(f.id)) return undefined;
+  if (typeof f.path !== "string" || f.path.trim() === "") return undefined;
+  if (typeof f.line !== "number" || !Number.isInteger(f.line) || f.line < 1) return undefined;
+  if (typeof f.body !== "string" || f.body.trim() === "") return undefined;
+  if (typeof f.head !== "string" || f.head === "") return undefined;
+  if (typeof f.commentId !== "string" || f.commentId === "") return undefined;
+  return {
+    id: f.id,
+    path: f.path,
+    line: f.line,
+    body: f.body,
+    head: f.head,
+    commentId: f.commentId,
+  };
+}
+
+/** The owner findings per part id; a malformed entry drops and the rest stay (MET-473). */
+function ownerFindingList(value: unknown): Record<string, OwnerFinding[]> {
+  const out: Record<string, OwnerFinding[]> = {};
+  if (typeof value !== "object" || value === null) return out;
+  for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (!Array.isArray(raw)) continue;
+    const kept: OwnerFinding[] = [];
+    for (const entry of raw) {
+      const finding = ownerFinding(entry);
+      if (finding !== undefined) kept.push(finding);
+    }
+    if (kept.length > 0) out[id] = kept;
   }
   return out;
 }
@@ -1469,6 +1594,9 @@ export function parseLoopState(text: string): LoopState {
     limits: parseHolds(raw.limits),
     ...(raw.reviewedHeads === undefined ? {} : { reviewedHeads: reviewedHeads(raw.reviewedHeads) }),
     ...(raw.reviewerHeads === undefined ? {} : { reviewerHeads: reviewerHeads(raw.reviewerHeads) }),
+    ...(raw.ownerFindings === undefined
+      ? {}
+      : { ownerFindings: ownerFindingList(raw.ownerFindings) }),
     ...(raw.pendingReview === undefined
       ? {}
       : { pendingReview: pendingReviews(raw.pendingReview) }),

@@ -357,3 +357,53 @@ test("commentPr posts the body on stdin (MET-289)", async () => {
   assert.deepEqual(call?.argv, ["pr", "comment", "7", "--body-file", "-"]);
   assert.equal(call?.stdin, "**Scope check**");
 });
+
+test("findPrForIssueAnyState lists every state, so a closed PR is still found (MET-473)", async () => {
+  const { gh, calls } = await client();
+  const pr = await gh.findPrForIssueAnyState?.("MET-41");
+  assert.equal(pr?.number, 9);
+  const [call] = await calls();
+  assert.deepEqual(call?.argv, [
+    "pr",
+    "list",
+    "--state",
+    "all",
+    "--search",
+    "MET-41 in:title",
+    "--limit",
+    "30",
+    "--json",
+    "number,title,url,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository",
+  ]);
+});
+
+test("postPrLineComment posts one PR review comment with gh api (MET-473)", async () => {
+  const { gh, calls } = await client();
+  const posted = await gh.postPrLineComment?.(9, {
+    commitId: "sha9",
+    path: "src/a.ts",
+    line: 12,
+    side: "RIGHT",
+    body: "Rename this.",
+  });
+  assert.deepEqual(posted, {
+    id: 77,
+    url: "https://github.test/o/r/pull/9#discussion_r77",
+  });
+  const [call] = await calls();
+  assert.deepEqual(call?.argv, [
+    "api",
+    "repos/{owner}/{repo}/pulls/9/comments",
+    "-f",
+    "commit_id=sha9",
+    "-f",
+    "path=src/a.ts",
+    "-F",
+    "line=12",
+    "-f",
+    "side=RIGHT",
+    "-f",
+    "body=Rename this.",
+  ]);
+  assert.equal(call?.stdin, "");
+});

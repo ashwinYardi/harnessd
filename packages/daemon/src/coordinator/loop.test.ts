@@ -4290,6 +4290,109 @@ function humanMergeFixture(linear = new FakeLinear()) {
   return { linear, parent, first, second, qa, state };
 }
 
+test("the owner's merge route merges through the loop's gate path (MET-473)", async () => {
+  const t = setup();
+  const { backend } = await approved(t);
+
+  t.gh.statuses[7] = { checks: [] };
+  assert.deepEqual(await t.loop.mergePart({ key: backend.key, head: "sha7" }), {
+    kind: "gate_closed",
+    reason: "No checks have run yet.",
+  });
+
+  t.gh.statuses[7] = {
+    checks: [{ name: "CI / test", state: "pass", detail: "SUCCESS" }],
+  };
+  assert.deepEqual(await t.loop.mergePart({ key: backend.key, head: "sha6" }), {
+    kind: "stale_head",
+  });
+  assert.deepEqual(t.gh.merges, [], "nothing merges on a stale head");
+
+  assert.deepEqual(await t.loop.mergePart({ key: backend.key, head: "sha7" }), {
+    kind: "merged",
+    number: 7,
+    url: "https://github.test/o/r/pull/7",
+    head: "sha7",
+  });
+  assert.deepEqual(t.gh.merges, [{ number: 7, method: "squash", matchHeadCommit: "sha7" }]);
+  assert.equal(backend.state, "Done");
+  assert.deepEqual(t.memory.state.merges, []);
+});
+
+test("a second owner merge of the same PR answers busy (MET-473)", async () => {
+  const t = setup();
+  const { backend } = await approved(t);
+  const first = t.loop.mergePart({ key: backend.key, head: "sha7" });
+  assert.deepEqual(await t.loop.mergePart({ key: backend.key, head: "sha7" }), {
+    kind: "busy",
+  });
+  assert.equal((await first).kind, "merged");
+  assert.equal(t.gh.merges.length, 1);
+});
+
+test("an owner line comment saves a finding, sends In Review back and counts nothing (MET-473)", async () => {
+  const { linear, backend, state } = sendBackFixture();
+  backend.state = "In Review";
+  delete state.qaFeedback[backend.id];
+  state.reviewerHeads = {
+    [backend.id]: {
+      sha: "sha7",
+      verdict: "approved",
+      findings: [],
+      at: "2026-12-07T10:00:00.000Z",
+    },
+  };
+  state.merges = [
+    {
+      qaId: "qa",
+      qaKey: "MET-3",
+      parentId: "parent",
+      parentKey: "MET-1",
+      parentUrl: "https://linear.test/MET-1",
+      approvedAt: "2026-12-07T10:00:00.000Z",
+      prs: [
+        {
+          partId: backend.id,
+          partKey: backend.key,
+          number: 7,
+          url: "https://github.test/o/r/pull/7",
+          sha: "sha7",
+        },
+      ],
+    },
+  ];
+  const store = memoryStore(state);
+  const t = setup({ linear, store });
+
+  const result = await t.loop.ownerFinding({
+    partId: backend.id,
+    key: backend.key,
+    prUrl: "https://github.test/o/r/pull/7",
+    path: "src/a.ts",
+    line: 4,
+    body: "This leaks a token.",
+    head: "sha7",
+    commentId: "70",
+    threadId: "PRRT_owner",
+    partState: "In Review",
+  });
+  assert.equal(result.finding.id, "O1");
+  assert.equal(result.sentBack, true);
+  assert.equal(backend.state, "Ready");
+  assert.deepEqual(store.state.qaFeedback[backend.id], {
+    source: "owner",
+    prUrl: "https://github.test/o/r/pull/7",
+    failing: ["O1 (src/a.ts:4) This leaks a token."],
+  });
+  assert.deepEqual(store.state.attempts, {}, "no attempt is counted");
+  assert.deepEqual(store.state.qaFailures, {}, "no QA failure is counted");
+  assert.deepEqual(store.state.reviewFailures, {}, "no review round is counted");
+  assert.deepEqual(store.state.merges, [], "the owner comment drops the pending merge");
+  assert.deepEqual(store.state.triage?.threads?.["https://github.test/o/r/pull/7"], ["PRRT_owner"]);
+  assert.equal(store.state.reviewerHeads?.[backend.id]?.verdict, "approved");
+  assert.deepEqual(store.state.reviewerHeads?.[backend.id]?.findings, []);
+});
+
 test("green CI, QA approved, nothing protected: squash-merged at the approved head, then Done", async () => {
   const t = setup();
   const { parent, backend, qa } = await approved(t);

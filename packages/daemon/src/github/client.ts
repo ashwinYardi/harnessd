@@ -89,6 +89,22 @@ export interface MergeInput {
   matchHeadCommit: string;
 }
 
+/** One owner line comment on a PR diff (MET-473). */
+export interface PrLineCommentInput {
+  /** The PR head the comment is about. */
+  commitId: string;
+  path: string;
+  line: number;
+  side: "LEFT" | "RIGHT";
+  body: string;
+}
+
+/** A posted PR review comment: its GitHub id and html url. */
+export interface PostedPrComment {
+  id: number;
+  url: string;
+}
+
 export interface CreatePrInput {
   /** The default branch the PR targets. */
   base: string;
@@ -108,6 +124,13 @@ export interface GitHub {
   findPrByHead(branch: string): Promise<PullRequest | undefined>;
   /** The newest open PR whose title carries the issue key ("MET-41"), if any. */
   findPrForIssue(issueKey: string): Promise<PullRequest | undefined>;
+  /**
+   * The newest PR whose title carries the issue key, open, closed or merged (MET-473).
+   * Optional: an older client answers only open PRs through `findPrForIssue`.
+   */
+  findPrForIssueAnyState?(issueKey: string): Promise<PullRequest | undefined>;
+  /** Posts one line comment on a PR diff and returns its id and url (MET-473, D-002). */
+  postPrLineComment?(number: number, input: PrLineCommentInput): Promise<PostedPrComment>;
   /** Opens a PR for a pushed branch and returns its URL. */
   createPr(input: CreatePrInput): Promise<string>;
   /** Files the PR changes, for the QA prompt's diff summary. */
@@ -525,6 +548,23 @@ export function createGhCli(options: GhCliOptions): GitHub {
       return matches.sort((a, b) => b.number - a.number)[0];
     },
 
+    async findPrForIssueAnyState(issueKey) {
+      const { stdout } = await gh([
+        "pr",
+        "list",
+        "--state",
+        "all",
+        "--search",
+        `${issueKey} in:title`,
+        "--limit",
+        "30",
+        "--json",
+        PR_FIELDS,
+      ]);
+      const matches = parsePullRequests(stdout).filter((pr) => titleHasKey(pr.title, issueKey));
+      return matches.sort((a, b) => b.number - a.number)[0];
+    },
+
     async createPr(input) {
       const { stdout } = await gh(
         [
@@ -572,6 +612,28 @@ export function createGhCli(options: GhCliOptions): GitHub {
         throw new GitHubError("gh api reviews: expected an object with html_url");
       }
       return value.html_url;
+    },
+
+    async postPrLineComment(number, input) {
+      const { stdout } = await gh([
+        "api",
+        `repos/{owner}/{repo}/pulls/${number}/comments`,
+        "-f",
+        `commit_id=${input.commitId}`,
+        "-f",
+        `path=${input.path}`,
+        "-F",
+        `line=${input.line}`,
+        "-f",
+        `side=${input.side}`,
+        "-f",
+        `body=${input.body}`,
+      ]);
+      const value = parseJson(stdout, "api comments");
+      if (!isRecord(value) || typeof value.id !== "number" || typeof value.html_url !== "string") {
+        throw new GitHubError("gh api comments: expected an object with id and html_url");
+      }
+      return { id: value.id, url: value.html_url };
     },
 
     async prStatus(number) {

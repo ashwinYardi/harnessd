@@ -10,7 +10,7 @@ import type {
 } from "@harnessd/shared";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { extractSection, sectionChecklist, sectionList, withoutSections } from "./split.ts";
-import type { QaCase, QaFeedback } from "./state.ts";
+import type { OwnerFinding, QaCase, QaFeedback } from "./state.ts";
 
 /**
  * Wall-clock budget of a run by size (D-014), from `limits.budget_minutes`.
@@ -72,6 +72,8 @@ export interface PartPromptInput {
   branch: string;
   /** What QA asked to fix, when the part was sent back (docs/LOOP.md "QA"). */
   review?: QaFeedback;
+  /** Owner line comments the builder must fix on this run (MET-473). */
+  ownerFindings?: OwnerFinding[];
   /** The vaults, when the loop synced the harness files into the worktree (MET-55). */
   memory?: AgentMemory;
 }
@@ -226,8 +228,26 @@ function reviewBlock(review: QaFeedback): string {
   return review.failing.map((f) => `- ${f}`).join("\n");
 }
 
+/** The prompt's owner findings block: one `O<n> (path:line) body` line each (MET-473). */
+function ownerBlock(findings: readonly OwnerFinding[]): string {
+  return (
+    "## Owner findings\n" +
+    "The owner left these line comments on your PR. Fix each one on this branch.\n" +
+    findings
+      .map((finding) => `${finding.id} (${finding.path}:${finding.line}) ${finding.body}`)
+      .join("\n")
+  );
+}
+
 /** The prompt of a backend or frontend run. */
-export function buildPartPrompt({ agent, issue, branch, review, memory }: PartPromptInput): string {
+export function buildPartPrompt({
+  agent,
+  issue,
+  branch,
+  review,
+  ownerFindings,
+  memory,
+}: PartPromptInput): string {
   // MET-162: a part body with the fixed brief starts with that brief. The rules, decisions,
   // memory and other text follow. A body from before the change keeps the whole body.
   const brief = partBrief(issue.description);
@@ -244,6 +264,7 @@ export function buildPartPrompt({ agent, issue, branch, review, memory }: PartPr
     ].filter(Boolean);
     const hasCases = review.cases !== undefined && review.cases.length > 0;
     const fromReview = review.source === "review";
+    const fromOwner = review.source === "owner";
     const fromEvidence = review.source === "evidence";
     const intro = fromEvidence
       ? "harnessd checked your PR body before review. It has no evidence for these Done-when items:"
@@ -251,12 +272,16 @@ export function buildPartPrompt({ agent, issue, branch, review, memory }: PartPr
         ? "QA checked your PR and sent it back. Fix only these cases on this branch."
         : fromReview
           ? "The reviewer checked your PR and sent it back. Fix only these findings on this branch."
-          : "QA checked your PR and sent it back. Fix every item below on this branch.";
+          : fromOwner
+            ? "The owner left these line comments on your PR. Fix each one on this branch."
+            : "QA checked your PR and sent it back. Fix every item below on this branch.";
     const title = fromEvidence
       ? "Evidence missing"
       : fromReview
         ? "Review requested changes"
-        : "QA requested changes";
+        : fromOwner
+          ? "Owner send-back"
+          : "QA requested changes";
     parts.push(`## ${title}\n${intro}\n${where.join("\n")}\n\n${reviewBlock(review)}`);
     if (!fromEvidence && review.evidence !== undefined && review.evidence.length > 0) {
       parts.push(
@@ -264,6 +289,9 @@ export function buildPartPrompt({ agent, issue, branch, review, memory }: PartPr
           review.evidence.map((f) => `- ${f}`).join("\n"),
       );
     }
+  }
+  if (ownerFindings !== undefined && ownerFindings.length > 0 && review?.source !== "owner") {
+    parts.push(ownerBlock(ownerFindings));
   }
   parts.push(
     "Start your final report with `no changes: <reason>` only when the brief says to change nothing under a stated condition and that condition holds. For this outcome, give the reason and omit the Evidence section.",
@@ -284,13 +312,15 @@ export interface ResumePromptInput {
   issue: LinkedIssue;
   /** What QA asked to fix; a send-back always has one. */
   review: QaFeedback;
+  /** Owner line comments the builder must fix on this run (MET-473). */
+  ownerFindings?: OwnerFinding[];
 }
 
 /**
  * The prompt of a resumed send-back (MET-156): the session already holds the brief, the
  * decisions and the code, so only the failures and the failing test output go in.
  */
-export function buildResumePrompt({ issue, review }: ResumePromptInput): string {
+export function buildResumePrompt({ issue, review, ownerFindings }: ResumePromptInput): string {
   const where = [
     `Part ${issue.key}: ${issue.title}`,
     review.prUrl ? `PR: ${review.prUrl}` : "",
@@ -298,7 +328,8 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
   ].filter(Boolean);
   if (review.source === "evidence") return evidenceResumePrompt(issue, review, where);
   const fromReview = review.source === "review";
-  const title = fromReview ? "Review send-back" : "QA send-back";
+  const fromOwner = review.source === "owner";
+  const title = fromOwner ? "Owner send-back" : fromReview ? "Review send-back" : "QA send-back";
   const parts = [`## ${title}\n${where.join("\n")}`];
   const hasCases = review.cases !== undefined && review.cases.length > 0;
   if (hasCases) {
@@ -307,6 +338,9 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
     parts.push(`Findings to fix:\n${reviewLines(review)}`);
   } else if (review.failing.length > 0) {
     parts.push(`Failing items:\n${review.failing.map((f) => `- ${f}`).join("\n")}`);
+  }
+  if (ownerFindings !== undefined && ownerFindings.length > 0 && !fromOwner) {
+    parts.push(ownerBlock(ownerFindings));
   }
   if (review.evidence !== undefined && review.evidence.length > 0) {
     parts.push(
@@ -344,7 +378,7 @@ export function buildResumePrompt({ issue, review }: ResumePromptInput): string 
     parts.push(
       [
         "## What to do",
-        "- Fix only these items.",
+        fromOwner ? "- Fix each owner finding." : "- Fix only these items.",
         "- Run focused tests.",
         `- ${DOCS_RULE}`,
         `- ${SELF_REVIEW_STEP}`,

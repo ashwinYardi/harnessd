@@ -583,6 +583,20 @@ A network-class write error during settlement contributes no QA failure or not-j
 
 **Cases in the send-back (D-054).** When QA saved cases, both the cold and the resumed prompt replace the bullet list with a numbered fix list: `1. C1 (<item>)`, then `repro:`, `expected:` and `actual:` lines. They say: fix only these cases, add one test per case, then run the part's Verify commands. The resumed prompt also lists the part's Verify commands from the part body, because it carries no brief. With no cases, the prompt keeps the `failing` list above.
 
+**Owner findings (D-061, MET-473).** An owner line comment posted from the diff
+view is one PR review comment and one entry in `ownerFindings[part id]` in `loop.json`:
+`{ id: "O<n>", path, line, body, head, commentId }`. The key is optional; a file without
+it loads unchanged, and the loader drops a malformed entry. When the part waits in In
+Review with no run in flight, the comment also sets `qaFeedback` with `source: "owner"`,
+drops a pending merge entry for the part and moves it to Ready. A comment posted while a
+run is in flight waits for the next run. On that run the cold or resumed send-back prompt
+next to any review or QA items lists each one as `O<n> (path:line) body`, and the builder
+fixes each. An ok run clears the findings it was given. An owner finding counts no review
+round, no review run failure, no QA failure and no attempt, and it is not added to
+`reviewerHeads`, so the reviewer's verdict contract does not change (D-061). The posted
+thread id goes into `triage.threads[PR url]`, so the D-069 babysit step never sends the
+same comment back as an open review thread.
+
 When a resume is not possible, the run starts cold and logs `<key>: cold run (<reason>)`. The reason is `no session`, `session on <harness>, run on <harness>` after a fallback (D-035), `other worktree` when a title change moved the branch, or `<harness> cannot resume`. When the tests failed before the review, `qaFeedback.testTail` holds the last 3,000 characters of their output, and the resume prompt shows them. A passing test run stores no tail.
 
 Some resumed runs end `error` with zero turns, or with no turn count, and with no ship: the harness no longer has the session. The loop then drops the session, logs `<key>: resume failed (<error>), cold next`, counts no attempt and moves the part back to Ready. The next dispatch starts cold. A resumed run that took turns and then failed follows the normal error rule (D-014). A resumed run gets the same budget, turn cap and token accounting as any part run (D-043, D-045).
@@ -736,6 +750,15 @@ The merge gate (D-013). Code: `packages/daemon/src/coordinator/merge.ts`. A PR m
 - the reviewer approved it, at the same head (MET-226, D-060), when its review is `yes` (D-084);
 - CI is green;
 - it touches no protected path.
+
+**Owner merge (D-013, MET-473).** The diff view's Merge button calls
+`POST /api/issues/<key>/pr/merge` with the PR head it showed. The route re-checks the one
+shared gate verdict on the server and answers 409 `gate_closed` with its reason, 409
+`stale_head`, or 409 `busy` when a merge of that part already started. A ready merge runs
+`gh pr merge --squash --match-head-commit <head>` through this same gate inside the loop's
+serialized tick, so `loop.json` and Linear update exactly as on an auto-merge. A protected
+PR is never `ready`; the owner merges it on GitHub after review. This adds no gate config
+and changes no protected path.
 
 **Approval.** GitHub's review state cannot be the record: on a PR opened by the same `gh` login, the verdict is only a comment review. So harnessd records the approval itself. Each approved part adds one entry to `merges` in `loop.json`, with the part's PR number and the head sha QA checked out and reviewed (D-040). The reviewer's verdict in `reviewerHeads` must name that same sha and be `approved`; otherwise nothing merges.
 

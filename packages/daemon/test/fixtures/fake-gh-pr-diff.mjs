@@ -38,6 +38,13 @@ if (cmd === "pr" && sub === "view") {
   process.stdout.write(read("diff.patch"));
 } else if (cmd === "pr" && sub === "list") {
   process.stdout.write(read("list.json"));
+} else if (cmd === "api" && sub?.endsWith("/comments")) {
+  process.stdout.write(
+    JSON.stringify({
+      id: 99,
+      html_url: "https://github.test/o/r/pull/7#discussion_r99",
+    }),
+  );
 } else {
   process.stderr.write(`fake gh: unknown command ${argv.join(" ")}\n`);
   process.exit(2);

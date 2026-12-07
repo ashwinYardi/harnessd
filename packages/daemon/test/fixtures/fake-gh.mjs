@@ -186,6 +186,13 @@ if (cmd === "repo" && sub === "view") {
       ],
     }),
   );
+} else if (cmd === "api" && sub?.endsWith("/comments")) {
+  process.stdout.write(
+    JSON.stringify({
+      id: 77,
+      html_url: `https://github.test/o/r/pull/9#discussion_r77`,
+    }),
+  );
 } else if (cmd === "api") {
   const body = JSON.parse(stdin);
   process.stdout.write(
