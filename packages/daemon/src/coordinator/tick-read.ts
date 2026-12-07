@@ -2,13 +2,20 @@
 // which every step of that tick reads instead of calling getIssue, listChildren, listReady
 // or listReadyContaining. A missing issue, or a step that needs a newer description, falls
 // back to one direct read. Writes feed the read through the D-073 upsert rule.
-import type { BoardIssue, Issue, LinkedIssue, WorkflowStateName } from "@harnessd/shared";
+import type {
+  BlockerRef,
+  BoardIssue,
+  Issue,
+  LinkedIssue,
+  WorkflowStateName,
+} from "@harnessd/shared";
 import {
   compareByPriority,
   compareQueueOrder,
   parseLinkedIssue,
   type RawIssue,
 } from "../linear/parse.ts";
+import { isLiveChild } from "./split.ts";
 
 /** One issue in the tick read: the parsed issue, its board card, and its place in the tree. */
 export interface TickIssue {
@@ -40,6 +47,8 @@ export interface TickRead {
   applyWrite(issue: BoardIssue): void;
   /** Applies a state move to the copy in the read. */
   applyState(idOrKey: string, state: WorkflowStateName): void;
+  /** Adds a blocks relation after Linear accepts it. */
+  applyBlocksRelation(blockerId: string, blockedId: string): void;
   /** Applies a description write to the copy in the read. */
   applyDescription(idOrKey: string, description: string): void;
   /** Adds a newly created sub-issue to the read. */
@@ -116,6 +125,15 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
     );
   }
 
+  function applyBlocker(row: TickIssue, blocker: BlockerRef): void {
+    const blockers = row.issue.blockers.filter(({ id }) => id !== blocker.id);
+    blockers.push(blocker);
+    const blockedBy = row.issue.blockedBy.filter((key) => key !== blocker.key);
+    if (isLiveChild(blocker)) blockedBy.push(blocker.key);
+    row.issue = { ...row.issue, blockers, blockedBy };
+    row.board = { ...row.board, blockedBy };
+  }
+
   return {
     boards: () => order.map((row) => row.board),
     has: (idOrKey) => find(idOrKey) !== undefined,
@@ -147,6 +165,19 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
       row.issue = { ...row.issue, state };
       row.board = { ...row.board, state };
       row.updatedAt = new Date().toISOString();
+      const blocker = { id: row.issue.id, key: row.issue.key, state };
+      for (const dependent of order) {
+        if (dependent.issue.blockers.some(({ id }) => id === blocker.id)) {
+          applyBlocker(dependent, blocker);
+        }
+      }
+    },
+    applyBlocksRelation(blockerId, blockedId) {
+      const blocker = byId.get(blockerId)?.issue;
+      const blocked = byId.get(blockedId);
+      if (blocker === undefined || blocked === undefined) return;
+      const { id, key, state } = blocker;
+      applyBlocker(blocked, { id, key, state });
     },
     applyDescription(idOrKey, description) {
       const row = find(idOrKey);

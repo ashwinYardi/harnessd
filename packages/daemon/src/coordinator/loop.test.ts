@@ -100,7 +100,7 @@ import {
   type LoopStore,
   parseLoopState,
 } from "./state.ts";
-import { tickIssueOf } from "./tick-read.ts";
+import type { TickIssue } from "./tick-read.ts";
 
 after(cleanupRoots);
 
@@ -853,11 +853,39 @@ test("a re-tick creates nothing new, and an interrupted split is finished withou
   assert.equal(parent.state, "In Progress");
 });
 
+class StaleBoardLinear extends FakeLinear {
+  readonly missingFromTick = new Set<string>();
+  staleParentId?: string;
+  readonly childReads: number[] = [];
+
+  override get readTick(): (() => Promise<TickIssue[]>) | undefined {
+    const read = super.readTick;
+    if (read === undefined) return undefined;
+    return async () => {
+      const rows = await read();
+      const { staleParentId } = this;
+      if (staleParentId !== undefined) this.childReads.push(0);
+      return rows.filter(
+        (row) =>
+          !this.missingFromTick.has(row.issue.id) &&
+          (staleParentId === undefined || row.parentId !== staleParentId),
+      );
+    };
+  }
+
+  override async listChildren(parentId: string) {
+    const children = await super.listChildren(parentId);
+    if (parentId === this.staleParentId) this.childReads.push(children.length);
+    return children;
+  }
+}
+
 test("a stale Linear read after a split skips the parent instead of grilling it again", async () => {
   const adapter = fakeAdapter({
     plans: { "MET-100": plan(["backend", "S", "API"]) },
   });
-  const t = setup({ adapter });
+  const linear = new StaleBoardLinear();
+  const t = setup({ adapter, linear });
   const parent = t.linear.add({ title: "Feature", labels: ["ui"], description: BODY("S") });
 
   await t.loop.tick();
@@ -868,8 +896,8 @@ test("a stale Linear read after a split skips the parent instead of grilling it 
 
   // Linear lags a few seconds: the parent still looks Ready with no children.
   parent.state = "Ready";
-  const children = t.linear.listChildren.bind(t.linear);
-  t.linear.listChildren = async (id: string) => (id === parent.id ? [] : children(id));
+  linear.staleParentId = parent.id;
+  linear.listChildren = async () => [];
 
   const report = await t.loop.tick();
   assert.deepEqual(report.split, [], "the parent is not split again");
@@ -885,7 +913,8 @@ test("a part that appears in the children read after the grill is reused, not cr
   const adapter = fakeAdapter({
     plans: { "MET-100": plan(["backend", "S", "API"]) },
   });
-  const t = setup({ adapter });
+  const linear = new StaleBoardLinear();
+  const t = setup({ adapter, linear });
   const parent = t.linear.add({ title: "Feature", labels: ["ui"], description: BODY("S") });
   const late = t.linear.add({
     title: "API",
@@ -894,18 +923,15 @@ test("a part that appears in the children read after the grill is reused, not cr
     description: partMarker("backend"),
   });
   // The first read is stale and misses the part; the read after grill and plan sees it.
-  const reads: number[] = [];
-  const children = t.linear.listChildren.bind(t.linear);
-  t.linear.listChildren = async (id: string) => {
-    if (id !== parent.id) return children(id);
-    const list = reads.length === 0 ? [] : await children(id);
-    reads.push(list.length);
-    return list;
-  };
+  linear.staleParentId = parent.id;
 
   await t.loop.tick();
 
-  assert.deepEqual(reads.slice(0, 2), [0, 1], "the children are read again before the create");
+  assert.deepEqual(
+    linear.childReads.slice(0, 2),
+    [0, 1],
+    "the children are read again before the create",
+  );
   assert.deepEqual(
     t.linear
       .children(parent)
@@ -1142,6 +1168,8 @@ test("a parent read error lets the part run, reads once per tick and logs once (
     }
   }
   const linear = new FailingParent();
+  // This test counts direct parent reads and injects a failure into each one.
+  linear.tickReadOff = true;
   const parent = linear.add({ title: "P", state: "In Progress" });
   const a = linear.add({
     title: "API",
@@ -2615,15 +2643,29 @@ test("retrying a QA send-back keeps its cases and counts the verdict once", asyn
 });
 
 test("three failed Linear ticks in a row reset the connections once (MET-213)", async () => {
-  const linear = new FakeLinear();
+  let down = true;
+  function failWhileDown() {
+    if (down) throw new LinearError("network", "Linear request failed: fetch failed");
+  }
+  class UnreachableLinear extends FakeLinear {
+    override get readTick(): (() => Promise<TickIssue[]>) | undefined {
+      const read = super.readTick;
+      if (read === undefined) return undefined;
+      return async () => {
+        failWhileDown();
+        return read();
+      };
+    }
+
+    override async listReadyContaining(text: string, needsInputText?: string) {
+      failWhileDown();
+      return super.listReadyContaining(text, needsInputText);
+    }
+  }
+  const linear = new UnreachableLinear();
   let resets = 0;
   linear.resetConnections = () => {
     resets += 1;
-  };
-  let down = true;
-  linear.listReadyContaining = async () => {
-    if (down) throw new LinearError("network", "Linear request failed: fetch failed");
-    return [];
   };
   const t = setup({ linear });
   const tick = () => t.loop.tick().catch(() => undefined);
@@ -4473,6 +4515,21 @@ test("a human merge of a split part moves the parent on and starts the next part
   );
 });
 
+test("the tick read releases a serial blocker when its merge settles", async () => {
+  const fx = humanMergeFixture();
+  const t = setup({ linear: fx.linear, store: memoryStore(fx.state) });
+  t.gh.open(fx.first.key, 7);
+
+  const waiting = await t.loop.tick();
+  assert.ok(!waiting.dispatched.includes(fx.second.key));
+  assert.equal(fx.second.state, "Ready");
+
+  t.gh.statuses[7] = { state: "MERGED" };
+  const settled = await t.loop.tick();
+  assert.equal(fx.linear.tickReads, 2);
+  assert.deepEqual(settled.dispatched, [fx.second.key]);
+});
+
 test("the human-merge move-on survives a restart from loop.json", async () => {
   const fx = humanMergeFixture();
   const store = memoryStore(fx.state);
@@ -4815,16 +4872,23 @@ test("a failed parent read after split cleanup still keeps an older Ready child 
   assert.equal(olderRuns().length, 0, "the confirmed Done state keeps the older child out");
 });
 
-test("a recorded part missing from listChildren is read by id, so the parent still closes", async () => {
-  const fx = mergedBeforeQaFixture();
-  const listChildren = fx.linear.listChildren.bind(fx.linear);
-  fx.linear.listChildren = async (parentId) =>
-    (await listChildren(parentId)).filter((child) => child.id !== fx.second.id);
+test("a recorded part missing from the board is read by id, so the parent still closes", async () => {
+  const linear = new StaleBoardLinear();
+  const fx = mergedBeforeQaFixture(linear);
+  // The board omits older Done issues, but a direct read still finds the recorded part.
+  linear.missingFromTick.add(fx.second.id);
+  const getIssue = linear.getIssue.bind(linear);
+  let partReads = 0;
+  linear.getIssue = async (keyOrId) => {
+    if (keyOrId === fx.second.id) partReads += 1;
+    return getIssue(keyOrId);
+  };
   const store = memoryStore(fx.state);
   const t = setup({ linear: fx.linear, store });
 
   await t.loop.tick();
 
+  assert.ok(partReads > 0, "the missing part was read by id");
   assert.equal(fx.parent.state, "Done");
   assert.equal(fx.qa.state, "Done");
   assert.match(
@@ -9745,33 +9809,16 @@ class CountingLinear extends FakeLinear {
   otherReads = 0;
   complexity = 0;
   limitedUntil: string | undefined;
-  /** The board query omits Canceled children, as Linear's real board filter does (R3). */
-  hideCanceledInTick = false;
   #start = { requests: 0, complexity: 0 };
 
-  async readTick() {
-    this.tickRequests += 1;
-    this.complexity += 37;
-    return [...this.issues.values()]
-      .filter((issue) => !this.hideCanceledInTick || issue.state.toLowerCase() !== "canceled")
-      .map((issue) => {
-        const raw = this.raw(issue);
-        return tickIssueOf(raw, {
-          id: issue.id,
-          key: issue.key,
-          title: issue.title,
-          state: issue.state,
-          priority: issue.priority,
-          labels: [...issue.labels],
-          url: `https://linear.test/${issue.key}`,
-          blockedBy: [],
-          updatedAt: raw.updatedAt ?? raw.createdAt,
-          ...(issue.sortOrder === undefined ? {} : { sortOrder: issue.sortOrder }),
-          ...(issue.parentId === undefined
-            ? {}
-            : { parentKey: this.issues.get(issue.parentId)?.key ?? "" }),
-        });
-      });
+  override get readTick(): (() => Promise<TickIssue[]>) | undefined {
+    const read = super.readTick;
+    if (read === undefined) return undefined;
+    return async () => {
+      this.tickRequests += 1;
+      this.complexity += 37;
+      return read();
+    };
   }
 
   async listBoard() {
@@ -9998,7 +10045,6 @@ test("a closed Linear gate skips every Linear step, logs the end, and resumes af
 
 test("canceled parts missing from the tick read fall back to a direct child read and regrill (R3)", async () => {
   const t = idleSetup(0);
-  t.linear.hideCanceledInTick = true;
   const parent = t.linear.add({ title: "Reopened", state: "Ready", description: BODY("S") });
   const part = t.linear.add({
     title: "Old part",
@@ -10033,6 +10079,22 @@ test("canceled parts missing from the tick read fall back to a direct child read
     "a canceled child does not look like a stale read",
   );
   assert.equal(report.paused, false);
+});
+
+// MET-434: the fake builds the tick read the daemon builds, so this suite would have caught
+// MET-433: a QA sub-issue the part blocks through a relation must stay in readyContaining.
+test("a QA sub-issue blocked by an approved In Review part starts its QA round (MET-434)", async () => {
+  const t = setup();
+  const fx = qaFixture(t);
+  trackShippedPart(t, fx);
+  t.gh.open(fx.backend.key, 7);
+
+  const report = await t.loop.tick();
+
+  assert.ok(t.linear.tickReads > 0, "the tick read ran");
+  assert.deepEqual(report.dispatched, [fx.qa.key], "the QA round starts");
+  assert.equal(fx.qa.state, "In Progress", "the QA issue moves on");
+  assert.equal(fx.backend.state, "In Review", "the approved part stays In Review");
 });
 
 // --- MET-440: the Needs input record ---------------------------------------------------

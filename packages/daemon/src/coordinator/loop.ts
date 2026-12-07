@@ -187,7 +187,7 @@ export type LoopLinear = Pick<
   /** Drops the pooled connections after 3 failed ticks (MET-213); a fake may omit it. */
   resetConnections?(): void;
   /** The one board query a tick shares (MET-423, D-094). A fake may omit it. */
-  readTick?(): Promise<TickIssue[]>;
+  readTick?: (() => Promise<TickIssue[]>) | undefined;
   /** The latest Linear limit numbers (MET-423, D-094). */
   limitState?(): LinearLimitState | undefined;
   /** The gate's state for the current key, reading it so another client's limit is seen. */
@@ -877,6 +877,17 @@ function trackLinearErrors(
           const result = await object.updateDescription(id, description);
           tickRead()?.applyDescription(id, description);
           return result;
+        };
+      }
+      if (prop === "createBlocksRelation") {
+        return async (blockerId: string, blockedId: string) => {
+          try {
+            await object.createBlocksRelation(blockerId, blockedId);
+          } catch (error) {
+            if (isNetworkError(error)) onError();
+            throw error;
+          }
+          tickRead()?.applyBlocksRelation(blockerId, blockedId);
         };
       }
       if (prop === "createSubIssue") {
@@ -4084,6 +4095,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     context: GrillContext,
     report: TickReport,
     shouldGrill: boolean,
+    knownChildren?: LinkedIssue[],
   ): Promise<void> {
     const name = agentForRole(config, "coordinator");
     if (name === undefined) {
@@ -4114,7 +4126,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
     // The children before this tick's grill. A marked child that was already here is an old
     // part, even when its marker matches the new plan (MET-216).
-    const before = shouldGrill ? await linear.listChildren(issue.id) : [];
+    const before = shouldGrill ? (knownChildren ?? (await linear.listChildren(issue.id))) : [];
     const beforeIds = new Set(before.map((child) => child.id));
     // A parent without a record that still has marked children is grilled afresh, and the old
     // children are left alone. One line names them before the grill (MET-217).
@@ -4360,7 +4372,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Read the children again after the grill and plan, then pass only the explicit reuse set.
     // A record names the current split; without one, this tick's plan does. Every other child
     // is left alone, never reused (MET-216).
-    const fresh = (await linear.listChildren(issue.id)).filter(isLiveChild);
+    const children = shouldGrill
+      ? await (tickRead === undefined ? linear : linearClient).listChildren(issue.id)
+      : (knownChildren ?? (await linear.listChildren(issue.id)));
+    const fresh = children.filter(isLiveChild);
     let reuse: LinkedIssue[];
     if (record !== undefined) {
       // The record's own order is the plan order the split was built with (D-049).
@@ -4579,7 +4594,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Settle the records on Ready parents first: a stale read keeps the parent in flight, an
     // interrupted split is finished without a grill, and no recorded work part left live frees
     // the parent for a new grill (MET-154, MET-217).
-    const work: Array<{ issue: Issue; grill: boolean }> = [];
+    const work: Array<{ issue: Issue; grill: boolean; children?: LinkedIssue[] }> = [];
     for (const issue of issues) {
       if (pausedNow) break;
       const record = state?.splits?.[issue.id];
@@ -4614,7 +4629,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const recorded = children.filter((child) => record.parts.includes(child.id));
       if (recorded.some(isLiveChild)) {
         // An interrupted split: finish it, but do not grill or plan it again.
-        work.push({ issue, grill: false });
+        work.push({ issue, grill: false, children });
         continue;
       }
       // No recorded work part is live: the owner canceled or finished every part and moved
@@ -4623,7 +4638,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         delete state.splits[issue.id];
         await save();
       }
-      work.push({ issue, grill: true });
+      work.push({ issue, grill: true, children });
     }
     if (pausedNow) return;
 
@@ -4648,7 +4663,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         started++;
       }
       try {
-        await splitOne(item.issue, context, report, item.grill);
+        await splitOne(item.issue, context, report, item.grill, item.children);
       } catch (error) {
         log(`${item.issue.key}: split failed, retrying next tick: ${message(error)}`);
       }
