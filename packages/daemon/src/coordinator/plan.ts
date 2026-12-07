@@ -29,14 +29,39 @@ export function isPartRole(value: string): value is PartRole {
 
 /**
  * The QA scope of a part (D-053, D-084): `none` runs no QA, `verify` runs the part's Verify
- * commands, `repo` runs the QA agent, with the repo's live app when `[qa]` sets a kind.
+ * commands, `repo` runs the QA agent with its repo's live app, and `project` runs it with the
+ * part's repo app plus every other Project repo app (D-097).
  */
-export const PART_QA = ["none", "verify", "repo"] as const;
+export const PART_QA = ["none", "verify", "repo", "project"] as const;
 export type PartQa = (typeof PART_QA)[number];
 
 /** Whether a reviewer judges the part's PR (D-060, D-084). */
 export const PART_REVIEW = ["yes", "no"] as const;
 export type PartReview = (typeof PART_REVIEW)[number];
+
+/** One Project repo as the plan's QA rule reads it (D-091, D-097). */
+export interface PlanProjectRepo {
+  /** The repo folder's base name, the name the plan uses. */
+  name: string;
+  /** The repo layer's `[qa]` table; `kind` makes it a live app. */
+  qa?: { kind?: string };
+}
+
+/** The Project repos a plan's QA rule sees (D-091, D-097). */
+export interface PlanProject {
+  repos: readonly PlanProjectRepo[];
+}
+
+/**
+ * True when the Project can run a `project` QA round (D-084, D-097): it lists at least two
+ * repos and at least two of them have a `[qa]` kind. A missing Project is refused, so an
+ * unknown repo list can never allow `project`.
+ */
+export function projectQaAllowed(project: PlanProject | undefined): boolean {
+  if (project === undefined) return false;
+  if (project.repos.length < 2) return false;
+  return project.repos.filter((repo) => (repo.qa?.kind ?? "").trim() !== "").length >= 2;
+}
 
 /** The names D-053 gave the QA mark; a plan reply or an old body may still use them. */
 const QA_ALIASES: Record<string, PartQa> = { tests: "verify", agent: "repo" };
@@ -60,6 +85,7 @@ export const PLAN_RULES = [
   "done_when_range",
   "uncovered_item",
   "qa_mode",
+  "qa_project",
   "review_mode",
   "unknown_runner",
   "brief_pointer",
@@ -85,6 +111,7 @@ export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   done_when_range: "D-049",
   uncovered_item: "D-049",
   qa_mode: "D-053",
+  qa_project: "D-084",
   review_mode: "D-084",
   unknown_runner: "D-049",
   brief_pointer: "D-049",
@@ -103,6 +130,7 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   done_when_range: "use Done-when numbers from the parent list",
   uncovered_item: "cover every parent Done-when item in a part",
   qa_mode: "set qa to repo",
+  qa_project: "set qa to repo",
   review_mode: "review is yes for code and for a protected path",
   unknown_runner:
     "take each Verify command from the repo's package.json scripts, and use the test runner it names",
@@ -298,7 +326,7 @@ export const PLAN_REPLY_SHAPE = `{
     "repo": "a repo name from the Project repos list",
     "steps": ["one action"],
     "verify": [{ "run": "command", "expect": "what its output must show" }],
-    "qa": "none" | "verify" | "repo",
+    "qa": "none" | "verify" | "repo" | "project",
     "review": "yes" | "no",
     "scopeReason": "one line that explains the review and QA choices",
     "ownerGate": { "question": "string", "trigger": "${ESCALATION_TRIGGERS.join(" | ")}", "options": ["string"], "recommendation": "string" },
@@ -506,7 +534,9 @@ function parsePartQa(raw: unknown, path: string): { value: PartQa } | { error: s
   const qa = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   const value = QA_ALIASES[qa] ?? ((PART_QA as readonly string[]).includes(qa) ? qa : undefined);
   if (value === undefined) {
-    return { error: `${path}: expected none, verify or repo, got ${JSON.stringify(raw)}` };
+    return {
+      error: `${path}: expected none, verify, repo or project, got ${JSON.stringify(raw)}`,
+    };
   }
   return { value: value as PartQa };
 }
@@ -596,6 +626,8 @@ function parsePartCalls(
  * - every Done-when number points into the parent's parsed list;
  * - every parent Done-when item is in at least one part. The check is skipped when the
  *   parent has no parsed items: the part body then says "as written", like QA does;
+ * - a `project` part needs a reason and a Project with two repos that have `[qa]` kind
+ *   (D-084, D-097);
  * - no Verify command names a test runner or binary the repo does not provide, when the
  *   caller passes the repo tools (MET-270).
  * A part has no Done-when or file cap, and a frontend part may list backend and UI files:
@@ -608,6 +640,7 @@ export function checkPlan(
   protectedPaths: readonly string[] = [],
   repos?: readonly ProjectRepo[],
   repoTools?: ReadonlyMap<string, RepoTools>,
+  project?: PlanProject,
 ): PlanCheckError[] {
   const errors: PlanCheckError[] = [];
   const fail = (rule: PlanRule, text: string): void => {
@@ -733,14 +766,29 @@ export function checkPlan(
         fail("qa_mode", `${path}.qa: a part with no Verify command needs repo QA`);
       }
     }
-    if (part.review === "no" && !isNoCodePart(part.files, protectedPaths)) {
-      fail("review_mode", `${path}.review: review is yes for code and for a protected path`);
-    }
-    if ((part.scopeReason ?? "").trim() === "") {
+    // `project` QA starts several Project apps, so it needs at least two repos with a live
+    // app and a reason why one repo's app is not enough (D-084, D-097).
+    if (part.qa === "project") {
+      if ((part.scopeReason ?? "").trim() === "") {
+        fail(
+          "qa_project",
+          `${path}.scopeReason: project QA needs one line that says why one repo's app is not enough`,
+        );
+      }
+      if (!projectQaAllowed(project)) {
+        fail(
+          "qa_project",
+          `${path}.qa: project needs at least two Project repos with [qa] kind; use repo`,
+        );
+      }
+    } else if ((part.scopeReason ?? "").trim() === "") {
       fail(
         "empty_field",
         `${path}.scopeReason: expected one line that explains the review and QA choices`,
       );
+    }
+    if (part.review === "no" && !isNoCodePart(part.files, protectedPaths)) {
+      fail("review_mode", `${path}.review: review is yes for code and for a protected path`);
     }
     if (part.outOfScope.trim() === "") {
       fail("empty_field", `${path}.outOfScope: expected what the part leaves out`);
@@ -831,7 +879,7 @@ export function buildPlanPrompt({
       'Set the optional "ownerGate" only when the part brief depends on an owner choice the grill could not settle. The loop will ask its non-empty "question" after the part’s blockers merge. Use one listed "trigger". Omit "options" and "recommendation" when absent. If supplied, options must list at least one non-empty choice and recommendation must be non-empty.',
       'Never write "if no pick, change nothing" or a similar instruction into a part brief.',
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
-      '- Set "qa" per part to the smallest scope that proves the part. "none": no QA (a part with no code, or a backend part whose Verify commands and review are enough). "verify": the daemon runs the Verify commands and no QA agent runs; use it only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. "repo": a QA agent checks the part, with the repo\'s live app when it has one. A frontend part is always "repo".',
+      '- Set "qa" per part to the smallest scope that proves the part. "none": no QA (a part with no code, or a backend part whose Verify commands and review are enough). "verify": the daemon runs the Verify commands and no QA agent runs; use it only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. "repo": a QA agent checks the part, with the repo\'s live app when it has one. "project": QA starts the part repo\'s app and every other Project repo app that has [qa] kind; use it only when this Project lists at least two repos with [qa] kind and one repo\'s app cannot prove the items, and then its scopeReason says why one repo\'s app is not enough. A frontend part is always "repo" or "project".',
       '- Set "review" to "no" only for a part with no code: every file it lists ends in .md or .mdx, and none is a protected path. Review is "yes" for code and for a protected path.',
       '- Set "scopeReason" to one line that explains both the review and the QA choice of the part.',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',
@@ -892,6 +940,8 @@ export interface PlanDeps {
   protectedPaths?: readonly string[];
   /** The Project repos a part may name (MET-454, D-097). */
   repos?: readonly ProjectRepo[];
+  /** The Project repos with their `[qa]` kind, for the `qa_project` rule (D-084, D-097). */
+  project?: PlanProject;
 }
 
 export const DEFAULT_PLAN_BUDGET_MS = 10 * 60_000;
@@ -1024,6 +1074,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       deps.protectedPaths ?? [],
       deps.repos,
       repoTools,
+      deps.project,
     );
     if (problems.length === 0) {
       return {

@@ -30,6 +30,7 @@ import {
   limitRoomLine,
   type MergedConfig,
   type NeedsInputReason,
+  type QaConfig,
   type ResolvedAgentConfig,
   type RunResult,
   type SelfUpdateView,
@@ -54,6 +55,7 @@ import {
   type SelfUpdater,
   shortSha,
 } from "../selfupdate/index.ts";
+import { execFile } from "../status/detect.ts";
 import { maskEnvSecrets } from "../status/status.ts";
 import type { TaskSource } from "../tasks/source.ts";
 import type { TaskWorktrees, WorktreeKeepReason } from "../worktrees/index.ts";
@@ -117,6 +119,7 @@ import {
   PLAN_RULE_DECISIONS,
   PLAN_RULE_FIXES,
   type PlanCheckError,
+  type PlanProject,
   type PlanRule,
   planIssue,
   repoPath,
@@ -132,13 +135,14 @@ import {
   runQa,
   settleQa,
 } from "./qa.ts";
+import { buildProjectQaContext, type ProjectQaContext } from "./qa-app.ts";
 import { type QuestionFeed, sweepResolvedOutside } from "./questions.ts";
 import { clearReviewNotJudged, reviewTurnCapRetryParts } from "./review.ts";
 import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
 import type { ProjectSlots, RunLease } from "./scheduler.ts";
 import { briefFiles } from "./scope.ts";
 import { type EffectiveScope, effectiveScope, readScopeLabels } from "./scope-labels.ts";
-import { type ShipResult, type ShipRun, shipPart } from "./ship.ts";
+import { defaultBranch, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import {
   formatSplitComment,
   isCanceledState,
@@ -191,7 +195,7 @@ export type LoopLinear = Pick<
   /** Drops the pooled connections after 3 failed ticks (MET-213); a fake may omit it. */
   resetConnections?(): void;
   /** The one board query a tick shares (MET-423, D-094). A fake may omit it. */
-  readTick?(): Promise<TickIssue[]>;
+  readTick?: (() => Promise<TickIssue[]>) | undefined;
   /** The latest Linear limit numbers (MET-423, D-094). */
   limitState?(): LinearLimitState | undefined;
   /** The gate's state for the current key, reading it so another client's limit is seen. */
@@ -854,6 +858,12 @@ export function formatNormalizedDoneWhenComment(
   );
 }
 
+/** The error-tracked Linear the loop calls, with the direct child read the tick read cannot serve. */
+type TrackedLinear = LoopLinear & {
+  /** A direct child read outside the tick read, still counted for transport errors (D-096). */
+  listChildrenFresh(parentId: string): Promise<LinkedIssue[]>;
+};
+
 /**
  * Wraps the Linear calls so the loop can count a tick whose transport failed (MET-213, D-058)
  * and so reads share the tick's one board query (MET-423, D-094). The error still reaches the
@@ -864,10 +874,22 @@ function trackLinearErrors(
   onError: () => void,
   onMove: (id: string, state: WorkflowStateName) => void,
   tickRead: () => TickRead | undefined,
-): LoopLinear {
+): TrackedLinear {
   return new Proxy(target, {
     get(object, prop) {
       const value = Reflect.get(object, prop);
+      // A mid-tick read the shared read cannot answer, such as the post-grill child read:
+      // bypass the tick read but still count a transport failure (D-096, review R2).
+      if (prop === "listChildrenFresh") {
+        return async (parentId: string) => {
+          try {
+            return await object.listChildren(parentId);
+          } catch (error) {
+            if (isNetworkError(error)) onError();
+            throw error;
+          }
+        };
+      }
       const read = tickRead();
       if (read !== undefined) {
         // Every step of the tick reads the one board query. A tracked issue missing from it
@@ -904,6 +926,17 @@ function trackLinearErrors(
           return result;
         };
       }
+      if (prop === "createBlocksRelation") {
+        return async (blockerId: string, blockedId: string) => {
+          try {
+            await object.createBlocksRelation(blockerId, blockedId);
+          } catch (error) {
+            if (isNetworkError(error)) onError();
+            throw error;
+          }
+          tickRead()?.applyBlocksRelation(blockerId, blockedId);
+        };
+      }
       if (prop === "createSubIssue") {
         return async (id: string, input: Parameters<LoopLinear["createSubIssue"]>[1]) => {
           const child = await object.createSubIssue(id, input);
@@ -930,7 +963,7 @@ function trackLinearErrors(
         return result;
       };
     },
-  }) as LoopLinear;
+  }) as TrackedLinear;
 }
 
 /** The builder's Evidence section per shipped part, for the QA prompt (D-066, D-067). */
@@ -1167,6 +1200,84 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     });
     repoConfigs.set(repo, next);
     return next;
+  }
+  /** The `[qa]` table of every Project repo, for the plan rule and a project QA round. */
+  async function projectQaConfigs(): Promise<Array<{ name: string; path: string; qa: QaConfig }>> {
+    const out: Array<{ name: string; path: string; qa: QaConfig }> = [];
+    for (const repo of projectRepos) {
+      let qa: QaConfig = { setup_command: "", test_command: "pnpm test" };
+      try {
+        qa = (await configFor(repo.path)).qa;
+      } catch (error) {
+        log(`${repo.name}: could not read its [qa] config for QA: ${message(error)}`);
+      }
+      out.push({ name: repo.name, path: repo.path, qa });
+    }
+    return out;
+  }
+  let projectPlanCache: Promise<PlanProject> | undefined;
+  /** The Project repos and their `[qa]` kind, for the plan rule and the scope fallback. */
+  function planProject(): Promise<PlanProject> {
+    projectPlanCache ??= projectQaConfigs().then((configs) => ({
+      repos: configs.map((entry) => ({
+        name: entry.name,
+        qa: entry.qa.kind === undefined ? {} : { kind: entry.qa.kind },
+      })),
+    }));
+    return projectPlanCache;
+  }
+  /** The default branch of a sibling repo, read from its Git origin only. */
+  async function projectDefaultBranch(repo: string): Promise<string> {
+    const fetched = await execFile("git", ["-C", repo, "fetch", "--quiet", "origin"], {
+      timeoutMs: 30_000,
+    });
+    if (fetched.code !== 0) {
+      throw new Error(`git fetch origin failed in ${repo}: ${fetched.stderr.trim()}`);
+    }
+    return defaultBranch(repo, process.env);
+  }
+  /** The head of a branch on a repo's origin, for a project QA scratch checkout. */
+  async function remoteHead(repo: string, branch: string): Promise<string> {
+    const result = await execFile(
+      "git",
+      ["-C", repo, "rev-parse", "--verify", `${"origin"}/${branch}`],
+      { timeoutMs: 10_000 },
+    );
+    if (result.code !== 0) {
+      throw new Error(`origin has no branch ${branch} in ${repo}: ${result.stderr.trim()}`);
+    }
+    const sha = result.stdout.trim();
+    if (!/^[0-9a-f]{40}$/.test(sha)) {
+      throw new Error(`origin/${branch} is not a commit in ${repo}`);
+    }
+    return sha;
+  }
+  /** The Project context a `project` QA round uses (D-097). */
+  async function qaProjectContext(roundKey: string): Promise<ProjectQaContext> {
+    const configs = await projectQaConfigs();
+    const byPath = new Map(configs.map((entry) => [entry.path, entry.qa]));
+    return buildProjectQaContext({
+      repos: configs,
+      partRepo: workingRepo,
+      deps: {
+        qaFor: async (repo) => byPath.get(repo.path) ?? (await configFor(repo.path)).qa,
+        defaultBranch: async (repo) => projectDefaultBranch(repo.path),
+        head: async (repo, branch) => remoteHead(repo.path, branch),
+        checkout: async (repo, branch, sha) => {
+          const worktree = await worktreesFor(repo.path).checkout({
+            issueKey: roundKey,
+            title: `project qa ${roundKey}`,
+            suffix: "project",
+            branch,
+            sha,
+          });
+          return worktree.path;
+        },
+        remove: async (path, repo) => {
+          await worktreesFor(repo.path).remove(path, { force: true });
+        },
+      },
+    });
   }
   const idle = createIdleWatchdog({
     now: () => clock.now(),
@@ -3633,72 +3744,94 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     syncWatch();
     options.onChange?.();
     l.done = (async () => {
-      let result: QaRunResult;
-      try {
-        result = await runQa(
-          {
-            qa: issue,
-            parent: qa.parent,
-            parts: qa.parts,
-            approvedHeads: qa.approvedHeads,
-            scopes: qa.scopes,
-            budgetMs: budget,
-            maxTurns: maxTurnsFor("qa", qa.parent.size, config.limits),
-            round: (s.qaFailures[qa.parent.id] ?? 0) + 1,
-            maxRounds,
-            ...(s.reviewedHeads === undefined ? {} : { reviewedHeads: s.reviewedHeads }),
-            evidence: shippedEvidence(s),
-          },
-          {
-            github,
-            githubFor: (repo) => githubFor(repo),
-            worktrees,
-            worktreesFor: (repo) => worktreesFor(repo),
-            adapter: qaAdapter,
-            agent,
-            commands: config.qa,
-            commandsFor: async (repo) => (await configFor(repo)).qa,
-            repoFor: (part) => repoOf(part.description),
-            signal: abort.signal,
-            ...(options.runCommand ? { runCommand: options.runCommand } : {}),
-            now: () => clock.now().getTime(),
-            onWorktree: (path) => {
-              entry.worktree = path;
-              void save();
-            },
-            ...(globalDir === undefined
-              ? {}
-              : {
-                  // runQa wraps a throw in the same "sync failed" message as a part run.
-                  prepare: async (worktree, runId, repo) =>
-                    (
-                      await syncWorktree({
-                        repoDir: repo ?? repoDir,
-                        globalDir,
-                        worktree,
-                        runId,
-                        agent,
-                        ...(options.projectDir ? { projectDir: options.projectDir } : {}),
-                      })
-                    ).env,
-                }),
-            ...(memory ? { memory } : {}),
-            log,
-          },
-        );
-      } catch (error) {
-        result = {
-          outcome: "error",
-          reviews: qa.parts.map((part) => ({
-            part,
-            decision: "error" as const,
-            failing: [],
-            error: message(error),
-          })),
-          tokens: emptyTokenUsage(),
-        };
-        if (abort.signal.aborted) result.cancelled = true;
+      let result: QaRunResult | undefined;
+      /** The Project repos and their checkouts, when a part runs `project` QA (D-097). */
+      let project: ProjectQaContext | undefined;
+      if (Object.values(qa.scopes).some((scope) => scope === "project")) {
+        try {
+          project = await qaProjectContext(issue.key);
+        } catch (error) {
+          // The same D-041 setup path: no QA failure and no review.
+          result = {
+            outcome: "error",
+            reviews: qa.parts.map((part) => ({
+              part,
+              decision: "error" as const,
+              failing: [],
+              setup: true,
+              error: `could not build the Project QA context: ${message(error)}`,
+            })),
+            tokens: emptyTokenUsage(),
+          };
+        }
       }
+      if (result === undefined)
+        try {
+          result = await runQa(
+            {
+              qa: issue,
+              parent: qa.parent,
+              parts: qa.parts,
+              approvedHeads: qa.approvedHeads,
+              scopes: qa.scopes,
+              budgetMs: budget,
+              maxTurns: maxTurnsFor("qa", qa.parent.size, config.limits),
+              round: (s.qaFailures[qa.parent.id] ?? 0) + 1,
+              maxRounds,
+              ...(s.reviewedHeads === undefined ? {} : { reviewedHeads: s.reviewedHeads }),
+              evidence: shippedEvidence(s),
+            },
+            {
+              github,
+              githubFor: (repo) => githubFor(repo),
+              worktrees,
+              worktreesFor: (repo) => worktreesFor(repo),
+              adapter: qaAdapter,
+              agent,
+              commands: config.qa,
+              commandsFor: async (repo) => (await configFor(repo)).qa,
+              repoFor: (part) => repoOf(part.description),
+              ...(project === undefined ? {} : { project }),
+              signal: abort.signal,
+              ...(options.runCommand ? { runCommand: options.runCommand } : {}),
+              now: () => clock.now().getTime(),
+              onWorktree: (path) => {
+                entry.worktree = path;
+                void save();
+              },
+              ...(globalDir === undefined
+                ? {}
+                : {
+                    // runQa wraps a throw in the same "sync failed" message as a part run.
+                    prepare: async (worktree, runId, repo) =>
+                      (
+                        await syncWorktree({
+                          repoDir: repo ?? repoDir,
+                          globalDir,
+                          worktree,
+                          runId,
+                          agent,
+                          ...(options.projectDir ? { projectDir: options.projectDir } : {}),
+                        })
+                      ).env,
+                  }),
+              ...(memory ? { memory } : {}),
+              log,
+            },
+          );
+        } catch (error) {
+          result = {
+            outcome: "error",
+            reviews: qa.parts.map((part) => ({
+              part,
+              decision: "error" as const,
+              failing: [],
+              error: message(error),
+            })),
+            tokens: emptyTokenUsage(),
+          };
+          if (abort.signal.aborted) result.cancelled = true;
+        }
       if (result.cancelled === true) await requeueStopped(s, entry);
       recordUsage(
         s,
@@ -3820,14 +3953,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
    * The effective review and QA scope of a part: the plan's choice in its body, the parent's
    * labels as read now, and the protected-path floor (D-084).
    */
-  function scopeOf(
+  async function scopeOf(
     part: { key: string; description: string; parentKey?: string | undefined },
     labels: readonly string[],
-  ): EffectiveScope {
+  ): Promise<EffectiveScope> {
     const scope = effectiveScope({
       body: part.description,
       labels,
       protectedPaths: config.merge.protected_paths,
+      project: await planProject(),
     });
     for (const note of scope.notes) {
       const who = note.startsWith("conflicting") ? (part.parentKey ?? part.key) : part.key;
@@ -3870,7 +4004,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       for (const part of parts) {
         const info = s.shipped?.[part.id];
         if (info === undefined || part.state.toLowerCase() !== "in review") continue;
-        const scope = scopeOf(part, parent.labels);
+        const scope = await scopeOf(part, parent.labels);
         if (scope.qa !== "none") continue;
         const existing = s.merges.find((m) => m.prs.some((p) => p.partId === part.id));
         let pr: PullRequest | undefined;
@@ -3899,6 +4033,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const live = parts.filter(
         (part) => part.state.toLowerCase() !== "done" && !isCanceledState(part.state),
       );
+      const everyNone =
+        live.length > 0 &&
+        (await Promise.all(live.map((part) => scopeOf(part, parent.labels)))).every(
+          (scope) => scope.qa === "none",
+        );
       if (
         qaChild !== undefined &&
         live.length > 0 &&
@@ -3906,7 +4045,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         !s.inFlight.some((entry) => entry.issueId === qaChild.id) &&
         s.pendingQa?.[qaChild.id] === undefined &&
         !s.merges.some((m) => m.qaId === qaChild.id) &&
-        live.every((part) => scopeOf(part, parent.labels).qa === "none")
+        everyNone
       ) {
         try {
           await linear.comment(
@@ -4148,7 +4287,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         for (const part of children) {
           if (part.state.toLowerCase() !== "in review") continue;
-          const scope = scopeOf(part, labels);
+          const scope = await scopeOf(part, labels);
           // A part with QA none gets no QA round; the merge path takes it (D-084).
           if (scope.qa === "none") continue;
           let pr: PullRequest | undefined;
@@ -4217,6 +4356,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     context: GrillContext,
     report: TickReport,
     shouldGrill: boolean,
+    knownChildren?: LinkedIssue[],
   ): Promise<void> {
     const name = agentForRole(config, "coordinator");
     if (name === undefined) {
@@ -4247,7 +4387,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
     // The children before this tick's grill. A marked child that was already here is an old
     // part, even when its marker matches the new plan (MET-216).
-    const before = shouldGrill ? await linear.listChildren(issue.id) : [];
+    const before = shouldGrill ? (knownChildren ?? (await linear.listChildren(issue.id))) : [];
     const beforeIds = new Set(before.map((child) => child.id));
     // A parent without a record that still has marked children is grilled afresh, and the old
     // children are left alone. One line names them before the grill (MET-217).
@@ -4426,6 +4566,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         maxTurns: maxTurnsFor("coordinator", issue.size, config.limits),
         protectedPaths: config.merge.protected_paths,
         repos: projectRepos,
+        project: await planProject(),
       });
       if (state !== undefined) {
         recordUsage(
@@ -4493,8 +4634,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
     // Read the children again after the grill and plan, then pass only the explicit reuse set.
     // A record names the current split; without one, this tick's plan does. Every other child
-    // is left alone, never reused (MET-216).
-    const fresh = (await linear.listChildren(issue.id)).filter(isLiveChild);
+    // is left alone, never reused (MET-216). The post-grill read is a direct read: grill and
+    // plan can change children mid-tick, and it is still counted for transport errors (D-096).
+    // On a source with no tick read an interrupted split reads directly here too, so a child
+    // canceled between the early read and the repair is not reused (review R3).
+    const children = shouldGrill
+      ? await linear.listChildrenFresh(issue.id)
+      : tickRead === undefined
+        ? await linear.listChildren(issue.id)
+        : (knownChildren ?? (await linear.listChildren(issue.id)));
+    const fresh = children.filter(isLiveChild);
     let reuse: LinkedIssue[];
     if (record !== undefined) {
       // The record's own order is the plan order the split was built with (D-049).
@@ -4511,9 +4660,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         return marker !== undefined && marker.role !== "qa" && markers.has(marker.id);
       });
     }
+    // A part the post-grill read found and this split reuses must be in the shared read before
+    // the split adds its new successor, so the successor's blockedBy names a row dispatch can
+    // see and the second dispatch pass leaves it blocked (D-094, review R1).
+    if (tickRead !== undefined) {
+      for (const child of reuse) tickRead.add(child);
+    }
     const result = await splitIssue(issue, plan.parts, linear, reuse, grillCalls, {
       protectedPaths: config.merge.protected_paths,
       repos: projectRepos,
+      project: await planProject(),
     });
     if (state !== undefined) {
       state.splits ??= {};
@@ -4876,7 +5032,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Settle the records on Ready parents first: a stale read keeps the parent in flight, an
     // interrupted split is finished without a grill, and no recorded work part left live frees
     // the parent for a new grill (MET-154, MET-217).
-    const work: Array<{ issue: Issue; grill: boolean }> = [];
+    const work: Array<{ issue: Issue; grill: boolean; children?: LinkedIssue[] }> = [];
     for (const issue of issues) {
       if (pausedNow) break;
       const record = state?.splits?.[issue.id];
@@ -4911,7 +5067,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const recorded = children.filter((child) => record.parts.includes(child.id));
       if (recorded.some(isLiveChild)) {
         // An interrupted split: finish it, but do not grill or plan it again.
-        work.push({ issue, grill: false });
+        work.push({ issue, grill: false, children });
         continue;
       }
       // No recorded work part is live: the owner canceled or finished every part and moved
@@ -4928,7 +5084,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         await save();
       }
-      work.push({ issue, grill: true });
+      work.push({ issue, grill: true, children });
     }
     if (pausedNow) return;
 
@@ -4953,7 +5109,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         started++;
       }
       try {
-        await splitOne(item.issue, context, report, item.grill);
+        await splitOne(item.issue, context, report, item.grill, item.children);
       } catch (error) {
         log(`${item.issue.key}: split failed, retrying next tick: ${message(error)}`);
       }
@@ -5435,7 +5591,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               linear.getIssue(pr.partId),
               linear.getIssue(entry.parentId),
             ]);
-            return scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels).review === "yes";
+            return (
+              (await scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels)).review ===
+              "yes"
+            );
           } catch (error) {
             log(
               `${pr.partKey}: could not read the review scope, requiring a review: ${message(error)}`,
@@ -5450,7 +5609,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               linear.getIssue(pr.partId),
               linear.getIssue(entry.parentId),
             ]);
-            return scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels).qa !== "none";
+            return (
+              (await scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels)).qa !== "none"
+            );
           } catch (error) {
             log(`${pr.partKey}: could not read the QA scope, keeping the entry: ${message(error)}`);
             return false;

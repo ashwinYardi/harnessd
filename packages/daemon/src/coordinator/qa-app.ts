@@ -52,6 +52,10 @@ export interface QaAppInput {
   cwd: string;
   /** `HARNESSD_QA_AREA`: the part's role. */
   area: "backend" | "frontend";
+  /** The port to use, so a project round knows every app's url before it starts one. */
+  port?: number;
+  /** Extra names for build, seed, start and health, such as the other apps' urls (D-097). */
+  extraEnv?: Record<string, string>;
   /** The round's remaining budget, which bounds build, seed and health (D-014). */
   budgetMs?: number;
   /** Where `qa.env` names are read from; default the daemon's environment. */
@@ -131,6 +135,7 @@ export function appEnvironment(
   area: "backend" | "frontend",
   env: NodeJS.ProcessEnv = process.env,
   log?: (line: string) => void,
+  extraEnv: Record<string, string> = {},
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const name of BASE_APP_ENV) {
@@ -145,6 +150,23 @@ export function appEnvironment(
       continue;
     }
     out[name] = value;
+  }
+  return { ...out, ...extraEnv };
+}
+
+/** The env name for one repo's url: the repo name upper case, with `-` as `_` (D-097). */
+export function qaUrlName(repo: string): string {
+  return repo.toUpperCase().replaceAll("-", "_");
+}
+
+/** `HARNESSD_QA_URL_<NAME>` for every started app that has a url (D-097). */
+export function qaUrlEnv(
+  apps: ReadonlyArray<{ name: string; url?: string | undefined }>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const app of apps) {
+    if (app.url === undefined || app.url === "") continue;
+    out[`HARNESSD_QA_URL_${qaUrlName(app.name)}`] = app.url;
   }
   return out;
 }
@@ -163,6 +185,82 @@ export function freePort(): Promise<number> {
       });
     });
   });
+}
+
+/** One Project repo the QA round can start (D-097). */
+export interface ProjectQaRepo {
+  /** The repo folder's base name; the plan and the env key use it. */
+  name: string;
+  /** The repo's main checkout. */
+  path: string;
+  /** The repo layer's `[qa]` table. */
+  qa: QaConfig;
+}
+
+/** A Project repo as the factory reads it, before its `[qa]` table is loaded. */
+export interface ProjectQaRepoInput {
+  name: string;
+  path: string;
+}
+
+/** What a `project` QA round needs from the Project (D-097). */
+export interface ProjectQaContext {
+  /** Every repo the Project lists, in `repos` order. */
+  repos: readonly ProjectQaRepo[];
+  /** The part's repo name or path; a part body's `**Repo**` line wins when present. */
+  partRepo: string;
+  /** Checks out a repo's default-branch head for this round and returns its path. */
+  checkout(repo: ProjectQaRepo, roundKey: string): Promise<string>;
+  /** Removes a scratch checkout; a QA checkout is never kept (D-041). */
+  remove(path: string, repo: ProjectQaRepo): Promise<void>;
+}
+
+/** The git, config and worktree calls {@link buildProjectQaContext} makes; tests fake them. */
+export interface ProjectQaBuildDeps {
+  /** The repo layer's `[qa]` table; undefined skips a repo with none. */
+  qaFor(repo: ProjectQaRepoInput): Promise<QaConfig | undefined>;
+  /** The repo's default branch name. */
+  defaultBranch(repo: ProjectQaRepoInput): Promise<string>;
+  /** The head sha of a branch on the repo's origin. */
+  head(repo: ProjectQaRepoInput, branch: string): Promise<string>;
+  /** A detached QA checkout of `branch` at `sha`; returns its path. */
+  checkout(
+    repo: ProjectQaRepoInput,
+    branch: string,
+    sha: string,
+    roundKey: string,
+  ): Promise<string>;
+  /** Removes a scratch checkout. */
+  remove(path: string, repo: ProjectQaRepoInput): Promise<void>;
+}
+
+/**
+ * Builds the Project context a `project` QA round uses (D-097): every repo with its repo
+ * layer `[qa]` table, a lazy default-branch scratch checkout for a sibling, and its removal.
+ * The git and worktree calls are injected, so a test fakes them.
+ */
+export async function buildProjectQaContext(options: {
+  repos: readonly ProjectQaRepoInput[];
+  /** The part's repo name or path, used when its body has no Repo line. */
+  partRepo: string;
+  deps: ProjectQaBuildDeps;
+}): Promise<ProjectQaContext> {
+  const repos: ProjectQaRepo[] = [];
+  for (const repo of options.repos) {
+    const qa = await options.deps.qaFor(repo);
+    if (qa === undefined) continue;
+    repos.push({ ...repo, qa });
+  }
+  return {
+    repos,
+    partRepo: options.partRepo,
+    async checkout(repo, roundKey) {
+      const branch = await options.deps.defaultBranch(repo);
+      const sha = await options.deps.head(repo, branch);
+      return options.deps.checkout(repo, branch, sha, roundKey);
+    },
+    remove: (path, repo) => options.deps.remove(path, repo),
+  };
 }
 
 /** The command names an installed Google Chrome or Chromium may use on PATH. */
@@ -530,7 +628,7 @@ export async function startQaApp(input: QaAppInput): Promise<QaAppStart> {
   const graceMs = input.graceMs ?? APP_KILL_GRACE_MS;
   const budget = input.budgetMs ?? APP_STEP_TIMEOUT_MS;
   const deadline = now() + Math.max(budget, 1);
-  const env = appEnvironment(qa, area, daemonEnv, log);
+  const env = appEnvironment(qa, area, daemonEnv, log, input.extraEnv ?? {});
   const noop: QaApp = { ...(kind === undefined ? {} : { kind }), stop: async () => {} };
 
   const failed = (step: QaAppStep, result: CommandResult, timeoutMs: number): QaAppStart => ({
@@ -581,7 +679,7 @@ export async function startQaApp(input: QaAppInput): Promise<QaAppStart> {
   }
   let port: number;
   try {
-    port = await freePort();
+    port = input.port ?? (await freePort());
   } catch (error) {
     return { ok: false, step: "start", detail: "(no output)", error: message(error) };
   }

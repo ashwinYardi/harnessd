@@ -3,6 +3,7 @@
 // or listReadyContaining. A missing issue, or a step that needs a newer description, falls
 // back to one direct read. Writes feed the read through the D-073 upsert rule.
 import type {
+  BlockerRef,
   BoardIssue,
   Issue,
   LinearStateInverse,
@@ -15,6 +16,7 @@ import {
   parseLinkedIssue,
   type RawIssue,
 } from "../linear/parse.ts";
+import { isLiveChild } from "./split.ts";
 
 /** One issue in the tick read: the parsed issue, its board card, and its place in the tree. */
 export interface TickIssue {
@@ -46,6 +48,8 @@ export interface TickRead {
   applyWrite(issue: BoardIssue): void;
   /** Applies a state move to the copy in the read. */
   applyState(idOrKey: string, state: WorkflowStateName): void;
+  /** Adds a blocks relation after Linear accepts it. */
+  applyBlocksRelation(blockerId: string, blockedId: string): void;
   /** Applies a description write to the copy in the read. */
   applyDescription(idOrKey: string, description: string): void;
   /** Adds a newly created sub-issue to the read. */
@@ -122,6 +126,15 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
     );
   }
 
+  function applyBlocker(row: TickIssue, blocker: BlockerRef): void {
+    const blockers = row.issue.blockers.filter(({ id }) => id !== blocker.id);
+    blockers.push(blocker);
+    const blockedBy = row.issue.blockedBy.filter((key) => key !== blocker.key);
+    if (isLiveChild(blocker)) blockedBy.push(blocker.key);
+    row.issue = { ...row.issue, blockers, blockedBy };
+    row.board = { ...row.board, blockedBy };
+  }
+
   return {
     boards: () => order.map((row) => row.board),
     has: (idOrKey) => find(idOrKey) !== undefined,
@@ -160,6 +173,19 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
       row.issue = issue;
       row.board = board;
       row.updatedAt = new Date().toISOString();
+      const blocker = { id: row.issue.id, key: row.issue.key, state };
+      for (const dependent of order) {
+        if (dependent.issue.blockers.some(({ id }) => id === blocker.id)) {
+          applyBlocker(dependent, blocker);
+        }
+      }
+    },
+    applyBlocksRelation(blockerId, blockedId) {
+      const blocker = byId.get(blockerId)?.issue;
+      const blocked = byId.get(blockedId);
+      if (blocker === undefined || blocked === undefined) return;
+      const { id, key, state } = blocker;
+      applyBlocker(blocked, { id, key, state });
     },
     applyDescription(idOrKey, description) {
       const row = find(idOrKey);
@@ -168,6 +194,8 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
       row.updatedAt = new Date().toISOString();
     },
     add(issue) {
+      const existing = byId.get(issue.id);
+      const parentId = issue.parentId ?? existing?.parentId;
       const row: TickIssue = {
         issue,
         board: {
@@ -184,13 +212,14 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
           ...(issue.sortOrder === undefined ? {} : { sortOrder: issue.sortOrder }),
           ...(issue.parentKey === undefined ? {} : { parentKey: issue.parentKey }),
         },
-        createdAt: new Date().toISOString(),
+        createdAt: existing?.createdAt ?? new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        ...(issue.parentId === undefined ? {} : { parentId: issue.parentId }),
+        ...(parentId === undefined ? {} : { parentId }),
       };
       byId.set(issue.id, row);
       byKey.set(issue.key, row);
-      order.push(row);
+      if (existing === undefined) order.push(row);
+      else order[order.indexOf(existing)] = row;
     },
     size: () => order.length,
   };

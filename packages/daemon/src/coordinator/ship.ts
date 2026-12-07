@@ -159,7 +159,7 @@ async function exists(worktree: string, ref: string, env: NodeJS.ProcessEnv): Pr
 }
 
 /** `main` or `master`, from `origin/HEAD`; `main` when the remote has no HEAD set. */
-async function defaultBranch(worktree: string, env: NodeJS.ProcessEnv): Promise<string> {
+export async function defaultBranch(worktree: string, env: NodeJS.ProcessEnv): Promise<string> {
   const head = (
     await git(
       worktree,

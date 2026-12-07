@@ -8,10 +8,13 @@ import { test } from "node:test";
 import { parseConfigFile, type QaConfig } from "@harnessd/shared";
 import {
   appEnvironment,
+  buildProjectQaContext,
   findBrowserExecutable,
   freePort,
   lastOutputLines,
   launchQaBrowser,
+  qaUrlEnv,
+  qaUrlName,
   scanPlaywrightCache,
   startQaApp,
 } from "./qa-app.ts";
@@ -82,6 +85,123 @@ async function refused(port: number, timeoutMs = 3_000): Promise<boolean> {
   }
   return false;
 }
+
+test("a project round names each app's url after its repo (D-097)", () => {
+  assert.equal(qaUrlName("my-app"), "MY_APP");
+  assert.deepEqual(
+    qaUrlEnv([
+      { name: "my-app", url: "http://127.0.0.1:4100" },
+      { name: "api", url: "http://127.0.0.1:4101" },
+      { name: "cli" },
+    ]),
+    {
+      HARNESSD_QA_URL_MY_APP: "http://127.0.0.1:4100",
+      HARNESSD_QA_URL_API: "http://127.0.0.1:4101",
+    },
+  );
+  assert.deepEqual(
+    appEnvironment({ env: ["APP_TOKEN"] }, "backend", baseEnv({ APP_TOKEN: "secret" }), undefined, {
+      HARNESSD_QA_URL_APP: "http://127.0.0.1:4100",
+    }),
+    {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: process.env.HOME ?? tmpdir(),
+      HARNESSD_QA_AREA: "backend",
+      APP_TOKEN: "secret",
+      HARNESSD_QA_URL_APP: "http://127.0.0.1:4100",
+    },
+  );
+});
+
+test("buildProjectQaContext reads every repo's qa and checks out a default-branch head", async () => {
+  const qa = { setup_command: "", test_command: "pnpm test", kind: "web" as const };
+  const calls: string[] = [];
+  const context = await buildProjectQaContext({
+    repos: [
+      { name: "app", path: "/work/app" },
+      { name: "api", path: "/work/api" },
+      { name: "docs", path: "/work/docs" },
+    ],
+    partRepo: "/work/app",
+    deps: {
+      qaFor: async (repo) => {
+        calls.push(`qa ${repo.name}`);
+        if (repo.name === "docs") return undefined;
+        return repo.name === "app" ? qa : { ...qa, kind: "api" };
+      },
+      defaultBranch: async (repo) => {
+        calls.push(`branch ${repo.name}`);
+        return "main";
+      },
+      head: async (repo, branch) => {
+        calls.push(`head ${repo.name} ${branch}`);
+        return "a".repeat(40);
+      },
+      checkout: async (repo, branch, sha) => {
+        calls.push(`checkout ${repo.name} ${branch} ${sha}`);
+        return `${repo.path}-scratch`;
+      },
+      remove: async (path, repo) => {
+        calls.push(`remove ${repo.name} ${path}`);
+      },
+    },
+  });
+  assert.deepEqual(
+    context.repos.map((repo) => [repo.name, repo.qa.kind]),
+    [
+      ["app", "web"],
+      ["api", "api"],
+    ],
+    "a repo with no [qa] table is skipped",
+  );
+  const api = context.repos[1];
+  assert.ok(api);
+  assert.equal(await context.checkout(api, "MET-1"), "/work/api-scratch");
+  await context.remove("/work/api-scratch", api);
+  assert.deepEqual(calls, [
+    "qa app",
+    "qa api",
+    "qa docs",
+    "branch api",
+    "head api main",
+    `checkout api main ${"a".repeat(40)}`,
+    "remove api /work/api-scratch",
+  ]);
+});
+
+test("an app uses the project round's port and gets every app url in its env", {
+  timeout: 15_000,
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-qa-app-"));
+  try {
+    const out = join(dir, "env.json");
+    const start =
+      `node -e 'const fs=require("node:fs"),http=require("node:http");` +
+      `fs.writeFileSync(${JSON.stringify(out)},JSON.stringify(process.env));` +
+      `http.createServer((q,s)=>{s.statusCode=204;s.end()}).listen(Number(process.env.PORT),"127.0.0.1")'`;
+    const started = await startQaApp({
+      qa: qaApp({ kind: "api", start, url: "http://127.0.0.1:{port}", health: "/ok" }),
+      cwd: dir,
+      area: "backend",
+      port: 45678,
+      extraEnv: { HARNESSD_QA_URL_APP: "http://127.0.0.1:45678" },
+      env: baseEnv(),
+      healthTimeoutMs: 5_000,
+      pollMs: 50,
+      probeTimeoutMs: 1_000,
+      graceMs: 100,
+    });
+    assert.equal(started.ok, true);
+    if (!started.ok) return;
+    assert.equal(started.app.port, 45678);
+    assert.equal(started.app.url, "http://127.0.0.1:45678");
+    await started.app.stop();
+    const env = JSON.parse(await readFile(out, "utf8")) as Record<string, string>;
+    assert.equal(env.HARNESSD_QA_URL_APP, "http://127.0.0.1:45678");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("the qa table parses, and a bad table is rejected with its key (MET-177)", () => {
   const qa = {

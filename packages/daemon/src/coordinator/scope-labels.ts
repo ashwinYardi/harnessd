@@ -1,13 +1,14 @@
 // The review and QA scope of a part: the plan's choice, the parent's override labels and the
 // protected-path floor (D-084). See docs/LOOP.md "Split".
 import { protectedFiles } from "./merge.ts";
-import type { PartQa, PartReview } from "./plan.ts";
+import { type PartQa, type PartReview, type PlanProject, projectQaAllowed } from "./plan.ts";
 
 const REVIEW_LABELS: Record<string, PartReview> = { "review:yes": "yes", "review:no": "no" };
 const QA_LABELS: Record<string, PartQa> = {
   "qa:none": "none",
   "qa:verify": "verify",
   "qa:repo": "repo",
+  "qa:project": "project",
 };
 
 /** The override labels of a parent. A group whose labels disagree is listed in `conflicts`. */
@@ -18,7 +19,7 @@ export interface ScopeLabels {
 }
 
 /**
- * Reads the five override labels, ignoring case and surrounding whitespace. Two labels of one
+ * Reads the six override labels, ignoring case and surrounding whitespace. Two labels of one
  * group that disagree cancel each other: the group is unset and named in `conflicts`.
  */
 export function readScopeLabels(labels: readonly string[]): ScopeLabels {
@@ -41,13 +42,16 @@ export function readScopeLabels(labels: readonly string[]): ScopeLabels {
   return out;
 }
 
-const QA_LINE = /^\s*\*\*QA\*\*\s*:\s*(none|verify|repo|tests|agent)\s*$/im;
+const QA_LINE = /^\s*\*\*QA\*\*\s*:\s*(none|verify|repo|project|tests|agent)\s*$/im;
 const REVIEW_LINE = /^\s*\*\*Review\*\*\s*:\s*(yes|no)\s*$/im;
 
-/** The QA scope a part body names. `tests` reads as verify, `agent` and a missing line as repo. */
+/**
+ * The QA scope a part body names. `tests` reads as verify, `project` stays project, and
+ * `agent` or a missing line reads as repo (D-084, D-097).
+ */
 export function readPartQa(body: string): PartQa {
   const word = QA_LINE.exec(body)?.[1]?.toLowerCase();
-  if (word === "none" || word === "verify") return word;
+  if (word === "none" || word === "verify" || word === "project") return word;
   if (word === "tests") return "verify";
   return "repo";
 }
@@ -107,6 +111,8 @@ export interface ScopeInput {
   labels: readonly string[];
   /** `merge.protected_paths`. */
   protectedPaths: readonly string[];
+  /** The Project repos, so a `project` scope can fall back when it is not valid (D-097). */
+  project?: PlanProject;
 }
 
 /**
@@ -114,7 +120,12 @@ export interface ScopeInput {
  * then the protected-path floor. A label wins over the plan and over the qa_mode rules.
  * `review:no` beats the code floor but never the protected-path floor (D-011, D-084).
  */
-export function effectiveScope({ body, labels, protectedPaths }: ScopeInput): EffectiveScope {
+export function effectiveScope({
+  body,
+  labels,
+  protectedPaths,
+  project,
+}: ScopeInput): EffectiveScope {
   const planReview = readPartReview(body);
   const planQa = readPartQa(body);
   const found = readScopeLabels(labels);
@@ -125,13 +136,23 @@ export function effectiveScope({ body, labels, protectedPaths }: ScopeInput): Ef
   let review = planReview;
   let qa = planQa;
   const out: EffectiveScope = { review, qa, planReview, planQa, notes };
+  let qaLabel: string | undefined;
   if (found.qa !== undefined) {
     qa = found.qa;
-    out.qaLabel = `qa:${found.qa}`;
+    qaLabel = `qa:${found.qa}`;
     if (isFrontendBody(body) && (qa === "none" || qa === "verify")) {
       notes.push(`label qa:${qa} overrides the frontend QA rule`);
     }
   }
+  // A `project` scope needs two Project repos with a live app. Where it is not valid, or the
+  // Project is not known, run the part's own repo app instead, with one line (D-097).
+  if (qa === "project" && !projectQaAllowed(project)) {
+    qa = "repo";
+    notes.push(
+      `${qaLabel ?? "plan"}: project QA needs two Project repos with [qa] kind, using repo`,
+    );
+  }
+  if (qaLabel !== undefined) out.qaLabel = qaLabel;
   if (found.review !== undefined) {
     review = found.review;
     out.reviewLabel = `review:${found.review}`;
