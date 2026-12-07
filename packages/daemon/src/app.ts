@@ -82,7 +82,6 @@ import { createGhCli, type GitHub } from "./github/client.ts";
 import {
   createAdoptionStates,
   linearAdoptionView,
-  linearOverrideConflict,
   parseLinearAdoptBody,
   prepareLinearAdoption,
   repoLinearConfig,
@@ -2128,36 +2127,12 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       unit.publishOnChange();
     };
     const polling = group.polling();
-    if (!polling && !built.loop.busy() && !built.loop.polling()) {
-      applySwitch();
-      return;
-    }
-    // Stop new ticks, let the in-flight tick and its runs settle, then switch at the boundary.
+    // Stop new ticks and wait for the tick in flight, not for the agent runs it dispatched: a
+    // long build must not hold the switch, and the next filing uses the new defaults (R4).
     built.loop.stop();
-    void built.loop
-      .idle()
-      .then(() => {
-        try {
-          applySwitch();
-        } catch (error) {
-          if (reservation !== undefined) queueClaims.releaseReservation(reservation);
-          log(
-            `${unit.spec.name}: the adoption switch did not apply: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
-          return;
-        }
-        if (polling && group.polling()) built.loop.start();
-      })
-      .catch((error: unknown) => {
-        if (reservation !== undefined) queueClaims.releaseReservation(reservation);
-        log(
-          `${unit.spec.name}: the adoption switch did not apply: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      });
+    await built.loop.tickSettled();
+    applySwitch();
+    if (polling && group.polling()) built.loop.start();
   };
 
   const projectSettings: Route[] = [
@@ -2291,15 +2266,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           // A fresh survey checks every name the owner confirmed (D-096).
           const survey = await surveyWorkspace(client);
           const plan = validateLinearAdoption(survey, parsed);
-          const overrideConflict = linearOverrideConflict(survey, plan, repoLinear);
-          if (overrideConflict !== undefined) {
-            throw new HttpError(
-              409,
-              "linear_override_conflict",
-              `Project "${unit.spec.name}" cannot adopt: ${overrideConflict}. Remove the repo [linear] override or make it match the confirmed mapping.`,
-            );
-          }
-          const linear = {
+          // R1: merge the repo layer over the confirmed mapping, then validate and reserve the
+          // effective queue. The canonical plan names keep the claim and the polled scope in
+          // the same form, even when a layer named the team or project by UUID.
+          const base = {
             team_id: plan.teamId,
             project: plan.project,
             milestone: plan.milestone,
@@ -2308,18 +2278,43 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             title_pattern: plan.titlePattern,
             body_template: plan.bodyTemplate,
           };
-          // The repo layer wins the merge: reserve the queue its team and project select.
-          const effective = {
-            ...linear,
-            ...(repoLinear?.team_id === undefined ? {} : { team_id: repoLinear.team_id }),
-            ...(repoLinear?.project === undefined ? {} : { project: repoLinear.project }),
-            ...(repoLinear?.milestone === undefined ? {} : { milestone: repoLinear.milestone }),
+          const mergedLinear = {
+            team_id: repoLinear?.team_id ?? base.team_id,
+            project: repoLinear?.project ?? base.project,
+            milestone: repoLinear?.milestone ?? base.milestone,
+            states: { ...base.states, ...(repoLinear?.states ?? {}) },
+            area_labels: repoLinear?.area_labels ?? base.area_labels,
+            title_pattern: repoLinear?.title_pattern ?? base.title_pattern,
+            body_template: repoLinear?.body_template ?? base.body_template,
+          };
+          const effective = validateLinearAdoption(survey, {
+            team_id: mergedLinear.team_id,
+            ...(mergedLinear.project.trim() === "" ? {} : { project: mergedLinear.project }),
+            ...(mergedLinear.milestone.trim() === "" ? {} : { milestone: mergedLinear.milestone }),
+            states: mergedLinear.states,
+            area_labels: mergedLinear.area_labels,
+            ...(parsed.createStates === undefined ? {} : { createStates: parsed.createStates }),
+            ...(mergedLinear.title_pattern === ""
+              ? {}
+              : { title_pattern: mergedLinear.title_pattern }),
+            ...(mergedLinear.body_template === ""
+              ? {}
+              : { body_template: mergedLinear.body_template }),
+          });
+          const linear = {
+            team_id: effective.teamId,
+            project: effective.project,
+            milestone: effective.milestone,
+            states: effective.states,
+            area_labels: effective.areaLabels,
+            title_pattern: effective.titlePattern,
+            body_template: effective.bodyTemplate,
           };
           const current = await loadConfigForRepo({
             globalDir: deps.globalDir,
             repoDir: unit.spec.repoDir,
           });
-          const nextScope = queueScope("linear", { ...current, linear: effective });
+          const nextScope = queueScope("linear", { ...current, linear });
           const reserved = queueClaims.reserve(unit.spec.name, nextScope);
           if (reserved.busy === true) {
             throw new HttpError(
@@ -2339,7 +2334,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             adopted_at: new Date().toISOString(),
           };
           await prepareLinearAdoption(configPath, write);
-          const created = await createAdoptionStates(client, plan);
+          const created = await createAdoptionStates(client, effective);
           // R5: the final edit re-reads and validates under the config lock, so a save that
           // landed during the remote call survives instead of being overwritten.
           await writeLinearAdoption(configPath, write);

@@ -216,69 +216,6 @@ export async function repoLinearConfig(repoDir: string): Promise<LinearConfig | 
 }
 
 /**
- * Why a repo `[linear]` override cannot sit under the confirmed mapping (MET-460 R1). The repo
- * layer wins the merge, so a different team, project or milestone would poll another queue
- * than the one the adoption checked and reserved. The route refuses before any write.
- */
-export function linearOverrideConflict(
-  survey: LinearSurvey,
-  plan: LinearAdoptionPlan,
-  override: LinearConfig | undefined,
-): string | undefined {
-  if (override === undefined) return undefined;
-  const teamName = override.team_id?.trim();
-  if (teamName !== undefined && teamName !== "") {
-    const team = survey.teams.find(
-      (candidate) =>
-        candidate.id === teamName ||
-        sameName(candidate.key, teamName) ||
-        sameName(candidate.name, teamName),
-    );
-    if (team === undefined) {
-      return `the repo [linear] team "${teamName}" is not in this workspace`;
-    }
-    if (team.id !== plan.team.id) {
-      return `the repo [linear] team "${team.key}" is not the confirmed team "${plan.team.key}"`;
-    }
-  }
-  const projectName = override.project?.trim();
-  if (projectName !== undefined) {
-    if (projectName === "") {
-      if (plan.projectId !== undefined) {
-        return `the repo [linear] sets no project, but the confirmed mapping uses "${plan.project}"`;
-      }
-    } else {
-      const project = plan.team.projects.find(
-        (candidate) => candidate.id === projectName || sameName(candidate.name, projectName),
-      );
-      if (project === undefined) {
-        return `the repo [linear] project "${projectName}" is not in team "${plan.team.key}"`;
-      }
-      if (project.id !== plan.projectId) {
-        return `the repo [linear] project "${project.name}" is not the confirmed project "${plan.project || "none"}"`;
-      }
-    }
-  }
-  const milestoneName = override.milestone?.trim();
-  if (milestoneName !== undefined) {
-    if (milestoneName === "") {
-      if (plan.milestone !== "") {
-        return `the repo [linear] sets no milestone, but the confirmed mapping uses "${plan.milestone}"`;
-      }
-    } else {
-      const project = plan.team.projects.find((candidate) => candidate.id === plan.projectId);
-      const milestone = project?.milestones.find(
-        (candidate) => candidate.id === milestoneName || sameName(candidate.name, milestoneName),
-      );
-      if (milestone === undefined || milestone.name !== plan.milestone) {
-        return `the repo [linear] milestone "${milestoneName}" is not the confirmed milestone "${plan.milestone || "none"}"`;
-      }
-    }
-  }
-  return undefined;
-}
-
-/**
  * Checks every team, project, milestone, state and label against the survey (MET-460). A name
  * the workspace lacks is 400 invalid_body and the fields name each one. A state the body asks
  * to create is allowed to be missing; every other named state must exist.

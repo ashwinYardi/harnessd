@@ -1568,17 +1568,20 @@ test("adopt refuses a repo task_source that would win after a restart (MET-460 R
   }
 });
 
-test("adopt refuses a repo [linear] override that changes the confirmed team (MET-460 R1)", async () => {
+test("adopt uses the effective repo [linear] team, not the submitted one (MET-460 R1)", async () => {
   const teams = (key: string, id: string) => ({
     id,
     key,
     name: key,
     states: {
       nodes: [
-        { id: `${id}-todo`, name: "Todo", type: "unstarted", position: 0 },
-        { id: `${id}-doing`, name: "Doing", type: "started", position: 1 },
-        { id: `${id}-done`, name: "Done", type: "completed", position: 2 },
-        { id: `${id}-canceled`, name: "Canceled", type: "canceled", position: 3 },
+        { id: `${id}-backlog`, name: "Backlog", type: "backlog", position: 0 },
+        { id: `${id}-todo`, name: "Todo", type: "unstarted", position: 1 },
+        { id: `${id}-doing`, name: "Doing", type: "started", position: 2 },
+        { id: `${id}-review`, name: "Review", type: "started", position: 3 },
+        { id: `${id}-done`, name: "Done", type: "completed", position: 4 },
+        { id: `${id}-input`, name: "Needs input", type: "started", position: 5 },
+        { id: `${id}-canceled`, name: "Canceled", type: "canceled", position: 6 },
       ],
     },
     labels: { nodes: [{ id: `${id}-label`, name: "area:api" }] },
@@ -1636,14 +1639,13 @@ test("adopt refuses a repo [linear] override that changes the confirmed team (ME
           needs_input: "Needs input",
           canceled: "Canceled",
         },
-        createStates: ["backlog", "in_review", "needs_input"],
       }),
     });
-    assert.equal(answer.status, 409);
-    const body = (await answer.json()) as { error: string; message: string };
-    assert.equal(body.error, "linear_override_conflict");
-    assert.match(body.message, /repo \[linear\] team "WEB"/);
-    assert.equal(readFileSync(configPath, "utf8"), configText, "a refused adopt writes nothing");
+    assert.equal(answer.status, 200, await answer.clone().text());
+    const text = readFileSync(configPath, "utf8");
+    assert.match(text, /team_id = "WEB"/, "the canonical effective team is saved");
+    assert.match(text, /adopted = true/);
+    assert.doesNotMatch(text, /team_id = "OPS"/);
   } finally {
     await daemon.close();
     app.close();

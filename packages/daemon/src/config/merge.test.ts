@@ -22,6 +22,15 @@ function layer(scope: ConfigLayer["scope"], extra: Partial<ConfigLayer> = {}): C
   };
 }
 
+test("a pending adoption marker wins over a repo layer (MET-460 R3)", () => {
+  const merged = mergeLayers([
+    layer("project", { settings: { linear: { team_id: "OPS", adopted: false } } }),
+    layer("repo", { settings: { linear: { team_id: "OPS", adopted: true } } }),
+  ]);
+  assert.equal(merged.linear.team_id, "OPS");
+  assert.equal(merged.linear.adopted, false);
+});
+
 test("no layers gives the defaults", () => {
   const merged = mergeLayers([]);
   assert.deepEqual(merged.limits, {

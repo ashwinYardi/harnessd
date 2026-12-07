@@ -1167,6 +1167,12 @@ test("a Project added from the app starts only after the owner adopts (MET-460 R
     join(baseDir, "config.toml"),
     [`repos = [${JSON.stringify(baseRepo)}]`, 'task_source = "markdown"', ""].join("\n"),
   );
+  // A repo layer that tries to mark the new Project adopted must not override the pending
+  // marker the add writes in the Project layer (R3).
+  await writeFile(
+    join(freshRepo, ".harnessd", "config.toml"),
+    'task_source = "linear"\n\n[linear]\nadopted = true\n',
+  );
 
   const fake = fixtureFetch();
   const env = { HARNESSD_HOME: globalDir, LINEAR_API_KEY: "lin_api_global" };
@@ -1349,9 +1355,13 @@ test("an adoption switches at the tick boundary, not mid-tick (MET-460 R2)", asy
       },
       createStates: ["backlog", "needs_input"],
     };
-    const adopted = await adopt("one", toOps);
-    assert.equal(adopted.status, 200, await adopted.clone().text());
-
+    let returned = false;
+    const one = adopt("one", toOps).then((answer) => {
+      returned = true;
+      return answer;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(returned, false, "adopt waits for the tick boundary");
     // The in-flight tick still uses WEB, so its claim stays and no new mapping is applied.
     assert.deepEqual(mappings, [], "no call uses the new source while the tick runs");
     const web = {
@@ -1372,18 +1382,146 @@ test("an adoption switches at the tick boundary, not mid-tick (MET-460 R2)", asy
     assert.equal(((await refused.json()) as { error: string }).error, "tasks.source.shared");
 
     releaseTick();
+    const adopted = await one;
+    assert.equal(adopted.status, 200, await adopted.clone().text());
     const applied = mappings as Array<{ teamId?: string }>;
-    for (let i = 0; i < 600; i++) {
-      if (applied.some((mapping) => mapping.teamId === "OPS")) break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
     assert.equal(
       applied.some((mapping) => mapping.teamId === "OPS"),
       true,
-      "the switch applies after the tick settles",
+      "the switch applies before the route answers",
     );
     const second = await adopt("two", web);
     assert.equal(second.status, 200, "the old queue is free after the switch");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("a repo UUID project override reserves the canonical queue a sibling names (MET-460 R1)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-linear-uuid-project-"));
+  roots.push(root);
+  const globalDir = join(root, "global");
+  const uiDir = join(root, "ui");
+  await mkdir(uiDir, { recursive: true });
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
+  const repoOne = join(root, "one");
+  const repoTwo = join(root, "two");
+  for (const repo of [repoOne, repoTwo]) {
+    await mkdir(join(repo, ".harnessd"), { recursive: true });
+    execFileSync("git", ["init", "--quiet"], { cwd: repo });
+  }
+  const oneDir = join(globalDir, "projects", "one");
+  const twoDir = join(globalDir, "projects", "two");
+  await mkdir(oneDir, { recursive: true });
+  await mkdir(twoDir, { recursive: true });
+  await writeFile(
+    join(oneDir, "config.toml"),
+    [
+      `repos = [${JSON.stringify(repoOne)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      'project = "Atlas"',
+      "",
+    ].join("\n"),
+  );
+  // The repo layer names the same project by UUID. The route must reserve the canonical name
+  // so a sibling that names "Atlas" cannot take the same queue.
+  await writeFile(
+    join(repoOne, ".harnessd", "config.toml"),
+    'task_source = "linear"\n\n[linear]\nproject = "project-atlas"\n',
+  );
+  await writeFile(
+    join(twoDir, "config.toml"),
+    [`repos = [${JSON.stringify(repoTwo)}]`, 'task_source = "markdown"', ""].join("\n"),
+  );
+
+  const fake = fixtureFetch();
+  let releaseCreate = () => {};
+  const createGate = new Promise<void>((resolve) => {
+    releaseCreate = resolve;
+  });
+  let markCreate = () => {};
+  const createStarted = new Promise<void>((resolve) => {
+    markCreate = resolve;
+  });
+  let gated = false;
+  const slowFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      query?: string;
+      variables?: { input?: { teamId?: string } };
+    };
+    if (
+      !gated &&
+      body.query?.includes("mutation WorkflowStateCreate") &&
+      body.variables?.input?.teamId === "team-ops"
+    ) {
+      gated = true;
+      markCreate();
+      await createGate;
+    }
+    return fake.fetch(input, init);
+  }) as typeof fetch;
+  const env = { HARNESSD_HOME: globalDir, LINEAR_API_KEY: "lin_api_global" };
+  const config = await loadConfigForRepo({ globalDir, repoDir: repoOne });
+  const loopLinear = new LinearClient({
+    apiKey: async () => "lin_api_global",
+    fetch: fake.fetch,
+    scope: { teamId: "OPS", projectName: "Atlas" },
+  });
+  const app = await createApp({
+    repoDir: repoOne,
+    globalDir,
+    env,
+    config,
+    status: { repoDir: repoOne, globalDir, env, fetch: slowFetch },
+    checks: async () => [],
+    log: () => {},
+    linear: loopLinear,
+    permissionMode: "auto",
+    uiDir,
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    const mapping = {
+      team_id: "OPS",
+      project: "Atlas",
+      states: {
+        backlog: "Backlog",
+        ready: "Todo",
+        in_progress: "Doing",
+        in_review: "Blocked",
+        done: "Done",
+        needs_input: "Needs input",
+        canceled: "Canceled",
+      },
+      createStates: ["backlog", "needs_input"],
+    };
+    const adopt = (name: string) =>
+      fetch(`${daemon.url}/api/projects/${name}/linear/adopt`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(mapping),
+      });
+
+    const one = adopt("one");
+    await createStarted;
+    const refused = await adopt("two");
+    assert.equal(refused.status, 409, "the canonical project name guards the queue");
+    assert.equal(((await refused.json()) as { error: string }).error, "tasks.source.shared");
+
+    releaseCreate();
+    const first = await one;
+    assert.equal(first.status, 200, await first.clone().text());
+    const text = await readFile(join(oneDir, "config.toml"), "utf8");
+    assert.match(text, /project = "Atlas"/, "the canonical project name is saved");
+    assert.doesNotMatch(text, /project = "project-atlas"/);
+    await app.linear()?.listReady();
+    assert.equal(fake.readyFilters.at(-1), "Todo");
   } finally {
     await daemon.close();
     app.close();

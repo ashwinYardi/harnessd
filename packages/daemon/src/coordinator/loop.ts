@@ -509,6 +509,11 @@ export interface TickReport {
 export interface CoordinatorLoop {
   /** One poll and dispatch pass. Concurrent calls share the running pass. */
   tick(): Promise<TickReport>;
+  /**
+   * Resolves once the tick in flight at the call has settled. It does not wait for agent runs
+   * the tick dispatched, so an adoption can switch the source at the tick boundary (MET-460).
+   */
+  tickSettled(): Promise<void>;
   /** Records expired holds without dispatching, even before the first tick. */
   releaseExpiredHolds(): Promise<void>;
   /**
@@ -5719,6 +5724,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         ticking = undefined;
       });
       return ticking;
+    },
+    async tickSettled() {
+      const running = ticking;
+      if (running !== undefined) await running.catch(() => undefined);
     },
     refreshAgents(agents) {
       config = { ...config, agents };

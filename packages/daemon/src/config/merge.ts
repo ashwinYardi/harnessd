@@ -65,6 +65,11 @@ const keyOf = (prefix: string, key: string) => (prefix === "" ? key : `${prefix}
 export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
   let settings: Settings = structuredClone(DEFAULT_SETTINGS);
   for (const layer of layers) settings = deepMerge<Settings>(settings, layer.settings);
+  // A pending adoption marker in any layer wins (MET-460 R3): a repo layer must not mark a
+  // newly connected Project adopted over the Project's own `adopted = false`.
+  if (layers.some((layer) => layer.settings.linear?.adopted === false)) {
+    settings = { ...settings, linear: { ...settings.linear, adopted: false } };
+  }
 
   const drafts = new Map<string, AgentDraft>();
   for (const [name, def] of Object.entries(DEFAULT_AGENTS)) {
