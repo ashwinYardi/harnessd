@@ -195,7 +195,7 @@ export type LoopLinear = Pick<
   /** Drops the pooled connections after 3 failed ticks (MET-213); a fake may omit it. */
   resetConnections?(): void;
   /** The one board query a tick shares (MET-423, D-094). A fake may omit it. */
-  readTick?(): Promise<TickIssue[]>;
+  readTick?: (() => Promise<TickIssue[]>) | undefined;
   /** The latest Linear limit numbers (MET-423, D-094). */
   limitState?(): LinearLimitState | undefined;
   /** The gate's state for the current key, reading it so another client's limit is seen. */
@@ -849,6 +849,12 @@ export function formatNormalizedDoneWhenComment(
   );
 }
 
+/** The error-tracked Linear the loop calls, with the direct child read the tick read cannot serve. */
+type TrackedLinear = LoopLinear & {
+  /** A direct child read outside the tick read, still counted for transport errors (D-096). */
+  listChildrenFresh(parentId: string): Promise<LinkedIssue[]>;
+};
+
 /**
  * Wraps the Linear calls so the loop can count a tick whose transport failed (MET-213, D-058)
  * and so reads share the tick's one board query (MET-423, D-094). The error still reaches the
@@ -859,10 +865,22 @@ function trackLinearErrors(
   onError: () => void,
   onMove: (id: string, state: WorkflowStateName) => void,
   tickRead: () => TickRead | undefined,
-): LoopLinear {
+): TrackedLinear {
   return new Proxy(target, {
     get(object, prop) {
       const value = Reflect.get(object, prop);
+      // A mid-tick read the shared read cannot answer, such as the post-grill child read:
+      // bypass the tick read but still count a transport failure (D-096, review R2).
+      if (prop === "listChildrenFresh") {
+        return async (parentId: string) => {
+          try {
+            return await object.listChildren(parentId);
+          } catch (error) {
+            if (isNetworkError(error)) onError();
+            throw error;
+          }
+        };
+      }
       const read = tickRead();
       if (read !== undefined) {
         // Every step of the tick reads the one board query. A tracked issue missing from it
@@ -899,6 +917,17 @@ function trackLinearErrors(
           return result;
         };
       }
+      if (prop === "createBlocksRelation") {
+        return async (blockerId: string, blockedId: string) => {
+          try {
+            await object.createBlocksRelation(blockerId, blockedId);
+          } catch (error) {
+            if (isNetworkError(error)) onError();
+            throw error;
+          }
+          tickRead()?.applyBlocksRelation(blockerId, blockedId);
+        };
+      }
       if (prop === "createSubIssue") {
         return async (id: string, input: Parameters<LoopLinear["createSubIssue"]>[1]) => {
           const child = await object.createSubIssue(id, input);
@@ -925,7 +954,7 @@ function trackLinearErrors(
         return result;
       };
     },
-  }) as LoopLinear;
+  }) as TrackedLinear;
 }
 
 /** The builder's Evidence section per shipped part, for the QA prompt (D-066, D-067). */
@@ -4304,6 +4333,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     context: GrillContext,
     report: TickReport,
     shouldGrill: boolean,
+    knownChildren?: LinkedIssue[],
   ): Promise<void> {
     const name = agentForRole(config, "coordinator");
     if (name === undefined) {
@@ -4334,7 +4364,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
     // The children before this tick's grill. A marked child that was already here is an old
     // part, even when its marker matches the new plan (MET-216).
-    const before = shouldGrill ? await linear.listChildren(issue.id) : [];
+    const before = shouldGrill ? (knownChildren ?? (await linear.listChildren(issue.id))) : [];
     const beforeIds = new Set(before.map((child) => child.id));
     // A parent without a record that still has marked children is grilled afresh, and the old
     // children are left alone. One line names them before the grill (MET-217).
@@ -4581,8 +4611,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
     // Read the children again after the grill and plan, then pass only the explicit reuse set.
     // A record names the current split; without one, this tick's plan does. Every other child
-    // is left alone, never reused (MET-216).
-    const fresh = (await linear.listChildren(issue.id)).filter(isLiveChild);
+    // is left alone, never reused (MET-216). The post-grill read is a direct read: grill and
+    // plan can change children mid-tick, and it is still counted for transport errors (D-096).
+    // On a source with no tick read an interrupted split reads directly here too, so a child
+    // canceled between the early read and the repair is not reused (review R3).
+    const children = shouldGrill
+      ? await linear.listChildrenFresh(issue.id)
+      : tickRead === undefined
+        ? await linear.listChildren(issue.id)
+        : (knownChildren ?? (await linear.listChildren(issue.id)));
+    const fresh = children.filter(isLiveChild);
     let reuse: LinkedIssue[];
     if (record !== undefined) {
       // The record's own order is the plan order the split was built with (D-049).
@@ -4598,6 +4636,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         const marker = readPartMarker(child.description);
         return marker !== undefined && marker.role !== "qa" && markers.has(marker.id);
       });
+    }
+    // A part the post-grill read found and this split reuses must be in the shared read before
+    // the split adds its new successor, so the successor's blockedBy names a row dispatch can
+    // see and the second dispatch pass leaves it blocked (D-094, review R1).
+    if (tickRead !== undefined) {
+      for (const child of reuse) tickRead.add(child);
     }
     const result = await splitIssue(issue, plan.parts, linear, reuse, grillCalls, {
       protectedPaths: config.merge.protected_paths,
@@ -4965,7 +5009,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Settle the records on Ready parents first: a stale read keeps the parent in flight, an
     // interrupted split is finished without a grill, and no recorded work part left live frees
     // the parent for a new grill (MET-154, MET-217).
-    const work: Array<{ issue: Issue; grill: boolean }> = [];
+    const work: Array<{ issue: Issue; grill: boolean; children?: LinkedIssue[] }> = [];
     for (const issue of issues) {
       if (pausedNow) break;
       const record = state?.splits?.[issue.id];
@@ -5000,7 +5044,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const recorded = children.filter((child) => record.parts.includes(child.id));
       if (recorded.some(isLiveChild)) {
         // An interrupted split: finish it, but do not grill or plan it again.
-        work.push({ issue, grill: false });
+        work.push({ issue, grill: false, children });
         continue;
       }
       // No recorded work part is live: the owner canceled or finished every part and moved
@@ -5017,7 +5061,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         await save();
       }
-      work.push({ issue, grill: true });
+      work.push({ issue, grill: true, children });
     }
     if (pausedNow) return;
 
@@ -5042,7 +5086,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         started++;
       }
       try {
-        await splitOne(item.issue, context, report, item.grill);
+        await splitOne(item.issue, context, report, item.grill, item.children);
       } catch (error) {
         log(`${item.issue.key}: split failed, retrying next tick: ${message(error)}`);
       }
