@@ -39,6 +39,70 @@ export interface LinearLimitView {
   resetAt?: string;
 }
 
+/** One workflow state a Linear team holds (MET-459, D-096). */
+export interface LinearSurveyState {
+  id: string;
+  name: string;
+  /** Linear's type: triage, backlog, unstarted, started, completed or canceled. */
+  type: string;
+  position: number;
+}
+
+/** One label a Linear team holds (MET-459, D-096). */
+export interface LinearSurveyLabel {
+  id: string;
+  name: string;
+}
+
+/** One milestone of a Linear project (MET-459, D-096). */
+export interface LinearSurveyMilestone {
+  id: string;
+  name: string;
+}
+
+/** One Linear project with its milestones (MET-459, D-096). */
+export interface LinearSurveyProject {
+  id: string;
+  name: string;
+  milestones: LinearSurveyMilestone[];
+}
+
+/** One sample open issue of a team, with the headings of its body (MET-459, D-096). */
+export interface LinearSurveyIssue {
+  key: string;
+  title: string;
+  state: string;
+  labels: string[];
+  project?: string;
+  milestone?: string;
+  /** The markdown headings of the body, in order, with their `#` markers removed. */
+  headings: string[];
+}
+
+/** One team of the Linear workspace, as the read-only survey returns it (MET-459, D-096). */
+export interface LinearSurveyTeam {
+  id: string;
+  key: string;
+  name: string;
+  states: LinearSurveyState[];
+  labels: LinearSurveyLabel[];
+  projects: LinearSurveyProject[];
+  /** Open issues grouped by their workflow state name. */
+  openByState: Record<string, number>;
+  /** Open issues grouped by label name; an issue with several labels counts once per label. */
+  openByLabel: Record<string, number>;
+  /** Up to 50 open issues, in Linear's default order. */
+  sampleIssues: LinearSurveyIssue[];
+}
+
+/**
+ * GET /api/projects/<name>/linear/survey (MET-459, D-096): the workspace one Linear key
+ * reaches, read only. It keeps no copy beyond the saved `[linear]` mapping.
+ */
+export interface LinearSurvey {
+  teams: LinearSurveyTeam[];
+}
+
 /** GET /api/loop and POST /api/start (D-026, MET-82). */
 export interface LoopView {
   state: "setup" | "running";
@@ -516,6 +580,11 @@ export interface StudioSnapshot {
   lanes: StudioLane[];
   merges: StudioMerge[];
   at: string;
+  /**
+   * Set only while the Project waits for a Project slot (D-092, MET-446). `holders` are the
+   * building Projects that hold the slots now. An old client ignores it.
+   */
+  slotWait?: { holders: string[] };
 }
 
 /** One row of GET /api/projects (MET-407). */

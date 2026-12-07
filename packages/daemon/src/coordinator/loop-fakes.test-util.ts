@@ -689,6 +689,17 @@ export function plan(...parts: Array<[string, string, string]>): string {
   });
 }
 
+/** A plan whose parts name their own Files lists, so two parents can stay disjoint (D-096). */
+export function planWithFiles(...parts: Array<[string, string, string, string[]]>): string {
+  return JSON.stringify({
+    parts: parts.map(([role, size, title, files], i) => ({
+      ...briefPart(role, size, title, parts.length === 1 ? [1, 2] : [i === 0 ? 1 : 2]),
+      files,
+    })),
+    reason: "The work does not fit one M part.",
+  });
+}
+
 /** A plan with no reason: invalid, so the loop must retry once and then ask a human. */
 export function planWithoutReason(...parts: Array<[string, string, string]>): string {
   return JSON.stringify({

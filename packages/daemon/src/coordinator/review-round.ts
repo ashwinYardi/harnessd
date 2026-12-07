@@ -51,6 +51,13 @@ export interface InFlightParent {
   at: string;
   /** True while Linear shows it in Needs input: it holds its slot but nothing of it starts. */
   needsInput: boolean;
+  /**
+   * The files this parent still holds: its live parts' planned files plus its shipped parts'
+   * changed files, or `all` when an old split record has no `files` (D-096, fail closed).
+   */
+  files: string[] | "all";
+  /** The build-time overlap that keeps it unadmitted, if any (D-096). */
+  hold?: { with: string; files: string[] };
 }
 
 /** A run this process started. */
@@ -88,7 +95,13 @@ export interface ReviewRoundDeps {
   config: MergedConfig;
   linear: LoopLinear;
   github: GitHub;
+  /** The GitHub client of one repo (MET-454, D-097). Default: `github`. */
+  githubFor?: (repoDir: string) => GitHub;
   worktrees: TaskWorktrees;
+  /** The worktree client of one repo (MET-454, D-097). Default: `worktrees`. */
+  worktreesFor?: (repoDir: string) => TaskWorktrees;
+  /** The absolute repo a part runs in (MET-454, D-097). Default: `repoDir`. */
+  repoFor?: (part: { description: string }) => string;
   adapters: Partial<Record<HarnessId, HarnessAdapter>>;
   clock: LoopClock;
   pid: number;
@@ -201,7 +214,7 @@ export interface ReviewRoundDeps {
   scopeOf?: (
     part: { key: string; description: string; parentKey?: string | undefined },
     labels: readonly string[],
-  ) => { review: "yes" | "no" };
+  ) => { review: "yes" | "no" } | Promise<{ review: "yes" | "no" }>;
 }
 
 /** The loop-side review round. */
@@ -326,6 +339,15 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     onQuestion,
   } = deps;
 
+  /** The repo a part runs in (MET-454, D-097). */
+  const repoOf = (part: { description: string }): string => deps.repoFor?.(part) ?? repoDir;
+  /** The GitHub client of a part's repo. */
+  const githubOf = (part: { description: string }): GitHub =>
+    deps.githubFor?.(repoOf(part)) ?? github;
+  /** The worktree client of a part's repo. */
+  const worktreesOf = (part: { description: string }): TaskWorktrees =>
+    deps.worktreesFor?.(repoOf(part)) ?? worktrees;
+
   /** Posts a saved verdict, leaving failed writes for the next tick (D-058). */
   async function postPendingReview(s: LoopState, partId: string): Promise<boolean> {
     const records = s.pendingReview;
@@ -333,7 +355,9 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     if (records === undefined || record === undefined) return false;
     if (record.posted === true) return true;
     try {
-      const url = await github.postReview(record.prNumber, {
+      const repo = s.shipped?.[partId]?.repo ?? s.sessions?.[partId]?.repo ?? repoDir;
+      const gh = deps.githubFor?.(repo) ?? github;
+      const url = await gh.postReview(record.prNumber, {
         event: "COMMENT",
         body: record.body,
         commitId: record.head,
@@ -500,7 +524,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         maxRounds: config.limits.max_review_rounds,
         ...(memory === undefined ? {} : { memory }),
       },
-      { adapter: tracked(adapter), agent, cwd: repoDir, log },
+      { adapter: tracked(adapter), agent, cwd: repoOf(part), log },
     );
     recordUsage(
       s,
@@ -583,7 +607,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     const noteStep = `note the review follow-ups on PR #${pr.number}`;
     if (!steps.has(noteStep)) {
       try {
-        await github.commentPr(pr.number, followUpNote(part, pr, round, findings, keys));
+        await githubOf(part).commentPr(pr.number, followUpNote(part, pr, round, findings, keys));
         await mark(noteStep);
       } catch (error) {
         log(
@@ -965,7 +989,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       if (!admitted.has(parentId) || needsInput.has(parentId)) continue;
       let pr: PullRequest | undefined;
       try {
-        pr = await github.findPrByHead(record.branch);
+        pr = await githubOf(part).findPrByHead(record.branch);
       } catch (error) {
         log(`${record.key}: could not read its PR for the review: ${message(error)}`);
         continue;
@@ -1006,7 +1030,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     main: ResolvedAgentConfig,
   ): Promise<boolean> {
     // A part with review no starts no review run, posts no comment and records no head (D-084).
-    if (deps.scopeOf?.(part, parent.labels).review === "no") return false;
+    if ((await deps.scopeOf?.(part, parent.labels))?.review === "no") return false;
     const budget = budgetMs(part.size, config.limits);
     if (budget === undefined) return false;
     if (await overTokenBudget(s, parent)) return false;
@@ -1189,8 +1213,8 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
             ...(evidence === undefined ? {} : { evidence }),
           },
           {
-            github,
-            worktrees,
+            github: githubOf(part),
+            worktrees: worktreesOf(part),
             adapter: reviewAdapter,
             agent,
             signal: abort.signal,
@@ -1202,7 +1226,15 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
               ? {}
               : {
                   prepare: async (worktree, runId) =>
-                    (await syncWorktree({ repoDir, globalDir, worktree, runId, agent })).env,
+                    (
+                      await syncWorktree({
+                        repoDir: repoOf(part),
+                        globalDir,
+                        worktree,
+                        runId,
+                        agent,
+                      })
+                    ).env,
                 }),
             ...(memory ? { memory } : {}),
             log,

@@ -18,6 +18,12 @@ export interface RunLease {
 /** What a Project may do now. `line` is the wait line, once per change of the holder set. */
 export type ProjectGate = { ok: true } | { ok: false; line: string | undefined };
 
+/**
+ * Whether a Project waits for a Project slot now (D-092), from live state, not the log.
+ * `holders` are the Projects that hold the slots at read time.
+ */
+export type Admission = { waiting: true; holders: string[] } | { waiting: false };
+
 /** One Project's view of the scheduler. */
 export interface ProjectSlots {
   readonly name: string;
@@ -33,6 +39,11 @@ export interface ProjectSlots {
   gate(grill: boolean): ProjectGate;
   /** Starts the Project's tick: drops its turn claim, so a Project with no work blocks no one. */
   beginTick(): void;
+  /**
+   * Ends the Project's tick. A tick with no denied gate call clears the Project's slot wait.
+   * `beginTick` keeps it, so a read in the middle of a tick never flickers.
+   */
+  endTick(): void;
   /** A run slot when one is free and it is this Project's turn; else undefined. */
   acquire(): RunLease | undefined;
   /** Counts a run that started with no gate. It may go over the cap. */
@@ -46,6 +57,13 @@ export interface Scheduler {
   running(): number;
   /** The Projects that hold a Project slot, oldest first. */
   holders(): string[];
+  /**
+   * Does the Project wait for a Project slot now? Only when its latest gate call was denied
+   * while it wanted a slot, it holds none, and every slot is taken under the limits read now.
+   */
+  admission(name: string): Admission;
+  /** Tells the scheduler the limits changed, so `onChange` fires. */
+  limitsChanged(): void;
 }
 
 /**
@@ -64,6 +82,8 @@ export function createScheduler(options: {
   limits: () => SchedulerLimits;
   /** Default: the system clock. A grill's claim is stamped with it. */
   now?: () => Date;
+  /** Fires when the building set, a Project's admission view or the limits change. */
+  onChange?: () => void;
 }): Scheduler {
   const now = options.now ?? (() => new Date());
   const handles = new Map<string, ProjectSlots>();
@@ -71,6 +91,10 @@ export function createScheduler(options: {
   const building = new Map<string, string>();
   /** The holder set each waiting Project last logged. */
   const waitKeys = new Map<string, string>();
+  /** Projects whose latest gate call was denied while they wanted a Project slot. */
+  const denied = new Set<string>();
+  /** Projects denied a Project slot in their current tick. */
+  const deniedThisTick = new Set<string>();
   /** Projects that asked for a run slot and did not get one. */
   const wanting = new Set<string>();
   /** The grant number of each Project's last run slot. */
@@ -85,6 +109,23 @@ export function createScheduler(options: {
       .sort(([an, at], [bn, bt]) => Date.parse(at) - Date.parse(bt) || (an < bn ? -1 : 1))
       .slice(0, max)
       .map(([name]) => name);
+  }
+
+  function admission(name: string): Admission {
+    if (!denied.has(name)) return { waiting: false };
+    const held = holders();
+    if (held.includes(name) || held.length < options.limits().maxProjects) {
+      return { waiting: false };
+    }
+    return { waiting: true, holders: held };
+  }
+
+  /** Runs `change` and fires `onChange` when the building set or the admission view moved. */
+  function watch<T>(name: string, change: () => T): T {
+    const before = JSON.stringify([[...building], admission(name)]);
+    const out = change();
+    if (JSON.stringify([[...building], admission(name)]) !== before) options.onChange?.();
+    return out;
   }
 
   function lease(): RunLease {
@@ -120,29 +161,29 @@ export function createScheduler(options: {
     const handle: ProjectSlots = {
       name,
       setBuilding(since) {
-        if (since === undefined) building.delete(name);
-        else building.set(name, since);
+        watch(name, () => {
+          if (since === undefined) building.delete(name);
+          else building.set(name, since);
+        });
       },
       gate(grill) {
-        let held = holders();
-        if (!held.includes(name) && grill && held.length < options.limits().maxProjects) {
-          building.set(name, now().toISOString());
-          held = holders();
-        }
-        if (held.includes(name)) {
-          waitKeys.delete(name);
-          return { ok: true };
-        }
-        // A Project with nothing in flight and no grill to start is idle, not waiting.
-        if (!grill && !building.has(name)) return { ok: false, line: undefined };
-        const key = held.join(",");
-        if (waitKeys.get(name) === key) return { ok: false, line: undefined };
-        waitKeys.set(name, key);
-        const verb = held.length === 1 ? "is" : "are";
-        return { ok: false, line: `${name} waits, ${held.join(", ")} ${verb} building` };
+        return watch(name, () => {
+          const out = decide(grill);
+          if (out.ok) denied.delete(name);
+          else if (grill || building.has(name)) {
+            denied.add(name);
+            deniedThisTick.add(name);
+          }
+          return out;
+        });
       },
       beginTick() {
         wanting.delete(name);
+        deniedThisTick.delete(name);
+      },
+      endTick() {
+        if (deniedThisTick.has(name)) return;
+        watch(name, () => denied.delete(name));
       },
       acquire() {
         const free = options.limits().maxRuns - running;
@@ -157,9 +198,37 @@ export function createScheduler(options: {
       },
       force: lease,
     };
+
+    function decide(grill: boolean): ProjectGate {
+      let held = holders();
+      if (!held.includes(name) && grill && held.length < options.limits().maxProjects) {
+        building.set(name, now().toISOString());
+        held = holders();
+      }
+      if (held.includes(name)) {
+        waitKeys.delete(name);
+        return { ok: true };
+      }
+      // A Project with nothing in flight and no grill to start is idle, not waiting.
+      if (!grill && !building.has(name)) return { ok: false, line: undefined };
+      const key = held.join(",");
+      if (waitKeys.get(name) === key) return { ok: false, line: undefined };
+      waitKeys.set(name, key);
+      const verb = held.length === 1 ? "is" : "are";
+      return {
+        ok: false,
+        line: `${name} waits, ${held.join(", ")} ${verb} building`,
+      };
+    }
     handles.set(name, handle);
     return handle;
   }
 
-  return { project, running: () => running, holders };
+  return {
+    project,
+    running: () => running,
+    holders,
+    admission,
+    limitsChanged: () => options.onChange?.(),
+  };
 }

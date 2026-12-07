@@ -107,6 +107,7 @@ test("shipPart commits the worktree, pushes the branch and opens a PR as the dae
     committed: true,
     prUrl: "https://github.test/o/r/pull/99",
     created: true,
+    changedFiles: ["ship.ts"],
   });
   const local = git(r.worktree.path, "rev-parse", "HEAD");
   assert.equal(remoteGit(r.remote, "rev-parse", `refs/heads/${r.worktree.branch}`), local);
@@ -250,6 +251,7 @@ test("the push updates an open PR on the run branch even after its PR title chan
     committed: true,
     prUrl: "https://github.test/o/r/pull/7",
     created: false,
+    changedFiles: ["ship.ts"],
   });
   assert.deepEqual(created, []);
   assert.equal(

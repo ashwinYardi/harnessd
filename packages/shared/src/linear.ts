@@ -37,8 +37,10 @@ export interface Issue {
   priority: Priority;
   /** Linear's manual list position; a lower value sits higher in the list. */
   sortOrder?: number;
-  /** Workflow state name as named in Linear; usually a WorkflowStateName. */
+  /** Workflow state name as harnessd names it (see `linearState` for Linear's own name). */
   state: string;
+  /** The raw Linear workflow state name, when the source is Linear (D-096). */
+  linearState?: string;
   labels: string[];
   /** Parsed from the "**Size**: S" line in the body. */
   size: Size | undefined;

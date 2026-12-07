@@ -79,6 +79,8 @@ import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
+import { LinearClient, LinearError } from "./linear/client.ts";
+import { surveyWorkspace } from "./linear/survey.ts";
 import { addProject } from "./project/add.ts";
 import {
   createLoopGroup,
@@ -90,6 +92,7 @@ import {
   planProjectLoops,
   projectLoopSpec,
   projectPrefix,
+  projectRepos,
   type QueueScope,
   queueScope,
   SHARED_SOURCE_CHECK,
@@ -514,6 +517,8 @@ interface Unit {
   publishLoop: () => void;
   publishOnChange: () => void;
   publishStudio: (board?: BoardSnapshot) => Promise<StudioSnapshot>;
+  /** Publishes the studio snapshot again soon, once the outstanding read ends. */
+  requestStudio: () => void;
   buildLoop: (ready: LoopReadiness) => Promise<Built | LoopBlocker>;
   close: () => void;
 }
@@ -691,7 +696,22 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     }
     return set;
   };
-  const scheduler = createScheduler({ limits: () => globalLimits });
+  const scheduler = createScheduler({
+    limits: () => globalLimits,
+    // A change of the holders, a wait or the limits moves every Project's slot wait (MET-446).
+    onChange: () => {
+      for (const unit of units) unit.requestStudio();
+    },
+  });
+  /** Sets the global caps; a change republishes every Project's studio snapshot (MET-446). */
+  const setGlobalLimits = (limits: { max_projects: number; max_runs: number }): void => {
+    const next = { maxProjects: limits.max_projects, maxRuns: limits.max_runs };
+    if (next.maxProjects === globalLimits.maxProjects && next.maxRuns === globalLimits.maxRuns) {
+      return;
+    }
+    globalLimits = next;
+    scheduler.limitsChanged();
+  };
   /** The latest status checks, held for the loop's harness order (D-048). Per daemon. */
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
@@ -1002,15 +1022,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         await previous?.catch(() => undefined);
         const current = runningLoop();
         const source = boardSource.cached?.() ?? board ?? { fetchedAt: null, issues: [] };
-        const data = (await current?.studio(source)) ?? {
+        const read = (await current?.studio(source)) ?? {
           lanes: [],
           merges: [],
           at: new Date().toISOString(),
         };
+        // The slot wait comes from the live admission view, only for a running loop (MET-446).
+        const admission = current === undefined ? undefined : scheduler.admission(spec.name);
+        const data: StudioSnapshot = { ...read };
+        delete data.slotWait;
+        if (admission?.waiting === true) data.slotWait = { holders: admission.holders };
         if (
           studioSnapshot !== undefined &&
-          JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges]) ===
-            JSON.stringify([data.lanes, data.merges])
+          JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges, studioSnapshot.slotWait]) ===
+            JSON.stringify([data.lanes, data.merges, data.slotWait])
         ) {
           return studioSnapshot;
         }
@@ -1022,6 +1047,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       return next;
     }
     unit.publishStudio = publishStudio;
+    unit.requestStudio = () => requestStudio();
 
     let studioRequested = false;
     let observingStudio = false;
@@ -1095,9 +1121,40 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       const adapters =
         deps.adapters?.({ name: spec.name, repoDir: spec.repoDir }, config) ??
         (await adaptersFor(config));
-      globalLimits = { maxProjects: config.limits.max_projects, maxRuns: config.limits.max_runs };
+      setGlobalLimits(config.limits);
       const owner = spec.name === ownerName();
       const worktrees = createGitWorktrees({ repoDir: spec.repoDir, root: worktreeRoot });
+      // MET-454: a part may run in any Project repo. Each repo gets its own worktrees, GitHub
+      // client and merged config, read once. The working repo keeps the loop's own client.
+      const projectRepoList = await projectRepos(spec.repos ?? [spec.repoDir]);
+      const worktreesByRepo = new Map<string, ReturnType<typeof createGitWorktrees>>();
+      const githubByRepo = new Map<string, GitHub>();
+      const configByRepo = new Map<string, Promise<MergedConfig>>();
+      const worktreesForRepo = (repo: string) => {
+        let client = worktreesByRepo.get(repo);
+        if (client === undefined) {
+          client = createGitWorktrees({ repoDir: repo, root: worktreeRoot });
+          worktreesByRepo.set(repo, client);
+        }
+        return client;
+      };
+      const githubForRepo = (repo: string) => {
+        if (deps.github !== undefined) return deps.github;
+        let client = githubByRepo.get(repo);
+        if (client === undefined) {
+          client = createGhCli({ cwd: repo });
+          githubByRepo.set(repo, client);
+        }
+        return client;
+      };
+      const configForRepo = (repo: string) => {
+        let configRead = configByRepo.get(repo);
+        if (configRead === undefined) {
+          configRead = loadConfigForRepo({ globalDir: deps.globalDir, repoDir: repo });
+          configByRepo.set(repo, configRead);
+        }
+        return configRead;
+      };
       loop = createCoordinatorLoop({
         config,
         holds,
@@ -1117,6 +1174,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         github,
         store: createFileLoopStore(spec.repoDir, projectDir),
         repoDir: spec.repoDir,
+        repos: projectRepoList,
+        worktreesFor: worktreesForRepo,
+        githubFor: githubForRepo,
+        configFor: configForRepo,
         ...inProject,
         skillsDir: join(deps.globalDir, "skills"),
         // Each part and QA run gets the synced harness files and the vaults (MET-55).
@@ -1565,7 +1626,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         warnUnknownCharacters(merged);
         unit.active?.loop.refreshAgents(merged.agents);
         unit.active?.loop.refreshLimits(merged.limits);
-        globalLimits = { maxProjects: merged.limits.max_projects, maxRuns: merged.limits.max_runs };
+        setGlobalLimits(merged.limits);
         if (unit.active !== undefined) unit.active.config = merged;
         unit.publishAgents();
       } catch (e) {
@@ -1943,6 +2004,47 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             .finally(() => projectChecks.delete(name));
         projectChecks.set(name, run);
         return { checks: await run };
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/projects/:project/linear/survey",
+      handler: async ({ params }) => {
+        const unit = projectUnitOf(params?.project);
+        const name = unit.spec.name;
+        // The Project's own key first, then the global chain (MET-409, D-030).
+        let key: string | undefined;
+        try {
+          key = await secrets.value("linear.api_key", name);
+        } catch (error) {
+          if (error instanceof SecretError || error instanceof ConfigError) {
+            throw new HttpError(
+              409,
+              "linear_key_missing",
+              `No Linear key resolves for Project "${name}": ${error.message}`,
+            );
+          }
+          throw error;
+        }
+        if (key === undefined) {
+          throw new HttpError(
+            409,
+            "linear_key_missing",
+            `No Linear key resolves for Project "${name}". Paste one in Settings, Connections, Linear.`,
+          );
+        }
+        const client = new LinearClient({
+          apiKey: async () => key,
+          ...(deps.status.fetch === undefined ? {} : { fetch: deps.status.fetch }),
+        });
+        try {
+          return await surveyWorkspace(client);
+        } catch (error) {
+          if (error instanceof LinearError) {
+            throw new HttpError(502, "linear_error", error.message);
+          }
+          throw error;
+        }
       },
     },
   ];

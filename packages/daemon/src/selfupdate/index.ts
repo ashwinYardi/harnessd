@@ -30,6 +30,8 @@ export type SelfUpdateResult =
 export interface SelfUpdater {
   /** Commit the running build came from, read once at startup, independent of later HEAD moves. */
   readonly runningCommit?: string;
+  /** The install clone's path, when it is known. The self-update trigger compares it with the merged repo. */
+  readonly installRoot?: string;
 
   /**
    * The target, or undefined when the repo the loop works on is not this install, or the

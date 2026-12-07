@@ -71,6 +71,8 @@ export interface Shipped {
   created: boolean;
   /** Set when the run edited files outside its Files list (MET-289). */
   outOfScope?: ScopeFlag;
+  /** The files the PR changes against its branch point, for the overlap gate (D-096). */
+  changedFiles?: string[];
   /** Set when the input named Done-when items (D-066). */
   evidence?: EvidenceCheck;
 }
@@ -157,7 +159,7 @@ async function exists(worktree: string, ref: string, env: NodeJS.ProcessEnv): Pr
 }
 
 /** `main` or `master`, from `origin/HEAD`; `main` when the remote has no HEAD set. */
-async function defaultBranch(worktree: string, env: NodeJS.ProcessEnv): Promise<string> {
+export async function defaultBranch(worktree: string, env: NodeJS.ProcessEnv): Promise<string> {
   const head = (
     await git(
       worktree,
@@ -400,17 +402,15 @@ function sameFiles(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /**
- * The staged tree's edits since the branch point that the Files list leaves out (MET-289). The index
- * holds the agent's commits and its staged work, so one diff covers both. A git error skips
- * the check: it only informs the reviewer.
+ * The staged tree's edits since the branch point, for the scope check and the overlap gate
+ * (MET-289, D-096). The index holds the agent's commits and its staged work, so one diff
+ * covers both. A git error leaves the list unknown.
  */
-async function scopeFlag(
+async function changedSinceFork(
   input: ShipInput,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
-): Promise<ScopeFlag | undefined> {
-  if (input.allowedFiles === undefined || input.allowedFiles.length === 0) return undefined;
-  let changed: string[];
+): Promise<string[] | undefined> {
   try {
     const base = await defaultBranch(input.worktree, env).catch(() => "main");
     const ref = await baseRef(input.worktree, base, env);
@@ -421,10 +421,18 @@ async function scopeFlag(
     const out = await git(input.worktree, ["diff", "--cached", "--name-only", "-z", fork], env, {
       timeoutMs,
     });
-    changed = out.split("\0").filter((file) => file !== "");
+    return out.split("\0").filter((file) => file !== "");
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The files the diff leaves out of the Files list (MET-289). A git error skips the check: it
+ * only informs the reviewer.
+ */
+function scopeFlag(changed: readonly string[], input: ShipInput): ScopeFlag | undefined {
+  if (input.allowedFiles === undefined || input.allowedFiles.length === 0) return undefined;
   const files = outOfScope(changed, input.allowedFiles);
   if (files.length === 0) return undefined;
   return { files, unexplained: unexplained(files, input.finalText) };
@@ -452,13 +460,15 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
 
   let committed = false;
   let flag: ScopeFlag | undefined;
+  let changedFiles: string[] | undefined;
   let finalText = input.finalText;
   try {
     await git(input.worktree, ["add", "-A"], env, { timeoutMs });
     const staged = (
       await git(input.worktree, ["diff", "--cached", "--name-only"], env, { timeoutMs })
     ).trim();
-    flag = await scopeFlag(input, env, timeoutMs);
+    changedFiles = await changedSinceFork(input, env, timeoutMs);
+    flag = changedFiles === undefined ? undefined : scopeFlag(changedFiles, input);
     if (flag !== undefined && flag.unexplained.length > 0) {
       const note = scopeNote(flag.unexplained);
       const text = input.finalText?.trim() ?? "";
@@ -498,6 +508,7 @@ export async function shipPart(input: ShipInput): Promise<ShipResult> {
   const evidence = evidenceCheck(input);
   const scoped = {
     ...(flag === undefined ? {} : { outOfScope: flag }),
+    ...(changedFiles === undefined ? {} : { changedFiles }),
     ...(evidence === undefined ? {} : { evidence }),
   };
   /**

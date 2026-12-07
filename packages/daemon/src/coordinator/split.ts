@@ -7,9 +7,10 @@ import {
   type LinkedIssue,
   type QaConfig,
 } from "@harnessd/shared";
+import type { ProjectRepo } from "../project/loops.ts";
 import type { TaskSource } from "../tasks/source.ts";
 import { formatOwnerGate } from "./owner-gate.ts";
-import type { PartQa, PartReview, PartRole, PlanPart } from "./plan.ts";
+import type { PartQa, PartReview, PartRole, PlanPart, PlanProject } from "./plan.ts";
 import { type EffectiveScope, effectiveScope } from "./scope-labels.ts";
 
 /** Roles of a sub-issue: a planned part, or the QA part harnessd adds. */
@@ -19,6 +20,17 @@ export type SubIssueRole = PartRole | "qa";
 export const PART_MARKER_PREFIX = "harnessd part: ";
 
 const MARKER = /^harnessd part: ((backend|frontend|qa)(?:-(\d+))?)[ \t]*$/m;
+
+/** The repo a part body names: `**Repo**: <name> (<origin slug>)` (MET-454, D-097). */
+const REPO_LINE = /^\s*\*\*Repo\*\*:\s*([^\s(]+)/m;
+
+/**
+ * The repo name a part body names. A body with no Repo line runs in the working repo, so an
+ * older part still works (MET-454, D-097).
+ */
+export function readPartRepo(description: string): string | undefined {
+  return REPO_LINE.exec(description)?.[1];
+}
 
 export interface PartMarker {
   /** "backend", "backend-2", "frontend" or "qa". */
@@ -152,6 +164,7 @@ export function formatPartDescription(
   part: PlanPart,
   id: string,
   calls: readonly Call[] = [],
+  repos: readonly ProjectRepo[] = [],
 ): string {
   const why = extractSection(parent.description, "Why") || `Part of ${parent.key}.`;
   const decisions = part.decisions ?? [];
@@ -159,10 +172,16 @@ export function formatPartDescription(
   // A part from before these fields, or a hand-made plan, gets repo QA and a review (D-084).
   const qa: PartQa = part.qa ?? "repo";
   const review: PartReview = part.review ?? "yes";
+  // The repo the part runs in: its plan field, else the working repo (MET-454, D-097).
+  const repoName = part.repo ?? repos[0]?.name;
+  const repo = repoName === undefined ? undefined : repos.find((entry) => entry.name === repoName);
   const lines = [
     partMarker(id),
     `Part of [${parent.key}](${parent.url}): ${parent.title}. Role: ${part.role}.`,
     "",
+    ...(repoName === undefined
+      ? []
+      : [`**Repo**: ${repoName}${repo?.origin === undefined ? "" : ` (${repo.origin})`}`, ""]),
     "**Goal**",
     part.goal,
     "",
@@ -234,6 +253,10 @@ export function formatQaDescription(parent: Issue, parts: readonly LinkedIssue[]
 export interface SplitOptions {
   /** `merge.protected_paths`, for the review floor (D-011, D-084). */
   protectedPaths?: readonly string[];
+  /** The Project repos a part names in its Repo line (MET-454, D-097). */
+  repos?: readonly ProjectRepo[];
+  /** The Project repos with their `[qa]` kind, for a `project` scope fallback (D-097). */
+  project?: PlanProject;
 }
 
 /** The Linear calls a split makes. A TaskSource satisfies it. */
@@ -309,7 +332,7 @@ export async function splitIssue(
     }
     const child = await linear.createSubIssue(parent.id, {
       title: part.title,
-      description: formatPartDescription(parent, part, id, calls),
+      description: formatPartDescription(parent, part, id, calls, options.repos ?? []),
       state: "Ready",
       labels,
     });
@@ -328,7 +351,12 @@ export async function splitIssue(
 
   const protectedPaths = options.protectedPaths ?? [];
   const scopes = parts.map((part) =>
-    effectiveScope({ body: part.description, labels: parent.labels, protectedPaths }),
+    effectiveScope({
+      body: part.description,
+      labels: parent.labels,
+      protectedPaths,
+      ...(options.project === undefined ? {} : { project: options.project }),
+    }),
   );
   const qaParts = parts.filter((_, i) => scopes[i]?.qa !== "none");
   // The QA sub-issue covers only the parts that have QA. With none of those, no QA sub-issue
@@ -388,6 +416,8 @@ export function noLiveQaWarning(
 export interface SplitNoteScope {
   /** The planned parts in the order of `result.parts`; the reason of each is shown. */
   plan?: readonly PlanPart[];
+  /** The name of the working repo, used for a part with no Repo line (MET-454). */
+  workingRepo?: string;
 }
 
 /** One part's `review: <yes|no>, QA: <scope> — <reason>` text, with a label override shown. */
@@ -423,11 +453,19 @@ export function formatSplitComment(
     const role = readPartMarker(part.description)?.role ?? "part";
     const goal = oneLine(extractSection(part.description, "Goal") || part.title);
     const files = sectionList(extractSection(part.description, "Files"));
-    lines.push(`- ${part.key} ${role} (${part.size ?? "?"}): ${goal}`);
+    const repo = readPartRepo(part.description) ?? note.workingRepo;
+    lines.push(
+      `- ${part.key} ${role} (${part.size ?? "?"})${repo === undefined ? "" : ` on ${repo}`}: ${goal}`,
+    );
     lines.push(`  Files: ${files.length > 0 ? files.join(", ") : "(none)"}`);
     const scope = result.scopes[i];
     if (scope !== undefined) {
-      lines.push(`  Scope: ${formatScopeLine(scope, note.plan?.[i]?.scopeReason)}`);
+      // A `project` choice that fell back to `repo` keeps no project reason (D-097).
+      const fellBack =
+        scope.qa !== "project" && (scope.planQa === "project" || scope.qaLabel === "qa:project");
+      lines.push(
+        `  Scope: ${formatScopeLine(scope, fellBack ? undefined : note.plan?.[i]?.scopeReason)}`,
+      );
     }
   }
   lines.push(

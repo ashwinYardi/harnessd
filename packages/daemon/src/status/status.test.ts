@@ -164,6 +164,7 @@ test("a working machine reports every check ok, with a one-line detail each", as
       "linear.key",
       "linear.team",
       "linear.states",
+      "linear.adopted",
       "slack.webhook",
       "git.worktrees",
       "daemon.port",
@@ -628,6 +629,103 @@ test("Linear: an unknown team fails, and an unset team_id is missing", async () 
   assert.match(byId(checks, "linear.team").fix, /team_id = "MET"/);
 });
 
+test("Linear: the states check verifies the mapped names when [linear.states] is set (D-096)", async () => {
+  const config = [
+    "[linear]",
+    'team_id = "MET"',
+    'adopted_at = "2026-12-06T10:00:00.000Z"',
+    "",
+    "[linear.states]",
+    'ready = "Todo"',
+    'in_progress = "Doing"',
+    'in_review = "Checking"',
+    'done = "Shipped"',
+    'needs_input = "Blocked"',
+    "",
+  ].join("\n");
+  const w = await world(config);
+  w.setLinear(() =>
+    Response.json({
+      data: {
+        viewer: { id: "u1" },
+        teams: {
+          nodes: [
+            {
+              id: "t1",
+              key: "MET",
+              states: {
+                nodes: ["Backlog", "Todo", "Doing", "Checking", "Shipped", "Blocked"].map(
+                  (name) => ({ name }),
+                ),
+              },
+            },
+          ],
+        },
+      },
+    }),
+  );
+  let checks = await runStatus(w.options);
+  assert.deepEqual(byId(checks, "linear.states"), {
+    id: "linear.states",
+    state: "ok",
+    detail: "Todo, Doing, Checking, Shipped, Blocked",
+    fix: "",
+  });
+
+  const w2 = await world(config);
+  w2.setLinear(() =>
+    Response.json({
+      data: {
+        viewer: { id: "u1" },
+        teams: {
+          nodes: [
+            {
+              id: "t1",
+              key: "MET",
+              states: { nodes: [{ name: "Todo" }, { name: "Done" }] },
+            },
+          ],
+        },
+      },
+    }),
+  );
+  checks = await runStatus(w2.options);
+  assert.equal(byId(checks, "linear.states").state, "fail");
+  assert.equal(byId(checks, "linear.states").detail, "missing: Doing, Checking, Shipped, Blocked");
+});
+
+test("Linear: linear.adopted is missing until the owner confirms, and legacy configs are ok (D-096)", async () => {
+  // Legacy: team_id only, none of the new keys. It predates the change and does not stop.
+  const legacy = await world();
+  const legacyChecks = await runStatus(legacy.options);
+  assert.deepEqual(byId(legacyChecks, "linear.adopted"), {
+    id: "linear.adopted",
+    state: "ok",
+    detail: "workspace adopted before the mapping",
+    fix: "",
+  });
+
+  // A new key without adopted_at is missing, with the exact detail and fix.
+  const waiting = await world('[linear]\nteam_id = "MET"\nmilestone = "v1"\n');
+  const waitingChecks = await runStatus(waiting.options);
+  assert.deepEqual(byId(waitingChecks, "linear.adopted"), {
+    id: "linear.adopted",
+    state: "missing",
+    detail: "Linear workspace not adopted yet",
+    fix: "Confirm the Linear proposal in the coordinator chat",
+  });
+  assert.equal(isBlocking(byId(waitingChecks, "linear.adopted")), true);
+
+  // adopted_at confirms it.
+  const adopted = await world(
+    '[linear]\nteam_id = "MET"\nmilestone = "v1"\nadopted_at = "2026-12-06T10:00:00.000Z"\n',
+  );
+  assert.equal(
+    (await runStatus(adopted.options)).find((c) => c.id === "linear.adopted")?.state,
+    "ok",
+  );
+});
+
 test("Slack: an unset webhook is only a warning; a set one never shows its value", async () => {
   const w = await world();
   let checks = await runStatus(w.options);
@@ -923,7 +1021,7 @@ test("connectionsOnly runs just those connection groups (MET-33)", async () => {
   const checks = await runStatus({ ...w.options, connectionsOnly: ["linear"] });
   assert.deepEqual(
     checks.map((c) => c.id),
-    ["linear.key", "linear.team", "linear.states"],
+    ["linear.key", "linear.team", "linear.states", "linear.adopted"],
   );
   assert.deepEqual(
     (await runStatus({ ...w.options, connectionsOnly: ["slack"] })).map((c) => c.id),

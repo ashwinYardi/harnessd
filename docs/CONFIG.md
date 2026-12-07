@@ -159,7 +159,7 @@ line writes neither key, as before. These keys are valid in the Project layer to
 max_projects = 2   # global config.toml only: Projects building at once (D-092)
 max_runs = 4   # global config.toml only: agent runs at once in the daemon (D-092)
 max_concurrent = 1
-max_parents = 1   # parents in flight from grill to Done, Canceled or Needs input (D-050)
+max_parents = 1   # parents in flight from grill to Done or Canceled (D-050, D-057); a second passes the file overlap gate at 2+ (D-096)
 budget_minutes = { S = 30, M = 120 }   # L has no budget: split it (D-014)
 token_budget = { S = 3000000, M = 6000000 }   # weighted; an unknown size counts as M (D-043)
 cached_token_weight = 0.1   # a cached token counts this much of a new input token (D-043)
@@ -170,6 +170,15 @@ max_review_rounds = 6   # D-062-path reviews per part before the cap escalation 
 [linear]
 team_id = "MET"
 project = "harnessd"
+# The adoption keys are optional (D-096). The coordinator writes them after the owner confirms.
+# milestone = "v1"
+# area_labels = ["area:api", "area:ui"]
+# adopted_at = "2026-12-06T10:00:00.000Z"
+# [linear.states]            # a harnessd state to the workspace's state name
+# ready = "Todo"
+# in_progress = "Doing"
+# needs_input = "Blocked"
+# done = "Shipped"
 
 [slack]                     # Slack #harnessd (D-015, D-021, docs/INSTALL.md "Slack")
 channel = "#harnessd"       # a label only: the webhook fixes the channel
@@ -243,16 +252,32 @@ Setting `protected_paths` replaces the whole list, so copy the defaults you want
 
 - **Default.** An explicit `task_source` always wins. Without it, the source is `linear` when the merged `[linear]` table has a `team_id` or a `project` in any layer, else `markdown`.
 - **Layers.** It merges like the other scalar keys: the repo file wins over the Project and global files.
-- **Linear checks.** `linear.key`, `linear.team` and `linear.states` run only for the `linear` source. For another source they are left out, and the loop needs no Linear key or team.
+- **Linear checks.** `linear.key`, `linear.team`, `linear.states` and `linear.adopted` run only for the `linear` source. For another source they are left out, and the loop needs no Linear key or team.
 - **Picking it.** Settings, Connections writes it through `POST /api/task-source` (docs/API.md) to the repo `.harnessd/config.toml`, as a text edit that keeps comments. `harnessd init` writes `task_source = "markdown"` to the global config when no Linear key is found (docs/INSTALL.md). A change applies when the loop is next built, at daemon start or Start. Tasks are not copied between sources.
 - **Factory.** Both sources have a factory (docs/LOOP.md "The markdown source"). A selected source with none gives the blocking check `tasks.source`.
 
 The interface and how to add a source are in docs/LOOP.md "Task source".
 
+## Linear adoption (D-096)
+A Project connects one Linear workspace: the organization one key reaches. It uses one team (`team_id`). On connect, the coordinator reads the workspace through `GET /api/projects/<name>/linear/survey` (docs/API.md) and proposes the structure in chat: the team, the state mapping, the area labels, the milestone and the issue pattern. It asks the owner where it is unsure. The owner's confirmation is saved in the Project `config.toml` and sets `adopted_at`.
+
+The `[linear]` table takes four optional keys, valid in the Project and repo layers like the rest of the table:
+
+- `milestone`: the project milestone new issues use.
+- `area_labels`: the labels that name an area in this workspace.
+- `states`: a table that maps each harnessd state (`backlog`, `ready`, `in_progress`, `in_review`, `done`, `needs_input`, `canceled`) to the workspace's state name. An unknown key or a non-string value is a config error.
+- `adopted_at`: an ISO time. It records that the owner confirmed the proposal.
+
+The Linear source resolves each harnessd state through `[linear.states]`, and keeps today's name when the map does not set it: Backlog, Ready, In Progress, In Review, Done, Needs input, Canceled. The mapping covers the Ready read, the Needs input filter, the board filter and tick read, moves, state lookups and issue creation. Every Linear read returns harnessd's name in `state` and the raw Linear name in `linearState`. The `linear.states` check verifies the mapped names. A config with none of the four keys loads unchanged and counts as adopted, so an older Project never stops.
+
+`linear.adopted` is a blocking check: a Project with a key and a `team_id` but no `adopted_at`, and at least one of the new keys, stays in setup with the fix `Confirm the Linear proposal in the coordinator chat`. Set `adopted_at` (or all four keys) only after the owner confirms. Adopting moves, edits and relabels no existing issue; the loop takes only the mapped Ready issues, in manual order.
+
 ## Limits and token spend
 `limits.max_concurrent` defaults to **1** (D-040). A user may set 1 to 3 (D-014 cap). Parallel parts of one parent touched the same files, and each merge sent the next PR back for another build and QA round. With 1, a ticket's parts run one after another: one part, one PR, one QA pass at a time.
 
-`limits.max_parents` defaults to **1** and caps the parents in flight (D-050). A parent is in flight from its grill until it is Done, Canceled or Needs input. It is a positive integer that merges per layer like the other `limits` keys, so a repo layer overrides a Project or global one. Zero, a negative number or a non-integer is a config error. It sits next to `max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at the same time, and both limits hold.
+`limits.max_parents` defaults to **1** and caps the parents in flight (D-050). A parent is in flight from its grill until it is Done or Canceled. It is a positive integer that merges per layer like the other `limits` keys, so a repo layer overrides a Project or global one. Zero, a negative number or a non-integer is a config error. It sits next to `max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at the same time, and both limits hold.
+
+The file overlap check applies only when `max_parents` is **2 or more** (D-096). A later parent is admitted only when its planned files do not overlap the files an earlier in-flight parent still holds. A folder or glob entry in a Files list counts as an area. A split record with no `files`, from before D-096, counts as overlapping everything and fails closed. A build-time overlap holds the later parent until the earlier one is Done or Canceled. With the default 1 the check does not run.
 
 `limits.max_runs` defaults to **4** and caps every agent run in the daemon, in all Projects (D-092). Grill, plan, builder part, reviewer, QA agent, review decision and triage runs count. The coordinator chat, a tests-only QA round, the QA app and limit reads do not. `limits.max_projects` defaults to **2** and caps the Projects building at once. A Project is building while it has an admitted parent in flight (D-050, D-057). Both keys are valid **only in the global `config.toml`**: a Project or repo layer that sets either one is a config error, `limits.<key>: only valid in the global config.toml`. Both are positive integers; zero, a negative number or a non-integer is a config error with the text `expected an integer >= 1`. They sit next to `max_parents` and `max_concurrent`, which stay per layer, and all four limits hold together.
 

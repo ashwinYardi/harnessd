@@ -10,8 +10,6 @@
 import type {
   BoardSnapshot,
   CoordinatorItem,
-  LogLine,
-  LogSnapshot,
   ProjectSummary,
   StudioLane,
   StudioSnapshot,
@@ -22,7 +20,6 @@ import { request } from "../../api.ts";
 import type { ViewCommand } from "../../lib/commands.ts";
 import { type Connection, connectEvents } from "../../lib/events.ts";
 import {
-  buildingLanes,
   carryMotion,
   cleanDaySentence,
   type LaneMotion,
@@ -31,9 +28,6 @@ import {
   needYouRows,
   oldestWait,
   openQuestions,
-  parseWaitLine,
-  type SlotDenial,
-  slotDenials,
   slotWait,
   type TaggedNeedYouRow,
   tagNeedYouRows,
@@ -122,25 +116,10 @@ const mergeItems = (read: CoordinatorItem[], stream: CoordinatorItem[]): Coordin
 function useAllProjects(names: readonly string[]): {
   data: ProjectsData;
   motion: ReadonlyMap<string, LaneMotion>;
-  /** Each Project's latest slot denial: the holders the scheduler named (D-092). */
-  denials: ReadonlyMap<string, SlotDenial>;
   retry: (name: string) => void;
 } {
   const [data, setData] = useState<ProjectsData>(() => new Map());
   const [motion, setMotion] = useState<ReadonlyMap<string, LaneMotion>>(() => new Map());
-  // The scheduler's denial lines (D-092), from the global log read and its live lines.
-  const [waitLines, setWaitLines] = useState<readonly LogLine[]>([]);
-  const addWaitLines = (lines: readonly LogLine[]): void => {
-    const waits = lines.filter((line) => parseWaitLine(line.text) !== undefined);
-    if (waits.length === 0) return;
-    setWaitLines((now) => {
-      const seqs = new Set(now.map((line) => line.seq));
-      return [...now, ...waits.filter((line) => !seqs.has(line.seq))];
-    });
-  };
-  const addWaitLinesRef = useRef(addWaitLines);
-  addWaitLinesRef.current = addWaitLines;
-  const denials = useMemo(() => slotDenials(waitLines), [waitLines]);
   // The previous lanes and the marks still playing, per Project, as the home keeps them.
   const lanesRef = useRef<ReadonlyMap<string, readonly StudioLane[]>>(new Map());
   const marksRef = useRef<ReadonlyMap<string, LaneMotion>>(new Map());
@@ -199,13 +178,6 @@ function useAllProjects(names: readonly string[]): {
     marksRef.current = new Map();
     streamItemsRef.current = new Map();
     for (const name of names) read(name);
-    // The global log holds the scheduler's wait lines; a failed read shows no wait line.
-    void request<LogSnapshot>("/api/logs").then(
-      (logs) => {
-        if (aliveRef.current) addWaitLinesRef.current(logs.lines);
-      },
-      () => undefined,
-    );
     return () => {
       aliveRef.current = false;
     };
@@ -280,7 +252,6 @@ function useAllProjects(names: readonly string[]): {
       client.subscribe("studio", applyStudio),
       client.subscribe("coordinator.question", applyItem),
       client.subscribe("coordinator.answer", applyItem),
-      client.subscribe("log", (line: LogLine) => addWaitLinesRef.current([line])),
       // A replay gap asks for full reads: the same reads the view first made.
       client.subscribe("snapshot-required", () => {
         for (const name of namesRef.current) retryRef.current(name);
@@ -313,7 +284,7 @@ function useAllProjects(names: readonly string[]): {
     );
   };
 
-  return { data, motion, denials, retry: (name) => retryRef.current(name) };
+  return { data, motion, retry: (name) => retryRef.current(name) };
 }
 
 export function AllProjects({
@@ -333,7 +304,7 @@ export function AllProjects({
   onNeedsYou?: ((count: number | undefined) => void) | undefined;
 }) {
   const names = useMemo(() => projects.map((p) => p.name), [projects]);
-  const { data, motion, denials, retry } = useAllProjects(names);
+  const { data, motion, retry } = useAllProjects(names);
 
   const perProject = useMemo(
     () =>
@@ -374,22 +345,13 @@ export function AllProjects({
     0,
   );
 
-  // The builders: the Projects that hold a slot with an in-flight parent (D-092).
-  const builders = names.filter((name) => {
-    const one = data.get(name);
-    return (
-      one !== undefined && one.studio.status === "ready" && buildingLanes(one.studio.data.lanes)
-    );
-  });
+  // The wait comes from the snapshot's live admission view (D-092, MET-446).
   const waitOf = (name: string, project: ProjectSummary): string | undefined => {
     const one = data.get(name);
     return slotWait({
       name,
       state: project.state,
-      lanes: one?.studio.status === "ready" ? one.studio.data.lanes : undefined,
-      merges: one?.studio.status === "ready" ? one.studio.data.merges : undefined,
-      denial: denials.get(name),
-      builders: builders.filter((other) => other !== name),
+      studio: one?.studio.status === "ready" ? one.studio.data : undefined,
     });
   };
 

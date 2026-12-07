@@ -2,6 +2,7 @@ import type {
   BlockerRef,
   DoneWhenItem,
   Issue,
+  LinearStateInverse,
   LinkedIssue,
   Priority,
   Size,
@@ -153,43 +154,51 @@ export function unfinishedBlockers(raw: RawIssue): string[] {
   return blockers;
 }
 
-export function parseIssue(raw: RawIssue): Issue {
+/** The harnessd name for a Linear state; a name with no mapping passes through (D-096). */
+function stateName(states: LinearStateInverse | undefined, name: string): string {
+  if (name === "") return "";
+  return states?.get(name.trim().toLowerCase()) ?? name;
+}
+
+export function parseIssue(raw: RawIssue, states?: LinearStateInverse): Issue {
   const description = raw.description ?? "";
+  const linearState = raw.state?.name ?? "";
   const issue: Issue = {
     id: raw.id,
     key: raw.identifier,
     title: raw.title,
     description,
     priority: parsePriority(raw.priority),
-    state: raw.state?.name ?? "",
+    state: stateName(states, linearState),
     labels: (raw.labels?.nodes ?? []).map((label) => label.name),
     size: parseSize(description),
     doneWhen: parseDoneWhen(description),
     url: raw.url,
     blockedBy: unfinishedBlockers(raw),
   };
+  if (linearState !== "") issue.linearState = linearState;
   if (raw.sortOrder !== undefined && raw.sortOrder !== null) issue.sortOrder = raw.sortOrder;
   if (raw.projectMilestone?.name) issue.milestone = raw.projectMilestone.name;
   return issue;
 }
 
 /** Every issue that blocks this one, finished or not, with its state name. */
-export function blockerRefs(raw: RawIssue): BlockerRef[] {
+export function blockerRefs(raw: RawIssue, states?: LinearStateInverse): BlockerRef[] {
   const refs: BlockerRef[] = [];
   for (const relation of raw.inverseRelations?.nodes ?? []) {
     if (relation.type !== "blocks" || !relation.issue) continue;
     refs.push({
       id: relation.issue.id ?? "",
       key: relation.issue.identifier,
-      state: relation.issue.state?.name ?? "",
+      state: stateName(states, relation.issue.state?.name ?? ""),
     });
   }
   return refs;
 }
 
 /** parseIssue plus the parent and every blocker. */
-export function parseLinkedIssue(raw: RawIssue): LinkedIssue {
-  const issue: LinkedIssue = { ...parseIssue(raw), blockers: blockerRefs(raw) };
+export function parseLinkedIssue(raw: RawIssue, states?: LinearStateInverse): LinkedIssue {
+  const issue: LinkedIssue = { ...parseIssue(raw, states), blockers: blockerRefs(raw, states) };
   if (raw.parent?.id) {
     issue.parentId = raw.parent.id;
     issue.parentKey = raw.parent.identifier;
