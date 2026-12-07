@@ -210,9 +210,64 @@ export async function repoTaskSourceConflict(
   return { file: repo.file, source: repo.taskSource };
 }
 
-/** The repo layer's `[linear]` table, which merges over the Project's confirmed mapping (R1). */
-export async function repoLinearConfig(repoDir: string): Promise<LinearConfig | undefined> {
-  return (await readRepoLayerConfig(repoDir))?.linear;
+/** The repo layer's `[linear]` table and its file, which merge over the confirmed mapping (R1). */
+export async function repoLinearConfig(
+  repoDir: string,
+): Promise<{ file: string; linear: LinearConfig } | undefined> {
+  const repo = await readRepoLayerConfig(repoDir);
+  return repo?.linear === undefined ? undefined : { file: repo.file, linear: repo.linear };
+}
+
+const sameText = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/**
+ * The repo-layer keys that change the mapping the owner confirmed (D-096). The repo layer
+ * merges last, so such a key would silently replace the owner's choice. Both plans are
+ * canonical, so a repo key that names the same team or project another way is no conflict.
+ * Each entry names the key and the repo layer's raw value.
+ */
+export function adoptionConflicts(
+  confirmed: LinearAdoptionPlan,
+  effective: LinearAdoptionPlan,
+  repo: LinearConfig,
+): string[] {
+  const out: string[] = [];
+  const raw = (value: unknown) => JSON.stringify(value);
+  if (repo.team_id !== undefined && confirmed.team.id !== effective.team.id) {
+    out.push(`team_id = ${raw(repo.team_id)} (confirmed ${raw(confirmed.teamId)})`);
+  }
+  if (repo.project !== undefined && !sameText(confirmed.project, effective.project)) {
+    out.push(`project = ${raw(repo.project)} (confirmed ${raw(confirmed.project)})`);
+  }
+  if (repo.milestone !== undefined && !sameText(confirmed.milestone, effective.milestone)) {
+    out.push(`milestone = ${raw(repo.milestone)} (confirmed ${raw(confirmed.milestone)})`);
+  }
+  for (const key of LINEAR_STATE_KEYS) {
+    const value = repo.states?.[key];
+    if (value !== undefined && !sameText(confirmed.states[key], effective.states[key])) {
+      out.push(`states.${key} = ${raw(value)} (confirmed ${raw(confirmed.states[key])})`);
+    }
+  }
+  const labels = (list: readonly string[]) =>
+    [...list]
+      .map((label) => label.trim().toLowerCase())
+      .sort()
+      .join("\n");
+  if (
+    repo.area_labels !== undefined &&
+    labels(confirmed.areaLabels) !== labels(effective.areaLabels)
+  ) {
+    out.push(`area_labels = ${raw(repo.area_labels)} (confirmed ${raw(confirmed.areaLabels)})`);
+  }
+  if (repo.title_pattern !== undefined && confirmed.titlePattern !== effective.titlePattern) {
+    out.push(
+      `title_pattern = ${raw(repo.title_pattern)} (confirmed ${raw(confirmed.titlePattern)})`,
+    );
+  }
+  if (repo.body_template !== undefined && confirmed.bodyTemplate !== effective.bodyTemplate) {
+    out.push("body_template (differs from the confirmed template)");
+  }
+  return out;
 }
 
 /**

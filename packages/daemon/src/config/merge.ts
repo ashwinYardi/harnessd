@@ -65,10 +65,17 @@ const keyOf = (prefix: string, key: string) => (prefix === "" ? key : `${prefix}
 export function mergeLayers(layers: readonly ConfigLayer[]): MergedConfig {
   let settings: Settings = structuredClone(DEFAULT_SETTINGS);
   for (const layer of layers) settings = deepMerge<Settings>(settings, layer.settings);
-  // A pending adoption marker in any layer wins (MET-460 R3): a repo layer must not mark a
-  // newly connected Project adopted over the Project's own `adopted = false`.
-  if (layers.some((layer) => layer.settings.linear?.adopted === false)) {
-    settings = { ...settings, linear: { ...settings.linear, adopted: false } };
+  // `linear.adopted` is the Project's own confirmation record (D-096, MET-460). When a Project
+  // layer sets it, that value wins: a repo layer cannot mark a pending Project adopted, and a
+  // global value cannot undo a Project's confirmation. With no Project value (a single-repo
+  // setup), the key keeps the normal layer order, like every other key.
+  let projectAdopted: boolean | undefined;
+  for (const layer of layers) {
+    const own = layer.settings.linear?.adopted;
+    if (layer.scope === "project" && own !== undefined) projectAdopted = own;
+  }
+  if (projectAdopted !== undefined) {
+    settings = { ...settings, linear: { ...settings.linear, adopted: projectAdopted } };
   }
 
   const drafts = new Map<string, AgentDraft>();

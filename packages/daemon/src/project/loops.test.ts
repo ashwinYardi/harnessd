@@ -166,6 +166,35 @@ test("sameQueue: two keys or two ids that differ are two teams; an unknown key a
   assert.equal(sameQueue(scope("OPS"), scope(UUID_B), aliases), false);
 });
 
+test("sameQueue: a project UUID and a project name may be one queue (MET-460 R1)", () => {
+  const aliases = createTeamAliases();
+  // Neither is known: harnessd cannot tell, so it keeps one owner.
+  assert.equal(sameQueue(scope("OPS", UUID_A), scope("OPS", "atlas"), aliases), true);
+  assert.equal(sameQueue(scope("OPS", UUID_A), scope("OPS", UUID_B), aliases), false);
+  assert.equal(sameQueue(scope("OPS", "atlas"), scope("OPS", "beta"), aliases), false);
+  assert.equal(sameQueue(scope("OPS", ""), scope("OPS", UUID_A), aliases), false);
+  aliases.learnProject({ id: UUID_A, name: "Atlas" });
+  assert.equal(sameQueue(scope("OPS", UUID_A.toUpperCase()), scope("OPS", "atlas"), aliases), true);
+  // UUID_A is Atlas, so it is not Beta; Atlas is UUID_A, so it is not UUID_B.
+  assert.equal(sameQueue(scope("OPS", UUID_A), scope("OPS", "beta"), aliases), false);
+  assert.equal(sameQueue(scope("OPS", "atlas"), scope("OPS", UUID_B), aliases), false);
+});
+
+test("a claim by project UUID blocks a claim by name, and the reverse (MET-460 R1)", () => {
+  const aliases = createTeamAliases();
+  aliases.learnProject({ id: UUID_A, name: "Atlas" });
+  const claims = createQueueClaims(aliases);
+  assert.equal(claims.claim("sibling", scope("OPS", UUID_A)), undefined);
+  assert.equal(claims.reserve("one", scope("OPS", "atlas")).owner, "sibling");
+  claims.release("sibling");
+  assert.equal(claims.claim("sibling", scope("OPS", "atlas")), undefined);
+  assert.equal(claims.reserve("one", scope("OPS", UUID_A)).owner, "sibling");
+  // With no learned facts, a UUID and a name still keep one owner.
+  const unknown = createQueueClaims(createTeamAliases());
+  assert.equal(unknown.claim("sibling", scope("OPS", UUID_B)), undefined);
+  assert.equal(unknown.claim("one", scope("OPS", "atlas")), "sibling");
+});
+
 test("queue claims: one owner per queue until it releases, then the next Project claims it", () => {
   const aliases = createTeamAliases();
   aliases.learn({ id: UUID_A, key: "MET" });

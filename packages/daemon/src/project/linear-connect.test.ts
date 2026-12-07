@@ -207,13 +207,15 @@ function fixtureFetch(): FixtureFetch {
     if (/query ProjectsByName/.test(body.query)) {
       const name = String(vars.name ?? "");
       return reply({
-        projects: { nodes: [{ id: "project-atlas", name: name || "Atlas" }] },
+        projects: {
+          nodes: [{ id: "0a7a5000-0000-4000-8000-00000000a7a5", name: name || "Atlas" }],
+        },
       });
     }
     if (/query ProjectMilestones/.test(body.query)) {
       return reply({
         project: {
-          id: "project-atlas",
+          id: "0a7a5000-0000-4000-8000-00000000a7a5",
           projectMilestones: {
             nodes: [
               { id: "milestone-beta", name: "Beta" },
@@ -251,7 +253,7 @@ function fixtureFetch(): FixtureFetch {
             state: { name: stateName },
             team: { id: "team-ops", key: "OPS" },
             labels: { nodes: [] },
-            project: { id: "project-atlas", name: "Atlas" },
+            project: { id: "0a7a5000-0000-4000-8000-00000000a7a5", name: "Atlas" },
             projectMilestone: { name: "Beta" },
             parent: null,
             inverseRelations: { nodes: [] },
@@ -766,7 +768,7 @@ test("a Markdown Project that adopts Linear swaps its loop and ctl writes to Lin
     });
     assert.equal(created.status, 200, await created.clone().text());
     const input = fake.createdIssues.at(-1);
-    assert.equal(input?.projectId, "project-atlas");
+    assert.equal(input?.projectId, "0a7a5000-0000-4000-8000-00000000a7a5");
     assert.equal(input?.projectMilestoneId, "milestone-beta");
     assert.deepEqual(input?.labelIds, ["label-api"]);
   } finally {
@@ -775,7 +777,14 @@ test("a Markdown Project that adopts Linear swaps its loop and ctl writes to Lin
   }
 });
 
-test("a second Project cannot adopt a queue a sibling already claims (MET-460 R3)", async () => {
+test("a second Project cannot adopt a queue a sibling already claims (MET-460 R3)", () =>
+  siblingClaimRefusesAdoption("Atlas"));
+
+test("a sibling's claim by project UUID blocks an adoption by project name (MET-460 R1)", () =>
+  siblingClaimRefusesAdoption("0a7a5000-0000-4000-8000-00000000a7a5"));
+
+/** Project one runs and claims OPS with `oneProject`; two then adopts OPS and "Atlas". */
+async function siblingClaimRefusesAdoption(oneProject: string): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "harnessd-linear-claim-"));
   roots.push(root);
   const globalDir = join(root, "global");
@@ -790,7 +799,7 @@ test("a second Project cannot adopt a queue a sibling already claims (MET-460 R3
     execFileSync("git", ["init", "--quiet"], { cwd: repo });
   }
   const configs = [
-    { name: "one", repo: repoOne, team: "OPS", project: "Atlas" },
+    { name: "one", repo: repoOne, team: "OPS", project: oneProject },
     { name: "two", repo: repoTwo, team: "WEB", project: "" },
   ];
   for (const item of configs) {
@@ -879,7 +888,7 @@ test("a second Project cannot adopt a queue a sibling already claims (MET-460 R3
     await daemon.close();
     app.close();
   }
-});
+}
 
 test("a concurrent adoption cannot take a queue another Project is reserving (MET-460 R2)", async () => {
   const root = await mkdtemp(join(tmpdir(), "harnessd-linear-reserve-"));
@@ -1431,7 +1440,7 @@ test("a repo UUID project override reserves the canonical queue a sibling names 
   // so a sibling that names "Atlas" cannot take the same queue.
   await writeFile(
     join(repoOne, ".harnessd", "config.toml"),
-    'task_source = "linear"\n\n[linear]\nproject = "project-atlas"\n',
+    'task_source = "linear"\n\n[linear]\nproject = "0a7a5000-0000-4000-8000-00000000a7a5"\n',
   );
   await writeFile(
     join(twoDir, "config.toml"),
@@ -1519,7 +1528,7 @@ test("a repo UUID project override reserves the canonical queue a sibling names 
     assert.equal(first.status, 200, await first.clone().text());
     const text = await readFile(join(oneDir, "config.toml"), "utf8");
     assert.match(text, /project = "Atlas"/, "the canonical project name is saved");
-    assert.doesNotMatch(text, /project = "project-atlas"/);
+    assert.doesNotMatch(text, /project = "0a7a5000-0000-4000-8000-00000000a7a5"/);
     await app.linear()?.listReady();
     assert.equal(fake.readyFilters.at(-1), "Todo");
   } finally {

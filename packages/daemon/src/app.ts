@@ -80,6 +80,7 @@ import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import {
+  adoptionConflicts,
   createAdoptionStates,
   linearAdoptionView,
   parseLinearAdoptBody,
@@ -2258,13 +2259,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         const client = await surveyClient(unit);
         // R1: the repo layer merges over the Project, so its [linear] table changes the team
         // and project the loop will actually poll. Read it before any write.
-        const repoLinear = await repoLinearConfig(unit.spec.repoDir);
+        const repoLayer = await repoLinearConfig(unit.spec.repoDir);
+        const repoLinear = repoLayer?.linear;
         // R2: reserve the new queue before any remote or config write. The old claim stays
         // until the source switch, so the live loop's queue never goes unguarded.
         let reservation: QueueReservation | undefined;
         try {
           // A fresh survey checks every name the owner confirmed (D-096).
           const survey = await surveyWorkspace(client);
+          // R1: the survey names each team and project by key or name and by id, so a claim
+          // by one form and a reservation by the other resolve to one queue.
+          for (const team of survey.teams) {
+            teamAliases.learn(team);
+            for (const project of team.projects) teamAliases.learnProject(project);
+          }
           const plan = validateLinearAdoption(survey, parsed);
           // R1: merge the repo layer over the confirmed mapping, then validate and reserve the
           // effective queue. The canonical plan names keep the claim and the polled scope in
@@ -2287,20 +2295,42 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             title_pattern: repoLinear?.title_pattern ?? base.title_pattern,
             body_template: repoLinear?.body_template ?? base.body_template,
           };
-          const effective = validateLinearAdoption(survey, {
-            team_id: mergedLinear.team_id,
-            ...(mergedLinear.project.trim() === "" ? {} : { project: mergedLinear.project }),
-            ...(mergedLinear.milestone.trim() === "" ? {} : { milestone: mergedLinear.milestone }),
-            states: mergedLinear.states,
-            area_labels: mergedLinear.area_labels,
-            ...(parsed.createStates === undefined ? {} : { createStates: parsed.createStates }),
-            ...(mergedLinear.title_pattern === ""
-              ? {}
-              : { title_pattern: mergedLinear.title_pattern }),
-            ...(mergedLinear.body_template === ""
-              ? {}
-              : { body_template: mergedLinear.body_template }),
-          });
+          // D-096: the saved choice is the owner's. A repo key that would replace it is a
+          // conflict the owner resolves, refused before any reservation, remote state or write.
+          const conflict = (keys: readonly string[]) =>
+            new HttpError(
+              409,
+              "linear_mapping_conflict",
+              `Project "${unit.spec.name}" cannot adopt the confirmed Linear mapping: ${repoLayer?.file ?? "the repo layer"} sets ${keys.join("; ")}, which wins over the Project after the merge. Remove it from the repo layer, or confirm that value instead.`,
+            );
+          let effective: ReturnType<typeof validateLinearAdoption>;
+          try {
+            effective = validateLinearAdoption(survey, {
+              team_id: mergedLinear.team_id,
+              ...(mergedLinear.project.trim() === "" ? {} : { project: mergedLinear.project }),
+              ...(mergedLinear.milestone.trim() === ""
+                ? {}
+                : { milestone: mergedLinear.milestone }),
+              states: mergedLinear.states,
+              area_labels: mergedLinear.area_labels,
+              ...(parsed.createStates === undefined ? {} : { createStates: parsed.createStates }),
+              ...(mergedLinear.title_pattern === ""
+                ? {}
+                : { title_pattern: mergedLinear.title_pattern }),
+              ...(mergedLinear.body_template === ""
+                ? {}
+                : { body_template: mergedLinear.body_template }),
+            });
+          } catch (error) {
+            // The confirmed mapping passed, so only a repo key can fail the merged one.
+            if (error instanceof HttpError && repoLinear !== undefined) {
+              throw conflict([error.message]);
+            }
+            throw error;
+          }
+          const conflicts =
+            repoLinear === undefined ? [] : adoptionConflicts(plan, effective, repoLinear);
+          if (conflicts.length > 0) throw conflict(conflicts);
           const linear = {
             team_id: effective.teamId,
             project: effective.project,

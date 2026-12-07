@@ -1120,7 +1120,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let linearFailedTicks = 0;
   /** The one board read of the current tick (MET-423, D-094). */
   let tickRead: TickRead | undefined;
-  const track = (source: LoopLinear): LoopLinear =>
+  const track = (source: LoopLinear): TrackedLinear =>
     trackLinearErrors(
       source,
       () => {
@@ -1144,7 +1144,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   let trackedLinear = track(linearClient);
   // Every module below captures this one object. refreshSource swaps the target, so a
   // Markdown Project that adopts Linear starts using the new source without a restart.
-  const linear = new Proxy({} as LoopLinear, {
+  const linear = new Proxy({} as TrackedLinear, {
     get(_target, prop) {
       const value = Reflect.get(trackedLinear, prop);
       return typeof value === "function" ? value.bind(trackedLinear) : value;

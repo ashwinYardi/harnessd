@@ -1568,7 +1568,7 @@ test("adopt refuses a repo task_source that would win after a restart (MET-460 R
   }
 });
 
-test("adopt uses the effective repo [linear] team, not the submitted one (MET-460 R1)", async () => {
+test("adopt refuses a repo [linear] team that differs from the confirmed one, before any write (MET-460)", async () => {
   const teams = (key: string, id: string) => ({
     id,
     key,
@@ -1587,8 +1587,10 @@ test("adopt uses the effective repo [linear] team, not the submitted one (MET-46
     labels: { nodes: [{ id: `${id}-label`, name: "area:api" }] },
     projects: { nodes: [] },
   });
+  let mutations = 0;
   const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as { query: string };
+    if (/^\s*mutation/.test(body.query)) mutations += 1;
     if (/query SurveyIssues/.test(body.query)) {
       return Response.json({
         data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
@@ -1631,7 +1633,7 @@ test("adopt uses the effective repo [linear] team, not the submitted one (MET-46
       body: JSON.stringify({
         team_id: "OPS",
         states: {
-          backlog: "Backlog",
+          backlog: "Icebox",
           ready: "Todo",
           in_progress: "Doing",
           in_review: "Review",
@@ -1639,13 +1641,17 @@ test("adopt uses the effective repo [linear] team, not the submitted one (MET-46
           needs_input: "Needs input",
           canceled: "Canceled",
         },
+        createStates: ["backlog"],
       }),
     });
-    assert.equal(answer.status, 200, await answer.clone().text());
-    const text = readFileSync(configPath, "utf8");
-    assert.match(text, /team_id = "WEB"/, "the canonical effective team is saved");
-    assert.match(text, /adopted = true/);
-    assert.doesNotMatch(text, /team_id = "OPS"/);
+    assert.equal(answer.status, 409, await answer.clone().text());
+    const body = (await answer.json()) as { error: string; message: string };
+    assert.equal(body.error, "linear_mapping_conflict");
+    assert.match(body.message, /\.harnessd\/config\.toml/);
+    assert.match(body.message, /team_id = "WEB"/);
+    assert.match(body.message, /OPS/);
+    assert.equal(readFileSync(configPath, "utf8"), configText, "a refused adopt writes nothing");
+    assert.equal(mutations, 0, "a refused adopt creates no remote state");
   } finally {
     await daemon.close();
     app.close();
