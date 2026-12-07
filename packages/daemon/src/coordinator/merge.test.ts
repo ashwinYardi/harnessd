@@ -276,6 +276,10 @@ test("the shared gate state names every wait, and ready only with both approvals
     "waiting_qa",
   );
   assert.equal(gateState({ ...base, qaRequired: false, qa: undefined }).state, "ready");
+  // R5: the same holds the merge loop has: settlement, a human hold, an unsent thread.
+  assert.equal(gateState({ ...base, qaSettling: true }).state, "waiting_qa");
+  assert.equal(gateState({ ...base, needsHuman: "GitHub refused the merge" }).state, "protected");
+  assert.equal(gateState({ ...base, unsentThreads: true }).state, "waiting_review");
   // The reason is one line, so the view can show it in a single row.
   for (const state of [base, { ...base, checks: [fail] }, { ...base, qa: undefined }]) {
     assert.ok(!gateState(state).reason.includes("\n"));

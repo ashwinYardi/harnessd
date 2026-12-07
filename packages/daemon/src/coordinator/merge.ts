@@ -122,11 +122,33 @@ export interface GateInput {
   review?: GateVerdict | undefined;
   /** False for a part with review no: the reviewer is not waited for (D-084). */
   reviewRequired: boolean;
+  /** The QA approval tied to the queued merge head, never a verdict still settling (R5). */
   qa?: GateVerdict | undefined;
   /** False for a part with QA none: QA is not waited for (D-084). */
   qaRequired: boolean;
+  /** True while a QA or review verdict is still posting or settling (D-058, R5). */
+  qaSettling?: boolean;
+  /** Why the PR already waits for a human, such as protected paths or a refused merge. */
+  needsHuman?: string | undefined;
+  /** True when an open review thread has not gone back to the builder yet (D-069, R5). */
+  unsentThreads?: boolean;
   /** The changed paths that matched `merge.protected_paths`. */
   protectedFiles: readonly string[];
+}
+
+/**
+ * True while a QA or review verdict of this part is still posting or settling (D-058, R5).
+ * The route and the loop share it, so an approval recorded before its settle is not ready.
+ */
+export function partSettling(
+  state: Pick<LoopState, "pendingReview" | "pendingReviewSettle" | "pendingQa">,
+  partId: string,
+): boolean {
+  if (state.pendingReview?.[partId] !== undefined) return true;
+  if (state.pendingReviewSettle?.[partId] !== undefined) return true;
+  return Object.values(state.pendingQa ?? {}).some((record) =>
+    record.reviews.some((review) => review.partId === partId),
+  );
 }
 
 function names(checks: PullRequestCheck[]): string {
@@ -144,6 +166,13 @@ export function gateState(input: GateInput): GateState {
   }
   if (input.state === "CLOSED") {
     return { state: "closed", reason: "The PR was closed without merging." };
+  }
+  if (input.needsHuman !== undefined) {
+    return {
+      state: "protected",
+      reason: `Needs a human: ${input.needsHuman}.`,
+      ...(input.protectedFiles.length === 0 ? {} : { protectedFiles: [...input.protectedFiles] }),
+    };
   }
   if (input.protectedFiles.length > 0) {
     const shown = input.protectedFiles.slice(0, 20).map((path) => `\`${path}\``);
@@ -176,6 +205,18 @@ export function gateState(input: GateInput): GateState {
         ci.pending.length > 0
           ? `CI is still running: ${names(ci.pending)}.`
           : "No checks have run yet.",
+    };
+  }
+  if (input.qaSettling === true) {
+    return {
+      state: "waiting_qa",
+      reason: "QA is still posting or settling; the gate waits for it.",
+    };
+  }
+  if (input.unsentThreads === true) {
+    return {
+      state: "waiting_review",
+      reason: "An open review thread has not gone back to the builder yet.",
     };
   }
   if (
@@ -326,6 +367,9 @@ type GateLoopState = Pick<
   | "reviewedHeads"
   | "reviewerHeads"
   | "triage"
+  | "pendingReview"
+  | "pendingReviewSettle"
+  | "pendingQa"
 >;
 
 /** Drops a part's saved cases, so its next QA after the gate runs a full round (D-056). */
@@ -995,6 +1039,11 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
         reviewRequired,
         ...(entry.qaId === "" ? {} : { qa: { sha: pr.sha, verdict: "approved" as const } }),
         qaRequired: entry.qaId !== "",
+        qaSettling: partSettling(state, pr.partId),
+        ...(pr.needsHuman === undefined ? {} : { needsHuman: pr.needsHuman }),
+        unsentThreads: threads.some(
+          (thread) => !(state.triage?.threads?.[pr.url] ?? []).includes(thread.id),
+        ),
         protectedFiles: touched,
       });
       if (gate.state === "waiting_ci") {

@@ -2,7 +2,7 @@
 // client. It checks idempotency keys, maps Linear errors to the API codes, upserts the
 // changed card into the board cache and publishes one `board` event. See docs/API.md.
 import { createHash } from "node:crypto";
-import type { BoardIssue, IssueDetail } from "@harnessd/shared";
+import type { BoardIssue, Issue, IssueDetail } from "@harnessd/shared";
 import type { LoopSnapshot } from "../coordinator/loop.ts";
 import type { ListReadyOptions } from "../linear/client.ts";
 import { keyNumber } from "../linear/parse.ts";
@@ -184,6 +184,11 @@ export interface BoardWriter {
     input: CommentIssueBody,
   ): Promise<{ issue: BoardIssue; commentId: string }>;
   detail(key: string): Promise<IssueDetail>;
+  /**
+   * Reads one issue in this Project's membership scope, with the same 404/409 rules as the
+   * issue routes, for a read route such as the PR diff view (MET-472, R1).
+   */
+  scopedIssue(key: string): Promise<Issue>;
 }
 
 interface SavedAnswer {
@@ -628,6 +633,11 @@ export function createBoardWriter(options: BoardWriterOptions): BoardWriter {
         options.onWrite?.(key);
         return answer;
       });
+    },
+
+    async scopedIssue(key) {
+      const context = contextOrSetup();
+      return (await readInScope(context, key)).issue;
     },
 
     async detail(key) {

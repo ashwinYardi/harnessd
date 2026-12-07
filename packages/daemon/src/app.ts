@@ -1650,12 +1650,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     // The part's PR diff, checks, verdicts and gate (MET-472). `projectRoutes` adds the
     // Project form, and gh runs in this Project's working repo, as the ship step does.
     ...prDiffRoutes({
+      // Every reader is this unit's own, so a secondary Project never sees the primary
+      // Project's loop, shipped PR or verdicts (R1).
       github: () => unit.github,
-      linear: () => runningLinear(),
-      shipped: () => runningLoop()?.shippedPrs() ?? {},
-      partPosts: (partId) => runningLoop()?.partPrPosts(partId) ?? {},
+      linear: () => unit.active?.linear,
+      readIssue: (key) => unit.boardWriter.scopedIssue(key),
+      shipped: () => unit.active?.loop.shippedPrs() ?? {},
+      partPosts: (partId, prUrl) =>
+        unit.active?.loop.partPrPosts(partId, prUrl) ?? {
+          settling: false,
+          sentThreads: [],
+        },
+      partScope: (part) => unit.active?.loop.partScope(part) ?? Promise.resolve(undefined),
       protectedPaths: () => (unit.active?.config ?? unit.setupConfig).merge.protected_paths,
-      board: () => unit.boardSource.cached?.(),
+      env: deps.env,
     }),
     ...coordinatorRoutes(unit.chat),
     {

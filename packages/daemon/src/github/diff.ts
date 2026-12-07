@@ -22,22 +22,59 @@ function stripPrefix(path: string): string {
   return path.startsWith("a/") || path.startsWith("b/") ? path.slice(2) : path;
 }
 
-/** A quoted diff path, unescaped enough for the names git quotes (tabs, quotes, slashes). */
+/**
+ * A quoted diff path as git writes it. Git C-quotes a non-ASCII name as octal bytes, so
+ * decode every escape into bytes and then UTF-8: `"caf\303\251.txt"` is `café.txt` (R8).
+ */
 function unquotePath(raw: string): string {
-  let path = raw.trim();
+  const path = raw.trim();
   if (!path.startsWith('"') || !path.endsWith('"')) return path;
-  path = path.slice(1, -1);
-  return path.replace(/\\(["\\tn])/g, (_match, escaped: string) => {
-    if (escaped === "t") return "\t";
-    if (escaped === "n") return "\n";
-    return escaped;
-  });
+  const body = path.slice(1, -1);
+  const bytes: number[] = [];
+  for (let i = 0; i < body.length; i++) {
+    const char = body[i] ?? "";
+    if (char !== "\\") {
+      bytes.push(...Buffer.from(char, "utf8"));
+      continue;
+    }
+    const next = body[i + 1] ?? "";
+    if (next === "\\" || next === '"') {
+      bytes.push(next.charCodeAt(0));
+      i += 1;
+      continue;
+    }
+    if (next === "t" || next === "n" || next === "r") {
+      bytes.push(next === "t" ? 9 : next === "n" ? 10 : 13);
+      i += 1;
+      continue;
+    }
+    if (next >= "0" && next <= "7") {
+      let octal = "";
+      let at = i + 1;
+      while (at < body.length && octal.length < 3) {
+        const digit = body[at] ?? "";
+        if (digit < "0" || digit > "7") break;
+        octal += digit;
+        at += 1;
+      }
+      bytes.push(Number.parseInt(octal, 8));
+      i = at - 1;
+      continue;
+    }
+    // An unknown escape still names one byte, so the next diff path stays aligned.
+    bytes.push(next.charCodeAt(0));
+    i += 1;
+  }
+  return Buffer.from(bytes).toString("utf8");
 }
 
 function diffPaths(rest: string): [string, string] | undefined {
   const quoted = /^"(.+)" "(.+)"$/.exec(rest);
   if (quoted !== null) {
-    return [stripPrefix(unquotePath(quoted[1] ?? "")), stripPrefix(unquotePath(quoted[2] ?? ""))];
+    return [
+      stripPrefix(unquotePath(`"${quoted[1] ?? ""}"`)),
+      stripPrefix(unquotePath(`"${quoted[2] ?? ""}"`)),
+    ];
   }
   const plain = /^a\/(.+) b\/(.+)$/.exec(rest);
   if (plain !== null) return [stripPrefix(`a/${plain[1]}`), stripPrefix(`b/${plain[2]}`)];
@@ -65,6 +102,8 @@ export function parseUnifiedDiff(text: string): RawFile[] {
   let hunk: DiffHunk | undefined;
   let oldLine = 0;
   let newLine = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
 
   for (const line of text.split("\n")) {
     const header = /^diff --git (.+)$/.exec(line);
@@ -78,6 +117,13 @@ export function parseUnifiedDiff(text: string): RawFile[] {
       continue;
     }
     if (current === undefined) continue;
+    // The patch's final newline makes one empty split entry; it is not a context line (R7).
+    if (line === "") {
+      hunk = undefined;
+      continue;
+    }
+    // The @@ counts are authoritative: the hunk is over when both sides are used up.
+    if (hunk !== undefined && oldRemaining <= 0 && newRemaining <= 0) hunk = undefined;
 
     if (line.startsWith("new file mode")) {
       current.status = "added";
@@ -132,6 +178,8 @@ export function parseUnifiedDiff(text: string): RawFile[] {
       if (match === null) continue;
       oldLine = Number(match[1]);
       newLine = Number(match[3]);
+      oldRemaining = match[2] === undefined ? 1 : Number(match[2]);
+      newRemaining = match[4] === undefined ? 1 : Number(match[4]);
       hunk = { header: line, lines: [] };
       current.hunks.push(hunk);
       continue;
@@ -141,18 +189,36 @@ export function parseUnifiedDiff(text: string): RawFile[] {
 
     let diffLine: DiffLine;
     if (line.startsWith("+")) {
+      if (newRemaining <= 0) {
+        hunk = undefined;
+        continue;
+      }
       diffLine = { kind: "add", oldLine: null, newLine, text: line.slice(1) };
       newLine += 1;
+      newRemaining -= 1;
       current.additions += 1;
     } else if (line.startsWith("-")) {
+      if (oldRemaining <= 0) {
+        hunk = undefined;
+        continue;
+      }
       diffLine = { kind: "del", oldLine, newLine: null, text: line.slice(1) };
       oldLine += 1;
+      oldRemaining -= 1;
       current.deletions += 1;
-    } else {
-      const content = line.startsWith(" ") ? line.slice(1) : line;
-      diffLine = { kind: "ctx", oldLine, newLine, text: content };
+    } else if (line.startsWith(" ")) {
+      if (oldRemaining <= 0 || newRemaining <= 0) {
+        hunk = undefined;
+        continue;
+      }
+      diffLine = { kind: "ctx", oldLine, newLine, text: line.slice(1) };
       oldLine += 1;
       newLine += 1;
+      oldRemaining -= 1;
+      newRemaining -= 1;
+    } else {
+      // A line without a diff prefix is not part of the hunk.
+      continue;
     }
     hunk.lines.push(diffLine);
   }

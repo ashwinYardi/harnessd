@@ -106,6 +106,11 @@ export interface GitHub {
   defaultBranch(): Promise<string>;
   /** An open PR on this exact head branch, if any. */
   findPrByHead(branch: string): Promise<PullRequest | undefined>;
+  /**
+   * The newest PR on this branch in any state, for a part after its shipped record is gone
+   * (MET-472, R6). Optional so an older fake without it still satisfies `GitHub`.
+   */
+  findPrByHeadAll?(branch: string): Promise<PullRequest | undefined>;
   /** The newest open PR whose title carries the issue key ("MET-41"), if any. */
   findPrForIssue(issueKey: string): Promise<PullRequest | undefined>;
   /** Opens a PR for a pushed branch and returns its URL. */
@@ -259,11 +264,14 @@ export function parsePagedPullRequestFiles(text: string): PullRequestFile[] {
     const what = "api files";
     const raw = parseJson(line, what);
     if (!isRecord(raw)) throw new GitHubError(`gh ${what}: expected an object per line`);
-    out.push({
+    const file: PullRequestFile = {
       path: field<string>(raw, "path", "string", what),
       additions: field<number>(raw, "additions", "number", what),
       deletions: field<number>(raw, "deletions", "number", what),
-    });
+    };
+    const status = fileStatus(raw.status ?? raw.changeType);
+    if (status !== undefined) file.status = status;
+    out.push(file);
   }
   return out;
 }
@@ -500,6 +508,22 @@ export function createGhCli(options: GhCliOptions): GitHub {
         branch,
         "--state",
         "open",
+        "--json",
+        PR_FIELDS,
+      ]);
+      return parsePullRequests(stdout).find(
+        (pr) => pr.headRefName === branch && !pr.isCrossRepository,
+      );
+    },
+
+    async findPrByHeadAll(branch) {
+      const { stdout } = await gh([
+        "pr",
+        "list",
+        "--head",
+        branch,
+        "--state",
+        "all",
         "--json",
         PR_FIELDS,
       ]);

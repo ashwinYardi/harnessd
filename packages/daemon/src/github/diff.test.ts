@@ -134,6 +134,34 @@ test("a file GitHub lists but the diff omits keeps its counts and no hunks", () 
   );
 });
 
+test("a one-line replacement honours the hunk counts and adds no empty line 2 (R7)", () => {
+  const diff = `diff --git a/src/a.ts b/src/a.ts
+index 1111111..2222222 100644
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -1 +1 @@
+-old
++new
+`;
+  const [file] = parseDiff(diff);
+  assert.ok(file);
+  assert.deepEqual(file.hunks[0]?.lines, [
+    { kind: "del", oldLine: 1, newLine: null, text: "old" },
+    { kind: "add", oldLine: null, newLine: 1, text: "new" },
+  ]);
+});
+
+test("a quoted binary filename decodes its octal UTF-8 path and stays one entry (R8)", () => {
+  const diff = `diff --git "a/caf\\303\\251.png" "b/caf\\303\\251.png"
+index 1111111..2222222 100644
+Binary files "a/caf\\303\\251.png" and "b/caf\\303\\251.png" differ
+`;
+  const files = parseDiff(diff, [{ path: "café.png", additions: 0, deletions: 0 }]);
+  assert.equal(files.length, 1);
+  assert.equal(files[0]?.path, "café.png");
+  assert.equal(files[0]?.binary, true);
+});
+
 test("a refused diff is recognised as too large and keeps the file list", () => {
   assert.equal(
     isDiffTooLarge("gh pr diff exited with code 1: HTTP 406: the diff is too large to show"),

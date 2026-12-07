@@ -88,7 +88,7 @@ import {
   switchWhy,
   USAGE_LIMIT_SWITCH,
 } from "./limits.ts";
-import { advanceMerges, pendingMerge, pendingMergeWithoutQa } from "./merge.ts";
+import { advanceMerges, partSettling, pendingMerge, pendingMergeWithoutQa } from "./merge.ts";
 import {
   type LinearTickRecorder,
   type MetricsRecorder,
@@ -485,6 +485,17 @@ export interface PartPrPosts {
   qa?: { sha: string; verdict: "approved" | "changes_requested" };
   reviewPosting?: { head?: string };
   qaPosting?: { head?: string };
+  /** The QA approval queued at this head, and any human hold already on it (R5). */
+  queued?: {
+    sha: string;
+    needsHuman?: string;
+    closedAt?: string;
+    mergedAt?: string;
+  };
+  /** True while the part's QA or review verdict is still posting or settling (D-058, R5). */
+  settling: boolean;
+  /** Review-thread ids the loop already sent back for this PR (D-069). */
+  sentThreads: string[];
 }
 
 export interface TickReport {
@@ -556,7 +567,12 @@ export interface CoordinatorLoop {
   /** The PR url of each shipped part, keyed by issue id (MET-307). */
   shippedPrs(): Record<string, string>;
   /** The review, QA and pending post records of one part, for the diff view (MET-472). */
-  partPrPosts(partId: string): PartPrPosts;
+  partPrPosts(partId: string, prUrl?: string): PartPrPosts;
+  /**
+   * The part's D-084 review/QA scope with its parent's labels read now, through the same
+   * split/merge lookup the loop uses. Undefined when the parent cannot be resolved (R4).
+   */
+  partScope(part: Pick<Issue, "id" | "key" | "description">): Promise<EffectiveScope | undefined>;
   /**
    * The coordinator-role loop run in flight (grill, plan, review decision or triage),
    * with the issue it runs on, for the coordinator's live state (MET-315).
@@ -5472,8 +5488,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       for (const [id, record] of Object.entries(state?.shipped ?? {})) prs[id] = record.prUrl;
       return prs;
     },
-    partPrPosts(partId) {
-      const out: PartPrPosts = {};
+    partPrPosts(partId, prUrl) {
+      const out: PartPrPosts = {
+        settling: state === undefined ? false : partSettling(state, partId),
+        sentThreads: prUrl === undefined ? [] : (state?.triage?.threads?.[prUrl] ?? []),
+      };
       const review = state?.reviewerHeads?.[partId];
       if (review !== undefined) out.review = { sha: review.sha, verdict: review.verdict };
       const qa = state?.reviewedHeads?.[partId];
@@ -5483,13 +5502,46 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         out.reviewPosting = pendingReview.head === "" ? {} : { head: pendingReview.head };
       }
       for (const record of Object.values(state?.pendingQa ?? {})) {
-        const pending = record.reviews.find((r) => r.partId === partId && !r.done);
+        const pending = record.reviews.find((r) => r.partId === partId);
         if (pending === undefined) continue;
-        out.qaPosting =
-          pending.head === undefined || pending.head === "" ? {} : { head: pending.head };
+        if (!pending.done) {
+          out.qaPosting =
+            pending.head === undefined || pending.head === "" ? {} : { head: pending.head };
+        }
         break;
       }
+      const queued = state?.merges
+        .find((merge) => merge.prs.some((pr) => pr.partId === partId))
+        ?.prs.find((pr) => pr.partId === partId);
+      if (queued !== undefined) {
+        out.queued = {
+          sha: queued.sha,
+          ...(queued.needsHuman === undefined ? {} : { needsHuman: queued.needsHuman }),
+          ...(queued.closedAt === undefined ? {} : { closedAt: queued.closedAt }),
+          ...(queued.mergedAt === undefined ? {} : { mergedAt: queued.mergedAt }),
+        };
+      }
       return out;
+    },
+    async partScope(part) {
+      let parentId: string | undefined;
+      for (const [id, record] of Object.entries(state?.splits ?? {})) {
+        if (record.parts.includes(part.id)) {
+          parentId = id;
+          break;
+        }
+      }
+      parentId ??= state?.merges.find((merge) =>
+        merge.prs.some((pr) => pr.partId === part.id),
+      )?.parentId;
+      if (parentId === undefined) return undefined;
+      try {
+        const parent = await linear.getIssue(parentId);
+        return scopeOf({ ...part, parentKey: parent.key }, parent.labels);
+      } catch (error) {
+        log(`${part.key}: could not read its parent for the PR view: ${message(error)}`);
+        return undefined;
+      }
     },
     pause() {
       pausedNow = true;

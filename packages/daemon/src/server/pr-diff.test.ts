@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { DEFAULT_SETTINGS, type Issue, type PrDiffView } from "@harnessd/shared";
+import { effectiveScope } from "../coordinator/scope-labels.ts";
 import { createGhCli, type GitHub } from "../github/client.ts";
 import { projectRoutes } from "../project/routes.ts";
 import { TaskSourceError } from "../tasks/source.ts";
@@ -184,7 +185,16 @@ function depsFor(
     partPosts: () => ({
       review: { sha: "sha7", verdict: "approved" },
       qa: { sha: "sha7", verdict: "approved" },
+      queued: { sha: "sha7" },
+      settling: false,
+      sentThreads: [],
     }),
+    partScope: async (part) =>
+      effectiveScope({
+        body: part.description,
+        labels: [],
+        protectedPaths: [...DEFAULT_SETTINGS.merge.protected_paths],
+      }),
     protectedPaths: () => [...DEFAULT_SETTINGS.merge.protected_paths],
     ...extra,
   };
@@ -250,9 +260,14 @@ test("GET /api/issues/:key/pr serves the multi-file diff, checks, verdicts and g
 });
 
 test("a part with no shipped record and no open PR answers pr: null", async () => {
-  const { github } = await ghFixture({ "list.json": "[]" });
+  const { github } = await ghFixture({ "list.json": "[]", "list-all.json": "[]" });
   const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
-  const url = await serve(depsFor(github, linear, { shipped: () => ({}), partPosts: () => ({}) }));
+  const url = await serve(
+    depsFor(github, linear, {
+      shipped: () => ({}),
+      partPosts: () => ({ settling: false, sentThreads: [] }),
+    }),
+  );
 
   const view = await getView(url);
 
@@ -333,6 +348,7 @@ test("a diff GitHub refuses as too large answers the file list with tooLarge", a
     "view.json": viewJson(),
     "status.json": statusJson(),
     "diff.error": "HTTP 406: the diff is too large to show\n",
+    "paged-files.jsonl": `${FILES.map((file) => JSON.stringify(file)).join("\n")}\n`,
     "list.json": "[]",
   });
   const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
@@ -388,6 +404,8 @@ test("pending review and QA posts show as posting", async () => {
       partPosts: () => ({
         reviewPosting: { head: "sha7" },
         qaPosting: { head: "sha7" },
+        settling: false,
+        sentThreads: [],
       }),
     }),
   );
@@ -413,7 +431,7 @@ test("review no and QA none show as not required and skip the gate (D-084)", asy
   });
   const url = await serve(
     depsFor(github, linear, {
-      partPosts: () => ({}),
+      partPosts: () => ({ settling: false, sentThreads: [] }),
     }),
   );
 
@@ -437,6 +455,8 @@ test("a stale verdict is not current and waits for its new head", async () => {
       partPosts: () => ({
         review: { sha: "sha6", verdict: "approved" },
         qa: { sha: "sha6", verdict: "approved" },
+        settling: false,
+        sentThreads: [],
       }),
     }),
   );
@@ -446,6 +466,278 @@ test("a stale verdict is not current and waits for its new head", async () => {
   assert.deepEqual(view.review, { verdict: "approved", head: "sha6", current: false });
   assert.deepEqual(view.qa, { verdict: "approved", head: "sha6", current: false });
   assert.equal(view.gate.state, "waiting_review");
+});
+
+test("a head that moves between the reads is retried once, then answers pr_changed", async () => {
+  const { github } = await ghFixture(
+    {
+      "view.json": viewJson(),
+      "status.json": statusJson(),
+      "status-2.json": statusJson({ headRefOid: "sha8" }),
+      "diff.patch": PATCH,
+      "list.json": "[]",
+    },
+    { FAKE_GH_PR_DIFF_STATUS_SEQUENCE: "status.json,status-2.json" },
+  );
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(depsFor(github, linear));
+
+  const response = await fetch(`${url}/api/issues/MET-2/pr`);
+
+  assert.equal(response.status, 409);
+  const body = (await response.json()) as { error: string; message: string };
+  assert.equal(body.error, "pr_changed");
+  assert.match(body.message, /changed while it was being read/);
+});
+
+test("a too-large diff reads every file page, so a protected path after 100 is caught", async () => {
+  const files = Array.from({ length: 101 }, (_, i) => ({
+    path: i === 100 ? ".github/workflows/release.yml" : `src/file-${i}.ts`,
+    additions: 1,
+    deletions: 0,
+    status: "modified",
+  }));
+  const { github } = await ghFixture({
+    "view.json": viewJson({ files: files.slice(0, 100) }),
+    "status.json": statusJson({ files: files.slice(0, 100), changedFiles: 101 }),
+    "diff.error": "HTTP 406: the diff is too large to show\n",
+    "paged-files.jsonl": `${files.map((file) => JSON.stringify(file)).join("\n")}\n`,
+    "list.json": "[]",
+  });
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(depsFor(github, linear));
+
+  const view = await getView(url);
+
+  assert.equal(view.tooLarge, true);
+  assert.equal(view.files.length, 101);
+  assert.equal(view.files[100]?.path, ".github/workflows/release.yml");
+  assert.equal(view.gate.state, "protected");
+  assert.deepEqual(view.gate.protectedFiles, [".github/workflows/release.yml"]);
+});
+
+test("a too-large diff whose full file list cannot be read is never ready (R3)", async () => {
+  const { github } = await ghFixture({
+    "view.json": viewJson(),
+    "status.json": statusJson(),
+    "diff.error": "HTTP 406: the diff is too large to show\n",
+    "list.json": "[]",
+  });
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(depsFor(github, linear));
+
+  const view = await getView(url);
+
+  assert.equal(view.tooLarge, true);
+  assert.equal(view.gate.state, "waiting_ci");
+  assert.match(view.gate.reason, /full changed-file list/);
+});
+
+test("a needsHuman hold on the queued PR is never ready (R5)", async () => {
+  const { github } = await ghFixture({
+    "view.json": viewJson(),
+    "status.json": statusJson(),
+    "diff.patch": PATCH,
+    "list.json": "[]",
+  });
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(
+    depsFor(github, linear, {
+      partPosts: () => ({
+        review: { sha: "sha7", verdict: "approved" },
+        qa: { sha: "sha7", verdict: "approved" },
+        queued: { sha: "sha7", needsHuman: "GitHub refused the merge" },
+        settling: false,
+        sentThreads: [],
+      }),
+    }),
+  );
+
+  const view = await getView(url);
+
+  assert.equal(view.gate.state, "protected");
+  assert.match(view.gate.reason, /Needs a human/);
+});
+
+test("review no on the plan never beats review:yes on the parent (R4)", async () => {
+  const { github } = await ghFixture({
+    "view.json": viewJson(),
+    "status.json": statusJson(),
+    "diff.patch": PATCH,
+    "list.json": "[]",
+  });
+  const linear = fakeLinear({
+    "MET-2": issue("MET-2", "Serve avatars", {
+      description: "**Review**: no\n**QA**: none",
+    }),
+  });
+  const url = await serve(
+    depsFor(github, linear, {
+      partPosts: () => ({
+        settling: false,
+        sentThreads: [],
+      }),
+      partScope: async (part) =>
+        effectiveScope({
+          body: part.description,
+          labels: ["review:yes"],
+          protectedPaths: [...DEFAULT_SETTINGS.merge.protected_paths],
+        }),
+    }),
+  );
+
+  const view = await getView(url);
+
+  assert.equal(view.review.verdict, "none");
+  assert.equal(view.gate.state, "waiting_review");
+});
+
+test("a scope that cannot be read is never ready (R4)", async () => {
+  const { github } = await ghFixture({
+    "view.json": viewJson(),
+    "status.json": statusJson(),
+    "diff.patch": PATCH,
+    "list.json": "[]",
+  });
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(
+    depsFor(github, linear, {
+      partScope: async () => undefined,
+    }),
+  );
+
+  const view = await getView(url);
+
+  assert.equal(view.gate.state, "waiting_review");
+  assert.match(view.gate.reason, /scope is unknown/);
+});
+
+test("an approval still settling is not ready (R5)", async () => {
+  const { github } = await ghFixture({
+    "view.json": viewJson(),
+    "status.json": statusJson(),
+    "diff.patch": PATCH,
+    "list.json": "[]",
+  });
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(
+    depsFor(github, linear, {
+      partPosts: () => ({
+        review: { sha: "sha7", verdict: "approved" },
+        qa: { sha: "sha7", verdict: "approved" },
+        queued: { sha: "sha7" },
+        settling: true,
+        sentThreads: [],
+      }),
+    }),
+  );
+
+  const view = await getView(url);
+
+  assert.equal(view.gate.state, "waiting_qa");
+  assert.match(view.gate.reason, /settling/);
+});
+
+test("an unsent review thread holds the gate (R5)", async () => {
+  const { github } = await ghFixture({
+    "view.json": viewJson(),
+    "status.json": statusJson(),
+    "diff.patch": PATCH,
+    "list.json": "[]",
+  });
+  const openReviewThreads = async () => [
+    { id: "t1", path: "src/a.ts", body: "Handle the empty list." },
+  ];
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(
+    depsFor(github, linear, {
+      github: () => Object.assign(github, { openReviewThreads }),
+    }),
+  );
+
+  const view = await getView(url);
+
+  assert.equal(view.gate.state, "waiting_review");
+  assert.match(view.gate.reason, /review thread/);
+});
+
+test("a merged part keeps its PR after the shipped record is gone (R6)", async () => {
+  const { github } = await ghFixture({
+    "view.json": viewJson({ state: "MERGED" }),
+    "status.json": statusJson({ state: "MERGED", mergeable: "UNKNOWN", statusCheckRollup: [] }),
+    "diff.patch": PATCH,
+    "list.json": "[]",
+    "list-all.json": LIST,
+  });
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(depsFor(github, linear, { shipped: () => ({}) }));
+
+  const view = await getView(url);
+
+  assert.equal(view.pr?.number, 7);
+  assert.equal(view.pr?.state, "MERGED");
+  assert.equal(view.files.length, 4);
+  assert.equal(view.gate.state, "merged");
+});
+
+test("a gh error masks an env secret with no known token prefix (R9)", async () => {
+  const secret = "supersecretvalue";
+  const { github } = await ghFixture(
+    {
+      "view.json": viewJson(),
+      "status.json": statusJson(),
+      "list.json": "[]",
+      "fail.error": `HTTP 401: token ${secret} rejected\n`,
+    },
+    { FAKE_GH_PR_DIFF_FAIL: "1", CUSTOM_TOKEN: secret },
+  );
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(
+    depsFor(github, linear, {
+      env: { CUSTOM_TOKEN: secret },
+    }),
+  );
+
+  const response = await fetch(`${url}/api/issues/MET-2/pr`);
+
+  assert.equal(response.status, 502);
+  const body = (await response.json()) as { error: string; message: string };
+  assert.equal(body.error, "github_error");
+  assert.ok(!body.message.includes(secret), body.message);
+  assert.match(body.message, /\*\*\*/);
+});
+
+test("a secondary Project's read uses its own unit, never the primary's (R1)", async () => {
+  const { github } = await ghFixture({
+    "view.json": viewJson(),
+    "status.json": statusJson(),
+    "diff.patch": PATCH,
+    "list.json": "[]",
+  });
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const secondary = depsFor(github, linear);
+  const primary = depsFor(github, linear, {
+    github: () => undefined,
+    linear: () => undefined,
+    shipped: () => ({}),
+  });
+  const routes = projectRoutes({
+    templates: prDiffRoutes(primary),
+    projects: () => [
+      { name: "alpha", routes: prDiffRoutes(primary) },
+      { name: "beta", routes: prDiffRoutes(secondary) },
+    ],
+    legacy: () => undefined,
+    list: () => [],
+  });
+  const daemon = await startDaemon({ routes });
+  daemons.push(daemon);
+
+  const view = await getView(daemon.url, "/api/projects/beta/issues/MET-2/pr");
+  assert.equal(view.pr?.number, 7);
+
+  const primaryResponse = await fetch(`${daemon.url}/api/projects/alpha/issues/MET-2/pr`);
+  assert.equal(primaryResponse.status, 409, "the primary unit stays in setup");
 });
 
 test("the Project form serves the same read", async () => {

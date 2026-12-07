@@ -1,21 +1,15 @@
 // GET /api/issues/<key>/pr and its Project form (MET-472, D-002, D-013, D-091).
-// The part's PR comes from loop.json's shipped record, else from the open PR on the part
-// branch. The diff and its file counts come only through `gh`; the same gateState the loop
-// uses names the merge wait, so the view and the loop cannot disagree.
-import type {
-  BoardSnapshot,
-  DiffFile,
-  GateState,
-  Issue,
-  PrCheck,
-  PrDiffView,
-  PrVerdict,
-} from "@harnessd/shared";
+// The part's PR comes from loop.json's shipped record, else from the newest PR on the part
+// branch (open first, then any state). The diff and its file counts come only through `gh`;
+// the same gateState the loop uses names the merge wait, so the view and the loop cannot
+// disagree. Every read of the selected Project's state is bound to that Project's unit (R1).
+import type { DiffFile, GateState, Issue, PrCheck, PrDiffView, PrVerdict } from "@harnessd/shared";
 import type { PartPrPosts } from "../coordinator/loop.ts";
 import { gateState, protectedFiles } from "../coordinator/merge.ts";
-import { type EffectiveScope, effectiveScope } from "../coordinator/scope-labels.ts";
-import type { GitHub } from "../github/client.ts";
+import type { EffectiveScope } from "../coordinator/scope-labels.ts";
+import type { GitHub, PullRequestStatus, PullRequestView } from "../github/client.ts";
 import { diffFilesFromList, isDiffTooLarge, parseDiff } from "../github/diff.ts";
+import { maskEnvSecrets } from "../status/status.ts";
 import { type TaskSource, TaskSourceError } from "../tasks/source.ts";
 import { branchName } from "../worktrees/index.ts";
 import { parseIssueKey, withLinearErrors } from "./board-writer.ts";
@@ -25,25 +19,31 @@ import { HttpError, type Route } from "./router.ts";
 export type PrDiffLinear = Pick<TaskSource, "getIssue">;
 
 export interface PrDiffDeps {
-  /** The running Project's GitHub client; undefined when no loop runs. */
+  /** The selected Project's GitHub client; undefined when no loop runs. */
   github: () => GitHub | undefined;
-  /** The running Project's task source; undefined in setup. */
+  /** The selected Project's task source; undefined in setup. */
   linear: () => PrDiffLinear | undefined;
-  /** The loop's shipped PR url per part id (MET-307). */
+  /** Reads the part through the Project's membership check (R1). */
+  readIssue?: (key: string) => Promise<Issue>;
+  /** The selected Project's shipped PR url per part id (MET-307). */
   shipped: () => Record<string, string>;
-  /** The part's review, QA and pending post records (MET-472). */
-  partPosts: (partId: string) => PartPrPosts;
-  /** `merge.protected_paths` of the running Project. */
+  /** The part's review, QA and pending post records, from the selected Project (R5). */
+  partPosts: (partId: string, prUrl?: string) => PartPrPosts;
+  /** The part's D-084 scope through the loop's parent lookup (R4). */
+  partScope: (part: Issue) => Promise<EffectiveScope | undefined>;
+  /** `merge.protected_paths` of the selected Project. */
   protectedPaths: () => readonly string[];
-  /** The board cache, for the part's parent labels (D-084). */
-  board?: () => BoardSnapshot | undefined;
-  /** Parsed diffs kept per PR number and head. Default 64 PR heads. */
+  /** The daemon's env, so a diagnostic masks its secrets (R9). */
+  env?: NodeJS.ProcessEnv;
+  /** Parsed diffs kept per PR number and verified head. Default 64 PR heads. */
   cacheSize?: number;
 }
 
 interface CachedDiff {
   files: DiffFile[];
   tooLarge: boolean;
+  /** Set when the full changed-file list could not be read (R3). */
+  unverified?: string;
 }
 
 function oneLine(text: string): string {
@@ -51,12 +51,14 @@ function oneLine(text: string): string {
 }
 
 /**
- * A gh failure as the route shows it: one line, with token-shaped text redacted. GitHub's
- * own message is kept, so the owner can tell a login problem from a timeout.
+ * A gh failure as the route shows it: one line, the daemon's env secrets masked (R9), then
+ * token-shaped text redacted. GitHub's own message is kept, so the owner can tell a login
+ * problem from a timeout.
  */
-export function maskedGitHubError(text: string): string {
-  return oneLine(text)
+export function maskedGitHubError(text: string, env: NodeJS.ProcessEnv = process.env): string {
+  return maskEnvSecrets(oneLine(text), env)
     .replace(/\b(gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})\b/g, "[redacted]")
+    .trim()
     .slice(0, 300);
 }
 
@@ -87,20 +89,33 @@ function verdictOf(
   };
 }
 
-/** The empty view of a part with no shipped record and no open PR. */
-function noPrView(scope: EffectiveScope, posts: PartPrPosts): PrDiffView {
+/** The empty view of a part with no shipped record and no PR on its branch. */
+function noPrView(scope: EffectiveScope | undefined, posts: PartPrPosts): PrDiffView {
   return {
     pr: null,
     files: [],
     tooLarge: false,
     checks: [],
-    review: verdictOf(scope.review === "yes", posts.reviewPosting, posts.review, null),
-    qa: verdictOf(scope.qa !== "none", posts.qaPosting, posts.qa, null),
+    review: verdictOf(
+      scope === undefined || scope.review === "yes",
+      posts.reviewPosting,
+      posts.review,
+      null,
+    ),
+    qa: verdictOf(scope === undefined || scope.qa !== "none", posts.qaPosting, posts.qa, null),
     gate: {
       state: "waiting_ci",
       reason: "No PR yet: the builder has not shipped this part.",
     },
   };
+}
+
+/** One stable read of a PR: its status, file metadata and diff, all at one verified head. */
+interface StableRead {
+  status: PullRequestStatus;
+  view: PullRequestView;
+  diff: CachedDiff;
+  head: string;
 }
 
 /** Builds the read behind `GET /api/issues/<key>/pr`; the route below wraps it. */
@@ -118,24 +133,81 @@ export function createPrDiffReader(deps: PrDiffDeps): (key: string) => Promise<P
     }
   }
 
-  /** The part's review and QA scope: its body, its parent's labels and protected paths. */
-  async function scopeOf(part: Issue, linear: PrDiffLinear): Promise<EffectiveScope> {
-    let labels: readonly string[] = [];
-    const parentKey = deps
-      .board?.()
-      ?.issues.find((issue) => issue.id === part.id || issue.key === part.key)?.parentKey;
-    if (parentKey !== undefined) {
-      try {
-        labels = (await linear.getIssue(parentKey)).labels;
-      } catch {
-        // A parent read failure leaves the plan's own scope; the gate names its wait.
-      }
+  /** The part's PR: its shipped record first, then the branch in any state (R6). */
+  async function findPrNumber(github: GitHub, part: Issue): Promise<number | undefined> {
+    const shippedUrl = deps.shipped()[part.id];
+    if (shippedUrl !== undefined) {
+      const number = prNumberFromUrl(shippedUrl);
+      if (number !== undefined) return number;
     }
-    return effectiveScope({
-      body: part.description,
-      labels,
-      protectedPaths: deps.protectedPaths(),
-    });
+    const branch = branchName(part.key, part.title);
+    const open = await github.findPrByHead(branch);
+    if (open !== undefined) return open.number;
+    if (github.findPrByHeadAll === undefined) return undefined;
+    return (await github.findPrByHeadAll(branch))?.number;
+  }
+
+  /**
+   * The diff at a stable head. A push between the status, file-list and patch reads never
+   * pairs one head's approvals with another head's hunks, and only a verified head is cached
+   * (R2). The read retries once, then the route answers a `pr_changed` error.
+   */
+  async function readStable(
+    github: GitHub,
+    prView: GitHub["prView"],
+    number: number,
+  ): Promise<StableRead> {
+    if (prView === undefined) {
+      throw new HttpError(502, "github_error", "gh pr view is unavailable.");
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const status = await github.prStatus(number);
+      const head = status.headRefOid;
+      const view = await prView(number);
+      if (view.headRefOid !== head) continue;
+
+      const cacheKey = `${number}:${head}`;
+      let diff = diffs.get(cacheKey);
+      if (diff === undefined) {
+        try {
+          diff = { files: parseDiff(await github.prDiff(number), view.files), tooLarge: false };
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          if (!isDiffTooLarge(detail)) throw error;
+          // The PR view stops at 100 files; reuse the gate's paginated read so a protected
+          // path later in the list still counts (R3).
+          try {
+            const all = await github.prFiles(number);
+            diff = {
+              files: diffFilesFromList(all),
+              tooLarge: true,
+              ...(all.length < status.changedFiles
+                ? {
+                    unverified: `GitHub listed ${all.length} of ${status.changedFiles} changed files, so the protected paths could not be checked.`,
+                  }
+                : {}),
+            };
+          } catch {
+            diff = {
+              files: diffFilesFromList(view.files),
+              tooLarge: true,
+              unverified:
+                "Could not read the full changed-file list, so the protected paths could not be checked.",
+            };
+          }
+        }
+      }
+
+      const after = await github.prStatus(number);
+      if (after.headRefOid !== head) continue;
+      remember(cacheKey, diff);
+      return { status: after, view, diff, head };
+    }
+    throw new HttpError(
+      409,
+      "pr_changed",
+      "The PR changed while it was being read. Reload the view.",
+    );
   }
 
   async function read(key: string): Promise<PrDiffView> {
@@ -149,40 +221,22 @@ export function createPrDiffReader(deps: PrDiffDeps): (key: string) => Promise<P
       );
     }
 
-    const part = await withLinearErrors(() => linear.getIssue(key));
-    const scope = await scopeOf(part, linear);
-
-    let number: number | undefined;
-    const shippedUrl = deps.shipped()[part.id];
-    if (shippedUrl !== undefined) number = prNumberFromUrl(shippedUrl);
-    if (number === undefined) {
-      const pr = await github.findPrByHead(branchName(part.key, part.title));
-      number = pr?.number;
+    const part = await withLinearErrors(() =>
+      deps.readIssue === undefined ? linear.getIssue(key) : deps.readIssue(key),
+    );
+    let scope: EffectiveScope | undefined;
+    try {
+      scope = await deps.partScope(part);
+    } catch {
+      scope = undefined;
     }
+
+    const number = await findPrNumber(github, part);
     if (number === undefined) return noPrView(scope, deps.partPosts(part.id));
 
     const prView = github.prView;
-    if (prView === undefined) {
-      throw new HttpError(502, "github_error", "gh pr view is unavailable.");
-    }
-    const [status, view] = await Promise.all([github.prStatus(number), prView(number)]);
-    const head = status.headRefOid;
-
-    const cacheKey = `${number}:${head}`;
-    let cached = diffs.get(cacheKey);
-    if (cached === undefined) {
-      try {
-        cached = {
-          files: parseDiff(await github.prDiff(number), view.files),
-          tooLarge: false,
-        };
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        if (!isDiffTooLarge(detail)) throw error;
-        cached = { files: diffFilesFromList(view.files), tooLarge: true };
-      }
-      remember(cacheKey, cached);
-    }
+    const stable = await readStable(github, prView, number);
+    const { status, view, diff, head } = stable;
 
     const checks: PrCheck[] = status.checks.map((check) => ({
       name: check.name,
@@ -190,30 +244,61 @@ export function createPrDiffReader(deps: PrDiffDeps): (key: string) => Promise<P
       detail: check.detail,
       ...(check.url === undefined ? {} : { url: check.url }),
     }));
-    const posts = deps.partPosts(part.id);
-    const review = verdictOf(scope.review === "yes", posts.reviewPosting, posts.review, head);
-    const qa = verdictOf(scope.qa !== "none", posts.qaPosting, posts.qa, head);
+    const posts = deps.partPosts(part.id, view.url);
+    const reviewRequired = scope === undefined || scope.review === "yes";
+    const qaRequired = scope === undefined || scope.qa !== "none";
+    const review = verdictOf(reviewRequired, posts.reviewPosting, posts.review, head);
+    const qa = verdictOf(qaRequired, posts.qaPosting, posts.qa, head);
+
+    let unsentThreads = false;
+    if (status.mergeable !== "CONFLICTING" && github.openReviewThreads !== undefined) {
+      try {
+        const threads = await github.openReviewThreads(number);
+        const sent = new Set(posts.sentThreads);
+        unsentThreads = threads.some((thread) => !sent.has(thread.id));
+      } catch {
+        // The loop logs the failure and goes on with no threads; mirror it here.
+      }
+    }
+
     const touched = protectedFiles(
-      cached.files.map((file) => file.path),
+      diff.files.map((file) => file.path),
       [...deps.protectedPaths()],
     );
-    const gate: GateState = gateState({
+    const queued = posts.queued;
+    const qaApproval =
+      queued === undefined || queued.closedAt !== undefined || queued.mergedAt !== undefined
+        ? undefined
+        : { sha: queued.sha, verdict: "approved" as const };
+    let gate: GateState = gateState({
       state: status.state,
       head,
       checks: status.checks,
       mergeable: status.mergeable,
       ...(status.mergeState === undefined ? {} : { mergeStateStatus: status.mergeState }),
       ...(posts.review === undefined ? {} : { review: posts.review }),
-      reviewRequired: scope.review === "yes",
-      ...(posts.qa === undefined ? {} : { qa: posts.qa }),
-      qaRequired: scope.qa !== "none",
+      reviewRequired,
+      ...(qaApproval === undefined ? {} : { qa: qaApproval }),
+      qaRequired,
+      qaSettling: posts.settling,
+      ...(queued?.needsHuman === undefined ? {} : { needsHuman: queued.needsHuman }),
+      unsentThreads,
       protectedFiles: touched,
     });
+    if (gate.state === "ready" && diff.unverified !== undefined) {
+      gate = { state: "waiting_ci", reason: diff.unverified };
+    }
+    if (gate.state === "ready" && scope === undefined) {
+      gate = {
+        state: "waiting_review",
+        reason: "Review and QA scope is unknown: the part's parent could not be read.",
+      };
+    }
 
     return {
       pr: { number, url: view.url, state: view.state, head, base: view.baseRefName },
-      files: cached.files,
-      tooLarge: cached.tooLarge,
+      files: diff.files,
+      tooLarge: diff.tooLarge,
       checks,
       review,
       qa,
@@ -232,7 +317,7 @@ export function createPrDiffReader(deps: PrDiffDeps): (key: string) => Promise<P
           : new HttpError(502, "linear_error", error.message);
       }
       const detail = error instanceof Error ? error.message : String(error);
-      throw new HttpError(502, "github_error", maskedGitHubError(detail));
+      throw new HttpError(502, "github_error", maskedGitHubError(detail, deps.env));
     }
   };
 }
