@@ -1511,6 +1511,63 @@ test("the adopt route answers 400 with the unknown names and writes nothing (MET
   }
 });
 
+test("adopt refuses a repo task_source that would win after a restart (MET-460 R4)", async () => {
+  let configText = "";
+  let configPath = "";
+  const statusFetch = (async () => {
+    throw new Error("the adopt route must check the source before any Linear read");
+  }) as typeof fetch;
+  const { app } = await makeApp({
+    key: "lin_api_project",
+    statusFetch,
+    files: ({ repo, globalDir }) => {
+      configPath = join(globalDir, "projects", "app", "config.toml");
+      configText = [
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n");
+      return {
+        // The repo layer merges last, so an explicit markdown there wins after a restart.
+        [join(repo, ".harnessd", "config.toml")]: 'task_source = "markdown"\n',
+        [configPath]: configText,
+      };
+    },
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        states: {
+          backlog: "Backlog",
+          ready: "Todo",
+          in_progress: "Doing",
+          in_review: "Blocked",
+          done: "Done",
+          needs_input: "Needs input",
+          canceled: "Canceled",
+        },
+        createStates: ["backlog", "needs_input"],
+      }),
+    });
+    assert.equal(answer.status, 409);
+    const body = (await answer.json()) as { error: string; message: string };
+    assert.equal(body.error, "task_source_conflict");
+    assert.match(body.message, /\.harnessd\/config\.toml/);
+    assert.match(body.message, /task_source = "markdown"/);
+    assert.equal(readFileSync(configPath, "utf8"), configText, "a refused adopt writes nothing");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
 test("GET adoption answers the saved mapping, unadopted before a confirmation (MET-460)", async () => {
   const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
     [join(globalDir, "projects", "app", "config.toml")]: [

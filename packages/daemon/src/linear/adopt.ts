@@ -3,6 +3,7 @@
 // config.toml `[linear]` table. Every Linear call goes through the same request path, so it
 // waits on the shared limit gate (D-094). See docs/API.md and docs/CONFIG.md.
 import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   DEFAULT_LINEAR_STATES,
   LINEAR_STATE_KEYS,
@@ -160,6 +161,33 @@ export function parseLinearAdoptBody(body: unknown): LinearAdoptRequest {
 
 const sameName = (a: string, b: string): boolean =>
   a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/** A repo layer `task_source` that would win over the adopted `[linear]` table (MET-460 R4). */
+export interface TaskSourceConflict {
+  file: string;
+  source: string;
+}
+
+/**
+ * The repo layer merges after the Project layer, so its explicit `task_source` would still
+ * select Markdown after a restart, while the live source switches to Linear. The adopt route
+ * checks this before any write, so the saved config and the running loop never disagree.
+ */
+export async function repoTaskSourceConflict(
+  repoDir: string,
+): Promise<TaskSourceConflict | undefined> {
+  const file = join(repoDir, ".harnessd", "config.toml");
+  let text: string;
+  try {
+    text = await readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const parsed = parseConfigText(text, file, "repo");
+  if (parsed.task_source === undefined || parsed.task_source === "linear") return undefined;
+  return { file, source: parsed.task_source };
+}
 
 /**
  * Checks every team, project, milestone, state and label against the survey (MET-460). A name

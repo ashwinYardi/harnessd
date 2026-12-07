@@ -184,3 +184,44 @@ test("queue claims: one owner per queue until it releases, then the next Project
   assert.equal(claims.claim("a", scope("MET")), undefined);
   assert.equal(claims.claim("b", scope(UUID_A)), "a");
 });
+
+test("a reservation keeps the old claim until the source switch (MET-460 R2)", () => {
+  const aliases = createTeamAliases();
+  const claims = createQueueClaims(aliases);
+  const old = scope("WEB", "");
+  const next = scope("OPS", "atlas");
+  assert.equal(claims.claim("one", old), undefined);
+
+  const reserved = claims.reserve("one", next);
+  assert.ok(reserved.reservation !== undefined);
+  // The live loop keeps polling its old queue, so a sibling still cannot take it.
+  assert.deepEqual(claims.current("one"), old);
+  assert.equal(claims.claim("two", old), "one");
+  // The reservation already keeps a sibling off the queue the adopt will switch to.
+  assert.equal(claims.owner("two", next), "one");
+  assert.equal(claims.claim("two", next), "one");
+
+  // The switch replaces the old claim with the reserved one in one synchronous step.
+  assert.equal(claims.commit(reserved.reservation), undefined);
+  assert.deepEqual(claims.current("one"), next);
+  assert.equal(claims.claim("two", old), undefined, "the old queue is free after the switch");
+  assert.equal(claims.claim("three", next), "one");
+});
+
+test("releasing a reservation never drops a claim another request took (MET-460 R2)", () => {
+  const aliases = createTeamAliases();
+  const claims = createQueueClaims(aliases);
+  const reserved = claims.reserve("one", scope("OPS"));
+  assert.ok(reserved.reservation !== undefined);
+  // A failed adopt releases only its own reservation; the old claim is untouched.
+  claims.claim("one", scope("WEB"));
+  claims.releaseReservation(reserved.reservation);
+  assert.deepEqual(claims.current("one"), scope("WEB"));
+  assert.equal(claims.claim("two", scope("OPS")), undefined);
+
+  // A stale token cannot release or overwrite the claim a later request took.
+  claims.releaseReservation(reserved.reservation);
+  assert.equal(claims.owner("three", scope("OPS")), "two");
+  assert.equal(claims.commit(reserved.reservation), undefined, "a stale commit changes nothing");
+  assert.equal(claims.owner("three", scope("OPS")), "two");
+});

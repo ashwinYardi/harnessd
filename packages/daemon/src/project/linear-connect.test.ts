@@ -378,7 +378,8 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
   const fake = fixtureFetch();
   let daemonUrl = "";
   const prompts: string[] = [];
-  const mapping = {
+  const choices: string[] = [];
+  const baseMapping = {
     team_id: "OPS",
     project: "Atlas",
     milestone: "Beta",
@@ -392,7 +393,6 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
       canceled: "Canceled",
     },
     area_labels: ["area:api"],
-    createStates: ["backlog", "needs_input"],
     title_pattern: "[Area] Title",
     body_template: "## Goal\n\n## Done when",
   };
@@ -400,37 +400,42 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
     HARNESSD_HOME: globalDir,
     LINEAR_API_KEY: "lin_api_global",
   };
+  // The fake chat drives the real ctl, like the coordinator in its session.
+  const ctl = async (args: readonly string[], stdin = ""): Promise<string> => {
+    const out: string[] = [];
+    const code = await runCtl(args, {
+      out: (line) => out.push(line),
+      env,
+      stdin: Readable.from([stdin]),
+    });
+    if (code !== 0) throw new Error(`ctl ${args.join(" ")} exit ${code}: ${out.join("\n")}`);
+    return out.join("\n");
+  };
   let turn = 0;
   const adapter = fakeChatAdapter({
     prompts,
     proposal: async () => {
       turn += 1;
       if (turn === 1) {
-        // The fake chat runs `ctl linear survey` the way the coordinator would.
-        const answer = await fetch(`${daemonUrl}/api/projects/app/linear/survey`);
-        if (answer.status !== 200) {
-          throw new Error(`survey ${answer.status}: ${await answer.text()}`);
-        }
-        const survey = (await answer.json()) as {
+        // The survey and the question both run through the real ctl, not a direct POST.
+        const survey = JSON.parse(await ctl(["--project", "app", "linear", "survey"])) as {
           teams: Array<{ key: string; states: Array<{ name: string }> }>;
         };
         const ops = survey.teams.find((team) => team.key === "OPS");
         assert.ok(ops);
         const hasNeedsInput = ops.states.some((state) => state.name === "Needs input");
-        const asked = await fetch(`${daemonUrl}/api/projects/app/coordinator/questions`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            question: hasNeedsInput
-              ? "Confirm this mapping?"
-              : "Needs input has no workspace state. Map it to an existing state, or let harnessd create it?",
-            options: hasNeedsInput
-              ? ["Confirm", "Change", "Not now"]
-              : ["Map to an existing state", "Let harnessd create it", "Not now"],
-            recommendation: hasNeedsInput ? "Confirm" : "Let harnessd create it",
-          }),
-        });
-        assert.equal(asked.status, 201);
+        assert.equal(hasNeedsInput, false, "the fixture team has no Needs input state");
+        await ctl([
+          "--project",
+          "app",
+          "question",
+          "--text",
+          "Needs input has no workspace state. Map it to an existing state, or let harnessd create it?",
+          "--options",
+          "Map to an existing state,Let harnessd create it,Not now",
+          "--recommendation",
+          "Let harnessd create it",
+        ]);
         return [
           "Proposal: team OPS; project Atlas; milestone Beta; area label area:api.",
           "States: backlog=Backlog, ready=Todo, in_progress=Doing, in_review=Blocked, done=Done, needs_input=Needs input, canceled=Canceled.",
@@ -438,15 +443,44 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
         ].join("\n");
       }
       if (turn === 2) {
-        // The owner's confirmation arrives as a new turn, which adopts through the real CLI.
-        const out: string[] = [];
-        const code = await runCtl(["--project", "app", "linear", "adopt", "--json", "-"], {
-          out: (line) => out.push(line),
-          env,
-          stdin: Readable.from([JSON.stringify(mapping)]),
-        });
-        if (code !== 0) throw new Error(`ctl adopt exit ${code}: ${out.join("\n")}`);
-        return `Adopted the confirmed mapping.\n${out.join("\n")}`;
+        // The owner's answer names the option. The fake coordinator acts on it, then asks the
+        // final confirmation card every proposal ends with (R1).
+        const prompt = prompts.at(-1) ?? "";
+        choices.push(
+          prompt.includes("Let harnessd create it")
+            ? "create"
+            : prompt.includes("Map to an existing state")
+              ? "map"
+              : "other",
+        );
+        await ctl([
+          "--project",
+          "app",
+          "question",
+          "--text",
+          "Adopt this mapping?",
+          "--options",
+          "Confirm,Change,Not now",
+          "--recommendation",
+          "Confirm",
+        ]);
+        return "Ready to adopt. Confirm the card above.";
+      }
+      if (turn === 3) {
+        // The owner confirmed: adopt the mapping built from the option they chose.
+        const chosen = choices.at(-1);
+        const mapping = {
+          ...baseMapping,
+          ...(chosen === "map"
+            ? { states: { ...baseMapping.states, needs_input: "Blocked" } }
+            : {}),
+          createStates: chosen === "create" ? ["backlog", "needs_input"] : ["backlog"],
+        };
+        const text = await ctl(
+          ["--project", "app", "linear", "adopt", "--json", "-"],
+          JSON.stringify(mapping),
+        );
+        return `Adopted the confirmed mapping.\n${text}`;
       }
       throw new Error(`unexpected coordinator turn ${turn}`);
     },
@@ -537,36 +571,60 @@ test("connect, propose, adopt: the fixture mapping reaches config and the next R
     assert.match(prompts[0] ?? "", /## Linear workspace/);
     assert.match(prompts[0] ?? "", /harnessd ctl question/);
 
-    // The owner answers the card; that starts the confirmation turn, which runs the real ctl.
-    const answered = await fetch(
-      `${daemonUrl}/api/projects/app/coordinator/questions/${question.id}/answer`,
-      {
+    // The owner answers the missing-state card; the coordinator acts on that option and asks
+    // the final confirmation card through ctl, as every proposal must (R1).
+    const answerQuestion = (id: string, body: Record<string, unknown>) =>
+      fetch(`${daemonUrl}/api/projects/app/coordinator/questions/${id}/answer`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          option: "Let harnessd create it",
-          idempotencyKey: "key-adopt-answer",
-        }),
-      },
-    );
+        body: JSON.stringify(body),
+      });
+    const answered = await answerQuestion(question.id, {
+      option: "Let harnessd create it",
+      idempotencyKey: "key-adopt-state-answer",
+    });
     assert.equal(answered.status, 200, await answered.clone().text());
     thread = await app.chat.history();
     for (let i = 0; i < 600; i++) {
       const ended = thread.items.filter(
         (item) => item.type === "turn" && item.state !== "started",
       ).length;
-      if (ended >= 2) break;
+      if (ended >= 2 && !app.chat.running()) break;
       await new Promise((resolve) => setTimeout(resolve, 5));
       thread = await app.chat.history();
     }
-    const answerItem = thread.items.find((item) => item.type === "answer");
-    assert.ok(answerItem && answerItem.type === "answer");
-    assert.equal(answerItem.answer, "Let harnessd create it");
+    const stateAnswer = thread.items.find((item) => item.type === "answer");
+    assert.ok(stateAnswer && stateAnswer.type === "answer");
+    assert.equal(stateAnswer.answer, "Let harnessd create it");
+    assert.match(prompts[1] ?? "", /Owner answer to "Needs input/);
+    assert.deepEqual(choices, ["create"], "the coordinator acted on the chosen option");
+    const confirmQuestion = thread.items.filter((item) => item.type === "question").at(-1);
+    assert.ok(confirmQuestion && confirmQuestion.type === "question");
+    assert.equal(confirmQuestion.question, "Adopt this mapping?");
+    assert.deepEqual(confirmQuestion.options, ["Confirm", "Change", "Not now"]);
+
+    // The final confirmation starts the adoption turn, which adopts through the real ctl.
+    const confirmedAnswer = await answerQuestion(confirmQuestion.id, {
+      option: "Confirm",
+      idempotencyKey: "key-adopt-confirm",
+    });
+    assert.equal(confirmedAnswer.status, 200, await confirmedAnswer.clone().text());
+    thread = await app.chat.history();
+    for (let i = 0; i < 600; i++) {
+      const ended = thread.items.filter(
+        (item) => item.type === "turn" && item.state !== "started",
+      ).length;
+      if (ended >= 3 && !app.chat.running()) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      thread = await app.chat.history();
+    }
+    const answers = thread.items.filter((item) => item.type === "answer");
+    assert.equal(answers.at(-1)?.answer, "Confirm");
     const confirmed = [...thread.items].reverse().find((item) => item.type === "assistant");
     assert.ok(confirmed && confirmed.type === "assistant");
     assert.match(confirmed.text, /Adopted the confirmed mapping/);
     assert.match(confirmed.text, /"adopted":true/);
-    assert.match(prompts[1] ?? "", /Owner answer to "Needs input/);
+    assert.match(prompts[2] ?? "", /Owner answer to "Adopt this mapping\?"/);
     assert.equal(app.linear(), undefined, "adoption alone does not dispatch");
     assert.equal(app.loops.list().length, 0);
     assert.deepEqual(fake.created, [
@@ -932,6 +990,158 @@ test("a concurrent adoption cannot take a queue another Project is reserving (ME
     ]);
     const two = await readFile(join(globalDir, "projects", "two", "config.toml"), "utf8");
     assert.doesNotMatch(two, /adopted_at/);
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("an adoption keeps the old queue claim until the source switch (MET-460 R2)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-linear-old-claim-"));
+  roots.push(root);
+  const globalDir = join(root, "global");
+  const uiDir = join(root, "ui");
+  await mkdir(uiDir, { recursive: true });
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
+  const repoOne = join(root, "one");
+  const repoTwo = join(root, "two");
+  for (const repo of [repoOne, repoTwo]) {
+    await mkdir(join(repo, ".harnessd"), { recursive: true });
+    execFileSync("git", ["init", "--quiet"], { cwd: repo });
+  }
+  const oneDir = join(globalDir, "projects", "one");
+  const twoDir = join(globalDir, "projects", "two");
+  await mkdir(oneDir, { recursive: true });
+  await mkdir(twoDir, { recursive: true });
+  await writeFile(
+    join(oneDir, "config.toml"),
+    [
+      `repos = [${JSON.stringify(repoOne)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "WEB"',
+      "",
+      "[linear.states]",
+      'ready = "Todo"',
+      "",
+    ].join("\n"),
+  );
+  // Project two polls no Linear queue, so it can try to adopt one's old queue.
+  await writeFile(
+    join(twoDir, "config.toml"),
+    [`repos = [${JSON.stringify(repoTwo)}]`, 'task_source = "markdown"', ""].join("\n"),
+  );
+
+  const fake = fixtureFetch();
+  let releaseCreate = () => {};
+  const createGate = new Promise<void>((resolve) => {
+    releaseCreate = resolve;
+  });
+  let markCreate = () => {};
+  const createStarted = new Promise<void>((resolve) => {
+    markCreate = resolve;
+  });
+  let gated = false;
+  const slowFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      query?: string;
+      variables?: { input?: { teamId?: string } };
+    };
+    if (
+      !gated &&
+      body.query?.includes("mutation WorkflowStateCreate") &&
+      body.variables?.input?.teamId === "team-ops"
+    ) {
+      gated = true;
+      markCreate();
+      await createGate;
+    }
+    return fake.fetch(input, init);
+  }) as typeof fetch;
+  const env = { HARNESSD_HOME: globalDir, LINEAR_API_KEY: "lin_api_global" };
+  const config = await loadConfigForRepo({ globalDir, repoDir: repoOne });
+  const loopLinear = new LinearClient({
+    apiKey: async () => "lin_api_global",
+    fetch: fake.fetch,
+    scope: { teamId: "WEB" },
+    states: { ready: "Todo" },
+  });
+  const app = await createApp({
+    repoDir: repoOne,
+    globalDir,
+    env,
+    config,
+    status: { repoDir: repoOne, globalDir, env, fetch: slowFetch },
+    checks: async () => [],
+    log: () => {},
+    linear: loopLinear,
+    permissionMode: "auto",
+    uiDir,
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    assert.equal(app.loops.list().length, 2, "one polls WEB; two polls its markdown tasks");
+    await app.start();
+    await app.linear()?.listReady();
+    assert.equal(fake.readyFilters.at(-1), "Todo", "one already polls WEB's mapped Ready state");
+
+    const adopt = (name: string, body: unknown) =>
+      fetch(`${daemon.url}/api/projects/${name}/linear/adopt`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const toOps = {
+      team_id: "OPS",
+      project: "Atlas",
+      milestone: "Beta",
+      states: {
+        backlog: "Backlog",
+        ready: "Todo",
+        in_progress: "Doing",
+        in_review: "Blocked",
+        done: "Done",
+        needs_input: "Needs input",
+        canceled: "Canceled",
+      },
+      area_labels: ["area:api"],
+      createStates: ["backlog", "needs_input"],
+    };
+    const toWeb = {
+      team_id: "WEB",
+      states: {
+        backlog: "Backlog",
+        ready: "Todo",
+        in_progress: "In Progress",
+        in_review: "Review",
+        done: "Done",
+        needs_input: "Needs input",
+        canceled: "Canceled",
+      },
+      createStates: ["backlog", "in_review", "needs_input", "canceled"],
+    };
+
+    // One's adopt is mid-flight, before the config write and the source switch.
+    const one = adopt("one", toOps);
+    await createStarted;
+    assert.deepEqual(fake.created, [], "one has not created its states yet");
+
+    // Two tries to adopt the queue one's live loop still polls. The old claim stays until the
+    // switch, so the sibling is refused instead of polling the same queue.
+    const refused = await adopt("two", toWeb);
+    assert.equal(refused.status, 409);
+    assert.equal(((await refused.json()) as { error: string }).error, "tasks.source.shared");
+    assert.deepEqual(fake.created, [], "the refused sibling created no states");
+
+    releaseCreate();
+    const first = await one;
+    assert.equal(first.status, 200, await first.clone().text());
+    // The switch released WEB, so the sibling may adopt it now.
+    const second = await adopt("two", toWeb);
+    assert.equal(second.status, 200, await second.clone().text());
   } finally {
     await daemon.close();
     app.close();

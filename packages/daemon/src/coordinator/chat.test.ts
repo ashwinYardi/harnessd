@@ -529,6 +529,12 @@ test("linearAdoptionNote asks for a proposal before adoption and names the adopt
   assert.match(before, /Needs input/);
   assert.match(before, /harnessd ctl linear adopt --json/);
   assert.match(before, /Never edit config\.toml by hand/);
+  // R1: every proposal ends with a confirmation card, even an unambiguous one, so the
+  // owner's yes runs in setup instead of being refused as an ordinary chat reply.
+  assert.match(before, /final confirmation card/);
+  assert.match(before, /Adopt this mapping\?/);
+  assert.match(before, /--options "Confirm,Change,Not now"/);
+  assert.match(before, /never ask for confirmation only in prose/i);
 
   const after = linearAdoptionNote({
     team_id: "OPS",

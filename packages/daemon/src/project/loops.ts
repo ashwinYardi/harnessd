@@ -261,9 +261,22 @@ export function sameQueue(a: QueueScope, b: QueueScope, aliases: TeamAliases): b
 }
 
 /**
+ * A queue an adoption means to switch to, held without replacing the Project's current claim
+ * (MET-460 R2). The live loop keeps polling its old queue until the source switch commits
+ * this reservation; releasing it then changes no claim.
+ */
+export interface QueueReservation {
+  readonly name: string;
+  /** Identifies this reservation, so a stale release cannot drop a later one. */
+  readonly token: number;
+  readonly scope: QueueScope | undefined;
+}
+
+/**
  * Which Project owns each Linear Ready queue (D-087). One owner per queue: `claim` checks and
  * records in one synchronous step, so two Starts cannot both claim one queue. A loop's claim
- * stays until `release`, when the loop stops.
+ * stays until `release`, when the loop stops. An adoption reserves the queue it will switch
+ * to, so the old claim keeps guarding the queue the live loop still polls.
  */
 export interface QueueClaims {
   /** The Project, other than `name`, that owns a queue `scope` may poll, or undefined. */
@@ -272,16 +285,41 @@ export interface QueueClaims {
   claim(name: string, scope: QueueScope | undefined): string | undefined;
   /** The scope `name` currently claims, or undefined. */
   current(name: string): QueueScope | undefined;
+  /** Releases `name`'s claim, when the loop stops. A reservation stays until it settles. */
   release(name: string): void;
+  /**
+   * Reserves `scope` for `name` without replacing its current claim. Another Project's claim
+   * or reservation answers its name; `busy` means this Project already has a reservation.
+   */
+  reserve(
+    name: string,
+    scope: QueueScope | undefined,
+  ): { owner?: string; busy?: true; reservation?: QueueReservation };
+  /** Replaces `name`'s claim with the reservation's scope; undefined on success. */
+  commit(reservation: QueueReservation): string | undefined;
+  /** Releases only this reservation; a later one for the same Project stays. */
+  releaseReservation(reservation: QueueReservation): void;
 }
 
 export function createQueueClaims(aliases: TeamAliases): QueueClaims {
   const claims = new Map<string, QueueScope>();
+  const reservations = new Map<string, QueueReservation>();
+  let nextToken = 0;
   const owner = (name: string, scope: QueueScope | undefined): string | undefined => {
     if (scope === undefined) return undefined;
-    return [...claims]
+    const claimed = [...claims]
       .filter(([other, claimed]) => other !== name && sameQueue(scope, claimed, aliases))
       .map(([other]) => other)
+      .sort()[0];
+    if (claimed !== undefined) return claimed;
+    return [...reservations.values()]
+      .filter(
+        (reservation) =>
+          reservation.name !== name &&
+          reservation.scope !== undefined &&
+          sameQueue(scope, reservation.scope, aliases),
+      )
+      .map((reservation) => reservation.name)
       .sort()[0];
   };
   return {
@@ -298,6 +336,28 @@ export function createQueueClaims(aliases: TeamAliases): QueueClaims {
     },
     release(name) {
       claims.delete(name);
+    },
+    reserve(name, scope) {
+      if (reservations.has(name)) return { busy: true };
+      const taken = owner(name, scope);
+      if (taken !== undefined) return { owner: taken };
+      const reservation = { name, token: ++nextToken, scope };
+      reservations.set(name, reservation);
+      return { reservation };
+    },
+    commit(reservation) {
+      if (reservations.get(reservation.name)?.token !== reservation.token) return undefined;
+      const taken = owner(reservation.name, reservation.scope);
+      if (taken !== undefined) return taken;
+      reservations.delete(reservation.name);
+      if (reservation.scope === undefined) claims.delete(reservation.name);
+      else claims.set(reservation.name, reservation.scope);
+      return undefined;
+    },
+    releaseReservation(reservation) {
+      if (reservations.get(reservation.name)?.token === reservation.token) {
+        reservations.delete(reservation.name);
+      }
     },
   };
 }

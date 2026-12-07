@@ -84,6 +84,7 @@ import {
   linearAdoptionView,
   parseLinearAdoptBody,
   prepareLinearAdoption,
+  repoTaskSourceConflict,
   validateLinearAdoption,
   writeLinearAdoption,
 } from "./linear/adopt.ts";
@@ -102,6 +103,7 @@ import {
   projectLoopSpec,
   projectPrefix,
   projectRepos,
+  type QueueReservation,
   type QueueScope,
   queueScope,
   SHARED_SOURCE_CHECK,
@@ -2049,11 +2051,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   };
 
   /**
-   * After an adoption: transfer the queue claim, then refresh the running loop's source and
-   * `[linear]` mapping, so the next tick and every write use the confirmed structure
+   * After an adoption: transfer the queue reservation, then refresh the running loop's source
+   * and `[linear]` mapping, so the next tick and every write use the confirmed structure
    * (MET-460, D-096). A Markdown Project that adopts Linear gets a rebuilt source.
    */
-  const refreshAdoption = async (unit: Unit): Promise<void> => {
+  const refreshAdoption = async (unit: Unit, reservation?: QueueReservation): Promise<void> => {
     const merged = await loadConfigForRepo({
       globalDir: deps.globalDir,
       repoDir: unit.spec.repoDir,
@@ -2068,6 +2070,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ...(merged.linear.milestone === undefined ? {} : { milestone: merged.linear.milestone }),
       ...(merged.linear.area_labels === undefined ? {} : { areaLabels: merged.linear.area_labels }),
     };
+    // The source switch is this step: replace the old claim with the reserved queue in one
+    // synchronous move, so a sibling can never take either queue between the writes (R2).
+    const nextScope = queueScope("linear", merged);
+    const taken =
+      reservation === undefined
+        ? queueClaims.claim(unit.spec.name, nextScope)
+        : queueClaims.commit(reservation);
+    if (taken !== undefined) {
+      throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(taken));
+    }
     const built = unit.active;
     if (built === undefined) {
       // No loop runs yet. An injected source (tests, embedders) still takes the new mapping,
@@ -2075,12 +2087,6 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       deps.linear?.refreshMapping?.(mapping);
       unit.publishOnChange();
       return;
-    }
-    const nextScope = queueScope("linear", merged);
-    // The owner check ran before the write; this synchronous claim closes the gap.
-    const taken = queueClaims.claim(unit.spec.name, nextScope);
-    if (taken !== undefined) {
-      throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(taken));
     }
     let source: TaskSource = built.linear;
     if (built.source !== "linear" || built.linear.refreshMapping === undefined) {
@@ -2225,11 +2231,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           );
         }
         const parsed = parseLinearAdoptBody(body);
+        // R4: the repo layer merges last, so a `task_source = "markdown"` there would win
+        // after a restart while the live source switches to Linear. Refuse before any write.
+        const conflict = await repoTaskSourceConflict(unit.spec.repoDir);
+        if (conflict !== undefined) {
+          throw new HttpError(
+            409,
+            "task_source_conflict",
+            `Project "${unit.spec.name}" cannot adopt Linear: ${conflict.file} sets task_source = "${conflict.source}", which wins over the Project after a restart. Remove it or set task_source = "linear".`,
+          );
+        }
         const client = await surveyClient(unit);
-        // R2: reserve the new queue before any remote or config write. The claim is taken in
-        // one synchronous step, so a sibling cannot take the scope during the awaits below.
-        const previous = queueClaims.current(unit.spec.name);
-        let written = false;
+        // R2: reserve the new queue before any remote or config write. The old claim stays
+        // until the source switch, so the live loop's queue never goes unguarded.
+        let reservation: QueueReservation | undefined;
         try {
           // A fresh survey checks every name the owner confirmed (D-096).
           const survey = await surveyWorkspace(client);
@@ -2248,10 +2263,18 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             repoDir: unit.spec.repoDir,
           });
           const nextScope = queueScope("linear", { ...current, linear });
-          const taken = queueClaims.claim(unit.spec.name, nextScope);
-          if (taken !== undefined) {
-            throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(taken));
+          const reserved = queueClaims.reserve(unit.spec.name, nextScope);
+          if (reserved.busy === true) {
+            throw new HttpError(
+              409,
+              "busy",
+              `Project "${unit.spec.name}" is already adopting a Linear workspace.`,
+            );
           }
+          if (reserved.owner !== undefined) {
+            throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(reserved.owner));
+          }
+          reservation = reserved.reservation;
           // R8: validate the whole edited config before creating any remote state.
           const configPath = join(projectDir, "config.toml");
           const write = {
@@ -2263,8 +2286,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           // R5: the final edit re-reads and validates under the config lock, so a save that
           // landed during the remote call survives instead of being overwritten.
           await writeLinearAdoption(configPath, write);
-          written = true;
-          await refreshAdoption(unit);
+          await refreshAdoption(unit, reservation);
           const merged = await loadConfigForRepo({
             globalDir: deps.globalDir,
             repoDir: unit.spec.repoDir,
@@ -2274,11 +2296,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             ...(Object.keys(created).length === 0 ? {} : { createdStates: created }),
           };
         } catch (error) {
-          if (!written) {
-            // Nothing reached config.toml: put the old claim back, or release the new one.
-            if (previous === undefined) queueClaims.release(unit.spec.name);
-            else queueClaims.claim(unit.spec.name, previous);
-          }
+          // Release only this request's reservation; never touch a claim another request took.
+          if (reservation !== undefined) queueClaims.releaseReservation(reservation);
           if (error instanceof LinearError) {
             throw new HttpError(502, "linear_error", error.message);
           }
