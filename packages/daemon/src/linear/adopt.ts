@@ -14,6 +14,7 @@ import {
   type LinearStateMap,
   type LinearSurvey,
   type LinearSurveyTeam,
+  type TaskSourceId,
 } from "@harnessd/shared";
 import { applyRootKey, applyTableKey, applyTableValue, withFileLock } from "../config/edit.ts";
 import { parseConfigText } from "../config/load.ts";
@@ -93,17 +94,21 @@ export function parseLinearAdoptBody(body: unknown): LinearAdoptRequest {
     throw invalid('team_id is required, e.g. "MET"', { team_id: "Enter a team key or id." });
   }
   const out: LinearAdoptRequest = { team_id };
+  // An empty or null project or milestone means none (MET-460 R5): the chat omits them,
+  // and an old client that sent "" still saves the explicit "none" the adoption writes.
+  if (body.project !== undefined && body.project !== null && typeof body.project !== "string") {
+    throw invalid("project must be a string", { project: "Enter a project name or id." });
+  }
   const project = nonEmpty(body.project);
-  if (body.project !== undefined && project === undefined) {
-    throw invalid("project must be a non-empty string", { project: "Enter a project name or id." });
-  }
   if (project !== undefined) out.project = project;
-  const milestone = nonEmpty(body.milestone);
-  if (body.milestone !== undefined && milestone === undefined) {
-    throw invalid("milestone must be a non-empty string", {
-      milestone: "Enter a milestone name or id.",
-    });
+  if (
+    body.milestone !== undefined &&
+    body.milestone !== null &&
+    typeof body.milestone !== "string"
+  ) {
+    throw invalid("milestone must be a string", { milestone: "Enter a milestone name or id." });
   }
+  const milestone = nonEmpty(body.milestone);
   if (milestone !== undefined) out.milestone = milestone;
   if (body.states !== undefined) {
     if (!isPlainObject(body.states)) {
@@ -168,14 +173,14 @@ export interface TaskSourceConflict {
   source: string;
 }
 
-/**
- * The repo layer merges after the Project layer, so its explicit `task_source` would still
- * select Markdown after a restart, while the live source switches to Linear. The adopt route
- * checks this before any write, so the saved config and the running loop never disagree.
- */
-export async function repoTaskSourceConflict(
-  repoDir: string,
-): Promise<TaskSourceConflict | undefined> {
+interface RepoLayerConfig {
+  file: string;
+  taskSource?: TaskSourceId;
+  linear?: LinearConfig;
+}
+
+/** The repo layer's config, when the repo has one (MET-460 R1, R4). */
+async function readRepoLayerConfig(repoDir: string): Promise<RepoLayerConfig | undefined> {
   const file = join(repoDir, ".harnessd", "config.toml");
   let text: string;
   try {
@@ -185,8 +190,92 @@ export async function repoTaskSourceConflict(
     throw error;
   }
   const parsed = parseConfigText(text, file, "repo");
-  if (parsed.task_source === undefined || parsed.task_source === "linear") return undefined;
-  return { file, source: parsed.task_source };
+  return {
+    file,
+    ...(parsed.task_source === undefined ? {} : { taskSource: parsed.task_source }),
+    ...(parsed.linear === undefined ? {} : { linear: parsed.linear }),
+  };
+}
+
+/**
+ * The repo layer merges after the Project layer, so its explicit `task_source` would still
+ * select Markdown after a restart, while the live source switches to Linear. The adopt route
+ * checks this before any write, so the saved config and the running loop never disagree.
+ */
+export async function repoTaskSourceConflict(
+  repoDir: string,
+): Promise<TaskSourceConflict | undefined> {
+  const repo = await readRepoLayerConfig(repoDir);
+  if (repo?.taskSource === undefined || repo.taskSource === "linear") return undefined;
+  return { file: repo.file, source: repo.taskSource };
+}
+
+/** The repo layer's `[linear]` table, which merges over the Project's confirmed mapping (R1). */
+export async function repoLinearConfig(repoDir: string): Promise<LinearConfig | undefined> {
+  return (await readRepoLayerConfig(repoDir))?.linear;
+}
+
+/**
+ * Why a repo `[linear]` override cannot sit under the confirmed mapping (MET-460 R1). The repo
+ * layer wins the merge, so a different team, project or milestone would poll another queue
+ * than the one the adoption checked and reserved. The route refuses before any write.
+ */
+export function linearOverrideConflict(
+  survey: LinearSurvey,
+  plan: LinearAdoptionPlan,
+  override: LinearConfig | undefined,
+): string | undefined {
+  if (override === undefined) return undefined;
+  const teamName = override.team_id?.trim();
+  if (teamName !== undefined && teamName !== "") {
+    const team = survey.teams.find(
+      (candidate) =>
+        candidate.id === teamName ||
+        sameName(candidate.key, teamName) ||
+        sameName(candidate.name, teamName),
+    );
+    if (team === undefined) {
+      return `the repo [linear] team "${teamName}" is not in this workspace`;
+    }
+    if (team.id !== plan.team.id) {
+      return `the repo [linear] team "${team.key}" is not the confirmed team "${plan.team.key}"`;
+    }
+  }
+  const projectName = override.project?.trim();
+  if (projectName !== undefined) {
+    if (projectName === "") {
+      if (plan.projectId !== undefined) {
+        return `the repo [linear] sets no project, but the confirmed mapping uses "${plan.project}"`;
+      }
+    } else {
+      const project = plan.team.projects.find(
+        (candidate) => candidate.id === projectName || sameName(candidate.name, projectName),
+      );
+      if (project === undefined) {
+        return `the repo [linear] project "${projectName}" is not in team "${plan.team.key}"`;
+      }
+      if (project.id !== plan.projectId) {
+        return `the repo [linear] project "${project.name}" is not the confirmed project "${plan.project || "none"}"`;
+      }
+    }
+  }
+  const milestoneName = override.milestone?.trim();
+  if (milestoneName !== undefined) {
+    if (milestoneName === "") {
+      if (plan.milestone !== "") {
+        return `the repo [linear] sets no milestone, but the confirmed mapping uses "${plan.milestone}"`;
+      }
+    } else {
+      const project = plan.team.projects.find((candidate) => candidate.id === plan.projectId);
+      const milestone = project?.milestones.find(
+        (candidate) => candidate.id === milestoneName || sameName(candidate.name, milestoneName),
+      );
+      if (milestone === undefined || milestone.name !== plan.milestone) {
+        return `the repo [linear] milestone "${milestoneName}" is not the confirmed milestone "${plan.milestone || "none"}"`;
+      }
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -273,13 +362,17 @@ export function validateLinearAdoption(
   let areaLabels: string[] = [];
   if (body.area_labels !== undefined) {
     const names: string[] = [];
+    const unknown: string[] = [];
     for (const label of body.area_labels) {
       const found = team.labels.find((candidate) => sameName(candidate.name, label));
       if (found === undefined) {
-        fields.area_labels = `Unknown label "${label}".`;
+        if (!unknown.includes(label)) unknown.push(label);
       } else if (!names.includes(found.name)) {
         names.push(found.name);
       }
+    }
+    if (unknown.length > 0) {
+      fields.area_labels = `Unknown labels ${unknown.map((label) => `"${label}"`).join(", ")}.`;
     }
     areaLabels = names;
   }
@@ -358,6 +451,8 @@ export function applyLinearAdoption(text: string, linear: LinearAdoptionWrite): 
   next = applyTableValue(next, "linear", "area_labels", tomlStrings(linear.area_labels));
   next = applyTableKey(next, "linear", "title_pattern", linear.title_pattern);
   next = applyTableKey(next, "linear", "body_template", linear.body_template);
+  // The confirmed mapping clears the pending marker a new Project starts with (MET-460 R3).
+  next = applyTableValue(next, "linear", "adopted", "true");
   for (const key of LINEAR_STATE_KEYS) {
     next = applyTableKey(next, "linear.states", key, linear.states[key]);
   }
@@ -398,12 +493,16 @@ export async function writeLinearAdoption(
 }
 
 /**
- * True when the saved `[linear]` table counts as adopted (D-096): it has an `adopted_at`, or
- * it predates the mapping keys and has none of them. A config with no team is not adopted.
+ * True when the saved `[linear]` table counts as adopted (D-096, MET-460 R3): an explicit
+ * `adopted = false` is the pending marker a new Project starts with, so it is not adopted
+ * even with a team. `adopted = true` or an `adopted_at` is the owner's confirmation. A config
+ * that predates the new keys has no marker and already counts as adopted, so an existing
+ * Project never stops.
  */
 export function isLinearAdopted(linear: LinearConfig | undefined): boolean {
   if (linear?.team_id?.trim() === undefined || linear.team_id.trim() === "") return false;
-  if (linear.adopted_at !== undefined) return true;
+  if (linear.adopted === false) return false;
+  if (linear.adopted === true || linear.adopted_at !== undefined) return true;
   return (
     linear.states === undefined &&
     linear.milestone === undefined &&

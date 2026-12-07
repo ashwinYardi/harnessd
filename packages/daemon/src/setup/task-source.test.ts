@@ -97,7 +97,7 @@ test("POST /api/task-source rejects an unknown source and writes nothing", async
 test("applyRootKey replaces a root key, inserts before the first table and keeps comments", () => {
   assert.equal(
     applyRootKey('# c\ntask_source = "linear" # keep\n[a]\nx = 1\n', "task_source", "markdown"),
-    '# c\ntask_source = "markdown"\n[a]\nx = 1\n',
+    '# c\ntask_source = "markdown" # keep\n[a]\nx = 1\n',
   );
   assert.equal(
     applyRootKey('# header\n\n[a]\ntask_source = "x"\n', "task_source", "markdown"),

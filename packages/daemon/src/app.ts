@@ -82,8 +82,10 @@ import { createGhCli, type GitHub } from "./github/client.ts";
 import {
   createAdoptionStates,
   linearAdoptionView,
+  linearOverrideConflict,
   parseLinearAdoptBody,
   prepareLinearAdoption,
+  repoLinearConfig,
   repoTaskSourceConflict,
   validateLinearAdoption,
   writeLinearAdoption,
@@ -2051,9 +2053,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   };
 
   /**
-   * After an adoption: transfer the queue reservation, then refresh the running loop's source
-   * and `[linear]` mapping, so the next tick and every write use the confirmed structure
-   * (MET-460, D-096). A Markdown Project that adopts Linear gets a rebuilt source.
+   * After an adoption: refresh the Project config and, at the next tick boundary, transfer the
+   * queue reservation and swap the task source. A tick that already read Ready issues from the
+   * old queue finishes on the old source before the switch, so a sibling can never dispatch the
+   * same work and the old claim stays until that tick settles (MET-460 R2).
    */
   const refreshAdoption = async (unit: Unit, reservation?: QueueReservation): Promise<void> => {
     const merged = await loadConfigForRepo({
@@ -2070,55 +2073,91 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ...(merged.linear.milestone === undefined ? {} : { milestone: merged.linear.milestone }),
       ...(merged.linear.area_labels === undefined ? {} : { areaLabels: merged.linear.area_labels }),
     };
-    // The source switch is this step: replace the old claim with the reserved queue in one
-    // synchronous move, so a sibling can never take either queue between the writes (R2).
     const nextScope = queueScope("linear", merged);
-    const taken =
-      reservation === undefined
-        ? queueClaims.claim(unit.spec.name, nextScope)
-        : queueClaims.commit(reservation);
-    if (taken !== undefined) {
-      throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(taken));
-    }
+    const commitClaim = (): void => {
+      const taken =
+        reservation === undefined
+          ? queueClaims.claim(unit.spec.name, nextScope)
+          : queueClaims.commit(reservation);
+      if (taken !== undefined) {
+        throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(taken));
+      }
+    };
     const built = unit.active;
     if (built === undefined) {
       // No loop runs yet. An injected source (tests, embedders) still takes the new mapping,
       // and the next Start builds the real source from this config.
+      commitClaim();
       deps.linear?.refreshMapping?.(mapping);
       unit.publishOnChange();
       return;
     }
-    let source: TaskSource = built.linear;
-    if (built.source !== "linear" || built.linear.refreshMapping === undefined) {
-      const entry = taskSources.get("linear");
-      const rebuilt =
-        deps.linear ??
-        entry?.create({
-          config: merged,
-          linearKey: () =>
-            secrets.value(
-              "linear.api_key",
-              unit.spec.projectDir === undefined ? undefined : unit.spec.name,
-            ),
-          repoDir: unit.spec.repoDir,
-          log,
-        });
-      if (rebuilt === undefined) {
-        throw new HttpError(409, "tasks.source", "The Linear source is not built.");
+    /** The source switch: commit the reserved queue only when no tick uses the old source. */
+    const applySwitch = (): void => {
+      commitClaim();
+      let source: TaskSource = built.linear;
+      if (built.source !== "linear" || built.linear.refreshMapping === undefined) {
+        const entry = taskSources.get("linear");
+        const rebuilt =
+          deps.linear ??
+          entry?.create({
+            config: merged,
+            linearKey: () =>
+              secrets.value(
+                "linear.api_key",
+                unit.spec.projectDir === undefined ? undefined : unit.spec.name,
+              ),
+            repoDir: unit.spec.repoDir,
+            log,
+          });
+        if (rebuilt === undefined) {
+          throw new HttpError(409, "tasks.source", "The Linear source is not built.");
+        }
+        source = rebuilt;
+        built.loop.refreshSource(rebuilt);
       }
-      source = rebuilt;
-      built.loop.refreshSource(rebuilt);
+      // Either branch now uses the merged mapping: a rebuilt source starts from the old config.
+      source.refreshMapping?.(mapping);
+      built.linear = source;
+      built.source = "linear";
+      built.sourceConfig = merged;
+      built.config = merged;
+      built.team = scope;
+      built.teamId = merged.linear.team_id;
+      built.loop.refreshLinear(merged.linear);
+      unit.publishOnChange();
+    };
+    const polling = group.polling();
+    if (!polling && !built.loop.busy() && !built.loop.polling()) {
+      applySwitch();
+      return;
     }
-    // Either branch now uses the merged mapping: a rebuilt source starts from the old config.
-    source.refreshMapping?.(mapping);
-    built.linear = source;
-    built.source = "linear";
-    built.sourceConfig = merged;
-    built.config = merged;
-    built.team = scope;
-    built.teamId = merged.linear.team_id;
-    built.loop.refreshLinear(merged.linear);
-    unit.publishOnChange();
+    // Stop new ticks, let the in-flight tick and its runs settle, then switch at the boundary.
+    built.loop.stop();
+    void built.loop
+      .idle()
+      .then(() => {
+        try {
+          applySwitch();
+        } catch (error) {
+          if (reservation !== undefined) queueClaims.releaseReservation(reservation);
+          log(
+            `${unit.spec.name}: the adoption switch did not apply: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+          return;
+        }
+        if (polling && group.polling()) built.loop.start();
+      })
+      .catch((error: unknown) => {
+        if (reservation !== undefined) queueClaims.releaseReservation(reservation);
+        log(
+          `${unit.spec.name}: the adoption switch did not apply: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      });
   };
 
   const projectSettings: Route[] = [
@@ -2242,6 +2281,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           );
         }
         const client = await surveyClient(unit);
+        // R1: the repo layer merges over the Project, so its [linear] table changes the team
+        // and project the loop will actually poll. Read it before any write.
+        const repoLinear = await repoLinearConfig(unit.spec.repoDir);
         // R2: reserve the new queue before any remote or config write. The old claim stays
         // until the source switch, so the live loop's queue never goes unguarded.
         let reservation: QueueReservation | undefined;
@@ -2249,6 +2291,14 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           // A fresh survey checks every name the owner confirmed (D-096).
           const survey = await surveyWorkspace(client);
           const plan = validateLinearAdoption(survey, parsed);
+          const overrideConflict = linearOverrideConflict(survey, plan, repoLinear);
+          if (overrideConflict !== undefined) {
+            throw new HttpError(
+              409,
+              "linear_override_conflict",
+              `Project "${unit.spec.name}" cannot adopt: ${overrideConflict}. Remove the repo [linear] override or make it match the confirmed mapping.`,
+            );
+          }
           const linear = {
             team_id: plan.teamId,
             project: plan.project,
@@ -2258,11 +2308,18 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             title_pattern: plan.titlePattern,
             body_template: plan.bodyTemplate,
           };
+          // The repo layer wins the merge: reserve the queue its team and project select.
+          const effective = {
+            ...linear,
+            ...(repoLinear?.team_id === undefined ? {} : { team_id: repoLinear.team_id }),
+            ...(repoLinear?.project === undefined ? {} : { project: repoLinear.project }),
+            ...(repoLinear?.milestone === undefined ? {} : { milestone: repoLinear.milestone }),
+          };
           const current = await loadConfigForRepo({
             globalDir: deps.globalDir,
             repoDir: unit.spec.repoDir,
           });
-          const nextScope = queueScope("linear", { ...current, linear });
+          const nextScope = queueScope("linear", { ...current, linear: effective });
           const reserved = queueClaims.reserve(unit.spec.name, nextScope);
           if (reserved.busy === true) {
             throw new HttpError(

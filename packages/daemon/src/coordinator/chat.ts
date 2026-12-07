@@ -30,7 +30,7 @@ import { resolveAgentConfig, resolveFallbacks } from "../config/merge.ts";
 import { type BodySpec, parseBody } from "../server/body.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, JsonResult, type Route } from "../server/router.ts";
-import { buildChatPrompt } from "./chat-prompt.ts";
+import { buildChatPrompt, linearAdoptionNote } from "./chat-prompt.ts";
 import {
   coordinatorThreadDir,
   type NewCoordinatorItem,
@@ -810,6 +810,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         : lastCompactionSummary(t.items);
       const cold = meta.sessionId === undefined || switched;
       const linearConnected = (await options.linearKeyConnected?.()) ?? false;
+      // A resumed session opened before the key was connected has the old base prompt. The
+      // proposal turn carries the adoption instructions again, so it still asks the cards and
+      // gets the final confirmation (MET-460 R4).
+      const proposalTurn = text === LINEAR_CONNECT_MESSAGE;
       const prompt = cold
         ? `${await buildChatPrompt({
             repoDir: options.repoDir,
@@ -822,7 +826,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
               : { project: options.project }),
             ...(summary === undefined || summary === "" ? {} : { summary }),
           })}\n## Owner message\n\n${text}\n`
-        : text;
+        : proposalTurn
+          ? `${linearAdoptionNote(options.config().linear)}\n## Owner message\n\n${text}\n`
+          : text;
       if (switched || meta.harness === undefined) {
         await t.updateMeta({
           harness: live.harness,

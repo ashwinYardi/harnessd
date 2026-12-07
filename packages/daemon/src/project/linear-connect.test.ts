@@ -1084,9 +1084,6 @@ test("an adoption keeps the old queue claim until the source switch (MET-460 R2)
     await app.prepare();
     await app.begin([]);
     assert.equal(app.loops.list().length, 2, "one polls WEB; two polls its markdown tasks");
-    await app.start();
-    await app.linear()?.listReady();
-    assert.equal(fake.readyFilters.at(-1), "Todo", "one already polls WEB's mapped Ready state");
 
     const adopt = (name: string, body: unknown) =>
       fetch(`${daemon.url}/api/projects/${name}/linear/adopt`, {
@@ -1142,6 +1139,251 @@ test("an adoption keeps the old queue claim until the source switch (MET-460 R2)
     // The switch released WEB, so the sibling may adopt it now.
     const second = await adopt("two", toWeb);
     assert.equal(second.status, 200, await second.clone().text());
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("a Project added from the app starts only after the owner adopts (MET-460 R3)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-linear-add-pending-"));
+  roots.push(root);
+  const globalDir = join(root, "global");
+  const uiDir = join(root, "ui");
+  await mkdir(uiDir, { recursive: true });
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
+  const baseRepo = join(root, "base");
+  const freshRepo = join(root, "fresh");
+  for (const repo of [baseRepo, freshRepo]) {
+    await mkdir(join(repo, ".harnessd"), { recursive: true });
+    execFileSync("git", ["init", "--quiet"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/example/repo.git"], {
+      cwd: repo,
+    });
+  }
+  const baseDir = join(globalDir, "projects", "base");
+  await mkdir(baseDir, { recursive: true });
+  await writeFile(
+    join(baseDir, "config.toml"),
+    [`repos = [${JSON.stringify(baseRepo)}]`, 'task_source = "markdown"', ""].join("\n"),
+  );
+
+  const fake = fixtureFetch();
+  const env = { HARNESSD_HOME: globalDir, LINEAR_API_KEY: "lin_api_global" };
+  const config = await loadConfigForRepo({ globalDir, repoDir: baseRepo });
+  const checks = (statusOptions: StatusOptions): Promise<Check[]> =>
+    runStatus({ ...statusOptions, connectionsOnly: ["linear"] });
+  const app = await createApp({
+    repoDir: baseRepo,
+    globalDir,
+    env,
+    config,
+    status: { repoDir: baseRepo, globalDir, env, fetch: fake.fetch },
+    checks,
+    log: () => {},
+    permissionMode: "auto",
+    uiDir,
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    assert.equal(app.loops.list().length, 1, "only the markdown base Project runs");
+
+    const added = await fetch(`${daemon.url}/api/projects`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: "fresh",
+        repos: [freshRepo],
+        taskSource: "linear",
+        linear: { teamId: "OPS" },
+      }),
+    });
+    assert.equal(added.status, 201, await added.clone().text());
+    const configPath = join(globalDir, "projects", "fresh", "config.toml");
+    assert.match(await readFile(configPath, "utf8"), /adopted = false/);
+
+    const saved = await fetch(`${daemon.url}/api/projects/fresh/secrets/linear.api_key`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: "lin_api_project" }),
+    });
+    assert.equal(saved.status, 200, await saved.clone().text());
+
+    const started = await fetch(`${daemon.url}/api/projects/fresh/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(started.status, 409, await started.clone().text());
+    const view = (await started.json()) as { error: string; message: string };
+    assert.equal(view.error, "setup_incomplete");
+    assert.match(view.message, /linear\.adopted/);
+    assert.equal(app.loops.list().length, 1, "nothing dispatches before adoption");
+    assert.deepEqual(fake.readyFilters, [], "no Ready read reaches the workspace before adoption");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("an adoption switches at the tick boundary, not mid-tick (MET-460 R2)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-linear-tick-boundary-"));
+  roots.push(root);
+  const globalDir = join(root, "global");
+  const uiDir = join(root, "ui");
+  await mkdir(uiDir, { recursive: true });
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
+  const repoOne = join(root, "one");
+  const repoTwo = join(root, "two");
+  for (const repo of [repoOne, repoTwo]) {
+    await mkdir(join(repo, ".harnessd"), { recursive: true });
+    execFileSync("git", ["init", "--quiet"], { cwd: repo });
+  }
+  const oneDir = join(globalDir, "projects", "one");
+  const twoDir = join(globalDir, "projects", "two");
+  await mkdir(oneDir, { recursive: true });
+  await mkdir(twoDir, { recursive: true });
+  await writeFile(
+    join(oneDir, "config.toml"),
+    [
+      `repos = [${JSON.stringify(repoOne)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "WEB"',
+      "",
+      "[linear.states]",
+      'ready = "Todo"',
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(twoDir, "config.toml"),
+    [`repos = [${JSON.stringify(repoTwo)}]`, 'task_source = "markdown"', ""].join("\n"),
+  );
+
+  const fake = fixtureFetch();
+  let releaseTick = () => {};
+  const tickGate = new Promise<void>((resolve) => {
+    releaseTick = resolve;
+  });
+  let markTick = () => {};
+  const tickStarted = new Promise<void>((resolve) => {
+    markTick = resolve;
+  });
+  let held = false;
+  const mappings: Array<{ teamId?: string; projectId?: string }> = [];
+  const unused = async (): Promise<never> => {
+    throw new Error("the boundary test never writes");
+  };
+  const source = {
+    listReady: async () => [],
+    listReadyContaining: async () => [],
+    listChildren: async () => [],
+    getIssue: unused,
+    readIssue: unused,
+    createIssue: unused,
+    updateIssue: unused,
+    updateDescription: unused,
+    moveTo: unused,
+    comment: unused,
+    createSubIssue: unused,
+    createBlocksRelation: unused,
+    probe: async () => "viewer",
+    listBoard: async () => [],
+    listBoardChildren: async () => [],
+    readTick: async () => {
+      if (!held) {
+        held = true;
+        markTick();
+        await tickGate;
+      }
+      return [];
+    },
+    refreshMapping: (mapping: { teamId?: string; projectId?: string }) => {
+      mappings.push(mapping);
+    },
+  } as unknown as TaskSource;
+  const env = { HARNESSD_HOME: globalDir, LINEAR_API_KEY: "lin_api_global" };
+  const config = await loadConfigForRepo({ globalDir, repoDir: repoOne });
+  const app = await createApp({
+    repoDir: repoOne,
+    globalDir,
+    env,
+    config,
+    status: { repoDir: repoOne, globalDir, env, fetch: fake.fetch },
+    checks: async () => [],
+    log: () => {},
+    linear: source,
+    permissionMode: "auto",
+    uiDir,
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    app.loops.start();
+    // The tick is in flight, holding the old WEB Ready read.
+    await tickStarted;
+
+    const adopt = (name: string, body: unknown) =>
+      fetch(`${daemon.url}/api/projects/${name}/linear/adopt`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const toOps = {
+      team_id: "OPS",
+      project: "Atlas",
+      milestone: "Beta",
+      states: {
+        backlog: "Backlog",
+        ready: "Todo",
+        in_progress: "Doing",
+        in_review: "Blocked",
+        done: "Done",
+        needs_input: "Needs input",
+        canceled: "Canceled",
+      },
+      createStates: ["backlog", "needs_input"],
+    };
+    const adopted = await adopt("one", toOps);
+    assert.equal(adopted.status, 200, await adopted.clone().text());
+
+    // The in-flight tick still uses WEB, so its claim stays and no new mapping is applied.
+    assert.deepEqual(mappings, [], "no call uses the new source while the tick runs");
+    const web = {
+      team_id: "WEB",
+      states: {
+        backlog: "Backlog",
+        ready: "Todo",
+        in_progress: "In Progress",
+        in_review: "Review",
+        done: "Done",
+        needs_input: "Needs input",
+        canceled: "Canceled",
+      },
+      createStates: ["backlog", "in_review", "needs_input", "canceled"],
+    };
+    const refused = await adopt("two", web);
+    assert.equal(refused.status, 409, "the old claim still guards WEB");
+    assert.equal(((await refused.json()) as { error: string }).error, "tasks.source.shared");
+
+    releaseTick();
+    const applied = mappings as Array<{ teamId?: string }>;
+    for (let i = 0; i < 600; i++) {
+      if (applied.some((mapping) => mapping.teamId === "OPS")) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(
+      applied.some((mapping) => mapping.teamId === "OPS"),
+      true,
+      "the switch applies after the tick settles",
+    );
+    const second = await adopt("two", web);
+    assert.equal(second.status, 200, "the old queue is free after the switch");
   } finally {
     await daemon.close();
     app.close();

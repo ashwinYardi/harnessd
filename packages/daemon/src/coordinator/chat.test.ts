@@ -523,6 +523,34 @@ test("the base prompt names the active task source and drops Linear wording for 
   assert.match(run3.task.prompt, /harnessd ctl linear adopt/);
 });
 
+test("a resumed chat opened before the key gets the adoption instructions on the proposal turn (MET-460 R4)", async () => {
+  const { home, repo } = await tempRoot();
+  let connected = false;
+  const h = makeChat({
+    home,
+    repo,
+    taskSource: "markdown",
+    linearKeyConnected: () => connected,
+  });
+  // Open the session before any Linear key: its base prompt has no adoption workflow.
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-before-connect" });
+  const first = await waitFor(() => h.fake.runs[0]);
+  first.finish({ text: "Hello.", sessionId: "session-before" });
+  await idle(h.chat);
+
+  connected = true;
+  const connectedTurn = await h.chat.linearConnected();
+  assert.ok(connectedTurn.turn !== undefined);
+  const run = await waitFor(() => h.fake.runs[1]);
+  assert.equal(run.task.resumeSessionId, "session-before", "the turn resumes the open session");
+  assert.match(run.task.prompt, /Run harnessd ctl linear survey/);
+  assert.match(run.task.prompt, /question card/);
+  assert.match(run.task.prompt, /final confirmation card/);
+  assert.match(run.task.prompt, /harnessd ctl linear adopt --json/);
+  run.finish({ text: "Here is the proposal.", sessionId: "session-before" });
+  await idle(h.chat);
+});
+
 test("linearAdoptionNote asks for a proposal before adoption and names the adopted pattern after (MET-460)", () => {
   const before = linearAdoptionNote({ team_id: "OPS" });
   assert.match(before, /harnessd ctl linear survey/);

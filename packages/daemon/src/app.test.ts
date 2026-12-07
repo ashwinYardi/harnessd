@@ -1568,6 +1568,88 @@ test("adopt refuses a repo task_source that would win after a restart (MET-460 R
   }
 });
 
+test("adopt refuses a repo [linear] override that changes the confirmed team (MET-460 R1)", async () => {
+  const teams = (key: string, id: string) => ({
+    id,
+    key,
+    name: key,
+    states: {
+      nodes: [
+        { id: `${id}-todo`, name: "Todo", type: "unstarted", position: 0 },
+        { id: `${id}-doing`, name: "Doing", type: "started", position: 1 },
+        { id: `${id}-done`, name: "Done", type: "completed", position: 2 },
+        { id: `${id}-canceled`, name: "Canceled", type: "canceled", position: 3 },
+      ],
+    },
+    labels: { nodes: [{ id: `${id}-label`, name: "area:api" }] },
+    projects: { nodes: [] },
+  });
+  const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { query: string };
+    if (/query SurveyIssues/.test(body.query)) {
+      return Response.json({
+        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
+      });
+    }
+    return Response.json({
+      data: {
+        teams: { nodes: [teams("OPS", "team-ops"), teams("WEB", "team-web")] },
+      },
+    });
+  }) as typeof fetch;
+  let configText = "";
+  let configPath = "";
+  const { app } = await makeApp({
+    key: "lin_api_project",
+    statusFetch,
+    files: ({ repo, globalDir }) => {
+      configPath = join(globalDir, "projects", "app", "config.toml");
+      configText = [
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n");
+      return {
+        // The repo layer merges last, so its team would win over the confirmed OPS.
+        [join(repo, ".harnessd", "config.toml")]:
+          'task_source = "linear"\n\n[linear]\nteam_id = "WEB"\n',
+        [configPath]: configText,
+      };
+    },
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        states: {
+          backlog: "Backlog",
+          ready: "Todo",
+          in_progress: "Doing",
+          in_review: "Review",
+          done: "Done",
+          needs_input: "Needs input",
+          canceled: "Canceled",
+        },
+        createStates: ["backlog", "in_review", "needs_input"],
+      }),
+    });
+    assert.equal(answer.status, 409);
+    const body = (await answer.json()) as { error: string; message: string };
+    assert.equal(body.error, "linear_override_conflict");
+    assert.match(body.message, /repo \[linear\] team "WEB"/);
+    assert.equal(readFileSync(configPath, "utf8"), configText, "a refused adopt writes nothing");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
 test("GET adoption answers the saved mapping, unadopted before a confirmation (MET-460)", async () => {
   const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
     [join(globalDir, "projects", "app", "config.toml")]: [

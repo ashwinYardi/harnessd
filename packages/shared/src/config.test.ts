@@ -752,6 +752,7 @@ test("the [linear] mapping keys parse in a Project or repo layer, and an old con
         needs_input: "Blocked",
       },
       area_labels: ["area:api", "area:ui"],
+      adopted: false,
       adopted_at: "2026-12-06T10:00:00.000Z",
     },
   };
@@ -792,6 +793,16 @@ test("an empty [linear] project or milestone is none, so it clears a global valu
   assert.deepEqual(parseConfigFile({ linear: { project: "", milestone: "" } }, FILE), {
     linear: { project: "", milestone: "" },
   });
+});
+
+test("the [linear] pending marker parses only as a boolean (MET-460 R3)", () => {
+  assert.deepEqual(parseConfigFile({ linear: { adopted: false } }, FILE), {
+    linear: { adopted: false },
+  });
+  rejects(
+    { linear: { adopted: "no" } },
+    `${FILE}: linear.adopted: expected true or false, got "no"`,
+  );
 });
 
 test("an unknown [linear.states] key or a non-string value is a config error", () => {

@@ -85,6 +85,34 @@ function valueComment(lines: readonly string[], start: number, end: number): str
   return trailingComment(lines[start] ?? "") ?? trailingComment(lines[end - 1] ?? "");
 }
 
+/** Every comment inside a multiline value, in order, as standalone `# ...` lines. */
+function interiorComments(lines: readonly string[], start: number, end: number): string[] {
+  const out: string[] = [];
+  for (let i = start + 1; i < end - 1; i++) {
+    const line = lines[i] ?? "";
+    const tail = trailingComment(line);
+    if (tail !== undefined) out.push(tail);
+  }
+  return out;
+}
+
+/**
+ * The first table header after the root keys, following each value to its closing line so a
+ * multiline array or inline table is never read as a header (MET-460 R7).
+ */
+function firstTableLine(lines: readonly string[]): number {
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i] ?? "";
+    if (/^\s*\[/.test(line)) return i;
+    if (/^\s*[A-Za-z0-9_.-]+\s*=/.test(line)) {
+      i = valueEnd(lines, i);
+      continue;
+    }
+    i++;
+  }
+  return lines.length;
+}
+
 /**
  * Sets `key` in `[table]` to a preformatted TOML value, or removes it when `value` is null.
  * The caller formats an array, an inline table or a string with its own quotes. Every other
@@ -115,8 +143,16 @@ export function applyTableValue(
       else {
         const start = header + 1 + at;
         const stop = valueEnd(lines, start);
-        const comment = valueComment(lines, start, stop);
-        lines.splice(start, stop - start, comment === undefined ? line : `${line} ${comment}`);
+        const opening = trailingComment(lines[start] ?? "");
+        const closing = stop - 1 === start ? undefined : trailingComment(lines[stop - 1] ?? "");
+        const inner = interiorComments(lines, start, stop);
+        const inline = opening ?? closing;
+        const replacement = [`${line}${inline === undefined ? "" : ` ${inline}`}`];
+        // Keep the comments inside the old multiline value, then a closing comment that was
+        // not already on the new opening line (MET-460 R6).
+        replacement.push(...inner);
+        if (opening !== undefined && closing !== undefined) replacement.push(closing);
+        lines.splice(start, stop - start, ...replacement);
       }
     } else if (at !== -1) {
       const start = header + 1 + at;
@@ -145,23 +181,29 @@ export function applyTableValue(
  */
 export function applyRootKey(text: string, key: string, value: string | null): string {
   const lines = text === "" ? [] : text.replace(/\n$/, "").split("\n");
-  const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));
-  const rootEnd = firstTable === -1 ? lines.length : firstTable;
+  const rootEnd = firstTableLine(lines);
   const keyRe = new RegExp(`^\\s*${escapeRe(key)}\\s*=`);
   const at = lines.slice(0, rootEnd).findIndex((l) => keyRe.test(l));
   if (value === null) {
     if (at === -1) return text;
     lines.splice(at, 1);
   } else if (at !== -1) {
-    lines[at] = `${key} = ${JSON.stringify(value)}`;
+    const stop = valueEnd(lines, at);
+    const comment = valueComment(lines, at, stop);
+    const line = `${key} = ${JSON.stringify(value)}${comment === undefined ? "" : ` ${comment}`}`;
+    lines.splice(at, stop - at, line);
   } else {
     const line = `${key} = ${JSON.stringify(value)}`;
     let last = -1;
     lines.slice(0, rootEnd).forEach((l, i) => {
       if (/^\s*[A-Za-z0-9_.-]+\s*=/.test(l)) last = i;
     });
-    if (last !== -1) lines.splice(last + 1, 0, line);
-    else lines.splice(0, 0, line, ...(lines.length > 0 ? [""] : []));
+    if (last !== -1) {
+      // Insert after the full value, so a multiline root array stays valid TOML (MET-460 R7).
+      lines.splice(valueEnd(lines, last), 0, line);
+    } else {
+      lines.splice(0, 0, line, ...(lines.length > 0 ? [""] : []));
+    }
   }
   const out = lines
     .join("\n")

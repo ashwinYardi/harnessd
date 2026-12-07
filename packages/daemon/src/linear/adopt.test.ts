@@ -96,6 +96,30 @@ test("parseLinearAdoptBody checks the shape and never throws away a named state"
   assert.throws(() => parseLinearAdoptBody({ team_id: "OPS", extra: true }));
 });
 
+test("an empty or null project or milestone means none (MET-460 R5)", () => {
+  const empty = parseLinearAdoptBody({
+    team_id: "OPS",
+    project: "",
+    milestone: "",
+  });
+  assert.equal(empty.project, undefined);
+  assert.equal(empty.milestone, undefined);
+  const nulls = parseLinearAdoptBody({
+    team_id: "OPS",
+    project: null,
+    milestone: null,
+  });
+  assert.equal(nulls.project, undefined);
+  assert.equal(nulls.milestone, undefined);
+
+  const plan = validateLinearAdoption(
+    SURVEY,
+    parseLinearAdoptBody({ ...BODY, project: "", milestone: "" }),
+  );
+  assert.equal(plan.project, "");
+  assert.equal(plan.milestone, "");
+});
+
 test("validateLinearAdoption checks every name against the survey", () => {
   const plan = validateLinearAdoption(SURVEY, parseLinearAdoptBody(BODY));
   assert.equal(plan.teamId, "OPS");
@@ -158,6 +182,24 @@ test("two harnessd states mapped to one Linear state are refused before any writ
       assert.match(error.message, /in_progress/);
       assert.match(error.message, /in_review/);
       assert.equal(error.fields?.["states.in_review"] !== undefined, true);
+      return true;
+    },
+  );
+});
+
+test("every unknown area label is reported, not only the last (MET-460 R8)", () => {
+  assert.throws(
+    () =>
+      validateLinearAdoption(SURVEY, {
+        ...BODY,
+        area_labels: ["area:none", "area:missing"],
+      }),
+    (error: unknown) => {
+      assert.ok(error instanceof HttpError);
+      assert.equal(error.code, "invalid_body");
+      const detail = error.fields?.area_labels ?? "";
+      assert.match(detail, /area:none/);
+      assert.match(detail, /area:missing/);
       return true;
     },
   );
@@ -248,6 +290,7 @@ test("applyLinearAdoption writes only [linear] and keeps every comment and table
       project: string;
       milestone: string;
       area_labels: string[];
+      adopted: boolean;
       adopted_at: string;
       states: Record<string, string>;
     };
@@ -260,6 +303,7 @@ test("applyLinearAdoption writes only [linear] and keeps every comment and table
   assert.equal(toml.linear.milestone, "Beta");
   assert.deepEqual(toml.linear.area_labels, ["area:api", "area:ui"]);
   assert.equal(toml.linear.adopted_at, "2026-12-06T10:00:00.000Z");
+  assert.equal(toml.linear.adopted, true);
   assert.equal(toml.linear.states.ready, "Todo");
   assert.equal(toml.agents.coordinator.role, "coordinator");
   assert.equal(toml.daemon.port, 0);
@@ -383,5 +427,8 @@ test("isLinearAdopted matches the linear.adopted check", () => {
   assert.equal(isLinearAdopted({ team_id: "OPS", adopted_at: "2026-12-06T10:00:00.000Z" }), true);
   assert.equal(isLinearAdopted({ team_id: "OPS", states: { ready: "Todo" } }), false);
   assert.equal(isLinearAdopted({ team_id: "OPS", milestone: "Beta" }), false);
-  assert.equal(linearAdoptionView({ team_id: "OPS", states: { ready: "Todo" } }).adopted, false);
+  // A newly connected Project is pending until the owner confirms.
+  assert.equal(isLinearAdopted({ team_id: "OPS", adopted: false }), false);
+  assert.equal(linearAdoptionView({ team_id: "OPS", adopted: false }).adopted, false);
+  assert.equal(isLinearAdopted({ team_id: "OPS", adopted: true }), true);
 });

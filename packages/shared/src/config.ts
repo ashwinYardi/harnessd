@@ -159,6 +159,11 @@ export interface LinearConfig {
   title_pattern?: string;
   /** The confirmed issue body template; "" means none (MET-460, D-096). */
   body_template?: string;
+  /**
+   * False on a newly connected Project until the owner confirms the proposal (MET-460 R3).
+   * True after an adoption; absent on a config that predates the marker (the legacy path).
+   */
+  adopted?: boolean;
   /** ISO time the owner confirmed the coordinator's workspace proposal (D-096). */
   adopted_at?: string;
 }
@@ -1111,6 +1116,7 @@ export function parseConfigFile(
       "area_labels",
       "title_pattern",
       "body_template",
+      "adopted",
       "adopted_at",
     ]);
     const linear: LinearConfig = {};
@@ -1136,6 +1142,13 @@ export function parseConfigFile(
     }
     if (t.body_template !== undefined) {
       linear.body_template = c.text(t.body_template, "linear.body_template");
+    }
+    if (t.adopted !== undefined) {
+      if (typeof t.adopted !== "boolean") {
+        c.fail("linear.adopted", `expected true or false, got ${describe(t.adopted)}`);
+      } else {
+        linear.adopted = t.adopted;
+      }
     }
     if (t.adopted_at !== undefined) {
       const adopted = c.string(t.adopted_at, "linear.adopted_at");
