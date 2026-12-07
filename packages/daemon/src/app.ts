@@ -108,6 +108,7 @@ import { createBoardWriter, issueRoutes, withLinearErrors } from "./server/board
 import { type BodySpec, parseBody } from "./server/body.ts";
 import { createEventHub, type EventBus } from "./server/events.ts";
 import { createLogBuffer, type LogBuffer } from "./server/logs.ts";
+import { prDiffRoutes } from "./server/pr-diff.ts";
 import { HttpError, JsonResult, type Route } from "./server/router.ts";
 import { staticRoutes } from "./server/static.ts";
 import {
@@ -1646,6 +1647,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   const unitRoutes = (unit: Unit): Route[] => [
     ...unit.ui.routes.filter((route) => route.path !== "/api/logs"),
     ...issueRoutes(unit.boardWriter),
+    // The part's PR diff, checks, verdicts and gate (MET-472). `projectRoutes` adds the
+    // Project form, and gh runs in this Project's working repo, as the ship step does.
+    ...prDiffRoutes({
+      github: () => unit.github,
+      linear: () => runningLinear(),
+      shipped: () => runningLoop()?.shippedPrs() ?? {},
+      partPosts: (partId) => runningLoop()?.partPrPosts(partId) ?? {},
+      protectedPaths: () => (unit.active?.config ?? unit.setupConfig).merge.protected_paths,
+      board: () => unit.boardSource.cached?.(),
+    }),
     ...coordinatorRoutes(unit.chat),
     {
       method: "POST",

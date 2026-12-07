@@ -476,6 +476,17 @@ export interface LoopSnapshot {
   needsInput?: Record<string, NeedsInputReason>;
 }
 
+/**
+ * The review, QA and pending posts of one part, as the PR diff view reads them (MET-472).
+ * A posting verdict is judged but its PR comment is still being retried (D-058).
+ */
+export interface PartPrPosts {
+  review?: { sha: string; verdict: "approved" | "changes_requested" };
+  qa?: { sha: string; verdict: "approved" | "changes_requested" };
+  reviewPosting?: { head?: string };
+  qaPosting?: { head?: string };
+}
+
 export interface TickReport {
   paused: boolean;
   /** Sub-issues a previous process left in flight, now back in Ready. */
@@ -544,6 +555,8 @@ export interface CoordinatorLoop {
   studio(board: BoardSnapshot): Promise<StudioSnapshot>;
   /** The PR url of each shipped part, keyed by issue id (MET-307). */
   shippedPrs(): Record<string, string>;
+  /** The review, QA and pending post records of one part, for the diff view (MET-472). */
+  partPrPosts(partId: string): PartPrPosts;
   /**
    * The coordinator-role loop run in flight (grill, plan, review decision or triage),
    * with the issue it runs on, for the coordinator's live state (MET-315).
@@ -5458,6 +5471,25 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const prs: Record<string, string> = {};
       for (const [id, record] of Object.entries(state?.shipped ?? {})) prs[id] = record.prUrl;
       return prs;
+    },
+    partPrPosts(partId) {
+      const out: PartPrPosts = {};
+      const review = state?.reviewerHeads?.[partId];
+      if (review !== undefined) out.review = { sha: review.sha, verdict: review.verdict };
+      const qa = state?.reviewedHeads?.[partId];
+      if (qa !== undefined) out.qa = { sha: qa.sha, verdict: qa.verdict };
+      const pendingReview = state?.pendingReview?.[partId];
+      if (pendingReview !== undefined) {
+        out.reviewPosting = pendingReview.head === "" ? {} : { head: pendingReview.head };
+      }
+      for (const record of Object.values(state?.pendingQa ?? {})) {
+        const pending = record.reviews.find((r) => r.partId === partId && !r.done);
+        if (pending === undefined) continue;
+        out.qaPosting =
+          pending.head === undefined || pending.head === "" ? {} : { head: pending.head };
+        break;
+      }
+      return out;
     },
     pause() {
       pausedNow = true;

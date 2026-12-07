@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_SETTINGS, type LinkedIssue, type WorkflowStateName } from "@harnessd/shared";
 import type { PullRequestStatus } from "../github/client.ts";
-import { advanceMerges, ciVerdict, globToRegExp, type MergeDeps, protectedFiles } from "./merge.ts";
+import {
+  advanceMerges,
+  ciVerdict,
+  gateState,
+  globToRegExp,
+  type MergeDeps,
+  protectedFiles,
+} from "./merge.ts";
 import { formatNotice } from "./notifier.ts";
 import { partMarker } from "./split.ts";
 import { emptyLoopState, type LoopState } from "./state.ts";
@@ -226,6 +233,53 @@ test("the gate refuses a merge without both approvals on the same head (MET-226)
   assert.deepEqual(third.merged, [7], "both approvals name sha7, so it merges");
   assert.deepEqual(report.merged, ["MET-2"]);
   assert.deepEqual(both.merges, []);
+});
+
+test("the shared gate state names every wait, and ready only with both approvals at the head", () => {
+  const pass = { name: "CI / test", state: "pass" as const, detail: "SUCCESS" };
+  const pending = { name: "CI / lint", state: "pending" as const, detail: "IN_PROGRESS" };
+  const fail = { name: "CI / test", state: "fail" as const, detail: "FAILURE" };
+  const base = {
+    state: "OPEN" as const,
+    head: "sha7",
+    checks: [pass],
+    mergeable: "MERGEABLE",
+    review: { sha: "sha7", verdict: "approved" as const },
+    reviewRequired: true,
+    qa: { sha: "sha7", verdict: "approved" as const },
+    qaRequired: true,
+    protectedFiles: [],
+  };
+  assert.equal(gateState(base).state, "ready");
+  assert.equal(gateState({ ...base, state: "MERGED" }).state, "merged");
+  assert.equal(gateState({ ...base, state: "CLOSED" }).state, "closed");
+  assert.deepEqual(gateState({ ...base, protectedFiles: [".github/workflows/release.yml"] }), {
+    state: "protected",
+    reason: "Touches protected paths: `.github/workflows/release.yml`.",
+    protectedFiles: [".github/workflows/release.yml"],
+  });
+  assert.equal(gateState({ ...base, mergeable: "CONFLICTING" }).state, "conflict");
+  assert.equal(gateState({ ...base, mergeStateStatus: "BEHIND" }).state, "behind");
+  assert.equal(gateState({ ...base, checks: [fail] }).state, "ci_failed");
+  assert.equal(gateState({ ...base, checks: [pending] }).state, "waiting_ci");
+  assert.equal(gateState({ ...base, checks: [] }).state, "waiting_ci");
+  assert.equal(gateState({ ...base, mergeable: "UNKNOWN" }).state, "waiting_ci");
+  assert.equal(gateState({ ...base, review: undefined }).state, "waiting_review");
+  assert.equal(
+    gateState({ ...base, review: { sha: "sha6", verdict: "approved" } }).state,
+    "waiting_review",
+  );
+  assert.equal(gateState({ ...base, reviewRequired: false, review: undefined }).state, "ready");
+  assert.equal(gateState({ ...base, qa: undefined }).state, "waiting_qa");
+  assert.equal(
+    gateState({ ...base, qa: { sha: "sha6", verdict: "approved" } }).state,
+    "waiting_qa",
+  );
+  assert.equal(gateState({ ...base, qaRequired: false, qa: undefined }).state, "ready");
+  // The reason is one line, so the view can show it in a single row.
+  for (const state of [base, { ...base, checks: [fail] }, { ...base, qa: undefined }]) {
+    assert.ok(!gateState(state).reason.includes("\n"));
+  }
 });
 
 test("a PR closed without merging is left to a human: one ping, the approval held", async () => {

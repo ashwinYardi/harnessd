@@ -277,6 +277,7 @@ const PROJECT_ROUTES = [
   "POST /api/issues/:key/move",
   "POST /api/issues/:key/comment",
   "GET /api/issues/:key",
+  "GET /api/issues/:key/pr",
   "POST /api/coordinator/messages",
   "GET /api/coordinator/messages",
   "POST /api/coordinator/stop",
@@ -312,6 +313,7 @@ test("createApp holds every method and path of the routes runLoop served", async
     assert.deepEqual(
       served.filter((route) => !OLD_ROUTES.includes(route)).sort(),
       [
+        "GET /api/issues/:key/pr",
         "GET /api/projects",
         // MET-409: the live add and a Project's own Linear key.
         "POST /api/projects",

@@ -22,6 +22,18 @@ export interface PullRequestFile {
   path: string;
   additions: number;
   deletions: number;
+  /** GitHub's change kind, when `gh pr view --json files` reports one (MET-472). */
+  status?: "added" | "removed" | "modified" | "renamed";
+}
+
+/** The PR fields the diff view reads: state, base, head and the changed files (MET-472). */
+export interface PullRequestView {
+  number: number;
+  url: string;
+  state: "OPEN" | "CLOSED" | "MERGED";
+  headRefOid: string;
+  baseRefName: string;
+  files: PullRequestFile[];
 }
 
 export type ReviewEvent = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
@@ -100,8 +112,13 @@ export interface GitHub {
   createPr(input: CreatePrInput): Promise<string>;
   /** Files the PR changes, for the QA prompt's diff summary. */
   prFiles(number: number): Promise<PullRequestFile[]>;
-  /** The PR's unified diff (`gh pr diff`), for the QA prompt. */
+  /** The PR's unified diff (`gh pr diff`), for the QA prompt and the diff view. */
   prDiff(number: number): Promise<string>;
+  /**
+   * State, base, head and changed files with their status, for the diff view (MET-472).
+   * Optional so an older fake without it still satisfies `GitHub`.
+   */
+  prView?(number: number): Promise<PullRequestView>;
   /** Posts one review and returns its URL. */
   postReview(number: number, review: ReviewInput): Promise<string>;
   /** State, head, mergeability, CI checks and changed files, for the merge gate. */
@@ -179,21 +196,56 @@ export function parsePullRequests(text: string): PullRequest[] {
   });
 }
 
+/** GitHub's change kind as the diff view names it; `deleted` and `copied` map to ours. */
+function fileStatus(value: unknown): PullRequestFile["status"] {
+  if (typeof value !== "string") return undefined;
+  const status = value.toLowerCase();
+  if (status === "added" || status === "copied") return "added";
+  if (status === "removed" || status === "deleted") return "removed";
+  if (status === "renamed") return "renamed";
+  return "modified";
+}
+
+function parseFiles(value: unknown, what: string): PullRequestFile[] {
+  if (!Array.isArray(value)) throw new GitHubError(`gh ${what}: expected a files array`);
+  return value.map((raw, i) => {
+    const name = `${what} files[${i}]`;
+    if (!isRecord(raw)) throw new GitHubError(`gh ${name}: expected an object`);
+    const file: PullRequestFile = {
+      path: field<string>(raw, "path", "string", name),
+      additions: field<number>(raw, "additions", "number", name),
+      deletions: field<number>(raw, "deletions", "number", name),
+    };
+    const status = fileStatus(raw.status ?? raw.changeType);
+    if (status !== undefined) file.status = status;
+    return file;
+  });
+}
+
 /** Parses `gh pr view <n> --json files`. */
 export function parsePullRequestFiles(text: string): PullRequestFile[] {
   const value = parseJson(text, "pr view");
-  if (!isRecord(value) || !Array.isArray(value.files)) {
-    throw new GitHubError("gh pr view: expected an object with a files array");
+  if (!isRecord(value)) throw new GitHubError("gh pr view: expected an object with a files array");
+  return parseFiles(value.files, "pr view");
+}
+
+/** Parses `gh pr view <n> --json files,headRefOid,state,baseRefName,url` (MET-472). */
+export function parsePullRequestView(text: string, number: number): PullRequestView {
+  const value = parseJson(text, "pr view");
+  const what = "pr view";
+  if (!isRecord(value)) throw new GitHubError(`gh ${what}: expected an object`);
+  const state = field<string>(value, "state", "string", what);
+  if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") {
+    throw new GitHubError(`gh ${what}: state: unexpected ${JSON.stringify(state)}`);
   }
-  return value.files.map((raw, i) => {
-    const what = `pr view files[${i}]`;
-    if (!isRecord(raw)) throw new GitHubError(`gh ${what}: expected an object`);
-    return {
-      path: field<string>(raw, "path", "string", what),
-      additions: field<number>(raw, "additions", "number", what),
-      deletions: field<number>(raw, "deletions", "number", what),
-    };
-  });
+  return {
+    number,
+    url: field<string>(value, "url", "string", what),
+    state,
+    headRefOid: field<string>(value, "headRefOid", "string", what),
+    baseRefName: field<string>(value, "baseRefName", "string", what),
+    files: parseFiles(value.files ?? [], what),
+  };
 }
 
 /**
@@ -218,6 +270,9 @@ export function parsePagedPullRequestFiles(text: string): PullRequestFile[] {
 
 export const PR_STATUS_FIELDS =
   "number,url,state,headRefOid,mergeable,mergeStateStatus,statusCheckRollup,files,changedFiles";
+
+/** The fields of the diff view's own read; GitHub's `files` carries each kind (MET-472). */
+export const PR_VIEW_FIELDS = "files,headRefOid,state,baseRefName,url";
 
 /** Check-run conclusions that count as passing; any other conclusion fails. */
 const PASSING_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
@@ -498,6 +553,11 @@ export function createGhCli(options: GhCliOptions): GitHub {
     async prDiff(number) {
       const { stdout } = await gh(["pr", "diff", String(number)]);
       return stdout;
+    },
+
+    async prView(number) {
+      const { stdout } = await gh(["pr", "view", String(number), "--json", PR_VIEW_FIELDS]);
+      return parsePullRequestView(stdout, number);
     },
 
     async postReview(number, review) {

@@ -11,7 +11,7 @@
 // - CI is green and both approvals name the PR head: `gh pr merge --squash --match-head-commit
 //   <approved sha>`, part to Done.
 // Once every part is merged, the QA sub-issue and the parent move to Done.
-import type { Issue, LinkedIssue, MergeConfig } from "@harnessd/shared";
+import type { GateState, Issue, LinkedIssue, MergeConfig } from "@harnessd/shared";
 import type {
   GitHub,
   PullRequestCheck,
@@ -102,6 +102,107 @@ export function ciVerdict(checks: PullRequestCheck[]): CiVerdict {
   const state =
     failing.length > 0 ? "fail" : pending.length > 0 || checks.length === 0 ? "pending" : "pass";
   return { state, failing, pending };
+}
+
+/** One recorded verdict, as `reviewerHeads` and `reviewedHeads` keep it. */
+export interface GateVerdict {
+  sha: string;
+  verdict: "approved" | "changes_requested";
+}
+
+/** Everything the merge gate needs to name its state, from one PR read (MET-472). */
+export interface GateInput {
+  state: "OPEN" | "CLOSED" | "MERGED";
+  head: string;
+  checks: PullRequestCheck[];
+  /** MERGEABLE, CONFLICTING or UNKNOWN. */
+  mergeable: string;
+  /** GitHub's merge state, such as BEHIND or CLEAN (D-069). */
+  mergeStateStatus?: string | undefined;
+  review?: GateVerdict | undefined;
+  /** False for a part with review no: the reviewer is not waited for (D-084). */
+  reviewRequired: boolean;
+  qa?: GateVerdict | undefined;
+  /** False for a part with QA none: QA is not waited for (D-084). */
+  qaRequired: boolean;
+  /** The changed paths that matched `merge.protected_paths`. */
+  protectedFiles: readonly string[];
+}
+
+function names(checks: PullRequestCheck[]): string {
+  return checks.map((check) => check.name).join(", ");
+}
+
+/**
+ * The merge gate's state and its one-line reason (D-013, D-069, D-084). `advanceMerges`
+ * calls it for its last decision, so the PR view and the loop cannot disagree (MET-472).
+ * `merged` and `closed` win first: no other wait matters once the PR left OPEN.
+ */
+export function gateState(input: GateInput): GateState {
+  if (input.state === "MERGED") {
+    return { state: "merged", reason: "The PR is merged." };
+  }
+  if (input.state === "CLOSED") {
+    return { state: "closed", reason: "The PR was closed without merging." };
+  }
+  if (input.protectedFiles.length > 0) {
+    const shown = input.protectedFiles.slice(0, 20).map((path) => `\`${path}\``);
+    if (input.protectedFiles.length > 20) {
+      shown.push(`… ${input.protectedFiles.length - 20} more`);
+    }
+    return {
+      state: "protected",
+      reason: `Touches protected paths: ${shown.join(", ")}.`,
+      protectedFiles: [...input.protectedFiles],
+    };
+  }
+  if (input.mergeable === "CONFLICTING" || input.mergeStateStatus === "DIRTY") {
+    return { state: "conflict", reason: "The PR conflicts with its base." };
+  }
+  if (input.mergeStateStatus === "BEHIND") {
+    return { state: "behind", reason: "The PR branch is behind its base." };
+  }
+  const ci = ciVerdict(input.checks);
+  if (ci.state === "fail") {
+    return { state: "ci_failed", reason: `CI failed: ${names(ci.failing)}.` };
+  }
+  if (input.mergeable !== "MERGEABLE") {
+    return { state: "waiting_ci", reason: "GitHub is still checking mergeability." };
+  }
+  if (ci.state === "pending") {
+    return {
+      state: "waiting_ci",
+      reason:
+        ci.pending.length > 0
+          ? `CI is still running: ${names(ci.pending)}.`
+          : "No checks have run yet.",
+    };
+  }
+  if (
+    input.reviewRequired &&
+    (input.review?.verdict !== "approved" || input.review.sha !== input.head)
+  ) {
+    const reason =
+      input.review === undefined
+        ? "The reviewer has not approved this PR."
+        : input.review.verdict === "changes_requested"
+          ? "The reviewer requested changes."
+          : "The reviewer approved another head.";
+    return { state: "waiting_review", reason };
+  }
+  if (input.qaRequired && (input.qa?.verdict !== "approved" || input.qa.sha !== input.head)) {
+    const reason =
+      input.qa === undefined
+        ? "QA has not approved this PR."
+        : input.qa.verdict === "changes_requested"
+          ? "QA requested changes."
+          : "QA approved another head.";
+    return { state: "waiting_qa", reason };
+  }
+  return {
+    state: "ready",
+    reason: "CI is green, the review and QA are done, and nothing is protected.",
+  };
 }
 
 // --- recording an approval ----------------------------------------------------------
@@ -214,7 +315,7 @@ export interface MergeReport {
   paused: boolean;
 }
 
-type GateState = Pick<
+type GateLoopState = Pick<
   LoopState,
   | "needsInput"
   | "merges"
@@ -228,7 +329,7 @@ type GateState = Pick<
 >;
 
 /** Drops a part's saved cases, so its next QA after the gate runs a full round (D-056). */
-function clearSavedCases(state: GateState, partId: string): void {
+function clearSavedCases(state: GateLoopState, partId: string): void {
   const reviewed = state.reviewedHeads?.[partId];
   if (reviewed !== undefined) delete reviewed.cases;
   const feedback = state.qaFeedback[partId];
@@ -256,7 +357,7 @@ function noticePr(pr: { number: number; url: string }): NoticePr {
  * Advances every recorded QA approval by one step (see the file comment). Never throws:
  * a `gh` or Linear error is logged and the PR is looked at again next tick.
  */
-export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<MergeReport> {
+export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Promise<MergeReport> {
   const now = deps.now ?? (() => new Date());
   const log = deps.log ?? (() => {});
   const report: MergeReport = {
@@ -878,10 +979,28 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         failures.push({ pr, failing: step.failing, fix: count + 1 });
         continue;
       }
-      const ci = ciVerdict(status.checks);
-      if (ci.state === "pending" || status.mergeable !== "MERGEABLE") {
+      // The same function the diff view calls, so a PR never reads ready here and waits there
+      // (MET-472, D-013). QA's approval is the merge entry's pinned head (MET-226); a part
+      // with QA none has no QA sub-issue and skips it (D-084).
+      const reviewRequired = await (deps.reviewRequired?.(pr, entry) ?? true);
+      const gate = gateState({
+        state: status.state,
+        head: status.headRefOid,
+        checks: status.checks,
+        mergeable: status.mergeable,
+        ...(status.mergeState === undefined ? {} : { mergeStateStatus: status.mergeState }),
+        ...(state.reviewerHeads?.[pr.partId] === undefined
+          ? {}
+          : { review: state.reviewerHeads[pr.partId] }),
+        reviewRequired,
+        ...(entry.qaId === "" ? {} : { qa: { sha: pr.sha, verdict: "approved" as const } }),
+        qaRequired: entry.qaId !== "",
+        protectedFiles: touched,
+      });
+      if (gate.state === "waiting_ci") {
+        const ci = ciVerdict(status.checks);
         const why =
-          ci.state !== "pending"
+          status.mergeable !== "MERGEABLE"
             ? "GitHub is still checking mergeability"
             : ci.pending.length > 0
               ? `${ci.pending.map((c) => c.name).join(", ")} pending`
@@ -889,14 +1008,10 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         log(`${pr.partKey}: PR #${pr.number} waits (${why})`);
         continue;
       }
-      // D-013 needs the reviewer's approval too, at the same head as QA's (MET-226, D-060).
-      // A part with review no needs no reviewer approval; CI and protected paths still apply.
-      const reviewer = state.reviewerHeads?.[pr.partId];
-      if (
-        (await (deps.reviewRequired?.(pr, entry) ?? true)) &&
-        (reviewer?.verdict !== "approved" || reviewer.sha !== status.headRefOid)
-      ) {
-        log(`${pr.partKey}: PR #${pr.number} waits (reviewer approval pending)`);
+      if (gate.state !== "ready") {
+        const why =
+          gate.state === "waiting_review" ? "reviewer approval pending" : gate.reason.toLowerCase();
+        log(`${pr.partKey}: PR #${pr.number} waits (${why})`);
         continue;
       }
       if (await paused()) return false;

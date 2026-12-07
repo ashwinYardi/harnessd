@@ -76,6 +76,101 @@ export interface BoardSnapshot {
   error?: string;
 }
 
+/** One line of a unified diff, as `GET /api/issues/<key>/pr` serves it (MET-472). */
+export interface DiffLine {
+  /** `add` and `del` name the side the line belongs to; `ctx` is in both. */
+  kind: "add" | "del" | "ctx";
+  /** The old file's line number; null on an added line. */
+  oldLine: number | null;
+  /** The new file's line number; null on a deleted line. */
+  newLine: number | null;
+  text: string;
+}
+
+/** One `@@` hunk: the header and its lines, in file order. */
+export interface DiffHunk {
+  header: string;
+  lines: DiffLine[];
+}
+
+export type DiffFileStatus = "added" | "removed" | "modified" | "renamed";
+
+/** One changed file of a PR, with its hunks and GitHub's counts (MET-472). */
+export interface DiffFile {
+  /** The new path; the old one for a deleted file. */
+  path: string;
+  /** The old path of a renamed file. */
+  oldPath?: string;
+  status: DiffFileStatus;
+  additions: number;
+  deletions: number;
+  /** True for a binary file: its hunks are empty and the view says "binary file". */
+  binary: boolean;
+  hunks: DiffHunk[];
+}
+
+/** Every gate state the merge gate can report (D-013, D-069, D-084). */
+export type GateStateName =
+  | "ready"
+  | "waiting_ci"
+  | "waiting_review"
+  | "waiting_qa"
+  | "ci_failed"
+  | "protected"
+  | "conflict"
+  | "behind"
+  | "merged"
+  | "closed";
+
+/** Why a part's PR may or may not merge, with one line the view shows (MET-472). */
+export interface GateState {
+  state: GateStateName;
+  reason: string;
+  /** The paths that matched `merge.protected_paths`, on `protected`. */
+  protectedFiles?: string[];
+}
+
+/** One CI check on the PR head, as the view lists it. */
+export interface PrCheck {
+  name: string;
+  state: "pass" | "pending" | "fail";
+  /** GitHub's word for it: SUCCESS, IN_PROGRESS, FAILURE, … */
+  detail: string;
+  url?: string;
+}
+
+/** A review or QA verdict at the PR head, or why there is none to show (MET-472). */
+export interface PrVerdict {
+  /**
+   * `posting`: the verdict is judged and its PR comment is still being retried (D-058).
+   * `not_required`: the part's scope says no review or no QA (D-084).
+   * `none`: required, but no verdict yet.
+   */
+  verdict: "approved" | "changes_requested" | "posting" | "not_required" | "none";
+  /** The head the verdict judged; null when there is none or the post has no head. */
+  head: string | null;
+  /** True when `head` is the PR's current head: a stale verdict never looks current. */
+  current: boolean;
+}
+
+/** `GET /api/issues/<key>/pr`: a part's PR, its diff and what the merge gate reads (MET-472). */
+export interface PrDiffView {
+  pr: {
+    number: number;
+    url: string;
+    state: "OPEN" | "CLOSED" | "MERGED";
+    head: string;
+    base: string;
+  } | null;
+  files: DiffFile[];
+  /** True when GitHub refused the diff as too large: the files keep their counts. */
+  tooLarge: boolean;
+  checks: PrCheck[];
+  review: PrVerdict;
+  qa: PrVerdict;
+  gate: GateState;
+}
+
 /** One sub-issue run in flight, as the agent list shows it. */
 export interface RunView {
   issueKey: string;

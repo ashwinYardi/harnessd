@@ -82,6 +82,7 @@ The global `POST /api/secrets/linear.api_key` and its `/remove` check the global
 | POST `/api/issues/<key>/move` | POST `/api/projects/<name>/issues/<key>/move` |
 | POST `/api/issues/<key>/comment` | POST `/api/projects/<name>/issues/<key>/comment` |
 | GET `/api/issues/<key>` | GET `/api/projects/<name>/issues/<key>` |
+| GET `/api/issues/<key>/pr` | GET `/api/projects/<name>/issues/<key>/pr` (MET-472) |
 | POST `/api/coordinator/messages` | POST `/api/projects/<name>/coordinator/messages` |
 | GET `/api/coordinator/messages` | GET `/api/projects/<name>/coordinator/messages` |
 | POST `/api/coordinator/stop` | POST `/api/projects/<name>/coordinator/stop` |
@@ -216,6 +217,28 @@ curl -s -X POST -H 'content-type: application/json' \
   -d '{"title":"New issue","state":"Backlog","idempotencyKey":"6f1c2d3e-4a5b"}' \
   http://127.0.0.1:4747/api/issues
 # {"id":"…","key":"MET-308","title":"New issue","state":"Backlog",…}
+```
+
+## PR diff routes (MET-472)
+The part's PR, its diff and what the merge gate reads (`packages/daemon/src/server/pr-diff.ts`). The key is a part key. `gh` runs in the part repo, the same as the ship step (D-002, D-091); no SDK and no direct GitHub HTTP call is made. The wire types are `PrDiffView`, `DiffFile`, `DiffHunk`, `DiffLine`, `PrCheck`, `PrVerdict` and `GateState` in `packages/shared/src/ui.ts`.
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/issues/<key>/pr` | `PrDiffView` |
+| GET | `/api/projects/<name>/issues/<key>/pr` | the same view for that Project (D-091) |
+
+`PrDiffView` is `{ "pr": { "number", "url", "state", "head", "base" } \| null, "files": DiffFile[], "tooLarge": boolean, "checks": PrCheck[], "review": PrVerdict, "qa": PrVerdict, "gate": GateState }`.
+
+- **Which PR.** The part's `shipped` record in `loop.json` names the PR. Without it, the route looks up the open PR on the part branch (`findPrByHead`). A part with neither answers 200 with `"pr": null`, no files and the gate reason "No PR yet: the builder has not shipped this part." A merged or closed PR still answers its diff with its state.
+- **The diff.** File names, status and the `+`/`-` counts come from `gh pr view <n> --json files,headRefOid,state,baseRefName,url`. Hunks and their old/new line numbers come from `gh pr diff <n>`, parsed by the daemon into `DiffFile[]`; the view needs no parser. `DiffFile` is `{ path, oldPath?, status: "added" | "removed" | "modified" | "renamed", additions, deletions, binary, hunks: DiffHunk[] }`. A rename keeps its old path and counts. A binary file has `binary: true`, no hunks, and the view says "binary file". When GitHub refuses the diff as too large, the answer keeps the file list with its counts and sets `tooLarge: true`; the view says "Diff too large to show; open it on GitHub". A failed `gh` read answers 502 `github_error` with a masked one-line message, which the view shows with Retry. An unknown key answers 404 `not_found`; in setup the route answers 409 `setup_incomplete`.
+- **Checks.** `checks` is the PR head's rollup from `prStatus`, through `ciVerdict`: each `{ "name", "state": "pass" | "pending" | "fail", "detail", "url"? }`.
+- **Review and QA.** Each is `{ "verdict", "head", "current" }`. The review verdict comes from `reviewerHeads[part]`, QA from `reviewedHeads[part]`. `current` is true only when `head` is the PR's current head, so a stale verdict never looks current (D-060). A pending post (`pendingReview`, `pendingQa`) shows `"verdict": "posting"`. Review `no` and QA `none` show `"verdict": "not_required"` and are skipped by the gate (D-084).
+- **Gate (D-013).** `gate` is `{ state, reason, protectedFiles? }`, computed by the same exported `gateState` in `merge.ts` that `advanceMerges` calls, so the view and the loop never disagree. Its states are `ready`, `waiting_ci`, `waiting_review`, `waiting_qa`, `ci_failed`, `protected` (with `protectedFiles`), `conflict`, `behind`, `merged` and `closed`. `conflict` and `behind` come from `mergeable` and `mergeStateStatus`, the fields the babysit step reads (D-069). Each state has one line the view can show, and a Merge button acts only on `ready`.
+- **Freshness and cache.** The parsed diff is cached per PR number and head sha, so a second read at the same head runs no `gh pr diff` call. A new head is a new cache entry; the response always carries `head`, so the view can mark a comment or verdict stale. There is no extra poll: the view reads when it opens and when a board or agents event shows the part changed.
+
+```sh
+curl -s http://127.0.0.1:4747/api/issues/MET-472/pr
+# {"pr":{"number":41,"url":"…","state":"OPEN","head":"abc1234","base":"main"},"files":[…],"tooLarge":false,"checks":[…],"review":{"verdict":"approved","head":"abc1234","current":true},"qa":{"verdict":"posting","head":"abc1234","current":true},"gate":{"state":"waiting_qa","reason":"QA has not approved this PR."}}
 ```
 
 ## Coordinator chat routes (MET-309)
