@@ -186,6 +186,8 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
       row.updatedAt = new Date().toISOString();
     },
     add(issue) {
+      const existing = byId.get(issue.id);
+      const parentId = issue.parentId ?? existing?.parentId;
       const row: TickIssue = {
         issue,
         board: {
@@ -201,13 +203,14 @@ export function createTickRead(rows: readonly TickIssue[]): TickRead {
           ...(issue.sortOrder === undefined ? {} : { sortOrder: issue.sortOrder }),
           ...(issue.parentKey === undefined ? {} : { parentKey: issue.parentKey }),
         },
-        createdAt: new Date().toISOString(),
+        createdAt: existing?.createdAt ?? new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        ...(issue.parentId === undefined ? {} : { parentId: issue.parentId }),
+        ...(parentId === undefined ? {} : { parentId }),
       };
       byId.set(issue.id, row);
       byKey.set(issue.key, row);
-      order.push(row);
+      if (existing === undefined) order.push(row);
+      else order[order.indexOf(existing)] = row;
     },
     size: () => order.length,
   };

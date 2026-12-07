@@ -945,6 +945,40 @@ test("a part that appears in the children read after the grill is reused, not cr
   assert.equal(parent.state, "In Progress");
 });
 
+test("a late reused predecessor blocks its new successor in the same split (MET-469 R1)", async () => {
+  const adapter = fakeAdapter({
+    plans: { "MET-100": plan(["backend", "S", "API"], ["frontend", "S", "UI"]) },
+  });
+  const linear = new StaleBoardLinear();
+  const t = setup({ adapter, linear });
+  const parent = t.linear.add({ title: "Feature", labels: ["ui"], description: BODY("M") });
+  const late = t.linear.add({
+    title: "API",
+    state: "Backlog",
+    parentId: parent.id,
+    description: partMarker("backend"),
+  });
+  // The tick read misses the parent's children, so the post-grill read finds the late part.
+  linear.staleParentId = parent.id;
+
+  const report = await t.loop.tick();
+
+  const successor = t.linear.children(parent).find((child) => roleOf(child) === "frontend");
+  assert.ok(successor, "the split creates the successor");
+  assert.equal(t.linear.created.includes(late.key), false, "the late part is reused");
+  assert.ok(
+    t.linear.relations.some(
+      (relation) => relation.blocker === late.id && relation.blocked === successor.id,
+    ),
+    "Linear accepts the predecessor relation",
+  );
+  assert.ok(
+    !report.dispatched.includes(successor.key),
+    "the second dispatch pass does not start the successor before its predecessor",
+  );
+  assert.equal(successor.state, "Ready", "the blocked successor stays Ready");
+});
+
 test("a parent whose recorded parts are all canceled is grilled again", async () => {
   const adapter = fakeAdapter({
     plans: { "MET-100": plan(["backend", "S", "API"]) },
@@ -2684,6 +2718,34 @@ test("three failed Linear ticks in a row reset the connections once (MET-213)", 
   assert.equal(resets, 1, "the third failed tick in a row resets the pool");
   await tick();
   assert.equal(resets, 1, "the count starts again after a reset");
+  assert.equal(
+    t.logs.filter((line) => line === "Linear unreachable for 3 ticks, connections reset").length,
+    1,
+  );
+});
+
+test("a failing post-grill child read counts toward the connection reset (MET-469 R2)", async () => {
+  class FailingFreshChildren extends FakeLinear {
+    override async listChildren(_parentId: string): Promise<never> {
+      throw new LinearError("network", "Linear request failed: fetch failed");
+    }
+  }
+  const linear = new FailingFreshChildren();
+  let resets = 0;
+  linear.resetConnections = () => {
+    resets += 1;
+  };
+  const adapter = fakeAdapter({
+    plans: { "MET-100": plan(["backend", "S", "API"]) },
+  });
+  const t = setup({ linear, adapter });
+  t.linear.add({ title: "Feature", labels: ["ui"], description: BODY("S") });
+
+  await t.loop.tick();
+  await t.loop.tick();
+  assert.equal(resets, 0, "two failed ticks are not enough");
+  await t.loop.tick();
+  assert.equal(resets, 1, "the third failed post-grill read resets the pool");
   assert.equal(
     t.logs.filter((line) => line === "Linear unreachable for 3 ticks, connections reset").length,
     1,
@@ -10095,6 +10157,73 @@ test("a QA sub-issue blocked by an approved In Review part starts its QA round (
   assert.deepEqual(report.dispatched, [fx.qa.key], "the QA round starts");
   assert.equal(fx.qa.state, "In Progress", "the QA issue moves on");
   assert.equal(fx.backend.state, "In Review", "the approved part stays In Review");
+});
+
+// MET-469 R3: on a source with no tick read, the interrupted split repair reads the children
+// again immediately before it runs, so a child canceled by an earlier parent's grill mid-tick
+// is not reused from the read taken before the Ready queue ran.
+test("an interrupted split on a source without a tick read does not reuse a child canceled mid-tick (MET-469 R3)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
+      agents: {},
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  let laterPart: FakeIssue | undefined;
+  const adapter = fakeAdapter({
+    plans: { "MET-100": plan(["backend", "S", "Earlier API"]) },
+    onStart: (task) => {
+      if (task.id.startsWith("grill-MET-100") && laterPart !== undefined) {
+        laterPart.state = "Canceled";
+      }
+    },
+  });
+  const linear = new FakeLinear();
+  // No shared tick read: the source behaves like the markdown source for this path (D-096).
+  linear.tickReadOff = true;
+  const t = setup({ adapter, linear, config });
+  t.linear.add({ title: "Earlier", labels: ["ui"], description: BODY("S") });
+  const later = t.linear.add({ title: "Later", labels: ["ui"], description: BODY("M") });
+  const kept = t.linear.add({
+    title: "API",
+    parentId: later.id,
+    state: "In Progress",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  laterPart = t.linear.add({
+    title: "UI",
+    parentId: later.id,
+    state: "In Progress",
+    description: `${partMarker("frontend")}\n**Size**: S`,
+  });
+  const qa = t.linear.add({
+    title: "QA: Later",
+    parentId: later.id,
+    description: partMarker("qa"),
+  });
+  t.memory.state.splits = {
+    [later.id]: {
+      key: later.key,
+      parts: [kept.id, laterPart.id],
+      qa: qa.id,
+      at: "2026-12-06T09:00:00.000Z",
+    },
+  };
+
+  const report = await t.loop.tick();
+
+  assert.equal(laterPart.state, "Canceled", "the earlier parent's grill canceled the child");
+  assert.ok(report.split.includes(later.key), "the interrupted split is repaired this tick");
+  const record = t.memory.state.splits?.[later.id];
+  assert.ok(record, "the repaired split is recorded");
+  assert.deepEqual(record.parts, [kept.id], "the canceled child is not reused");
+  assert.equal(kept.state, "In Progress", "the live recorded part is reused");
 });
 
 // --- MET-440: the Needs input record ---------------------------------------------------
