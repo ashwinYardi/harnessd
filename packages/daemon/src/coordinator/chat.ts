@@ -801,6 +801,25 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     );
   }
 
+  /** The identity of the adopted mapping the current session was briefed on (MET-460 R5). */
+  function linearMappingFingerprint(linear: MergedConfig["linear"] | undefined): string {
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          adopted: linear?.adopted,
+          adopted_at: linear?.adopted_at,
+          team_id: linear?.team_id,
+          project: linear?.project,
+          milestone: linear?.milestone,
+          states: linear?.states,
+          area_labels: linear?.area_labels,
+          title_pattern: linear?.title_pattern,
+          body_template: linear?.body_template,
+        }),
+      )
+      .digest("hex");
+  }
+
   async function runTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
     try {
       const meta = t.meta;
@@ -810,15 +829,19 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         : lastCompactionSummary(t.items);
       const cold = meta.sessionId === undefined || switched;
       const linearConnected = (await options.linearKeyConnected?.()) ?? false;
+      const linearConfig = options.config().linear;
+      const mappingVersion = linearMappingFingerprint(linearConfig);
       // A resumed session opened before the key was connected has the old base prompt. The
       // proposal turn carries the adoption instructions again, so it still asks the cards and
-      // gets the final confirmation (MET-460 R4).
+      // gets the final confirmation (MET-460 R4). A mapping changed through ctl refreshes the
+      // title and body guidance on the next ordinary turn too (MET-460 R5).
       const proposalTurn = text === LINEAR_CONNECT_MESSAGE;
+      const mappingChanged = !cold && t.meta.linearMapping !== mappingVersion;
       const prompt = cold
         ? `${await buildChatPrompt({
             repoDir: options.repoDir,
             ...(options.taskSource === undefined ? {} : { taskSource: options.taskSource() }),
-            linear: options.config().linear,
+            linear: linearConfig,
             linearConnected,
             ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
             ...(options.project === undefined || options.projectDir === undefined
@@ -826,14 +849,17 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
               : { project: options.project }),
             ...(summary === undefined || summary === "" ? {} : { summary }),
           })}\n## Owner message\n\n${text}\n`
-        : proposalTurn
-          ? `${linearAdoptionNote(options.config().linear)}\n## Owner message\n\n${text}\n`
+        : proposalTurn || mappingChanged
+          ? `${linearAdoptionNote(linearConfig)}\n## Owner message\n\n${text}\n`
           : text;
       if (switched || meta.harness === undefined) {
         await t.updateMeta({
           harness: live.harness,
           ...(switched ? { sessionId: undefined } : {}),
         });
+      }
+      if (t.meta.linearMapping !== mappingVersion) {
+        await t.updateMeta({ linearMapping: mappingVersion });
       }
       const resume = cold ? undefined : t.meta.sessionId;
       const task: Task = {

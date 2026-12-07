@@ -260,8 +260,10 @@ Setting `protected_paths` replaces the whole list, so copy the defaults you want
 
 The interface and how to add a source are in docs/LOOP.md "Task source".
 
-## Linear adoption (D-096)
+## Linear adoption (D-096, D-098)
 A Project connects one Linear workspace: the organization one key reaches. It uses one team (`team_id`). On connect, the coordinator reads the workspace through `GET /api/projects/<name>/linear/survey` (docs/API.md) and proposes the structure in chat: the team, the state mapping, the area labels, the milestone, the title pattern and the body template. It asks the owner with a question card for every unsure point, through `harnessd ctl question` (docs/CTL.md). The owner's confirmation is saved in the Project `config.toml` and sets `adopted_at`.
+
+`[linear] adopted` and the mapped `[linear]` keys are a Project-layer choice (D-098, an exception to D-091): a repo `[linear]` may be merged for validation, but it cannot mark the Project adopted or override the confirmed mapping. A pending `adopted = false` in any layer wins.
 
 The `[linear]` table takes these optional keys, valid in the Project and repo layers like the rest of the table:
 

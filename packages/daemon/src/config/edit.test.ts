@@ -113,6 +113,56 @@ test("applyRootKey inserts after a multiline repos array and keeps the file vali
   assert.match(after, /\]\ntask_source = "linear"\n\n\[linear\]/);
 });
 
+test("applyTableValue ignores a table header inside a multiline string (MET-460 R3)", () => {
+  const before = [
+    "[agents.coordinator]",
+    'instructions = """',
+    "A sample:",
+    "[linear.states]",
+    'ready = "Sample"',
+    '"""',
+    "",
+    "[linear.states]",
+    'ready = "Todo"',
+    "",
+  ].join("\n");
+  const after = applyTableKey(before, "linear.states", "ready", "Done");
+  const toml = parse(after) as {
+    agents: { coordinator: { instructions: string } };
+    linear: { states: { ready: string } };
+  };
+  assert.match(toml.agents.coordinator.instructions, /ready = "Sample"/);
+  assert.equal(toml.linear.states.ready, "Done");
+});
+
+test("applyRootKey keeps blank lines inside a multiline value (MET-460 R3)", () => {
+  const before = [
+    'note = """',
+    "one",
+    "",
+    "",
+    "two",
+    '"""',
+    "",
+    "[linear]",
+    'team_id = "OPS"',
+    "",
+  ].join("\n");
+  const after = applyRootKey(before, "task_source", "linear");
+  assert.match(after, /note = """\none\n\n\ntwo\n"""\ntask_source = "linear"\n\n\[linear\]/);
+  const toml = parse(after) as { note: string; task_source: string };
+  assert.equal(toml.note, "one\n\n\ntwo\n");
+  assert.equal(toml.task_source, "linear");
+});
+
+test("applyTableKey refuses to add a child table over an inline states table (MET-460 R3)", () => {
+  const before = '[linear]\nstates = { ready = "Todo" }\n';
+  assert.throws(
+    () => applyTableKey(before, "linear.states", "ready", "Done"),
+    /linear\.states is written as an inline table/,
+  );
+});
+
 test("applyTableKey keeps its string formatting and removes a key with null", () => {
   const after = applyTableKey('[linear]\nproject = "Old"\n', "linear", "project", "New");
   assert.match(after, /project = "New"/);

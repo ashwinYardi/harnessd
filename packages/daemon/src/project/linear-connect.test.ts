@@ -1536,3 +1536,228 @@ test("a repo UUID project override reserves the canonical queue a sibling names 
     app.close();
   }
 });
+
+test("a repo mapping change during adoption commits nothing and 409s (MET-460 R1)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-linear-drift-"));
+  roots.push(root);
+  const globalDir = join(root, "global");
+  const uiDir = join(root, "ui");
+  await mkdir(uiDir, { recursive: true });
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
+  const repoOne = join(root, "one");
+  const repoTwo = join(root, "two");
+  for (const repo of [repoOne, repoTwo]) {
+    await mkdir(join(repo, ".harnessd"), { recursive: true });
+    execFileSync("git", ["init", "--quiet"], { cwd: repo });
+  }
+  const oneDir = join(globalDir, "projects", "one");
+  const twoDir = join(globalDir, "projects", "two");
+  await mkdir(oneDir, { recursive: true });
+  await mkdir(twoDir, { recursive: true });
+  const configPath = join(oneDir, "config.toml");
+  await writeFile(
+    configPath,
+    [
+      `repos = [${JSON.stringify(repoOne)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(twoDir, "config.toml"),
+    [`repos = [${JSON.stringify(repoTwo)}]`, 'task_source = "markdown"', ""].join("\n"),
+  );
+
+  const fake = fixtureFetch();
+  let releaseCreate = () => {};
+  const createGate = new Promise<void>((resolve) => {
+    releaseCreate = resolve;
+  });
+  let markCreate = () => {};
+  const createStarted = new Promise<void>((resolve) => {
+    markCreate = resolve;
+  });
+  let gated = false;
+  const slowFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      query?: string;
+      variables?: { input?: { teamId?: string } };
+    };
+    if (!gated && body.query?.includes("mutation WorkflowStateCreate")) {
+      gated = true;
+      markCreate();
+      await createGate;
+    }
+    return fake.fetch(input, init);
+  }) as typeof fetch;
+  const env = { HARNESSD_HOME: globalDir, LINEAR_API_KEY: "lin_api_global" };
+  const config = await loadConfigForRepo({ globalDir, repoDir: repoOne });
+  let mapped = 0;
+  const loopLinear = new LinearClient({
+    apiKey: async () => "lin_api_global",
+    fetch: fake.fetch,
+    scope: { teamId: "OPS" },
+  });
+  const originalRefresh = loopLinear.refreshMapping.bind(loopLinear);
+  loopLinear.refreshMapping = (mapping) => {
+    mapped += 1;
+    originalRefresh(mapping);
+  };
+  const app = await createApp({
+    repoDir: repoOne,
+    globalDir,
+    env,
+    config,
+    status: { repoDir: repoOne, globalDir, env, fetch: slowFetch },
+    checks: async () => [],
+    log: () => {},
+    linear: loopLinear,
+    permissionMode: "auto",
+    uiDir,
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    const adopt = fetch(`${daemon.url}/api/projects/one/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        states: {
+          backlog: "Backlog",
+          ready: "Todo",
+          in_progress: "Doing",
+          in_review: "Blocked",
+          done: "Done",
+          needs_input: "Needs input",
+          canceled: "Canceled",
+        },
+        createStates: ["backlog", "needs_input"],
+      }),
+    });
+    await createStarted;
+    // The repo layer changes the team while the remote state call is still running.
+    await writeFile(
+      join(repoOne, ".harnessd", "config.toml"),
+      'task_source = "linear"\n\n[linear]\nteam_id = "WEB"\n',
+    );
+    releaseCreate();
+    const answer = await adopt;
+    assert.equal(answer.status, 409, await answer.clone().text());
+    assert.equal(((await answer.json()) as { error: string }).error, "linear_mapping_changed");
+    assert.doesNotMatch(await readFile(configPath, "utf8"), /adopted_at/, "nothing is written");
+    assert.equal(mapped, 0, "the live source never activates the drifted mapping");
+    assert.equal(app.linear(), loopLinear, "the old source stays active");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("a key save during adoption fails the stale survey and keeps the old mapping (MET-460 R2)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "harnessd-linear-key-race-"));
+  roots.push(root);
+  const globalDir = join(root, "global");
+  const uiDir = join(root, "ui");
+  await mkdir(uiDir, { recursive: true });
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>harnessd</title>");
+  const repo = join(root, "repo");
+  await mkdir(join(repo, ".harnessd"), { recursive: true });
+  execFileSync("git", ["init", "--quiet"], { cwd: repo });
+  const projectDir = join(globalDir, "projects", "app");
+  await mkdir(projectDir, { recursive: true });
+  const configPath = join(projectDir, "config.toml");
+  await writeFile(
+    configPath,
+    [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      "",
+    ].join("\n"),
+  );
+
+  const fake = fixtureFetch();
+  let releaseCreate = () => {};
+  const createGate = new Promise<void>((resolve) => {
+    releaseCreate = resolve;
+  });
+  let markCreate = () => {};
+  const createStarted = new Promise<void>((resolve) => {
+    markCreate = resolve;
+  });
+  let gated = false;
+  const slowFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+    if (!gated && body.query?.includes("mutation WorkflowStateCreate")) {
+      gated = true;
+      markCreate();
+      await createGate;
+    }
+    return fake.fetch(input, init);
+  }) as typeof fetch;
+  const env = { HARNESSD_HOME: globalDir, LINEAR_API_KEY: "lin_api_global" };
+  const config = await loadConfigForRepo({ globalDir, repoDir: repo });
+  const app = await createApp({
+    repoDir: repo,
+    globalDir,
+    env,
+    config,
+    status: { repoDir: repo, globalDir, env, fetch: slowFetch },
+    checks: async () => [],
+    log: () => {},
+    permissionMode: "auto",
+    uiDir,
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    await app.prepare();
+    await app.begin([]);
+    const saved = await fetch(`${daemon.url}/api/projects/app/secrets/linear.api_key`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: "lin_api_old" }),
+    });
+    assert.equal(saved.status, 200, await saved.clone().text());
+
+    const adopt = fetch(`${daemon.url}/api/projects/app/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        states: {
+          backlog: "Backlog",
+          ready: "Todo",
+          in_progress: "Doing",
+          in_review: "Blocked",
+          done: "Done",
+          needs_input: "Needs input",
+          canceled: "Canceled",
+        },
+        createStates: ["backlog", "needs_input"],
+      }),
+    });
+    await createStarted;
+    const replaced = await fetch(`${daemon.url}/api/projects/app/secrets/linear.api_key`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: "lin_api_new" }),
+    });
+    assert.equal(replaced.status, 200, await replaced.clone().text());
+    releaseCreate();
+    const answer = await adopt;
+    assert.equal(answer.status, 409, await answer.clone().text());
+    assert.equal(((await answer.json()) as { error: string }).error, "linear_key_changed");
+    const text = await readFile(configPath, "utf8");
+    assert.doesNotMatch(text, /adopted_at/);
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});

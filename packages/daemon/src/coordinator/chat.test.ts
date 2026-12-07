@@ -10,6 +10,7 @@ import type {
   CoordinatorItem,
   HarnessAdapter,
   HarnessId,
+  LinearConfig,
   RunResult,
   Task,
   TokenUsage,
@@ -180,12 +181,14 @@ function config(
   harness: HarnessId = "claude-code",
   fallback?: HarnessId,
   fallbacks?: Array<{ harness: HarnessId; model?: string }>,
+  linear?: () => LinearConfig | undefined,
 ): ReturnType<typeof mergeLayers> {
+  const linearConfig = linear?.();
   return mergeLayers([
     {
       scope: "repo",
       dir: "/repo/.harnessd",
-      settings: {},
+      settings: linearConfig === undefined ? {} : { linear: linearConfig },
       agents: {
         coordinator: {
           harness,
@@ -224,6 +227,8 @@ function makeChat(options: {
   taskSource?: "linear" | "markdown";
   /** A Markdown Project with a Linear key connected still gets the adoption instructions. */
   linearKeyConnected?: () => boolean;
+  /** The current merged [linear] mapping, for a mapping change between turns (R5). */
+  linear?: () => LinearConfig | undefined;
   /** A Project chat: its folder and name (MET-407). */
   project?: { dir: string; name: string };
 }): Harness {
@@ -255,7 +260,8 @@ function makeChat(options: {
     ...(options.linearKeyConnected === undefined
       ? {}
       : { linearKeyConnected: options.linearKeyConnected }),
-    config: () => config(options.harness ?? "claude-code", options.fallback, options.fallbacks),
+    config: () =>
+      config(options.harness ?? "claude-code", options.fallback, options.fallbacks, options.linear),
     ...(options.held === undefined ? {} : { held: options.held }),
     adapters: () => adapters,
     bus,
@@ -548,6 +554,33 @@ test("a resumed chat opened before the key gets the adoption instructions on the
   assert.match(run.task.prompt, /final confirmation card/);
   assert.match(run.task.prompt, /harnessd ctl linear adopt --json/);
   run.finish({ text: "Here is the proposal.", sessionId: "session-before" });
+  await idle(h.chat);
+});
+
+test("a mapping changed through ctl refreshes the resumed filing guidance (MET-460 R5)", async () => {
+  const { home, repo } = await tempRoot();
+  let mapping: LinearConfig | undefined;
+  const h = makeChat({ home, repo, linear: () => mapping });
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-map-before" });
+  const first = await waitFor(() => h.fake.runs[0]);
+  first.finish({ text: "Hello.", sessionId: "session-mapping" });
+  await idle(h.chat);
+
+  // The adopt route changes the mapping while this session stays open.
+  mapping = {
+    team_id: "OPS",
+    adopted: true,
+    adopted_at: "2026-12-06T10:00:00.000Z",
+    states: { ready: "Todo" },
+    title_pattern: "[New] Title",
+    body_template: "## New body",
+  };
+  await h.chat.post({ text: "File the next issue.", idempotencyKey: "key-map-after" });
+  const run = await waitFor(() => h.fake.runs[1]);
+  assert.equal(run.task.resumeSessionId, "session-mapping", "the session is resumed");
+  assert.match(run.task.prompt, /New issue titles follow: \[New\] Title/);
+  assert.match(run.task.prompt, /New issue bodies follow this template:\n\n## New body/);
+  run.finish({ text: "Filed it.", sessionId: "session-mapping" });
   await idle(h.chat);
 });
 

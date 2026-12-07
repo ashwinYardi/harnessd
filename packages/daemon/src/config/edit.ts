@@ -34,57 +34,6 @@ export function applyTableKey(
   return applyTableValue(text, table, key, value === null ? null : JSON.stringify(value));
 }
 
-/**
- * The line after a `key = ...` value, following a multiline array, inline table or
- * `"""`/`'''` string to its closing line. `start` is the key's zero-based line.
- */
-function valueEnd(lines: readonly string[], start: number): number {
-  let depth = 0;
-  let multi: '"""' | "'''" | undefined;
-  for (let i = start; i < lines.length; i++) {
-    const line = lines[i] ?? "";
-    let j = i === start ? Math.max(0, line.indexOf("=") + 1) : 0;
-    while (j < line.length) {
-      if (multi !== undefined) {
-        if (multi === '"""' && line[j] === "\\") {
-          j += 2;
-          continue;
-        }
-        if (line.startsWith(multi, j)) {
-          j += 3;
-          multi = undefined;
-          continue;
-        }
-        j++;
-        continue;
-      }
-      const ch = line[j] ?? "";
-      if (ch === "#") break;
-      if (line.startsWith('"""', j) || line.startsWith("'''", j)) {
-        multi = line.slice(j, j + 3) as '"""' | "'''";
-        j += 3;
-        continue;
-      }
-      if (ch === '"' || ch === "'") {
-        j++;
-        while (j < line.length && line[j] !== ch) j += ch === '"' && line[j] === "\\" ? 2 : 1;
-        j++;
-        continue;
-      }
-      if (ch === "[" || ch === "{") depth++;
-      else if (ch === "]" || ch === "}") depth--;
-      j++;
-    }
-    if (multi === undefined && depth <= 0) return i + 1;
-  }
-  return lines.length;
-}
-
-/** The trailing comment of the key line or of the value's last line, outside strings. */
-function valueComment(lines: readonly string[], start: number, end: number): string | undefined {
-  return trailingComment(lines[start] ?? "") ?? trailingComment(lines[end - 1] ?? "");
-}
-
 /** Every comment inside a multiline value, in order, as standalone `# ...` lines. */
 function interiorComments(lines: readonly string[], start: number, end: number): string[] {
   const out: string[] = [];
@@ -96,21 +45,52 @@ function interiorComments(lines: readonly string[], start: number, end: number):
   return out;
 }
 
-/**
- * The first table header after the root keys, following each value to its closing line so a
- * multiline array or inline table is never read as a header (MET-460 R7).
- */
-function firstTableLine(lines: readonly string[]): number {
-  for (let i = 0; i < lines.length; ) {
-    const line = lines[i] ?? "";
-    if (/^\s*\[/.test(line)) return i;
-    if (/^\s*[A-Za-z0-9_.-]+\s*=/.test(line)) {
-      i = valueEnd(lines, i);
-      continue;
-    }
-    i++;
+/** Deletes one parsed path and any table it leaves empty. */
+function prunePath(root: Record<string, unknown>, path: readonly string[]): void {
+  const parents: Record<string, unknown>[] = [];
+  let table = root;
+  for (const part of path.slice(0, -1)) {
+    const next = table[part];
+    if (next === null || typeof next !== "object" || Array.isArray(next)) return;
+    parents.push(table);
+    table = next as Record<string, unknown>;
   }
-  return lines.length;
+  delete table[path[path.length - 1] ?? ""];
+  for (let i = parents.length - 1; i >= 0; i--) {
+    const parent = parents[i] as Record<string, unknown>;
+    const child = i === parents.length - 1 ? table : (parents[i + 1] as Record<string, unknown>);
+    if (Object.keys(child).length === 0) delete parent[path[i] ?? ""];
+  }
+}
+
+/**
+ * Parses the old and new text and refuses an edit that changed anything but `path` (R3). An
+ * unparsable old text is left to the caller's validator; the editor only checks complete TOML.
+ */
+function assertOnlyPathChanged(text: string, next: string, path: readonly string[]): void {
+  let before: unknown;
+  let after: unknown;
+  try {
+    before = JSON.parse(JSON.stringify(parse(text)));
+    after = JSON.parse(JSON.stringify(parse(next)));
+  } catch {
+    return;
+  }
+  if (
+    before === null ||
+    after === null ||
+    typeof before !== "object" ||
+    typeof after !== "object"
+  ) {
+    return;
+  }
+  prunePath(before as Record<string, unknown>, path);
+  prunePath(after as Record<string, unknown>, path);
+  if (!isDeepStrictEqual(before, after)) {
+    throw new TeamEditError(
+      `editing ${path.join(".")} would change another key; write this form by hand`,
+    );
+  }
 }
 
 /**
@@ -128,24 +108,61 @@ export function applyTableValue(
   const name = table.split(".").map(escapeRe).join("\\s*\\.\\s*");
   const headerRe = new RegExp(`^\\s*\\[\\s*${name}\\s*\\]`);
   const keyRe = new RegExp(`^\\s*${escapeRe(key)}\\s*=`);
-  const header = lines.findIndex((l) => headerRe.test(l));
   const line = value === null ? undefined : `${key} = ${value}`;
-  if (header === -1) {
+  const stmts = statements(text);
+  const headerIndex = stmts.findIndex(
+    (s) => s.kind === "header" && headerRe.test(s.lines[0] ?? ""),
+  );
+  if (headerIndex === -1) {
     if (line === undefined) return text;
+    // A dotted child table cannot be added when its parent holds the child as an inline table:
+    // the two declarations would conflict. Tell the owner rather than corrupt the file (R3).
+    const dot = table.lastIndexOf(".");
+    if (dot !== -1) {
+      const parent = table.slice(0, dot);
+      const leaf = table.slice(dot + 1);
+      const parentName = parent.split(".").map(escapeRe).join("\\s*\\.\\s*");
+      const parentRe = new RegExp(`^\\s*\\[\\s*${parentName}\\s*\\]`);
+      const parentIndex = stmts.findIndex(
+        (s) => s.kind === "header" && parentRe.test(s.lines[0] ?? ""),
+      );
+      if (parentIndex !== -1) {
+        const inlineRe = new RegExp(`^\\s*${escapeRe(leaf)}\\s*=\\s*\\{`);
+        const inline = stmts
+          .slice(parentIndex + 1)
+          .find(
+            (s) =>
+              s.kind === "key" &&
+              inlineRe.test(s.lines[0] ?? "") &&
+              !stmts.slice(parentIndex + 1).some((h) => h.kind === "header" && h.start < s.start),
+          );
+        if (inline !== undefined) {
+          throw new TeamEditError(
+            `${table} is written as an inline table. Write it as [${table}], or edit it by hand.`,
+          );
+        }
+      }
+    }
     const lead = lines.length > 0 && (lines.at(-1) ?? "").trim() !== "" ? [""] : [];
     lines.push(...lead, `[${table}]`, line);
   } else {
-    let end = header + 1;
-    while (end < lines.length && !/^\s*\[/.test(lines[end] ?? "")) end++;
-    const at = lines.slice(header + 1, end).findIndex((l) => keyRe.test(l));
+    const headerStart = stmts[headerIndex]?.start ?? 0;
+    const nextHeader = stmts.find((s, i) => i > headerIndex && s.kind === "header");
+    const endLine = nextHeader?.start ?? lines.length;
+    const keyStmt = stmts
+      .slice(headerIndex + 1)
+      .find((s) => s.start < endLine && s.kind === "key" && keyRe.test(s.lines[0] ?? ""));
     if (line !== undefined) {
-      if (at === -1) lines.splice(header + 1, 0, line);
+      if (keyStmt === undefined) lines.splice(headerStart + 1, 0, line);
       else {
-        const start = header + 1 + at;
-        const stop = valueEnd(lines, start);
-        const opening = trailingComment(lines[start] ?? "");
-        const closing = stop - 1 === start ? undefined : trailingComment(lines[stop - 1] ?? "");
-        const inner = interiorComments(lines, start, stop);
+        const start = keyStmt.start;
+        const stop = start + keyStmt.lines.length;
+        const opening = trailingComment(keyStmt.lines[0] ?? "");
+        const closing =
+          keyStmt.lines.length === 1
+            ? undefined
+            : trailingComment(keyStmt.lines[keyStmt.lines.length - 1] ?? "");
+        const inner = interiorComments(keyStmt.lines, 0, keyStmt.lines.length);
         const inline = opening ?? closing;
         const replacement = [`${line}${inline === undefined ? "" : ` ${inline}`}`];
         // Keep the comments inside the old multiline value, then a closing comment that was
@@ -154,16 +171,27 @@ export function applyTableValue(
         if (opening !== undefined && closing !== undefined) replacement.push(closing);
         lines.splice(start, stop - start, ...replacement);
       }
-    } else if (at !== -1) {
-      const start = header + 1 + at;
-      const stop = valueEnd(lines, start);
-      const comment = valueComment(lines, start, stop);
-      lines.splice(start, stop - start, ...(comment === undefined ? [] : [comment]));
-      end -= stop - start - (comment === undefined ? 0 : 1);
-      if (comment === undefined) {
-        const body = lines.slice(header + 1, end);
+    } else if (keyStmt !== undefined) {
+      const start = keyStmt.start;
+      const stop = start + keyStmt.lines.length;
+      const opening = trailingComment(keyStmt.lines[0] ?? "");
+      const closing =
+        keyStmt.lines.length === 1
+          ? undefined
+          : trailingComment(keyStmt.lines[keyStmt.lines.length - 1] ?? "");
+      const inner = interiorComments(keyStmt.lines, 0, keyStmt.lines.length);
+      const kept = [
+        ...(opening === undefined ? [] : [opening]),
+        ...inner,
+        ...(opening !== undefined && closing !== undefined ? [closing] : []),
+        ...(opening === undefined && closing !== undefined ? [closing] : []),
+      ];
+      lines.splice(start, stop - start, ...kept);
+      const end = endLine - (stop - start) + kept.length;
+      if (kept.length === 0) {
+        const body = lines.slice(headerStart + 1, end);
         if (body.every((l) => /^\s*(#.*)?$/.test(l))) {
-          let from = header;
+          let from = headerStart;
           while (from > 0 && (lines[from - 1] ?? "").trim() === "") from--;
           lines.splice(from, end - from);
         }
@@ -171,7 +199,9 @@ export function applyTableValue(
     }
   }
   const out = lines.join("\n").replace(/\n+$/, "");
-  return out === "" ? "" : `${out}\n`;
+  const next = out === "" ? "" : `${out}\n`;
+  assertOnlyPathChanged(text, next, [...table.split("."), key]);
+  return next;
 }
 
 /**
@@ -181,35 +211,40 @@ export function applyTableValue(
  */
 export function applyRootKey(text: string, key: string, value: string | null): string {
   const lines = text === "" ? [] : text.replace(/\n$/, "").split("\n");
-  const rootEnd = firstTableLine(lines);
+  const stmts = statements(text);
+  const firstHeader = stmts.find((s) => s.kind === "header");
+  const rootEnd = firstHeader?.start ?? lines.length;
   const keyRe = new RegExp(`^\\s*${escapeRe(key)}\\s*=`);
-  const at = lines.slice(0, rootEnd).findIndex((l) => keyRe.test(l));
+  const at = stmts.find(
+    (s) => s.kind === "key" && s.start < rootEnd && keyRe.test(s.lines[0] ?? ""),
+  );
   if (value === null) {
-    if (at === -1) return text;
-    lines.splice(at, 1);
-  } else if (at !== -1) {
-    const stop = valueEnd(lines, at);
-    const comment = valueComment(lines, at, stop);
+    if (at === undefined) return text;
+    lines.splice(at.start, at.lines.length);
+  } else if (at !== undefined) {
+    const opening = trailingComment(at.lines[0] ?? "");
+    const closing =
+      at.lines.length === 1 ? undefined : trailingComment(at.lines[at.lines.length - 1] ?? "");
+    const comment = opening ?? closing;
     const line = `${key} = ${JSON.stringify(value)}${comment === undefined ? "" : ` ${comment}`}`;
-    lines.splice(at, stop - at, line);
+    lines.splice(at.start, at.lines.length, line);
   } else {
     const line = `${key} = ${JSON.stringify(value)}`;
-    let last = -1;
-    lines.slice(0, rootEnd).forEach((l, i) => {
-      if (/^\s*[A-Za-z0-9_.-]+\s*=/.test(l)) last = i;
-    });
-    if (last !== -1) {
-      // Insert after the full value, so a multiline root array stays valid TOML (MET-460 R7).
-      lines.splice(valueEnd(lines, last), 0, line);
+    const last = stmts
+      .filter((s) => s.kind === "key" && s.start < rootEnd)
+      .sort((a, b) => b.start - a.start)[0];
+    if (last !== undefined) {
+      // Insert after the full statement, so a multiline root array stays valid TOML (R7).
+      lines.splice(last.start + last.lines.length, 0, line);
     } else {
       lines.splice(0, 0, line, ...(lines.length > 0 ? [""] : []));
     }
   }
-  const out = lines
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .replace(/\n+$/, "");
-  return out === "" ? "" : `${out}\n`;
+  // Do not collapse blank runs: three blank lines inside a multiline string are content (R3).
+  const out = lines.join("\n").replace(/\n+$/, "");
+  const next = out === "" ? "" : `${out}\n`;
+  assertOnlyPathChanged(text, next, [key]);
+  return next;
 }
 
 const locks = new Map<string, Promise<unknown>>();
@@ -414,6 +449,8 @@ function bracketDepth(line: string): number {
 interface Statement {
   kind: "blank" | "comment" | "header" | "key";
   lines: string[];
+  /** The zero-based line where the statement starts. */
+  start: number;
   /** The first segment of the key or the table name, without quotes. */
   root?: string;
 }
@@ -470,7 +507,7 @@ function statements(text: string): Statement[] {
       i++;
     }
   };
-  for (const line of lines) {
+  for (const [lineNumber, line] of lines.entries()) {
     if (open !== undefined) {
       open.lines.push(line);
       scan(line);
@@ -478,16 +515,23 @@ function statements(text: string): Statement[] {
       continue;
     }
     const trimmed = line.trim();
-    if (trimmed === "") out.push({ kind: "blank", lines: [line] });
-    else if (trimmed.startsWith("#")) out.push({ kind: "comment", lines: [line] });
-    else if (trimmed.startsWith("[")) {
+    if (trimmed === "") out.push({ kind: "blank", lines: [line], start: lineNumber });
+    else if (trimmed.startsWith("#")) {
+      out.push({ kind: "comment", lines: [line], start: lineNumber });
+    } else if (trimmed.startsWith("[")) {
       const root = firstSegment(line);
-      out.push({ kind: "header", lines: [line], ...(root === undefined ? {} : { root }) });
+      out.push({
+        kind: "header",
+        lines: [line],
+        start: lineNumber,
+        ...(root === undefined ? {} : { root }),
+      });
     } else {
       const root = firstSegment(line);
       const statement: Statement = {
         kind: "key",
         lines: [line],
+        start: lineNumber,
         ...(root === undefined ? {} : { root }),
       };
       out.push(statement);

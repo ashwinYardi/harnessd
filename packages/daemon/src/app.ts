@@ -15,6 +15,7 @@ import {
   type HarnessLimit,
   type HoldEndAnswer,
   isTaskSourceId,
+  type LinearConfig,
   type LoopView,
   type MergedConfig,
   type MetricsView,
@@ -2058,7 +2059,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
    * old queue finishes on the old source before the switch, so a sibling can never dispatch the
    * same work and the old claim stays until that tick settles (MET-460 R2).
    */
-  const refreshAdoption = async (unit: Unit, reservation?: QueueReservation): Promise<void> => {
+  const refreshAdoption = async (
+    unit: Unit,
+    reservation?: QueueReservation,
+    expected?: LinearConfig,
+  ): Promise<void> => {
     const merged = await loadConfigForRepo({
       globalDir: deps.globalDir,
       repoDir: unit.spec.repoDir,
@@ -2074,6 +2079,29 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ...(merged.linear.area_labels === undefined ? {} : { areaLabels: merged.linear.area_labels }),
     };
     const nextScope = queueScope("linear", merged);
+    // R1: the repo layer can change while the remote state calls run. Before committing the
+    // reservation, check that the reloaded mapping is still the one the owner confirmed and
+    // the queue that was reserved. Any drift keeps the old source and releases the claim.
+    if (reservation !== undefined && expected !== undefined) {
+      const sameScopeNow =
+        reservation.scope !== undefined &&
+        nextScope !== undefined &&
+        sameScope(reservation.scope, nextScope);
+      const sameStates = Object.entries(expected.states ?? {}).every(
+        ([key, name]) =>
+          ((merged.linear.states as Record<string, string> | undefined)?.[key] ?? "")
+            .trim()
+            .toLowerCase() === name.trim().toLowerCase(),
+      );
+      if (!sameScopeNow || !sameStates) {
+        queueClaims.releaseReservation(reservation);
+        throw new HttpError(
+          409,
+          "linear_mapping_changed",
+          "The repo layer changed the Linear team, project or states while adoption was writing. Run the survey again.",
+        );
+      }
+    }
     const commitClaim = (): void => {
       const taken =
         reservation === undefined
@@ -2256,11 +2284,29 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             `Project "${unit.spec.name}" cannot adopt Linear: ${conflict.file} sets task_source = "${conflict.source}", which wins over the Project after a restart. Remove it or set task_source = "linear".`,
           );
         }
-        const client = await surveyClient(unit);
+        const key = await linearKeyFor(unit);
+        // Capture the key this survey validates against. A key save during the remote calls
+        // can switch workspaces, so the adoption checks the same key before it writes or
+        // activates anything (MET-460 R2).
+        const client = new LinearClient({
+          apiKey: async () => key,
+          ...(deps.status.fetch === undefined ? {} : { fetch: deps.status.fetch }),
+        });
+        const keyUnchanged = async (): Promise<void> => {
+          const current = await linearKeyFor(unit);
+          if (current !== key) {
+            throw new HttpError(
+              409,
+              "linear_key_changed",
+              "The Project's Linear key changed during adoption. Run the survey again and confirm the new workspace.",
+            );
+          }
+        };
         // R1: the repo layer merges over the Project, so its [linear] table changes the team
         // and project the loop will actually poll. Read it before any write.
         const repoLayer = await repoLinearConfig(unit.spec.repoDir);
         const repoLinear = repoLayer?.linear;
+        const repoSnapshot = JSON.stringify(repoLinear ?? null);
         // R2: reserve the new queue before any remote or config write. The old claim stays
         // until the source switch, so the live loop's queue never goes unguarded.
         let reservation: QueueReservation | undefined;
@@ -2357,6 +2403,38 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(reserved.owner));
           }
           reservation = reserved.reservation;
+          // The repo layer can change while the remote calls run. Check before the write, and
+          // again in refreshAdoption before the commit, so a drift writes and commits nothing.
+          const mappingStillConfirmed = async (): Promise<boolean> => {
+            const loaded = await loadConfigForRepo({
+              globalDir: deps.globalDir,
+              repoDir: unit.spec.repoDir,
+            });
+            const now = queueScope("linear", loaded);
+            const sameScopeNow =
+              reservation?.scope !== undefined &&
+              now !== undefined &&
+              sameScope(reservation.scope, now);
+            const sameStates = Object.entries(linear.states).every(
+              ([state, name]) =>
+                ((loaded.linear.states as Record<string, string> | undefined)?.[state] ?? "")
+                  .trim()
+                  .toLowerCase() === name.trim().toLowerCase(),
+            );
+            return sameScopeNow && sameStates;
+          };
+          const repoUnchanged = async (): Promise<boolean> => {
+            const now = await repoLinearConfig(unit.spec.repoDir);
+            return JSON.stringify(now?.linear ?? null) === repoSnapshot;
+          };
+          const drifted = async (): Promise<HttpError> => {
+            if (reservation !== undefined) queueClaims.releaseReservation(reservation);
+            return new HttpError(
+              409,
+              "linear_mapping_changed",
+              "The repo layer changed the Linear team, project or states while adoption was writing. Run the survey again.",
+            );
+          };
           // R8: validate the whole edited config before creating any remote state.
           const configPath = join(projectDir, "config.toml");
           const write = {
@@ -2365,10 +2443,15 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
           };
           await prepareLinearAdoption(configPath, write);
           const created = await createAdoptionStates(client, effective);
+          // A key save or a repo mapping change during the remote calls must not commit.
+          await keyUnchanged();
+          if (!(await repoUnchanged())) throw await drifted();
           // R5: the final edit re-reads and validates under the config lock, so a save that
           // landed during the remote call survives instead of being overwritten.
           await writeLinearAdoption(configPath, write);
-          await refreshAdoption(unit, reservation);
+          await keyUnchanged();
+          if (!(await mappingStillConfirmed())) throw await drifted();
+          await refreshAdoption(unit, reservation, linear);
           const merged = await loadConfigForRepo({
             globalDir: deps.globalDir,
             repoDir: unit.spec.repoDir,
