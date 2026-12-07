@@ -5,7 +5,7 @@
 // disagree. Every read of the selected Project's state is bound to that Project's unit (R1).
 import type { DiffFile, GateState, Issue, PrCheck, PrDiffView, PrVerdict } from "@harnessd/shared";
 import type { PartPrPosts } from "../coordinator/loop.ts";
-import { gateState, protectedFiles } from "../coordinator/merge.ts";
+import { gateState, protectedFiles, queuedQaApproval } from "../coordinator/merge.ts";
 import type { EffectiveScope } from "../coordinator/scope-labels.ts";
 import type { GitHub, PullRequestStatus, PullRequestView } from "../github/client.ts";
 import { diffFilesFromList, isDiffTooLarge, parseDiff } from "../github/diff.ts";
@@ -56,7 +56,9 @@ function oneLine(text: string): string {
  * problem from a timeout.
  */
 export function maskedGitHubError(text: string, env: NodeJS.ProcessEnv = process.env): string {
-  return maskEnvSecrets(oneLine(text), env)
+  // Mask first: the configured value may contain repeated spaces or tabs that oneLine would
+  // normalize, so collapsing first could leave a partial credential exposed (R2).
+  return oneLine(maskEnvSecrets(text, { ...process.env, ...env }))
     .replace(/\b(gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})\b/g, "[redacted]")
     .trim()
     .slice(0, 300);
@@ -200,7 +202,9 @@ export function createPrDiffReader(deps: PrDiffDeps): (key: string) => Promise<P
 
       const after = await github.prStatus(number);
       if (after.headRefOid !== head) continue;
-      remember(cacheKey, diff);
+      // An incomplete file list is not cached, so the next request at this head retries the
+      // paginated read and can recover once GitHub answers fully (R3).
+      if (diff.unverified === undefined) remember(cacheKey, diff);
       return { status: after, view, diff, head };
     }
     throw new HttpError(
@@ -269,7 +273,7 @@ export function createPrDiffReader(deps: PrDiffDeps): (key: string) => Promise<P
     const qaApproval =
       queued === undefined || queued.closedAt !== undefined || queued.mergedAt !== undefined
         ? undefined
-        : { sha: queued.sha, verdict: "approved" as const };
+        : queuedQaApproval(queued.qaId, queued.sha);
     let gate: GateState = gateState({
       state: status.state,
       head,

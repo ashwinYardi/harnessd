@@ -488,6 +488,8 @@ export interface PartPrPosts {
   /** The QA approval queued at this head, and any human hold already on it (R5). */
   queued?: {
     sha: string;
+    /** Empty when the entry was queued with QA none; a later QA-required label has none. */
+    qaId: string;
     needsHuman?: string;
     closedAt?: string;
     mergedAt?: string;
@@ -5510,12 +5512,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
         break;
       }
-      const queued = state?.merges
-        .find((merge) => merge.prs.some((pr) => pr.partId === partId))
-        ?.prs.find((pr) => pr.partId === partId);
+      const entry = state?.merges.find((merge) => merge.prs.some((pr) => pr.partId === partId));
+      const queued = entry?.prs.find((pr) => pr.partId === partId);
       if (queued !== undefined) {
         out.queued = {
           sha: queued.sha,
+          qaId: entry?.qaId ?? "",
           ...(queued.needsHuman === undefined ? {} : { needsHuman: queued.needsHuman }),
           ...(queued.closedAt === undefined ? {} : { closedAt: queued.closedAt }),
           ...(queued.mergedAt === undefined ? {} : { mergedAt: queued.mergedAt }),

@@ -115,6 +115,7 @@ after(async () => {
 interface GhFixture {
   github: GitHub;
   record: string;
+  dir: string;
 }
 
 async function ghFixture(
@@ -141,7 +142,7 @@ async function ghFixture(
       ...env,
     },
   });
-  return { github, record };
+  return { github, record, dir };
 }
 
 function issue(key: string, title: string, overrides: Partial<Issue> = {}): Issue {
@@ -185,7 +186,7 @@ function depsFor(
     partPosts: () => ({
       review: { sha: "sha7", verdict: "approved" },
       qa: { sha: "sha7", verdict: "approved" },
-      queued: { sha: "sha7" },
+      queued: { sha: "sha7", qaId: "qa" },
       settling: false,
       sentThreads: [],
     }),
@@ -533,6 +534,31 @@ test("a too-large diff whose full file list cannot be read is never ready (R3)",
   assert.match(view.gate.reason, /full changed-file list/);
 });
 
+test("a QA-none queued entry is not QA approval when QA is now required (R1)", async () => {
+  const { github } = await ghFixture({
+    "view.json": viewJson(),
+    "status.json": statusJson(),
+    "diff.patch": PATCH,
+    "list.json": "[]",
+  });
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(
+    depsFor(github, linear, {
+      partPosts: () => ({
+        review: { sha: "sha7", verdict: "approved" },
+        qa: { sha: "sha7", verdict: "approved" },
+        queued: { sha: "sha7", qaId: "" },
+        settling: false,
+        sentThreads: [],
+      }),
+    }),
+  );
+
+  const view = await getView(url);
+
+  assert.equal(view.gate.state, "waiting_qa");
+});
+
 test("a needsHuman hold on the queued PR is never ready (R5)", async () => {
   const { github } = await ghFixture({
     "view.json": viewJson(),
@@ -546,7 +572,7 @@ test("a needsHuman hold on the queued PR is never ready (R5)", async () => {
       partPosts: () => ({
         review: { sha: "sha7", verdict: "approved" },
         qa: { sha: "sha7", verdict: "approved" },
-        queued: { sha: "sha7", needsHuman: "GitHub refused the merge" },
+        queued: { sha: "sha7", qaId: "qa", needsHuman: "GitHub refused the merge" },
         settling: false,
         sentThreads: [],
       }),
@@ -557,6 +583,30 @@ test("a needsHuman hold on the queued PR is never ready (R5)", async () => {
 
   assert.equal(view.gate.state, "protected");
   assert.match(view.gate.reason, /Needs a human/);
+});
+
+test("an incomplete paginated read retries on the next request at the same head (R3)", async () => {
+  const { github, dir } = await ghFixture({
+    "view.json": viewJson(),
+    "status.json": statusJson(),
+    "diff.error": "HTTP 406: the diff is too large to show\n",
+    "list.json": "[]",
+  });
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(depsFor(github, linear));
+
+  const first = await getView(url);
+  assert.equal(first.tooLarge, true);
+  assert.equal(first.gate.state, "waiting_ci");
+
+  await writeFile(
+    join(dir, "paged-files.jsonl"),
+    `${FILES.map((file) => JSON.stringify(file)).join("\n")}\n`,
+  );
+  const second = await getView(url);
+  assert.equal(second.tooLarge, true);
+  assert.equal(second.files.length, FILES.length);
+  assert.equal(second.gate.state, "ready");
 });
 
 test("review no on the plan never beats review:yes on the parent (R4)", async () => {
@@ -625,7 +675,7 @@ test("an approval still settling is not ready (R5)", async () => {
       partPosts: () => ({
         review: { sha: "sha7", verdict: "approved" },
         qa: { sha: "sha7", verdict: "approved" },
-        queued: { sha: "sha7" },
+        queued: { sha: "sha7", qaId: "qa" },
         settling: true,
         sentThreads: [],
       }),
@@ -704,6 +754,29 @@ test("a gh error masks an env secret with no known token prefix (R9)", async () 
   const body = (await response.json()) as { error: string; message: string };
   assert.equal(body.error, "github_error");
   assert.ok(!body.message.includes(secret), body.message);
+  assert.match(body.message, /\*\*\*/);
+});
+
+test("masking runs before whitespace is collapsed, so a spaced secret is hidden (R2)", async () => {
+  const secret = "super  secret\tvalue";
+  const { github } = await ghFixture(
+    {
+      "view.json": viewJson(),
+      "status.json": statusJson(),
+      "list.json": "[]",
+      "fail.error": `HTTP 401: token ${secret} rejected\n`,
+    },
+    { FAKE_GH_PR_DIFF_FAIL: "1", CUSTOM_TOKEN: secret },
+  );
+  const linear = fakeLinear({ "MET-2": issue("MET-2", "Serve avatars") });
+  const url = await serve(depsFor(github, linear, { env: { CUSTOM_TOKEN: secret } }));
+
+  const response = await fetch(`${url}/api/issues/MET-2/pr`);
+
+  assert.equal(response.status, 502);
+  const body = (await response.json()) as { message: string };
+  assert.ok(!body.message.includes("super"), body.message);
+  assert.ok(!body.message.includes("secret"), body.message);
   assert.match(body.message, /\*\*\*/);
 });
 

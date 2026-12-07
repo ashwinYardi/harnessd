@@ -9,6 +9,7 @@ import {
   globToRegExp,
   type MergeDeps,
   protectedFiles,
+  queuedQaApproval,
 } from "./merge.ts";
 import { formatNotice } from "./notifier.ts";
 import { partMarker } from "./split.ts";
@@ -284,6 +285,11 @@ test("the shared gate state names every wait, and ready only with both approvals
   for (const state of [base, { ...base, checks: [fail] }, { ...base, qa: undefined }]) {
     assert.ok(!gateState(state).reason.includes("\n"));
   }
+});
+
+test("a queued QA-none entry gives no approval; a queued QA entry gives one at its head (R1)", () => {
+  assert.equal(queuedQaApproval("", "sha7"), undefined);
+  assert.deepEqual(queuedQaApproval("qa", "sha7"), { sha: "sha7", verdict: "approved" });
 });
 
 test("a PR closed without merging is left to a human: one ping, the approval held", async () => {

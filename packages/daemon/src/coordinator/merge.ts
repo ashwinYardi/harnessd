@@ -110,6 +110,15 @@ export interface GateVerdict {
   verdict: "approved" | "changes_requested";
 }
 
+/**
+ * The QA approval a queued merge entry carries at the head it pinned (R1). An empty qaId
+ * means the part was queued with QA none, so a later QA-required label has no approval to
+ * count; the loop and the route both call this.
+ */
+export function queuedQaApproval(qaId: string, sha: string): GateVerdict | undefined {
+  return qaId === "" ? undefined : { sha, verdict: "approved" };
+}
+
 /** Everything the merge gate needs to name its state, from one PR read (MET-472). */
 export interface GateInput {
   state: "OPEN" | "CLOSED" | "MERGED";
@@ -1027,6 +1036,7 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
       // (MET-472, D-013). QA's approval is the merge entry's pinned head (MET-226); a part
       // with QA none has no QA sub-issue and skips it (D-084).
       const reviewRequired = await (deps.reviewRequired?.(pr, entry) ?? true);
+      const qaApproval = queuedQaApproval(entry.qaId, pr.sha);
       const gate = gateState({
         state: status.state,
         head: status.headRefOid,
@@ -1037,7 +1047,7 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
           ? {}
           : { review: state.reviewerHeads[pr.partId] }),
         reviewRequired,
-        ...(entry.qaId === "" ? {} : { qa: { sha: pr.sha, verdict: "approved" as const } }),
+        ...(qaApproval === undefined ? {} : { qa: qaApproval }),
         qaRequired: entry.qaId !== "",
         qaSettling: partSettling(state, pr.partId),
         ...(pr.needsHuman === undefined ? {} : { needsHuman: pr.needsHuman }),
