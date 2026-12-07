@@ -10,7 +10,7 @@ import {
 import type { ProjectRepo } from "../project/loops.ts";
 import type { TaskSource } from "../tasks/source.ts";
 import { formatOwnerGate } from "./owner-gate.ts";
-import type { PartQa, PartReview, PartRole, PlanPart } from "./plan.ts";
+import type { PartQa, PartReview, PartRole, PlanPart, PlanProject } from "./plan.ts";
 import { type EffectiveScope, effectiveScope } from "./scope-labels.ts";
 
 /** Roles of a sub-issue: a planned part, or the QA part harnessd adds. */
@@ -255,6 +255,8 @@ export interface SplitOptions {
   protectedPaths?: readonly string[];
   /** The Project repos a part names in its Repo line (MET-454, D-097). */
   repos?: readonly ProjectRepo[];
+  /** The Project repos with their `[qa]` kind, for a `project` scope fallback (D-097). */
+  project?: PlanProject;
 }
 
 /** The Linear calls a split makes. A TaskSource satisfies it. */
@@ -349,7 +351,12 @@ export async function splitIssue(
 
   const protectedPaths = options.protectedPaths ?? [];
   const scopes = parts.map((part) =>
-    effectiveScope({ body: part.description, labels: parent.labels, protectedPaths }),
+    effectiveScope({
+      body: part.description,
+      labels: parent.labels,
+      protectedPaths,
+      ...(options.project === undefined ? {} : { project: options.project }),
+    }),
   );
   const qaParts = parts.filter((_, i) => scopes[i]?.qa !== "none");
   // The QA sub-issue covers only the parts that have QA. With none of those, no QA sub-issue
@@ -453,7 +460,12 @@ export function formatSplitComment(
     lines.push(`  Files: ${files.length > 0 ? files.join(", ") : "(none)"}`);
     const scope = result.scopes[i];
     if (scope !== undefined) {
-      lines.push(`  Scope: ${formatScopeLine(scope, note.plan?.[i]?.scopeReason)}`);
+      // A `project` choice that fell back to `repo` keeps no project reason (D-097).
+      const fellBack =
+        scope.qa !== "project" && (scope.planQa === "project" || scope.qaLabel === "qa:project");
+      lines.push(
+        `  Scope: ${formatScopeLine(scope, fellBack ? undefined : note.plan?.[i]?.scopeReason)}`,
+      );
     }
   }
   lines.push(
