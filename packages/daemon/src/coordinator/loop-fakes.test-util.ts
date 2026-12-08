@@ -33,8 +33,9 @@ import type { TaskWorktrees, Worktree } from "../worktrees/index.ts";
 import { type CoordinatorLoopOptions, createCoordinatorLoop, type LoopLinear } from "./loop.ts";
 import { formatNotice } from "./notifier.ts";
 import { resetReviewNotJudged } from "./review.ts";
-import { partMarker, readPartMarker } from "./split.ts";
+import { isCanceledState, partMarker, readPartMarker } from "./split.ts";
 import { emptyLoopState, type LoopState, type LoopStore } from "./state.ts";
+import { type TickIssue, tickIssueOf } from "./tick-read.ts";
 
 export const roots: string[] = [];
 
@@ -88,6 +89,13 @@ export class FakeLinear implements LoopLinear {
   /** The intake probe (D-068): set to make `probe` fail like a revoked token. */
   viewerFails = false;
   viewerCalls = 0;
+  /** Number of tick reads the loop made, so a test can prove the shared read ran (MET-434). */
+  tickReads = 0;
+  /**
+   * Turns the tick read off, so the loop's direct reads run as they did before MET-423. A test
+   * that asserts the direct-read path sets this; the default is on (MET-434).
+   */
+  tickReadOff = false;
   #next = 100;
 
   async probe(): Promise<string> {
@@ -152,7 +160,12 @@ export class FakeLinear implements LoopLinear {
               issue: {
                 id: blocker.id,
                 identifier: blocker.key,
-                state: { name: blocker.state, type: STATE_TYPES[blocker.state] ?? "started" },
+                state: {
+                  name: blocker.state,
+                  type: isCanceledState(blocker.state)
+                    ? "canceled"
+                    : (STATE_TYPES[blocker.state] ?? "started"),
+                },
               },
             };
           }),
@@ -256,6 +269,43 @@ export class FakeLinear implements LoopLinear {
   async getIssue(keyOrId: string) {
     const issue = this.issues.get(keyOrId) ?? this.byKey(keyOrId);
     return this.#linked(issue);
+  }
+
+  /**
+   * The one board read a tick shares (MET-423, D-094), built the way `LinearClient.readTick`
+   * does. A test that sets `tickReadOff` gets no read, so the loop uses its direct reads.
+   */
+  get readTick(): (() => Promise<TickIssue[]>) | undefined {
+    if (this.tickReadOff) return undefined;
+    return async () => {
+      this.tickReads += 1;
+      return this.#tickRows();
+    };
+  }
+
+  /** The board rows: Canceled left out as `boardFilter` does, Done kept because it has no completedAt. */
+  #tickRows(): TickIssue[] {
+    return [...this.issues.values()]
+      .filter((issue) => !isCanceledState(issue.state))
+      .map((issue) => {
+        const raw = this.raw(issue);
+        const linked = parseLinkedIssue(raw);
+        const board: BoardIssue = {
+          id: linked.id,
+          key: linked.key,
+          title: linked.title,
+          state: linked.state,
+          priority: linked.priority,
+          labels: [...linked.labels],
+          url: linked.url,
+          blockedBy: linked.blockedBy,
+          updatedAt: raw.updatedAt ?? raw.createdAt,
+        };
+        if (linked.size !== undefined) board.size = linked.size;
+        if (linked.sortOrder !== undefined) board.sortOrder = linked.sortOrder;
+        if (linked.parentKey !== undefined) board.parentKey = linked.parentKey;
+        return tickIssueOf(raw, board);
+      });
   }
 
   /** A fake Linear has no pool; the loop's 3-tick reset test replaces this (MET-213). */
@@ -635,6 +685,17 @@ export function plan(...parts: Array<[string, string, string]>): string {
     parts: parts.map(([role, size, title], i) =>
       briefPart(role, size, title, parts.length === 1 ? [1, 2] : [i === 0 ? 1 : 2]),
     ),
+    reason: "The work does not fit one M part.",
+  });
+}
+
+/** A plan whose parts name their own Files lists, so two parents can stay disjoint (D-096). */
+export function planWithFiles(...parts: Array<[string, string, string, string[]]>): string {
+  return JSON.stringify({
+    parts: parts.map(([role, size, title, files], i) => ({
+      ...briefPart(role, size, title, parts.length === 1 ? [1, 2] : [i === 0 ? 1 : 2]),
+      files,
+    })),
     reason: "The work does not fit one M part.",
   });
 }

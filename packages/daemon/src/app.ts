@@ -14,6 +14,7 @@ import {
   type HarnessLimit,
   type HoldEndAnswer,
   isTaskSourceId,
+  type LinearConfig,
   type LoopView,
   type MergedConfig,
   type MetricsView,
@@ -29,6 +30,7 @@ import { createLimitReader, harnessLimitSources, type LimitReader } from "./adap
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { saveMissingCharacters } from "./config/characters.ts";
 import { findProjectForRepo, isProjectName, loadConfigForRepo } from "./config/project.ts";
+import { TeamEditError } from "./config/team.ts";
 import {
   createFilePauseStore,
   createPauseController,
@@ -77,7 +79,20 @@ import type { SlackFetch } from "./coordinator/slack.ts";
 import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
+import {
+  adoptionConflicts,
+  createAdoptionStates,
+  linearAdoptionView,
+  parseLinearAdoptBody,
+  prepareLinearAdoption,
+  repoLinearConfig,
+  repoTaskSourceConflict,
+  validateLinearAdoption,
+  writeLinearAdoption,
+} from "./linear/adopt.ts";
 import type { ListReadyOptions } from "./linear/client.ts";
+import { LinearClient, LinearError } from "./linear/client.ts";
+import { surveyWorkspace } from "./linear/survey.ts";
 import { addProject } from "./project/add.ts";
 import {
   createLoopGroup,
@@ -89,6 +104,8 @@ import {
   planProjectLoops,
   projectLoopSpec,
   projectPrefix,
+  projectRepos,
+  type QueueReservation,
   type QueueScope,
   queueScope,
   SHARED_SOURCE_CHECK,
@@ -502,6 +519,8 @@ interface Unit {
   ownChecksBlocked: boolean;
   setupConfig: MergedConfig;
   setupBlocking: string[];
+  /** Adapters built from setupConfig, so the adoption chat can run before the loop starts. */
+  setupAdapters?: Partial<Record<HarnessId, HarnessAdapter>>;
   chat: CoordinatorChat;
   boardSource: ReturnType<typeof createBoardSource>;
   boardWriter: ReturnType<typeof createBoardWriter>;
@@ -513,6 +532,8 @@ interface Unit {
   publishLoop: () => void;
   publishOnChange: () => void;
   publishStudio: (board?: BoardSnapshot) => Promise<StudioSnapshot>;
+  /** Publishes the studio snapshot again soon, once the outstanding read ends. */
+  requestStudio: () => void;
   buildLoop: (ready: LoopReadiness) => Promise<Built | LoopBlocker>;
   close: () => void;
 }
@@ -690,7 +711,22 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     }
     return set;
   };
-  const scheduler = createScheduler({ limits: () => globalLimits });
+  const scheduler = createScheduler({
+    limits: () => globalLimits,
+    // A change of the holders, a wait or the limits moves every Project's slot wait (MET-446).
+    onChange: () => {
+      for (const unit of units) unit.requestStudio();
+    },
+  });
+  /** Sets the global caps; a change republishes every Project's studio snapshot (MET-446). */
+  const setGlobalLimits = (limits: { max_projects: number; max_runs: number }): void => {
+    const next = { maxProjects: limits.max_projects, maxRuns: limits.max_runs };
+    if (next.maxProjects === globalLimits.maxProjects && next.maxRuns === globalLimits.maxRuns) {
+      return;
+    }
+    globalLimits = next;
+    scheduler.limitsChanged();
+  };
   /** The latest status checks, held for the loop's harness order (D-048). Per daemon. */
   let latestChecks: readonly Check[] | undefined;
   let selfUpdater = deps.selfUpdater;
@@ -1001,15 +1037,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         await previous?.catch(() => undefined);
         const current = runningLoop();
         const source = boardSource.cached?.() ?? board ?? { fetchedAt: null, issues: [] };
-        const data = (await current?.studio(source)) ?? {
+        const read = (await current?.studio(source)) ?? {
           lanes: [],
           merges: [],
           at: new Date().toISOString(),
         };
+        // The slot wait comes from the live admission view, only for a running loop (MET-446).
+        const admission = current === undefined ? undefined : scheduler.admission(spec.name);
+        const data: StudioSnapshot = { ...read };
+        delete data.slotWait;
+        if (admission?.waiting === true) data.slotWait = { holders: admission.holders };
         if (
           studioSnapshot !== undefined &&
-          JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges]) ===
-            JSON.stringify([data.lanes, data.merges])
+          JSON.stringify([studioSnapshot.lanes, studioSnapshot.merges, studioSnapshot.slotWait]) ===
+            JSON.stringify([data.lanes, data.merges, data.slotWait])
         ) {
           return studioSnapshot;
         }
@@ -1021,6 +1062,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       return next;
     }
     unit.publishStudio = publishStudio;
+    unit.requestStudio = () => requestStudio();
 
     let studioRequested = false;
     let observingStudio = false;
@@ -1094,9 +1136,40 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       const adapters =
         deps.adapters?.({ name: spec.name, repoDir: spec.repoDir }, config) ??
         (await adaptersFor(config));
-      globalLimits = { maxProjects: config.limits.max_projects, maxRuns: config.limits.max_runs };
+      setGlobalLimits(config.limits);
       const owner = spec.name === ownerName();
       const worktrees = createGitWorktrees({ repoDir: spec.repoDir, root: worktreeRoot });
+      // MET-454: a part may run in any Project repo. Each repo gets its own worktrees, GitHub
+      // client and merged config, read once. The working repo keeps the loop's own client.
+      const projectRepoList = await projectRepos(spec.repos ?? [spec.repoDir]);
+      const worktreesByRepo = new Map<string, ReturnType<typeof createGitWorktrees>>();
+      const githubByRepo = new Map<string, GitHub>();
+      const configByRepo = new Map<string, Promise<MergedConfig>>();
+      const worktreesForRepo = (repo: string) => {
+        let client = worktreesByRepo.get(repo);
+        if (client === undefined) {
+          client = createGitWorktrees({ repoDir: repo, root: worktreeRoot });
+          worktreesByRepo.set(repo, client);
+        }
+        return client;
+      };
+      const githubForRepo = (repo: string) => {
+        if (deps.github !== undefined) return deps.github;
+        let client = githubByRepo.get(repo);
+        if (client === undefined) {
+          client = createGhCli({ cwd: repo });
+          githubByRepo.set(repo, client);
+        }
+        return client;
+      };
+      const configForRepo = (repo: string) => {
+        let configRead = configByRepo.get(repo);
+        if (configRead === undefined) {
+          configRead = loadConfigForRepo({ globalDir: deps.globalDir, repoDir: repo });
+          configByRepo.set(repo, configRead);
+        }
+        return configRead;
+      };
       loop = createCoordinatorLoop({
         config,
         holds,
@@ -1116,6 +1189,10 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         github,
         store: createFileLoopStore(spec.repoDir, projectDir),
         repoDir: spec.repoDir,
+        repos: projectRepoList,
+        worktreesFor: worktreesForRepo,
+        githubFor: githubForRepo,
+        configFor: configForRepo,
         ...inProject,
         skillsDir: join(deps.globalDir, "skills"),
         // Each part and QA run gets the synced harness files and the vaults (MET-55).
@@ -1219,7 +1296,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       onWrite: () => runningLoop()?.wake(),
     });
 
-    // Main also holds the Project's question cards, answers and notices (D-096).
+    // Main also holds the Project's question cards, answers and notices (D-099).
     const threadStore = openThreadStore({
       home: deps.globalDir,
       repoDir: spec.repoDir,
@@ -1262,10 +1339,17 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ...inProject,
       // A Project chat's shim exports HARNESSD_PROJECT, so its ctl acts on this Project.
       ...(projectDir === undefined ? {} : { project: spec.name }),
+      // A Markdown Project that connects Linear still gets the adoption instructions.
+      ...(projectDir === undefined
+        ? {}
+        : {
+            linearKeyConnected: async () =>
+              (await secrets.value("linear.api_key", spec.name)) !== undefined,
+          }),
       skillsDir: join(deps.globalDir, "skills"),
       taskSource: () => resolveTaskSource(runningConfig()),
       config: runningConfig,
-      adapters: runningAdapters,
+      adapters: () => runningAdapters() ?? unit.setupAdapters,
       bus: unitBus,
       log: unitLog,
       ready: () => unit.active !== undefined,
@@ -1334,6 +1418,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       writer: unit.boardWriter,
       linear: runningLinear,
       ready: () => unit.active !== undefined,
+      // An adoption card's answer is the owner's confirmation; it starts the next chat turn
+      // even while the Project is in setup (MET-460 R1/R3).
+      onAdoptionAnswer: async (question, answer) => {
+        await unit.chat.postAdoption(`Owner answer to "${question.question}": ${answer}`);
+      },
       log: unitLog,
     });
     // The board, agents, studio and events routes; the log goes out once, from the app.
@@ -1375,6 +1464,11 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         unit.spec.repoDir,
       );
       warnUnknownCharacters(unit.setupConfig);
+      // MET-460: the adoption chat may run before the loop starts, so it needs an adapter
+      // and a harness from the setup config.
+      unit.setupAdapters =
+        deps.adapters?.({ name: unit.spec.name, repoDir: unit.spec.repoDir }, unit.setupConfig) ??
+        (await adaptersFor(unit.setupConfig));
     } catch (error) {
       log(`warn: could not save teammate characters: ${(error as Error).message}`);
     }
@@ -1594,7 +1688,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         warnUnknownCharacters(merged);
         unit.active?.loop.refreshAgents(merged.agents);
         unit.active?.loop.refreshLimits(merged.limits);
-        globalLimits = { maxProjects: merged.limits.max_projects, maxRuns: merged.limits.max_runs };
+        setGlobalLimits(merged.limits);
         if (unit.active !== undefined) unit.active.config = merged;
         unit.publishAgents();
       } catch (e) {
@@ -1906,6 +2000,9 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       freshLimitRead: false,
     }),
   );
+  // MET-460: wrap the Project key save here, so the protected secrets route is unchanged.
+  // After a successful save the Project's chat posts the connect notice and starts the turn.
+  const projectKeySavePath = "/api/projects/:project/secrets/linear.api_key";
   const secretApi = secretRoutes({
     store: secrets,
     // A Project's own key routes name a Project this daemon runs (MET-409).
@@ -1913,6 +2010,28 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       projectUnits().map((unit) => ({ name: unit.spec.name, repoDir: unit.spec.repoDir })),
     checks: (o) => deps.checks({ ...options, ...o, servingPort: true }),
     log,
+  }).map((route) => {
+    if (route.method !== "POST" || route.path !== projectKeySavePath) return route;
+    return {
+      ...route,
+      handler: async (request: Parameters<typeof route.handler>[0]) => {
+        const answer = await route.handler(request);
+        const name = request.params?.project;
+        const unit = units.find((candidate) => candidate.spec.name === name);
+        if (unit !== undefined) {
+          try {
+            await unit.chat.linearConnected();
+          } catch (error) {
+            log(
+              `settings: the Linear connect notice did not post: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
+        }
+        return answer;
+      },
+    };
   });
 
   // The selected Project's own settings reads (MET-410 review R1): its connection checks and
@@ -1929,6 +2048,152 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     }
     return found;
   };
+  /**
+   * The Linear key a Project's survey and adopt calls use: its own key first, then the global
+   * chain (MET-409, D-030). 409 when none resolves.
+   */
+  const linearKeyFor = async (unit: Unit): Promise<string> => {
+    const name = unit.spec.name;
+    try {
+      const key = await secrets.value("linear.api_key", name);
+      if (key !== undefined) return key;
+    } catch (error) {
+      if (error instanceof SecretError || error instanceof ConfigError) {
+        throw new HttpError(
+          409,
+          "linear_key_missing",
+          `No Linear key resolves for Project "${name}": ${error.message}`,
+        );
+      }
+      throw error;
+    }
+    throw new HttpError(
+      409,
+      "linear_key_missing",
+      `No Linear key resolves for Project "${name}". Paste one in Settings, Connections, Linear.`,
+    );
+  };
+
+  /** A fresh Linear client for the survey and adopt routes, through the injected fetch. */
+  const surveyClient = async (unit: Unit): Promise<LinearClient> => {
+    const key = await linearKeyFor(unit);
+    return new LinearClient({
+      apiKey: async () => key,
+      ...(deps.status.fetch === undefined ? {} : { fetch: deps.status.fetch }),
+    });
+  };
+
+  /**
+   * After an adoption: refresh the Project config and, at the next tick boundary, transfer the
+   * queue reservation and swap the task source. A tick that already read Ready issues from the
+   * old queue finishes on the old source before the switch, so a sibling can never dispatch the
+   * same work and the old claim stays until that tick settles (MET-460 R2).
+   */
+  const refreshAdoption = async (
+    unit: Unit,
+    reservation?: QueueReservation,
+    expected?: LinearConfig,
+  ): Promise<void> => {
+    const merged = await loadConfigForRepo({
+      globalDir: deps.globalDir,
+      repoDir: unit.spec.repoDir,
+    });
+    unit.setupConfig = merged;
+    const scope = linearScope(merged);
+    const mapping = {
+      ...(scope === undefined ? {} : { teamId: scope.teamId }),
+      ...(scope?.projectId === undefined ? {} : { projectId: scope.projectId }),
+      ...(scope?.projectName === undefined ? {} : { projectName: scope.projectName }),
+      ...(merged.linear.states === undefined ? {} : { states: merged.linear.states }),
+      ...(merged.linear.milestone === undefined ? {} : { milestone: merged.linear.milestone }),
+      ...(merged.linear.area_labels === undefined ? {} : { areaLabels: merged.linear.area_labels }),
+    };
+    const nextScope = queueScope("linear", merged);
+    // R1: the repo layer can change while the remote state calls run. Before committing the
+    // reservation, check that the reloaded mapping is still the one the owner confirmed and
+    // the queue that was reserved. Any drift keeps the old source and releases the claim.
+    if (reservation !== undefined && expected !== undefined) {
+      const sameScopeNow =
+        reservation.scope !== undefined &&
+        nextScope !== undefined &&
+        sameScope(reservation.scope, nextScope);
+      const sameStates = Object.entries(expected.states ?? {}).every(
+        ([key, name]) =>
+          ((merged.linear.states as Record<string, string> | undefined)?.[key] ?? "")
+            .trim()
+            .toLowerCase() === name.trim().toLowerCase(),
+      );
+      if (!sameScopeNow || !sameStates) {
+        queueClaims.releaseReservation(reservation);
+        throw new HttpError(
+          409,
+          "linear_mapping_changed",
+          "The repo layer changed the Linear team, project or states while adoption was writing. Run the survey again.",
+        );
+      }
+    }
+    const commitClaim = (): void => {
+      const taken =
+        reservation === undefined
+          ? queueClaims.claim(unit.spec.name, nextScope)
+          : queueClaims.commit(reservation);
+      if (taken !== undefined) {
+        throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(taken));
+      }
+    };
+    const built = unit.active;
+    if (built === undefined) {
+      // No loop runs yet. An injected source (tests, embedders) still takes the new mapping,
+      // and the next Start builds the real source from this config.
+      commitClaim();
+      deps.linear?.refreshMapping?.(mapping);
+      unit.publishOnChange();
+      return;
+    }
+    /** The source switch: commit the reserved queue only when no tick uses the old source. */
+    const applySwitch = (): void => {
+      commitClaim();
+      let source: TaskSource = built.linear;
+      if (built.source !== "linear" || built.linear.refreshMapping === undefined) {
+        const entry = taskSources.get("linear");
+        const rebuilt =
+          deps.linear ??
+          entry?.create({
+            config: merged,
+            linearKey: () =>
+              secrets.value(
+                "linear.api_key",
+                unit.spec.projectDir === undefined ? undefined : unit.spec.name,
+              ),
+            repoDir: unit.spec.repoDir,
+            log,
+          });
+        if (rebuilt === undefined) {
+          throw new HttpError(409, "tasks.source", "The Linear source is not built.");
+        }
+        source = rebuilt;
+        built.loop.refreshSource(rebuilt);
+      }
+      // Either branch now uses the merged mapping: a rebuilt source starts from the old config.
+      source.refreshMapping?.(mapping);
+      built.linear = source;
+      built.source = "linear";
+      built.sourceConfig = merged;
+      built.config = merged;
+      built.team = scope;
+      built.teamId = merged.linear.team_id;
+      built.loop.refreshLinear(merged.linear);
+      unit.publishOnChange();
+    };
+    const polling = group.polling();
+    // Stop new ticks and wait for the tick in flight, not for the agent runs it dispatched: a
+    // long build must not hold the switch, and the next filing uses the new defaults (R4).
+    built.loop.stop();
+    await built.loop.tickSettled();
+    applySwitch();
+    if (polling && group.polling()) built.loop.start();
+  };
+
   const projectSettings: Route[] = [
     {
       method: "GET",
@@ -1973,6 +2238,269 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
             .finally(() => projectChecks.delete(name));
         projectChecks.set(name, run);
         return { checks: await run };
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/projects/:project/linear/survey",
+      handler: async ({ params }) => {
+        const unit = projectUnitOf(params?.project);
+        const client = await surveyClient(unit);
+        try {
+          return await surveyWorkspace(client);
+        } catch (error) {
+          if (error instanceof LinearError) {
+            throw new HttpError(502, "linear_error", error.message);
+          }
+          throw error;
+        }
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/projects/:project/linear/adoption",
+      handler: async ({ params }) => {
+        const unit = projectUnitOf(params?.project);
+        const merged = await loadConfigForRepo({
+          globalDir: deps.globalDir,
+          repoDir: unit.spec.repoDir,
+        });
+        // The route contract is the status check, not the config alone: a removed key makes
+        // linear.adopted missing even though an old adopted_at is still in the file.
+        const checks = await deps.checks({
+          ...options,
+          repoDir: unit.spec.repoDir,
+          project: unit.spec.name,
+          servingPort: true,
+          connectionsOnly: ["linear"],
+        });
+        const check = checks.find((candidate) => candidate.id === "linear.adopted");
+        return {
+          ...linearAdoptionView(merged.linear),
+          adopted: check?.state === "ok",
+          ...(check === undefined || check.state === "ok" ? {} : { reason: check.detail }),
+        };
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/projects/:project/linear/propose",
+      handler: async ({ params }): Promise<JsonResult> => {
+        const unit = projectUnitOf(params?.project);
+        return new JsonResult(202, await unit.chat.proposeLinear());
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/projects/:project/linear/adopt",
+      handler: async ({ body, params }) => {
+        const unit = projectUnitOf(params?.project);
+        const projectDir = unit.spec.projectDir;
+        if (projectDir === undefined) {
+          throw new HttpError(
+            404,
+            "unknown_project",
+            `Project "${unit.spec.name}" has no Project config to adopt into.`,
+          );
+        }
+        const parsed = parseLinearAdoptBody(body);
+        // R4: the repo layer merges last, so a `task_source = "markdown"` there would win
+        // after a restart while the live source switches to Linear. Refuse before any write.
+        const conflict = await repoTaskSourceConflict(unit.spec.repoDir);
+        if (conflict !== undefined) {
+          throw new HttpError(
+            409,
+            "task_source_conflict",
+            `Project "${unit.spec.name}" cannot adopt Linear: ${conflict.file} sets task_source = "${conflict.source}", which wins over the Project after a restart. Remove it or set task_source = "linear".`,
+          );
+        }
+        const key = await linearKeyFor(unit);
+        // Capture the key this survey validates against. A key save during the remote calls
+        // can switch workspaces, so the adoption checks the same key before it writes or
+        // activates anything (MET-460 R2).
+        const client = new LinearClient({
+          apiKey: async () => key,
+          ...(deps.status.fetch === undefined ? {} : { fetch: deps.status.fetch }),
+        });
+        const keyUnchanged = async (): Promise<void> => {
+          const current = await linearKeyFor(unit);
+          if (current !== key) {
+            throw new HttpError(
+              409,
+              "linear_key_changed",
+              "The Project's Linear key changed during adoption. Run the survey again and confirm the new workspace.",
+            );
+          }
+        };
+        // R1: the repo layer merges over the Project, so its [linear] table changes the team
+        // and project the loop will actually poll. Read it before any write.
+        const repoLayer = await repoLinearConfig(unit.spec.repoDir);
+        const repoLinear = repoLayer?.linear;
+        const repoSnapshot = JSON.stringify(repoLinear ?? null);
+        // R2: reserve the new queue before any remote or config write. The old claim stays
+        // until the source switch, so the live loop's queue never goes unguarded.
+        let reservation: QueueReservation | undefined;
+        try {
+          // A fresh survey checks every name the owner confirmed (D-096).
+          const survey = await surveyWorkspace(client);
+          // R1: the survey names each team and project by key or name and by id, so a claim
+          // by one form and a reservation by the other resolve to one queue.
+          for (const team of survey.teams) {
+            teamAliases.learn(team);
+            for (const project of team.projects) teamAliases.learnProject(project);
+          }
+          const plan = validateLinearAdoption(survey, parsed);
+          // R1: merge the repo layer over the confirmed mapping, then validate and reserve the
+          // effective queue. The canonical plan names keep the claim and the polled scope in
+          // the same form, even when a layer named the team or project by UUID.
+          const base = {
+            team_id: plan.teamId,
+            project: plan.project,
+            milestone: plan.milestone,
+            states: plan.states,
+            area_labels: plan.areaLabels,
+            title_pattern: plan.titlePattern,
+            body_template: plan.bodyTemplate,
+          };
+          const mergedLinear = {
+            team_id: repoLinear?.team_id ?? base.team_id,
+            project: repoLinear?.project ?? base.project,
+            milestone: repoLinear?.milestone ?? base.milestone,
+            states: { ...base.states, ...(repoLinear?.states ?? {}) },
+            area_labels: repoLinear?.area_labels ?? base.area_labels,
+            title_pattern: repoLinear?.title_pattern ?? base.title_pattern,
+            body_template: repoLinear?.body_template ?? base.body_template,
+          };
+          // D-096: the saved choice is the owner's. A repo key that would replace it is a
+          // conflict the owner resolves, refused before any reservation, remote state or write.
+          const conflict = (keys: readonly string[]) =>
+            new HttpError(
+              409,
+              "linear_mapping_conflict",
+              `Project "${unit.spec.name}" cannot adopt the confirmed Linear mapping: ${repoLayer?.file ?? "the repo layer"} sets ${keys.join("; ")}, which wins over the Project after the merge. Remove it from the repo layer, or confirm that value instead.`,
+            );
+          let effective: ReturnType<typeof validateLinearAdoption>;
+          try {
+            effective = validateLinearAdoption(survey, {
+              team_id: mergedLinear.team_id,
+              ...(mergedLinear.project.trim() === "" ? {} : { project: mergedLinear.project }),
+              ...(mergedLinear.milestone.trim() === ""
+                ? {}
+                : { milestone: mergedLinear.milestone }),
+              states: mergedLinear.states,
+              area_labels: mergedLinear.area_labels,
+              ...(parsed.createStates === undefined ? {} : { createStates: parsed.createStates }),
+              ...(mergedLinear.title_pattern === ""
+                ? {}
+                : { title_pattern: mergedLinear.title_pattern }),
+              ...(mergedLinear.body_template === ""
+                ? {}
+                : { body_template: mergedLinear.body_template }),
+            });
+          } catch (error) {
+            // The confirmed mapping passed, so only a repo key can fail the merged one.
+            if (error instanceof HttpError && repoLinear !== undefined) {
+              throw conflict([error.message]);
+            }
+            throw error;
+          }
+          const conflicts =
+            repoLinear === undefined ? [] : adoptionConflicts(plan, effective, repoLinear);
+          if (conflicts.length > 0) throw conflict(conflicts);
+          const linear = {
+            team_id: effective.teamId,
+            project: effective.project,
+            milestone: effective.milestone,
+            states: effective.states,
+            area_labels: effective.areaLabels,
+            title_pattern: effective.titlePattern,
+            body_template: effective.bodyTemplate,
+          };
+          const current = await loadConfigForRepo({
+            globalDir: deps.globalDir,
+            repoDir: unit.spec.repoDir,
+          });
+          const nextScope = queueScope("linear", { ...current, linear });
+          const reserved = queueClaims.reserve(unit.spec.name, nextScope);
+          if (reserved.busy === true) {
+            throw new HttpError(
+              409,
+              "busy",
+              `Project "${unit.spec.name}" is already adopting a Linear workspace.`,
+            );
+          }
+          if (reserved.owner !== undefined) {
+            throw new HttpError(409, SHARED_SOURCE_CHECK, sharedSourceMessage(reserved.owner));
+          }
+          reservation = reserved.reservation;
+          // The repo layer can change while the remote calls run. Check before the write, and
+          // again in refreshAdoption before the commit, so a drift writes and commits nothing.
+          const mappingStillConfirmed = async (): Promise<boolean> => {
+            const loaded = await loadConfigForRepo({
+              globalDir: deps.globalDir,
+              repoDir: unit.spec.repoDir,
+            });
+            const now = queueScope("linear", loaded);
+            const sameScopeNow =
+              reservation?.scope !== undefined &&
+              now !== undefined &&
+              sameScope(reservation.scope, now);
+            const sameStates = Object.entries(linear.states).every(
+              ([state, name]) =>
+                ((loaded.linear.states as Record<string, string> | undefined)?.[state] ?? "")
+                  .trim()
+                  .toLowerCase() === name.trim().toLowerCase(),
+            );
+            return sameScopeNow && sameStates;
+          };
+          const repoUnchanged = async (): Promise<boolean> => {
+            const now = await repoLinearConfig(unit.spec.repoDir);
+            return JSON.stringify(now?.linear ?? null) === repoSnapshot;
+          };
+          const drifted = async (): Promise<HttpError> => {
+            if (reservation !== undefined) queueClaims.releaseReservation(reservation);
+            return new HttpError(
+              409,
+              "linear_mapping_changed",
+              "The repo layer changed the Linear team, project or states while adoption was writing. Run the survey again.",
+            );
+          };
+          // R8: validate the whole edited config before creating any remote state.
+          const configPath = join(projectDir, "config.toml");
+          const write = {
+            ...linear,
+            adopted_at: new Date().toISOString(),
+          };
+          await prepareLinearAdoption(configPath, write);
+          const created = await createAdoptionStates(client, effective);
+          // A key save or a repo mapping change during the remote calls must not commit.
+          await keyUnchanged();
+          if (!(await repoUnchanged())) throw await drifted();
+          // R5: the final edit re-reads and validates under the config lock, so a save that
+          // landed during the remote call survives instead of being overwritten.
+          await writeLinearAdoption(configPath, write);
+          await keyUnchanged();
+          if (!(await mappingStillConfirmed())) throw await drifted();
+          await refreshAdoption(unit, reservation, linear);
+          const merged = await loadConfigForRepo({
+            globalDir: deps.globalDir,
+            repoDir: unit.spec.repoDir,
+          });
+          return {
+            ...linearAdoptionView(merged.linear),
+            ...(Object.keys(created).length === 0 ? {} : { createdStates: created }),
+          };
+        } catch (error) {
+          // Release only this request's reservation; never touch a claim another request took.
+          if (reservation !== undefined) queueClaims.releaseReservation(reservation);
+          if (error instanceof LinearError) {
+            throw new HttpError(502, "linear_error", error.message);
+          }
+          if (error instanceof ConfigError || error instanceof TeamEditError) {
+            throw new HttpError(400, "invalid_config", error.message);
+          }
+          throw error;
+        }
       },
     },
   ];

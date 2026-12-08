@@ -1944,3 +1944,35 @@ test("a re-review prompt also carries the CI and the builder's Evidence (D-067)"
   assert.ok(prompt.includes("## Builder evidence\n1. The review run works: ok"));
   assert.ok(!prompt.includes("## Senior-dev rubric"), "the re-review rules stay (D-061)");
 });
+
+test("the review prompt states a code-only scope and never inlines image or binary files (MET-452)", () => {
+  const diff = [
+    "diff --git a/src/a.ts b/src/a.ts",
+    "+export const a = 1;",
+    "diff --git a/docs/shot.png b/docs/shot.png",
+    "new file mode 100644",
+    "Binary files /dev/null and b/docs/shot.png differ",
+    "diff --git a/assets/logo.svg b/assets/logo.svg",
+    '+<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>',
+    "diff --git a/src/b.bin b/src/b.bin",
+    "Binary files a/src/b.bin and b/src/b.bin differ",
+    "diff --git a/src/c.ts b/src/c.ts",
+    "+export const c = 3;",
+  ].join("\n");
+  const listed =
+    /Binary or image files \(not shown\): `docs\/shot\.png`, `assets\/logo\.svg`, `src\/b\.bin`/;
+  for (const prompt of [
+    buildReviewPrompt({ agent, part, parent, pr: pr(), diff }),
+    buildReviewPrompt({ agent, part, parent, pr: pr(), diff: "+x", delta: diff }),
+    buildReReviewPrompt({ agent, part, pr: pr(), delta: diff, savedFindings }),
+  ]) {
+    assert.match(prompt, /never open images, screenshots or run the app/i);
+    assert.match(prompt, /belong to QA/);
+    assert.match(prompt, listed);
+    assert.doesNotMatch(prompt, /<svg/);
+    assert.doesNotMatch(prompt, /Binary files \/dev\/null/);
+  }
+  const first = buildReviewPrompt({ agent, part, parent, pr: pr(), diff });
+  assert.match(first, /export const a = 1;/);
+  assert.match(first, /export const c = 3;/);
+});

@@ -149,11 +149,13 @@ test("a tool row is one line with a mark, a label and a duration, and its output
   expect(preview?.textContent).toContain("line 3");
   expect(preview?.textContent).not.toContain("line 4");
   expect(preview?.textContent).toContain("+2 lines");
-  // The full result is inert until the row opens; Enter or a click opens it.
-  expect(row?.querySelector("[inert]")?.textContent).toContain("line 5");
+  // The full result is not mounted until the row opens (MET-1025); Enter or a click opens it.
+  expect(row?.querySelector('[data-slot="card-expand"]')?.textContent).toBe("");
+  expect(row?.textContent).not.toContain("line 5");
   await click(line);
   expect(line?.getAttribute("aria-expanded")).toBe("true");
   expect(row?.querySelector("[inert]")).toBeNull();
+  expect(row?.textContent).toContain("line 5");
   expect(row?.querySelector('[data-slot="activity-preview"]')).toBeNull();
 });
 

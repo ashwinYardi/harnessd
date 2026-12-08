@@ -22,6 +22,47 @@ function layer(scope: ConfigLayer["scope"], extra: Partial<ConfigLayer> = {}): C
   };
 }
 
+test("a repo layer cannot mark a pending Project adopted (MET-460 R3)", () => {
+  const merged = mergeLayers([
+    layer("project", { settings: { linear: { team_id: "OPS", adopted: false } } }),
+    layer("repo", { settings: { linear: { team_id: "OPS", adopted: true } } }),
+  ]);
+  assert.equal(merged.linear.team_id, "OPS");
+  assert.equal(merged.linear.adopted, false);
+});
+
+test("a global adopted = false does not undo the Project's confirmation (MET-460)", () => {
+  const merged = mergeLayers([
+    layer("global", { settings: { linear: { team_id: "OPS", adopted: false } } }),
+    layer("project", { settings: { linear: { adopted: true } } }),
+  ]);
+  assert.equal(merged.linear.adopted, true);
+});
+
+test("a Project's linear.adopted wins over every layer; other keys keep layer precedence", () => {
+  const confirmed = mergeLayers([
+    layer("global", { settings: { linear: { team_id: "GLB", adopted: false } } }),
+    layer("project", { settings: { linear: { team_id: "OPS", adopted: true } } }),
+    layer("repo", { settings: { linear: { team_id: "WEB", adopted: false } } }),
+  ]);
+  assert.equal(confirmed.linear.team_id, "WEB", "the repo layer still wins for other keys");
+  assert.equal(confirmed.linear.adopted, true, "a global or repo value cannot undo it");
+
+  const pending = mergeLayers([
+    layer("project", { settings: { linear: { team_id: "OPS", adopted: false } } }),
+    layer("repo", { settings: { linear: { adopted: true } } }),
+  ]);
+  assert.equal(pending.linear.adopted, false, "a repo layer cannot adopt a pending Project");
+});
+
+test("with no Project value, linear.adopted keeps the normal layer order (single repo)", () => {
+  const merged = mergeLayers([
+    layer("global", { settings: { linear: { team_id: "GLB", adopted: true } } }),
+    layer("repo", { settings: { linear: { team_id: "WEB", adopted: false } } }),
+  ]);
+  assert.equal(merged.linear.adopted, false);
+});
+
 test("no layers gives the defaults", () => {
   const merged = mergeLayers([]);
   assert.deepEqual(merged.limits, {

@@ -219,3 +219,36 @@ export const removeProjectKey = (project: string) =>
     `/api/projects/${encodeURIComponent(project)}/secrets/linear.api_key/remove`,
     {},
   );
+
+/** The harnessd states a Project's `[linear.states]` map may name (MET-362). */
+export type HarnessdState =
+  | "backlog"
+  | "ready"
+  | "in_progress"
+  | "in_review"
+  | "done"
+  | "needs_input"
+  | "canceled";
+
+/**
+ * GET /api/projects/<name>/linear/adoption (MET-362): the Linear mapping the coordinator
+ * proposed for the Project, and whether the owner adopted it in the chat.
+ */
+export interface LinearAdoption {
+  team_id: string;
+  project?: string;
+  milestone?: string;
+  states?: Partial<Record<HarnessdState, string>>;
+  area_labels?: string[];
+  adopted_at?: string;
+  adopted: boolean;
+}
+
+export const readLinearAdoption = (project: string) =>
+  request<LinearAdoption>(`/api/projects/${encodeURIComponent(project)}/linear/adoption`);
+/**
+ * POST /api/projects/<name>/linear/propose (MET-362): reruns the coordinator's survey turn.
+ * It answers 202; a 409 `busy` means a chat turn runs.
+ */
+export const proposeLinearMapping = (project: string) =>
+  post<unknown>(`/api/projects/${encodeURIComponent(project)}/linear/propose`, {});

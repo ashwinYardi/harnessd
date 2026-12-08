@@ -21,11 +21,9 @@ import {
   newTopMerge,
   oldestWait,
   openQuestions,
-  parseWaitLine,
   questionFor,
   STUDIO_STOPS,
   segmentTimes,
-  slotDenials,
   slotWait,
   studioFailed,
   studioLive,
@@ -378,155 +376,53 @@ test("waitLine mirrors the scheduler's wording for one and two builders", () => 
   assert.equal(waitLine("web", ["api", "docs"]), "web waits, api, docs are building");
 });
 
-const logLine = (seq: number, text: string) => ({
-  seq,
-  at: new Date(seq * 1000).toISOString(),
-  source: "loop",
-  level: "info" as const,
-  text,
+test("slotWait: no slotWait in the snapshot, no line, even with another Project in flight", () => {
+  assert.equal(slotWait({ name: "c", state: "running", studio: { lanes: [] } }), undefined);
 });
 
-test("parseWaitLine reads the scheduler's own denial line, and nothing else", () => {
-  assert.deepEqual(parseWaitLine("landing waits, api is building"), {
-    project: "landing",
-    holders: ["api"],
-  });
-  assert.deepEqual(parseWaitLine("landing waits, api, web are building"), {
-    project: "landing",
-    holders: ["api", "web"],
-  });
-  assert.equal(parseWaitLine("landing: picked MET-1"), undefined);
-  assert.equal(parseWaitLine("landing waits for review"), undefined);
-});
-
-test("slotDenials keeps each Project's latest denial, by seq, with Object-member names", () => {
-  const denials = slotDenials([
-    logLine(3, "landing waits, api, web are building"),
-    logLine(1, "landing waits, api is building"),
-    logLine(2, "constructor waits, __proto__ is building"),
-    logLine(4, "toString: picked MET-1"),
-  ]);
-  assert.deepEqual(denials.get("landing"), {
-    at: logLine(3, "").at,
-    holders: ["api", "web"],
-  });
-  assert.deepEqual(denials.get("constructor")?.holders, ["__proto__"]);
-  assert.equal(denials.get("toString"), undefined);
-  assert.equal(denials.get("__proto__"), undefined);
-});
-
-const DENIED_AT = "2026-12-04T10:00:00.000Z";
-const BEFORE = "2026-12-04T09:00:00.000Z";
-const AFTER = "2026-12-04T11:00:00.000Z";
-
-test("slotWait: max_projects = 2, one other Project in flight, Ready work and no wait log: no line", () => {
+test("slotWait: the snapshot's live holders name the wait, with no log line at all", () => {
   assert.equal(
     slotWait({
       name: "c",
       state: "running",
-      lanes: [],
-      merges: [],
-      denial: undefined,
-      builders: ["a"],
-    }),
-    undefined,
-  );
-});
-
-test("slotWait: a logged 'c waits, a, b are building' names a and b while both still build", () => {
-  assert.equal(
-    slotWait({
-      name: "c",
-      state: "running",
-      lanes: [],
-      merges: [],
-      denial: { at: DENIED_AT, holders: ["a", "b"] },
-      builders: ["a", "b"],
+      studio: { lanes: [], slotWait: { holders: ["a", "b"] } },
     }),
     "c waits, a, b are building",
   );
-});
-
-test("slotWait: the wait clears once c has an in-flight lane", () => {
   assert.equal(
-    slotWait({
-      name: "c",
-      state: "running",
-      lanes: [lane({ stop: "build", admittedAt: AFTER })],
-      merges: [],
-      denial: { at: DENIED_AT, holders: ["a", "b"] },
-      builders: ["a", "b"],
-    }),
-    undefined,
-  );
-});
-
-test("slotWait: a holder that released its slot makes the denial stale, so no line", () => {
-  // max_projects = 2: c was denied while a and b held the slots; b has since gone idle. The
-  // scheduler would admit c or log a new line, so the old one no longer stands.
-  assert.equal(
-    slotWait({
-      name: "c",
-      state: "running",
-      lanes: [],
-      merges: [],
-      denial: { at: DENIED_AT, holders: ["a", "b"] },
-      builders: ["a"],
-    }),
-    undefined,
-  );
-});
-
-test("slotWait: work admitted or merged after the denial makes it stale, so no line", () => {
-  const base = {
-    name: "c",
-    state: "running" as const,
-    denial: { at: DENIED_AT, holders: ["a"] },
-    builders: ["a"],
-  };
-  // c was admitted after the denial and its parent has merged: it is idle, not waiting.
-  assert.equal(
-    slotWait({
-      ...base,
-      lanes: [lane({ stop: "merged", admittedAt: AFTER })],
-      merges: [],
-    }),
-    undefined,
-  );
-  assert.equal(
-    slotWait({
-      ...base,
-      lanes: [],
-      merges: [{ pr: 1, key: "C-1", title: "t", mergedAt: AFTER, author: "x", roles: [] }],
-    }),
-    undefined,
-  );
-  // Work from before the denial does not clear it.
-  assert.equal(
-    slotWait({
-      ...base,
-      lanes: [lane({ stop: "merged", admittedAt: BEFORE })],
-      merges: [{ pr: 1, key: "C-1", title: "t", mergedAt: BEFORE, author: "x", roles: [] }],
-    }),
+    slotWait({ name: "c", state: "running", studio: { lanes: [], slotWait: { holders: ["a"] } } }),
     "c waits, a is building",
   );
 });
 
-test("slotWait: a Project in setup, or a read not yet landed, shows no line", () => {
-  const denial = { at: DENIED_AT, holders: ["a"] };
-  assert.equal(
-    slotWait({ name: "c", state: "setup", lanes: [], merges: [], denial, builders: ["a"] }),
-    undefined,
-  );
+test("slotWait: a later snapshot with no slotWait clears the line", () => {
+  const before = { lanes: [], slotWait: { holders: ["a"] } };
+  assert.equal(slotWait({ name: "c", state: "running", studio: before }), "c waits, a is building");
+  assert.equal(slotWait({ name: "c", state: "running", studio: { lanes: [] } }), undefined);
+});
+
+test("slotWait: a building lane, a Project in setup or an unread snapshot shows no line", () => {
+  const wait = { holders: ["a"] };
   assert.equal(
     slotWait({
       name: "c",
       state: "running",
-      lanes: undefined,
-      merges: [],
-      denial,
-      builders: ["a"],
+      studio: { lanes: [lane({ stop: "build" })], slotWait: wait },
     }),
     undefined,
+  );
+  assert.equal(
+    slotWait({ name: "c", state: "setup", studio: { lanes: [], slotWait: wait } }),
+    undefined,
+  );
+  assert.equal(slotWait({ name: "c", state: "running", studio: undefined }), undefined);
+  // A merged lane is not building: the wait still shows.
+  assert.equal(
+    slotWait({
+      name: "c",
+      state: "running",
+      studio: { lanes: [lane({ stop: "merged" })], slotWait: wait },
+    }),
+    "c waits, a is building",
   );
 });

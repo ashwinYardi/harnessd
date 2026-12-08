@@ -95,4 +95,4 @@ new or reopened topic with a capped brief assembled from current questions,
 the board, recent decisions and explicit owner preferences. A topic starts
 from these Project sources so stale conversational context does not follow
 it. Keep one active turn per Project because all topics can edit the owner's
-checkout. [D-096](../decisions/D-096-coordinator-threads.md)
+checkout. [D-099](../decisions/D-099-coordinator-threads.md)

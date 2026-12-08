@@ -1,4 +1,4 @@
-// Coordinator chat turns use the harness session for their thread (D-096).
+// Coordinator chat turns use the harness session for their thread (D-099).
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
@@ -10,6 +10,8 @@ import type {
   CoordinatorMessageAccepted,
   CoordinatorMessageRequest,
   CoordinatorMessagesView,
+  CoordinatorNoticeItem,
+  CoordinatorQuestionItem,
   CoordinatorStateView,
   CoordinatorStopRequest,
   CoordinatorThread,
@@ -26,14 +28,14 @@ import type {
   Task,
   TokenUsage,
 } from "@harnessd/shared";
-import { emptyTokenUsage, type TaskSourceId } from "@harnessd/shared";
+import { COORDINATOR_ITEM_TYPES, emptyTokenUsage, type TaskSourceId } from "@harnessd/shared";
 import { killProcessTree } from "../adapters/process.ts";
 import { resolveAgentConfig, resolveFallbacks } from "../config/merge.ts";
 import { vaultDirs } from "../memory/vault.ts";
 import { type BodySpec, parseBody } from "../server/body.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, JsonResult, type Route } from "../server/router.ts";
-import { buildChatPrompt } from "./chat-prompt.ts";
+import { buildChatPrompt, linearAdoptionNote } from "./chat-prompt.ts";
 import {
   coordinatorThreadDir,
   type NewCoordinatorItem,
@@ -60,6 +62,14 @@ export const CHAT_TURN_BUDGET_MS = 30 * 60_000;
 export const CHAT_SUMMARY_BUDGET_MS = 5 * 60_000;
 
 const MAX_MESSAGE_BYTES = 32 * 1024;
+
+/** The one notice a saved Linear key posts to the Project's coordinator thread (D-095, D-099). */
+export const LINEAR_CONNECT_REASON = "A Linear workspace was connected";
+export const LINEAR_CONNECT_NEXT_STEP = "Read the proposal and confirm it in this chat";
+
+/** The daemon-written turn that asks the coordinator to survey and propose the mapping. */
+export const LINEAR_CONNECT_MESSAGE =
+  "A Linear workspace was connected. Run harnessd ctl linear survey and propose how this Project will use it.";
 
 /** True when the chat can run on this harness. */
 export function isChatHarness(harness: HarnessId): boolean {
@@ -99,6 +109,8 @@ export interface CoordinatorChatOptions {
   skillsDir?: string;
   /** The active task source, named in the base prompt (MET-392). Default `linear`. */
   taskSource?: () => TaskSourceId;
+  /** True when a Linear key resolves; the adoption prompt appears even for a Markdown Project. */
+  linearKeyConnected?: () => Promise<boolean> | boolean;
   config: () => MergedConfig;
   adapters: () => Partial<Record<HarnessId, HarnessAdapter>> | undefined;
   bus: EventBus;
@@ -126,8 +138,40 @@ export interface CoordinatorChatOptions {
 interface ThreadChat {
   /** Validates, stores the user message and queues the turn. */
   post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted>;
-  /** The thread after `after` (all items when undefined), in seq order. */
-  history(after?: number): Promise<CoordinatorMessagesView>;
+  /**
+   * Appends the connect notice to the Project's thread and starts one survey turn when the
+   * chat is idle (D-095, D-099). It runs in setup; a running turn leaves only the notice. It
+   * never throws, so a key save succeeds even when the proposal cannot start.
+   */
+  linearConnected(blocked?: boolean): Promise<{
+    notice: CoordinatorNoticeItem;
+    turn?: CoordinatorMessageAccepted;
+  }>;
+  /**
+   * Starts one survey and proposal turn (MET-460, D-074). A running turn answers 409 busy.
+   * It runs while the Project is in setup, because linear.adopted can itself keep it there.
+   */
+  proposeLinear(): Promise<CoordinatorMessageAccepted>;
+  /**
+   * Sends the owner's answer to an adoption question card (MET-460, D-011). Like the proposal,
+   * it runs while the Project is in setup; the loop still has to pass its own checks before
+   * dispatch.
+   */
+  postAdoption(text: string): Promise<CoordinatorMessageAccepted>;
+  /**
+   * Posts one structured question card in the Project's thread (D-011, MET-460). The proposal
+   * turn calls it through `harnessd ctl question`.
+   */
+  askQuestion(input: {
+    question: string;
+    options?: string[];
+    recommendation?: string;
+  }): Promise<CoordinatorQuestionItem>;
+  /**
+   * The thread after `after` (all items when undefined), in seq order. A query object adds
+   * the MET-1025 window, before and types reads.
+   */
+  history(query?: number | HistoryQuery): Promise<CoordinatorMessagesView>;
   /** Kills the turn's process tree and keeps the session id (D-048). */
   stop(input: CoordinatorStopRequest): Promise<{ turnId: string; stopped: true }>;
   /** The ctl shim the chat uses, when the running CLI was resolved. */
@@ -144,7 +188,7 @@ interface ThreadChat {
 }
 
 export interface CoordinatorChat extends ThreadChat {
-  history(after?: number, threadId?: string): Promise<CoordinatorMessagesView>;
+  history(query?: number | HistoryQuery, threadId?: string): Promise<CoordinatorMessagesView>;
   threads(): Promise<CoordinatorThreadsView>;
   createThread(name?: string): Promise<CoordinatorThread>;
   renameThread(id: string, name: string): Promise<CoordinatorThread>;
@@ -253,18 +297,172 @@ export function parseStopBody(body: unknown): CoordinatorStopRequest {
   };
 }
 
-/** GET ?after: a non-negative integer, or undefined for the whole thread. */
-export function parseAfter(query: URLSearchParams | undefined): number | undefined {
-  const raw = query?.get("after");
+/** POST /api/coordinator/questions: one structured question card from the chat (MET-460). */
+export function parseQuestionBody(body: unknown): {
+  question: string;
+  options?: string[];
+  recommendation?: string;
+} {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid");
+  }
+  const input = body as Record<string, unknown>;
+  const allowed = new Set(["question", "options", "recommendation"]);
+  for (const key of Object.keys(input)) {
+    if (!allowed.has(key)) {
+      throw new HttpError(400, "invalid_body", "the request body is invalid", {
+        [key]: "Unknown field.",
+      });
+    }
+  }
+  if (typeof input.question !== "string" || input.question.trim() === "") {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      question: "Must be a non-empty string.",
+    });
+  }
+  let options: string[] | undefined;
+  if (input.options !== undefined) {
+    if (
+      !Array.isArray(input.options) ||
+      input.options.some((option) => typeof option !== "string" || option.trim() === "")
+    ) {
+      throw new HttpError(400, "invalid_body", "the request body is invalid", {
+        options: "Must be a list of non-empty strings.",
+      });
+    }
+    options = input.options.map((option) => (option as string).trim());
+  }
+  if (
+    input.recommendation !== undefined &&
+    (typeof input.recommendation !== "string" || input.recommendation.trim() === "")
+  ) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      recommendation: "Must be a non-empty string.",
+    });
+  }
+  return {
+    question: input.question.trim(),
+    ...(options === undefined ? {} : { options }),
+    ...(input.recommendation === undefined
+      ? {}
+      : { recommendation: (input.recommendation as string).trim() }),
+  };
+}
+
+/** One GET messages read (MET-1025). `after`, `window` and `before` exclude each other. */
+export interface HistoryQuery {
+  after?: number;
+  /** The items from the last compaction record on, plus every unanswered question. */
+  window?: "latest";
+  /** The previous compaction segment before this seq, capped at the newest items. */
+  before?: number;
+  /** Only items of these types. */
+  types?: ReadonlySet<CoordinatorItem["type"]>;
+}
+
+/** The most items one `before` read returns. */
+export const HISTORY_SEGMENT_CAP = 500;
+
+const ITEM_TYPES: ReadonlySet<string> = new Set(COORDINATOR_ITEM_TYPES);
+
+function parseSeq(query: URLSearchParams | undefined, name: string): number | undefined {
+  const raw = query?.get(name);
   if (raw === null || raw === undefined || raw === "") return undefined;
-  if (!/^\d+$/.test(raw)) {
-    throw new HttpError(400, "invalid_query", "after must be a whole number from 0.");
-  }
+  const message = `${name} must be a whole number from 0.`;
+  if (!/^\d+$/.test(raw)) throw new HttpError(400, "invalid_query", message);
   const value = Number(raw);
-  if (!Number.isSafeInteger(value)) {
-    throw new HttpError(400, "invalid_query", "after must be a whole number from 0.");
-  }
+  if (!Number.isSafeInteger(value)) throw new HttpError(400, "invalid_query", message);
   return value;
+}
+
+/** GET messages: the after, window, before and types query values (MET-1025). */
+export function parseHistoryQuery(query: URLSearchParams | undefined): HistoryQuery {
+  const result: HistoryQuery = {};
+  const after = parseSeq(query, "after");
+  if (after !== undefined) result.after = after;
+  const before = parseSeq(query, "before");
+  if (before !== undefined) result.before = before;
+  const window = query?.get("window");
+  if (window !== null && window !== undefined && window !== "") {
+    if (window !== "latest") {
+      throw new HttpError(400, "invalid_query", "window must be latest.");
+    }
+    result.window = "latest";
+  }
+  const picked = [result.after, result.before, result.window].filter((v) => v !== undefined);
+  if (picked.length > 1) {
+    throw new HttpError(400, "invalid_query", "Use only one of after, window and before.");
+  }
+  const types = query?.get("types");
+  if (types !== null && types !== undefined) {
+    const names = types.split(",").map((name) => name.trim());
+    const unknown = names.filter((name) => !ITEM_TYPES.has(name));
+    if (names.length === 0 || unknown.length > 0) {
+      throw new HttpError(
+        400,
+        "invalid_body",
+        `types must list item types from: ${COORDINATOR_ITEM_TYPES.join(", ")}.`,
+      );
+    }
+    result.types = new Set(names as CoordinatorItem["type"][]);
+  }
+  return result;
+}
+
+/** The items one history read returns, and whether older items remain (MET-1025). */
+export function selectHistory(
+  items: readonly CoordinatorItem[],
+  query: HistoryQuery,
+): { items: CoordinatorItem[]; earlier?: boolean } {
+  const filter = (list: CoordinatorItem[]): CoordinatorItem[] =>
+    query.types === undefined ? list : list.filter((item) => query.types?.has(item.type));
+  if (query.window === "latest") {
+    let start = 0;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i]?.type === "compaction") {
+        start = i;
+        break;
+      }
+    }
+    const answered = new Set<string>();
+    for (const item of items) if (item.type === "answer") answered.add(item.questionId);
+    const open = items
+      .slice(0, start)
+      .filter((item) => item.type === "question" && !answered.has(item.id));
+    return { items: filter([...open, ...items.slice(start)]), earlier: start > 0 };
+  }
+  if (query.before !== undefined) {
+    const before = query.before;
+    let end = items.findIndex((item) => item.seq >= before);
+    if (end === -1) end = items.length;
+    if (query.types !== undefined) {
+      // A filtered read crosses compactions: it takes the newest matches below `before`,
+      // up to the cap, so a page is empty only when no older match is left (review R8).
+      const picked: CoordinatorItem[] = [];
+      let i = end - 1;
+      for (; i >= 0 && picked.length < HISTORY_SEGMENT_CAP; i--) {
+        const item = items[i];
+        if (item !== undefined && query.types.has(item.type)) picked.push(item);
+      }
+      let earlier = false;
+      for (; i >= 0 && !earlier; i--) {
+        const item = items[i];
+        if (item !== undefined && query.types.has(item.type)) earlier = true;
+      }
+      return { items: picked.reverse(), earlier };
+    }
+    let start = 0;
+    for (let i = end - 1; i >= 0; i--) {
+      if (items[i]?.type === "compaction") {
+        start = i;
+        break;
+      }
+    }
+    if (end - start > HISTORY_SEGMENT_CAP) start = end - HISTORY_SEGMENT_CAP;
+    return { items: items.slice(start, end), earlier: start > 0 };
+  }
+  const after = query.after;
+  return { items: filter(after === undefined ? [...items] : items.filter((i) => i.seq > after)) };
 }
 
 function oneLine(text: string): string {
@@ -554,6 +752,13 @@ function createThreadChat(
       case "compaction":
         emit({ type: "coordinator.compaction", data: item });
         return;
+      case "notice":
+        // MET-460: the connect notice reaches open streams as the loop's notices do.
+        options.bus.publish({ type: "coordinator.notice", data: item });
+        return;
+      case "question":
+        options.bus.publish({ type: "coordinator.question", data: item });
+        return;
     }
   }
 
@@ -733,6 +938,25 @@ function createThreadChat(
     );
   }
 
+  /** The identity of the adopted mapping the current session was briefed on (MET-460 R5). */
+  function linearMappingFingerprint(linear: MergedConfig["linear"] | undefined): string {
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          adopted: linear?.adopted,
+          adopted_at: linear?.adopted_at,
+          team_id: linear?.team_id,
+          project: linear?.project,
+          milestone: linear?.milestone,
+          states: linear?.states,
+          area_labels: linear?.area_labels,
+          title_pattern: linear?.title_pattern,
+          body_template: linear?.body_template,
+        }),
+      )
+      .digest("hex");
+  }
+
   async function runTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
     try {
       const meta = t.meta;
@@ -745,6 +969,15 @@ function createThreadChat(
           ? (lastCompactionSummary(t.items) ?? summaryFromItems(t.items))
           : lastCompactionSummary(t.items);
       const cold = meta.sessionId === undefined || switched;
+      const linearConnected = (await options.linearKeyConnected?.()) ?? false;
+      const linearConfig = options.config().linear;
+      const mappingVersion = linearMappingFingerprint(linearConfig);
+      // A resumed session opened before the key was connected has the old base prompt. The
+      // proposal turn carries the adoption instructions again, so it still asks the cards and
+      // gets the final confirmation (MET-460 R4). A mapping changed through ctl refreshes the
+      // title and body guidance on the next ordinary turn too (MET-460 R5).
+      const proposalTurn = text === LINEAR_CONNECT_MESSAGE;
+      const mappingChanged = !cold && t.meta.linearMapping !== mappingVersion;
       const brief = needsBrief
         ? await buildThreadBrief({
             repoDir: options.repoDir,
@@ -756,18 +989,25 @@ function createThreadChat(
         ? `${await buildChatPrompt({
             repoDir: options.repoDir,
             ...(options.taskSource === undefined ? {} : { taskSource: options.taskSource() }),
+            linear: linearConfig,
+            linearConnected,
             ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
             ...(options.project === undefined || options.projectDir === undefined
               ? {}
               : { project: options.project }),
             ...(summary === undefined || summary === "" ? {} : { summary }),
           })}${brief === "" ? "" : `\n\n${brief}`}\n## Owner message\n\n${text}\n`
-        : text;
+        : proposalTurn || mappingChanged
+          ? `${linearAdoptionNote(linearConfig)}\n## Owner message\n\n${text}\n`
+          : text;
       if (switched || (meta.harness === undefined && !needsBrief)) {
         await t.updateMeta({
           harness: live.harness,
           ...(switched ? { sessionId: undefined } : {}),
         });
+      }
+      if (t.meta.linearMapping !== mappingVersion) {
+        await t.updateMeta({ linearMapping: mappingVersion });
       }
       const resume = cold ? undefined : t.meta.sessionId;
       const task: Task = {
@@ -931,8 +1171,13 @@ function createThreadChat(
     return text === undefined || text === "" ? undefined : text;
   }
 
-  async function post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted> {
-    ready();
+  async function postInternal(
+    input: CoordinatorMessageRequest,
+    adoption: boolean,
+  ): Promise<CoordinatorMessageAccepted> {
+    // MET-460: the adoption conversation runs before the loop starts, because
+    // linear.adopted itself can keep the Project in setup. Dispatch stays blocked.
+    if (!adoption) ready();
     const text = input.text.trim();
     if (text.length === 0 || Buffer.byteLength(text, "utf8") > MAX_MESSAGE_BYTES) {
       throw new HttpError(400, "invalid_body", "the message text is invalid");
@@ -1042,13 +1287,84 @@ function createThreadChat(
     }
   }
 
-  async function history(after?: number): Promise<CoordinatorMessagesView> {
+  async function post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted> {
+    return postInternal(input, false);
+  }
+
+  /** The Project (or repo) the connect notice names, since it belongs to no issue. */
+  function connectSubject(): string {
+    return `project:${options.project ?? options.repoName ?? basename(options.repoDir)}`;
+  }
+
+  async function linearConnected(blocked = false): Promise<{
+    notice: CoordinatorNoticeItem;
+    turn?: CoordinatorMessageAccepted;
+  }> {
     const t = await loaded();
-    return {
-      threadId: t.meta.threadId,
-      version: t.meta.version,
-      items: after === undefined ? [...t.items] : t.items.filter((item) => item.seq > after),
-    };
+    const subject = connectSubject();
+    const notice = (await append(t, {
+      type: "notice",
+      issueKey: subject,
+      issueId: subject,
+      kind: "notice",
+      reason: LINEAR_CONNECT_REASON,
+      prLinks: [],
+      nextStep: LINEAR_CONNECT_NEXT_STEP,
+    })) as CoordinatorNoticeItem;
+    // D-099: a running turn or a Project still in setup gets only the notice. The owner asks
+    // for the proposal in chat, or the POST /linear/propose route starts it once free.
+    if (blocked || admission !== undefined || current !== undefined) return { notice };
+    try {
+      return {
+        notice,
+        turn: await postInternal(
+          { text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() },
+          true,
+        ),
+      };
+    } catch (error) {
+      if (error instanceof HttpError) {
+        options.log(`coordinator chat: the Linear proposal did not start: ${error.message}`);
+        return { notice };
+      }
+      throw error;
+    }
+  }
+
+  async function proposeLinear(): Promise<CoordinatorMessageAccepted> {
+    return postInternal({ text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() }, true);
+  }
+
+  async function postAdoption(text: string): Promise<CoordinatorMessageAccepted> {
+    return postInternal({ text, idempotencyKey: randomUUID() }, true);
+  }
+
+  async function askQuestion(input: {
+    question: string;
+    options?: string[];
+    recommendation?: string;
+  }): Promise<CoordinatorQuestionItem> {
+    const t = await loaded();
+    const subject = connectSubject();
+    const item = (await append(t, {
+      type: "question",
+      issueKey: subject,
+      issueId: subject,
+      trigger: "taste_no_precedent",
+      question: input.question,
+      ...(input.options === undefined ? {} : { options: [...input.options] }),
+      ...(input.recommendation === undefined ? {} : { recommendation: input.recommendation }),
+      source: "grill",
+      movedIssueIds: [],
+    })) as CoordinatorQuestionItem;
+    options.log(`coordinator chat: question ${item.id} for ${item.issueKey}`);
+    return item;
+  }
+
+  async function history(query?: number | HistoryQuery): Promise<CoordinatorMessagesView> {
+    const t = await loaded();
+    const read = typeof query === "number" ? { after: query } : (query ?? {});
+    return { threadId: t.meta.threadId, version: t.meta.version, ...selectHistory(t.items, read) };
   }
 
   async function cancelTurn(live: LiveTurn): Promise<void> {
@@ -1119,6 +1435,10 @@ function createThreadChat(
 
   return {
     post,
+    linearConnected,
+    proposeLinear,
+    postAdoption,
+    askQuestion,
     history,
     stop,
     ctlCommand: () => ctlCommand,
@@ -1272,6 +1592,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     throw new HttpError(409, "busy", "A coordinator chat turn is running.", { threadId: id });
   }
 
+  function otherThreadRunning(id: string): boolean {
+    return active !== undefined && active.id !== id && active.chat.running();
+  }
+
   function mutableThread(id: string): CoordinatorThread {
     const row = find(id);
     if (id === mainStore.meta.threadId) throw new HttpError(409, "main_thread", "Main is fixed.");
@@ -1311,6 +1635,33 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       return { threads: [...rows] };
     },
     recordActivity,
+    linearConnected() {
+      return serialize(() => {
+        const id = mainStore.meta.threadId;
+        const blocked = otherThreadRunning(id);
+        if (!blocked) active = { id, chat: main };
+        return main.linearConnected(blocked);
+      });
+    },
+    proposeLinear() {
+      return serialize(() => {
+        const row = find();
+        if (otherThreadRunning(row.id) && active !== undefined) busy(active.id);
+        active = { id: row.id, chat: main };
+        return main.proposeLinear();
+      });
+    },
+    postAdoption(text) {
+      return serialize(() => {
+        const row = find();
+        if (otherThreadRunning(row.id) && active !== undefined) busy(active.id);
+        active = { id: row.id, chat: main };
+        return main.postAdoption(text);
+      });
+    },
+    askQuestion(input) {
+      return serialize(() => main.askQuestion(input));
+    },
     createThread(name) {
       return serialize(async () => {
         const row = newThread(
@@ -1367,9 +1718,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         return chat.post(input);
       });
     },
-    async history(after, threadId) {
+    async history(query, threadId) {
       await initialize();
-      return chatFor(find(threadId).id).history(after);
+      return chatFor(find(threadId).id).history(query);
     },
     async stop(input) {
       await initialize();
@@ -1423,7 +1774,14 @@ export function coordinatorRoutes(chat: CoordinatorChat): Route[] {
     {
       method: "GET",
       path: "/api/coordinator/messages",
-      handler: ({ query }) => chat.history(parseAfter(query), query?.get("threadId") ?? undefined),
+      handler: ({ query }) =>
+        chat.history(parseHistoryQuery(query), query?.get("threadId") ?? undefined),
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/questions",
+      handler: async ({ body }) =>
+        new JsonResult(201, await chat.askQuestion(parseQuestionBody(body))),
     },
     {
       method: "POST",

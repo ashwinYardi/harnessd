@@ -3,7 +3,12 @@ import {
   type BoardIssue,
   type Issue,
   LINEAR_API_KEY_SECRET,
+  type LinearStateInverse,
+  type LinearStateMap,
   type LinkedIssue,
+  linearStateInverse,
+  linearStateKeyOf,
+  resolveLinearStateName,
   type SecretReader,
   type WorkflowStateName,
 } from "@harnessd/shared";
@@ -75,6 +80,16 @@ export interface LinearClientOptions {
   timeoutMs?: number;
   /** The team and project every scoped call uses (D-087). A call may still pass its own. */
   scope?: ListReadyOptions;
+  /**
+   * The project's `[linear.states]` map (D-096). Unset keeps today's state names. Every
+   * harnessd state name is resolved through it before a Linear read or write.
+   */
+  states?: LinearStateMap;
+  /**
+   * The adopted `[linear]` defaults for a new issue (D-096): its project milestone name and
+   * area labels. A caller that names its own milestone keeps it.
+   */
+  defaults?: { milestone?: string; areaLabels?: readonly string[] };
   /** Builds a fresh connection pool; a test can count the resets. */
   newDispatcher?: () => Dispatcher;
   /**
@@ -105,11 +120,22 @@ interface ParentMeta {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-interface WorkflowState {
+export interface WorkflowState {
   id: string;
   name: string;
   type: string;
+  /** Linear's state color; a state create requires one. */
+  color?: string;
 }
+
+/** The Linear workflow state types a state create accepts (D-096). */
+export type WorkflowStateType =
+  | "backlog"
+  | "unstarted"
+  | "started"
+  | "completed"
+  | "canceled"
+  | "triage";
 
 interface GraphQLError {
   message: string;
@@ -119,6 +145,8 @@ interface GraphQLError {
 const PAGE_SIZE = 50;
 const DEFAULT_RETRY_MS = 1_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
+/** Linear's own default workflow-state color, when the team has no state of the same type. */
+const DEFAULT_STATE_COLOR = "#e2e2e2";
 
 const ISSUE_FIELDS = `
   id
@@ -189,7 +217,11 @@ const ISSUE_TEAM_QUERY = `query IssueTeam($id: String!) {
 }`;
 
 const TEAM_STATES_QUERY = `query TeamStates($teamId: String!) {
-  team(id: $teamId) { id states(first: 100) { nodes { id name type } } }
+  team(id: $teamId) { id states(first: 100) { nodes { id name type color } } }
+}`;
+
+const STATE_CREATE_MUTATION = `mutation WorkflowStateCreate($input: WorkflowStateCreateInput!) {
+  workflowStateCreate(input: $input) { success workflowState { id name type color } }
 }`;
 
 const ISSUE_LABELS_QUERY = `query IssueLabels($id: String!) {
@@ -222,6 +254,14 @@ function transportError(cause: unknown): LinearError {
 /** Minimal Linear GraphQL client: Ready issues, sub-issues, relations, state moves and comments. */
 export class LinearClient implements TaskSource, TaskSourceResolvers {
   #scope: ListReadyOptions | undefined;
+  #states: LinearStateMap;
+  /** The adopted milestone name and area labels a new issue defaults to (D-096). */
+  #defaults: { milestone?: string; areaLabels: readonly string[] };
+  /**
+   * The inverse of `[linear.states]`: every raw Linear state name to its harnessd name, so
+   * no caller sees 'Todo' where the loop means Ready (D-096).
+   */
+  #stateInverse: LinearStateInverse;
   #readKey: () => Promise<string | undefined>;
   #fetch: typeof fetch;
   #sleep: (ms: number) => Promise<void>;
@@ -264,9 +304,52 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     this.#maxRetryWaitMs = options.maxRetryWaitMs ?? 60_000;
     this.#timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.#scope = options.scope;
+    this.#states = options.states ?? {};
+    this.#stateInverse = linearStateInverse(options.states);
+    this.#defaults = {
+      ...(options.defaults?.milestone === undefined
+        ? {}
+        : { milestone: options.defaults.milestone }),
+      areaLabels: options.defaults?.areaLabels ?? [],
+    };
     this.#newDispatcher = options.newDispatcher ?? (() => new Agent());
     this.#dispatcher = this.#newDispatcher();
     this.#injectedGate = options.gate;
+  }
+
+  /**
+   * Applies a Project's adopted mapping after the config changes (D-096, MET-460). The next
+   * read, write or tick uses the new team, project, states, milestone and labels. Cached team
+   * facts are dropped, so a state the adopt call just created resolves at once.
+   */
+  refreshMapping(mapping: {
+    teamId?: string;
+    projectId?: string;
+    projectName?: string;
+    states?: LinearStateMap;
+    milestone?: string;
+    areaLabels?: readonly string[];
+  }): void {
+    const teamId = mapping.teamId?.trim();
+    this.#scope =
+      teamId === undefined || teamId === ""
+        ? undefined
+        : {
+            teamId,
+            ...(mapping.projectId === undefined ? {} : { projectId: mapping.projectId }),
+            ...(mapping.projectName === undefined ? {} : { projectName: mapping.projectName }),
+          };
+    this.#states = mapping.states ?? {};
+    this.#stateInverse = linearStateInverse(mapping.states);
+    this.#defaults = {
+      ...(mapping.milestone === undefined || mapping.milestone.trim() === ""
+        ? {}
+        : { milestone: mapping.milestone }),
+      areaLabels: mapping.areaLabels ?? [],
+    };
+    this.#teamStates.clear();
+    this.#teamUuids.clear();
+    this.#issueTeams.clear();
   }
 
   /** The latest Linear limit numbers, for LoopView and the status checks (D-094). */
@@ -332,7 +415,10 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
 
   /** Ready issues that nothing unfinished blocks, in Linear's queue order. */
   async listReady(options: ListReadyOptions | undefined = this.#scope): Promise<Issue[]> {
-    const raws = await this.#listIssues(READY_ISSUES_QUERY, readyFilter(this.#need(options)));
+    const raws = await this.#listIssues(
+      READY_ISSUES_QUERY,
+      readyFilter(this.#need(options), this.#states),
+    );
     return raws
       .map((raw) => {
         const issue = this.#remember(raw);
@@ -348,7 +434,11 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
    * Done only for the last 7 days. Urgent first, no priority last, then by key number.
    */
   async listBoard(options: ListReadyOptions | undefined = this.#scope): Promise<BoardIssue[]> {
-    const raws = await this.#listIssues(BOARD_ISSUES_QUERY, boardFilter(this.#need(options)), true);
+    const raws = await this.#listIssues(
+      BOARD_ISSUES_QUERY,
+      boardFilter(this.#need(options), this.#states),
+      true,
+    );
     return raws
       .map((raw) => {
         const issue = this.#remember(raw);
@@ -362,10 +452,13 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
    * tick needs. The loop shares it across the tick's reads.
    */
   async readTick(options: ListReadyOptions | undefined = this.#scope): Promise<TickIssue[]> {
-    const raws = await this.#listIssues(BOARD_ISSUES_QUERY, boardFilter(this.#need(options)));
+    const raws = await this.#listIssues(
+      BOARD_ISSUES_QUERY,
+      boardFilter(this.#need(options), this.#states),
+    );
     return raws.map((raw) => {
       const issue = this.#remember(raw);
-      return tickIssueOf(raw, toBoardIssue(raw, issue));
+      return tickIssueOf(raw, toBoardIssue(raw, issue), this.#stateInverse);
     });
   }
 
@@ -389,7 +482,8 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
       typeof first === "string"
         ? ([this.#scope, first, second] as const)
         : ([first, second as string, third] as const);
-    const { state, ...scope } = readyFilter(this.#need(options));
+    const { state, ...scope } = readyFilter(this.#need(options), this.#states);
+    const needsInput = resolveLinearStateName(this.#states, "Needs input");
     const stateFilter =
       needsInputText === undefined
         ? { state }
@@ -397,7 +491,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
             or: [
               { state },
               {
-                state: { name: { eqIgnoreCase: "Needs input" } },
+                state: { name: { eqIgnoreCase: needsInput } },
                 description: { contains: needsInputText },
               },
             ],
@@ -407,7 +501,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     return raws
       .map((raw) => {
         this.#remember(raw);
-        const issue = parseLinkedIssue(raw);
+        const issue = parseLinkedIssue(raw, this.#stateInverse);
         return { issue, priority: issue.priority, createdAt: raw.createdAt };
       })
       .sort(compareByPriority)
@@ -426,7 +520,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
       .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
       .map((raw) => {
         this.#remember(raw);
-        return parseLinkedIssue(raw);
+        return parseLinkedIssue(raw, this.#stateInverse);
       });
   }
 
@@ -458,7 +552,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
       throw new LinearError("graphql", `Linear did not create the sub-issue of ${parentId}.`);
     }
     this.#remember(data.issueCreate.issue);
-    return parseLinkedIssue(data.issueCreate.issue);
+    return parseLinkedIssue(data.issueCreate.issue, this.#stateInverse);
   }
 
   /** Records that `blockerId` blocks `blockedId` (Linear relation type "blocks"). */
@@ -531,7 +625,31 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   /** A workflow state id by name (case-insensitive), or undefined when the team has none. */
   async findState(teamId: string, name: string): Promise<string | undefined> {
     const states = await this.#statesOf(teamId);
-    return states.find((state) => state.name.toLowerCase() === name.toLowerCase())?.id;
+    const wanted = this.#stateName(name).toLowerCase();
+    return states.find((state) => state.name.toLowerCase() === wanted)?.id;
+  }
+
+  /**
+   * Creates one workflow state in a team (D-096, MET-460). The call is raw GraphQL through the
+   * same request path as every read, so it waits on the shared limit gate (D-094). Only an
+   * adopt call the owner confirmed creates a state.
+   */
+  async createState(teamId: string, name: string, type: WorkflowStateType): Promise<WorkflowState> {
+    // Linear requires a color. Copy the closest state of the same type, else Linear's default.
+    const states = await this.#statesOf(teamId);
+    const color = states.find((state) => state.type === type)?.color ?? DEFAULT_STATE_COLOR;
+    const uuid = await this.#teamUuid(teamId);
+    const data: {
+      workflowStateCreate: { success: boolean; workflowState: WorkflowState | null };
+    } = await this.request(STATE_CREATE_MUTATION, {
+      input: { teamId: uuid, name, type, color },
+    });
+    if (!data.workflowStateCreate?.success || !data.workflowStateCreate.workflowState) {
+      throw new LinearError("graphql", `Linear did not create the state "${name}".`);
+    }
+    const state = data.workflowStateCreate.workflowState;
+    this.#teamStates.get(uuid)?.push(state);
+    return state;
   }
 
   /** Creates a top-level issue and returns its board card (MET-307). */
@@ -539,15 +657,28 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     const scoped = {
       ...input,
       teamId: input.teamId ?? this.#need(this.#scope).teamId,
-      ...(input.projectId === undefined && this.#scope?.projectId !== undefined
-        ? { projectId: this.#scope.projectId }
-        : {}),
     };
     return this.#createIssue(scoped);
   }
 
   async #createIssue(input: CreateIssueInput & { teamId: string }): Promise<BoardIssue> {
     const stateId = await this.#stateId(input.teamId, input.state as WorkflowStateName);
+    // D-096: the adopted project and milestone fill a caller that names neither.
+    let projectId = input.projectId;
+    if (projectId === undefined && this.#scope?.projectId !== undefined) {
+      projectId = this.#scope.projectId;
+    }
+    if (projectId === undefined && this.#scope?.projectName !== undefined) {
+      projectId = (await this.findProject(this.#scope.projectName))?.id;
+    }
+    let milestoneId = input.milestoneId;
+    if (milestoneId === undefined && projectId !== undefined && this.#defaults.milestone) {
+      milestoneId = (await this.findMilestone(projectId, this.#defaults.milestone))?.id;
+    }
+    const labelIds =
+      this.#defaults.areaLabels.length === 0
+        ? []
+        : await this.#labelIds(input.teamId, this.#defaults.areaLabels);
     const create: Record<string, unknown> = {
       // issueCreate takes only the team UUID; the config may give the key (e.g. MET).
       teamId: await this.#teamUuid(input.teamId),
@@ -555,9 +686,10 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
       stateId,
     };
     if (input.description !== undefined) create.description = input.description;
-    if (input.projectId !== undefined) create.projectId = input.projectId;
-    if (input.milestoneId !== undefined) create.projectMilestoneId = input.milestoneId;
+    if (projectId !== undefined) create.projectId = projectId;
+    if (milestoneId !== undefined) create.projectMilestoneId = milestoneId;
     if (input.priority !== undefined) create.priority = input.priority;
+    if (labelIds.length > 0) create.labelIds = labelIds;
     const data: { issueCreate: { success: boolean; issue: RawIssue | null } } = await this.request(
       ISSUE_CREATE_MUTATION,
       { input: create },
@@ -853,18 +985,39 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
     return raws;
   }
 
-  async #stateId(teamId: string, stateName: WorkflowStateName): Promise<string> {
+  async #stateId(teamId: string, stateName: WorkflowStateName | string): Promise<string> {
     const states = await this.#statesOf(teamId);
-    const wanted = stateName.toLowerCase();
+    const wanted = this.#stateName(stateName).toLowerCase();
     const state = states.find((s) => s.name.toLowerCase() === wanted);
     if (!state) {
       const known = states.map((s) => s.name).join(", ");
       throw new LinearError(
         "not_found",
-        `Linear team has no workflow state "${stateName}" (has: ${known}).`,
+        `Linear team has no workflow state "${this.#stateName(stateName)}" (has: ${known}).`,
       );
     }
     return state.id;
+  }
+
+  /** Resolves a harnessd state name through `[linear.states]`; another name stays as sent. */
+  #stateName(name: string): string {
+    if (linearStateKeyOf(name) === undefined) return name;
+    return resolveLinearStateName(this.#states, name);
+  }
+
+  /** The team's ids for `names`, matched case-insensitively; a name it lacks is skipped. */
+  async #labelIds(teamId: string, names: readonly string[]): Promise<string[]> {
+    const data: { team: { id: string; labels: { nodes: { id: string; name: string }[] } } | null } =
+      await this.request(TEAM_LABELS_QUERY, { teamId: await this.#teamUuid(teamId) });
+    const labels = data.team?.labels.nodes ?? [];
+    const same = (a: string, b: string): boolean =>
+      a.trim().toLowerCase() === b.trim().toLowerCase();
+    const ids: string[] = [];
+    for (const name of names) {
+      const found = labels.find((label) => same(label.name, name));
+      if (found !== undefined && !ids.includes(found.id)) ids.push(found.id);
+    }
+    return ids;
   }
 
   async #parentMeta(parentId: string): Promise<ParentMeta> {
@@ -889,7 +1042,7 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
   }
 
   #remember(raw: RawIssue): Issue {
-    const issue = parseIssue(raw);
+    const issue = parseIssue(raw, this.#stateInverse);
     if (raw.team?.id) {
       this.#issueTeams.set(issue.id, raw.team.id);
       this.#issueTeams.set(issue.key, raw.team.id);
@@ -935,13 +1088,16 @@ export class LinearClient implements TaskSource, TaskSourceResolvers {
 }
 
 /** Team by UUID or by key; project by id, else by name. Only Ready issues. */
-export function readyFilter(options: ListReadyOptions): Record<string, unknown> {
+export function readyFilter(
+  options: ListReadyOptions,
+  states?: LinearStateMap,
+): Record<string, unknown> {
   const team = UUID.test(options.teamId)
     ? { id: { eq: options.teamId } }
     : { key: { eqIgnoreCase: options.teamId } };
   const filter: Record<string, unknown> = {
     team,
-    state: { name: { eqIgnoreCase: "Ready" } },
+    state: { name: { eqIgnoreCase: resolveLinearStateName(states, "Ready") } },
   };
   if (options.projectId !== undefined) filter.project = { id: { eq: options.projectId } };
   else if (options.projectName !== undefined) {
@@ -951,8 +1107,11 @@ export function readyFilter(options: ListReadyOptions): Record<string, unknown> 
 }
 
 /** The board's filter: team and project, not canceled, Done only for the last 7 days. */
-export function boardFilter(options: ListReadyOptions): Record<string, unknown> {
-  const { state: _ready, ...scope } = readyFilter(options);
+export function boardFilter(
+  options: ListReadyOptions,
+  states?: LinearStateMap,
+): Record<string, unknown> {
+  const { state: _ready, ...scope } = readyFilter(options, states);
   return {
     ...scope,
     state: { type: { neq: "canceled" } },
@@ -980,6 +1139,7 @@ function toBoardIssue(raw: RawIssue, issue: Issue): BoardIssue {
     updatedAt: raw.updatedAt ?? raw.createdAt,
   };
   if (issue.size !== undefined) item.size = issue.size;
+  if (issue.linearState !== undefined) item.linearState = issue.linearState;
   if (raw.sortOrder !== undefined && raw.sortOrder !== null) item.sortOrder = raw.sortOrder;
   if (raw.parent?.identifier) item.parentKey = raw.parent.identifier;
   return item;

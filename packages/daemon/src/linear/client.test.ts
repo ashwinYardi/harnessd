@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import type { SecretReader } from "@harnessd/shared";
+import type { LinearStateMap, SecretReader } from "@harnessd/shared";
 import { Agent } from "undici";
+import { createTickRead } from "../coordinator/tick-read.ts";
 import {
   LINEAR_ENDPOINT,
   LinearClient,
@@ -69,7 +70,15 @@ function secrets(value: string | undefined): SecretReader & { reads: string[] } 
   };
 }
 
-function client(replies: Reply[], extra: { sleep?: (ms: number) => Promise<void> } = {}) {
+function client(
+  replies: Reply[],
+  extra: {
+    sleep?: (ms: number) => Promise<void>;
+    states?: LinearStateMap;
+    scope?: { teamId: string; projectId?: string; projectName?: string };
+    defaults?: { milestone?: string; areaLabels?: readonly string[] };
+  } = {},
+) {
   const fake = replay(replies);
   const source = secrets(KEY);
   // A fake clock, so a retry's sleep reaches the gate's reset exactly.
@@ -80,6 +89,9 @@ function client(replies: Reply[], extra: { sleep?: (ms: number) => Promise<void>
     apiKey: source,
     fetch: fake.fetch,
     gate,
+    ...(extra.states === undefined ? {} : { states: extra.states }),
+    ...(extra.scope === undefined ? {} : { scope: extra.scope }),
+    ...(extra.defaults === undefined ? {} : { defaults: extra.defaults }),
     sleep: async (ms) => {
       await custom?.(ms);
       now += ms;
@@ -179,6 +191,7 @@ test("listReady parses size, Done when, labels, milestone and finished blockers"
     priority: 2,
     sortOrder: 4,
     state: "Ready",
+    linearState: "Ready",
     labels: ["coordinator"],
     size: "M",
     doneWhen: [
@@ -230,6 +243,61 @@ test("readyFilter takes a team key or UUID and a project id or name", () => {
     state: { name: { eqIgnoreCase: "Ready" } },
     project: { id: { eq: "p" } },
   });
+});
+
+test("a mapped Ready state drives listReady, the Needs input scan and readyFilter (D-096)", async () => {
+  const states: LinearStateMap = { ready: "Todo", needs_input: "Blocked" };
+  assert.deepEqual(readyFilter({ teamId: "MET" }, states), {
+    team: { key: { eqIgnoreCase: "MET" } },
+    state: { name: { eqIgnoreCase: "Todo" } },
+  });
+
+  const ready = client([{ body: page([]) }], { states });
+  await ready.linear.listReady({ teamId: "MET" });
+  const readyFilterSent = (ready.sent[0]?.variables.filter ?? {}) as Record<string, unknown>;
+  assert.deepEqual(readyFilterSent.state, { name: { eqIgnoreCase: "Todo" } });
+
+  const containing = client([{ body: page([]) }], { states });
+  await containing.linear.listReadyContaining({ teamId: "MET" }, "part: ", "gate");
+  const filter = containing.sent[0]?.variables.filter as {
+    or: Array<Record<string, unknown>>;
+  };
+  assert.deepEqual(filter.or[0], { state: { name: { eqIgnoreCase: "Todo" } } });
+  assert.deepEqual(filter.or[1], {
+    state: { name: { eqIgnoreCase: "Blocked" } },
+    description: { contains: "gate" },
+  });
+});
+
+test("a mapped state name drives moveTo, findState and createIssue (D-096)", async () => {
+  const states: LinearStateMap = { in_progress: "Doing", needs_input: "Blocked" };
+  const mapped = {
+    data: {
+      team: {
+        id: TEAM_ID,
+        states: {
+          nodes: [
+            { id: "state-doing", name: "Doing", type: "started" },
+            { id: "state-blocked", name: "Blocked", type: "started" },
+            { id: "state-todo", name: "Todo", type: "unstarted" },
+          ],
+        },
+      },
+    },
+  };
+  const { linear, sent } = client(
+    [{ fixture: "issue-team" }, { body: mapped }, { fixture: "issue-update" }],
+    { states },
+  );
+  await linear.moveTo(MET12_ID, "In Progress");
+  assert.deepEqual(sent[2]?.variables, {
+    id: MET12_ID,
+    input: { stateId: "state-doing" },
+  });
+
+  assert.equal(await linear.findState(TEAM_ID, "Needs input"), "state-blocked");
+  assert.equal(await linear.findState(TEAM_ID, "Todo"), "state-todo");
+  assert.equal(await linear.findState(TEAM_ID, "Doing"), "state-doing");
 });
 
 test("listReadyContaining filters on the description and keeps blocked issues with their blockers", async () => {
@@ -430,6 +498,99 @@ test("createIssue sends the team UUID when the config gives the team by its key"
   assert.deepEqual(sent[0]?.variables, { teamId: "MET" });
   const variables = sent[1]?.variables as { input: Record<string, unknown> } | undefined;
   assert.equal(variables?.input.teamId, TEAM_ID);
+});
+
+test("createIssue fills the adopted milestone and area labels when the caller names none (MET-460)", async () => {
+  const raw = rawChild(60, {
+    project: { id: "proj-1", name: "harnessd" },
+    updatedAt: "2026-12-06T10:00:00.000Z",
+  });
+  const { linear, sent } = client(
+    [
+      { fixture: "team-states" },
+      {
+        body: {
+          data: {
+            project: {
+              id: "proj-1",
+              projectMilestones: { nodes: [{ id: "m-beta", name: "Beta" }] },
+            },
+          },
+        },
+      },
+      {
+        body: {
+          data: {
+            team: {
+              id: TEAM_ID,
+              labels: {
+                nodes: [
+                  { id: "l-api", name: "area:api" },
+                  { id: "l-ui", name: "area:ui" },
+                ],
+              },
+            },
+          },
+        },
+      },
+      { body: { data: { issueCreate: { success: true, issue: raw } } } },
+    ],
+    {
+      scope: { teamId: TEAM_ID, projectId: "proj-1" },
+      defaults: { milestone: "Beta", areaLabels: ["area:api", "area:none"] },
+    },
+  );
+  await linear.createIssue({ title: "New", state: "Backlog" });
+  const variables = sent[3]?.variables as { input: Record<string, unknown> } | undefined;
+  assert.equal(variables?.input.projectId, "proj-1");
+  assert.equal(variables?.input.projectMilestoneId, "m-beta");
+  assert.deepEqual(variables?.input.labelIds, ["l-api"], "an unknown label is skipped");
+  assert.match(sent[1]?.query ?? "", /query ProjectMilestones/);
+  assert.match(sent[2]?.query ?? "", /query TeamLabels/);
+});
+
+test("createState creates a workflow state in the team through the request path (MET-460)", async () => {
+  const { linear, sent } = client([
+    {
+      body: {
+        data: {
+          team: {
+            id: TEAM_ID,
+            states: {
+              nodes: [{ id: "s-doing", name: "Doing", type: "started", color: "#123456" }],
+            },
+          },
+        },
+      },
+    },
+    {
+      body: {
+        data: {
+          workflowStateCreate: {
+            success: true,
+            workflowState: {
+              id: "s-new",
+              name: "Needs input",
+              type: "started",
+              color: "#123456",
+            },
+          },
+        },
+      },
+    },
+  ]);
+  const state = await linear.createState(TEAM_ID, "Needs input", "started");
+  assert.match(sent[0]?.query ?? "", /query TeamStates/);
+  assert.match(sent[1]?.query ?? "", /mutation WorkflowStateCreate/);
+  assert.match(sent[1]?.query ?? "", /workflowState \{/);
+  assert.doesNotMatch(
+    sent[1]?.query ?? "",
+    /workflowStateCreate\(input: \$input\) \{ success state /,
+  );
+  assert.deepEqual(sent[1]?.variables, {
+    input: { teamId: TEAM_ID, name: "Needs input", type: "started", color: "#123456" },
+  });
+  assert.equal(state.id, "s-new");
 });
 
 test("updateIssue sends the state id and sortOrder in one mutation and returns the board card", async () => {
@@ -1024,6 +1185,36 @@ test("runTick counts its requests and X-Complexity; the board poll stays other",
   );
 });
 
+test("a mapped tick read turns Todo into Ready and Blocked into Needs input (D-096)", async () => {
+  const states: LinearStateMap = { ready: "Todo", needs_input: "Blocked" };
+  const todo = rawChild(70, {
+    state: { name: "Todo" },
+    description: "harnessd part: backend",
+  });
+  const blocked = rawChild(71, {
+    state: { name: "Blocked" },
+    description: "harnessd part: backend\n**Owner gate**",
+  });
+  const { linear } = client([{ body: page([todo, blocked]) }], { states });
+  const rows = await linear.readTick({ teamId: "MET" });
+  const read = createTickRead(rows);
+
+  // The loop reads canonical names: a Todo issue is Ready and dispatches.
+  assert.deepEqual(
+    read.ready().map((issue) => [issue.key, issue.state]),
+    [["MET-70", "Ready"]],
+  );
+  assert.deepEqual(
+    read.readyContaining("harnessd part: ", "**Owner gate**").map((issue) => issue.key),
+    ["MET-70", "MET-71"],
+  );
+  // The board card keeps the raw Linear name beside the harnessd state.
+  assert.equal(rows[0]?.board.state, "Ready");
+  assert.equal(rows[0]?.board.linearState, "Todo");
+  assert.equal(rows[1]?.issue.state, "Needs input");
+  assert.equal(rows[1]?.board.linearState, "Blocked");
+});
+
 test("a failed runTick rethrows the original error and endTick keeps its counts", async () => {
   const { linear } = client([{ fixture: "issue", headers: { "x-complexity": "37" } }]);
   const failure = new Error("pass failed");
@@ -1150,6 +1341,7 @@ test("listBoard reads open issues and recent Done ones, sorted by priority then 
     key: "MET-41",
     title: "Work",
     state: "In Progress",
+    linearState: "In Progress",
     priority: 2,
     labels: ["ui"],
     size: "S",

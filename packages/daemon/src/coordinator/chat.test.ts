@@ -8,8 +8,11 @@ import type {
   AdapterEvent,
   AdapterRun,
   CoordinatorItem,
+  CoordinatorNoticeItem,
+  CoordinatorQuestionItem,
   HarnessAdapter,
   HarnessId,
+  LinearConfig,
   RunResult,
   Task,
   TokenUsage,
@@ -22,8 +25,12 @@ import {
   CONTEXT_BUDGET,
   type CoordinatorChat,
   createCoordinatorChat,
+  HISTORY_SEGMENT_CAP,
+  parseHistoryQuery,
+  selectHistory,
   summaryFromItems,
 } from "./chat.ts";
+import { linearAdoptionNote } from "./chat-prompt.ts";
 import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
 
 const FAKE_CLAUDE = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
@@ -179,12 +186,14 @@ function config(
   harness: HarnessId = "claude-code",
   fallback?: HarnessId,
   fallbacks?: Array<{ harness: HarnessId; model?: string }>,
+  linear?: () => LinearConfig | undefined,
 ): ReturnType<typeof mergeLayers> {
+  const linearConfig = linear?.();
   return mergeLayers([
     {
       scope: "repo",
       dir: "/repo/.harnessd",
-      settings: {},
+      settings: linearConfig === undefined ? {} : { linear: linearConfig },
       agents: {
         coordinator: {
           harness,
@@ -221,6 +230,10 @@ function makeChat(options: {
   ready?: boolean;
   path?: string;
   taskSource?: "linear" | "markdown";
+  /** A Markdown Project with a Linear key connected still gets the adoption instructions. */
+  linearKeyConnected?: () => boolean;
+  /** The current merged [linear] mapping, for a mapping change between turns (R5). */
+  linear?: () => LinearConfig | undefined;
   /** A Project chat: its folder and name (MET-407). */
   project?: { dir: string; name: string };
 }): Harness {
@@ -249,7 +262,11 @@ function makeChat(options: {
     ...(options.taskSource === undefined
       ? {}
       : { taskSource: () => options.taskSource ?? "linear" }),
-    config: () => config(options.harness ?? "claude-code", options.fallback, options.fallbacks),
+    ...(options.linearKeyConnected === undefined
+      ? {}
+      : { linearKeyConnected: options.linearKeyConnected }),
+    config: () =>
+      config(options.harness ?? "claude-code", options.fallback, options.fallbacks, options.linear),
     ...(options.held === undefined ? {} : { held: options.held }),
     adapters: () => adapters,
     bus,
@@ -411,6 +428,77 @@ test("a message in setup answers 409 setup_incomplete", async () => {
   );
 });
 
+test("linearConnected posts one notice and one survey turn; a busy chat gets only the notice", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const first = await h.chat.linearConnected();
+  assert.equal(first.notice.type, "notice");
+  assert.equal(first.notice.reason, "A Linear workspace was connected");
+  assert.equal(first.notice.nextStep, "Read the proposal and confirm it in this chat");
+  assert.ok(first.turn !== undefined);
+
+  // The first survey turn is still running: the second connect appends no second turn.
+  const second = await h.chat.linearConnected();
+  assert.equal(second.turn, undefined);
+
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /Run harnessd ctl linear survey/);
+  run.finish({ text: "Here is the proposal." });
+  await idle(h.chat);
+
+  const history = await h.chat.history();
+  assert.equal(history.items.filter((item) => item.type === "notice").length, 2);
+  assert.equal(
+    history.items.some(
+      (item) => item.type === "assistant" && item.text === "Here is the proposal.",
+    ),
+    true,
+  );
+});
+
+test("the adoption turn runs while the Project is in setup; a normal message still 409", async () => {
+  const { home, repo } = await tempRoot();
+  // The same false ready covers a fresh Project in setup and a loop blocked by linear.adopted:
+  // neither has an active loop, and both must still let the owner get the proposal.
+  const h = makeChat({ home, repo, ready: false });
+  await rejectsCode(
+    h.chat.post({ text: "Hello.", idempotencyKey: "key-setup-normal" }),
+    "setup_incomplete",
+  );
+  const connected = await h.chat.linearConnected();
+  assert.ok(connected.turn !== undefined);
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /harnessd ctl linear survey/);
+  run.finish({ text: "Proposal." });
+  await idle(h.chat);
+
+  const proposed = await h.chat.proposeLinear();
+  assert.equal(typeof proposed.turnId, "string");
+  const run2 = await waitFor(() => h.fake.runs[1]);
+  run2.finish({ text: "Proposal again." });
+  await idle(h.chat);
+
+  // The owner's confirmation comes back as an adoption turn, still with no active loop.
+  const confirmed = await h.chat.postAdoption('Owner answer to "Confirm this mapping?": Confirm');
+  assert.equal(typeof confirmed.turnId, "string");
+  const run3 = await waitFor(() => h.fake.runs[2]);
+  assert.match(run3.task.prompt, /Owner answer to "Confirm this mapping\?": Confirm/);
+  run3.finish({ text: "Adopted." });
+  await idle(h.chat);
+});
+
+test("proposeLinear starts the survey turn and answers busy while one runs (MET-460)", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const started = await h.chat.proposeLinear();
+  assert.equal(typeof started.turnId, "string");
+  await rejectsCode(h.chat.proposeLinear(), "busy");
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /A Linear workspace was connected/);
+  run.finish({ text: "Proposed." });
+  await idle(h.chat);
+});
+
 test("the base prompt names the active task source and drops Linear wording for markdown (MET-392)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo, taskSource: "markdown" });
@@ -431,6 +519,106 @@ test("the base prompt names the active task source and drops Linear wording for 
   await linear.chat.post({ text: "hello", idempotencyKey: "key-ln-0001" });
   const run2 = await waitFor(() => linear.fake.runs[0]);
   assert.match(run2.task.prompt, /The task source is Linear/);
+
+  // A Markdown Project that saved a Linear key still gets the proposal instructions.
+  const { home: home3, repo: repo3 } = await tempRoot();
+  const connected = makeChat({
+    home: home3,
+    repo: repo3,
+    taskSource: "markdown",
+    linearKeyConnected: () => true,
+  });
+  await connected.chat.post({ text: "hello", idempotencyKey: "key-md-0002" });
+  const run3 = await waitFor(() => connected.fake.runs[0]);
+  assert.match(run3.task.prompt, /## Linear workspace/);
+  assert.match(run3.task.prompt, /harnessd ctl linear adopt/);
+});
+
+test("a resumed chat opened before the key gets the adoption instructions on the proposal turn (MET-460 R4)", async () => {
+  const { home, repo } = await tempRoot();
+  let connected = false;
+  const h = makeChat({
+    home,
+    repo,
+    taskSource: "markdown",
+    linearKeyConnected: () => connected,
+  });
+  // Open the session before any Linear key: its base prompt has no adoption workflow.
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-before-connect" });
+  const first = await waitFor(() => h.fake.runs[0]);
+  first.finish({ text: "Hello.", sessionId: "session-before" });
+  await idle(h.chat);
+
+  connected = true;
+  const connectedTurn = await h.chat.linearConnected();
+  assert.ok(connectedTurn.turn !== undefined);
+  const run = await waitFor(() => h.fake.runs[1]);
+  assert.equal(run.task.resumeSessionId, "session-before", "the turn resumes the open session");
+  assert.match(run.task.prompt, /Run harnessd ctl linear survey/);
+  assert.match(run.task.prompt, /question card/);
+  assert.match(run.task.prompt, /final confirmation card/);
+  assert.match(run.task.prompt, /harnessd ctl linear adopt --json/);
+  run.finish({ text: "Here is the proposal.", sessionId: "session-before" });
+  await idle(h.chat);
+});
+
+test("a mapping changed through ctl refreshes the resumed filing guidance (MET-460 R5)", async () => {
+  const { home, repo } = await tempRoot();
+  let mapping: LinearConfig | undefined;
+  const h = makeChat({ home, repo, linear: () => mapping });
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-map-before" });
+  const first = await waitFor(() => h.fake.runs[0]);
+  first.finish({ text: "Hello.", sessionId: "session-mapping" });
+  await idle(h.chat);
+
+  // The adopt route changes the mapping while this session stays open.
+  mapping = {
+    team_id: "OPS",
+    adopted: true,
+    adopted_at: "2026-12-06T10:00:00.000Z",
+    states: { ready: "Todo" },
+    title_pattern: "[New] Title",
+    body_template: "## New body",
+  };
+  await h.chat.post({ text: "File the next issue.", idempotencyKey: "key-map-after" });
+  const run = await waitFor(() => h.fake.runs[1]);
+  assert.equal(run.task.resumeSessionId, "session-mapping", "the session is resumed");
+  assert.match(run.task.prompt, /New issue titles follow: \[New\] Title/);
+  assert.match(run.task.prompt, /New issue bodies follow this template:\n\n## New body/);
+  run.finish({ text: "Filed it.", sessionId: "session-mapping" });
+  await idle(h.chat);
+});
+
+test("linearAdoptionNote asks for a proposal before adoption and names the adopted pattern after (MET-460)", () => {
+  const before = linearAdoptionNote({ team_id: "OPS" });
+  assert.match(before, /harnessd ctl linear survey/);
+  assert.match(before, /Needs input/);
+  assert.match(before, /harnessd ctl linear adopt --json/);
+  assert.match(before, /Never edit config\.toml by hand/);
+  // R1: every proposal ends with a confirmation card, even an unambiguous one, so the
+  // owner's yes runs in setup instead of being refused as an ordinary chat reply.
+  assert.match(before, /final confirmation card/);
+  assert.match(before, /Adopt this mapping\?/);
+  assert.match(before, /--options "Confirm,Change,Not now"/);
+  assert.match(before, /never ask for confirmation only in prose/i);
+
+  const after = linearAdoptionNote({
+    team_id: "OPS",
+    project: "Atlas",
+    milestone: "Beta",
+    states: { ready: "Todo", needs_input: "Blocked" },
+    area_labels: ["area:api"],
+    title_pattern: "[Area] Title",
+    body_template: "## Goal\n\n## Done when",
+    adopted_at: "2026-12-06T10:00:00.000Z",
+  });
+  assert.match(after, /adopted the Linear workspace/);
+  assert.match(after, /team OPS/);
+  assert.match(after, /ready=Todo/);
+  assert.match(after, /area labels area:api/);
+  assert.match(after, /New issue titles follow: \[Area\] Title/);
+  assert.match(after, /New issue bodies follow this template:\n\n## Goal/);
+  assert.match(after, /File new issues through the task source/);
 });
 
 test("a chat whose ctl shim cannot be written rejects before spawn or history", async () => {
@@ -1009,4 +1197,184 @@ test("a topic owns its session, blocks Main while running, and restarts from a f
     ),
   );
   assert.ok(h.events.some((event) => event.type === "coordinator.threads"));
+});
+
+// MET-1025: the windowed history reads.
+function historyItem(seq: number, type: CoordinatorItem["type"], extra = {}): CoordinatorItem {
+  const base = { seq, v: 1 as const, id: `i-${seq}`, at: "2026-01-01T00:00:00.000Z", turnId: "t" };
+  switch (type) {
+    case "compaction":
+      return { ...base, type, summary: `summary ${seq}`, replaces: ["i-1", "i-2"], ...extra };
+    case "question": {
+      // Typed, not cast: a fixture that drifts from the item type fails the typecheck.
+      const question: CoordinatorQuestionItem = {
+        ...base,
+        type,
+        issueKey: "MET-1",
+        issueId: "id-1",
+        trigger: "money",
+        question: "Which?",
+        source: "grill",
+        movedIssueIds: [],
+      };
+      return { ...question, ...extra };
+    }
+    case "answer":
+      return { ...base, type, questionId: "q", answer: "Yes", ...extra } as CoordinatorItem;
+    case "notice": {
+      const notice: CoordinatorNoticeItem = {
+        ...base,
+        type,
+        issueKey: "MET-1",
+        issueId: "id-1",
+        kind: "notice",
+        reason: "Stopped.",
+        prLinks: [],
+        nextStep: "Look at the issue.",
+        source: "loop",
+      };
+      return { ...notice, ...extra };
+    }
+    default:
+      return { ...base, type: "user", text: `message ${seq}`, ...extra } as CoordinatorItem;
+  }
+}
+
+/** A thread of `count` user items with a compaction record at each seq in `compactions`. */
+function historyThread(count: number, compactions: number[] = []): CoordinatorItem[] {
+  return Array.from({ length: count }, (_, i) =>
+    historyItem(i + 1, compactions.includes(i + 1) ? "compaction" : "user"),
+  );
+}
+
+const seqs = (items: CoordinatorItem[]) => items.map((item) => item.seq);
+const query = (text: string) => parseHistoryQuery(new URLSearchParams(text));
+
+test("history with no parameters and with after reads as before (MET-1025)", () => {
+  const items = historyThread(6, [3]);
+  assert.deepEqual(query(""), {});
+  const all = selectHistory(items, query(""));
+  assert.deepEqual(seqs(all.items), [1, 2, 3, 4, 5, 6]);
+  assert.equal("earlier" in all, false, "no earlier field on a plain read");
+  const after = selectHistory(items, query("after=4"));
+  assert.deepEqual(seqs(after.items), [5, 6]);
+  assert.equal("earlier" in after, false);
+});
+
+test("window=latest with no compaction returns the whole thread (MET-1025)", () => {
+  const view = selectHistory(historyThread(4), query("window=latest"));
+  assert.deepEqual(seqs(view.items), [1, 2, 3, 4]);
+  assert.equal(view.earlier, false);
+});
+
+test("window=latest starts at the last compaction record, inclusive (MET-1025)", () => {
+  const one = selectHistory(historyThread(8, [5]), query("window=latest"));
+  assert.deepEqual(seqs(one.items), [5, 6, 7, 8]);
+  assert.equal(one.items[0]?.type, "compaction");
+  assert.equal(one.earlier, true);
+  const several = selectHistory(historyThread(12, [3, 6, 10]), query("window=latest"));
+  assert.deepEqual(seqs(several.items), [10, 11, 12]);
+  assert.equal(several.earlier, true);
+  const first = selectHistory(historyThread(3, [1]), query("window=latest"));
+  assert.deepEqual(seqs(first.items), [1, 2, 3]);
+  assert.equal(first.earlier, false, "a compaction at the thread start leaves nothing older");
+});
+
+test("window=latest keeps an unanswered question from before the window (MET-1025)", () => {
+  const items = [
+    historyItem(1, "question", { id: "q-open" }),
+    historyItem(2, "question", { id: "q-done" }),
+    historyItem(3, "answer", { questionId: "q-done" }),
+    historyItem(4, "notice"),
+    historyItem(5, "compaction"),
+    historyItem(6, "user"),
+  ];
+  const view = selectHistory(items, query("window=latest"));
+  assert.deepEqual(seqs(view.items), [1, 5, 6]);
+  assert.equal(view.earlier, true);
+});
+
+test("before returns the previous compaction segment, capped at the newest 500 (MET-1025)", () => {
+  const items = historyThread(20, [5, 12]);
+  const segment = selectHistory(items, query("before=12"));
+  assert.deepEqual(seqs(segment.items), [5, 6, 7, 8, 9, 10, 11]);
+  assert.equal(segment.earlier, true);
+  const head = selectHistory(items, query("before=5"));
+  assert.deepEqual(seqs(head.items), [1, 2, 3, 4]);
+  assert.equal(head.earlier, false);
+
+  const long = historyThread(HISTORY_SEGMENT_CAP + 300, [100, HISTORY_SEGMENT_CAP + 250]);
+  const capped = selectHistory(long, query(`before=${HISTORY_SEGMENT_CAP + 250}`));
+  assert.equal(capped.items.length, HISTORY_SEGMENT_CAP);
+  assert.equal(capped.items.at(-1)?.seq, HISTORY_SEGMENT_CAP + 249);
+  assert.equal(capped.earlier, true, "the rest of the segment is still older");
+  const rest = selectHistory(long, query(`before=${capped.items[0]?.seq}`));
+  assert.equal(rest.items[0]?.seq, 100, "the next read ends the same segment");
+  assert.equal(rest.earlier, true);
+});
+
+test("types combines with after and keeps only those item types (MET-1025)", () => {
+  const items = [
+    historyItem(1, "notice"),
+    historyItem(2, "user"),
+    historyItem(3, "question", { id: "q-1" }),
+    historyItem(4, "notice"),
+    historyItem(5, "user"),
+  ];
+  const view = selectHistory(items, query("after=1&types=notice,question"));
+  assert.deepEqual(seqs(view.items), [3, 4]);
+});
+
+test("before with types skips the cap and compactions to reach an older match (review R8)", () => {
+  // The newest 600 items below `before` hold no notice; one notice sits below them.
+  const items = historyThread(700, [50, 400]);
+  items[9] = historyItem(10, "notice");
+  const page = selectHistory(items, query("before=700&types=notice"));
+  assert.deepEqual(seqs(page.items), [10]);
+  assert.equal(page.earlier, false, "no older notice is left");
+  items[4] = historyItem(5, "notice");
+  const capped = selectHistory(
+    Array.from({ length: HISTORY_SEGMENT_CAP + 10 }, (_, i) => historyItem(i + 1, "notice")),
+    query(`before=${HISTORY_SEGMENT_CAP + 11}&types=notice`),
+  );
+  assert.equal(capped.items.length, HISTORY_SEGMENT_CAP);
+  assert.equal(capped.items[0]?.seq, 11);
+  assert.equal(capped.earlier, true, "ten older notices remain");
+  const next = selectHistory(items, query("before=10&types=notice"));
+  assert.deepEqual(seqs(next.items), [5]);
+});
+
+test("an unknown item type is 400 invalid_body (review R7)", () => {
+  assert.throws(
+    () => query("types=notice,bogus"),
+    (error: unknown) =>
+      error instanceof HttpError && error.status === 400 && error.code === "invalid_body",
+  );
+});
+
+test("a bad history query is a 400 (MET-1025)", () => {
+  for (const text of [
+    "types=notice,bogus",
+    "types=",
+    "window=all",
+    "before=-1",
+    "after=x",
+    "after=1&window=latest",
+    "before=4&after=2",
+  ]) {
+    assert.throws(
+      () => query(text),
+      (error: unknown) => error instanceof HttpError && error.status === 400,
+      text,
+    );
+  }
+});
+
+test("chat.history takes a number or a query object (MET-1025)", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const view = await h.chat.history({ window: "latest" });
+  assert.deepEqual(view.items, []);
+  assert.equal(view.earlier, false);
+  assert.equal((await h.chat.history(0)).earlier, undefined);
 });

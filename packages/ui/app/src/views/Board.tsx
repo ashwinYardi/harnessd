@@ -35,6 +35,7 @@ import {
   NEW_ISSUE_EVENT,
 } from "../components/board/signals.ts";
 import { CoordinatorThread } from "../components/coordinator-thread.tsx";
+import { ServiceLogo } from "../components/service-logo.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Kbd } from "../components/ui/kbd.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
@@ -59,15 +60,49 @@ import { cn } from "../lib/cn.ts";
 import { railCommands } from "../lib/commands.ts";
 import { sinceText } from "../lib/format.ts";
 import { IdempotencyKeys, type MoveInput, moveIssue, writeFailure } from "../lib/issue-writes.ts";
+import { useNow } from "../lib/now.ts";
 import type { PinOptions } from "../lib/pin.ts";
 import type { ShellContext } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
 import { mergesToday } from "../lib/studio.ts";
+import { type HarnessdState, type LinearAdoption, readLinearAdoption } from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
 import { ErrorState, ViewToolbar } from "./common.tsx";
+import { linearStateFor } from "./settings/LinearMapping.tsx";
 
 /** A column with its cards as the rows that pin. */
 type Lane = Omit<Column, "issues"> & { rows: BoardIssue[] };
+
+/** The harnessd state each column shows; Needs you is a view of Needs input (MET-311). */
+const COLUMN_STATE: Record<ColumnId, HarnessdState> = {
+  "needs-you": "needs_input",
+  backlog: "backlog",
+  ready: "ready",
+  "in-progress": "in_progress",
+  "in-review": "in_review",
+  done: "done",
+};
+
+/**
+ * The Project's adopted Linear state names (MET-461), read once per Project. The columns keep
+ * harnessd's names; a failed or missing read leaves them as they are.
+ */
+function useLinearStates(project: string | undefined): LinearAdoption["states"] | undefined {
+  const [states, setStates] = useState<LinearAdoption["states"]>();
+  useEffect(() => {
+    setStates(undefined);
+    if (project === undefined) return;
+    let live = true;
+    readLinearAdoption(project).then(
+      (a) => live && a.adopted && setStates(a.states),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [project]);
+  return states;
+}
 
 const issueKey = (issue: BoardIssue) => issue.key;
 const cardSelector = (key: string) => `[data-opener="${key}"]`;
@@ -316,8 +351,14 @@ function BoardColumn({
   onCardDragEnd,
   openDetail,
   performMove,
+  linearStates,
+  tall,
 }: {
   column: Lane;
+  /** The Project's adopted Linear state names (MET-461); a column shows its own if it differs. */
+  linearStates?: LinearAdoption["states"] | undefined;
+  /** True when any column shows a Linear name, so every heading keeps one height. */
+  tall?: boolean;
   draggingKey: string | null;
   hint: DropHint | undefined;
   /** The avatar row's facts per card, from lib/board.ts cardFoot. */
@@ -341,6 +382,7 @@ function BoardColumn({
   performMove: (key: string, input: MoveInput) => void;
 }) {
   const id = `col-${column.id}`;
+  const linearState = linearStateFor(linearStates, COLUMN_STATE[column.id]);
   const loud = column.id === "needs-you";
   const hasIssues = column.rows.length > 0;
   // Needs you is a view of Needs input and Blocked, not a state: it takes no drop, but its
@@ -368,7 +410,8 @@ function BoardColumn({
     >
       <h2
         className={cn(
-          "board-col-title mb-3 flex h-10 shrink-0 items-center gap-2 border-b py-2 pr-1 pl-1",
+          "board-col-title mb-3 flex shrink-0 items-center gap-2 border-b py-2 pr-1 pl-1",
+          tall ? "h-13" : "h-10",
           loud && "border-b-(--cue-line) text-(--cue-text)",
         )}
         id={id}
@@ -380,7 +423,25 @@ function BoardColumn({
             data-slot="cue-lamp"
           />
         )}
-        {column.title}
+        {linearState === undefined ? (
+          column.title
+        ) : (
+          <span className="flex min-w-0 flex-col leading-tight">
+            {column.title}
+            <span
+              className={cn(
+                "inline-flex min-w-0 items-center gap-1 font-normal text-xs",
+                loud ? "text-(--cue-text)" : "text-muted-foreground",
+              )}
+              data-slot="col-linear"
+              title={`Linear state: ${linearState}`}
+            >
+              <ServiceLogo className="size-3" service="linear" />
+              <span className="sr-only">, Linear state </span>
+              <span className="truncate">{linearState}</span>
+            </span>
+          </span>
+        )}
         <span
           className="ml-auto font-mono text-muted-foreground text-xs tabular-nums"
           data-slot="col-count"
@@ -530,8 +591,14 @@ function BoardSkeleton() {
   );
 }
 
-export function Board({ api, holds, now, setViewCommands }: ShellContext) {
+export function Board({ api, holds, setViewCommands, projects }: ShellContext) {
+  const now = useNow();
   const board = api.board;
+  const linearStates = useLinearStates(projects?.selected);
+  // Every heading grows by one line when any column shows a Linear name, so they stay level.
+  const tallHeadings = (Object.keys(COLUMN_STATE) as ColumnId[]).some(
+    (id) => linearStateFor(linearStates, COLUMN_STATE[id]) !== undefined,
+  );
   const snapshot = board.status === "ready" ? board.data : undefined;
   const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;
 
@@ -901,6 +968,8 @@ export function Board({ api, holds, now, setViewCommands }: ShellContext) {
     draggingKey,
     feet,
     hint,
+    linearStates,
+    tall: tallHeadings,
     onCardDragEnd,
     onCardDragStart,
     onDragOverColumn,

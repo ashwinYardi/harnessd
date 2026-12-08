@@ -1,4 +1,4 @@
-# D-096 Named coordinator threads
+# D-099 Named coordinator threads
 
 Status: accepted (MET-340, MET-1028). Amends [D-074](D-074-coordinator-chat.md)
 and [D-095](D-095-notices-in-coordinator-chat.md). See the
@@ -56,7 +56,7 @@ All `coordinator.*` payloads accept an optional `threadId` and omission means
 Main. The ephemeral `coordinator.threads` event publishes the full list after
 a lifecycle change or new activity. Durable event replay and
 `snapshot-required` retain their existing behavior. See the
-[API contract](../API.md#coordinator-chat-routes-d-074-d-096).
+[API contract](../API.md#coordinator-chat-routes-d-074-d-099).
 
 ## Why
 

@@ -72,19 +72,21 @@ test("a linear task source writes task_source and [linear] team_id and project",
   });
   const text = await readFile(join(project.dir, "config.toml"), "utf8");
   assert.match(text, /^task_source = "linear"$/m);
-  assert.match(text, /^\[linear\]\nteam_id = "MET"\nproject = "harnessd"$/m);
+  assert.match(text, /^\[linear\]\nteam_id = "MET"\nproject = "harnessd"\nadopted = false$/m);
   const merged = await loadConfigForRepo({ globalDir: f.globalDir, repoDir: f.repoA });
   assert.equal(resolveTaskSource(merged), "linear");
   assert.equal(merged.linear.team_id, "MET");
   assert.equal(merged.linear.project, "harnessd");
+  assert.equal(merged.linear.adopted, false);
 });
 
 test("a linear task source with no project writes only team_id", async () => {
   const f = await fixture();
   const project = await f.add({ taskSource: "linear", linear: { teamId: "MET" } });
   const text = await readFile(join(project.dir, "config.toml"), "utf8");
-  assert.match(text, /^\[linear\]\nteam_id = "MET"\n\n/m);
+  assert.match(text, /^\[linear\]\nteam_id = "MET"\nadopted = false\n\n/m);
   assert.doesNotMatch(text, /^project = /m);
+  assert.doesNotMatch(text, /^adopted = true$/m);
 });
 
 test("a markdown task source writes task_source and no [linear] table", async () => {

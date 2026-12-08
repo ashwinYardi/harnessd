@@ -9,10 +9,16 @@
 // in Settings, Connections show "Linear limited until HH:MM". --empty leaves it out.
 // --busy makes one Ready issue report as running, so a move of it answers 409 busy and the
 // board shows the rollback toast (MET-311). The three In Progress issues always answer busy.
+// With --busy, Propose again on Settings, Connections answers 409 busy too (MET-461).
 // --projects <1|2> serves GET /api/projects and the Project routes under
 // /api/projects/<name>/ (MET-410). With 2, the old Project routes answer 409
 // project_required as the daemon's do, and the second Project, docs-site, is in setup with
 // its own stream, an empty board and one blocker. With 1, the old routes answer too.
+// With --projects 2 or more, docs-site's coordinator chat holds a generated long thread
+// (MET-1025): about 2,500 items, 563 tool calls with large results (about 3.3 MB), 77
+// turns and 6 compactions. POST /api/demo/long-stream plays a scripted reply into it, a
+// stream of coordinator.delta events over about 12 s, so a Performance trace can record
+// it. --long-stream plays it 3 s after the start and then every 30 s.
 // --static serves no live event stream. The page's client retries with backoff, with waits
 // that grow from 1 s to a jittered 30 s at most, and a page scanner such as
 // `impeccable detect <url>` sees a page that loads its data once and shows the stream as
@@ -43,8 +49,10 @@ import {
   mergeLayers,
   type PauseControl,
   type PauseState,
+  parseHistoryQuery,
   type Route,
   secretRoutes,
+  selectHistory,
   setupRoutes,
   startDaemon,
   staticRoutes,
@@ -1822,15 +1830,13 @@ const chatRoutes: Route[] = [
   {
     method: "GET",
     path: "/api/coordinator/messages",
-    handler: ({ query }) => {
-      const raw = query?.get("after");
-      const after = raw === null || raw === "" || raw === undefined ? 0 : Number(raw);
-      return {
-        threadId: "demo-thread",
-        version: 1,
-        items: chatItems.filter((item) => item.seq > after),
-      };
-    },
+    // The daemon's own read (MET-1025): after, window, before and types. This thread has no
+    // compaction, so the window is the whole thread and Show earlier never shows.
+    handler: ({ query }) => ({
+      threadId: "demo-thread",
+      version: 1,
+      ...selectHistory(chatItems, parseHistoryQuery(query)),
+    }),
   },
   {
     method: "POST",
@@ -1993,6 +1999,135 @@ interface DemoProject {
   routes: Route[];
 }
 
+// --- docs-site's long thread (MET-1025) --------------------------------------
+
+const LONG_TURNS = 77;
+const LONG_TOOL_CALLS = 563;
+const LONG_COMPACTIONS = 6;
+const LONG_ITEMS = 2500;
+/** About 5.9 KB per result, so the 563 results come to about 3.3 MB. */
+const LONG_RESULT_BYTES = 5_860;
+
+/** One tool result of a fixed size: test output lines, the way a real run prints them. */
+function longResult(turn: number, call: number): string {
+  const lines: string[] = [];
+  let size = 0;
+  for (let n = 1; size < LONG_RESULT_BYTES; n += 1) {
+    const line = `  ok ${n} packages/docs/page-${turn}-${call}-${n}.test.ts > renders section ${n} of the guide (${(n * 7) % 97} ms)`;
+    lines.push(line);
+    size += line.length + 1;
+  }
+  return lines.join("\n").slice(0, LONG_RESULT_BYTES);
+}
+
+/**
+ * The generated thread: 77 finished turns of an owner message, reasoning blocks and tool
+ * calls (a running item, then its settle with a large result), a reply and an end record,
+ * with a compaction record before six evenly spaced turns. Times run over the last ten days.
+ */
+function longThread(): CoordinatorItem[] {
+  const items: CoordinatorItem[] = [];
+  const reasoningTotal = LONG_ITEMS - LONG_TURNS * 4 - LONG_COMPACTIONS - LONG_TOOL_CALLS * 2;
+  const start = Date.now() - 10 * 86_400_000;
+  const step = (10 * 86_400_000) / LONG_ITEMS;
+  let segmentStart: string | undefined;
+  const push = (item: NewChatItem): void => {
+    const seq = items.length + 1;
+    items.push({
+      seq,
+      v: 1,
+      id: `docs-item-${seq}`,
+      at: new Date(start + seq * step).toISOString(),
+      ...item,
+    } as CoordinatorItem);
+    segmentStart ??= `docs-item-${seq}`;
+  };
+  const every = Math.floor(LONG_TURNS / (LONG_COMPACTIONS + 1));
+  for (let t = 0; t < LONG_TURNS; t += 1) {
+    const turnId = `docs-turn-${t}`;
+    if (t > 0 && t % every === 0 && t / every <= LONG_COMPACTIONS) {
+      const last = items.at(-1)?.id ?? "docs-item-1";
+      push({
+        type: "compaction",
+        turnId,
+        summary: `**Summary ${t / every}.** The owner and the coordinator planned the docs site: the guide pages, the search index and the deploy preview. Open: the redirect table for the old paths.`,
+        replaces: [segmentStart ?? "docs-item-1", last],
+      });
+      segmentStart = undefined;
+    }
+    const calls =
+      Math.floor(LONG_TOOL_CALLS / LONG_TURNS) + (t < LONG_TOOL_CALLS % LONG_TURNS ? 1 : 0);
+    const thoughts =
+      Math.floor(reasoningTotal / LONG_TURNS) + (t < reasoningTotal % LONG_TURNS ? 1 : 0);
+    push({
+      type: "user",
+      turnId,
+      text: `Turn ${t + 1}: check the docs build for guide section ${t + 1}.`,
+    });
+    push({ type: "turn", turnId, state: "started" });
+    for (let i = 0; i < Math.max(calls, thoughts); i += 1) {
+      if (i < thoughts) {
+        push({
+          type: "reasoning",
+          turnId,
+          headline: `Checking section ${t + 1}.${i + 1}`,
+          text: `**Checking section ${t + 1}.${i + 1}.** The page builds; the next step reads its test output and the links it names.`,
+        });
+      }
+      if (i < calls) {
+        const callId = `docs-call-${t}-${i}`;
+        const command = `pnpm --filter docs test -- page-${t}-${i}`;
+        const tool = {
+          turnId,
+          callId,
+          tool: "Bash",
+          args: { command },
+          kind: "run" as const,
+          label: `Ran ${command}`,
+        };
+        push({ type: "tool", ...tool, status: "running" });
+        push({ type: "tool", ...tool, status: "done", result: longResult(t, i) });
+      }
+    }
+    push({
+      type: "assistant",
+      turnId,
+      text: `Section **${t + 1}** builds and its tests pass.\n\n- ${calls} test runs, all green.\n- No broken link in the page.`,
+    });
+    push({ type: "turn", turnId, state: "ended" });
+  }
+  return items;
+}
+
+/**
+ * Starts the scripted reply POST /api/demo/long-stream plays into docs-site (MET-1025).
+ * False while one is already playing.
+ */
+let playLongStream: (() => boolean) | undefined;
+
+const LONG_REPLY = [
+  "Here is where the **docs site** stands after the last build.",
+  "",
+  "1. The guide pages build, and every page test passes.",
+  "2. The search index covers the new sections; `pnpm docs:index` rebuilt it.",
+  "3. The deploy preview is up, and the redirect table still needs the old paths.",
+  "",
+  "```ts",
+  "export const redirects = [",
+  '  { from: "/guide/start", to: "/guide/getting-started" },',
+  '  { from: "/guide/api", to: "/reference/api" },',
+  "];",
+  "```",
+  "",
+  "| Page | Status |",
+  "| --- | --- |",
+  "| Getting started | Built |",
+  "| Reference | Built |",
+  "| Redirects | Waiting on you |",
+  "",
+  "Next: I can open an issue for the redirect table, or wait until you pick the old paths.",
+].join("\n");
+
 /**
  * The second Project, in setup: its own bus and stream, so its loop state stays setup and
  * its board stays empty. The global events (pause, log, job, recheck) reach both streams.
@@ -2043,7 +2178,11 @@ function setupProject(failStudio = false): DemoProject {
     {
       method: "GET",
       path: "/api/coordinator/messages",
-      handler: () => ({ threadId: "demo-docs-site", version: 1, items: [] }),
+      handler: ({ query }) => ({
+        threadId: "demo-docs-site",
+        version: 1,
+        ...selectHistory(docsItems, parseHistoryQuery(query)),
+      }),
     },
     {
       method: "POST",
@@ -2053,6 +2192,69 @@ function setupProject(failStudio = false): DemoProject {
       },
     },
   ];
+  // The long thread (MET-1025) and its scripted reply: every item lands in the thread and
+  // goes out on this Project's own stream, the way the daemon's chat publishes it.
+  const docsItems = longThread();
+  const pushDocs = (item: NewChatItem): void => {
+    const seq = (docsItems.at(-1)?.seq ?? 0) + 1;
+    const stored = { seq, v: 1, id: `docs-item-${seq}`, at: nowIso(), ...item } as CoordinatorItem;
+    docsItems.push(stored);
+    const type =
+      stored.type === "user" || stored.type === "assistant"
+        ? "coordinator.message"
+        : `coordinator.${stored.type}`;
+    projectBus.publish({ type, data: stored } as Parameters<typeof projectBus.publish>[0]);
+  };
+  let streaming = false;
+  const play = async (): Promise<void> => {
+    const turnId = `docs-live-${Date.now()}`;
+    try {
+      pushDocs({ type: "user", turnId, text: "Where does the docs site stand?" });
+      pushDocs({ type: "turn", turnId, state: "started" });
+      const thought =
+        "**Reading the last build.** The guide, the index and the preview each have a check; the redirect table has none yet.";
+      for (let at = 0; at < thought.length; at += 12) {
+        projectBus.publish({
+          type: "coordinator.delta",
+          data: { turnId, text: thought.slice(at, at + 12), kind: "reasoning", id: "r1" },
+        });
+        await sleep(30);
+      }
+      pushDocs({ type: "reasoning", turnId, text: thought, headline: "Reading the last build" });
+      for (let i = 0; i < 3; i += 1) {
+        const command = `pnpm --filter docs test -- live-${i}`;
+        const tool = {
+          turnId,
+          callId: `live-${i}`,
+          tool: "Bash",
+          args: { command },
+          kind: "run" as const,
+          label: `Ran ${command}`,
+        };
+        pushDocs({ type: "tool", ...tool, status: "running" });
+        await sleep(250);
+        pushDocs({ type: "tool", ...tool, status: "done", result: longResult(1000, i) });
+      }
+      // The reply streams a few characters at a time, about 40 deltas a second.
+      for (let at = 0; at < LONG_REPLY.length; at += 4) {
+        projectBus.publish({
+          type: "coordinator.delta",
+          data: { turnId, text: LONG_REPLY.slice(at, at + 4) },
+        });
+        await sleep(25);
+      }
+      pushDocs({ type: "assistant", turnId, text: LONG_REPLY });
+      pushDocs({ type: "turn", turnId, state: "ended" });
+    } finally {
+      streaming = false;
+    }
+  };
+  playLongStream = () => {
+    if (streaming) return false;
+    streaming = true;
+    void play();
+    return true;
+  };
   const ownKey = new Set(own.map((r) => `${r.method} ${r.path}`));
   return {
     summary: {
@@ -2171,11 +2373,10 @@ function liveProject(name: string): DemoProject {
 
 /**
  * A running Project with nothing admitted and a Ready issue to dispatch (MET-411, D-092):
- * the scheduler denied it a slot, so the log holds its wait line in the scheduler's own
- * wording, and its lane shows it while the holders build.
+ * the scheduler denied it a slot, so its studio snapshot carries the live slot wait
+ * (MET-446), and its lane shows it while the holders build.
  */
 function waitingProject(name: string): DemoProject {
-  logs.push(`${name} waits, harnessd, web are building`);
   const projectBus = createEventBus({ instanceId: `demo-${name}` });
   const idleLoop: LoopSnapshot = {
     lastPollAt: ago(0.3),
@@ -2204,7 +2405,12 @@ function waitingProject(name: string): DemoProject {
     agents: () => idleAgents,
     logs,
     publishLogs: false,
-    studio: async () => ({ lanes: [], merges: [], at: new Date().toISOString() }),
+    studio: async () => ({
+      lanes: [],
+      merges: [],
+      at: new Date().toISOString(),
+      slotWait: { holders: ["harnessd", "web"] },
+    }),
   });
   projectBus.publish({ type: "pause", data: paused });
   projectBus.publish({ type: "loop", data: { state: "running", blocking: [], repo: name } });
@@ -2508,6 +2714,40 @@ function projectApi(projects: DemoProject[]): Route[] {
         };
       },
     },
+    // MET-461: the first Project's Linear mapping is adopted, with 'Todo' as Ready and
+    // 'Blocked' as Needs input; any other Project waits for the owner's confirmation.
+    // Propose again answers 202, or 409 busy with --busy, as when a chat turn runs.
+    {
+      method: "GET",
+      path: "/api/projects/:project/linear/adoption",
+      handler: ({ params }) => {
+        const name = String(params?.project ?? "");
+        if (!names().includes(name))
+          throw new HttpError(404, "unknown_project", `harnessd runs no Project named "${name}".`);
+        if (name !== names()[0]) return { team_id: "DOC", adopted: false };
+        return {
+          team_id: TEAM.key,
+          project: "Web app",
+          milestone: "v0.2",
+          states: { ready: "Todo", needs_input: "Blocked" },
+          area_labels: ["frontend", "backend", "docs"],
+          adopted_at: new Date(Date.now() - 2 * 24 * 3_600_000).toISOString(),
+          adopted: true,
+        };
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/projects/:project/linear/propose",
+      handler: async ({ params }) => {
+        await sleep(400);
+        const name = String(params?.project ?? "");
+        if (!names().includes(name))
+          throw new HttpError(404, "unknown_project", `harnessd runs no Project named "${name}".`);
+        if (busy) throw new HttpError(409, "busy", "The coordinator is busy; a chat turn runs.");
+        return new JsonResult(202, { accepted: true });
+      },
+    },
     {
       method: "POST",
       path: "/api/projects/:project/secrets/linear.api_key/remove",
@@ -2530,9 +2770,33 @@ function projectApi(projects: DemoProject[]): Route[] {
   ];
 }
 
+/** POST /api/demo/long-stream (MET-1025): plays docs-site's scripted reply; 409 while one plays. */
+const demoRoutes: Route[] = [
+  {
+    method: "POST",
+    path: "/api/demo/long-stream",
+    handler: () => {
+      if (playLongStream === undefined)
+        throw new HttpError(404, "not_found", "Start the demo with --projects 2 for docs-site.");
+      // The reply plays in the background; the answer comes at once.
+      if (!playLongStream())
+        throw new HttpError(409, "busy", "The scripted reply is already playing.");
+      return new JsonResult(202, { playing: true });
+    },
+  },
+];
+
+if (flag("long-stream") && playLongStream !== undefined) {
+  const play = playLongStream;
+  setTimeout(() => {
+    play();
+    setInterval(play, 30_000);
+  }, 3_000);
+}
+
 const daemon = await startDaemon({
   port,
   pause,
-  routes: [...projectApi(demoProjects), ...(await staticRoutes(UI_DIR))],
+  routes: [...demoRoutes, ...projectApi(demoProjects), ...(await staticRoutes(UI_DIR))],
 });
 console.log(`harnessd demo: ${daemon.url} (synthetic data${staticMode ? ", static" : ""})`);

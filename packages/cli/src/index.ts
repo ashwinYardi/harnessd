@@ -56,6 +56,9 @@ Commands:
   project add <name> --repo <path>...
                Create a Project folder with its own team, config and vault
   project list Print each Project and its repo paths
+  project connect-linear <name> (--key-stdin | --key-ref op://...|env:NAME)
+               Save the Project's Linear key through the running daemon and propose
+               the workspace mapping in the coordinator chat (docs/CONFIG.md)
   mcp memory [--workspace <dir>]
                Serve the memory vaults over MCP on stdio (sync registers it)
   version      Print the version

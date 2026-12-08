@@ -34,6 +34,8 @@ export interface ThreadMeta {
   harness?: HarnessId | undefined;
   /** The resumed session id. Absent after compaction or a harness switch. */
   sessionId?: string | undefined;
+  /** Fingerprint of the adopted Linear mapping the current session was given (MET-460 R5). */
+  linearMapping?: string | undefined;
   /** Fixed for the thread: Claude Code keys its sessions by cwd (D-046). */
   cwd: string;
   /** The next item's seq. */

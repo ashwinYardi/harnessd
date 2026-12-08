@@ -189,26 +189,39 @@ question raised before this shipped is never backfilled; the Linear path still w
   teammate card. 'Waiting on you' is a link that opens the Coordinator chat, scrolls to
   the first open question card and focuses it.
 
-## Chat (MET-309, D-074, D-076)
-The owner chats with the coordinator through the local API. The chat is one long-lived
-harness session per repo, on the coordinator agent's harness and model, resumed for each
-message. It has its harness's full toolset, as if the owner used the harness directly
-(D-076): it reads and edits files, runs shell commands and git, searches the web and starts
-subagents. It changes the board and the loop through `harnessd ctl` (docs/CTL.md): it reads
-the board and its issues, files, edits, moves, reorders and comments on issues, and pauses
-or resumes the loop.
+## Chat (MET-309, D-074, D-076, D-099)
+The owner chats with the coordinator through the local API. Each coordinator thread is its
+own long-lived harness session, on the coordinator agent's harness and model, resumed for
+each message. The existing conversation is **Main**; the owner can create named topic
+threads with their own history and session. Every thread has the harness's full toolset, as
+if the owner used the harness directly (D-076): it reads and edits files, runs shell
+commands and git, searches the web and starts subagents. It changes the board and the loop
+through `harnessd ctl` (docs/CTL.md): it reads the board and its issues, files, edits,
+moves, reorders and comments on issues, and pauses or resumes the loop.
 The session env prepends a per-repo `harnessd` shim that runs the running daemon's own node
 and CLI `bin.js`, so `harnessd ctl` reaches this daemon even when the daemon was launched
 through an install wrapper. `HARNESSD_HOME` is passed through and no secret is added. If
 the shim cannot be resolved or written, a message answers 503 `ctl_unavailable` and no turn
 starts; the inherited PATH is never a fallback.
-Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts` and `chat-prompt.ts`.
+Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts`, `chat-threads.ts` and
+`chat-prompt.ts`.
 
+- **Threads.** Main keeps the existing `thread.jsonl` and `thread.json`, and is named
+  `Main`; it cannot be renamed or archived. A named thread stores its own files under
+  `threads/<threadId>/`, and `threads.json` lists every thread with its name, times and
+  archive time. Names are 1 to 80 characters after trimming and may repeat; a nameless
+  create becomes `Thread <n>`. Archive clears the session id and keeps the history readable;
+  posting to an archived thread is 409 `archived`, and unarchive starts its next turn cold.
+  D-095 notices and D-081 owner-gate cards stay in Main, and the unread badge counts Main.
 - **Session.** The cwd is the owner's checkout, the same one grill and plan runs use, and
   it never changes across resumes: Claude Code keys its sessions by cwd. Later messages
   send only the owner's text; the first prompt of a session carries the repo docs index,
   the skill text (grill-with-docs with grilling and domain-modeling, to-tickets and
-  to-spec), the ctl usage and the owner permission rule. `fallback_harness` applies only
+  to-spec), the ctl usage and the owner permission rule. The first turn of a new or
+  unarchived named thread instead adds a brief: open question cards, in-flight and
+  Needs-input parents with their reasons, the ten newest decision records, and the notes in
+  the Project vault's `preferences/` folder, capped at 6,000 characters. The brief never
+  copies another thread's messages or summary. `fallback_harness` applies only
   while a hold is on the main harness (D-035) and only if it passes the permission rule. A
   harness switch starts a new session from a summary (D-046).
 - **Harness.** The chat runs on Claude Code, Codex and OpenCode. Each task has its
@@ -220,24 +233,29 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts` and `chat-promp
   `--session`. The D-031 isolation flags stay. Codex and OpenCode no longer answer 409
   `harness_unsupported`; only a harness with no chat mode does. No usable harness is 409
   `no_harness`, with the reasons. Loop coordinator runs stay read-only (D-059).
-- **One turn at a time.** A second message while a turn runs is 409 `busy`; the client
-  resends when the turn ends. `POST /api/coordinator/stop` kills the turn's process tree
+- **One turn at a time.** A second message while any thread's turn runs is 409 `busy`, and
+  the answer names the running thread id; the client resends when the turn ends. The
+  threads share one writable checkout, so turns never run in two threads at once.
+  `POST /api/coordinator/stop` kills the selected thread's turn process tree
   (D-048) and keeps the session id. In setup the message route is 409 `setup_incomplete`.
   A pause does not block the chat, because the chat must be able to resume the loop.
-- **History.** Append-only JSONL at
-  `<HARNESSD_HOME>/coordinator/<repo id>/thread.jsonl`, with a `thread.json` sidecar for
-  the session. It survives a restart. A torn last line is dropped and a malformed line is
+- **History.** Append-only JSONL in the Project's `coordinator/` folder
+  (`<HARNESSD_HOME>/coordinator/<repo id>/` without a Project): Main in `thread.jsonl`
+  with a `thread.json` sidecar, each named thread in `threads/<threadId>/`. It survives a
+  restart. A torn last line is dropped and a malformed line is
   skipped with one log line. A turn the previous daemon left open settles its running calls
   as `interrupted` and writes a failed turn record before the first new message.
 - **Compaction.** After a turn whose last usage event is at or over
   `CONTEXT_BUDGET = 150000` (input plus cache read plus cache write), the chat runs one
-  summary turn on the same session. The summary covers the open decisions, the issues
-  touched and the owner's preferences. The session id is dropped, a `compaction` record is
-  written, and the next message starts cold with the base prompt plus the summary. A
-  failed summary falls back to the last 20 messages.
+  summary turn on the same thread's session. The summary covers the open decisions, the
+  issues touched and the owner's preferences. The session id is dropped, a `compaction`
+  record is written, and the next message starts cold with the base prompt plus that
+  thread's summary. A failed summary falls back to the last 20 messages.
 - **Events.** Reply text streams as an ephemeral `coordinator.delta`. Stored messages, tool
   calls, turn records and compactions are durable `coordinator.*` events on
-  `/api/events`, so a reconnect replays them.
+  `/api/events`, so a reconnect replays them. Every `coordinator.*` event carries the
+  thread id when it is not Main. An ephemeral `coordinator.threads` event carries the full
+  list after a thread lifecycle change or new activity.
 - **Accounting.** The chat never counts for `max_concurrent` or `max_parents`, and its
   tokens go into no parent's budget. Each turn logs one usage line. A self-update waits for
   a running chat turn at the D-033 safe point.
