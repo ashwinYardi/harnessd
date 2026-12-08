@@ -2,7 +2,7 @@
 // event is pinned by D-024: only the declarations moved here, no payload changed. docs/API.md
 // "UI routes" and "Settings routes" name the routes each view feeds.
 import type { TodoItem, ToolCallStatus, ToolKind } from "./adapter.ts";
-import type { AgentRole } from "./config.ts";
+import type { AgentRole, LinearStateKey } from "./config.ts";
 import type {
   CoordinatorNoticeItem,
   CoordinatorQuestionThreadItem,
@@ -37,6 +37,118 @@ export interface LinearLimitView {
   limit?: number;
   /** The request window's reset time from the latest answer. */
   resetAt?: string;
+}
+
+/** One workflow state a Linear team holds (MET-459, D-096). */
+export interface LinearSurveyState {
+  id: string;
+  name: string;
+  /** Linear's type: triage, backlog, unstarted, started, completed or canceled. */
+  type: string;
+  position: number;
+}
+
+/** One label a Linear team holds (MET-459, D-096). */
+export interface LinearSurveyLabel {
+  id: string;
+  name: string;
+}
+
+/** One milestone of a Linear project (MET-459, D-096). */
+export interface LinearSurveyMilestone {
+  id: string;
+  name: string;
+}
+
+/** One Linear project with its milestones (MET-459, D-096). */
+export interface LinearSurveyProject {
+  id: string;
+  name: string;
+  milestones: LinearSurveyMilestone[];
+}
+
+/** One sample open issue of a team, with the headings of its body (MET-459, D-096). */
+export interface LinearSurveyIssue {
+  key: string;
+  title: string;
+  state: string;
+  labels: string[];
+  project?: string;
+  milestone?: string;
+  /** The markdown headings of the body, in order, with their `#` markers removed. */
+  headings: string[];
+}
+
+/** One team of the Linear workspace, as the read-only survey returns it (MET-459, D-096). */
+export interface LinearSurveyTeam {
+  id: string;
+  key: string;
+  name: string;
+  states: LinearSurveyState[];
+  labels: LinearSurveyLabel[];
+  projects: LinearSurveyProject[];
+  /** Open issues grouped by their workflow state name. */
+  openByState: Record<string, number>;
+  /** Open issues grouped by label name; an issue with several labels counts once per label. */
+  openByLabel: Record<string, number>;
+  /** Up to 50 open issues, in Linear's default order. */
+  sampleIssues: LinearSurveyIssue[];
+}
+
+/**
+ * GET /api/projects/<name>/linear/survey (MET-459, D-096): the workspace one Linear key
+ * reaches, read only. It keeps no copy beyond the saved `[linear]` mapping.
+ */
+export interface LinearSurvey {
+  teams: LinearSurveyTeam[];
+}
+
+/**
+ * POST /api/projects/<name>/linear/adopt (MET-460, D-096): the mapping the owner confirmed in
+ * chat. The route checks every name against a fresh survey and writes only `[linear]`.
+ */
+export interface LinearAdoptRequest {
+  /** The team UUID or key. */
+  team_id: string;
+  /** A Linear project name or id, when the Project uses one. */
+  project?: string;
+  /** A milestone of that project, when new issues use one. */
+  milestone?: string;
+  /** Each harnessd state to the workspace's state name. A missing key keeps today's name. */
+  states?: Partial<Record<LinearStateKey, string>>;
+  /** The labels that name an area in this workspace. */
+  area_labels?: string[];
+  /** The title pattern the owner confirmed; "" means none. */
+  title_pattern?: string;
+  /** The body template the owner confirmed; "" means none. */
+  body_template?: string;
+  /** Harnessd states whose mapped state does not exist yet; the route creates them. */
+  createStates?: LinearStateKey[];
+}
+
+/** GET /api/projects/<name>/linear/adoption and the answer of the adopt route (MET-460). */
+export interface LinearAdoption {
+  team_id?: string;
+  project?: string;
+  milestone?: string;
+  states?: Partial<Record<LinearStateKey, string>>;
+  area_labels?: string[];
+  title_pattern?: string;
+  body_template?: string;
+  adopted_at?: string;
+  /** True when the saved `[linear]` table counts as adopted (linear.adopted is ok). */
+  adopted: boolean;
+  /** Why `linear.adopted` is not ok, when the check says so. */
+  reason?: string;
+  /** The workflow states the adopt call created, by harnessd key. */
+  createdStates?: Partial<Record<LinearStateKey, string>>;
+}
+
+/** POST /api/projects/<name>/linear/propose answers the chat turn it started (MET-460). */
+export interface LinearProposeAnswer {
+  messageId: string;
+  turnId: string;
+  seq: number;
 }
 
 /** GET /api/loop and POST /api/start (D-026, MET-82). */
@@ -538,6 +650,11 @@ export interface StudioSnapshot {
   lanes: StudioLane[];
   merges: StudioMerge[];
   at: string;
+  /**
+   * Set only while the Project waits for a Project slot (D-092, MET-446). `holders` are the
+   * building Projects that hold the slots now. An old client ignores it.
+   */
+  slotWait?: { holders: string[] };
 }
 
 /** One row of GET /api/projects (MET-407). */

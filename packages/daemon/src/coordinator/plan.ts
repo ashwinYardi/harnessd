@@ -11,6 +11,7 @@ import {
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
+import type { ProjectRepo } from "../project/loops.ts";
 import { COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { coordinatorTask, extractJson, type RunReply, runForReply } from "./grill.ts";
 import { type OwnerGate, parseOwnerGate } from "./owner-gate.ts";
@@ -28,14 +29,39 @@ export function isPartRole(value: string): value is PartRole {
 
 /**
  * The QA scope of a part (D-053, D-084): `none` runs no QA, `verify` runs the part's Verify
- * commands, `repo` runs the QA agent, with the repo's live app when `[qa]` sets a kind.
+ * commands, `repo` runs the QA agent with its repo's live app, and `project` runs it with the
+ * part's repo app plus every other Project repo app (D-097).
  */
-export const PART_QA = ["none", "verify", "repo"] as const;
+export const PART_QA = ["none", "verify", "repo", "project"] as const;
 export type PartQa = (typeof PART_QA)[number];
 
 /** Whether a reviewer judges the part's PR (D-060, D-084). */
 export const PART_REVIEW = ["yes", "no"] as const;
 export type PartReview = (typeof PART_REVIEW)[number];
+
+/** One Project repo as the plan's QA rule reads it (D-091, D-097). */
+export interface PlanProjectRepo {
+  /** The repo folder's base name, the name the plan uses. */
+  name: string;
+  /** The repo layer's `[qa]` table; `kind` makes it a live app. */
+  qa?: { kind?: string };
+}
+
+/** The Project repos a plan's QA rule sees (D-091, D-097). */
+export interface PlanProject {
+  repos: readonly PlanProjectRepo[];
+}
+
+/**
+ * True when the Project can run a `project` QA round (D-084, D-097): it lists at least two
+ * repos and at least two of them have a `[qa]` kind. A missing Project is refused, so an
+ * unknown repo list can never allow `project`.
+ */
+export function projectQaAllowed(project: PlanProject | undefined): boolean {
+  if (project === undefined) return false;
+  if (project.repos.length < 2) return false;
+  return project.repos.filter((repo) => (repo.qa?.kind ?? "").trim() !== "").length >= 2;
+}
 
 /** The names D-053 gave the QA mark; a plan reply or an old body may still use them. */
 const QA_ALIASES: Record<string, PartQa> = { tests: "verify", agent: "repo" };
@@ -59,6 +85,7 @@ export const PLAN_RULES = [
   "done_when_range",
   "uncovered_item",
   "qa_mode",
+  "qa_project",
   "review_mode",
   "unknown_runner",
   "brief_pointer",
@@ -84,6 +111,7 @@ export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   done_when_range: "D-049",
   uncovered_item: "D-049",
   qa_mode: "D-053",
+  qa_project: "D-084",
   review_mode: "D-084",
   unknown_runner: "D-049",
   brief_pointer: "D-049",
@@ -102,6 +130,7 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   done_when_range: "use Done-when numbers from the parent list",
   uncovered_item: "cover every parent Done-when item in a part",
   qa_mode: "set qa to repo",
+  qa_project: "set qa to repo",
   review_mode: "review is yes for code and for a protected path",
   unknown_runner:
     "take each Verify command from the repo's package.json scripts, and use the test runner it names",
@@ -188,7 +217,8 @@ export function runsDaemonTests(run: string): boolean {
 /** The area a repo path belongs to. Docs may sit in a part of either area (MET-161). */
 export type FileArea = "frontend" | "backend" | "docs" | "other";
 
-function repoPath(file: string): string {
+/** A repo-relative path: trimmed, with a leading `./` or `/` removed. One normalizer (D-096). */
+export function repoPath(file: string): string {
   return file.trim().replace(/^(?:\.\/|\/)+/, "");
 }
 
@@ -227,6 +257,8 @@ export interface PlanPart {
   doneWhen: number[];
   /** Repo-relative paths the part changes. */
   files: string[];
+  /** The Project repo this part runs in (MET-454, D-097); missing means the working repo. */
+  repo?: string;
   /** Ordered steps, one action each. */
   steps: string[];
   /** The commands that prove the part, and what each must show. */
@@ -291,9 +323,10 @@ export const PLAN_REPLY_SHAPE = `{
     "goal": "one sentence",
     "doneWhen": [1, 2],
     "files": ["repo/relative/path.ts"],
+    "repo": "a repo name from the Project repos list",
     "steps": ["one action"],
     "verify": [{ "run": "command", "expect": "what its output must show" }],
-    "qa": "none" | "verify" | "repo",
+    "qa": "none" | "verify" | "repo" | "project",
     "review": "yes" | "no",
     "scopeReason": "one line that explains the review and QA choices",
     "ownerGate": { "question": "string", "trigger": "${ESCALATION_TRIGGERS.join(" | ")}", "options": ["string"], "recommendation": "string" },
@@ -324,6 +357,7 @@ const PART_KEYS = [
   "goal",
   "doneWhen",
   "files",
+  "repo",
   "steps",
   "verify",
   "qa",
@@ -400,6 +434,9 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
     if ("error" in doneWhen) return shapeError(doneWhen.error);
     const files = parseStringArray(raw.files, `${path}.files`);
     if ("error" in files) return shapeError(files.error);
+    if (raw.repo !== undefined && (typeof raw.repo !== "string" || raw.repo.trim() === "")) {
+      return shapeError(`${path}.repo: expected a repo name from the Project repos list`);
+    }
     const steps = parseStringArray(raw.steps, `${path}.steps`);
     if ("error" in steps) return shapeError(steps.error);
     const verify = parseVerify(raw.verify, `${path}.verify`);
@@ -429,6 +466,7 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
       review: review.value,
       scopeReason: typeof raw.scopeReason === "string" ? oneLineText(raw.scopeReason) : "",
     };
+    if (typeof raw.repo === "string") part.repo = raw.repo.trim();
     if (decisions.value.length > 0) part.decisions = decisions.value;
     if (calls.value.length > 0) part.calls = calls.value;
     if (raw.ownerGate !== undefined) {
@@ -496,7 +534,9 @@ function parsePartQa(raw: unknown, path: string): { value: PartQa } | { error: s
   const qa = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   const value = QA_ALIASES[qa] ?? ((PART_QA as readonly string[]).includes(qa) ? qa : undefined);
   if (value === undefined) {
-    return { error: `${path}: expected none, verify or repo, got ${JSON.stringify(raw)}` };
+    return {
+      error: `${path}: expected none, verify, repo or project, got ${JSON.stringify(raw)}`,
+    };
   }
   return { value: value as PartQa };
 }
@@ -586,6 +626,8 @@ function parsePartCalls(
  * - every Done-when number points into the parent's parsed list;
  * - every parent Done-when item is in at least one part. The check is skipped when the
  *   parent has no parsed items: the part body then says "as written", like QA does;
+ * - a `project` part needs a reason and a Project with two repos that have `[qa]` kind
+ *   (D-084, D-097);
  * - no Verify command names a test runner or binary the repo does not provide, when the
  *   caller passes the repo tools (MET-270).
  * A part has no Done-when or file cap, and a frontend part may list backend and UI files:
@@ -596,6 +638,9 @@ export function checkPlan(
   parent: Issue,
   repo?: RepoTools,
   protectedPaths: readonly string[] = [],
+  repos?: readonly ProjectRepo[],
+  repoTools?: ReadonlyMap<string, RepoTools>,
+  project?: PlanProject,
 ): PlanCheckError[] {
   const errors: PlanCheckError[] = [];
   const fail = (rule: PlanRule, text: string): void => {
@@ -612,6 +657,17 @@ export function checkPlan(
   const teamKey = parent.key.replace(/-\d+$/, "");
   for (const [i, part] of parts.entries()) {
     const path = `parts[${i}]`;
+    // A part's repo must be one of the Project's repos; a name outside the list is a shape
+    // error and takes the D-049 one-retry rule (MET-454, D-097).
+    if (part.repo !== undefined && repos !== undefined) {
+      const names = repos.map((entry) => entry.name);
+      if (!names.includes(part.repo)) {
+        fail(
+          "shape",
+          `${path}.repo: "${part.repo}" is not a Project repo; use one of: ${names.join(", ")}`,
+        );
+      }
+    }
     if (part.goal.trim() === "") {
       fail("empty_field", `${path}.goal: expected a one-sentence goal`);
     }
@@ -666,10 +722,13 @@ export function checkPlan(
         fail("empty_field", `${path}.verify[${j}]: expected run and expect`);
       }
     }
-    // A Verify command must name a tool the repo itself provides (MET-270).
-    if (repo !== undefined) {
+    // A Verify command must name a tool the part's own repo provides (MET-270, MET-454).
+    // A part with no repo runs in the working repo, whose tools are `repo`. A named repo
+    // uses its own tools; an unknown name is already the shape error above.
+    const partTools = part.repo === undefined ? repo : repoTools?.get(part.repo);
+    if (partTools !== undefined) {
       for (const [j, check] of part.verify.entries()) {
-        for (const unknown of unknownRunners(repo, check.run)) {
+        for (const unknown of unknownRunners(partTools, check.run)) {
           const hint =
             unknown.runner === undefined
               ? ""
@@ -707,14 +766,29 @@ export function checkPlan(
         fail("qa_mode", `${path}.qa: a part with no Verify command needs repo QA`);
       }
     }
-    if (part.review === "no" && !isNoCodePart(part.files, protectedPaths)) {
-      fail("review_mode", `${path}.review: review is yes for code and for a protected path`);
-    }
-    if ((part.scopeReason ?? "").trim() === "") {
+    // `project` QA starts several Project apps, so it needs at least two repos with a live
+    // app and a reason why one repo's app is not enough (D-084, D-097).
+    if (part.qa === "project") {
+      if ((part.scopeReason ?? "").trim() === "") {
+        fail(
+          "qa_project",
+          `${path}.scopeReason: project QA needs one line that says why one repo's app is not enough`,
+        );
+      }
+      if (!projectQaAllowed(project)) {
+        fail(
+          "qa_project",
+          `${path}.qa: project needs at least two Project repos with [qa] kind; use repo`,
+        );
+      }
+    } else if ((part.scopeReason ?? "").trim() === "") {
       fail(
         "empty_field",
         `${path}.scopeReason: expected one line that explains the review and QA choices`,
       );
+    }
+    if (part.review === "no" && !isNoCodePart(part.files, protectedPaths)) {
+      fail("review_mode", `${path}.review: review is yes for code and for a protected path`);
     }
     if (part.outOfScope.trim() === "") {
       fail("empty_field", `${path}.outOfScope: expected what the part leaves out`);
@@ -767,6 +841,8 @@ export interface PlanPromptInput {
   calls?: Call[];
   /** The errors that rejected the previous plan; set only on the retry (MET-160). */
   errors?: string[];
+  /** The Project repos a part may name (MET-454, D-097). */
+  repos?: readonly ProjectRepo[];
 }
 
 /** Builds the split prompt for one issue that passed the grill. */
@@ -776,6 +852,7 @@ export function buildPlanPrompt({
   instructions,
   calls,
   errors,
+  repos,
 }: PlanPromptInput): string {
   const decisions =
     context.decisions.length === 0
@@ -789,6 +866,7 @@ export function buildPlanPrompt({
       "- Split rule: plan ONE part by default. The ticket already is the breakdown the owner and the coordinator made while planning. Split only for a reason you state: the work will not fit one part of size M, or it has independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost (cold builder start, PR, CI, review, QA, merge, restart), and parts run one after another. Every part is at most size M (D-071).",
       "- When you split by area, the backend part (shared types, API, daemon) comes first and blocks the frontend part, which builds against the merged contract.",
       "- A part lists the repo paths it changes.",
+      '- Each part names one Project repo in its optional "repo" field, using one of the names in "Project repos" below. A missing field means the working repo. One part is one repo and one PR: a ticket that needs two repos splits into one part per repo, and the split chains them with blocks in plan order (the producer repo first).',
       "- Docs changes go in the part whose code they describe, never in a separate docs part.",
       "A docs-only ticket stays one part.",
       "- Only plan parts with real work. An issue with no UI work gets no frontend part; one with only UI work gets no backend part.",
@@ -801,7 +879,7 @@ export function buildPlanPrompt({
       'Set the optional "ownerGate" only when the part brief depends on an owner choice the grill could not settle. The loop will ask its non-empty "question" after the part’s blockers merge. Use one listed "trigger". Omit "options" and "recommendation" when absent. If supplied, options must list at least one non-empty choice and recommendation must be non-empty.',
       'Never write "if no pick, change nothing" or a similar instruction into a part brief.',
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
-      '- Set "qa" per part to the smallest scope that proves the part. "none": no QA (a part with no code, or a backend part whose Verify commands and review are enough). "verify": the daemon runs the Verify commands and no QA agent runs; use it only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. "repo": a QA agent checks the part, with the repo\'s live app when it has one. A frontend part is always "repo".',
+      '- Set "qa" per part to the smallest scope that proves the part. "none": no QA (a part with no code, or a backend part whose Verify commands and review are enough). "verify": the daemon runs the Verify commands and no QA agent runs; use it only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. "repo": a QA agent checks the part, with the repo\'s live app when it has one. "project": QA starts the part repo\'s app and every other Project repo app that has [qa] kind; use it only when this Project lists at least two repos with [qa] kind and one repo\'s app cannot prove the items, and then its scopeReason says why one repo\'s app is not enough. A frontend part is always "repo" or "project".',
       '- Set "review" to "no" only for a part with no code: every file it lists ends in .md or .mdx, and none is a protected path. Review is "yes" for code and for a protected path.',
       '- Set "scopeReason" to one line that explains both the review and the QA choice of the part.',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',
@@ -816,6 +894,18 @@ export function buildPlanPrompt({
     );
   }
   if (instructions?.trim()) parts.push(`## Coordinator instructions\n${instructions.trim()}`);
+  if (repos !== undefined && repos.length > 0) {
+    const working = repos[0]?.name ?? "(unknown)";
+    parts.push(
+      `## Project repos\nThe working repo is ${working}; a part without a "repo" field runs there.\n` +
+        repos
+          .map(
+            (repo) =>
+              `- ${repo.name}: ${repo.path}${repo.origin === undefined ? "" : ` (${repo.origin})`}`,
+          )
+          .join("\n"),
+    );
+  }
   parts.push(
     `## Issue ${issue.key}: ${issue.title}\nURL: ${issue.url}\nSize: ${issue.size ?? "unknown"}\n` +
       `Labels: ${issue.labels.join(", ") || "(none)"}\n\n` +
@@ -848,6 +938,10 @@ export interface PlanDeps {
   maxTurns?: number;
   /** `merge.protected_paths`: a part that lists one of them keeps review (D-011, D-084). */
   protectedPaths?: readonly string[];
+  /** The Project repos a part may name (MET-454, D-097). */
+  repos?: readonly ProjectRepo[];
+  /** The Project repos with their `[qa]` kind, for the `qa_project` rule (D-084, D-097). */
+  project?: PlanProject;
 }
 
 export const DEFAULT_PLAN_BUDGET_MS = 10 * 60_000;
@@ -888,6 +982,9 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
   const budgetMs = deps.budgetMs ?? DEFAULT_PLAN_BUDGET_MS;
   // The checkout the plan runs in supplies the repo's scripts and bins (MET-270).
   const repo = await loadRepoTools(deps.cwd);
+  // Each part's own repo supplies its scripts and bins (MET-454): load one tool set per
+  // distinct Project repo, once, and reuse it across the retry.
+  const repoTools = new Map<string, RepoTools>();
   let spent: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   let turns: number | undefined;
   let errors: string[] = [];
@@ -908,6 +1005,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       context: deps.context,
       instructions: deps.agent.instructions,
       calls,
+      ...(deps.repos === undefined ? {} : { repos: deps.repos }),
     };
     if (attempt > 1) input.errors = errors;
     const task: Task = {
@@ -963,7 +1061,21 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       checks = [{ rule: parsed.rule, text: parsed.error }];
       continue;
     }
-    const problems = checkPlan(parsed.parts, issue, repo, deps.protectedPaths ?? []);
+    for (const part of parsed.parts) {
+      if (part.repo === undefined || repoTools.has(part.repo)) continue;
+      const named = deps.repos?.find((entry) => entry.name === part.repo);
+      if (named === undefined) continue;
+      repoTools.set(part.repo, await loadRepoTools(named.path));
+    }
+    const problems = checkPlan(
+      parsed.parts,
+      issue,
+      repo,
+      deps.protectedPaths ?? [],
+      deps.repos,
+      repoTools,
+      deps.project,
+    );
     if (problems.length === 0) {
       return {
         parts: parsed.parts,

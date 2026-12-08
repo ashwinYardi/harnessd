@@ -9,6 +9,7 @@
 // in Settings, Connections show "Linear limited until HH:MM". --empty leaves it out.
 // --busy makes one Ready issue report as running, so a move of it answers 409 busy and the
 // board shows the rollback toast (MET-311). The three In Progress issues always answer busy.
+// With --busy, Propose again on Settings, Connections answers 409 busy too (MET-461).
 // --projects <1|2> serves GET /api/projects and the Project routes under
 // /api/projects/<name>/ (MET-410). With 2, the old Project routes answer 409
 // project_required as the daemon's do, and the second Project, docs-site, is in setup with
@@ -2372,11 +2373,10 @@ function liveProject(name: string): DemoProject {
 
 /**
  * A running Project with nothing admitted and a Ready issue to dispatch (MET-411, D-092):
- * the scheduler denied it a slot, so the log holds its wait line in the scheduler's own
- * wording, and its lane shows it while the holders build.
+ * the scheduler denied it a slot, so its studio snapshot carries the live slot wait
+ * (MET-446), and its lane shows it while the holders build.
  */
 function waitingProject(name: string): DemoProject {
-  logs.push(`${name} waits, harnessd, web are building`);
   const projectBus = createEventBus({ instanceId: `demo-${name}` });
   const idleLoop: LoopSnapshot = {
     lastPollAt: ago(0.3),
@@ -2405,7 +2405,12 @@ function waitingProject(name: string): DemoProject {
     agents: () => idleAgents,
     logs,
     publishLogs: false,
-    studio: async () => ({ lanes: [], merges: [], at: new Date().toISOString() }),
+    studio: async () => ({
+      lanes: [],
+      merges: [],
+      at: new Date().toISOString(),
+      slotWait: { holders: ["harnessd", "web"] },
+    }),
   });
   projectBus.publish({ type: "pause", data: paused });
   projectBus.publish({ type: "loop", data: { state: "running", blocking: [], repo: name } });
@@ -2707,6 +2712,40 @@ function projectApi(projects: DemoProject[]): Route[] {
           },
           checks: [],
         };
+      },
+    },
+    // MET-461: the first Project's Linear mapping is adopted, with 'Todo' as Ready and
+    // 'Blocked' as Needs input; any other Project waits for the owner's confirmation.
+    // Propose again answers 202, or 409 busy with --busy, as when a chat turn runs.
+    {
+      method: "GET",
+      path: "/api/projects/:project/linear/adoption",
+      handler: ({ params }) => {
+        const name = String(params?.project ?? "");
+        if (!names().includes(name))
+          throw new HttpError(404, "unknown_project", `harnessd runs no Project named "${name}".`);
+        if (name !== names()[0]) return { team_id: "DOC", adopted: false };
+        return {
+          team_id: TEAM.key,
+          project: "Web app",
+          milestone: "v0.2",
+          states: { ready: "Todo", needs_input: "Blocked" },
+          area_labels: ["frontend", "backend", "docs"],
+          adopted_at: new Date(Date.now() - 2 * 24 * 3_600_000).toISOString(),
+          adopted: true,
+        };
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/projects/:project/linear/propose",
+      handler: async ({ params }) => {
+        await sleep(400);
+        const name = String(params?.project ?? "");
+        if (!names().includes(name))
+          throw new HttpError(404, "unknown_project", `harnessd runs no Project named "${name}".`);
+        if (busy) throw new HttpError(409, "busy", "The coordinator is busy; a chat turn runs.");
+        return new JsonResult(202, { accepted: true });
       },
     },
     {

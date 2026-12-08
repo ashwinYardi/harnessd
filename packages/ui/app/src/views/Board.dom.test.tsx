@@ -161,7 +161,10 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
       { headers: { "content-type": "text/event-stream" } },
     );
   }
-  const path = url.replace(/^https?:\/\/[^/]+/, "");
+  const raw = url.replace(/^https?:\/\/[^/]+/, "");
+  // A Project's scoped read answers with the legacy read unless the test sets its own (MET-461).
+  const scoped = /^\/api\/projects\/[^/]+(\/.*)$/.exec(raw)?.[1];
+  const path = raw in reads || scoped === undefined ? raw : `/api${scoped}`;
   if (init?.method === "POST") {
     posts.push({ path, body: JSON.parse(String(init.body ?? "{}")) });
     if (path in writes) return json(writes[path]);
@@ -1172,4 +1175,43 @@ test("an edit draft stays with its issue when another card is selected", async (
   expect(title?.value).toBe("Issue T-3");
   await click(byText(pane, "button", "Save"));
   expect(posts.some((p) => JSON.stringify(p.body).includes("T-2 draft"))).toBe(false);
+});
+
+test("under a Project with an adopted Linear mapping, a column shows its Linear state name", async () => {
+  // A name no other test uses: the page's shared stream client outlives a test (D-024).
+  reads["/api/projects"] = {
+    projects: [{ name: "lin", repos: ["/work/lin"], workingRepo: "/work/lin", state: "running" }],
+  };
+  reads["/api/projects/lin/linear/adoption"] = {
+    team_id: "ENG",
+    states: { ready: "Todo", needs_input: "Blocked", in_review: "In Review" },
+    adopted: true,
+  };
+  location.hash = "#/p/lin/board";
+  await renderBoard();
+  const linear = (id: string) =>
+    col(id)?.querySelector('[data-slot="col-linear"]')?.textContent?.replace(", Linear state ", "");
+  expect(col("ready")?.querySelector("h2")?.textContent).toContain("Ready");
+  expect(linear("ready")).toBe("Todo");
+  expect(linear("needs-you")).toBe("Blocked");
+  // The same name as harnessd's, and a state the map does not set, show nothing extra.
+  expect(linear("in-review")).toBeUndefined();
+  expect(linear("in-progress")).toBeUndefined();
+});
+
+test("a mapping not yet adopted leaves the column names alone", async () => {
+  reads["/api/projects"] = {
+    projects: [
+      { name: "pend", repos: ["/work/pend"], workingRepo: "/work/pend", state: "running" },
+    ],
+  };
+  reads["/api/projects/pend/linear/adoption"] = {
+    team_id: "ENG",
+    states: { ready: "Todo" },
+    adopted: false,
+  };
+  location.hash = "#/p/pend/board";
+  await renderBoard();
+  expect(col("ready")).not.toBeNull();
+  expect(q('[data-slot="col-linear"]')).toBeNull();
 });

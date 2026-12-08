@@ -10,6 +10,8 @@ import type {
   CoordinatorMessageAccepted,
   CoordinatorMessageRequest,
   CoordinatorMessagesView,
+  CoordinatorNoticeItem,
+  CoordinatorQuestionItem,
   CoordinatorStopRequest,
   CoordinatorToolItem,
   CoordinatorTurnItem,
@@ -28,7 +30,7 @@ import { resolveAgentConfig, resolveFallbacks } from "../config/merge.ts";
 import { type BodySpec, parseBody } from "../server/body.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, JsonResult, type Route } from "../server/router.ts";
-import { buildChatPrompt } from "./chat-prompt.ts";
+import { buildChatPrompt, linearAdoptionNote } from "./chat-prompt.ts";
 import {
   coordinatorThreadDir,
   type NewCoordinatorItem,
@@ -54,6 +56,14 @@ export const CHAT_TURN_BUDGET_MS = 30 * 60_000;
 export const CHAT_SUMMARY_BUDGET_MS = 5 * 60_000;
 
 const MAX_MESSAGE_BYTES = 32 * 1024;
+
+/** The one notice a saved Linear key posts to the Project's coordinator thread (D-095, D-096). */
+export const LINEAR_CONNECT_REASON = "A Linear workspace was connected";
+export const LINEAR_CONNECT_NEXT_STEP = "Read the proposal and confirm it in this chat";
+
+/** The daemon-written turn that asks the coordinator to survey and propose the mapping. */
+export const LINEAR_CONNECT_MESSAGE =
+  "A Linear workspace was connected. Run harnessd ctl linear survey and propose how this Project will use it.";
 
 /** True when the chat can run on this harness. */
 export function isChatHarness(harness: HarnessId): boolean {
@@ -93,6 +103,8 @@ export interface CoordinatorChatOptions {
   skillsDir?: string;
   /** The active task source, named in the base prompt (MET-392). Default `linear`. */
   taskSource?: () => TaskSourceId;
+  /** True when a Linear key resolves; the adoption prompt appears even for a Markdown Project. */
+  linearKeyConnected?: () => Promise<boolean> | boolean;
   config: () => MergedConfig;
   adapters: () => Partial<Record<HarnessId, HarnessAdapter>> | undefined;
   bus: EventBus;
@@ -119,6 +131,35 @@ export interface CoordinatorChatOptions {
 export interface CoordinatorChat {
   /** Validates, stores the user message and queues the turn. */
   post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted>;
+  /**
+   * Appends the connect notice to the Project's thread and starts one survey turn when the
+   * chat is idle (D-095, D-096). It runs in setup; a running turn leaves only the notice. It
+   * never throws, so a key save succeeds even when the proposal cannot start.
+   */
+  linearConnected(): Promise<{
+    notice: CoordinatorNoticeItem;
+    turn?: CoordinatorMessageAccepted;
+  }>;
+  /**
+   * Starts one survey and proposal turn (MET-460, D-074). A running turn answers 409 busy.
+   * It runs while the Project is in setup, because linear.adopted can itself keep it there.
+   */
+  proposeLinear(): Promise<CoordinatorMessageAccepted>;
+  /**
+   * Sends the owner's answer to an adoption question card (MET-460, D-011). Like the proposal,
+   * it runs while the Project is in setup; the loop still has to pass its own checks before
+   * dispatch.
+   */
+  postAdoption(text: string): Promise<CoordinatorMessageAccepted>;
+  /**
+   * Posts one structured question card in the Project's thread (D-011, MET-460). The proposal
+   * turn calls it through `harnessd ctl question`.
+   */
+  askQuestion(input: {
+    question: string;
+    options?: string[];
+    recommendation?: string;
+  }): Promise<CoordinatorQuestionItem>;
   /**
    * The thread after `after` (all items when undefined), in seq order. A query object adds
    * the MET-1025 window, before and types reads.
@@ -223,6 +264,58 @@ export function parseMessageBody(body: unknown): CoordinatorMessageRequest {
 
 export function parseStopBody(body: unknown): CoordinatorStopRequest {
   return { turnId: parseBody(body, STOP_BODY).turnId as string };
+}
+
+/** POST /api/coordinator/questions: one structured question card from the chat (MET-460). */
+export function parseQuestionBody(body: unknown): {
+  question: string;
+  options?: string[];
+  recommendation?: string;
+} {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid");
+  }
+  const input = body as Record<string, unknown>;
+  const allowed = new Set(["question", "options", "recommendation"]);
+  for (const key of Object.keys(input)) {
+    if (!allowed.has(key)) {
+      throw new HttpError(400, "invalid_body", "the request body is invalid", {
+        [key]: "Unknown field.",
+      });
+    }
+  }
+  if (typeof input.question !== "string" || input.question.trim() === "") {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      question: "Must be a non-empty string.",
+    });
+  }
+  let options: string[] | undefined;
+  if (input.options !== undefined) {
+    if (
+      !Array.isArray(input.options) ||
+      input.options.some((option) => typeof option !== "string" || option.trim() === "")
+    ) {
+      throw new HttpError(400, "invalid_body", "the request body is invalid", {
+        options: "Must be a list of non-empty strings.",
+      });
+    }
+    options = input.options.map((option) => (option as string).trim());
+  }
+  if (
+    input.recommendation !== undefined &&
+    (typeof input.recommendation !== "string" || input.recommendation.trim() === "")
+  ) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      recommendation: "Must be a non-empty string.",
+    });
+  }
+  return {
+    question: input.question.trim(),
+    ...(options === undefined ? {} : { options }),
+    ...(input.recommendation === undefined
+      ? {}
+      : { recommendation: (input.recommendation as string).trim() }),
+  };
 }
 
 /** One GET messages read (MET-1025). `after`, `window` and `before` exclude each other. */
@@ -627,6 +720,13 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       case "compaction":
         options.bus.publish({ type: "coordinator.compaction", data: item });
         return;
+      case "notice":
+        // MET-460: the connect notice reaches open streams as the loop's notices do.
+        options.bus.publish({ type: "coordinator.notice", data: item });
+        return;
+      case "question":
+        options.bus.publish({ type: "coordinator.question", data: item });
+        return;
     }
   }
 
@@ -806,6 +906,25 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     );
   }
 
+  /** The identity of the adopted mapping the current session was briefed on (MET-460 R5). */
+  function linearMappingFingerprint(linear: MergedConfig["linear"] | undefined): string {
+    return createHash("sha256")
+      .update(
+        JSON.stringify({
+          adopted: linear?.adopted,
+          adopted_at: linear?.adopted_at,
+          team_id: linear?.team_id,
+          project: linear?.project,
+          milestone: linear?.milestone,
+          states: linear?.states,
+          area_labels: linear?.area_labels,
+          title_pattern: linear?.title_pattern,
+          body_template: linear?.body_template,
+        }),
+      )
+      .digest("hex");
+  }
+
   async function runTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
     try {
       const meta = t.meta;
@@ -814,22 +933,38 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         ? (lastCompactionSummary(t.items) ?? summaryFromItems(t.items))
         : lastCompactionSummary(t.items);
       const cold = meta.sessionId === undefined || switched;
+      const linearConnected = (await options.linearKeyConnected?.()) ?? false;
+      const linearConfig = options.config().linear;
+      const mappingVersion = linearMappingFingerprint(linearConfig);
+      // A resumed session opened before the key was connected has the old base prompt. The
+      // proposal turn carries the adoption instructions again, so it still asks the cards and
+      // gets the final confirmation (MET-460 R4). A mapping changed through ctl refreshes the
+      // title and body guidance on the next ordinary turn too (MET-460 R5).
+      const proposalTurn = text === LINEAR_CONNECT_MESSAGE;
+      const mappingChanged = !cold && t.meta.linearMapping !== mappingVersion;
       const prompt = cold
         ? `${await buildChatPrompt({
             repoDir: options.repoDir,
             ...(options.taskSource === undefined ? {} : { taskSource: options.taskSource() }),
+            linear: linearConfig,
+            linearConnected,
             ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
             ...(options.project === undefined || options.projectDir === undefined
               ? {}
               : { project: options.project }),
             ...(summary === undefined || summary === "" ? {} : { summary }),
           })}\n## Owner message\n\n${text}\n`
-        : text;
+        : proposalTurn || mappingChanged
+          ? `${linearAdoptionNote(linearConfig)}\n## Owner message\n\n${text}\n`
+          : text;
       if (switched || meta.harness === undefined) {
         await t.updateMeta({
           harness: live.harness,
           ...(switched ? { sessionId: undefined } : {}),
         });
+      }
+      if (t.meta.linearMapping !== mappingVersion) {
+        await t.updateMeta({ linearMapping: mappingVersion });
       }
       const resume = cold ? undefined : t.meta.sessionId;
       const task: Task = {
@@ -988,8 +1123,13 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     return text === undefined || text === "" ? undefined : text;
   }
 
-  async function post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted> {
-    ready();
+  async function postInternal(
+    input: CoordinatorMessageRequest,
+    adoption: boolean,
+  ): Promise<CoordinatorMessageAccepted> {
+    // MET-460: the adoption conversation runs before the loop starts, because
+    // linear.adopted itself can keep the Project in setup. Dispatch stays blocked.
+    if (!adoption) ready();
     const text = input.text.trim();
     if (text.length === 0 || Buffer.byteLength(text, "utf8") > MAX_MESSAGE_BYTES) {
       throw new HttpError(400, "invalid_body", "the message text is invalid");
@@ -1097,6 +1237,80 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     }
   }
 
+  async function post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted> {
+    return postInternal(input, false);
+  }
+
+  /** The Project (or repo) the connect notice names, since it belongs to no issue. */
+  function connectSubject(): string {
+    return `project:${options.project ?? options.repoName ?? basename(options.repoDir)}`;
+  }
+
+  async function linearConnected(): Promise<{
+    notice: CoordinatorNoticeItem;
+    turn?: CoordinatorMessageAccepted;
+  }> {
+    const t = await loaded();
+    const subject = connectSubject();
+    const notice = (await append(t, {
+      type: "notice",
+      issueKey: subject,
+      issueId: subject,
+      kind: "notice",
+      reason: LINEAR_CONNECT_REASON,
+      prLinks: [],
+      nextStep: LINEAR_CONNECT_NEXT_STEP,
+    })) as CoordinatorNoticeItem;
+    // D-096: a running turn or a Project still in setup gets only the notice. The owner asks
+    // for the proposal in chat, or the POST /linear/propose route starts it once free.
+    if (admission !== undefined || current !== undefined) return { notice };
+    try {
+      return {
+        notice,
+        turn: await postInternal(
+          { text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() },
+          true,
+        ),
+      };
+    } catch (error) {
+      if (error instanceof HttpError) {
+        options.log(`coordinator chat: the Linear proposal did not start: ${error.message}`);
+        return { notice };
+      }
+      throw error;
+    }
+  }
+
+  async function proposeLinear(): Promise<CoordinatorMessageAccepted> {
+    return postInternal({ text: LINEAR_CONNECT_MESSAGE, idempotencyKey: randomUUID() }, true);
+  }
+
+  async function postAdoption(text: string): Promise<CoordinatorMessageAccepted> {
+    return postInternal({ text, idempotencyKey: randomUUID() }, true);
+  }
+
+  async function askQuestion(input: {
+    question: string;
+    options?: string[];
+    recommendation?: string;
+  }): Promise<CoordinatorQuestionItem> {
+    const t = await loaded();
+    const subject = connectSubject();
+    const item = (await append(t, {
+      type: "question",
+      issueKey: subject,
+      issueId: subject,
+      trigger: "taste_no_precedent",
+      question: input.question,
+      ...(input.options === undefined ? {} : { options: [...input.options] }),
+      ...(input.recommendation === undefined ? {} : { recommendation: input.recommendation }),
+      source: "grill",
+      movedIssueIds: [],
+    })) as CoordinatorQuestionItem;
+    options.log(`coordinator chat: question ${item.id} for ${item.issueKey}`);
+    return item;
+  }
+
   async function history(query?: number | HistoryQuery): Promise<CoordinatorMessagesView> {
     const t = await loaded();
     const read = typeof query === "number" ? { after: query } : (query ?? {});
@@ -1171,6 +1385,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
 
   return {
     post,
+    linearConnected,
+    proposeLinear,
+    postAdoption,
+    askQuestion,
     history,
     stop,
     ctlCommand: () => ctlCommand,
@@ -1197,6 +1415,12 @@ export function coordinatorRoutes(chat: CoordinatorChat): Route[] {
       method: "GET",
       path: "/api/coordinator/messages",
       handler: ({ query }) => chat.history(parseHistoryQuery(query)),
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/questions",
+      handler: async ({ body }) =>
+        new JsonResult(201, await chat.askQuestion(parseQuestionBody(body))),
     },
     {
       method: "POST",

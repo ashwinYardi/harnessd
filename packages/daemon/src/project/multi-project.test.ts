@@ -1532,3 +1532,48 @@ test("review R2: an unscoped stream open before a live add gets the new Project'
     await daemon.close();
   }
 });
+
+test("MET-446: the studio snapshot carries the live slot wait; a raised max_projects clears it", async () => {
+  const { app, fakes, globalDir } = await threeProjects({ global: "[limits]\nmax_projects = 2\n" });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    await tick(app);
+    const c = await call(daemon.url, "GET", "/api/projects/c/studio");
+    assert.equal(c.status, 200);
+    assert.deepEqual(c.body.slotWait, { holders: ["a", "b"] });
+    const a = await call(daemon.url, "GET", "/api/projects/a/studio");
+    assert.equal(a.body.slotWait, undefined, "a holds a slot");
+
+    const stream = openStream(await fetch(new URL("/api/projects/c/events", daemon.url)));
+    const studio = (events: Frame[]) => events.filter((e) => e.event === "studio");
+    await stream.until((events) => studio(events).length > 0);
+    assert.deepEqual(studio(stream.events).at(-1)?.data.slotWait, { holders: ["a", "b"] });
+
+    // A limits refresh frees a slot: c's snapshot is published again, with no wait, before
+    // c ticks.
+    await writeFile(join(globalDir, "config.toml"), "[limits]\nmax_projects = 3\n");
+    const team = await call(daemon.url, "GET", "/api/projects/a/team");
+    const agents = (team.body.agents as Array<Record<string, unknown>>).map((agent) => ({
+      name: agent.name,
+      role: agent.role,
+      harness: agent.harness,
+      model: agent.model,
+    }));
+    const saved = await call(daemon.url, "POST", "/api/projects/a/team", {
+      agents,
+      revision: team.body.revision,
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    await stream.until((events) => {
+      const last = studio(events).at(-1);
+      return last !== undefined && last.data.slotWait === undefined;
+    });
+    await stream.close();
+    const after = await call(daemon.url, "GET", "/api/projects/c/studio");
+    assert.equal(after.body.slotWait, undefined);
+    assert.equal((fakes.c as Fake).tasks.length, 0, "c has not ticked");
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
