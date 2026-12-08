@@ -4,6 +4,12 @@ Before any work starts, the coordinator grills each picked issue itself (SPEC "A
 
 Agents and the coordinator talk through typed messages: see docs/PROTOCOL.md (D-065, spec only, not yet in the loop).
 
+## Chat threads
+
+Open the Coordinator view to switch between Main and named topic threads. Main stays pinned and receives owner questions and daemon notices. Topic threads appear by last activity. On a phone, open the thread menu in the chat header.
+
+Use **Shift+N** to start a thread, **Shift+S** to switch, **Shift+R** to rename in place, and **Shift+A** to archive or unarchive. The command palette also offers these actions. Reloading keeps the selected thread. Archived threads stay readable in the Archived group. Unarchive a thread to send again. Each Project can run one turn at a time across all its threads.
+
 ## Contract
 `grillIssue(issue, deps)` returns `{ calls, escalation, outcome }`, where `outcome` is `proceed`, `needs_input` or `error`.
 

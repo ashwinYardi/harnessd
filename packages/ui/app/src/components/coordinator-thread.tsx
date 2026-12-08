@@ -21,6 +21,8 @@ import type {
 } from "@harnessd/shared";
 
 import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ArrowUpIcon,
   ChevronDownIcon,
   GitMergeIcon,
@@ -63,10 +65,12 @@ import {
   coordinatorAlsoText,
   coordinatorStateText,
   durableView,
+  eventThreadId,
   expirePending,
   expirePendingAnswer,
   failPending,
   failPendingAnswer,
+  inThread,
   LAST_SEEN_EVENT,
   liveView,
   markAccepted,
@@ -86,6 +90,8 @@ import {
   takeQuestionFocus,
   unconfirmedAccepted,
   unreadCount,
+  withThreadBody,
+  withThreadQuery,
 } from "../lib/coordinator.ts";
 import { sharedEvents } from "../lib/events.ts";
 import { newIdempotencyKey, type WriteFailure, writeFailure } from "../lib/issue-writes.ts";
@@ -176,7 +182,18 @@ function windowStart(view: CoordinatorMessagesView): number | undefined {
  * surfaces (the view, the panel) run their own instance; only one is mounted at a time,
  * because the pane holds one detail and the view change that opens the chat closes it.
  */
-export function useCoordinatorThread() {
+export function useCoordinatorThread(
+  /** The thread on screen; undefined is Main, whose calls carry no thread id (MET-1029). */
+  threadId?: string,
+  /** Main's own id from the thread list: an event stamped with it is Main's too. */
+  mainId?: string,
+  /** The line a 409 busy shows, from the id of the thread whose turn runs (MET-1029). */
+  describeBusy?: (runningThreadId: string | undefined) => string,
+) {
+  const mainRef = useRef(mainId);
+  mainRef.current = mainId;
+  const busyRef = useRef(describeBusy);
+  busyRef.current = describeBusy;
   const [state, setState] = useState<ThreadState>(newThreadState);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -204,9 +221,12 @@ export function useCoordinatorThread() {
       try {
         const view = await request<CoordinatorMessagesView>(
           projectPath(
-            from === "window"
-              ? "/api/coordinator/messages?window=latest"
-              : `/api/coordinator/messages?after=${from}`,
+            withThreadQuery(
+              from === "window"
+                ? "/api/coordinator/messages?window=latest"
+                : `/api/coordinator/messages?after=${from}`,
+              threadId,
+            ),
           ),
         );
         // An older daemon that answers without a list is an empty thread; one that ignores
@@ -223,7 +243,7 @@ export function useCoordinatorThread() {
         if (mode === "refill") throw e;
       }
     },
-    [],
+    [threadId],
   );
 
   const read = useCallback(
@@ -262,18 +282,30 @@ export function useCoordinatorThread() {
     [armTimer],
   );
 
-  const postMessage = useCallback((key: string, text: string) => {
-    postMessageRequest(text, key).then(
-      // A functional update: a stream delta queued before this handler runs stays in
-      // state, because history can never restore a live buffer (review R2).
-      (accepted) => setState((s) => markAccepted(s, key, accepted)),
-      (error: unknown) => {
-        const failure = writeFailure(error);
-        setState((s) => failPending(s, key, { code: failure.code, message: failure.message }));
-        setSendError(failure);
-      },
-    );
-  }, []);
+  const postMessage = useCallback(
+    (key: string, text: string) => {
+      postMessageRequest(text, key, threadId).then(
+        // A functional update: a stream delta queued before this handler runs stays in
+        // state, because history can never restore a live buffer (review R2).
+        (accepted) => setState((s) => markAccepted(s, key, accepted)),
+        (error: unknown) => {
+          let failure = writeFailure(error);
+          // One turn runs per Project (MET-340): a busy answer names the thread it runs in.
+          const describe = busyRef.current;
+          if (failure.code === "busy" && describe !== undefined) {
+            failure = {
+              ...failure,
+              code: "thread_busy",
+              message: describe(failure.fields?.threadId),
+            };
+          }
+          setState((s) => failPending(s, key, { code: failure.code, message: failure.message }));
+          setSendError(failure);
+        },
+      );
+    },
+    [threadId],
+  );
 
   /** POST /api/coordinator/questions/:id/answer: the 200 carries the answer item. */
   const postAnswer = useCallback(
@@ -357,9 +389,9 @@ export function useCoordinatorThread() {
     request(projectPath("/api/coordinator/stop"), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ turnId }),
+      body: JSON.stringify(withThreadBody({ turnId }, threadId)),
     }).catch(() => {});
-  }, []);
+  }, [threadId]);
 
   /** Show earlier (MET-1025): one GET ?before= for the segment above the oldest loaded
    *  item. The items merge in seq order above the current ones. A failed read keeps the
@@ -372,7 +404,7 @@ export function useCoordinatorThread() {
     setHistory(loading);
     try {
       const view = await request<CoordinatorMessagesView>(
-        projectPath(`/api/coordinator/messages?before=${now.before}`),
+        projectPath(withThreadQuery(`/api/coordinator/messages?before=${now.before}`, threadId)),
       );
       const items = view.items ?? [];
       // An older segment never confirms a waiting send by its text (review R2).
@@ -386,7 +418,7 @@ export function useCoordinatorThread() {
     } catch (e) {
       setHistory({ earlier: true, before: now.before, status: "error", error: message(e) });
     }
-  }, []);
+  }, [threadId]);
 
   // Reconciliation for every accepted send still waiting for its echo (review R1): one
   // background read from the oldest bound seq covers the later ones too. A failed read is
@@ -416,8 +448,10 @@ export function useCoordinatorThread() {
     let alive = true;
     void read();
     const events = sharedEvents();
+    // Only this thread's events (MET-1029): a missing threadId is Main.
+    const mine = (event: unknown) => inThread(event, threadId, mainRef.current);
     const merge = (item: CoordinatorItem) => {
-      if (!alive) return;
+      if (!alive || !mine(item)) return;
       const key = liveKey(item);
       if (key !== undefined) live.current.add(key);
       setState((s) => mergeItems(s, [item]));
@@ -437,11 +471,11 @@ export function useCoordinatorThread() {
       // A stop the loop posted (D-095, MET-438): durable, so a reconnect replays it.
       events.subscribe("coordinator.notice", merge),
       events.subscribe("coordinator.delta", (delta) => {
-        if (alive) setState((s) => applyDelta(s, delta));
+        if (alive && mine(delta)) setState((s) => applyDelta(s, delta));
       }),
       // The turn's running token totals (D-083): ephemeral, the latest one is the state.
       events.subscribe("coordinator.usage", (usage) => {
-        if (alive) setState((s) => applyUsage(s, usage));
+        if (alive && mine(usage)) setState((s) => applyUsage(s, usage));
       }),
     ];
     // The reconnect owner's refill: the thread read runs at every snapshot-required,
@@ -455,7 +489,7 @@ export function useCoordinatorThread() {
       for (const timer of timers.current.values()) clearTimeout(timer);
       timers.current.clear();
     };
-  }, [read]);
+  }, [read, threadId]);
 
   const running = runningTurn(state) !== undefined;
   return {
@@ -544,9 +578,13 @@ export function useCoordinatorUnread(): number {
     read().catch(() => undefined);
     const events = sharedEvents();
     const one = (item: CoordinatorItem) => take([item]);
+    // The badge counts Main only (MET-340): a topic thread's notices never raise it.
+    const mainOnly = (item: CoordinatorItem) => {
+      if (eventThreadId(item) === undefined) one(item);
+    };
     const off = [
-      events.subscribe("coordinator.question", one),
-      events.subscribe("coordinator.notice", one),
+      events.subscribe("coordinator.question", mainOnly),
+      events.subscribe("coordinator.notice", mainOnly),
     ];
     const offRefetch = events.addRefetch(read);
     const onSeen = () =>
@@ -644,11 +682,11 @@ function useCoordinatorAgent(name: string | undefined): AgentView | undefined {
 }
 
 /** POST /api/coordinator/messages: the 202 names the message, the turn and its first seq. */
-const postMessageRequest = (text: string, idempotencyKey: string) =>
+const postMessageRequest = (text: string, idempotencyKey: string, threadId?: string) =>
   request<CoordinatorMessageAccepted>(projectPath("/api/coordinator/messages"), {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ text, idempotencyKey }),
+    body: JSON.stringify(withThreadBody({ text, idempotencyKey }, threadId)),
   });
 
 /** POST /api/coordinator/questions/:id/answer: 200 with the durable answer item (MET-315). */
@@ -678,11 +716,16 @@ function isCoordinatorStateView(value: unknown): value is CoordinatorStateView {
   );
 }
 
-export function useCoordinatorState(): CoordinatorStateView | undefined {
+export function useCoordinatorState(
+  threadId?: string,
+  mainId?: string,
+): CoordinatorStateView | undefined {
   const [state, setState] = useState<CoordinatorStateView | undefined>(undefined);
   useEffect(() => {
     let alive = true;
-    void request<CoordinatorStateView>(projectPath("/api/coordinator/state")).then(
+    void request<CoordinatorStateView>(
+      projectPath(withThreadQuery("/api/coordinator/state", threadId)),
+    ).then(
       (view) => {
         if (alive && isCoordinatorStateView(view)) setState(view);
       },
@@ -690,13 +733,16 @@ export function useCoordinatorState(): CoordinatorStateView | undefined {
     );
     const events = sharedEvents();
     const off = events.subscribe("coordinator.state", (view) => {
-      if (alive && isCoordinatorStateView(view)) setState(view);
+      // Main's events carry no thread id; a topic thread's carry its own (MET-340).
+      if (alive && inThread(view, threadId, mainId) && isCoordinatorStateView(view)) {
+        setState(view);
+      }
     });
     return () => {
       alive = false;
       off();
     };
-  }, []);
+  }, [threadId, mainId]);
   return state;
 }
 
@@ -900,7 +946,10 @@ function ThreadHeader({
   view,
   variant,
   onStop,
+  threadMenu,
 }: {
+  /** The folded thread list (MET-1029), when the view is too narrow for the list. */
+  threadMenu?: ReactNode;
   running: boolean;
   row: TeamAgent | undefined;
   agent: AgentView | undefined;
@@ -913,7 +962,11 @@ function ThreadHeader({
   const wide = variant === "view";
   return (
     <header
-      className={cn("flex shrink-0 items-center border-b", wide ? "gap-4 pb-4" : "gap-3 px-3 py-3")}
+      className={cn(
+        "flex shrink-0 items-center border-b",
+        wide ? "gap-4 pb-4" : "gap-3 px-3 py-3",
+        threadMenu !== undefined && "flex-wrap gap-y-3",
+      )}
       data-slot="coordinator-head"
     >
       <AgentAvatar
@@ -925,7 +978,7 @@ function ThreadHeader({
         state={state}
         stateMotion
       />
-      <div className="flex min-w-0 flex-col gap-1">
+      <div className={cn("flex min-w-0 flex-col gap-1", threadMenu !== undefined && "flex-1")}>
         <span
           className={cn("truncate", wide ? "team-name" : "font-semibold text-sm")}
           data-coordinator-name=""
@@ -934,7 +987,7 @@ function ThreadHeader({
         </span>
         <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
           <RoleChip agentRole="coordinator" />
-          <span aria-live="polite" className="min-w-0">
+          <span aria-live="polite" className="min-w-0 whitespace-nowrap">
             <AgentStateLamp state={state} text={text} />
           </span>
           {also !== undefined && (
@@ -945,11 +998,14 @@ function ThreadHeader({
           )}
         </span>
       </div>
+      {threadMenu !== undefined && (
+        <div className="order-last flex w-full min-w-0">{threadMenu}</div>
+      )}
       {running && (
         <Button
           aria-keyshortcuts="Meta+. Control+."
           aria-label="Stop the coordinator's turn"
-          className="ml-auto"
+          className={cn(threadMenu === undefined && "ml-auto")}
           onClick={onStop}
           size="sm"
           variant="outline"
@@ -1003,7 +1059,8 @@ function PendingBubble({
 }: {
   message: ThreadState["pending"][number];
   enter: boolean;
-  onRetry: (key: string) => void;
+  /** Undefined while the thread is archived: Retry is off and posts nothing (R9). */
+  onRetry: ((key: string) => void) | undefined;
 }) {
   if (message.state === "pending") {
     return (
@@ -1025,7 +1082,8 @@ function PendingBubble({
             HIT_COARSE,
           )}
           data-slot="coordinator-retry"
-          onClick={() => onRetry(message.key)}
+          disabled={onRetry === undefined}
+          onClick={() => onRetry?.(message.key)}
           type="button"
         >
           Retry
@@ -1325,7 +1383,8 @@ function useThreadRows(state: ThreadState, merges: readonly StudioMerge[]): Chat
 
 interface RowHandlers {
   onOpenIssue: (key: string) => void;
-  onRetry: (key: string) => void;
+  /** Undefined while the thread is archived (MET-1029 R9). */
+  onRetry: ((key: string) => void) | undefined;
   onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
   onRetryAnswer: (questionId: string) => void;
 }
@@ -1679,22 +1738,49 @@ export const CoordinatorThread = memo(function CoordinatorThread({
   onOpenIssue = signalOpenIssue,
   variant = "panel",
   setViewCommands,
+  threadId,
+  mainId,
+  describeBusy,
+  archived,
+  threadMenu,
+  draft,
 }: {
   onOpenIssue?: (key: string) => void;
   variant?: ThreadVariant;
   /** The shell's palette hook: the Coordinator view passes it for the expand-all command. */
   setViewCommands?: ((commands: readonly ViewCommand[]) => void) | undefined;
+  /** The named thread on screen (MET-1029); undefined is Main. */
+  threadId?: string | undefined;
+  /** Main's own id from the thread list. */
+  mainId?: string | undefined;
+  /** The line a 409 busy shows, from the id of the thread whose turn runs. */
+  describeBusy?: ((runningThreadId: string | undefined) => string) | undefined;
+  /** Set when the thread is archived: it stays readable, its composer is off (MET-1029). */
+  archived?: { name: string; onUnarchive: () => void; busy: boolean } | undefined;
+  /** The folded thread list for the header, under 1024 px. */
+  threadMenu?: ReactNode;
+  /** This thread's unsent text, kept by the view across thread switches (MET-1029 R4). */
+  draft?: { initial: string; onChange: (text: string) => void } | undefined;
 }) {
-  const chat = useCoordinatorThread();
-  useMarkSeen(chat.state.items, chat.state.lastSeq, chat.history, chat.status.kind === "ready");
+  const chat = useCoordinatorThread(threadId, mainId, describeBusy);
+  // The unread badge counts Main only (MET-340): a topic thread's seqs never mark it seen.
+  useMarkSeen(
+    chat.state.items,
+    chat.state.lastSeq,
+    chat.history,
+    chat.status.kind === "ready" && threadId === undefined,
+  );
   const pickers = useCoordinatorPickers();
   const agent = useCoordinatorAgent(pickers.row?.name);
-  const coordinator = useCoordinatorState();
+  const coordinator = useCoordinatorState(threadId, mainId);
   const merges = useMergedToday();
   // A 'waiting on you' link asks for one question card: keep the ask until the card is
   // rendered, then scroll to it and put the focus in it (MET-315).
   const [focusQuestion, setFocusQuestion] = useState<string | undefined>(undefined);
+  // The question cards live in Main (MET-340): only Main takes the ask. A topic thread
+  // leaves it pending, so Main takes it when the link's navigation mounts it (R5).
   useEffect(() => {
+    if (threadId !== undefined) return;
     const want = takeQuestionFocus();
     if (want !== undefined) setFocusQuestion(want);
     const onFocus = () => {
@@ -1703,7 +1789,7 @@ export const CoordinatorThread = memo(function CoordinatorThread({
     };
     window.addEventListener(QUESTION_FOCUS_EVENT, onFocus);
     return () => window.removeEventListener(QUESTION_FOCUS_EVENT, onFocus);
-  }, []);
+  }, [threadId]);
   useEffect(() => {
     if (focusQuestion === undefined || chat.status.kind !== "ready") return;
     const card = document.querySelector<HTMLElement>(`[data-question-card="${focusQuestion}"]`);
@@ -1724,6 +1810,8 @@ export const CoordinatorThread = memo(function CoordinatorThread({
   useEffect(() => {
     if (!running) return;
     const onKey = (event: KeyboardEvent) => {
+      // The rename field owns Esc: it cancels the rename and never stops the turn (R6).
+      if ((event.target as Element | null)?.closest?.("[data-thread-rename]")) return;
       const overlayOpen =
         document.querySelector("[role=dialog], [role=menu], [role=listbox]") !== null;
       if (!isStopShortcut(event, { running, overlayOpen })) return;
@@ -1768,6 +1856,7 @@ export const CoordinatorThread = memo(function CoordinatorThread({
           onStop={chat.stop}
           row={pickers.row}
           running={chat.running}
+          threadMenu={threadMenu}
           variant={variant}
           view={coordinator}
         />
@@ -1799,16 +1888,43 @@ export const CoordinatorThread = memo(function CoordinatorThread({
             merges={merges}
             onAnswer={chat.answer}
             onOpenIssue={onOpenIssue}
-            onRetry={chat.retry}
+            // An archived thread sends nothing: its failed sends keep a Retry that is off.
+            onRetry={archived === undefined ? chat.retry : undefined}
             onRetryAnswer={chat.retryAnswer}
             onShowEarlier={chat.loadEarlier}
             state={chat.state}
             variant={variant}
           />
         )}
-        <div className={cn("mt-4", !wide && "mx-3 mb-3")}>
+        <div className={cn("mt-4 grid gap-2", !wide && "mx-3 mb-3")}>
+          {archived !== undefined && (
+            <div
+              className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted px-3 py-2 text-sm"
+              data-slot="thread-archived"
+            >
+              <ArchiveIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1">
+                <span className="font-medium">{archived.name}</span> is archived. Read it here, or
+                unarchive it to send again.
+              </span>
+              <Button
+                aria-keyshortcuts="Shift+A"
+                disabled={archived.busy}
+                onClick={archived.onUnarchive}
+                size="sm"
+                variant="outline"
+              >
+                <ArchiveRestoreIcon aria-hidden="true" />
+                Unarchive
+                <KeyHint keys={["⇧A"]} />
+              </Button>
+            </div>
+          )}
           <CoordinatorComposer
+            disabled={archived !== undefined}
             error={chat.sendError ?? pickers.error}
+            initialDraft={draft?.initial}
+            onDraftChange={draft?.onChange}
             onSend={chat.send}
             pickers={pickers.pickers}
             running={chat.running}

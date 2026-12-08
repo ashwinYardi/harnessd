@@ -223,11 +223,14 @@ async function main(): Promise<void> {
           await input.fill("Show the activity of a long turn.");
           await input.press("Enter");
         }
+        // Finished activity bodies mount on expansion, so their plan can only be found
+        // after the keyboard shortcut opens the fold.
+        if (!live) await page.keyboard.press("Control+o");
         await page
           .locator(helpers.detailReady(view))
           .first()
           .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
-        await page.keyboard.press("Control+o");
+        if (live) await page.keyboard.press("Control+o");
         const fold = live
           ? page.locator('[data-slot="coordinator-thinking"][data-running]').last()
           : page

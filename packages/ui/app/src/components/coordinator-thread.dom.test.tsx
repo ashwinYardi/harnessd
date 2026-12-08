@@ -2334,3 +2334,102 @@ test("the reconcile for a send accepted at seq 1 reads after=0, not the window, 
     postAnswer = undefined;
   }
 });
+
+test("a topic thread reads and sends with its id, and a 409 busy names the running thread", async () => {
+  postAnswer = {
+    status: 409,
+    body: {
+      error: "busy",
+      message: "A coordinator chat turn is running.",
+      fields: { threadId: "t-other" },
+    },
+  };
+  const names: Record<string, string> = { "t-other": "Release notes" };
+  await render(
+    <CoordinatorThread
+      describeBusy={(runningId) =>
+        `A turn is running in ${names[runningId ?? ""] ?? "another thread"}. Send again when it ends.`
+      }
+      mainId="main-id"
+      threadId="t-here"
+      variant="view"
+    />,
+  );
+  await flush();
+  const area = document.querySelector<HTMLTextAreaElement>(
+    'textarea[data-slot="coordinator-input"]',
+  );
+  if (area === null) throw new Error("the composer textarea is missing");
+  type(area, "Draft the release notes");
+  await act(async () => {
+    area.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+    );
+  });
+  await flush();
+  const sent = posts.find((p) => p.url.endsWith("/api/coordinator/messages"));
+  expect((sent?.body as { threadId?: string } | undefined)?.threadId).toBe("t-here");
+  // The composer's inline line names the running thread, not a bare busy.
+  const form = document.querySelector('[data-slot="coordinator-composer"]');
+  expect(form?.textContent).toContain("A turn is running in Release notes.");
+});
+
+test("events of another thread stay out, and Main's id counts as Main", async () => {
+  await render(<CoordinatorThread mainId="main-id" variant="view" />);
+  await flush();
+  await act(async () => {
+    pushFrame("coordinator.message", {
+      v: 1,
+      seq: 40,
+      id: "x40",
+      at: at(0),
+      turnId: "tx",
+      type: "assistant",
+      text: "Topic-only line.",
+      threadId: "t-other",
+    });
+    pushFrame("coordinator.message", {
+      v: 1,
+      seq: 41,
+      id: "x41",
+      at: at(0),
+      turnId: "ty",
+      type: "assistant",
+      text: "Main stamped line.",
+      threadId: "main-id",
+    });
+  });
+  await flush();
+  const thread = document.querySelector('[data-slot="coordinator-thread"]')?.textContent ?? "";
+  expect(thread).not.toContain("Topic-only line.");
+  expect(thread).toContain("Main stamped line.");
+});
+
+test("an archived thread stays readable, its composer is off, and Unarchive acts", async () => {
+  let unarchived = 0;
+  await render(
+    <CoordinatorThread
+      archived={{ name: "Old migration", busy: false, onUnarchive: () => unarchived++ }}
+      threadId="t-old"
+      variant="view"
+    />,
+  );
+  await flush();
+  // The thread's items still render.
+  expect(document.querySelector('[data-slot="coordinator-thread"]')?.textContent).toContain(
+    "sits in Ready",
+  );
+  const area = document.querySelector<HTMLTextAreaElement>(
+    'textarea[data-slot="coordinator-input"]',
+  );
+  expect(area?.disabled).toBe(true);
+  expect(area?.placeholder).toBe("This thread is archived");
+  const send = document.querySelector<HTMLButtonElement>('button[aria-label="Send"]');
+  expect(send?.disabled).toBe(true);
+  const banner = document.querySelector('[data-slot="thread-archived"]');
+  expect(banner?.textContent).toContain("Old migration is archived");
+  await act(async () => {
+    banner?.querySelector("button")?.click();
+  });
+  expect(unarchived).toBe(1);
+});

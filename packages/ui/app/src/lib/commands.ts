@@ -227,3 +227,94 @@ export function projectCommands(
     },
   ];
 }
+
+/** The keys of the thread commands (MET-1029): Shift and a letter, only on the Coordinator view. */
+export const THREAD_KEYS = {
+  new: "N",
+  switch: "S",
+  rename: "R",
+  archive: "A",
+} as const;
+
+/** What the thread commands act on: the selected thread and the others to switch to. */
+export interface ThreadCommandState {
+  /** The selected thread's name; Main when it is Main. */
+  selectedName: string;
+  /** True when Main is selected: rename and archive are off. */
+  isMain: boolean;
+  /** True when the selected thread is archived: the archive command reads Unarchive. */
+  archived: boolean;
+  /** True while a list write runs: every write command is off. */
+  busy?: boolean;
+  /** The threads to switch to, in list order, the selected one included. */
+  threads: ReadonlyArray<{ id: string | undefined; name: string; selected: boolean }>;
+}
+
+export interface ThreadCommandActions {
+  create: () => void;
+  focusList: () => void;
+  rename: () => void;
+  toggleArchive: () => void;
+  switchTo: (id: string | undefined) => void;
+}
+
+/**
+ * The Coordinator view's thread commands (MET-1029): New thread, Switch thread, Rename
+ * thread, Archive (or Unarchive) thread, each with its Shift key, then one "Switch to
+ * <name>" per thread. Main cannot be renamed or archived, so those are disabled on Main.
+ */
+export function threadCommands(
+  state: ThreadCommandState,
+  run: ThreadCommandActions,
+): ViewCommand[] {
+  const busy = state.busy === true;
+  return [
+    {
+      id: "thread-new",
+      title: "New thread",
+      group: "Coordinator",
+      keywords: ["thread", "topic", "chat", "create", "coordinator"],
+      shortcut: `Shift ${THREAD_KEYS.new}`,
+      disabled: busy,
+      run: run.create,
+    },
+    {
+      id: "thread-switch",
+      title: "Switch thread",
+      group: "Coordinator",
+      keywords: ["thread", "topic", "chat", "open", "list"],
+      shortcut: `Shift ${THREAD_KEYS.switch}`,
+      run: run.focusList,
+    },
+    {
+      id: "thread-rename",
+      title: `Rename thread${state.isMain ? "" : ` ${state.selectedName}`}`,
+      group: "Coordinator",
+      keywords: ["thread", "name", "rename", "edit"],
+      shortcut: `Shift ${THREAD_KEYS.rename}`,
+      disabled: busy || state.isMain,
+      run: run.rename,
+    },
+    {
+      id: "thread-archive",
+      title: state.archived
+        ? `Unarchive thread ${state.selectedName}`
+        : `Archive thread${state.isMain ? "" : ` ${state.selectedName}`}`,
+      group: "Coordinator",
+      keywords: ["thread", "archive", "unarchive", "hide", "restore"],
+      shortcut: `Shift ${THREAD_KEYS.archive}`,
+      disabled: busy || state.isMain,
+      run: run.toggleArchive,
+    },
+    ...state.threads.map(
+      (thread): ViewCommand => ({
+        id: `thread-open-${thread.id ?? "main"}`,
+        title: `Switch to thread ${thread.name}`,
+        group: "Coordinator",
+        keywords: ["thread", "switch", "open", "chat"],
+        disabled: thread.selected,
+        run: () => run.switchTo(thread.id),
+      }),
+    ),
+  ];
+}
