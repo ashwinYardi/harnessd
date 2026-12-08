@@ -41,7 +41,7 @@ export function linearScope(config: MergedConfig): ListReadyOptions | undefined 
 
 export const linearEntry: TaskSourceEntry = {
   id: "linear",
-  checks: ["linear.key", "linear.team", "linear.states"],
+  checks: ["linear.key", "linear.team", "linear.states", "linear.adopted"],
   create({ config, linearKey }) {
     const scope = linearScope(config);
     return new LinearClient({
@@ -51,6 +51,20 @@ export const linearEntry: TaskSourceEntry = {
         return key;
       },
       ...(scope ? { scope } : {}),
+      ...(config.linear.states === undefined ? {} : { states: config.linear.states }),
+      // D-096: an adopted milestone and area labels fill a new issue that names neither.
+      ...(config.linear.milestone === undefined && config.linear.area_labels === undefined
+        ? {}
+        : {
+            defaults: {
+              ...(config.linear.milestone === undefined
+                ? {}
+                : { milestone: config.linear.milestone }),
+              ...(config.linear.area_labels === undefined
+                ? {}
+                : { areaLabels: config.linear.area_labels }),
+            },
+          }),
     });
   },
 };

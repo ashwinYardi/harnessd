@@ -156,6 +156,8 @@ async function makeApp(
     cliBin?: string;
     /** A fake loop, board and stream timer clock (D-094). */
     clock?: LoopClock;
+    /** The fetch the status engine and the Linear survey route use. */
+    statusFetch?: typeof fetch;
     /** Files to write before the app starts, by path relative to the temp root. */
     files?: (root: { repo: string; globalDir: string }) => Record<string, string>;
   } = {},
@@ -196,7 +198,12 @@ async function makeApp(
     globalDir,
     env,
     config,
-    status: { repoDir: repo, globalDir, env },
+    status: {
+      repoDir: repo,
+      globalDir,
+      env,
+      ...(options.statusFetch === undefined ? {} : { fetch: options.statusFetch }),
+    },
     checks: options.checks ?? (async (): Promise<Check[]> => []),
     log: () => {},
     ...(options.github ? { github: options.github } : {}),
@@ -226,6 +233,7 @@ const OLD_ROUTES = [
   "GET /api/issues/:key",
   "POST /api/coordinator/messages",
   "GET /api/coordinator/messages",
+  "POST /api/coordinator/questions",
   "POST /api/coordinator/stop",
   "POST /api/coordinator/questions/:id/answer",
   "GET /api/coordinator/state",
@@ -279,6 +287,7 @@ const PROJECT_ROUTES = [
   "GET /api/issues/:key",
   "POST /api/coordinator/messages",
   "GET /api/coordinator/messages",
+  "POST /api/coordinator/questions",
   "POST /api/coordinator/stop",
   "POST /api/coordinator/questions/:id/answer",
   "GET /api/coordinator/state",
@@ -320,6 +329,12 @@ test("createApp holds every method and path of the routes runLoop served", async
         // MET-410 review R1: the Project's own settings reads, scoped only.
         "GET /api/projects/:project/status",
         "GET /api/projects/:project/task-source",
+        // MET-459: the read-only Linear workspace survey.
+        "GET /api/projects/:project/linear/survey",
+        // MET-460: the saved mapping, the proposal turn and the adopt write.
+        "GET /api/projects/:project/linear/adoption",
+        "POST /api/projects/:project/linear/propose",
+        "POST /api/projects/:project/linear/adopt",
         ...scoped,
       ].sort(),
     );
@@ -1311,7 +1326,405 @@ test("GET /api/studio returns an empty snapshot during setup", async () => {
   }
 });
 
-// --- MET-399: POST /api/harnesses/<id>/hold/end ------------------------------------
+// --- MET-459: GET /api/projects/<name>/linear/survey --------------------------------
+
+test("the Project's Linear survey route answers the workspace through its own key (MET-459)", async () => {
+  const seen: string[] = [];
+  const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { query: string };
+    seen.push(body.query);
+    if (/query SurveyIssues/.test(body.query)) {
+      return Response.json({
+        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
+      });
+    }
+    return Response.json({
+      data: {
+        teams: {
+          nodes: [
+            {
+              id: "team-1",
+              key: "OPS",
+              name: "Operations",
+              states: { nodes: [{ id: "s1", name: "Todo", type: "unstarted", position: 0 }] },
+              labels: { nodes: [{ id: "l1", name: "area:api" }] },
+              projects: {
+                nodes: [
+                  {
+                    id: "p1",
+                    name: "Atlas",
+                    projectMilestones: { nodes: [{ id: "m1", name: "Beta" }] },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    });
+  }) as typeof fetch;
+  const { app } = await makeApp({
+    key: "lin_api_project",
+    statusFetch,
+    files: ({ repo, globalDir }) => ({
+      [join(globalDir, "projects", "app", "config.toml")]: [
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n"),
+    }),
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/survey`);
+    assert.equal(answer.status, 200);
+    const body = (await answer.json()) as { teams: Array<{ key: string; states: unknown[] }> };
+    assert.equal(body.teams[0]?.key, "OPS");
+    assert.equal(body.teams[0]?.states.length, 1);
+    assert.match(seen[0] ?? "", /query SurveyTeams/);
+
+    const unknown = await fetch(`${daemon.url}/api/projects/zzz/linear/survey`);
+    assert.equal(unknown.status, 404);
+    assert.equal(((await unknown.json()) as { error: string }).error, "unknown_project");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("the survey route answers 409 linear_key_missing and 502 linear_error (MET-459)", async () => {
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
+    [join(globalDir, "projects", "app", "config.toml")]: [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      "",
+    ].join("\n"),
+  });
+
+  const noKey = await makeApp({ files });
+  const noKeyDaemon = await startDaemon({ routes: noKey.app.routes });
+  try {
+    const answer = await fetch(`${noKeyDaemon.url}/api/projects/app/linear/survey`);
+    assert.equal(answer.status, 409);
+    assert.equal(((await answer.json()) as { error: string }).error, "linear_key_missing");
+  } finally {
+    await noKeyDaemon.close();
+    noKey.app.close();
+  }
+
+  const failing = await makeApp({
+    key: "lin_api_project",
+    files,
+    statusFetch: (async () =>
+      Response.json({ errors: [{ message: "Linear is down." }] })) as unknown as typeof fetch,
+  });
+  const failingDaemon = await startDaemon({ routes: failing.app.routes });
+  try {
+    const answer = await fetch(`${failingDaemon.url}/api/projects/app/linear/survey`);
+    assert.equal(answer.status, 502);
+    const body = (await answer.json()) as { error: string; message: string };
+    assert.equal(body.error, "linear_error");
+    assert.match(body.message, /Linear is down/);
+  } finally {
+    await failingDaemon.close();
+    failing.app.close();
+  }
+});
+
+// --- MET-460: the adopt, adoption and propose routes --------------------------------
+
+test("the adopt route answers 400 with the unknown names and writes nothing (MET-460)", async () => {
+  const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { query: string };
+    if (/query SurveyIssues/.test(body.query)) {
+      return Response.json({
+        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
+      });
+    }
+    return Response.json({
+      data: {
+        teams: {
+          nodes: [
+            {
+              id: "team-1",
+              key: "OPS",
+              name: "Operations",
+              states: { nodes: [{ id: "s1", name: "Todo", type: "unstarted", position: 0 }] },
+              labels: { nodes: [{ id: "l1", name: "area:api" }] },
+              projects: { nodes: [{ id: "p1", name: "Atlas", projectMilestones: { nodes: [] } }] },
+            },
+          ],
+        },
+      },
+    });
+  }) as typeof fetch;
+  let configText = "";
+  let configPath = "";
+  const { app } = await makeApp({
+    key: "lin_api_project",
+    statusFetch,
+    files: ({ repo, globalDir }) => {
+      configPath = join(globalDir, "projects", "app", "config.toml");
+      configText = [
+        "# keep",
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n");
+      return { [configPath]: configText };
+    },
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        project: "Nope",
+        states: { ready: "Nowhere" },
+        area_labels: ["area:none"],
+      }),
+    });
+    assert.equal(answer.status, 400);
+    const body = (await answer.json()) as {
+      error: string;
+      fields?: Record<string, string>;
+    };
+    assert.equal(body.error, "invalid_body");
+    assert.equal(body.fields?.project !== undefined, true);
+    assert.equal(body.fields?.["states.ready"] !== undefined, true);
+    assert.equal(body.fields?.area_labels !== undefined, true);
+    assert.equal(readFileSync(configPath, "utf8"), configText, "a refused adopt writes nothing");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("adopt refuses a repo task_source that would win after a restart (MET-460 R4)", async () => {
+  let configText = "";
+  let configPath = "";
+  const statusFetch = (async () => {
+    throw new Error("the adopt route must check the source before any Linear read");
+  }) as typeof fetch;
+  const { app } = await makeApp({
+    key: "lin_api_project",
+    statusFetch,
+    files: ({ repo, globalDir }) => {
+      configPath = join(globalDir, "projects", "app", "config.toml");
+      configText = [
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n");
+      return {
+        // The repo layer merges last, so an explicit markdown there wins after a restart.
+        [join(repo, ".harnessd", "config.toml")]: 'task_source = "markdown"\n',
+        [configPath]: configText,
+      };
+    },
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        states: {
+          backlog: "Backlog",
+          ready: "Todo",
+          in_progress: "Doing",
+          in_review: "Blocked",
+          done: "Done",
+          needs_input: "Needs input",
+          canceled: "Canceled",
+        },
+        createStates: ["backlog", "needs_input"],
+      }),
+    });
+    assert.equal(answer.status, 409);
+    const body = (await answer.json()) as { error: string; message: string };
+    assert.equal(body.error, "task_source_conflict");
+    assert.match(body.message, /\.harnessd\/config\.toml/);
+    assert.match(body.message, /task_source = "markdown"/);
+    assert.equal(readFileSync(configPath, "utf8"), configText, "a refused adopt writes nothing");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("adopt refuses a repo [linear] team that differs from the confirmed one, before any write (MET-460)", async () => {
+  const teams = (key: string, id: string) => ({
+    id,
+    key,
+    name: key,
+    states: {
+      nodes: [
+        { id: `${id}-backlog`, name: "Backlog", type: "backlog", position: 0 },
+        { id: `${id}-todo`, name: "Todo", type: "unstarted", position: 1 },
+        { id: `${id}-doing`, name: "Doing", type: "started", position: 2 },
+        { id: `${id}-review`, name: "Review", type: "started", position: 3 },
+        { id: `${id}-done`, name: "Done", type: "completed", position: 4 },
+        { id: `${id}-input`, name: "Needs input", type: "started", position: 5 },
+        { id: `${id}-canceled`, name: "Canceled", type: "canceled", position: 6 },
+      ],
+    },
+    labels: { nodes: [{ id: `${id}-label`, name: "area:api" }] },
+    projects: { nodes: [] },
+  });
+  let mutations = 0;
+  const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { query: string };
+    if (/^\s*mutation/.test(body.query)) mutations += 1;
+    if (/query SurveyIssues/.test(body.query)) {
+      return Response.json({
+        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
+      });
+    }
+    return Response.json({
+      data: {
+        teams: { nodes: [teams("OPS", "team-ops"), teams("WEB", "team-web")] },
+      },
+    });
+  }) as typeof fetch;
+  let configText = "";
+  let configPath = "";
+  const { app } = await makeApp({
+    key: "lin_api_project",
+    statusFetch,
+    files: ({ repo, globalDir }) => {
+      configPath = join(globalDir, "projects", "app", "config.toml");
+      configText = [
+        `repos = [${JSON.stringify(repo)}]`,
+        'task_source = "linear"',
+        "",
+        "[linear]",
+        'team_id = "OPS"',
+        "",
+      ].join("\n");
+      return {
+        // The repo layer merges last, so its team would win over the confirmed OPS.
+        [join(repo, ".harnessd", "config.toml")]:
+          'task_source = "linear"\n\n[linear]\nteam_id = "WEB"\n',
+        [configPath]: configText,
+      };
+    },
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adopt`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        team_id: "OPS",
+        states: {
+          backlog: "Icebox",
+          ready: "Todo",
+          in_progress: "Doing",
+          in_review: "Review",
+          done: "Done",
+          needs_input: "Needs input",
+          canceled: "Canceled",
+        },
+        createStates: ["backlog"],
+      }),
+    });
+    assert.equal(answer.status, 409, await answer.clone().text());
+    const body = (await answer.json()) as { error: string; message: string };
+    assert.equal(body.error, "linear_mapping_conflict");
+    assert.match(body.message, /\.harnessd\/config\.toml/);
+    assert.match(body.message, /team_id = "WEB"/);
+    assert.match(body.message, /OPS/);
+    assert.equal(readFileSync(configPath, "utf8"), configText, "a refused adopt writes nothing");
+    assert.equal(mutations, 0, "a refused adopt creates no remote state");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("GET adoption answers the saved mapping, unadopted before a confirmation (MET-460)", async () => {
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
+    [join(globalDir, "projects", "app", "config.toml")]: [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      'milestone = "Beta"',
+      "",
+    ].join("\n"),
+  });
+  const { app } = await makeApp({ files });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/linear/adoption`);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(await answer.json(), {
+      team_id: "OPS",
+      milestone: "Beta",
+      adopted: false,
+    });
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("GET adoption follows the linear.adopted check, not adopted_at alone (MET-460 R11)", async () => {
+  let state: Check["state"] = "ok";
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
+    [join(globalDir, "projects", "app", "config.toml")]: [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "",
+      "[linear]",
+      'team_id = "OPS"',
+      'adopted_at = "2026-12-06T10:00:00.000Z"',
+      "",
+    ].join("\n"),
+  });
+  const { app } = await makeApp({
+    files,
+    checks: async () => [
+      {
+        id: "linear.adopted",
+        state,
+        detail: state === "ok" ? "workspace adopted" : "no key is saved",
+        fix: state === "ok" ? "" : "Paste a Linear key.",
+      },
+    ],
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const okAnswer = await fetch(`${daemon.url}/api/projects/app/linear/adoption`);
+    assert.equal(((await okAnswer.json()) as { adopted: boolean }).adopted, true);
+
+    state = "missing";
+    const missing = await fetch(`${daemon.url}/api/projects/app/linear/adoption`);
+    const body = (await missing.json()) as { adopted: boolean; reason?: string };
+    assert.equal(body.adopted, false);
+    assert.match(body.reason ?? "", /no key/);
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
 
 const postJson = (url: string, body: unknown) =>
   fetch(url, {

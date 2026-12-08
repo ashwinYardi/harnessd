@@ -4,7 +4,8 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { defaultGlobalDir, isProjectName } from "@harnessd/daemon";
+import type { Readable } from "node:stream";
+import { defaultGlobalDir, findProjectForRepo, isProjectName } from "@harnessd/daemon";
 import { createDaemonClient, DaemonError, PROJECT_ENV, projectPath } from "./daemon-client.ts";
 
 export interface CtlIO {
@@ -12,6 +13,8 @@ export interface CtlIO {
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   fetch?: typeof fetch;
+  /** The stream `--json -` reads; defaults to process.stdin. */
+  stdin?: Readable;
 }
 
 export const CTL_USAGE = `Usage: harnessd ctl [--project <name>] <command>
@@ -39,6 +42,10 @@ Commands:
   pause [--reason <text>]
   resume
   status                        The loop and the pause flag
+  linear survey                 The Linear workspace the Project's key reaches, read only
+  linear adopt --json <file|->  Save the Linear mapping the owner confirmed in chat
+  question --text <text> [--options "A,B"] [--recommendation <text>]
+                                Post a question card in the coordinator chat
   hold end <harness>            End a usage-limit hold: opencode, codex or claude-code`;
 
 const NO_DAEMON = "No harnessd daemon is running. Start it with harnessd run.";
@@ -70,6 +77,10 @@ const VALUE_FLAGS = new Set([
   "--effort",
   "--skills",
   "--instructions-file",
+  "--json",
+  "--text",
+  "--options",
+  "--recommendation",
 ]);
 const BOOLEAN_FLAGS = new Set(["--top"]);
 
@@ -154,6 +165,34 @@ function one(parsed: Parsed, what: string, count = 1): void {
 
 async function readText(io: CtlIO, path: string): Promise<string> {
   return readFile(resolve(io.cwd ?? process.cwd(), path), "utf8");
+}
+
+/** Reads all of stdin, for `--json -`. */
+async function readStdin(io: CtlIO): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of io.stdin ?? process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** The `--json` body: a file, or `-` for stdin. A parse failure names no value. */
+async function readJson(io: CtlIO, path: string): Promise<unknown> {
+  const text = path === "-" ? await readStdin(io) : await readText(io, path);
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`--json is not valid JSON: ${(error as Error).message}`);
+  }
+}
+
+/** The Project a linear route acts on: `--project`, else the cwd repo's Project. */
+async function linearProject(io: CtlIO, project: string | undefined): Promise<string | undefined> {
+  if (project !== undefined) return project;
+  const env = io.env ?? process.env;
+  return (
+    await findProjectForRepo(defaultGlobalDir(env), io.cwd ?? process.cwd()).catch(() => undefined)
+  )?.name;
 }
 
 export async function runCtl(args: readonly string[], io: CtlIO): Promise<number> {
@@ -375,6 +414,25 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
           await createClient(io).post(`/api/harnesses/${encodeURIComponent(harness)}/hold/end`, {}),
         );
       }
+      case "question": {
+        const parsed = parseArgs(rest, new Set(["--text", "--options", "--recommendation"]));
+        one(parsed, "no positional arguments", 0);
+        const text = flag(parsed, "--text");
+        if (text === undefined || text.trim() === "") throw new UsageError("--text is required.");
+        const body: Record<string, unknown> = { question: text };
+        const options = flag(parsed, "--options");
+        if (options !== undefined) {
+          const list = options
+            .split(",")
+            .map((option) => option.trim())
+            .filter((option) => option !== "");
+          if (list.length === 0) throw new UsageError("--options needs at least one choice.");
+          body.options = list;
+        }
+        const recommendation = flag(parsed, "--recommendation");
+        if (recommendation !== undefined) body.recommendation = recommendation;
+        return needsDaemon(await createClient(io).post(scoped("/api/coordinator/questions"), body));
+      }
       case "status": {
         one(parseArgs(rest, new Set()), "no arguments", 0);
         const [loop, pause] = await Promise.all([
@@ -387,6 +445,51 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
         }
         print({ loop, pause });
         return 0;
+      }
+      case "linear": {
+        const parsed = parseArgs(rest, new Set(["--json"]));
+        one(parsed, "linear survey | linear adopt", 1);
+        if (parsed.positionals[0] === "survey") {
+          if (parsed.flags.has("--json")) throw new UsageError("survey takes no --json.");
+          // The route is scoped only: use --project, else the Project this cwd repo belongs to.
+          const name = await linearProject(io, project);
+          if (name === undefined) {
+            print({
+              error: "project_required",
+              message:
+                "No Project runs for this repo. Pass --project <name>, or set HARNESSD_PROJECT.",
+            });
+            return 1;
+          }
+          return needsDaemon(
+            await createClient(io).get(`/api/projects/${encodeURIComponent(name)}/linear/survey`),
+          );
+        }
+        if (parsed.positionals[0] === "adopt") {
+          const json = flag(parsed, "--json");
+          if (json === undefined) {
+            throw new UsageError("linear adopt needs --json <file|->.");
+          }
+          const name = await linearProject(io, project);
+          if (name === undefined) {
+            print({
+              error: "project_required",
+              message:
+                "No Project runs for this repo. Pass --project <name>, or set HARNESSD_PROJECT.",
+            });
+            return 1;
+          }
+          const body = await readJson(io, json);
+          return needsDaemon(
+            await createClient(io).post(
+              `/api/projects/${encodeURIComponent(name)}/linear/adopt`,
+              body,
+            ),
+          );
+        }
+        throw new UsageError(
+          `Unknown linear command "${parsed.positionals[0]}". Use linear survey or linear adopt.`,
+        );
       }
       default:
         throw new UsageError(`Unknown command "${command}". Run "harnessd ctl help".`);

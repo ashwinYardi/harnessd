@@ -262,8 +262,14 @@ export interface QuestionAnswererOptions {
   linear: () =>
     | { getIssue(issueId: string): Promise<{ key: string; state: string; url?: string }> }
     | undefined;
-  /** False in setup: the answer is 409 setup_incomplete. */
+  /** False in setup: a board question's answer is 409 setup_incomplete. */
   ready: () => boolean;
+  /**
+   * An adoption question (`issueKey` starts with `project:`) has no board issue. Its answer is
+   * recorded in the chat and this callback sends it to the coordinator, which may run in setup
+   * (MET-460 R1/R3).
+   */
+  onAdoptionAnswer?: (question: CoordinatorQuestionItem, answer: string) => void | Promise<void>;
   log: (line: string) => void;
   now?: () => Date;
   ttlMs?: number;
@@ -347,15 +353,18 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
   }
 
   async function answer(questionId: string, input: AnswerInput): Promise<CoordinatorAnswerItem> {
-    if (!options.ready()) {
+    const feed = options.feed;
+    const found = feed.question(questionId);
+    // An adoption card belongs to the Project, not a board issue, and runs in setup (MET-460).
+    const adoption = found?.issueKey.startsWith("project:") ?? false;
+    if (!adoption && !options.ready()) {
       throw new HttpError(
         409,
         "setup_incomplete",
         "The loop has not started. Finish setup in Settings.",
       );
     }
-    const feed = options.feed;
-    const question = feed.question(questionId);
+    const question = found;
     if (question === undefined) {
       throw new HttpError(404, "not_found", `No question ${questionId} in the chat.`);
     }
@@ -411,6 +420,20 @@ export function createQuestionAnswerer(options: QuestionAnswererOptions) {
       throw new HttpError(400, "invalid_body", "the request body is invalid", {
         option: "Not one of this question's options.",
       });
+    }
+    if (adoption) {
+      // No board write and no Needs input parent: the owner's choice is the confirmation the
+      // proposal turn waits for. Send it first, so a busy chat leaves the card open to retry.
+      await options.onAdoptionAnswer?.(question, text);
+      const item = await feed.appendAnswer({
+        questionId,
+        answer: text,
+        ...(attempt.option === undefined ? {} : { option: attempt.option }),
+      });
+      const expiresAt = now().getTime() + ttlMs;
+      saved.set(cacheKey, { hash: bodyHashValue, answer: item, expiresAt });
+      options.log(`coordinator chat: adoption question ${question.id} answered: ${text}`);
+      return item;
     }
     // The writes are resumable by stage (review R2): progress recorded after each
     // success lets a same-key retry continue where the failure stopped it, so the
@@ -584,6 +607,8 @@ export interface SweepOptions {
 export async function sweepResolvedOutside(options: SweepOptions): Promise<void> {
   await options.feed.load();
   for (const question of options.feed.openQuestions()) {
+    // An adoption card names the Project, not a board issue; only the answer route closes it.
+    if (question.issueKey.startsWith("project:")) continue;
     const answerStarted = () =>
       options.feed.isAnswerInFlight(question.id) ||
       options.feed.answerProgress(question.id) !== undefined ||

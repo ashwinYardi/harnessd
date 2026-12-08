@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { linearStateInverse } from "@harnessd/shared";
 import {
   compareByPriority,
   compareQueueOrder,
   parseDoneWhen,
   parseIssue,
+  parseLinkedIssue,
   parseSize,
   type RawIssue,
   replaceDoneWhen,
@@ -179,6 +181,49 @@ test("parseIssue leaves sortOrder undefined when Linear sends none", () => {
     createdAt: "2026-11-01T00:00:00.000Z",
   });
   assert.equal(issue.sortOrder, undefined);
+});
+
+test("parseIssue maps a Linear state back to its harnessd name and keeps the raw name (D-096)", () => {
+  const states = linearStateInverse({ ready: "Todo", needs_input: "Blocked" });
+  const raw: RawIssue = {
+    id: "u3",
+    identifier: "OPS-3",
+    title: "Mapped",
+    url: "https://linear.app/x/issue/ops-3",
+    createdAt: "2026-11-01T00:00:00.000Z",
+    state: { name: "Todo" },
+    inverseRelations: {
+      nodes: [
+        {
+          type: "blocks",
+          issue: { identifier: "OPS-4", state: { type: "started", name: "Blocked" } },
+        },
+      ],
+    },
+  };
+  const issue = parseIssue(raw, states);
+  assert.equal(issue.state, "Ready");
+  assert.equal(issue.linearState, "Todo");
+
+  const linked = parseLinkedIssue(raw, states);
+  assert.equal(linked.blockers[0]?.state, "Needs input");
+});
+
+test("parseIssue passes an unmapped Linear state through and still keeps the raw name (D-096)", () => {
+  const states = linearStateInverse({ ready: "Todo" });
+  const issue = parseIssue(
+    {
+      id: "u4",
+      identifier: "OPS-4",
+      title: "Custom",
+      url: "https://linear.app/x/issue/ops-4",
+      createdAt: "2026-11-01T00:00:00.000Z",
+      state: { name: "Triage" },
+    },
+    states,
+  );
+  assert.equal(issue.state, "Triage");
+  assert.equal(issue.linearState, "Triage");
 });
 
 test("compareByPriority puts urgent first, none last, then oldest", () => {

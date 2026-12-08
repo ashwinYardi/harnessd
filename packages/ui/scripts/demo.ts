@@ -2172,11 +2172,10 @@ function liveProject(name: string): DemoProject {
 
 /**
  * A running Project with nothing admitted and a Ready issue to dispatch (MET-411, D-092):
- * the scheduler denied it a slot, so the log holds its wait line in the scheduler's own
- * wording, and its lane shows it while the holders build.
+ * the scheduler denied it a slot, so its studio snapshot carries the live slot wait
+ * (MET-446), and its lane shows it while the holders build.
  */
 function waitingProject(name: string): DemoProject {
-  logs.push(`${name} waits, harnessd, web are building`);
   const projectBus = createEventBus({ instanceId: `demo-${name}` });
   const idleLoop: LoopSnapshot = {
     lastPollAt: ago(0.3),
@@ -2205,7 +2204,12 @@ function waitingProject(name: string): DemoProject {
     agents: () => idleAgents,
     logs,
     publishLogs: false,
-    studio: async () => ({ lanes: [], merges: [], at: new Date().toISOString() }),
+    studio: async () => ({
+      lanes: [],
+      merges: [],
+      at: new Date().toISOString(),
+      slotWait: { holders: ["harnessd", "web"] },
+    }),
   });
   projectBus.publish({ type: "pause", data: paused });
   projectBus.publish({ type: "loop", data: { state: "running", blocking: [], repo: name } });

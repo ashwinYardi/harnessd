@@ -10,6 +10,7 @@ import type {
   CoordinatorItem,
   HarnessAdapter,
   HarnessId,
+  LinearConfig,
   RunResult,
   Task,
   TokenUsage,
@@ -24,6 +25,7 @@ import {
   createCoordinatorChat,
   summaryFromItems,
 } from "./chat.ts";
+import { linearAdoptionNote } from "./chat-prompt.ts";
 import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
 
 const FAKE_CLAUDE = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
@@ -179,12 +181,14 @@ function config(
   harness: HarnessId = "claude-code",
   fallback?: HarnessId,
   fallbacks?: Array<{ harness: HarnessId; model?: string }>,
+  linear?: () => LinearConfig | undefined,
 ): ReturnType<typeof mergeLayers> {
+  const linearConfig = linear?.();
   return mergeLayers([
     {
       scope: "repo",
       dir: "/repo/.harnessd",
-      settings: {},
+      settings: linearConfig === undefined ? {} : { linear: linearConfig },
       agents: {
         coordinator: {
           harness,
@@ -221,6 +225,10 @@ function makeChat(options: {
   ready?: boolean;
   path?: string;
   taskSource?: "linear" | "markdown";
+  /** A Markdown Project with a Linear key connected still gets the adoption instructions. */
+  linearKeyConnected?: () => boolean;
+  /** The current merged [linear] mapping, for a mapping change between turns (R5). */
+  linear?: () => LinearConfig | undefined;
   /** A Project chat: its folder and name (MET-407). */
   project?: { dir: string; name: string };
 }): Harness {
@@ -249,7 +257,11 @@ function makeChat(options: {
     ...(options.taskSource === undefined
       ? {}
       : { taskSource: () => options.taskSource ?? "linear" }),
-    config: () => config(options.harness ?? "claude-code", options.fallback, options.fallbacks),
+    ...(options.linearKeyConnected === undefined
+      ? {}
+      : { linearKeyConnected: options.linearKeyConnected }),
+    config: () =>
+      config(options.harness ?? "claude-code", options.fallback, options.fallbacks, options.linear),
     ...(options.held === undefined ? {} : { held: options.held }),
     adapters: () => adapters,
     bus,
@@ -411,6 +423,77 @@ test("a message in setup answers 409 setup_incomplete", async () => {
   );
 });
 
+test("linearConnected posts one notice and one survey turn; a busy chat gets only the notice", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const first = await h.chat.linearConnected();
+  assert.equal(first.notice.type, "notice");
+  assert.equal(first.notice.reason, "A Linear workspace was connected");
+  assert.equal(first.notice.nextStep, "Read the proposal and confirm it in this chat");
+  assert.ok(first.turn !== undefined);
+
+  // The first survey turn is still running: the second connect appends no second turn.
+  const second = await h.chat.linearConnected();
+  assert.equal(second.turn, undefined);
+
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /Run harnessd ctl linear survey/);
+  run.finish({ text: "Here is the proposal." });
+  await idle(h.chat);
+
+  const history = await h.chat.history();
+  assert.equal(history.items.filter((item) => item.type === "notice").length, 2);
+  assert.equal(
+    history.items.some(
+      (item) => item.type === "assistant" && item.text === "Here is the proposal.",
+    ),
+    true,
+  );
+});
+
+test("the adoption turn runs while the Project is in setup; a normal message still 409", async () => {
+  const { home, repo } = await tempRoot();
+  // The same false ready covers a fresh Project in setup and a loop blocked by linear.adopted:
+  // neither has an active loop, and both must still let the owner get the proposal.
+  const h = makeChat({ home, repo, ready: false });
+  await rejectsCode(
+    h.chat.post({ text: "Hello.", idempotencyKey: "key-setup-normal" }),
+    "setup_incomplete",
+  );
+  const connected = await h.chat.linearConnected();
+  assert.ok(connected.turn !== undefined);
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /harnessd ctl linear survey/);
+  run.finish({ text: "Proposal." });
+  await idle(h.chat);
+
+  const proposed = await h.chat.proposeLinear();
+  assert.equal(typeof proposed.turnId, "string");
+  const run2 = await waitFor(() => h.fake.runs[1]);
+  run2.finish({ text: "Proposal again." });
+  await idle(h.chat);
+
+  // The owner's confirmation comes back as an adoption turn, still with no active loop.
+  const confirmed = await h.chat.postAdoption('Owner answer to "Confirm this mapping?": Confirm');
+  assert.equal(typeof confirmed.turnId, "string");
+  const run3 = await waitFor(() => h.fake.runs[2]);
+  assert.match(run3.task.prompt, /Owner answer to "Confirm this mapping\?": Confirm/);
+  run3.finish({ text: "Adopted." });
+  await idle(h.chat);
+});
+
+test("proposeLinear starts the survey turn and answers busy while one runs (MET-460)", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const started = await h.chat.proposeLinear();
+  assert.equal(typeof started.turnId, "string");
+  await rejectsCode(h.chat.proposeLinear(), "busy");
+  const run = await waitFor(() => h.fake.runs[0]);
+  assert.match(run.task.prompt, /A Linear workspace was connected/);
+  run.finish({ text: "Proposed." });
+  await idle(h.chat);
+});
+
 test("the base prompt names the active task source and drops Linear wording for markdown (MET-392)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo, taskSource: "markdown" });
@@ -431,6 +514,106 @@ test("the base prompt names the active task source and drops Linear wording for 
   await linear.chat.post({ text: "hello", idempotencyKey: "key-ln-0001" });
   const run2 = await waitFor(() => linear.fake.runs[0]);
   assert.match(run2.task.prompt, /The task source is Linear/);
+
+  // A Markdown Project that saved a Linear key still gets the proposal instructions.
+  const { home: home3, repo: repo3 } = await tempRoot();
+  const connected = makeChat({
+    home: home3,
+    repo: repo3,
+    taskSource: "markdown",
+    linearKeyConnected: () => true,
+  });
+  await connected.chat.post({ text: "hello", idempotencyKey: "key-md-0002" });
+  const run3 = await waitFor(() => connected.fake.runs[0]);
+  assert.match(run3.task.prompt, /## Linear workspace/);
+  assert.match(run3.task.prompt, /harnessd ctl linear adopt/);
+});
+
+test("a resumed chat opened before the key gets the adoption instructions on the proposal turn (MET-460 R4)", async () => {
+  const { home, repo } = await tempRoot();
+  let connected = false;
+  const h = makeChat({
+    home,
+    repo,
+    taskSource: "markdown",
+    linearKeyConnected: () => connected,
+  });
+  // Open the session before any Linear key: its base prompt has no adoption workflow.
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-before-connect" });
+  const first = await waitFor(() => h.fake.runs[0]);
+  first.finish({ text: "Hello.", sessionId: "session-before" });
+  await idle(h.chat);
+
+  connected = true;
+  const connectedTurn = await h.chat.linearConnected();
+  assert.ok(connectedTurn.turn !== undefined);
+  const run = await waitFor(() => h.fake.runs[1]);
+  assert.equal(run.task.resumeSessionId, "session-before", "the turn resumes the open session");
+  assert.match(run.task.prompt, /Run harnessd ctl linear survey/);
+  assert.match(run.task.prompt, /question card/);
+  assert.match(run.task.prompt, /final confirmation card/);
+  assert.match(run.task.prompt, /harnessd ctl linear adopt --json/);
+  run.finish({ text: "Here is the proposal.", sessionId: "session-before" });
+  await idle(h.chat);
+});
+
+test("a mapping changed through ctl refreshes the resumed filing guidance (MET-460 R5)", async () => {
+  const { home, repo } = await tempRoot();
+  let mapping: LinearConfig | undefined;
+  const h = makeChat({ home, repo, linear: () => mapping });
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-map-before" });
+  const first = await waitFor(() => h.fake.runs[0]);
+  first.finish({ text: "Hello.", sessionId: "session-mapping" });
+  await idle(h.chat);
+
+  // The adopt route changes the mapping while this session stays open.
+  mapping = {
+    team_id: "OPS",
+    adopted: true,
+    adopted_at: "2026-12-06T10:00:00.000Z",
+    states: { ready: "Todo" },
+    title_pattern: "[New] Title",
+    body_template: "## New body",
+  };
+  await h.chat.post({ text: "File the next issue.", idempotencyKey: "key-map-after" });
+  const run = await waitFor(() => h.fake.runs[1]);
+  assert.equal(run.task.resumeSessionId, "session-mapping", "the session is resumed");
+  assert.match(run.task.prompt, /New issue titles follow: \[New\] Title/);
+  assert.match(run.task.prompt, /New issue bodies follow this template:\n\n## New body/);
+  run.finish({ text: "Filed it.", sessionId: "session-mapping" });
+  await idle(h.chat);
+});
+
+test("linearAdoptionNote asks for a proposal before adoption and names the adopted pattern after (MET-460)", () => {
+  const before = linearAdoptionNote({ team_id: "OPS" });
+  assert.match(before, /harnessd ctl linear survey/);
+  assert.match(before, /Needs input/);
+  assert.match(before, /harnessd ctl linear adopt --json/);
+  assert.match(before, /Never edit config\.toml by hand/);
+  // R1: every proposal ends with a confirmation card, even an unambiguous one, so the
+  // owner's yes runs in setup instead of being refused as an ordinary chat reply.
+  assert.match(before, /final confirmation card/);
+  assert.match(before, /Adopt this mapping\?/);
+  assert.match(before, /--options "Confirm,Change,Not now"/);
+  assert.match(before, /never ask for confirmation only in prose/i);
+
+  const after = linearAdoptionNote({
+    team_id: "OPS",
+    project: "Atlas",
+    milestone: "Beta",
+    states: { ready: "Todo", needs_input: "Blocked" },
+    area_labels: ["area:api"],
+    title_pattern: "[Area] Title",
+    body_template: "## Goal\n\n## Done when",
+    adopted_at: "2026-12-06T10:00:00.000Z",
+  });
+  assert.match(after, /adopted the Linear workspace/);
+  assert.match(after, /team OPS/);
+  assert.match(after, /ready=Todo/);
+  assert.match(after, /area labels area:api/);
+  assert.match(after, /New issue titles follow: \[Area\] Title/);
+  assert.match(after, /New issue bodies follow this template:\n\n## Goal/);
+  assert.match(after, /File new issues through the task source/);
 });
 
 test("a chat whose ctl shim cannot be written rejects before spawn or history", async () => {

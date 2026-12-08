@@ -1,0 +1,116 @@
+{
+  "teams": {
+    "nodes": [
+      {
+        "id": "team-ops",
+        "key": "OPS",
+        "name": "Operations",
+        "states": {
+          "nodes": [
+            { "id": "state-todo", "name": "Todo", "type": "unstarted", "position": 0 },
+            { "id": "state-doing", "name": "Doing", "type": "started", "position": 1 },
+            { "id": "state-blocked", "name": "Blocked", "type": "started", "position": 2 },
+            { "id": "state-done", "name": "Done", "type": "completed", "position": 3 },
+            { "id": "state-canceled", "name": "Canceled", "type": "canceled", "position": 4 }
+          ]
+        },
+        "labels": {
+          "nodes": [
+            { "id": "label-api", "name": "area:api" },
+            { "id": "label-ui", "name": "area:ui" }
+          ]
+        },
+        "projects": {
+          "nodes": [
+            {
+              "id": "0a7a5000-0000-4000-8000-00000000a7a5",
+              "name": "Atlas",
+              "projectMilestones": {
+                "nodes": [
+                  { "id": "milestone-beta", "name": "Beta" },
+                  { "id": "milestone-ga", "name": "GA" }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      {
+        "id": "team-web",
+        "key": "WEB",
+        "name": "Website",
+        "states": {
+          "nodes": [
+            { "id": "web-todo", "name": "Todo", "type": "unstarted", "position": 0 },
+            { "id": "web-doing", "name": "In Progress", "type": "started", "position": 1 },
+            { "id": "web-done", "name": "Done", "type": "completed", "position": 2 }
+          ]
+        },
+        "labels": { "nodes": [{ "id": "web-label", "name": "area:web" }] },
+        "projects": { "nodes": [] }
+      }
+    ]
+  },
+  "issues": {
+    "team-ops": {
+      "nodes": [
+        {
+          "id": "issue-1",
+          "identifier": "OPS-1",
+          "title": "Ship the intake",
+          "description": "# Goal\n\nDo the thing.\n\n## Notes\n\n- one",
+          "state": { "name": "Todo", "type": "unstarted" },
+          "labels": { "nodes": [{ "name": "area:api" }] },
+          "project": { "name": "Atlas" },
+          "projectMilestone": { "name": "Beta" }
+        },
+        {
+          "id": "issue-2",
+          "identifier": "OPS-2",
+          "title": "Polish the settings card",
+          "description": "### What\n\nA card.",
+          "state": { "name": "Doing", "type": "started" },
+          "labels": { "nodes": [{ "name": "area:api" }, { "name": "area:ui" }] },
+          "project": { "name": "Atlas" },
+          "projectMilestone": { "name": "GA" }
+        },
+        {
+          "id": "issue-3",
+          "identifier": "OPS-3",
+          "title": "Waiting on the owner",
+          "description": "",
+          "state": { "name": "Blocked", "type": "started" },
+          "labels": { "nodes": [{ "name": "area:ui" }] },
+          "project": null,
+          "projectMilestone": null
+        },
+        {
+          "id": "issue-4",
+          "identifier": "OPS-4",
+          "title": "Canceled work",
+          "description": "",
+          "state": { "name": "Canceled", "type": "canceled" },
+          "labels": { "nodes": [{ "name": "area:api" }] },
+          "project": null,
+          "projectMilestone": null
+        }
+      ],
+      "pageInfo": { "hasNextPage": false, "endCursor": null }
+    },
+    "team-web": {
+      "nodes": [
+        {
+          "id": "issue-5",
+          "identifier": "WEB-1",
+          "title": "Publish the docs",
+          "description": "# Steps\n\n1. Write",
+          "state": { "name": "Todo", "type": "unstarted" },
+          "labels": { "nodes": [{ "name": "area:web" }] },
+          "project": null,
+          "projectMilestone": null
+        }
+      ],
+      "pageInfo": { "hasNextPage": false, "endCursor": null }
+    }
+  }
+}

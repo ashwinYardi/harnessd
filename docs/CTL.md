@@ -51,13 +51,14 @@ One daemon runs many Projects. ctl picks the Project in this order:
 
 1. `--project <name>`, at any place on the command line. It wins over the variable.
 2. `HARNESSD_PROJECT`. An empty value counts as unset.
-3. Neither: ctl uses the old routes. They answer for the only Project, or for the legacy
+3. For `linear survey`, the Project whose `repos` lists the cwd repo (D-091).
+4. Neither: ctl uses the old routes. They answer for the only Project, or for the legacy
    loop. With two or more Projects they answer 409 `project_required`, and ctl prints it
    and exits 1.
 
 With a Project, ctl adds the `/api/projects/<name>` prefix to the Project routes: `board`,
-`show`, `move`, `create`, `edit`, `comment`, `cancel`, `team` and the loop half of
-`status`. `pause`, `resume` and `hold end` stay global: the pause is one daemon-wide
+`show`, `move`, `create`, `edit`, `comment`, `cancel`, `team`, `linear survey` and the loop
+half of `status`. `pause`, `resume` and `hold end` stay global: the pause is one daemon-wide
 switch (D-014), and a hold belongs to the harness account (D-034). `status` reads the
 Project's loop and the global pause flag.
 
@@ -279,6 +280,60 @@ The optional `loop.linear` object is the shared Linear gate (D-094):
 Linear work. The end is `loop.linear.limitedUntil`.
 
 Exit 0 on both answers; exit 1 if the daemon is not running or either route fails.
+
+## `linear survey`
+
+Arguments: none. Calls `GET /api/projects/<name>/linear/survey` (MET-459, D-096) and prints
+the body. It names the Project with `--project`, `HARNESSD_PROJECT`, or the Project whose
+`repos` lists the cwd repo. Without one it prints
+`{"error":"project_required","message":"…"}` and exits 1. The route is read-only: the survey
+writes nothing and holds no copy.
+
+```sh
+harnessd ctl linear survey
+{"teams":[{"id":"…","key":"OPS","name":"Operations","states":[…],"labels":[…],"projects":[…],"openByState":{"Todo":3},"openByLabel":{"area:api":2},"sampleIssues":[…]}]}
+```
+
+`openByState` and `openByLabel` count the team's open issues. Each team carries up to 50
+`sampleIssues`, with the markdown `headings` of the body. Exit 0 on a survey; exit 1 when no
+Project is selected, no Linear key resolves (409 `linear_key_missing`), or the Linear read
+fails (502 `linear_error`). Exit 2 on an unknown subcommand or an extra argument.
+
+## `linear adopt`
+
+Arguments: `--json <file|->`, the mapping the owner confirmed in chat (MET-460, D-096). It
+posts the JSON unchanged to `POST /api/projects/<name>/linear/adopt` and prints the route's
+body as compact JSON. `-` reads stdin, so the coordinator can pipe the proposal it built:
+
+```sh
+cat > /tmp/linear-adopt.json <<'JSON'
+{"team_id":"OPS","project":"Atlas","milestone":"Beta",
+ "states":{"backlog":"Backlog","ready":"Todo","in_progress":"Doing","in_review":"In Review","done":"Done","needs_input":"Needs input","canceled":"Canceled"},
+ "area_labels":["area:api"],"createStates":["needs_input"],
+ "title_pattern":"[Area] Title","body_template":"## Goal\n\n## Done when"}
+JSON
+harnessd ctl linear adopt --json /tmp/linear-adopt.json
+{"team_id":"OPS","project":"Atlas",…,"adopted":true,"createdStates":{"needs_input":"Needs input"}}
+```
+
+It names the Project like `linear survey`. A name the fresh survey lacks is 400
+`invalid_body` with the unknown names in `fields`, and nothing is written. Exit 0 on a save;
+exit 1 when no Project is selected, the JSON is invalid, no key resolves, a name is unknown or
+the Linear call fails. Exit 2 when `--json` is missing or the subcommand is unknown.
+
+## `question`
+
+Arguments: `--text <text>`, optional `--options "Confirm,Change,Not now"` and
+`--recommendation <text>` (MET-460, D-011). It posts one structured question card to the
+Project's coordinator chat and prints the stored `question` item. The proposal turn uses it
+for each unsure point, so the owner answers with buttons instead of free text.
+
+```sh
+harnessd ctl question --text "Needs input has no workspace state. Map it or create it?" \
+  --options "Map to an existing state,Let harnessd create it,Not now" \
+  --recommendation "Let harnessd create it"
+{"id":"…","type":"question","question":"…","options":["Map to an existing state","Let harnessd create it","Not now"],…}
+```
 
 ## `hold end <harness>`
 

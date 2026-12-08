@@ -193,7 +193,12 @@ test("the Linear client is a TaskSource: scoped calls, probe and resetConnection
 test("the registry holds linear and markdown", () => {
   const sources = defaultTaskSources();
   assert.deepEqual([...sources.keys()], ["linear", "markdown"]);
-  assert.deepEqual(sources.get("linear")?.checks, ["linear.key", "linear.team", "linear.states"]);
+  assert.deepEqual(sources.get("linear")?.checks, [
+    "linear.key",
+    "linear.team",
+    "linear.states",
+    "linear.adopted",
+  ]);
 });
 
 async function workspace(config: string) {

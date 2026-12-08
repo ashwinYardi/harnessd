@@ -69,9 +69,103 @@ export function isTaskSourceId(value: string): value is TaskSourceId {
   return (TASK_SOURCES as readonly string[]).includes(value);
 }
 
+/** The harnessd states a Project can map to a Linear workspace state (D-096). */
+export const LINEAR_STATE_KEYS = [
+  "backlog",
+  "ready",
+  "in_progress",
+  "in_review",
+  "done",
+  "needs_input",
+  "canceled",
+] as const;
+
+export type LinearStateKey = (typeof LINEAR_STATE_KEYS)[number];
+
+/** The workspace state name each harnessd state uses when `[linear.states]` sets none. */
+export const DEFAULT_LINEAR_STATES: Record<LinearStateKey, string> = {
+  backlog: "Backlog",
+  ready: "Ready",
+  in_progress: "In Progress",
+  in_review: "In Review",
+  done: "Done",
+  needs_input: "Needs input",
+  canceled: "Canceled",
+};
+
+/** A `[linear.states]` map: a harnessd state key to the workspace's state name (D-096). */
+export type LinearStateMap = Partial<Record<LinearStateKey, string>>;
+
+/** The key for a harnessd state's display name, or undefined for any other name. */
+export function linearStateKeyOf(name: string): LinearStateKey | undefined {
+  switch (name.trim().toLowerCase()) {
+    case "backlog":
+      return "backlog";
+    case "ready":
+      return "ready";
+    case "in progress":
+      return "in_progress";
+    case "in review":
+      return "in_review";
+    case "done":
+      return "done";
+    case "needs input":
+      return "needs_input";
+    case "canceled":
+    case "cancelled":
+      return "canceled";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * The workspace name for a harnessd state: the `[linear.states]` value when it sets one,
+ * else today's name (D-096). A name that is not a harnessd state is returned unchanged.
+ */
+export function resolveLinearStateName(states: LinearStateMap | undefined, name: string): string {
+  const key = linearStateKeyOf(name);
+  if (key === undefined) return name;
+  return states?.[key] ?? DEFAULT_LINEAR_STATES[key];
+}
+
+/** A lowercased Linear state name to harnessd's own state name (D-096). */
+export type LinearStateInverse = ReadonlyMap<string, string>;
+
+/**
+ * The inverse of `[linear.states]`: every workspace state name, mapped or today's, to its
+ * harnessd name. A Linear read is mapped through this once, so no caller sees a raw name
+ * (D-096).
+ */
+export function linearStateInverse(states: LinearStateMap | undefined): LinearStateInverse {
+  const out = new Map<string, string>();
+  for (const key of LINEAR_STATE_KEYS) {
+    const name = states?.[key] ?? DEFAULT_LINEAR_STATES[key];
+    out.set(name.trim().toLowerCase(), DEFAULT_LINEAR_STATES[key]);
+  }
+  return out;
+}
+
 export interface LinearConfig {
   team_id?: string;
   project?: string;
+  /** A Linear project milestone name for new issues and the loop's scope (D-096). */
+  milestone?: string;
+  /** The workspace state each harnessd state uses; a missing key keeps today's name (D-096). */
+  states?: LinearStateMap;
+  /** The labels that name an area in this workspace (D-096). */
+  area_labels?: string[];
+  /** The confirmed issue title pattern; "" means none (MET-460, D-096). */
+  title_pattern?: string;
+  /** The confirmed issue body template; "" means none (MET-460, D-096). */
+  body_template?: string;
+  /**
+   * False on a newly connected Project until the owner confirms the proposal (MET-460 R3).
+   * True after an adoption; absent on a config that predates the marker (the legacy path).
+   */
+  adopted?: boolean;
+  /** ISO time the owner confirmed the coordinator's workspace proposal (D-096). */
+  adopted_at?: string;
 }
 
 /**
@@ -1014,10 +1108,55 @@ export function parseConfigFile(
   }
 
   if (root.linear !== undefined) {
-    const t = c.table(root.linear, "linear", ["team_id", "project"]);
+    const t = c.table(root.linear, "linear", [
+      "team_id",
+      "project",
+      "milestone",
+      "states",
+      "area_labels",
+      "title_pattern",
+      "body_template",
+      "adopted",
+      "adopted_at",
+    ]);
     const linear: LinearConfig = {};
     if (t.team_id !== undefined) linear.team_id = c.string(t.team_id, "linear.team_id");
-    if (t.project !== undefined) linear.project = c.string(t.project, "linear.project");
+    // An empty project or milestone is "none": it clears a global value the owner did not confirm.
+    if (t.project !== undefined) linear.project = c.text(t.project, "linear.project");
+    if (t.milestone !== undefined) linear.milestone = c.text(t.milestone, "linear.milestone");
+    if (t.states !== undefined) {
+      const s = c.table(t.states, "linear.states", LINEAR_STATE_KEYS);
+      const states: LinearStateMap = {};
+      for (const key of LINEAR_STATE_KEYS) {
+        if (s[key] !== undefined) {
+          states[key] = c.string(s[key], `linear.states.${key}`);
+        }
+      }
+      linear.states = states;
+    }
+    if (t.area_labels !== undefined) {
+      linear.area_labels = c.stringArray(t.area_labels, "linear.area_labels");
+    }
+    if (t.title_pattern !== undefined) {
+      linear.title_pattern = c.text(t.title_pattern, "linear.title_pattern");
+    }
+    if (t.body_template !== undefined) {
+      linear.body_template = c.text(t.body_template, "linear.body_template");
+    }
+    if (t.adopted !== undefined) {
+      if (typeof t.adopted !== "boolean") {
+        c.fail("linear.adopted", `expected true or false, got ${describe(t.adopted)}`);
+      } else {
+        linear.adopted = t.adopted;
+      }
+    }
+    if (t.adopted_at !== undefined) {
+      const adopted = c.string(t.adopted_at, "linear.adopted_at");
+      if (Number.isNaN(Date.parse(adopted))) {
+        c.fail("linear.adopted_at", `expected an ISO time, got ${describe(adopted)}`);
+      }
+      linear.adopted_at = adopted;
+    }
     out.linear = linear;
   }
 
