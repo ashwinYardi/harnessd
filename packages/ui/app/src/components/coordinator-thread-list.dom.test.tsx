@@ -8,6 +8,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { ViewCommand } from "../lib/commands.ts";
+import { requestQuestionFocus } from "../lib/coordinator.ts";
 import type { ShellContext } from "../lib/route.ts";
 import { Coordinator } from "../views/Coordinator.tsx";
 
@@ -64,7 +65,11 @@ const MESSAGES: Record<string, CoordinatorItem[]> = {
 };
 
 let threads: CoordinatorThread[] = [];
-let threadsRead: { status: number; body: unknown } | "hold" | undefined;
+let threadsRead: { status: number; body: unknown } | "hold" | "hold-stale" | undefined;
+/** Set to hold POST /api/coordinator/threads until it is called. */
+let createHold: Promise<void> | undefined;
+/** How many times the event stream was opened. */
+let connects = 0;
 let releaseThreads: (() => void) | undefined;
 let posts: Array<{ url: string; body: Record<string, unknown> }> = [];
 let postAnswers: Record<string, { status: number; body: unknown }> = {};
@@ -94,6 +99,7 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
   const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   const url = new URL(raw, "http://localhost");
   if (url.pathname === "/api/events") {
+    connects += 1;
     return new Response(
       new ReadableStream<Uint8Array>({
         start(controller) {
@@ -109,6 +115,7 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
     const set = postAnswers[url.pathname];
     if (set !== undefined) return json(set.body, set.status);
     if (url.pathname === "/api/coordinator/threads") {
+      if (createHold !== undefined) await createHold;
       const made: CoordinatorThread = {
         id: "t-new",
         name: typeof body.name === "string" ? body.name : "Thread 4",
@@ -139,6 +146,14 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
     return json({ messageId: "m1", turnId: "t9", seq: 99 }, 202);
   }
   if (url.pathname === "/api/coordinator/threads") {
+    if (threadsRead === "hold-stale") {
+      // The list as it was when the read started, answered late.
+      const then = threads;
+      await new Promise<void>((resolve) => {
+        releaseThreads = resolve;
+      });
+      return json({ threads: then });
+    }
     if (threadsRead === "hold") {
       await new Promise<void>((resolve) => {
         releaseThreads = resolve;
@@ -178,6 +193,7 @@ beforeEach(() => {
   releaseThreads = undefined;
   posts = [];
   postAnswers = {};
+  createHold = undefined;
   commands = [];
   history.replaceState(null, "", "#/coordinator");
 });
@@ -511,4 +527,232 @@ test("at phone width the list folds into a menu in the chat header", async () =>
   await click(release);
   expect(location.hash).toBe("#/coordinator?thread=t-release");
   expect(threadText()).toContain("Release notes reply.");
+});
+
+// --- review fixes (PR 238) ------------------------------------------------------------
+
+/** Polls with real time until `check` holds; the stream's reconnect waits up to 1 s. */
+const waitUntil = async (check: () => boolean, ms = 3000): Promise<void> => {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("timed out");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+  }
+  await flush();
+};
+
+const composer = () =>
+  document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+
+const typeArea = async (area: HTMLTextAreaElement, value: string) => {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+  await act(async () => {
+    setter?.call(area, value);
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+};
+
+test("R1: a reconnect reads the list again, so a thread archived meanwhile turns read-only", async () => {
+  await renderView();
+  await click(rowFor("t-release"));
+  expect(composer()?.disabled).toBe(false);
+  // Another tab archives the thread while this stream is down: no event reaches this tab.
+  threads = threads.map((t) => (t.id === "t-release" ? { ...t, archivedAt: ago(0) } : t));
+  const before = connects;
+  await act(async () => {
+    stream?.close();
+  });
+  await waitUntil(() => connects > before && composer()?.disabled === true);
+  expect(document.querySelector('[data-slot="thread-archived"]')).not.toBeNull();
+});
+
+test("R2: a slow read that ends after a newer stream update is dropped", async () => {
+  history.replaceState(null, "", "#/coordinator?thread=t-release");
+  // The read starts on the old list, without Release notes.
+  threads = [MAIN, FLAKY];
+  threadsRead = "hold-stale";
+  await renderView();
+  // The stream brings the newer list, with Release notes.
+  await act(async () => {
+    pushFrame("coordinator.threads", { threads: [MAIN, RELEASE, FLAKY] });
+  });
+  await flush();
+  expect(rowFor("t-release").getAttribute("aria-current")).toBe("page");
+  // The old read lands late: it changes nothing, and the selection stays.
+  await act(async () => {
+    releaseThreads?.();
+  });
+  await flush();
+  expect(rowNames()).toEqual(["Main", "Flaky QA browser", "Release notes"]);
+  expect(location.hash).toBe("#/coordinator?thread=t-release");
+  expect(threadText()).toContain("Release notes reply.");
+});
+
+test("R3: a create that answers after the owner left the view leaves the hash alone", async () => {
+  let release: () => void = () => undefined;
+  createHold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await renderView();
+  await click(rail().querySelector("[data-thread-new]"));
+  // The owner goes to the Board before the create answers.
+  history.replaceState(null, "", "#/board");
+  act(() => root?.unmount());
+  root = undefined;
+  await act(async () => {
+    release();
+  });
+  await flush();
+  expect(location.hash).toBe("#/board");
+});
+
+test("R4: a thread's unsent draft survives a switch away and back", async () => {
+  await renderView();
+  await click(rowFor("t-release"));
+  const area = composer();
+  if (area === null) throw new Error("no composer");
+  await typeArea(area, "Half a thought");
+  await click(rowFor("main-id"));
+  expect(composer()?.value).toBe("");
+  await click(rowFor("t-release"));
+  expect(composer()?.value).toBe("Half a thought");
+});
+
+test("R5: the Waiting on you link from a topic thread focuses the question in Main", async () => {
+  MESSAGES[""] = [
+    item(1, "Main thread reply."),
+    {
+      v: 1,
+      seq: 5,
+      id: "q1",
+      at: ago(5),
+      type: "question",
+      issueKey: "MET-12",
+      issueId: "issue-12",
+      trigger: "money",
+      question: "Spend on the paid API?",
+      options: ["Buy the plan", "Stay free"],
+      recommendation: "Buy the plan",
+      source: "grill",
+      movedIssueIds: ["issue-12"],
+    } as unknown as CoordinatorItem,
+  ];
+  try {
+    history.replaceState(null, "", "#/coordinator?thread=t-release");
+    await renderView();
+    expect(threadText()).toContain("Release notes reply.");
+    // The link asks first, then its href opens Main.
+    await act(async () => {
+      requestQuestionFocus("q1");
+    });
+    await act(async () => {
+      history.replaceState(null, "", "#/coordinator");
+      dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await flush();
+    await flush();
+    const card = document.querySelector('[data-question-card="q1"]');
+    expect(card).not.toBeNull();
+    expect(document.activeElement).toBe(card);
+  } finally {
+    MESSAGES[""] = [item(1, "Main thread reply.")];
+  }
+});
+
+test("R6: Esc in the rename field cancels the rename and does not stop a running turn", async () => {
+  await renderView();
+  await click(rowFor("t-flaky"));
+  await act(async () => {
+    pushFrame("coordinator.turn", {
+      v: 1,
+      seq: 30,
+      id: "i30",
+      at: ago(0),
+      type: "turn",
+      turnId: "run-1",
+      state: "started",
+      threadId: "t-flaky",
+    });
+  });
+  await flush();
+  // The turn runs: Stop shows, and Esc anywhere else would stop it.
+  expect(document.querySelector('[aria-label="Stop the coordinator\'s turn"]')).not.toBeNull();
+  await key("R", { shiftKey: true });
+  const input = rail().querySelector<HTMLInputElement>("input[data-thread-rename]");
+  if (input === null) throw new Error("no rename field");
+  posts = [];
+  await key("Escape", {}, input);
+  expect(rail().querySelector("input[data-thread-rename]")).toBeNull();
+  expect(posts.some((p) => p.url === "/api/coordinator/stop")).toBe(false);
+});
+
+test("R7: End skips the rows of the closed Archived group; Shift S opens it for an archived selection", async () => {
+  await renderView();
+  await act(async () => {
+    rowFor("main-id").focus();
+  });
+  await key("End", {}, rowFor("main-id"));
+  expect(document.activeElement).toBe(rowFor("t-release"));
+
+  // An archived thread is selected, and the owner closes the Archived group.
+  await click(rail().querySelector("[data-archived-toggle]"));
+  await click(rowFor("t-old"));
+  await click(rail().querySelector("[data-archived-toggle]"));
+  expect(rowFor("t-old").closest("[inert]")).not.toBeNull();
+  await act(async () => {
+    composer()?.blur();
+    document.body.focus();
+  });
+  await key("S", { shiftKey: true });
+  await flush();
+  expect(rail().querySelector("[data-archived-toggle]")?.getAttribute("aria-expanded")).toBe(
+    "true",
+  );
+  expect(document.activeElement).toBe(rowFor("t-old"));
+});
+
+test("R8: an archive from another tab leaves the focus on an unrelated control", async () => {
+  await renderView();
+  await click(rowFor("t-release"));
+  const newButton = rail().querySelector<HTMLButtonElement>("[data-thread-new]");
+  await act(async () => {
+    newButton?.focus();
+  });
+  await act(async () => {
+    pushFrame("coordinator.threads", {
+      threads: [MAIN, { ...RELEASE, archivedAt: ago(0) }, FLAKY, OLD],
+    });
+  });
+  await flush();
+  expect(composer()?.disabled).toBe(true);
+  expect(document.activeElement).toBe(newButton);
+});
+
+test("R9: a failed send's Retry is off on an archived thread and posts nothing", async () => {
+  postAnswers["/api/coordinator/messages"] = {
+    status: 409,
+    body: { error: "busy", message: "A turn runs.", fields: { threadId: "t-flaky" } },
+  };
+  await renderView();
+  await click(rowFor("t-release"));
+  const area = composer();
+  if (area === null) throw new Error("no composer");
+  await typeArea(area, "Draft the notes");
+  await key("Enter", {}, area);
+  const retry = () => document.querySelector<HTMLButtonElement>('[data-slot="coordinator-retry"]');
+  expect(retry()).not.toBeNull();
+  expect(retry()?.disabled).toBe(false);
+
+  await key("A", { shiftKey: true });
+  expect(composer()?.disabled).toBe(true);
+  expect(retry()?.disabled).toBe(true);
+  posts = [];
+  await click(retry());
+  expect(posts.some((p) => p.url === "/api/coordinator/messages")).toBe(false);
+
+  // Unarchive turns Retry back on.
+  await click(document.querySelector('[data-slot="thread-archived"] button'));
+  expect(retry()?.disabled).toBe(false);
 });

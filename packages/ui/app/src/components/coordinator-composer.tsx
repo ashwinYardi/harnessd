@@ -46,6 +46,10 @@ export interface ComposerProps {
   error?: WriteFailure | undefined;
   /** True on an archived thread (MET-1029): the field and Send are off, the menus stay. */
   disabled?: boolean | undefined;
+  /** The unsent text this thread held when the composer mounts (MET-1029 R4). */
+  initialDraft?: string | undefined;
+  /** Each edit of the unsent text, so a thread switch keeps the draft. */
+  onDraftChange?: ((text: string) => void) | undefined;
 }
 
 /** The key rule, in one place so the tests and the textarea agree. Returns true when sent. */
@@ -173,8 +177,14 @@ export function CoordinatorComposer({
   onSend,
   error,
   disabled = false,
+  initialDraft = "",
+  onDraftChange,
 }: ComposerProps) {
-  const [text, setText] = useState("");
+  const [text, setTextState] = useState(initialDraft);
+  const setText = (next: string) => {
+    setTextState(next);
+    onDraftChange?.(next);
+  };
   const input = useRef<HTMLTextAreaElement>(null);
   const sendNow = () => {
     const trimmed = text.trim();

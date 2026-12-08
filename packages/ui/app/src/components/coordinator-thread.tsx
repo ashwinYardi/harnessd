@@ -1059,7 +1059,8 @@ function PendingBubble({
 }: {
   message: ThreadState["pending"][number];
   enter: boolean;
-  onRetry: (key: string) => void;
+  /** Undefined while the thread is archived: Retry is off and posts nothing (R9). */
+  onRetry: ((key: string) => void) | undefined;
 }) {
   if (message.state === "pending") {
     return (
@@ -1081,7 +1082,8 @@ function PendingBubble({
             HIT_COARSE,
           )}
           data-slot="coordinator-retry"
-          onClick={() => onRetry(message.key)}
+          disabled={onRetry === undefined}
+          onClick={() => onRetry?.(message.key)}
           type="button"
         >
           Retry
@@ -1381,7 +1383,8 @@ function useThreadRows(state: ThreadState, merges: readonly StudioMerge[]): Chat
 
 interface RowHandlers {
   onOpenIssue: (key: string) => void;
-  onRetry: (key: string) => void;
+  /** Undefined while the thread is archived (MET-1029 R9). */
+  onRetry: ((key: string) => void) | undefined;
   onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
   onRetryAnswer: (questionId: string) => void;
 }
@@ -1740,6 +1743,7 @@ export const CoordinatorThread = memo(function CoordinatorThread({
   describeBusy,
   archived,
   threadMenu,
+  draft,
 }: {
   onOpenIssue?: (key: string) => void;
   variant?: ThreadVariant;
@@ -1755,6 +1759,8 @@ export const CoordinatorThread = memo(function CoordinatorThread({
   archived?: { name: string; onUnarchive: () => void; busy: boolean } | undefined;
   /** The folded thread list for the header, under 1024 px. */
   threadMenu?: ReactNode;
+  /** This thread's unsent text, kept by the view across thread switches (MET-1029 R4). */
+  draft?: { initial: string; onChange: (text: string) => void } | undefined;
 }) {
   const chat = useCoordinatorThread(threadId, mainId, describeBusy);
   // The unread badge counts Main only (MET-340): a topic thread's seqs never mark it seen.
@@ -1771,7 +1777,10 @@ export const CoordinatorThread = memo(function CoordinatorThread({
   // A 'waiting on you' link asks for one question card: keep the ask until the card is
   // rendered, then scroll to it and put the focus in it (MET-315).
   const [focusQuestion, setFocusQuestion] = useState<string | undefined>(undefined);
+  // The question cards live in Main (MET-340): only Main takes the ask. A topic thread
+  // leaves it pending, so Main takes it when the link's navigation mounts it (R5).
   useEffect(() => {
+    if (threadId !== undefined) return;
     const want = takeQuestionFocus();
     if (want !== undefined) setFocusQuestion(want);
     const onFocus = () => {
@@ -1780,7 +1789,7 @@ export const CoordinatorThread = memo(function CoordinatorThread({
     };
     window.addEventListener(QUESTION_FOCUS_EVENT, onFocus);
     return () => window.removeEventListener(QUESTION_FOCUS_EVENT, onFocus);
-  }, []);
+  }, [threadId]);
   useEffect(() => {
     if (focusQuestion === undefined || chat.status.kind !== "ready") return;
     const card = document.querySelector<HTMLElement>(`[data-question-card="${focusQuestion}"]`);
@@ -1801,6 +1810,8 @@ export const CoordinatorThread = memo(function CoordinatorThread({
   useEffect(() => {
     if (!running) return;
     const onKey = (event: KeyboardEvent) => {
+      // The rename field owns Esc: it cancels the rename and never stops the turn (R6).
+      if ((event.target as Element | null)?.closest?.("[data-thread-rename]")) return;
       const overlayOpen =
         document.querySelector("[role=dialog], [role=menu], [role=listbox]") !== null;
       if (!isStopShortcut(event, { running, overlayOpen })) return;
@@ -1877,7 +1888,8 @@ export const CoordinatorThread = memo(function CoordinatorThread({
             merges={merges}
             onAnswer={chat.answer}
             onOpenIssue={onOpenIssue}
-            onRetry={chat.retry}
+            // An archived thread sends nothing: its failed sends keep a Retry that is off.
+            onRetry={archived === undefined ? chat.retry : undefined}
             onRetryAnswer={chat.retryAnswer}
             onShowEarlier={chat.loadEarlier}
             state={chat.state}
@@ -1911,6 +1923,8 @@ export const CoordinatorThread = memo(function CoordinatorThread({
           <CoordinatorComposer
             disabled={archived !== undefined}
             error={chat.sendError ?? pickers.error}
+            initialDraft={draft?.initial}
+            onDraftChange={draft?.onChange}
             onSend={chat.send}
             pickers={pickers.pickers}
             running={chat.running}

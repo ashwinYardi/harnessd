@@ -105,21 +105,41 @@ export function useCoordinatorThreads() {
     return threadsRef.current.find((thread) => thread.id === id)?.name;
   }, []);
 
+  // Every list update bumps the version: a stream event and a successful write. A read
+  // that started before a newer update is stale, so its answer is dropped (MET-1029 R2).
+  const version = useRef(0);
+
   const takeList = useCallback((list: readonly CoordinatorThread[]): void => {
+    version.current += 1;
     setThreads(list);
     // Main is first in the route's list (docs/API.md); an event carries the same order.
     setMainId(list[0]?.id);
     setStatus({ kind: "ready" });
   }, []);
 
+  /** One read of the list. It throws on a failure, so the stream's refill retries it. */
+  const read = useCallback(async (): Promise<void> => {
+    const at = version.current;
+    let view: Awaited<ReturnType<typeof readThreads>>;
+    try {
+      view = await readThreads();
+    } catch (e) {
+      // A newer update already holds a good list: a failed old read does not hide it.
+      if (version.current === at) setStatus({ kind: "error", error: message(e) });
+      throw e;
+    }
+    if (version.current !== at) return;
+    takeList(Array.isArray(view.threads) ? view.threads : []);
+  }, [takeList]);
+
+  /** The read for a button or a mount: its failure shows in the list, not as a throw. */
   const load = useCallback(async (): Promise<void> => {
     try {
-      const view = await readThreads();
-      takeList(Array.isArray(view.threads) ? view.threads : []);
-    } catch (e) {
-      setStatus({ kind: "error", error: message(e) });
+      await read();
+    } catch {
+      // The status already shows the error.
     }
-  }, [takeList]);
+  }, [read]);
 
   useEffect(() => {
     let alive = true;
@@ -139,13 +159,25 @@ export function useCoordinatorThreads() {
         }
       }),
     ];
-    const offRefetch = events.addRefetch(load);
+    // coordinator.threads is ephemeral and no reconnect replays it: each reconnect reads
+    // the list again (R1). The first connection needs no read; the mount read covers it.
+    let dropped = false;
+    const offStatus = events.onStatus((status) => {
+      if (status.connection === "reconnecting") dropped = true;
+      else if (status.connection === "live" && dropped && alive) {
+        dropped = false;
+        void load();
+      }
+    });
+    // A snapshot-required refill waits for the read, and a failed read is retried.
+    const offRefetch = events.addRefetch(read);
     return () => {
       alive = false;
       for (const unsubscribe of off) unsubscribe();
+      offStatus();
       offRefetch();
     };
-  }, [load, takeList]);
+  }, [load, read, takeList]);
 
   const groups = useMemo(() => groupThreads(threads, mainId), [threads, mainId]);
 
@@ -164,6 +196,7 @@ export function useCoordinatorThreads() {
       setError(undefined);
       try {
         const thread = await run();
+        version.current += 1;
         upsert(thread);
         return thread;
       } catch (e) {
@@ -523,7 +556,10 @@ export function CoordinatorThreadList({
   const onArrow = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     const nav = event.currentTarget.closest("[data-slot=thread-list]");
-    const rows = [...(nav?.querySelectorAll<HTMLButtonElement>("[data-thread-item]") ?? [])];
+    // Only the rows on screen: a row inside the closed, inert Archived group is skipped.
+    const rows = [...(nav?.querySelectorAll<HTMLButtonElement>("[data-thread-item]") ?? [])].filter(
+      (row) => row.closest("[inert]") === null,
+    );
     const at = rows.indexOf(event.currentTarget);
     const next =
       event.key === "Home"

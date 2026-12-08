@@ -17,8 +17,15 @@ import {
 } from "../components/coordinator-thread-list.tsx";
 import { THREAD_KEYS, threadCommands, type ViewCommand } from "../lib/commands.ts";
 import { busyThreadText, isArchived, MAIN_THREAD_NAME, threadOrder } from "../lib/coordinator.ts";
-import type { ShellContext } from "../lib/route.ts";
+import { selectedProject } from "../lib/projects.ts";
+import { type ShellContext, viewHash } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
+
+/** True while the address names the Coordinator view, in any Project. */
+const onCoordinator = () => {
+  const path = viewHash(location.hash).split("?")[0] ?? "";
+  return path === "#/coordinator" || path === "#/coordinator/";
+};
 
 /**
  * Memoized on the one shell prop it reads (MET-1025): the shell builds a new context object
@@ -67,10 +74,22 @@ export const Coordinator = memo(
       }, 0);
     }, [wide]);
 
+    // The view is live while it is mounted: a create that answers after the owner left the
+    // view or the Project selects nothing (R3).
+    const mounted = useRef(true);
+    useEffect(() => {
+      mounted.current = true;
+      return () => {
+        mounted.current = false;
+      };
+    }, []);
     const newThread = useCallback(async () => {
       setRenaming(false);
+      const project = selectedProject();
       const made = await create();
-      if (made !== undefined) select(made.id);
+      if (made === undefined || !mounted.current) return;
+      if (selectedProject() !== project || !onCoordinator()) return;
+      select(made.id);
     }, [create, select]);
 
     const toggleArchive = useCallback(() => {
@@ -81,11 +100,16 @@ export const Coordinator = memo(
 
     // The row moves between the active and archived groups: once the move is on screen,
     // the focus follows it there, so the keyboard keeps its place (an effect, not a
-    // timer: it runs after the commit that moved the row).
+    // timer: it runs after the commit that moved the row). Only a displaced focus moves:
+    // the moved row or the removed Unarchive left it on the body, or the composer went
+    // off under it. A focus elsewhere stays put, so another tab's archive takes nothing (R8).
     const wasArchived = useRef(archived);
     useEffect(() => {
       if (wasArchived.current === archived) return;
       wasArchived.current = archived;
+      const focused = document.activeElement as (HTMLElement & { disabled?: boolean }) | null;
+      const displaced = focused === null || focused === document.body || focused.disabled === true;
+      if (!displaced) return;
       const target = wide
         ? list.current?.querySelector<HTMLElement>("[data-thread-item][aria-current=page]")
         : document.querySelector<HTMLElement>('[data-slot="thread-menu"]');
@@ -115,8 +139,28 @@ export const Coordinator = memo(
       const row =
         list.current?.querySelector<HTMLElement>("[data-thread-item][aria-current=page]") ??
         list.current?.querySelector<HTMLElement>("[data-thread-item]");
-      row?.focus();
+      if (row?.closest("[inert]") == null) {
+        row?.focus();
+        return;
+      }
+      // The selected row sits in the closed Archived group: open it, then focus the row (R7).
+      list.current?.querySelector<HTMLElement>("[data-archived-toggle]")?.click();
+      setTimeout(() => row.focus(), 0);
     }, [wide]);
+
+    // Each thread's unsent text, for the view's lifetime: a switch keeps the draft (R4).
+    const drafts = useRef(new Map<string, string>());
+    const draftKey = selected ?? "main";
+    const draft = useMemo(
+      () => ({
+        initial: drafts.current.get(draftKey) ?? "",
+        onChange: (text: string) => {
+          if (text === "") drafts.current.delete(draftKey);
+          else drafts.current.set(draftKey, text);
+        },
+      }),
+      [draftKey],
+    );
 
     // Shift and a letter, only on this view, never while typing or with a dialog open.
     useEffect(() => {
@@ -266,6 +310,7 @@ export const Coordinator = memo(
                 : undefined
             }
             describeBusy={describeBusy}
+            draft={draft}
             // One chat state per thread: a switch mounts a fresh read of the new thread.
             key={selected ?? "main"}
             mainId={mainId}

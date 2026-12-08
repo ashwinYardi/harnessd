@@ -2356,6 +2356,92 @@ const LONG_REPLY = [
 ].join("\n");
 
 /**
+ * A Project's own thread list and routes (MET-1029 review R10): docs-site has its own Main
+ * and topic threads, served under its Project routes and published on its own stream.
+ */
+function projectThreadRoutes(
+  mainId: string,
+  publish: (threads: CoordinatorThread[]) => void,
+): Route[] {
+  const created = new Date(Date.now() - 3 * 86_400_000).toISOString();
+  const list: CoordinatorThread[] = [
+    { id: mainId, name: "Main", createdAt: created, lastActivityAt: created, archivedAt: null },
+    {
+      id: `${mainId}-redirects`,
+      name: "Redirect table",
+      createdAt: created,
+      lastActivityAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+      archivedAt: null,
+    },
+  ];
+  let count = list.length - 1;
+  const view = () => list.map((thread) => ({ ...thread }));
+  const changed = () => publish(view());
+  const topic = (id: unknown): CoordinatorThread => {
+    const thread = list.find((t) => t.id === id);
+    if (thread === undefined) {
+      throw new HttpError(404, "thread_not_found", "harnessd has no such thread.");
+    }
+    if (thread.id === mainId) {
+      throw new HttpError(409, "main_thread", "Main cannot be renamed or archived.");
+    }
+    return thread;
+  };
+  return [
+    { method: "GET", path: "/api/coordinator/threads", handler: () => ({ threads: view() }) },
+    {
+      method: "POST",
+      path: "/api/coordinator/threads",
+      handler: ({ body }) => {
+        const raw = (body as { name?: unknown } | undefined)?.name;
+        count += 1;
+        const at = nowIso();
+        const thread: CoordinatorThread = {
+          id: `${mainId}-topic-${count}`,
+          name: raw === undefined ? `Thread ${list.length}` : threadName(raw),
+          createdAt: at,
+          lastActivityAt: at,
+          archivedAt: null,
+        };
+        list.push(thread);
+        changed();
+        return new JsonResult(201, thread);
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/threads/:id/rename",
+      handler: ({ body, params }) => {
+        const thread = topic(params?.id);
+        thread.name = threadName((body as { name?: unknown } | undefined)?.name);
+        changed();
+        return thread;
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/threads/:id/archive",
+      handler: ({ params }) => {
+        const thread = topic(params?.id);
+        thread.archivedAt ??= nowIso();
+        changed();
+        return thread;
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/threads/:id/unarchive",
+      handler: ({ params }) => {
+        const thread = topic(params?.id);
+        thread.archivedAt = null;
+        changed();
+        return thread;
+      },
+    },
+  ];
+}
+
+/**
  * The second Project, in setup: its own bus and stream, so its loop state stays setup and
  * its board stays empty. The global events (pause, log, job, recheck) reach both streams.
  */
@@ -2396,6 +2482,10 @@ function setupProject(failStudio = false): DemoProject {
   const own: Route[] = [
     ...projectUi.routes,
     { method: "GET", path: "/api/loop", handler: () => loopState },
+    // Its own named threads, with its own Main (review R10).
+    ...projectThreadRoutes("demo-docs-site", (threads) =>
+      projectBus.publish({ type: "coordinator.threads", data: { threads } }),
+    ),
     // Its own coordinator thread: empty, so no question of harnessd shows under docs-site.
     {
       method: "GET",
@@ -2405,11 +2495,16 @@ function setupProject(failStudio = false): DemoProject {
     {
       method: "GET",
       path: "/api/coordinator/messages",
-      handler: ({ query }) => ({
-        threadId: "demo-docs-site",
-        version: 1,
-        ...selectHistory(docsItems, parseHistoryQuery(query)),
-      }),
+      // A topic thread of docs-site starts empty; Main holds the long thread.
+      handler: ({ query }) => {
+        const asked = query?.get("threadId") ?? "";
+        const topic = asked !== "" && asked !== "demo-docs-site";
+        return {
+          threadId: topic ? asked : "demo-docs-site",
+          version: 1,
+          ...selectHistory(topic ? [] : docsItems, parseHistoryQuery(query)),
+        };
+      },
     },
     {
       method: "POST",
