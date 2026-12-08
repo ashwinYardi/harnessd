@@ -3,7 +3,8 @@
 // their secret in a write-only field (MET-33). No secret is ever shown. Under a Project
 // (MET-410), the page shows the Project's own task source and its connection checks, read
 // through its scoped routes (review R1), and its own Linear key card (MET-409); the daemon's
-// shared secret fields stay, and one plain line names what remains shared.
+// shared secret fields stay, and one plain line names what remains shared. The Project's
+// adopted Linear mapping shows read-only under its Linear card (MET-461).
 import type { LinearLimitView } from "@harnessd/shared";
 import { RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -29,6 +30,7 @@ import { connectionCards } from "../../lib/setup.ts";
 import { checksFor } from "../../lib/task-source.ts";
 import { readProjectStatus, readSecrets } from "../../setupApi.ts";
 import { StudioEmptyState, StudioErrorState } from "../common.tsx";
+import { LinearMapping } from "./LinearMapping.tsx";
 import { ProjectKey } from "./ProjectKey.tsx";
 import { CheckLine, StateBadge } from "./parts.tsx";
 import { SecretField } from "./SecretField.tsx";
@@ -308,6 +310,8 @@ function ProjectConnections({
           )}
         </CardContent>
       </Card>
+      {/* The adopted mapping (MET-461): read-only, with Propose again. */}
+      {taskSource.source !== "markdown" && <LinearMapping project={project} />}
       {[...cards]
         .sort((a, b) => byOrder(a.id, b.id))
         .map((card) => {
