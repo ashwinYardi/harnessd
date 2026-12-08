@@ -2,7 +2,9 @@
 // Connections. The coordinator owns the mapping, so the card has no editor: it shows the
 // team, the Linear project and milestone, each harnessd state with its Linear state, the area
 // labels and the adopted time. A mapping the owner has not confirmed points to the chat.
-// Propose again (key P) reruns the coordinator's survey turn; a 409 means a turn runs.
+// Propose again (key R) reruns the coordinator's survey turn; a 409 means a turn runs.
+// The key follows the shell's rules (review R1): never while typing, with a dialog or the
+// palette open, with a modifier, or as the second key of a G chord (G then P is the switcher).
 
 import { ArrowRightIcon, MessagesSquareIcon, RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -49,7 +51,38 @@ export function linearStateFor(
 }
 
 export const BUSY = "The coordinator is busy; try again when its turn ends.";
-const PROPOSE_KEY = "P";
+const PROPOSE_KEY = "R";
+
+/** A keydown as the shortcut check reads it, so the rule tests without a DOM. */
+interface KeyLike {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  repeat?: boolean;
+  defaultPrevented?: boolean;
+}
+
+/**
+ * True when the key runs Propose again: a bare R, not held, not handled already, not after G
+ * (the shell's chords), not into a text field, and not while a dialog or the palette is open.
+ */
+export function isProposeShortcut(
+  e: KeyLike,
+  state: { prevKey: string | undefined; typing: boolean; overlayOpen: boolean },
+): boolean {
+  if (e.key.toLowerCase() !== PROPOSE_KEY.toLowerCase()) return false;
+  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+  if (e.repeat === true || e.defaultPrevented === true) return false;
+  if (state.prevKey === "g") return false;
+  return !state.typing && !state.overlayOpen;
+}
+
+/** The overlays the shell's own keys stand down for (App.tsx): any dialog but the drawer. */
+const overlayOpen = () =>
+  document.querySelector("[role=dialog]:not([data-slot=sidebar-drawer]), [role=alertdialog]") !==
+  null;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -134,15 +167,23 @@ export function LinearMapping({ project }: { project: string }) {
   }, [project]);
 
   useEffect(() => {
+    // The previous key within a second, as the shell reads its chords (App.tsx).
+    let prev: { key: string; at: number } | undefined;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key.toLowerCase() !== "p" || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-      if (e.defaultPrevented || e.repeat || !ready.current) return;
-      if (isTypingTarget(document.activeElement as HTMLElement | null)) return;
+      const prevKey = prev && Date.now() - prev.at < 1000 ? prev.key : undefined;
+      prev = { key: e.key.toLowerCase(), at: Date.now() };
+      const run = isProposeShortcut(e, {
+        prevKey,
+        typing: isTypingTarget(e.target as HTMLElement | null),
+        overlayOpen: overlayOpen(),
+      });
+      if (!run || !ready.current) return;
       e.preventDefault();
       void proposeAgain();
     };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
+    // On the window, after the shell's own listener, so a key it handled is skipped.
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
   }, [proposeAgain]);
 
   // Propose again needs a mapping read that answered: not while loading, not before a key.
