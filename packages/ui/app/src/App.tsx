@@ -66,17 +66,22 @@ import { StudioErrorState } from "./views/common.tsx";
  * that show a time.
  */
 function useActiveLimits(limits: readonly HarnessLimit[] | undefined): HarnessLimit[] {
-  const [at, setAt] = useState(() => Date.now());
-  const holds = useMemo(() => activeLimits(limits, new Date(at)), [limits, at]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: each recheck re-arms the timer
+  const [tick, setTick] = useState(0);
+  // One timestamp per limits snapshot or expiry (review R10): the filter and the timer use
+  // the same time, so a hold that ended before its snapshot arrived never shows.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each expiry tick re-reads the time
+  const { holds, at } = useMemo(() => {
+    const now = Date.now();
+    return { holds: activeLimits(limits, new Date(now)), at: now };
+  }, [limits, tick]);
   useEffect(() => {
     const next = nextExpiry(
       (limits ?? []).map((limit) => limit.until),
-      Date.now(),
+      at,
     );
     if (next === undefined) return;
     // setTimeout caps near 24.8 days; a later end re-arms when the timer fires.
-    const t = setTimeout(() => setAt(Date.now()), Math.min(next - Date.now() + 1, 2 ** 31 - 1));
+    const t = setTimeout(() => setTick((n) => n + 1), Math.min(next - at + 1, 2 ** 31 - 1));
     return () => clearTimeout(t);
   }, [limits, at]);
   return holds;

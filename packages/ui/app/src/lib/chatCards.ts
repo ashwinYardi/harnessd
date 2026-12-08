@@ -425,26 +425,56 @@ function planState(parts: readonly PlanPart[]): string | undefined {
   return states.size === 1 && only !== undefined ? only : undefined;
 }
 
-/**
- * The thread as rows. `merged` is today's merges from the Studio read model; each shows
- * once, as a card just before the first entry that names its PR.
- */
-export function chatRows(
+type ThinkingItem = Extract<GroupItem, { kind: "thinking" }>;
+type GroupRow = Extract<ChatRow, { kind: "group" }>;
+
+/** Where a row build starts: empty, or the end of rows already built (MET-1025 review R1). */
+interface RowSeed {
+  /** The open group the next item joins; the builder copies it before it adds to it. */
+  group?: GroupRow;
+  boundary: string;
+  /** The PRs whose merge card already shows above. */
+  shown: ReadonlySet<number>;
+}
+
+/** One pass of the row rules over entries, from a seed. Pure: the seed is never changed. */
+function buildRows(
   entries: readonly ChatEntry[],
   merged: readonly StudioMerge[],
-  items: readonly CoordinatorItem[] = [],
-  usage: ReadonlyMap<string, { input: number; output: number }> = new Map(),
+  items: readonly CoordinatorItem[],
+  usage: ReadonlyMap<string, { input: number; output: number }>,
+  seed: RowSeed,
 ): ChatRow[] {
   const timings = turnTimings(items);
-  const folds = new Map<string, Extract<GroupItem, { kind: "thinking" }>>();
   const rows: ChatRow[] = [];
   const plans = new Map<string, Extract<GroupItem, { kind: "plan" }>>();
-  const shownMerges = new Set<number>();
+  const shownMerges = new Set(seed.shown);
   const byPr = new Map(merged.map((m) => [m.pr, m]));
-  let group: Extract<ChatRow, { kind: "group" }> | undefined;
+  let group: GroupRow | undefined;
+  if (seed.group !== undefined) {
+    group = { ...seed.group, items: [...seed.group.items] };
+    rows.push(group);
+  }
+  /** The folds this pass owns; a seeded fold is copied the first time it changes. */
+  const folds = new Map<string, ThinkingItem>();
+  const ownFold = (turnId: string): ThinkingItem | undefined => {
+    const owned = folds.get(turnId);
+    if (owned !== undefined || group === undefined) return owned;
+    const at = group.items.findIndex((item) => item.key === `thinking-${turnId}`);
+    const seeded = group.items[at];
+    if (seeded === undefined || seeded.kind !== "thinking") return undefined;
+    const copy: ThinkingItem = {
+      ...seeded,
+      calls: [...seeded.calls],
+      reasoning: [...seeded.reasoning],
+    };
+    group.items[at] = copy;
+    folds.set(turnId, copy);
+    return copy;
+  };
   /** The owner message or divider before the current group. The group is keyed by it, so
    *  an item that sorts in ahead of the group's first item never remounts the group. */
-  let boundary = "start";
+  let boundary = seed.boundary;
 
   const push = (item: GroupItem) => {
     if (group === undefined) {
@@ -495,17 +525,15 @@ export function chatRows(
       if (entry.kind === "tool" && result !== undefined) {
         push({ kind: "result", key: entry.key, call: entry, result });
       } else {
-        let fold = folds.get(entry.turnId);
+        let fold = ownFold(entry.turnId);
         if (fold === undefined) {
           const timing = timings.get(entry.turnId);
-          const total = usage.get(entry.turnId);
           fold = {
             kind: "thinking",
             key: `thinking-${entry.turnId}`,
             calls: [],
             reasoning: [],
             ...(timing === undefined ? {} : { timing }),
-            ...(total === undefined ? {} : { usage: total }),
           };
           folds.set(entry.turnId, fold);
           push(fold);
@@ -521,7 +549,65 @@ export function chatRows(
     const state = planState(plan.parts);
     if (state !== undefined) plan.state = state;
   }
+  // A running turn's token totals (D-083) sit on its fold.
+  for (const [turnId, total] of usage) {
+    const fold = ownFold(turnId);
+    if (fold !== undefined) fold.usage = total;
+  }
   return rows;
+}
+
+/**
+ * The thread as rows. `merged` is today's merges from the Studio read model; each shows
+ * once, as a card just before the first entry that names its PR.
+ */
+export function chatRows(
+  entries: readonly ChatEntry[],
+  merged: readonly StudioMerge[],
+  items: readonly CoordinatorItem[] = [],
+  usage: ReadonlyMap<string, { input: number; output: number }> = new Map(),
+): ChatRow[] {
+  return buildRows(entries, merged, items, usage, { boundary: "start", shown: new Set() });
+}
+
+/** The PRs whose merge card shows in these rows. */
+export function shownMerges(rows: readonly ChatRow[]): Set<number> {
+  const shown = new Set<number>();
+  for (const row of rows) {
+    if (row.kind !== "group") continue;
+    for (const item of row.items) if (item.kind === "merge") shown.add(item.merge.pr);
+  }
+  return shown;
+}
+
+/**
+ * The rows the live tail adds to rows already built (MET-1025 review R1): streaming
+ * reasoning, the streaming reply, pending sends and the running turn's token totals. Only
+ * the last durable row is copied (when it is a group the tail joins); the rows above it
+ * are never walked or rebuilt, so a streamed delta costs the tail, not the thread.
+ * Returns the rows that replace the last durable group, and how many durable rows stay.
+ */
+export function tailRows(
+  durable: readonly ChatRow[],
+  shown: ReadonlySet<number>,
+  tail: readonly ChatEntry[],
+  merged: readonly StudioMerge[],
+  items: readonly CoordinatorItem[] = [],
+  usage: ReadonlyMap<string, { input: number; output: number }> = new Map(),
+): { keep: number; rows: ChatRow[] } {
+  if (tail.length === 0 && usage.size === 0) return { keep: durable.length, rows: [] };
+  const last = durable.at(-1);
+  const open = last?.kind === "group" ? last : undefined;
+  const rows = buildRows(tail, merged, items, usage, {
+    ...(open === undefined ? {} : { group: open }),
+    boundary: last === undefined ? "start" : last.key,
+    shown,
+  });
+  // A seeded group the tail did not change stays the durable row itself.
+  if (open !== undefined && rows[0]?.kind === "group" && sameList(rows[0].items, open.items)) {
+    rows[0] = open;
+  }
+  return { keep: open === undefined ? durable.length : durable.length - 1, rows };
 }
 
 /** The entry key a group item enters with: a plan with its first call, a merge with its anchor. */

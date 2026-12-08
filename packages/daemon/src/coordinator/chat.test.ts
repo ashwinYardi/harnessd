@@ -1048,6 +1048,33 @@ test("types combines with after and keeps only those item types (MET-1025)", () 
   assert.deepEqual(seqs(view.items), [3, 4]);
 });
 
+test("before with types skips the cap and compactions to reach an older match (review R8)", () => {
+  // The newest 600 items below `before` hold no notice; one notice sits below them.
+  const items = historyThread(700, [50, 400]);
+  items[9] = historyItem(10, "notice");
+  const page = selectHistory(items, query("before=700&types=notice"));
+  assert.deepEqual(seqs(page.items), [10]);
+  assert.equal(page.earlier, false, "no older notice is left");
+  items[4] = historyItem(5, "notice");
+  const capped = selectHistory(
+    Array.from({ length: HISTORY_SEGMENT_CAP + 10 }, (_, i) => historyItem(i + 1, "notice")),
+    query(`before=${HISTORY_SEGMENT_CAP + 11}&types=notice`),
+  );
+  assert.equal(capped.items.length, HISTORY_SEGMENT_CAP);
+  assert.equal(capped.items[0]?.seq, 11);
+  assert.equal(capped.earlier, true, "ten older notices remain");
+  const next = selectHistory(items, query("before=10&types=notice"));
+  assert.deepEqual(seqs(next.items), [5]);
+});
+
+test("an unknown item type is 400 invalid_body (review R7)", () => {
+  assert.throws(
+    () => query("types=notice,bogus"),
+    (error: unknown) =>
+      error instanceof HttpError && error.status === 400 && error.code === "invalid_body",
+  );
+});
+
 test("a bad history query is a 400 (MET-1025)", () => {
   for (const text of [
     "types=notice,bogus",

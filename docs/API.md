@@ -260,11 +260,15 @@ Host check, the JSON content type and the 64 KiB body limit.
     next `before` read with the first returned seq gives the rest.
   - `earlier` is set on a `window` or `before` answer. It is true when older items exist
     before the window or segment start.
+  - `before=<seq>&types=<list>` does not stop at a compaction record. It returns the
+    newest 500 items of those types below `<seq>`, and `earlier` is true only when an
+    older item of those types remains. So a filtered page is empty only when no older
+    match exists, and the first returned seq is always the next `before`.
   - `types=<list>` is a comma list of item types (`user`, `assistant`, `tool`,
     `reasoning`, `turn`, `compaction`, `question`, `answer`, `answer_progress`,
     `notice`). It combines with any read and returns only those types; the unread badge
     reads `?after=<lastSeen>&types=notice,question`. An empty list or an unknown type is
-    400 `invalid_query`.
+    400 `invalid_body`.
   - Tool results come back as stored, with no truncation.
 - **POST stop.** Kills the turn's process tree (D-048) and keeps the session id. Before the
   turn-started signal it answers 409 `not_started`; after the turn ends, or for another

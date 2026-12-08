@@ -10,6 +10,19 @@ import { selectProject } from "../lib/projects.ts";
 import { CoordinatorComposer, coordinatorHarnessOptions } from "./coordinator-composer.tsx";
 import { CoordinatorThread, OPEN_ISSUE_EVENT } from "./coordinator-thread.tsx";
 
+/** Counts each full row build (MET-1025 review R1); the build itself runs unchanged. */
+const rowBuilds = vi.hoisted(() => ({ count: 0 }));
+vi.mock("../lib/chatCards.ts", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../lib/chatCards.ts")>();
+  return {
+    ...real,
+    chatRows: (...args: Parameters<typeof real.chatRows>) => {
+      rowBuilds.count += 1;
+      return real.chatRows(...args);
+    },
+  };
+});
+
 const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
 const item = (over: Partial<CoordinatorItem> & { seq: number; type: CoordinatorItem["type"] }) =>
@@ -1919,14 +1932,21 @@ test("a token re-renders only the streaming row, not the 2,500-item thread (MET-
       ...document.querySelectorAll('[data-slot="coordinator-thread-list"] [data-row-key]'),
     ];
     const before = groups();
+    const builds = rowBuilds.count;
     pushFrame("coordinator.delta", { turnId: "live", text: " the board." });
     await flush();
+    for (const text of [" One", " two", " three."]) {
+      pushFrame("coordinator.delta", { turnId: "live", text });
+      await flush();
+    }
+    // The deltas rebuild the streaming tail only: the durable rows are never built again.
+    expect(rowBuilds.count, "no full row build for a delta").toBe(builds);
     const after = groups();
     // Every row keeps its node; the streaming text grows in place.
     expect(after.length).toBe(before.length);
     expect(after.every((node, i) => node === before[i])).toBe(true);
     expect(document.querySelector('[data-slot="coordinator-streaming"]')?.textContent).toBe(
-      "Checking the board.",
+      "Checking the board. One two three.",
     );
   } finally {
     delete READS["/api/coordinator/messages"];
@@ -2036,7 +2056,7 @@ test("Show earlier loads the older segment above, keeps the row in view, and ret
     .spyOn(HTMLElement.prototype, "getBoundingClientRect")
     .mockImplementation(function (this: HTMLElement) {
       const list = document.querySelector<HTMLElement>('[data-slot="coordinator-thread-list"]');
-      const rows = [...(list?.querySelectorAll<HTMLElement>("[data-row-key]") ?? [])];
+      const rows = [...(list?.querySelectorAll<HTMLElement>("[data-anchor-key]") ?? [])];
       const index = rows.indexOf(this);
       // The error line above the rows pushes them 24 px down.
       const alert = list?.querySelector('[data-slot="coordinator-earlier"] [role="alert"]')
@@ -2070,12 +2090,12 @@ test("Show earlier loads the older segment above, keeps the row in view, and ret
     // The owner scrolled to the top; the first row sits at the top edge.
     list.scrollTop = 0;
     list.dispatchEvent(new Event("scroll"));
-    const rowsBefore = list.querySelectorAll("[data-row-key]").length;
+    const rowsBefore = list.querySelectorAll("[data-anchor-key]").length;
     button()?.focus();
     await act(async () => button()?.click());
     await flush();
     expect(urls.at(-1)).toContain("before=41");
-    const rowsAfter = list.querySelectorAll("[data-row-key]").length;
+    const rowsAfter = list.querySelectorAll("[data-anchor-key]").length;
     expect(rowsAfter).toBeGreaterThan(rowsBefore);
     // The row that was in view is still where it was: the older rows sit above it.
     expect(list.scrollTop).toBe((rowsAfter - rowsBefore) * 100);
@@ -2103,8 +2123,200 @@ test("Show earlier loads the older segment above, keeps the row in view, and ret
     await flush();
     expect(urls.at(-1)).toContain("before=21");
     expect(button()).toBeNull();
+    // The start marker takes the button's place and its focus: a visible target (review R9).
+    const marker = list.querySelector<HTMLElement>('[data-slot="coordinator-start"]');
+    expect(marker?.textContent).toBe("Start of the conversation");
+    expect(document.activeElement).toBe(marker);
+    expect(marker?.className).toContain("focus-visible:ring-2");
     expect(list.querySelector("[data-row-key]")?.getAttribute("data-row-key")).not.toBe("long-21");
   } finally {
     rect.mockRestore();
+  }
+});
+
+// --- review follow-ups (MET-1025 R2, R3) ---------------------------------------
+
+/**
+ * Serves `all` like the daemon's windowed reads: `window=latest` from the last compaction
+ * record (with the open questions before it), `before` the segment above a seq.
+ */
+function serveSegments(all: CoordinatorItem[], open: CoordinatorItem[] = []): string[] {
+  const urls: string[] = [];
+  const base = fetchStub;
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const lastCompaction = (end: number) =>
+    Math.max(
+      0,
+      all.slice(0, end).findLastIndex((entry) => entry.type === "compaction"),
+    );
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/coordinator/messages?") && init?.method === undefined) {
+      urls.push(url);
+      const query = new URLSearchParams(url.slice(url.indexOf("?") + 1));
+      if (query.get("window") === "latest") {
+        const start = lastCompaction(all.length);
+        const kept = open.filter((entry) => entry.seq < (all[start]?.seq ?? 0));
+        return json({
+          threadId: "demo",
+          version: 1,
+          items: [...kept, ...all.slice(start)],
+          earlier: start > 0,
+        });
+      }
+      if (query.has("before")) {
+        const end = all.findIndex((entry) => entry.seq >= Number(query.get("before")));
+        const stop = end === -1 ? all.length : end;
+        const start = lastCompaction(stop);
+        return json({
+          threadId: "demo",
+          version: 1,
+          items: all.slice(start, stop),
+          earlier: start > 0,
+        });
+      }
+      const after = Number(query.get("after") ?? 0);
+      return json({ threadId: "demo", version: 1, items: all.filter((e) => e.seq > after) });
+    }
+    return base(input, init);
+  });
+  return urls;
+}
+
+/** Two segments: 1-20, then a compaction at 21 opening 21-40. */
+function twoSegments(): CoordinatorItem[] {
+  return longThread(40).map((entry) =>
+    entry.seq === 21
+      ? item({ seq: 21, id: "long-21", type: "compaction", summary: "Summary." })
+      : entry,
+  );
+}
+
+test("a Show earlier prepend never confirms a waiting send by its text; a failed POST keeps its Retry (review R2)", async () => {
+  // The older segment holds an owner message with the same words as the new send.
+  const all = twoSegments().map((entry) =>
+    entry.seq === 11 ? item({ ...entry, type: "user", text: "Same words" }) : entry,
+  );
+  serveSegments(all);
+  let release!: () => void;
+  postGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  postAnswer = { status: 500, body: { error: "internal", message: "The daemon fell over." } };
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+    if (area === null) throw new Error("the composer textarea is missing");
+    type(area, "Same words");
+    await act(async () => {
+      area.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    // The POST waits for its answer while Show earlier brings in the older segment.
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('[data-slot="coordinator-earlier-button"]')
+        ?.click();
+    });
+    await flush();
+    expect(document.querySelector('[data-row-key="long-11"]')?.textContent).toBe("Same words");
+    // The POST fails: the send still has its own bubble, marked failed, with Retry.
+    await act(async () => release());
+    await flush();
+    const retry = document.querySelector('[data-slot="coordinator-retry"]');
+    expect(retry?.textContent).toBe("Retry");
+  } finally {
+    postGate = undefined;
+    postAnswer = undefined;
+  }
+});
+
+test("Show earlier keeps an open question in place when the prepend changes its group (review R3)", async () => {
+  // An open question from the older segment is kept above the window, as the first row.
+  const question = questionItem({ seq: 13, id: "long-13" });
+  const all = twoSegments().map((entry) => (entry.seq === 13 ? question : entry));
+  serveSegments(all, [question]);
+  // Each anchor element lays out 100 px below the one before it, scrolled by the list.
+  const rect = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      const list = document.querySelector<HTMLElement>('[data-slot="coordinator-thread-list"]');
+      const rows = [...(list?.querySelectorAll<HTMLElement>("[data-anchor-key]") ?? [])];
+      const index = rows.indexOf(this);
+      const top = index === -1 ? 0 : index * 100 - (list?.scrollTop ?? 0);
+      return {
+        top,
+        bottom: top + (index === -1 ? 0 : 100),
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 100,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    const list = document.querySelector<HTMLElement>('[data-slot="coordinator-thread-list"]');
+    if (list === null) throw new Error("the thread is missing");
+    Object.defineProperties(list, { scrollHeight: { value: 9000 }, clientHeight: { value: 300 } });
+    const first = list.querySelector<HTMLElement>("[data-row-key]");
+    // Before: the question is alone in the group above the divider, at the top edge.
+    expect(first?.querySelector('[data-question-card="long-13"]')).not.toBeNull();
+    const groupKey = first?.getAttribute("data-row-key");
+    list.scrollTop = 0;
+    list.dispatchEvent(new Event("scroll"));
+    const card = () => list.querySelector<HTMLElement>('[data-anchor-key="long-13"]');
+    expect(card()?.getBoundingClientRect().top).toBe(0);
+    await act(async () => {
+      list.querySelector<HTMLButtonElement>('[data-slot="coordinator-earlier-button"]')?.click();
+    });
+    await flush();
+    // After: the question joined the turn it was asked in, under another group key...
+    expect(list.querySelector(`[data-row-key="${groupKey}"]`)).toBeNull();
+    // ...and it is still at the top edge: the content above it did not push it down.
+    expect(list.scrollTop).toBeGreaterThan(0);
+    expect(card()?.getBoundingClientRect().top).toBe(0);
+  } finally {
+    rect.mockRestore();
+  }
+});
+
+test("the reconcile for a send accepted at seq 1 reads after=0, not the window, so a compaction never hides its echo (review R6)", async () => {
+  const all: CoordinatorItem[] = [];
+  const urls = serveSegments(all);
+  // The 202 binds the send to seq 1; its live echo never comes.
+  postAnswer = { status: 202, body: { messageId: "m-first", turnId: "t-first", seq: 1 } };
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    expect(urls[0]).toContain("window=latest");
+    // By the time the reconcile reads, a compaction record follows the message.
+    all.push(
+      item({ seq: 1, id: "m-first", type: "user", turnId: "t-first", text: "First words" }),
+      item({ seq: 2, id: "c-2", type: "compaction", summary: "Summary." }),
+    );
+    const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+    if (area === null) throw new Error("the composer textarea is missing");
+    type(area, "First words");
+    await act(async () => {
+      area.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    await flush();
+    await flush();
+    expect(urls).toContain("/api/coordinator/messages?after=0");
+    // The echo confirmed the send: the bubble is no longer the muted pending one.
+    const bubbles = [...document.querySelectorAll('[data-owner="true"]')];
+    expect(bubbles.length).toBe(1);
+    expect(bubbles[0]?.querySelector("p")?.className).not.toContain("text-muted-foreground");
+  } finally {
+    postAnswer = undefined;
   }
 });

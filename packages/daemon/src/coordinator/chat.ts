@@ -276,7 +276,7 @@ export function parseHistoryQuery(query: URLSearchParams | undefined): HistoryQu
     if (names.length === 0 || unknown.length > 0) {
       throw new HttpError(
         400,
-        "invalid_query",
+        "invalid_body",
         `types must list item types from: ${COORDINATOR_ITEM_TYPES.join(", ")}.`,
       );
     }
@@ -311,6 +311,22 @@ export function selectHistory(
     const before = query.before;
     let end = items.findIndex((item) => item.seq >= before);
     if (end === -1) end = items.length;
+    if (query.types !== undefined) {
+      // A filtered read crosses compactions: it takes the newest matches below `before`,
+      // up to the cap, so a page is empty only when no older match is left (review R8).
+      const picked: CoordinatorItem[] = [];
+      let i = end - 1;
+      for (; i >= 0 && picked.length < HISTORY_SEGMENT_CAP; i--) {
+        const item = items[i];
+        if (item !== undefined && query.types.has(item.type)) picked.push(item);
+      }
+      let earlier = false;
+      for (; i >= 0 && !earlier; i--) {
+        const item = items[i];
+        if (item !== undefined && query.types.has(item.type)) earlier = true;
+      }
+      return { items: picked.reverse(), earlier };
+    }
     let start = 0;
     for (let i = end - 1; i >= 0; i--) {
       if (items[i]?.type === "compaction") {
@@ -319,7 +335,7 @@ export function selectHistory(
       }
     }
     if (end - start > HISTORY_SEGMENT_CAP) start = end - HISTORY_SEGMENT_CAP;
-    return { items: filter(items.slice(start, end)), earlier: start > 0 };
+    return { items: items.slice(start, end), earlier: start > 0 };
   }
   const after = query.after;
   return { items: filter(after === undefined ? [...items] : items.filter((i) => i.seq > after)) };

@@ -141,7 +141,11 @@ export const turnEnded = (turn: CoordinatorTurnItem | undefined): boolean =>
  * and an assistant item retires its turn's buffer. Turn records keep the highest seq, so
  * an older record from an in-flight read never backs out a newer one from the stream.
  */
-export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]): ThreadState {
+export function mergeItems(
+  state: ThreadState,
+  items: readonly CoordinatorItem[],
+  options: { history?: boolean } = {},
+): ThreadState {
   // One copy per id, not a seq gate: a live event can land before the GET answer that
   // fills the seqs below it, so anything unknown merges whatever its seq is.
   const known = new Set(state.items.map((item) => item.id));
@@ -201,7 +205,10 @@ export function mergeItems(state: ThreadState, items: readonly CoordinatorItem[]
         const matched = pending.find((p) => {
           if (p.messageId !== undefined && p.messageId === item.id) return true;
           if (p.turnId !== undefined) return p.turnId === item.turnId;
-          return p.state === "pending" && p.text === item.text;
+          // An older segment from Show earlier never confirms by text (review R2): the
+          // owner may have sent the same words before, and a send still waiting for its
+          // 202 must keep its bubble for a failure and its Retry.
+          return options.history !== true && p.state === "pending" && p.text === item.text;
         });
         if (matched !== undefined) {
           // The echo keeps the send's key, so the bubble is one element end to end.
@@ -766,11 +773,25 @@ export function noticeNeedsYou(notice: CoordinatorNoticeItem): boolean {
   );
 }
 
-/** The notice and question items above the last seq the owner saw: the sidebar's badge. */
-export function unreadCount(items: readonly CoordinatorItem[], lastSeen: number): number {
+/**
+ * The notice and question items above the last seq the owner saw: the sidebar's badge.
+ * `seenAbove` holds the seqs above `lastSeen` the owner saw while older ones stayed hidden
+ * behind the history window (MET-1025 review R4).
+ */
+export function unreadCount(
+  items: readonly CoordinatorItem[],
+  lastSeen: number,
+  seenAbove: ReadonlySet<number> = new Set(),
+): number {
   let count = 0;
   for (const item of items) {
-    if ((item.type === "notice" || item.type === "question") && item.seq > lastSeen) count += 1;
+    if (
+      (item.type === "notice" || item.type === "question") &&
+      item.seq > lastSeen &&
+      !seenAbove.has(item.seq)
+    ) {
+      count += 1;
+    }
   }
   return count;
 }
@@ -826,9 +847,83 @@ export function writeLastSeen(
   }
 }
 
-/** Marks the chat seen up to `seq` and tells the sidebar, when the value moved. */
-export function markChatSeen(project: string | undefined, seq: number): void {
-  if (writeLastSeen(project, seq) && typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent(LAST_SEEN_EVENT, { detail: { project, seq } }));
+/** The localStorage key of the seqs seen above the last seen seq (MET-1025 review R4). */
+export function seenAboveStorageKey(project: string | undefined): string {
+  return `harnessd.coordinator.seenAbove.${project ?? ""}`;
+}
+
+/** The notice and question seqs above the last seen seq that the owner saw. */
+export function readSeenAbove(
+  project: string | undefined,
+  storage: SeenStorage | undefined = browserStorage(),
+): Set<number> {
+  try {
+    const raw = storage?.getItem(seenAboveStorageKey(project));
+    const list: unknown = raw == null ? [] : JSON.parse(raw);
+    const seen = readLastSeen(project, storage);
+    return new Set(
+      Array.isArray(list)
+        ? list.filter((seq): seq is number => Number.isSafeInteger(seq) && seq > seen)
+        : [],
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * What the owner sees in the chat (MET-1025 review R4): every item from `from` to `to`,
+ * and the marks below `from` (an open question kept above the window). `from` 0 is the
+ * whole thread.
+ */
+export interface SeenSpan {
+  from: number;
+  to: number;
+  /** The notice and question seqs of the loaded thread, the kept questions included. */
+  marks: readonly number[];
+}
+
+/**
+ * Marks the chat seen and tells the sidebar, when the mark moved. A span that reaches
+ * down to the last seen seq moves it to `to`. A span that starts above it leaves the
+ * items between them unread: they sit behind the history window, so the owner has not
+ * seen them. Only the notice and question seqs the owner saw are kept beside it.
+ */
+export function markChatSeen(
+  project: string | undefined,
+  span: SeenSpan | number,
+  storage: SeenStorage | undefined = browserStorage(),
+): void {
+  const { from, to, marks } =
+    typeof span === "number" ? { from: 0, to: span, marks: [] as readonly number[] } : span;
+  const seen = readLastSeen(project, storage);
+  let moved = false;
+  if (from <= seen + 1) {
+    moved = writeLastSeen(project, to, storage);
+    // The last seen seq passed the kept seqs: they read as seen through it now.
+    const above = [...readSeenAbove(project, storage)].filter((seq) => seq > to);
+    try {
+      storage?.setItem(seenAboveStorageKey(project), JSON.stringify(above));
+    } catch {
+      // A blocked storage keeps nothing.
+    }
+  } else {
+    const above = readSeenAbove(project, storage);
+    const size = above.size;
+    for (const seq of marks) if (seq > seen && seq <= to) above.add(seq);
+    if (above.size !== size) {
+      try {
+        storage?.setItem(
+          seenAboveStorageKey(project),
+          JSON.stringify([...above].sort((a, b) => a - b)),
+        );
+        moved = storage !== undefined;
+      } catch {
+        moved = false;
+      }
+    }
+  }
+  if (moved && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(LAST_SEEN_EVENT, { detail: { project, seq: to } }));
   }
 }
