@@ -8,6 +8,8 @@ import type {
   AdapterEvent,
   AdapterRun,
   CoordinatorItem,
+  CoordinatorNoticeItem,
+  CoordinatorQuestionItem,
   HarnessAdapter,
   HarnessId,
   LinearConfig,
@@ -1118,29 +1120,36 @@ function historyItem(seq: number, type: CoordinatorItem["type"], extra = {}): Co
   switch (type) {
     case "compaction":
       return { ...base, type, summary: `summary ${seq}`, replaces: ["i-1", "i-2"], ...extra };
-    case "question":
-      return {
+    case "question": {
+      // Typed, not cast: a fixture that drifts from the item type fails the typecheck.
+      const question: CoordinatorQuestionItem = {
         ...base,
         type,
         issueKey: "MET-1",
         issueId: "id-1",
-        trigger: "scope",
+        trigger: "money",
         question: "Which?",
-        ...extra,
-      } as CoordinatorItem;
+        source: "grill",
+        movedIssueIds: [],
+      };
+      return { ...question, ...extra };
+    }
     case "answer":
       return { ...base, type, questionId: "q", answer: "Yes", ...extra } as CoordinatorItem;
-    case "notice":
-      return {
+    case "notice": {
+      const notice: CoordinatorNoticeItem = {
         ...base,
         type,
         issueKey: "MET-1",
         issueId: "id-1",
         kind: "notice",
+        reason: "Stopped.",
+        prLinks: [],
+        nextStep: "Look at the issue.",
         source: "loop",
-        text: "Stopped.",
-        ...extra,
-      } as CoordinatorItem;
+      };
+      return { ...notice, ...extra };
+    }
     default:
       return { ...base, type: "user", text: `message ${seq}`, ...extra } as CoordinatorItem;
   }
