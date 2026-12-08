@@ -3,7 +3,7 @@
 // Stop and Retry paths. The daemon is stubbed like App.dom.test.tsx: fixed JSON for the
 // reads, a stream the tests push frames into, and bodies captured for the writes.
 import type { CoordinatorAnswerItem, CoordinatorItem } from "@harnessd/shared";
-import { act, type ReactNode } from "react";
+import { act, Profiler, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { selectProject } from "../lib/projects.ts";
@@ -235,6 +235,18 @@ async function render(ui: ReactNode): Promise<void> {
     root?.render(ui);
   });
   await act(async () => {});
+}
+
+/** Opens a thinking fold, then each of its tool rows: a closed fold mounts no details (MET-1025). */
+async function openFold(card: Element | null | undefined): Promise<void> {
+  await act(async () => {
+    card?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
+  });
+  for (const row of card?.querySelectorAll('[data-slot="activity-tool"]') ?? []) {
+    await act(async () => {
+      row.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
+    });
+  }
 }
 
 /** Sets a controlled textarea's value the way a user's typing lands in React. */
@@ -514,6 +526,7 @@ test("the coordinator may run only the read-only harnesses its cards name (D-059
 
 test("reads and writes with the same callId in different turns stay distinct", async () => {
   await render(<CoordinatorThread />);
+  await openFold(document.querySelector('[data-slot="coordinator-thinking"]'));
   const read = document.querySelector('[data-slot="coordinator-thinking"] [data-call-id="call-1"]');
   const write = document.querySelector(
     '[data-slot="coordinator-ctl-result"][data-call-id="call-1"]',
@@ -542,17 +555,15 @@ test("the thread renders the exchange: markdown, tool card, compaction divider",
 
   // The tool card is collapsed by default: the toggle reads closed.
   const card = document.querySelector('[data-slot="coordinator-thinking"]');
-  expect(card?.querySelector("[data-status=done]")).not.toBeNull();
-  expect(card?.textContent).toContain("harnessd ctl issue show MET-46");
+  expect(card?.textContent).toContain("Thought for");
   const open = card?.querySelector<HTMLButtonElement>("button[aria-expanded]");
   expect(open?.getAttribute("aria-expanded")).toBe("false");
-  await act(async () => {
-    open?.click();
-  });
+  await openFold(card);
   const expanded = document.querySelector('[data-slot="coordinator-thinking"]');
   expect(expanded?.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded")).toBe(
     "true",
   );
+  expect(expanded?.querySelector("[data-status=done]")).not.toBeNull();
   expect(expanded?.textContent).toContain("PR: https://github.com/demo/harnessd/pull/46");
   expect(expanded?.querySelector("code")?.textContent).toBe("harnessd ctl issue show MET-46");
 
@@ -560,25 +571,24 @@ test("the thread renders the exchange: markdown, tool card, compaction divider",
   expect(document.querySelector('[data-slot="spinner"]')).toBeNull();
 });
 
-test("a collapsed card and a collapsed summary keep their links out of the tab order (review R3)", async () => {
+test("a closed tool fold and a closed summary mount no details; opening mounts them (MET-1025)", async () => {
   await render(<CoordinatorThread />);
 
-  // The tool card: the details (with their issue buttons and PR links) are inert while
-  // the card is collapsed, and focusable once it expands.
+  // The tool card: closed, no step, no call details, no link is in the DOM at all, so a
+  // long result costs nothing and nothing reaches the tab order (review R3).
   const card = document.querySelector('[data-slot="coordinator-thinking"]');
-  const details = card?.querySelector("[inert]");
-  expect(details).not.toBeNull();
-  expect(details?.querySelector('a[target="_blank"]')).not.toBeNull();
+  expect(card?.querySelector('[data-slot="activity-steps"]')).toBeNull();
+  expect(card?.querySelector("[data-call-id]")).toBeNull();
+  expect(card?.querySelector('a[target="_blank"]')).toBeNull();
   await act(async () => {
     card?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
   });
-  // The fold is open; each row's output stays folded and inert until its row opens.
+  // The fold is open: its steps mount, and each row's output stays unmounted until it opens.
+  const row = card?.querySelector('[data-slot="activity-tool"]');
+  expect(row).not.toBeNull();
+  expect(row?.querySelector('[data-slot="card-expand"]')?.textContent).toBe("");
   await act(async () => {
-    document
-      .querySelector<HTMLButtonElement>(
-        '[data-slot="coordinator-thinking"] [data-slot="activity-tool"] button[aria-expanded]',
-      )
-      ?.click();
+    row?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
   });
   const expanded = document.querySelector('[data-slot="coordinator-thinking"]');
   expect(expanded?.querySelector("[inert]")).toBeNull();
@@ -589,16 +599,30 @@ test("a collapsed card and a collapsed summary keep their links out of the tab o
   });
   expect(document.activeElement).toBe(pr);
 
-  // The compaction divider: same rule for the summary's markdown links.
+  // Closing keeps the body inert while it folds away, then unmounts it.
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      row?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
+    });
+    expect(row?.querySelector('[data-slot="card-expand"] [inert]')).not.toBeNull();
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(row?.querySelector('[data-slot="card-expand"]')?.textContent).toBe("");
+  } finally {
+    vi.useRealTimers();
+  }
+
+  // The compaction divider: same rule for the summary's markdown.
   const compaction = document.querySelector('[data-slot="coordinator-compaction"]');
-  const collapsedSummary = compaction?.querySelector("[inert]");
-  expect(collapsedSummary).not.toBeNull();
-  expect(collapsedSummary?.querySelector("a")).not.toBeNull();
+  expect(compaction?.querySelector('[data-slot="markdown"]')).toBeNull();
   await act(async () => {
     compaction?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
   });
   const openedSummary = document.querySelector('[data-slot="coordinator-compaction"]');
   expect(openedSummary?.querySelector("[inert]")).toBeNull();
+  expect(openedSummary?.querySelector('[data-slot="markdown"] a')).not.toBeNull();
 });
 
 test("a tool card links each MET key to the issue detail and each PR url to a new tab", async () => {
@@ -610,9 +634,7 @@ test("a tool card links each MET key to the issue detail and each PR url to a ne
   addEventListener(OPEN_ISSUE_EVENT, onSignal);
   try {
     const card = document.querySelector('[data-slot="coordinator-thinking"]');
-    await act(async () => {
-      card?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.click();
-    });
+    await openFold(card);
     // The MET key in the result is a button that signals the issue key.
     const keys = [...(card?.querySelectorAll("button") ?? [])].filter((b) =>
       /^MET-\d+$/.test(b.textContent ?? ""),
@@ -834,7 +856,8 @@ test("two accepted sends whose echoes and early reads fail both confirm from his
     postAnswer = undefined;
 
     // History is available again; the next durable stream event re-runs the read, which
-    // returns both owner messages and confirms both sends.
+    // returns both owner messages and confirms both sends. The read waits out the 1 s
+    // reconcile throttle (MET-1025), then runs on its trailing edge.
     historyWorks = true;
     pushFrame("coordinator.turn", {
       type: "turn",
@@ -846,6 +869,11 @@ test("two accepted sends whose echoes and early reads fail both confirm from his
       state: "ended",
     });
     await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1_000);
       await Promise.resolve();
       await Promise.resolve();
     });
@@ -967,15 +995,16 @@ test("a live fold stays open and settles when the turn ends", async () => {
     status: "running",
   });
   await flush();
-  let card = [...document.querySelectorAll('[data-slot="coordinator-thinking"]')].find(
-    (c) => c.querySelector('[data-call-id="call-2"]') !== null,
-  );
-  expect(card?.querySelector("[data-status]")?.getAttribute("data-status")).toBe("running");
+  // Turn t2's fold is the last one; closed, it shows its spinner in the status line.
+  let card = [...document.querySelectorAll('[data-slot="coordinator-thinking"]')].at(-1);
   expect(card?.querySelector('[data-slot="spinner"]')).not.toBeNull();
 
   const toggle = card?.querySelector("button");
   await act(async () => toggle?.click());
   expect(toggle?.getAttribute("aria-expanded")).toBe("true");
+  expect(
+    card?.querySelector('[data-call-id="call-2"][data-status]')?.getAttribute("data-status"),
+  ).toBe("running");
 
   // The turn ends with no settle: the card reads interrupted, never spinning.
   pushFrame("coordinator.turn", {
@@ -991,7 +1020,9 @@ test("a live fold stays open and settles when the turn ends", async () => {
   card = [...document.querySelectorAll('[data-slot="coordinator-thinking"]')].find(
     (c) => c.querySelector('[data-call-id="call-2"]') !== null,
   );
-  expect(card?.querySelector("[data-status]")?.getAttribute("data-status")).toBe("interrupted");
+  expect(
+    card?.querySelector('[data-call-id="call-2"][data-status]')?.getAttribute("data-status"),
+  ).toBe("interrupted");
   expect(card?.querySelector('[data-slot="spinner"]')).toBeNull();
   expect(card?.querySelector("button")).toBe(toggle);
   expect(toggle?.getAttribute("aria-expanded")).toBe("true");
@@ -1495,12 +1526,14 @@ test("folding many calls exposes an error and keeps scroll position during live 
   expect(button?.textContent).toContain("Esc to stop");
   expect(button?.textContent).toContain("Error");
   expect(button?.textContent).toContain("harnessd ctl board");
-  expect(fold?.querySelectorAll('[data-slot="activity-tool"]').length).toBe(2);
+  // Closed, the fold mounts no steps (MET-1025).
+  expect(fold?.querySelectorAll('[data-slot="activity-tool"]').length).toBe(0);
   expect(list.scrollTop).toBe(675);
   const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
   area?.focus();
   await act(async () => button?.click());
   expect(button?.getAttribute("aria-expanded")).toBe("true");
+  expect(fold?.querySelectorAll('[data-slot="activity-tool"]').length).toBe(2);
   expect(list.scrollTop).toBe(675);
   expect(document.activeElement).toBe(area);
   pushFrame(
@@ -1679,6 +1712,10 @@ test("streamed reasoning shows in the open fold, folded to two lines, and never 
     text: "Second.\n\nThird.",
   });
   await flush();
+  // A closed fold mounts no steps (MET-1025): the owner opens it to read along.
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>('[data-slot="coordinator-thinking"] button')?.click();
+  });
   const block = document.querySelector('[data-slot="activity-reasoning"]');
   expect(block?.getAttribute("data-streaming")).toBe("");
   expect(block?.textContent).toContain("First line.");
@@ -1762,9 +1799,8 @@ test("Ctrl+O opens and folds every step, in the composer too, and prevents the d
     fold()?.querySelector('[data-slot="activity-tool"] button')?.getAttribute("aria-expanded"),
     fold()?.querySelector('[data-slot="activity-reasoning"] button')?.getAttribute("aria-expanded"),
   ];
-  expect(open()).toEqual(
-    ["false", "false", undefined, "false"].map((v) => v ?? "false").slice(0, 4),
-  );
+  // Closed, the fold mounts none of its steps (MET-1025): only its own toggle is there.
+  expect(open()).toEqual(["false", undefined, undefined, undefined]);
   const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
   area?.focus();
   const event = new KeyboardEvent("keydown", {
@@ -1783,9 +1819,292 @@ test("Ctrl+O opens and folds every step, in the composer too, and prevents the d
     fold()?.querySelectorAll('[data-slot="activity-tool"] button[aria-expanded="true"]').length,
   ).toBe(2);
   await press("o", { ctrlKey: true });
-  expect(open().every((value) => value === "false")).toBe(true);
+  // Folded: a step still folding away reads closed, and a gone one has no toggle.
+  expect(open().every((value) => value !== "true")).toBe(true);
+  expect(open()[0]).toBe("false");
   // Cmd+O and a bare O do nothing.
   await press("o", { metaKey: true });
   await press("o");
-  expect(open().every((value) => value === "false")).toBe(true);
+  expect(open().every((value) => value !== "true")).toBe(true);
+});
+
+// --- a long thread (MET-1025) --------------------------------------------------
+
+/**
+ * A generated thread of `count` items in finished turns of ten: an owner message, a start
+ * record, reasoning, two tool calls with long results, more reasoning, a reply and an end
+ * record. A count that is a multiple of ten ends on a finished turn, so nothing runs.
+ * `compactions` puts a compaction record at the start of that many evenly spaced turns.
+ */
+function longThread(count: number, compactions = 0): CoordinatorItem[] {
+  const out: CoordinatorItem[] = [];
+  const turns = Math.ceil(count / 10);
+  const every = compactions === 0 ? 0 : Math.floor(turns / (compactions + 1));
+  for (let t = 0; out.length < count; t += 1) {
+    const turnId = `long-${t}`;
+    const push = (over: Record<string, unknown> & { type: CoordinatorItem["type"] }) =>
+      out.push(
+        item({ seq: out.length + 1, turnId, id: `long-${out.length + 1}`, ...over } as Parameters<
+          typeof item
+        >[0]),
+      );
+    if (every > 0 && t > 0 && t % every === 0 && t / every <= compactions) {
+      push({ type: "compaction", summary: `Summary ${t}: the owner and the coordinator talked.` });
+    }
+    push({ type: "user", text: `Question ${t}: what is MET-${t} waiting on?` });
+    push({ type: "turn", state: "started" });
+    push({ type: "reasoning", text: `**Reading the board.** Turn ${t} checks MET-${t}.` });
+    for (let c = 0; c < 2; c += 1) {
+      const call = { tool: "Bash", args: { command: `harnessd ctl issue show MET-${t}` } };
+      push({ type: "tool", callId: `c${c}`, ...call, status: "running", kind: "run" });
+      push({
+        type: "tool",
+        callId: `c${c}`,
+        ...call,
+        status: "done",
+        kind: "run",
+        result: `MET-${t} sits in Ready.\n${"x".repeat(2000)}`,
+      });
+    }
+    push({ type: "reasoning", text: `MET-${t} has no blocker.` });
+    push({ type: "assistant", text: `**MET-${t}** sits in Ready. See PR #${t}.` });
+    push({ type: "turn", state: "ended" });
+  }
+  return out.slice(0, count);
+}
+
+test("an idle chat with a 2,500-item thread commits nothing for 5 s (MET-1025)", async () => {
+  const items = longThread(2500);
+  expect(items.length).toBe(2500);
+  serveThread(items);
+  const commits: string[] = [];
+  // Fake timers from the start, so any interval the thread sets is one the test drives.
+  vi.useFakeTimers();
+  try {
+    await render(
+      <Profiler id="coordinator-thread" onRender={(_id, phase) => commits.push(phase)}>
+        <CoordinatorThread />
+      </Profiler>,
+    );
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        vi.advanceTimersByTime(0);
+        await Promise.resolve();
+      });
+    }
+    const list = document.querySelector('[data-slot="coordinator-thread-list"]');
+    expect(list?.querySelectorAll('[data-slot="coordinator-group"]').length).toBeGreaterThan(200);
+    // A closed fold mounts nothing: none of the 1,000 tool results is in the DOM.
+    expect(list?.querySelectorAll('[data-slot="activity-tool"]').length).toBe(0);
+    expect(list?.textContent).not.toContain("x".repeat(2000));
+    const settled = commits.length;
+    await act(async () => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(commits.slice(settled), "no ThreadList commit while idle").toEqual([]);
+  } finally {
+    vi.useRealTimers();
+    delete READS["/api/coordinator/messages"];
+  }
+});
+
+test("a token re-renders only the streaming row, not the 2,500-item thread (MET-1025)", async () => {
+  serveThread([...longThread(2500), item({ seq: 2501, type: "user", turnId: "live", text: "Go" })]);
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    pushFrame("coordinator.delta", { turnId: "live", text: "Checking" });
+    await flush();
+    const groups = () => [
+      ...document.querySelectorAll('[data-slot="coordinator-thread-list"] [data-row-key]'),
+    ];
+    const before = groups();
+    pushFrame("coordinator.delta", { turnId: "live", text: " the board." });
+    await flush();
+    const after = groups();
+    // Every row keeps its node; the streaming text grows in place.
+    expect(after.length).toBe(before.length);
+    expect(after.every((node, i) => node === before[i])).toBe(true);
+    expect(document.querySelector('[data-slot="coordinator-streaming"]')?.textContent).toBe(
+      "Checking the board.",
+    );
+  } finally {
+    delete READS["/api/coordinator/messages"];
+  }
+});
+
+test("a send waiting for its echo makes at most one reconcile read per second (MET-1025)", async () => {
+  serveThread(longThread(200));
+  const reads: number[] = [];
+  const base = fetchStub;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/coordinator/messages?after=")) reads.push(Date.now());
+    return base(input, init);
+  });
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    vi.useFakeTimers();
+    const tick = (ms: number) =>
+      act(async () => {
+        vi.advanceTimersByTime(ms);
+        for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      });
+    // The 202 names seq 300; its echo never comes, so the send stays unconfirmed.
+    postAnswer = { status: 202, body: { messageId: "m-wait", turnId: "t-wait", seq: 300 } };
+    const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+    if (area === null) throw new Error("the composer textarea is missing");
+    type(area, "Check the board");
+    await act(async () => {
+      area.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    await tick(0);
+    const start = Date.now();
+    // 50 deltas in the next second, with a few durable events among them.
+    for (let i = 0; i < 50; i += 1) {
+      pushFrame("coordinator.delta", { turnId: "t-wait", text: `token ${i} ` });
+      if (i % 10 === 5) {
+        pushFrame(
+          "coordinator.tool",
+          item({
+            seq: 201 + i,
+            type: "tool",
+            turnId: "t-wait",
+            callId: `w${i}`,
+            tool: "Read",
+            args: "a.ts",
+            status: "running",
+          }),
+        );
+      }
+      await tick(19);
+    }
+    const inSecond = reads.filter((at) => at >= start && at < start + 1000);
+    expect(inSecond.length).toBeLessThanOrEqual(1);
+    expect(reads.length, "the send's own read ran").toBeGreaterThanOrEqual(1);
+    // The trailing read still runs once the window closes.
+    const before = reads.length;
+    await tick(1_000);
+    expect(reads.length).toBe(before + 1);
+  } finally {
+    vi.useRealTimers();
+    postAnswer = undefined;
+    delete READS["/api/coordinator/messages"];
+  }
+});
+
+test("Show earlier loads the older segment above, keeps the row in view, and retries a failure (MET-1025)", async () => {
+  // Three segments: 1-20, a compaction at 21 opening 21-40, a compaction at 41 opening 41-60.
+  const all = longThread(60, 0).map((entry) =>
+    entry.seq === 21 || entry.seq === 41
+      ? item({ seq: entry.seq, id: `long-${entry.seq}`, type: "compaction", summary: "Summary." })
+      : entry,
+  );
+  let failNext = false;
+  const urls: string[] = [];
+  const base = fetchStub;
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/api/coordinator/messages?") && init?.method === undefined) {
+      urls.push(url);
+      const query = new URLSearchParams(url.slice(url.indexOf("?") + 1));
+      if (query.get("window") === "latest") {
+        return json({ threadId: "demo", version: 1, items: all.slice(40), earlier: true });
+      }
+      const before = Number(query.get("before"));
+      if (failNext) {
+        failNext = false;
+        return json({ error: "internal", message: "the daemon hiccuped" }, 500);
+      }
+      const start = before === 41 ? 20 : 0;
+      return json({
+        threadId: "demo",
+        version: 1,
+        items: all.slice(start, before - 1),
+        earlier: start > 0,
+      });
+    }
+    return base(input, init);
+  });
+  // Rows lay out 100 px apart from the top of the scroller, which scrolls them up.
+  const rect = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      const list = document.querySelector<HTMLElement>('[data-slot="coordinator-thread-list"]');
+      const rows = [...(list?.querySelectorAll<HTMLElement>("[data-row-key]") ?? [])];
+      const index = rows.indexOf(this);
+      // The error line above the rows pushes them 24 px down.
+      const alert = list?.querySelector('[data-slot="coordinator-earlier"] [role="alert"]')
+        ? 24
+        : 0;
+      const top = index === -1 ? 0 : index * 100 + alert - (list?.scrollTop ?? 0);
+      return {
+        top,
+        bottom: top + (index === -1 ? 0 : 100),
+        left: 0,
+        right: 0,
+        width: 0,
+        height: 100,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    expect(urls[0]).toContain("window=latest");
+    const list = document.querySelector<HTMLElement>('[data-slot="coordinator-thread-list"]');
+    if (list === null) throw new Error("the thread is missing");
+    Object.defineProperties(list, { scrollHeight: { value: 5000 }, clientHeight: { value: 300 } });
+    // The window starts at its compaction record: its divider is the first row.
+    expect(list.querySelector("[data-row-key]")?.getAttribute("data-row-key")).toBe("long-41");
+    const button = () =>
+      list.querySelector<HTMLButtonElement>('[data-slot="coordinator-earlier-button"]');
+    expect(button()?.textContent).toBe("Show earlier messages");
+    // The owner scrolled to the top; the first row sits at the top edge.
+    list.scrollTop = 0;
+    list.dispatchEvent(new Event("scroll"));
+    const rowsBefore = list.querySelectorAll("[data-row-key]").length;
+    button()?.focus();
+    await act(async () => button()?.click());
+    await flush();
+    expect(urls.at(-1)).toContain("before=41");
+    const rowsAfter = list.querySelectorAll("[data-row-key]").length;
+    expect(rowsAfter).toBeGreaterThan(rowsBefore);
+    // The row that was in view is still where it was: the older rows sit above it.
+    expect(list.scrollTop).toBe((rowsAfter - rowsBefore) * 100);
+    expect(list.querySelector("[data-row-key]")?.getAttribute("data-row-key")).toBe("long-21");
+    expect(document.activeElement).toBe(button());
+
+    // The next read fails: the same button reads Retry, with the reason beside it.
+    failNext = true;
+    list.scrollTop = 0;
+    list.dispatchEvent(new Event("scroll"));
+    await act(async () => button()?.click());
+    await flush();
+    expect(button()?.textContent).toBe("Retry");
+    // A failed read adds no rows: the scroll stays, so Retry and its reason stay in view.
+    expect(list.scrollTop).toBe(0);
+    const alertLine = list.querySelector('[data-slot="coordinator-earlier"] [role="alert"]');
+    expect(button()?.getAttribute("aria-describedby")).toBe(alertLine?.id);
+    expect(button()?.getAttribute("data-state")).toBe("error");
+    expect(
+      list.querySelector('[data-slot="coordinator-earlier"] [role="alert"]')?.textContent,
+    ).toContain("Could not load earlier messages.");
+    expect(document.activeElement).toBe(button());
+    // Retry reads the same segment; it is the first, so the control goes.
+    await act(async () => button()?.click());
+    await flush();
+    expect(urls.at(-1)).toContain("before=21");
+    expect(button()).toBeNull();
+    expect(list.querySelector("[data-row-key]")?.getAttribute("data-row-key")).not.toBe("long-21");
+  } finally {
+    rect.mockRestore();
+  }
 });

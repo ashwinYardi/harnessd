@@ -4,7 +4,7 @@
 // keyed by the selected Project, so a switch drops the old Project's view state, closes its
 // stream and opens the new one before any view of the new Project reads.
 
-import type { AgentView, ProjectSummary, RunView } from "@harnessd/shared";
+import type { AgentView, HarnessLimit, ProjectSummary, RunView } from "@harnessd/shared";
 import { PanelLeftIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHarnessd } from "./api.ts";
@@ -40,8 +40,9 @@ import {
   type ViewCommand,
 } from "./lib/commands.ts";
 import { sharedEvents } from "./lib/events.ts";
-import { activeLimits, linearLimitText } from "./lib/limits.ts";
+import { activeLimits } from "./lib/limits.ts";
 import { projectLines } from "./lib/log.ts";
+import { nextExpiry } from "./lib/now.ts";
 import {
   firstRoute,
   type Route,
@@ -59,14 +60,26 @@ import { PauseButton } from "./shell/PauseButton.tsx";
 import { ProjectSwitcher, type ProjectSwitcherProps } from "./shell/ProjectSwitcher.tsx";
 import { StudioErrorState } from "./views/common.tsx";
 
-/** One clock for every elapsed time on the page, so they tick together. */
-function useNow(ms = 1000): Date {
-  const [now, setNow] = useState(() => new Date());
+/**
+ * The holds in force (MET-70). The shell keeps no 1 s clock (MET-1025): it reads the holds
+ * again only when the next one ends, so an idle page re-renders nothing above the leaves
+ * that show a time.
+ */
+function useActiveLimits(limits: readonly HarnessLimit[] | undefined): HarnessLimit[] {
+  const [at, setAt] = useState(() => Date.now());
+  const holds = useMemo(() => activeLimits(limits, new Date(at)), [limits, at]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each recheck re-arms the timer
   useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), ms);
-    return () => clearInterval(t);
-  }, [ms]);
-  return now;
+    const next = nextExpiry(
+      (limits ?? []).map((limit) => limit.until),
+      Date.now(),
+    );
+    if (next === undefined) return;
+    // setTimeout caps near 24.8 days; a later end re-arms when the timer fires.
+    const t = setTimeout(() => setAt(Date.now()), Math.min(next - Date.now() + 1, 2 ** 31 - 1));
+    return () => clearTimeout(t);
+  }, [limits, at]);
+  return holds;
 }
 
 type AppCommand = Command & { run: () => void };
@@ -209,7 +222,6 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
   const loop = useLoop();
   // The third callback refills the loop state when the stream asks for a snapshot (MET-293).
   const api = useHarnessd(loop.applyLive, loop.applySnapshot, loop.refresh);
-  const now = useNow();
   const { theme, setTheme } = useTheme();
   const pause = usePause(api.pause, api.setPause);
   const status = useStatus();
@@ -305,7 +317,7 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
     api.board.status === "error" ||
     (api.board.status === "ready" && api.board.data.fetchedAt === null && !!api.board.data.error);
   // Holds in force, on the clock every view shares (MET-70).
-  const holds = activeLimits(loop.loop?.limits, now);
+  const holds = useActiveLimits(loop.loop?.limits);
   const lastPollAt = api.agents.status === "ready" ? api.agents.data.lastPollAt : undefined;
   const running =
     api.agents.status === "ready"
@@ -606,7 +618,6 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
         : api,
     holds,
     loop,
-    now,
     pause: pause.view,
     recentRuns,
     route,
@@ -661,7 +672,7 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
       coordinatorUnread={coordinatorUnread}
       failingChecks={failingChecks}
       fresh={api.fresh}
-      linearLimit={linearLimitText(loop.loop?.linear, now)}
+      linear={loop.loop?.linear}
       loopState={loop.loop?.state ?? "running"}
       modKey={IS_MAC ? "⌘" : "Ctrl"}
       needsYou={boardWaiting}
@@ -702,7 +713,6 @@ function ProjectShell({ route, go, switcher, applyProjects }: ProjectShellProps)
             lastPollAt={lastPollAt}
             limits={holds}
             needsYou={waiting}
-            now={now}
             onShowNeedsYou={() => goTo("studio")}
             pause={pause.view}
             pauseUnknown={pause.unknown}

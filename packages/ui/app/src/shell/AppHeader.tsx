@@ -15,6 +15,7 @@ import { Spinner } from "../components/ui/spinner.tsx";
 import { cn } from "../lib/cn.ts";
 import { sinceText } from "../lib/format.ts";
 import { limitParts, limitText } from "../lib/limits.ts";
+import { useNow } from "../lib/now.ts";
 import type { PauseView } from "../lib/pause.ts";
 import { harnessService } from "../lib/services.ts";
 
@@ -29,7 +30,6 @@ interface AppHeaderProps {
   limits: readonly HarnessLimit[];
   needsYou: number;
   boardDown: boolean;
-  now: Date;
   onShowNeedsYou: () => void;
   /** Set while the loop has not started (D-026). */
   setup?:
@@ -47,7 +47,6 @@ export function AppHeader({
   limits,
   needsYou,
   boardDown,
-  now,
   onShowNeedsYou,
   setup,
 }: AppHeaderProps) {
@@ -120,7 +119,7 @@ export function AppHeader({
         {/* Outside the live region: it changes every second. A hold needs the room more. */}
         {!paused && !pauseUnknown && (
           <span className={cn("hidden truncate", limits.length > 0 ? "xl:inline" : "md:inline")}>
-            {lastPollAt ? `Last poll ${sinceText(lastPollAt, now)}` : "No poll yet"}
+            {lastPollAt ? <LastPoll at={lastPollAt} /> : "No poll yet"}
           </span>
         )}
       </div>
@@ -169,4 +168,10 @@ export function AppHeader({
       )}
     </header>
   );
+}
+
+/** The status line's poll age: the only part of the header on the 1 s clock (MET-1025). */
+function LastPoll({ at }: { at: string }) {
+  const now = useNow();
+  return <>{`Last poll ${sinceText(at, now)}`}</>;
 }

@@ -937,7 +937,6 @@ export function MemberSheet({
             cards={cards}
             disabled={busy}
             models={models}
-            now={shell.now}
             onSave={saveFallbacks}
             override={chainEdit?.base === chainKey(agentView) ? chainEdit : undefined}
             sourceIsRole={(member.fallbacksSource ?? "role") === "role"}

@@ -38,6 +38,25 @@ export type ChatRow =
   | { kind: "group"; key: string; items: GroupItem[] };
 
 const ISSUE_KEY = /\b[A-Z][A-Z0-9]*-\d+\b/;
+
+/**
+ * Per-entry caches (MET-1025). The thread keeps an entry object while its item is unchanged,
+ * so the shell parse, the ctl result's JSON and the PR scan run once per entry, not once per
+ * render or per streamed token. A WeakMap lets a dropped entry go with its cache.
+ */
+function cached<K extends object, V>(cache: WeakMap<K, { value: V }>, key: K, make: () => V): V {
+  const hit = cache.get(key);
+  if (hit !== undefined) return hit.value;
+  const value = make();
+  cache.set(key, { value });
+  return value;
+}
+
+const argsCache = new WeakMap<ToolEntry, { value: string[] }>();
+const resultCache = new WeakMap<ToolEntry, { value: CtlResult | undefined }>();
+const createdCache = new WeakMap<ToolEntry, { value: PlanPart }>();
+const mentionCache = new WeakMap<ChatEntry, { value: number[] }>();
+const timingCache = new WeakMap<readonly CoordinatorItem[], { value: Map<string, TurnTiming> }>();
 const PR_MENTION = /(?:\bPR\s*#|\/pull\/)(\d+)\b/gi;
 
 /** The adapter's command, when the tool supplies one. */
@@ -103,6 +122,10 @@ function findCtlSegment(segments: readonly string[][]): string[] | undefined {
 }
 
 function ctlArgs(entry: ToolEntry): string[] {
+  return cached(argsCache, entry, () => readCtlArgs(entry));
+}
+
+function readCtlArgs(entry: ToolEntry): string[] {
   const input = entry.args;
   const argv = Array.isArray(input)
     ? input
@@ -225,6 +248,10 @@ function teamResult(call: ToolEntry, args: readonly string[]): CtlResult | undef
 }
 
 function ctlResult(call: ToolEntry): CtlResult | undefined {
+  return cached(resultCache, call, () => readCtlResult(call));
+}
+
+function readCtlResult(call: ToolEntry): CtlResult | undefined {
   const [action, ...args] = ctlArgs(call);
   if (action === "team") return teamResult(call, args);
   const loop = action === "pause" || action === "resume";
@@ -294,6 +321,10 @@ interface TurnTiming {
 }
 
 function turnTimings(items: readonly CoordinatorItem[]): Map<string, TurnTiming> {
+  return cached(timingCache, items, () => readTurnTimings(items));
+}
+
+function readTurnTimings(items: readonly CoordinatorItem[]): Map<string, TurnTiming> {
   const turns = new Map<string, TurnTiming>();
   for (const item of items) {
     if (item.type !== "turn") continue;
@@ -331,6 +362,10 @@ function createFlag(entry: ToolEntry, flag: string): string | undefined {
  * to the title the call asked for.
  */
 export function createdIssue(entry: ToolEntry): PlanPart {
+  return cached(createdCache, entry, () => readCreatedIssue(entry));
+}
+
+function readCreatedIssue(entry: ToolEntry): PlanPart {
   const asked = createFlag(entry, "--title");
   let key: string | undefined;
   let title: string | undefined;
@@ -370,6 +405,17 @@ function mentionText(entry: ChatEntry): string {
     default:
       return "";
   }
+}
+
+/** The PR numbers one entry names, scanned once per entry object. */
+function entryMentions(entry: ChatEntry): number[] {
+  const text = mentionText(entry);
+  // A streaming reply grows each token; its scan is cheap next to a stored tool result.
+  return text === ""
+    ? []
+    : entry.kind === "streaming"
+      ? prMentions(text)
+      : cached(mentionCache, entry, () => prMentions(text));
 }
 
 /** The created-in state when every call of the plan names the same `--state`. */
@@ -422,7 +468,7 @@ export function chatRows(
       rows.push({ kind: "divider", key: entry.key, entry });
       continue;
     }
-    for (const pr of prMentions(mentionText(entry))) {
+    for (const pr of entryMentions(entry)) {
       const merge = byPr.get(pr);
       if (merge === undefined || shownMerges.has(pr)) continue;
       shownMerges.add(pr);
@@ -490,4 +536,80 @@ export function arrivalKey(item: GroupItem): string {
     default:
       return item.key;
   }
+}
+
+// --- identity reuse (MET-1025) -----------------------------------------------
+// The thread rebuilds its entries and rows from state; these hand back the previous object
+// wherever nothing changed, so a memoized row skips its render and the per-entry caches hit.
+
+function shallowSame(a: object, b: object): boolean {
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  return keys.every((key) => Object.is(left[key], right[key]));
+}
+
+const sameList = <T>(a: readonly T[], b: readonly T[]): boolean =>
+  a.length === b.length && a.every((value, i) => value === b[i]);
+
+/** `next` with each entry that equals its previous entry by key swapped for that object. */
+export function reuseEntries(
+  previous: readonly ChatEntry[],
+  next: readonly ChatEntry[],
+): ChatEntry[] {
+  const byKey = new Map(previous.map((entry) => [entry.key, entry]));
+  return next.map((entry) => {
+    const old = byKey.get(entry.key);
+    return old !== undefined && shallowSame(old, entry) ? old : entry;
+  });
+}
+
+function sameGroupItem(a: GroupItem, b: GroupItem): boolean {
+  if (a.kind !== b.kind || a.key !== b.key) return false;
+  switch (a.kind) {
+    case "entry":
+      return a.entry === (b as typeof a).entry;
+    case "result":
+      // The result is a pure function of the call, cached per call.
+      return a.call === (b as typeof a).call;
+    case "merge": {
+      const other = b as typeof a;
+      return a.merge === other.merge && a.anchor === other.anchor;
+    }
+    case "plan": {
+      const other = b as typeof a;
+      return a.state === other.state && a.turnId === other.turnId && sameList(a.parts, other.parts);
+    }
+    case "thinking": {
+      const other = b as typeof a;
+      return (
+        sameList(a.calls, other.calls) &&
+        sameList(a.reasoning, other.reasoning) &&
+        a.timing === other.timing &&
+        a.usage === other.usage
+      );
+    }
+  }
+}
+
+/**
+ * `next` with each row, and each group item, that equals its previous one by key swapped
+ * for the previous object. A streamed token then changes only the last group's object and
+ * its streaming item; every other row keeps its identity.
+ */
+export function reuseRows(previous: readonly ChatRow[], next: readonly ChatRow[]): ChatRow[] {
+  const byKey = new Map(previous.map((row) => [row.key, row]));
+  return next.map((row) => {
+    const old = byKey.get(row.key);
+    if (old === undefined || old.kind !== row.kind) return row;
+    if (row.kind !== "group") return old.kind !== "group" && old.entry === row.entry ? old : row;
+    const before = (old as typeof row).items;
+    const oldItems = new Map(before.map((item) => [item.key, item]));
+    const items = row.items.map((item) => {
+      const kept = oldItems.get(item.key);
+      return kept !== undefined && sameGroupItem(kept, item) ? kept : item;
+    });
+    return sameList(before, items) ? old : { ...row, items };
+  });
 }

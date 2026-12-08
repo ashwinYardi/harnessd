@@ -498,6 +498,17 @@ const shownStatus = (item: CoordinatorToolItem, ended: boolean): ToolCallStatus 
  * divider sits at its seq position; the replaced items stay visible above it.
  */
 export function threadView(state: ThreadState): ChatEntry[] {
+  return [...durableView(state), ...liveView(state)];
+}
+
+/**
+ * The stored part of the render list (MET-1025): it reads only the items, the turn records,
+ * the echo keys and the answers, so a streamed delta, which changes none of them, leaves
+ * a memo of it intact.
+ */
+export function durableView(
+  state: Pick<ThreadState, "items" | "turns" | "echoKeys" | "answers" | "pendingAnswers">,
+): ChatEntry[] {
   const out: ChatEntry[] = [];
   const toolAt = new Map<string, number>();
   const answerProgress = new Map<string, CoordinatorAnswerProgressItem>();
@@ -604,6 +615,14 @@ export function threadView(state: ThreadState): ChatEntry[] {
         break;
     }
   }
+  return out;
+}
+
+/** The live tail of the render list: streaming reasoning, the streamed reply, pending sends. */
+export function liveView(
+  state: Pick<ThreadState, "turns" | "reasoningBlocks" | "buffers" | "assistantTurns" | "pending">,
+): ChatEntry[] {
+  const out: ChatEntry[] = [];
   // Reasoning still streaming sits after the turn's finished steps, before its reply.
   for (const [turnId, blocks] of state.reasoningBlocks) {
     if (turnEnded(state.turns.get(turnId))) continue;

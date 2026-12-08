@@ -40,7 +40,7 @@ import {
 } from "../lib/activity.ts";
 import { type GroupItem, thinkingText } from "../lib/chatCards.ts";
 import { cn } from "../lib/cn.ts";
-import { renderMarkdown } from "../lib/markdown.tsx";
+import { Markdown } from "../lib/markdown.tsx";
 import { Expand, StatusMark, ToolCallDetails } from "./coordinator-tool-card.tsx";
 import { Button } from "./ui/button.tsx";
 import { Spinner } from "./ui/spinner.tsx";
@@ -257,7 +257,7 @@ function ReasoningRow({ entry }: { entry: ReasoningEntry }) {
         )}
         data-slot="activity-reasoning-text"
       >
-        {renderMarkdown(entry.text, entry.streaming ? { streaming: true } : {})}
+        <Markdown streaming={entry.streaming} text={entry.text} />
       </div>
       {long && (
         <button

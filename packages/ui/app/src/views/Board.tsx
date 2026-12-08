@@ -59,6 +59,7 @@ import { cn } from "../lib/cn.ts";
 import { railCommands } from "../lib/commands.ts";
 import { sinceText } from "../lib/format.ts";
 import { IdempotencyKeys, type MoveInput, moveIssue, writeFailure } from "../lib/issue-writes.ts";
+import { useNow } from "../lib/now.ts";
 import type { PinOptions } from "../lib/pin.ts";
 import type { ShellContext } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
@@ -530,7 +531,8 @@ function BoardSkeleton() {
   );
 }
 
-export function Board({ api, holds, now, setViewCommands }: ShellContext) {
+export function Board({ api, holds, setViewCommands }: ShellContext) {
+  const now = useNow();
   const board = api.board;
   const snapshot = board.status === "ready" ? board.data : undefined;
   const agents = api.agents.status === "ready" ? api.agents.data.agents : undefined;

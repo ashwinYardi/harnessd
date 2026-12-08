@@ -1,6 +1,6 @@
 import type { ToolCallStatus } from "@harnessd/shared";
 import { CheckIcon, CircleXIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { commandLine, type GroupItem } from "../lib/chatCards.ts";
 import { cn } from "../lib/cn.ts";
 import type { ChatEntry } from "../lib/coordinator.ts";
@@ -87,12 +87,35 @@ export function StatusMark({ status, live }: { status: ToolCallStatus; live: boo
   );
 }
 
+/** The fold's close fallback: past --dur-view (260 ms), for a transitionend that never fires. */
+const CLOSE_FALLBACK_MS = 400;
+
+const reducedMotion = (): boolean =>
+  typeof window !== "undefined" &&
+  window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+
 /**
  * The card expand (motion.md, "Card expand"): the body opens from grid rows 0fr to 1fr
- * over 260 ms with --ease-out. Collapsed, the body is inert, so its links stay out of the
- * tab order and off the pointer (review R3). Reduced motion shows the end state at once.
+ * over 260 ms with --ease-out. The body mounts only while the fold is open or closing
+ * (MET-1025): a closed fold renders no details, so a long thread pays nothing for its
+ * folded tool results. Closing keeps the body until the rows reach 0fr, then unmounts it.
+ * While closing, the body is inert, so its links leave the tab order at once (review R3).
+ * Reduced motion opens and closes at once.
  */
 export function Expand({ open, children }: { open: boolean; children: ReactNode }) {
+  const [closing, setClosing] = useState(false);
+  const [was, setWas] = useState(open);
+  if (was !== open) {
+    // A prop change during render (React's derived-state pattern): no extra commit.
+    setWas(open);
+    setClosing(!open && !reducedMotion());
+  }
+  useEffect(() => {
+    if (!closing) return;
+    const timer = setTimeout(() => setClosing(false), CLOSE_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [closing]);
+  const mounted = open || closing;
   return (
     <div
       className={cn(
@@ -100,9 +123,13 @@ export function Expand({ open, children }: { open: boolean; children: ReactNode 
         open ? "grid-rows-[1fr]" : "grid-rows-[0fr]",
       )}
       data-slot="card-expand"
+      data-state={open ? "open" : closing ? "closing" : "closed"}
+      onTransitionEnd={(event) => {
+        if (event.target === event.currentTarget && !open) setClosing(false);
+      }}
     >
       <div className="min-h-0 overflow-hidden" inert={!open}>
-        {children}
+        {mounted ? children : null}
       </div>
     </div>
   );

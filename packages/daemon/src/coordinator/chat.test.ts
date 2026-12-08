@@ -22,6 +22,9 @@ import {
   CONTEXT_BUDGET,
   type CoordinatorChat,
   createCoordinatorChat,
+  HISTORY_SEGMENT_CAP,
+  parseHistoryQuery,
+  selectHistory,
   summaryFromItems,
 } from "./chat.ts";
 import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
@@ -924,4 +927,150 @@ test("while the main harness is held the chat takes the first usable step of the
     adapters: { codex: codex.adapter },
   });
   await rejectsCode(none.chat.post({ text: "Hello.", idempotencyKey: "key-empty" }), "no_harness");
+});
+
+// MET-1025: the windowed history reads.
+function historyItem(seq: number, type: CoordinatorItem["type"], extra = {}): CoordinatorItem {
+  const base = { seq, v: 1 as const, id: `i-${seq}`, at: "2026-01-01T00:00:00.000Z", turnId: "t" };
+  switch (type) {
+    case "compaction":
+      return { ...base, type, summary: `summary ${seq}`, replaces: ["i-1", "i-2"], ...extra };
+    case "question":
+      return {
+        ...base,
+        type,
+        issueKey: "MET-1",
+        issueId: "id-1",
+        trigger: "scope",
+        question: "Which?",
+        ...extra,
+      } as CoordinatorItem;
+    case "answer":
+      return { ...base, type, questionId: "q", answer: "Yes", ...extra } as CoordinatorItem;
+    case "notice":
+      return {
+        ...base,
+        type,
+        issueKey: "MET-1",
+        issueId: "id-1",
+        kind: "notice",
+        source: "loop",
+        text: "Stopped.",
+        ...extra,
+      } as CoordinatorItem;
+    default:
+      return { ...base, type: "user", text: `message ${seq}`, ...extra } as CoordinatorItem;
+  }
+}
+
+/** A thread of `count` user items with a compaction record at each seq in `compactions`. */
+function historyThread(count: number, compactions: number[] = []): CoordinatorItem[] {
+  return Array.from({ length: count }, (_, i) =>
+    historyItem(i + 1, compactions.includes(i + 1) ? "compaction" : "user"),
+  );
+}
+
+const seqs = (items: CoordinatorItem[]) => items.map((item) => item.seq);
+const query = (text: string) => parseHistoryQuery(new URLSearchParams(text));
+
+test("history with no parameters and with after reads as before (MET-1025)", () => {
+  const items = historyThread(6, [3]);
+  assert.deepEqual(query(""), {});
+  const all = selectHistory(items, query(""));
+  assert.deepEqual(seqs(all.items), [1, 2, 3, 4, 5, 6]);
+  assert.equal("earlier" in all, false, "no earlier field on a plain read");
+  const after = selectHistory(items, query("after=4"));
+  assert.deepEqual(seqs(after.items), [5, 6]);
+  assert.equal("earlier" in after, false);
+});
+
+test("window=latest with no compaction returns the whole thread (MET-1025)", () => {
+  const view = selectHistory(historyThread(4), query("window=latest"));
+  assert.deepEqual(seqs(view.items), [1, 2, 3, 4]);
+  assert.equal(view.earlier, false);
+});
+
+test("window=latest starts at the last compaction record, inclusive (MET-1025)", () => {
+  const one = selectHistory(historyThread(8, [5]), query("window=latest"));
+  assert.deepEqual(seqs(one.items), [5, 6, 7, 8]);
+  assert.equal(one.items[0]?.type, "compaction");
+  assert.equal(one.earlier, true);
+  const several = selectHistory(historyThread(12, [3, 6, 10]), query("window=latest"));
+  assert.deepEqual(seqs(several.items), [10, 11, 12]);
+  assert.equal(several.earlier, true);
+  const first = selectHistory(historyThread(3, [1]), query("window=latest"));
+  assert.deepEqual(seqs(first.items), [1, 2, 3]);
+  assert.equal(first.earlier, false, "a compaction at the thread start leaves nothing older");
+});
+
+test("window=latest keeps an unanswered question from before the window (MET-1025)", () => {
+  const items = [
+    historyItem(1, "question", { id: "q-open" }),
+    historyItem(2, "question", { id: "q-done" }),
+    historyItem(3, "answer", { questionId: "q-done" }),
+    historyItem(4, "notice"),
+    historyItem(5, "compaction"),
+    historyItem(6, "user"),
+  ];
+  const view = selectHistory(items, query("window=latest"));
+  assert.deepEqual(seqs(view.items), [1, 5, 6]);
+  assert.equal(view.earlier, true);
+});
+
+test("before returns the previous compaction segment, capped at the newest 500 (MET-1025)", () => {
+  const items = historyThread(20, [5, 12]);
+  const segment = selectHistory(items, query("before=12"));
+  assert.deepEqual(seqs(segment.items), [5, 6, 7, 8, 9, 10, 11]);
+  assert.equal(segment.earlier, true);
+  const head = selectHistory(items, query("before=5"));
+  assert.deepEqual(seqs(head.items), [1, 2, 3, 4]);
+  assert.equal(head.earlier, false);
+
+  const long = historyThread(HISTORY_SEGMENT_CAP + 300, [100, HISTORY_SEGMENT_CAP + 250]);
+  const capped = selectHistory(long, query(`before=${HISTORY_SEGMENT_CAP + 250}`));
+  assert.equal(capped.items.length, HISTORY_SEGMENT_CAP);
+  assert.equal(capped.items.at(-1)?.seq, HISTORY_SEGMENT_CAP + 249);
+  assert.equal(capped.earlier, true, "the rest of the segment is still older");
+  const rest = selectHistory(long, query(`before=${capped.items[0]?.seq}`));
+  assert.equal(rest.items[0]?.seq, 100, "the next read ends the same segment");
+  assert.equal(rest.earlier, true);
+});
+
+test("types combines with after and keeps only those item types (MET-1025)", () => {
+  const items = [
+    historyItem(1, "notice"),
+    historyItem(2, "user"),
+    historyItem(3, "question", { id: "q-1" }),
+    historyItem(4, "notice"),
+    historyItem(5, "user"),
+  ];
+  const view = selectHistory(items, query("after=1&types=notice,question"));
+  assert.deepEqual(seqs(view.items), [3, 4]);
+});
+
+test("a bad history query is a 400 (MET-1025)", () => {
+  for (const text of [
+    "types=notice,bogus",
+    "types=",
+    "window=all",
+    "before=-1",
+    "after=x",
+    "after=1&window=latest",
+    "before=4&after=2",
+  ]) {
+    assert.throws(
+      () => query(text),
+      (error: unknown) => error instanceof HttpError && error.status === 400,
+      text,
+    );
+  }
+});
+
+test("chat.history takes a number or a query object (MET-1025)", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const view = await h.chat.history({ window: "latest" });
+  assert.deepEqual(view.items, []);
+  assert.equal(view.earlier, false);
+  assert.equal((await h.chat.history(0)).earlier, undefined);
 });

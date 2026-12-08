@@ -1,7 +1,9 @@
 // The coordinator chat (MET-313): the thread and the composer, shared by the Coordinator
 // view and the Board's detail-pane panel. The state is lib/coordinator.ts's reducer: the
 // one GET /api/coordinator/messages read on mount and at every snapshot-required, and the
-// coordinator.* events of the page's one event stream (D-024) merged into it. A send
+// coordinator.* events of the page's one event stream (D-024) merged into it. The first
+// read is the window after the last compaction; Show earlier reads one older segment at a
+// time (MET-1025). A send
 // shows at once as pending under its idempotencyKey, confirmed by the durable echo or
 // failed after 10 s with a Retry link; Stop asks the daemon to end the running turn.
 import type {
@@ -19,15 +21,34 @@ import type {
 } from "@harnessd/shared";
 
 import {
+  ArrowUpIcon,
   ChevronDownIcon,
   GitMergeIcon,
   ListTreeIcon,
   RotateCwIcon,
   SquareIcon,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ApiError, readAgents, readStudio, request } from "../api.ts";
-import { arrivalKey, chatRows, type GroupItem, type PlanPart } from "../lib/chatCards.ts";
+import {
+  arrivalKey,
+  type ChatRow,
+  chatRows,
+  type GroupItem,
+  type PlanPart,
+  reuseEntries,
+  reuseRows,
+} from "../lib/chatCards.ts";
 import { cn } from "../lib/cn.ts";
 import { expandAllCommand, type ViewCommand } from "../lib/commands.ts";
 import {
@@ -38,11 +59,13 @@ import {
   type ChatEntry,
   coordinatorAlsoText,
   coordinatorStateText,
+  durableView,
   expirePending,
   expirePendingAnswer,
   failPending,
   failPendingAnswer,
   LAST_SEEN_EVENT,
+  liveView,
   markAccepted,
   markChatSeen,
   mergeAnswerItem,
@@ -57,13 +80,12 @@ import {
   runningTurn,
   type ThreadState,
   takeQuestionFocus,
-  threadView,
   unconfirmedAccepted,
   unreadCount,
 } from "../lib/coordinator.ts";
 import { sharedEvents } from "../lib/events.ts";
 import { newIdempotencyKey, type WriteFailure, writeFailure } from "../lib/issue-writes.ts";
-import { renderMarkdown } from "../lib/markdown.tsx";
+import { Markdown } from "../lib/markdown.tsx";
 import { projectPath, selectedProject } from "../lib/projects.ts";
 import { isExpandAllShortcut, isStopShortcut } from "../lib/shortcut.ts";
 import { coordinatorCardState, localClock, mergesToday } from "../lib/studio.ts";
@@ -94,6 +116,7 @@ import {
 import { KeyHint } from "./studio/panel.tsx";
 import { Button } from "./ui/button.tsx";
 import { Skeleton } from "./ui/skeleton.tsx";
+import { Spinner } from "./ui/spinner.tsx";
 
 /** The window signal a thread's MET-<n> link sends; the shell opens the issue's detail. */
 export const OPEN_ISSUE_EVENT = "harnessd:open-issue";
@@ -121,6 +144,28 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 type ChatStatus = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready" };
 
 /**
+ * The older history behind Show earlier (MET-1025): whether the daemon has more, the seq
+ * the next GET ?before= reads up to, and the read's own state.
+ */
+export interface EarlierHistory {
+  earlier: boolean;
+  before?: number;
+  status: "idle" | "loading" | "error";
+  error?: string;
+}
+
+const NO_EARLIER: EarlierHistory = { earlier: false, status: "idle" };
+
+/** At most one reconcile read per second while a send waits for its echo (MET-1025). */
+export const RECONCILE_MS = 1000;
+
+/** Where the window read starts: its compaction record, after any open question kept above. */
+function windowStart(view: CoordinatorMessagesView): number | undefined {
+  if (view.earlier !== true) return undefined;
+  return (view.items ?? []).find((item) => item.type === "compaction")?.seq;
+}
+
+/**
  * The chat's state owner: one read, the one stream's events, send, retry and stop. Both
  * surfaces (the view, the panel) run their own instance; only one is mounted at a time,
  * because the pane holds one detail and the view change that opens the chat closes it.
@@ -136,20 +181,31 @@ export function useCoordinatorThread() {
    *  read, a snapshot refill and a streaming delta never add one, so they show at once. */
   const live = useRef(new Set<string>());
 
-  /** One thread read, from `after` (0 reads the whole thread). `background` leaves the
-   *  loaded thread and its status alone when it fails (review R1): the stream and the
-   *  next send retry it; `refill` rethrows so a failed snapshot read reaches the stream's
-   *  retry path (MET-293). */
+  const [history, setHistory] = useState<EarlierHistory>(NO_EARLIER);
+  const historyRef = useRef(history);
+  historyRef.current = history;
+
+  /** One thread read, from `after`; 0 reads the window after the last compaction
+   *  (MET-1025). `background` leaves the loaded thread and its status alone when it fails
+   *  (review R1): the stream and the next send retry it; `refill` rethrows so a failed
+   *  snapshot read reaches the stream's retry path (MET-293). */
   const readFrom = useCallback(
     async (after: number, mode: "load" | "refill" | "background" = "load"): Promise<void> => {
       try {
         const view = await request<CoordinatorMessagesView>(
           projectPath(
-            after > 0 ? `/api/coordinator/messages?after=${after}` : "/api/coordinator/messages",
+            after > 0
+              ? `/api/coordinator/messages?after=${after}`
+              : "/api/coordinator/messages?window=latest",
           ),
         );
-        // An older daemon that answers without a list is an empty thread.
+        // An older daemon that answers without a list is an empty thread; one that ignores
+        // the window sends the whole thread and no `earlier`, so Show earlier stays hidden.
         setState((s) => mergeItems(s, view.items ?? []));
+        if (after === 0) {
+          const before = windowStart(view);
+          setHistory(before === undefined ? NO_EARLIER : { earlier: true, before, status: "idle" });
+        }
         if (mode !== "background") setStatus({ kind: "ready" });
       } catch (e) {
         if (mode === "background") return;
@@ -292,21 +348,55 @@ export function useCoordinatorThread() {
     }).catch(() => {});
   }, []);
 
+  /** Show earlier (MET-1025): one GET ?before= for the segment above the oldest loaded
+   *  item. The items merge in seq order above the current ones. A failed read keeps the
+   *  thread and offers a retry. */
+  const loadEarlier = useCallback(async (): Promise<void> => {
+    const now = historyRef.current;
+    if (!now.earlier || now.before === undefined || now.status === "loading") return;
+    const loading: EarlierHistory = { earlier: true, before: now.before, status: "loading" };
+    historyRef.current = loading;
+    setHistory(loading);
+    try {
+      const view = await request<CoordinatorMessagesView>(
+        projectPath(`/api/coordinator/messages?before=${now.before}`),
+      );
+      const items = view.items ?? [];
+      setState((s) => mergeItems(s, items));
+      const first = items[0]?.seq;
+      setHistory(
+        view.earlier === true && first !== undefined
+          ? { earlier: true, before: first, status: "idle" }
+          : NO_EARLIER,
+      );
+    } catch (e) {
+      setHistory({ earlier: true, before: now.before, status: "error", error: message(e) });
+    }
+  }, []);
+
   // Reconciliation for every accepted send still waiting for its echo (review R1): one
-  // background read from the oldest bound seq covers the later ones too. A failed read
-  // is quiet; the effect re-runs on each accepted send, each durable stream event
-  // (lastSeq moves) and each 10 s expiry, so a stuck older entry never blocks a newer
-  // one and a later read confirms every owner message from history.
-  // Reconciliation for every accepted send still waiting for its echo (review R1): one
-  // background read from the oldest bound seq covers the later ones too. A failed read
-  // is quiet; the effect re-runs on each accepted send, each durable stream event and
-  // each 10 s expiry — anything that changes the chat's state — so a stuck older entry
-  // never blocks a newer one and a later read confirms every owner message from history.
+  // background read from the oldest bound seq covers the later ones too. A failed read is
+  // quiet. The effect keys on the oldest unconfirmed seq, the last durable seq and the
+  // pending list (an accepted send, a durable stream event, a 10 s expiry), never on a
+  // streamed delta, and reads at most once per RECONCILE_MS. A change inside the window
+  // re-arms the trailing read, so the last needed read still runs (MET-1025).
+  const oldestUnconfirmed = unconfirmedAccepted(state)[0]?.seq;
+  const lastReconcile = useRef(Number.NEGATIVE_INFINITY);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new durable seq or pending list is the trigger
   useEffect(() => {
-    const oldest = unconfirmedAccepted(state)[0];
-    if (oldest === undefined) return;
-    void readFrom(Math.max(0, (oldest.seq ?? 1) - 1), "background");
-  }, [state, readFrom]);
+    if (oldestUnconfirmed === undefined) return;
+    const reconcile = () => {
+      lastReconcile.current = Date.now();
+      void readFrom(Math.max(0, oldestUnconfirmed - 1), "background");
+    };
+    const wait = lastReconcile.current + RECONCILE_MS - Date.now();
+    if (wait <= 0) {
+      reconcile();
+      return;
+    }
+    const timer = setTimeout(reconcile, wait);
+    return () => clearTimeout(timer);
+  }, [oldestUnconfirmed, state.lastSeq, state.pending, readFrom]);
 
   useEffect(() => {
     let alive = true;
@@ -358,6 +448,8 @@ export function useCoordinatorThread() {
     state,
     status,
     running,
+    history,
+    loadEarlier,
     send,
     retry,
     stop,
@@ -388,16 +480,23 @@ function useMarkSeen(lastSeq: number, ready: boolean): void {
 
 /**
  * The sidebar's unread count (MET-438): the notice and question items above the last seq
- * the owner saw in this Project's chat. One thread read, then the stream keeps it; the last
- * seen seq lives in localStorage per Project (D-091), so no daemon state is added.
+ * the owner saw in this Project's chat. One filtered read (GET ?after=<lastSeen>&types=
+ * notice,question, MET-1025), never the full thread, then the stream keeps it; a refill
+ * reads the same filter from the highest seq it holds. The last seen seq lives in
+ * localStorage per Project (D-091), so no daemon state is added.
  */
 export function useCoordinatorUnread(): number {
   const [items, setItems] = useState<readonly CoordinatorItem[]>([]);
   const [lastSeen, setLastSeen] = useState(() => readLastSeen(selectedProject()));
   useEffect(() => {
     let alive = true;
+    /** The highest seq taken. Once a read has landed, a refill reads past it; before that,
+     *  past the last seen seq, so a live item never hides an older one a failed read missed. */
+    let highest = 0;
+    let synced = false;
     const take = (more: readonly CoordinatorItem[]) => {
       if (!alive) return;
+      for (const item of more) highest = Math.max(highest, item.seq);
       setItems((now) => {
         const known = new Set(now.map((item) => item.id));
         const fresh = more.filter(
@@ -406,11 +505,20 @@ export function useCoordinatorUnread(): number {
         return fresh.length === 0 ? now : [...now, ...fresh];
       });
     };
-    const read = () =>
-      request<CoordinatorMessagesView>(projectPath("/api/coordinator/messages")).then(
-        (view) => take(view.items ?? []),
+    const read = () => {
+      const seen = readLastSeen(selectedProject());
+      const after = synced ? Math.max(highest, seen) : seen;
+      return request<CoordinatorMessagesView>(
+        projectPath(`/api/coordinator/messages?after=${after}&types=notice,question`),
+      ).then(
+        (view) => {
+          synced = true;
+          highest = Math.max(highest, after);
+          take(view.items ?? []);
+        },
         () => undefined,
       );
+    };
     void read();
     const events = sharedEvents();
     const one = (item: CoordinatorItem) => take([item]);
@@ -470,7 +578,10 @@ function useMergedToday(): readonly StudioMerge[] {
       off();
     };
   }, []);
-  return mergesToday(merges, new Date());
+  // One list per read and per day, so the memoized thread keeps its props (MET-1025).
+  const day = new Date().toDateString();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the day is the trigger
+  return useMemo(() => mergesToday(merges, new Date()), [merges, day]);
 }
 
 /** The coordinator's saved identity from the roster, including live team edits. */
@@ -831,10 +942,13 @@ function OwnerBubble({
   children,
   enter,
   failed,
+  rowKey,
 }: {
   children: ReactNode;
   enter: boolean;
   failed?: boolean;
+  /** The row's key, for Show earlier's scroll anchor. */
+  rowKey: string;
 }) {
   return (
     <div
@@ -845,6 +959,7 @@ function OwnerBubble({
       )}
       data-enter={enter ? "" : undefined}
       data-owner="true"
+      data-row-key={rowKey}
     >
       {children}
     </div>
@@ -865,13 +980,13 @@ function PendingBubble({
 }) {
   if (message.state === "pending") {
     return (
-      <OwnerBubble enter={enter}>
+      <OwnerBubble enter={enter} rowKey={message.key}>
         <p className="whitespace-pre-wrap text-muted-foreground text-sm">{message.text}</p>
       </OwnerBubble>
     );
   }
   return (
-    <OwnerBubble enter={enter} failed>
+    <OwnerBubble enter={enter} failed rowKey={message.key}>
       <p className="whitespace-pre-wrap text-sm">{message.text}</p>
       <p className="mt-1 flex items-center gap-2 text-xs">
         <span className="text-destructive-foreground" role="alert">
@@ -894,10 +1009,10 @@ function PendingBubble({
 }
 
 /** The compaction divider: a hairline across the column, the summary behind one toggle. */
-function CompactionDivider({ summary }: { summary: string }) {
+function CompactionDivider({ summary, rowKey }: { summary: string; rowKey: string }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="grid gap-2" data-slot="coordinator-compaction">
+    <div className="grid gap-2" data-row-key={rowKey} data-slot="coordinator-compaction">
       <div className="flex items-center gap-3">
         <span aria-hidden="true" className="h-px flex-1 bg-border" />
         <button
@@ -922,7 +1037,7 @@ function CompactionDivider({ summary }: { summary: string }) {
       </div>
       <Expand open={open}>
         <div className="chat-prose rounded-lg border bg-muted px-4 py-3 text-sm">
-          {renderMarkdown(summary)}
+          <Markdown text={summary} />
         </div>
       </Expand>
     </div>
@@ -1083,7 +1198,7 @@ function GroupEntry({
           className="chat-prose min-w-0 [&_:is(p,ul,ol)]:text-wrap"
           data-slot={entry.kind === "streaming" ? "coordinator-streaming" : undefined}
         >
-          {renderMarkdown(entry.text, entry.kind === "streaming" ? { streaming: true } : undefined)}
+          <Markdown streaming={entry.kind === "streaming"} text={entry.text} />
         </div>
       );
     case "question":
@@ -1109,47 +1224,269 @@ function GroupEntry({
  * Which rendered keys play the entrance. A key decides once, on its first render: it enters
  * only if it arrived live. A key already on screen never starts the motion later, so a
  * streamed reply that turns durable, or a pending bubble the echo confirms, stays still.
+ * The function is stable, so a memoized row can take it as a prop.
  */
-function useEntrances(live: ReadonlySet<string>) {
+type Enters = (key: string, arrival?: string) => boolean;
+
+function useEntrances(live: ReadonlySet<string>): Enters {
   const decided = useRef(new Map<string, boolean>());
-  return (key: string, arrival: string = key): boolean => {
-    const known = decided.current.get(key);
-    if (known !== undefined) return known;
-    const enter = live.has(arrival);
-    decided.current.set(key, enter);
-    return enter;
-  };
+  return useCallback(
+    (key: string, arrival: string = key): boolean => {
+      const known = decided.current.get(key);
+      if (known !== undefined) return known;
+      const enter = live.has(arrival);
+      decided.current.set(key, enter);
+      return enter;
+    },
+    [live],
+  );
+}
+
+/**
+ * The thread's rows, rebuilt only from what changed (MET-1025). The stored entries are a
+ * memo of the items, turn records, echo keys and answers; a streamed delta changes none of
+ * them, so it rebuilds only the live tail. Rows and group items that did not change keep
+ * their previous objects, so their memoized components skip rendering.
+ */
+function useThreadRows(state: ThreadState, merges: readonly StudioMerge[]): ChatRow[] {
+  const { items, turns, echoKeys, answers, pendingAnswers } = state;
+  const { reasoningBlocks, buffers, assistantTurns, pending, usage } = state;
+  const lastDurable = useRef<ChatEntry[]>([]);
+  const lastTail = useRef<ChatEntry[]>([]);
+  const lastRows = useRef<ChatRow[]>([]);
+  const durable = useMemo(() => {
+    const next = reuseEntries(
+      lastDurable.current,
+      durableView({ items, turns, echoKeys, answers, pendingAnswers }),
+    );
+    lastDurable.current = next;
+    return next;
+  }, [items, turns, echoKeys, answers, pendingAnswers]);
+  const tail = useMemo(() => {
+    const next = reuseEntries(
+      lastTail.current,
+      liveView({ turns, reasoningBlocks, buffers, assistantTurns, pending }),
+    );
+    lastTail.current = next;
+    return next;
+  }, [turns, reasoningBlocks, buffers, assistantTurns, pending]);
+  return useMemo(() => {
+    const next = reuseRows(lastRows.current, chatRows([...durable, ...tail], merges, items, usage));
+    lastRows.current = next;
+    return next;
+  }, [durable, tail, merges, items, usage]);
+}
+
+interface RowHandlers {
+  onOpenIssue: (key: string) => void;
+  onRetry: (key: string) => void;
+  onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
+  onRetryAnswer: (questionId: string) => void;
+}
+
+/** One coordinator group item. Memoized: an item whose object did not change skips. */
+const GroupItemView = memo(function GroupItemView({
+  item,
+  enter,
+  onOpenIssue,
+  onAnswer,
+  onRetryAnswer,
+}: Omit<RowHandlers, "onRetry"> & { item: GroupItem; enter: boolean }) {
+  return (
+    <div className={cn("min-w-0", enter && ENTER)} data-enter={enter ? "" : undefined}>
+      {item.kind === "plan" ? (
+        <PlanCard item={item} onOpenIssue={onOpenIssue} />
+      ) : item.kind === "merge" ? (
+        <MergeCard merge={item.merge} onOpenIssue={onOpenIssue} />
+      ) : item.kind === "thinking" ? (
+        <ThinkingFold item={item} onOpenIssue={onOpenIssue} />
+      ) : item.kind === "result" ? (
+        <CtlResultCard item={item} onOpenIssue={onOpenIssue} />
+      ) : (
+        <GroupEntry
+          entry={item.entry}
+          onAnswer={onAnswer}
+          onOpenIssue={onOpenIssue}
+          onRetryAnswer={onRetryAnswer}
+        />
+      )}
+    </div>
+  );
+});
+
+/**
+ * One row of the thread: an owner bubble, a compaction divider, or a coordinator group.
+ * Memoized on the row object (MET-1025): an idle thread, or a token streaming into the last
+ * group, renders no other row.
+ */
+const ThreadRow = memo(function ThreadRow({
+  row,
+  enters,
+  avatar,
+  agent,
+  onOpenIssue,
+  onRetry,
+  onAnswer,
+  onRetryAnswer,
+}: RowHandlers & {
+  row: ChatRow;
+  enters: Enters;
+  /** The gutter avatar's state: the live state on the last group, idle on the rest. */
+  avatar: AgentAvatarState;
+  agent: AgentView | undefined;
+}) {
+  if (row.kind === "divider") {
+    const entry = row.entry as Extract<ChatEntry, { kind: "compaction" }>;
+    return <CompactionDivider rowKey={row.key} summary={entry.summary} />;
+  }
+  if (row.kind === "owner") {
+    const enter = enters(row.key);
+    return row.entry.kind === "pending" ? (
+      <PendingBubble enter={enter} message={row.entry.message} onRetry={onRetry} />
+    ) : (
+      <OwnerBubble enter={enter} rowKey={row.key}>
+        <p className="whitespace-pre-wrap text-sm">
+          {row.entry.kind === "message" ? row.entry.text : ""}
+        </p>
+      </OwnerBubble>
+    );
+  }
+  const first = row.items[0];
+  // A new group enters whole, its character with it; inside it nothing moves twice.
+  const groupEnters = first !== undefined && enters(row.key, arrivalKey(first));
+  if (groupEnters) for (const item of row.items) enters(item.key, "");
+  return (
+    <div
+      className={cn("grid grid-cols-[28px_minmax(0,1fr)] gap-3", groupEnters && ENTER)}
+      data-enter={groupEnters ? "" : undefined}
+      data-row-key={row.key}
+      data-slot="coordinator-group"
+    >
+      <span className="sticky top-6 self-start" data-slot="coordinator-gutter">
+        <AgentAvatar
+          agentRole="coordinator"
+          mark={false}
+          character={agent?.character}
+          name={agent?.name ?? "coordinator"}
+          ringEnter={false}
+          size={28}
+          state={avatar}
+        />
+      </span>
+      <div className="grid min-w-0 gap-3">
+        {row.items.map((item) => (
+          <GroupItemView
+            enter={enters(item.key, arrivalKey(item))}
+            item={item}
+            key={item.key}
+            onAnswer={onAnswer}
+            onOpenIssue={onOpenIssue}
+            onRetryAnswer={onRetryAnswer}
+          />
+        ))}
+      </div>
+    </div>
+  );
+});
+
+/**
+ * Show earlier (MET-1025, D-016): a hairline across the column with one pill, the same
+ * shape as the compaction divider. One button through every state, so the focus stays on
+ * it: Show earlier messages, then Loading while the read runs, then Retry with the reason
+ * beside it when the read fails.
+ */
+function ShowEarlier({ history, onLoad }: { history: EarlierHistory; onLoad: () => void }) {
+  const loading = history.status === "loading";
+  const failed = history.status === "error";
+  const reason = useId();
+  return (
+    <div className="grid justify-items-center gap-2" data-slot="coordinator-earlier">
+      <div className="flex w-full items-center gap-3">
+        <span aria-hidden="true" className="h-px flex-1 bg-border" />
+        <button
+          aria-describedby={failed ? reason : undefined}
+          aria-disabled={loading || undefined}
+          className={cn(
+            "flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-muted-foreground text-xs outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:border-input hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring aria-disabled:cursor-progress aria-disabled:hover:border-border aria-disabled:hover:text-muted-foreground",
+            HIT_COARSE,
+          )}
+          data-slot="coordinator-earlier-button"
+          data-state={history.status}
+          onClick={() => {
+            if (!loading) onLoad();
+          }}
+          type="button"
+        >
+          {loading ? (
+            <Spinner aria-hidden="true" className="size-3" />
+          ) : failed ? (
+            <RotateCwIcon aria-hidden="true" className="size-3" />
+          ) : (
+            <ArrowUpIcon aria-hidden="true" className="size-3" />
+          )}
+          {loading ? "Loading earlier messages" : failed ? "Retry" : "Show earlier messages"}
+        </button>
+        <span aria-hidden="true" className="h-px flex-1 bg-border" />
+      </div>
+      {failed && (
+        <p className="flex items-start gap-2 text-xs" id={reason} role="alert">
+          <span
+            aria-hidden="true"
+            className="mt-[calc((1lh-0.5rem)/2)] inline-block size-2 shrink-0 rounded-full bg-error"
+          />
+          <span>Could not load earlier messages. {history.error}</span>
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** Where the first row in view sat before Show earlier ran: its key and its top offset. */
+interface ScrollAnchor {
+  key: string;
+  offset: number;
+}
+
+/** The first row whose bottom is below the scroller's top edge: the row the owner sees. */
+function visibleRow(scroller: HTMLElement): ScrollAnchor | undefined {
+  const top = scroller.getBoundingClientRect().top;
+  for (const row of scroller.querySelectorAll<HTMLElement>("[data-row-key]")) {
+    const box = row.getBoundingClientRect();
+    if (box.bottom > top) return { key: row.dataset.rowKey ?? "", offset: box.top - top };
+  }
+  return undefined;
 }
 
 /** The scrollable thread: every entry in order, newest at the bottom, kept there. */
-function ThreadList({
+const ThreadList = memo(function ThreadList({
   agent,
   state,
   live,
   merges,
   liveState,
   variant,
+  history,
+  onShowEarlier,
   onOpenIssue,
   onRetry,
   onAnswer,
   onRetryAnswer,
-}: {
+}: RowHandlers & {
   state: ThreadState;
   live: ReadonlySet<string>;
   merges: readonly StudioMerge[];
   liveState: AgentAvatarState;
   agent: AgentView | undefined;
   variant: ThreadVariant;
-  onOpenIssue: (key: string) => void;
-  onRetry: (key: string) => void;
-  onAnswer: (questionId: string, input: { option?: string; answer?: string }) => void;
-  onRetryAnswer: (questionId: string) => void;
+  history: EarlierHistory;
+  onShowEarlier: () => void;
 }) {
-  const rows = chatRows(threadView(state), merges, state.items, state.usage);
+  const rows = useThreadRows(state, merges);
   const enters = useEntrances(live);
   const scroller = useRef<HTMLDivElement | null>(null);
   const content = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const anchor = useRef<ScrollAnchor | undefined>(undefined);
   const onScroll = () => {
     const el = scroller.current;
     if (el === null) return;
@@ -1161,6 +1498,41 @@ function ThreadList({
     el.scrollTop = el.scrollHeight;
   }, []);
   useLayoutEffect(pinToBottom);
+  // Show earlier keeps the row in view still (MET-1025): the thread sets overflow-anchor
+  // none for its own pinning, so the older rows above would push it down. After each
+  // render while the read runs, the row goes back to its offset; the anchor clears once
+  // the read settles.
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    const held = anchor.current;
+    if (el === null || held === undefined) return;
+    // A failed read adds no rows: only the alert line grows above them. Keep the scroll as
+    // it is, so the Retry button and its reason stay in view.
+    if (history.status === "error") {
+      anchor.current = undefined;
+      return;
+    }
+    const row = el.querySelector<HTMLElement>(`[data-row-key="${CSS.escape(held.key)}"]`);
+    if (row !== null) {
+      const offset = row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      el.scrollTop += offset - held.offset;
+      pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+    }
+    if (history.status !== "loading") anchor.current = undefined;
+  });
+  const showEarlier = useCallback(() => {
+    const el = scroller.current;
+    anchor.current = el === null ? undefined : visibleRow(el);
+    onShowEarlier();
+  }, [onShowEarlier]);
+  // The button leaves when no older history is left: the focus goes to the thread, not
+  // to the page body.
+  const hadEarlier = useRef(history.earlier);
+  useLayoutEffect(() => {
+    const lost = hadEarlier.current && !history.earlier && document.activeElement === document.body;
+    hadEarlier.current = history.earlier;
+    if (lost) scroller.current?.focus({ preventScroll: true });
+  }, [history.earlier]);
   const hasRows = rows.length > 0;
   useLayoutEffect(() => {
     if (!hasRows || content.current === null) return;
@@ -1192,7 +1564,7 @@ function ThreadList({
   return (
     <div
       className={cn(
-        "coord-thread min-h-0 flex-1 [overflow-anchor:none]",
+        "coord-thread min-h-0 flex-1 outline-none [overflow-anchor:none]",
         variant === "panel" && "px-3",
       )}
       data-slot="coordinator-thread-list"
@@ -1200,95 +1572,34 @@ function ThreadList({
       ref={scroller}
       role="log"
       aria-label="Conversation"
+      tabIndex={-1}
     >
       <div className="grid min-w-0 gap-5" ref={content}>
-        {rows.map((row, index) => {
-          if (row.kind === "divider") {
-            const entry = row.entry as Extract<ChatEntry, { kind: "compaction" }>;
-            return <CompactionDivider key={row.key} summary={entry.summary} />;
-          }
-          if (row.kind === "owner") {
-            const enter = enters(row.key);
-            return row.entry.kind === "pending" ? (
-              <PendingBubble
-                enter={enter}
-                key={row.key}
-                message={row.entry.message}
-                onRetry={onRetry}
-              />
-            ) : (
-              <OwnerBubble enter={enter} key={row.key}>
-                <p className="whitespace-pre-wrap text-sm">
-                  {row.entry.kind === "message" ? row.entry.text : ""}
-                </p>
-              </OwnerBubble>
-            );
-          }
-          const first = row.items[0];
-          // A new group enters whole, its character with it; inside it nothing moves twice.
-          const groupEnters = first !== undefined && enters(row.key, arrivalKey(first));
-          if (groupEnters) for (const item of row.items) enters(item.key, "");
-          return (
-            <div
-              className={cn("grid grid-cols-[28px_minmax(0,1fr)] gap-3", groupEnters && ENTER)}
-              data-enter={groupEnters ? "" : undefined}
-              data-slot="coordinator-group"
-              key={row.key}
-            >
-              <span className="sticky top-6 self-start" data-slot="coordinator-gutter">
-                <AgentAvatar
-                  agentRole="coordinator"
-                  mark={false}
-                  character={agent?.character}
-                  name={agent?.name ?? "coordinator"}
-                  ringEnter={false}
-                  size={28}
-                  state={index === lastGroup ? liveState : "idle"}
-                />
-              </span>
-              <div className="grid min-w-0 gap-3">
-                {row.items.map((item) => {
-                  const enter = enters(item.key, arrivalKey(item));
-                  return (
-                    <div
-                      className={cn("min-w-0", enter && ENTER)}
-                      data-enter={enter ? "" : undefined}
-                      key={item.key}
-                    >
-                      {item.kind === "plan" ? (
-                        <PlanCard item={item} onOpenIssue={onOpenIssue} />
-                      ) : item.kind === "merge" ? (
-                        <MergeCard merge={item.merge} onOpenIssue={onOpenIssue} />
-                      ) : item.kind === "thinking" ? (
-                        <ThinkingFold item={item} onOpenIssue={onOpenIssue} />
-                      ) : item.kind === "result" ? (
-                        <CtlResultCard item={item} onOpenIssue={onOpenIssue} />
-                      ) : (
-                        <GroupEntry
-                          entry={item.entry}
-                          onAnswer={onAnswer}
-                          onOpenIssue={onOpenIssue}
-                          onRetryAnswer={onRetryAnswer}
-                        />
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          );
-        })}
+        {history.earlier && <ShowEarlier history={history} onLoad={showEarlier} />}
+        {rows.map((row, index) => (
+          <ThreadRow
+            agent={agent}
+            avatar={index === lastGroup ? liveState : "idle"}
+            enters={enters}
+            key={row.key}
+            onAnswer={onAnswer}
+            onOpenIssue={onOpenIssue}
+            onRetry={onRetry}
+            onRetryAnswer={onRetryAnswer}
+            row={row}
+          />
+        ))}
       </div>
     </div>
   );
-}
+});
 
 /**
  * The whole chat: header, thread and composer. The Coordinator view centres it in an
  * 820 px column (`variant="view"`); the Board's pane fills its narrower width with the
  * 28 px header avatar. The thread scrolls and the composer stays.
  */
-export function CoordinatorThread({
+export const CoordinatorThread = memo(function CoordinatorThread({
   onOpenIssue = signalOpenIssue,
   variant = "panel",
   setViewCommands,
@@ -1406,6 +1717,7 @@ export function CoordinatorThread({
         {chat.status.kind === "ready" && (
           <ThreadList
             agent={agent}
+            history={chat.history}
             live={chat.live}
             liveState={headState(chat.running, coordinator).state}
             merges={merges}
@@ -1413,6 +1725,7 @@ export function CoordinatorThread({
             onOpenIssue={onOpenIssue}
             onRetry={chat.retry}
             onRetryAnswer={chat.retryAnswer}
+            onShowEarlier={chat.loadEarlier}
             state={chat.state}
             variant={variant}
           />
@@ -1428,4 +1741,4 @@ export function CoordinatorThread({
       </div>
     </ExpandAllContext.Provider>
   );
-}
+});

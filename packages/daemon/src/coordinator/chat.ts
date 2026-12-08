@@ -22,7 +22,7 @@ import type {
   Task,
   TokenUsage,
 } from "@harnessd/shared";
-import { emptyTokenUsage, type TaskSourceId } from "@harnessd/shared";
+import { COORDINATOR_ITEM_TYPES, emptyTokenUsage, type TaskSourceId } from "@harnessd/shared";
 import { killProcessTree } from "../adapters/process.ts";
 import { resolveAgentConfig, resolveFallbacks } from "../config/merge.ts";
 import { type BodySpec, parseBody } from "../server/body.ts";
@@ -119,8 +119,11 @@ export interface CoordinatorChatOptions {
 export interface CoordinatorChat {
   /** Validates, stores the user message and queues the turn. */
   post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted>;
-  /** The thread after `after` (all items when undefined), in seq order. */
-  history(after?: number): Promise<CoordinatorMessagesView>;
+  /**
+   * The thread after `after` (all items when undefined), in seq order. A query object adds
+   * the MET-1025 window, before and types reads.
+   */
+  history(query?: number | HistoryQuery): Promise<CoordinatorMessagesView>;
   /** Kills the turn's process tree and keeps the session id (D-048). */
   stop(input: CoordinatorStopRequest): Promise<{ turnId: string; stopped: true }>;
   /** The ctl shim the chat uses, when the running CLI was resolved. */
@@ -222,18 +225,104 @@ export function parseStopBody(body: unknown): CoordinatorStopRequest {
   return { turnId: parseBody(body, STOP_BODY).turnId as string };
 }
 
-/** GET ?after: a non-negative integer, or undefined for the whole thread. */
-export function parseAfter(query: URLSearchParams | undefined): number | undefined {
-  const raw = query?.get("after");
+/** One GET messages read (MET-1025). `after`, `window` and `before` exclude each other. */
+export interface HistoryQuery {
+  after?: number;
+  /** The items from the last compaction record on, plus every unanswered question. */
+  window?: "latest";
+  /** The previous compaction segment before this seq, capped at the newest items. */
+  before?: number;
+  /** Only items of these types. */
+  types?: ReadonlySet<CoordinatorItem["type"]>;
+}
+
+/** The most items one `before` read returns. */
+export const HISTORY_SEGMENT_CAP = 500;
+
+const ITEM_TYPES: ReadonlySet<string> = new Set(COORDINATOR_ITEM_TYPES);
+
+function parseSeq(query: URLSearchParams | undefined, name: string): number | undefined {
+  const raw = query?.get(name);
   if (raw === null || raw === undefined || raw === "") return undefined;
-  if (!/^\d+$/.test(raw)) {
-    throw new HttpError(400, "invalid_query", "after must be a whole number from 0.");
-  }
+  const message = `${name} must be a whole number from 0.`;
+  if (!/^\d+$/.test(raw)) throw new HttpError(400, "invalid_query", message);
   const value = Number(raw);
-  if (!Number.isSafeInteger(value)) {
-    throw new HttpError(400, "invalid_query", "after must be a whole number from 0.");
-  }
+  if (!Number.isSafeInteger(value)) throw new HttpError(400, "invalid_query", message);
   return value;
+}
+
+/** GET messages: the after, window, before and types query values (MET-1025). */
+export function parseHistoryQuery(query: URLSearchParams | undefined): HistoryQuery {
+  const result: HistoryQuery = {};
+  const after = parseSeq(query, "after");
+  if (after !== undefined) result.after = after;
+  const before = parseSeq(query, "before");
+  if (before !== undefined) result.before = before;
+  const window = query?.get("window");
+  if (window !== null && window !== undefined && window !== "") {
+    if (window !== "latest") {
+      throw new HttpError(400, "invalid_query", "window must be latest.");
+    }
+    result.window = "latest";
+  }
+  const picked = [result.after, result.before, result.window].filter((v) => v !== undefined);
+  if (picked.length > 1) {
+    throw new HttpError(400, "invalid_query", "Use only one of after, window and before.");
+  }
+  const types = query?.get("types");
+  if (types !== null && types !== undefined) {
+    const names = types.split(",").map((name) => name.trim());
+    const unknown = names.filter((name) => !ITEM_TYPES.has(name));
+    if (names.length === 0 || unknown.length > 0) {
+      throw new HttpError(
+        400,
+        "invalid_query",
+        `types must list item types from: ${COORDINATOR_ITEM_TYPES.join(", ")}.`,
+      );
+    }
+    result.types = new Set(names as CoordinatorItem["type"][]);
+  }
+  return result;
+}
+
+/** The items one history read returns, and whether older items remain (MET-1025). */
+export function selectHistory(
+  items: readonly CoordinatorItem[],
+  query: HistoryQuery,
+): { items: CoordinatorItem[]; earlier?: boolean } {
+  const filter = (list: CoordinatorItem[]): CoordinatorItem[] =>
+    query.types === undefined ? list : list.filter((item) => query.types?.has(item.type));
+  if (query.window === "latest") {
+    let start = 0;
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i]?.type === "compaction") {
+        start = i;
+        break;
+      }
+    }
+    const answered = new Set<string>();
+    for (const item of items) if (item.type === "answer") answered.add(item.questionId);
+    const open = items
+      .slice(0, start)
+      .filter((item) => item.type === "question" && !answered.has(item.id));
+    return { items: filter([...open, ...items.slice(start)]), earlier: start > 0 };
+  }
+  if (query.before !== undefined) {
+    const before = query.before;
+    let end = items.findIndex((item) => item.seq >= before);
+    if (end === -1) end = items.length;
+    let start = 0;
+    for (let i = end - 1; i >= 0; i--) {
+      if (items[i]?.type === "compaction") {
+        start = i;
+        break;
+      }
+    }
+    if (end - start > HISTORY_SEGMENT_CAP) start = end - HISTORY_SEGMENT_CAP;
+    return { items: filter(items.slice(start, end)), earlier: start > 0 };
+  }
+  const after = query.after;
+  return { items: filter(after === undefined ? [...items] : items.filter((i) => i.seq > after)) };
 }
 
 function oneLine(text: string): string {
@@ -992,13 +1081,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     }
   }
 
-  async function history(after?: number): Promise<CoordinatorMessagesView> {
+  async function history(query?: number | HistoryQuery): Promise<CoordinatorMessagesView> {
     const t = await loaded();
-    return {
-      threadId: t.meta.threadId,
-      version: t.meta.version,
-      items: after === undefined ? [...t.items] : t.items.filter((item) => item.seq > after),
-    };
+    const read = typeof query === "number" ? { after: query } : (query ?? {});
+    return { threadId: t.meta.threadId, version: t.meta.version, ...selectHistory(t.items, read) };
   }
 
   async function cancelTurn(live: LiveTurn): Promise<void> {
@@ -1094,7 +1180,7 @@ export function coordinatorRoutes(chat: CoordinatorChat): Route[] {
     {
       method: "GET",
       path: "/api/coordinator/messages",
-      handler: ({ query }) => chat.history(parseAfter(query)),
+      handler: ({ query }) => chat.history(parseHistoryQuery(query)),
     },
     {
       method: "POST",
