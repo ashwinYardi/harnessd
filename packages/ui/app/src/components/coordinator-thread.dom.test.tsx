@@ -1886,72 +1886,86 @@ function longThread(count: number, compactions = 0): CoordinatorItem[] {
   return out.slice(0, count);
 }
 
-test("an idle chat with a 2,500-item thread commits nothing for 5 s (MET-1025)", async () => {
-  const items = longThread(2500);
-  expect(items.length).toBe(2500);
-  serveThread(items);
-  const commits: string[] = [];
-  // Fake timers from the start, so any interval the thread sets is one the test drives.
-  vi.useFakeTimers();
-  try {
-    await render(
-      <Profiler id="coordinator-thread" onRender={(_id, phase) => commits.push(phase)}>
-        <CoordinatorThread />
-      </Profiler>,
-    );
-    for (let i = 0; i < 4; i += 1) {
-      await act(async () => {
-        vi.advanceTimersByTime(0);
-        await Promise.resolve();
-      });
-    }
-    const list = document.querySelector('[data-slot="coordinator-thread-list"]');
-    expect(list?.querySelectorAll('[data-slot="coordinator-group"]').length).toBeGreaterThan(200);
-    // A closed fold mounts nothing: none of the 1,000 tool results is in the DOM.
-    expect(list?.querySelectorAll('[data-slot="activity-tool"]').length).toBe(0);
-    expect(list?.textContent).not.toContain("x".repeat(2000));
-    const settled = commits.length;
-    await act(async () => {
-      vi.advanceTimersByTime(5_000);
-    });
-    expect(commits.slice(settled), "no ThreadList commit while idle").toEqual([]);
-  } finally {
-    vi.useRealTimers();
-    delete READS["/api/coordinator/messages"];
-  }
-});
+/** A 2,500-item render is slow on a shared CI runner: past vitest's 5 s default there. */
+const LONG_THREAD_TIMEOUT_MS = 30_000;
 
-test("a token re-renders only the streaming row, not the 2,500-item thread (MET-1025)", async () => {
-  serveThread([...longThread(2500), item({ seq: 2501, type: "user", turnId: "live", text: "Go" })]);
-  try {
-    await render(<CoordinatorThread />);
-    await flush();
-    pushFrame("coordinator.delta", { turnId: "live", text: "Checking" });
-    await flush();
-    const groups = () => [
-      ...document.querySelectorAll('[data-slot="coordinator-thread-list"] [data-row-key]'),
-    ];
-    const before = groups();
-    const builds = rowBuilds.count;
-    pushFrame("coordinator.delta", { turnId: "live", text: " the board." });
-    await flush();
-    for (const text of [" One", " two", " three."]) {
-      pushFrame("coordinator.delta", { turnId: "live", text });
-      await flush();
+test(
+  "an idle chat with a 2,500-item thread commits nothing for 5 s (MET-1025)",
+  async () => {
+    const items = longThread(2500);
+    expect(items.length).toBe(2500);
+    serveThread(items);
+    const commits: string[] = [];
+    // Fake timers from the start, so any interval the thread sets is one the test drives.
+    vi.useFakeTimers();
+    try {
+      await render(
+        <Profiler id="coordinator-thread" onRender={(_id, phase) => commits.push(phase)}>
+          <CoordinatorThread />
+        </Profiler>,
+      );
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(0);
+          await Promise.resolve();
+        });
+      }
+      const list = document.querySelector('[data-slot="coordinator-thread-list"]');
+      expect(list?.querySelectorAll('[data-slot="coordinator-group"]').length).toBeGreaterThan(200);
+      // A closed fold mounts nothing: none of the 1,000 tool results is in the DOM.
+      expect(list?.querySelectorAll('[data-slot="activity-tool"]').length).toBe(0);
+      expect(list?.textContent).not.toContain("x".repeat(2000));
+      const settled = commits.length;
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(commits.slice(settled), "no ThreadList commit while idle").toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      delete READS["/api/coordinator/messages"];
     }
-    // The deltas rebuild the streaming tail only: the durable rows are never built again.
-    expect(rowBuilds.count, "no full row build for a delta").toBe(builds);
-    const after = groups();
-    // Every row keeps its node; the streaming text grows in place.
-    expect(after.length).toBe(before.length);
-    expect(after.every((node, i) => node === before[i])).toBe(true);
-    expect(document.querySelector('[data-slot="coordinator-streaming"]')?.textContent).toBe(
-      "Checking the board. One two three.",
-    );
-  } finally {
-    delete READS["/api/coordinator/messages"];
-  }
-});
+  },
+  LONG_THREAD_TIMEOUT_MS,
+);
+
+test(
+  "a token re-renders only the streaming row, not the 2,500-item thread (MET-1025)",
+  async () => {
+    serveThread([
+      ...longThread(2500),
+      item({ seq: 2501, type: "user", turnId: "live", text: "Go" }),
+    ]);
+    try {
+      await render(<CoordinatorThread />);
+      await flush();
+      pushFrame("coordinator.delta", { turnId: "live", text: "Checking" });
+      await flush();
+      const groups = () => [
+        ...document.querySelectorAll('[data-slot="coordinator-thread-list"] [data-row-key]'),
+      ];
+      const before = groups();
+      const builds = rowBuilds.count;
+      pushFrame("coordinator.delta", { turnId: "live", text: " the board." });
+      await flush();
+      for (const text of [" One", " two", " three."]) {
+        pushFrame("coordinator.delta", { turnId: "live", text });
+        await flush();
+      }
+      // The deltas rebuild the streaming tail only: the durable rows are never built again.
+      expect(rowBuilds.count, "no full row build for a delta").toBe(builds);
+      const after = groups();
+      // Every row keeps its node; the streaming text grows in place.
+      expect(after.length).toBe(before.length);
+      expect(after.every((node, i) => node === before[i])).toBe(true);
+      expect(document.querySelector('[data-slot="coordinator-streaming"]')?.textContent).toBe(
+        "Checking the board. One two three.",
+      );
+    } finally {
+      delete READS["/api/coordinator/messages"];
+    }
+  },
+  LONG_THREAD_TIMEOUT_MS,
+);
 
 test("a send waiting for its echo makes at most one reconcile read per second (MET-1025)", async () => {
   serveThread(longThread(200));

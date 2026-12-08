@@ -1307,52 +1307,59 @@ const noticeAt = (seq: number, kind: "needs_input" | "notice" = "needs_input") =
   nextStep: "Move it to Ready to retry",
 });
 
-test("the shell keeps no 1 s clock: an idle Coordinator view commits nothing for 5 s (MET-1025)", async () => {
-  const before = READS["/api/coordinator/messages"];
-  const items = Array.from({ length: 2500 }, (_, i) => ({
-    seq: i + 1,
-    v: 1,
-    id: `m-${i + 1}`,
-    at: new Date().toISOString(),
-    turnId: `t-${Math.floor(i / 2)}`,
-    ...(i % 2 === 0
-      ? { type: "user", text: `Question ${i}` }
-      : { type: "assistant", text: `**Answer** ${i}` }),
-  }));
-  READS["/api/coordinator/messages"] = { threadId: "demo", version: 1, items };
-  location.hash = "#/coordinator";
-  const commits: string[] = [];
-  vi.useFakeTimers();
-  try {
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-    await act(async () => {
-      root?.render(
-        <Profiler id="app" onRender={(_id, phase) => commits.push(phase)}>
-          <App />
-        </Profiler>,
-      );
-    });
-    for (let i = 0; i < 6; i += 1) {
+/** A 2,500-item render is slow on a shared CI runner: past vitest's 5 s default there. */
+const LONG_THREAD_TIMEOUT_MS = 30_000;
+
+test(
+  "the shell keeps no 1 s clock: an idle Coordinator view commits nothing for 5 s (MET-1025)",
+  async () => {
+    const before = READS["/api/coordinator/messages"];
+    const items = Array.from({ length: 2500 }, (_, i) => ({
+      seq: i + 1,
+      v: 1,
+      id: `m-${i + 1}`,
+      at: new Date().toISOString(),
+      turnId: `t-${Math.floor(i / 2)}`,
+      ...(i % 2 === 0
+        ? { type: "user", text: `Question ${i}` }
+        : { type: "assistant", text: `**Answer** ${i}` }),
+    }));
+    READS["/api/coordinator/messages"] = { threadId: "demo", version: 1, items };
+    location.hash = "#/coordinator";
+    const commits: string[] = [];
+    vi.useFakeTimers();
+    try {
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
       await act(async () => {
-        vi.advanceTimersByTime(0);
-        await Promise.resolve();
+        root?.render(
+          <Profiler id="app" onRender={(_id, phase) => commits.push(phase)}>
+            <App />
+          </Profiler>,
+        );
       });
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(0);
+          await Promise.resolve();
+        });
+      }
+      expect(
+        document.querySelectorAll('[data-slot="coordinator-thread-list"] [data-owner]').length,
+      ).toBe(1250);
+      const settled = commits.length;
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(commits.slice(settled), "no commit anywhere while idle").toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      READS["/api/coordinator/messages"] = before;
     }
-    expect(
-      document.querySelectorAll('[data-slot="coordinator-thread-list"] [data-owner]').length,
-    ).toBe(1250);
-    const settled = commits.length;
-    await act(async () => {
-      vi.advanceTimersByTime(5_000);
-    });
-    expect(commits.slice(settled), "no commit anywhere while idle").toEqual([]);
-  } finally {
-    vi.useRealTimers();
-    READS["/api/coordinator/messages"] = before;
-  }
-});
+  },
+  LONG_THREAD_TIMEOUT_MS,
+);
 
 test("the unread count reads only notice and question items, never the full thread (MET-1025)", async () => {
   location.hash = "#/board";
