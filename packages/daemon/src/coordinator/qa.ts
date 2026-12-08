@@ -14,7 +14,7 @@
 // of looping.
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   emptyTokenUsage,
@@ -46,9 +46,20 @@ import { NEXT_STEP, needsInputRecorder } from "./needs-input.ts";
 import type { Notifier } from "./notifier.ts";
 import type { PartQa } from "./plan.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
-import { type QaApp, type QaAppInput, type QaAppStart, startQaApp } from "./qa-app.ts";
+import {
+  freePort,
+  type ProjectQaContext,
+  type ProjectQaRepo,
+  type QaApp,
+  type QaAppInput,
+  type QaAppStart,
+  type QaAppStep,
+  qaUrlEnv,
+  qaUrlName,
+  startQaApp,
+} from "./qa-app.ts";
 import { readPartQa } from "./scope-labels.ts";
-import { extractSection, readPartMarker, sectionList } from "./split.ts";
+import { extractSection, readPartMarker, readPartRepo, sectionList } from "./split.ts";
 import type { LoopState, NotJudgedCount, QaCase, ReviewedHead } from "./state.ts";
 
 // The review parser reuses the QA parse steps (MET-223, D-041, D-052).
@@ -735,6 +746,145 @@ export function parseReQaVerdict(
   };
 }
 
+// --- a Project QA round's several apps (D-097) --------------------------------
+
+/** One app a `project` QA round starts. */
+export interface ProjectQaApp {
+  /** The repo name, which names the app in the prompt and its url env key. */
+  name: string;
+  /** The repo layer's `[qa]` table. */
+  qa: QaConfig;
+  /** The checkout the app runs in: the PR head for the part's repo, else a scratch checkout. */
+  cwd: string;
+  area: "backend" | "frontend";
+}
+
+/** One started app as the QA prompt names it. */
+export interface ProjectQaAppPrompt {
+  repo: string;
+  kind: QaKind;
+  url?: string;
+  command?: string;
+}
+
+export interface StartedProjectApps {
+  /** Every started app, in the order they started. */
+  apps: QaApp[];
+  /** The same apps as the prompt lists them. */
+  prompt: ProjectQaAppPrompt[];
+  /** `HARNESSD_QA_URL_<NAME>` values every app got. */
+  urls: Record<string, string>;
+  /** Stops every app's process tree. */
+  stop(): Promise<void>;
+}
+
+export type ProjectAppsStart =
+  | { ok: true; started: StartedProjectApps }
+  | {
+      ok: false;
+      /** The repo whose app failed, for the D-051 setup log line. */
+      repo: string;
+      step: QaAppStep;
+      detail: string;
+      error?: string;
+    };
+
+/**
+ * Starts every app of a `project` QA round (D-097). Ports are picked before the first start,
+ * so every app gets `HARNESSD_QA_URL_<NAME>` for every started app, its own url included.
+ * A failure stops the apps already started and names the repo; the caller makes it a D-051
+ * setup error and removes the scratch checkouts.
+ */
+export async function startProjectApps(options: {
+  apps: readonly ProjectQaApp[];
+  budgetMs: number;
+  env?: NodeJS.ProcessEnv;
+  log?: (line: string) => void;
+  signal?: AbortSignal;
+  /** Test hooks. */
+  startApp?: (input: QaAppInput) => Promise<QaAppStart>;
+  run?: QaAppInput["run"];
+  pickPort?: () => Promise<number>;
+  now?: () => number;
+}): Promise<ProjectAppsStart> {
+  const startApp = options.startApp ?? startQaApp;
+  const pickPort = options.pickPort ?? freePort;
+  const now = options.now ?? Date.now;
+  const deadline = now() + Math.max(options.budgetMs, 1);
+  const live = options.apps.filter((app) => app.qa.kind !== undefined);
+  const ports = new Map<ProjectQaApp, number>();
+  for (const app of live) {
+    if (app.qa.kind === "cli") continue;
+    try {
+      let port = await pickPort();
+      // A closed probe socket may hand the same port back: every app gets its own.
+      for (let i = 0; i < 20 && [...ports.values()].includes(port); i++) {
+        port = await pickPort();
+      }
+      ports.set(app, port);
+    } catch (error) {
+      return { ok: false, repo: app.name, step: "start", detail: message(error) };
+    }
+  }
+  const urlOf = (app: ProjectQaApp): string | undefined => {
+    const template = app.qa.url?.trim() ?? "";
+    const port = ports.get(app);
+    if (template === "" || port === undefined) return undefined;
+    return template.replaceAll("{port}", String(port));
+  };
+  const urls = qaUrlEnv(live.map((app) => ({ name: app.name, url: urlOf(app) })));
+  const apps: QaApp[] = [];
+  const prompt: ProjectQaAppPrompt[] = [];
+  const stopAll = async (): Promise<void> => {
+    while (apps.length > 0) {
+      const app = apps.pop();
+      if (app === undefined) continue;
+      await app.stop().catch((error) => {
+        options.log?.(`could not stop ${app.kind ?? "the"} app: ${message(error)}`);
+      });
+    }
+  };
+  for (const spec of live) {
+    const port = ports.get(spec);
+    const input: QaAppInput = {
+      qa: spec.qa,
+      cwd: spec.cwd,
+      area: spec.area,
+      budgetMs: Math.max(deadline - now(), 1),
+      extraEnv: urls,
+      ...(port === undefined ? {} : { port }),
+      ...(options.run === undefined ? {} : { run: options.run }),
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.log === undefined ? {} : { log: options.log }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    };
+    const result = await startApp(input);
+    if (!result.ok) {
+      await stopAll();
+      return {
+        ok: false,
+        repo: spec.name,
+        step: result.step,
+        detail: result.detail,
+        ...(result.error === undefined ? {} : { error: result.error }),
+      };
+    }
+    apps.push(result.app);
+    const kind = result.app.kind ?? spec.qa.kind;
+    if (kind !== undefined) {
+      const url = result.app.url;
+      const command = spec.qa.start?.trim();
+      prompt.push({
+        repo: spec.name,
+        kind,
+        ...(url === undefined ? {} : { url }),
+        ...(url === undefined && command ? { command } : {}),
+      });
+    }
+  }
+  return { ok: true, started: { apps, prompt, urls, stop: stopAll } };
+}
+
 // --- the prompt ---------------------------------------------------------------
 
 /** The part's own "Done when" items; empty for a body from before MET-162. */
@@ -842,6 +992,8 @@ export interface QaPromptInput {
   memory?: AgentMemory;
   /** The running app, when the repo declares one (MET-177, D-051). */
   app?: { kind: QaKind; url?: string; command?: string };
+  /** Every running app of a `project` round (D-097); replaces `app` when set. */
+  apps?: ProjectQaAppPrompt[];
   /** The builder's Evidence section from the last ship (D-066, D-067). */
   evidence?: string;
 }
@@ -878,6 +1030,34 @@ function appSection(app: NonNullable<QaPromptInput["app"]>): string {
   );
 }
 
+/** The Apps section of a `project` round: each repo and its url (D-097). */
+function appsSection(apps: readonly ProjectQaAppPrompt[]): string {
+  const lines = [
+    "## Apps",
+    "The Project's apps are running. Check each item against every app it names.",
+  ];
+  for (const app of apps) {
+    if (app.url !== undefined) {
+      lines.push(`- ${app.repo}: ${app.url} (kind ${app.kind})`);
+      continue;
+    }
+    const command = app.command === undefined ? "`qa.start`" : `\`${app.command}\``;
+    lines.push(`- ${app.repo}: a ${app.kind}; run it with ${command}.`);
+  }
+  const names = apps
+    .filter((app) => app.url !== undefined)
+    .map((app) => `HARNESSD_QA_URL_${qaUrlName(app.repo)}`);
+  if (names.length > 0) {
+    lines.push(`Each app gets ${names.join(", ")} in its environment.`);
+  }
+  return lines.join("\n");
+}
+
+/** The live-check instruction for every kind a round starts (D-097). */
+function liveCheck(apps: readonly ProjectQaAppPrompt[]): string {
+  return [...new Set(apps.map((app) => app.kind))].map((kind) => LIVE_CHECK[kind]).join(" ");
+}
+
 /** The QA agent's prompt for one PR. */
 export function buildQaPrompt(input: QaPromptInput): string {
   const {
@@ -894,8 +1074,13 @@ export function buildQaPrompt(input: QaPromptInput): string {
     tests,
     memory,
     app,
+    apps,
     evidence,
   } = input;
+  const live = apps !== undefined && apps.length > 0 ? apps : undefined;
+  const liveKinds: ProjectQaAppPrompt[] =
+    live ?? (app === undefined ? [] : [{ repo: "", kind: app.kind }]);
+  const hasLive = liveKinds.length > 0;
   const out = agentPromptHeader(agent, qa);
   const ownItems = partHasItems(part);
   const doneWhen = ownItems ? `${part.key}: ${part.title}` : `${parent.key}: ${parent.title}`;
@@ -932,7 +1117,7 @@ export function buildQaPrompt(input: QaPromptInput): string {
     `## CI\n${describeCi(ci)}`,
     `## Tests\nharnessd ran the repo's tests in this worktree before you started: ${describeTests(tests)}.\n` +
       `\`\`\`text\n${tail(tests.output, MAX_TEST_TAIL) || "(no output)"}\n\`\`\``,
-    ...(app === undefined ? [] : [appSection(app)]),
+    ...(live === undefined ? (app === undefined ? [] : [appSection(app)]) : [appsSection(live)]),
     `## Part brief\n${part.description.trim() || "(none)"}`,
     `## Done when (${doneWhen})\n${checklist.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
     `## Builder evidence\n${evidence?.trim() || "(the PR body has no Evidence section)"}`,
@@ -950,7 +1135,7 @@ export function buildQaPrompt(input: QaPromptInput): string {
         ? "- This list is the part's, the one the builder numbered: Evidence entry n is item n."
         : "- This list is the parent's, not the builder's: match each Evidence entry to an item by its text, not by its number.",
       "- Do not probe past the items: an edge case that no item names is not a failing item.",
-      ...(app === undefined
+      ...(!hasLive
         ? [
             "- Read this part's brief, the decision IDs it names in the part body, the part's \"Done when\" and Verify sections and the tests. Do not read docs/SPEC.md or every decision record.",
             "- Judge each item only from the test results: an item passes when a test that ran proves it. The CI result and the diff are context, not evidence.",
@@ -961,7 +1146,7 @@ export function buildQaPrompt(input: QaPromptInput): string {
           ]
         : [
             "- Read this part's brief, the decision IDs it names in the part body, the part's \"Done when\" and Verify sections, the diff, the CI result and the tests. Do not read docs/SPEC.md or every decision record.",
-            `- Test each item against the running product. ${LIVE_CHECK[app.kind]} Another method is allowed when an item needs it.`,
+            `- Test each item against the running product. ${liveCheck(liveKinds)} Another method is allowed when an item needs it.`,
             "- When the running product cannot reach an item's behaviour (for example, the sandbox stays in setup because it has no secrets, so the loop never runs), judge the item from the tests. It passes when a test that ran proves it, and its evidence starts with `not reachable live: <reason>;` and then names the test.",
             "- Such an item fails only when no test proves it, and then the case's `actual` says which test is missing. A case never asks for a secret, an account or a different sandbox.",
             "- The diff shows what changed and where to look. It is not evidence: each item's evidence is the command you ran, the response you got, or the screenshot path. An item passes only with that evidence.",
@@ -995,6 +1180,8 @@ export interface ReQaPromptInput {
   tests: TestRun;
   /** The running app, when the repo declares one (D-051). */
   app?: { kind: QaKind; url?: string; command?: string };
+  /** Every running app of a `project` round (D-097); replaces `app` when set. */
+  apps?: ProjectQaAppPrompt[];
 }
 
 /**
@@ -1003,7 +1190,8 @@ export interface ReQaPromptInput {
  * file list, brief, Done-when list, decisions or memory.
  */
 export function buildReQaPrompt(input: ReQaPromptInput): string {
-  const { agent, qa, part, pr, cases, verify, tests, app } = input;
+  const { agent, qa, part, pr, cases, verify, tests, app, apps } = input;
+  const live = apps !== undefined && apps.length > 0 ? apps : undefined;
   const out = agentPromptHeader(agent, qa);
   const ids = cases.map((c) => c.id).join(", ");
   const caseList = cases
@@ -1025,7 +1213,7 @@ export function buildReQaPrompt(input: ReQaPromptInput): string {
       : []),
     `## Tests\nharnessd ran the repo's tests in this worktree before you started: ${describeTests(tests)}.\n` +
       `\`\`\`text\n${tail(tests.output, MAX_TEST_TAIL) || "(no output)"}\n\`\`\``,
-    ...(app === undefined ? [] : [appSection(app)]),
+    ...(live === undefined ? (app === undefined ? [] : [appSection(app)]) : [appsSection(live)]),
     [
       "## How to verify",
       "- This is a re-QA after a send-back. Judge only the saved cases above, each from its own repro, and the Verify commands.",
@@ -1410,11 +1598,21 @@ export interface QaRunInput {
 
 export interface QaRunDeps {
   github: GitHub;
+  /** The GitHub client of one repo (MET-454, D-097). Default: `github`. */
+  githubFor?: (repoDir: string) => GitHub;
   worktrees: Pick<TaskWorktrees, "checkout" | "remove">;
+  /** The worktree client of one repo (MET-454, D-097). Default: `worktrees`. */
+  worktreesFor?: (repoDir: string) => Pick<TaskWorktrees, "checkout" | "remove">;
+  /** The absolute repo a part runs in (MET-454, D-097); undefined means the working repo. */
+  repoFor?: (part: LinkedIssue) => string | undefined;
   /** The QA agent's harness. */
   adapter: HarnessAdapter;
   agent: ResolvedAgentConfig;
   commands: QaConfig;
+  /** The repo's own `[qa]` config, when a part runs outside the working repo. */
+  commandsFor?: (repoDir: string) => Promise<QaConfig> | QaConfig;
+  /** The Project repos and their checkouts, for a `project` QA round (D-097). */
+  project?: ProjectQaContext;
   runCommand?: CommandRunner;
   /** Starts the product for a live review (MET-178); a test injects one. */
   startApp?: (input: QaAppInput) => Promise<QaAppStart>;
@@ -1425,7 +1623,7 @@ export interface QaRunDeps {
    * Runs after the tests and before the QA agent, in the checkout: the loop syncs the
    * harness files there (MET-55). Returns env for the agent run. A throw is an error review.
    */
-  prepare?: (worktree: string, runId: string) => Promise<Record<string, string>>;
+  prepare?: (worktree: string, runId: string, repo?: string) => Promise<Record<string, string>>;
   /** The vaults, named in the QA prompt. */
   memory?: AgentMemory;
   /**
@@ -1512,9 +1710,14 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     error: "cancelled by harnessd pause",
   });
 
-  async function post(pr: PullRequest, event: ReviewEvent, body: string) {
+  async function post(
+    github: Pick<GitHub, "postReview">,
+    pr: PullRequest,
+    event: ReviewEvent,
+    body: string,
+  ) {
     return postQaReview(
-      deps.github,
+      github,
       qa.key,
       { number: pr.number, head: pr.headRefOid },
       { event, body },
@@ -1523,6 +1726,20 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
   }
 
   async function review(part: LinkedIssue): Promise<PrReview> {
+    const repo = deps.repoFor?.(part);
+    const github = repo === undefined ? deps.github : (deps.githubFor?.(repo) ?? deps.github);
+    const worktrees =
+      repo === undefined ? deps.worktrees : (deps.worktreesFor?.(repo) ?? deps.worktrees);
+    let commands = deps.commands;
+    if (repo !== undefined && deps.commandsFor !== undefined) {
+      try {
+        commands = await deps.commandsFor(repo);
+      } catch (error) {
+        log(
+          `${qa.key}: could not read the ${repo} [qa] config, using the working repo's: ${message(error)}`,
+        );
+      }
+    }
     const checklist = qaChecklist(parent, part);
     // A `QA: tests` part needs a backticked command on every Verify line; otherwise it
     // falls back to the QA agent (D-053).
@@ -1536,7 +1753,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     }
     let pr: PullRequest | undefined;
     try {
-      pr = await deps.github.findPrForIssue(part.key);
+      pr = await github.findPrForIssue(part.key);
     } catch (error) {
       return {
         part,
@@ -1583,7 +1800,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     };
     let path: string;
     try {
-      path = (await deps.worktrees.checkout(checkout)).path;
+      path = (await worktrees.checkout(checkout)).path;
     } catch (error) {
       return {
         part,
@@ -1606,8 +1823,12 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     // A throw while this is true is a setup error: it counts no QA failure (D-041).
     let inSetup = true;
     let setupError = false;
-    // The live app for this review, stopped in the teardown whatever path leaves the round.
-    let app: QaApp | undefined;
+    // The live apps for this review, stopped in the teardown whatever path leaves the round.
+    let apps: QaApp[] = [];
+    // The apps as a `project` prompt lists them; unset outside a project round.
+    let appsInput: ProjectQaAppPrompt[] | undefined;
+    // The scratch checkouts of a project round's other repos, removed in the teardown.
+    let scratch: Array<{ path: string; repo: ProjectQaRepo }> = [];
     // Why this review runs without an app: the third setup error on this head (D-051).
     let appSetup: string | undefined;
     // What the review body puts after `not run live:`: no kind, or the app step (MET-180).
@@ -1616,27 +1837,42 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     let verifyTail: { command: string; output: string } | undefined;
     // The failing Verify command itself, for the daemon-built T1 case (D-054).
     let verifyFailed: VerifyRun | undefined;
+    /**
+     * Counts one app setup error and returns the re-queued review, or undefined on the third
+     * error, when the review runs with no live app (D-051). A project round names the repo.
+     */
+    const appSetupFailure = (
+      appRepo: string | undefined,
+      step: QaAppStep,
+      detail: string,
+    ): PrReview | undefined => {
+      const where = appRepo === undefined ? "" : ` for ${appRepo}`;
+      const reason = `app ${step} failed${where}: ${detail}`;
+      const failures = countAppSetupFailure(part.id, pr.headRefOid);
+      if (failures < MAX_APP_SETUP_FAILURES) {
+        // D-041, D-051: no QA failure, no review; settleQa logs and re-queues.
+        return { part, pr, decision: "error", failing: [], setup: true, error: reason };
+      }
+      // The same head failed three times: review it with no live app, keeping the reason.
+      appSetup = reason;
+      liveOff = `app ${step} failed${where}`;
+      log(`${qa.key}: ${reason} on this head ${failures} times, running without it`);
+      return undefined;
+    };
     try {
-      const files = await deps.github.prFiles(pr.number).catch((error) => {
+      const files = await github.prFiles(pr.number).catch((error) => {
         log(`${qa.key}: could not list the files of PR #${pr.number}: ${message(error)}`);
         return undefined;
       });
-      const diff = await deps.github.prDiff(pr.number).catch((error) => {
+      const diff = await github.prDiff(pr.number).catch((error) => {
         log(`${qa.key}: could not read the diff of PR #${pr.number}: ${message(error)}`);
         return undefined;
       });
-      const status = await deps.github.prStatus(pr.number).catch((error) => {
+      const status = await github.prStatus(pr.number).catch((error) => {
         log(`${qa.key}: could not read the checks of PR #${pr.number}: ${message(error)}`);
         return undefined;
       });
-      tests = await runQaTests(
-        deps.commands,
-        path,
-        deadline - now(),
-        deps.runCommand,
-        now,
-        deps.signal,
-      );
+      tests = await runQaTests(commands, path, deadline - now(), deps.runCommand, now, deps.signal);
       if (cancelled()) {
         verdict = { ok: false, error: "cancelled by harnessd pause" };
       } else if (testsMode) {
@@ -1661,35 +1897,94 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
       } else {
         // The app starts only once the tests pass: a build broken by the PR is a test result,
         // not a setup error (D-051).
-        if (tests.passed && isLiveQa(deps.commands)) {
+        const project = qaMode === "project" ? deps.project : undefined;
+        const projectLive =
+          project !== undefined &&
+          (commands.kind !== undefined ||
+            project.repos.some((entry) => (entry.qa.kind ?? "").trim() !== ""));
+        const live = project === undefined ? isLiveQa(commands) : projectLive;
+        if (tests.passed && live) {
           const role = readPartMarker(part.description)?.role;
           const area = role === "frontend" ? "frontend" : "backend";
-          const started = await (deps.startApp ?? startQaApp)({
-            qa: deps.commands,
-            cwd: path,
-            area,
-            budgetMs: Math.max(deadline - now(), 1),
-            ...(deps.runCommand === undefined ? {} : { run: deps.runCommand }),
-            ...(deps.signal === undefined ? {} : { signal: deps.signal }),
-            log: (line) => log(`${qa.key}: ${line}`),
-          });
-          // Keep the app the moment it exists: a pause that lands right after the health
-          // probe must still stop it in the teardown (D-051).
-          if (started.ok) app = started.app;
-          if (cancelled()) return stopped(part, pr);
-          if (!started.ok) {
-            const reason = `app ${started.step} failed: ${started.detail}`;
-            const failures = countAppSetupFailure(part.id, pr.headRefOid);
-            if (failures < MAX_APP_SETUP_FAILURES) {
-              // D-041, D-051: no QA failure, no review; settleQa logs and re-queues.
-              return { part, pr, decision: "error", failing: [], setup: true, error: reason };
+          if (project !== undefined) {
+            // The part's repo runs at the PR head, as `repo` does. Every other Project repo
+            // with a `[qa]` kind runs at its default-branch head in a QA scratch checkout
+            // (D-040, D-097).
+            const named = readPartRepo(part.description) ?? project.partRepo;
+            const partRepo = project.repos.find(
+              (entry) =>
+                entry.name === named || entry.path === named || basename(entry.path) === named,
+            );
+            const partName = partRepo?.name ?? (named === "" ? "part" : basename(named));
+            const specs: ProjectQaApp[] = [{ name: partName, qa: commands, cwd: path, area }];
+            let gaveUp = false;
+            for (const entry of project.repos) {
+              if (entry === partRepo || entry.name === partName) continue;
+              if ((entry.qa.kind ?? "").trim() === "") continue;
+              let checkoutPath: string;
+              try {
+                checkoutPath = await project.checkout(entry, qa.key);
+              } catch (error) {
+                if (cancelled()) return stopped(part, pr);
+                const failure = appSetupFailure(
+                  entry.name,
+                  "start",
+                  `could not check out its default branch: ${message(error)}`,
+                );
+                if (failure !== undefined) return failure;
+                // The third error on this head: run the review with no live apps at all.
+                specs.length = 0;
+                gaveUp = true;
+                break;
+              }
+              if (cancelled()) return stopped(part, pr);
+              scratch.push({ path: checkoutPath, repo: entry });
+              specs.push({
+                name: entry.name,
+                qa: entry.qa,
+                cwd: checkoutPath,
+                area: entry.qa.kind === "web" ? "frontend" : "backend",
+              });
             }
-            // The same head failed three times: review it with no live app, keeping the reason.
-            appSetup = reason;
-            liveOff = `app ${started.step} failed`;
-            log(`${qa.key}: ${reason} on this head ${failures} times, running without it`);
+            const started = await startProjectApps({
+              apps: specs,
+              budgetMs: Math.max(deadline - now(), 1),
+              ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+              ...(deps.startApp === undefined ? {} : { startApp: deps.startApp }),
+              ...(deps.runCommand === undefined ? {} : { run: deps.runCommand }),
+              log: (line) => log(`${qa.key}: ${line}`),
+            });
+            // Keep the apps the moment they exist, so the teardown still stops them.
+            if (started.ok) {
+              apps = started.started.apps;
+              appsInput = started.started.prompt;
+              if (!gaveUp) clearAppSetupFailures(part.id);
+            }
+            if (cancelled()) return stopped(part, pr);
+            if (!started.ok) {
+              const failure = appSetupFailure(started.repo, started.step, started.detail);
+              if (failure !== undefined) return failure;
+            }
           } else {
-            clearAppSetupFailures(part.id);
+            const started = await (deps.startApp ?? startQaApp)({
+              qa: commands,
+              cwd: path,
+              area,
+              budgetMs: Math.max(deadline - now(), 1),
+              ...(deps.runCommand === undefined ? {} : { run: deps.runCommand }),
+              ...(deps.signal === undefined ? {} : { signal: deps.signal }),
+              log: (line) => log(`${qa.key}: ${line}`),
+            });
+            // Keep the app the moment it exists: a pause that lands right after the health
+            // probe must still stop it in the teardown (D-051).
+            if (started.ok) apps = [started.app];
+            if (cancelled()) return stopped(part, pr);
+            if (!started.ok) {
+              const failure = appSetupFailure(undefined, started.step, started.detail);
+              if (failure !== undefined) return failure;
+            } else {
+              clearAppSetupFailures(part.id);
+            }
           }
         }
         const left = deadline - now();
@@ -1701,21 +1996,23 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
           let env: Record<string, string> | undefined;
           if (deps.prepare) {
             try {
-              env = await deps.prepare(path, id);
+              env = await deps.prepare(path, id, repo);
             } catch (error) {
               throw new Error(`harnessd sync into the worktree failed: ${message(error)}`);
             }
           }
           // Only a QA run gets qa-browser: the bin first on PATH, and a live web review's
           // CDP endpoint. Builder and coordinator runs never go through this path (MET-179).
-          env = { ...(env ?? {}), ...qaBrowserEnvironment(id, app?.browser) };
+          const browser = apps.find((entry) => entry.browser !== undefined)?.browser;
+          env = { ...(env ?? {}), ...qaBrowserEnvironment(id, browser) };
+          const first = apps[0];
           const appInput: ReQaPromptInput["app"] =
-            app === undefined
+            first === undefined
               ? undefined
               : {
-                  kind: app.kind ?? deps.commands.kind ?? "web",
-                  ...(app.url === undefined ? {} : { url: app.url }),
-                  ...(deps.commands.start === undefined ? {} : { command: deps.commands.start }),
+                  kind: first.kind ?? commands.kind ?? "web",
+                  ...(first.url === undefined ? {} : { url: first.url }),
+                  ...(commands.start === undefined ? {} : { command: commands.start }),
                 };
           const prompt =
             reQaCases === undefined
@@ -1731,7 +2028,11 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
                   checklist,
                   verify: partVerify(part),
                   tests,
-                  ...(appInput === undefined ? {} : { app: appInput }),
+                  ...(appsInput === undefined
+                    ? appInput === undefined
+                      ? {}
+                      : { app: appInput }
+                    : { apps: appsInput }),
                   ...(deps.memory ? { memory: deps.memory } : {}),
                   ...(input.evidence?.[part.id] === undefined
                     ? {}
@@ -1745,7 +2046,11 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
                   cases: reQaCases,
                   verify: partVerify(part),
                   tests,
-                  ...(appInput === undefined ? {} : { app: appInput }),
+                  ...(appsInput === undefined
+                    ? appInput === undefined
+                      ? {}
+                      : { app: appInput }
+                    : { apps: appsInput }),
                 });
           const task: Task = {
             id,
@@ -1807,18 +2112,25 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
         error: message(error),
       };
     } finally {
-      // The app stops in every teardown: approve, request_changes, error, limited, setup
+      // Every app stops in every teardown: approve, request_changes, error, limited, setup
       // error, timeout and pause (D-051, D-048).
-      if (app !== undefined) {
-        await app.stop().catch((error) => {
+      for (const stoppedApp of apps) {
+        await stoppedApp.stop().catch((error) => {
           log(`${qa.key}: could not stop the app: ${message(error)}`);
         });
-        app = undefined;
       }
+      apps = [];
+      // A project round's scratch checkouts are never kept, even on a pause (D-041, D-097).
+      for (const entry of scratch) {
+        await deps.project?.remove(entry.path, entry.repo).catch((error) => {
+          log(`${qa.key}: could not remove ${entry.path}: ${message(error)}`);
+        });
+      }
+      scratch = [];
       // A pause keeps the worktree in use for inspection (MET-15); the loop records it.
       if (!cancelled()) {
         // A QA PR-head checkout is never kept, even when it has local changes (D-041).
-        await deps.worktrees.remove(path, { force: true }).catch((error) => {
+        await worktrees.remove(path, { force: true }).catch((error) => {
           log(`${qa.key}: could not remove ${path}: ${message(error)}`);
         });
         deps.onWorktree?.("");
@@ -1856,7 +2168,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
     // the head before anything is posted and re-queue with no counted failure.
     let current: PullRequest | undefined;
     try {
-      current = await deps.github.findPrForIssue(part.key);
+      current = await github.findPrForIssue(part.key);
     } catch (error) {
       return {
         part,
@@ -1906,9 +2218,14 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
         error: "the QA verdict asked for changes with no failing case",
       };
     }
+    const liveConfigured =
+      qaMode === "project" && deps.project !== undefined
+        ? commands.kind !== undefined ||
+          deps.project.repos.some((entry) => (entry.qa.kind ?? "").trim() !== "")
+        : isLiveQa(commands);
     const notLive = testsMode
       ? "QA from Verify commands"
-      : isLiveQa(deps.commands)
+      : liveConfigured
         ? liveOff
         : "no [qa] kind in .harnessd/config.toml";
     const body = formatReviewBody({
@@ -1936,7 +2253,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
       ...(appSetup === undefined ? {} : { appSetup }),
     };
     try {
-      const posted = await post(pr, event, body);
+      const posted = await post(github, pr, event, body);
       result.reviewUrl = posted.url;
       result.postedAs = posted.postedAs;
     } catch (error) {

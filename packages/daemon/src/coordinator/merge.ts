@@ -263,16 +263,19 @@ export function pendingMerge(
   parent: Issue,
   reviews: PrReview[],
   now: Date,
+  repoFor?: (part: LinkedIssue) => string | undefined,
 ): PendingMerge {
   const prs: MergePr[] = [];
   for (const r of reviews) {
     if (r.decision !== "approve" || r.pr === undefined) continue;
+    const repo = repoFor?.(r.part);
     prs.push({
       partId: r.part.id,
       partKey: r.part.key,
       number: r.pr.number,
       url: r.pr.url,
       sha: r.pr.headRefOid,
+      ...(repo === undefined ? {} : { repo }),
     });
   }
   return {
@@ -295,6 +298,7 @@ export function pendingMergeWithoutQa(
   parent: Issue,
   pr: { number: number; url: string; headRefOid: string },
   now: Date,
+  repo?: string,
 ): PendingMerge {
   return {
     qaId: "",
@@ -304,7 +308,14 @@ export function pendingMergeWithoutQa(
     parentUrl: parent.url,
     approvedAt: now.toISOString(),
     prs: [
-      { partId: part.id, partKey: part.key, number: pr.number, url: pr.url, sha: pr.headRefOid },
+      {
+        partId: part.id,
+        partKey: part.key,
+        number: pr.number,
+        url: pr.url,
+        sha: pr.headRefOid,
+        ...(repo === undefined ? {} : { repo }),
+      },
     ],
   };
 }
@@ -325,9 +336,15 @@ export interface MergeDeps {
     | "rerunFailed"
     | "openReviewThreads"
   >;
+  /** The GitHub client of one repo (MET-454, D-097). Default: `github`. */
+  githubFor?: (repoDir: string) => MergeDeps["github"];
   linear: MergeLinear;
   notifier: Notifier;
   config: MergeConfig;
+  /** The repo's own `[merge]` table (MET-454, D-097). Default: `config`. */
+  configFor?: (repoDir: string) => Promise<MergeConfig> | MergeConfig;
+  /** The absolute repo a part's PR lives in (MET-454, D-097). */
+  repoFor?: (pr: MergePr, entry: PendingMerge) => string | undefined;
   /**
    * True when the part needs a reviewer approval at its head before it merges. Called each
    * pass, so a label added later applies. Absent means every part needs one (D-013, D-084).
@@ -343,6 +360,10 @@ export interface MergeDeps {
   maxFailures: number;
   /** The pause flag, re-read before each PR and right before each merge (MET-15). */
   paused: () => boolean | Promise<boolean>;
+  /**
+   * Parent ids the file overlap gate holds: no new merge of their PRs starts (D-096).
+   */
+  skipParents?: ReadonlySet<string>;
   /** Persists the state; called before anything irreversible is reported. */
   save: () => Promise<void>;
   onMerged?: (entry: PendingMerge, pr: MergePr, at: string) => void;
@@ -360,7 +381,7 @@ export interface MergeReport {
   /** Parent keys moved to Done. */
   done: string[];
   /** The parent of each PR merged this pass, by harnessd or a human, once per parent. */
-  landed: Array<{ id: string; key: string; url: string }>;
+  landed: Array<{ id: string; key: string; url: string; repo?: string }>;
   /** True when a pause stopped the pass. */
   paused: boolean;
 }
@@ -373,6 +394,7 @@ type GateLoopState = Pick<
   | "humanPings"
   | "qaFeedback"
   | "sessions"
+  | "shipped"
   | "reviewedHeads"
   | "reviewerHeads"
   | "triage"
@@ -463,13 +485,9 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
     await safely("send the notice", () => deps.notifier.notify(notice));
   }
 
-  async function label(pr: MergePr): Promise<void> {
+  async function label(pr: MergePr, gh: MergeDeps["github"], config: MergeConfig): Promise<void> {
     if (pr.labeled === true) return;
-    if (
-      await safely(`label PR #${pr.number}`, () =>
-        deps.github.addLabel(pr.number, deps.config.label),
-      )
-    ) {
+    if (await safely(`label PR #${pr.number}`, () => gh.addLabel(pr.number, config.label))) {
       pr.labeled = true;
       await deps.save();
     }
@@ -481,14 +499,16 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
     pr: MergePr,
     reason: string,
     details: string[],
+    gh: MergeDeps["github"],
+    config: MergeConfig,
   ): Promise<void> {
     pr.needsHuman = reason;
     await deps.save();
     report.needsHuman.push(pr.partKey);
     log(`${pr.partKey}: PR #${pr.number} needs a human (${reason})`);
-    await label(pr);
+    await label(pr, gh, config);
     const next =
-      `It is labelled \`${deps.config.label}\` and harnessd will not merge it. ` +
+      `It is labelled \`${config.label}\` and harnessd will not merge it. ` +
       `Once a human merges it, ${pr.partKey} moves to Done and ${entry.parentKey} moves on to its next part.`;
     const body = [
       `**harnessd merge**: [PR #${pr.number}](${pr.url}) of ${pr.partKey} needs a human (D-013): ${reason}. ${next}`,
@@ -560,6 +580,7 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
     entry: PendingMerge,
     pr: MergePr,
     by: "harnessd" | "a human",
+    config: MergeConfig,
   ): Promise<boolean> {
     pr.mergedAt = now().toISOString();
     if (by === "harnessd") deps.onMerged?.(entry, pr, pr.mergedAt);
@@ -568,13 +589,17 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
     await deps.save();
     if (by === "harnessd") report.merged.push(pr.partKey);
     if (!report.landed.some((p) => p.id === entry.parentId)) {
-      report.landed.push({ id: entry.parentId, key: entry.parentKey, url: entry.parentUrl });
+      const repo = state.shipped?.[pr.partId]?.repo ?? state.sessions?.[pr.partId]?.repo;
+      report.landed.push({
+        id: entry.parentId,
+        key: entry.parentKey,
+        url: entry.parentUrl,
+        ...(repo === undefined ? {} : { repo }),
+      });
     }
     log(`${pr.partKey}: PR #${pr.number} merged by ${by}, Done`);
     const how =
-      by === "harnessd"
-        ? `${deps.config.method} merged at \`${short(pr.sha)}\``
-        : "merged by a human";
+      by === "harnessd" ? `${config.method} merged at \`${short(pr.sha)}\`` : "merged by a human";
     await safely(`comment on ${pr.partKey}`, () =>
       deps.linear.comment(pr.partId, `**harnessd merge**: [PR #${pr.number}](${pr.url}) ${how}.\n`),
     );
@@ -879,9 +904,14 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
         await deps.save();
         return true;
       }
+      // Route every read and write to the part's own repo (MET-454, D-097).
+      const repo = deps.repoFor?.(pr, entry);
+      const gh = repo === undefined ? deps.github : (deps.githubFor?.(repo) ?? deps.github);
+      const mergeConfig =
+        repo === undefined ? deps.config : ((await deps.configFor?.(repo)) ?? deps.config);
       let status: PullRequestStatus;
       try {
-        status = await deps.github.prStatus(pr.number);
+        status = await gh.prStatus(pr.number);
       } catch (error) {
         log(
           `${pr.partKey}: could not read PR #${pr.number}, retrying next tick: ${message(error)}`,
@@ -889,7 +919,7 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
         continue;
       }
       if (status.state === "MERGED") {
-        if (!(await merged(entry, pr, "a human"))) return true;
+        if (!(await merged(entry, pr, "a human", mergeConfig))) return true;
         continue;
       }
       if (status.state === "CLOSED") {
@@ -901,7 +931,7 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
         return true;
       }
       if (pr.needsHuman !== undefined) {
-        await label(pr);
+        await label(pr, gh, mergeConfig);
         continue;
       }
       // The embedded GraphQL list stops at 100 files. Read every page only now, after the
@@ -909,7 +939,7 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
       let files = status.files;
       if (files.length < status.changedFiles) {
         try {
-          files = await deps.github.prFiles(pr.number);
+          files = await gh.prFiles(pr.number);
         } catch (error) {
           log(
             `${pr.partKey}: could not read all changed files of PR #${pr.number}, retrying next tick: ${message(error)}`,
@@ -919,12 +949,12 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
       }
       const touched = protectedFiles(
         files.map((f) => f.path),
-        deps.config.protected_paths,
+        mergeConfig.protected_paths,
       );
       if (touched.length > 0) {
         const shown = touched.slice(0, 20).map((p) => `\`${p}\``);
         if (touched.length > 20) shown.push(`… ${touched.length - 20} more`);
-        await needsHuman(entry, pr, "touches protected paths", shown);
+        await needsHuman(entry, pr, "touches protected paths", shown, gh, mergeConfig);
         continue;
       }
       if (files.length < status.changedFiles) {
@@ -933,6 +963,8 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
           pr,
           `GitHub listed ${files.length} of ${status.changedFiles} changed files, so the protected paths could not be checked`,
           [],
+          gh,
+          mergeConfig,
         );
         continue;
       }
@@ -945,9 +977,9 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
         }
       }
       let threads: ReviewThread[] = [];
-      if (status.mergeable !== "CONFLICTING" && deps.github.openReviewThreads !== undefined) {
+      if (status.mergeable !== "CONFLICTING" && gh.openReviewThreads !== undefined) {
         try {
-          threads = await deps.github.openReviewThreads(pr.number);
+          threads = await gh.openReviewThreads(pr.number);
         } catch (error) {
           log(
             `${pr.partKey}: could not read the review threads of PR #${pr.number}: ${message(error)}`,
@@ -961,14 +993,14 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
         sentThreads: state.triage?.threads?.[pr.url] ?? [],
         flakyChecks: state.triage?.flakyChecks ?? {},
         ...(rerun === undefined ? {} : { rerun }),
-        canUpdateBranch: deps.github.updateBranch !== undefined,
+        canUpdateBranch: gh.updateBranch !== undefined,
         ...(state.triage?.branchUpdates?.[pr.url] === undefined
           ? {}
           : { updateRefusedAt: state.triage.branchUpdates[pr.url] }),
-        canRerun: deps.github.rerunFailed !== undefined,
+        canRerun: gh.rerunFailed !== undefined,
       });
       if (step.kind === "update_branch") {
-        const update = deps.github.updateBranch;
+        const update = gh.updateBranch;
         if (
           update !== undefined &&
           (await safely(`update PR #${pr.number}`, () => update(pr.number)))
@@ -989,7 +1021,7 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
       if (step.kind === "rerun") {
         // One rerun per Actions run. The attempt is recorded even when GitHub refuses it, so a
         // refused rerun never retries every tick; it falls through to a fix (D-069).
-        const rerunFailed = deps.github.rerunFailed;
+        const rerunFailed = gh.rerunFailed;
         let ok = rerunFailed !== undefined;
         for (const runId of step.runIds) {
           if (rerunFailed === undefined) break;
@@ -1075,15 +1107,22 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
       }
       if (await paused()) return false;
       try {
-        await deps.github.mergePr(pr.number, {
-          method: deps.config.method,
+        await gh.mergePr(pr.number, {
+          method: mergeConfig.method,
           matchHeadCommit: pr.sha,
         });
       } catch (error) {
-        await needsHuman(entry, pr, "GitHub refused the merge", [oneLine(message(error))]);
+        await needsHuman(
+          entry,
+          pr,
+          "GitHub refused the merge",
+          [oneLine(message(error))],
+          gh,
+          mergeConfig,
+        );
         continue;
       }
-      if (!(await merged(entry, pr, "harnessd"))) return true;
+      if (!(await merged(entry, pr, "harnessd", mergeConfig))) return true;
     }
     if (capped.length > 0) {
       await babysitCapped(entry, capped);
@@ -1102,6 +1141,8 @@ export async function advanceMerges(state: GateLoopState, deps: MergeDeps): Prom
   }
 
   for (const entry of [...state.merges]) {
+    // A build-time overlap holds the later parent: its PRs wait (D-096).
+    if (deps.skipParents?.has(entry.parentId) === true) continue;
     if (!(await advance(entry))) break;
   }
   return report;

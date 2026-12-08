@@ -13,6 +13,7 @@ import {
   partMarker,
   qaSize,
   readPartMarker,
+  readPartRepo,
   type SplitLinear,
   splitIssue,
 } from "./split.ts";
@@ -122,6 +123,34 @@ test("markers round-trip and number repeated roles", () => {
     "backend-2",
     "backend-3",
   ]);
+});
+
+test("the Repo line is the first brief line before Goal; no line means the working repo (MET-454, D-097)", async () => {
+  const repos = [
+    { name: "api", path: "/w/api", origin: "acme/api" },
+    { name: "web", path: "/w/web" },
+  ];
+  const parts = [plan[0] as PlanPart, { ...(plan[1] as PlanPart), repo: "web" }];
+  const { linear } = fakeLinear();
+  const result = await splitIssue(parent, parts, linear, undefined, [], { repos });
+  const [first, second] = result.parts;
+  assert.ok(first !== undefined && second !== undefined);
+  assert.match(first.description, /\*\*Repo\*\*: api \(acme\/api\)/);
+  assert.match(second.description, /\*\*Repo\*\*: web\n/);
+  assert.ok(first.description.indexOf("**Repo**") < first.description.indexOf("**Goal**"));
+  assert.equal(readPartRepo(first.description), "api");
+  assert.equal(readPartRepo(second.description), "web");
+  assert.equal(
+    readPartRepo(formatPartDescription(parent, plan[0] as PlanPart, "backend")),
+    undefined,
+    "an older body has no Repo line",
+  );
+  const note = formatSplitComment(result, "Two repos.", undefined, {
+    plan: parts,
+    workingRepo: "api",
+  });
+  assert.match(note, /on api:/);
+  assert.match(note, /on web:/);
 });
 
 test("extractSection reads bold and heading sections up to the next one", () => {
@@ -500,6 +529,61 @@ test("the split note shows each part's review and QA with its reason", async () 
   );
   assert.ok(note.includes("  Scope: review: yes, QA: repo — UI needs the running app.\n"), note);
   assert.ok(note.endsWith("Reason: Two areas.\n"), note);
+});
+
+test("a project part writes '**QA**: project' and the note shows its reason (D-097)", async () => {
+  const { linear, creates } = fakeLinear();
+  const parts = scoped([
+    { qa: "project", review: "yes", scopeReason: "The API and the app must run together." },
+    {
+      qa: "repo",
+      review: "yes",
+      scopeReason: "The UI needs its own running app.",
+      role: "frontend",
+      files: ["packages/ui/app/src/x.tsx"],
+    },
+  ]);
+  const project = {
+    repos: [
+      { name: "app", qa: { kind: "web" } },
+      { name: "api", qa: { kind: "api" } },
+    ],
+  };
+  const result = await splitIssue(parent, parts, linear, undefined, [], { project });
+  assert.ok(
+    creates[0]?.description.includes("**QA**: project\n**Review**: yes\n"),
+    creates[0]?.description,
+  );
+  assert.equal(result.scopes[0]?.qa, "project");
+  const note = formatSplitComment(result, "Two apps.", undefined, { plan: parts });
+  assert.ok(
+    note.includes("  Scope: review: yes, QA: project — The API and the app must run together.\n"),
+    note,
+  );
+});
+
+test("a project scope that falls back to repo keeps no project reason in the note (D-097)", async () => {
+  const { linear } = fakeLinear();
+  const parts = scoped([
+    { qa: "project", review: "yes", scopeReason: "The API and the app must run together." },
+  ]);
+  const one = { repos: [{ name: "app", qa: { kind: "web" } }] };
+  const result = await splitIssue(
+    { ...parent, labels: [...parent.labels, "qa:project"] },
+    parts,
+    linear,
+    undefined,
+    [],
+    { project: one },
+  );
+  assert.equal(result.scopes[0]?.qa, "repo");
+  assert.equal(result.scopes[0]?.qaLabel, "qa:project");
+  const note = formatSplitComment(result, "One repo.", undefined, { plan: parts });
+  assert.ok(
+    note.includes("  Scope: review: yes, QA: repo (label qa:project; plan: project)\n"),
+    note,
+  );
+  assert.doesNotMatch(note, /The API and the app must run together/);
 });
 
 test("a label override reads 'QA: verify (label qa:verify; plan: repo)' in the note", async () => {
