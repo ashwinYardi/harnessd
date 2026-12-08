@@ -16,6 +16,10 @@ import type {
   CoordinatorQuestionItem,
   CoordinatorStateLine,
   CoordinatorStateView,
+  CoordinatorThread,
+  CoordinatorThreadCreateRequest,
+  CoordinatorThreadRenameRequest,
+  CoordinatorThreadsView,
   CoordinatorToolItem,
   CoordinatorTurnItem,
   CoordinatorUsage,
@@ -24,6 +28,8 @@ import type {
   ToolCallStatus,
   ToolKind,
 } from "@harnessd/shared";
+import { request } from "../api.ts";
+import { projectPath } from "./projects.ts";
 
 /** How long a sent message may wait for its echo before the bubble fails (a UI constant). */
 export const PENDING_TIMEOUT_MS = 10_000;
@@ -927,3 +933,208 @@ export function markChatSeen(
     window.dispatchEvent(new CustomEvent(LAST_SEEN_EVENT, { detail: { project, seq: to } }));
   }
 }
+
+// --- named threads (MET-1029, MET-340) ---------------------------------------
+// The daemon keeps one Main thread and any number of named topic threads. Main is the
+// first row of GET /api/coordinator/threads, owns the notices and question cards, and is
+// never renamed or archived. A missing thread id anywhere means Main, so old clients and
+// Main's own calls stay as they were.
+
+/** The main thread's fixed name. It is the list's first row and never renamed. */
+export const MAIN_THREAD_NAME = "Main";
+
+/** The longest thread name, after trimming (code points, as the daemon counts). */
+export const THREAD_NAME_MAX = 80;
+
+/** A coordinator.* event's thread id. A missing one means Main (MET-340). */
+export function eventThreadId(event: unknown): string | undefined {
+  if (typeof event !== "object" || event === null) return undefined;
+  const id = (event as { threadId?: unknown }).threadId;
+  return typeof id === "string" && id !== "" ? id : undefined;
+}
+
+/**
+ * True when an event belongs to the selected thread. `selected` undefined is Main; an
+ * event with no thread id is Main; Main's own id from the thread list is Main as well.
+ */
+export function inThread(
+  event: unknown,
+  selected: string | undefined,
+  mainId: string | undefined,
+): boolean {
+  const norm = (id: string | undefined) => (id === undefined || id === mainId ? undefined : id);
+  return norm(eventThreadId(event)) === norm(selected);
+}
+
+/** A chat path with the thread id as a query param, for a GET. Main adds none. */
+export function withThreadQuery(path: string, threadId: string | undefined): string {
+  if (threadId === undefined) return path;
+  const join = path.includes("?") ? "&" : "?";
+  return `${path}${join}threadId=${encodeURIComponent(threadId)}`;
+}
+
+/** A chat POST body with the thread id as a key. Main adds none. */
+export function withThreadBody<T extends object>(
+  body: T,
+  threadId: string | undefined,
+): T & { threadId?: string } {
+  return threadId === undefined ? body : { ...body, threadId };
+}
+
+/** The list as the view shows it: Main pinned, topic threads by last activity, then Archived. */
+export interface ThreadGroups {
+  main: CoordinatorThread | undefined;
+  active: CoordinatorThread[];
+  archived: CoordinatorThread[];
+}
+
+const activity = (thread: CoordinatorThread): number =>
+  Date.parse(thread.lastActivityAt) || Date.parse(thread.createdAt) || 0;
+
+/** Newest activity first; a tie keeps the newer thread first, then the name. */
+const byActivity = (a: CoordinatorThread, b: CoordinatorThread): number =>
+  activity(b) - activity(a) ||
+  (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0) ||
+  a.name.localeCompare(b.name);
+
+/** Archived is a time or null in the route's answer; a bare string is archived too. */
+export const isArchived = (thread: CoordinatorThread | undefined): boolean =>
+  thread !== undefined && thread.archivedAt !== null && thread.archivedAt !== "";
+
+/**
+ * Main pinned on top, topic threads by last activity, archived ones apart. `mainId` is the
+ * list's first row from the route (or the event); without it, nothing is taken for Main.
+ */
+export function groupThreads(
+  threads: readonly CoordinatorThread[],
+  mainId: string | undefined,
+): ThreadGroups {
+  const main = threads.find((thread) => thread.id === mainId);
+  const rest = threads.filter((thread) => thread.id !== mainId);
+  return {
+    main,
+    active: rest.filter((thread) => !isArchived(thread)).sort(byActivity),
+    archived: rest.filter(isArchived).sort(byActivity),
+  };
+}
+
+/** The order the keys and the palette step through: Main, the active threads, then Archived. */
+export function threadOrder(groups: ThreadGroups): CoordinatorThread[] {
+  return [
+    ...(groups.main === undefined ? [] : [groups.main]),
+    ...groups.active,
+    ...groups.archived,
+  ];
+}
+
+/** Why a typed name cannot be saved, or undefined when it can (1 to 80 characters trimmed). */
+export function threadNameError(raw: string): string | undefined {
+  const name = raw.trim();
+  if (name === "") return "A thread name needs at least one character.";
+  if ([...name].length > THREAD_NAME_MAX) {
+    return `A thread name has at most ${THREAD_NAME_MAX} characters.`;
+  }
+  return undefined;
+}
+
+/** The selected thread in the URL hash: `#/coordinator?thread=<id>`. Main has none. */
+export function hashThread(hash: string): string | undefined {
+  const query = hash.split("?")[1];
+  if (query === undefined) return undefined;
+  const id = new URLSearchParams(query).get("thread");
+  return id === null || id === "" ? undefined : id;
+}
+
+/** The same hash with the thread set, or removed for Main. Other params stay. */
+export function withHashThread(hash: string, threadId: string | undefined): string {
+  const [path = "", query = ""] = hash.split("?");
+  const params = new URLSearchParams(query);
+  if (threadId === undefined) params.delete("thread");
+  else params.set("thread", threadId);
+  const next = params.toString();
+  return next === "" ? path : `${path}?${next}`;
+}
+
+/**
+ * The 409 busy line (MET-340): one turn runs per Project, across all threads, so the line
+ * names the thread whose turn runs. `here` is true when that thread is the one on screen.
+ */
+export function busyThreadText(runningName: string | undefined, here: boolean): string {
+  if (here) {
+    return `A turn is already running in ${runningName ?? "this thread"}. Send again when it ends.`;
+  }
+  if (runningName === undefined) {
+    return "A turn is running in another thread. Send again when it ends.";
+  }
+  return `A turn is running in ${runningName}. Send again when it ends, or stop it there.`;
+}
+
+/** The running thread's id a 409 busy names: the route puts it in `fields.threadId`. */
+export function busyThreadId(fields: Record<string, string> | undefined): string | undefined {
+  const id = fields?.threadId;
+  return id !== undefined && id !== "" ? id : undefined;
+}
+
+/** The error a failed thread write shows: the route's code first, its message otherwise. */
+export function threadWriteErrorText(
+  code: string | undefined,
+  message: string,
+  runningName?: string,
+): string {
+  switch (code) {
+    case "busy":
+      return runningName === undefined
+        ? "A turn is running in another thread. Stop it or wait, then try again."
+        : `A turn is running in ${runningName}. Stop it or wait, then try again.`;
+    case "main_thread":
+      return "Main cannot be renamed or archived.";
+    case "thread_not_found":
+      return "That thread is gone. Reload the list.";
+    case "archived":
+      return "That thread is archived. Unarchive it to send.";
+    case "invalid_body":
+      return `The name was refused. ${message}`;
+    default:
+      return message;
+  }
+}
+
+// The thread routes (D-074 with MET-340). projectPath gives each its Project route form,
+// /api/projects/<name>/coordinator/..., when a Project is selected.
+
+const jsonPost = (body: unknown): RequestInit => ({
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+/** GET /api/coordinator/threads: every thread, Main first, archived ones flagged. */
+export const readThreads = (): Promise<CoordinatorThreadsView> =>
+  request<CoordinatorThreadsView>(projectPath("/api/coordinator/threads"));
+
+/** POST /api/coordinator/threads: a new thread; no name gives "Thread <n>". */
+export const createThread = (name?: string): Promise<CoordinatorThread> =>
+  request<CoordinatorThread>(
+    projectPath("/api/coordinator/threads"),
+    jsonPost(
+      (name === undefined ? {} : { name: name.trim() }) satisfies CoordinatorThreadCreateRequest,
+    ),
+  );
+
+const threadPath = (id: string, action: "rename" | "archive" | "unarchive") =>
+  projectPath(`/api/coordinator/threads/${encodeURIComponent(id)}/${action}`);
+
+/** POST /api/coordinator/threads/:id/rename {name}. */
+export const renameThread = (id: string, name: string): Promise<CoordinatorThread> =>
+  request<CoordinatorThread>(
+    threadPath(id, "rename"),
+    jsonPost({ name: name.trim() } satisfies CoordinatorThreadRenameRequest),
+  );
+
+/** POST /api/coordinator/threads/:id/archive. */
+export const archiveThread = (id: string): Promise<CoordinatorThread> =>
+  request<CoordinatorThread>(threadPath(id, "archive"), jsonPost({}));
+
+/** POST /api/coordinator/threads/:id/unarchive. */
+export const unarchiveThread = (id: string): Promise<CoordinatorThread> =>
+  request<CoordinatorThread>(threadPath(id, "unarchive"), jsonPost({}));

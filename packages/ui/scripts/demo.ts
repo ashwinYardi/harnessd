@@ -64,6 +64,7 @@ import type {
   CoordinatorItem,
   CoordinatorMessageAccepted,
   CoordinatorStateView,
+  CoordinatorThread,
   CoordinatorToolItem,
   HarnessLimit,
   HoldEndAnswer,
@@ -1149,6 +1150,47 @@ const chatItems: CoordinatorItem[] = [];
 let chatSeq = 0;
 const nowIso = () => new Date().toISOString();
 
+// --- named threads (MET-1029, MET-340) ------------------------------------------
+// Main plus three topic threads, one archived, so QA can browse the list. Each durable item
+// of a topic thread carries its threadId; Main's carry none, as the daemon writes them.
+const MAIN_THREAD_ID = "demo-thread";
+const demoThreads: CoordinatorThread[] = [
+  {
+    id: MAIN_THREAD_ID,
+    name: "Main",
+    createdAt: new Date(Date.now() - 6 * 86_400_000).toISOString(),
+    lastActivityAt: new Date(Date.now() - 6 * 86_400_000).toISOString(),
+    archivedAt: null,
+  },
+];
+let threadCount = 0;
+/** The thread a new item lands in; undefined is Main. Set while a topic turn runs. */
+let replyThread: string | undefined;
+/** The thread whose turn runs, or null. One turn runs per Project, across all threads. */
+let runningThread: string | null = null;
+
+const threadStamp = (): { threadId?: string } =>
+  replyThread === undefined ? {} : { threadId: replyThread };
+
+const threadView = (): CoordinatorThread[] => demoThreads.map((thread) => ({ ...thread }));
+
+const publishThreads = (): void => {
+  bus.publish({ type: "coordinator.threads", data: { threads: threadView() } });
+};
+
+const addThread = (name: string, createdAt = nowIso()): CoordinatorThread => {
+  threadCount += 1;
+  const thread: CoordinatorThread = {
+    id: `demo-topic-${threadCount}`,
+    name,
+    createdAt,
+    lastActivityAt: createdAt,
+    archivedAt: null,
+  };
+  demoThreads.push(thread);
+  return thread;
+};
+
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
 
 type NewChatItem = DistributiveOmit<CoordinatorItem, "seq" | "v" | "id" | "at"> & { at?: string };
@@ -1186,9 +1228,20 @@ const pushChat = (item: NewChatItem): CoordinatorItem => {
     v: 1 as const,
     id: `demo-item-${chatSeq}`,
     at: item.at ?? nowIso(),
+    // Notices and question cards post to Main (MET-340); the rest go to the turn's thread.
+    ...(["notice", "question", "answer", "answer_progress"].includes(item.type)
+      ? {}
+      : threadStamp()),
     ...item,
   } as CoordinatorItem;
   chatItems.push(stored);
+  const owner = demoThreads.find(
+    (thread) => thread.id === ((stored as { threadId?: string }).threadId ?? MAIN_THREAD_ID),
+  );
+  if (owner !== undefined) {
+    owner.lastActivityAt = stored.at;
+    publishThreads();
+  }
   switch (stored.type) {
     case "user":
     case "assistant":
@@ -1363,7 +1416,13 @@ const activitySteps = (turnId: string, live: boolean): Array<() => void> => {
         for (let at = 0; at < text.length; at += 30) {
           bus.publish({
             type: "coordinator.delta",
-            data: { turnId, text: text.slice(at, at + 30), kind: "reasoning", id },
+            data: {
+              turnId,
+              text: text.slice(at, at + 30),
+              kind: "reasoning",
+              id,
+              ...threadStamp(),
+            },
           });
         }
       }
@@ -1687,9 +1746,60 @@ if (!empty) {
   pushChat({ type: "turn", turnId: markdownTurn, state: "ended" });
 }
 
+/**
+ * The fixture topic threads (MET-1029): two live, one archived, each with one finished
+ * exchange, so the list has an order to show and the archived thread is readable.
+ */
+const seedThread = (
+  name: string,
+  daysAgo: number,
+  exchange: { ask: string; reply: string },
+  archived = false,
+): void => {
+  const thread = addThread(name, new Date(Date.now() - daysAgo * 86_400_000).toISOString());
+  replyThread = thread.id;
+  const turnId = `${thread.id}-seed`;
+  const at = (minutes: number) =>
+    new Date(Date.now() - daysAgo * 86_400_000 + minutes * 60_000).toISOString();
+  pushChat({ type: "user", turnId, text: exchange.ask, at: at(1) });
+  pushChat({ type: "turn", turnId, state: "started", at: at(1) });
+  pushChat({ type: "assistant", turnId, text: exchange.reply, at: at(2) });
+  pushChat({ type: "turn", turnId, state: "ended", at: at(2) });
+  replyThread = undefined;
+  if (archived) thread.archivedAt = at(60);
+};
+
+if (!empty) {
+  seedThread(
+    "Old migration plan",
+    5,
+    {
+      ask: "Is the state-file migration still needed?",
+      reply: "No. **MET-403** moved every Project's state on first start, so nothing is left.",
+    },
+    true,
+  );
+  seedThread("Release notes for v0.2", 2, {
+    ask: "Draft the release notes for the v0.2 milestone.",
+    reply:
+      "Here is a first pass.\n\n- Named coordinator threads\n- Projects in the switcher\n- Notices in the chat",
+  });
+  seedThread("Flaky QA browser", 0.05, {
+    ask: "Why did the QA browser fail twice on MET-455?",
+    reply: "Both runs hit the 30 s launch limit while the demo server built. The third run passed.",
+  });
+}
+
 /** The scripted reply's live turn, for the stop route and the one-at-a-time rule. */
 let liveTurn: { turnId: string; cancelled: boolean } | undefined;
 let chatBusy = false;
+/** A turn ended: no thread runs, and new items go to Main again. */
+const endThreadTurn = (): void => {
+  replyThread = undefined;
+  runningThread = null;
+  chatBusy = false;
+  publishThreads();
+};
 const savedSends = new Map<string, { text: string; answer: CoordinatorMessageAccepted }>();
 
 const ctlMoveArgs = { command: "harnessd ctl issue move MET-46 --state 'In Progress'" };
@@ -1709,14 +1819,14 @@ const markdownReply = async (turnId: string): Promise<void> => {
       await sleep(80);
       bus.publish({
         type: "coordinator.delta",
-        data: { turnId, text: MARKDOWN_DEMO.slice(at, at + 40) },
+        data: { turnId, text: MARKDOWN_DEMO.slice(at, at + 40), ...threadStamp() },
       });
     }
     pushChat({ type: "assistant", turnId, text: MARKDOWN_DEMO });
     pushChat({ type: "turn", turnId, state: "ended" });
   } finally {
     liveTurn = undefined;
-    chatBusy = false;
+    endThreadTurn();
   }
 };
 
@@ -1749,7 +1859,7 @@ const activityReply = async (turnId: string): Promise<void> => {
     pushChat({ type: "turn", turnId, state: "ended" });
   } finally {
     liveTurn = undefined;
-    chatBusy = false;
+    endThreadTurn();
   }
 };
 /** Streams the scripted reply: deltas, one ctl card (running, then done), the reply, end. */
@@ -1766,7 +1876,7 @@ const scriptedReply = async (turnId: string): Promise<void> => {
     ]) {
       if (cancelled()) break;
       await sleep(500);
-      bus.publish({ type: "coordinator.delta", data: { turnId, text: piece } });
+      bus.publish({ type: "coordinator.delta", data: { turnId, text: piece, ...threadStamp() } });
     }
     if (cancelled()) {
       pushChat({ type: "turn", turnId, state: "stopped" });
@@ -1822,21 +1932,122 @@ const scriptedReply = async (turnId: string): Promise<void> => {
     pushChat({ type: "turn", turnId, state: "ended" });
   } finally {
     liveTurn = undefined;
-    chatBusy = false;
+    endThreadTurn();
   }
 };
 
+/** The thread a request names; a missing id is Main, an unknown one a 404. */
+const knownThread = (id: string | undefined): CoordinatorThread => {
+  const thread =
+    id === undefined || id === "" ? demoThreads[0] : demoThreads.find((t) => t.id === id);
+  if (thread === undefined) {
+    throw new HttpError(404, "thread_not_found", "harnessd has no such thread.");
+  }
+  return thread;
+};
+
+const bodyThread = (body: unknown): string | undefined => {
+  const id = (body as { threadId?: unknown } | undefined)?.threadId;
+  return typeof id === "string" ? id : undefined;
+};
+
+const itemThread = (item: CoordinatorItem): string =>
+  (item as { threadId?: string }).threadId ?? MAIN_THREAD_ID;
+
+/** A name the rename and create routes keep: 1 to 80 characters after trimming. */
+const threadName = (raw: unknown): string => {
+  const name = typeof raw === "string" ? raw.trim() : "";
+  if (name === "" || [...name].length > 80) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      name: "Must be 1 to 80 characters.",
+    });
+  }
+  return name;
+};
+
+/** A topic thread a write may change: Main answers 409 main_thread. */
+const topicThread = (id: unknown): CoordinatorThread => {
+  const thread = knownThread(typeof id === "string" ? id : "-");
+  if (thread.id === MAIN_THREAD_ID) {
+    throw new HttpError(409, "main_thread", "Main cannot be renamed or archived.");
+  }
+  return thread;
+};
+
+const threadRoutes: Route[] = [
+  {
+    method: "GET",
+    path: "/api/coordinator/threads",
+    handler: () => ({ threads: threadView() }),
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/threads",
+    handler: ({ body }) => {
+      const raw = (body as { name?: unknown } | undefined)?.name;
+      const thread = addThread(
+        raw === undefined ? `Thread ${demoThreads.length}` : threadName(raw),
+      );
+      publishThreads();
+      return new JsonResult(201, thread);
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/threads/:id/rename",
+    handler: ({ body, params }) => {
+      const thread = topicThread(params?.id);
+      thread.name = threadName((body as { name?: unknown } | undefined)?.name);
+      publishThreads();
+      return thread;
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/threads/:id/archive",
+    handler: ({ params }) => {
+      const thread = topicThread(params?.id);
+      if (runningThread === thread.id) {
+        throw new HttpError(409, "busy", "This thread's turn is running.", {
+          threadId: thread.id,
+        });
+      }
+      thread.archivedAt ??= nowIso();
+      publishThreads();
+      return thread;
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/threads/:id/unarchive",
+    handler: ({ params }) => {
+      const thread = topicThread(params?.id);
+      thread.archivedAt = null;
+      publishThreads();
+      return thread;
+    },
+  },
+];
+
 const chatRoutes: Route[] = [
+  ...threadRoutes,
   {
     method: "GET",
     path: "/api/coordinator/messages",
-    // The daemon's own read (MET-1025): after, window, before and types. This thread has no
-    // compaction, so the window is the whole thread and Show earlier never shows.
-    handler: ({ query }) => ({
-      threadId: "demo-thread",
-      version: 1,
-      ...selectHistory(chatItems, parseHistoryQuery(query)),
-    }),
+    // The daemon's own read (MET-1025): after, window, before and types, plus the thread
+    // (MET-1029). This thread has no compaction, so the window is the whole thread and
+    // Show earlier never shows.
+    handler: ({ query }) => {
+      const thread = knownThread(query?.get("threadId") ?? undefined);
+      return {
+        threadId: thread.id,
+        version: 1,
+        ...selectHistory(
+          chatItems.filter((item) => itemThread(item) === thread.id),
+          parseHistoryQuery(query),
+        ),
+      };
+    },
   },
   {
     method: "POST",
@@ -1872,14 +2083,22 @@ const chatRoutes: Route[] = [
         }
         return new JsonResult(202, saved.answer);
       }
+      const thread = knownThread(bodyThread(body));
+      if (thread.archivedAt !== null) {
+        throw new HttpError(409, "archived", "This thread is archived. Unarchive it first.");
+      }
       if (chatBusy) {
+        // One turn per Project (MET-340): the answer names the thread whose turn runs.
         throw new HttpError(
           409,
           "busy",
           "A coordinator chat turn is running. Send again when it ends.",
+          { threadId: runningThread ?? MAIN_THREAD_ID },
         );
       }
       chatBusy = true;
+      replyThread = thread.id === MAIN_THREAD_ID ? undefined : thread.id;
+      runningThread = thread.id;
       const turnId = `demo-turn-${chatSeq + 1}`;
       const user = pushChat({ type: "user", turnId, text });
       const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
@@ -1897,6 +2116,10 @@ const chatRoutes: Route[] = [
     path: "/api/coordinator/stop",
     handler: ({ body }) => {
       const turnId = String((body as { turnId?: unknown } | undefined)?.turnId ?? "");
+      const thread = knownThread(bodyThread(body));
+      if (thread.id !== runningThread) {
+        throw new HttpError(409, "not_running", "That coordinator chat turn is not running.");
+      }
       if (liveTurn === undefined || liveTurn.turnId !== turnId) {
         throw new HttpError(409, "not_running", "That coordinator chat turn is not running.");
       }
@@ -1907,7 +2130,11 @@ const chatRoutes: Route[] = [
   {
     method: "GET",
     path: "/api/coordinator/state",
-    handler: () => coordinatorState(),
+    handler: ({ query }) => {
+      const thread = knownThread(query?.get("threadId") ?? undefined);
+      if (thread.id === MAIN_THREAD_ID) return coordinatorState();
+      return { state: runningThread === thread.id ? "chatting" : "idle", openCount: 0 };
+    },
   },
   {
     method: "POST",

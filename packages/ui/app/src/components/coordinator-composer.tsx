@@ -44,6 +44,8 @@ export interface ComposerProps {
   onSend: (text: string) => void;
   /** A send the route refused, shown inline until the next send. */
   error?: WriteFailure | undefined;
+  /** True on an archived thread (MET-1029): the field and Send are off, the menus stay. */
+  disabled?: boolean | undefined;
 }
 
 /** The key rule, in one place so the tests and the textarea agree. Returns true when sent. */
@@ -165,19 +167,30 @@ function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
   );
 }
 
-export function CoordinatorComposer({ pickers, running, onSend, error }: ComposerProps) {
+export function CoordinatorComposer({
+  pickers,
+  running,
+  onSend,
+  error,
+  disabled = false,
+}: ComposerProps) {
   const [text, setText] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
   const sendNow = () => {
     const trimmed = text.trim();
-    if (trimmed === "" || running) return;
+    if (trimmed === "" || running || disabled) return;
     setText("");
     input.current?.focus({ preventScroll: true });
     onSend(trimmed);
   };
   return (
     <form
-      className="grid shrink-0 gap-2 rounded-xl border border-input bg-card p-3 shadow-[var(--shadow-2)] transition-[border-color] duration-(--dur-hover) ease-(--ease-out) focus-within:border-ring"
+      className={cn(
+        "grid shrink-0 gap-2 rounded-xl border border-input bg-card p-3 shadow-[var(--shadow-2)] transition-[border-color] duration-(--dur-hover) ease-(--ease-out) focus-within:border-ring",
+        // An archived thread's composer reads as off: no lift, no focus border, faded field.
+        disabled && "bg-muted shadow-none focus-within:border-input",
+      )}
+      data-disabled={disabled ? "" : undefined}
       data-slot="coordinator-composer"
       onSubmit={(event: FormEvent) => {
         event.preventDefault();
@@ -187,13 +200,14 @@ export function CoordinatorComposer({ pickers, running, onSend, error }: Compose
       {/* The card carries the focus border (focus-within), so the field itself draws none. */}
       <textarea
         aria-label="Message the coordinator"
-        className="max-h-40 min-h-11 w-full resize-none border-0 bg-transparent text-foreground text-sm leading-normal outline-none placeholder:text-placeholder"
+        className="max-h-40 min-h-11 w-full resize-none border-0 bg-transparent disabled:opacity-64 text-foreground text-sm leading-normal outline-none placeholder:text-placeholder disabled:cursor-not-allowed"
         data-slot="coordinator-input"
+        disabled={disabled}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={(event) => {
           composerSend(event, sendNow);
         }}
-        placeholder="Message the coordinator"
+        placeholder={disabled ? "This thread is archived" : "Message the coordinator"}
         ref={input}
         rows={2}
         value={text}
@@ -207,7 +221,7 @@ export function CoordinatorComposer({ pickers, running, onSend, error }: Compose
           </span>
           <Button
             aria-label="Send"
-            disabled={running || text.trim() === ""}
+            disabled={running || disabled || text.trim() === ""}
             size="sm"
             title={running ? "The coordinator is working. Send when the turn ends." : undefined}
             type="submit"
