@@ -13,8 +13,8 @@
 |---|---|
 | 400 | `invalid_query` (a query value the route rejects), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
 | 403 | `forbidden_host` |
-| 404 | `not_found`, `unknown_project` (a name under `/api/projects/<name>/` that fails the D-091 pattern or that no running Project has) |
-| 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `project_changed` (a Project's team route after its working repo moved to another Project), `linear_key_missing` (the survey route when no Linear key resolves for the Project), `busy`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
+| 404 | `not_found`, `thread_not_found`, `unknown_project` (a name under `/api/projects/<name>/` that fails the D-091 pattern or that no running Project has) |
+| 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `project_changed` (a Project's team route after its working repo moved to another Project), `linear_key_missing` (the survey route when no Linear key resolves for the Project), `busy`, `main_thread`, `archived`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
 | 405 | `method_not_allowed`, with an `Allow` header |
 | 413 | `payload_too_large` |
 | 415 | `unsupported_media_type` |
@@ -82,6 +82,10 @@ The global `POST /api/secrets/linear.api_key` and its `/remove` check the global
 | POST `/api/issues/<key>/move` | POST `/api/projects/<name>/issues/<key>/move` |
 | POST `/api/issues/<key>/comment` | POST `/api/projects/<name>/issues/<key>/comment` |
 | GET `/api/issues/<key>` | GET `/api/projects/<name>/issues/<key>` |
+| GET, POST `/api/coordinator/threads` | GET, POST `/api/projects/<name>/coordinator/threads` |
+| POST `/api/coordinator/threads/:id/rename` | POST `/api/projects/<name>/coordinator/threads/:id/rename` |
+| POST `/api/coordinator/threads/:id/archive` | POST `/api/projects/<name>/coordinator/threads/:id/archive` |
+| POST `/api/coordinator/threads/:id/unarchive` | POST `/api/projects/<name>/coordinator/threads/:id/unarchive` |
 | POST `/api/coordinator/messages` | POST `/api/projects/<name>/coordinator/messages` |
 | GET `/api/coordinator/messages` | GET `/api/projects/<name>/coordinator/messages` |
 | POST `/api/coordinator/stop` | POST `/api/projects/<name>/coordinator/stop` |
@@ -224,26 +228,51 @@ curl -s -X POST -H 'content-type: application/json' \
 # {"id":"…","key":"MET-308","title":"New issue","state":"Backlog",…}
 ```
 
-## Coordinator chat routes (MET-309)
-The owner's chat with the coordinator (D-074, docs/COORDINATOR.md "Chat"). The wire types
-are `CoordinatorMessageRequest`, `CoordinatorMessageAccepted`, `CoordinatorMessagesView`
-and `CoordinatorItem` in `packages/shared/src/api.ts`. All three routes keep the loopback
-Host check, the JSON content type and the 64 KiB body limit.
+## Coordinator chat routes (D-074, D-099)
+
+Coordinator chat uses one harness session per thread in the owner's checkout. The wire
+types live in `packages/shared/src/api.ts`. The same routes are available under
+`/api/projects/<name>/coordinator`. POSTs use JSON and the ordinary body size limit.
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| POST | `/api/coordinator/messages` | `{ "text", "idempotencyKey" }` | 202 `{ "messageId", "turnId", "seq" }` |
-| GET | `/api/coordinator/messages?after=<seq>` (or `?window=latest`, `?before=<seq>`, each with an optional `&types=<list>`) | | `{ "threadId", "version", "items": CoordinatorItem[], "earlier"? }` |
-| POST | `/api/coordinator/stop` | `{ "turnId" }` | `{ "turnId", "stopped": true }` |
+| GET | `/api/coordinator/threads` | | `{ "threads": CoordinatorThread[] }` |
+| POST | `/api/coordinator/threads` | `{ "name"? }` | 201 `CoordinatorThread` |
+| POST | `/api/coordinator/threads/:id/rename` | `{ "name" }` | 200 `CoordinatorThread` |
+| POST | `/api/coordinator/threads/:id/archive` | | 200 `CoordinatorThread` |
+| POST | `/api/coordinator/threads/:id/unarchive` | | 200 `CoordinatorThread` |
+| POST | `/api/coordinator/messages` | `{ "text", "idempotencyKey", "threadId"? }` | 202 `{ "messageId", "turnId", "seq" }` |
+| GET | `/api/coordinator/messages?after=<seq>&threadId=<id>` (or `?window=latest`, `?before=<seq>`, each with an optional `&types=<list>`) | | `{ "threadId", "version", "items": CoordinatorItem[], "earlier"? }` |
+| POST | `/api/coordinator/stop` | `{ "turnId", "threadId"? }` | `{ "turnId", "stopped": true }` |
 | POST | `/api/coordinator/questions/:id/answer` | `{ "answer"?, "option"?, "idempotencyKey" }` | 200 `CoordinatorAnswerItem` |
-| GET | `/api/coordinator/state` | | `CoordinatorStateView` |
+| GET | `/api/coordinator/state?threadId=<id>` | | `CoordinatorStateView` |
+
+`CoordinatorThread` has `id`, `name`, `createdAt`, `lastActivityAt` and `archivedAt`.
+Times are ISO strings and `archivedAt` is null for an active thread. Main is first and
+includes the existing history, question cards and notices. Omit `threadId` on messages,
+stop and state to use Main, or pass its id explicitly. An unknown id is 404
+`thread_not_found`.
+
+- **Create and rename.** Names are trimmed to 1 to 80 characters and can repeat. Omit the
+  create name for `Thread <n>`. An invalid name is 400 `invalid_body`. Archived threads
+  can be renamed. Renaming or archiving Main is 409 `main_thread`.
+- **Archive and unarchive.** Archive records the time, clears the session id and preserves
+  history. Posting to an archived thread is 409 `archived`. Unarchive clears the archive
+  time and its next turn starts a fresh session with a new brief. Repeating the same archive
+  or unarchive returns the current thread. Archiving a running thread is 409 `busy`.
+- **Thread events.** All `coordinator.*` payloads can include `threadId`. Omission means
+  Main. `coordinator.threads` carries `{ threads, threadId? }` after create, rename, archive,
+  unarchive and new activity. It is ephemeral and carries the full list for its Project.
+  Read the list route for initial state or after missing events. Durable replay and
+  `snapshot-required` follow the existing stream rules.
 
 - **POST messages.** `text` is 1 to 32 KiB after trimming; `idempotencyKey` is 8 to 128
   characters. The answer comes once the user message is durable and the turn is queued;
   the reply streams on `/api/events`, never in this response. A second message while a
-  turn runs answers 409 `busy` (one turn at a time, no hidden queue). In setup it answers
+  turn runs answers 409 `busy`. There is one turn per Project across all threads.
+  The busy response includes the running thread id at `fields.threadId`. In setup it answers
   409 `setup_incomplete`. A pause does not block it. The same idempotency key with the same
-  text returns the saved answer; a different text is 409 `idempotency_conflict`. The map is
+  text in the same thread returns the saved answer; a different text is 409 `idempotency_conflict`. The map is
   in memory and does not survive a restart. `no_harness` and `harness_unsupported` are 409
   with the reason (below).
 - **GET messages.** `after` is a seq; the route returns the stored items after it, in seq
@@ -251,7 +280,9 @@ Host check, the JSON content type and the 64 KiB body limit.
   messages, tool calls at their start and settle, turn records and compaction records. A
   torn last line is dropped on load and a malformed line is skipped, so a damaged file
   does not hide the rest. The history lives at
-  `<project>/coordinator/thread.jsonl` (with no Project, `<HARNESSD_HOME>/coordinator/<repo id>/thread.jsonl`) and survives a restart.
+  `<project>/coordinator/thread.jsonl` for Main and
+  `<project>/coordinator/threads/<threadId>/thread.jsonl` for each named thread. Without a
+  Project the root is `<HARNESSD_HOME>/coordinator/<repo id>`. History survives a restart.
 - **Windowed reads (MET-1025).** The no-parameter and `after` answers do not change, and
   they carry no `earlier` field. Use at most one of `after`, `window` and `before`; two of
   them are 400 `invalid_query`.
@@ -276,7 +307,7 @@ Host check, the JSON content type and the 64 KiB body limit.
     reads `?after=<lastSeen>&types=notice,question`. An empty list or an unknown type is
     400 `invalid_body`.
   - Tool results come back as stored, with no truncation.
-- **POST stop.** Kills the turn's process tree (D-048) and keeps the session id. Before the
+- **POST stop.** Kills the selected thread's running turn process tree (D-048) and keeps the session id. Before the
   turn-started signal it answers 409 `not_started`; after the turn ends, or for another
   turn id, 409 `not_running`. Running tool calls settle as `interrupted` before the turn's
   end record.
@@ -293,7 +324,8 @@ Host check, the JSON content type and the 64 KiB body limit.
 - **Compaction.** After a turn whose last usage event is at or over 150,000 context tokens
   (input plus cache read plus cache write), the chat runs a summary turn, writes a
   `compaction` item and drops the session id. The next message starts cold with the base
-  prompt plus the summary.
+  prompt plus that thread's summary. The first turn of a new or reopened named thread
+  gets a brief from the board, open question cards, recent decisions and Project preferences.
 
 ```sh
 curl -s -X POST -H 'content-type: application/json' \
@@ -305,8 +337,8 @@ curl -s -X POST -H 'content-type: application/json' \
 ### Notices (D-095)
 
 Every `needs_input`, `needs_human` and `notice` stop appends one `notice` item to the Project's
-coordinator thread and publishes a durable `coordinator.notice` event, so it replays after a
-reconnect. A merged notice posts nothing.
+Main coordinator thread and publishes a durable `coordinator.notice` event with Main's id, so
+it replays after a reconnect. A merged notice posts nothing.
 
 ```json
 {
@@ -368,7 +400,9 @@ item on success. Successful response caching remains in memory.
 `idle`, `polling`, `working`, `chatting`, `waiting`. The winner order is waiting, working,
 chatting, polling, idle; under `waiting`, the highest other state that also holds is in
 `also`. The same shape goes out as the ephemeral `coordinator.state` event on each change,
-and a new client gets the latest one first on connect.
+and a new client gets the latest one first on connect. This describes Main. A named
+thread's state is `chatting` or `idle`, with `openCount: 0`. Its state events carry its
+`threadId`.
 
 ## Metrics route (MET-288)
 The types are `MetricsView`, `TicketMetricsRow`, `MetricsTotals` and `MetricTotal` in `packages/shared/src/ui.ts`. The rows come from `<project>/state/metrics.json` (`<repo>/.harnessd/state/metrics.json` with no Project) (docs/LOOP.md "Metrics"), so the route answers in setup too.

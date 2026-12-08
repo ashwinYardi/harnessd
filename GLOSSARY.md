@@ -2,7 +2,11 @@
 
 Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
-**Project**: one product made of a group of repos. It lives at `~/.harnessd/projects/<name>/` and holds its own team, coordinator thread, task source, vault and limits (D-091). _Avoid_: workspace.
+**Project**: one product made of a group of repos. It lives at `~/.harnessd/projects/<name>/` and holds its own team, coordinator threads, task source, vault and limits (D-091). _Avoid_: workspace.
+
+**Coordinator thread**: a conversation with the coordinator about a topic in a Project. **Main** is the fixed coordinator thread where the daemon posts notices and owner questions.
+
+**Thread brief**: the Project context a coordinator receives when starting a named conversation or returning to an archived one.
 
 **Repo layer**: the config in `<repo>/.harnessd/`. It merges over the global and Project config, and it holds repo things such as `[qa]` and `[merge]` (D-004, D-091). _Avoid_: workspace layer.
 
