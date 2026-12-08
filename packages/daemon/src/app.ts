@@ -9,7 +9,6 @@ import {
   type BoardSnapshot,
   CHARACTERS,
   ConfigError,
-  type CoordinatorStateView,
   type HarnessAdapter,
   type HarnessId,
   type HarnessLimit,
@@ -1220,8 +1219,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       onWrite: () => runningLoop()?.wake(),
     });
 
-    // One coordinator thread per Project (MET-309, D-074), shared by the chat and the question
-    // feed: the loop appends the question items, the answer route appends the answers (MET-315).
+    // Main also holds the Project's question cards, answers and notices (D-096).
     const threadStore = openThreadStore({
       home: deps.globalDir,
       repoDir: spec.repoDir,
@@ -1229,6 +1227,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       ...inProject,
       cwd: spec.repoDir,
       log: unitLog,
+      onAppend: (item) => unit.chat.recordActivity(item.at),
     });
     /** The live state, read on each refresh; built before the feed, which signals it. */
     unit.coordinatorState = createCoordinatorStatePublisher({
@@ -1236,7 +1235,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       signals: () => ({
         openQuestions: questionFeed.openQuestions(),
         coordinatorRun: runningLoop()?.coordinatorRun(),
-        chatRunning: unit.chat.running(),
+        chatRunning: unit.chat.mainRunning(),
         polling: runningLoop()?.polling() ?? false,
       }),
     });
@@ -1255,7 +1254,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       onChange: () => unit.coordinatorState.refresh(),
     });
 
-    // One long-lived coordinator chat per Project, in its working repo (MET-309, D-074).
+    // All threads in this Project share the owner's checkout and turn admission queue.
     unit.chat = createCoordinatorChat({
       repoDir: spec.repoDir,
       globalDir: deps.globalDir,
@@ -1279,6 +1278,36 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       env: deps.env,
       // The shared thread, so the question items land in the same thread.jsonl (MET-315).
       store: threadStore,
+      async briefSources() {
+        const questions = questionFeed
+          .openQuestions()
+          .map((card) =>
+            [
+              `${card.issueKey} (${card.id}): ${card.question}`,
+              ...(card.options ?? []),
+              ...(card.recommendation === undefined
+                ? []
+                : [`Recommendation: ${card.recommendation}`]),
+            ].join("\n"),
+          );
+        const board = await boardSource.read();
+        const parents = board.issues
+          .filter(
+            (issue) =>
+              issue.parentKey === undefined &&
+              ["In Progress", "In Review", "Needs input"].includes(issue.state),
+          )
+          .map((issue) =>
+            [
+              `${issue.key}: ${issue.title} (${issue.state})`,
+              issue.needsInput?.reason ?? issue.blocked,
+              issue.needsInput?.next,
+            ]
+              .filter(Boolean)
+              .join(" — "),
+          );
+        return { questions, parents };
+      },
       // A turn starting or ending is one of the live state's sources (MET-315).
       onTurnChange: () => unit.coordinatorState.refresh(),
       ...(deps.cliBin === undefined ? {} : { cliBin: deps.cliBin }),
@@ -1662,7 +1691,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     {
       method: "GET",
       path: "/api/coordinator/state",
-      handler: (): CoordinatorStateView => unit.coordinatorState.view(),
+      handler: ({ query }) =>
+        unit.chat.state(query?.get("threadId") ?? undefined, () => unit.coordinatorState.view()),
     },
     {
       method: "GET",

@@ -224,6 +224,11 @@ const OLD_ROUTES = [
   "POST /api/issues/:key/move",
   "POST /api/issues/:key/comment",
   "GET /api/issues/:key",
+  "GET /api/coordinator/threads",
+  "POST /api/coordinator/threads",
+  "POST /api/coordinator/threads/:id/rename",
+  "POST /api/coordinator/threads/:id/archive",
+  "POST /api/coordinator/threads/:id/unarchive",
   "POST /api/coordinator/messages",
   "GET /api/coordinator/messages",
   "POST /api/coordinator/stop",
@@ -277,6 +282,11 @@ const PROJECT_ROUTES = [
   "POST /api/issues/:key/move",
   "POST /api/issues/:key/comment",
   "GET /api/issues/:key",
+  "GET /api/coordinator/threads",
+  "POST /api/coordinator/threads",
+  "POST /api/coordinator/threads/:id/rename",
+  "POST /api/coordinator/threads/:id/archive",
+  "POST /api/coordinator/threads/:id/unarchive",
   "POST /api/coordinator/messages",
   "GET /api/coordinator/messages",
   "POST /api/coordinator/stop",
@@ -339,6 +349,15 @@ test("the coordinator routes answer in setup: an empty thread, a 409 POST and a 
     assert.equal(view.version, 1);
     assert.equal(view.threadId.length > 0, true);
     assert.deepEqual(view.items, []);
+    const threadList = await fetch(`${daemon.url}/api/coordinator/threads`);
+    assert.equal(threadList.status, 200);
+    const { threads } = (await threadList.json()) as { threads: { id: string; name: string }[] };
+    assert.deepEqual(
+      threads.map(({ id, name }) => ({ id, name })),
+      [{ id: view.threadId, name: "Main" }],
+    );
+    const unknown = await fetch(`${daemon.url}/api/coordinator/state?threadId=missing`);
+    assert.equal(unknown.status, 404);
 
     const posted = await fetch(`${daemon.url}/api/coordinator/messages`, {
       method: "POST",
@@ -355,6 +374,57 @@ test("the coordinator routes answer in setup: an empty thread, a 409 POST and a 
     });
     assert.equal(stopped.status, 409);
     assert.equal(((await stopped.json()) as { error: string }).error, "not_running");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("named coordinator thread routes keep archived history available", async () => {
+  const { app } = await makeApp({
+    files: ({ repo, globalDir }) => ({
+      [join(globalDir, "projects", "release", "config.toml")]:
+        `repos = [${JSON.stringify(repo)}]\n`,
+    }),
+  });
+  const daemon = await startDaemon({ routes: app.routes });
+  const base = `${daemon.url}/api/projects/release/coordinator`;
+  const post = (route: string, body = {}) =>
+    fetch(`${base}/${route}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  try {
+    const created = await post("threads", { name: "  Release  " });
+    assert.equal(created.status, 201);
+    const { id, name } = (await created.json()) as { id: string; name: string };
+    assert.equal(name, "Release");
+    const list = await fetch(`${daemon.url}/api/coordinator/threads`);
+    const { threads } = (await list.json()) as { threads: { id: string }[] };
+    assert.equal(threads[1]?.id, id);
+    const history = await fetch(`${base}/messages?threadId=${id}`);
+    assert.equal(history.status, 200);
+    assert.deepEqual(await history.json(), { threadId: id, version: 1, items: [] });
+    const archived = await post(`threads/${id}/archive`);
+    assert.equal(archived.status, 200);
+    assert.equal(typeof ((await archived.json()) as { archivedAt: unknown }).archivedAt, "string");
+    const blocked = await post("messages", {
+      threadId: id,
+      text: "Hello",
+      idempotencyKey: "key-named-http",
+    });
+    assert.equal(blocked.status, 409);
+    assert.equal(((await blocked.json()) as { error: string }).error, "archived");
+    const renamed = await post(`threads/${id}/rename`, { name: "Ship" });
+    assert.equal(renamed.status, 200);
+    assert.equal(((await renamed.json()) as { name: string }).name, "Ship");
+    const reopened = await post(`threads/${id}/unarchive`);
+    assert.equal(reopened.status, 200);
+    assert.equal(((await reopened.json()) as { archivedAt: unknown }).archivedAt, null);
+    const stop = await post("stop", { turnId: "missing", threadId: id });
+    assert.equal(stop.status, 409);
+    assert.equal(((await stop.json()) as { error: string }).error, "not_running");
   } finally {
     await daemon.close();
     app.close();

@@ -435,7 +435,28 @@ export type CoordinatorItem =
   | CoordinatorQuestionThreadItem
   | CoordinatorNoticeItem;
 
-/** GET /api/coordinator/messages?after=<seq>. */
+/** A named coordinator thread in a Project. Main is the first entry. */
+export interface CoordinatorThread {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastActivityAt: string;
+  archivedAt: string | null;
+}
+
+export interface CoordinatorThreadsView {
+  threads: CoordinatorThread[];
+}
+
+export interface CoordinatorThreadCreateRequest {
+  name?: string;
+}
+
+export interface CoordinatorThreadRenameRequest {
+  name: string;
+}
+
+/** GET /api/coordinator/messages?after=<seq>&threadId=<id>. */
 export interface CoordinatorMessagesView {
   threadId: string;
   version: number;
@@ -445,6 +466,7 @@ export interface CoordinatorMessagesView {
 
 /** POST /api/coordinator/messages. */
 export interface CoordinatorMessageRequest {
+  threadId?: string;
   text: string;
   idempotencyKey: string;
 }
@@ -458,12 +480,16 @@ export interface CoordinatorMessageAccepted {
 
 /** POST /api/coordinator/stop. */
 export interface CoordinatorStopRequest {
+  threadId?: string;
   turnId: string;
 }
 
 /** The error codes the coordinator chat routes can answer (docs/API.md). */
 export type CoordinatorChatErrorCode =
   | "busy"
+  | "archived"
+  | "main_thread"
+  | "thread_not_found"
   | "idempotency_conflict"
   | "setup_incomplete"
   | "no_harness"

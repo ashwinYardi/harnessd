@@ -925,3 +925,88 @@ test("while the main harness is held the chat takes the first usable step of the
   });
   await rejectsCode(none.chat.post({ text: "Hello.", idempotencyKey: "key-empty" }), "no_harness");
 });
+
+test("a topic owns its session, blocks Main while running, and restarts from a fresh brief after archive", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const {
+    threads: [main],
+  } = await h.chat.threads();
+  assert.ok(main);
+  assert.equal(main.name, "Main");
+  assert.equal((await h.chat.history()).threadId, main.id);
+  await h.chat.post({ text: "Main transcript stays here.", idempotencyKey: "key-main-private" });
+  const mainRun = await waitFor(() => h.fake.runs[0]);
+  mainRun.finish({ text: "Main only.", sessionId: "main-session" });
+  await idle(h.chat);
+  await rejectsCode(h.chat.renameThread(main.id, "Other"), "main_thread");
+  await rejectsCode(h.chat.archiveThread(main.id, true), "main_thread");
+  await rejectsCode(h.chat.createThread(" ".repeat(3)), "invalid_body");
+  await rejectsCode(h.chat.createThread("x".repeat(81)), "invalid_body");
+  const topic = await h.chat.createThread();
+  assert.equal(topic.name, "Thread 1");
+  assert.equal((await h.chat.renameThread(topic.id, "  Release  ")).name, "Release");
+  const message = {
+    threadId: topic.id,
+    text: "Review the release.",
+    idempotencyKey: "key-thread-1",
+  };
+  await h.chat.post(message);
+  await assert.rejects(
+    h.chat.post({ text: "Main", idempotencyKey: "key-thread-main" }),
+    (error) =>
+      error instanceof HttpError && error.code === "busy" && error.fields?.threadId === topic.id,
+  );
+  await rejectsCode(h.chat.archiveThread(topic.id, true), "busy");
+  const first = await waitFor(() => h.fake.runs[1]);
+  assert.equal(first.task.resumeSessionId, undefined);
+  assert.match(first.task.prompt, /Thread brief/);
+  assert.doesNotMatch(first.task.prompt, /Main transcript stays here/);
+  first.finish({ text: "Release reply", sessionId: "release-session" });
+  await idle(h.chat);
+  await h.chat.post({ ...message, idempotencyKey: "key-thread-resume" });
+  const second = await waitFor(() => h.fake.runs[2]);
+  assert.equal(second.task.resumeSessionId, "release-session");
+  second.finish({ text: "Resumed", sessionId: "release-session" });
+  await idle(h.chat);
+  assert.ok((await h.chat.archiveThread(topic.id, true)).archivedAt);
+  await rejectsCode(h.chat.post(message), "archived");
+  assert.equal((await h.chat.renameThread(topic.id, "Archived release")).name, "Archived release");
+  assert.ok((await h.chat.history(undefined, topic.id)).items.length > 0);
+  assert.equal((await h.chat.archiveThread(topic.id, false)).archivedAt, null);
+  await h.chat.post({ ...message, idempotencyKey: "key-thread-2" });
+  const third = await waitFor(() => h.fake.runs[3]);
+  assert.equal(third.task.resumeSessionId, undefined);
+  assert.match(third.task.prompt, /Thread brief/);
+  assert.doesNotMatch(third.task.prompt, /Release reply/);
+  third.finish({ text: "Fresh reply" });
+  await idle(h.chat);
+  assert.ok(
+    (await h.chat.history()).items.some(
+      (item) => item.type === "user" && item.text === "Main transcript stays here.",
+    ),
+  );
+  await h.chat.threads(); // Let the index activity writes finish before reopening it.
+  const reopened = makeChat({ home, repo });
+  await reopened.chat.recover();
+  assert.deepEqual(
+    (await reopened.chat.threads()).threads.map(({ id, name }) => [id, name]),
+    [
+      [main.id, "Main"],
+      [topic.id, "Archived release"],
+    ],
+  );
+  assert.ok(
+    (await reopened.chat.history(undefined, topic.id)).items.some(
+      (item) => item.type === "assistant" && item.text === "Fresh reply",
+    ),
+  );
+  assert.ok(
+    h.events.some(
+      (event) =>
+        event.type === "coordinator.message" &&
+        (event.data as { threadId?: string }).threadId === topic.id,
+    ),
+  );
+  assert.ok(h.events.some((event) => event.type === "coordinator.threads"));
+});

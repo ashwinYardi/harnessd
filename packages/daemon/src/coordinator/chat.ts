@@ -1,7 +1,7 @@
-// The coordinator chat (MET-309, D-074): one long-lived harness session per repo, resumed
-// for each message, with its harness's full toolset (D-076). See docs/COORDINATOR.md "Chat".
+// Coordinator chat turns use the harness session for their thread (D-096).
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { basename, delimiter, join } from "node:path";
 import type {
   AdapterEvent,
@@ -10,7 +10,10 @@ import type {
   CoordinatorMessageAccepted,
   CoordinatorMessageRequest,
   CoordinatorMessagesView,
+  CoordinatorStateView,
   CoordinatorStopRequest,
+  CoordinatorThread,
+  CoordinatorThreadsView,
   CoordinatorToolItem,
   CoordinatorTurnItem,
   CoordinatorUserItem,
@@ -19,12 +22,14 @@ import type {
   MergedConfig,
   ResolvedAgentConfig,
   RunResult,
+  ServerEvent,
   Task,
   TokenUsage,
 } from "@harnessd/shared";
 import { emptyTokenUsage, type TaskSourceId } from "@harnessd/shared";
 import { killProcessTree } from "../adapters/process.ts";
 import { resolveAgentConfig, resolveFallbacks } from "../config/merge.ts";
+import { vaultDirs } from "../memory/vault.ts";
 import { type BodySpec, parseBody } from "../server/body.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, JsonResult, type Route } from "../server/router.ts";
@@ -35,6 +40,7 @@ import {
   openThreadStore,
   type ThreadStore,
 } from "./chat-store.ts";
+import { buildThreadBrief, newThread, openThreadIndex, threadName } from "./chat-threads.ts";
 import { configOnHarness } from "./limits.ts";
 
 /** After a turn at or over this context size, the thread compacts (D-074). No config key. */
@@ -107,6 +113,7 @@ export interface CoordinatorChatOptions {
   nodePath?: string;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
+  briefSources?: () => Promise<{ questions: string[]; parents: string[] }>;
   /** Tests inject a store; the default opens the home's thread folder. */
   store?: ThreadStore;
   /**
@@ -116,7 +123,7 @@ export interface CoordinatorChatOptions {
   onTurnChange?: (running: boolean) => void;
 }
 
-export interface CoordinatorChat {
+interface ThreadChat {
   /** Validates, stores the user message and queues the turn. */
   post(input: CoordinatorMessageRequest): Promise<CoordinatorMessageAccepted>;
   /** The thread after `after` (all items when undefined), in seq order. */
@@ -134,6 +141,20 @@ export interface CoordinatorChat {
   /** The running turn's id, for diagnostics. */
   turnId(): string | undefined;
   close(): void;
+}
+
+export interface CoordinatorChat extends ThreadChat {
+  history(after?: number, threadId?: string): Promise<CoordinatorMessagesView>;
+  threads(): Promise<CoordinatorThreadsView>;
+  createThread(name?: string): Promise<CoordinatorThread>;
+  renameThread(id: string, name: string): Promise<CoordinatorThread>;
+  archiveThread(id: string, archived: boolean): Promise<CoordinatorThread>;
+  state(
+    threadId: string | undefined,
+    main: () => CoordinatorStateView,
+  ): Promise<CoordinatorStateView>;
+  mainRunning(): boolean;
+  recordActivity(at: string, threadId?: string): void;
 }
 
 interface OpenCall {
@@ -193,11 +214,13 @@ interface Admission {
 }
 
 const MESSAGE_BODY: BodySpec = {
+  threadId: { type: "string" },
   text: { type: "string", required: true, nonEmpty: true, max: MAX_MESSAGE_BYTES },
   idempotencyKey: { type: "string", required: true, min: 8, max: 128 },
 };
 
 const STOP_BODY: BodySpec = {
+  threadId: { type: "string" },
   turnId: { type: "string", required: true, nonEmpty: true, max: 128 },
 };
 
@@ -215,11 +238,19 @@ export function parseMessageBody(body: unknown): CoordinatorMessageRequest {
       text: `Must be at most ${MAX_MESSAGE_BYTES} bytes.`,
     });
   }
-  return { text, idempotencyKey: value.idempotencyKey as string };
+  return {
+    text,
+    idempotencyKey: value.idempotencyKey as string,
+    ...(typeof value.threadId === "string" ? { threadId: value.threadId } : {}),
+  };
 }
 
 export function parseStopBody(body: unknown): CoordinatorStopRequest {
-  return { turnId: parseBody(body, STOP_BODY).turnId as string };
+  const value = parseBody(body, STOP_BODY);
+  return {
+    turnId: value.turnId as string,
+    ...(typeof value.threadId === "string" ? { threadId: value.threadId } : {}),
+  };
 }
 
 /** GET ?after: a non-negative integer, or undefined for the whole thread. */
@@ -362,9 +393,7 @@ function ensureCtlShim(input: {
   return { node: input.node, bin: input.bin, shim, path: dir };
 }
 
-export function createCoordinatorChat(options: CoordinatorChatOptions): CoordinatorChat {
-  const now = options.now ?? (() => new Date());
-  const env = options.env ?? process.env;
+function resolveChatCtl(options: CoordinatorChatOptions): { command?: CtlCommand; error?: string } {
   const resolved = resolveCtlCommand({
     ...(options.cliBin === undefined ? {} : { bin: options.cliBin }),
     ...(options.nodePath === undefined ? {} : { node: options.nodePath }),
@@ -394,31 +423,26 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       options.log(`coordinator chat: the ctl shim is unavailable: ${shimError}`);
     }
   }
-  let store: ThreadStore | undefined;
+  return ctlCommand === undefined
+    ? { error: shimError ?? "ctl shim unavailable" }
+    : { command: ctlCommand };
+}
+
+function createThreadChat(
+  options: CoordinatorChatOptions & { store: ThreadStore; threadId?: string },
+  ctl: ReturnType<typeof resolveChatCtl>,
+): ThreadChat {
+  const env = options.env ?? process.env;
+  const { command: ctlCommand, error: shimError } = ctl;
+  const { workspace: vaultDir } = vaultDirs(options.globalDir, options.repoDir, options.projectDir);
   let current: LiveTurn | undefined;
   /** Reservations made synchronously, before the first await of a POST (R1). */
   let admission: Admission | undefined;
   const saved = new Map<string, SavedAnswer>();
 
-  function thread(): ThreadStore {
-    store ??=
-      options.store ??
-      openThreadStore({
-        home: options.globalDir,
-        repoDir: options.repoDir,
-        ...(options.repoName === undefined ? {} : { repoName: options.repoName }),
-        ...(options.projectDir === undefined ? {} : { projectDir: options.projectDir }),
-        cwd: options.repoDir,
-        now,
-        log: options.log,
-      });
-    return store;
-  }
-
   async function loaded(): Promise<ThreadStore> {
-    const t = thread();
-    await t.load();
-    return t;
+    await options.store.load();
+    return options.store;
   }
 
   function ready(): void {
@@ -504,23 +528,31 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     };
   }
 
+  function emit(event: ServerEvent): void {
+    options.bus.publish(
+      options.threadId === undefined
+        ? event
+        : ({ ...event, data: { ...event.data, threadId: options.threadId } } as ServerEvent),
+    );
+  }
+
   function publish(item: CoordinatorItem): void {
     switch (item.type) {
       case "user":
       case "assistant":
-        options.bus.publish({ type: "coordinator.message", data: item });
+        emit({ type: "coordinator.message", data: item });
         return;
       case "tool":
-        options.bus.publish({ type: "coordinator.tool", data: item });
+        emit({ type: "coordinator.tool", data: item });
         return;
       case "reasoning":
-        options.bus.publish({ type: "coordinator.reasoning", data: item });
+        emit({ type: "coordinator.reasoning", data: item });
         return;
       case "turn":
-        options.bus.publish({ type: "coordinator.turn", data: item });
+        emit({ type: "coordinator.turn", data: item });
         return;
       case "compaction":
-        options.bus.publish({ type: "coordinator.compaction", data: item });
+        emit({ type: "coordinator.compaction", data: item });
         return;
     }
   }
@@ -606,7 +638,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         return;
       case "text_delta":
         live.deltaText += event.text;
-        options.bus.publish({
+        emit({
           type: "coordinator.delta",
           data: { turnId: live.turnId, text: event.text },
         });
@@ -616,7 +648,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         return;
       case "reasoning_delta":
         // D-083: display only. Reasoning text never joins the reply blocks or the deltaText.
-        options.bus.publish({
+        emit({
           type: "coordinator.delta",
           data: { turnId: live.turnId, text: event.text, kind: "reasoning", id: event.id },
         });
@@ -664,7 +696,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       case "usage":
         live.tokens = event.tokens;
         // D-083: the running input and output totals, cached tokens left out. Never stored.
-        options.bus.publish({
+        emit({
           type: "coordinator.usage",
           data: {
             turnId: live.turnId,
@@ -705,10 +737,21 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     try {
       const meta = t.meta;
       const switched = meta.harness !== undefined && meta.harness !== live.harness;
-      const summary = switched
-        ? (lastCompactionSummary(t.items) ?? summaryFromItems(t.items))
-        : lastCompactionSummary(t.items);
+      const needsBrief =
+        options.threadId !== undefined && (meta.needsBrief ?? meta.harness === undefined);
+      const summary = needsBrief
+        ? undefined
+        : switched
+          ? (lastCompactionSummary(t.items) ?? summaryFromItems(t.items))
+          : lastCompactionSummary(t.items);
       const cold = meta.sessionId === undefined || switched;
+      const brief = needsBrief
+        ? await buildThreadBrief({
+            repoDir: options.repoDir,
+            ...(vaultDir === undefined ? {} : { vaultDir }),
+            ...((await options.briefSources?.()) ?? { questions: [], parents: [] }),
+          })
+        : "";
       const prompt = cold
         ? `${await buildChatPrompt({
             repoDir: options.repoDir,
@@ -718,9 +761,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
               ? {}
               : { project: options.project }),
             ...(summary === undefined || summary === "" ? {} : { summary }),
-          })}\n## Owner message\n\n${text}\n`
+          })}${brief === "" ? "" : `\n\n${brief}`}\n## Owner message\n\n${text}\n`
         : text;
-      if (switched || meta.harness === undefined) {
+      if (switched || (meta.harness === undefined && !needsBrief)) {
         await t.updateMeta({
           harness: live.harness,
           ...(switched ? { sessionId: undefined } : {}),
@@ -741,6 +784,11 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       const paused = await options.paused?.();
       if (live.stopRequested || paused) {
         live.stopRequested = true;
+        await finishTurn(t, live);
+        return;
+      }
+      if (needsBrief) await t.updateMeta({ harness: live.harness, needsBrief: false });
+      if (live.stopRequested) {
         await finishTurn(t, live);
         return;
       }
@@ -917,6 +965,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
           409,
           "busy",
           "A coordinator chat turn is running. Send again when it ends.",
+          { threadId: options.store.meta.threadId },
         );
       }
       if (reserved.hash !== hash) {
@@ -933,6 +982,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         409,
         "busy",
         "A coordinator chat turn is running. Send again when it ends.",
+        { threadId: options.store.meta.threadId },
       );
     }
     if (options.updateWaiting?.()) {
@@ -1083,9 +1133,288 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
   };
 }
 
-/** The three coordinator routes (MET-309). */
+/** One admission queue for all coordinator threads that share the owner's checkout. */
+export function createCoordinatorChat(options: CoordinatorChatOptions): CoordinatorChat {
+  const now = options.now ?? (() => new Date());
+  const storeOptions = {
+    home: options.globalDir,
+    repoDir: options.repoDir,
+    ...(options.repoName === undefined ? {} : { repoName: options.repoName }),
+    ...(options.projectDir === undefined ? {} : { projectDir: options.projectDir }),
+    now,
+    log: options.log,
+  };
+  const mainStore =
+    options.store ??
+    openThreadStore({
+      ...storeOptions,
+      onAppend: (item) => recordActivity(item.at),
+    });
+  const ctl = resolveChatCtl(options);
+  const main = createThreadChat({ ...options, store: mainStore }, ctl);
+  const index = openThreadIndex(mainStore.dir, options.log);
+  const named = new Map<string, { chat: ThreadChat; store: ThreadStore }>();
+  let active: { id: string; chat: ThreadChat } | undefined;
+  let rows: CoordinatorThread[] = [];
+  let initialization: Promise<void> | undefined;
+  let pending = Promise.resolve();
+
+  async function load(): Promise<void> {
+    await mainStore.load();
+    let file = await stat(mainStore.metaPath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (file === undefined) {
+      await mainStore.updateMeta({});
+      file = await stat(mainStore.metaPath);
+    }
+    const stored = await index.load();
+    const id = mainStore.meta.threadId;
+    const previous = stored.find((row) => row.id === id);
+    const createdAt = previous?.createdAt ?? mainStore.items[0]?.at ?? file.birthtime.toISOString();
+    rows = [
+      {
+        id,
+        name: "Main",
+        createdAt,
+        lastActivityAt: mainStore.items.at(-1)?.at ?? previous?.lastActivityAt ?? createdAt,
+        archivedAt: null,
+      },
+      ...stored.filter((row) => row.id !== id),
+    ];
+  }
+
+  function initialize(): Promise<void> {
+    initialization ??= load().catch((error: unknown) => {
+      initialization = undefined;
+      throw error;
+    });
+    return initialization;
+  }
+
+  function serialize<T>(work: () => T | Promise<T>): Promise<T> {
+    const operation = pending.then(async () => {
+      await initialize();
+      return work();
+    });
+    pending = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
+  }
+
+  function find(id?: string): CoordinatorThread {
+    const row = id === undefined ? rows[0] : rows.find((entry) => entry.id === id);
+    if (row === undefined)
+      throw new HttpError(404, "thread_not_found", "Unknown coordinator thread.");
+    return row;
+  }
+
+  function resolveNamed(id: string): { chat: ThreadChat; store: ThreadStore } {
+    const existing = named.get(id);
+    if (existing !== undefined) return existing;
+    const store = openThreadStore({
+      ...storeOptions,
+      threadId: id,
+      onAppend: (item) => recordActivity(item.at, id),
+    });
+    const chat = createThreadChat(
+      {
+        ...options,
+        store,
+        threadId: id,
+        onTurnChange: (running) =>
+          options.bus.publish({
+            type: "coordinator.state",
+            data: { threadId: id, state: running ? "chatting" : "idle", openCount: 0 },
+          }),
+      },
+      ctl,
+    );
+    const entry = { chat, store };
+    named.set(id, entry);
+    return entry;
+  }
+
+  function chatFor(id: string): ThreadChat {
+    return id === mainStore.meta.threadId ? main : resolveNamed(id).chat;
+  }
+
+  async function save(next: CoordinatorThread[], threadId?: string): Promise<void> {
+    await index.save(next);
+    rows = next;
+    options.bus.publish({
+      type: "coordinator.threads",
+      data: { threads: next, ...(threadId === undefined ? {} : { threadId }) },
+    });
+  }
+
+  async function update(row: CoordinatorThread): Promise<CoordinatorThread> {
+    await save(
+      rows.map((previous) => (previous.id === row.id ? row : previous)),
+      row.id === mainStore.meta.threadId ? undefined : row.id,
+    );
+    return row;
+  }
+
+  function recordActivity(at: string, id?: string): void {
+    void serialize(async () => {
+      const row = find(id);
+      await update({ ...row, lastActivityAt: at });
+    }).catch((error: unknown) =>
+      options.log(`coordinator chat: could not record activity: ${String(error)}`),
+    );
+  }
+
+  function busy(id: string): never {
+    throw new HttpError(409, "busy", "A coordinator chat turn is running.", { threadId: id });
+  }
+
+  function mutableThread(id: string): CoordinatorThread {
+    const row = find(id);
+    if (id === mainStore.meta.threadId) throw new HttpError(409, "main_thread", "Main is fixed.");
+    return row;
+  }
+
+  return {
+    ctlCommand: main.ctlCommand,
+    mainRunning: main.running,
+    running: () => active?.chat.running() ?? false,
+    turnId: () => active?.chat.turnId(),
+    async pause() {
+      // A POST waiting for index I/O must observe the daemon's pause before starting its harness.
+      await active?.chat.pause();
+    },
+    close() {
+      main.close();
+      for (const { chat } of named.values()) chat.close();
+    },
+    async recover() {
+      await initialize();
+      await main.recover();
+      for (const row of rows.slice(1)) {
+        if (row.archivedAt !== null) continue;
+        const { chat, store } = resolveNamed(row.id);
+        await chat.recover();
+        const last = store.items.at(-1);
+        if (last !== undefined && Date.parse(last.at) > Date.parse(row.lastActivityAt)) {
+          recordActivity(last.at, row.id);
+        }
+      }
+      await pending;
+    },
+    async threads() {
+      await pending;
+      await initialize();
+      return { threads: [...rows] };
+    },
+    recordActivity,
+    createThread(name) {
+      return serialize(async () => {
+        const row = newThread(
+          threadName(name === undefined ? `Thread ${rows.length}` : name),
+          now().toISOString(),
+        );
+        try {
+          await resolveNamed(row.id).store.load();
+          await save([...rows, row], row.id);
+        } catch (error) {
+          named.delete(row.id);
+          throw error;
+        }
+        return row;
+      });
+    },
+    renameThread(id, name) {
+      return serialize(() => {
+        const row = mutableThread(id);
+        return update({ ...row, name: threadName(name) });
+      });
+    },
+    archiveThread(id, archived) {
+      return serialize(async () => {
+        const row = mutableThread(id);
+        if (active?.id === id && active.chat.running()) busy(id);
+        if (archived === (row.archivedAt !== null)) return row;
+        const { store } = resolveNamed(id);
+        await store.load();
+        const { sessionId, contextTokens, needsBrief } = store.meta;
+        try {
+          await store.updateMeta({ sessionId: undefined, contextTokens: 0, needsBrief: true });
+          return await update({ ...row, archivedAt: archived ? now().toISOString() : null });
+        } catch (error) {
+          await store
+            .updateMeta({ sessionId, contextTokens, needsBrief })
+            .catch((rollback: unknown) =>
+              options.log(
+                `coordinator chat: could not restore session metadata: ${String(rollback)}`,
+              ),
+            );
+          throw error;
+        }
+      });
+    },
+    post(input) {
+      return serialize(() => {
+        const row = find(input.threadId);
+        if (active !== undefined && active.id !== row.id && active.chat.running()) busy(active.id);
+        if (row.archivedAt !== null)
+          throw new HttpError(409, "archived", "This thread is archived.");
+        const chat = chatFor(row.id);
+        active = { id: row.id, chat };
+        return chat.post(input);
+      });
+    },
+    async history(after, threadId) {
+      await initialize();
+      return chatFor(find(threadId).id).history(after);
+    },
+    async stop(input) {
+      await initialize();
+      return chatFor(find(input.threadId).id).stop(input);
+    },
+    async state(threadId, mainState) {
+      await initialize();
+      const row = find(threadId);
+      if (row.id === mainStore.meta.threadId) return mainState();
+      return { state: chatFor(row.id).running() ? "chatting" : "idle", openCount: 0 };
+    },
+  };
+}
+
+/** The coordinator routes shared by the default and Project namespaces. */
 export function coordinatorRoutes(chat: CoordinatorChat): Route[] {
+  const threadsPath = "/api/coordinator/threads";
   return [
+    { method: "GET", path: threadsPath, handler: () => chat.threads() },
+    {
+      method: "POST",
+      path: threadsPath,
+      handler: async ({ body }) => {
+        const { name } = parseBody(body === undefined ? {} : body, { name: { type: "string" } });
+        return new JsonResult(201, await chat.createThread(name as string | undefined));
+      },
+    },
+    {
+      method: "POST",
+      path: `${threadsPath}/:id/rename`,
+      handler: ({ body, params }) =>
+        chat.renameThread(
+          params?.id ?? "",
+          parseBody(body, {
+            name: { type: "string", required: true },
+          }).name as string,
+        ),
+    },
+    ...[true, false].map(
+      (archived): Route => ({
+        method: "POST",
+        path: `${threadsPath}/:id/${archived ? "archive" : "unarchive"}`,
+        handler: ({ params }) => chat.archiveThread(params?.id ?? "", archived),
+      }),
+    ),
     {
       method: "POST",
       path: "/api/coordinator/messages",
@@ -1094,7 +1423,7 @@ export function coordinatorRoutes(chat: CoordinatorChat): Route[] {
     {
       method: "GET",
       path: "/api/coordinator/messages",
-      handler: ({ query }) => chat.history(parseAfter(query)),
+      handler: ({ query }) => chat.history(parseAfter(query), query?.get("threadId") ?? undefined),
     },
     {
       method: "POST",
