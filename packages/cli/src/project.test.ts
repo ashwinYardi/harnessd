@@ -405,3 +405,12 @@ test("connect-linear refuses a usage error before it reads anything (MET-460)", 
   assert.equal(await runProject(["connect-linear", "app"], c.io), 2);
   assert.deepEqual(calls, []);
 });
+
+test("connect-linear with an empty stdin key says the key is empty and posts nothing (MET-461 QA C1)", async () => {
+  const home = await daemonHome();
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const c = connectIO({ home, calls, stdin: Readable.from([]) });
+  assert.equal(await runProject(["connect-linear", "docs-site", "--key-stdin"], c.io), 1);
+  assert.match(c.err.join("\n"), /the key is empty/);
+  assert.deepEqual(calls, []);
+});
