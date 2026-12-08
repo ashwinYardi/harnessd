@@ -68,6 +68,10 @@ let threads: CoordinatorThread[] = [];
 let threadsRead: { status: number; body: unknown } | "hold" | "hold-stale" | undefined;
 /** Set to hold POST /api/coordinator/threads until it is called. */
 let createHold: Promise<void> | undefined;
+/** The next this many list reads wait, each with the list as it was when it started. */
+let holdReads = 0;
+/** The release of each held read, in the order the reads started. */
+let held: Array<() => void> = [];
 /** How many times the event stream was opened. */
 let connects = 0;
 let releaseThreads: (() => void) | undefined;
@@ -146,6 +150,14 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
     return json({ messageId: "m1", turnId: "t9", seq: 99 }, 202);
   }
   if (url.pathname === "/api/coordinator/threads") {
+    if (holdReads > 0) {
+      holdReads -= 1;
+      const then = threads;
+      await new Promise<void>((resolve) => {
+        held.push(resolve);
+      });
+      return json({ threads: then });
+    }
     if (threadsRead === "hold-stale") {
       // The list as it was when the read started, answered late.
       const then = threads;
@@ -194,6 +206,8 @@ beforeEach(() => {
   posts = [];
   postAnswers = {};
   createHold = undefined;
+  holdReads = 0;
+  held = [];
   commands = [];
   history.replaceState(null, "", "#/coordinator");
 });
@@ -755,4 +769,66 @@ test("R9: a failed send's Retry is off on an archived thread and posts nothing",
   // Unarchive turns Retry back on.
   await click(document.querySelector('[data-slot="thread-archived"] button'));
   expect(retry()?.disabled).toBe(false);
+});
+
+// --- review fixes, second round (PR 238) ----------------------------------------------
+
+test("R1b: a slow mount read that lands after the reconnect read started never wins", async () => {
+  history.replaceState(null, "", "#/coordinator?thread=t-release");
+  // The mount read and the reconnect read both wait.
+  holdReads = 2;
+  await renderView();
+  // Another tab archives the thread; then the stream drops and comes back.
+  threads = threads.map((t) => (t.id === "t-release" ? { ...t, archivedAt: ago(0) } : t));
+  const before = connects;
+  await act(async () => {
+    stream?.close();
+  });
+  await waitUntil(() => connects > before && held.length === 2);
+  // The old mount read lands first, with the list from before the archive: it is dropped.
+  await act(async () => {
+    held[0]?.();
+  });
+  await flush();
+  // The reconnect read lands: the thread is archived and its composer is off.
+  await act(async () => {
+    held[1]?.();
+  });
+  await flush();
+  expect(composer()?.disabled).toBe(true);
+  expect(document.querySelector('[data-slot="thread-archived"]')).not.toBeNull();
+});
+
+test("R2b: a create that answers after a Project switch in the address leaves it alone", async () => {
+  let release: () => void = () => undefined;
+  createHold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await renderView();
+  await click(rail().querySelector("[data-thread-new]"));
+  // The address names another Project; the app has not yet followed, the view is mounted.
+  history.replaceState(null, "", "#/p/web/coordinator");
+  await act(async () => {
+    release();
+  });
+  await flush();
+  expect(location.hash).toBe("#/p/web/coordinator");
+});
+
+test("R4: a create that lands before the first list read still ends with the full list", async () => {
+  // The first read waits; the stream sends no list.
+  holdReads = 1;
+  await renderView();
+  expect(rail().querySelector('[data-slot="thread-list-skeleton"]')).not.toBeNull();
+  await click(rail().querySelector("[data-thread-new]"));
+  await flush();
+  // The old first read lands late: it is dropped, and the read after the write holds.
+  await act(async () => {
+    held[0]?.();
+  });
+  await flush();
+  expect(rail().querySelector('[data-slot="thread-list-skeleton"]')).toBeNull();
+  expect(rowNames()).toEqual(["Main", "Thread 4", "Flaky QA browser", "Release notes"]);
+  expect(location.hash).toBe("#/coordinator?thread=t-new");
+  expect(rowFor("t-new").getAttribute("aria-current")).toBe("page");
 });

@@ -2362,18 +2362,21 @@ const LONG_REPLY = [
 function projectThreadRoutes(
   mainId: string,
   publish: (threads: CoordinatorThread[]) => void,
+  withTopic = false,
 ): Route[] {
   const created = new Date(Date.now() - 3 * 86_400_000).toISOString();
   const list: CoordinatorThread[] = [
     { id: mainId, name: "Main", createdAt: created, lastActivityAt: created, archivedAt: null },
-    {
+  ];
+  if (withTopic) {
+    list.push({
       id: `${mainId}-redirects`,
       name: "Redirect table",
       createdAt: created,
       lastActivityAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
       archivedAt: null,
-    },
-  ];
+    });
+  }
   let count = list.length - 1;
   const view = () => list.map((thread) => ({ ...thread }));
   const changed = () => publish(view());
@@ -2442,6 +2445,40 @@ function projectThreadRoutes(
 }
 
 /**
+ * An empty Coordinator for a demo Project (MET-1029 review): Main only, no items, idle. Its
+ * thread list shows Main and the empty state, and no thread route answers 404.
+ */
+function emptyCoordinatorRoutes(
+  name: string,
+  projectBus: {
+    publish: (event: {
+      type: "coordinator.threads";
+      data: { threads: CoordinatorThread[] };
+    }) => void;
+  },
+): Route[] {
+  return [
+    ...projectThreadRoutes(`demo-${name}`, (threads) =>
+      projectBus.publish({ type: "coordinator.threads", data: { threads } }),
+    ),
+    {
+      method: "GET",
+      path: "/api/coordinator/state",
+      handler: (): CoordinatorStateView => ({ state: "idle", openCount: 0 }),
+    },
+    {
+      method: "GET",
+      path: "/api/coordinator/messages",
+      handler: ({ query }) => ({
+        threadId: query?.get("threadId") || `demo-${name}`,
+        version: 1,
+        items: [],
+      }),
+    },
+  ];
+}
+
+/**
  * The second Project, in setup: its own bus and stream, so its loop state stays setup and
  * its board stays empty. The global events (pause, log, job, recheck) reach both streams.
  */
@@ -2483,8 +2520,10 @@ function setupProject(failStudio = false): DemoProject {
     ...projectUi.routes,
     { method: "GET", path: "/api/loop", handler: () => loopState },
     // Its own named threads, with its own Main (review R10).
-    ...projectThreadRoutes("demo-docs-site", (threads) =>
-      projectBus.publish({ type: "coordinator.threads", data: { threads } }),
+    ...projectThreadRoutes(
+      "demo-docs-site",
+      (threads) => projectBus.publish({ type: "coordinator.threads", data: { threads } }),
+      true,
     ),
     // Its own coordinator thread: empty, so no question of harnessd shows under docs-site.
     {
@@ -2677,6 +2716,7 @@ function liveProject(name: string): DemoProject {
     },
     routes: [
       ...projectUi.routes,
+      ...emptyCoordinatorRoutes(name, projectBus),
       {
         method: "GET",
         path: "/api/loop",
@@ -2741,6 +2781,7 @@ function waitingProject(name: string): DemoProject {
     summary: { name, repos: [`/work/${name}`], workingRepo: `/work/${name}`, state: "running" },
     routes: [
       ...projectUi.routes,
+      ...emptyCoordinatorRoutes(name, projectBus),
       {
         method: "GET",
         path: "/api/loop",
@@ -2818,8 +2859,15 @@ function runtimeProject(
     {
       method: "GET",
       path: "/api/coordinator/messages",
-      handler: () => ({ threadId: `demo-${name}`, version: 1, items: [] }),
+      handler: ({ query }) => ({
+        threadId: query?.get("threadId") || `demo-${name}`,
+        version: 1,
+        items: [],
+      }),
     },
+    ...projectThreadRoutes(`demo-${name}`, (threads) =>
+      projectBus.publish({ type: "coordinator.threads", data: { threads } }),
+    ),
     {
       method: "POST",
       path: "/api/start",

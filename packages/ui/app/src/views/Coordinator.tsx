@@ -21,6 +21,9 @@ import { selectedProject } from "../lib/projects.ts";
 import { type ShellContext, viewHash } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
 
+/** The address without its query: the Project prefix and the view, as the hash names them. */
+const routeOf = () => location.hash.split("?")[0] ?? "";
+
 /** True while the address names the Coordinator view, in any Project. */
 const onCoordinator = () => {
   const path = viewHash(location.hash).split("?")[0] ?? "";
@@ -86,9 +89,12 @@ export const Coordinator = memo(
     const newThread = useCallback(async () => {
       setRenaming(false);
       const project = selectedProject();
+      // The address with its Project prefix: a Project switch changes it before the app's
+      // selected Project follows, so the address is what tells a switch first (review R2).
+      const route = routeOf();
       const made = await create();
       if (made === undefined || !mounted.current) return;
-      if (selectedProject() !== project || !onCoordinator()) return;
+      if (selectedProject() !== project || routeOf() !== route || !onCoordinator()) return;
       select(made.id);
     }, [create, select]);
 

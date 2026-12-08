@@ -105,12 +105,17 @@ export function useCoordinatorThreads() {
     return threadsRef.current.find((thread) => thread.id === id)?.name;
   }, []);
 
-  // Every list update bumps the version: a stream event and a successful write. A read
-  // that started before a newer update is stale, so its answer is dropped (MET-1029 R2).
+  // Which answer may land (MET-1029 review): each read takes a number, and only the latest
+  // read may land, so a slow mount read never overwrites the reconnect read after it. A
+  // stream event or a successful write bumps the version: a read that started before it
+  // is stale and is dropped too.
   const version = useRef(0);
+  const readSeq = useRef(0);
+  /** True once a full list landed, from a read or the stream. */
+  const loaded = useRef(false);
 
   const takeList = useCallback((list: readonly CoordinatorThread[]): void => {
-    version.current += 1;
+    loaded.current = true;
     setThreads(list);
     // Main is first in the route's list (docs/API.md); an event carries the same order.
     setMainId(list[0]?.id);
@@ -119,16 +124,18 @@ export function useCoordinatorThreads() {
 
   /** One read of the list. It throws on a failure, so the stream's refill retries it. */
   const read = useCallback(async (): Promise<void> => {
+    const id = ++readSeq.current;
     const at = version.current;
+    const current = () => id === readSeq.current && version.current === at;
     let view: Awaited<ReturnType<typeof readThreads>>;
     try {
       view = await readThreads();
     } catch (e) {
-      // A newer update already holds a good list: a failed old read does not hide it.
-      if (version.current === at) setStatus({ kind: "error", error: message(e) });
+      // A newer read or update holds the list: a failed old read does not hide it.
+      if (current()) setStatus({ kind: "error", error: message(e) });
       throw e;
     }
-    if (version.current !== at) return;
+    if (!current()) return;
     takeList(Array.isArray(view.threads) ? view.threads : []);
   }, [takeList]);
 
@@ -148,6 +155,7 @@ export function useCoordinatorThreads() {
     const off = [
       events.subscribe("coordinator.threads", (view) => {
         if (!alive || !Array.isArray(view?.threads)) return;
+        version.current += 1;
         takeList(view.threads);
       }),
       events.subscribe("coordinator.turn", (turn) => {
@@ -198,6 +206,9 @@ export function useCoordinatorThreads() {
         const thread = await run();
         version.current += 1;
         upsert(thread);
+        // The write landed before any full list: the read it made stale is dropped, so
+        // read the whole list again, or the rail stays loading with no Main (review R4).
+        if (!loaded.current) void load();
         return thread;
       } catch (e) {
         const failure = writeFailure(e);
@@ -208,7 +219,7 @@ export function useCoordinatorThreads() {
         setWriting(false);
       }
     },
-    [upsert, nameOf],
+    [upsert, nameOf, load],
   );
 
   const create = useCallback(() => write(() => createThread()), [write]);
