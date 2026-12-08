@@ -155,6 +155,15 @@ export interface LinearConfig {
   states?: LinearStateMap;
   /** The labels that name an area in this workspace (D-096). */
   area_labels?: string[];
+  /** The confirmed issue title pattern; "" means none (MET-460, D-096). */
+  title_pattern?: string;
+  /** The confirmed issue body template; "" means none (MET-460, D-096). */
+  body_template?: string;
+  /**
+   * False on a newly connected Project until the owner confirms the proposal (MET-460 R3).
+   * True after an adoption; absent on a config that predates the marker (the legacy path).
+   */
+  adopted?: boolean;
   /** ISO time the owner confirmed the coordinator's workspace proposal (D-096). */
   adopted_at?: string;
 }
@@ -1105,12 +1114,16 @@ export function parseConfigFile(
       "milestone",
       "states",
       "area_labels",
+      "title_pattern",
+      "body_template",
+      "adopted",
       "adopted_at",
     ]);
     const linear: LinearConfig = {};
     if (t.team_id !== undefined) linear.team_id = c.string(t.team_id, "linear.team_id");
-    if (t.project !== undefined) linear.project = c.string(t.project, "linear.project");
-    if (t.milestone !== undefined) linear.milestone = c.string(t.milestone, "linear.milestone");
+    // An empty project or milestone is "none": it clears a global value the owner did not confirm.
+    if (t.project !== undefined) linear.project = c.text(t.project, "linear.project");
+    if (t.milestone !== undefined) linear.milestone = c.text(t.milestone, "linear.milestone");
     if (t.states !== undefined) {
       const s = c.table(t.states, "linear.states", LINEAR_STATE_KEYS);
       const states: LinearStateMap = {};
@@ -1123,6 +1136,19 @@ export function parseConfigFile(
     }
     if (t.area_labels !== undefined) {
       linear.area_labels = c.stringArray(t.area_labels, "linear.area_labels");
+    }
+    if (t.title_pattern !== undefined) {
+      linear.title_pattern = c.text(t.title_pattern, "linear.title_pattern");
+    }
+    if (t.body_template !== undefined) {
+      linear.body_template = c.text(t.body_template, "linear.body_template");
+    }
+    if (t.adopted !== undefined) {
+      if (typeof t.adopted !== "boolean") {
+        c.fail("linear.adopted", `expected true or false, got ${describe(t.adopted)}`);
+      } else {
+        linear.adopted = t.adopted;
+      }
     }
     if (t.adopted_at !== undefined) {
       const adopted = c.string(t.adopted_at, "linear.adopted_at");

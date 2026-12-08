@@ -513,6 +513,11 @@ export interface TickReport {
 export interface CoordinatorLoop {
   /** One poll and dispatch pass. Concurrent calls share the running pass. */
   tick(): Promise<TickReport>;
+  /**
+   * Resolves once the tick in flight at the call has settled. It does not wait for agent runs
+   * the tick dispatched, so an adoption can switch the source at the tick boundary (MET-460).
+   */
+  tickSettled(): Promise<void>;
   /** Records expired holds without dispatching, even before the first tick. */
   releaseExpiredHolds(): Promise<void>;
   /**
@@ -547,6 +552,10 @@ export interface CoordinatorLoop {
    * pre-start budget check uses the new token budget. A run in flight is not stopped.
    */
   refreshLimits(limits: MergedConfig["limits"]): void;
+  /** Replaces the `[linear]` mapping from a fresh merged config after an adoption (D-096). */
+  refreshLinear(linear: MergedConfig["linear"]): void;
+  /** Replaces the task source after an adoption changes the source type (MET-460, D-087). */
+  refreshSource(source: LoopLinear): void;
   /**
    * Stops dispatching and cancels every run in flight, coordinator runs included. Their
    * worktrees are kept. Resolves with the cancelled sub-issue keys once they have exited.
@@ -1104,33 +1113,47 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   // `let`, so a team save can refresh the agent table below (MET-305): the closures read
   // this binding each dispatch, and a run in flight has already resolved its config.
   let config: MergedConfig = options.config;
-  const linearClient = options.linear;
+  let linearClient: LoopLinear = options.linear;
   /** Linear runs can settle between ticks, so consume transport failures at the end of a tick. */
   let linearNetworkThisTick = false;
   /** Ticks in a row with a Linear network error; the pool resets at 3 (MET-213). */
   let linearFailedTicks = 0;
   /** The one board read of the current tick (MET-423, D-094). */
   let tickRead: TickRead | undefined;
-  const linear = trackLinearErrors(
-    linearClient,
-    () => {
-      linearNetworkThisTick = true;
+  const track = (source: LoopLinear): TrackedLinear =>
+    trackLinearErrors(
+      source,
+      () => {
+        linearNetworkThisTick = true;
+      },
+      (id, next) => {
+        // D-094: the write's own fields reach the tick read and the board source (D-073).
+        const card = tickRead?.boardOf(id);
+        if (card !== undefined) options.board?.upsert?.(card);
+        if (options.studioBoard === undefined) return;
+        studioMoves.set(id, { state: next, at: clock.now().getTime() });
+        if (next === "In Review" && state?.shipped?.[id] !== undefined) {
+          const parentId = Object.entries(state.splits ?? {}).find(([, split]) =>
+            split.parts.includes(id),
+          )?.[0];
+          if (parentId !== undefined) recordStudioStop(parentId, "review");
+        }
+      },
+      () => tickRead,
+    );
+  let trackedLinear = track(linearClient);
+  // Every module below captures this one object. refreshSource swaps the target, so a
+  // Markdown Project that adopts Linear starts using the new source without a restart.
+  const linear = new Proxy({} as TrackedLinear, {
+    get(_target, prop) {
+      const value = Reflect.get(trackedLinear, prop);
+      return typeof value === "function" ? value.bind(trackedLinear) : value;
     },
-    (id, next) => {
-      // D-094: the write's own fields reach the tick read and the board source (D-073).
-      const card = tickRead?.boardOf(id);
-      if (card !== undefined) options.board?.upsert?.(card);
-      if (options.studioBoard === undefined) return;
-      studioMoves.set(id, { state: next, at: clock.now().getTime() });
-      if (next === "In Review" && state?.shipped?.[id] !== undefined) {
-        const parentId = Object.entries(state.splits ?? {}).find(([, split]) =>
-          split.parts.includes(id),
-        )?.[0];
-        if (parentId !== undefined) recordStudioStop(parentId, "review");
-      }
+    set(_target, prop, value) {
+      Reflect.set(trackedLinear, prop, value);
+      return true;
     },
-    () => tickRead,
-  );
+  });
   const clock = options.clock ?? systemClock;
   const { metrics } = options;
   // Every notice the loop or its modules send is also a metrics event (MET-288).
@@ -1328,6 +1351,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
   /** The harness a part run started on, so its session is stored with the right one (MET-156). */
   const runHarnesses = new Map<string, HarnessId>();
+  /** The source a part run started on, so its settlement never moves work on a new source. */
+  const runSources = new Map<string, LoopLinear>();
   const memory: AgentMemory | undefined =
     globalDir === undefined
       ? undefined
@@ -3024,6 +3049,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     id: string,
     key: string,
     what: string,
+    source: LoopLinear = linear,
   ): Promise<boolean> {
     s.pendingRequeue ??= {};
     s.pendingRequeue[id] = { key, at: clock.now().toISOString() };
@@ -3037,7 +3063,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       log(`could not save the re-queue of ${key}: ${message(error)}`);
       return false;
     }
-    return await safely(what, () => linear.moveTo(id, "Ready"));
+    return await safely(what, () => source.moveTo(id, "Ready"));
   }
 
   /** Clears an issue's re-queue intent; the caller saves it with the run's removal (MET-267). */
@@ -3048,12 +3074,16 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /** Keep the run in flight until Linear confirms that it is Ready. */
-  async function requeueStopped(s: LoopState, entry: InFlightRun): Promise<boolean> {
+  async function requeueStopped(
+    s: LoopState,
+    entry: InFlightRun,
+    source: LoopLinear = linear,
+  ): Promise<boolean> {
     // A human who canceled or finished the issue wins: the pause never moves it back to
     // Ready (MET-289, MET-275). A read error keeps the entry for the next tick.
     let state: string;
     try {
-      state = (await linear.getIssue(entry.issueId)).state.toLowerCase();
+      state = (await source.getIssue(entry.issueId)).state.toLowerCase();
     } catch (error) {
       log(`${entry.issueKey}: could not read it for the re-queue: ${message(error)}`);
       return false;
@@ -3072,7 +3102,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       return true;
     }
     const moved = await safely(`re-queue ${entry.issueKey}`, () =>
-      linear.moveTo(entry.issueId, "Ready"),
+      source.moveTo(entry.issueId, "Ready"),
     );
     if (!moved) return false;
     await keepInterrupted(s, entry);
@@ -3092,6 +3122,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // it re-queues a run or applies a self-update, so neither can restart the daemon under
     // the ship step (MET-113, MET-109). The entry is dropped once, at the end.
     const id = entry.issueId;
+    // Bind settlement to the source that dispatched the run (MET-460 R4): a run read from
+    // Markdown must move its local issue on Markdown even after the Project adopts Linear.
+    const source = runSources.get(id) ?? linear;
     let drop = true;
     /**
      * Moves the issue back to Ready, then removes the run and clears or keeps its intent in
@@ -3101,7 +3134,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     async function requeueEntry(): Promise<boolean> {
       writingReady.add(id);
       try {
-        const moved = await moveToReadyDurably(s, id, entry.issueKey, `re-queue ${entry.issueKey}`);
+        const moved = await moveToReadyDurably(
+          s,
+          id,
+          entry.issueKey,
+          `re-queue ${entry.issueKey}`,
+          source,
+        );
         s.inFlight = s.inFlight.filter((e) => e !== entry);
         if (moved) clearRequeue(s, id);
         drop = false;
@@ -3145,7 +3184,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const stopped = entry.pausedAt !== undefined && result.status !== "ok";
       if (stopped) {
         // A failed move keeps the entry: the next tick's re-queue tries again.
-        if (!(await requeueStopped(s, entry))) drop = false;
+        if (!(await requeueStopped(s, entry, source))) drop = false;
         return;
       }
       // The daemon ships an ok part run: commit, push and open or update the PR (MET-109).
@@ -3278,6 +3317,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       runParents.delete(entry.issueId);
       runRepos.delete(entry.issueId);
       runHarnesses.delete(entry.issueId);
+      runSources.delete(entry.issueId);
       if (entry.worktree !== "") await removeWithGuard(s, entry, entry.worktree);
       if (noChangesReason !== undefined) {
         const detail = `Builder reports no changes: "${noChangesReason}"`;
@@ -3309,7 +3349,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         s.qaFeedback[id] = evidenceBack;
         const items = evidenceBack.evidence ?? [];
         await safely(`comment on ${entry.issueKey}`, () =>
-          linear.comment(
+          source.comment(
             id,
             `**harnessd**: the PR has no evidence for ${items.length} Done-when item(s), so it goes back for one fix before review (D-066):\n${items.map((item) => `- ${item}`).join("\n")}`,
           ),
@@ -3326,7 +3366,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         triage.resumeIntake(s);
         // An ok run ends the harness switch for this issue (D-048).
         clearSwitch(id);
-        await safely(`move ${entry.issueKey} to In Review`, () => linear.moveTo(id, "In Review"));
+        await safely(`move ${entry.issueKey} to In Review`, () => source.moveTo(id, "In Review"));
         log(`${entry.issueKey}: done, In Review`);
       } else if (outcome.status === "cancelled" || outcome.status === "limited") {
         // A usage limit is no task failure: no attempt counted, no comment. noteRun held the harness (MET-70).
@@ -3342,7 +3382,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           (failed.class === "harness" && triage.canSwitchAgain(s, id, entry.agent));
         if (noAttempt) {
           await safely(`comment on ${entry.issueKey}`, () =>
-            linear.comment(
+            source.comment(
               id,
               triage.runFailureComment(entry.issueKey, s.attempts[id] ?? 0, failed),
             ),
@@ -3373,7 +3413,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         } else {
           s.attempts[id] = failures;
           await safely(`comment on ${entry.issueKey}`, () =>
-            linear.comment(
+            source.comment(
               id,
               `**harnessd**: the ${entry.agent} run failed (${why}). Back to Ready for one retry (D-014).`,
             ),
@@ -3611,6 +3651,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         return;
       }
       runHarnesses.set(issue.id, agent.harness);
+      runSources.set(issue.id, linearClient);
       run = adapter.start(task, worktree.path);
       if (resumeSessionId !== undefined) {
         log(`${issue.key}: resuming ${harnessName(agent.harness)} session`);
@@ -5863,11 +5904,22 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       });
       return ticking;
     },
+    async tickSettled() {
+      const running = ticking;
+      if (running !== undefined) await running.catch(() => undefined);
+    },
     refreshAgents(agents) {
       config = { ...config, agents };
     },
     refreshLimits(limits) {
       config = { ...config, limits };
+    },
+    refreshLinear(linear) {
+      config = { ...config, linear };
+    },
+    refreshSource(source) {
+      linearClient = source;
+      trackedLinear = track(source);
     },
     async releaseExpiredHolds() {
       if (!(await holdsImported())) return;

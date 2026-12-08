@@ -203,11 +203,29 @@ export interface TeamAliases {
   canonical(teamId: string): string;
   /** True when a check has found the team by this key or id. */
   known(teamId: string): boolean;
+  /** Learns a Linear project's id and name, so a claim by either form is one (MET-460 R1). */
+  learnProject(project: { id: string; name: string }): void;
+  /** One name per project filter: its id when the name or id is known, else the filter. */
+  canonicalProject(filter: string): string;
+  /** True when a survey has found the project by this name or id. */
+  knownProject(filter: string): boolean;
 }
 
 export function createTeamAliases(): TeamAliases {
   const ids = new Map<string, string>();
+  const projects = new Map<string, string>();
   return {
+    learnProject({ id, name }) {
+      projects.set(name.trim().toLowerCase(), id.trim().toLowerCase());
+      projects.set(id.trim().toLowerCase(), id.trim().toLowerCase());
+    },
+    canonicalProject(filter) {
+      const name = filter.trim().toLowerCase();
+      return projects.get(name) ?? name;
+    },
+    knownProject(filter) {
+      return projects.has(filter.trim().toLowerCase());
+    },
     known(teamId) {
       return ids.has(teamId.trim().toLowerCase());
     },
@@ -247,13 +265,27 @@ export function queueScope(source: string, config: MergedConfig): QueueScope | u
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
+ * True when two project filters may name one Linear project (MET-460 R1). The same rule as
+ * teams: two names, or two ids, that differ are two projects. A name and an id are one when a
+ * survey found them as one. When none found either, harnessd treats them as one queue.
+ */
+function sameProjectFilter(a: string, b: string, aliases: TeamAliases): boolean {
+  if (a === b) return true;
+  // The whole team ("") and one project are separate filters, as before.
+  if (a === "" || b === "") return false;
+  if (aliases.canonicalProject(a) === aliases.canonicalProject(b)) return true;
+  if (UUID.test(a) === UUID.test(b)) return false;
+  return !aliases.knownProject(a) && !aliases.knownProject(b);
+}
+
+/**
  * True when two scopes may poll one Ready queue (D-087). Team keys are unique, and so are team
  * ids: two keys, or two ids, that differ name two teams. A key and an id name one team when
  * the checks found them as one. When no check has found either of them, harnessd cannot tell,
  * so it treats them as one queue: a wrong refusal can be fixed, a doubled queue cannot.
  */
 export function sameQueue(a: QueueScope, b: QueueScope, aliases: TeamAliases): boolean {
-  if (a.filter !== b.filter) return false;
+  if (!sameProjectFilter(a.filter, b.filter, aliases)) return false;
   if (aliases.canonical(a.team) === aliases.canonical(b.team)) return true;
   if (UUID.test(a.team) === UUID.test(b.team)) return false;
   // A key and an id. A found one names its other form, which is not the other side.
@@ -261,25 +293,65 @@ export function sameQueue(a: QueueScope, b: QueueScope, aliases: TeamAliases): b
 }
 
 /**
+ * A queue an adoption means to switch to, held without replacing the Project's current claim
+ * (MET-460 R2). The live loop keeps polling its old queue until the source switch commits
+ * this reservation; releasing it then changes no claim.
+ */
+export interface QueueReservation {
+  readonly name: string;
+  /** Identifies this reservation, so a stale release cannot drop a later one. */
+  readonly token: number;
+  readonly scope: QueueScope | undefined;
+}
+
+/**
  * Which Project owns each Linear Ready queue (D-087). One owner per queue: `claim` checks and
  * records in one synchronous step, so two Starts cannot both claim one queue. A loop's claim
- * stays until `release`, when the loop stops.
+ * stays until `release`, when the loop stops. An adoption reserves the queue it will switch
+ * to, so the old claim keeps guarding the queue the live loop still polls.
  */
 export interface QueueClaims {
   /** The Project, other than `name`, that owns a queue `scope` may poll, or undefined. */
   owner(name: string, scope: QueueScope | undefined): string | undefined;
   /** Claims `scope` for `name`: undefined when it is claimed, else the owner that refuses it. */
   claim(name: string, scope: QueueScope | undefined): string | undefined;
+  /** The scope `name` currently claims, or undefined. */
+  current(name: string): QueueScope | undefined;
+  /** Releases `name`'s claim, when the loop stops. A reservation stays until it settles. */
   release(name: string): void;
+  /**
+   * Reserves `scope` for `name` without replacing its current claim. Another Project's claim
+   * or reservation answers its name; `busy` means this Project already has a reservation.
+   */
+  reserve(
+    name: string,
+    scope: QueueScope | undefined,
+  ): { owner?: string; busy?: true; reservation?: QueueReservation };
+  /** Replaces `name`'s claim with the reservation's scope; undefined on success. */
+  commit(reservation: QueueReservation): string | undefined;
+  /** Releases only this reservation; a later one for the same Project stays. */
+  releaseReservation(reservation: QueueReservation): void;
 }
 
 export function createQueueClaims(aliases: TeamAliases): QueueClaims {
   const claims = new Map<string, QueueScope>();
+  const reservations = new Map<string, QueueReservation>();
+  let nextToken = 0;
   const owner = (name: string, scope: QueueScope | undefined): string | undefined => {
     if (scope === undefined) return undefined;
-    return [...claims]
+    const claimed = [...claims]
       .filter(([other, claimed]) => other !== name && sameQueue(scope, claimed, aliases))
       .map(([other]) => other)
+      .sort()[0];
+    if (claimed !== undefined) return claimed;
+    return [...reservations.values()]
+      .filter(
+        (reservation) =>
+          reservation.name !== name &&
+          reservation.scope !== undefined &&
+          sameQueue(scope, reservation.scope, aliases),
+      )
+      .map((reservation) => reservation.name)
       .sort()[0];
   };
   return {
@@ -291,8 +363,33 @@ export function createQueueClaims(aliases: TeamAliases): QueueClaims {
       else claims.set(name, scope);
       return undefined;
     },
+    current(name) {
+      return claims.get(name);
+    },
     release(name) {
       claims.delete(name);
+    },
+    reserve(name, scope) {
+      if (reservations.has(name)) return { busy: true };
+      const taken = owner(name, scope);
+      if (taken !== undefined) return { owner: taken };
+      const reservation = { name, token: ++nextToken, scope };
+      reservations.set(name, reservation);
+      return { reservation };
+    },
+    commit(reservation) {
+      if (reservations.get(reservation.name)?.token !== reservation.token) return undefined;
+      const taken = owner(reservation.name, reservation.scope);
+      if (taken !== undefined) return taken;
+      reservations.delete(reservation.name);
+      if (reservation.scope === undefined) claims.delete(reservation.name);
+      else claims.set(reservation.name, reservation.scope);
+      return undefined;
+    },
+    releaseReservation(reservation) {
+      if (reservations.get(reservation.name)?.token === reservation.token) {
+        reservations.delete(reservation.name);
+      }
     },
   };
 }

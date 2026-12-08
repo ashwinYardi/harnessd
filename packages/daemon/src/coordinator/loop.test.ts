@@ -107,6 +107,29 @@ after(cleanupRoots);
 
 // --- tests -----------------------------------------------------------------
 
+test("a run finishing after a source switch settles on the source that dispatched it (MET-460 R4)", async () => {
+  const adapter = fakeAdapter({ plans: { "MET-100": plan(["backend", "S", "API"]) } });
+  const t = setup({ adapter });
+  const parent = t.linear.add({ title: "P", labels: ["coordinator"], description: BODY("S") });
+
+  await t.loop.tick();
+  const backend = t.linear.children(parent).find((child) => roleOf(child) === "backend");
+  assert.ok(backend, "the split made a backend part");
+
+  // The Project adopts a new source while its Markdown build is still running.
+  const next = new FakeLinear();
+  t.loop.refreshSource(next);
+  adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+
+  assert.deepEqual(
+    t.linear.moves.filter((move) => move.key === backend.key).at(-1),
+    { key: backend.key, state: "In Review" },
+    "the completion move went to the source that dispatched the run",
+  );
+  assert.deepEqual(next.moves, [], "the new source never sees the old run");
+});
+
 test("a Ready issue splits into backend and frontend parts plus a QA part they block", async () => {
   const adapter = fakeAdapter({
     plans: { "MET-100": plan(["backend", "S", "API for avatars"], ["frontend", "M", "Avatar UI"]) },

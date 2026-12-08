@@ -752,6 +752,7 @@ test("the [linear] mapping keys parse in a Project or repo layer, and an old con
         needs_input: "Blocked",
       },
       area_labels: ["area:api", "area:ui"],
+      adopted: false,
       adopted_at: "2026-12-06T10:00:00.000Z",
     },
   };
@@ -762,6 +763,46 @@ test("the [linear] mapping keys parse in a Project or repo layer, and an old con
   assert.deepEqual(parseConfigFile({ linear: { team_id: "MET" } }, FILE), {
     linear: { team_id: "MET" },
   });
+});
+
+test("the [linear] title pattern and body template parse, and none is an empty string (MET-460)", () => {
+  assert.deepEqual(
+    parseConfigFile(
+      {
+        linear: {
+          title_pattern: "[Area] Title",
+          body_template: "## Goal\n\n## Done when",
+        },
+      },
+      FILE,
+    ),
+    {
+      linear: {
+        title_pattern: "[Area] Title",
+        body_template: "## Goal\n\n## Done when",
+      },
+    },
+  );
+  // An adoption writes "" for a field the owner did not confirm, so it must parse.
+  assert.deepEqual(parseConfigFile({ linear: { title_pattern: "", body_template: "" } }, FILE), {
+    linear: { title_pattern: "", body_template: "" },
+  });
+});
+
+test("an empty [linear] project or milestone is none, so it clears a global value (MET-460 R7)", () => {
+  assert.deepEqual(parseConfigFile({ linear: { project: "", milestone: "" } }, FILE), {
+    linear: { project: "", milestone: "" },
+  });
+});
+
+test("the [linear] pending marker parses only as a boolean (MET-460 R3)", () => {
+  assert.deepEqual(parseConfigFile({ linear: { adopted: false } }, FILE), {
+    linear: { adopted: false },
+  });
+  rejects(
+    { linear: { adopted: "no" } },
+    `${FILE}: linear.adopted: expected true or false, got "no"`,
+  );
 });
 
 test("an unknown [linear.states] key or a non-string value is a config error", () => {

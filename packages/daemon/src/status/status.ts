@@ -872,15 +872,26 @@ function linearGroup(ctx: Ctx): Group {
   const requiredStates = (): string[] =>
     REQUIRED_LINEAR_STATES.map((name) => resolveLinearStateName(ctx.config?.linear.states, name));
   /**
-   * The `linear.adopted` check (D-096, D-023): a Project with a key and a team blocks until
-   * the owner confirms the coordinator's proposal. A config that predates the new keys
-   * already counts as adopted, so an existing Project never stops.
+   * The `linear.adopted` check (D-096, D-023, MET-460 R3): a Project with a key and a team
+   * blocks until the owner confirms the coordinator's proposal. A new Project starts with
+   * `adopted = false`; a config that predates the marker already counts as adopted, so an
+   * existing Project never stops.
    */
   const adoptedCheck = (): Check => {
     const linear = ctx.config?.linear;
     const teamId = linear?.team_id?.trim();
     if (linear === undefined || !teamId) return notChecked("linear.adopted", "linear.team");
-    if (linear.adopted_at !== undefined) return ok("linear.adopted", "workspace adopted");
+    if (linear.adopted === false) {
+      return bad(
+        "linear.adopted",
+        "missing",
+        "Linear workspace not adopted yet",
+        "Confirm the Linear proposal in the coordinator chat",
+      );
+    }
+    if (linear.adopted === true || linear.adopted_at !== undefined) {
+      return ok("linear.adopted", "workspace adopted");
+    }
     const legacy =
       linear.states === undefined &&
       linear.milestone === undefined &&

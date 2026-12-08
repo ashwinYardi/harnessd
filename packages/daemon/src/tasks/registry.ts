@@ -52,6 +52,19 @@ export const linearEntry: TaskSourceEntry = {
       },
       ...(scope ? { scope } : {}),
       ...(config.linear.states === undefined ? {} : { states: config.linear.states }),
+      // D-096: an adopted milestone and area labels fill a new issue that names neither.
+      ...(config.linear.milestone === undefined && config.linear.area_labels === undefined
+        ? {}
+        : {
+            defaults: {
+              ...(config.linear.milestone === undefined
+                ? {}
+                : { milestone: config.linear.milestone }),
+              ...(config.linear.area_labels === undefined
+                ? {}
+                : { areaLabels: config.linear.area_labels }),
+            },
+          }),
     });
   },
 };

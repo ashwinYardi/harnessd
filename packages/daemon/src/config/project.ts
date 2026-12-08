@@ -260,7 +260,8 @@ export function projectConfigText(
   if (taskSource?.source === "linear") {
     lines.push("[linear]", `team_id = ${tomlString(taskSource.teamId)}`);
     if (taskSource.project !== undefined) lines.push(`project = ${tomlString(taskSource.project)}`);
-    lines.push("");
+    // A new Project waits for the owner to confirm the proposal (MET-460 R3).
+    lines.push("adopted = false", "");
   }
   for (const name of Object.keys(merged.agents).sort()) {
     const agent = merged.agents[name];

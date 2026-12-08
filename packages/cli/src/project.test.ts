@@ -3,9 +3,10 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { after, test } from "node:test";
-import { findProjectForRepo, projectDir } from "@harnessd/daemon";
-import { parseAddArgs, runProject } from "./project.ts";
+import { findProjectForRepo, projectDir, writeDaemonInfo } from "@harnessd/daemon";
+import { parseAddArgs, parseConnectArgs, runProject } from "./project.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -276,4 +277,131 @@ test("a git root that does not exist as printed is not a git work tree, and noth
   );
   assert.match(c.err[0] ?? "", /is not a git work tree/);
   assert.equal(await stat(projectDir(f.home, "app")).catch(() => null), null);
+});
+
+test("parseConnectArgs takes a name and exactly one key source, never a key value", () => {
+  assert.deepEqual(parseConnectArgs(["app", "--key-stdin"]), {
+    name: "app",
+    key: { stdin: true },
+  });
+  assert.deepEqual(parseConnectArgs(["app", "--key-ref", "env:LINEAR_KEY"]), {
+    name: "app",
+    key: { ref: "env:LINEAR_KEY" },
+  });
+  assert.equal(parseConnectArgs(["app"]), "give --key-stdin or --key-ref");
+  assert.equal(
+    parseConnectArgs(["app", "--key-stdin", "--key-ref", "env:X"]),
+    "use either --key-stdin or --key-ref",
+  );
+  assert.equal(parseConnectArgs(["app", "--key-ref"]), "--key-ref: expected a reference");
+  assert.equal(parseConnectArgs(["app", "--key", "secret"]), 'unexpected argument "--key"');
+});
+
+async function daemonHome(): Promise<string> {
+  const home = await mkdtemp(join(tmpdir(), "harnessd-project-connect-"));
+  roots.push(home);
+  await writeDaemonInfo(home, {
+    url: "http://127.0.0.1:4747",
+    pid: 1,
+    startedAt: "2026-12-06T10:00:00.000Z",
+  });
+  return home;
+}
+
+function connectIO(options: {
+  home: string;
+  stdin?: Readable;
+  env?: NodeJS.ProcessEnv;
+  exec?: (command: string, args: readonly string[]) => Promise<string>;
+  calls: Array<{ url: string; body: unknown }>;
+  status?: number;
+}) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const fetched = options.calls;
+  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+    fetched.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+    return new Response(
+      JSON.stringify(options.status === undefined ? { ok: true } : { error: "x" }),
+      {
+        status: options.status ?? 200,
+        headers: { "content-type": "application/json" },
+      },
+    );
+  }) as typeof fetch;
+  return {
+    out,
+    err,
+    io: {
+      out: (line: string) => out.push(line),
+      err: (line: string) => err.push(line),
+      env: { HARNESSD_HOME: options.home, ...options.env },
+      ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
+      ...(options.exec === undefined ? {} : { exec: options.exec }),
+      fetch: fetchImpl,
+    },
+  };
+}
+
+test("connect-linear reads the key from stdin and posts it to the Project secret route (MET-460)", async () => {
+  const home = await daemonHome();
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const c = connectIO({ home, calls, stdin: Readable.from(["lin_api_project\n"]) });
+  assert.equal(await runProject(["connect-linear", "app", "--key-stdin"], c.io), 0);
+  assert.deepEqual(calls, [
+    {
+      url: "http://127.0.0.1:4747/api/projects/app/secrets/linear.api_key",
+      body: { value: "lin_api_project" },
+    },
+  ]);
+  assert.equal(c.out.join("\n").includes("lin_api_project"), false, "the key is never printed");
+  assert.equal(c.err.join("\n").includes("lin_api_project"), false);
+});
+
+test("connect-linear takes --key-ref env:NAME and op://, never the value in argv (MET-460)", async () => {
+  const home = await daemonHome();
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const env = connectIO({
+    home,
+    calls,
+    env: { LINEAR_PROJECT_KEY: "lin_api_from_env" },
+  });
+  assert.equal(
+    await runProject(["connect-linear", "app", "--key-ref", "env:LINEAR_PROJECT_KEY"], env.io),
+    0,
+  );
+  assert.deepEqual(calls[0]?.body, { value: "lin_api_from_env" });
+
+  const opCalls: Array<{ url: string; body: unknown }> = [];
+  const seen: string[] = [];
+  const op = connectIO({
+    home,
+    calls: opCalls,
+    exec: async (command, args) => {
+      seen.push(`${command} ${args.join(" ")}`);
+      return "lin_api_from_op\n";
+    },
+  });
+  assert.equal(
+    await runProject(["connect-linear", "app", "--key-ref", "op://vault/item/field"], op.io),
+    0,
+  );
+  assert.deepEqual(seen, ["op read op://vault/item/field"]);
+  assert.deepEqual(opCalls[0]?.body, { value: "lin_api_from_op" });
+});
+
+test("connect-linear with no daemon exits 1 with 'start harnessd run first' (MET-460)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "harnessd-project-nodaemon-"));
+  roots.push(home);
+  const c = connectIO({ home, calls: [], stdin: Readable.from(["lin_api_project"]) });
+  assert.equal(await runProject(["connect-linear", "app", "--key-stdin"], c.io), 1);
+  assert.match(c.err.join("\n"), /start harnessd run first/);
+});
+
+test("connect-linear refuses a usage error before it reads anything (MET-460)", async () => {
+  const home = await daemonHome();
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const c = connectIO({ home, calls });
+  assert.equal(await runProject(["connect-linear", "app"], c.io), 2);
+  assert.deepEqual(calls, []);
 });

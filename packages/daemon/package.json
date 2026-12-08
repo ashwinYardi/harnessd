@@ -7,6 +7,7 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
       "default": "./dist/index.js"
     }
   },
@@ -19,7 +20,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/build-qa-browser-bin.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --test 'src/**/*.test.ts'"
+    "test": "node --conditions=development --test 'src/**/*.test.ts'"
   },
   "dependencies": {
     "@harnessd/shared": "workspace:*",

@@ -716,6 +716,15 @@ test("Linear: linear.adopted is missing until the owner confirms, and legacy con
   });
   assert.equal(isBlocking(byId(waitingChecks, "linear.adopted")), true);
 
+  // A newly connected Project writes adopted = false and stays pending even with a team.
+  const pending = await world('[linear]\nteam_id = "MET"\nadopted = false\n');
+  assert.deepEqual(byId(await runStatus(pending.options), "linear.adopted"), {
+    id: "linear.adopted",
+    state: "missing",
+    detail: "Linear workspace not adopted yet",
+    fix: "Confirm the Linear proposal in the coordinator chat",
+  });
+
   // adopted_at confirms it.
   const adopted = await world(
     '[linear]\nteam_id = "MET"\nmilestone = "v1"\nadopted_at = "2026-12-06T10:00:00.000Z"\n',

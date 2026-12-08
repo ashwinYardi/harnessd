@@ -299,6 +299,42 @@ harnessd ctl linear survey
 Project is selected, no Linear key resolves (409 `linear_key_missing`), or the Linear read
 fails (502 `linear_error`). Exit 2 on an unknown subcommand or an extra argument.
 
+## `linear adopt`
+
+Arguments: `--json <file|->`, the mapping the owner confirmed in chat (MET-460, D-096). It
+posts the JSON unchanged to `POST /api/projects/<name>/linear/adopt` and prints the route's
+body as compact JSON. `-` reads stdin, so the coordinator can pipe the proposal it built:
+
+```sh
+cat > /tmp/linear-adopt.json <<'JSON'
+{"team_id":"OPS","project":"Atlas","milestone":"Beta",
+ "states":{"backlog":"Backlog","ready":"Todo","in_progress":"Doing","in_review":"In Review","done":"Done","needs_input":"Needs input","canceled":"Canceled"},
+ "area_labels":["area:api"],"createStates":["needs_input"],
+ "title_pattern":"[Area] Title","body_template":"## Goal\n\n## Done when"}
+JSON
+harnessd ctl linear adopt --json /tmp/linear-adopt.json
+{"team_id":"OPS","project":"Atlas",…,"adopted":true,"createdStates":{"needs_input":"Needs input"}}
+```
+
+It names the Project like `linear survey`. A name the fresh survey lacks is 400
+`invalid_body` with the unknown names in `fields`, and nothing is written. Exit 0 on a save;
+exit 1 when no Project is selected, the JSON is invalid, no key resolves, a name is unknown or
+the Linear call fails. Exit 2 when `--json` is missing or the subcommand is unknown.
+
+## `question`
+
+Arguments: `--text <text>`, optional `--options "Confirm,Change,Not now"` and
+`--recommendation <text>` (MET-460, D-011). It posts one structured question card to the
+Project's coordinator chat and prints the stored `question` item. The proposal turn uses it
+for each unsure point, so the owner answers with buttons instead of free text.
+
+```sh
+harnessd ctl question --text "Needs input has no workspace state. Map it or create it?" \
+  --options "Map to an existing state,Let harnessd create it,Not now" \
+  --recommendation "Let harnessd create it"
+{"id":"…","type":"question","question":"…","options":["Map to an existing state","Let harnessd create it","Not now"],…}
+```
+
 ## `hold end <harness>`
 
 Arguments: one harness id: `opencode`, `codex` or `claude-code`, as in the agent config.

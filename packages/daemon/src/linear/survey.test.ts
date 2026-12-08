@@ -78,7 +78,7 @@ test("the survey reads both teams, their states, labels, projects and open work 
   );
   assert.deepEqual(ops.projects, [
     {
-      id: "project-atlas",
+      id: "0a7a5000-0000-4000-8000-00000000a7a5",
       name: "Atlas",
       milestones: [
         { id: "milestone-beta", name: "Beta" },

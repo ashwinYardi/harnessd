@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { after, test } from "node:test";
 import { writeDaemonInfo } from "@harnessd/daemon";
 import { runCtl } from "./ctl.ts";
@@ -47,6 +48,7 @@ async function run(
     cwd?: string;
     calls?: Call[];
     env?: NodeJS.ProcessEnv;
+    stdin?: Readable;
   } = {},
 ) {
   const home = options.home ?? (await homeWithDaemon());
@@ -65,6 +67,7 @@ async function run(
     out: (line) => lines.push(line),
     env: { HARNESSD_HOME: home, ...options.env },
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
     fetch: fetchImpl,
   });
   const printed = lines.join("\n");
@@ -848,6 +851,80 @@ test("ctl linear survey reads the Project of the cwd repo when no flag is given 
     result.calls.map((c) => `${c.method} ${c.url}`),
     [`GET ${URL_BASE}/api/projects/app/linear/survey`],
   );
+});
+
+test("ctl linear adopt --json posts the file body and prints the route's compact JSON (MET-460)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-ctl-adopt-"));
+  roots.push(dir);
+  const mapping = {
+    team_id: "OPS",
+    project: "Atlas",
+    milestone: "Beta",
+    states: { ready: "Todo", needs_input: "Blocked" },
+    area_labels: ["area:api"],
+    createStates: ["needs_input"],
+  };
+  await writeFile(join(dir, "mapping.json"), JSON.stringify(mapping));
+  const answer = { adopted: true, team_id: "OPS", states: { ready: "Todo" } };
+  const result = await run(["--project", "alpha", "linear", "adopt", "--json", "mapping.json"], {
+    cwd: dir,
+    fetch: async () => json(answer),
+  });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, answer);
+  assert.deepEqual(result.calls, [
+    {
+      url: `${URL_BASE}/api/projects/alpha/linear/adopt`,
+      method: "POST",
+      body: mapping,
+    },
+  ]);
+});
+
+test("ctl linear adopt --json - reads stdin, and a missing --json is a usage error (MET-460)", async () => {
+  const mapping = { team_id: "OPS" };
+  const result = await run(["--project", "alpha", "linear", "adopt", "--json", "-"], {
+    stdin: Readable.from([JSON.stringify(mapping)]),
+    fetch: async () => json({ adopted: true }),
+  });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.calls[0]?.body, mapping);
+
+  const missing = await run(["--project", "alpha", "linear", "adopt"]);
+  assert.equal(missing.code, 2);
+  assert.equal((missing.body as { error: string }).error, "usage");
+  assert.deepEqual(missing.calls, []);
+});
+
+test("ctl question posts one question card with its options (MET-460)", async () => {
+  const card = { id: "q1", type: "question", options: ["Confirm", "Change", "Not now"] };
+  const result = await run(
+    [
+      "--project",
+      "alpha",
+      "question",
+      "--text",
+      "Confirm this mapping?",
+      "--options",
+      "Confirm,Change,Not now",
+      "--recommendation",
+      "Confirm",
+    ],
+    { fetch: async () => json(card) },
+  );
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, card);
+  assert.deepEqual(result.calls, [
+    {
+      url: `${URL_BASE}/api/projects/alpha/coordinator/questions`,
+      method: "POST",
+      body: {
+        question: "Confirm this mapping?",
+        options: ["Confirm", "Change", "Not now"],
+        recommendation: "Confirm",
+      },
+    },
+  ]);
 });
 
 test("ctl linear survey refuses a repo with no Project and an unknown subcommand (MET-459)", async () => {

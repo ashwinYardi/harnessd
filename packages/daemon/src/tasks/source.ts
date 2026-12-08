@@ -1,7 +1,13 @@
 // The task-source seam (D-018, D-087): every task-tool call the daemon makes goes through
 // this interface. Linear is its first source. The method names are the ones the Linear client
 // and the loop fakes already use, so no caller changed its code.
-import type { BoardIssue, Issue, LinkedIssue, WorkflowStateName } from "@harnessd/shared";
+import type {
+  BoardIssue,
+  Issue,
+  LinearStateMap,
+  LinkedIssue,
+  WorkflowStateName,
+} from "@harnessd/shared";
 
 /**
  * The base of every source error. `not_found` means the issue does not exist; the issue
@@ -103,6 +109,19 @@ export interface TaskSource {
   probe(): Promise<string>;
   /** Drops pooled connections after repeated network failures (D-058). Optional. */
   resetConnections?(): void;
+  /**
+   * Applies a Project's adopted `[linear]` mapping after the owner confirms it (D-096,
+   * MET-460). The next tick and every write use the new team, project, states, milestone and
+   * labels. A source with no mapping ignores it.
+   */
+  refreshMapping?(mapping: {
+    teamId?: string;
+    projectId?: string;
+    projectName?: string;
+    states?: LinearStateMap;
+    milestone?: string;
+    areaLabels?: readonly string[];
+  }): void;
 }
 
 /**

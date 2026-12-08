@@ -1,6 +1,6 @@
 # D-091 A Project is a folder with its own config layer
 
-Status: accepted 2026-12-03. Issues: MET-402 and MET-403, parts of MET-357. Amends D-004. Follows D-005, D-010, D-022, D-042, D-074, D-086, D-088 and D-089. Follows D-011.
+Status: accepted 2026-12-03. Issues: MET-402 and MET-403, parts of MET-357. Amends D-004. Follows D-005, D-010, D-022, D-042, D-074, D-086, D-088 and D-089. Follows D-011. Amended by D-098: a Project owns its adopted Linear mapping (`[linear] adopted` and the mapped keys) and writes the root `task_source` on adoption.
 
 Owner decision, 2026-12-01: a harnessd **Project** is one product made of a group of repos. Each Project has its own team, coordinator, task source, vault and limits. "Workspace" is no longer a term.
 

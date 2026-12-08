@@ -251,6 +251,28 @@ test("POST /api/projects/<name>/secrets/linear.api_key saves the Project key, wr
   }
 });
 
+test("a Project key save replaces the key a survey captured (MET-460 R2)", async () => {
+  const s = await serve();
+  try {
+    assert.equal(
+      (await s.post("/api/projects/app/secrets/linear.api_key", { value: PROJECT_KEY })).status,
+      200,
+    );
+    const captured = await s.store.value("linear.api_key", "app");
+    const next = "lin_api_ROUTEVALUEPROJECT000000";
+    assert.equal(
+      (await s.post("/api/projects/app/secrets/linear.api_key", { value: next })).status,
+      200,
+    );
+    assert.equal(captured, PROJECT_KEY);
+    assert.equal(await s.store.value("linear.api_key", "app"), next);
+    assert.notEqual(captured, next, "a captured survey key is stale after a save");
+    for (const text of s.texts) assert.doesNotMatch(text, VALUES);
+  } finally {
+    await s.close();
+  }
+});
+
 test("a Project key route answers 404 for an unknown or malformed Project, and writes nothing", async () => {
   const s = await serve();
   try {

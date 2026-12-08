@@ -72,7 +72,12 @@ function secrets(value: string | undefined): SecretReader & { reads: string[] } 
 
 function client(
   replies: Reply[],
-  extra: { sleep?: (ms: number) => Promise<void>; states?: LinearStateMap } = {},
+  extra: {
+    sleep?: (ms: number) => Promise<void>;
+    states?: LinearStateMap;
+    scope?: { teamId: string; projectId?: string; projectName?: string };
+    defaults?: { milestone?: string; areaLabels?: readonly string[] };
+  } = {},
 ) {
   const fake = replay(replies);
   const source = secrets(KEY);
@@ -85,6 +90,8 @@ function client(
     fetch: fake.fetch,
     gate,
     ...(extra.states === undefined ? {} : { states: extra.states }),
+    ...(extra.scope === undefined ? {} : { scope: extra.scope }),
+    ...(extra.defaults === undefined ? {} : { defaults: extra.defaults }),
     sleep: async (ms) => {
       await custom?.(ms);
       now += ms;
@@ -491,6 +498,99 @@ test("createIssue sends the team UUID when the config gives the team by its key"
   assert.deepEqual(sent[0]?.variables, { teamId: "MET" });
   const variables = sent[1]?.variables as { input: Record<string, unknown> } | undefined;
   assert.equal(variables?.input.teamId, TEAM_ID);
+});
+
+test("createIssue fills the adopted milestone and area labels when the caller names none (MET-460)", async () => {
+  const raw = rawChild(60, {
+    project: { id: "proj-1", name: "harnessd" },
+    updatedAt: "2026-12-06T10:00:00.000Z",
+  });
+  const { linear, sent } = client(
+    [
+      { fixture: "team-states" },
+      {
+        body: {
+          data: {
+            project: {
+              id: "proj-1",
+              projectMilestones: { nodes: [{ id: "m-beta", name: "Beta" }] },
+            },
+          },
+        },
+      },
+      {
+        body: {
+          data: {
+            team: {
+              id: TEAM_ID,
+              labels: {
+                nodes: [
+                  { id: "l-api", name: "area:api" },
+                  { id: "l-ui", name: "area:ui" },
+                ],
+              },
+            },
+          },
+        },
+      },
+      { body: { data: { issueCreate: { success: true, issue: raw } } } },
+    ],
+    {
+      scope: { teamId: TEAM_ID, projectId: "proj-1" },
+      defaults: { milestone: "Beta", areaLabels: ["area:api", "area:none"] },
+    },
+  );
+  await linear.createIssue({ title: "New", state: "Backlog" });
+  const variables = sent[3]?.variables as { input: Record<string, unknown> } | undefined;
+  assert.equal(variables?.input.projectId, "proj-1");
+  assert.equal(variables?.input.projectMilestoneId, "m-beta");
+  assert.deepEqual(variables?.input.labelIds, ["l-api"], "an unknown label is skipped");
+  assert.match(sent[1]?.query ?? "", /query ProjectMilestones/);
+  assert.match(sent[2]?.query ?? "", /query TeamLabels/);
+});
+
+test("createState creates a workflow state in the team through the request path (MET-460)", async () => {
+  const { linear, sent } = client([
+    {
+      body: {
+        data: {
+          team: {
+            id: TEAM_ID,
+            states: {
+              nodes: [{ id: "s-doing", name: "Doing", type: "started", color: "#123456" }],
+            },
+          },
+        },
+      },
+    },
+    {
+      body: {
+        data: {
+          workflowStateCreate: {
+            success: true,
+            workflowState: {
+              id: "s-new",
+              name: "Needs input",
+              type: "started",
+              color: "#123456",
+            },
+          },
+        },
+      },
+    },
+  ]);
+  const state = await linear.createState(TEAM_ID, "Needs input", "started");
+  assert.match(sent[0]?.query ?? "", /query TeamStates/);
+  assert.match(sent[1]?.query ?? "", /mutation WorkflowStateCreate/);
+  assert.match(sent[1]?.query ?? "", /workflowState \{/);
+  assert.doesNotMatch(
+    sent[1]?.query ?? "",
+    /workflowStateCreate\(input: \$input\) \{ success state /,
+  );
+  assert.deepEqual(sent[1]?.variables, {
+    input: { teamId: TEAM_ID, name: "Needs input", type: "started", color: "#123456" },
+  });
+  assert.equal(state.id, "s-new");
 });
 
 test("updateIssue sends the state id and sortOrder in one mutation and returns the board card", async () => {
