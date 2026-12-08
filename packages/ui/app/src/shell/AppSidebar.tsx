@@ -5,7 +5,7 @@
 // folded into one "Live" dot. The Project switcher sits at the top, above the views, in
 // place of the repo name (MET-410).
 
-import type { CoordinatorStateView } from "@harnessd/shared";
+import type { CoordinatorStateView, LinearLimitView } from "@harnessd/shared";
 import { SearchIcon } from "lucide-react";
 import { BrandMark, BrandWordmark } from "../components/brand-mark.tsx";
 import { Badge } from "../components/ui/badge.tsx";
@@ -31,6 +31,8 @@ import {
 } from "../lib/coordinator.ts";
 import type { Connection } from "../lib/events.ts";
 import { clockTime } from "../lib/format.ts";
+import { linearLimitText } from "../lib/limits.ts";
+import { useNow } from "../lib/now.ts";
 import type { PauseView } from "../lib/pause.ts";
 import { hrefFor, type View } from "../lib/route.ts";
 import { ROUTES } from "../routes.tsx";
@@ -61,8 +63,8 @@ interface AppSidebarProps {
   coordinator: CoordinatorStateView | undefined;
   /** Notice and question items the owner has not seen in the coordinator chat (MET-438). */
   coordinatorUnread?: number;
-  /** "Linear limited until 13:30" while the Linear gate is closed (MET-424), else undefined. */
-  linearLimit?: string | undefined;
+  /** The loop's Linear gate (MET-424): the rail says "Linear limited until 13:30" while closed. */
+  linear?: LinearLimitView | undefined;
 }
 
 const TRANSPORT: Record<Connection, string> = {
@@ -93,8 +95,11 @@ export function AppSidebar({
   fresh,
   coordinator,
   coordinatorUnread = 0,
-  linearLimit,
+  linear,
 }: AppSidebarProps) {
+  // The rail ticks only while the Linear gate is closed: nothing else here shows a time.
+  const now = useNow(linear?.limitedUntil !== undefined);
+  const linearLimit = linearLimitText(linear, now);
   const paused = pause.shown.paused;
   const since = pause.confirmed.paused ? pause.confirmed.since : undefined;
   const reason = pause.confirmed.reason;

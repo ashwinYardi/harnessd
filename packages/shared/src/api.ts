@@ -547,12 +547,34 @@ export type CoordinatorItem =
   | CoordinatorQuestionThreadItem
   | CoordinatorNoticeItem;
 
-/** GET /api/coordinator/messages?after=<seq>. */
+/** Every stored item type: the values GET /api/coordinator/messages?types= accepts. */
+export const COORDINATOR_ITEM_TYPES = [
+  "user",
+  "assistant",
+  "tool",
+  "reasoning",
+  "turn",
+  "compaction",
+  "question",
+  "answer",
+  "answer_progress",
+  "notice",
+] as const satisfies readonly CoordinatorItem["type"][];
+
+/**
+ * GET /api/coordinator/messages: `?after=<seq>`, `?window=latest`, `?before=<seq>`, and
+ * `?types=<list>` with any of them (MET-1025).
+ */
 export interface CoordinatorMessagesView {
   threadId: string;
   version: number;
   /** Items after `after`, in seq order. */
   items: CoordinatorItem[];
+  /**
+   * MET-1025: true when older items exist before the first returned item. Set only on a
+   * `window=latest` or `before` read.
+   */
+  earlier?: boolean;
 }
 
 /** POST /api/coordinator/messages. */

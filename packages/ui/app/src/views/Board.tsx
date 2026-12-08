@@ -60,6 +60,7 @@ import { cn } from "../lib/cn.ts";
 import { railCommands } from "../lib/commands.ts";
 import { sinceText } from "../lib/format.ts";
 import { IdempotencyKeys, type MoveInput, moveIssue, writeFailure } from "../lib/issue-writes.ts";
+import { useNow } from "../lib/now.ts";
 import type { PinOptions } from "../lib/pin.ts";
 import type { ShellContext } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
@@ -590,7 +591,8 @@ function BoardSkeleton() {
   );
 }
 
-export function Board({ api, holds, now, setViewCommands, projects }: ShellContext) {
+export function Board({ api, holds, setViewCommands, projects }: ShellContext) {
+  const now = useNow();
   const board = api.board;
   const linearStates = useLinearStates(projects?.selected);
   // Every heading grows by one line when any column shows a Linear name, so they stay level.

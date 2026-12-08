@@ -355,6 +355,16 @@ test("the coordinator routes answer in setup: an empty thread, a 409 POST and a 
     assert.equal(view.threadId.length > 0, true);
     assert.deepEqual(view.items, []);
 
+    // MET-1025: the window and types reads go through the same route.
+    const latest = await fetch(`${daemon.url}/api/coordinator/messages?window=latest`);
+    assert.equal(latest.status, 200);
+    assert.deepEqual(await latest.json(), { ...view, earlier: false });
+    const filtered = await fetch(`${daemon.url}/api/coordinator/messages?after=0&types=notice`);
+    assert.equal(filtered.status, 200);
+    const badType = await fetch(`${daemon.url}/api/coordinator/messages?types=notice,bogus`);
+    assert.equal(badType.status, 400);
+    assert.equal(((await badType.json()) as { error: string }).error, "invalid_body");
+
     const posted = await fetch(`${daemon.url}/api/coordinator/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },

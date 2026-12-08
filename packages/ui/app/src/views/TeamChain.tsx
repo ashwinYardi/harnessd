@@ -19,6 +19,7 @@ import {
   DropdownMenuTrigger,
 } from "../components/ui/dropdown-menu.tsx";
 import { cn } from "../lib/cn.ts";
+import { useNow } from "../lib/now.ts";
 import {
   addableHarnesses,
   type FallbackStep,
@@ -50,7 +51,6 @@ export function TeamChain({
   agent,
   cards,
   models,
-  now,
   disabled,
   override,
   sourceIsRole,
@@ -59,7 +59,6 @@ export function TeamChain({
   agent: AgentView;
   cards: ReadonlyMap<string, HarnessCard>;
   models: Record<string, ModelList>;
-  now: Date;
   disabled: boolean;
   override: ChainOverride | undefined;
   /** The saved list is the role order, so there is nothing to reset. */
@@ -67,6 +66,8 @@ export function TeamChain({
   /** The new fallback list, or null for the role default. */
   onSave: (next: FallbackStep[] | null) => void;
 }) {
+  // A hold's end shows as a clock: the chain reads the page's 1 s clock itself (MET-1025).
+  const now = useNow();
   const list = useRef<HTMLOListElement>(null);
   const focusKey = useRef<string | undefined>(undefined);
   const dragFrom = useRef<number | undefined>(undefined);

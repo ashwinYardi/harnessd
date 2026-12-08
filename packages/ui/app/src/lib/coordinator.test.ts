@@ -31,12 +31,14 @@ import {
   failPendingAnswer,
   lastSeenStorageKey,
   markAccepted,
+  markChatSeen,
   mergeAnswerItem,
   mergeItems,
   newThreadState,
   noticeNeedsYou,
   PENDING_TIMEOUT_MS,
   readLastSeen,
+  readSeenAbove,
   retryPending,
   retryPendingAnswer,
   runningTurn,
@@ -764,4 +766,26 @@ test("readLastSeen treats a missing or malformed value as zero", () => {
   storage.setItem(lastSeenStorageKey("alpha"), "nope");
   assert.equal(readLastSeen("alpha", storage), 0);
   assert.equal(readLastSeen("alpha", undefined), 0);
+});
+
+test("a seen span above the last seen seq keeps the hidden notices unread (MET-1025 review R4)", () => {
+  const storage = memoryStorage();
+  const notice = (seq: number) => ({ seq, type: "notice" }) as CoordinatorItem;
+  const items = [notice(2), notice(6), notice(9)];
+  // The window starts at seq 4: notice 2 sits behind it, notice 6 is on screen.
+  markChatSeen("alpha", { from: 4, to: 7, marks: [6] }, storage);
+  assert.equal(readLastSeen("alpha", storage), 0);
+  assert.deepEqual([...readSeenAbove("alpha", storage)], [6]);
+  assert.equal(
+    unreadCount(items, readLastSeen("alpha", storage), readSeenAbove("alpha", storage)),
+    2,
+  );
+  // Show earlier reaches the start: everything up to the newest seq is seen.
+  markChatSeen("alpha", { from: 0, to: 9, marks: [2, 6, 9] }, storage);
+  assert.equal(readLastSeen("alpha", storage), 9);
+  assert.deepEqual([...readSeenAbove("alpha", storage)], []);
+  assert.equal(unreadCount(items, 9, readSeenAbove("alpha", storage)), 0);
+  // A plain seq still marks everything up to it.
+  markChatSeen("beta", 4, storage);
+  assert.equal(readLastSeen("beta", storage), 4);
 });

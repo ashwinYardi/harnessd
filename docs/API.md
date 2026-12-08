@@ -233,7 +233,7 @@ Host check, the JSON content type and the 64 KiB body limit.
 | Method | Path | Body | Response |
 |---|---|---|---|
 | POST | `/api/coordinator/messages` | `{ "text", "idempotencyKey" }` | 202 `{ "messageId", "turnId", "seq" }` |
-| GET | `/api/coordinator/messages?after=<seq>` | | `{ "threadId", "version", "items": CoordinatorItem[] }` |
+| GET | `/api/coordinator/messages?after=<seq>` (or `?window=latest`, `?before=<seq>`, each with an optional `&types=<list>`) | | `{ "threadId", "version", "items": CoordinatorItem[], "earlier"? }` |
 | POST | `/api/coordinator/stop` | `{ "turnId" }` | `{ "turnId", "stopped": true }` |
 | POST | `/api/coordinator/questions/:id/answer` | `{ "answer"?, "option"?, "idempotencyKey" }` | 200 `CoordinatorAnswerItem` |
 | GET | `/api/coordinator/state` | | `CoordinatorStateView` |
@@ -252,6 +252,30 @@ Host check, the JSON content type and the 64 KiB body limit.
   torn last line is dropped on load and a malformed line is skipped, so a damaged file
   does not hide the rest. The history lives at
   `<project>/coordinator/thread.jsonl` (with no Project, `<HARNESSD_HOME>/coordinator/<repo id>/thread.jsonl`) and survives a restart.
+- **Windowed reads (MET-1025).** The no-parameter and `after` answers do not change, and
+  they carry no `earlier` field. Use at most one of `after`, `window` and `before`; two of
+  them are 400 `invalid_query`.
+  - `window=latest` returns the items from the last compaction record on, that record
+    first, so its summary is the first row. With no compaction it returns the whole
+    thread. It also returns every question item from before the window that has no
+    answer item yet, so an open question card stays visible. Any other `window` value is
+    400 `invalid_query`.
+  - `before=<seq>` returns the previous compaction segment: from the last compaction
+    record before `<seq>` (inclusive, or the thread start when there is none) up to
+    `<seq>` (exclusive). It returns at most the newest 500 items of that segment; the
+    next `before` read with the first returned seq gives the rest.
+  - `earlier` is set on a `window` or `before` answer. It is true when older items exist
+    before the window or segment start.
+  - `before=<seq>&types=<list>` does not stop at a compaction record. It returns the
+    newest 500 items of those types below `<seq>`, and `earlier` is true only when an
+    older item of those types remains. So a filtered page is empty only when no older
+    match exists, and the first returned seq is always the next `before`.
+  - `types=<list>` is a comma list of item types (`user`, `assistant`, `tool`,
+    `reasoning`, `turn`, `compaction`, `question`, `answer`, `answer_progress`,
+    `notice`). It combines with any read and returns only those types; the unread badge
+    reads `?after=<lastSeen>&types=notice,question`. An empty list or an unknown type is
+    400 `invalid_body`.
+  - Tool results come back as stored, with no truncation.
 - **POST stop.** Kills the turn's process tree (D-048) and keeps the session id. Before the
   turn-started signal it answers 409 `not_started`; after the turn ends, or for another
   turn id, 409 `not_running`. Running tool calls settle as `interrupted` before the turn's

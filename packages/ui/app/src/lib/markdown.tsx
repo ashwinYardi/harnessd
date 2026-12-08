@@ -27,8 +27,8 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import { CheckIcon } from "lucide-react";
-import type { ReactNode } from "react";
-import Markdown, { type Components } from "react-markdown";
+import { memo, type ReactNode, useMemo } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import { cn } from "./cn.ts";
@@ -272,7 +272,7 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): R
   const streaming = options.streaming === true;
   return (
     <div className="md" data-slot="markdown">
-      <Markdown
+      <ReactMarkdown
         components={COMPONENTS}
         rehypePlugins={[
           [rehypeSourceFacts, { source, streaming }],
@@ -283,7 +283,25 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): R
         urlTransform={(url) => safeUrl(url) ?? ""}
       >
         {source}
-      </Markdown>
+      </ReactMarkdown>
     </div>
   );
 }
+
+/**
+ * One message's markdown, parsed once per text (MET-1025). The thread renders assistant
+ * replies, reasoning blocks and compaction summaries through it: a re-render with the same
+ * text reuses the parsed tree, and a streaming reply parses again only when its text grows.
+ */
+export const Markdown = memo(function Markdown({
+  text,
+  streaming = false,
+}: {
+  text: string;
+  streaming?: boolean;
+}) {
+  return useMemo(
+    () => renderMarkdown(text, streaming ? { streaming: true } : undefined),
+    [text, streaming],
+  );
+});
