@@ -3,6 +3,7 @@ import type {
   BoardIssue,
   HarnessId,
   HarnessLimit,
+  StudioFinished,
   StudioLane,
   StudioMerge,
   StudioSnapshot,
@@ -37,6 +38,37 @@ export interface StudioSignals {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const STUDIO_MERGE_KEEP_MS = 2 * DAY_MS;
+/** Recently finished shows at most this many parents (MET-1058). A code constant, no config. */
+export const STUDIO_FINISHED_MAX = 5;
+
+/**
+ * The newest Done or canceled parents, newest first with the key as the tie-break. A part
+ * never counts: its merge shows in Merged today. The title comes from the board row, then
+ * from a stored merge of the parent, else it is the key.
+ */
+function finishedParents(
+  board: ReadonlyMap<string, BoardIssue>,
+  metrics: StudioMetrics,
+): StudioFinished[] {
+  const items: StudioFinished[] = [];
+  for (const [id, ticket] of Object.entries(metrics.tickets)) {
+    const row = board.get(id);
+    if (row?.parentKey !== undefined) continue;
+    const { doneAt, canceledAt } = ticket;
+    const canceled =
+      canceledAt !== undefined &&
+      (doneAt === undefined || Date.parse(canceledAt) >= Date.parse(doneAt));
+    const at = canceled ? canceledAt : doneAt;
+    if (at === undefined) continue;
+    const key = row?.key ?? ticket.key ?? id;
+    const title =
+      row?.title ?? metrics.merges?.find((merge) => merge.parentId === id)?.title ?? key;
+    items.push({ key, title, state: canceled ? "canceled" : "done", at });
+  }
+  return items
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || a.key.localeCompare(b.key))
+    .slice(0, STUDIO_FINISHED_MAX);
+}
 
 export function deriveStudio(input: StudioSignals): StudioSnapshot {
   const { state, issues, metrics, runs, heads, now } = input;
@@ -79,15 +111,9 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
 
     let stop: StudioStop;
     let agent: string | undefined;
-    if (status === "done") {
-      if (
-        partId !== undefined ||
-        (ticket?.stops?.merged === undefined &&
-          (split === undefined || !recent.some((merge) => merge.parentId === parent.id)))
-      )
-        continue;
-      stop = "merged";
-    } else if (split === undefined) {
+    // A finished parent leaves In flight: it shows only in Recently finished (MET-1058).
+    if (status === "done") continue;
+    if (split === undefined) {
       if (planRun === undefined && ticket?.stops?.plan === undefined) continue;
       // A split parent whose terminal state was already observed may still be on a stale board.
       if (ticket?.doneAt !== undefined || ticket?.canceledAt !== undefined) continue;
@@ -119,7 +145,7 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
 
     const target = stop === "plan" ? parent.id : stop === "qa" ? split?.qa : partId;
     let hold: StudioLane["hold"];
-    if (stop !== "merged" && agent === undefined && target !== undefined) {
+    if (agent === undefined && target !== undefined) {
       const backoff = [target, partId, parent.id]
         .flatMap((id) => (id === undefined ? [] : [state.triage?.backoff?.[id]]))
         .find((entry) => waiting(entry, now));
@@ -134,7 +160,7 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
       }
     }
 
-    if (agent === undefined && (needsInput || blocked) && stop !== "merged") {
+    if (agent === undefined && (needsInput || blocked)) {
       agent = ticket?.lastAgent ?? input.coordinator;
     }
     lanes.push({
@@ -167,5 +193,6 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
         }),
       ),
     at: now.toISOString(),
+    finished: finishedParents(board, metrics),
   };
 }

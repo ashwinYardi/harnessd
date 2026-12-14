@@ -10,12 +10,14 @@ import type {
   CoordinatorQuestionItem,
   CoordinatorStateView,
   ProjectSummary,
+  StudioFinished,
   StudioLane,
   StudioMerge,
   StudioSnapshot,
   StudioStop,
 } from "@harnessd/shared";
 import type { AgentCardState } from "./agentState.ts";
+import { compareBoardOrder } from "./board.ts";
 
 /** The running order's five stops, in track order. */
 export const STUDIO_STOPS: ReadonlyArray<{ id: StudioStop; label: string }> = [
@@ -59,10 +61,19 @@ export const emptyStudio: StudioState = {
   animate: false,
 };
 
-/** A snapshot with its lists, so an answer that lacks one reads as empty. */
+/** Recently finished shows at most this many rows, a guard on the daemon's own cap. */
+export const STUDIO_FINISHED_ROWS = 5;
+
+/**
+ * A snapshot with its lists, so an answer that lacks one reads as empty. An old daemon
+ * sends no `finished`; it reads as an empty Recently finished list (MET-1058).
+ */
 const whole = (snapshot: Partial<StudioSnapshot>, at: string): StudioSnapshot => ({
   lanes: Array.isArray(snapshot.lanes) ? snapshot.lanes : [],
   merges: Array.isArray(snapshot.merges) ? snapshot.merges : [],
+  finished: Array.isArray(snapshot.finished)
+    ? snapshot.finished.slice(0, STUDIO_FINISHED_ROWS)
+    : [],
   at: snapshot.at ?? at,
 });
 
@@ -344,6 +355,27 @@ export function carryMotion(
     landed: keep(last.landed, fresh.landed),
     from,
   };
+}
+
+/**
+ * The Ready queue in full (MET-1058): every Ready parent, in the loop's pick order (D-050):
+ * Linear's manual order, then priority, then the oldest. A part never shows: the queue
+ * holds parents.
+ */
+export function readyParents(issues: readonly BoardIssue[]): BoardIssue[] {
+  return issues
+    .filter((issue) => issue.parentKey === undefined && issue.state.toLowerCase() === "ready")
+    .sort(compareBoardOrder);
+}
+
+/** The key of a new item that tops Recently finished, the same diff as newTopMerge. */
+export function newTopFinished(
+  prev: readonly StudioFinished[] | undefined,
+  next: readonly StudioFinished[],
+): string | undefined {
+  const top = next[0];
+  if (prev === undefined || top === undefined) return undefined;
+  return prev.some((item) => item.key === top.key) ? undefined : top.key;
 }
 
 /** The PR number of a new merge that tops Merged today, or undefined. */

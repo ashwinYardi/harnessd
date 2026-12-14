@@ -155,6 +155,21 @@ export const takeOpenIssue = (): string | undefined => {
   return key;
 };
 
+// Studio's Show all (MET-1058) opens the Board with a rail open: the link holds the rail,
+// and the Board opens it once on mount. A normal load reads nothing, so rails stay closed.
+export type BoardRail = "backlog" | "done";
+let pendingRail: BoardRail | undefined;
+
+export const holdOpenRail = (rail: BoardRail): void => {
+  pendingRail = rail;
+};
+
+export const takeOpenRail = (): BoardRail | undefined => {
+  const rail = pendingRail;
+  pendingRail = undefined;
+  return rail;
+};
+
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 type ChatStatus = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready" };

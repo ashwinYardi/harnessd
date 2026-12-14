@@ -828,6 +828,10 @@
   .studio-win[data-new] {
     animation: studio-win-in var(--dur-travel) var(--ease-out);
   }
+  /* A parent that just finished slides into the top of Recently finished (MET-1058). */
+  .studio-finished-row[data-new] {
+    animation: studio-win-in var(--dur-travel) var(--ease-out);
+  }
   @keyframes studio-lane-grow {
     from {
       grid-template-rows: 0fr;
