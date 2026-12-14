@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   effectiveScope,
+  isDocsOnlyChange,
   isNoCodePart,
   readPartFiles,
   readPartQa,
@@ -227,4 +228,41 @@ test("review:no beats the code floor but never the protected-path floor", () => 
     protectedPaths: PROTECTED,
   });
   assert.equal(body2.review, "yes");
+});
+
+test("isDocsOnlyChange: every changed file is markdown or under docs/ (D-102)", () => {
+  assert.equal(isDocsOnlyChange(["README.md", "docs/guide.mdx", "docs/img/flow.svg"], []), true);
+  assert.equal(isDocsOnlyChange(["docs/a.md", "src/x.ts"], []), false);
+  assert.equal(isDocsOnlyChange([], []), false, "no known files is not docs-only");
+  assert.equal(isDocsOnlyChange(["docs-old/x.ts"], []), false);
+  assert.equal(isDocsOnlyChange(["docs/decisions/D-1.md"], PROTECTED), false, "protected floor");
+});
+
+test("a docs-only change skips the review unless review:yes is set (D-102)", () => {
+  const plan = body({ review: "yes", files: ["docs/a.md"] });
+  const docs = ["docs/a.md", "README.md"];
+  const skipped = effectiveScope({
+    body: plan,
+    labels: [],
+    protectedPaths: PROTECTED,
+    changedFiles: docs,
+  });
+  assert.equal(skipped.review, "no");
+  assert.deepEqual(skipped.notes, ["docs-only change, review skipped"]);
+  const kept = effectiveScope({
+    body: plan,
+    labels: ["review:yes"],
+    protectedPaths: PROTECTED,
+    changedFiles: docs,
+  });
+  assert.equal(kept.review, "yes", "the review:yes label keeps the review");
+  const code = effectiveScope({
+    body: plan,
+    labels: [],
+    protectedPaths: PROTECTED,
+    changedFiles: ["docs/a.md", "src/x.ts"],
+  });
+  assert.equal(code.review, "yes");
+  const unknown = effectiveScope({ body: plan, labels: [], protectedPaths: PROTECTED });
+  assert.equal(unknown.review, "yes", "no changed files known keeps the review");
 });

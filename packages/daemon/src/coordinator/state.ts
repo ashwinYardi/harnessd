@@ -215,9 +215,17 @@ export interface ReviewerHead {
   verdict: "approved" | "changes_requested";
   /** Every finding, blocking and nit, with its file and line. */
   findings: ReviewFinding[];
-  /** The follow-up issue keys filed after round 2 instead of a send-back (D-095). */
-  followUps?: string[];
   at: string;
+}
+
+/**
+ * True when the part passed its one review at this PR head (D-102): the reviewer approved, or
+ * the reviewer requested changes at an earlier head and the builder has since pushed its one
+ * fix. A part is reviewed once; QA, not a second review, checks the fix.
+ */
+export function reviewPassed(reviewer: ReviewerHead | undefined, head: string): boolean {
+  if (reviewer === undefined) return false;
+  return reviewer.verdict === "approved" || reviewer.sha !== head;
 }
 
 /**
@@ -271,17 +279,6 @@ export interface PendingReviewSettle {
    * (MET-243). A replay applies it instead of running the coordinator again.
    */
   decision?: ReviewDecision;
-  /**
-   * The round cap decided this settlement before the first write (MET-244, D-062). A replay
-   * escalates with the cap reason instead of asking the coordinator or treating the started
-   * escalation as a legacy one.
-   */
-  roundCap?: true;
-  /**
-   * The round-2 follow-up decision, saved before the first write (D-095). A replay files no
-   * issue twice and moves the part on to QA without a coordinator run.
-   */
-  followUp?: true;
   /** The run's error, for a failed review. */
   error?: string;
   /** The posted review, when there is one. */
@@ -489,8 +486,8 @@ export interface LoopState {
    */
   qaNotJudged?: Record<string, NotJudgedCount>;
   /**
-   * Changes_requested review rounds per part id, capped by `limits.max_review_rounds`
-   * (D-062). Earlier versions also counted no-verdict runs here.
+   * Changes_requested reviews per part id (D-062). A part gets one review pass, so this is
+   * at most 1 for new work (D-102). Earlier versions also counted no-verdict runs here.
    */
   reviewFailures: Record<string, number>;
   /**
@@ -913,7 +910,6 @@ function reviewFinding(value: unknown): ReviewFinding | undefined {
     kind: f.kind,
     text: f.text,
   };
-  if (typeof f.item === "string" && f.item.trim() !== "") finding.item = f.item.trim();
   // The reason a blocking finding blocks (D-067); an unknown value is dropped.
   if (
     f.why === "correctness" ||
@@ -922,9 +918,6 @@ function reviewFinding(value: unknown): ReviewFinding | undefined {
     f.why === "done_when"
   ) {
     finding.why = f.why;
-  }
-  if (typeof f.evidence === "string" && f.evidence.trim() !== "") {
-    finding.evidence = f.evidence.trim();
   }
   return finding;
 }
@@ -951,18 +944,7 @@ function reviewerHeads(value: unknown): Record<string, ReviewerHead> {
     const findings = reviewFindings(h.findings);
     if (findings === undefined) continue;
     if (typeof h.at !== "string" || h.at === "") continue;
-    const followUps =
-      Array.isArray(h.followUps) &&
-      h.followUps.every((key) => typeof key === "string" && key !== "")
-        ? h.followUps
-        : undefined;
-    out[id] = {
-      sha: h.sha,
-      verdict: h.verdict,
-      findings,
-      ...(followUps === undefined ? {} : { followUps }),
-      at: h.at,
-    };
+    out[id] = { sha: h.sha, verdict: h.verdict, findings, at: h.at };
   }
   return out;
 }
@@ -1054,8 +1036,6 @@ function pendingReviewSettles(value: unknown): Record<string, PendingReviewSettl
       ...(r.notJudged === undefined ? {} : { notJudged: r.notJudged }),
       ...(escalation === undefined ? {} : { escalation }),
       ...(decision === undefined ? {} : { decision }),
-      ...(r.roundCap === true ? { roundCap: true as const } : {}),
-      ...(r.followUp === true ? { followUp: true as const } : {}),
       ...(r.error === undefined ? {} : { error: r.error }),
       ...(r.reviewUrl === undefined ? {} : { reviewUrl: r.reviewUrl }),
       done: r.done,

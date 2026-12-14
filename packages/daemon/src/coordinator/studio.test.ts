@@ -68,12 +68,19 @@ test("Build waits with no agent and takes the first unmerged part", () => {
   assert.deepEqual(lane?.stops, {});
 });
 
-test("Review waits for approval at the current head and QA owns the same approved head", () => {
+test("Review waits for the one review pass and QA owns the head after it (D-102)", () => {
   const input = fixture("In Progress", "In Review");
   input.state.shipped = { part: { key: "part", branch: "branch", prUrl: "", at } };
   input.heads = { part: "new" };
-  input.state.reviewerHeads = { part: { sha: "old", verdict: "approved", findings: [], at } };
-  assert.equal(deriveStudio(input).lanes[0]?.stop, "review");
+  assert.equal(deriveStudio(input).lanes[0]?.stop, "review", "no review yet");
+  input.state.reviewerHeads = {
+    part: { sha: "new", verdict: "changes_requested", findings: [], at },
+  };
+  assert.equal(deriveStudio(input).lanes[0]?.stop, "review", "the fix is not pushed yet");
+  input.state.reviewerHeads.part = { sha: "old", verdict: "changes_requested", findings: [], at };
+  assert.equal(deriveStudio(input).lanes[0]?.stop, "qa", "the fixed head goes to QA");
+  input.state.reviewerHeads.part = { sha: "old", verdict: "approved", findings: [], at };
+  assert.equal(deriveStudio(input).lanes[0]?.stop, "qa", "no re-review after an approval");
   input.state.reviewerHeads.part = { sha: "new", verdict: "approved", findings: [], at };
   input.runs = [
     { issueId: "check", issueKey: "check", agent: "tester", role: "qa", startedAt: at },

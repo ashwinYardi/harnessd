@@ -175,7 +175,7 @@ function deps(status: Partial<PullRequestStatus>, state: LoopState) {
   return { d, moves, pings, merged };
 }
 
-test("the gate refuses a merge without both approvals on the same head (MET-226)", async () => {
+test("the gate needs the one review pass and QA's approval at the head (MET-226, D-102)", async () => {
   const logs: string[] = [];
   const noReviewer = emptyLoopState();
   const first = deps({}, noReviewer);
@@ -198,8 +198,20 @@ test("the gate refuses a merge without both approvals on the same head (MET-226)
     },
   };
   await advanceMerges(staleReview, second.d);
-  assert.deepEqual(second.merged, [], "the reviewer approved another head");
-  assert.equal(staleReview.merges.length, 1);
+  assert.deepEqual(second.merged, [7], "an approval at an earlier head passes: no re-review");
+
+  const fixed = emptyLoopState();
+  const fixedDeps = deps({}, fixed);
+  fixed.reviewerHeads = {
+    part: {
+      sha: "sha6",
+      verdict: "changes_requested",
+      findings: [],
+      at: "2026-11-19T10:00:00.000Z",
+    },
+  };
+  await advanceMerges(fixed, fixedDeps.d);
+  assert.deepEqual(fixedDeps.merged, [7], "the builder fixed the send-back once: it passes");
 
   const changesRequested = emptyLoopState();
   const blocked = deps({}, changesRequested);
@@ -212,7 +224,7 @@ test("the gate refuses a merge without both approvals on the same head (MET-226)
     },
   };
   await advanceMerges(changesRequested, blocked.d);
-  assert.deepEqual(blocked.merged, [], "a verdict on sha7 still has to be an approval");
+  assert.deepEqual(blocked.merged, [], "changes requested at sha7 and no fix yet: no merge");
 
   const noQa = emptyLoopState();
   const untested = deps({}, noQa);

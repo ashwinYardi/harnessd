@@ -10,6 +10,7 @@ import {
   loopStatePath,
   parseHolds,
   parseLoopState,
+  reviewPassed,
 } from "./state.ts";
 
 const roots: string[] = [];
@@ -1108,8 +1109,9 @@ test("pendingReviewSettle keeps a saved review decision and drops only a malform
   );
 });
 
-test("pendingReviewSettle keeps a saved round cap and drops a malformed one (MET-244, D-062)", () => {
-  const valid = {
+test("a file with the old round cap and follow-up keys still loads and drops them (D-102)", () => {
+  const at = "2026-12-06T10:00:00.000Z";
+  const settle = {
     partId: "part-1",
     partKey: "MET-41",
     parentId: "parent-1",
@@ -1118,83 +1120,24 @@ test("pendingReviewSettle keeps a saved round cap and drops a malformed one (MET
     head: "sha7",
     verdict: "changes_requested",
     findings: [],
-    roundCap: true,
-    done: [`comment on MET-41`],
+    done: ["comment on MET-41"],
   };
   const parsed = parseLoopState(
     JSON.stringify({
       inFlight: [],
-      pendingReviewSettle: {
-        a: valid,
-        b: { ...valid, roundCap: "yes" },
-        c: { ...valid, roundCap: false },
-      },
-    }),
-  );
-  const withoutRoundCap = { ...valid } as { roundCap?: unknown };
-  delete withoutRoundCap.roundCap;
-  assert.deepEqual(parsed.pendingReviewSettle, {
-    a: valid,
-    b: withoutRoundCap,
-    c: withoutRoundCap,
-  });
-});
-
-test("reviewerHeads keeps followUps and pendingReviewSettle keeps a follow-up decision (D-095)", async () => {
-  const at = "2026-12-06T10:00:00.000Z";
-  const parsed = parseLoopState(
-    JSON.stringify({
-      inFlight: [],
       reviewerHeads: {
-        a: {
-          sha: "sha7",
-          verdict: "approved",
-          findings: [],
-          followUps: ["MET-500", "MET-501"],
-          at,
-        },
-        b: { sha: "sha8", verdict: "approved", findings: [], followUps: ["MET-500", 3], at },
+        a: { sha: "sha7", verdict: "approved", findings: [], followUps: ["MET-500"], at },
       },
       pendingReviewSettle: {
-        a: {
-          partId: "part-1",
-          partKey: "MET-41",
-          parentId: "parent-1",
-          prNumber: 7,
-          prUrl: "https://github.test/pull/7",
-          head: "sha7",
-          verdict: "changes_requested",
-          findings: [],
-          followUp: true,
-          done: ["review follow-up 1 src/a.ts:3: MET-500"],
-        },
-        b: {
-          partId: "part-1",
-          partKey: "MET-41",
-          parentId: "parent-1",
-          prNumber: 7,
-          prUrl: "https://github.test/pull/7",
-          head: "sha7",
-          verdict: "changes_requested",
-          findings: [],
-          followUp: "yes",
-          done: [],
-        },
+        a: { ...settle, roundCap: true },
+        b: { ...settle, followUp: true },
       },
     }),
   );
-  assert.deepEqual(parsed.reviewerHeads?.a?.followUps, ["MET-500", "MET-501"]);
-  assert.equal(
-    parsed.reviewerHeads?.b?.followUps,
-    undefined,
-    "a malformed followUps drops only the field",
-  );
-  assert.equal(parsed.pendingReviewSettle?.a?.followUp, true);
-  assert.equal(
-    parsed.pendingReviewSettle?.b?.followUp,
-    undefined,
-    "a malformed follow-up decision drops only the field",
-  );
+  assert.deepEqual(parsed.reviewerHeads, {
+    a: { sha: "sha7", verdict: "approved", findings: [], at },
+  });
+  assert.deepEqual(parsed.pendingReviewSettle, { a: settle, b: settle });
   assert.equal(parseLoopState('{"inFlight":[]}').reviewerHeads, undefined, "old files still load");
   assert.equal(
     parseLoopState('{"inFlight":[]}').pendingReviewSettle,
@@ -1415,4 +1358,21 @@ test("needsInput round-trips, an old file loads without it, and a malformed entr
   );
   assert.deepEqual(Object.keys(parsed.needsInput ?? {}), ["good"]);
   assert.equal(parseLoopState('{"inFlight":[],"needsInput":[]}').needsInput, undefined);
+});
+
+test("reviewPassed: an approval, or a send-back with a newer head, passes the one review (D-102)", () => {
+  const at = "2026-12-14T10:00:00.000Z";
+  assert.equal(reviewPassed(undefined, "sha7"), false, "no review yet");
+  assert.equal(reviewPassed({ sha: "sha7", verdict: "approved", findings: [], at }, "sha7"), true);
+  assert.equal(reviewPassed({ sha: "sha6", verdict: "approved", findings: [], at }, "sha7"), true);
+  assert.equal(
+    reviewPassed({ sha: "sha7", verdict: "changes_requested", findings: [], at }, "sha7"),
+    false,
+    "the builder has not pushed its fix",
+  );
+  assert.equal(
+    reviewPassed({ sha: "sha6", verdict: "changes_requested", findings: [], at }, "sha7"),
+    true,
+    "the fixed head goes to QA with no re-review",
+  );
 });

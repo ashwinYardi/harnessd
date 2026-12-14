@@ -10,7 +10,7 @@ import type {
 } from "@harnessd/shared";
 import type { StudioMetrics } from "./metrics.ts";
 import { isCanceledState } from "./split.ts";
-import type { LoopState } from "./state.ts";
+import { type LoopState, reviewPassed } from "./state.ts";
 import { waiting } from "./triage.ts";
 
 export interface StudioRun {
@@ -102,11 +102,7 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
         agent = partRun.agent;
       } else if (
         qaRun ||
-        (inReview &&
-          shipped &&
-          head !== undefined &&
-          reviewer?.sha === head &&
-          reviewer.verdict === "approved")
+        (inReview && shipped && head !== undefined && reviewPassed(reviewer, head))
       ) {
         // The QA stop also covers the approved head waiting at the merge gate.
         stop = "qa";

@@ -156,21 +156,22 @@ import {
   type SubIssueRole,
   splitIssue,
 } from "./split.ts";
-import type {
-  HarnessHold,
-  HarnessSwitch,
-  InFlightRun,
-  InterruptedReason,
-  InterruptedRun,
-  LoopState,
-  LoopStore,
-  PartSession,
-  PendingQa,
-  PendingQaReview,
-  QaFeedback,
-  ReviewedHead,
-  SelfUpdateRecord,
-  SelfUpdateTrigger,
+import {
+  type HarnessHold,
+  type HarnessSwitch,
+  type InFlightRun,
+  type InterruptedReason,
+  type InterruptedRun,
+  type LoopState,
+  type LoopStore,
+  type PartSession,
+  type PendingQa,
+  type PendingQaReview,
+  type QaFeedback,
+  type ReviewedHead,
+  reviewPassed,
+  type SelfUpdateRecord,
+  type SelfUpdateTrigger,
 } from "./state.ts";
 import { deriveStudio, type StudioRun } from "./studio.ts";
 import { createTickRead, type TickIssue, type TickRead } from "./tick-read.ts";
@@ -3969,17 +3970,20 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
 
   /**
    * The effective review and QA scope of a part: the plan's choice in its body, the parent's
-   * labels as read now, and the protected-path floor (D-084).
+   * labels as read now, the docs-only skip from the files its PR changed at the last ship, and
+   * the protected-path floor (D-084, D-102).
    */
   async function scopeOf(
-    part: { key: string; description: string; parentKey?: string | undefined },
+    part: { id?: string; key: string; description: string; parentKey?: string | undefined },
     labels: readonly string[],
   ): Promise<EffectiveScope> {
+    const changedFiles = part.id === undefined ? undefined : state?.shipped?.[part.id]?.files;
     const scope = effectiveScope({
       body: part.description,
       labels,
       protectedPaths: config.merge.protected_paths,
       project: await planProject(),
+      ...(changedFiles === undefined ? {} : { changedFiles }),
     });
     for (const note of scope.notes) {
       const who = note.startsWith("conflicting") ? (part.parentKey ?? part.key) : part.key;
@@ -4035,9 +4039,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         if (pr === undefined) continue;
         if (existing?.prs.some((p) => p.partId === part.id && p.sha === pr.headRefOid)) continue;
         if (existing !== undefined && existing.qaId !== "") continue;
-        if (scope.review === "yes") {
-          const reviewer = s.reviewerHeads?.[part.id];
-          if (reviewer?.verdict !== "approved" || reviewer.sha !== pr.headRefOid) continue;
+        // One review pass: an approval, or a send-back the builder has fixed (D-102).
+        if (scope.review === "yes" && !reviewPassed(s.reviewerHeads?.[part.id], pr.headRefOid)) {
+          continue;
         }
         s.merges = s.merges.filter((m) => !m.prs.some((p) => p.partId === part.id));
         s.merges.push(
@@ -4318,12 +4322,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           // The reviewer judges the head before QA (MET-226, D-060). Check it first: an old
           // part whose head QA already approved, but which no reviewer has judged, must get
           // its review instead of being skipped (MET-233).
-          const reviewer = s.reviewerHeads?.[part.id];
-          // A part with review no needs no reviewer approval at its head (D-084).
+          // A part with review no needs no reviewer approval at its head (D-084). One review
+          // pass: an approval, or a send-back the builder has fixed, lets QA start (D-102).
           if (
             pr === undefined ||
-            (scope.review === "yes" &&
-              (reviewer?.verdict !== "approved" || reviewer.sha !== pr.headRefOid))
+            (scope.review === "yes" && !reviewPassed(s.reviewerHeads?.[part.id], pr.headRefOid))
           ) {
             pendingReview.push(part);
             if (pr !== undefined) pendingPrs.set(part.id, pr);

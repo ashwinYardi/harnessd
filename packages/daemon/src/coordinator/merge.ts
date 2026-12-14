@@ -24,7 +24,7 @@ import { NEXT_STEP, needsInputRecorder, qaParentReason } from "./needs-input.ts"
 import type { Notice, NoticeIssue, NoticePr, Notifier } from "./notifier.ts";
 import type { PrReview } from "./qa.ts";
 import { isCanceledState, isWorkPart } from "./split.ts";
-import type { LoopState, MergePr, PendingMerge } from "./state.ts";
+import { type LoopState, type MergePr, type PendingMerge, reviewPassed } from "./state.ts";
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -921,12 +921,12 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         log(`${pr.partKey}: PR #${pr.number} waits (${why})`);
         continue;
       }
-      // D-013 needs the reviewer's approval too, at the same head as QA's (MET-226, D-060).
-      // A part with review no needs no reviewer approval; CI and protected paths still apply.
-      const reviewer = state.reviewerHeads?.[pr.partId];
+      // D-013 needs the part's one review pass too (MET-226, D-060, D-102): an approval, or a
+      // send-back the builder has fixed. A part with review no needs no reviewer; CI and
+      // protected paths still apply.
       if (
         (await (deps.reviewRequired?.(pr, entry) ?? true)) &&
-        (reviewer?.verdict !== "approved" || reviewer.sha !== status.headRefOid)
+        !reviewPassed(state.reviewerHeads?.[pr.partId], status.headRefOid)
       ) {
         log(`${pr.partKey}: PR #${pr.number} waits (reviewer approval pending)`);
         continue;

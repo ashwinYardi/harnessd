@@ -141,16 +141,8 @@ function deps(adapter: HarnessAdapter) {
   return { adapter, agent, cwd: "/repo" };
 }
 
-test("the prompt carries the brief, findings, round, D-011 triggers and reply contract", () => {
-  const earlier = finding({ text: "An earlier finding.", kind: "code" });
-  const prompt = buildReviewDecisionPrompt({
-    agent,
-    part,
-    findings: open,
-    round: 2,
-    maxRounds: 5,
-    earlierFindings: [earlier],
-  });
+test("the prompt carries the brief, findings, the one-pass rule, D-011 triggers and reply contract", () => {
+  const prompt = buildReviewDecisionPrompt({ agent, part, findings: open, round: 1 });
   for (const text of [
     "You are coordinator, the harnessd coordinator agent.",
     "**Goal**",
@@ -166,8 +158,8 @@ test("the prompt carries the brief, findings, round, D-011 triggers and reply co
     "R2",
     "packages/daemon/src/coordinator/state.ts:40",
     "design",
-    "Round 2 of 5",
-    "An earlier finding.",
+    "## One review pass",
+    "The builder fixes these findings once; QA then checks the fix, and no re-review runs (D-102).",
     "A design finding alone is no trigger",
     '"decision": "fix"',
     '"decision": "escalate"',
@@ -311,7 +303,7 @@ test("a malformed escalation in prose falls back to fix with no hints", async ()
   const prose = `Here is the decision:\n${escalateReply("money")}\nThat is all.`;
   const lines: string[] = [];
   const result = await decideReview(
-    { part, findings: open, round: 1, maxRounds: 5 },
+    { part, findings: open, round: 1 },
     { ...deps(adapterReplying(prose).adapter), log: (line) => lines.push(line) },
   );
   assert.deepEqual(result.decision, { decision: "fix", hints: [] });
@@ -326,7 +318,7 @@ test("a valid escalation rejects a findings field instead of asking the human", 
   if (!parsed.ok) assert.match(parsed.error, /unknown key "findings"/);
 
   const result = await decideReview(
-    { part, findings: open, round: 1, maxRounds: 5 },
+    { part, findings: open, round: 1 },
     deps(adapterReplying(reply).adapter),
   );
   assert.deepEqual(result.decision, { decision: "fix", hints: [] });
@@ -335,7 +327,7 @@ test("a valid escalation rejects a findings field instead of asking the human", 
 
 test("invalid JSON and a schema error fall back to fix with no hints", async () => {
   const invalid = await decideReview(
-    { part, findings: open, round: 1, maxRounds: 5 },
+    { part, findings: open, round: 1 },
     deps(adapterReplying("not json").adapter),
   );
   assert.deepEqual(invalid.decision, { decision: "fix", hints: [] });
@@ -343,7 +335,7 @@ test("invalid JSON and a schema error fall back to fix with no hints", async () 
   assert.deepEqual(invalid.tokens, RUN_TOKENS);
 
   const schema = await decideReview(
-    { part, findings: open, round: 1, maxRounds: 5 },
+    { part, findings: open, round: 1 },
     deps(
       adapterReplying(JSON.stringify({ decision: "fix", findings: [{ id: "R1", hint: "Fix." }] }))
         .adapter,
@@ -356,7 +348,7 @@ test("invalid JSON and a schema error fall back to fix with no hints", async () 
 test("decideReview logs each failure and counts no review failure", async () => {
   const lines: string[] = [];
   const result = await decideReview(
-    { part, findings: open, round: 1, maxRounds: 5 },
+    { part, findings: open, round: 1 },
     { ...deps(adapterReplying("no JSON here").adapter), log: (line) => lines.push(line) },
   );
   assert.deepEqual(result.decision, { decision: "fix", hints: [] });
@@ -370,7 +362,7 @@ test("decideReview logs each failure and counts no review failure", async () => 
 test("an escalation without a trigger is logged and sent back as fix", async () => {
   const lines: string[] = [];
   const result = await decideReview(
-    { part, findings: open, round: 1, maxRounds: 5 },
+    { part, findings: open, round: 1 },
     { ...deps(adapterReplying(escalateReply(undefined)).adapter), log: (line) => lines.push(line) },
   );
   assert.deepEqual(result.decision, { decision: "fix", hints: [] });
@@ -380,17 +372,14 @@ test("an escalation without a trigger is logged and sent back as fix", async () 
 
 test("decideReview builds a read-only coordinator task with the 50 turn cap and returns usage", async () => {
   const { adapter, tasks } = adapterReplying(fixReply());
-  const result = await decideReview(
-    { part, findings: open, round: 2, maxRounds: 5, earlierFindings: [finding()] },
-    deps(adapter),
-  );
+  const result = await decideReview({ part, findings: open, round: 1 }, deps(adapter));
   assert.equal(tasks.length, 1);
   const task = tasks[0];
   assert.ok(task);
   assert.equal(task.readOnly, true);
   assert.equal(task.maxTurns, 50);
   assert.equal(task.role, undefined);
-  assert.match(task.prompt, /Round 2 of 5/);
+  assert.match(task.prompt, /## One review pass/);
   assert.deepEqual(result.decision, {
     decision: "fix",
     hints: [
@@ -411,7 +400,7 @@ test("a failed run falls back to fix and marks the D-048 switch", async () => {
   ] as const) {
     const lines: string[] = [];
     const result = await decideReview(
-      { part, findings: open, round: 1, maxRounds: 5 },
+      { part, findings: open, round: 1 },
       { ...deps(adapterReplying(reply).adapter), log: (line) => lines.push(line) },
     );
     assert.deepEqual(result.decision, { decision: "fix", hints: [] });
@@ -451,7 +440,6 @@ test("only open blocking findings are numbered and parsed", () => {
     part,
     findings,
     round: 1,
-    maxRounds: 5,
   });
   assert.match(prompt, /R2 \(packages\/daemon\/src\/coordinator\/state.ts:40, design\)/);
   assert.doesNotMatch(prompt, /A nit\./);
@@ -478,10 +466,7 @@ test("the run usage is empty when the adapter sends no usage event", async () =>
       };
     },
   };
-  const result = await decideReview(
-    { part, findings: open, round: 1, maxRounds: 5 },
-    deps(adapter),
-  );
+  const result = await decideReview({ part, findings: open, round: 1 }, deps(adapter));
   assert.equal(result.usageUnknown, true);
   assert.deepEqual(result.tokens, emptyTokenUsage());
 });
