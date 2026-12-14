@@ -126,3 +126,15 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 **Harness default**: the model and effort that `[harnesses.<id>] model` and `effort` set. An agent with no model or effort of its own runs them; without them the harness CLI picks (MET-343). _Avoid_: default model, when you mean the CLI's own pick.
 
 **Teammate character.** A saved random Open Peeps preset from a curated mixed set. It stays stable across restarts, and its expression follows the teammate’s state. A rename gives a new character.
+
+**Kind**: what the loop does with a run: `builder`, `reviewer`, `qa`, `advisor` or `coordinator`. Kinds are fixed in code (D-101). _Avoid_: type, role, when you mean the kind.
+
+**Role**: a duty in a Project, with its kind, skills, instructions and file areas, such as `backend` or `docs`. Roles are Project data; the five default roles are presets (D-101). _Avoid_: lane, position.
+
+**Agent level**: `junior` or `senior` on an agent. It sets which agent on a role gets a part (D-101). _Avoid_: seniority, lane, tier.
+
+**Workflow**: a Project's ordered list of stages that each parent goes through. Today's loop is the default workflow (D-101). _Avoid_: pipeline, process.
+
+**Stage**: one step of a workflow: a kind, a role, when it runs, what passes it, a maximum number of rounds and where a failure goes (D-101). _Avoid_: step, phase.
+
+**Workflow version**: one saved state of a Project's workflow. A parent keeps the version it started on until it leaves the loop (D-101). _Avoid_: revision, when you mean the team revision.
