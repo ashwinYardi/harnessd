@@ -399,6 +399,41 @@ test("checkPlan rejects qa verify on a frontend part or a part with no Verify co
   }
 });
 
+test("checkPlan requires repo QA for a custom builder role that owns a UI sub-area (MET-1064 case C1)", () => {
+  const roles = resolveRoles({
+    roles: { widgets: { kind: "builder", areas: ["packages/ui/app/src/views/**"] } },
+  });
+  const part: PlanPart = {
+    role: "widgets",
+    qa: "verify",
+    review: "yes",
+    title: "Update Team",
+    size: "S",
+    goal: "Update Team.",
+    files: ["packages/ui/app/src/views/Team.tsx"],
+    steps: ["Update Team."],
+    verify: [{ run: "pnpm test", expect: "pass" }],
+    doneWhen: [],
+    outOfScope: "API",
+    scopeReason: "UI",
+  };
+  const errors = checkPlan(
+    [part],
+    { key: "MET-1047", doneWhen: [] } as Issue,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    roles,
+  );
+  assert.ok(
+    errors.some((error) => error.rule === "qa_mode"),
+    text(errors),
+  );
+  assert.match(text(errors), /a widgets part needs repo QA/);
+});
+
 test("checkPlan rejects qa none on a frontend part and allows it on backend and docs parts (D-084)", () => {
   const frontend = parsePlanReply(
     reply([brief({ role: "frontend", qa: "none", files: ["packages/ui/app/src/x.tsx"] })]),

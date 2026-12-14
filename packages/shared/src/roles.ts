@@ -279,10 +279,51 @@ export function matchesRoleArea(file: string, areas: readonly string[]): boolean
   return matched;
 }
 
-/** True when a role's areas cover the UI file area (D-071, D-101). */
+const UI_AREA_PREFIX = "packages/ui/";
+
+/** Representative UI paths, plus a witness built from each positive area glob. */
+const UI_AREA_SAMPLES = [
+  "packages/ui/x.tsx",
+  "packages/ui/app/x.tsx",
+  "packages/ui/app/src/x.tsx",
+  "packages/ui/app/src/views/x.tsx",
+  "packages/ui/app/src/views/Team.tsx",
+  "packages/ui/src/x.tsx",
+];
+
+function isUiAreaPath(path: string): boolean {
+  const normalized = repoPath(path);
+  return normalized.startsWith(UI_AREA_PREFIX) && !normalized.endsWith(".md");
+}
+
+/** A concrete path that matches one area glob, with wildcards replaced by plain text. */
+function globWitness(glob: string): string {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob[i] as string;
+    if (ch === "*") {
+      if (glob[i + 1] === "*") {
+        i += 1;
+        if (glob[i + 1] === "/") {
+          i += 1;
+          out += "x/";
+        } else out += "x";
+      } else out += "x";
+    } else if (ch === "?") out += "x";
+    else out += ch;
+  }
+  return out;
+}
+
+/** True when a role's areas cover any file in the UI file area (D-071, D-101). */
 export function roleHasUiArea(role: Pick<Role, "areas"> | undefined): boolean {
   if (role === undefined) return false;
-  return matchesRoleArea("packages/ui/app/src/x.tsx", role.areas);
+  const candidates = [...UI_AREA_SAMPLES];
+  for (const area of role.areas) {
+    if (area.startsWith("!") || area === "") continue;
+    candidates.push(globWitness(area));
+  }
+  return candidates.some((path) => isUiAreaPath(path) && matchesRoleArea(path, role.areas));
 }
 
 /** True when the name is one of the five preset role names. */

@@ -133,6 +133,10 @@ test("role areas match UI and backend files, exclusions in order (D-071, D-101)"
   assert.equal(roleHasUiArea(resolveRoles().backend), false);
   assert.equal(roleHasUiArea({ areas: ["docs/**"] }), false);
   assert.equal(roleHasUiArea({ areas: ["packages/ui/**"] }), true);
+  assert.equal(roleHasUiArea({ areas: ["packages/ui/app/src/views/**"] }), true);
+  assert.equal(roleHasUiArea({ areas: ["packages/ui/app/src/views/Team.tsx"] }), true);
+  assert.equal(roleHasUiArea({ areas: ["packages/ui/**/*.md"] }), false);
+  assert.equal(roleHasUiArea({ areas: ["**", "!packages/ui/**"] }), false);
   assert.equal(roleHasUiArea(undefined), false);
 });
 
