@@ -730,6 +730,32 @@ test("Ready with no Ready parent shows one plain line", async () => {
   ]);
 });
 
+test("the opening row holds only Need you and In flight; Ready and Recently finished flow below it", async () => {
+  // The rendered-page check (first-viewport-column-overflow) fails when one opening column
+  // runs far past the fold. The long lists sit in their own full-width row at 1280.
+  await renderStudio();
+  const grid = q('[data-slot="studio-grid"]');
+  expect(grid?.className).toContain("min-[1180px]:grid-flow-row-dense");
+  const opening = q('[data-slot="studio-opening"]');
+  expect(
+    [...(opening?.querySelectorAll("section[data-slot]") ?? [])]
+      .map((el) => el.getAttribute("data-slot"))
+      .filter((slot) => slot === "studio-ready" || slot === "studio-finished"),
+  ).toEqual([]);
+  expect(opening?.querySelector('[data-slot="studio-in-flight"]')).not.toBeNull();
+  const queue = q('[data-slot="studio-queue"]');
+  expect(queue?.className).toContain("min-[1180px]:col-span-2");
+  expect(queue?.querySelector('[data-slot="studio-ready"]')).not.toBeNull();
+  expect(queue?.querySelector('[data-slot="studio-finished"]')).not.toBeNull();
+  expect(q('[data-slot="studio-side"]')?.className).toContain("min-[1180px]:col-start-2");
+  // The DOM order stays the phone's column order.
+  expect([...(grid?.children ?? [])].map((el) => el.getAttribute("data-slot"))).toEqual([
+    "studio-opening",
+    "studio-queue",
+    "studio-side",
+  ]);
+});
+
 // --- All projects (MET-411, D-075) --------------------------------------------
 
 const TWO_PROJECTS = {

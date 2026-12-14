@@ -379,7 +379,14 @@ export function Studio({
             />
           </div>
         ) : (
-          <div className="grid items-start gap-6 p-6 max-md:gap-5 max-md:p-4 min-[1180px]:grid-cols-[minmax(0,1fr)_300px]">
+          // The opening row holds Need you and In flight beside Team and Merged today. The
+          // Ready queue and Recently finished flow in a row below it at 1280 (MET-1058), so
+          // no long list stretches the opening column past the fold. Dense flow puts the
+          // side column back in the opening row; on a phone the DOM order is the column.
+          <div
+            className="grid items-start gap-6 p-6 max-md:gap-5 max-md:p-4 min-[1180px]:grid-flow-row-dense min-[1180px]:grid-cols-[minmax(0,1fr)_300px]"
+            data-slot="studio-grid"
+          >
             {api.connection === "reconnecting" && (
               <PanelFault
                 className="min-[1180px]:col-span-2"
@@ -388,7 +395,7 @@ export function Studio({
                 onRetry={retryAll}
               />
             )}
-            <div className="grid min-w-0 gap-6 max-md:gap-5">
+            <div className="grid min-w-0 gap-6 max-md:gap-5" data-slot="studio-opening">
               <div className="grid gap-2">
                 {boardFault && (
                   <NeedYouFault
@@ -426,6 +433,11 @@ export function Studio({
                 // The Ready section lists the queue, so the empty state names no count.
                 readyCount={undefined}
               />
+            </div>
+            <div
+              className="grid min-w-0 items-start gap-6 max-md:gap-5 min-[1180px]:col-span-2 min-[1180px]:grid-cols-2"
+              data-slot="studio-queue"
+            >
               <ReadyPanel
                 issues={ready}
                 loading={api.board.status === "loading"}
@@ -447,7 +459,10 @@ export function Studio({
                 now={now}
               />
             </div>
-            <div className="grid min-w-0 content-start gap-4">
+            <div
+              className="grid min-w-0 content-start gap-4 min-[1180px]:col-start-2"
+              data-slot="studio-side"
+            >
               <TeamPanel
                 fault={
                   agentsFault && (
