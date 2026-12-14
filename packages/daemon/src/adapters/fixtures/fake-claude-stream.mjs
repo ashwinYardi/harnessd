@@ -149,12 +149,28 @@ function background(turn) {
   init();
   text(`msg_${turn}_a`, "Starting a background agent.");
   task(`msg_${turn}_b`, [{ id: `task_${turn}_bg`, background: true }]);
-  result("Started; I will report when it finishes.");
+  const taskId = `bg-task-${turn}`;
   later(() => {
-    toolResult(`task_${turn}_bg`, "The background agent finished.");
+    // Claude Code settles a background call at launch with a confirmation. The task keeps
+    // running; only its task notification ends it.
+    toolResult(`task_${turn}_bg`, `Background task launched. task_id=${taskId}`);
+    result("Started; I will report when it finishes.");
+  });
+  later(() => {
+    emit({
+      type: "user",
+      message: {
+        role: "user",
+        content:
+          `<task-notification>\n<task-id>${taskId}</task-id>\n` +
+          "<status>completed</status>\n" +
+          "<summary>The background agent finished.</summary>\n</task-notification>",
+      },
+      session_id: sessionId,
+    });
     text(`msg_${turn}_c`, "The background agent finished.");
     result("The background agent finished.");
-  });
+  }, delayMs * 4);
 }
 
 function quietSubagent(turn) {
@@ -171,6 +187,15 @@ function quietSubagent(turn) {
 function stall(turn) {
   init();
   text(`msg_${turn}_a`, "Working on it.");
+}
+
+/** A result arrives while a foreground subagent is open, then the process exits (R2). */
+function resultThenExit(turn) {
+  init();
+  text(`msg_${turn}_a`, "One agent is running.");
+  task(`msg_${turn}_b`, [{ id: `task_${turn}_open` }]);
+  later(() => result("One agent is running."));
+  later(() => process.exit(0), delayMs * 3);
 }
 
 function compact(turn) {
@@ -221,6 +246,7 @@ process.stdin.on("data", (chunk) => {
     else if (mode === "background" && turns === 1) background(turns);
     else if (mode === "quiet-subagent" && turns === 1) quietSubagent(turns);
     else if (mode === "stall" && turns === 1) stall(turns);
+    else if (mode === "result-then-exit" && turns === 1) resultThenExit(turns);
     else if (mode === "compact" && turns === 1) compact(turns);
     else echo(turns, body);
   }

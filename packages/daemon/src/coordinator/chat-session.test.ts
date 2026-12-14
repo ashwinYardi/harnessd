@@ -136,8 +136,16 @@ test("a background task reports into the thread after the turn ends, in its own 
   opened.session.send("start a background agent");
   const turn = await waitFor(() => results(opened.events)[0]);
   assert.equal(turn.finalText, "Started; I will report when it finishes.");
-  // The background Task is still open, so the idle reap is blocked.
-  assert.equal(opened.session.backgroundOpen(), true);
+  // The launch result settled the call, but the task keeps running; the notification ends it.
+  const launch = opened.events.find(
+    (event) =>
+      event.event?.type === "tool" &&
+      event.event.id === "task_1_bg" &&
+      event.event.status === "done",
+  );
+  assert.ok(launch !== undefined, "the launch result arrived");
+  assert.match((launch.event as { result?: string }).result ?? "", /bg-task-1/);
+  assert.equal(opened.session.backgroundOpen(), true, "the launch result does not end the task");
   await waitFor(
     () => opened.events.find((event) => event.background === true),
     2_000,
@@ -145,17 +153,25 @@ test("a background task reports into the thread after the turn ends, in its own 
   );
   const background = await waitFor(() => results(opened.events)[1], 2_000, "the background turn");
   assert.equal(background.finalText, "The background agent finished.");
-  // The background turn's tool result settled before its result.
-  assert.ok(
-    opened.events.some(
-      (event) =>
-        event.event?.type === "tool" &&
-        event.event.id === "task_1_bg" &&
-        event.event.status === "done",
-    ),
-  );
-  assert.equal(opened.session.backgroundOpen(), false);
+  assert.equal(opened.session.backgroundOpen(), false, "the task notification ended the task");
   await opened.stop();
+});
+
+test("a process that exits with a result pending settles the open call and ends the turn (R2)", async () => {
+  const opened = await open("result-then-exit");
+  opened.session.send("run one agent");
+  const result = await waitFor(() => results(opened.events)[0], 3_000, "the pending turn");
+  assert.equal(result.status, "ok");
+  assert.equal(result.finalText, "One agent is running.");
+  const interrupted = opened.events.find(
+    (event) =>
+      event.event?.type === "tool" &&
+      event.event.id === "task_1_open" &&
+      event.event.status === "interrupted",
+  );
+  assert.ok(interrupted !== undefined, "the open subagent settled as interrupted");
+  assert.equal(opened.session.busy(), false);
+  assert.equal(opened.session.live(), false);
 });
 
 test("a quiet subagent is progress, not a stall: the turn goes on and the process is kept", async () => {

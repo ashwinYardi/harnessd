@@ -98,9 +98,9 @@ export interface ChatSession {
   stop(): Promise<void>;
   /** True while an owner or harness-started turn runs. */
   busy(): boolean;
-  /** True while a background call is open after its turn ended. */
+  /** True while a task a turn launched in the background is still running (D-101). */
   backgroundOpen(): boolean;
-  /** When the oldest open background call started, if any. */
+  /** When the oldest running background task started, if any. */
   backgroundSince(): number | undefined;
   /** The last turn or background event. */
   lastActivity(): number;

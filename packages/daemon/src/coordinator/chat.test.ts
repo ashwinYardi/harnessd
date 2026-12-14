@@ -32,10 +32,16 @@ import {
   summaryFromItems,
 } from "./chat.ts";
 import { linearAdoptionNote } from "./chat-prompt.ts";
-import type { ChatSession, ChatSessionEvent, ChatSessionOptions } from "./chat-session.ts";
+import {
+  type ChatSession,
+  type ChatSessionEvent,
+  type ChatSessionOptions,
+  createClaudeChatSession,
+} from "./chat-session.ts";
 import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
 
 const FAKE_CLAUDE = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
+const LIVE_FIXTURE = join(import.meta.dirname, "../adapters/fixtures/fake-claude-stream.mjs");
 const CLAUDE_FIXTURES = join(import.meta.dirname, "../../test/fixtures/claude");
 
 const roots: string[] = [];
@@ -310,6 +316,32 @@ class FakeSession implements ChatSession {
   endBackground(): void {
     this.#background = false;
   }
+
+  /** A background call starts while the owner turn runs; the task outlives the turn. */
+  launchBackground(id: string): void {
+    this.#background = true;
+    this.tool(id, "Task", "subagent", "running", {
+      description: "long job",
+      run_in_background: true,
+    });
+  }
+
+  /** Claude Code's launch confirmation settles the call; the task keeps running (R1). */
+  settleLaunch(id: string): void {
+    this.tool(id, "Task", "subagent", "done", {
+      description: "long job",
+      run_in_background: true,
+    });
+  }
+
+  /** The task notification starts a harness-started turn and carries the report. */
+  reportBackground(id: string, text: string): void {
+    this.#busy = true;
+    this.emit({ background: true });
+    this.text(text);
+    this.finish(text);
+    this.#background = false;
+  }
 }
 
 function fakeSessions(): { sessions: FakeSession[]; factory: ChatSessionFactory } {
@@ -376,6 +408,8 @@ function makeChat(options: {
   linear?: () => LinearConfig | undefined;
   /** A Project chat: its folder and name (MET-407). */
   project?: { dir: string; name: string };
+  /** The coordinator harness at each post, for a switch between turns. */
+  harnessNow?: () => HarnessId;
   /** A live session factory; a test that drives live turns passes one (D-101). */
   session?: ChatSessionFactory | false;
   sessionIdleMs?: number;
@@ -411,7 +445,12 @@ function makeChat(options: {
       ? {}
       : { linearKeyConnected: options.linearKeyConnected }),
     config: () =>
-      config(options.harness ?? "claude-code", options.fallback, options.fallbacks, options.linear),
+      config(
+        options.harnessNow?.() ?? options.harness ?? "claude-code",
+        options.fallback,
+        options.fallbacks,
+        options.linear,
+      ),
     ...(options.held === undefined ? {} : { held: options.held }),
     adapters: () => adapters,
     bus,
@@ -1534,12 +1573,14 @@ test("the idle reap stops the live process and the next message resumes it (D-10
   await idle(h.chat);
 });
 
-test("an open background task blocks the idle reap (D-101)", async () => {
+test("an open background task blocks the idle reap until its notification (D-101, R1)", async () => {
   const { home, repo } = await tempRoot();
   const live = fakeSessions();
   const h = makeChat({ home, repo, session: live.factory, sessionIdleMs: 30 });
   await h.chat.post({ text: "Start.", idempotencyKey: "key-bg-idle-1" });
   const session = await waitFor(() => live.sessions[0], 2_000, "the live session");
+  session.launchBackground("bg-idle");
+  session.settleLaunch("bg-idle");
   session.finish("Started.");
   await waitForAsync(
     async () =>
@@ -1549,17 +1590,25 @@ test("an open background task blocks the idle reap (D-101)", async () => {
     2_000,
     "the owner turn",
   );
-  session.beginBackground();
+  // The launch result settled the call; the task is still open, so the idle reap waits.
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(session.stopped, 0, "a background task blocks the idle reap");
   assert.equal(session.live(), true);
-  session.tool("bg-idle", "Task", "subagent", "done", {
-    description: "long job",
-    run_in_background: true,
-  });
-  session.text("Background done.");
-  session.finish("Background done.");
-  session.endBackground();
+  session.reportBackground("bg-idle", "Background done.");
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "turn" && item.origin === "background" && item.state === "ended",
+      ),
+    2_000,
+    "the background report",
+  );
+  assert.ok(
+    (await h.chat.history()).items.some(
+      (item) => item.type === "assistant" && item.text === "Background done.",
+    ),
+  );
+  // The report closed the task, so the idle reap may now stop the process.
   await waitFor(() => (session.stopped > 0 ? true : undefined), 2_000, "the idle reap");
   // The reap writes the kept session id after it stops the process; let it land.
   await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1605,6 +1654,104 @@ test("stop interrupts a live turn and keeps the process and session (D-101)", as
   assert.equal((last as { state?: string }).state, "stopped");
   assert.equal(session.stopped, 0, "the process was not killed");
   assert.equal(session.live(), true);
+});
+
+test("a process that exits with a result pending ends the turn and runs the queued message (R2)", async () => {
+  const { home, repo } = await tempRoot();
+  await mkdir(repo, { recursive: true });
+  let spawned = 0;
+  const h = makeChat({
+    home,
+    repo,
+    session: (options) =>
+      createClaudeChatSession({
+        ...options,
+        bin: process.execPath,
+        args: [LIVE_FIXTURE],
+        killGraceMs: 100,
+        env: {
+          ...options.env,
+          FAKE_CLAUDE_STREAM_MODE: spawned++ === 0 ? "result-then-exit" : "echo",
+          FAKE_CLAUDE_STREAM_DELAY_MS: "20",
+        },
+      }),
+  });
+  await h.chat.post({ text: "First.", idempotencyKey: "key-exit-1" });
+  const queued = await h.chat.post({ text: "Second.", idempotencyKey: "key-exit-2" });
+  assert.equal(queued.delivery, "queued");
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "assistant" && item.text === "One agent is running.",
+      ),
+    4_000,
+    "the pending turn to end",
+  );
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "assistant" && item.text === "Reply: Second.",
+      ),
+    4_000,
+    "the queued turn",
+  );
+  const items = (await h.chat.history()).items;
+  assert.ok(
+    items.some(
+      (item) =>
+        item.type === "tool" && item.callId === "task_1_open" && item.status === "interrupted",
+    ),
+    "the open subagent settled as interrupted",
+  );
+  assert.ok(items.some((item) => item.type === "turn" && item.state === "ended"));
+  // The echo session is still live; stop its process so the test runner can exit.
+  await h.chat.reap();
+});
+
+test("a switch to a per-turn harness reaps the live process and a switch back starts cold (R3)", async () => {
+  const { home, repo } = await tempRoot();
+  let harness: HarnessId = "claude-code";
+  const claude = fakeAdapter("claude-code");
+  const codex = fakeAdapter("codex");
+  const live = fakeSessions();
+  const h = makeChat({
+    home,
+    repo,
+    harnessNow: () => harness,
+    adapters: { "claude-code": claude.adapter, codex: codex.adapter },
+    session: live.factory,
+  });
+  await h.chat.post({ text: "One.", idempotencyKey: "key-switch-live-1" });
+  const first = await waitFor(() => live.sessions[0], 2_000, "the live session");
+  first.finish("One reply.");
+  await idle(h.chat);
+
+  harness = "codex";
+  await h.chat.post({ text: "Two.", idempotencyKey: "key-switch-live-2" });
+  const codexRun = await waitFor(() => codex.runs[0], 2_000, "the codex run");
+  assert.equal(first.stopped, 1, "the live process is reaped on the switch");
+  assert.equal(first.live(), false);
+  assert.equal(codexRun.task.resumeSessionId, undefined);
+  assert.match(codexRun.task.prompt, /# Coordinator chat/);
+  codexRun.start();
+  codexRun.finish({ text: "Two reply.", sessionId: "codex-1" });
+  await idle(h.chat);
+
+  harness = "claude-code";
+  await h.chat.post({ text: "Three.", idempotencyKey: "key-switch-live-3" });
+  const second = await waitFor(
+    () =>
+      live.sessions[1] !== undefined && live.sessions[1].sent.length > 0
+        ? live.sessions[1]
+        : undefined,
+    2_000,
+    "the new live session's turn",
+  );
+  assert.equal(live.sessions.length, 2, "a switch back starts a new process");
+  assert.equal(second.options.resumeSessionId, undefined, "the switch back is cold");
+  assert.match(second.sent[0] ?? "", /# Coordinator chat/);
+  second.finish("Three reply.");
+  await idle(h.chat);
 });
 
 // MET-1025: the windowed history reads.

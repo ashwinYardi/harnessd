@@ -694,7 +694,10 @@ function createThreadChat(
   /** Owner messages held until the running turn ends (D-101). */
   const queued: QueuedMessage[] = [];
   /** Background calls that outlived their turn, for the 2-hour safe-point stop (D-101). */
-  const backgroundCalls = new Map<string, { call: OpenCall; turnId: string }>();
+  const backgroundCalls = new Map<
+    string,
+    { call: OpenCall; turnId: string; session: ChatSession | undefined }
+  >();
   /** Session events are handled in order, one store append at a time. */
   let sessionQueue = Promise.resolve();
   let idleTimer: NodeJS.Timeout | undefined;
@@ -856,7 +859,7 @@ function createThreadChat(
       // D-101: a live session keeps a background task open past the turn; its own result
       // arrives in a harness-started turn later. The background stop settles it instead.
       if (!all && live.live && call.background === true) {
-        backgroundCalls.set(callId, { call, turnId: live.turnId });
+        backgroundCalls.set(callId, { call, turnId: live.turnId, session });
         continue;
       }
       await append(t, {
@@ -1191,9 +1194,16 @@ function createThreadChat(
     const { model, effort } = configOnHarness(live.agent, live.harness);
     const key = `${live.harness}|${model ?? ""}|${effort ?? ""}`;
     if (session !== undefined && sessionKey !== key) await reapLiveSession();
+    // A process that exited on its own is a lost session (D-101). Do not restart the same
+    // object: its argv and env are from the old turn. A new session resumes from the meta.
+    if (session !== undefined && !session.live()) {
+      session = undefined;
+      sessionKey = undefined;
+    }
     if (session === undefined) {
       const factory: ChatSessionFactory = options.session as ChatSessionFactory;
-      const created = factory({
+      let created: ChatSession | undefined;
+      const next = factory({
         worktree: options.repoDir,
         bin: options.claudeBin ?? env.HARNESSD_CLAUDE_BIN ?? "claude",
         env: chatEnv(),
@@ -1206,11 +1216,12 @@ function createThreadChat(
         ...(t.meta.sessionId === undefined ? {} : { resumeSessionId: t.meta.sessionId }),
         ...(options.sessionStallMs === undefined ? {} : { stallMs: options.sessionStallMs }),
         ...(options.sessionTurnMs === undefined ? {} : { turnBudgetMs: options.sessionTurnMs }),
-        onEvent: (event) => onSessionEvent(t, event),
+        onEvent: (event) => onSessionEvent(t, event, created),
         log: options.log,
       });
-      if (created === undefined) return undefined;
-      session = created;
+      if (next === undefined) return undefined;
+      created = next;
+      session = next;
       sessionKey = key;
     }
     if (!session.live()) session.start();
@@ -1339,9 +1350,11 @@ function createThreadChat(
    * Routes one live session event to the owner turn or the harness-started turn (D-101).
    * One queue keeps a fast event stream from interleaving store appends.
    */
-  function onSessionEvent(t: ThreadStore, event: ChatSessionEvent): void {
+  function onSessionEvent(t: ThreadStore, event: ChatSessionEvent, owner?: ChatSession): void {
     sessionQueue = sessionQueue
       .then(async () => {
+        // A replaced or reaped session must not report into the thread's next turn.
+        if (event.exit === undefined && owner !== undefined && owner !== session) return;
         if (event.background === true) {
           await startBackgroundTurn(t);
           return;
@@ -1370,12 +1383,28 @@ function createThreadChat(
           await finishTurn(t, live, event.result);
           return;
         }
-        if (event.exit !== undefined && current === undefined && background === undefined) {
-          // A process that exits between turns is a lost session (D-101); the next turn
-          // starts it again with --resume.
-          session = undefined;
-          sessionKey = undefined;
-          armIdle();
+        if (event.exit !== undefined) {
+          // A process that exits between turns is a lost session (D-101); its background
+          // tasks are over, so they settle interrupted, and the next turn starts with
+          // --resume.
+          for (const [callId, entry] of backgroundCalls) {
+            if (owner !== undefined && entry.session !== owner) continue;
+            await append(t, {
+              type: "tool",
+              turnId: entry.turnId,
+              callId,
+              tool: entry.call.tool,
+              args: entry.call.args,
+              status: "interrupted",
+              ...entry.call.meta,
+            });
+            backgroundCalls.delete(callId);
+          }
+          if (session === owner) {
+            session = undefined;
+            sessionKey = undefined;
+            armIdle();
+          }
         }
       })
       .catch((error: unknown) => {
@@ -1788,11 +1817,16 @@ function createThreadChat(
 
   async function pause(): Promise<void> {
     if (admission !== undefined) await admission.answer.catch(() => undefined);
-    if (session !== undefined) {
-      const previous = session;
-      session = undefined;
-      sessionKey = undefined;
-      await previous.stop();
+    const active = session;
+    if (active !== undefined) {
+      // Keep the session reference until its cancelled result settles the running turn.
+      await active.stop();
+      if (current !== undefined) await current.done;
+      if (background !== undefined) await background.done;
+      if (session === active) {
+        session = undefined;
+        sessionKey = undefined;
+      }
     }
     if (current !== undefined) await cancelTurn(current);
     if (background !== undefined) await cancelTurn(background);
