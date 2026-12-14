@@ -174,6 +174,41 @@ export function claudeArgs(task: Task, options: ClaudeCodeOptions = {}, cwd?: st
   return args;
 }
 
+/**
+ * Builds the argv for a live Claude Code stream-json session (D-101): the prompt arrives as
+ * user messages on stdin, and the process stays between turns. A resumed session adds
+ * `--resume <id>`. The D-031 isolation flags and the D-076/D-077 full toolset stay: no
+ * `--tools` or `--disallowedTools`, no owner settings.
+ */
+export function claudeSessionArgs(
+  options: {
+    resumeSessionId?: string;
+    model?: string;
+    effort?: string;
+    permissionMode?: string;
+    skipPermissions?: boolean;
+  },
+  cwd?: string,
+): string[] {
+  const args = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    // MET-278: stream text as it is written, so the chat shows a turn before it ends.
+    "--include-partial-messages",
+    ...isolationArgs(cwd),
+  ];
+  if (options.resumeSessionId !== undefined) args.push("--resume", options.resumeSessionId);
+  if (options.model) args.push("--model", options.model);
+  if (options.effort) args.push("--effort", options.effort);
+  if (options.permissionMode) args.push("--permission-mode", options.permissionMode);
+  if (options.skipPermissions) args.push("--dangerously-skip-permissions");
+  return args;
+}
+
 export function createClaudeCodeAdapter(options: ClaudeCodeOptions = {}): HarnessAdapter {
   return {
     id: "claude-code",
@@ -195,7 +230,7 @@ export function createClaudeCodeAdapter(options: ClaudeCodeOptions = {}): Harnes
 }
 
 /** Turns Claude Code stream-json lines into adapter events and tracks run totals. */
-class StreamJsonParser implements LineParser {
+export class StreamJsonParser implements LineParser {
   sessionId: string | undefined;
   finalText: string | undefined;
   costUsd: number | undefined;

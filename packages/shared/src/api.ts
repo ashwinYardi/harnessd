@@ -510,10 +510,15 @@ export interface CoordinatorItemBase {
   turnId: string;
 }
 
+/** How a message reached the running turn (D-101): handed over now, or held until it ends. */
+export type CoordinatorMessageDelivery = "steered" | "queued";
+
 /** A message the owner sent. */
 export interface CoordinatorUserItem extends CoordinatorItemBase {
   type: "user";
   text: string;
+  /** D-101: set when a turn was already running; an old item has none and reads as a turn start. */
+  delivery?: CoordinatorMessageDelivery;
 }
 
 /** A reply the coordinator finished. Streaming text is ephemeral and never stored. */
@@ -557,6 +562,11 @@ export interface CoordinatorTurnItem extends CoordinatorItemBase {
   type: "turn";
   state: "started" | "ended" | "stopped" | "failed";
   error?: string;
+  /**
+   * D-101: `background` marks a turn the harness started by itself after an earlier turn ended
+   * (a task result or a task notification). An old or owner-started turn has none.
+   */
+  origin?: "background";
 }
 
 /** A summary that replaces earlier messages after the context budget was reached. */
@@ -641,6 +651,12 @@ export interface CoordinatorMessageAccepted {
   messageId: string;
   turnId: string;
   seq: number;
+  /**
+   * D-101: `steered` when the harness took the message now (the turn it started, or the live
+   * session's stdin), `queued` when the daemon holds it until the running turn ends. An old
+   * client ignores it, and an old daemon sends none.
+   */
+  delivery?: CoordinatorMessageDelivery;
 }
 
 /** POST /api/coordinator/stop. */

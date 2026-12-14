@@ -8,6 +8,7 @@ import type {
   AdapterRun,
   CoordinatorItem,
   CoordinatorMessageAccepted,
+  CoordinatorMessageDelivery,
   CoordinatorMessageRequest,
   CoordinatorMessagesView,
   CoordinatorNoticeItem,
@@ -37,6 +38,12 @@ import type { EventBus } from "../server/events.ts";
 import { HttpError, JsonResult, type Route } from "../server/router.ts";
 import { buildChatPrompt, linearAdoptionNote } from "./chat-prompt.ts";
 import {
+  type ChatSession,
+  type ChatSessionEvent,
+  type ChatSessionOptions,
+  runsInBackground,
+} from "./chat-session.ts";
+import {
   coordinatorThreadDir,
   type NewCoordinatorItem,
   openThreadStore,
@@ -47,6 +54,12 @@ import { configOnHarness } from "./limits.ts";
 
 /** After a turn at or over this context size, the thread compacts (D-074). No config key. */
 export const CONTEXT_BUDGET = 150_000;
+
+/** An idle live session is stopped after this long, and the next message resumes it (D-101). */
+export const CHAT_SESSION_IDLE_MS = 30 * 60_000;
+
+/** The D-033 safe point waits this long for open background tasks before stopping them (D-101). */
+export const CHAT_UPDATE_WAIT_MS = 2 * 60 * 60_000;
 
 /**
  * The harnesses the chat runs on (D-074, D-076, D-077). Each runs with its full toolset in the
@@ -133,7 +146,27 @@ export interface CoordinatorChatOptions {
    * Called at most once per change, after the turn's state moved.
    */
   onTurnChange?: (running: boolean) => void;
+  /** The configured `claude` binary; defaults to $HARNESSD_CLAUDE_BIN, then `claude`. */
+  claudeBin?: string;
+  /** `--permission-mode` for the live Claude Code session (D-076). */
+  permissionMode?: string;
+  /** Adds `--dangerously-skip-permissions` to the live session (D-076). */
+  skipPermissions?: boolean;
+  /**
+   * The live session factory (D-101). The daemon passes the Claude Code live session; tests
+   * inject a fake. Unset or `false` keeps today's per-turn transport for every harness.
+   */
+  session?: ChatSessionFactory | false;
+  /** Tests shorten the idle reap. Default CHAT_SESSION_IDLE_MS (30 min). */
+  sessionIdleMs?: number;
+  /** Tests shorten the live session's no-output watchdog. Default STALL_MS (10 min). */
+  sessionStallMs?: number;
+  /** Tests shorten one live turn's budget. Default CHAT_SESSION_TURN_MS (30 min). */
+  sessionTurnMs?: number;
 }
+
+/** Builds one live session for a thread. */
+export type ChatSessionFactory = (options: ChatSessionOptions) => ChatSession | undefined;
 
 interface ThreadChat {
   /** Validates, stores the user message and queues the turn. */
@@ -148,8 +181,8 @@ interface ThreadChat {
     turn?: CoordinatorMessageAccepted;
   }>;
   /**
-   * Starts one survey and proposal turn (MET-460, D-074). A running turn answers 409 busy.
-   * It runs while the Project is in setup, because linear.adopted can itself keep it there.
+   * Starts one survey and proposal turn (MET-460, D-074). A running turn is steered or
+   * queued like any other message (D-101).
    */
   proposeLinear(): Promise<CoordinatorMessageAccepted>;
   /**
@@ -172,18 +205,20 @@ interface ThreadChat {
    * the MET-1025 window, before and types reads.
    */
   history(query?: number | HistoryQuery): Promise<CoordinatorMessagesView>;
-  /** Kills the turn's process tree and keeps the session id (D-048). */
+  /** Kills the requested thread's turn, or interrupts it and keeps the live session (D-101). */
   stop(input: CoordinatorStopRequest): Promise<{ turnId: string; stopped: true }>;
   /** The ctl shim the chat uses, when the running CLI was resolved. */
   ctlCommand(): CtlCommand | undefined;
   /** Settles a turn a previous daemon left open. Called before the first message. */
   recover(): Promise<void>;
-  /** True while a turn or its compaction runs. A self-update waits for it (D-033). */
+  /** True while a turn, its compaction or an open background task runs (D-033). */
   running(): boolean;
   /** Cancels an admitted turn or compaction when the daemon is paused. */
   pause(): Promise<void>;
   /** The running turn's id, for diagnostics. */
   turnId(): string | undefined;
+  /** Stops the live session on archive, keeping the session id for a later cold resume. */
+  reap(): Promise<void>;
   close(): void;
 }
 
@@ -206,6 +241,8 @@ interface OpenCall {
   args: unknown;
   /** D-083: the call's kind fields, kept so an interrupted settle carries them too. */
   meta: ToolMeta;
+  /** D-101: the harness runs this call in the background, so it may outlive the turn. */
+  background?: boolean;
 }
 
 type ToolMeta = Pick<CoordinatorToolItem, "kind" | "label" | "todos" | "parentId">;
@@ -223,8 +260,15 @@ function toolMeta(event: ToolMeta): ToolMeta {
 interface LiveTurn {
   turnId: string;
   messageId: string;
+  /** D-101: an owner message or a harness-started background turn. */
+  origin: "owner" | "background";
   harness: HarnessId;
+  /** The harness's adapter; a live session uses it only as a cold-start fallback. */
   adapter: HarnessAdapter;
+  /** D-101: this turn runs on the thread's live session when one is available. */
+  live: boolean;
+  /** The resolved coordinator agent, for the live session's model and effort. */
+  agent: ResolvedAgentConfig;
   model?: string;
   /** The effort level the turn passes (MET-343). */
   effort?: string;
@@ -242,6 +286,13 @@ interface LiveTurn {
   result?: RunResult;
   done: Promise<void>;
   finish: () => void;
+}
+
+/** One owner message waiting for the running turn to end (D-101). */
+interface QueuedMessage {
+  text: string;
+  messageId: string;
+  turnId: string;
 }
 
 interface SavedAnswer {
@@ -634,6 +685,19 @@ function createThreadChat(
   const { command: ctlCommand, error: shimError } = ctl;
   const { workspace: vaultDir } = vaultDirs(options.globalDir, options.repoDir, options.projectDir);
   let current: LiveTurn | undefined;
+  /** The harness-started turn that is recording a background task's report (D-101). */
+  let background: LiveTurn | undefined;
+  /** The thread's live harness process, when its harness keeps one (D-101). */
+  let session: ChatSession | undefined;
+  /** The harness, model and effort the live process was started with. */
+  let sessionKey: string | undefined;
+  /** Owner messages held until the running turn ends (D-101). */
+  const queued: QueuedMessage[] = [];
+  /** Background calls that outlived their turn, for the 2-hour safe-point stop (D-101). */
+  const backgroundCalls = new Map<string, { call: OpenCall; turnId: string }>();
+  /** Session events are handled in order, one store append at a time. */
+  let sessionQueue = Promise.resolve();
+  let idleTimer: NodeJS.Timeout | undefined;
   /** Reservations made synchronously, before the first await of a POST (R1). */
   let admission: Admission | undefined;
   const saved = new Map<string, SavedAnswer>();
@@ -773,20 +837,28 @@ function createThreadChat(
     turnId: string,
     state: CoordinatorTurnItem["state"],
     error?: string,
+    origin?: "owner" | "background",
   ): Promise<CoordinatorTurnItem> {
     const item = (await t.append({
       type: "turn",
       turnId,
       state,
       ...(error === undefined ? {} : { error }),
+      ...(origin === "background" ? { origin: "background" as const } : {}),
     })) as CoordinatorTurnItem;
     publish(item);
     return item;
   }
 
   /** Every call still running in this turn settles as interrupted before the end record. */
-  async function settleOpenCalls(t: ThreadStore, live: LiveTurn): Promise<void> {
+  async function settleOpenCalls(t: ThreadStore, live: LiveTurn, all = false): Promise<void> {
     for (const [callId, call] of live.openCalls) {
+      // D-101: a live session keeps a background task open past the turn; its own result
+      // arrives in a harness-started turn later. The background stop settles it instead.
+      if (!all && live.live && call.background === true) {
+        backgroundCalls.set(callId, { call, turnId: live.turnId });
+        continue;
+      }
       await append(t, {
         type: "tool",
         turnId: live.turnId,
@@ -804,6 +876,8 @@ function createThreadChat(
     turnId: string,
     messageId: string,
     chosen: { harness: HarnessId; adapter: HarnessAdapter; agent: ResolvedAgentConfig },
+    origin: "owner" | "background" = "owner",
+    liveSession = false,
   ): LiveTurn {
     let finish: () => void = () => undefined;
     const done = new Promise<void>((resolve) => {
@@ -814,8 +888,11 @@ function createThreadChat(
     return {
       turnId,
       messageId,
+      origin,
       harness: chosen.harness,
       adapter: chosen.adapter,
+      live: liveSession,
+      agent: chosen.agent,
       ...(model === undefined ? {} : { model }),
       ...(effort === undefined ? {} : { effort }),
       started: false,
@@ -827,8 +904,12 @@ function createThreadChat(
       tokens: emptyTokenUsage(),
       done,
       finish: () => {
-        current = undefined;
-        options.onTurnChange?.(false);
+        if (origin === "owner") {
+          current = undefined;
+          options.onTurnChange?.(false);
+        } else {
+          background = undefined;
+        }
         finish();
       },
     };
@@ -837,9 +918,11 @@ function createThreadChat(
   async function handleEvent(t: ThreadStore, live: LiveTurn, event: AdapterEvent): Promise<void> {
     switch (event.type) {
       case "start":
-        live.started = true;
         live.pid = event.pid;
-        await turnRecord(t, live.turnId, "started");
+        // A live session is already marked started when its first message was written.
+        if (live.started) return;
+        live.started = true;
+        await turnRecord(t, live.turnId, "started", undefined, live.origin);
         return;
       case "text_delta":
         live.deltaText += event.text;
@@ -874,6 +957,7 @@ function createThreadChat(
             tool: event.name,
             args: event.input,
             meta: toolMeta(event),
+            ...(runsInBackground(event.input) ? { background: true } : {}),
           });
           await append(t, {
             type: "tool",
@@ -886,6 +970,7 @@ function createThreadChat(
           });
         } else {
           live.openCalls.delete(event.id);
+          backgroundCalls.delete(event.id);
           await append(t, {
             type: "tool",
             turnId: live.turnId,
@@ -957,59 +1042,70 @@ function createThreadChat(
       .digest("hex");
   }
 
+  /** The prompt, the brief and the session bookkeeping one turn needs (D-074, D-099). */
+  async function prepareTurn(
+    t: ThreadStore,
+    live: LiveTurn,
+    text: string,
+  ): Promise<{ prompt: string; switched: boolean; cold: boolean; resume?: string }> {
+    const meta = t.meta;
+    const switched = meta.harness !== undefined && meta.harness !== live.harness;
+    const needsBrief =
+      options.threadId !== undefined && (meta.needsBrief ?? meta.harness === undefined);
+    const summary = needsBrief
+      ? undefined
+      : switched
+        ? (lastCompactionSummary(t.items) ?? summaryFromItems(t.items))
+        : lastCompactionSummary(t.items);
+    const cold = meta.sessionId === undefined || switched;
+    const linearConnected = (await options.linearKeyConnected?.()) ?? false;
+    const linearConfig = options.config().linear;
+    const mappingVersion = linearMappingFingerprint(linearConfig);
+    // A resumed session opened before the key was connected has the old base prompt. The
+    // proposal turn carries the adoption instructions again, so it still asks the cards and
+    // gets the final confirmation (MET-460 R4). A mapping changed through ctl refreshes the
+    // title and body guidance on the next ordinary turn too (MET-460 R5).
+    const proposalTurn = text === LINEAR_CONNECT_MESSAGE;
+    const mappingChanged = !cold && t.meta.linearMapping !== mappingVersion;
+    const brief = needsBrief
+      ? await buildThreadBrief({
+          repoDir: options.repoDir,
+          ...(vaultDir === undefined ? {} : { vaultDir }),
+          ...((await options.briefSources?.()) ?? { questions: [], parents: [] }),
+        })
+      : "";
+    const prompt = cold
+      ? `${await buildChatPrompt({
+          repoDir: options.repoDir,
+          ...(options.taskSource === undefined ? {} : { taskSource: options.taskSource() }),
+          linear: linearConfig,
+          linearConnected,
+          ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
+          ...(options.project === undefined || options.projectDir === undefined
+            ? {}
+            : { project: options.project }),
+          ...(summary === undefined || summary === "" ? {} : { summary }),
+        })}${brief === "" ? "" : `\n\n${brief}`}\n## Owner message\n\n${text}\n`
+      : proposalTurn || mappingChanged
+        ? `${linearAdoptionNote(linearConfig)}\n## Owner message\n\n${text}\n`
+        : text;
+    if (switched || (meta.harness === undefined && !needsBrief)) {
+      await t.updateMeta({
+        harness: live.harness,
+        ...(switched ? { sessionId: undefined } : {}),
+      });
+    }
+    if (t.meta.linearMapping !== mappingVersion) {
+      await t.updateMeta({ linearMapping: mappingVersion });
+    }
+    const resume = cold ? undefined : t.meta.sessionId;
+    return { prompt, switched, cold, ...(resume === undefined ? {} : { resume }) };
+  }
+
+  /** One turn on today's per-turn CLI process (Codex and OpenCode, D-101). */
   async function runTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
     try {
-      const meta = t.meta;
-      const switched = meta.harness !== undefined && meta.harness !== live.harness;
-      const needsBrief =
-        options.threadId !== undefined && (meta.needsBrief ?? meta.harness === undefined);
-      const summary = needsBrief
-        ? undefined
-        : switched
-          ? (lastCompactionSummary(t.items) ?? summaryFromItems(t.items))
-          : lastCompactionSummary(t.items);
-      const cold = meta.sessionId === undefined || switched;
-      const linearConnected = (await options.linearKeyConnected?.()) ?? false;
-      const linearConfig = options.config().linear;
-      const mappingVersion = linearMappingFingerprint(linearConfig);
-      // A resumed session opened before the key was connected has the old base prompt. The
-      // proposal turn carries the adoption instructions again, so it still asks the cards and
-      // gets the final confirmation (MET-460 R4). A mapping changed through ctl refreshes the
-      // title and body guidance on the next ordinary turn too (MET-460 R5).
-      const proposalTurn = text === LINEAR_CONNECT_MESSAGE;
-      const mappingChanged = !cold && t.meta.linearMapping !== mappingVersion;
-      const brief = needsBrief
-        ? await buildThreadBrief({
-            repoDir: options.repoDir,
-            ...(vaultDir === undefined ? {} : { vaultDir }),
-            ...((await options.briefSources?.()) ?? { questions: [], parents: [] }),
-          })
-        : "";
-      const prompt = cold
-        ? `${await buildChatPrompt({
-            repoDir: options.repoDir,
-            ...(options.taskSource === undefined ? {} : { taskSource: options.taskSource() }),
-            linear: linearConfig,
-            linearConnected,
-            ...(options.skillsDir === undefined ? {} : { skillsDir: options.skillsDir }),
-            ...(options.project === undefined || options.projectDir === undefined
-              ? {}
-              : { project: options.project }),
-            ...(summary === undefined || summary === "" ? {} : { summary }),
-          })}${brief === "" ? "" : `\n\n${brief}`}\n## Owner message\n\n${text}\n`
-        : proposalTurn || mappingChanged
-          ? `${linearAdoptionNote(linearConfig)}\n## Owner message\n\n${text}\n`
-          : text;
-      if (switched || (meta.harness === undefined && !needsBrief)) {
-        await t.updateMeta({
-          harness: live.harness,
-          ...(switched ? { sessionId: undefined } : {}),
-        });
-      }
-      if (t.meta.linearMapping !== mappingVersion) {
-        await t.updateMeta({ linearMapping: mappingVersion });
-      }
-      const resume = cold ? undefined : t.meta.sessionId;
+      const { prompt, resume } = await prepareTurn(t, live, text);
       const task: Task = {
         id: `coordinator-chat-${live.turnId}`,
         title: "Coordinator chat",
@@ -1027,12 +1123,14 @@ function createThreadChat(
         await finishTurn(t, live);
         return;
       }
-      if (needsBrief) await t.updateMeta({ harness: live.harness, needsBrief: false });
+      if (t.meta.needsBrief === true)
+        await t.updateMeta({ harness: live.harness, needsBrief: false });
       if (live.stopRequested) {
         await finishTurn(t, live);
         return;
       }
-      const run = live.adapter.start(task, options.repoDir);
+      const adapter = live.adapter;
+      const run = adapter.start(task, options.repoDir);
       live.run = run;
       for await (const event of run.events) {
         await handleEvent(t, live, event);
@@ -1043,10 +1141,85 @@ function createThreadChat(
     }
   }
 
-  async function finishTurn(t: ThreadStore, live: LiveTurn): Promise<void> {
+  /**
+   * One turn on the thread's live session (D-101). The turn ends on the harness result,
+   * handled by onSessionEvent, never on this function's return.
+   */
+  async function runLiveTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
+    const { prompt, switched } = await prepareTurn(t, live, text);
+    if (switched || t.meta.needsBrief === true) {
+      await t.updateMeta({ harness: live.harness, needsBrief: false });
+    }
+    const paused = await options.paused?.();
+    if (live.stopRequested || paused) {
+      live.stopRequested = true;
+      await finishTurn(t, live);
+      return;
+    }
+    const active = await ensureSession(t, live);
+    if (active === undefined) {
+      // No live session factory: fall back to today's per-turn process.
+      await runTurn(t, live, text);
+      return;
+    }
+    live.started = true;
+    await turnRecord(t, live.turnId, "started", undefined, live.origin);
+    if (!active.send(prompt)) {
+      throw new Error("the live session could not take the message");
+    }
+    armIdle();
+  }
+
+  /** The thread's live session, started or restarted for this turn (D-101). */
+  async function ensureSession(t: ThreadStore, live: LiveTurn): Promise<ChatSession | undefined> {
+    if (typeof options.session !== "function" || live.harness !== "claude-code") {
+      if (session !== undefined) {
+        const previous = session;
+        session = undefined;
+        sessionKey = undefined;
+        await previous.stop();
+      }
+      return undefined;
+    }
+    const { model, effort } = configOnHarness(live.agent, live.harness);
+    const key = `${live.harness}|${model ?? ""}|${effort ?? ""}`;
+    if (session !== undefined && sessionKey !== key) {
+      const previous = session;
+      session = undefined;
+      await previous.stop();
+    }
+    if (session === undefined) {
+      const factory: ChatSessionFactory = options.session as ChatSessionFactory;
+      const created = factory({
+        worktree: options.repoDir,
+        bin: options.claudeBin ?? env.HARNESSD_CLAUDE_BIN ?? "claude",
+        env: chatEnv(),
+        ...(model === undefined ? {} : { model }),
+        ...(effort === undefined ? {} : { effort }),
+        ...(options.permissionMode === undefined ? {} : { permissionMode: options.permissionMode }),
+        ...(options.skipPermissions === undefined
+          ? {}
+          : { skipPermissions: options.skipPermissions }),
+        ...(t.meta.sessionId === undefined ? {} : { resumeSessionId: t.meta.sessionId }),
+        ...(options.sessionStallMs === undefined ? {} : { stallMs: options.sessionStallMs }),
+        ...(options.sessionTurnMs === undefined ? {} : { turnBudgetMs: options.sessionTurnMs }),
+        onEvent: (event) => onSessionEvent(t, event),
+        log: options.log,
+      });
+      if (created === undefined) return undefined;
+      session = created;
+      sessionKey = key;
+    }
+    if (!session.live()) session.start();
+    return session;
+  }
+
+  async function finishTurn(t: ThreadStore, live: LiveTurn, completed?: RunResult): Promise<void> {
     if (live.ended) return;
     live.ended = true;
     try {
+      const result = completed ?? live.result;
+      if (completed !== undefined) live.result = completed;
       await settleOpenCalls(t, live);
       const text = replyText(live);
       if (text.trim() !== "") {
@@ -1056,19 +1229,19 @@ function createThreadChat(
           text,
         } satisfies NewCoordinatorItem);
       }
-      const result = live.result;
       const stopped = live.stopRequested || result?.status === "cancelled";
       if (stopped) {
-        await turnRecord(t, live.turnId, "stopped");
+        await turnRecord(t, live.turnId, "stopped", undefined, live.origin);
       } else if (result === undefined || result.status !== "ok") {
         await turnRecord(
           t,
           live.turnId,
           "failed",
           result?.error ?? result?.status ?? "the harness ended without a result",
+          live.origin,
         );
       } else {
-        await turnRecord(t, live.turnId, "ended");
+        await turnRecord(t, live.turnId, "ended", undefined, live.origin);
       }
       logUsage(live, result);
       const sessionId = result?.sessionId ?? t.meta.sessionId;
@@ -1076,7 +1249,10 @@ function createThreadChat(
         ...(sessionId === undefined ? {} : { sessionId }),
         contextTokens: live.contextTokens ?? t.meta.contextTokens,
       });
+      // D-101: a live session uses the harness's own compaction. The D-074 summary turn
+      // stays for the per-turn transport (Codex and OpenCode).
       if (
+        !live.live &&
         !live.stopRequested &&
         live.contextTokens !== undefined &&
         live.contextTokens >= CONTEXT_BUDGET
@@ -1091,6 +1267,7 @@ function createThreadChat(
     } finally {
       live.finish();
     }
+    void afterTurn(t);
   }
 
   async function failTurn(t: ThreadStore, live: LiveTurn, error: unknown): Promise<void> {
@@ -1099,13 +1276,224 @@ function createThreadChat(
     try {
       await settleOpenCalls(t, live);
       const message = error instanceof Error ? error.message : String(error);
-      await turnRecord(t, live.turnId, "failed", message);
+      await turnRecord(t, live.turnId, "failed", message, live.origin);
       logUsage(live, live.result);
     } catch (secondary) {
       options.log(`coordinator chat: could not record the failed turn: ${String(secondary)}`);
     } finally {
       live.finish();
     }
+    void afterTurn(t);
+  }
+
+  /** After a turn: the next queued message starts a turn, or the live session may idle out. */
+  async function afterTurn(t: ThreadStore): Promise<void> {
+    if (current !== undefined || background !== undefined) return;
+    if (queued.length > 0) {
+      const next = queued.shift() as QueuedMessage;
+      await startQueuedTurn(t, next);
+      return;
+    }
+    armIdle();
+  }
+
+  /** Starts the turn one queued message was waiting for (D-101). */
+  async function startQueuedTurn(
+    t: ThreadStore,
+    next: QueuedMessage,
+  ): Promise<LiveTurn | undefined> {
+    let chosen: { harness: HarnessId; adapter: HarnessAdapter; agent: ResolvedAgentConfig };
+    try {
+      chosen = chooseHarness();
+    } catch (error) {
+      await turnRecord(
+        t,
+        next.turnId,
+        "failed",
+        error instanceof Error ? error.message : String(error),
+      );
+      return undefined;
+    }
+    const useLive = typeof options.session === "function" && chosen.harness === "claude-code";
+    const live = liveTurn(next.turnId, next.messageId, chosen, "owner", useLive);
+    current = live;
+    options.onTurnChange?.(true);
+    void startTurn(t, live, next.text);
+    return live;
+  }
+
+  /** Runs one owner turn on the live session or the per-turn transport. */
+  async function startTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
+    try {
+      if (live.live) await runLiveTurn(t, live, text);
+      else await runTurn(t, live, text);
+    } catch (error) {
+      await failTurn(t, live, error);
+    }
+  }
+
+  /**
+   * Routes one live session event to the owner turn or the harness-started turn (D-101).
+   * One queue keeps a fast event stream from interleaving store appends.
+   */
+  function onSessionEvent(t: ThreadStore, event: ChatSessionEvent): void {
+    sessionQueue = sessionQueue
+      .then(async () => {
+        if (event.background === true) {
+          await startBackgroundTurn(t);
+          return;
+        }
+        if (event.event !== undefined) {
+          const live = current ?? background;
+          if (live !== undefined) await handleEvent(t, live, event.event);
+          return;
+        }
+        if (event.compaction !== undefined) {
+          await recordCompaction(t, event.compaction.summary);
+          return;
+        }
+        if (event.progress !== undefined) {
+          const live = current ?? background;
+          if (live === undefined) return;
+          emit({
+            type: "coordinator.progress",
+            data: { turnId: live.turnId, ...event.progress },
+          });
+          return;
+        }
+        if (event.result !== undefined) {
+          const live = current ?? background;
+          if (live === undefined) return;
+          await finishTurn(t, live, event.result);
+          return;
+        }
+        if (event.exit !== undefined && current === undefined && background === undefined) {
+          // A process that exits between turns is a lost session (D-101); the next turn
+          // starts it again with --resume.
+          session = undefined;
+          sessionKey = undefined;
+          armIdle();
+        }
+      })
+      .catch((error: unknown) => {
+        options.log(`coordinator chat: a live session event failed: ${String(error)}`);
+      });
+  }
+
+  /** A harness-started turn: a task result or a notification that begins a new turn (D-101). */
+  async function startBackgroundTurn(t: ThreadStore): Promise<void> {
+    if (background !== undefined || current !== undefined) return;
+    const chosen = chooseHarnessOrLast(t);
+    const live = liveTurn(randomUUID(), "", chosen, "background", true);
+    background = live;
+    live.started = true;
+    await turnRecord(t, live.turnId, "started", undefined, "background");
+  }
+
+  /** The harness a background turn runs on: the thread's own, else the configured one. */
+  function chooseHarnessOrLast(t: ThreadStore): {
+    harness: HarnessId;
+    adapter: HarnessAdapter;
+    agent: ResolvedAgentConfig;
+  } {
+    const agent = resolveAgentConfig(options.config(), "coordinator");
+    const stored = t.meta.harness;
+    if (stored !== undefined) {
+      const adapter = (options.adapters() ?? {})[stored];
+      if (adapter !== undefined) return { harness: stored, adapter, agent };
+    }
+    return chooseHarness();
+  }
+
+  /** Records a harness compaction line as the thread's compaction item (D-101). */
+  async function recordCompaction(t: ThreadStore, summary: string): Promise<void> {
+    const before = t.items.filter((item) => item.type === "compaction").at(-1)?.seq ?? 0;
+    const replaced = t.items.filter((item) => item.seq > before);
+    const first = replaced[0];
+    const last = replaced.at(-1);
+    if (first === undefined || last === undefined) return;
+    const turnId =
+      current?.turnId ??
+      background?.turnId ??
+      (last as { turnId?: string }).turnId ??
+      (first as { turnId?: string }).turnId ??
+      "harness";
+    await append(t, {
+      type: "compaction",
+      turnId,
+      summary,
+      replaces: [first.id, last.id],
+    });
+  }
+
+  /** Stops the live process after the idle window, keeping the session id (D-101). */
+  function armIdle(): void {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+    if (session === undefined || current !== undefined || background !== undefined) return;
+    if (session.backgroundOpen()) return;
+    const idleMs = options.sessionIdleMs ?? CHAT_SESSION_IDLE_MS;
+    const waited = Math.max(0, idleMs - (Date.now() - session.lastActivity()));
+    idleTimer = setTimeout(() => {
+      void reapIdle();
+    }, waited);
+    idleTimer.unref();
+  }
+
+  async function reapIdle(): Promise<void> {
+    if (session === undefined || current !== undefined || background !== undefined) return;
+    if (session.backgroundOpen()) return;
+    const previous = session;
+    session = undefined;
+    sessionKey = undefined;
+    const sessionId = previous.sessionId() ?? options.store.meta.sessionId;
+    await previous.stop();
+    if (sessionId !== undefined) await options.store.updateMeta({ sessionId });
+    options.log(
+      "coordinator chat: stopped an idle live session; the next message resumes it with --resume",
+    );
+  }
+
+  /**
+   * The self-update safe point (D-033, D-101): open background tasks past the 2-hour bound are
+   * stopped and recorded as interrupted, so the update is not held forever.
+   */
+  async function expireLongBackground(): Promise<void> {
+    const since = session?.backgroundSince();
+    if (since === undefined || Date.now() - since < CHAT_UPDATE_WAIT_MS) return;
+    const t = await loaded();
+    const live = background;
+    const previous = session;
+    session = undefined;
+    sessionKey = undefined;
+    for (const [callId, { call, turnId }] of backgroundCalls) {
+      await append(t, {
+        type: "tool",
+        turnId,
+        callId,
+        tool: call.tool,
+        args: call.args,
+        status: "interrupted",
+        ...call.meta,
+      });
+    }
+    backgroundCalls.clear();
+    if (live !== undefined) {
+      await settleOpenCalls(t, live, true);
+      if (!live.ended) {
+        live.ended = true;
+        await turnRecord(
+          t,
+          live.turnId,
+          "failed",
+          "stopped by the self-update after 2 hours",
+          "background",
+        );
+        live.finish();
+      }
+    }
+    await previous?.stop();
+    options.log("coordinator chat: stopped a background task after 2 hours for the self-update");
   }
 
   /** One summary turn, then a compaction record and a cold next message (D-074). */
@@ -1131,6 +1519,8 @@ function createThreadChat(
    * messages, so a compaction never stalls the chat.
    */
   async function summaryTurn(t: ThreadStore, live: LiveTurn): Promise<string | undefined> {
+    // A live session compacts itself; the summary turn is the per-turn transport's (D-101).
+    if (live.live) return undefined;
     const sessionId = t.meta.sessionId;
     if (sessionId === undefined) return undefined;
     const prompt = SUMMARY_PROMPT;
@@ -1180,7 +1570,7 @@ function createThreadChat(
     if (!adoption) ready();
     const text = input.text.trim();
     if (text.length === 0 || Buffer.byteLength(text, "utf8") > MAX_MESSAGE_BYTES) {
-      throw new HttpError(400, "invalid_body", "the message text is invalid");
+      throw new HttpError(400, "invalid_body", "The message text is invalid.");
     }
     if (shimError !== undefined) {
       throw new HttpError(
@@ -1201,40 +1591,28 @@ function createThreadChat(
       }
       return previous.answer;
     }
-    // The reservation is taken in the same synchronous step as the checks, before any
-    // await, so two POSTs in one tick cannot both start a turn (R1).
+    // A second POST in one tick is not busy any more (D-101): it waits for the first user
+    // item to be durable, then steers or queues like any message during a turn (R1).
     const reserved = admission;
-    if (reserved !== undefined) {
-      if (reserved.key !== input.idempotencyKey) {
-        throw new HttpError(
-          409,
-          "busy",
-          "A coordinator chat turn is running. Send again when it ends.",
-          { threadId: options.store.meta.threadId },
-        );
-      }
-      if (reserved.hash !== hash) {
+    if (reserved !== undefined && reserved.key !== input.idempotencyKey) {
+      await reserved.answer.catch(() => undefined);
+    }
+    if (admission !== undefined && admission.key === input.idempotencyKey) {
+      if (admission.hash !== hash) {
         throw new HttpError(
           409,
           "idempotency_conflict",
           "This idempotency key was already used with a different message.",
         );
       }
-      return reserved.answer;
-    }
-    if (current !== undefined) {
-      throw new HttpError(
-        409,
-        "busy",
-        "A coordinator chat turn is running. Send again when it ends.",
-        { threadId: options.store.meta.threadId },
-      );
+      return admission.answer;
     }
     if (options.updateWaiting?.()) {
       throw new HttpError(409, "self_update_pending", "The daemon is waiting to apply an update.");
     }
-    const chosen = chooseHarness();
-    const turnId = randomUUID();
+    const running = current ?? background;
+    const chosen = running === undefined ? chooseHarness() : undefined;
+    let turnId = running?.turnId ?? randomUUID();
     let resolveAnswer: (answer: CoordinatorMessageAccepted) => void = () => {};
     let rejectAnswer: (error: unknown) => void = () => {};
     const answerPromise = new Promise<CoordinatorMessageAccepted>((resolve, reject) => {
@@ -1252,32 +1630,59 @@ function createThreadChat(
     admission = reservation;
     try {
       const t = await loaded();
+      // D-101: a message during a turn is accepted, never refused. A live session takes it
+      // on stdin (steered); otherwise the daemon holds it until the turn ends (queued).
+      let delivery: CoordinatorMessageDelivery = "steered";
+      if (running !== undefined) {
+        const canSteer = session?.live() && session.send(text);
+        if (!canSteer) {
+          // A queued message starts its own turn when the running one ends (D-101).
+          turnId = randomUUID();
+          queued.push({ text, messageId: "", turnId });
+          delivery = "queued";
+        }
+      }
       const user = (await append(t, {
         type: "user",
         turnId,
         text,
+        delivery,
       })) as CoordinatorUserItem;
-      const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
+      if (delivery === "queued") {
+        const waiting = queued.find((item) => item.turnId === turnId && item.messageId === "");
+        if (waiting !== undefined) waiting.messageId = user.id;
+      }
+      const answer: CoordinatorMessageAccepted = {
+        messageId: user.id,
+        turnId,
+        seq: user.seq,
+        delivery,
+      };
       saved.set(input.idempotencyKey, { hash, answer });
-      const live = liveTurn(turnId, user.id, chosen);
-      current = live;
-      options.onTurnChange?.(true);
-      resolveAnswer(answer);
-      const watch =
-        options.paused === undefined
-          ? undefined
-          : setInterval(() => {
-              void options
-                .paused?.()
-                .then((paused) => {
-                  if (paused && current === live) return pause();
-                })
-                .catch((error: unknown) =>
-                  options.log(`coordinator chat: pause check failed: ${String(error)}`),
-                );
-            }, 1_000);
-      watch?.unref();
-      void runTurn(t, live, text).finally(() => clearInterval(watch));
+      if (running === undefined && chosen !== undefined) {
+        const useLive = typeof options.session === "function" && chosen.harness === "claude-code";
+        const live = liveTurn(turnId, user.id, chosen, "owner", useLive);
+        current = live;
+        options.onTurnChange?.(true);
+        resolveAnswer(answer);
+        const watch =
+          options.paused === undefined
+            ? undefined
+            : setInterval(() => {
+                void options
+                  .paused?.()
+                  .then((paused) => {
+                    if (paused && current === live) return pause();
+                  })
+                  .catch((error: unknown) =>
+                    options.log(`coordinator chat: pause check failed: ${String(error)}`),
+                  );
+              }, 1_000);
+        watch?.unref();
+        void startTurn(t, live, text).finally(() => clearInterval(watch));
+      } else {
+        resolveAnswer(answer);
+      }
       return answer;
     } catch (error) {
       rejectAnswer(error);
@@ -1380,11 +1785,19 @@ function createThreadChat(
 
   async function pause(): Promise<void> {
     if (admission !== undefined) await admission.answer.catch(() => undefined);
+    if (session !== undefined) {
+      const previous = session;
+      session = undefined;
+      sessionKey = undefined;
+      await previous.stop();
+    }
     if (current !== undefined) await cancelTurn(current);
+    if (background !== undefined) await cancelTurn(background);
   }
 
   async function stop(input: CoordinatorStopRequest): Promise<{ turnId: string; stopped: true }> {
-    const live = current;
+    const t = await loaded();
+    const live = current ?? background;
     if (live === undefined || live.turnId !== input.turnId || live.ended) {
       throw new HttpError(409, "not_running", "That coordinator chat turn is not running.");
     }
@@ -1393,6 +1806,37 @@ function createThreadChat(
     }
     if (live.stopRequested) {
       throw new HttpError(409, "not_running", "That coordinator chat turn is already stopping.");
+    }
+    if (live.live && session?.live()) {
+      live.stopRequested = true;
+      // D-101: interrupt the requested turn and keep the process and session alive. A
+      // turn with an open background task is never killed with the tree.
+      const hasBackground = session.backgroundOpen();
+      const interrupted = await session.interrupt().catch(() => false);
+      if (!interrupted && !hasBackground) {
+        const previous = session;
+        session = undefined;
+        sessionKey = undefined;
+        await previous.stop();
+      }
+      // The session's own result settles the turn; a lost session gets the D-074 settle.
+      if (interrupted) {
+        const timer = new Promise<void>((resolve) => {
+          const handle = setTimeout(resolve, options.sessionTurnMs ?? CHAT_TURN_BUDGET_MS);
+          handle.unref();
+        });
+        await Promise.race([live.done, timer]);
+      }
+      if (!live.ended) {
+        await finishTurn(t, live, {
+          status: "cancelled",
+          exitCode: null,
+          durationMs: 0,
+          tokens: live.tokens,
+          error: "cancelled",
+        });
+      }
+      return { turnId: live.turnId, stopped: true };
     }
     await cancelTurn(live);
     return { turnId: live.turnId, stopped: true };
@@ -1430,7 +1874,24 @@ function createThreadChat(
         ...call.meta,
       });
     }
-    await turnRecord(t, openTurn.turnId, "failed", "daemon restarted");
+    await turnRecord(t, openTurn.turnId, "failed", "daemon restarted", openTurn.origin);
+  }
+
+  /** Stops the live process on archive and keeps the session id for a later resume (D-101). */
+  async function reap(): Promise<void> {
+    clearTimeout(idleTimer);
+    idleTimer = undefined;
+    if (session !== undefined) {
+      const previous = session;
+      session = undefined;
+      sessionKey = undefined;
+      await previous.stop();
+    }
+    current = undefined;
+    background = undefined;
+    queued.length = 0;
+    backgroundCalls.clear();
+    options.onTurnChange?.(false);
   }
 
   return {
@@ -1443,11 +1904,32 @@ function createThreadChat(
     stop,
     ctlCommand: () => ctlCommand,
     recover,
-    running: () => admission !== undefined || current !== undefined,
+    running: () => {
+      void expireLongBackground().catch((error: unknown) =>
+        options.log(`coordinator chat: could not stop a long background task: ${String(error)}`),
+      );
+      return (
+        admission !== undefined ||
+        current !== undefined ||
+        background !== undefined ||
+        session?.backgroundOpen() === true
+      );
+    },
     pause,
-    turnId: () => current?.turnId,
+    turnId: () => (current ?? background)?.turnId,
+    reap,
     close: () => {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      if (session !== undefined) {
+        const previous = session;
+        session = undefined;
+        sessionKey = undefined;
+        void previous.stop();
+      }
       current = undefined;
+      background = undefined;
+      backgroundCalls.clear();
       options.onTurnChange?.(false);
     },
   };
@@ -1474,7 +1956,6 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
   const main = createThreadChat({ ...options, store: mainStore }, ctl);
   const index = openThreadIndex(mainStore.dir, options.log);
   const named = new Map<string, { chat: ThreadChat; store: ThreadStore }>();
-  let active: { id: string; chat: ThreadChat } | undefined;
   let rows: CoordinatorThread[] = [];
   let initialization: Promise<void> | undefined;
   let pending = Promise.resolve();
@@ -1592,8 +2073,9 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     throw new HttpError(409, "busy", "A coordinator chat turn is running.", { threadId: id });
   }
 
-  function otherThreadRunning(id: string): boolean {
-    return active !== undefined && active.id !== id && active.chat.running();
+  /** Every thread chat this Project knows: Main plus each named thread. */
+  function allChats(): ThreadChat[] {
+    return [main, ...[...named.values()].map((entry) => entry.chat)];
   }
 
   function mutableThread(id: string): CoordinatorThread {
@@ -1605,15 +2087,22 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
   return {
     ctlCommand: main.ctlCommand,
     mainRunning: main.running,
-    running: () => active?.chat.running() ?? false,
-    turnId: () => active?.chat.turnId(),
+    // D-101: D-033's safe point waits for any thread's turn and any open background task.
+    running: () => allChats().some((chat) => chat.running()),
+    turnId: () =>
+      allChats()
+        .find((chat) => chat.turnId() !== undefined)
+        ?.turnId(),
     async pause() {
       // A POST waiting for index I/O must observe the daemon's pause before starting its harness.
-      await active?.chat.pause();
+      for (const chat of allChats()) await chat.pause();
     },
     close() {
       main.close();
       for (const { chat } of named.values()) chat.close();
+    },
+    async reap() {
+      for (const chat of allChats()) await chat.reap();
     },
     async recover() {
       await initialize();
@@ -1637,27 +2126,15 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     recordActivity,
     linearConnected() {
       return serialize(() => {
-        const id = mainStore.meta.threadId;
-        const blocked = otherThreadRunning(id);
-        if (!blocked) active = { id, chat: main };
-        return main.linearConnected(blocked);
+        // D-095: the notice lands in Main even while Main runs a turn (D-101).
+        return main.linearConnected(main.running());
       });
     },
     proposeLinear() {
-      return serialize(() => {
-        const row = find();
-        if (otherThreadRunning(row.id) && active !== undefined) busy(active.id);
-        active = { id: row.id, chat: main };
-        return main.proposeLinear();
-      });
+      return serialize(() => main.proposeLinear());
     },
     postAdoption(text) {
-      return serialize(() => {
-        const row = find();
-        if (otherThreadRunning(row.id) && active !== undefined) busy(active.id);
-        active = { id: row.id, chat: main };
-        return main.postAdoption(text);
-      });
+      return serialize(() => main.postAdoption(text));
     },
     askQuestion(input) {
       return serialize(() => main.askQuestion(input));
@@ -1687,12 +2164,15 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     archiveThread(id, archived) {
       return serialize(async () => {
         const row = mutableThread(id);
-        if (active?.id === id && active.chat.running()) busy(id);
+        const { chat, store } = resolveNamed(id);
+        // D-099: archive of the running thread is refused. D-101: every other thread may
+        // keep running; archive only reaps this thread's live process.
+        if (chat.running()) busy(id);
         if (archived === (row.archivedAt !== null)) return row;
-        const { store } = resolveNamed(id);
         await store.load();
         const { sessionId, contextTokens, needsBrief } = store.meta;
         try {
+          await chat.reap();
           await store.updateMeta({ sessionId: undefined, contextTokens: 0, needsBrief: true });
           return await update({ ...row, archivedAt: archived ? now().toISOString() : null });
         } catch (error) {
@@ -1710,12 +2190,10 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     post(input) {
       return serialize(() => {
         const row = find(input.threadId);
-        if (active !== undefined && active.id !== row.id && active.chat.running()) busy(active.id);
         if (row.archivedAt !== null)
           throw new HttpError(409, "archived", "This thread is archived.");
-        const chat = chatFor(row.id);
-        active = { id: row.id, chat };
-        return chat.post(input);
+        // D-101: each thread admits its own turn. A post to another thread never 409s busy.
+        return chatFor(row.id).post(input);
       });
     },
     async history(query, threadId) {

@@ -160,3 +160,26 @@ test("a reasoning item and a labelled tool item are thread items (D-083)", () =>
   assert.equal(tool.type === "tool" && tool.kind, "todo");
   assert.equal(old.type === "tool" && old.kind, undefined);
 });
+
+test("an old user item with no delivery field still parses (D-101)", () => {
+  // A line a previous daemon wrote: no delivery on the user item and no origin on the turn.
+  const oldUser = JSON.parse(
+    '{"seq":1,"v":1,"id":"u1","at":"2026-01-01T00:00:00.000Z","turnId":"t1","type":"user","text":"old"}',
+  ) as CoordinatorItem;
+  const oldTurn = JSON.parse(
+    '{"seq":2,"v":1,"id":"t2","at":"2026-01-01T00:00:01.000Z","turnId":"t1","type":"turn","state":"ended"}',
+  ) as CoordinatorItem;
+  assert.equal(oldUser.type, "user");
+  assert.equal(oldUser.type === "user" && oldUser.delivery, undefined);
+  assert.equal(oldTurn.type === "turn" && oldTurn.origin, undefined);
+  // The new additive fields are accepted by the same wire type.
+  const steered: CoordinatorItem = { ...oldUser, delivery: "steered" } as CoordinatorItem;
+  const queued: CoordinatorItem = { ...oldUser, delivery: "queued" } as CoordinatorItem;
+  const background: CoordinatorItem = {
+    ...oldTurn,
+    origin: "background",
+  } as CoordinatorItem;
+  assert.equal(steered.type === "user" && steered.delivery, "steered");
+  assert.equal(queued.type === "user" && queued.delivery, "queued");
+  assert.equal(background.type === "turn" && background.origin, "background");
+});
