@@ -443,6 +443,8 @@ export interface AgentLayerEntry {
   instructions?: InstructionBlock;
   effort?: string;
   skills?: string[];
+  /** Fields set by this layer's agents/<name>.md, for the MET-1037 source map. */
+  agentFields?: string[];
   /** File that defined the agent, as shown in errors, and the key prefix used in it. */
   label: string;
   keyPrefix: string;
