@@ -335,7 +335,7 @@ class FakeSession implements ChatSession {
   }
 
   /** The task notification starts a harness-started turn and carries the report. */
-  reportBackground(id: string, text: string): void {
+  reportBackground(text: string): void {
     this.#busy = true;
     this.emit({ background: true });
     this.text(text);
@@ -1594,7 +1594,7 @@ test("an open background task blocks the idle reap until its notification (D-101
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(session.stopped, 0, "a background task blocks the idle reap");
   assert.equal(session.live(), true);
-  session.reportBackground("bg-idle", "Background done.");
+  session.reportBackground("Background done.");
   await waitForAsync(
     async () =>
       (await h.chat.history()).items.some(

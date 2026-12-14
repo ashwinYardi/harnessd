@@ -18,7 +18,7 @@
 // FAKE_CLAUDE_STREAM_DELAY_MS: delay between the scripted lines (default 40).
 // FAKE_CLAUDE_STREAM_QUIET_MS: how long quiet-subagent waits before its result (default 800).
 // FAKE_CLAUDE_STREAM_SESSION: the session id (default fake-live-1).
-import { appendFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 
 const mode = process.env.FAKE_CLAUDE_STREAM_MODE ?? "two-subagents";
 const recordPath = process.env.FAKE_CLAUDE_STREAM_RECORD;

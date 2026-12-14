@@ -1431,7 +1431,7 @@ function createThreadChat(
     const agent = resolveAgentConfig(options.config(), "coordinator");
     const stored = t.meta.harness;
     if (stored !== undefined) {
-      const adapter = (options.adapters() ?? {})[stored];
+      const adapter = options.adapters()?.[stored];
       if (adapter !== undefined) return { harness: stored, adapter, agent };
     }
     return chooseHarness();
