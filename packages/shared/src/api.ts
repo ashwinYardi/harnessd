@@ -392,6 +392,27 @@ export interface HarnessModels {
   reason?: string;
 }
 
+/** POST /api/harnesses/:id/models/check body (MET-1040): a typed custom model id. */
+export interface ModelCheckRequest {
+  model: string;
+}
+
+/**
+ * Why a model check ran no turn or could not judge the id (MET-1040). `no_reply`: the run
+ * stopped at its turn cap before the model replied, so nothing proves the id.
+ */
+export type ModelCheckSkip = "limited" | "auth" | "timeout" | "not_installed" | "no_reply";
+
+/**
+ * The answer of one short test run with a typed model id (MET-1040). `unknown_model`
+ * carries the harness's own message, masked and cut to 300 characters. `not_checked` says
+ * nothing about the id, so a save still goes through.
+ */
+export type ModelCheckAnswer =
+  | { result: "ok" }
+  | { result: "unknown_model"; message: string }
+  | { result: "not_checked"; reason: ModelCheckSkip };
+
 /** One usage window of a harness limit read (MET-353, D-078). */
 export interface LimitWindow {
   /** Percent of the window used, 0 to 100. 100 or more means the limit is reached. */

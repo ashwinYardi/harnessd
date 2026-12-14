@@ -515,8 +515,14 @@ export function MemberSheet({
 
   /** One save through the team route, as the sheet read the roster (the revision it holds). */
   const saveMember = useCallback(
-    async (what: string, change: MemberChange, done?: () => void, failed?: () => void) => {
-      if (read.status !== "ready" || busyRef.current) return;
+    async (
+      what: string,
+      change: MemberChange,
+      done?: () => void,
+      failed?: () => void,
+    ): Promise<boolean> => {
+      // False when the save failed or did not run (MET-1040): a typed id stays open.
+      if (read.status !== "ready" || busyRef.current) return false;
       busyRef.current = true;
       setBusy(true);
       setNotice({ kind: "saving", what });
@@ -547,6 +553,7 @@ export function MemberSheet({
           ...(res.syncError ? { syncError: res.syncError } : {}),
         });
         onChanged();
+        return true;
       } catch (e) {
         failed?.();
         if (e instanceof ApiError && e.status === 409 && e.code === "stale_team") {
@@ -556,6 +563,7 @@ export function MemberSheet({
         } else {
           setNotice({ kind: "error", text: message(e) });
         }
+        return false;
       } finally {
         busyRef.current = false;
         setBusy(false);
@@ -579,10 +587,10 @@ export function MemberSheet({
 
   // A fallback edit shows at once, then saves the whole list; a failure drops the shown edit.
   const saveFallbacks = useCallback(
-    (next: FallbackStep[] | null) => {
-      if (busyRef.current || !agentView) return;
+    (next: FallbackStep[] | null): Promise<boolean> => {
+      if (busyRef.current || !agentView) return Promise.resolve(false);
       setChainEdit(next === null ? undefined : { steps: next, base: chainKey(agentView) });
-      void saveMember("fallbacks", { fallbacks: next }, undefined, () => setChainEdit(undefined));
+      return saveMember("fallbacks", { fallbacks: next }, undefined, () => setChainEdit(undefined));
     },
     [agentView, saveMember],
   );
@@ -897,7 +905,7 @@ export function MemberSheet({
           }}
           onModel={(model, clearEffort) => {
             setPick({ ...value, model, ...(clearEffort ? { effort: "" } : {}) });
-            void saveMember("model", {
+            return saveMember("model", {
               harness: value.harness,
               model,
               ...(clearEffort ? { effort: "" } : {}),

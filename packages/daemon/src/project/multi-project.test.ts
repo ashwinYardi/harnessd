@@ -25,6 +25,7 @@ import {
 } from "../coordinator/loop-fakes.test-util.ts";
 import type { SelfUpdater } from "../selfupdate/index.ts";
 import { startDaemon } from "../server/daemon.ts";
+import type { ModelCheckRun } from "../setup/routes.ts";
 import { locateHarness } from "../status/status.ts";
 import { MarkdownTaskSource } from "../tasks/markdown.ts";
 import { defaultTaskSources, type TaskSourceRegistry } from "../tasks/registry.ts";
@@ -83,6 +84,8 @@ async function threeProjects(options: {
   beforeApp?: (globalDir: string) => Promise<void>;
   /** The board poll and cache time of open streams. */
   boardPollMs?: number;
+  /** The model check's test turn (MET-1040). */
+  modelCheckRun?: ModelCheckRun;
 }) {
   const root = await mkdtemp(join(tmpdir(), "harnessd-multi-"));
   roots.push(root);
@@ -163,6 +166,7 @@ async function threeProjects(options: {
     },
     ...(options.selfUpdater ? { selfUpdater: options.selfUpdater } : {}),
     ...(options.taskSources ? { taskSources: options.taskSources } : {}),
+    ...(options.modelCheckRun ? { modelCheckRun: options.modelCheckRun } : {}),
     // No CLI limit read: only the runs report a limit.
     limits: {
       has: () => false,
@@ -1117,6 +1121,45 @@ function openStream(res: Response) {
     close: () => reader.cancel(),
   };
 }
+
+test("MET-1040: a Project's model check runs in that Project's repo, not the primary one", async () => {
+  const bin = await mkdtemp(join(tmpdir(), "harnessd-check-bin-"));
+  roots.push(bin);
+  const claude = join(bin, "claude");
+  await writeFile(claude, "#!/bin/sh\nexit 0\n");
+  await chmod(claude, 0o755);
+  const cwds: string[] = [];
+  const { app, fakes, repos } = await threeProjects({
+    global: "[limits]\nmax_projects = 3\n",
+    env: { HARNESSD_CLAUDE_BIN: claude },
+    modelCheckRun: async (_harness, _bin, _task, cwd) => {
+      cwds.push(cwd);
+      return {
+        status: "ok",
+        exitCode: 0,
+        durationMs: 1,
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      };
+    },
+  });
+  const daemon = await startDaemon({ port: 0, routes: app.routes, pause: app.pause });
+  try {
+    const checked = await call(
+      daemon.url,
+      "POST",
+      "/api/projects/b/harnesses/claude-code/models/check",
+      { model: "claude-opus-5-5" },
+    );
+    assert.equal(checked.status, 200, JSON.stringify(checked.body));
+    assert.deepEqual(checked.body, { result: "ok" });
+    // Project b is not the primary one (a): the check ran in b's repo.
+    assert.deepEqual(cwds, [repos.b]);
+    assert.notEqual(repos.b, repos.a);
+  } finally {
+    await close(app, fakes);
+    await daemon.close();
+  }
+});
 
 test("review R1: a global task-source save and a Project token-budget save on one repo keep both edits", async () => {
   const { app, fakes, repos } = await threeProjects({ global: "", names: ["solo"] });

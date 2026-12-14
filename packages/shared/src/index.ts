@@ -21,6 +21,19 @@ export function isHarnessId(value: string): value is HarnessId {
 export const CLAUDE_CODE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 /**
+ * The full Claude Code model ids the model menu lists after the `--help` aliases (MET-1040).
+ * Checked 2026-12-14 on Claude Code 2.1.346: the CLI has no command that lists models, ships
+ * no settings schema with a model list, and its docs need an HTTP fetch (D-002). So this
+ * list is the documented fallback. A newer id still works as a typed custom model id.
+ */
+export const CLAUDE_CODE_KNOWN_MODELS = [
+  "claude-fable-5-2",
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5",
+] as const;
+
+/**
  * The levels `codex -c model_reasoning_effort=<level>` takes on Codex 0.171.0 (MET-343). A
  * model's own list from `model/list` wins over this one in a menu.
  */

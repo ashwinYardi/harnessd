@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { validateTokenBudget } from "./limits.ts";
-import { OPENCODE_PROVIDER, opencodeProvider, validateTeam } from "./team.ts";
+import { OPENCODE_PROVIDER, opencodeProvider, validateModelId, validateTeam } from "./team.ts";
 
 const ok = { name: "backend", role: "backend", harness: "claude-code", model: "" };
 const coordinator = { name: "coordinator", role: "coordinator", harness: "claude-code" };
@@ -151,4 +151,16 @@ test("validateTokenBudget takes positive whole numbers and needs S or M (D-089)"
   for (const bad of [0, -1, 1.5, "7", null, Number.NaN, 2 ** 60]) {
     assert.deepEqual(Object.keys(validateTokenBudget({ S: bad })), ["S"], String(bad));
   }
+});
+
+test("validateModelId refuses an id that starts with -, so it never reads as a flag (MET-1040)", () => {
+  assert.equal(validateModelId("claude-code", "claude-opus-5-5"), undefined);
+  assert.equal(validateModelId("codex", "gpt-6.2-sol"), undefined);
+  assert.equal(validateModelId("claude-code", "--help"), "A model id cannot start with -.");
+  assert.match(validateModelId("codex", "a\nb") ?? "", /one line/);
+  assert.match(validateModelId("opencode", "no-provider") ?? "", /<provider>\/<model>/);
+  const errors = validateTeam([
+    { name: "c", role: "coordinator", harness: "claude-code", model: "-x" },
+  ]);
+  assert.equal(errors["0.model"], "A model id cannot start with -.");
 });

@@ -37,7 +37,8 @@ export interface CardPickProps {
   models: Record<string, ModelList>;
   onHarness: (harness: HarnessId) => void;
   /** `clearEffort` is true when the saved effort is not one the new model takes. */
-  onModel: (model: string, clearEffort: boolean) => void;
+  /** Resolves false when the save failed or did not run, so a typed id stays open (MET-1040). */
+  onModel: (model: string, clearEffort: boolean) => Promise<boolean>;
   /** Missing: no effort menu. The Team card leaves it out; the member sheet edits effort (D-090). */
   onEffort?: (effort: string) => void;
   readOnlyOnly: boolean;
@@ -66,7 +67,7 @@ export function CardPicks({
   // The model menu keeps room for "Harness default" (8.5rem); with less room beside the
   // harness it wraps to its own row instead of cutting the label (MET-330).
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
+    <div className="flex min-w-0 flex-wrap items-start gap-2">
       <Select
         disabled={!teamReady}
         onValueChange={(v) => {
@@ -103,6 +104,7 @@ export function CardPicks({
       <ModelMenu
         describedBy={list?.state === "failed" ? modelsReasonId(agent.name) : undefined}
         disabled={!teamReady}
+        harness={harness}
         label={`Model of ${agent.name}`}
         list={list}
         menuProps={menu}

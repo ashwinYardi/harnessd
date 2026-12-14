@@ -144,10 +144,15 @@ function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
         className="w-auto max-w-full min-w-0! flex-none basis-auto sm:max-w-56"
         describedBy={list?.state === "failed" ? "coordinator-models-reason" : undefined}
         disabled={!ready}
+        harness={value.harness}
         label="Model of coordinator"
         list={list}
         menuProps={{ "data-coordinator-menu": "" }}
-        onModel={pickers.onModel}
+        onModel={(model) => {
+          // The composer's save reports no result: the field closes once the check passes.
+          pickers.onModel(model);
+          return undefined;
+        }}
         value={value.model}
       />
       <EffortMenu

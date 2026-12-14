@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   type AdapterEvent,
   CLAUDE_CODE_EFFORTS,
+  CLAUDE_CODE_KNOWN_MODELS,
   cutToolResult,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -118,6 +119,21 @@ export function parseClaudeHelp(help: string): { models: string[]; effort: strin
   const models = [...model.matchAll(/'([A-Za-z0-9][A-Za-z0-9._[\]-]*)'/g)].map((m) => m[1] ?? "");
   const effort = /\(([a-z]+(?:, [a-z]+)+)\)/.exec(optionText(help, "--effort"))?.[1]?.split(", ");
   return { models: [...new Set(models)], effort: effort ?? [] };
+}
+
+/**
+ * MET-1040: the texts Claude Code prints when it is not signed in or its key is refused,
+ * in a result event or on stderr.
+ */
+export const CLAUDE_AUTH =
+  /invalid api key|please run \/login|not (logged|signed) in|\b401\b|unauthori[sz]ed|authentication[_ ](error|failed)|oauth token (has )?expired/i;
+
+/**
+ * MET-1040: the Claude Code model menu. The aliases `--help` names come first, then the
+ * known full ids (CLAUDE_CODE_KNOWN_MODELS, the documented fallback), with no duplicates.
+ */
+export function claudeCodeModels(aliases: readonly string[]): string[] {
+  return [...new Set([...aliases, ...CLAUDE_CODE_KNOWN_MODELS])];
 }
 
 /**
@@ -273,7 +289,10 @@ class StreamJsonParser implements LineParser {
       if (resetAt !== undefined) out.resetAt = resetAt;
       return out;
     }
-    out.error = clip(this.#errorReason(exitCode));
+    const reason = this.#errorReason(exitCode);
+    out.error = clip(reason);
+    // MET-1040: a sign-in failure is the human's to fix, not the task's or the model's.
+    if (CLAUDE_AUTH.test(reason)) out.reason = "auth";
     return out;
   }
 

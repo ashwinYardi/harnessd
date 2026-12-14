@@ -11,6 +11,7 @@ import type {
   Job,
   JobView,
   LoopView,
+  ModelCheckAnswer,
   ProjectSecretAnswer,
   RecheckAnswer,
   SetupHarnessId,
@@ -162,6 +163,20 @@ export const saveTeam = (
 export const readHarnessModels = (id: string) =>
   request<HarnessModels>(`/api/harnesses/${id}/models`).then(
     (res): HarnessModels => ({ ...res, models: res.models ?? [], effort: res.effort ?? [] }),
+  );
+/**
+ * MET-1040: one short test run with a typed model id before a menu saves it. The daemon
+ * answers ok, unknown_model with the harness's message, or not_checked with a reason. A
+ * model id the team save would refuse answers 400 invalid_body. `project` binds the check
+ * to the Project whose repo and config the save uses.
+ */
+export const checkModel = (id: string, model: string, project?: string | undefined) =>
+  post<ModelCheckAnswer>(
+    // The check runs in the Project the picker saves to (review R5); none: the legacy loop.
+    project === undefined
+      ? `/api/harnesses/${id}/models/check`
+      : `/api/projects/${encodeURIComponent(project)}/harnesses/${id}/models/check`,
+    { model },
   );
 /**
  * One harness's live limit read and the hold in force (MET-353). The daemon reads the CLI
