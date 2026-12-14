@@ -20,6 +20,7 @@ import { createApp } from "../app.ts";
 import { loadConfigForRepo } from "../config/project.ts";
 import { writeDaemonInfo } from "../control/daemon-file.ts";
 import { LinearClient } from "../linear/client.ts";
+import { answerSurvey } from "../linear/survey-fake.test-util.ts";
 import { startDaemon } from "../server/daemon.ts";
 import { type Check, runStatus, type StatusOptions } from "../status/status.ts";
 import type { TaskSource } from "../tasks/source.ts";
@@ -126,27 +127,18 @@ function fixtureFetch(): FixtureFetch {
     };
     queries.push(body.query);
     const vars = body.variables ?? {};
-    if (/query SurveyTeams/.test(body.query)) {
-      surveys += 1;
-      return reply({
-        teams: {
-          nodes: SURVEY.teams.nodes.map((team) => ({
-            ...team,
-            states: { nodes: states.get(team.id) ?? team.states.nodes },
-          })),
-        },
-      });
-    }
-    if (/query SurveyIssues/.test(body.query)) {
-      const filter = vars.filter as { team?: { id?: { eq?: string } } } | undefined;
-      const teamId = filter?.team?.id?.eq ?? "";
-      return reply({
-        issues: SURVEY.issues[teamId] ?? {
-          nodes: [],
-          pageInfo: { hasNextPage: false, endCursor: null },
-        },
-      });
-    }
+    if (/query SurveyTeams/.test(body.query)) surveys += 1;
+    const survey = answerSurvey(
+      SURVEY.teams.nodes.map((team) => ({
+        ...team,
+        states: { nodes: states.get(team.id) ?? team.states.nodes },
+      })),
+      Object.fromEntries(
+        Object.entries(SURVEY.issues).map(([team, issues]) => [team, issues.nodes]),
+      ),
+      body,
+    );
+    if (survey !== undefined) return reply(survey);
     if (/mutation WorkflowStateCreate/.test(body.query)) {
       const input = vars.input as {
         teamId: string;

@@ -2,32 +2,63 @@
 // LinearClient request path, so every call waits on the shared limit gate (D-094). It writes
 // nothing and keeps no copy: it returns what one key's organization holds, for the
 // coordinator's proposal.
+//
+// Linear refuses a query above 10,000 complexity, and each connection multiplies its children
+// by its `first` (default 50). So the survey never nests lists under the team list: it reads
+// the teams, then one structure query per team, then the team's open issues, all in pages
+// (MET-1034). A list longer than its first page costs one more small request per page.
 import type {
   LinearSurvey,
   LinearSurveyIssue,
+  LinearSurveyLabel,
+  LinearSurveyMilestone,
   LinearSurveyProject,
+  LinearSurveyState,
   LinearSurveyTeam,
 } from "@harnessd/shared";
 import type { LinearClient } from "./client.ts";
 
 const PAGE_SIZE = 50;
-const TEAM_LIMIT = 100;
+const TEAM_PAGE = 50;
 
-const SURVEY_TEAMS_QUERY = `query SurveyTeams($first: Int!) {
-  teams(first: $first) {
-    nodes {
-      id
-      key
-      name
-      states(first: 100) { nodes { id name type position } }
-      labels(first: 250) { nodes { id name } }
-      projects(first: 50) {
-        nodes { id name projectMilestones(first: 100) { nodes { id name } } }
-      }
-    }
+const PAGE_INFO = "pageInfo { hasNextPage endCursor }";
+const STATES = `nodes { id name type position } ${PAGE_INFO}`;
+const LABELS = `nodes { id name } ${PAGE_INFO}`;
+const MILESTONES = `nodes { id name } ${PAGE_INFO}`;
+const PROJECTS = `nodes { id name projectMilestones(first: 20) { ${MILESTONES} } } ${PAGE_INFO}`;
+
+// About 70 complexity per page of 50 teams.
+const SURVEY_TEAMS_QUERY = `query SurveyTeams($first: Int!, $after: String) {
+  teams(first: $first, after: $after) { nodes { id key name } ${PAGE_INFO} }
+}`;
+
+// About 850 complexity: the first page of each list one team holds.
+const SURVEY_TEAM_QUERY = `query SurveyTeam($id: String!) {
+  team(id: $id) {
+    states(first: 100) { ${STATES} }
+    labels(first: 100) { ${LABELS} }
+    projects(first: 20) { ${PROJECTS} }
   }
 }`;
 
+// The next pages, for a list longer than its first page.
+const SURVEY_TEAM_STATES_QUERY = `query SurveyTeamStates($id: String!, $after: String) {
+  team(id: $id) { states(first: 100, after: $after) { ${STATES} } }
+}`;
+
+const SURVEY_TEAM_LABELS_QUERY = `query SurveyTeamLabels($id: String!, $after: String) {
+  team(id: $id) { labels(first: 100, after: $after) { ${LABELS} } }
+}`;
+
+const SURVEY_TEAM_PROJECTS_QUERY = `query SurveyTeamProjects($id: String!, $after: String) {
+  team(id: $id) { projects(first: 20, after: $after) { ${PROJECTS} } }
+}`;
+
+const SURVEY_PROJECT_MILESTONES_QUERY = `query SurveyProjectMilestones($id: String!, $after: String) {
+  project(id: $id) { projectMilestones(first: 100, after: $after) { ${MILESTONES} } }
+}`;
+
+// About 3,000 complexity per page of 50 issues.
 const SURVEY_ISSUES_QUERY = `query SurveyIssues($filter: IssueFilter!, $first: Int!, $after: String) {
   issues(filter: $filter, first: $first, after: $after, orderBy: updatedAt) {
     nodes {
@@ -36,39 +67,28 @@ const SURVEY_ISSUES_QUERY = `query SurveyIssues($filter: IssueFilter!, $first: I
       title
       description
       state { name type }
-      labels { nodes { name } }
+      labels(first: 50) { nodes { name } }
       project { name }
       projectMilestone { name }
     }
-    pageInfo { hasNextPage endCursor }
+    ${PAGE_INFO}
   }
 }`;
 
-interface RawSurveyState {
-  id: string;
-  name: string;
-  type: string;
-  position: number;
+interface PageInfo {
+  hasNextPage: boolean;
+  endCursor: string | null;
 }
 
-interface RawSurveyLabel {
-  id: string;
-  name: string;
+interface Page<T> {
+  nodes: T[];
+  pageInfo: PageInfo;
 }
 
 interface RawSurveyProject {
   id: string;
   name: string;
-  projectMilestones: { nodes: Array<{ id: string; name: string }> };
-}
-
-interface RawSurveyTeam {
-  id: string;
-  key: string;
-  name: string;
-  states: { nodes: RawSurveyState[] };
-  labels: { nodes: RawSurveyLabel[] };
-  projects: { nodes: RawSurveyProject[] };
+  projectMilestones: Page<LinearSurveyMilestone>;
 }
 
 interface RawSurveyIssue {
@@ -82,14 +102,38 @@ interface RawSurveyIssue {
 }
 
 interface TeamsData {
-  teams: { nodes: RawSurveyTeam[] } | null;
+  teams: Page<{ id: string; key: string; name: string }> | null;
+}
+
+interface TeamData {
+  team: {
+    states: Page<LinearSurveyState>;
+    labels: Page<LinearSurveyLabel>;
+    projects: Page<RawSurveyProject>;
+  } | null;
 }
 
 interface IssuesData {
-  issues: {
-    nodes: RawSurveyIssue[];
-    pageInfo: { hasNextPage: boolean; endCursor: string | null };
-  } | null;
+  issues: Page<RawSurveyIssue> | null;
+}
+
+/**
+ * Reads the pages after a first page until the list ends. `next` asks for the page after
+ * one cursor and answers null when Linear returns no list.
+ */
+async function rest<T>(
+  first: Page<T>,
+  next: (after: string) => Promise<Page<T> | null>,
+): Promise<T[]> {
+  const nodes = [...first.nodes];
+  let info = first.pageInfo;
+  while (info.hasNextPage && info.endCursor) {
+    const page = await next(info.endCursor);
+    if (!page) throw new Error("Linear returned no list in the survey.");
+    nodes.push(...page.nodes);
+    info = page.pageInfo;
+  }
+  return nodes;
 }
 
 /** The markdown headings of a body, in order, with the `#` markers removed. */
@@ -160,27 +204,64 @@ async function surveyIssues(
   return { openByState, openByLabel, sampleIssues };
 }
 
-async function surveyTeam(client: LinearClient, raw: RawSurveyTeam): Promise<LinearSurveyTeam> {
-  const projects: LinearSurveyProject[] = raw.projects.nodes.map((project) => ({
-    id: project.id,
-    name: project.name,
-    milestones: project.projectMilestones.nodes.map((milestone) => ({
-      id: milestone.id,
-      name: milestone.name,
-    })),
-  }));
+async function surveyProject(
+  client: LinearClient,
+  raw: RawSurveyProject,
+): Promise<LinearSurveyProject> {
+  const milestones = await rest(raw.projectMilestones, async (after) => {
+    const data = await client.request<{
+      project: { projectMilestones: Page<LinearSurveyMilestone> } | null;
+    }>(SURVEY_PROJECT_MILESTONES_QUERY, { id: raw.id, after });
+    return data.project?.projectMilestones ?? null;
+  });
+  return {
+    id: raw.id,
+    name: raw.name,
+    milestones: milestones.map((milestone) => ({ id: milestone.id, name: milestone.name })),
+  };
+}
+
+async function surveyTeam(
+  client: LinearClient,
+  raw: { id: string; key: string; name: string },
+): Promise<LinearSurveyTeam> {
+  const data = await client.request<TeamData>(SURVEY_TEAM_QUERY, { id: raw.id });
+  const team = data.team;
+  if (!team) throw new Error(`Linear returned no team ${raw.key} in the survey.`);
+  const nextPage = async <K extends keyof NonNullable<TeamData["team"]>>(
+    query: string,
+    field: K,
+    after: string,
+  ) => {
+    const page = await client.request<{ team: Pick<NonNullable<TeamData["team"]>, K> | null }>(
+      query,
+      { id: raw.id, after },
+    );
+    return page.team?.[field] ?? null;
+  };
+  const states = await rest(team.states, (after) =>
+    nextPage(SURVEY_TEAM_STATES_QUERY, "states", after),
+  );
+  const labels = await rest(team.labels, (after) =>
+    nextPage(SURVEY_TEAM_LABELS_QUERY, "labels", after),
+  );
+  const rawProjects = await rest(team.projects, (after) =>
+    nextPage(SURVEY_TEAM_PROJECTS_QUERY, "projects", after),
+  );
+  const projects: LinearSurveyProject[] = [];
+  for (const project of rawProjects) projects.push(await surveyProject(client, project));
   const issues = await surveyIssues(client, raw.id);
   return {
     id: raw.id,
     key: raw.key,
     name: raw.name,
-    states: raw.states.nodes.map((state) => ({
+    states: states.map((state) => ({
       id: state.id,
       name: state.name,
       type: state.type,
       position: state.position,
     })),
-    labels: raw.labels.nodes.map((label) => ({ id: label.id, name: label.name })),
+    labels: labels.map((label) => ({ id: label.id, name: label.name })),
     projects,
     ...issues,
   };
@@ -188,8 +269,12 @@ async function surveyTeam(client: LinearClient, raw: RawSurveyTeam): Promise<Lin
 
 /** The workspace one key reaches, with each team's states, labels, projects and open work. */
 export async function surveyWorkspace(client: LinearClient): Promise<LinearSurvey> {
-  const data = await client.request<TeamsData>(SURVEY_TEAMS_QUERY, { first: TEAM_LIMIT });
-  const teams = data.teams?.nodes ?? [];
+  const fetchTeams = async (after: string | null) => {
+    const data = await client.request<TeamsData>(SURVEY_TEAMS_QUERY, { first: TEAM_PAGE, after });
+    return data.teams;
+  };
+  const firstPage = await fetchTeams(null);
+  const teams = firstPage ? await rest(firstPage, fetchTeams) : [];
   const out: LinearSurveyTeam[] = [];
   for (const team of teams) out.push(await surveyTeam(client, team));
   return { teams: out };
