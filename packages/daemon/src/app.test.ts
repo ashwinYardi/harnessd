@@ -345,6 +345,9 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/projects/:project/linear/adoption",
         "POST /api/projects/:project/linear/propose",
         "POST /api/projects/:project/linear/adopt",
+        // MET-1038: the daemon-wide OS folder dialog for Add Project.
+        "GET /api/system/folder-dialog",
+        "POST /api/system/folder-dialog",
         ...scoped,
       ].sort(),
     );

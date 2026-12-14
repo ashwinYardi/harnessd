@@ -1,7 +1,8 @@
 // The Add Project dialog (MET-411, D-091): the three steps, the D-091 name rule as the
 // user types, one or more absolute repo paths with Add another, the task source choice
 // with the write-only Linear key, each server error inline on its field, the saved state,
-// the key-failed state that keeps the Project, and Start with its blockers.
+// the key-failed state that keeps the Project, and Start with its blockers. MET-1038: the
+// Choose folder button opens the OS folder dialog through the daemon and fills its field.
 
 import type { ProjectSummary } from "@harnessd/shared";
 import { act, useState } from "react";
@@ -18,6 +19,8 @@ const json = (body: unknown, status = 200) =>
 let posts: Array<{ url: string; body: unknown }>;
 /** The answer each POST path returns; the default is 200 with an empty object. */
 let answers: Record<string, { status: number; body: unknown }>;
+/** The answer each GET path returns; the default is 200 with an empty object. */
+let reads: Record<string, { status: number; body: unknown }>;
 
 const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -43,6 +46,8 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
       });
     return json({ state: "running" });
   }
+  const read = reads[url];
+  if (read) return json(read.body, read.status);
   return json({});
 };
 
@@ -64,6 +69,7 @@ beforeEach(() => {
   root = createRoot(host);
   posts = [];
   answers = {};
+  reads = {};
   added = undefined;
   open = true;
 });
@@ -438,4 +444,118 @@ test("the keyboard follows the repo list: Add another focuses the new field", as
   const after = [...document.querySelectorAll<HTMLInputElement>('input[data-slot="add-repo"]')];
   expect(after).toHaveLength(1);
   expect(document.activeElement).toBe(after[0]);
+});
+
+const FOLDER_DIALOG = "/api/system/folder-dialog";
+const chooseButtons = () => [
+  ...document.querySelectorAll<HTMLButtonElement>('button[data-slot="add-repo-choose"]'),
+];
+
+/** Walks to the repos step with the folder dialog supported or not. */
+async function toRepos(supported: boolean): Promise<void> {
+  reads[FOLDER_DIALOG] = { status: 200, body: { supported } };
+  await render();
+  await type(field("add-name"), "web");
+  await click(field("add-next"));
+}
+
+test("Choose folder fills the field with the chosen folder and puts focus back on it", async () => {
+  answers[FOLDER_DIALOG] = { status: 200, body: { path: "/work/web" } };
+  await toRepos(true);
+  const [choose] = chooseButtons();
+  expect(choose?.textContent).toContain("Choose folder");
+  // Each row's button has its own name, which starts with the visible text.
+  expect(choose?.getAttribute("aria-label")).toBe("Choose folder for repo 1");
+  await click(choose);
+  expect(posts.at(-1)).toEqual({ url: FOLDER_DIALOG, body: {} });
+  const input = field<HTMLInputElement>("add-repo");
+  expect(input?.value).toBe("/work/web");
+  expect(document.activeElement).toBe(input);
+  expect(errors()).toHaveLength(0);
+  expect(field("add-repo-note")?.textContent).toBe("Choose a folder or type an absolute path.");
+});
+
+test("a Cancel keeps the old value; a failure shows inline and keeps it too", async () => {
+  answers[FOLDER_DIALOG] = { status: 200, body: { path: null } };
+  await toRepos(true);
+  await type(field("add-repo"), "/work/old");
+  await click(chooseButtons()[0]);
+  expect(field<HTMLInputElement>("add-repo")?.value).toBe("/work/old");
+  expect(errors()).toHaveLength(0);
+  answers[FOLDER_DIALOG] = {
+    status: 502,
+    body: { error: "folder_dialog_failed", message: "no user interaction allowed" },
+  };
+  await click(chooseButtons()[0]);
+  expect(field<HTMLInputElement>("add-repo")?.value).toBe("/work/old");
+  expect(errors()[0]?.textContent).toContain("no user interaction allowed");
+  // Typing again clears the dialog's error.
+  await type(field("add-repo"), "/work/new");
+  expect(errors()).toHaveLength(0);
+});
+
+test("the button is hidden when the machine has no folder dialog, or the read fails", async () => {
+  await toRepos(false);
+  expect(chooseButtons()).toHaveLength(0);
+  expect(field("add-repo")).not.toBeNull();
+  act(() => root.unmount());
+  root = createRoot(host);
+  reads[FOLDER_DIALOG] = { status: 500, body: { error: "internal_error" } };
+  await render();
+  await type(field("add-name"), "web");
+  await click(field("add-next"));
+  expect(chooseButtons()).toHaveLength(0);
+  expect(field("add-repo")).not.toBeNull();
+});
+
+test("the button is reachable by keyboard: Tab from the field lands on it, Enter opens it", async () => {
+  answers[FOLDER_DIALOG] = { status: 200, body: { path: "/work/docs" } };
+  await toRepos(true);
+  const input = field<HTMLInputElement>("add-repo");
+  const [choose] = chooseButtons();
+  expect(choose?.tabIndex).toBe(0);
+  // The button is the next focusable element after its field, in document order.
+  const focusable = [
+    ...(dialog()?.querySelectorAll<HTMLElement>("input, button:not([disabled])") ?? []),
+  ];
+  expect(focusable[focusable.indexOf(input as HTMLElement) + 1]).toBe(choose);
+  choose?.focus();
+  expect(document.activeElement).toBe(choose);
+  // A native button turns Enter into a click.
+  await click(choose);
+  expect(field<HTMLInputElement>("add-repo")?.value).toBe("/work/docs");
+  expect(document.activeElement).toBe(field("add-repo"));
+});
+
+test("a folder dialog that ends after the dialog closed never fills the next flow", async () => {
+  let release: (answer: Response) => void = () => {};
+  const late = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  reads[FOLDER_DIALOG] = { status: 200, body: { supported: true } };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === "POST" && input === FOLDER_DIALOG ? late : fetchStub(input, init),
+  );
+  const show = async (shown: boolean) =>
+    act(async () => {
+      root.render(<AddProjectDialog onAdded={() => {}} onOpenChange={() => {}} open={shown} />);
+      await tick();
+    });
+  await show(true);
+  await type(field("add-name"), "web");
+  await click(field("add-next"));
+  await click(chooseButtons()[0]);
+  expect(field("add-repo-choosing")?.textContent).toBe("The folder dialog is open.");
+  expect(chooseButtons()[0]?.disabled).toBe(true);
+  // Close and reopen: a fresh flow, then the old dialog answers.
+  await show(false);
+  await show(true);
+  await type(field("add-name"), "web");
+  await click(field("add-next"));
+  await act(async () => {
+    release(json({ path: "/work/stale" }));
+    await tick();
+  });
+  expect(field<HTMLInputElement>("add-repo")?.value).toBe("");
+  expect(chooseButtons()[0]?.disabled).toBe(false);
 });
