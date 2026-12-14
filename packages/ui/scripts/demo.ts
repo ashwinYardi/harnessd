@@ -2213,6 +2213,16 @@ const loopApi: Route[] = [
   ...loopRoutes,
   ...issueWrites,
   ...chatRoutes,
+  // MET-1038: the demo cannot open a native dialog, so Choose folder fills a fixed path.
+  { method: "GET", path: "/api/system/folder-dialog", handler: () => ({ supported: true }) },
+  {
+    method: "POST",
+    path: "/api/system/folder-dialog",
+    handler: async () => {
+      await sleep(300);
+      return { path: "/work/web" };
+    },
+  },
 ];
 
 // --- MET-410: Projects -------------------------------------------------------------------

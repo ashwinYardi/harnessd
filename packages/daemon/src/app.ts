@@ -143,6 +143,7 @@ import {
   locateHarness,
   type StatusOptions,
 } from "./status/status.ts";
+import { folderDialogRoutes } from "./system/folder-dialog.ts";
 import {
   defaultTaskSources,
   linearScope,
@@ -1989,6 +1990,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       },
     },
     ...setup.routes.filter((route) => !isTeamRoute(route)),
+    // MET-1038: the OS folder dialog for Add Project. Daemon-wide: no Project owns it (D-100).
+    ...folderDialogRoutes({ env: deps.env }),
   ];
 
   // GET /api/status polls often, so it reuses the worktree-write result for ten minutes.

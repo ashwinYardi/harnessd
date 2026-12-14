@@ -177,6 +177,16 @@ export interface PauseState {
   reason?: string;
 }
 
+/** GET /api/system/folder-dialog: whether this machine can open the OS folder dialog (MET-1038). */
+export interface FolderDialogSupport {
+  supported: boolean;
+}
+
+/** POST /api/system/folder-dialog: the chosen absolute folder, or null on Cancel (MET-1038). */
+export interface FolderDialogResult {
+  path: string | null;
+}
+
 /** A harness action the Settings page can run (MET-28). */
 export type HarnessAction = "install" | "update" | "signin";
 

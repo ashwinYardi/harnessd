@@ -108,7 +108,28 @@ Two reads are scoped only, so the daemon's own answers keep their unscoped form 
 - **`POST /api/coordinator/questions`** (MET-460, D-011) posts one structured question card from the proposal turn: `{ "question", "options"?, "recommendation"? }`. It answers 201 with the stored `question` item, and its options are the buttons the owner can answer.
 - **`POST /api/projects/<name>/linear/adopt`** (MET-460, D-026, D-096, D-098) takes `{ "team_id", "project"?, "milestone"?, "states"?, "area_labels"?, "createStates"?, "title_pattern"?, "body_template"? }` and runs a fresh survey. `project` and `milestone` may be omitted, null or empty for none. The route merges the repo layer's `[linear]` over the body and validates that effective team, project, milestone, state and label set against the workspace. A repo key that changes the confirmed mapping (after canonical names) is 409 `linear_mapping_conflict` naming the file, key and value, before any reservation, remote state or write (D-096). An unknown name in the body is 400 `invalid_body` with every unknown name in `fields`; a state named in `createStates` may be missing and is created in the effective team first. Two harnessd states may not map to one Linear state. Nothing is written on a mismatch. The route saves the canonical effective values (team key, project name, milestone name), writes explicit `""`/`[]` for none, and writes the Project `config.toml` `[linear]` table plus the root `task_source = "linear"` with the config text editor. The `[linear] adopted` marker and mapped keys are a Project-layer choice (D-098); a pending `adopted = false` in any layer wins. It validates the whole edited config before creating remote states, re-reads and applies the edit under the config lock after the remote calls, reserves the canonical effective queue without dropping the Project's old claim, and commits that reservation at the source switch. The switch happens at the next tick boundary, after an in-flight tick settles but without waiting for the agent runs that tick dispatched, so a tick that read the old queue finishes before the source changes and new issue filing uses the new defaults (MET-460 R2, R4). It writes `adopted = true` and `adopted_at` to now, refreshes the running loop, and answers only after the live source uses the new mapping. The answer is the active `LinearAdoption` with `createdStates` when it created any. Unknown name: 404 `unknown_project`; no key resolves: 409 `linear_key_missing`; a Linear failure: 502 `linear_error`; a config the editor cannot rewrite: 400 `invalid_config`; a sibling Project already owns the queue: 409 `tasks.source.shared`; the repo layer's `.harnessd/config.toml` sets another `task_source`, which would win after a restart: 409 `task_source_conflict` with the file and value, before any write.
 
-Global routes, one form only: `/health`, `/api/pause`, `/api/resume`, `/api/status`, `/api/logs`, `/api/projects`, `/api/task-source`, every `/api/harnesses…` route (list, models, limits, install, update, sign-in, path, hold end, recheck), every `/api/setup/…` route, every `/api/secrets…` route, and the UI's files. Each body and answer below is the same in both forms.
+Global routes, one form only: `/health`, `/api/pause`, `/api/resume`, `/api/status`, `/api/logs`, `/api/projects`, `/api/task-source`, every `/api/harnesses…` route (list, models, limits, install, update, sign-in, path, hold end, recheck), every `/api/setup/…` route, every `/api/secrets…` route, `/api/system/folder-dialog`, and the UI's files. Each body and answer below is the same in both forms.
+
+### Folder dialog (MET-1038, D-100)
+Add Project's **Choose folder** button uses two global routes. The daemon opens the OS folder dialog, because a browser page never gets an absolute path.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/api/system/folder-dialog` | | `FolderDialogSupport`: `{ "supported": boolean }` |
+| POST | `/api/system/folder-dialog` | `{}` | `FolderDialogResult`: `{ "path": "/abs/path" }`, or `{ "path": null }` on Cancel |
+
+- `supported` is true only on macOS with `/usr/bin/osascript` (D-007). Linux and Windows answer false.
+- POST runs `/usr/bin/osascript -e 'POSIX path of (choose folder with prompt "Choose a repo folder")'`: a fixed argv, no shell, stdin closed (D-026). It drives no other app (D-100).
+- The path has its trailing newline and its trailing `/` removed; the root `/` stays. The answer holds only the path: no listing and no other data.
+- One dialog runs at a time. A dialog still open after 10 minutes is stopped with its process tree (D-048) and answers `{ "path": null }`, as a Cancel does.
+- The loopback Host check (403 `forbidden_host`) and the JSON content type (415) apply as on every route (D-024). A refused request starts no process.
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `invalid_body` | the body has any key |
+| 409 | `unsupported` | this machine has no folder dialog |
+| 409 | `busy` | a folder dialog is already open |
+| 502 | `folder_dialog_failed` | osascript exited non-zero without error -128 (for example, no GUI session), or gave no absolute path. `message` holds one masked stderr line. |
 
 ## Routes
 | Method | Path | Body | Response |
