@@ -340,6 +340,9 @@ test("createApp holds every method and path of the routes runLoop served", async
         // MET-410 review R1: the Project's own settings reads, scoped only.
         "GET /api/projects/:project/status",
         "GET /api/projects/:project/task-source",
+        // MET-1037: each config value's source, global and Project scope.
+        "GET /api/config/sources",
+        "GET /api/projects/:project/config/sources",
         // MET-459: the read-only Linear workspace survey.
         "GET /api/projects/:project/linear/survey",
         // MET-460: the saved mapping, the proposal turn and the adopt write.
@@ -1811,6 +1814,96 @@ const postJson = (url: string, body: unknown) =>
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
+
+// --- MET-1037: config value-source routes -----------------------------------------
+
+test("the Project config sources route reports each layer, and unknown is 404 unknown_project", async () => {
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
+    [join(globalDir, "config.toml")]: [
+      "[limits]",
+      "max_concurrent = 2",
+      "[linear]",
+      'team_id = "GLOBAL"',
+    ].join("\n"),
+    [join(globalDir, "agents", "qa.md")]: "---\nmodel: global-qa\n---\n",
+    [join(globalDir, "projects", "app", "config.toml")]: [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "[linear]",
+      'team_id = "APP"',
+      "",
+    ].join("\n"),
+    [join(globalDir, "projects", "app", "agents", "reviewer.md")]:
+      "---\nmodel: app-reviewer\n---\n",
+    [join(globalDir, "projects", "other", "config.toml")]: [
+      `repos = [${JSON.stringify(join(repo, "..", "other"))}]`,
+      'task_source = "markdown"',
+      "",
+    ].join("\n"),
+    [join(repo, ".harnessd", "config.toml")]: "[limits]\nmax_concurrent = 5\n",
+  });
+  const { app } = await makeApp({ files });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/projects/app/config/sources`);
+    assert.equal(answer.status, 200);
+    const { sources } = (await answer.json()) as { sources: Record<string, string> };
+    assert.equal(sources.task_source, "project");
+    assert.equal(sources["limits.max_concurrent"], "repo");
+    assert.equal(sources["linear.team_id"], "project");
+    assert.equal(sources["agents.reviewer.model"], "agent");
+    assert.equal(sources["limits.max_runs"], "default");
+
+    const unknown = await fetch(`${daemon.url}/api/projects/zzz/config/sources`);
+    assert.equal(unknown.status, 404);
+    assert.equal(((await unknown.json()) as { error: string }).error, "unknown_project");
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
+
+test("the global config sources route answers with two Projects present and never 409s", async () => {
+  const files = ({ repo, globalDir }: { repo: string; globalDir: string }) => ({
+    [join(globalDir, "config.toml")]: [
+      "[limits]",
+      "max_concurrent = 2",
+      "[linear]",
+      'team_id = "GLOBAL"',
+    ].join("\n"),
+    [join(globalDir, "agents", "qa.md")]: "---\nmodel: global-qa\n---\n",
+    [join(globalDir, "projects", "app", "config.toml")]: [
+      `repos = [${JSON.stringify(repo)}]`,
+      'task_source = "linear"',
+      "[linear]",
+      'team_id = "APP"',
+      "",
+    ].join("\n"),
+    [join(globalDir, "projects", "other", "config.toml")]: [
+      `repos = [${JSON.stringify(join(repo, "..", "other"))}]`,
+      'task_source = "markdown"',
+      "",
+    ].join("\n"),
+    [join(repo, ".harnessd", "config.toml")]: "[limits]\nmax_concurrent = 5\n",
+  });
+  const { app } = await makeApp({ files });
+  const daemon = await startDaemon({ routes: app.routes });
+  try {
+    const answer = await fetch(`${daemon.url}/api/config/sources`);
+    assert.equal(answer.status, 200);
+    const { sources } = (await answer.json()) as { sources: Record<string, string> };
+    assert.equal(sources["limits.max_concurrent"], "global");
+    assert.equal(sources["linear.team_id"], "global");
+    assert.equal(sources["agents.qa.model"], "agent");
+    assert.equal(sources.task_source, "default");
+    assert.equal(sources["agents.reviewer.model"], "default");
+    assert.equal(Object.values(sources).includes("repo"), false);
+    assert.equal(Object.values(sources).includes("project"), false);
+  } finally {
+    await daemon.close();
+    app.close();
+  }
+});
 
 test("hold/end answers 404 for an unknown harness and 409 setup_incomplete in setup (MET-399)", async () => {
   const { app } = await makeApp({ team: "MET" });

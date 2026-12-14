@@ -763,6 +763,15 @@ export interface ProjectsView {
 /** Where a new Project reads its tasks (D-087, D-088): Linear, or local markdown tasks. */
 export type ProjectTaskSource = "linear" | "markdown";
 
+/** Which config layer a merged value comes from (MET-1037, D-091). `agent`: agents/<name>.md. */
+export type ConfigValueSource = "default" | "global" | "project" | "repo" | "agent";
+
+/** GET /api/config/sources and GET /api/projects/<name>/config/sources (MET-1037). */
+export interface ConfigSourcesAnswer {
+  /** Dotted config path, such as task_source or linear.states.ready, to its source. */
+  sources: Record<string, ConfigValueSource>;
+}
+
 /** POST /api/projects (MET-409). Unknown keys answer 400 invalid_body. */
 export interface AddProjectRequest {
   /** The D-091 name: ^[a-z0-9][a-z0-9._-]{0,63}$. */

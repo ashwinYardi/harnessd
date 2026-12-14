@@ -30,6 +30,7 @@ import { createLimitReader, harnessLimitSources, type LimitReader } from "./adap
 import { createOpenCodeAdapter } from "./adapters/opencode.ts";
 import { saveMissingCharacters } from "./config/characters.ts";
 import { findProjectForRepo, isProjectName, loadConfigForRepo } from "./config/project.ts";
+import { loadConfigSources } from "./config/sources.ts";
 import { TeamEditError } from "./config/team.ts";
 import {
   createFilePauseStore,
@@ -2053,6 +2054,15 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       },
     },
     ...setup.routes.filter((route) => !isTeamRoute(route)),
+    // MET-1037: the global config value sources. Global scope reads only the global layer
+    // and defaults, never a Project, and is a global route so it never answers 409.
+    {
+      method: "GET",
+      path: "/api/config/sources",
+      handler: async () => ({
+        sources: await loadConfigSources({ globalDir: deps.globalDir }),
+      }),
+    },
     // MET-1038: the OS folder dialog for Add Project. Daemon-wide: no Project owns it (D-100).
     ...folderDialogRoutes({ env: deps.env }),
   ];
@@ -2261,6 +2271,20 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   };
 
   const projectSettings: Route[] = [
+    {
+      // MET-1037: which layer each merged config value comes from, scoped only (D-093).
+      method: "GET",
+      path: "/api/projects/:project/config/sources",
+      handler: async ({ params }) => {
+        const unit = projectUnitOf(params?.project);
+        const sources = await loadConfigSources({
+          globalDir: deps.globalDir,
+          ...(unit.spec.projectDir === undefined ? {} : { projectDir: unit.spec.projectDir }),
+          workspaceDir: join(unit.spec.repoDir, ".harnessd"),
+        });
+        return { sources };
+      },
+    },
     {
       method: "GET",
       path: "/api/projects/:project/task-source",

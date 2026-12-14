@@ -44,10 +44,10 @@ export function defaultGlobalDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /**
- * Loads global, Project and repo layers and merges them in that order (D-004, D-091).
+ * Loads global, Project and repo layers in merge order (D-004, D-091).
  * Missing folders and files are fine.
  */
-export async function loadConfig(options: LoadConfigOptions): Promise<MergedConfig> {
+export async function loadConfigLayers(options: LoadConfigOptions): Promise<ConfigLayer[]> {
   const home = options.home ?? homedir();
   const layers = [await loadLayer(options.globalDir, "global", home)];
   if (options.projectDir !== undefined) {
@@ -56,7 +56,15 @@ export async function loadConfig(options: LoadConfigOptions): Promise<MergedConf
   if (options.workspaceDir !== undefined) {
     layers.push(await loadLayer(options.workspaceDir, "repo", home));
   }
-  return mergeLayers(layers);
+  return layers;
+}
+
+/**
+ * Loads global, Project and repo layers and merges them in that order (D-004, D-091).
+ * Missing folders and files are fine.
+ */
+export async function loadConfig(options: LoadConfigOptions): Promise<MergedConfig> {
+  return mergeLayers(await loadConfigLayers(options));
 }
 
 function displayPath(path: string, home: string): string {
@@ -266,11 +274,13 @@ export async function loadLayer(
     const text = body.trim();
     const existing = layer.agents[name];
     const entry: AgentLayerEntry = existing ?? { label, keyPrefix: "" };
+    const agentFields: string[] = [];
     for (const key of AGENT_FIELDS) {
       if (def[key] === undefined) continue;
       if (existing?.[key] !== undefined) {
         throw new ConfigError(label, key, `also set as agents.${name}.${key} in ${existing.label}`);
       }
+      agentFields.push(key);
     }
     if (text !== "" && existing?.instructions !== undefined) {
       throw new ConfigError(
@@ -280,7 +290,11 @@ export async function loadLayer(
       );
     }
     Object.assign(entry, def);
-    if (text !== "") entry.instructions = { source: path, text };
+    if (text !== "") {
+      entry.instructions = { source: path, text };
+      agentFields.push("instructions");
+    }
+    if (agentFields.length > 0) entry.agentFields = agentFields;
     layer.agents[name] = entry;
   }
 
