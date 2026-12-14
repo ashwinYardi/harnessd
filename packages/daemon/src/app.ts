@@ -134,7 +134,14 @@ import {
   streamOf,
   type UiApi,
 } from "./server/ui.ts";
-import { createWriteQueue, emptyBody, type SetupRunner, setupRoutes } from "./setup/routes.ts";
+import {
+  createWriteQueue,
+  emptyBody,
+  MODEL_CHECK_PATH,
+  type ModelCheckRun,
+  type SetupRunner,
+  setupRoutes,
+} from "./setup/routes.ts";
 import { statusRoutes } from "./status/route.ts";
 import {
   type Check,
@@ -338,6 +345,8 @@ export interface AppDeps {
   fetch?: SlackFetch;
   /** Runs the fixed setup commands (install, update, sign in). Default: the real machine. */
   setupRunner?: SetupRunner;
+  /** Runs the model check's test turn (MET-1040). Default: the harness's own adapter. */
+  modelCheckRun?: ModelCheckRun;
   /** Runs the startup self-update checks. Default: the real machine. */
   selfUpdateRunner?: SelfUpdateRunner;
   /** Resolves when the loop should stop. Default: the CLI uses SIGINT or SIGTERM. */
@@ -1710,6 +1719,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     bus,
     checks: (o: Partial<StatusOptions>) => deps.checks({ ...options, ...o, servingPort: true }),
     ...(deps.setupRunner ? { runner: deps.setupRunner } : {}),
+    ...(deps.modelCheckRun ? { modelCheckRun: deps.modelCheckRun } : {}),
     limits,
     log,
   };
@@ -1736,9 +1746,18 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
   });
   setupJobFrames = setup.jobFrames;
 
-  /** The team routes are a Project's own: each saves to its Project's config (MET-407). */
+  /**
+   * The team routes are a Project's own: each saves to its Project's config (MET-407). The
+   * model check (MET-1040) is one too: it runs in the Project's repo with that repo's config,
+   * the same Project the picker saves to.
+   */
   const isTeamRoute = (route: Route): boolean =>
-    route.path === "/api/team" || route.path === "/api/limits/token-budget";
+    route.path === "/api/team" ||
+    route.path === "/api/limits/token-budget" ||
+    route.path === MODEL_CHECK_PATH;
+  /** The team writes refresh the loops' agents; the model check writes nothing. */
+  const isTeamWrite = (route: Route): boolean =>
+    route.method === "POST" && route.path !== MODEL_CHECK_PATH;
 
   /** One unit's team routes; a save refreshes every running loop's agents (MET-305). */
   const teamRoutes = (unit: Unit): Route[] =>
@@ -1752,7 +1771,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     })
       .routes.filter(isTeamRoute)
       .map((route) =>
-        route.method === "POST"
+        isTeamWrite(route)
           ? {
               ...route,
               handler: async (request) => {

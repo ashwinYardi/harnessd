@@ -718,3 +718,31 @@ test("a model picked from the sheet's list saves with no check (MET-1040)", asyn
   expect(sheetModel()).toBe("sonnet");
   expect(checkPosts()).toEqual([]);
 });
+
+test("a failed sheet save keeps the typed field open and shows no saved line (MET-1040, review R4)", async () => {
+  checkAnswer = { result: "not_checked", reason: "limited" };
+  postAnswer = { status: 500, body: { error: "internal", message: "The disk is full." } };
+  const field = await typeSheetModel("claude-opus-5-5");
+  await tick();
+  expect(teamPosts().length).toBe(1);
+  expect(field.isConnected).toBe(true);
+  expect(sheet()?.textContent).not.toContain("Saved, not checked");
+  expect(sheet()?.querySelector('[data-slot="model-menu"] [role="alert"]')?.textContent).toContain(
+    "Not saved.",
+  );
+});
+
+test("the sheet's check runs in the selected Project, the one the save writes to (MET-1040, review R5)", async () => {
+  reads["/api/projects"] = {
+    projects: [
+      { name: "api", repos: ["/work/api"], workingRepo: "/work/api", state: "running" },
+      { name: "web", repos: ["/work/web"], workingRepo: "/work/web", state: "running" },
+    ],
+  };
+  location.hash = "#/p/web/team";
+  await typeSheetModel("claude-opus-5-5");
+  expect(checkPosts().map((p) => p.path)).toEqual([
+    "/api/projects/web/harnesses/claude-code/models/check",
+  ]);
+  expect(posts.filter((p) => p.path === "/api/projects/web/team")).toHaveLength(1);
+});

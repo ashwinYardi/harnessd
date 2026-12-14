@@ -20,6 +20,7 @@ import {
   type Task,
 } from "@harnessd/shared";
 import {
+  CLAUDE_AUTH,
   CLAUDE_CODE_CAPABILITIES,
   CLAUDE_USAGE_ARGV,
   type ClaudeCodeOptions,
@@ -1050,6 +1051,24 @@ test("parseClaudeHelp reads the model aliases and effort levels the CLI names (M
     effort: ["low", "medium", "high", "xhigh", "max"],
   });
   assert.deepEqual(parseClaudeHelp("Usage: claude\n"), { models: [], effort: [] });
+});
+
+test("a sign-in failure in the result event is reason auth, through the real parser (MET-1040)", async () => {
+  const { run: r } = replay("auth-invalid-key", 1);
+  const result = await r.result;
+  assert.equal(result.status, "error");
+  assert.equal(result.reason, "auth");
+  assert.match(result.error ?? "", /Invalid API key/);
+  // An unknown model is not a sign-in failure.
+  assert.equal(
+    CLAUDE_AUTH.test(
+      "There's an issue with the selected model (claude-nope-9). It may not exist or you may not have access to it.",
+    ),
+    false,
+  );
+  for (const text of ["Not logged in · Please run /login", "OAuth token has expired", "401"]) {
+    assert.equal(CLAUDE_AUTH.test(text), true, text);
+  }
 });
 
 test("claudeCodeModels lists the --help aliases, then the known full ids, with no duplicates (MET-1040)", () => {

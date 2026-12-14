@@ -495,7 +495,7 @@ harness CLI offers (D-002, D-077):
 
 | Harness | Source |
 |---|---|
-| `codex` | `codex app-server`, `model/list` with `includeHidden: true`, every page by `nextCursor` (at most 20). Visible models first, then hidden ones. |
+| `codex` | `codex app-server`, `model/list` with `includeHidden: true`, every page by `nextCursor` (at most 20, all in one 5 s budget). Visible models first, then hidden ones. |
 | `claude-code` | The aliases that `claude --help` names, then the full ids in `CLAUDE_CODE_KNOWN_MODELS` (`packages/shared/src/index.ts`). |
 | `opencode` | `opencode models`. |
 
@@ -506,14 +506,16 @@ works as a typed id until the list is updated.
 
 **Custom model id.** "Other model…" in a menu takes a typed id. Before the save, the daemon
 checks it with one short test run on that harness (`POST /api/harnesses/<id>/models/check`,
-docs/API.md). The run is read-only, takes one turn and 60 s at most, and costs a few tokens.
+docs/API.md). The check runs in the repo of the Project the menu saves to. The run is
+read-only, takes one turn and 60 s at most, and costs a few tokens.
 The check has three outcomes:
 
 - `ok`: the menu saves the id.
 - `unknown_model`: the menu does not save. The harness's message shows under the field,
   and the field stays open.
-- `not_checked`: a usage limit, a sign-in error, a timeout or a missing CLI stopped the run.
-  The menu saves the id and shows "Saved, not checked: <reason>."
+- `not_checked`: a usage limit, a sign-in error, a timeout, a missing CLI, or a run that
+  ended before the model replied. The menu saves the id. Once the save went through, it
+  shows "Saved, not checked: <reason>." A failed save keeps the field open.
 
 A pick from the list runs no check. An id that starts with `-` is refused, here and in a team
 save. The check never runs from doctor, start or `GET /api/status` (D-023).

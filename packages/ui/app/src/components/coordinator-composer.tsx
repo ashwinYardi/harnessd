@@ -148,7 +148,11 @@ function PickerMenus({ pickers }: { pickers: ComposerPickers }) {
         label="Model of coordinator"
         list={list}
         menuProps={{ "data-coordinator-menu": "" }}
-        onModel={pickers.onModel}
+        onModel={(model) => {
+          // The composer's save reports no result: the field closes once the check passes.
+          pickers.onModel(model);
+          return undefined;
+        }}
         value={value.model}
       />
       <EffortMenu

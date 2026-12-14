@@ -226,6 +226,8 @@ let nextPost: PostAnswer | undefined;
 /** The model checks the menus ran (MET-1040), and the next check's answer. Default: ok. */
 const checks: Array<{ path: string; body: unknown }> = [];
 let nextCheck: PostAnswer | undefined;
+/** When set, each check answer waits for it (review R3). */
+let checkGate: Promise<void> | undefined;
 // One POST is answered 409 stale_team: a Settings save lands between the picker's read
 // and its post, so the roster gains a teammate and the revision moves (review R1).
 let conflictOnce = false;
@@ -256,6 +258,7 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
   if (init?.method === "POST" && path.endsWith("/models/check")) {
     checks.push({ path, body: JSON.parse(String(init.body)) });
     const answer = nextCheck ?? { status: 200, body: { result: "ok" } };
+    if (checkGate) await checkGate;
     return new Response(JSON.stringify(answer.body), {
       status: answer.status,
       headers: { "content-type": "application/json" },
@@ -320,6 +323,7 @@ beforeEach(() => {
   posts.length = 0;
   checks.length = 0;
   nextCheck = undefined;
+  checkGate = undefined;
   readsAfterPost = 0;
   savedRows = undefined;
   nextPost = undefined;
@@ -827,6 +831,72 @@ test("a check that could not judge the id saves it and says so in one line (MET-
   expect(line?.textContent).toBe("Saved, not checked: the harness is not signed in.");
   expect(trigger(frontendCard, "Model of frontend")?.getAttribute("aria-describedby")).toContain(
     line?.id ?? "-",
+  );
+});
+
+test("a harness change during a pending check drops the old check's save (MET-1040, review R3)", async () => {
+  let release: () => void = () => undefined;
+  checkGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await renderTeam();
+  const frontendCard = card("frontend") as HTMLElement;
+  await typeModel(frontendCard, "frontend", "claude-opus-5-5");
+  expect(checks.length).toBe(1);
+  expect(posts.length).toBe(0);
+  // The owner picks Codex while the check still runs; that save lands first.
+  await openMenu(trigger(frontendCard, "Harness of frontend"));
+  const codex = openItems().find((el) => el.textContent?.includes("Codex"));
+  await act(async () => {
+    codex?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    codex?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(posts.length).toBe(1);
+  // The old check answers ok now: nothing writes Claude Code back.
+  release();
+  await settle();
+  await settle();
+  expect(posts.length).toBe(1);
+  const sent = posts[0]?.body as {
+    agents: Array<{ name: string; harness: string; model: string }>;
+  };
+  expect(sent.agents.find((a) => a.name === "frontend")).toMatchObject({
+    harness: "codex",
+    model: "",
+  });
+  expect(
+    frontendCard.querySelector('input[aria-label="Model of frontend: type a model id"]'),
+  ).toBeNull();
+});
+
+test("a failed save keeps the typed field open and shows no saved line (MET-1040, review R4)", async () => {
+  nextCheck = { status: 200, body: { result: "not_checked", reason: "auth" } };
+  nextPost = { status: 500, body: { error: "internal", message: "The disk is full." } };
+  await renderTeam();
+  const frontendCard = card("frontend") as HTMLElement;
+  const field = await typeModel(frontendCard, "frontend", "claude-opus-5-5");
+  await settle();
+  expect(posts.length).toBe(1);
+  expect(frontendCard.textContent).not.toContain("Saved, not checked");
+  expect(field.isConnected).toBe(true);
+  const alert = frontendCard.querySelector('[data-slot="model-menu"] [role="alert"]');
+  expect(alert?.textContent).toContain("Not saved.");
+  // The card names the save error too.
+  expect(frontendCard.textContent).toContain("The disk is full.");
+  // Enter tries the save again with no second check; this time it goes through.
+  nextPost = undefined;
+  await act(async () => {
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  await settle();
+  expect(checks.length).toBe(1);
+  expect(posts.length).toBe(2);
+  expect(frontendCard.querySelector('[data-slot="model-menu"] [role="status"]')?.textContent).toBe(
+    "Saved, not checked: the harness is not signed in.",
   );
 });
 

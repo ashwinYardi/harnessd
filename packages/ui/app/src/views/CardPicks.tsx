@@ -37,7 +37,8 @@ export interface CardPickProps {
   models: Record<string, ModelList>;
   onHarness: (harness: HarnessId) => void;
   /** `clearEffort` is true when the saved effort is not one the new model takes. */
-  onModel: (model: string, clearEffort: boolean) => void;
+  /** Resolves false when the save failed or did not run, so a typed id stays open (MET-1040). */
+  onModel: (model: string, clearEffort: boolean) => Promise<boolean>;
   /** Missing: no effort menu. The Team card leaves it out; the member sheet edits effort (D-090). */
   onEffort?: (effort: string) => void;
   readOnlyOnly: boolean;

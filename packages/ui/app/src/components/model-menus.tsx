@@ -13,6 +13,7 @@ import type {
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { ApiError } from "../api.ts";
 import { cn } from "../lib/cn.ts";
+import { selectedProject } from "../lib/projects.ts";
 import { checkModel } from "../setupApi.ts";
 import { Input } from "./ui/input.tsx";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select.tsx";
@@ -94,7 +95,11 @@ interface ModelMenuProps {
   value: string;
   list: ModelList | undefined;
   disabled: boolean;
-  onModel: (model: string) => void;
+  /**
+   * Saves a picked or typed id. A promise of false means the save failed or did not run:
+   * a typed id then keeps its field open (MET-1040). A plain return counts as saved.
+   */
+  onModel: (model: string) => Promise<boolean> | undefined;
   /** Data attributes for the popup, so a card can tell its own menu from the page. */
   menuProps?: Record<string, string>;
   className?: string;
@@ -114,22 +119,29 @@ const SKIP_TEXT: Record<ModelCheckSkip | "no_answer", string> = {
   auth: "the harness is not signed in",
   timeout: "the test run took over 60 s",
   not_installed: "the harness is not installed",
+  no_reply: "the test run ended before the model replied",
   no_answer: "the daemon did not answer the check",
 };
 
-/** The check of the typed id: running, or failed with the harness's message. */
+/**
+ * The typed id's check and save: checking, saving, refused with the harness's message, or
+ * checked but not saved (`note` is the line to show once a retry saves it).
+ */
 type TypedCheck =
   | { state: "idle" }
   | { state: "checking"; model: string }
-  | { state: "bad"; model: string; message: string };
+  | { state: "saving"; model: string }
+  | { state: "bad"; model: string; message: string }
+  | { state: "unsaved"; model: string; note: string | undefined };
 
 /** One check call as an answer: a refused id reads as unknown, a lost call as not checked. */
 async function runCheck(
   harness: string,
   model: string,
+  project: string | undefined,
 ): Promise<ModelCheckAnswer | { result: "not_checked"; reason: "no_answer" }> {
   try {
-    return await checkModel(harness, model);
+    return await checkModel(harness, model, project);
   } catch (e) {
     if (e instanceof ApiError && e.status === 400) {
       return { result: "unknown_model", message: e.message };
@@ -171,6 +183,28 @@ export function ModelMenu({
   const opening = useRef(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const lineId = useId();
+  /**
+   * The picker's target: the harness and the member the menu names. A check or save in
+   * flight belongs to the target it began with; a new target drops it (review R3).
+   */
+  const target = `${harness}\u0000${label}`;
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  /** The latest save callback, so a late answer never runs a closure of an old render. */
+  const onModelRef = useRef(onModel);
+  onModelRef.current = onModel;
+  // A new harness or member drops the typed field, its check and its line.
+  const firstTarget = useRef(target);
+  useEffect(() => {
+    if (target === firstTarget.current) return;
+    firstTarget.current = target;
+    checkSeq.current += 1;
+    pending.current = "";
+    setTyping(false);
+    setDraft("");
+    setCheck({ state: "idle" });
+    setNote(undefined);
+  }, [target]);
   // The field takes the focus once the popup has closed and handed it back. In a modal
   // sheet the dialog's focus trap moves the focus too, because the focused trigger is gone.
   // So the field takes it again one task later, and a blur before then does not close it.
@@ -212,30 +246,55 @@ export function ModelMenu({
     if (refocus) queueMicrotask(() => trigger.current?.focus());
   };
 
-  /** Checks a typed id, then saves it unless the harness does not know it. */
-  const submit = async (typed: string) => {
-    if (typed === "" || check.state === "checking") return;
-    if (typed === value) {
+  /**
+   * Checks a typed id, then saves it unless the harness does not know it. The check runs in
+   * the selected Project, the one the save writes to (review R5). An answer for an old
+   * target or Project is dropped, so it never saves onto another harness (review R3).
+   * "Saved, not checked" shows only once the caller says the save went through (review R4).
+   */
+  const submit = async (typed: string, retry = false) => {
+    if (typed === "" || check.state === "checking" || check.state === "saving") return;
+    if (typed === value && check.state !== "unsaved") {
       close(document.activeElement === field.current);
       return;
     }
     // A blur after a failed check keeps the field and its message; nothing new to check.
     if (check.state === "bad" && check.model === typed) return;
+    // A blur after a failed save keeps the field; Enter tries the save again.
+    if (check.state === "unsaved" && check.model === typed && !retry) return;
+    const at = { target: targetRef.current, project: selectedProject() };
+    const stale = (seq: number) =>
+      seq !== checkSeq.current ||
+      targetRef.current !== at.target ||
+      selectedProject() !== at.project;
     const seq = ++checkSeq.current;
-    setCheck({ state: "checking", model: typed });
-    const answer = await runCheck(harness, typed);
-    if (seq !== checkSeq.current) return;
-    if (answer.result === "unknown_model") {
-      setCheck({ state: "bad", model: typed, message: answer.message });
+    let note: string | undefined;
+    if (check.state === "unsaved" && check.model === typed) {
+      // The id passed its check already; only the save runs again.
+      note = check.note;
+    } else {
+      setCheck({ state: "checking", model: typed });
+      const answer = await runCheck(harness, typed, at.project);
+      if (stale(seq)) return;
+      if (answer.result === "unknown_model") {
+        setCheck({ state: "bad", model: typed, message: answer.message });
+        return;
+      }
+      note =
+        answer.result === "not_checked"
+          ? `Saved, not checked: ${SKIP_TEXT[answer.reason]}.`
+          : undefined;
+    }
+    setCheck({ state: "saving", model: typed });
+    const result = onModelRef.current(typed);
+    const saved = result instanceof Promise ? await result : true;
+    if (stale(seq)) return;
+    if (!saved) {
+      setCheck({ state: "unsaved", model: typed, note });
       return;
     }
     close(document.activeElement === field.current);
-    setNote(
-      answer.result === "not_checked"
-        ? `Saved, not checked: ${SKIP_TEXT[answer.reason]}.`
-        : undefined,
-    );
-    onModel(typed);
+    setNote(note);
   };
 
   /**
@@ -255,29 +314,39 @@ export function ModelMenu({
   /** The control takes the column's width, not its own flex basis. */
   const inColumn = "w-full! min-w-0! max-w-full flex-none basis-auto";
 
-  if (typing && !disabled) {
-    const checking = check.state === "checking";
-    const bad = check.state === "bad";
-    const line = checking ? (
+  // The parent turns the menus off while its save runs; the field stays for its own save.
+  if (typing && (!disabled || check.state === "saving")) {
+    const busy = check.state === "checking" || check.state === "saving";
+    const bad = check.state === "bad" || check.state === "unsaved";
+    const line = busy ? (
       <p
         className="flex min-w-0 items-center gap-1.5 text-muted-foreground text-xs"
         id={lineId}
         role="status"
       >
         <Spinner className="size-3 shrink-0" />
-        <span className="wrap-anywhere">Checking with one short test run…</span>
+        <span className="wrap-anywhere">
+          {check.state === "checking" ? "Checking with one short test run…" : "Saving…"}
+        </span>
       </p>
-    ) : bad ? (
+    ) : check.state === "bad" ? (
       <p className="wrap-anywhere text-destructive-foreground text-xs" id={lineId} role="alert">
         {check.message}{" "}
         <span className="text-muted-foreground">
           Fix the id and press Enter, or press Escape to keep the current model.
         </span>
       </p>
+    ) : check.state === "unsaved" ? (
+      <p className="wrap-anywhere text-destructive-foreground text-xs" id={lineId} role="alert">
+        Not saved.{" "}
+        <span className="text-muted-foreground">
+          Press Enter to try again, or press Escape to keep the current model.
+        </span>
+      </p>
     ) : null;
     const input = (
       <Input
-        aria-busy={checking || undefined}
+        aria-busy={busy || undefined}
         aria-describedby={line === null ? undefined : lineId}
         aria-invalid={bad || undefined}
         aria-label={`${label}: type a model id`}
@@ -307,11 +376,11 @@ export function ModelMenu({
             close(true);
           } else if (event.key === "Enter") {
             event.preventDefault();
-            void submit(draft.trim());
+            void submit(draft.trim(), true);
           }
         }}
         placeholder="Model id, then Enter"
-        readOnly={checking}
+        readOnly={busy}
         ref={field}
         size="sm"
         spellCheck={false}

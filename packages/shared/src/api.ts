@@ -397,8 +397,11 @@ export interface ModelCheckRequest {
   model: string;
 }
 
-/** Why a model check ran no turn or could not judge the id (MET-1040). */
-export type ModelCheckSkip = "limited" | "auth" | "timeout" | "not_installed";
+/**
+ * Why a model check ran no turn or could not judge the id (MET-1040). `no_reply`: the run
+ * stopped at its turn cap before the model replied, so nothing proves the id.
+ */
+export type ModelCheckSkip = "limited" | "auth" | "timeout" | "not_installed" | "no_reply";
 
 /**
  * The answer of one short test run with a typed model id (MET-1040). `unknown_model`

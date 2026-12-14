@@ -250,6 +250,20 @@ export type ModelCheckRun = (
 
 /** MET-1040: the model check's time limit and its one-word prompt. */
 export const MODEL_CHECK_TIMEOUT_MS = 60_000;
+/**
+ * MET-1040: the turns a check run may start. Claude Code's `--max-turns` and Codex's count
+ * end a turn once it is done. OpenCode counts a step when it starts, so a cap of 1 would
+ * stop the run before the reply; it gets 2, and the cap stops a second step.
+ */
+export const MODEL_CHECK_TURNS: Record<SetupHarnessId, number> = {
+  "claude-code": 1,
+  codex: 1,
+  opencode: 2,
+};
+/** MET-1040: the model check route. Each Project serves its own (app.ts). */
+export const MODEL_CHECK_PATH = "/api/harnesses/:id/models/check";
+/** MET-1040: one budget for the whole Codex model/list read, every page. */
+export const CODEX_MODELS_TIMEOUT_MS = 5_000;
 export const MODEL_CHECK_PROMPT = "Reply with the one word: ok";
 /** The longest harness message a model check answers. */
 export const MODEL_CHECK_MESSAGE_MAX = 300;
@@ -267,11 +281,17 @@ export const adapterModelCheckRun: ModelCheckRun = (harness, bin, task, cwd) => 
 
 /**
  * What one model-check run says about the id (MET-1040). A limit, a sign-in error and a
- * timeout say nothing about it. A run that ended at its one-turn cap took a turn, so the id
- * works. Any other failure answers the harness's message, masked and cut.
+ * timeout say nothing about it. A run that the turn cap stopped proves the id only when the
+ * model replied first. Any other failure answers the harness's message, masked and cut.
  */
 export function modelCheckAnswer(run: RunResult, mask: (text: string) => string): ModelCheckAnswer {
-  if (run.status === "ok" || run.reason === "turn_cap") return { result: "ok" };
+  if (run.status === "ok") return { result: "ok" };
+  // A run the turn cap stopped proves the id only when the model's reply came first.
+  if (run.reason === "turn_cap") {
+    return (run.finalText ?? "").trim() === ""
+      ? { result: "not_checked", reason: "no_reply" }
+      : { result: "ok" };
+  }
   if (run.status === "limited" || run.reason === "usage_limit") {
     return { result: "not_checked", reason: "limited" };
   }
@@ -736,7 +756,7 @@ export function setupRoutes(options: SetupOptions): {
       const list = await codexModels(found.path, {
         env: options.env,
         cwd: options.repoDir,
-        timeoutMs: OPENCODE_READ_TIMEOUT_MS,
+        timeoutMs: CODEX_MODELS_TIMEOUT_MS,
         ...(options.log === undefined ? {} : { log: options.log }),
       });
       if ("reason" in list) return { models: [], effort, reason: list.reason };
@@ -804,7 +824,7 @@ export function setupRoutes(options: SetupOptions): {
       title: "Model check",
       prompt: MODEL_CHECK_PROMPT,
       budgetMs: MODEL_CHECK_TIMEOUT_MS,
-      maxTurns: 1,
+      maxTurns: MODEL_CHECK_TURNS[id],
       model,
       readOnly: true,
     };
@@ -1857,7 +1877,7 @@ export function setupRoutes(options: SetupOptions): {
     },
     {
       method: "POST",
-      path: "/api/harnesses/:id/models/check",
+      path: MODEL_CHECK_PATH,
       handler: ({ params, body }) => checkModel(params?.id, body),
     },
     {

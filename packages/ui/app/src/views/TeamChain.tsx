@@ -64,7 +64,8 @@ export function TeamChain({
   /** The saved list is the role order, so there is nothing to reset. */
   sourceIsRole: boolean;
   /** The new fallback list, or null for the role default. */
-  onSave: (next: FallbackStep[] | null) => void;
+  /** Resolves false when the save failed or did not run (MET-1040). */
+  onSave: (next: FallbackStep[] | null) => Promise<boolean>;
 }) {
   // A hold's end shows as a clock: the chain reads the page's 1 s clock itself (MET-1025).
   const now = useNow();
@@ -133,7 +134,7 @@ export function TeamChain({
 
   const commit = (nextList: FallbackStep[], focus?: HarnessId) => {
     if (focus !== undefined) focusKey.current = stepKey(focus);
-    onSave(nextList);
+    return onSave(nextList);
   };
   const move = (i: number, delta: number) => {
     const target = fallbacks[i];

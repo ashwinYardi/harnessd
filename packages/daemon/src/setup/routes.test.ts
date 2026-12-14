@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { chmodSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -14,10 +15,10 @@ import {
   type Task,
   type TeamAgent,
 } from "@harnessd/shared";
-import { CLAUDE_CODE_CAPABILITIES } from "../adapters/claude-code.ts";
+import { CLAUDE_CODE_CAPABILITIES, createClaudeCodeAdapter } from "../adapters/claude-code.ts";
 import { CODEX_CAPABILITIES } from "../adapters/codex.ts";
 import { createLimitReader } from "../adapters/limit-read.ts";
-import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
+import { createOpenCodeAdapter, OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { loadConfig } from "../config/load.ts";
 import { resolveAgentConfig } from "../config/merge.ts";
 import { startDaemon } from "../server/daemon.ts";
@@ -30,9 +31,11 @@ import {
 import type { ExecResult } from "../status/detect.ts";
 import type { Check } from "../status/status.ts";
 import {
+  CODEX_MODELS_TIMEOUT_MS,
   MODEL_CHECK_MESSAGE_MAX,
   MODEL_CHECK_PROMPT,
   MODEL_CHECK_TIMEOUT_MS,
+  MODEL_CHECK_TURNS,
   MODELS_CACHE_MS,
   type ModelCheckRun,
   type SetupOptions,
@@ -1332,6 +1335,71 @@ test("GET /api/harnesses/codex/models answers model/list's ids and each model's 
   }
 });
 
+test("the Codex list read gets its own 5 s budget for every page (MET-1040)", async () => {
+  const budgets: number[] = [];
+  const s = await serve({
+    env: { HARNESSD_CODEX_BIN: "/opt/bin/codex" },
+    isExecutable: async (p) => p === "/opt/bin/codex",
+    codexModels: async (_bin, o) => {
+      budgets.push(o.timeoutMs);
+      return { models: ["gpt-a"], modelEffort: {} };
+    },
+  });
+  try {
+    await s.get("/api/harnesses/codex/models");
+    assert.deepEqual(budgets, [CODEX_MODELS_TIMEOUT_MS]);
+    assert.equal(CODEX_MODELS_TIMEOUT_MS, 5_000);
+  } finally {
+    await s.close();
+  }
+});
+
+// A fake app server that answers page 1 with a cursor and never answers page 2.
+const CODEX_STALL = join(tmpdir(), `harnessd-codex-stall-${process.pid}`);
+writeFileSync(
+  CODEX_STALL,
+  // The route passes only its own env, with no PATH, so the shebang names node itself.
+  `#!${process.execPath}
+let rest = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  const lines = (rest + chunk).split("\\n");
+  rest = lines.pop();
+  for (const line of lines) {
+    if (line.trim() === "") continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: 0, result: {} }) + "\\n");
+    if (msg.method === "model/list" && msg.id === 1) {
+      process.stdout.write(JSON.stringify({ id: 1, result: { data: [{ id: "gpt-a", hidden: false }], nextCursor: "p1" } }) + "\\n");
+    }
+  }
+});
+setInterval(() => {}, 1000);
+`,
+);
+chmodSync(CODEX_STALL, 0o755);
+roots.push(CODEX_STALL);
+
+test("a Codex list that stalls on page 2 ends within the 5 s budget and keeps page 1 (MET-1040)", async () => {
+  const logs: string[] = [];
+  const s = await serve({
+    env: { HARNESSD_CODEX_BIN: CODEX_STALL },
+    isExecutable: async (p) => p === CODEX_STALL,
+    log: (line) => logs.push(line),
+  });
+  try {
+    const started = Date.now();
+    const body = (await s.get("/api/harnesses/codex/models")) as { models: string[] };
+    const took = Date.now() - started;
+    assert.deepEqual(body.models, ["gpt-a"]);
+    assert.ok(took < CODEX_MODELS_TIMEOUT_MS + 2_000, `took ${took} ms`);
+    assert.ok(took >= CODEX_MODELS_TIMEOUT_MS - 100, `took ${took} ms`);
+    assert.match(logs.join("\n"), /kept 1 page\(s\): codex app-server timed out after 5 s/);
+  } finally {
+    await s.close();
+  }
+});
+
 test("a failed Claude Code or Codex list answers the reason, an empty list and the effort list (MET-343)", async () => {
   const s = await serve({
     env: { HARNESSD_CLAUDE_BIN: "/opt/bin/claude", HARNESSD_CODEX_BIN: "/opt/bin/codex" },
@@ -2305,8 +2373,27 @@ test("POST models/check answers not_checked for a limit, a sign-in error, a time
   }
 });
 
-test("POST models/check takes a run that stopped at its one-turn cap as ok (MET-1040)", async () => {
-  const fake = fakeCheck({ status: "error", reason: "turn_cap", error: "turn cap (1 turns)" });
+test("POST models/check takes a capped run as ok only when the model replied first (MET-1040)", async () => {
+  const silent = fakeCheck({ status: "error", reason: "turn_cap", error: "turn cap (1 turns)" });
+  const quiet = await serve({
+    env: { HARNESSD_CODEX_BIN: "/opt/bin/codex" },
+    isExecutable: async (p) => p === "/opt/bin/codex",
+    modelCheckRun: silent.run,
+  });
+  try {
+    assert.deepEqual(await checkPost(quiet, "codex", { model: "gpt-6.2-sol" }), {
+      status: 200,
+      body: { result: "not_checked", reason: "no_reply" },
+    });
+  } finally {
+    await quiet.close();
+  }
+  const fake = fakeCheck({
+    status: "error",
+    reason: "turn_cap",
+    error: "turn cap (1 turns)",
+    finalText: "ok",
+  });
   const s = await serve({
     env: { HARNESSD_CODEX_BIN: "/opt/bin/codex" },
     isExecutable: async (p) => p === "/opt/bin/codex",
@@ -2316,6 +2403,66 @@ test("POST models/check takes a run that stopped at its one-turn cap as ok (MET-
     assert.deepEqual(await checkPost(s, "codex", { model: "gpt-6.2-sol" }), {
       status: 200,
       body: { result: "ok" },
+    });
+  } finally {
+    await s.close();
+  }
+});
+
+// A fake OpenCode that starts a step and a second one with no reply, then hangs: the cap
+// kills it right after a step_start (review R1).
+const OPENCODE_NO_REPLY = join(tmpdir(), `harnessd-oc-no-reply-${process.pid}`);
+writeFileSync(
+  OPENCODE_NO_REPLY,
+  `#!/usr/bin/env node
+const step = (n) => JSON.stringify({ type: "step_start", timestamp: n, sessionID: "ses_c", part: { id: "prt_" + n, sessionID: "ses_c", messageID: "msg_" + n, type: "step-start" } });
+process.stdout.write(step(1) + "\\n" + step(2) + "\\n");
+setInterval(() => {}, 1000);
+`,
+);
+chmodSync(OPENCODE_NO_REPLY, 0o755);
+roots.push(OPENCODE_NO_REPLY);
+
+test("POST models/check: an OpenCode run killed right after step_start is not ok (MET-1040)", async () => {
+  const tasks: Task[] = [];
+  const s = await serve({
+    env: { HARNESSD_OPENCODE_BIN: OPENCODE_NO_REPLY },
+    isExecutable: async (p) => p === OPENCODE_NO_REPLY,
+    // The real adapter and parser, so the turn cap and the events are OpenCode's own.
+    modelCheckRun: (_harness, bin, task, cwd) => {
+      tasks.push(task);
+      return createOpenCodeAdapter({ bin, killGraceMs: 200 }).start(task, cwd).result;
+    },
+  });
+  try {
+    assert.deepEqual(await checkPost(s, "opencode", { model: "deepseek/deepseek-chat" }), {
+      status: 200,
+      body: { result: "not_checked", reason: "no_reply" },
+    });
+    // OpenCode counts a step at its start, so its cap lets the first step reply.
+    assert.equal(tasks[0]?.maxTurns, MODEL_CHECK_TURNS.opencode);
+    assert.equal(MODEL_CHECK_TURNS.opencode, 2);
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST models/check: a Claude Code sign-in failure, parsed by the real adapter, is not_checked auth (MET-1040)", async () => {
+  const fakeClaude = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
+  const transcript = join(import.meta.dirname, "../../test/fixtures/claude/auth-invalid-key.jsonl");
+  const s = await serve({
+    env: { HARNESSD_CLAUDE_BIN: fakeClaude },
+    isExecutable: async (p) => p === fakeClaude,
+    modelCheckRun: (_harness, bin, task, cwd) =>
+      createClaudeCodeAdapter({
+        bin,
+        env: { FAKE_CLAUDE_TRANSCRIPT: transcript, FAKE_CLAUDE_EXIT: "1" },
+      }).start(task, cwd).result,
+  });
+  try {
+    assert.deepEqual(await checkPost(s, "claude-code", { model: "claude-opus-5-5" }), {
+      status: 200,
+      body: { result: "not_checked", reason: "auth" },
     });
   } finally {
     await s.close();

@@ -717,9 +717,11 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
 
   // `sendEffort` is true only for an effort pick: a row that leaves effort out keeps the
   // saved level, and a harness change that leaves it out drops it (docs/API.md, "Team").
+  // It resolves true once the route saved the change, and false when it failed or did not
+  // run, so a typed model id keeps its field open (MET-1040).
   const saveCard = useCallback(
-    async (agent: AgentView, next: Draft, sendEffort = false) => {
-      if (saving.current) return;
+    async (agent: AgentView, next: Draft, sendEffort = false): Promise<boolean> => {
+      if (saving.current) return false;
       saving.current = true;
       // The edit began in this Project (review R1): the read, the write and the retry all
       // stay here, even if a Project switch lands while the read is in flight.
@@ -784,7 +786,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                 }),
               () => {},
             );
-            return;
+            return true;
           } catch (e) {
             // One retry on a stale answer; a second one is the error the card shows.
             if (!(e instanceof ApiError && e.status === 409 && attempt === 0)) throw e;
@@ -804,6 +806,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
         } else {
           setSaves((s) => ({ ...s, [agent.name]: { kind: "error", text: message(e) } }));
         }
+        return false;
       } finally {
         setDrafts((d) => {
           const { [agent.name]: _drop, ...rest } = d;
@@ -1022,7 +1025,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                         void saveCard(agent, { harness, model: "", effort: "" })
                       }
                       onModel={(model, clearEffort) =>
-                        void saveCard(
+                        saveCard(
                           agent,
                           { ...memberDraft(agent), model, ...(clearEffort ? { effort: "" } : {}) },
                           clearEffort,

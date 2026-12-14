@@ -122,6 +122,13 @@ export function parseClaudeHelp(help: string): { models: string[]; effort: strin
 }
 
 /**
+ * MET-1040: the texts Claude Code prints when it is not signed in or its key is refused,
+ * in a result event or on stderr.
+ */
+export const CLAUDE_AUTH =
+  /invalid api key|please run \/login|not (logged|signed) in|\b401\b|unauthori[sz]ed|authentication[_ ](error|failed)|oauth token (has )?expired/i;
+
+/**
  * MET-1040: the Claude Code model menu. The aliases `--help` names come first, then the
  * known full ids (CLAUDE_CODE_KNOWN_MODELS, the documented fallback), with no duplicates.
  */
@@ -282,7 +289,10 @@ class StreamJsonParser implements LineParser {
       if (resetAt !== undefined) out.resetAt = resetAt;
       return out;
     }
-    out.error = clip(this.#errorReason(exitCode));
+    const reason = this.#errorReason(exitCode);
+    out.error = clip(reason);
+    // MET-1040: a sign-in failure is the human's to fix, not the task's or the model's.
+    if (CLAUDE_AUTH.test(reason)) out.reason = "auth";
     return out;
   }
 
