@@ -136,6 +136,7 @@ function NeedYouItem({
     >
       <AgentAvatar
         agentRole={row.teammate.role}
+        kind={row.teammate.kind}
         character={row.teammate.character}
         name={row.teammate.name}
         ringEnter={false}
@@ -206,6 +207,7 @@ export function CleanDay({ pair, sentence }: { pair: readonly Teammate[]; senten
         {pair.map((mate, i) => (
           <AgentAvatar
             agentRole={mate.role}
+            kind={mate.kind}
             className={
               i > 0
                 ? "-ml-2.5 [&>span:first-child]:shadow-[0_0_0_3px_var(--surface)]"

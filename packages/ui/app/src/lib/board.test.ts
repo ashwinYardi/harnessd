@@ -424,6 +424,18 @@ test("cardFoot gives a card with no agent, or one the roster lacks, no avatar ro
   assert.equal(cardFoot(offRoster, [view({})], [], NOW), undefined);
 });
 
+test("cardFoot carries a Project role's kind, so its avatar wears the kind's gel (D-101)", () => {
+  const blocked = issue("MET-53", "In Review", { agent: "auditor", blocked: "protected paths" });
+  const roster = [view({ name: "auditor", role: "audit", kind: "reviewer" })];
+  assert.deepEqual(cardFoot(blocked, roster, [], NOW), {
+    name: "auditor",
+    role: "audit",
+    kind: "reviewer",
+    state: "blocked",
+    time: undefined,
+  });
+});
+
 test("cardFoot shows the teammate waiting on a Needs you card, with no time text", () => {
   const asking = issue("MET-16", "Needs input", { agent: "backend" });
   assert.deepEqual(cardFoot(asking, [view({})], [], NOW), {

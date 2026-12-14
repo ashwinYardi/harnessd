@@ -2,7 +2,14 @@
 // optimistic write path: the overlay wins over every snapshot until the route answers
 // (D-073), and the column order is the daemon's queue order so the screen matches what the
 // loop picks next (D-006, D-050).
-import type { AgentRole, AgentView, BoardIssue, HarnessLimit, TokenSum } from "@harnessd/shared";
+import type {
+  AgentRole,
+  AgentView,
+  BoardIssue,
+  HarnessLimit,
+  RoleKind,
+  TokenSum,
+} from "@harnessd/shared";
 import type { AgentCardState } from "./agentState.ts";
 import { tokens } from "./format.ts";
 import { activeLimits } from "./limits.ts";
@@ -325,6 +332,8 @@ export interface CardFoot {
   name: string;
   /** The teammate's role: its gel is the avatar disc. */
   role: AgentRole;
+  /** The role's kind (D-101): a role that is not a preset wears its kind's gel. */
+  kind?: RoleKind;
   /** The avatar's state treatment (personas.md): cue states win, then a hold, then the run. */
   state: AgentCardState;
   /** "Held until 09:50" while a hold is on the run's harness, the run's elapsed time while
@@ -352,6 +361,7 @@ export function cardFoot(
   const waiting = {
     name,
     role: agent.role,
+    ...(agent.kind === undefined ? {} : { kind: agent.kind }),
     time: undefined,
     ...(agent.character === undefined ? {} : { character: agent.character }),
   } satisfies Omit<CardFoot, "state"> & {

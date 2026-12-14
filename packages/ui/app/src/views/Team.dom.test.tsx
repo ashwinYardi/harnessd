@@ -453,6 +453,35 @@ test("one card per agent, in the snapshot order, with avatar, name, role, harnes
   expect(backend?.textContent).toContain("opencode-go/glm-5.3-flash");
 });
 
+test("a Project role of kind qa wears the qa gel on the card's avatar and its chip (MET-1065)", async () => {
+  const agents = READS["/api/agents"];
+  const team = READS["/api/team"];
+  READS["/api/agents"] = {
+    ...AGENTS,
+    agents: [
+      ...AGENTS.agents,
+      { name: "smoke", role: "smoke", kind: "qa", harness: "codex", runs: [] },
+    ],
+  };
+  READS["/api/team"] = {
+    agents: [
+      ...TEAM.agents,
+      { name: "smoke", role: "smoke", kind: "qa", harness: "codex", model: "" },
+    ],
+  };
+  try {
+    await renderTeam();
+    const smoke = card("smoke");
+    expect(smoke?.querySelector('[data-slot="agent-avatar"]')?.innerHTML).toContain("--gel-qa");
+    const chip = smoke?.querySelector<HTMLElement>("[data-agent-role]");
+    expect(chip?.className).toContain("--gel-qa");
+    expect(chip?.textContent).toBe("Smoke");
+  } finally {
+    READS["/api/agents"] = agents;
+    READS["/api/team"] = team;
+  }
+});
+
 test("the live state comes from the events: working, paused, limited and idle", async () => {
   await renderTeam();
   expect(

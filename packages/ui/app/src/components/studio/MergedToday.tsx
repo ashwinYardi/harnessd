@@ -2,7 +2,7 @@
 // local day. The newest shows its author's happy face at 40 px; older rows show the merge
 // badge. The panel shows the newest three and the header count, and no median. A new merge
 // that tops the list slides in (motion.md, "Merge lands").
-import type { AgentRole, AgentView, StudioMerge } from "@harnessd/shared";
+import type { AgentView, StudioMerge } from "@harnessd/shared";
 import { GitMergeIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { sinceText } from "../../lib/format.ts";
@@ -11,19 +11,18 @@ import { AgentAvatar } from "../agent-avatar.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { Panel, PanelHead } from "./panel.tsx";
 
-const ROLES: readonly AgentRole[] = ["coordinator", "backend", "frontend", "reviewer", "qa"];
-
-/** The teammates that worked on a merge, one per role, as the roster names them. */
+/**
+ * The teammates that worked on a merge, one per role, as the roster names them. Every role
+ * the daemon sends counts, a Project role such as docs too (D-101).
+ */
 function crew(merge: StudioMerge, agents: readonly AgentView[]) {
-  return merge.roles
-    .filter((r): r is AgentRole => (ROLES as readonly string[]).includes(r))
-    .map((role) => {
-      const found =
-        role === teammateOf(agents, merge.author).role
-          ? merge.author
-          : (agents.find((a) => a.role === role)?.name ?? role);
-      return teammateOf(agents, found, role);
-    });
+  return [...new Set(merge.roles)].map((role) => {
+    const found =
+      role === teammateOf(agents, merge.author).role
+        ? merge.author
+        : (agents.find((a) => a.role === role)?.name ?? role);
+    return teammateOf(agents, found, role);
+  });
 }
 
 export function MergedTodayPanel({
@@ -74,6 +73,7 @@ export function MergedTodayPanel({
                 {i === 0 ? (
                   <AgentAvatar
                     agentRole={author.role}
+                    kind={author.kind}
                     className="row-span-2 self-start"
                     character={author.character}
                     name={author.name}
@@ -100,6 +100,7 @@ export function MergedTodayPanel({
                     {crew(merge, agents).map((m, k) => (
                       <AgentAvatar
                         agentRole={m.role}
+                        kind={m.kind}
                         className={
                           k > 0
                             ? "-ml-1.5 [&>span:first-child]:shadow-[0_0_0_2px_var(--surface)]"

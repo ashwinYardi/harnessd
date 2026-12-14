@@ -973,6 +973,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                   <div className="relative grid grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_1fr] items-start gap-x-4 gap-y-1.5 px-5 pt-5 pb-4">
                     <AgentAvatar
                       agentRole={agent.role}
+                      kind={agent.kind}
                       className="row-span-2"
                       character={agent.character}
                       name={agent.name}

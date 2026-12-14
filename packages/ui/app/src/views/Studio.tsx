@@ -5,7 +5,12 @@
 // side, Team and Merged today on the side), one column on a phone in the order Need you,
 // In flight, Ready, Recently finished, Team, Merged today (MET-1058). The Need you keys (A, O, Shift+A, Shift+O) work
 // only here and never while a text field has focus; each is in the palette too.
-import type { CoordinatorItem, IssueDetail, StudioSnapshot } from "@harnessd/shared";
+import {
+  type CoordinatorItem,
+  type IssueDetail,
+  presetRolesOfKind,
+  type StudioSnapshot,
+} from "@harnessd/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { request } from "../api.ts";
 import { holdOpenIssue, signalOpenIssue } from "../components/coordinator-thread.tsx";
@@ -33,6 +38,7 @@ import { sharedEvents } from "../lib/events.ts";
 import { readIssueDetail } from "../lib/issue-writes.ts";
 import { useNow } from "../lib/now.ts";
 import { projectPath, selectedProject } from "../lib/projects.ts";
+import { agentKind, byKindOrder } from "../lib/roles.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
 import {
@@ -295,10 +301,24 @@ export function Studio({
     () => (projects?.summaries ?? []).slice().sort((a, b) => (a.name < b.name ? -1 : 1)),
     [projects?.summaries],
   );
-  const pair: Teammate[] = (["backend", "frontend"] as const).map((role) => ({
-    name: roster.find((a) => a.role === role)?.name ?? role,
-    role,
-  }));
+  // The clean day's pair: the first two builder roles, the roster's first, then the presets'
+  // (D-101). With the preset roster this is backend and frontend.
+  const builderRoles = [
+    ...new Set([
+      ...byKindOrder(roster)
+        .filter((a) => agentKind(a) === "builder")
+        .map((a) => a.role),
+      ...presetRolesOfKind("builder"),
+    ]),
+  ].slice(0, 2);
+  const pair: Teammate[] = builderRoles.map((role) => {
+    const found = roster.find((a) => a.role === role);
+    return {
+      name: found?.name ?? role,
+      role,
+      ...(found?.kind === undefined ? {} : { kind: found.kind }),
+    };
+  });
 
   // The faults (call 18): each panel keeps its last good data and names its failure.
   const boardFault =

@@ -41,6 +41,7 @@ function SourceMark({
       {who !== undefined && (
         <AgentAvatar
           agentRole={who.role}
+          kind={who.kind}
           character={character}
           name={who.name}
           ringEnter={false}

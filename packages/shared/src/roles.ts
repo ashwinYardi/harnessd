@@ -359,3 +359,8 @@ export function rolePresetLook(role: string | undefined, kind?: RoleKind): Prese
   if (role !== undefined && isPresetRoleName(role)) return role;
   return kind === undefined ? "backend" : KIND_LOOK[kind];
 }
+
+/** The preset names of one kind, in role order, such as backend and frontend for builder. */
+export function presetRolesOfKind(kind: RoleKind): PresetRoleName[] {
+  return PRESET_ROLE_NAMES.filter((name) => PRESET_ROLES[name].kind === kind);
+}
