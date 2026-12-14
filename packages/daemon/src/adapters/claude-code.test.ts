@@ -27,6 +27,7 @@ import {
   classifyLimit,
   claudeArgs,
   claudeCodeModels,
+  claudeSessionArgs,
   claudeUsage,
   createClaudeCodeAdapter,
   NO_MCP_SERVERS,
@@ -487,6 +488,38 @@ test("a resumed run adds --resume and keeps every isolation flag and the turn ca
   }
   assert.deepEqual(argv.slice(-2), ["--max-turns", "80"]);
   assert.equal(createClaudeCodeAdapter().canResume, true);
+});
+
+test("a live session reads stream-json from stdin, keeps the isolation flags and no tool limit (D-101)", () => {
+  const dir = mkdtempSync(join(scratch, "live-"));
+  const argv = claudeSessionArgs(
+    {
+      resumeSessionId: "sess-live",
+      model: "opus",
+      effort: "high",
+      permissionMode: "auto",
+      skipPermissions: true,
+    },
+    dir,
+  );
+  assert.equal(argv[0], "-p");
+  assert.equal(argv[argv.indexOf("--input-format") + 1], "stream-json");
+  assert.equal(argv[argv.indexOf("--output-format") + 1], "stream-json");
+  assert.ok(argv.includes("--verbose"));
+  assert.ok(argv.includes("--include-partial-messages"));
+  assert.equal(argv[argv.indexOf("--resume") + 1], "sess-live");
+  assert.equal(argv[argv.indexOf("--model") + 1], "opus");
+  assert.equal(argv[argv.indexOf("--effort") + 1], "high");
+  assert.equal(argv[argv.indexOf("--permission-mode") + 1], "auto");
+  assert.ok(argv.includes("--dangerously-skip-permissions"));
+  // D-031: the owner's user config and MCP servers stay unloaded.
+  assert.equal(argv[argv.indexOf("--setting-sources") + 1], "project");
+  assert.ok(argv.includes("--strict-mcp-config"));
+  assert.ok(argv.includes("--mcp-config"));
+  // D-076 / D-077: the chat has the harness's full toolset, so no tool limit.
+  for (const flag of ["--tools", "--disallowedTools", "--allowedTools"]) {
+    assert.ok(!argv.includes(flag), `no tool limit: ${flag}`);
+  }
 });
 
 test("every argv form turns on partial messages and keeps the isolation flags (MET-278)", () => {

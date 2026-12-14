@@ -8,7 +8,7 @@ Agents and the coordinator talk through typed messages: see docs/PROTOCOL.md (D-
 
 Open the Coordinator view to switch between Main and named topic threads. Main stays pinned and receives owner questions and daemon notices. Topic threads appear by last activity. On a phone, open the thread menu in the chat header.
 
-Use **Shift+N** to start a thread, **Shift+S** to switch, **Shift+R** to rename in place, and **Shift+A** to archive or unarchive. The command palette also offers these actions. Reloading keeps the selected thread. Archived threads stay readable in the Archived group. Unarchive a thread to send again. Each Project can run one turn at a time across all its threads.
+Use **Shift+N** to start a thread, **Shift+S** to switch, **Shift+R** to rename in place, and **Shift+A** to archive or unarchive. The command palette also offers these actions. Reloading keeps the selected thread. Archived threads stay readable in the Archived group. Unarchive a thread to send again. Each thread runs its own turn, so two threads run at once (D-101).
 
 ## Contract
 `grillIssue(issue, deps)` returns `{ calls, escalation, outcome }`, where `outcome` is `proceed`, `needs_input` or `error`.
@@ -238,25 +238,45 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts`, `chat-threads.
   `--auto` and the repo's allow table, with `git push` denied; a later turn adds
   `--session`. The D-031 isolation flags stay. Codex and OpenCode no longer answer 409
   `harness_unsupported`; only a harness with no chat mode does. No usable harness is 409
-  `no_harness`, with the reasons. Loop coordinator runs stay read-only (D-059).
-- **One turn at a time.** A second message while any thread's turn runs is 409 `busy`, and
-  the answer names the running thread id; the client resends when the turn ends. The
-  threads share one writable checkout, so turns never run in two threads at once.
-  `POST /api/coordinator/stop` kills the selected thread's turn process tree
-  (D-048) and keeps the session id. In setup the message route is 409 `setup_incomplete`.
-  A pause does not block the chat, because the chat must be able to resume the loop.
+  `no_harness`, with the reasons. Claude Code runs a live stream-json session per thread
+  (D-101); Codex and OpenCode still start one process per turn. Loop coordinator runs stay
+  read-only (D-059).
+- **Parallel turns, steer and queue.** Each thread admits its own turn, so two threads run
+  turns at the same time and neither refuses the other (D-101). A message sent while a
+  thread's turn runs is accepted: a live Claude Code session takes it on stdin (`steered`);
+  otherwise the daemon holds it in the thread and sends it when the turn ends (`queued`).
+  The answer carries `delivery`. The base prompt warns each thread that other threads may
+  edit the same checkout, so it avoids git writes while another thread runs a turn. The
+  only `busy` left is archiving a running thread. In setup the message route is 409
+  `setup_incomplete`. A pause does not block the chat, because the chat must be able to
+  resume the loop.
+- **Live sessions (D-101).** Claude Code runs one long-lived stream-json process per thread,
+  started on the thread's first turn and kept between turns. A turn ends on the harness's
+  `result` event, never on process exit, and a foreground subagent keeps its turn open. A
+  background task outlives the turn and reports into the thread as a turn with
+  `origin: "background"`. The process is reaped after 30 minutes idle with no background
+  task, on archive, on a harness switch, on daemon exit, and on a stop of a turn with no
+  open background task; the session id is kept, so the next message resumes with `--resume`.
+  `POST /api/coordinator/stop` interrupts the selected thread's turn and keeps the process
+  and session; if the harness does not take the interrupt, the tree is killed and the
+  session id kept (D-048). Codex and OpenCode keep one process per turn in this part, so
+  their message during a turn is queued.
+- **Stall.** A live session does not stop a quiet turn while a subagent or background call
+  is open (D-101). It emits `coordinator.progress` with the call's elapsed and quiet time;
+  the watchdog still stops a quiet turn with no open subagent. Loop runs keep D-048.
 - **History.** Append-only JSONL in the Project's `coordinator/` folder
   (`<HARNESSD_HOME>/coordinator/<repo id>/` without a Project): Main in `thread.jsonl`
   with a `thread.json` sidecar, each named thread in `threads/<threadId>/`. It survives a
   restart. A torn last line is dropped and a malformed line is
   skipped with one log line. A turn the previous daemon left open settles its running calls
   as `interrupted` and writes a failed turn record before the first new message.
-- **Compaction.** After a turn whose last usage event is at or over
-  `CONTEXT_BUDGET = 150000` (input plus cache read plus cache write), the chat runs one
-  summary turn on the same thread's session. The summary covers the open decisions, the
-  issues touched and the owner's preferences. The session id is dropped, a `compaction`
-  record is written, and the next message starts cold with the base prompt plus that
-  thread's summary. A failed summary falls back to the last 20 messages.
+- **Compaction.** A live session uses the harness's own compaction, and its compaction
+  event is written as one `compaction` record without dropping the session (D-101). The
+  per-turn transport keeps the D-074 rule: after a turn whose last usage event is at or
+  over `CONTEXT_BUDGET = 150000` (input plus cache read plus cache write), the chat runs one
+  summary turn on the same thread's session, drops the session id, writes a `compaction`
+  record, and starts the next message cold with the base prompt plus that thread's summary.
+  A failed summary falls back to the last 20 messages.
 - **Events.** Reply text streams as an ephemeral `coordinator.delta`. Stored messages, tool
   calls, turn records and compactions are durable `coordinator.*` events on
   `/api/events`, so a reconnect replays them. Every `coordinator.*` event carries the

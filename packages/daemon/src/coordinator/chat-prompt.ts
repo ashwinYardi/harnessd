@@ -27,6 +27,7 @@ const HEADLESS_NOTES = [
   "You are the coordinator, running headless inside harnessd as a chat session in the owner's checkout of the repo.",
   "- Reply to the owner in plain prose.",
   "- Read and change the board and the loop with `harnessd ctl`.",
+  "- Other coordinator threads may edit the same checkout at the same time. Never run a git write (commit, push, checkout, switch, stash) while another thread runs a turn; file an issue for code work instead.",
 ].join("\n");
 
 async function readIfPresent(path: string): Promise<string | undefined> {

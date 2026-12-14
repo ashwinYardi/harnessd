@@ -21,6 +21,7 @@ import { createClaudeCodeAdapter } from "../adapters/claude-code.ts";
 import { mergeLayers } from "../config/merge.ts";
 import { createEventBus, type EventBus } from "../server/events.ts";
 import { HttpError } from "../server/router.ts";
+import type { ChatSessionFactory } from "./chat.ts";
 import {
   CONTEXT_BUDGET,
   type CoordinatorChat,
@@ -31,9 +32,16 @@ import {
   summaryFromItems,
 } from "./chat.ts";
 import { linearAdoptionNote } from "./chat-prompt.ts";
+import {
+  type ChatSession,
+  type ChatSessionEvent,
+  type ChatSessionOptions,
+  createClaudeChatSession,
+} from "./chat-session.ts";
 import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
 
 const FAKE_CLAUDE = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
+const LIVE_FIXTURE = join(import.meta.dirname, "../adapters/fixtures/fake-claude-stream.mjs");
 const CLAUDE_FIXTURES = join(import.meta.dirname, "../../test/fixtures/claude");
 
 const roots: string[] = [];
@@ -182,6 +190,170 @@ function fakeAdapter(id: HarnessId = "claude-code") {
   return { adapter, runs };
 }
 
+/** A live session a test drives (D-101): the owner and background turns are pushed by hand. */
+class FakeSession implements ChatSession {
+  readonly options: ChatSessionOptions;
+  readonly sent: string[] = [];
+  readonly emitted: ChatSessionEvent[] = [];
+  stopped = 0;
+  #live = true;
+  #busy = false;
+  #background = false;
+  #last = Date.now();
+  #id = "fake-live";
+
+  constructor(options: ChatSessionOptions) {
+    this.options = options;
+  }
+
+  live(): boolean {
+    return this.#live;
+  }
+
+  sessionId(): string | undefined {
+    return this.#id;
+  }
+
+  start(): void {
+    this.#live = true;
+  }
+
+  send(text: string): boolean {
+    if (!this.#live) return false;
+    this.sent.push(text);
+    this.#busy = true;
+    this.#last = Date.now();
+    return true;
+  }
+
+  async interrupt(): Promise<boolean> {
+    this.emit({
+      result: {
+        status: "cancelled",
+        exitCode: null,
+        durationMs: 1,
+        tokens: tokens(),
+        sessionId: this.#id,
+        error: "cancelled",
+      },
+    });
+    return true;
+  }
+
+  async stop(): Promise<void> {
+    this.stopped += 1;
+    this.#live = false;
+    this.#busy = false;
+    this.#background = false;
+  }
+
+  busy(): boolean {
+    return this.#busy;
+  }
+
+  backgroundOpen(): boolean {
+    return this.#background;
+  }
+
+  backgroundSince(): number | undefined {
+    return this.#background ? Date.now() : undefined;
+  }
+
+  lastActivity(): number {
+    return this.#last;
+  }
+
+  emit(event: ChatSessionEvent): void {
+    this.emitted.push(event);
+    this.options.onEvent(event);
+  }
+
+  text(text: string): void {
+    this.emit({ event: { type: "text", text } });
+  }
+
+  tool(
+    id: string,
+    name: string,
+    kind: "subagent" | "other",
+    status: "running" | "done",
+    input: unknown = { description: "work" },
+  ): void {
+    this.emit({
+      event: {
+        type: "tool",
+        id,
+        name,
+        summary: name,
+        input,
+        status,
+        kind,
+        ...(status === "done" ? { result: "ok" } : {}),
+      },
+    });
+  }
+
+  finish(text?: string): void {
+    this.#busy = false;
+    this.emit({
+      result: {
+        status: "ok",
+        exitCode: 0,
+        durationMs: 1,
+        tokens: tokens(10),
+        sessionId: this.#id,
+        ...(text === undefined ? {} : { finalText: text }),
+      },
+    });
+  }
+
+  beginBackground(): void {
+    this.#busy = true;
+    this.#background = true;
+    this.emit({ background: true });
+  }
+
+  endBackground(): void {
+    this.#background = false;
+  }
+
+  /** A background call starts while the owner turn runs; the task outlives the turn. */
+  launchBackground(id: string): void {
+    this.#background = true;
+    this.tool(id, "Task", "subagent", "running", {
+      description: "long job",
+      run_in_background: true,
+    });
+  }
+
+  /** Claude Code's launch confirmation settles the call; the task keeps running (R1). */
+  settleLaunch(id: string): void {
+    this.tool(id, "Task", "subagent", "done", {
+      description: "long job",
+      run_in_background: true,
+    });
+  }
+
+  /** The task notification starts a harness-started turn and carries the report. */
+  reportBackground(text: string): void {
+    this.#busy = true;
+    this.emit({ background: true });
+    this.text(text);
+    this.finish(text);
+    this.#background = false;
+  }
+}
+
+function fakeSessions(): { sessions: FakeSession[]; factory: ChatSessionFactory } {
+  const sessions: FakeSession[] = [];
+  const factory: ChatSessionFactory = (options) => {
+    const session = new FakeSession(options);
+    sessions.push(session);
+    return session;
+  };
+  return { sessions, factory };
+}
+
 function config(
   harness: HarnessId = "claude-code",
   fallback?: HarnessId,
@@ -236,6 +408,13 @@ function makeChat(options: {
   linear?: () => LinearConfig | undefined;
   /** A Project chat: its folder and name (MET-407). */
   project?: { dir: string; name: string };
+  /** The coordinator harness at each post, for a switch between turns. */
+  harnessNow?: () => HarnessId;
+  /** A live session factory; a test that drives live turns passes one (D-101). */
+  session?: ChatSessionFactory | false;
+  sessionIdleMs?: number;
+  sessionStallMs?: number;
+  sessionTurnMs?: number;
 }): Harness {
   const fake = fakeAdapter(options.harness ?? "claude-code");
   const bus = createEventBus({ instanceId: "test" });
@@ -266,7 +445,12 @@ function makeChat(options: {
       ? {}
       : { linearKeyConnected: options.linearKeyConnected }),
     config: () =>
-      config(options.harness ?? "claude-code", options.fallback, options.fallbacks, options.linear),
+      config(
+        options.harnessNow?.() ?? options.harness ?? "claude-code",
+        options.fallback,
+        options.fallbacks,
+        options.linear,
+      ),
     ...(options.held === undefined ? {} : { held: options.held }),
     adapters: () => adapters,
     bus,
@@ -274,6 +458,11 @@ function makeChat(options: {
     ready: () => options.ready ?? true,
     cliBin: join(options.home, "cli", "bin.js"),
     nodePath: process.execPath,
+    // The adapter tests drive today's per-turn transport. A live test injects a session.
+    session: options.session ?? false,
+    ...(options.sessionIdleMs === undefined ? {} : { sessionIdleMs: options.sessionIdleMs }),
+    ...(options.sessionStallMs === undefined ? {} : { sessionStallMs: options.sessionStallMs }),
+    ...(options.sessionTurnMs === undefined ? {} : { sessionTurnMs: options.sessionTurnMs }),
     env: { HARNESSD_HOME: options.home, PATH: options.path ?? "/usr/bin" },
   });
   return { chat, fake, events, bus };
@@ -290,6 +479,20 @@ async function waitFor<T>(
     if (value !== undefined) return value;
     if (Date.now() >= deadline) throw new Error(`timed out waiting for ${what}`);
     await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+/** Polls an async fact until it is true (a history read, say). */
+async function waitForAsync(
+  read: () => Promise<boolean>,
+  timeoutMs = 2_000,
+  what = "a fact",
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await read()) return;
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
 
@@ -377,14 +580,23 @@ test("the history survives a reload from the harnessd home", async () => {
   assert.equal((history.items[1] as { text: string }).text, "Remembered.");
 });
 
-test("a second POST while a turn runs answers 409 busy", async () => {
+test("a message during a turn is accepted and queued, then sent when the turn ends (D-101)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo });
   await h.chat.post({ text: "First.", idempotencyKey: "key-busy-1" });
   const run = await waitFor(() => h.fake.runs[0]);
-  await rejectsCode(h.chat.post({ text: "Second.", idempotencyKey: "key-busy-2" }), "busy");
-  run.finish({ text: "First reply." });
+  const accepted = await h.chat.post({ text: "Second.", idempotencyKey: "key-busy-2" });
+  assert.equal(accepted.delivery, "queued");
+  run.finish({ text: "First reply.", sessionId: "session-busy" });
+  const queuedRun = await waitFor(() => h.fake.runs[1]);
+  assert.equal(queuedRun.task.prompt, "Second.");
+  queuedRun.finish({ text: "Second reply." });
   await idle(h.chat);
+  const users = (await h.chat.history()).items.filter((item) => item.type === "user");
+  assert.deepEqual(
+    users.map((item) => (item as { delivery?: string }).delivery),
+    ["steered", "queued"],
+  );
 });
 
 test("two POSTs in one tick with the same key share one turn and one run", async () => {
@@ -403,19 +615,20 @@ test("two POSTs in one tick with the same key share one turn and one run", async
   await idle(h.chat);
 });
 
-test("two POSTs in one tick with different keys give one 202 and one busy", async () => {
+test("two POSTs in one tick with different keys start one turn and queue the other (D-101)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo });
   const first = h.chat.post({ text: "First.", idempotencyKey: "key-race-a" });
   const second = h.chat.post({ text: "Second.", idempotencyKey: "key-race-b" });
-  const [a, b] = await Promise.allSettled([first, second]);
-  assert.equal(a.status, "fulfilled");
-  assert.equal(b.status, "rejected");
-  assert.ok(b.status === "rejected" && b.reason instanceof HttpError);
-  assert.equal(b.status === "rejected" ? (b.reason as HttpError).code : undefined, "busy");
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.delivery, "steered");
+  assert.equal(b.delivery, "queued");
   const run = await waitFor(() => h.fake.runs[0]);
   assert.equal(h.fake.runs.length, 1, "exactly one harness spawn");
-  run.finish({ text: "First reply." });
+  run.finish({ text: "First reply.", sessionId: "session-race" });
+  const queuedRun = await waitFor(() => h.fake.runs[1]);
+  assert.equal(queuedRun.task.prompt, "Second.");
+  queuedRun.finish({ text: "Second reply." });
   await idle(h.chat);
 });
 
@@ -487,15 +700,19 @@ test("the adoption turn runs while the Project is in setup; a normal message sti
   await idle(h.chat);
 });
 
-test("proposeLinear starts the survey turn and answers busy while one runs (MET-460)", async () => {
+test("proposeLinear starts the survey turn and steers or queues a second one (MET-460, D-101)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo });
   const started = await h.chat.proposeLinear();
   assert.equal(typeof started.turnId, "string");
-  await rejectsCode(h.chat.proposeLinear(), "busy");
+  const second = await h.chat.proposeLinear();
+  assert.equal(second.delivery, "queued");
   const run = await waitFor(() => h.fake.runs[0]);
   assert.match(run.task.prompt, /A Linear workspace was connected/);
   run.finish({ text: "Proposed." });
+  const secondRun = await waitFor(() => h.fake.runs[1]);
+  assert.match(secondRun.task.prompt, /A Linear workspace was connected/);
+  secondRun.finish({ text: "Proposed twice." });
   await idle(h.chat);
 });
 
@@ -919,6 +1136,8 @@ test("a harness switch starts cold from the last summary", async () => {
     ready: () => true,
     cliBin: join(home, "cli", "bin.js"),
     nodePath: process.execPath,
+    // This test checks the per-turn cold-summary path, not the live session (D-101).
+    session: false,
     env: { HARNESSD_HOME: home },
     store,
   });
@@ -1114,7 +1333,7 @@ test("while the main harness is held the chat takes the first usable step of the
   await rejectsCode(none.chat.post({ text: "Hello.", idempotencyKey: "key-empty" }), "no_harness");
 });
 
-test("a topic owns its session, blocks Main while running, and restarts from a fresh brief after archive", async () => {
+test("a topic owns its session and restarts from a fresh brief after archive", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo });
   const {
@@ -1140,11 +1359,6 @@ test("a topic owns its session, blocks Main while running, and restarts from a f
     idempotencyKey: "key-thread-1",
   };
   await h.chat.post(message);
-  await assert.rejects(
-    h.chat.post({ text: "Main", idempotencyKey: "key-thread-main" }),
-    (error) =>
-      error instanceof HttpError && error.code === "busy" && error.fields?.threadId === topic.id,
-  );
   await rejectsCode(h.chat.archiveThread(topic.id, true), "busy");
   const first = await waitFor(() => h.fake.runs[1]);
   assert.equal(first.task.resumeSessionId, undefined);
@@ -1197,6 +1411,347 @@ test("a topic owns its session, blocks Main while running, and restarts from a f
     ),
   );
   assert.ok(h.events.some((event) => event.type === "coordinator.threads"));
+});
+
+// D-101: two threads run turns at once on their own live sessions.
+test("two threads run turns at once and neither refuses the other (D-101)", async () => {
+  const { home, repo } = await tempRoot();
+  const live = fakeSessions();
+  const h = makeChat({ home, repo, session: live.factory });
+  const topic = await h.chat.createThread("Release");
+  const topicMessage = await h.chat.post({
+    threadId: topic.id,
+    text: "Topic work.",
+    idempotencyKey: "key-live-topic",
+  });
+  const mainMessage = await h.chat.post({
+    text: "Main work.",
+    idempotencyKey: "key-live-main",
+  });
+  assert.equal(topicMessage.delivery, "steered");
+  assert.equal(mainMessage.delivery, "steered");
+  // Both threads started a turn; neither answered 409 busy.
+  const pair = await waitFor(
+    () => {
+      const topicSession = live.sessions.find((session) =>
+        session.sent.some((text) => text.includes("Topic work.")),
+      );
+      const mainSession = live.sessions.find((session) =>
+        session.sent.some((text) => text.includes("Main work.")),
+      );
+      return topicSession !== undefined && mainSession !== undefined
+        ? { topicSession, mainSession }
+        : undefined;
+    },
+    2_000,
+    "both live sessions to take their turn",
+  );
+  const { topicSession, mainSession } = pair;
+  assert.equal(topicSession.busy(), true);
+  assert.equal(mainSession.busy(), true);
+  // The turn ends on the harness result, and the process stays (D-101).
+  topicSession.finish("Topic reply.");
+  mainSession.finish("Main reply.");
+  await waitForAsync(() => hasAssistant(h, topic.id, "Topic reply."), 2_000, "the topic reply");
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "assistant" && item.text === "Main reply.",
+      ),
+    2_000,
+    "the Main reply",
+  );
+  await h.chat.threads();
+  const topicItems = (await h.chat.history(undefined, topic.id)).items;
+  const mainItems = (await h.chat.history()).items;
+  assert.ok(topicItems.some((item) => item.type === "assistant" && item.text === "Topic reply."));
+  assert.ok(mainItems.some((item) => item.type === "assistant" && item.text === "Main reply."));
+  assert.equal(topicSession.live(), true, "the live process stays after the turn");
+  assert.equal(mainSession.live(), true);
+});
+
+test("a message during a live turn is steered to the running process (D-101)", async () => {
+  const { home, repo } = await tempRoot();
+  const live = fakeSessions();
+  const h = makeChat({ home, repo, session: live.factory });
+  const first = await h.chat.post({ text: "Start.", idempotencyKey: "key-steer-1" });
+  const session = await waitFor(() => live.sessions[0], 2_000, "the live session");
+  const second = await h.chat.post({ text: "Also this.", idempotencyKey: "key-steer-2" });
+  assert.equal(second.delivery, "steered");
+  assert.equal(second.turnId, first.turnId, "the steer joins the running turn");
+  assert.ok(session.sent.includes("Also this."), "the message reached the live stdin");
+  const users = (await h.chat.history()).items.filter((item) => item.type === "user");
+  assert.deepEqual(
+    users.map((item) => (item as { delivery?: string }).delivery),
+    ["steered", "steered"],
+  );
+  session.finish("Done.");
+  await idle(h.chat);
+});
+
+test("a background task reports into the thread after the turn, as a background turn (D-101)", async () => {
+  const { home, repo } = await tempRoot();
+  const live = fakeSessions();
+  const h = makeChat({ home, repo, session: live.factory });
+  const topic = await h.chat.createThread("Background");
+  await h.chat.post({
+    threadId: topic.id,
+    text: "Start a background agent.",
+    idempotencyKey: "key-bg-1",
+  });
+  const session = await waitFor(() => live.sessions[0], 2_000, "the live session");
+  session.finish("Started; I will report when it finishes.");
+  await waitForAsync(
+    () => hasAssistant(h, topic.id, "Started; I will report when it finishes."),
+    2_000,
+    "the owner turn",
+  );
+  // The harness starts a turn by itself after the owner turn ended.
+  session.beginBackground();
+  session.tool("bg-task", "Task", "subagent", "running", {
+    description: "long job",
+    run_in_background: true,
+  });
+  session.tool("bg-task", "Task", "subagent", "done", {
+    description: "long job",
+    run_in_background: true,
+  });
+  session.text("The background agent finished.");
+  session.finish("The background agent finished.");
+  session.endBackground();
+  await waitForAsync(
+    async () => {
+      const items = (await h.chat.history(undefined, topic.id)).items;
+      return items.some(
+        (item) => item.type === "turn" && item.origin === "background" && item.state === "ended",
+      );
+    },
+    2_000,
+    "the background turn to end",
+  );
+  await waitFor(() => (session.backgroundOpen() ? undefined : true), 2_000, "background to close");
+  const items = (await h.chat.history(undefined, topic.id)).items;
+  const turns = items.filter((item) => item.type === "turn");
+  assert.equal(turns.at(-1)?.state, "ended");
+  assert.equal((turns.at(-1) as { origin?: string }).origin, "background");
+  assert.ok(
+    items.some(
+      (item) => item.type === "tool" && item.callId === "bg-task" && item.status === "done",
+    ),
+  );
+  // The durable event carries the thread id.
+  assert.ok(
+    h.events.some(
+      (event) =>
+        event.type === "coordinator.turn" &&
+        (event.data as { origin?: string; threadId?: string }).origin === "background" &&
+        (event.data as { threadId?: string }).threadId === topic.id,
+    ),
+  );
+});
+
+/** True when the thread has an assistant item with this text. */
+async function hasAssistant(h: Harness, threadId: string, text: string): Promise<boolean> {
+  const items = (await h.chat.history(undefined, threadId)).items;
+  return items.some((item) => item.type === "assistant" && item.text === text);
+}
+
+test("the idle reap stops the live process and the next message resumes it (D-101)", async () => {
+  const { home, repo } = await tempRoot();
+  const live = fakeSessions();
+  const h = makeChat({ home, repo, session: live.factory, sessionIdleMs: 30 });
+  await h.chat.post({ text: "Hello.", idempotencyKey: "key-idle-1" });
+  const first = await waitFor(() => live.sessions[0], 2_000, "the live session");
+  first.finish("Hi.");
+  await waitFor(() => (first.stopped > 0 ? true : undefined), 2_000, "the idle reap");
+  assert.equal(first.live(), false);
+  // The session id was kept, so the next turn starts cold with --resume.
+  await h.chat.post({ text: "Again.", idempotencyKey: "key-idle-2" });
+  const second = await waitFor(() => live.sessions[1], 2_000, "the resumed session");
+  assert.equal(second.options.resumeSessionId, "fake-live");
+  second.finish("Back.");
+  await idle(h.chat);
+});
+
+test("an open background task blocks the idle reap until its notification (D-101, R1)", async () => {
+  const { home, repo } = await tempRoot();
+  const live = fakeSessions();
+  const h = makeChat({ home, repo, session: live.factory, sessionIdleMs: 30 });
+  await h.chat.post({ text: "Start.", idempotencyKey: "key-bg-idle-1" });
+  const session = await waitFor(() => live.sessions[0], 2_000, "the live session");
+  session.launchBackground("bg-idle");
+  session.settleLaunch("bg-idle");
+  session.finish("Started.");
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "assistant" && item.text === "Started.",
+      ),
+    2_000,
+    "the owner turn",
+  );
+  // The launch result settled the call; the task is still open, so the idle reap waits.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(session.stopped, 0, "a background task blocks the idle reap");
+  assert.equal(session.live(), true);
+  session.reportBackground("Background done.");
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "turn" && item.origin === "background" && item.state === "ended",
+      ),
+    2_000,
+    "the background report",
+  );
+  assert.ok(
+    (await h.chat.history()).items.some(
+      (item) => item.type === "assistant" && item.text === "Background done.",
+    ),
+  );
+  // The report closed the task, so the idle reap may now stop the process.
+  await waitFor(() => (session.stopped > 0 ? true : undefined), 2_000, "the idle reap");
+  // The reap writes the kept session id after it stops the process; let it land.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+});
+
+test("a quiet subagent's progress reaches the stream and does not end the turn (D-101)", async () => {
+  const { home, repo } = await tempRoot();
+  const live = fakeSessions();
+  const h = makeChat({ home, repo, session: live.factory });
+  const posted = await h.chat.post({ text: "Wait for it.", idempotencyKey: "key-progress-1" });
+  const session = await waitFor(() => live.sessions[0], 2_000, "the live session");
+  session.tool("slow-agent", "Task", "subagent", "running");
+  session.emit({
+    progress: { callId: "slow-agent", tool: "Task", elapsedMs: 600_000, idleMs: 600_000 },
+  });
+  const progress = await waitFor(
+    () =>
+      h.events.find((event) => event.type === "coordinator.progress")?.data as
+        | { turnId?: string; callId?: string; idleMs?: number }
+        | undefined,
+    2_000,
+    "coordinator.progress",
+  );
+  assert.equal(progress.turnId, posted.turnId);
+  assert.equal(progress.callId, "slow-agent");
+  assert.equal(progress.idleMs, 600_000);
+  assert.equal(session.busy(), true, "the turn goes on");
+  session.tool("slow-agent", "Task", "subagent", "done");
+  session.finish("It finished.");
+  await idle(h.chat);
+});
+
+test("stop interrupts a live turn and keeps the process and session (D-101)", async () => {
+  const { home, repo } = await tempRoot();
+  const live = fakeSessions();
+  const h = makeChat({ home, repo, session: live.factory });
+  const posted = await h.chat.post({ text: "Long turn.", idempotencyKey: "key-stop-live" });
+  const session = await waitFor(() => live.sessions[0], 2_000, "the live session");
+  await h.chat.stop({ turnId: posted.turnId });
+  const items = (await h.chat.history()).items;
+  const last = items.at(-1);
+  assert.equal(last?.type, "turn");
+  assert.equal((last as { state?: string }).state, "stopped");
+  assert.equal(session.stopped, 0, "the process was not killed");
+  assert.equal(session.live(), true);
+});
+
+test("a process that exits with a result pending ends the turn and runs the queued message (R2)", async () => {
+  const { home, repo } = await tempRoot();
+  await mkdir(repo, { recursive: true });
+  let spawned = 0;
+  const h = makeChat({
+    home,
+    repo,
+    session: (options) =>
+      createClaudeChatSession({
+        ...options,
+        bin: process.execPath,
+        args: [LIVE_FIXTURE],
+        killGraceMs: 100,
+        env: {
+          ...options.env,
+          FAKE_CLAUDE_STREAM_MODE: spawned++ === 0 ? "result-then-exit" : "echo",
+          FAKE_CLAUDE_STREAM_DELAY_MS: "20",
+        },
+      }),
+  });
+  await h.chat.post({ text: "First.", idempotencyKey: "key-exit-1" });
+  const queued = await h.chat.post({ text: "Second.", idempotencyKey: "key-exit-2" });
+  assert.equal(queued.delivery, "queued");
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "assistant" && item.text === "One agent is running.",
+      ),
+    4_000,
+    "the pending turn to end",
+  );
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "assistant" && item.text === "Reply: Second.",
+      ),
+    4_000,
+    "the queued turn",
+  );
+  const items = (await h.chat.history()).items;
+  assert.ok(
+    items.some(
+      (item) =>
+        item.type === "tool" && item.callId === "task_1_open" && item.status === "interrupted",
+    ),
+    "the open subagent settled as interrupted",
+  );
+  assert.ok(items.some((item) => item.type === "turn" && item.state === "ended"));
+  // The echo session is still live; stop its process so the test runner can exit.
+  await h.chat.reap();
+});
+
+test("a switch to a per-turn harness reaps the live process and a switch back starts cold (R3)", async () => {
+  const { home, repo } = await tempRoot();
+  let harness: HarnessId = "claude-code";
+  const claude = fakeAdapter("claude-code");
+  const codex = fakeAdapter("codex");
+  const live = fakeSessions();
+  const h = makeChat({
+    home,
+    repo,
+    harnessNow: () => harness,
+    adapters: { "claude-code": claude.adapter, codex: codex.adapter },
+    session: live.factory,
+  });
+  await h.chat.post({ text: "One.", idempotencyKey: "key-switch-live-1" });
+  const first = await waitFor(() => live.sessions[0], 2_000, "the live session");
+  first.finish("One reply.");
+  await idle(h.chat);
+
+  harness = "codex";
+  await h.chat.post({ text: "Two.", idempotencyKey: "key-switch-live-2" });
+  const codexRun = await waitFor(() => codex.runs[0], 2_000, "the codex run");
+  assert.equal(first.stopped, 1, "the live process is reaped on the switch");
+  assert.equal(first.live(), false);
+  assert.equal(codexRun.task.resumeSessionId, undefined);
+  assert.match(codexRun.task.prompt, /# Coordinator chat/);
+  codexRun.start();
+  codexRun.finish({ text: "Two reply.", sessionId: "codex-1" });
+  await idle(h.chat);
+
+  harness = "claude-code";
+  await h.chat.post({ text: "Three.", idempotencyKey: "key-switch-live-3" });
+  const second = await waitFor(
+    () =>
+      live.sessions[1] !== undefined && live.sessions[1].sent.length > 0
+        ? live.sessions[1]
+        : undefined,
+    2_000,
+    "the new live session's turn",
+  );
+  assert.equal(live.sessions.length, 2, "a switch back starts a new process");
+  assert.equal(second.options.resumeSessionId, undefined, "the switch back is cold");
+  assert.match(second.sent[0] ?? "", /# Coordinator chat/);
+  second.finish("Three reply.");
+  await idle(h.chat);
 });
 
 // MET-1025: the windowed history reads.

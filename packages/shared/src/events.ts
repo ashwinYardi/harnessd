@@ -68,6 +68,21 @@ export interface CoordinatorUsage {
   output: number;
 }
 
+/**
+ * Live progress of a quiet subagent call (D-101). A live session emits it instead of ending
+ * the turn while a subagent is still open, so the row can show its elapsed time. Ephemeral.
+ */
+export interface CoordinatorProgress {
+  turnId: string;
+  /** The subagent call's id, as the tool item stores it. */
+  callId: string;
+  tool: string;
+  /** How long the call has run. */
+  elapsedMs: number;
+  /** How long the harness has sent nothing. */
+  idleMs: number;
+}
+
 /** The payload each event type carries. Both the daemon and the UI type the stream from it. */
 interface ServerEventData {
   pause: PauseState;
@@ -93,6 +108,8 @@ interface ServerEventData {
   "coordinator.delta": CoordinatorDelta;
   /** The running turn's input and output token totals (D-083). Never stored. */
   "coordinator.usage": CoordinatorUsage;
+  /** A quiet subagent call's elapsed time (D-101). Never stored. */
+  "coordinator.progress": CoordinatorProgress;
   /** A D-011 escalation the loop turned into a question card (MET-315). */
   "coordinator.question": CoordinatorQuestionItem;
   /** The owner's answer, from the chat or from Linear (MET-315). */
@@ -159,6 +176,7 @@ export const SERVER_EVENT_DURABILITY = {
   "coordinator.compaction": "durable",
   "coordinator.delta": "ephemeral",
   "coordinator.usage": "ephemeral",
+  "coordinator.progress": "ephemeral",
   "coordinator.reasoning": "durable",
   "coordinator.question": "durable",
   "coordinator.answer": "durable",

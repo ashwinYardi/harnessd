@@ -56,6 +56,10 @@ The adapter reads the model list from `claude --help` (model kind `claude-help`)
 | Web search (WebSearch) | yes | yes | works | Recorded chat turn `daemon/test/fixtures/claude/chat-websearch-agent.jsonl`, replayed by `daemon/src/coordinator/chat.test.ts`: "a Claude Code chat turn that runs WebSearch and a subagent stores both calls (D-076)" | |
 | Web fetch (WebFetch) | yes | yes | works | The same recorded turn lists WebFetch in its tools. The chat argv has no tool limit: "a chat task gets the full Claude Code toolset and the run's permission mode (D-076)" | |
 | Subagents (Agent tool) | yes | yes | works | The recorded turn above runs the Agent tool. | |
+| Parallel threads | n/a | yes | works | `daemon/src/coordinator/chat.test.ts`: "two threads run turns at once and neither refuses the other (D-101)". Each thread keeps its own live process (D-101). | |
+| Steering a running turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a live session starts once, keeps the process, and continues the same session"; `daemon/src/coordinator/chat.test.ts`: "a message during a live turn is steered to the running process (D-101)". A message on stdin reaches the live session; a message it cannot take is queued. | |
+| Background subagents report after the turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a background task reports into the thread after the turn ends, in its own turn"; `daemon/src/coordinator/chat.test.ts`: "a background task reports into the thread after the turn, as a background turn (D-101)". | |
+| Live subagent rows (elapsed and quiet time) | n/a | yes | works | The `coordinator.progress` event is emitted while a subagent is open: `daemon/src/coordinator/chat-session.test.ts`: "a quiet subagent is progress, not a stall" and `daemon/src/coordinator/chat.test.ts`: "a quiet subagent's progress reaches the stream and does not end the turn (D-101)". The chat view's row is the frontend part (MET-1043). | |
 | Skills | yes | yes | works | `daemon/src/sync/generate.test.ts`: "a skill goes to Claude Code and Codex with its frontmatter and every file". `daemon/src/coordinator/worktree-sync.test.ts`: "an agent's skills key narrows the role skill set and never widens it (MET-343)" | |
 | MCP servers | yes | yes | works | `daemon/src/adapters/claude-code.test.ts`: "a worktree's run files go in with --settings and --mcp-config (MET-286)". The chat gets every server in the repo's `.mcp.json`. | |
 | Images: read an image file in the repo | yes | yes | works | The Read tool reads image files. Same toolset test as Shell. | |
@@ -77,6 +81,10 @@ The adapter reads the model list from `claude --help` (model kind `claude-help`)
 The adapter reads the model list from one `codex app-server` call (model kind
 `codex-app-server`). The call sends one `model/list` request on stdin, and the process stops
 after the answer (D-032, D-002). When a model names its own effort levels, those levels win.
+
+A live thread session (parallel turns, `turn/steer`, background terminals, live subagent
+rows) is covered by the next part of MET-1043 (D-101). Today the chat keeps one
+`codex exec --json` process per turn, so a message during a turn is queued until it ends.
 
 | Capability | Loop runs | Chat | Status | Proof | Follow-up |
 |---|---|---|---|---|---|
@@ -105,6 +113,10 @@ after the answer (D-032, D-002). When a model names its own effort levels, those
 OpenCode lists models with `opencode models` (model kind `cli`). OpenCode has no separate
 effort list. The `#variant` suffix of the model picks the effort (D-036), so the menus show no
 effort menu for OpenCode.
+
+A live thread session (parallel turns, `prompt_async`, `abort`, live subagent rows) is covered
+by the next part of MET-1043 (D-101). Today the chat keeps one `opencode run --format json`
+process per turn, so a message during a turn is queued until it ends.
 
 | Capability | Loop runs | Chat | Status | Proof | Follow-up |
 |---|---|---|---|---|---|

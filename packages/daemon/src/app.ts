@@ -45,6 +45,7 @@ import {
   createCoordinatorChat,
 } from "./coordinator/chat.ts";
 import { createChatNoticeSink } from "./coordinator/chat-notices.ts";
+import { createClaudeChatSession } from "./coordinator/chat-session.ts";
 import { openThreadStore } from "./coordinator/chat-store.ts";
 import {
   type CoordinatorStatePublisher,
@@ -1343,6 +1344,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       onChange: () => unit.coordinatorState.refresh(),
     });
 
+    const ownerClaudeBin = runningConfig().harnesses["claude-code"]?.bin;
     // All threads in this Project share the owner's checkout and turn admission queue.
     unit.chat = createCoordinatorChat({
       repoDir: spec.repoDir,
@@ -1362,6 +1364,16 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       taskSource: () => resolveTaskSource(runningConfig()),
       config: runningConfig,
       adapters: () => runningAdapters() ?? unit.setupAdapters,
+      // D-101: the live Claude Code session keeps the chat's approval mode and binary.
+      permissionMode: deps.permissionMode,
+      ...(ownerClaudeBin === undefined ? {} : { claudeBin: ownerClaudeBin }),
+      // D-101: the live session needs the real Claude Code adapter. A test that injects its
+      // own adapter keeps the per-turn transport, so its fake run is the one that answers.
+      session: (sessionOptions) => {
+        const adapter = (runningAdapters() ?? unit.setupAdapters)?.["claude-code"];
+        if (adapter?.capabilities?.models.kind !== "claude-help") return undefined;
+        return createClaudeChatSession(sessionOptions);
+      },
       bus: unitBus,
       log: unitLog,
       ready: () => unit.active !== undefined,
