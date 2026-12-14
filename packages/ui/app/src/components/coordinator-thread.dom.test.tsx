@@ -922,10 +922,11 @@ test("a running turn shows Stop, and Stop posts the turn id; the echo confirms t
   await render(<CoordinatorThread />);
   await flush();
 
-  // A turn with no end record runs: Send is off, Stop shows in the header, the avatar rings.
-  expect(document.querySelector<HTMLButtonElement>('button[aria-label="Send"]')?.disabled).toBe(
-    true,
-  );
+  // A turn with no end record runs: the composer stays on (D-101, MET-1055), Stop shows in
+  // the header, the avatar rings.
+  const field = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+  expect(field?.disabled).toBe(false);
+  expect(field?.placeholder).toBe("Add to the running turn");
   const stop = document.querySelector<HTMLButtonElement>(
     '[data-slot="coordinator-head"] button[aria-label="Stop the coordinator\'s turn"]',
   );
@@ -951,6 +952,87 @@ test("a running turn shows Stop, and Stop posts the turn id; the echo confirms t
   });
   await flush();
   expect(posts.filter((p) => p.url.includes("/api/coordinator/stop")).length).toBe(before + 1);
+});
+
+test("a message sent during a turn is accepted and marked steered or queued, never refused (MET-1055)", async () => {
+  const live: CoordinatorItem[] = [
+    item({ seq: 1, type: "user", text: "Move MET-46", delivery: "steered" }),
+    item({ seq: 2, type: "turn", state: "started" }),
+  ];
+  READS["/api/coordinator/messages"] = { threadId: "demo", version: 1, items: live };
+  try {
+    await render(<CoordinatorThread />);
+    await flush();
+    const area = document.querySelector<HTMLTextAreaElement>('[data-slot="coordinator-input"]');
+    if (area === null) throw new Error("the composer textarea is missing");
+    const send = () => document.querySelector<HTMLButtonElement>('button[aria-label="Send"]');
+    const marks = () =>
+      [...document.querySelectorAll<HTMLElement>('[data-slot="coordinator-delivery"]')].map(
+        (mark) => [mark.dataset.delivery, mark.textContent],
+      );
+    // The message that started the turn carries no mark.
+    expect(marks()).toEqual([]);
+
+    // Steered: the live session took it now. Send is on, and the route's 202 accepts it.
+    type(area, "Also check MET-9");
+    expect(send()?.disabled).toBe(false);
+    postAnswer = {
+      status: 202,
+      body: { messageId: "i3", turnId: "t1", seq: 3, delivery: "steered" },
+    };
+    await act(async () => {
+      area.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    await flush();
+    expect(posts.filter((p) => p.url.includes("/api/coordinator/messages")).length).toBe(1);
+    pushFrame("coordinator.message", {
+      ...item({ seq: 3, type: "user", text: "Also check MET-9", delivery: "steered" }),
+    });
+    await flush();
+    expect(marks()).toEqual([["steered", "Steered into the running turn"]]);
+
+    // Queued: the daemon holds it for its own turn after this one.
+    type(area, "Then draft the notes");
+    postAnswer = {
+      status: 202,
+      body: { messageId: "i4", turnId: "t2", seq: 4, delivery: "queued" },
+    };
+    await act(async () => {
+      area.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    await flush();
+    pushFrame("coordinator.message", {
+      ...item({
+        seq: 4,
+        type: "user",
+        turnId: "t2",
+        text: "Then draft the notes",
+        delivery: "queued",
+      }),
+    });
+    await flush();
+    expect(marks()).toEqual([
+      ["steered", "Steered into the running turn"],
+      ["queued", "Queued, sends when this turn ends"],
+    ]);
+    // No refusal: no failed bubble, no busy line.
+    expect(document.querySelector('[data-slot="coordinator-retry"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("already running");
+
+    // The running turn ends and the queued turn starts: the queued mark clears.
+    pushFrame("coordinator.turn", item({ seq: 5, type: "turn", state: "ended" }));
+    await flush();
+    expect(marks().map(([kind]) => kind)).toEqual(["steered", "queued"]);
+    pushFrame("coordinator.turn", item({ seq: 6, type: "turn", turnId: "t2", state: "started" }));
+    await flush();
+    expect(marks()).toEqual([["steered", "Steered into the running turn"]]);
+  } finally {
+    delete READS["/api/coordinator/messages"];
+  }
 });
 
 test("a coordinator.delta streams into the buffer and a durable message replaces it", async () => {

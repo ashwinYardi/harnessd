@@ -48,7 +48,7 @@ export interface ComposerProps {
   disabled?: boolean | undefined;
   /** The unsent text this thread held when the composer mounts (MET-1029 R4). */
   initialDraft?: string | undefined;
-  /** Each edit of the unsent text, so a thread switch keeps the draft. */
+  /** Each edit of the unsent text, so a thread switch keeps the draft. A send is no edit. */
   onDraftChange?: ((text: string) => void) | undefined;
 }
 
@@ -193,8 +193,10 @@ export function CoordinatorComposer({
   const input = useRef<HTMLTextAreaElement>(null);
   const sendNow = () => {
     const trimmed = text.trim();
-    if (trimmed === "" || running || disabled) return;
-    setText("");
+    // A send during a turn is taken too: the daemon steers or queues it (D-101). The
+    // stored draft stays until the route's 202 clears it, so a failed send keeps it.
+    if (trimmed === "" || disabled) return;
+    setTextState("");
     input.current?.focus({ preventScroll: true });
     onSend(trimmed);
   };
@@ -222,7 +224,13 @@ export function CoordinatorComposer({
         onKeyDown={(event) => {
           composerSend(event, sendNow);
         }}
-        placeholder={disabled ? "This thread is archived" : "Message the coordinator"}
+        placeholder={
+          disabled
+            ? "This thread is archived"
+            : running
+              ? "Add to the running turn"
+              : "Message the coordinator"
+        }
         ref={input}
         rows={2}
         value={text}
@@ -236,9 +244,9 @@ export function CoordinatorComposer({
           </span>
           <Button
             aria-label="Send"
-            disabled={running || disabled || text.trim() === ""}
+            disabled={disabled || text.trim() === ""}
             size="sm"
-            title={running ? "The coordinator is working. Send when the turn ends." : undefined}
+            title={running ? "Steers the running turn, or queues for its end" : undefined}
             type="submit"
           >
             <SendHorizontalIcon aria-hidden="true" />

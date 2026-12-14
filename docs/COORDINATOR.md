@@ -246,7 +246,13 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts`, `chat-threads.
   thread's turn runs is accepted: Claude Code takes it on stdin and Codex uses `turn/steer`
   (`steered`); OpenCode queues it through the prompt route (`queued`). When the process cannot
   take it, the daemon holds it in the thread and sends it when the turn ends (`queued`). The
-  answer carries `delivery`. The base prompt warns each thread that other threads may edit the
+  answer carries `delivery`. In the chat (MET-1055), the composer stays on during a turn, and
+  a message sent then shows "Steered into the running turn" or "Queued, sends when this turn
+  ends"; the queued mark clears when its turn starts. Each thread's unsent draft lives in the
+  browser's localStorage, keyed by Project and thread, so a thread switch, a view or tab
+  switch and a reload keep it; the 202 clears it and a failed send keeps it. A live subagent
+  row ticks its elapsed time and shows "No output for <n> min" from its items and the
+  `coordinator.progress` event; a background turn reads "Started by the harness". The base prompt warns each thread that other threads may edit the
   same checkout, so it avoids git writes while another thread runs a turn. The only `busy`
   left is archiving a running thread. In setup the message route is 409 `setup_incomplete`. A
   pause does not block the chat, because the chat must be able to resume the loop.

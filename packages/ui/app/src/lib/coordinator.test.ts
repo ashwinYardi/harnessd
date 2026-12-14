@@ -25,6 +25,7 @@ import {
   applyUsage,
   coordinatorAlsoText,
   coordinatorStateText,
+  deliveryMarks,
   expirePending,
   expirePendingAnswer,
   failPending,
@@ -259,8 +260,8 @@ test("a sent message is pending, confirmed by its durable echo, and never twice"
   const entry = threadView(state).find((e) => e.kind === "pending");
   assert.ok(entry?.kind === "pending" && entry.message.state === "pending");
 
-  // The 202 names the turn; the echo confirms by turnId first, text second.
-  state = markAccepted(state, "key-1", { messageId: "u1", turnId: "t9", seq: 5 });
+  // The 202 names the message; the echo confirms by its id first, text second.
+  state = markAccepted(state, "key-1", { messageId: "u5", turnId: "t9", seq: 5 });
   state = mergeItems(state, [user(5, "Move MET-46", "t9")]);
   assert.equal(state.pending.length, 0);
 
@@ -788,4 +789,79 @@ test("a seen span above the last seen seq keeps the hidden notices unread (MET-1
   // A plain seq still marks everything up to it.
   markChatSeen("beta", 4, storage);
   assert.equal(readLastSeen("beta", storage), 4);
+});
+
+const sent = (
+  seq: number,
+  text: string,
+  turnId: string,
+  delivery: CoordinatorUserItem["delivery"],
+): CoordinatorUserItem => ({ ...user(seq, text, turnId), ...(delivery ? { delivery } : {}) });
+
+test("a message that starts its turn shows no mark, though the daemon stamps it steered", () => {
+  const items = [sent(1, "Start", "t1", "steered"), turn(2, "started")];
+  assert.equal(deliveryMarks(items).size, 0);
+  const view = threadView(mergeItems(newThreadState(), items));
+  const first = view.find((e) => e.kind === "message");
+  assert.ok(first?.kind === "message" && first.delivery === undefined);
+});
+
+test("a message steered into a running turn keeps its steered mark (MET-1055)", () => {
+  const items = [
+    sent(1, "Start", "t1", "steered"),
+    turn(2, "started"),
+    sent(3, "Also check MET-9", "t1", "steered"),
+    turn(4, "ended"),
+  ];
+  assert.deepEqual([...deliveryMarks(items)], [["u3", "steered"]]);
+  const view = threadView(mergeItems(newThreadState(), items));
+  const steered = view.find((e) => e.kind === "message" && e.text === "Also check MET-9");
+  assert.ok(steered?.kind === "message" && steered.delivery === "steered");
+});
+
+test("a queued message is marked until its turn starts at the running turn's end", () => {
+  const waiting = [
+    sent(1, "Start", "t1", "steered"),
+    turn(2, "started"),
+    sent(3, "Next one", "t2", "queued"),
+  ];
+  assert.deepEqual([...deliveryMarks(waiting)], [["u3", "queued"]]);
+  // The running turn ended and the queued turn started: the message is sent, the mark goes.
+  const started = [...waiting, turn(4, "ended"), turn(5, "started", "t2")];
+  assert.equal(deliveryMarks(started).size, 0);
+});
+
+test("a message queued inside the running turn (OpenCode) clears when that turn ends", () => {
+  const waiting = [
+    sent(1, "Start", "t1", "steered"),
+    turn(2, "started"),
+    sent(3, "More", "t1", "queued"),
+  ];
+  assert.deepEqual([...deliveryMarks(waiting)], [["u3", "queued"]]);
+  assert.equal(deliveryMarks([...waiting, turn(4, "ended")]).size, 0);
+});
+
+test("an old user item with no delivery shows no mark", () => {
+  assert.equal(deliveryMarks([user(1, "Old"), turn(2, "started"), user(3, "Old two")]).size, 0);
+});
+
+test("two steered sends in one turn each confirm by their own message id", () => {
+  // Both 202s name the running turn t1: a turn id match would settle the wrong bubble.
+  let state = mergeItems(newThreadState(), [sent(1, "Start", "t1", "steered"), turn(2, "started")]);
+  state = addPending(state, { text: "First", key: "k1", at: 1 });
+  state = addPending(state, { text: "Second", key: "k2", at: 2 });
+  state = markAccepted(state, "k1", { messageId: "u3", turnId: "t1", seq: 3, delivery: "steered" });
+  state = markAccepted(state, "k2", { messageId: "u4", turnId: "t1", seq: 4, delivery: "steered" });
+  state = mergeItems(state, [sent(4, "Second", "t1", "steered")]);
+  assert.deepEqual(
+    state.pending.map((p) => p.key),
+    ["k1"],
+  );
+  state = mergeItems(state, [sent(3, "First", "t1", "steered")]);
+  assert.equal(state.pending.length, 0);
+  const users = threadView(state).filter((e) => e.kind === "message" && e.role === "user");
+  assert.deepEqual(
+    users.map((e) => e.key),
+    ["u1", "k1", "k2"],
+  );
 });

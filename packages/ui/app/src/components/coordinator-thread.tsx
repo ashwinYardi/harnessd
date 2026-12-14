@@ -25,6 +25,8 @@ import {
   ArchiveRestoreIcon,
   ArrowUpIcon,
   ChevronDownIcon,
+  ClockIcon,
+  CornerDownRightIcon,
   GitMergeIcon,
   ListTreeIcon,
   RotateCwIcon,
@@ -101,7 +103,11 @@ import { isExpandAllShortcut, isStopShortcut } from "../lib/shortcut.ts";
 import { coordinatorCardState, localClock, mergesToday } from "../lib/studio.ts";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
 import { AgentAvatar, type AgentAvatarState, AgentStateLamp, RoleChip } from "./agent-avatar.tsx";
-import { ExpandAllContext, ThinkingFold } from "./coordinator-activity.tsx";
+import {
+  ExpandAllContext,
+  SubagentProgressContext,
+  ThinkingFold,
+} from "./coordinator-activity.tsx";
 import {
   type ComposerPickers,
   CoordinatorComposer,
@@ -189,15 +195,21 @@ export function useCoordinatorThread(
   mainId?: string,
   /** The line a 409 busy shows, from the id of the thread whose turn runs (MET-1029). */
   describeBusy?: (runningThreadId: string | undefined) => string,
+  /** A send or a retry the route took (the 202): the draft store clears it (MET-1055). */
+  onAccepted?: (text: string) => void,
 ) {
   const mainRef = useRef(mainId);
   mainRef.current = mainId;
   const busyRef = useRef(describeBusy);
   busyRef.current = describeBusy;
+  const acceptedRef = useRef(onAccepted);
+  acceptedRef.current = onAccepted;
   const [state, setState] = useState<ThreadState>(newThreadState);
   const stateRef = useRef(state);
   stateRef.current = state;
   const [status, setStatus] = useState<ChatStatus>({ kind: "loading" });
+  /** When the harness last sent anything, per quiet subagent call (MET-1055). */
+  const [progress, setProgress] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [sendError, setSendError] = useState<WriteFailure | undefined>(undefined);
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   /** The render keys of entries that arrived live: a stream item or a new send. A history
@@ -287,7 +299,10 @@ export function useCoordinatorThread(
       postMessageRequest(text, key, threadId).then(
         // A functional update: a stream delta queued before this handler runs stays in
         // state, because history can never restore a live buffer (review R2).
-        (accepted) => setState((s) => markAccepted(s, key, accepted)),
+        (accepted) => {
+          setState((s) => markAccepted(s, key, accepted));
+          acceptedRef.current?.(text);
+        },
         (error: unknown) => {
           let failure = writeFailure(error);
           // One turn runs per Project (MET-340): a busy answer names the thread it runs in.
@@ -477,6 +492,12 @@ export function useCoordinatorThread(
       events.subscribe("coordinator.usage", (usage) => {
         if (alive && mine(usage)) setState((s) => applyUsage(s, usage));
       }),
+      // A quiet subagent's progress (D-101): ephemeral, the latest one per call wins.
+      events.subscribe("coordinator.progress", (progress) => {
+        if (!alive || !mine(progress)) return;
+        const heard = Date.now() - progress.idleMs;
+        setProgress((map) => new Map(map).set(progress.callId, heard));
+      }),
     ];
     // The reconnect owner's refill: the thread read runs at every snapshot-required,
     // beside the page's own reads, and never opens a second stream (D-024). A failed
@@ -496,6 +517,7 @@ export function useCoordinatorThread(
     state,
     status,
     running,
+    progress,
     history,
     loadEarlier,
     send,
@@ -1049,6 +1071,25 @@ function OwnerBubble({
   );
 }
 
+/**
+ * How a message sent during a turn reached it (D-101, MET-1055): an icon and words, never
+ * colour alone. Queued stays until the turn it waits for starts; steered stays as a record.
+ */
+function DeliveryMark({ delivery }: { delivery: "queued" | "steered" }) {
+  const queued = delivery === "queued";
+  const Icon = queued ? ClockIcon : CornerDownRightIcon;
+  return (
+    <p
+      className="mt-1.5 flex items-start justify-end gap-1.5 text-muted-foreground text-xs"
+      data-delivery={delivery}
+      data-slot="coordinator-delivery"
+    >
+      <Icon aria-hidden="true" className="mt-[calc((1lh-0.75rem)/2)] size-3 shrink-0" />
+      {queued ? "Queued, sends when this turn ends" : "Steered into the running turn"}
+    </p>
+  );
+}
+
 /** The new-message motion (motion.md): fade in and rise 6 px over 260 ms, --ease-out. */
 const ENTER = "animate-chat-entry motion-reduce:animate-none";
 
@@ -1457,6 +1498,9 @@ const ThreadRow = memo(function ThreadRow({
         <p className="whitespace-pre-wrap text-sm">
           {row.entry.kind === "message" ? row.entry.text : ""}
         </p>
+        {row.entry.kind === "message" && row.entry.delivery !== undefined && (
+          <DeliveryMark delivery={row.entry.delivery} />
+        )}
       </OwnerBubble>
     );
   }
@@ -1759,10 +1803,15 @@ export const CoordinatorThread = memo(function CoordinatorThread({
   archived?: { name: string; onUnarchive: () => void; busy: boolean } | undefined;
   /** The folded thread list for the header, under 1024 px. */
   threadMenu?: ReactNode;
-  /** This thread's unsent text, kept by the view across thread switches (MET-1029 R4). */
-  draft?: { initial: string; onChange: (text: string) => void } | undefined;
+  /**
+   * This thread's unsent text, kept by the view across thread switches and reloads
+   * (MET-1029 R4, MET-1055). `onSent` runs on the 202, so a failed send keeps the draft.
+   */
+  draft?:
+    | { initial: string; onChange: (text: string) => void; onSent?: (text: string) => void }
+    | undefined;
 }) {
-  const chat = useCoordinatorThread(threadId, mainId, describeBusy);
+  const chat = useCoordinatorThread(threadId, mainId, describeBusy, draft?.onSent);
   // The unread badge counts Main only (MET-340): a topic thread's seqs never mark it seen.
   useMarkSeen(
     chat.state.items,
@@ -1843,94 +1892,96 @@ export const CoordinatorThread = memo(function CoordinatorThread({
   const wide = variant === "view";
   return (
     <ExpandAllContext.Provider value={expand}>
-      <div
-        className={cn(
-          "flex min-h-0 flex-1 flex-col",
-          wide && "mx-auto w-full max-w-[820px] px-6 pt-4 pb-6 max-md:px-4 max-md:pb-4",
-        )}
-        data-slot="coordinator-thread"
-        data-variant={variant}
-      >
-        <ThreadHeader
-          agent={agent}
-          onStop={chat.stop}
-          row={pickers.row}
-          running={chat.running}
-          threadMenu={threadMenu}
-          variant={variant}
-          view={coordinator}
-        />
-        {chat.status.kind === "loading" && <ThreadSkeleton />}
-        {chat.status.kind === "error" && (
-          <div
-            className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center"
-            role="alert"
-          >
-            <p className="flex max-w-sm items-start gap-2 text-left text-sm">
-              <span
-                aria-hidden="true"
-                className="mt-[calc((1lh-0.625rem)/2)] inline-block size-2.5 shrink-0 rounded-full bg-error"
-              />
-              <span>Could not load the coordinator chat. {chat.status.error}</span>
-            </p>
-            <Button onClick={() => void chat.reload()} size="sm" variant="outline">
-              <RotateCwIcon aria-hidden="true" />
-              Retry
-            </Button>
-          </div>
-        )}
-        {chat.status.kind === "ready" && (
-          <ThreadList
+      <SubagentProgressContext.Provider value={chat.progress}>
+        <div
+          className={cn(
+            "flex min-h-0 flex-1 flex-col",
+            wide && "mx-auto w-full max-w-[820px] px-6 pt-4 pb-6 max-md:px-4 max-md:pb-4",
+          )}
+          data-slot="coordinator-thread"
+          data-variant={variant}
+        >
+          <ThreadHeader
             agent={agent}
-            history={chat.history}
-            live={chat.live}
-            liveState={headState(chat.running, coordinator).state}
-            merges={merges}
-            onAnswer={chat.answer}
-            onOpenIssue={onOpenIssue}
-            // An archived thread sends nothing: its failed sends keep a Retry that is off.
-            onRetry={archived === undefined ? chat.retry : undefined}
-            onRetryAnswer={chat.retryAnswer}
-            onShowEarlier={chat.loadEarlier}
-            state={chat.state}
+            onStop={chat.stop}
+            row={pickers.row}
+            running={chat.running}
+            threadMenu={threadMenu}
             variant={variant}
+            view={coordinator}
           />
-        )}
-        <div className={cn("mt-4 grid gap-2", !wide && "mx-3 mb-3")}>
-          {archived !== undefined && (
+          {chat.status.kind === "loading" && <ThreadSkeleton />}
+          {chat.status.kind === "error" && (
             <div
-              className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted px-3 py-2 text-sm"
-              data-slot="thread-archived"
+              className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center"
+              role="alert"
             >
-              <ArchiveIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1">
-                <span className="font-medium">{archived.name}</span> is archived. Read it here, or
-                unarchive it to send again.
-              </span>
-              <Button
-                aria-keyshortcuts="Shift+A"
-                disabled={archived.busy}
-                onClick={archived.onUnarchive}
-                size="sm"
-                variant="outline"
-              >
-                <ArchiveRestoreIcon aria-hidden="true" />
-                Unarchive
-                <KeyHint keys={["⇧A"]} />
+              <p className="flex max-w-sm items-start gap-2 text-left text-sm">
+                <span
+                  aria-hidden="true"
+                  className="mt-[calc((1lh-0.625rem)/2)] inline-block size-2.5 shrink-0 rounded-full bg-error"
+                />
+                <span>Could not load the coordinator chat. {chat.status.error}</span>
+              </p>
+              <Button onClick={() => void chat.reload()} size="sm" variant="outline">
+                <RotateCwIcon aria-hidden="true" />
+                Retry
               </Button>
             </div>
           )}
-          <CoordinatorComposer
-            disabled={archived !== undefined}
-            error={chat.sendError ?? pickers.error}
-            initialDraft={draft?.initial}
-            onDraftChange={draft?.onChange}
-            onSend={chat.send}
-            pickers={pickers.pickers}
-            running={chat.running}
-          />
+          {chat.status.kind === "ready" && (
+            <ThreadList
+              agent={agent}
+              history={chat.history}
+              live={chat.live}
+              liveState={headState(chat.running, coordinator).state}
+              merges={merges}
+              onAnswer={chat.answer}
+              onOpenIssue={onOpenIssue}
+              // An archived thread sends nothing: its failed sends keep a Retry that is off.
+              onRetry={archived === undefined ? chat.retry : undefined}
+              onRetryAnswer={chat.retryAnswer}
+              onShowEarlier={chat.loadEarlier}
+              state={chat.state}
+              variant={variant}
+            />
+          )}
+          <div className={cn("mt-4 grid gap-2", !wide && "mx-3 mb-3")}>
+            {archived !== undefined && (
+              <div
+                className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border bg-muted px-3 py-2 text-sm"
+                data-slot="thread-archived"
+              >
+                <ArchiveIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1">
+                  <span className="font-medium">{archived.name}</span> is archived. Read it here, or
+                  unarchive it to send again.
+                </span>
+                <Button
+                  aria-keyshortcuts="Shift+A"
+                  disabled={archived.busy}
+                  onClick={archived.onUnarchive}
+                  size="sm"
+                  variant="outline"
+                >
+                  <ArchiveRestoreIcon aria-hidden="true" />
+                  Unarchive
+                  <KeyHint keys={["⇧A"]} />
+                </Button>
+              </div>
+            )}
+            <CoordinatorComposer
+              disabled={archived !== undefined}
+              error={chat.sendError ?? pickers.error}
+              initialDraft={draft?.initial}
+              onDraftChange={draft?.onChange}
+              onSend={chat.send}
+              pickers={pickers.pickers}
+              running={chat.running}
+            />
+          </div>
         </div>
-      </div>
+      </SubagentProgressContext.Provider>
     </ExpandAllContext.Provider>
   );
 });
