@@ -148,6 +148,10 @@ export interface CoordinatorChatOptions {
   onTurnChange?: (running: boolean) => void;
   /** The configured `claude` binary; defaults to $HARNESSD_CLAUDE_BIN, then `claude`. */
   claudeBin?: string;
+  /** The configured `codex` binary; defaults to $HARNESSD_CODEX_BIN, then `codex`. */
+  codexBin?: string;
+  /** The configured `opencode` binary; defaults to $HARNESSD_OPENCODE_BIN, then `opencode`. */
+  opencodeBin?: string;
   /** `--permission-mode` for the live Claude Code session (D-076). */
   permissionMode?: string;
   /** Adds `--dangerously-skip-permissions` to the live session (D-076). */
@@ -1179,7 +1183,7 @@ function createThreadChat(
     }
     live.started = true;
     await turnRecord(t, live.turnId, "started", undefined, live.origin);
-    if (!active.send(prompt)) {
+    if (!(await active.send(prompt))) {
       throw new Error("the live session could not take the message");
     }
     armIdle();
@@ -1187,7 +1191,7 @@ function createThreadChat(
 
   /** The thread's live session, started or restarted for this turn (D-101). */
   async function ensureSession(t: ThreadStore, live: LiveTurn): Promise<ChatSession | undefined> {
-    if (typeof options.session !== "function" || live.harness !== "claude-code") {
+    if (typeof options.session !== "function") {
       await reapLiveSession();
       return undefined;
     }
@@ -1204,16 +1208,22 @@ function createThreadChat(
       const factory: ChatSessionFactory = options.session as ChatSessionFactory;
       let created: ChatSession | undefined;
       const next = factory({
+        harness: live.harness,
         worktree: options.repoDir,
-        bin: options.claudeBin ?? env.HARNESSD_CLAUDE_BIN ?? "claude",
+        bin: sessionBin(live.harness),
         env: chatEnv(),
+        ...(live.harness === "claude-code" && options.permissionMode !== undefined
+          ? { permissionMode: options.permissionMode }
+          : {}),
+        ...(live.harness === "claude-code" && options.skipPermissions !== undefined
+          ? { skipPermissions: options.skipPermissions }
+          : {}),
         ...(model === undefined ? {} : { model }),
         ...(effort === undefined ? {} : { effort }),
-        ...(options.permissionMode === undefined ? {} : { permissionMode: options.permissionMode }),
-        ...(options.skipPermissions === undefined
-          ? {}
-          : { skipPermissions: options.skipPermissions }),
         ...(t.meta.sessionId === undefined ? {} : { resumeSessionId: t.meta.sessionId }),
+        // Codex keeps its thread store in CODEX_HOME; a per-thread folder lets a later
+        // process resume with thread/resume after an idle reap or daemon restart.
+        ...(live.harness === "codex" ? { stateDir: join(t.dir, "codex-home") } : {}),
         ...(options.sessionStallMs === undefined ? {} : { stallMs: options.sessionStallMs }),
         ...(options.sessionTurnMs === undefined ? {} : { turnBudgetMs: options.sessionTurnMs }),
         onEvent: (event) => onSessionEvent(t, event, created),
@@ -1226,6 +1236,15 @@ function createThreadChat(
     }
     if (!session.live()) session.start();
     return session;
+  }
+
+  /** The harness binary a live session starts, from the role's config or the environment. */
+  function sessionBin(harness: HarnessId): string {
+    if (harness === "codex") return options.codexBin ?? env.HARNESSD_CODEX_BIN ?? "codex";
+    if (harness === "opencode") {
+      return options.opencodeBin ?? env.HARNESSD_OPENCODE_BIN ?? "opencode";
+    }
+    return options.claudeBin ?? env.HARNESSD_CLAUDE_BIN ?? "claude";
   }
 
   async function finishTurn(t: ThreadStore, live: LiveTurn, completed?: RunResult): Promise<void> {
@@ -1328,7 +1347,7 @@ function createThreadChat(
       );
       return undefined;
     }
-    const useLive = typeof options.session === "function" && chosen.harness === "claude-code";
+    const useLive = typeof options.session === "function" && isChatHarness(chosen.harness);
     const live = liveTurn(next.turnId, next.messageId, chosen, "owner", useLive);
     current = live;
     options.onTurnChange?.(true);
@@ -1662,15 +1681,18 @@ function createThreadChat(
     admission = reservation;
     try {
       const t = await loaded();
-      // D-101: a message during a turn is accepted, never refused. A live session takes it
-      // on stdin (steered); otherwise the daemon holds it until the turn ends (queued).
+      // D-101: a message during a turn is accepted, never refused. Codex steers with
+      // turn/steer, Claude Code takes it on stdin; OpenCode queues it through prompt.
       let delivery: CoordinatorMessageDelivery = "steered";
       if (running !== undefined) {
-        const canSteer = session?.live() && session.send(text);
-        if (!canSteer) {
-          // A queued message starts its own turn when the running one ends (D-101).
+        const active = session?.live() === true ? session : undefined;
+        const accepted = active === undefined ? false : await active.send(text);
+        if (!accepted) {
+          // A message the live process cannot take starts its own turn when this one ends.
           turnId = randomUUID();
           queued.push({ text, messageId: "", turnId });
+          delivery = "queued";
+        } else if (active !== undefined && !active.steersWhileBusy()) {
           delivery = "queued";
         }
       }
@@ -1692,7 +1714,7 @@ function createThreadChat(
       };
       saved.set(input.idempotencyKey, { hash, answer });
       if (running === undefined && chosen !== undefined) {
-        const useLive = typeof options.session === "function" && chosen.harness === "claude-code";
+        const useLive = typeof options.session === "function" && isChatHarness(chosen.harness);
         const live = liveTurn(turnId, user.id, chosen, "owner", useLive);
         current = live;
         options.onTurnChange?.(true);

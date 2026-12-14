@@ -22,6 +22,9 @@ import {
   OPENCODE_MODELS,
   type OpenCodeOptions,
   openCodeArgs,
+  openCodeSessionArgs,
+  openCodeSessionEnv,
+  openCodeSessionModel,
 } from "./opencode.ts";
 
 const FIXTURES = join(import.meta.dirname, "../../test/fixtures/opencode");
@@ -786,4 +789,31 @@ test("every run, new or resumed, passes --thinking and keeps the isolation flags
     assert.ok(argv.includes("--standalone"));
     assert.ok(argv.includes("--auto"));
   }
+});
+
+test("a live serve session gets a private config dir and the D-038 allow table (MET-1054)", () => {
+  const worktree = mkdtempSync(join(scratch, "serve-"));
+  mkdirSync(join(worktree, ".harnessd-run"), { recursive: true });
+  writeFileSync(
+    join(worktree, ".harnessd-run", "opencode.json"),
+    JSON.stringify({ permission: { bash: "allow" } }),
+  );
+  const configDir = mkdtempSync(join(scratch, "serve-config-"));
+  const env = openCodeSessionEnv({ worktree, configDir, password: "pw", env: { A: "B" } });
+  assert.deepEqual(openCodeSessionArgs(), ["serve", "--port", "0", "--hostname", "127.0.0.1"]);
+  // OpenCode 2.5.1 rejects `serve --standalone`; a serve process is already private.
+  assert.ok(!openCodeSessionArgs().includes("--standalone"));
+  assert.equal(env.OPENCODE_CONFIG_DIR, configDir);
+  assert.equal(env.OPENCODE_DISABLE_AUTOUPDATE, "1");
+  assert.equal(env.PWD, worktree);
+  assert.equal(env.OPENCODE_PASSWORD, "pw");
+  assert.equal(env.A, "B");
+  assert.deepEqual(JSON.parse(String(env.OPENCODE_CONFIG_CONTENT)), {
+    permission: { bash: "allow" },
+  });
+  assert.deepEqual(openCodeSessionModel("opencode-go/deepseek#high"), {
+    providerID: "opencode-go",
+    id: "deepseek",
+    variant: "high",
+  });
 });

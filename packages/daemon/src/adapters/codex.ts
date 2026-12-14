@@ -1,6 +1,7 @@
 // The Codex CLI adapter: `codex exec --json` in the worktree (D-002, D-032).
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
   type AdapterEvent,
@@ -97,6 +98,75 @@ export const CODEX_CAPABILITIES: HarnessCapabilities = {
 
 /** MET-343: the one-shot model query. A CLI call, not the run transport (D-032, D-002). */
 export const CODEX_MODEL_LIST_ARGV = ["app-server"] as const;
+
+/**
+ * MET-1054: the argv for one thread's live `codex app-server` (D-101). The app-server has no
+ * `--ignore-user-config` or `--ignore-rules` flag on 0.177.4, so its isolation comes from a
+ * private CODEX_HOME with no config.toml: the project is untrusted, so its `.codex` config,
+ * hooks and exec policies never load, and only the auth file is linked in. The D-077 full
+ * access, no-approval and 5k tool result cap stay as config overrides.
+ */
+export function codexSessionArgs(input: { cwd: string; effort?: string }): string[] {
+  // Codex canonicalizes the project path before matching it, so a symlinked cwd must be
+  // resolved here or the trust entry would not apply.
+  let cwd = input.cwd;
+  try {
+    cwd = realpathSync(cwd);
+  } catch {
+    // A path that does not exist yet keeps the value it was given.
+  }
+  const args = [
+    "app-server",
+    "-c",
+    'approval_policy="never"',
+    "-c",
+    "tool_output_token_limit=5000",
+    "-c",
+    'sandbox_mode="danger-full-access"',
+    // D-032: the owner's .rules and the project's own .codex config stay out. Codex keys
+    // project trust by the canonical path, so the entry must be the real path.
+    "-c",
+    `projects={${JSON.stringify(cwd)}={trust_level="untrusted"}}`,
+    ...mcpOverrides(input.cwd),
+  ];
+  if (input.effort !== undefined) args.push("-c", `model_reasoning_effort=${input.effort}`);
+  return args;
+}
+
+/** MET-1054: the thread/start and thread/resume options a live Codex session always sends. */
+export const CODEX_SESSION_THREAD_OPTIONS = {
+  sandbox: "danger-full-access",
+  approvalPolicy: "never",
+} as const;
+
+/**
+ * MET-1054: the env of a live app-server. CODEX_HOME is the thread's own folder, so no owner
+ * `config.toml` or execpolicy `.rules` load. `auth.json` and the model cache are linked in, so
+ * the owner's login still works (D-032: auth still comes from CODEX_HOME).
+ */
+export function codexSessionEnv(input: {
+  home: string;
+  sourceHome?: string;
+  env?: NodeJS.ProcessEnv;
+}): NodeJS.ProcessEnv {
+  mkdirSync(input.home, { recursive: true });
+  const source =
+    input.sourceHome ??
+    input.env?.CODEX_HOME ??
+    process.env.CODEX_HOME ??
+    join(homedir(), ".codex");
+  for (const file of ["auth.json", "models_cache.json"]) {
+    const from = join(source, file);
+    const to = join(input.home, file);
+    if (!existsSync(from) || existsSync(to)) continue;
+    try {
+      symlinkSync(from, to);
+    } catch {
+      // A home without the link still starts; the harness reports its own sign-in error.
+    }
+  }
+  return { ...input.env, CODEX_HOME: input.home };
+}
 
 /** The model ids and each model's effort levels from `model/list` answers. */
 export interface CodexModelList {
