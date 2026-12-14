@@ -39,7 +39,7 @@ Never commit these:
   - Plan with `/impeccable shape`. Before the PR, run `/impeccable critique` and `/impeccable audit`, then `/impeccable polish`.
   - The design hook in `.claude/settings.json` scans each UI file you edit, and runs a deep pass when you stop. Fix its findings; do not silence them.
   - Ask the `impeccable-finish-reviewer` agent to review the finished UI, and `impeccable-motion-reviewer` for motion. Apply their material fixes.
-  - CI runs `impeccable detect` on `packages/ui/app/src`. A finding fails CI.
+  - CI runs `impeccable detect` on `packages/ui/app/src`. A finding fails CI. Run it locally with `pnpm design:detect`, and use that command as a Verify command.
   - Follow the UX rules in PRODUCT.md.
 
 ## Agent skills

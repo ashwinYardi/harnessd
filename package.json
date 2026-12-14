@@ -12,6 +12,7 @@
     "typecheck": "turbo run typecheck",
     "lint": "biome check .",
     "format": "biome check --write .",
+    "design:detect": "npx -y impeccable@4.10.0 detect packages/ui/app/src",
     "screenshots": "node packages/ui/scripts/screenshots.ts"
   },
   "devDependencies": {

@@ -374,3 +374,13 @@ test("package.json workspaces supply the globs when pnpm-workspace.yaml is missi
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("this repo's design detector is a Verify command the plan check accepts (MET-1060)", async () => {
+  const repoRoot = join(dirname(new URL(import.meta.url).pathname), "..", "..", "..", "..");
+  const tools = await loadRepoTools(repoRoot);
+  assert.deepEqual(unknownRunners(tools, "pnpm design:detect"), []);
+  assert.equal(
+    unknownRunners(tools, "npx impeccable detect packages/ui/app/src")[0]?.bin,
+    "impeccable",
+  );
+});
