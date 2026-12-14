@@ -3,7 +3,8 @@
 `harnessd ctl` reads and changes the board through the running daemon's loopback API
 (MET-307, D-073). It is a thin client: every command calls one or two routes from
 [docs/API.md](API.md) and prints the route's answer. The `team` commands change the team
-over the same route as the Team view (MET-343). It is also the coordinator chat's one
+over the same route as the Team view (MET-343). The `role` commands change the role
+records (D-101). It is also the coordinator chat's one
 tool (MET-309, D-074).
 
 Inside the chat, `harnessd` on `PATH` is a shim that runs the running daemon's own node and
@@ -57,8 +58,8 @@ One daemon runs many Projects. ctl picks the Project in this order:
    and exits 1.
 
 With a Project, ctl adds the `/api/projects/<name>` prefix to the Project routes: `board`,
-`show`, `move`, `create`, `edit`, `comment`, `cancel`, `team`, `linear survey` and the loop
-half of `status`. `pause`, `resume` and `hold end` stay global: the pause is one daemon-wide
+`show`, `move`, `create`, `edit`, `comment`, `cancel`, `team`, `role`, `linear survey` and
+the loop half of `status`. `pause`, `resume` and `hold end` stay global: the pause is one daemon-wide
 switch (D-014), and a hold belongs to the harness account (D-034). `status` reads the
 Project's loop and the global pause flag.
 
@@ -186,7 +187,7 @@ skills and instructions. An empty model or effort is the harness default.
 
 ```sh
 harnessd ctl team
-{"agents":[{"name":"coordinator","role":"coordinator","harness":"claude-code","model":"","effort":"","instructions":"","removable":false},…],"revision":"3f1c…"}
+{"agents":[{"name":"coordinator","role":"coordinator","kind":"coordinator","harness":"claude-code","model":"","effort":"","instructions":"","removable":false},…],"revision":"3f1c…"}
 ```
 
 Exit 0 on the team; exit 1 if the daemon is not running or the config is not valid.
@@ -239,6 +240,68 @@ harnessd ctl team remove backend
 Exit 0 on the saved team. Exit 1 when the agent is not in the team (`not_found`), it is the
 one coordinator (`refused`), the route refuses the team, or the daemon is not running.
 Exit 2 when the name is missing.
+
+## `role list`
+
+Arguments: none. Calls `GET /api/roles`. Lists every effective role in role order: the five
+presets (`coordinator`, `backend`, `frontend`, `qa`, `reviewer`) and then each configured
+role by name. Each entry has `name`, `kind`, `skills`, `instructions`, `areas`, `preset`
+and `source` (`preset`, `global`, `project` or `repo`).
+
+```sh
+harnessd ctl role list
+{"roles":[{"name":"coordinator","kind":"coordinator","skills":[…],"instructions":"","areas":[],"preset":true,"source":"preset"},…,{"name":"docs","kind":"builder","skills":["tdd"],"instructions":"Write in STE.","areas":["docs/**"],"preset":false,"source":"project"}],"revision":"c51a…"}
+```
+
+Exit 0 on the roles; exit 1 if the daemon is not running or the config is not valid.
+
+## `role set <name> --kind <k> [--skill <s>]... [--area <glob>]... [--instructions <text>]`
+
+Adds a role or changes one. `--kind` is `builder`, `reviewer`, `qa`, `advisor` or
+`coordinator`. It is required for a new role; a changed role keeps its kind when omitted.
+
+- `--skill` sets one allowed pack skill. Repeat it for more than one. For an existing role
+  it replaces the allowed set; a new role with no `--skill` gets the `backend` preset set.
+- `--area` sets one repo-relative glob. Repeat it for more than one. A leading `!` is an
+  exclusion. For an existing role it replaces the areas; omitted keeps the existing areas
+  (and the preset's areas for a preset override).
+- `--instructions` sets the role's instructions, inserted between the repo `AGENTS.md` and
+  the agent's own instructions. Empty text removes the key.
+
+A flag you leave out keeps the role's value. ctl reads `GET /api/roles`, changes the one
+role, and posts the whole list with the revision it read to `POST /api/roles`. The route
+writes only `[roles.<name>]` tables of the chosen layer (the Project config.toml when a
+Project lists the repo, else `.harnessd/config.toml`) and keeps comments and other tables.
+
+```sh
+harnessd ctl role set docs --kind builder --skill tdd --skill domain-modeling --area "docs/**" --instructions "Write in STE."
+{"roles":[…,{"name":"docs","kind":"builder","skills":["tdd","domain-modeling"],"instructions":"Write in STE.","areas":["docs/**"],"preset":false,"source":"project"}],"revision":"d72f…"}
+```
+
+Exit 0 on the saved roles. Exit 1 when the role is invalid (400 `invalid_body`), the roles
+changed since ctl read them (409 `stale_roles`), or the daemon is not running. Exit 2 when
+the name is missing, a new role has no `--kind`, or a flag that is not repeatable is given
+twice.
+
+## `role remove <name>`
+
+Removes a role. ctl reads `GET /api/roles` and posts the list without `name` to
+`POST /api/roles`.
+
+- A custom role that an agent still uses cannot be removed: 409 `role_in_use`.
+- Removing a preset name removes only its override table in the chosen layer; the preset
+  stays with its built-in values.
+- A role set outside the chosen layer cannot be removed there (400 `invalid_body`).
+- An unknown role prints `not_found` and sends no POST.
+
+```sh
+harnessd ctl role remove docs
+{"roles":[…],"revision":"e18b…"}
+```
+
+Exit 0 on the saved roles. Exit 1 when the role is unknown (`not_found`), in use
+(`role_in_use`), the route refuses it, or the daemon is not running. Exit 2 when the name
+is missing.
 
 ## `pause [--reason <text>] [--idempotency-key <key>]`
 

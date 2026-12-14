@@ -26,6 +26,9 @@ import {
   type QaConfig,
   type QaKind,
   type ResolvedAgentConfig,
+  ROLE_PRESETS,
+  type RoleMap,
+  roleHasUiArea,
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
@@ -1613,6 +1616,8 @@ export interface QaRunDeps {
   commandsFor?: (repoDir: string) => Promise<QaConfig> | QaConfig;
   /** The Project repos and their checkouts, for a `project` QA round (D-097). */
   project?: ProjectQaContext;
+  /** The Project's merged roles, so the QA area follows the role's areas (D-101). */
+  roles?: RoleMap;
   runCommand?: CommandRunner;
   /** Starts the product for a live review (MET-178); a test injects one. */
   startApp?: (input: QaAppInput) => Promise<QaAppStart>;
@@ -1904,8 +1909,10 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
             project.repos.some((entry) => (entry.qa.kind ?? "").trim() !== ""));
         const live = project === undefined ? isLiveQa(commands) : projectLive;
         if (tests.passed && live) {
-          const role = readPartMarker(part.description)?.role;
-          const area = role === "frontend" ? "frontend" : "backend";
+          const roleName = readPartMarker(part.description)?.role;
+          const role =
+            roleName === undefined ? undefined : (deps.roles?.[roleName] ?? ROLE_PRESETS[roleName]);
+          const area = roleHasUiArea(role) ? "frontend" : "backend";
           if (project !== undefined) {
             // The part's repo runs at the PR head, as `repo` does. Every other Project repo
             // with a `[qa]` kind runs at its default-branch head in a QA scratch checkout

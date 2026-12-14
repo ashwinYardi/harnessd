@@ -3,9 +3,9 @@
 // metrics views.
 
 import type { HarnessLimit } from "./api.ts";
-import type { AgentRole } from "./config.ts";
 import type { HarnessId } from "./index.ts";
 import type { DoneWhenItem, Priority, Size } from "./linear.ts";
+import type { AgentRole } from "./roles.ts";
 
 /** Tokens one parent used: input, cached (read plus write) and output (D-040). */
 export interface TokenSum {

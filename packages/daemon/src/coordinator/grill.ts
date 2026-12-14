@@ -349,7 +349,7 @@ export type RunReply =
  * through here, so the flag lives in one place.
  */
 export function coordinatorTask(task: Task): Task {
-  return { ...task, readOnly: true };
+  return { ...task, readOnly: true, roleKind: task.roleKind ?? "coordinator" };
 }
 
 /** Runs one task to the end and returns the final assistant text, or why there is none. */

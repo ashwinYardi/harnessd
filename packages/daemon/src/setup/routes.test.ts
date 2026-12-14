@@ -3001,3 +3001,296 @@ test("with a Project, a token budget save with no layer writes the Project file;
     await s.close();
   }
 });
+
+// --- MET-1064: roles as Project data on fixed kinds (D-101) -------------------------
+
+interface RoleView {
+  name: string;
+  kind: string;
+  skills: string[];
+  instructions: string;
+  areas: string[];
+  preset: boolean;
+  source: string;
+}
+
+interface RolesBody {
+  roles: RoleView[];
+  revision: string;
+}
+
+const writableRoles = (roles: readonly RoleView[]) =>
+  roles.map(({ name, kind, skills, instructions, areas }) => ({
+    name,
+    kind,
+    skills,
+    instructions,
+    areas,
+  }));
+
+test("a Project can define builder role docs; GET /api/roles lists it, GET /api/team names its kind, and an agent on docs passes validation (MET-1064)", async () => {
+  const s = await serve({}, "# Repo settings.\n");
+  try {
+    const projectDir = join(s.globalDir, "projects", "harnessd");
+    await mkdir(projectDir, { recursive: true });
+    const projectFile = join(projectDir, "config.toml");
+    await writeFile(
+      projectFile,
+      `repos = [${JSON.stringify(s.repoDir)}]
+
+# Docs role.
+[roles.docs]
+kind = "builder"
+skills = ["tdd"]
+instructions = "Write docs in STE."
+areas = ["docs/**"]
+
+[agents.docs]
+role = "docs"
+harness = "claude-code"
+`,
+    );
+    const listed = (await s.get("/api/roles")) as RolesBody;
+    assert.deepEqual(
+      listed.roles.map((r) => [r.name, r.preset, r.source]),
+      [
+        ["coordinator", true, "preset"],
+        ["backend", true, "preset"],
+        ["frontend", true, "preset"],
+        ["qa", true, "preset"],
+        ["reviewer", true, "preset"],
+        ["docs", false, "project"],
+      ],
+    );
+    assert.deepEqual(
+      listed.roles.find((r) => r.name === "docs"),
+      {
+        name: "docs",
+        kind: "builder",
+        skills: ["tdd"],
+        instructions: "Write docs in STE.",
+        areas: ["docs/**"],
+        preset: false,
+        source: "project",
+      },
+    );
+
+    const team = (await s.get("/api/team")) as { agents: TeamAgent[]; revision: string };
+    const docsAgent = team.agents.find((a) => a.name === "docs");
+    assert.equal(docsAgent?.role, "docs");
+    assert.equal(docsAgent?.kind, "builder");
+    const rows = team.agents.map(({ name, role, harness, model }) => ({
+      name,
+      role,
+      harness,
+      model,
+    }));
+    const saved = await s.post("/api/team", { agents: rows });
+    assert.equal(saved.status, 200, await saved.clone().text());
+
+    const merged = await loadConfig({
+      globalDir: s.globalDir,
+      projectDir,
+      workspaceDir: join(s.repoDir, ".harnessd"),
+    });
+    const resolved = resolveAgentConfig(merged, "docs");
+    assert.equal(resolved.kind, "builder");
+    assert.deepEqual(resolved.role_skills, ["tdd"]);
+    assert.match(resolved.instructions, /Write docs in STE\./);
+
+    // With a Project, a role save with no layer writes the Project config.toml.
+    const repoFile = join(s.repoDir, ".harnessd", "config.toml");
+    const repoBefore = await readFile(repoFile, "utf8");
+    const res = await s.post("/api/roles", {
+      roles: [
+        ...writableRoles(listed.roles),
+        { name: "guide", kind: "advisor", instructions: "Answer questions." },
+      ],
+      revision: listed.revision,
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.equal(await readFile(repoFile, "utf8"), repoBefore);
+    assert.match(
+      await readFile(projectFile, "utf8"),
+      /# Docs role\.\n\[roles\.docs\]\nkind = "builder"/,
+    );
+    assert.match(
+      await readFile(projectFile, "utf8"),
+      /\[roles\.guide\]\nkind = "advisor"\ninstructions = """\nAnswer questions\."""/,
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+test("GET/POST /api/roles adds and removes a role, keeps comments, rejects a stale revision and a role in use (MET-1064)", async () => {
+  const s = await serve();
+  try {
+    const repoFile = join(s.repoDir, ".harnessd", "config.toml");
+    const initialFile = await readFile(repoFile, "utf8");
+    const initial = (await s.get("/api/roles")) as RolesBody;
+    assert.match(initial.revision, /^[0-9a-f]+$/);
+    assert.deepEqual(
+      initial.roles.map((r) => [r.name, r.preset, r.source]),
+      [
+        ["coordinator", true, "preset"],
+        ["backend", true, "preset"],
+        ["frontend", true, "preset"],
+        ["qa", true, "preset"],
+        ["reviewer", true, "preset"],
+      ],
+    );
+
+    const stale = await s.post("/api/roles", {
+      roles: writableRoles(initial.roles),
+      revision: "0".repeat(16),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(((await stale.json()) as { error: string }).error, "stale_roles");
+    assert.equal(await readFile(repoFile, "utf8"), initialFile);
+
+    const docs = {
+      name: "docs",
+      kind: "builder",
+      skills: ["tdd"],
+      instructions: 'Write docs in STE.\n\nQuote "sources".',
+      areas: ["docs/**"],
+    };
+    const added = await s.post("/api/roles", {
+      roles: [...writableRoles(initial.roles), docs],
+      revision: initial.revision,
+    });
+    assert.equal(added.status, 200, await added.clone().text());
+    const after = (await added.json()) as RolesBody;
+    assert.notEqual(after.revision, initial.revision);
+    assert.deepEqual(
+      after.roles.find((r) => r.name === "docs"),
+      {
+        ...docs,
+        preset: false,
+        source: "repo",
+      },
+    );
+
+    const file = await readFile(repoFile, "utf8");
+    assert.match(file, /^# Team for this repo\.\n\[linear\]\nteam_id = "MET"/);
+    assert.match(
+      file,
+      /\[roles\.docs\]\nkind = "builder"\nskills = \["tdd"\]\ninstructions = """\nWrite docs in STE\.\n\nQuote \\"sources\\"\."""\nareas = \["docs\/\*\*"\]\n/,
+    );
+
+    // An agent on docs passes Team validation and GET /api/team answers its kind.
+    const team = (await s.get("/api/team")) as { agents: TeamAgent[]; revision: string };
+    const rows = team.agents.map(({ name, role, harness, model }) => ({
+      name,
+      role: name === "docs" ? "docs" : role,
+      harness,
+      model,
+    }));
+    const savedTeam = await s.post("/api/team", { agents: rows });
+    assert.equal(savedTeam.status, 200, await savedTeam.clone().text());
+    const teamAfter = (await s.get("/api/team")) as { agents: TeamAgent[] };
+    const docsAgent = teamAfter.agents.find((a) => a.name === "docs");
+    assert.equal(docsAgent?.role, "docs");
+    assert.equal(docsAgent?.kind, "builder");
+
+    // The revision read before the save is stale now.
+    const staleAgain = await s.post("/api/roles", {
+      roles: writableRoles(after.roles),
+      revision: initial.revision,
+    });
+    assert.equal(staleAgain.status, 409);
+    assert.equal(((await staleAgain.json()) as { error: string }).error, "stale_roles");
+
+    // Removing a custom role an agent uses is a 409.
+    const current = (await s.get("/api/roles")) as RolesBody;
+    const inUse = await s.post("/api/roles", {
+      roles: writableRoles(current.roles.filter((r) => r.name !== "docs")),
+      revision: current.revision,
+    });
+    assert.equal(inUse.status, 409);
+    const inUseBody = (await inUse.json()) as { error: string; message: string };
+    assert.equal(inUseBody.error, "role_in_use");
+    assert.match(inUseBody.message, /docs/);
+
+    // Move docs off the role, then removal succeeds and keeps the agent table.
+    const moved = teamAfter.agents.map(({ name, role, harness, model }) => ({
+      name,
+      role: name === "docs" ? "frontend" : role,
+      harness,
+      model,
+    }));
+    assert.equal((await s.post("/api/team", { agents: moved })).status, 200);
+    const current2 = (await s.get("/api/roles")) as RolesBody;
+    const removed = await s.post("/api/roles", {
+      roles: writableRoles(current2.roles.filter((r) => r.name !== "docs")),
+      revision: current2.revision,
+    });
+    assert.equal(removed.status, 200, await removed.clone().text());
+    const removedBody = (await removed.json()) as RolesBody;
+    assert.equal(
+      removedBody.roles.some((r) => r.name === "docs"),
+      false,
+    );
+    const fileAfter = await readFile(repoFile, "utf8");
+    assert.doesNotMatch(fileAfter, /roles\.docs/);
+    assert.match(fileAfter, /\[agents\.docs\]/);
+
+    // A bad role name is a 400 invalid_body.
+    const invalid = await s.post("/api/roles", {
+      roles: [...writableRoles(removedBody.roles), { name: "Bad Role", kind: "builder" }],
+      revision: removedBody.revision,
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(((await invalid.json()) as { error: string }).error, "invalid_body");
+
+    // A role used by the merged team cannot be removed even if the body omits it.
+    const teamNow = (await s.get("/api/team")) as { agents: TeamAgent[] };
+    assert.equal(teamNow.agents.find((a) => a.name === "docs")?.role, "frontend");
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST /api/roles writes only a preset override's changed fields and removal restores the preset (MET-1064)", async () => {
+  const s = await serve();
+  try {
+    const repoFile = join(s.repoDir, ".harnessd", "config.toml");
+    const initial = (await s.get("/api/roles")) as RolesBody;
+    const edited = initial.roles.map((r) =>
+      r.name === "frontend"
+        ? { name: "frontend", kind: r.kind, instructions: "Use the design system." }
+        : { name: r.name, kind: r.kind },
+    );
+    const res = await s.post("/api/roles", { roles: edited, revision: initial.revision });
+    assert.equal(res.status, 200, await res.clone().text());
+    const file = await readFile(repoFile, "utf8");
+    assert.match(
+      file,
+      /\[roles\.frontend\]\nkind = "builder"\ninstructions = """\nUse the design system\."""\n/,
+    );
+    assert.doesNotMatch(file, /\[roles\.frontend\][\s\S]*skills =/);
+    const after = (await res.json()) as RolesBody;
+    const front = after.roles.find((r) => r.name === "frontend");
+    assert.equal(front?.preset, true);
+    assert.equal(front?.source, "repo");
+    assert.equal(front?.instructions, "Use the design system.");
+    assert.equal(front?.skills.includes("impeccable"), true);
+    assert.deepEqual(front?.areas, ["packages/ui/**", "!**/*.md"]);
+
+    // Omitting the preset from the list removes only its override table.
+    const removed = await s.post("/api/roles", {
+      roles: writableRoles(after.roles.filter((r) => r.name !== "frontend")),
+      revision: after.revision,
+    });
+    assert.equal(removed.status, 200, await removed.clone().text());
+    const restored = (await removed.json()) as RolesBody;
+    const preset = restored.roles.find((r) => r.name === "frontend");
+    assert.equal(preset?.preset, true);
+    assert.equal(preset?.source, "preset");
+    assert.equal(preset?.instructions, "");
+    assert.doesNotMatch(await readFile(repoFile, "utf8"), /roles\.frontend/);
+  } finally {
+    await s.close();
+  }
+});

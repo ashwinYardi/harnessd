@@ -7,15 +7,17 @@
 // Only touch imported values inside functions, never at module top level.
 
 import { effortsOf, HARNESSES, type HarnessId, isHarnessId } from "./index.ts";
+import {
+  isRoleKind,
+  ROLE_KINDS,
+  ROLE_NAME,
+  ROLE_PRESET_NAMES,
+  type Role,
+  type RoleKind,
+  type RoleName,
+  type RoleSettings,
+} from "./roles.ts";
 import { isSecretReference } from "./secrets.ts";
-
-/** Roles an agent can play (D-010). The reviewer is the fifth role (MET-222). */
-export const AGENT_ROLES = ["coordinator", "backend", "frontend", "qa", "reviewer"] as const;
-export type AgentRole = (typeof AGENT_ROLES)[number];
-
-export function isAgentRole(value: string): value is AgentRole {
-  return (AGENT_ROLES as readonly string[]).includes(value);
-}
 
 /** Task sizes that get a budget. L has none: it must be split (D-014). */
 export const BUDGET_SIZES = ["S", "M"] as const;
@@ -270,7 +272,7 @@ export interface FallbackStep {
 
 /** One `[agents.<name>]` table in config.toml. */
 export interface AgentSettings {
-  role?: AgentRole;
+  role?: RoleName;
   harness?: HarnessId;
   model?: string;
   /** The harness the agent runs on while a usage limit holds `harness` (MET-81). */
@@ -358,6 +360,7 @@ export type DeepPartial<T> = T extends readonly unknown[]
 /** A validated config.toml. Everything is optional; defaults fill the gaps. */
 export interface ConfigFile extends DeepPartial<Settings> {
   agents?: Record<string, AgentSettings>;
+  roles?: Record<string, RoleSettings>;
   mcp?: Record<string, McpServerConfig>;
   skills?: Record<string, SkillSettings>;
   /** A Project config.toml only: absolute, resolved repo paths. */
@@ -431,7 +434,7 @@ export interface Skill {
 
 /** One agent as defined by a single layer (config.toml table plus `agents/<name>.md`). */
 export interface AgentLayerEntry {
-  role?: AgentRole;
+  role?: RoleName;
   harness?: HarnessId;
   model?: string;
   fallback_harness?: HarnessId;
@@ -467,6 +470,8 @@ export interface ConfigLayer {
   skillSettings: Record<string, SkillSettings>;
   /** A Project layer's `repos` list, absolute and resolved. */
   repos?: string[];
+  /** The `[roles.<name>]` tables from config.toml (D-101). */
+  roles?: Record<string, RoleSettings>;
   /** The folder's AGENTS.md, if present and non-empty. */
   instructions?: InstructionBlock;
 }
@@ -474,7 +479,7 @@ export interface ConfigLayer {
 /** An agent after merging every layer. */
 export interface Agent {
   name: string;
-  role: AgentRole;
+  role: RoleName;
   harness: HarnessId;
   model?: string;
   /** The harness the agent runs on while a usage limit holds `harness`. */
@@ -497,6 +502,8 @@ export interface Agent {
 /** The result of merging global → Project → repo. */
 export interface MergedConfig extends Settings {
   agents: Record<string, Agent>;
+  /** Every effective role: the five presets and config roles (D-101). */
+  roles: Record<string, Role>;
   /** Sorted by name. */
   rules: Rule[];
   /** Sorted by name. */
@@ -510,7 +517,11 @@ export interface MergedConfig extends Settings {
 /** The effective config for one agent. */
 export interface ResolvedAgentConfig {
   name: string;
-  role: AgentRole;
+  role: RoleName;
+  /** The role's kind, so a run asks the kind without looking up roles again (D-101). */
+  kind?: RoleKind;
+  /** The role's allowed pack skills (D-101). */
+  role_skills?: string[];
   harness: HarnessId;
   model?: string;
   fallback_harness?: HarnessId;
@@ -590,13 +601,20 @@ export const DEFAULT_SETTINGS: Settings = {
  */
 export const DEFAULT_AGENTS: Record<
   string,
-  { role: AgentRole; harness: HarnessId; model?: string }
+  { role: RoleName; harness: HarnessId; model?: string }
 > = {
-  coordinator: { role: "coordinator", harness: "claude-code" },
-  backend: { role: "backend", harness: "claude-code" },
-  frontend: { role: "frontend", harness: "claude-code" },
-  qa: { role: "qa", harness: "claude-code" },
-  reviewer: { role: "reviewer", harness: "codex", model: "gpt-6.2-sol" },
+  [ROLE_PRESET_NAMES.coordinator]: {
+    role: ROLE_PRESET_NAMES.coordinator,
+    harness: "claude-code",
+  },
+  [ROLE_PRESET_NAMES.backend]: { role: ROLE_PRESET_NAMES.backend, harness: "claude-code" },
+  [ROLE_PRESET_NAMES.frontend]: { role: ROLE_PRESET_NAMES.frontend, harness: "claude-code" },
+  [ROLE_PRESET_NAMES.qa]: { role: ROLE_PRESET_NAMES.qa, harness: "claude-code" },
+  [ROLE_PRESET_NAMES.reviewer]: {
+    role: ROLE_PRESET_NAMES.reviewer,
+    harness: "codex",
+    model: "gpt-6.2-sol",
+  },
 };
 
 /** A config problem, always naming the file and, when known, the key. */
@@ -834,8 +852,16 @@ export function parseAgentSettings(
   const keys = allowInstructions ? [...AGENT_FIELDS, "instructions"] : [...AGENT_FIELDS];
   const t = c.table(value, path, keys);
   const out: AgentSettings = {};
-  if (t.role !== undefined)
-    out.role = c.oneOf(t.role, keyPath(path, "role"), AGENT_ROLES, isAgentRole);
+  if (t.role !== undefined) {
+    const role = c.string(t.role, keyPath(path, "role"));
+    if (!ROLE_NAME.test(role)) {
+      c.fail(
+        keyPath(path, "role"),
+        `expected a role name matching ${ROLE_NAME.source}, got ${describe(role)}`,
+      );
+    }
+    out.role = role;
+  }
   if (t.harness !== undefined) {
     out.harness = c.oneOf(t.harness, keyPath(path, "harness"), HARNESSES, isHarnessId);
   }
@@ -1000,6 +1026,7 @@ export function parseConfigFile(
     "harnesses",
     "secrets",
     "agents",
+    "roles",
     "mcp",
     "skills",
     "task_source",
@@ -1246,6 +1273,29 @@ export function parseConfigFile(
       secrets[service] = entry;
     }
     out.secrets = secrets;
+  }
+
+  if (root.roles !== undefined) {
+    const t = c.table(root.roles, "roles");
+    const roles: Record<string, RoleSettings> = {};
+    for (const [name, def] of Object.entries(t)) {
+      const path = `roles.${name}`;
+      if (!ROLE_NAME.test(name)) {
+        c.fail(path, `expected a role name matching ${ROLE_NAME.source}, got ${describe(name)}`);
+      }
+      const r = c.table(def, path, ["kind", "skills", "instructions", "areas"]);
+      if (r.kind === undefined) c.fail(`${path}.kind`, "required");
+      const role: RoleSettings = {
+        kind: c.oneOf(r.kind, `${path}.kind`, ROLE_KINDS, isRoleKind),
+      };
+      if (r.skills !== undefined) role.skills = c.stringArray(r.skills, `${path}.skills`);
+      if (r.instructions !== undefined) {
+        role.instructions = c.string(r.instructions, `${path}.instructions`);
+      }
+      if (r.areas !== undefined) role.areas = c.stringArray(r.areas, `${path}.areas`);
+      roles[name] = role;
+    }
+    out.roles = roles;
   }
 
   if (root.agents !== undefined) {

@@ -7,7 +7,6 @@
 
 import {
   type AdapterRun,
-  type AgentRole,
   type EscalationTrigger,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -16,6 +15,8 @@ import {
   type LinkedIssue,
   type MergedConfig,
   type ResolvedAgentConfig,
+  type RoleKind,
+  type RoleName,
   type RunResult,
   type TokenUsage,
 } from "@harnessd/shared";
@@ -195,10 +196,10 @@ export interface ReviewRoundDeps {
     movedIssueIds: string[];
   }) => Promise<void>;
   maxTurnsFor(
-    role: AgentRole,
+    role: RoleKind | RoleName,
     size: Issue["size"] | undefined,
     limits: MergedConfig["limits"],
-  ): number;
+  ): number | undefined;
   removeWithGuard(
     s: LoopState,
     entry: ReviewKeptRun,
@@ -967,7 +968,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       // Resolver 1's re-queue (D-095) also runs at the doubled cap, across a restart.
       const bound = s.triage?.autoResolved?.[part.id];
       if (bound !== undefined && bound.head !== pr.headRefOid) clearAutoResolved(s, part.id);
-      const reviewerCap = maxTurnsFor("reviewer", part.size, config.limits);
+      const reviewerCap = maxTurnsFor("reviewer", part.size, config.limits) ?? 0;
       const doubled =
         doubledReviewCap(part.id, pr.headRefOid) || autoResolvedTurnCap(s, part.id, pr.headRefOid);
       const maxTurns = doubled ? reviewerCap * 2 : reviewerCap;

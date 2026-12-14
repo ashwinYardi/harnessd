@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  AGENT_ROLES,
   CODEX_EFFORTS,
   ConfigError,
   DEFAULT_AGENTS,
   DEFAULT_SETTINGS,
   effortsOf,
   HARNESSES,
-  isAgentRole,
   isLiveQa,
   parseAgentSettings,
   parseConfigFile,
   resolveLinearStateName,
+  resolveRoles,
   resolveTaskSource,
 } from "./index.ts";
 
@@ -65,8 +64,15 @@ test("parseConfigFile accepts an empty file", () => {
 });
 
 test("reviewer is the fifth role, on Codex by default (MET-222)", () => {
-  assert.deepEqual(AGENT_ROLES, ["coordinator", "backend", "frontend", "qa", "reviewer"]);
-  assert.equal(isAgentRole("reviewer"), true);
+  const roles = resolveRoles();
+  assert.deepEqual(Object.keys(roles), ["coordinator", "backend", "frontend", "qa", "reviewer"]);
+  assert.equal(roles.reviewer?.kind, "reviewer");
+  assert.equal(roles.coordinator?.kind, "coordinator");
+  assert.equal(roles.qa?.kind, "qa");
+  assert.equal(roles.backend?.kind, "builder");
+  assert.equal(roles.frontend?.kind, "builder");
+  assert.equal(roles.frontend?.skills.includes("impeccable"), true);
+  assert.equal(roles.backend?.skills.includes("impeccable"), false);
   assert.deepEqual(DEFAULT_AGENTS.reviewer, {
     role: "reviewer",
     harness: "codex",
@@ -127,7 +133,7 @@ test("unknown keys are rejected with their path", () => {
   );
   rejects(
     { colour: "red" },
-    `${FILE}: colour: unknown key, expected one of limits, linear, slack, merge, qa, daemon, harnesses, secrets, agents, mcp, skills, task_source, repos`,
+    `${FILE}: colour: unknown key, expected one of limits, linear, slack, merge, qa, daemon, harnesses, secrets, agents, roles, mcp, skills, task_source, repos`,
   );
   rejects(
     { limits: { budget_minutes: { L: 300 } } },
@@ -294,11 +300,45 @@ test("wrong types are rejected with their path", () => {
     { merge: { labels: ["x"] } },
     `${FILE}: merge.labels: unknown key, expected one of protected_paths, label, method`,
   );
+  // A role name is checked against the merged roles, not a fixed list, after the merge.
+  assert.deepEqual(parseConfigFile({ agents: { qa: { role: "tester" } } }, FILE), {
+    agents: { qa: { role: "tester" } },
+  });
   rejects(
-    { agents: { qa: { role: "tester" } } },
-    `${FILE}: agents.qa.role: expected one of coordinator, backend, frontend, qa, reviewer, got "tester"`,
+    { agents: { qa: { role: "Bad Role" } } },
+    `${FILE}: agents.qa.role: expected a role name matching ^[a-z][a-z0-9-]{0,31}$, got "Bad Role"`,
   );
   rejects({ agents: { qa: [] } }, `${FILE}: agents.qa: expected a table, got an array`);
+});
+
+test("[roles.<name>] accepts kind, skills, instructions and areas (D-101)", () => {
+  const input = {
+    roles: {
+      docs: {
+        kind: "builder",
+        skills: ["tdd", "domain-modeling"],
+        instructions: "Write in STE.",
+        areas: ["docs/**", "**/*.md"],
+      },
+    },
+  };
+  assert.deepEqual(parseConfigFile(input, FILE), input);
+  assert.deepEqual(parseConfigFile(input, FILE, "project"), input);
+  assert.deepEqual(parseConfigFile(input, FILE, "repo"), input);
+  // An unknown key, an unknown kind and a bad role name are config errors.
+  rejects(
+    { roles: { docs: { kind: "builder", extra: true } } },
+    `${FILE}: roles.docs.extra: unknown key, expected one of kind, skills, instructions, areas`,
+  );
+  rejects(
+    { roles: { docs: { kind: "writer" } } },
+    `${FILE}: roles.docs.kind: expected one of builder, reviewer, qa, advisor, coordinator, got "writer"`,
+  );
+  rejects(
+    { roles: { "Docs Role": { kind: "builder" } } },
+    `${FILE}: roles.Docs Role: expected a role name matching ^[a-z][a-z0-9-]{0,31}$, got "Docs Role"`,
+  );
+  rejects({ roles: { docs: { skills: ["tdd"] } } }, `${FILE}: roles.docs.kind: required`);
 });
 
 test("the merge gate defaults cover every D-013 protected area", () => {

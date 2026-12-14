@@ -1,5 +1,6 @@
 import type { HarnessCapabilities } from "./api.ts";
-import type { AgentRole, HarnessId } from "./index.ts";
+import type { HarnessId } from "./index.ts";
+import type { RoleKind, RoleName } from "./roles.ts";
 
 /** A unit of work handed to a harness adapter. */
 export interface Task {
@@ -38,7 +39,9 @@ export interface Task {
    * The role the task runs as. A reviewer read-only run also gets the Agent tool, so the
    * code-review skill can start its sub-agents (MET-223, D-059).
    */
-  role?: AgentRole;
+  role?: RoleName;
+  /** The role's kind, so an adapter asks the kind, not a fixed role name (D-101). */
+  roleKind?: RoleKind;
   /** Extra environment for this run, over the adapter's own (e.g. git config for the worktree). */
   env?: Record<string, string>;
 }

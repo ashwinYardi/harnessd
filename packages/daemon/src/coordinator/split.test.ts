@@ -115,7 +115,8 @@ test("markers round-trip and number repeated roles", () => {
     role: "backend",
   });
   assert.deepEqual(readPartMarker("harnessd part: qa"), { id: "qa", role: "qa" });
-  assert.equal(readPartMarker("harnessd part: design"), undefined);
+  // A custom role name is a valid marker (D-101).
+  assert.deepEqual(readPartMarker("harnessd part: design"), { id: "design", role: "design" });
   assert.equal(readPartMarker("no marker"), undefined);
   assert.deepEqual(partIds([plan[0], plan[1], plan[0], plan[0]] as PlanPart[]), [
     "backend",

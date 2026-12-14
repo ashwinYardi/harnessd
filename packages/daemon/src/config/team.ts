@@ -2,14 +2,14 @@
 // blank line and other table stays as the owner wrote it (MET-28). The caller validates the
 // result with parseConfigFile before it is written.
 import { isDeepStrictEqual } from "node:util";
-import type { AgentRole, HarnessId } from "@harnessd/shared";
+import type { HarnessId, RoleName } from "@harnessd/shared";
 import { parse, TomlError, type TomlTable } from "smol-toml";
 
 /** One agent as the Team page sets it. An empty model writes `model = ""`, the harness
  *  default; a missing model removes the key. For effort, skills and instructions (MET-343)
  *  a missing key is kept, and an empty value removes it. */
 export interface TeamEntry {
-  role: AgentRole;
+  role: RoleName;
   harness: HarnessId;
   model?: string;
   character?: string;

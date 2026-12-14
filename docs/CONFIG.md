@@ -31,8 +31,8 @@ A name matches `^[a-z0-9][a-z0-9._-]{0,63}$`; any other name is a usage error an
 nothing.
 
 A Project `config.toml` holds a top-level `repos` array of absolute, resolved repo paths,
-plus the same tables a repo layer takes today: `[agents.*]`, `[linear]`, `task_source`,
-`[limits]`, `[harnesses]`, `[skills]` and `[mcp]`.
+plus the same tables a repo layer takes today: `[agents.*]`, `[roles.*]`, `[linear]`,
+`task_source`, `[limits]`, `[harnesses]`, `[skills]` and `[mcp]`.
 
 ```toml
 repos = ["/Users/you/Projects/app", "/Users/you/Projects/api"]
@@ -217,8 +217,14 @@ test_command = "pnpm test"   # a failure means changes requested, whatever the a
 # Optional: how QA runs the product. Unset means QA judges the tests and the diff only.
 # kind, start, url, health, seed, build and env are described under "Live QA".
 
+[roles.docs]                # optional: adds a role or overrides a preset by name (D-101)
+kind = "builder"            # builder | reviewer | qa | advisor | coordinator
+skills = ["tdd", "domain-modeling"]  # optional: allowed pack skills; unset uses the backend set
+instructions = """Write in STE."""   # optional: role instructions
+areas = ["docs/**", "README.md"]     # optional: repo-relative globs; a leading ! excludes
+
 [agents.backend]
-role = "backend"            # coordinator | backend | frontend | qa | reviewer
+role = "backend"            # a role name from [roles.*] or a preset
 harness = "claude-code"     # claude-code | codex | antigravity | opencode | cursor | grok
 model = "opus"              # optional, passed to the harness
 effort = "high"             # optional: a level from the harness's effort list (MET-343)
@@ -248,6 +254,39 @@ env = { DOCS_MODE = "ro" }  # optional, string values
 | merge-gate config | `.harnessd/config.toml` (holds `[merge]`), `**/CODEOWNERS`, `.github/settings.yml`, `.github/rulesets/**` |
 
 Setting `protected_paths` replaces the whole list, so copy the defaults you want to keep.
+
+## Roles (D-101)
+
+Roles are Project data on fixed **kinds**. A kind is code: `builder`, `reviewer`, `qa`,
+`advisor` and `coordinator`. A new kind is a harnessd change, not a config key. Five roles
+are presets; config adds roles or overrides a preset by name:
+
+| Role | Kind | Allowed pack skills | Areas |
+|---|---|---|---|
+| `coordinator` | `coordinator` | all except `impeccable`, `code-review` | none |
+| `backend` | `builder` | all except `impeccable`, `grilling`, `research`, `prototype`, `grill-with-docs`, `code-review` | `**`, `!packages/ui/**`, `packages/ui/**/*.md` |
+| `frontend` | `builder` | all except `grilling`, `research`, `prototype`, `grill-with-docs`, `code-review` | `packages/ui/**`, `!**/*.md` |
+| `qa` | `qa` | same as `backend` | none |
+| `reviewer` | `reviewer` | all except `impeccable`, `grilling`, `research`, `prototype`, `grill-with-docs` | none |
+
+`[roles.<name>]` takes `kind` (required), `skills`, `instructions` and `areas`. A role name
+matches `^[a-z][a-z0-9-]{0,31}$`; any unknown key or kind is a config error. `skills` is
+the allowed set of pack skills: every pack skill outside it is withheld from that role's
+worktree, and an agent's own `skills` narrows the set further. A new role with no `skills`
+gets the `backend` preset set. `areas` are repo-relative globs, with a leading `!` excluding;
+a file under `packages/ui/` that is not markdown is the UI area. `instructions` are inserted
+between the repo `AGENTS.md` and the agent's own instructions.
+
+The presets are the base under every config layer. Each layer's `[roles.<name>]` table
+merges by name field by field, and the repo layer wins. Once a Project defines any
+`[agents.*]` table, the global `[roles.*]` tables stop joining that Project's role merge,
+as global agents do (D-091). The effective role set is the valid list for `[agents.<name>]`
+`role` and for Team validation; an agent's role must exist there.
+
+The loop, adapters and prompts ask the role's **kind**, not its name: turn caps,
+reviewer/QA behavior, the advisor read-only mode, the plan's accepted builder roles, QA's
+UI area, and skill withholding all follow the role record. `harnessd ctl role` and
+`GET/POST /api/roles` read and edit `[roles.<name>]` tables (docs/CTL.md, docs/API.md).
 
 ## Task source (D-087)
 `task_source` is a top-level key. It takes `"linear"` or `"markdown"`. Any other value is a config error.
@@ -309,7 +348,7 @@ The weighted sum is `input + output + round(cached × limits.cached_token_weight
 ### Turn caps and tool output (D-045)
 `limits.max_turns` is the model turns one **builder** part run may take, keyed by size like `budget_minutes`, for example `S = 80`, `M = 160`. It has **no default**: a builder run has no turn cap unless the config sets a value for its size (D-070). A value is a positive integer per size, and an unknown size counts as M. It is optional and merges per layer like the other `limits` keys. Zero, a negative number, a non-integer or a size key other than S or M is a config error. The loop reads the part's size before it starts the run.
 
-The other roles have caps in code, not in config: **QA S 40 and M 80** for the parent's size, **reviewer S 30 and M 60** for the part's size, and **coordinator grill and plan 50**. QA judges one PR against a checklist, and grill and plan write one reply. A QA cap of 40 for every size stopped the QA of a 17-file M PR twice with no verdict (D-047).
+The other kinds have caps in code, not in config: **QA S 40 and M 80** for the parent's size, **reviewer S 30 and M 60** for the part's size, and **coordinator grill and plan 50**. QA judges one PR against a checklist, and grill and plan write one reply. A QA cap of 40 for every size stopped the QA of a 17-file M PR twice with no verdict (D-047).
 
 A turn-capped review retries once at double the cap (S 60, M 120), and a second capped run goes to Needs input (D-094).
 
@@ -524,7 +563,7 @@ save. The check never runs from doctor, start or `GET /api/status` (D-023).
 a harness card reads it again with the cache skipped (`fresh`). A new CLI version or sign-in
 shows up then, with no restart.
 
-Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the repo file and nothing else; comments and other tables stay (D-026). A Project's copied roster lives in its own `config.toml`, so a later global agent edit does not reach it (D-091). They write `role`, `harness`, `model`, `effort`, `skills` and `instructions`, and assign `character` to new teammates. Instructions go in as a TOML multi-line string. They can remove the repo table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name. The UI renders the saved `character` preset, with the agent name as the seed when the ID is missing or unknown. The `avatar` field is reserved for an image path or URL. Any other agent name must set `role`. MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
+Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the repo file and nothing else; comments and other tables stay (D-026). A Project's copied roster lives in its own `config.toml`, so a later global agent edit does not reach it (D-091). They write `role`, `harness`, `model`, `effort`, `skills` and `instructions`, and assign `character` to new teammates. Instructions go in as a TOML multi-line string. They can remove the repo table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name. The UI renders the saved `character` preset, with the agent name as the seed when the ID is missing or unknown. The `avatar` field is reserved for an image path or URL. Any other agent name must set `role` to a name in the merged roles (the presets plus `[roles.*]`). MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
 
 At startup the daemon fills missing `character` values with mixed random picks from `peep-01` through `peep-12`. It saves the picks to the repo config when the repo already has a `.harnessd/` folder, or to the global config otherwise. Startup adds picks to regular agent tables, dotted keys, and inline agent definitions while preserving existing values and comments. Renaming a teammate gives it a different preset even when all twelve are in use. Unknown IDs are accepted and logged once per daemon process.
 
@@ -536,10 +575,10 @@ model = "gpt-6.2-sol"        # default; a layer may change it
 fallback_harness = "claude-code"   # optional
 fallback_model = "opus"            # optional
 ```
-A reviewer worktree keeps `code-review`, `codebase-design`, `tdd`, `diagnosing-bugs` and `domain-modeling` from the pack. It withholds `impeccable`, `grilling`, `research`, `prototype` and `grill-with-docs`. QA no longer keeps `code-review`; its worktree withholds it too (MET-222). The map is built in, not config: `enabled = false` still turns a skill off for everyone.
+A reviewer worktree keeps `code-review`, `codebase-design`, `tdd`, `diagnosing-bugs` and `domain-modeling` from the pack. It withholds `impeccable`, `grilling`, `research`, `prototype` and `grill-with-docs`. QA no longer keeps `code-review`; its worktree withholds it too (MET-222). These are the `reviewer` and `qa` presets' `skills`; a `[roles.<name>] skills` override changes the allowed set, and `enabled = false` still turns a skill off for everyone (D-101).
 
 ## agents/<name>.md
-Optional frontmatter with `role`, `harness`, `model`, `fallback_harness`, `fallback_model`, `avatar`, `character`, `effort` and `skills`; the body is the agent's instructions.
+Optional frontmatter with `role` (a merged role name), `harness`, `model`, `fallback_harness`, `fallback_model`, `avatar`, `character`, `effort` and `skills`; the body is the agent's instructions.
 ```markdown
 ---
 harness: codex
@@ -623,8 +662,9 @@ They are part of the skill folder, so the pin covers them. Sync merges the hooks
 Order: defaults, then global, then Project, then repo, then the agent.
 - Scalars override. Arrays (such as `protected_paths`) replace. Tables deep-merge.
 - Agent fields (`role`, `harness`, `model`, `effort`, `skills`, `fallback_harness`, `fallback_model`, `fallbacks`, `avatar`, `character`) override per layer. An empty `model` or `effort` clears a lower layer's value. A layer that changes `harness` without `effort` drops the inherited effort, as for `model`.
+- Roles: the five presets are the base under every layer. `[roles.<name>]` tables merge by name field by field, the repo layer winning. A Project with any `[agents.*]` table ignores global `[roles.*]` tables (D-101).
 - Rules, skills and MCP servers merge by name; the repo wins. A skill with `enabled = false` in the last layer that sets `enabled` is dropped. An `[mcp.<name>]` table is replaced whole, not deep-merged.
-- An agent's instruction text is global AGENTS.md, Project AGENTS.md, repo AGENTS.md, then the agent's own instructions from each layer, joined by blank lines.
+- An agent's instruction text is global AGENTS.md, Project AGENTS.md, repo AGENTS.md, then its role's `instructions`, then the agent's own instructions from each layer, joined by blank lines.
 - Once a Project defines any `[agents.*]` table, the global agent tables stop joining that Project's team merge (D-091). Global settings, rules, skills and AGENTS.md still merge.
 
 Errors name the file and the key: `~/.harnessd/config.toml: agents.backend.harness: expected one of claude-code, codex, antigravity, opencode, cursor, grok, got "vim"`.

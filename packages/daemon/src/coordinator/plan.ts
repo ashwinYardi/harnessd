@@ -6,7 +6,14 @@ import {
   type HarnessAdapter,
   type Issue,
   isRecord,
+  listRoleNames,
+  matchesRoleArea,
   type ResolvedAgentConfig,
+  type Role,
+  type RoleMap,
+  type RoleName,
+  resolveRoles,
+  roleHasUiArea,
   type Size,
   type Task,
   type TokenUsage,
@@ -19,12 +26,29 @@ import type { GrillContext } from "./prompt.ts";
 import { loadRepoTools, type RepoTools, unknownRunners } from "./repo-tools.ts";
 import { isNoCodePart } from "./scope-labels.ts";
 
-/** Roles a planned part can have. QA is added by harnessd, never planned. */
-export const PART_ROLES = ["backend", "frontend"] as const;
-export type PartRole = (typeof PART_ROLES)[number];
+/** The preset roles used when a caller passes no merged roles. */
+const DEFAULT_ROLES: RoleMap = resolveRoles();
 
-export function isPartRole(value: string): value is PartRole {
-  return (PART_ROLES as readonly string[]).includes(value);
+function rolesOf(roles?: RoleMap): RoleMap {
+  return roles ?? DEFAULT_ROLES;
+}
+
+function roleOf(name: RoleName, roles?: RoleMap): Role | undefined {
+  return roles?.[name] ?? DEFAULT_ROLES[name];
+}
+
+/** The builder-kind roles a part may name, in role order. */
+function builderRoles(roles?: RoleMap): Role[] {
+  const map = rolesOf(roles);
+  return listRoleNames(map)
+    .map((name) => map[name])
+    .filter((role): role is Role => role !== undefined && role.kind === "builder");
+}
+
+function expectedRoleText(names: readonly string[]): string {
+  if (names.length === 0) return "a builder role";
+  if (names.length === 1) return names[0] as string;
+  return `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
 }
 
 /**
@@ -247,7 +271,7 @@ export interface PlanDecision {
 
 /** The fixed brief of one part (MET-160). */
 export interface PlanPart {
-  role: PartRole;
+  role: RoleName;
   title: string;
   /** S or M. L is parsed so the loop can refuse it (D-014). */
   size: Size;
@@ -377,6 +401,8 @@ export interface ParsePlanOptions {
   knownIds?: ReadonlySet<string>;
   /** Receives one line per dropped decision id. */
   log?: (line: string) => void;
+  /** The merged roles; unset means the five presets. */
+  roles?: RoleMap;
 }
 
 /**
@@ -423,8 +449,9 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
       }
     }
     const role = (raw.role as string).trim();
-    if (!isPartRole(role)) {
-      return shapeError(`${path}.role: expected backend or frontend, got "${role}"`);
+    const builders = builderRoles(options.roles).map((entry) => entry.name);
+    if (!builders.includes(role)) {
+      return shapeError(`${path}.role: expected ${expectedRoleText(builders)}, got "${role}"`);
     }
     const size = (raw.size as string).trim().toUpperCase();
     if (!(SIZES as readonly string[]).includes(size)) {
@@ -641,6 +668,7 @@ export function checkPlan(
   repos?: readonly ProjectRepo[],
   repoTools?: ReadonlyMap<string, RepoTools>,
   project?: PlanProject,
+  roles?: RoleMap,
 ): PlanCheckError[] {
   const errors: PlanCheckError[] = [];
   const fail = (rule: PlanRule, text: string): void => {
@@ -680,19 +708,25 @@ export function checkPlan(
         fail("empty_field", `${path}.files[${j}]: expected a repo-relative path`);
       }
     }
-    // QA area, QA mode and the impeccable skill follow the role, so UI work needs the
-    // frontend role. A correctness rule, not a split trigger (D-071).
+    const role = roleOf(part.role, roles);
+    const uiRole = roleHasUiArea(role);
+    // A part that lists a UI-area file takes a builder role whose areas match that file
+    // (D-071, D-101). A correctness rule, not a split trigger.
     const uiFile = part.files.find((_, j) => areas[j] === "frontend");
-    if (part.role !== "frontend" && uiFile !== undefined) {
+    if (uiFile !== undefined && !matchesRoleArea(uiFile, role?.areas ?? [])) {
+      const matching = builderRoles(roles)
+        .filter((entry) => matchesRoleArea(uiFile, entry.areas))
+        .map((entry) => entry.name);
+      const takes = matching.length > 0 ? expectedRoleText(matching) : "builder";
       fail(
         "ui_part_role",
-        `${path}.role: a part that lists the UI file "${uiFile}" takes the frontend role; it may also change daemon files (D-071)`,
+        `${path}.role: a part that lists the UI file "${uiFile}" takes the ${takes} role; it may also change daemon files (D-071)`,
       );
     }
-    // QA of a frontend part browses the demo app, so tests prove its daemon side (D-071).
+    // QA of a UI part browses the demo app, so tests prove its daemon side (D-071).
     const daemonFile = part.files.find((file) => repoPath(file).startsWith(DAEMON_AREA_PREFIX));
     if (
-      part.role === "frontend" &&
+      uiRole &&
       daemonFile !== undefined &&
       !part.verify.some((check) => runsDaemonTests(check.run))
     ) {
@@ -755,12 +789,12 @@ export function checkPlan(
       );
     }
     // QA from tests needs a runnable proof and no UI or live-app check (D-053).
-    if (part.qa === "none" && part.role === "frontend") {
-      fail("qa_mode", `${path}.qa: a frontend part needs QA of the running product (repo)`);
+    if (part.qa === "none" && uiRole) {
+      fail("qa_mode", `${path}.qa: a ${part.role} part needs QA of the running product (repo)`);
     }
     if (part.qa === "verify") {
-      if (part.role === "frontend") {
-        fail("qa_mode", `${path}.qa: a frontend part needs repo QA`);
+      if (uiRole) {
+        fail("qa_mode", `${path}.qa: a ${part.role} part needs repo QA`);
       }
       if (!part.verify.some((check) => check.run.trim() !== "")) {
         fail("qa_mode", `${path}.qa: a part with no Verify command needs repo QA`);
@@ -806,14 +840,19 @@ export function checkPlan(
       covered.add(n);
     }
   }
-  // The backend part lands the contract first; the loop does not reorder the parts (MET-161).
-  let frontendAt = -1;
+  // A role with no UI area comes before a role with a UI area; the loop does not reorder
+  // the parts (MET-161, D-071, D-101).
+  let uiAt = -1;
+  let uiRoleName = "";
   for (const [i, part] of parts.entries()) {
-    if (part.role === "frontend" && frontendAt === -1) frontendAt = i;
-    if (part.role === "backend" && frontendAt !== -1) {
+    const hasUi = roleHasUiArea(roleOf(part.role, roles));
+    if (hasUi && uiAt === -1) {
+      uiAt = i;
+      uiRoleName = part.role;
+    } else if (!hasUi && uiAt !== -1) {
       fail(
         "part_order",
-        `parts[${i}]: a backend part comes after the frontend part at parts[${frontendAt}]; plan the backend part first (MET-161)`,
+        `parts[${i}]: a ${part.role} part comes after the ${uiRoleName} part at parts[${uiAt}]; plan the ${part.role} part first (MET-161)`,
       );
     }
   }
@@ -843,6 +882,8 @@ export interface PlanPromptInput {
   errors?: string[];
   /** The Project repos a part may name (MET-454, D-097). */
   repos?: readonly ProjectRepo[];
+  /** The Project's merged roles; unset means the five presets. */
+  roles?: RoleMap;
 }
 
 /** Builds the split prompt for one issue that passed the grill. */
@@ -853,6 +894,7 @@ export function buildPlanPrompt({
   calls,
   errors,
   repos,
+  roles,
 }: PlanPromptInput): string {
   const decisions =
     context.decisions.length === 0
@@ -885,6 +927,14 @@ export function buildPlanPrompt({
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',
       'Copy every required text into the brief. Never tell the builder to read a comment or another issue ("see the comment above", "as described in MET-12"); the builder cannot read them (MET-289).',
       "You may read files in this repo; do not edit anything.",
+    ].join("\n"),
+    [
+      "## Builder roles",
+      "Each part's role must be one of these builder roles; a part's files must match its role's areas.",
+      ...builderRoles(roles).map(
+        (entry) =>
+          `- ${entry.name}: ${entry.areas.length > 0 ? entry.areas.join(", ") : "(no areas)"}`,
+      ),
     ].join("\n"),
     `Reply with strict JSON only, no prose and no code fence, in exactly this shape:\n${PLAN_REPLY_SHAPE}`,
   ];
@@ -942,6 +992,8 @@ export interface PlanDeps {
   repos?: readonly ProjectRepo[];
   /** The Project repos with their `[qa]` kind, for the `qa_project` rule (D-084, D-097). */
   project?: PlanProject;
+  /** The Project's merged roles; unset means the five presets. */
+  roles?: RoleMap;
 }
 
 export const DEFAULT_PLAN_BUDGET_MS = 10 * 60_000;
@@ -1006,6 +1058,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       instructions: deps.agent.instructions,
       calls,
       ...(deps.repos === undefined ? {} : { repos: deps.repos }),
+      ...(deps.roles === undefined ? {} : { roles: deps.roles }),
     };
     if (attempt > 1) input.errors = errors;
     const task: Task = {
@@ -1055,6 +1108,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
     const parsed = parsePlanReply(reply.text, {
       knownIds: knownDecisionIds(deps.context),
       ...(deps.log === undefined ? {} : { log: deps.log }),
+      ...(deps.roles === undefined ? {} : { roles: deps.roles }),
     });
     if (!parsed.ok) {
       errors = [parsed.error];
@@ -1075,6 +1129,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       deps.repos,
       repoTools,
       deps.project,
+      deps.roles,
     );
     if (problems.length === 0) {
       return {

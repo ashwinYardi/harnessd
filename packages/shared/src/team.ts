@@ -1,7 +1,7 @@
 // The Team page's rules (MET-28). The UI shows these errors inline; the daemon runs the
 // same check before it writes anything.
-import { AGENT_ROLES } from "./config.ts";
 import { effortsOf, HARNESSES, type HarnessId } from "./index.ts";
+import { kindOf, listRoleNames, type RoleMap } from "./roles.ts";
 
 /** One agent row as the Team page edits it. Fields are strings until validated. */
 export interface TeamRow {
@@ -32,6 +32,8 @@ export interface TeamRow {
 export interface TeamContext {
   /** The installed skill pack's names. Unset: skill names are checked for shape only. */
   skills?: readonly string[];
+  /** The merged roles. Unset: the five presets. */
+  roles?: RoleMap;
 }
 
 /** Agent names become TOML keys and file names, so they stay plain. */
@@ -86,8 +88,9 @@ export function validateTeam(
       errors[`${i}.name`] = "Use lowercase letters, digits, - and _, starting with a letter.";
     } else if (seen.has(name)) errors[`${i}.name`] = "Another agent has this name.";
     seen.add(name);
-    if (!(AGENT_ROLES as readonly string[]).includes(row.role)) {
-      errors[`${i}.role`] = `Pick a role: ${AGENT_ROLES.join(", ")}.`;
+    const roleNames = listRoleNames(context.roles);
+    if (!roleNames.includes(row.role)) {
+      errors[`${i}.role`] = `Pick a role: ${roleNames.join(", ")}.`;
     }
     if (!(HARNESSES as readonly string[]).includes(row.harness)) {
       errors[`${i}.harness`] = `Pick a harness: ${HARNESSES.join(", ")}.`;
@@ -146,7 +149,7 @@ export function validateTeam(
       errors[`${i}.instructions`] = `Use plain text of at most ${MAX_INSTRUCTIONS} characters.`;
     }
   });
-  if (rows.filter((r) => r.role === "coordinator").length !== 1) {
+  if (rows.filter((r) => kindOf(r.role, context.roles) === "coordinator").length !== 1) {
     errors.team = "The team needs exactly one coordinator.";
   }
   return errors;

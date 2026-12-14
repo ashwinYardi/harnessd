@@ -432,9 +432,15 @@ test("ctl prints one usage object and exits 2", async () => {
 
 /** The team as GET /api/team answers it: the five defaults and one added member. */
 function teamBody() {
+  const KIND: Record<string, string> = {
+    coordinator: "coordinator",
+    qa: "qa",
+    reviewer: "reviewer",
+  };
   const agent = (name: string, role: string, harness = "claude-code", removable = false) => ({
     name,
     role,
+    kind: KIND[role] ?? "builder",
     harness,
     model: "",
     effort: "",
@@ -596,6 +602,134 @@ test("ctl cancel moves the issue to Canceled with an idempotency key (MET-343, D
   });
   const usage = await run(["cancel"]);
   assert.equal(usage.code, 2);
+});
+
+/** The roles as GET /api/roles answers them: the five presets and one custom role. */
+function rolesBody() {
+  const role = (
+    name: string,
+    kind: string,
+    skills: string[],
+    areas: string[],
+    instructions = "",
+    preset = true,
+    source = "preset",
+  ) => ({ name, kind, skills, areas, instructions, preset, source });
+  return {
+    roles: [
+      role("coordinator", "coordinator", ["implement"], []),
+      role("backend", "builder", ["implement", "tdd"], ["**", "!packages/ui/**"]),
+      role("frontend", "builder", ["implement", "impeccable"], ["packages/ui/**"], "", true),
+      role("qa", "qa", ["implement", "tdd"], []),
+      role("reviewer", "reviewer", ["implement", "code-review"], []),
+      role("docs", "builder", ["tdd"], ["docs/**"], "Write in STE.", false, "repo"),
+    ],
+    revision: "roles-rev-1",
+  };
+}
+
+/** A fake daemon: GET /api/roles answers the roles; a POST answers what it received. */
+function fakeRolesDaemon() {
+  return async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/api/roles") && (init?.method ?? "GET") === "GET") return json(rolesBody());
+    if (url.endsWith("/api/roles")) {
+      const sent = JSON.parse(String(init?.body)) as { roles: unknown[] };
+      return json({ roles: sent.roles, revision: "roles-rev-2" });
+    }
+    return json({ ok: true });
+  };
+}
+
+test("ctl role list GETs /api/roles and prints it", async () => {
+  const result = await run(["role", "list"], { fetch: fakeRolesDaemon() });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, rolesBody());
+  assert.deepEqual(result.calls, [{ url: `${URL_BASE}/api/roles`, method: "GET" }]);
+});
+
+test("ctl role set adds a role with repeated --skill and --area, and keeps others as read (MET-1064)", async () => {
+  const result = await run(
+    [
+      "role",
+      "set",
+      "reviewer2",
+      "--kind",
+      "reviewer",
+      "--skill",
+      "code-review",
+      "--skill",
+      "tdd",
+      "--area",
+      "docs/**",
+      "--area",
+      "README.md",
+      "--instructions",
+      "Review the docs.",
+    ],
+    { fetch: fakeRolesDaemon() },
+  );
+  assert.equal(result.code, 0, result.printed);
+  const body = result.calls[1]?.body as {
+    roles: Array<Record<string, unknown>>;
+    revision: string;
+  };
+  assert.equal(result.calls[1]?.url, `${URL_BASE}/api/roles`);
+  assert.equal(result.calls[1]?.method, "POST");
+  assert.equal(body.revision, "roles-rev-1");
+  assert.deepEqual(body.roles.at(-1), {
+    name: "reviewer2",
+    kind: "reviewer",
+    skills: ["code-review", "tdd"],
+    areas: ["docs/**", "README.md"],
+    instructions: "Review the docs.",
+  });
+  // Read-only GET keys are not posted; an empty instructions key is dropped.
+  assert.deepEqual(body.roles[2], {
+    name: "frontend",
+    kind: "builder",
+    skills: ["implement", "impeccable"],
+    areas: ["packages/ui/**"],
+  });
+  assert.equal(body.roles[0]?.preset, undefined);
+});
+
+test("ctl role set changes one existing role and keeps its keys (MET-1064)", async () => {
+  const result = await run(["role", "set", "docs", "--instructions", "Write in plain words."], {
+    fetch: fakeRolesDaemon(),
+  });
+  assert.equal(result.code, 0, result.printed);
+  const body = result.calls[1]?.body as { roles: Array<Record<string, unknown>> };
+  assert.deepEqual(
+    body.roles.find((r) => r.name === "docs"),
+    {
+      name: "docs",
+      kind: "builder",
+      skills: ["tdd"],
+      areas: ["docs/**"],
+      instructions: "Write in plain words.",
+    },
+  );
+  const noKind = await run(["role", "set", "new-role"], { fetch: fakeRolesDaemon() });
+  assert.equal(noKind.code, 2);
+  assert.match((noKind.body as { message: string }).message, /--kind is required/);
+});
+
+test("ctl role remove posts the roles without the role, and an unknown role is not_found (MET-1064)", async () => {
+  const result = await run(["role", "remove", "docs"], { fetch: fakeRolesDaemon() });
+  assert.equal(result.code, 0, result.printed);
+  const body = result.calls[1]?.body as {
+    roles: Array<Record<string, unknown>>;
+    revision: string;
+  };
+  assert.deepEqual(
+    body.roles.map((r) => r.name),
+    ["coordinator", "backend", "frontend", "qa", "reviewer"],
+  );
+  assert.equal(body.revision, "roles-rev-1");
+  const unknown = await run(["role", "remove", "ghost"], { fetch: fakeRolesDaemon() });
+  assert.equal(unknown.code, 1);
+  assert.equal((unknown.body as { error: string }).error, "not_found");
+  assert.equal(unknown.calls.length, 1, "no POST");
 });
 
 test("the chat's flow: ctl create files an issue, then ctl team set adds a member with instructions and skills (MET-343)", async () => {

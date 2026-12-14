@@ -23,6 +23,7 @@ import {
   type HoldEndAnswer,
   harnessName,
   type Issue,
+  kindOf,
   type LimitRead,
   type LinkedIssue,
   limitAvailableLine,
@@ -548,6 +549,8 @@ export interface CoordinatorLoop {
    * (MET-305). The next dispatch resolves it; a run in flight keeps its harness and model.
    */
   refreshAgents(agents: MergedConfig["agents"]): void;
+  /** Replaces `config.roles` from a fresh merged config after a role save (D-101). */
+  refreshRoles(roles: MergedConfig["roles"]): void;
   /**
    * Replaces `config.limits` from a fresh merged config (MET-395, D-089), so the next
    * pre-start budget check uses the new token budget. A run in flight is not stopped.
@@ -1381,7 +1384,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     turns?: number,
     usageUnknown?: boolean,
   ): void {
-    const role = metricsRoleOf(config.agents[agent]?.role);
+    const role = metricsRoleOf(config.agents[agent]?.role, config.roles);
     if (role !== undefined) {
       // runParents is in memory only: without it, the saved links resolve the run's key.
       metrics?.record({
@@ -2214,7 +2217,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     let changed = false;
     for (const entry of [...s.inFlight]) {
       if (live.has(entry.issueId)) continue;
-      if (entry.pausedAt !== undefined && entry.role !== "reviewer") {
+      if (entry.pausedAt !== undefined && kindOf(entry.role, config.roles) !== "reviewer") {
         if (s.pendingRequeue?.[entry.issueId] !== undefined) {
           // A pause stamped a finishing run whose Ready intent was already saved. Keep the
           // worktree, but leave the Ready move to the guarded retry, so a human move made
@@ -2230,10 +2233,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (entry.worktree !== "") {
         // A QA or review checkout is never kept: a crash re-queue removes it without the guard.
         await removeWithGuard(s, entry, entry.worktree, {
-          force: entry.role === "qa" || entry.role === "reviewer",
+          force: ["qa", "reviewer"].includes(kindOf(entry.role, config.roles) ?? ""),
         });
       }
-      if (entry.role === "reviewer") {
+      if (kindOf(entry.role, config.roles) === "reviewer") {
         // The part stays In Review: the next tick starts the review again (MET-224).
         s.inFlight = s.inFlight.filter((e) => e !== entry);
         changed = true;
@@ -3094,7 +3097,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // never kept, as in the crash re-queue.
       if (entry.worktree !== "") {
         await removeWithGuard(s, entry, entry.worktree, {
-          force: entry.role === "qa" || entry.role === "reviewer",
+          force: ["qa", "reviewer"].includes(kindOf(entry.role, config.roles) ?? ""),
         });
       }
       s.inFlight = s.inFlight.filter((e) => e !== entry);
@@ -3194,7 +3197,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       /** Set when the PR body misses Done-when evidence and the builder gets one fix (D-066). */
       let evidenceBack: QaFeedback | undefined;
       let noChangesReason: string | undefined;
-      if (result.status === "ok" && entry.role !== "qa" && entry.worktree !== "") {
+      if (
+        result.status === "ok" &&
+        kindOf(entry.role, config.roles) !== "qa" &&
+        entry.worktree !== ""
+      ) {
         const env = runEnvs.get(entry.issueId);
         const title = runTitles.get(entry.issueId) ?? entry.issueKey;
         const repo = runRepos.get(entry.issueId) ?? repoDir;
@@ -3475,7 +3482,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (parentIssue !== undefined && (await overTokenBudget(s, parentIssue))) return;
     // A `model:` label on the part or its parent sets a builder run's harness, model and
     // effort (MET-387). Read at every dispatch, so a label added later applies from the next run.
-    if (qa === undefined && (role === "backend" || role === "frontend")) {
+    if (qa === undefined && kindOf(role, config.roles) === "builder") {
       const read = modelOverrideFor(issue.labels, parentIssue?.labels ?? []);
       logInvalidModelLabels(issue.key, issue.id, read.invalid);
       if (read.override !== undefined) main = withModelOverride(main, read.override);
@@ -3612,7 +3619,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         prompt,
         budgetMs: budget,
       };
-      const turnCap = maxTurnsFor(role, issue.size, config.limits);
+      const partKind = kindOf(role, config.roles);
+      if (partKind !== undefined) task.roleKind = partKind;
+      const turnCap = maxTurnsFor(role, issue.size, config.limits, config.roles);
       if (turnCap !== undefined) task.maxTurns = turnCap;
       if (agent.model) task.model = agent.model;
       if (agent.effort) task.effort = agent.effort;
@@ -3810,6 +3819,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               commands: config.qa,
               commandsFor: async (repo) => (await configFor(repo)).qa,
               repoFor: (part) => repoOf(part.description),
+              roles: config.roles,
               ...(project === undefined ? {} : { project }),
               signal: abort.signal,
               ...(options.runCommand ? { runCommand: options.runCommand } : {}),
@@ -4248,7 +4258,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       }
       const ready = issue.state.toLowerCase() === "ready";
-      if (marker.role !== "qa") {
+      if (kindOf(marker.role, config.roles) !== "qa") {
         if (issue.blockedBy.length > 0) continue;
         const gate = readOwnerGate(issue.description);
         if (gate.status === "waiting") {
@@ -4284,7 +4294,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       if (!ready) continue;
       let qa: QaContext | undefined;
-      if (marker.role === "qa") {
+      if (kindOf(marker.role, config.roles) === "qa") {
         if (issue.parentId === undefined) continue;
         // Per-part QA: review each part that is In Review at a head QA has not approved.
         // A part whose PR head did not change since its approval is not reviewed again (D-040).
@@ -4588,6 +4598,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         protectedPaths: config.merge.protected_paths,
         repos: projectRepos,
         project: await planProject(),
+        roles: config.roles,
       });
       if (state !== undefined) {
         recordUsage(
@@ -4678,7 +4689,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       reuse = fresh.filter((child) => {
         if (beforeIds.has(child.id)) return false;
         const marker = readPartMarker(child.description);
-        return marker !== undefined && marker.role !== "qa" && markers.has(marker.id);
+        return (
+          marker !== undefined &&
+          kindOf(marker.role, config.roles) !== "qa" &&
+          markers.has(marker.id)
+        );
       });
     }
     // A part the post-grill read found and this split reuses must be in the shared read before
@@ -5848,6 +5863,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     const snapshot = deriveStudio({
       state: s,
+      roles: config.roles,
       issues,
       metrics: studioMetrics ?? { tickets: {} },
       heads,
@@ -5913,6 +5929,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     },
     refreshAgents(agents) {
       config = { ...config, agents };
+    },
+    refreshRoles(roles) {
+      config = { ...config, roles };
     },
     refreshLimits(limits) {
       config = { ...config, limits };

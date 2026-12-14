@@ -1,9 +1,7 @@
 import {
   AGENT_FIELDS,
-  AGENT_ROLES,
   type Agent,
   type AgentLayerEntry,
-  type AgentRole,
   ConfigError,
   type ConfigLayer,
   type ConfigValueSource,
@@ -16,10 +14,15 @@ import {
   type HarnessId,
   type InstructionBlock,
   LINEAR_STATE_KEYS,
+  listRoleNames,
   type McpServerConfig,
   type MergedConfig,
   type ResolvedAgentConfig,
+  type RoleName,
+  type RoleSettings,
+  type RoleSource,
   type Rule,
+  resolveRoles,
   type Settings,
   type Skill,
 } from "@harnessd/shared";
@@ -46,7 +49,7 @@ function byName<T extends { name: string }>(lists: T[][]): T[] {
 }
 
 interface AgentDraft extends Omit<Agent, "role"> {
-  role?: AgentRole;
+  role?: RoleName;
   label?: string;
   keyPrefix?: string;
   /** Where the effort was set, for the error when the merged harness does not take it. */
@@ -192,6 +195,29 @@ export function mergeLayersWithSources(layers: readonly ConfigLayer[]): MergedCo
     sources["linear.adopted"] = "project";
   }
 
+  // D-101: presets are the base layer under every config layer. A Project with agents
+  // ignores global roles, like the D-091 roster rule. Each table merges by role name.
+  const projectHasAgents = layers.some(
+    (layer) => layer.scope === "project" && Object.keys(layer.agents).length > 0,
+  );
+  const roleSettings: Record<string, Partial<RoleSettings>> = {};
+  const roleSources: Record<string, RoleSource> = {};
+  for (const layer of layers) {
+    if (projectHasAgents && layer.scope === "global") continue;
+    for (const [name, entry] of Object.entries(layer.roles ?? {})) {
+      const previous = roleSettings[name] ?? {};
+      roleSettings[name] = {
+        ...previous,
+        kind: entry.kind,
+        ...(entry.skills === undefined ? {} : { skills: [...entry.skills] }),
+        ...(entry.instructions === undefined ? {} : { instructions: entry.instructions }),
+        ...(entry.areas === undefined ? {} : { areas: [...entry.areas] }),
+      };
+      roleSources[name] = layer.scope;
+    }
+  }
+  const roles = resolveRoles({ roles: roleSettings }, roleSources);
+
   const agentKey = (name: string, field: string) => `agents.${name}.${field}`;
   const entrySource = (
     layer: ConfigLayer,
@@ -202,9 +228,6 @@ export function mergeLayersWithSources(layers: readonly ConfigLayer[]): MergedCo
   for (const [name, def] of Object.entries(DEFAULT_AGENTS)) {
     drafts.set(name, { name, ...def, instructions: [] });
   }
-  const projectHasAgents = layers.some(
-    (layer) => layer.scope === "project" && Object.keys(layer.agents).length > 0,
-  );
   for (const layer of layers) {
     if (projectHasAgents && layer.scope === "global") continue;
     for (const [name, entry] of Object.entries(layer.agents)) {
@@ -313,12 +336,19 @@ export function mergeLayersWithSources(layers: readonly ConfigLayer[]): MergedCo
         effortFrom?.key ?? "effort",
       );
     }
+    const key = keyPrefix ? `${keyPrefix}.role` : "role";
     if (role === undefined) {
-      const key = keyPrefix ? `${keyPrefix}.role` : "role";
       throw new ConfigError(
         label ?? rest.name,
         key,
-        `required for agents other than the defaults, expected one of ${AGENT_ROLES.join(", ")}`,
+        `required for agents other than the defaults, expected one of ${listRoleNames(roles).join(", ")}`,
+      );
+    }
+    if (roles[role] === undefined) {
+      throw new ConfigError(
+        label ?? rest.name,
+        key,
+        `Pick a role: ${listRoleNames(roles).join(", ")}.`,
       );
     }
     agents[rest.name] = { ...rest, role };
@@ -333,6 +363,7 @@ export function mergeLayersWithSources(layers: readonly ConfigLayer[]): MergedCo
   const config: MergedConfig = {
     ...settings,
     agents,
+    roles,
     mcp,
     rules: byName<Rule>(layers.map((l) => l.rules)),
     skills: enabledSkills(layers),
@@ -429,12 +460,19 @@ export function resolveAgentConfig(merged: MergedConfig, agentName: string): Res
     const known = Object.keys(merged.agents).join(", ");
     throw new Error(`unknown agent "${agentName}", expected one of ${known}`);
   }
+  const role = merged.roles?.[agent.role];
+  const roleInstructions = role?.instructions.trim() ?? "";
   const resolved: ResolvedAgentConfig = {
     name: agent.name,
     role: agent.role,
+    ...(role === undefined ? {} : { kind: role.kind, role_skills: [...role.skills] }),
     harness: agent.harness,
-    instructions: [...merged.instructions, ...agent.instructions]
-      .map((b) => b.text.trim())
+    // D-101: global AGENTS.md, Project AGENTS.md, repo AGENTS.md, role instructions, agent.
+    instructions: [
+      ...merged.instructions.map((b) => b.text.trim()),
+      ...(roleInstructions === "" ? [] : [roleInstructions]),
+      ...agent.instructions.map((b) => b.text.trim()),
+    ]
       .filter((t) => t !== "")
       .join("\n\n"),
     rules: merged.rules,

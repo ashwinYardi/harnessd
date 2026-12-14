@@ -1,12 +1,16 @@
 // What an agent gets when the loop dispatches a sub-issue: budget, agent and prompt.
 // See docs/LOOP.md.
-import type {
-  AgentRole,
-  LimitsConfig,
-  LinkedIssue,
-  MergedConfig,
-  ResolvedAgentConfig,
-  Size,
+import {
+  kindOf,
+  type LimitsConfig,
+  type LinkedIssue,
+  type MergedConfig,
+  type ResolvedAgentConfig,
+  ROLE_KINDS,
+  type RoleKind,
+  type RoleMap,
+  type RoleName,
+  type Size,
 } from "@harnessd/shared";
 import { type AgentMemory, memorySection } from "./prompt.ts";
 import { extractSection, sectionChecklist, sectionList, withoutSections } from "./split.ts";
@@ -23,7 +27,7 @@ export function budgetMs(size: Size | undefined, limits: LimitsConfig): number |
 }
 
 /** The agent that plays a role: the one named after it, else the first by name. */
-export function agentForRole(config: MergedConfig, role: AgentRole): string | undefined {
+export function agentForRole(config: MergedConfig, role: RoleName): string | undefined {
   if (config.agents[role]?.role === role) return role;
   return Object.keys(config.agents)
     .sort()
@@ -46,20 +50,26 @@ export function maxTurns(
   role: "qa" | "reviewer" | "coordinator",
   size: Size | undefined,
   limits: LimitsConfig,
+  roles?: RoleMap,
 ): number;
 export function maxTurns(
-  role: AgentRole,
+  role: RoleKind | RoleName,
   size: Size | undefined,
   limits: LimitsConfig,
+  roles?: RoleMap,
 ): number | undefined;
 export function maxTurns(
-  role: AgentRole,
+  role: RoleKind | RoleName,
   size: Size | undefined,
   limits: LimitsConfig,
+  roles?: RoleMap,
 ): number | undefined {
-  if (role === "qa") return size === "S" ? QA_MAX_TURNS.S : QA_MAX_TURNS.M;
-  if (role === "reviewer") return size === "S" ? REVIEWER_MAX_TURNS.S : REVIEWER_MAX_TURNS.M;
-  if (role === "coordinator") return COORDINATOR_MAX_TURNS;
+  const kind = (ROLE_KINDS as readonly string[]).includes(role)
+    ? (role as RoleKind)
+    : kindOf(role, roles);
+  if (kind === "qa") return size === "S" ? QA_MAX_TURNS.S : QA_MAX_TURNS.M;
+  if (kind === "reviewer") return size === "S" ? REVIEWER_MAX_TURNS.S : REVIEWER_MAX_TURNS.M;
+  if (kind === "coordinator") return COORDINATOR_MAX_TURNS;
   // L never runs; an unknown or L size counts as M, as for the budgets.
   return size === "S" ? limits.max_turns.S : limits.max_turns.M;
 }

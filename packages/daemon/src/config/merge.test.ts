@@ -639,3 +639,84 @@ test("task_source merges per layer: the workspace layer wins, and the default fo
   assert.equal(resolveTaskSource(mergeLayers([team, layer("repo")])), "linear");
   assert.equal(resolveTaskSource(mergeLayers([layer("global"), layer("repo")])), "markdown");
 });
+
+test("roles merge field by field under the presets; a Project with agents ignores global roles (D-101)", () => {
+  const merged = mergeLayers([
+    layer("global", {
+      roles: {
+        guide: { kind: "advisor" },
+        frontend: { kind: "builder", instructions: "Global frontend." },
+      },
+    }),
+    layer("project", {
+      agents: {
+        docs: { role: "docs", label: "project", keyPrefix: "agents.docs" },
+      },
+      roles: {
+        docs: {
+          kind: "builder",
+          skills: ["tdd", "domain-modeling"],
+          instructions: "Write docs in STE.",
+          areas: ["docs/**"],
+        },
+      },
+    }),
+    layer("repo", {
+      roles: { docs: { kind: "builder", areas: ["docs/**", "README.md"] } },
+    }),
+  ]);
+  assert.deepEqual(Object.keys(merged.roles), [
+    "coordinator",
+    "backend",
+    "frontend",
+    "qa",
+    "reviewer",
+    "docs",
+  ]);
+  assert.equal(merged.roles.guide, undefined, "the Project roster ignores global roles");
+  assert.equal(merged.roles.frontend?.instructions, "", "the global preset override is ignored");
+  const docs = merged.roles.docs;
+  assert.equal(docs?.kind, "builder");
+  assert.deepEqual(docs?.skills, ["tdd", "domain-modeling"]);
+  assert.equal(docs?.instructions, "Write docs in STE.");
+  assert.deepEqual(docs?.areas, ["docs/**", "README.md"]);
+  assert.equal(docs?.preset, false);
+  assert.equal(docs?.source, "repo");
+  assert.equal(merged.agents.docs?.role, "docs");
+  const resolved = resolveAgentConfig(merged, "docs");
+  assert.equal(resolved.kind, "builder");
+  assert.deepEqual(resolved.role_skills, ["tdd", "domain-modeling"]);
+});
+
+test("an agent's role must be one of the merged roles (D-101)", () => {
+  assert.throws(
+    () =>
+      mergeLayers([
+        layer("repo", {
+          agents: { docs: { role: "docs", label: "repo", keyPrefix: "agents.docs" } },
+        }),
+      ]),
+    (e: unknown) =>
+      e instanceof ConfigError &&
+      e.message ===
+        "repo: agents.docs.role: Pick a role: coordinator, backend, frontend, qa, reviewer.",
+  );
+  const merged = mergeLayers([
+    layer("repo", {
+      roles: { docs: { kind: "builder", instructions: "Write docs." } },
+      instructions: { source: "repo/AGENTS.md", text: "WORKSPACE" },
+      agents: {
+        docs: {
+          role: "docs",
+          instructions: { source: "repo/docs.md", text: "AGENT" },
+          label: "repo",
+          keyPrefix: "agents.docs",
+        },
+      },
+    }),
+  ]);
+  assert.equal(
+    resolveAgentConfig(merged, "docs").instructions,
+    "WORKSPACE\n\nWrite docs.\n\nAGENT",
+  );
+});

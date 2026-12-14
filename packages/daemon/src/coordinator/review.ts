@@ -484,6 +484,7 @@ export function buildReviewTask(input: ReviewTaskInput): Task {
     budgetMs: input.budgetMs,
     readOnly: true,
     role: "reviewer",
+    roleKind: "reviewer",
   };
   if (input.maxTurns !== undefined) task.maxTurns = input.maxTurns;
   if (input.model !== undefined) task.model = input.model;
