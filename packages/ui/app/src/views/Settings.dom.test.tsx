@@ -47,7 +47,16 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
     if (rest === "/task-source") return json({ source: "linear", configured: "linear" });
     if (rest === "/linear/adoption")
       return json({ team_id: "OPS", states: { ready: "Todo" }, adopted: true });
-    if (rest === "/team") return json({ agents: TEAM, revision: "r1" });
+    if (rest === "/team")
+      return json({
+        agents: TEAM,
+        revision: "r1",
+        limits: {
+          token_budget: { S: 1000000, M: 4000000 },
+          cached_token_weight: 0.1,
+          revision: "l1",
+        },
+      });
     if (rest === "/loop") return json({ state: "running", blocking: [], repo: "web" });
     if (rest === "/agents") return json({ agents: [], maxConcurrent: 3 });
     if (rest === "/board") return json({ fetchedAt: new Date().toISOString(), issues: [] });
@@ -109,6 +118,9 @@ const PROJECT_SOURCES = {
   "agents.qa.role": "default",
   "agents.qa.harness": "global",
   "agents.qa.model": "agent",
+  "limits.token_budget.S": "project",
+  "limits.token_budget.M": "global",
+  "limits.cached_token_weight": "default",
 };
 const TEAM = [
   { name: "backend", role: "backend", harness: "codex", model: "repo-model" },
@@ -450,4 +462,27 @@ test("the palette lists a Settings scope command for Global and each Project", a
   expect(text).toContain("Settings scope: Global");
   expect(text).toContain("Settings scope: api");
   expect(text).toContain("Settings scope: web");
+});
+
+test("Project Team shows the token budget and opens each member's sheet (QA C1)", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/team");
+  // The token budget the whole team shares, with each value's source.
+  const budget = container?.querySelector<HTMLElement>('[data-slot="settings-token-budget"]');
+  expect(budget?.textContent).toContain("Token budget");
+  expect(budget?.textContent).toContain("1,000,000");
+  expect(budget?.textContent).toContain("4,000,000");
+  expect(labels(budget)).toEqual(["from Project", "from global", "default"]);
+  // Each saved member has a button that opens its member sheet in the detail pane.
+  const open = container?.querySelector<HTMLButtonElement>('button[data-agent-opener="backend"]');
+  expect(open?.getAttribute("aria-label")).toBe("Open backend's member sheet");
+  await act(async () => {
+    open?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  for (let i = 0; i < 3; i++) await settle();
+  const pane = document.querySelector('[data-slot="detail-pane"]') ?? document.body;
+  // The sheet holds the token budget editor and the D-086 save toggle, unchanged.
+  expect(pane.textContent).toContain("Save token budget");
+  expect(pane.textContent).toContain("All repos");
 });

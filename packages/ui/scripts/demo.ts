@@ -3242,6 +3242,9 @@ function projectApi(projects: DemoProject[]): Route[] {
         return {
           sources: {
             task_source: "project",
+            "limits.token_budget.S": "project",
+            "limits.token_budget.M": "default",
+            "limits.cached_token_weight": "default",
             ...Object.fromEntries(linearKeys.map((key) => [`linear.${key}`, "project"])),
             ...Object.fromEntries(
               agentNames.flatMap((agent) => [

@@ -4,16 +4,25 @@
 // An opencode row's model field suggests the ids `opencode models` lists (MET-93).
 // Each saved row's role, harness and model carry their value source (MET-1037). In a
 // Project's scope, a repo value that overrides the Project's says so in one line; the field
-// stays editable.
-import type { TeamAgent } from "@harnessd/shared";
+// stays editable. Each saved row opens its member sheet in the detail pane, as the Team view
+// does, with the This repo / All repos toggle unchanged (D-086). The token budget the whole
+// team shares shows under the roster, and the member sheet edits it (D-089, MET-1037).
+import type { TeamAgent, TeamLimits } from "@harnessd/shared";
 import { HARNESSES, validateTeam } from "@harnessd/shared";
-import { PlusIcon, Trash2Icon } from "lucide-react";
+import { PanelRightOpenIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApiError, type Load } from "../../api.ts";
 import { AgentAvatar, RoleChip } from "../../components/agent-avatar.tsx";
 import { HarnessName } from "../../components/service-logo.tsx";
 import { Button } from "../../components/ui/button.tsx";
-import { Card, CardFooter } from "../../components/ui/card.tsx";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "../../components/ui/card.tsx";
 import { Input } from "../../components/ui/input.tsx";
 import {
   Select,
@@ -29,7 +38,9 @@ import { cn } from "../../lib/cn.ts";
 import { modelField } from "../../lib/opencode.ts";
 import { selectedProject } from "../../lib/projects.ts";
 import { type OpencodeModels, readOpencodeModels, readTeam, saveTeam } from "../../setupApi.ts";
+import { useDetailPane } from "../../shell/DetailPane.tsx";
 import { StudioErrorState } from "../common.tsx";
+import { MemberSheet } from "../MemberSheet.tsx";
 import { byRoleOrder, ROLE_OPTIONS } from "./team.ts";
 import { sourcePath, useValueSources, ValueSource } from "./ValueSource.tsx";
 
@@ -146,9 +157,73 @@ function RepoOverride({ row }: { row: Row }) {
   );
 }
 
+/** The token budget's sizes and its cached-token weight, each with its config key. */
+const BUDGET_ROWS = [
+  { label: "Size S", field: "limits.token_budget.S", value: (l: TeamLimits) => l.token_budget.S },
+  { label: "Size M", field: "limits.token_budget.M", value: (l: TeamLimits) => l.token_budget.M },
+  {
+    label: "Cached token weight",
+    field: "limits.cached_token_weight",
+    value: (l: TeamLimits) => l.cached_token_weight,
+  },
+] as const;
+
+/**
+ * The token budget the whole team shares (D-089), read with the roster. The member sheet
+ * edits it, so this card reads it and names where to change it. An older daemon sends none.
+ */
+function TokenBudget({ limits }: { limits: TeamLimits | undefined }) {
+  return (
+    <Card className="mt-4 shadow-[var(--shadow-1)]" data-slot="settings-token-budget">
+      <CardHeader className="pb-1">
+        <div className="min-w-0 flex-1">
+          <CardTitle className="text-base">Token budget</CardTitle>
+          <CardDescription>
+            Weighted tokens one parent issue may spend, shared by the whole team. Open any
+            member&rsquo;s sheet to change it.
+          </CardDescription>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {limits === undefined ? (
+          <p className="py-2 text-muted-foreground text-xs">
+            This daemon does not send the token budget.
+          </p>
+        ) : (
+          <dl className="divide-y">
+            {BUDGET_ROWS.map((row) => (
+              <div
+                className="grid grid-cols-[10rem_1fr_auto] items-baseline gap-3 py-1.5"
+                key={row.field}
+              >
+                <dt className="text-muted-foreground text-xs">{row.label}</dt>
+                <dd className="font-mono text-sm tabular-nums">
+                  {row.value(limits).toLocaleString("en-US")}
+                </dd>
+                <dd>
+                  <ValueSource field={row.field} />
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** The row's sheet opener, found at close time: a reload can replace the node. */
+function findOpener(name: string): HTMLElement | null {
+  for (const el of document.querySelectorAll<HTMLElement>("[data-agent-opener]")) {
+    if (el.getAttribute("data-agent-opener") === name) return el;
+  }
+  return null;
+}
+
 export function Team() {
   const base = useId();
   const [saved, setSaved] = useState<Load<TeamAgent[]>>({ status: "loading" });
+  const [limits, setLimits] = useState<TeamLimits>();
   const [rows, setRows] = useState<Row[]>([]);
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const [tried, setTried] = useState(false);
@@ -167,8 +242,9 @@ export function Team() {
     // The read and the save that follows stay in the Project the rows came from (review R1).
     const at = selectedProject();
     try {
-      const { agents } = await readTeam(at);
+      const { agents, limits: read } = await readTeam(at);
       projectRef.current = at;
+      setLimits(read);
       setSaved({ status: "ready", data: agents });
       setRows(toRows(agents));
     } catch (e) {
@@ -178,6 +254,34 @@ export function Team() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // A saved row opens its member sheet in the detail pane, as the Team view does (D-086).
+  const detail = useDetailPane();
+  const sheetDirty = useRef(false);
+  const openSheet = (name: string) => {
+    detail.open({
+      id: name,
+      wide: true,
+      confirmClose: () =>
+        !sheetDirty.current ||
+        window.confirm("This member has unsaved changes. Close the sheet and lose them?"),
+      trigger: () => findOpener(name),
+      render: (shell) => (
+        <MemberSheet
+          activity={null}
+          agentName={name}
+          dirtyRef={sheetDirty}
+          key={name}
+          onChanged={() => {
+            void load();
+            reloadSources?.();
+          }}
+          shell={shell}
+        />
+      ),
+      title: name,
+    });
+  };
 
   // The model list loads when a row first picks opencode. A failure leaves free text, and the
   // next pick of opencode asks again.
@@ -290,7 +394,7 @@ export function Team() {
               <col className="w-[18%]" />
               <col className="w-[22%]" />
               <col />
-              <col className="w-12" />
+              <col className="w-[4.5rem]" />
             </colgroup>
             <thead className="text-left text-muted-foreground text-xs">
               <tr>
@@ -420,16 +524,29 @@ export function Team() {
                         </Field>
                       </td>
                       <td className="py-2 pe-2">
-                        {row.removable && (
-                          <Button
-                            aria-label={`Remove ${row.name || "the new agent"}`}
-                            onClick={() => setRows((r) => r.filter((_, j) => j !== i))}
-                            size="icon-sm"
-                            variant="ghost-muted"
-                          >
-                            <Trash2Icon />
-                          </Button>
-                        )}
+                        <div className="flex items-center justify-end gap-0.5">
+                          {!row.isNew && (
+                            <Button
+                              aria-label={`Open ${row.name}'s member sheet`}
+                              data-agent-opener={row.name}
+                              onClick={() => openSheet(row.name)}
+                              size="icon-sm"
+                              variant="ghost-muted"
+                            >
+                              <PanelRightOpenIcon />
+                            </Button>
+                          )}
+                          {row.removable && (
+                            <Button
+                              aria-label={`Remove ${row.name || "the new agent"}`}
+                              onClick={() => setRows((r) => r.filter((_, j) => j !== i))}
+                              size="icon-sm"
+                              variant="ghost-muted"
+                            >
+                              <Trash2Icon />
+                            </Button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                     <RepoOverride row={row} />
@@ -482,6 +599,7 @@ export function Team() {
           </Button>
         </CardFooter>
       </Card>
+      <TokenBudget limits={limits} />
     </form>
   );
 }
