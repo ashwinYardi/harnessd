@@ -3205,6 +3205,59 @@ function projectApi(projects: DemoProject[]): Route[] {
       },
     ];
   });
+  // MET-1037: the value sources for Settings' labels. A fixed map: the global layer sets the
+  // port, the Project sets the task source and the Linear mapping (D-098), and the repo's
+  // config.toml overrides backend's harness and model, so the override line shows.
+  const agentNames = ["coordinator", "frontend", "reviewer", "backend", "qa", "docs"];
+  const linearKeys = [
+    "team_id",
+    "project",
+    "milestone",
+    "area_labels",
+    "adopted_at",
+    ...["backlog", "ready", "in_progress", "in_review", "done", "needs_input", "canceled"].map(
+      (state) => `states.${state}`,
+    ),
+  ];
+  const harnessBins = ["claude-code", "codex", "opencode"].map((h) => `harnesses.${h}.bin`);
+  const sources: Route[] = [
+    {
+      method: "GET",
+      path: "/api/config/sources",
+      handler: () => ({
+        sources: {
+          "daemon.port": "global",
+          ...Object.fromEntries(harnessBins.map((key) => [key, "default"])),
+        },
+      }),
+    },
+    {
+      method: "GET",
+      path: "/api/projects/:project/config/sources",
+      handler: (request) => {
+        const { project: name = "" } = request.params ?? {};
+        if (!projects.some((p) => p.summary.name === name)) {
+          throw new HttpError(404, "unknown_project", `harnessd runs no Project named "${name}".`);
+        }
+        return {
+          sources: {
+            task_source: "project",
+            "limits.token_budget.S": "project",
+            "limits.token_budget.M": "default",
+            "limits.cached_token_weight": "default",
+            ...Object.fromEntries(linearKeys.map((key) => [`linear.${key}`, "project"])),
+            ...Object.fromEntries(
+              agentNames.flatMap((agent) => [
+                [`agents.${agent}.role`, "default"],
+                [`agents.${agent}.harness`, agent === "backend" ? "repo" : "project"],
+                [`agents.${agent}.model`, agent === "backend" ? "repo" : "default"],
+              ]),
+            ),
+          },
+        };
+      },
+    },
+  ];
   // MET-411: POST /api/projects adds a Project while the daemon runs, with the daemon's
   // refusals the dialog shows inline, and the Project's own write-only key route.
   const names = (): string[] => projects.map((p) => p.summary.name);
@@ -3361,6 +3414,7 @@ function projectApi(projects: DemoProject[]): Route[] {
     ...scoped,
     ...old,
     ...settings,
+    ...sources,
     ...loopApi.filter((r) => !isProjectRoute(r.path)),
   ];
 }

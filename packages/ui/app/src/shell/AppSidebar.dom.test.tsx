@@ -97,7 +97,7 @@ test("each view link carries the selected Project's prefix (MET-410)", () => {
   );
   const links = Array.from(host.querySelectorAll("nav a"), (a) => a.getAttribute("href"));
   expect(links).toContain("#/p/web/board");
-  expect(links).toContain("#/p/web/settings/harnesses");
+  expect(links).toContain("#/p/web/settings/connections");
   expect(links.every((href) => href?.startsWith("#/p/web/"))).toBe(true);
   // On the icon rail the switcher is the brand tile with the Project's first letter.
   expect(host.querySelector('[data-slot="project-tile"]')?.textContent).toBe("W");

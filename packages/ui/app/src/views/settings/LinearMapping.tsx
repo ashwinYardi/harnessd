@@ -3,6 +3,7 @@
 // team, the Linear project and milestone, each harnessd state with its Linear state, the area
 // labels and the adopted time. A mapping the owner has not confirmed points to the chat.
 // Propose again (key R) reruns the coordinator's survey turn; a 409 means a turn runs.
+// Each field carries its value source; the mapping is the Project layer's (D-098, MET-1037).
 // The key follows the shell's rules (review R1): never while typing, with a dialog or the
 // palette open, with a modifier, or as the second key of a G chord (G then P is the switcher).
 
@@ -26,6 +27,7 @@ import {
   readLinearAdoption,
 } from "../../setupApi.ts";
 import { StudioErrorState } from "../common.tsx";
+import { ValueSource } from "./ValueSource.tsx";
 
 /** harnessd's own name for each state, in the loop's order; the fallback when the map is silent. */
 export const HARNESSD_STATES: ReadonlyArray<[HarnessdState, string]> = [
@@ -125,11 +127,23 @@ function useAdoption(project: string) {
   return { load, retry: read };
 }
 
-function Fact({ term, children }: { term: string; children: React.ReactNode }) {
+function Fact({
+  term,
+  field,
+  children,
+}: {
+  term: string;
+  /** The config key, for the value-source label (MET-1037). */
+  field: string;
+  children: React.ReactNode;
+}) {
   return (
-    <div className="grid grid-cols-[7rem_1fr] items-baseline gap-3 py-1.5">
+    <div className="grid grid-cols-[7rem_1fr_auto] items-baseline gap-3 py-1.5">
       <dt className="text-muted-foreground text-xs">{term}</dt>
       <dd className="min-w-0 break-words text-sm">{children}</dd>
+      <dd>
+        <ValueSource field={field} />
+      </dd>
     </div>
   );
 }
@@ -271,12 +285,16 @@ function Mapping({ data }: { data: LinearAdoption }) {
   return (
     <div className="grid gap-4 md:grid-cols-2">
       <dl className="divide-y">
-        <Fact term="Team">
+        <Fact field="linear.team_id" term="Team">
           <span className="font-mono">{data.team_id}</span>
         </Fact>
-        <Fact term="Project">{data.project ?? <None />}</Fact>
-        <Fact term="Milestone">{data.milestone ?? <None />}</Fact>
-        <Fact term="Area labels">
+        <Fact field="linear.project" term="Project">
+          {data.project ?? <None />}
+        </Fact>
+        <Fact field="linear.milestone" term="Milestone">
+          {data.milestone ?? <None />}
+        </Fact>
+        <Fact field="linear.area_labels" term="Area labels">
           {labels.length === 0 ? (
             <None />
           ) : (
@@ -289,7 +307,7 @@ function Mapping({ data }: { data: LinearAdoption }) {
             </span>
           )}
         </Fact>
-        <Fact term="Adopted">
+        <Fact field="linear.adopted_at" term="Adopted">
           {data.adopted_at ? (
             <time dateTime={data.adopted_at}>{adoptedTime(data.adopted_at)}</time>
           ) : (
@@ -317,6 +335,9 @@ function Mapping({ data }: { data: LinearAdoption }) {
                   data-slot="linear-state"
                 >
                   {mapped ?? name}
+                </td>
+                <td className="py-1.5 text-right">
+                  <ValueSource field={`linear.states.${state}`} />
                 </td>
               </tr>
             );

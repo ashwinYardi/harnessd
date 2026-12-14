@@ -24,12 +24,24 @@ import type { View } from "./views.ts";
 import { ROUTE_ALIASES } from "./views.ts";
 
 export type SettingsPage = "harnesses" | "connections" | "team";
-export type Route = { view: Exclude<View, "settings"> } | { view: "settings"; page: SettingsPage };
+/**
+ * Settings' Global scope (MET-1037, D-091). It is a Settings-only flag in the hash,
+ * "#/settings/<page>?scope=global", so it never moves the selected Project. No flag is the
+ * selected Project's scope, or the repo's in the legacy loop.
+ */
+export type SettingsScopeFlag = "global";
+export type Route =
+  | { view: Exclude<View, "settings"> }
+  | { view: "settings"; page: SettingsPage; scope?: SettingsScopeFlag };
 
 export const SETTINGS_PAGES: readonly SettingsPage[] = ["harnesses", "connections", "team"];
 
-/** The page a settings link opens when it names none (MET-28). */
-const DEFAULT_SETTINGS_PAGE: SettingsPage = SETTINGS_PAGES[0] ?? "harnesses";
+/**
+ * The page a settings link opens when it names none (MET-28). Connections is in every
+ * scope, so a bare link opens the default scope: the selected Project, or the repo
+ * (MET-1037). Harnesses is Global's alone, so a link to it opens Global.
+ */
+const DEFAULT_SETTINGS_PAGE: SettingsPage = "connections";
 
 /** The view an empty or unknown hash shows: Studio, the home view (MET-326, D-075). */
 const DEFAULT_VIEW: Exclude<View, "settings"> = "studio";
@@ -126,6 +138,12 @@ function hashPath(hash: string): string {
   return `/${raw}`.replace(/\/+$/, "");
 }
 
+/** The Global flag of a settings hash: "?scope=global" after the path (MET-1037). */
+function hashScope(hash: string): { scope?: SettingsScopeFlag } {
+  const query = viewHash(hash).split("?")[1];
+  return new URLSearchParams(query ?? "").get("scope") === "global" ? { scope: "global" } : {};
+}
+
 /**
  * The views the hash can name: a row's whole path, or the settings row's path followed by
  * "/" and one of its pages (MET-28). An exact table path always wins, so a row like
@@ -140,7 +158,7 @@ export function parseRoute(
   const exact = routes.find((r) => r.path === path);
   if (exact) {
     if (exact.id === "settings") {
-      return { view: "settings", page: DEFAULT_SETTINGS_PAGE };
+      return { view: "settings", page: DEFAULT_SETTINGS_PAGE, ...hashScope(hash) };
     }
     return { view: exact.id as Exclude<View, "settings"> };
   }
@@ -165,6 +183,7 @@ export function parseRoute(
       return {
         view: "settings",
         page: SETTINGS_PAGES.find((p) => p === rest) ?? DEFAULT_SETTINGS_PAGE,
+        ...hashScope(hash),
       };
     }
   }
@@ -184,11 +203,14 @@ export function hrefFor(
   project?: string | undefined,
 ): string {
   const row = routes.find((r) => r.id === route.view);
-  // The settings view's link names its page after the row's path.
+  // The settings view's link names its page after the row's path, and the Global scope's
+  // flag after the page (MET-1037).
   const path = !row
     ? "/"
     : row.id === "settings"
-      ? `${row.path}/${"page" in route ? route.page : DEFAULT_SETTINGS_PAGE}`
+      ? `${row.path}/${"page" in route ? route.page : DEFAULT_SETTINGS_PAGE}${
+          "scope" in route && route.scope === "global" ? "?scope=global" : ""
+        }`
       : row.path;
   return projectHref(`#${path}`, project);
 }

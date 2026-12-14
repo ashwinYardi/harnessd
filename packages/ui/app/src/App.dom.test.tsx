@@ -850,9 +850,10 @@ test("Settings: the global pages say they are shared, and Team names the selecte
   expect(document.querySelector('[data-slot="settings-shared"]')?.textContent).toBe(
     "Shared by all Projects",
   );
-  const team = document.querySelector<HTMLAnchorElement>('main a[href="#/p/web/settings/team"]');
+  // Harnesses is Global scope's (MET-1037): Team sits in the Project's scope.
+  expect(document.querySelector('main a[href="#/p/web/settings/team"]')).toBeNull();
   await act(async () => {
-    team?.click();
+    location.hash = "#/p/web/settings/team";
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   expect(document.querySelector('[data-slot="settings-shared"]')).toBeNull();

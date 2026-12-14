@@ -4,6 +4,7 @@
 // OpenCode signs in per provider, so its card has one row per provider (MET-93).
 // Each card also shows the harness's live limit windows and any hold (MET-353, D-078).
 // A held card can end its hold (MET-400), and Recheck shows each fact it refreshed.
+// The binary path carries its value source (MET-1037).
 
 import type {
   HarnessAction,
@@ -64,6 +65,7 @@ import {
 } from "../../setupApi.ts";
 import { StudioEmptyState, StudioErrorState } from "../common.tsx";
 import { StateBadge } from "./parts.tsx";
+import { useValueSources, ValueSource } from "./ValueSource.tsx";
 
 /** The message helper and the in-flight trackers live at module scope, so a remount of the
  * page (Settings → Connections and back) cannot start a second request for a harness whose
@@ -331,12 +333,15 @@ function BinaryPath({ card, onSaved }: { card: HarnessCard; onSaved: () => void 
   const [error, setError] = useState<string>();
   const [saving, setSaving] = useState(false);
   const dirty = value.trim() !== (card.bin ?? "");
+  const reloadSources = useValueSources()?.reload;
   async function save(path: string | null) {
     setSaving(true);
     setError(undefined);
     try {
       await setHarnessPath(card.id, path);
       if (path === null) setValue("");
+      // The path moved to or from the global layer: the label reads the map again.
+      reloadSources?.();
       toast.add({
         type: "success",
         title: path ? "Path saved" : "Path cleared",
@@ -358,9 +363,12 @@ function BinaryPath({ card, onSaved }: { card: HarnessCard; onSaved: () => void 
         void save(value.trim() === "" ? null : value.trim());
       }}
     >
-      <label className="text-muted-foreground text-xs" htmlFor={id}>
-        Binary path
-      </label>
+      <div className="flex items-baseline gap-2">
+        <label className="text-muted-foreground text-xs" htmlFor={id}>
+          Binary path
+        </label>
+        <ValueSource field={`harnesses.${card.id}.bin`} />
+      </div>
       <div className="flex items-center gap-2">
         <Input
           aria-describedby={error ? `${id}-error` : `${id}-hint`}
