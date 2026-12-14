@@ -15,6 +15,7 @@ import {
   useSelectedThread,
   useThreadRail,
 } from "../components/coordinator-thread-list.tsx";
+import { clearDraft, readDraft, writeDraft } from "../lib/chat-drafts.ts";
 import { THREAD_KEYS, threadCommands, type ViewCommand } from "../lib/commands.ts";
 import { busyThreadText, isArchived, MAIN_THREAD_NAME, threadOrder } from "../lib/coordinator.ts";
 import { selectedProject } from "../lib/projects.ts";
@@ -154,19 +155,17 @@ export const Coordinator = memo(
       setTimeout(() => row.focus(), 0);
     }, [wide]);
 
-    // Each thread's unsent text, for the view's lifetime: a switch keeps the draft (R4).
-    const drafts = useRef(new Map<string, string>());
-    const draftKey = selected ?? "main";
-    const draft = useMemo(
-      () => ({
-        initial: drafts.current.get(draftKey) ?? "",
-        onChange: (text: string) => {
-          if (text === "") drafts.current.delete(draftKey);
-          else drafts.current.set(draftKey, text);
-        },
-      }),
-      [draftKey],
-    );
+    // Each thread's unsent text, in localStorage (MET-1055): a thread switch, a view or tab
+    // switch and a reload keep it. Every edit writes it; a durable send (the 202) clears
+    // it, and a failed send keeps it. The shell remounts per Project, so the name holds.
+    const draft = useMemo(() => {
+      const project = selectedProject() ?? "";
+      return {
+        initial: readDraft(project, selected),
+        onChange: (text: string) => writeDraft(project, selected, text),
+        onSent: (text: string) => clearDraft(project, selected, undefined, text),
+      };
+    }, [selected]);
 
     // Shift and a letter, only on this view, never while typing or with a dialog open.
     useEffect(() => {

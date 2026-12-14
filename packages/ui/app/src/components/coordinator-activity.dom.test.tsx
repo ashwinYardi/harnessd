@@ -5,10 +5,14 @@
 import type { ToolKind } from "@harnessd/shared";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { GroupItem } from "../lib/chatCards.ts";
 import type { ChatEntry } from "../lib/coordinator.ts";
-import { ExpandAllContext, ThinkingFold } from "./coordinator-activity.tsx";
+import {
+  ExpandAllContext,
+  SubagentProgressContext,
+  ThinkingFold,
+} from "./coordinator-activity.tsx";
 
 type Fold = Extract<GroupItem, { kind: "thinking" }>;
 type Tool = Extract<ChatEntry, { kind: "tool" }>;
@@ -267,6 +271,115 @@ test("a subagent is a row with its own status, its latest child as the action, a
   expect(qa('[data-slot="activity-steps"] > div > [data-slot="activity-tool"]').length).toBe(0);
 });
 
+test("a long subagent row ticks its elapsed time live and says how long it wrote nothing (MET-1055)", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+  try {
+    const begun = Date.now();
+    const at = (msAgo: number) => new Date(begun - msAgo).toISOString();
+    // The subagent started 8 min ago; its last child wrote 4 min ago and settled then.
+    const agent = call("subagent", "Task", 'Agent "Audit the repo"', {
+      live: true,
+      status: "running",
+      startedAt: at(8 * 60_000),
+    });
+    delete agent.endedAt; // Still running: no settle time.
+    const child = call("read", "Read", "Read src/a.ts", {
+      parentId: agent.callId,
+      startedAt: at(4 * 60_000 + 5_000),
+      endedAt: at(4 * 60_000),
+    });
+    await show(fold([agent, child], [], { timing: { startedAt: begun - 9 * 60_000 } }), true);
+    const own = () =>
+      q('[data-slot="activity-subagent"] [data-slot="activity-tool"] > button')?.textContent ?? "";
+    const quiet = () => q('[data-slot="activity-subagent-quiet"]')?.textContent?.replace("· ", "");
+    expect(own()).toContain("8m 0s");
+    expect(quiet()).toBe("No output for 4 min");
+
+    // One second on, the time ticks without a new item.
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(own()).toContain("8m 1s");
+
+    // A minute on, the quiet line follows the clock.
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(own()).toContain("9m 1s");
+    expect(quiet()).toBe("No output for 5 min");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the daemon's progress event sets the quiet line of a subagent its items call fresh", async () => {
+  // The call started 20 s ago by its items, but the daemon's coordinator.progress says the
+  // harness has sent nothing for 12 min: the quiet line follows the later known output.
+  const agent = call("subagent", "Task", 'Agent "Long audit"', {
+    live: true,
+    status: "running",
+    startedAt: new Date(Date.now() - 13 * 60_000).toISOString(),
+  });
+  delete agent.endedAt;
+  const heard = new Map([[agent.callId, Date.now() - 12 * 60_000]]);
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(
+      <ExpandAllContext.Provider value={{ all: true, version: 0 }}>
+        <SubagentProgressContext.Provider value={heard}>
+          <ThinkingFold item={fold([agent])} onOpenIssue={() => undefined} />
+        </SubagentProgressContext.Provider>
+      </ExpandAllContext.Provider>,
+    );
+  });
+  // No child yet: the quiet time shares the fixed line with the Working placeholder.
+  expect(q('[data-slot="activity-subagent-line"]')?.textContent).toBe(
+    "Working· No output for 12 min",
+  );
+});
+
+test("a subagent that wrote within the last minute, or settled, shows no quiet line", async () => {
+  const fresh = call("subagent", "Task", 'Agent "Fresh"', {
+    live: true,
+    status: "running",
+    startedAt: new Date(Date.now() - 20_000).toISOString(),
+  });
+  delete fresh.endedAt;
+  const done = call("subagent", "Task", 'Agent "Done"', {
+    startedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+    endedAt: new Date(Date.now() - 9 * 60_000).toISOString(),
+  });
+  await show(fold([fresh, done]), true);
+  expect(qa('[data-slot="activity-subagent"]').length).toBe(2);
+  expect(q('[data-slot="activity-subagent-quiet"]')).toBeNull();
+});
+
+test("a background turn reads as started by the harness, running and finished", async () => {
+  await show(
+    fold([call("run", "Bash", "Ran tests")], [], {
+      timing: { startedAt: START, origin: "background" },
+    }),
+  );
+  expect(q('[data-slot="activity-origin"]')?.textContent).toBe("Started by the harness");
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  await show(
+    fold([call("run", "Bash", "Ran tests")], [], {
+      timing: { startedAt: START, endedAt: START + 5000, state: "ended", origin: "background" },
+    }),
+  );
+  expect(q('[data-slot="activity-origin"]')?.textContent).toBe("Started by the harness");
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  // An owner turn has no origin line.
+  await show(fold([call("run", "Bash", "Ran tests")]));
+  expect(q('[data-slot="activity-origin"]')).toBeNull();
+});
+
 test("a subagent with no child events shows only its own status and time", async () => {
   await show(
     fold([call("subagent", "Task", 'Agent "Solo"', { live: true, status: "running" })]),
@@ -276,6 +389,8 @@ test("a subagent with no child events shows only its own status and time", async
   expect(sub?.querySelector('[data-slot="activity-subagent-children"]')).toBeNull();
   expect(sub?.querySelector('[data-slot="activity-subagent-action"]')).toBeNull();
   expect(sub?.textContent).toContain("Running");
+  // The fixed second line holds its place with no child yet.
+  expect(sub?.querySelector('[data-slot="activity-subagent-line"]')?.textContent).toBe("Working");
 });
 
 test("a ctl call keeps its existing card inside the fold, under the new label", async () => {

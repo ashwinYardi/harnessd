@@ -12,6 +12,7 @@ import type {
   CoordinatorDelta,
   CoordinatorItem,
   CoordinatorMessageAccepted,
+  CoordinatorMessageDelivery,
   CoordinatorNoticeItem,
   CoordinatorQuestionItem,
   CoordinatorStateLine,
@@ -209,7 +210,9 @@ export function mergeItems(
         // A failed send matches too: its message may be durable though the answer was
         // lost, and the retry's cached 202 confirms it (markAccepted).
         const matched = pending.find((p) => {
-          if (p.messageId !== undefined && p.messageId === item.id) return true;
+          // A steered message shares its turn id with the turn's other messages (D-101),
+          // so a send the 202 named is matched by its message id alone.
+          if (p.messageId !== undefined) return p.messageId === item.id;
           if (p.turnId !== undefined) return p.turnId === item.turnId;
           // An older segment from Show earlier never confirms by text (review R2): the
           // owner may have sent the same words before, and a send still waiting for its
@@ -446,7 +449,15 @@ export function unconfirmedAccepted(state: ThreadState): readonly PendingMessage
 
 /** One thing the thread renders, in thread order. `key` is stable for React. */
 export type ChatEntry =
-  | { kind: "message"; key: string; role: "user" | "assistant"; text: string; at: string }
+  | {
+      kind: "message";
+      key: string;
+      role: "user" | "assistant";
+      text: string;
+      at: string;
+      /** D-101, MET-1055: an owner message sent during a turn, still queued or steered. */
+      delivery?: CoordinatorMessageDelivery;
+    }
   | {
       kind: "tool";
       key: string;
@@ -515,6 +526,38 @@ export function threadView(state: ThreadState): ChatEntry[] {
 }
 
 /**
+ * The mark each owner message shows (D-101, MET-1055), by item id. A message that started
+ * its own turn shows none, though the daemon stamps it `steered`: only a message whose turn
+ * already had an item before it was steered into a running turn. A queued message shows its
+ * mark until its turn has a later turn record: the queued turn started, or (OpenCode, which
+ * queues inside the running turn) that turn ended. An old item has no delivery and no mark.
+ */
+export function deliveryMarks(
+  items: readonly CoordinatorItem[],
+): Map<string, CoordinatorMessageDelivery> {
+  const first = new Map<string, number>();
+  const lastTurn = new Map<string, number>();
+  for (const item of items) {
+    if (item.type !== "user" && item.type !== "turn") continue;
+    const seen = first.get(item.turnId);
+    if (seen === undefined || item.seq < seen) first.set(item.turnId, item.seq);
+    if (item.type === "turn" && item.seq > (lastTurn.get(item.turnId) ?? 0)) {
+      lastTurn.set(item.turnId, item.seq);
+    }
+  }
+  const marks = new Map<string, CoordinatorMessageDelivery>();
+  for (const item of items) {
+    if (item.type !== "user" || item.delivery === undefined) continue;
+    if (item.delivery === "steered") {
+      if ((first.get(item.turnId) ?? item.seq) < item.seq) marks.set(item.id, "steered");
+    } else if ((lastTurn.get(item.turnId) ?? 0) < item.seq) {
+      marks.set(item.id, "queued");
+    }
+  }
+  return marks;
+}
+
+/**
  * The stored part of the render list (MET-1025): it reads only the items, the turn records,
  * the echo keys and the answers, so a streamed delta, which changes none of them, leaves
  * a memo of it intact.
@@ -528,9 +571,11 @@ export function durableView(
   for (const item of state.items) {
     if (item.type === "answer_progress") answerProgress.set(item.questionId, item);
   }
+  const marks = deliveryMarks(state.items);
   for (const item of state.items) {
     switch (item.type) {
-      case "user":
+      case "user": {
+        const mark = marks.get(item.id);
         out.push({
           kind: "message",
           // A confirmed echo keeps its send's key; a fresh read takes the item's own.
@@ -538,8 +583,10 @@ export function durableView(
           role: "user",
           text: item.text,
           at: item.at,
+          ...(mark === undefined ? {} : { delivery: mark }),
         });
         break;
+      }
       case "assistant":
         out.push({
           kind: "message",

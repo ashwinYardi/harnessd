@@ -210,6 +210,8 @@ beforeEach(() => {
   held = [];
   commands = [];
   history.replaceState(null, "", "#/coordinator");
+  // Drafts persist in localStorage (MET-1055): each test starts with none.
+  localStorage.clear();
 });
 
 afterEach(() => {
@@ -632,6 +634,95 @@ test("R4: a thread's unsent draft survives a switch away and back", async () => 
   expect(composer()?.value).toBe("");
   await click(rowFor("t-release"));
   expect(composer()?.value).toBe("Half a thought");
+});
+
+// --- persisted drafts (MET-1055) ---------------------------------------------------------
+
+/** Unmounts the view, as a view switch or a reload does, and mounts it again. */
+async function remount(): Promise<void> {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+  await renderView();
+}
+
+/** The stored drafts, by key: only the draft store writes this prefix. */
+const storedDrafts = () =>
+  Object.fromEntries(
+    Object.keys(localStorage)
+      .filter((k) => k.startsWith("harnessd.coordinator.draft:"))
+      .map((k) => [k, localStorage.getItem(k)]),
+  );
+
+test("a draft survives a thread switch, a view switch and a reload, per thread and Main", async () => {
+  await renderView();
+  await typeArea(composer() as HTMLTextAreaElement, "Main's half thought");
+  await click(rowFor("t-release"));
+  expect(composer()?.value).toBe("");
+  await typeArea(composer() as HTMLTextAreaElement, "Release half thought");
+  // Thread switch: each thread shows its own draft.
+  await click(rowFor("main-id"));
+  expect(composer()?.value).toBe("Main's half thought");
+
+  // A view switch or a reload unmounts the view: the drafts come back from localStorage.
+  await remount();
+  expect(composer()?.value).toBe("Main's half thought");
+  history.replaceState(null, "", "#/coordinator?thread=t-release");
+  await remount();
+  expect(composer()?.value).toBe("Release half thought");
+  // One key per thread, with Main's own id.
+  expect(Object.keys(storedDrafts()).sort()).toEqual([
+    "harnessd.coordinator.draft::main",
+    "harnessd.coordinator.draft::t-release",
+  ]);
+});
+
+test("a durable send (the 202) clears the stored draft", async () => {
+  await renderView();
+  await click(rowFor("t-release"));
+  const area = composer() as HTMLTextAreaElement;
+  await typeArea(area, "Draft the notes");
+  expect(storedDrafts()).toEqual({ "harnessd.coordinator.draft::t-release": "Draft the notes" });
+  await key("Enter", {}, area);
+  await flush();
+  expect(posts.some((p) => p.url === "/api/coordinator/messages")).toBe(true);
+  expect(storedDrafts()).toEqual({});
+  await remount();
+  expect(composer()?.value).toBe("");
+});
+
+test("a failed send keeps the stored draft, so a reload brings it back", async () => {
+  postAnswers["/api/coordinator/messages"] = {
+    status: 500,
+    body: { error: "internal", message: "The daemon failed." },
+  };
+  await renderView();
+  await click(rowFor("t-release"));
+  const area = composer() as HTMLTextAreaElement;
+  await typeArea(area, "Draft the notes");
+  await key("Enter", {}, area);
+  await flush();
+  expect(document.querySelector('[data-slot="coordinator-retry"]')).not.toBeNull();
+  expect(storedDrafts()).toEqual({ "harnessd.coordinator.draft::t-release": "Draft the notes" });
+  await remount();
+  expect(composer()?.value).toBe("Draft the notes");
+});
+
+test("a full localStorage never breaks typing or sending", async () => {
+  const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("full", "QuotaExceededError");
+  });
+  try {
+    await renderView();
+    const area = composer() as HTMLTextAreaElement;
+    await typeArea(area, "Still typed");
+    expect(composer()?.value).toBe("Still typed");
+    await key("Enter", {}, area);
+    expect(posts.some((p) => p.url === "/api/coordinator/messages")).toBe(true);
+  } finally {
+    setItem.mockRestore();
+  }
 });
 
 test("R5: the Waiting on you link from a topic thread focuses the question in Main", async () => {

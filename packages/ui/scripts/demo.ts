@@ -19,6 +19,8 @@
 // turns and 6 compactions. POST /api/demo/long-stream plays a scripted reply into it, a
 // stream of coordinator.delta events over about 12 s, so a Performance trace can record
 // it. --long-stream plays it 3 s after the start and then every 30 s.
+// The chat follows D-101 (MET-1055): a message sent while its thread's turn runs is steered
+// into it, and a message for another thread is queued and starts when the turn ends.
 // --static serves no live event stream. The page's client retries with backoff, with waits
 // that grow from 1 s to a jittered 30 s at most, and a page scanner such as
 // `impeccable detect <url>` sees a page that loads its data once and shows the stream as
@@ -78,6 +80,7 @@ import type {
 } from "@harnessd/shared";
 import { SETUP_HARNESSES } from "@harnessd/shared";
 import { isProjectRoute } from "../app/src/lib/projects.ts";
+import { admitDemoMessage } from "./demo-chat.ts";
 
 const UI_DIR = fileURLToPath(new URL("../dist/app/", import.meta.url));
 const args = process.argv.slice(2);
@@ -1935,13 +1938,33 @@ if (!empty) {
 /** The scripted reply's live turn, for the stop route and the one-at-a-time rule. */
 let liveTurn: { turnId: string; cancelled: boolean } | undefined;
 let chatBusy = false;
-/** A turn ended: no thread runs, and new items go to Main again. */
+/** The running turn's id, so a message sent during it is steered into it (D-101). */
+let runningTurnId: string | undefined;
+/** Messages for another thread, held until the running turn ends (D-101 `queued`). */
+const queuedSends: { threadId: string; turnId: string; text: string }[] = [];
+/** A turn ended: no thread runs, and new items go to Main again. A queued send starts next. */
 const endThreadTurn = (): void => {
   replyThread = undefined;
   runningThread = null;
+  runningTurnId = undefined;
   chatBusy = false;
   publishThreads();
+  const next = queuedSends.shift();
+  if (next !== undefined) setTimeout(() => startDemoTurn(next.threadId, next.turnId, next.text), 0);
 };
+
+/** Starts one owner turn in a thread: the scripted reply the text picks. */
+function startDemoTurn(threadId: string, turnId: string, text: string): void {
+  chatBusy = true;
+  replyThread = threadId === MAIN_THREAD_ID ? undefined : threadId;
+  runningThread = threadId;
+  runningTurnId = turnId;
+  void (/markdown/i.test(text)
+    ? markdownReply(turnId)
+    : /activity/i.test(text)
+      ? activityReply(turnId)
+      : scriptedReply(turnId));
+}
 const savedSends = new Map<string, { text: string; answer: CoordinatorMessageAccepted }>();
 
 const ctlMoveArgs = { command: "harnessd ctl issue move MET-46 --state 'In Progress'" };
@@ -2229,27 +2252,37 @@ const chatRoutes: Route[] = [
       if (thread.archivedAt !== null) {
         throw new HttpError(409, "archived", "This thread is archived. Unarchive it first.");
       }
-      if (chatBusy) {
-        // One turn per Project (MET-340): the answer names the thread whose turn runs.
-        throw new HttpError(
-          409,
-          "busy",
-          "A coordinator chat turn is running. Send again when it ends.",
-          { threadId: runningThread ?? MAIN_THREAD_ID },
-        );
-      }
-      chatBusy = true;
+      // D-101: a message during a turn is accepted, never refused (scripts/demo-chat.ts).
+      const admission = admitDemoMessage(
+        chatBusy && runningTurnId !== undefined && runningThread !== null
+          ? { threadId: runningThread, turnId: runningTurnId }
+          : undefined,
+        thread.id,
+        `demo-turn-${chatSeq + 1}`,
+      );
+      const { turnId } = admission;
+      // pushChat stamps the running turn's thread: point it at this thread for this one
+      // write, so a Main message sent while a topic thread runs lands in Main.
+      const running = replyThread;
       replyThread = thread.id === MAIN_THREAD_ID ? undefined : thread.id;
-      runningThread = thread.id;
-      const turnId = `demo-turn-${chatSeq + 1}`;
-      const user = pushChat({ type: "user", turnId, text });
-      const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
+      const user = pushChat({
+        type: "user",
+        turnId,
+        text,
+        ...(admission.kind === "start" ? {} : { delivery: admission.kind }),
+      });
+      const answer: CoordinatorMessageAccepted = {
+        messageId: user.id,
+        turnId,
+        seq: user.seq,
+        ...(admission.kind === "start" ? {} : { delivery: admission.kind }),
+      };
       savedSends.set(key, { text, answer });
-      void (/markdown/i.test(text)
-        ? markdownReply(turnId)
-        : /activity/i.test(text)
-          ? activityReply(turnId)
-          : scriptedReply(turnId));
+      if (admission.kind === "start") startDemoTurn(thread.id, turnId, text);
+      else {
+        replyThread = running;
+        if (admission.kind === "queued") queuedSends.push({ threadId: thread.id, turnId, text });
+      }
       return new JsonResult(202, answer);
     },
   },

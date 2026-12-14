@@ -37,6 +37,8 @@ export type Step =
       children: Step[];
       /** The latest child's label, when the subagent sent child events. */
       action?: string;
+      /** When the subagent or a call under it last wrote an item, in ms (MET-1055). */
+      lastOutputAt?: number;
     }
   | { type: "plan"; key: string; todos: TodoItem[]; current?: number };
 
@@ -181,11 +183,13 @@ function foldList(list: readonly (ActivityEntry | PlanMark)[], children: ChildMa
     if (kind === "subagent") {
       const kids = foldList(sortBySeq(children.get(entry.callId) ?? []), children);
       const latest = sortBySeq(children.get(entry.callId) ?? []).at(-1);
+      const last = lastOutputAt(entry, children);
       steps.push({
         type: "subagent",
         key: entry.key,
         call: entry,
         children: kids,
+        ...(Number.isFinite(last) ? { lastOutputAt: last } : {}),
         ...(latest === undefined || latest.kind !== "tool" ? {} : { action: toolLabel(latest) }),
       });
       continue;
@@ -194,6 +198,34 @@ function foldList(list: readonly (ActivityEntry | PlanMark)[], children: ChildMa
   }
   flush();
   return steps;
+}
+
+/** The latest start or settle time of a call and every call under it, in ms. */
+function lastOutputAt(call: ToolEntry, children: ChildMap, seen = new Set<string>()): number {
+  const times = [Date.parse(call.startedAt), Date.parse(call.endedAt ?? "")].filter(
+    Number.isFinite,
+  );
+  let last = Math.max(...times, Number.NEGATIVE_INFINITY);
+  // A call that names itself as its own child's parent never loops.
+  if (seen.has(call.callId)) return last;
+  seen.add(call.callId);
+  for (const child of children.get(call.callId) ?? []) {
+    last = Math.max(last, lastOutputAt(child, children, seen));
+  }
+  return last;
+}
+
+/** A live subagent that wrote nothing for this long shows its quiet line. */
+export const QUIET_AFTER_MS = 60_000;
+
+/**
+ * The live subagent's quiet line (MET-1055): "No output for 3 min" once it wrote nothing for
+ * a minute. The chat's stall watchdog never stops a turn with an open subagent (D-101), so
+ * this line is the owner's progress signal, not a warning that the turn will end.
+ */
+export function quietText(lastOutput: number | undefined, now: number): string | undefined {
+  if (lastOutput === undefined || now - lastOutput < QUIET_AFTER_MS) return undefined;
+  return `No output for ${Math.floor((now - lastOutput) / 60_000)} min`;
 }
 
 interface PlanMark {

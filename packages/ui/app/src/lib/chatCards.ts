@@ -318,6 +318,8 @@ interface TurnTiming {
   startedAt?: number;
   endedAt?: number;
   state?: "ended" | "stopped" | "failed";
+  /** D-101: the harness started this turn by itself, after an earlier one ended. */
+  origin?: "background";
 }
 
 function turnTimings(items: readonly CoordinatorItem[]): Map<string, TurnTiming> {
@@ -329,8 +331,10 @@ function readTurnTimings(items: readonly CoordinatorItem[]): Map<string, TurnTim
   for (const item of items) {
     if (item.type !== "turn") continue;
     const timing = turns.get(item.turnId) ?? {};
-    if (item.state === "started") timing.startedAt = Date.parse(item.at);
-    else {
+    if (item.state === "started") {
+      timing.startedAt = Date.parse(item.at);
+      if (item.origin === "background") timing.origin = "background";
+    } else {
       timing.endedAt = Date.parse(item.at);
       timing.state = item.state;
     }

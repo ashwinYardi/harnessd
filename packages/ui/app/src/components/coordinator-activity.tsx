@@ -5,6 +5,7 @@
 // checklist and subagent rows with their children. The grouping is pure (lib/activity.ts).
 // Ctrl+O folds or opens every step at once (ExpandAllContext). Live updates keep the thread
 // still: a block keeps its size, a checklist item changes in place, and nothing scrolls.
+// A live subagent row ticks its time and shows a quiet line; a harness-started turn says so.
 import type { TodoItem } from "@harnessd/shared";
 import {
   CheckIcon,
@@ -30,6 +31,7 @@ import {
   callCountText,
   formatElapsed,
   previewLines,
+  quietText,
   type ReasoningEntry,
   type Step,
   secondsBetween,
@@ -50,6 +52,13 @@ const ENTER = "animate-chat-entry motion-reduce:animate-none";
 /** Hover 140 ms and press 100 ms on a row (motion.md); reduced motion changes at once. */
 const ROW =
   "transition-[background-color,scale] duration-(--dur-hover) ease-(--ease-out) hover:bg-muted active:scale-[0.99] motion-reduce:transition-none motion-reduce:active:scale-100";
+
+/**
+ * The daemon's live progress for quiet subagents (D-101, MET-1055), by call id: when the
+ * harness last sent anything, from the `coordinator.progress` event's idle time. The row
+ * takes the later of this and its own items' times, so either source can shorten the quiet.
+ */
+export const SubagentProgressContext = createContext<ReadonlyMap<string, number>>(new Map());
 
 /**
  * The expand-all state of the thread (Ctrl+O). `version` moves on each toggle, so a fold the
@@ -101,12 +110,15 @@ function ToolRow({
   now,
   onOpenIssue,
   action,
+  quiet,
 }: {
   call: ToolEntry;
   now: number;
   onOpenIssue: (key: string) => void;
   /** A subagent's current action: its latest child's label. */
   action?: string | undefined;
+  /** A live subagent's quiet line: "No output for 3 min" (MET-1055). */
+  quiet?: string | undefined;
 }) {
   const [open, setOpen] = useFold();
   const bodyId = useId();
@@ -154,9 +166,26 @@ function ToolRow({
         )}
         <Chevron open={open} />
       </button>
-      {subagent && call.live && action !== undefined && (
-        <p className="ml-8 truncate text-(--fg-3) text-xs" data-slot="activity-subagent-action">
-          {action}
+      {subagent && call.live && (
+        // One fixed line while the subagent runs (motion review): the action and the quiet
+        // time change in place, so the rows under it never move when a quiet spell starts.
+        <p
+          className="ml-8 flex min-w-0 gap-1.5 text-(--fg-3) text-xs"
+          data-slot="activity-subagent-line"
+        >
+          {action === undefined ? (
+            <span className="min-w-0 truncate">Working</span>
+          ) : (
+            <span className="min-w-0 truncate" data-slot="activity-subagent-action">
+              {action}
+            </span>
+          )}
+          {quiet !== undefined && (
+            <span className="shrink-0 tabular-nums" data-slot="activity-subagent-quiet">
+              <span aria-hidden="true">· </span>
+              {quiet}
+            </span>
+          )}
         </p>
       )}
       {!open && preview !== undefined && preview.lines.some((line) => line.trim() !== "") && (
@@ -331,7 +360,10 @@ function PlanRow({ todos, current }: { todos: TodoItem[]; current: number | unde
   );
 }
 
-/** A subagent: its own row and live status, with its calls nested under it. */
+/**
+ * A subagent: its own row and live status, with its calls nested under it. While it runs, the
+ * row's time ticks each second and a quiet line names how long it wrote nothing (MET-1055).
+ */
 function SubagentRow({
   step,
   now,
@@ -341,9 +373,18 @@ function SubagentRow({
   now: number;
   onOpenIssue: (key: string) => void;
 }) {
+  const heard = useContext(SubagentProgressContext).get(step.call.callId);
+  const last =
+    heard === undefined ? step.lastOutputAt : Math.max(heard, step.lastOutputAt ?? heard);
   return (
     <div className="min-w-0" data-slot="activity-subagent">
-      <ToolRow action={step.action} call={step.call} now={now} onOpenIssue={onOpenIssue} />
+      <ToolRow
+        action={step.action}
+        call={step.call}
+        now={now}
+        onOpenIssue={onOpenIssue}
+        quiet={quietText(last, now)}
+      />
       {step.children.length > 0 && (
         <div className="ml-5 grid gap-0.5" data-slot="activity-subagent-children">
           <StepList now={now} onOpenIssue={onOpenIssue} steps={step.children} />
@@ -452,6 +493,12 @@ export function ThinkingFold({
   const elapsed = formatElapsed(Number.isFinite(startedAt) ? (now - startedAt) / 1000 : 0);
   const tokens = tokenText(item.usage);
   const count = callCountText(entries);
+  // D-101: a turn the harness started by itself (a task result) has no owner message above.
+  const origin = item.timing?.origin === "background" && (
+    <span className="shrink-0" data-slot="activity-origin">
+      Started by the harness
+    </span>
+  );
 
   return (
     <div
@@ -482,6 +529,7 @@ export function ThinkingFold({
             >
               {statusHeadline(entries)}
             </span>
+            {origin}
             <span className="shrink-0 tabular-nums" data-slot="activity-elapsed">
               {elapsed}
             </span>
@@ -503,6 +551,7 @@ export function ThinkingFold({
         ) : (
           <>
             <span className="shrink-0 tabular-nums">{thinkingText(item, now)}</span>
+            {origin}
             {count !== undefined && (
               <span className="shrink-0" data-slot="activity-count">
                 {count}
