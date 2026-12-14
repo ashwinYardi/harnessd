@@ -78,6 +78,8 @@ import { createScheduler } from "./coordinator/scheduler.ts";
 import type { SlackFetch } from "./coordinator/slack.ts";
 import { createFileLoopStore } from "./coordinator/state.ts";
 import { createVisibility, type Visibility } from "./coordinator/visibility.ts";
+import { docsReader, docsRoots } from "./docs/docs.ts";
+import { docsRoutes } from "./docs/routes.ts";
 import { createGhCli, type GitHub } from "./github/client.ts";
 import {
   adoptionConflicts,
@@ -1852,6 +1854,17 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       },
     },
     ...teamRoutes(unit),
+    // MET-1045: the Project's repo docs and vault, read-only (D-093).
+    ...docsRoutes(
+      docsReader({
+        roots: () =>
+          docsRoots({
+            repos: unit.spec.repos ?? [unit.spec.repoDir],
+            ...(unit.spec.projectDir === undefined ? {} : { projectDir: unit.spec.projectDir }),
+          }),
+        skip: [worktreeRoot],
+      }),
+    ),
   ];
 
   const routesByUnit = new Map(units.map((unit) => [unit, unitRoutes(unit)]));

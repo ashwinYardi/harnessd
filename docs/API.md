@@ -11,12 +11,12 @@
 
 | Status | Code |
 |---|---|
-| 400 | `invalid_query` (a query value the route rejects), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
+| 400 | `invalid_query` (a query value the route rejects), `invalid_path` (a Docs file path the checks reject), `invalid_json`, `invalid_body` (a form error adds `"fields": { "<row>.<field>": "…" }`), `invalid_config` (a config.toml on disk that the validator rejects; a write that would make one is `invalid_body`), `unsupported` |
 | 403 | `forbidden_host` |
-| 404 | `not_found`, `thread_not_found`, `unknown_project` (a name under `/api/projects/<name>/` that fails the D-091 pattern or that no running Project has) |
+| 404 | `not_found`, `thread_not_found`, `unknown_root` (a Docs root id the Project does not list), `unknown_project` (a name under `/api/projects/<name>/` that fails the D-091 pattern or that no running Project has) |
 | 409 | `project_required` (an old Project route with two or more Projects; the body adds `"projects": string[]`), `project_changed` (a Project's team route after its working repo moved to another Project), `linear_key_missing` (the survey route when no Linear key resolves for the Project), `busy`, `main_thread`, `archived`, `idempotency_conflict`, `setup_incomplete`, `no_harness`, `harness_unsupported`, `not_started`, `not_running` |
 | 405 | `method_not_allowed`, with an `Allow` header |
-| 413 | `payload_too_large` |
+| 413 | `payload_too_large`, `too_large` (a Docs file over 1 MiB) |
 | 415 | `unsupported_media_type` |
 | 500 | `internal_error` |
 | 502 | `linear_error` (a Linear failure other than `not_found`; the message comes from Linear) |
@@ -448,6 +448,22 @@ The types are `MetricsView`, `TicketMetricsRow`, `MetricsTotals` and `MetricTota
 ```json
 { "at": "…", "tickets": [{ "parentId": "…", "key": "MET-40", "pickedAt": "…", "doneAt": "…", "runs": { "coordinator": 2, "builder": 1, "reviewer": 1, "qa": 1 }, "reviewRounds": 1, "qaRounds": 1, "prs": ["MET-41"], "needsInput": 0, "humanActions": 0, "stalls": 0, "stops": {}, "leadMinutes": 24, "zeroTouch": true }], "totals": { "tickets": 1, "leadMinutesMedian": { "value": 24, "target": 30, "goal": "at_most", "met": true }, "…": "…" } }
 ```
+
+## Docs routes (MET-1045, D-093)
+Three read-only GETs for the Docs view. They are Project routes: each one is served under `/api/projects/<name>/` and in its unscoped form, by the rule in "Projects". They write nothing. The types are in `packages/shared/src/docs.ts`.
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/docs` | `DocsTree`: `{ "roots": DocsRoot[], "gitError"?: string }` |
+| GET | `/api/docs/file?root=<id>&path=<rel>` | `DocsFileBody`: `{ "root", "path", "title", "content", "local", "gitError"? }`. `content` is the full text, frontmatter included |
+| GET | `/api/docs/search?q=<text>` | `{ "hits": DocsSearchHit[] }`, each `{ "root", "path", "title", "snippet", "match": "title" \| "text" }` |
+
+- **Roots.** One root per repo of the Project, in `repos` order (the working repo first). Its `id` and `name` are the D-097 repo name. One more root has `id` and `name` `vault`: the Project vault, `<project>/vault`. With no Project the roots are the daemon's repo and `<repo>/.harnessd/vault`. A `DocsRoot` is `{ id, name, kind: "repo" | "vault", folders: DocsFolder[], files: DocsFile[], truncated }`. A `DocsFolder` is `{ name, path, folders, files }`, and a `DocsFile` is `{ path, title, local }`. Paths are root-relative and `/`-separated.
+- **What is listed.** A repo lists every `.md` and `.mdx` file at its top and under `docs/` at any depth. The vault lists every `.md` note. Both skip dot entries, `node_modules`, the worktrees folder and a symlink whose real path leaves the root. A root lists at most 5,000 files; past that, `truncated` is true.
+- **Title.** The first `# ` heading, else the frontmatter `title` or `name`, else the file name.
+- **Local.** A repo file is `local` when `git status --porcelain --untracked-files=all -- <listed paths>` reports it untracked, added or modified. The run has a fixed argv, no shell and a 5 s limit, once per repo per request. When git fails, no file is local and `gitError` says why. The Project vault is not in git, so its notes are never local. The legacy `<repo>/.harnessd/vault` follows the repo's status.
+- **File checks.** `root` must be a listed root id, else 404 `unknown_root`. `path` must be relative and `/`-separated, end in `.md` or `.mdx`, and have no empty, `.`, `..` or dot-leading segment, no backslash and no control character, else 400 `invalid_path`. The real path of the file must stay inside the real path of the root, and the file must be in the listed set, else 404 `not_found`. A file over 1 MiB is 413 `too_large`.
+- **Search.** Case-insensitive substring over the title and the text (frontmatter cut). Title hits come first, then text hits; within each, the working repo, the other repos in order, then the vault. The snippet is about 120 characters around the first text match. At most 50 hits. Files over 1 MiB are skipped. An empty or blank `q`, or one over 200 characters, is 400 `invalid_query`.
 
 ## Settings routes (MET-28)
 The Settings pages use these routes (code: `packages/daemon/src/setup/routes.ts`, D-026). Every POST is loopback only, needs `content-type: application/json` and passes the Host check above, like every other route.

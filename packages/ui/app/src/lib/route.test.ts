@@ -17,6 +17,7 @@ const ROUTES = [
   { id: "coordinator", path: "/coordinator" },
   { id: "board", path: "/board" },
   { id: "team", path: "/team" },
+  { id: "docs", path: "/docs" },
   { id: "logs", path: "/logs" },
   { id: "settings", path: "/settings" },
 ] as const satisfies ReadonlyArray<Pick<RouteEntry, "id" | "path">>;
@@ -31,6 +32,13 @@ test("parseRoute reads the view from the hash, and Studio is the default view (M
   assert.deepEqual(parseRoute("#/team", ROUTES), { view: "team" });
   assert.deepEqual(parseRoute("#/logs", ROUTES), { view: "logs" });
   assert.deepEqual(parseRoute("#/settings", ROUTES), { view: "settings", page: "harnesses" });
+});
+
+test("parseRoute keeps the open doc's path under the Docs view (MET-1045)", () => {
+  assert.deepEqual(parseRoute("#/docs", ROUTES), { view: "docs" });
+  assert.deepEqual(parseRoute("#/docs/app/docs/SPEC.md", ROUTES), { view: "docs" });
+  assert.deepEqual(parseRoute("#/p/web/docs/vault/note.md?h=intro", ROUTES), { view: "docs" });
+  assert.deepEqual(parseRoute("#/docsx", ROUTES), { view: "studio" });
 });
 
 test("parseRoute sends an unknown hash to Studio", () => {

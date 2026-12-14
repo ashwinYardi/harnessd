@@ -49,6 +49,8 @@ export * from "./coordinator/split.ts";
 export * from "./coordinator/state.ts";
 export * from "./coordinator/summary.ts";
 export * from "./coordinator/visibility.ts";
+export * from "./docs/docs.ts";
+export * from "./docs/routes.ts";
 export * from "./github/client.ts";
 export * from "./linear/adopt.ts";
 export * from "./linear/client.ts";

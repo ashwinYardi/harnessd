@@ -2,6 +2,7 @@
 // g-chord and the outlet all read it, so adding a view is one entry here. The plain columns
 // come from lib/views.ts; this table adds the icon and the component (MET-303).
 import {
+  BookOpenIcon,
   BotIcon,
   DramaIcon,
   KanbanIcon,
@@ -13,6 +14,7 @@ import type { RouteEntry } from "./lib/route.ts";
 import { VIEWS, type View } from "./lib/views.ts";
 import { Board } from "./views/Board.tsx";
 import { Coordinator } from "./views/Coordinator.tsx";
+import { Docs } from "./views/Docs.tsx";
 import { Logs } from "./views/Logs.tsx";
 import { Studio } from "./views/Studio.tsx";
 import { Settings } from "./views/settings/Settings.tsx";
@@ -24,6 +26,7 @@ const WIRING = {
   coordinator: { icon: BotIcon, component: Coordinator },
   board: { icon: KanbanIcon, component: Board },
   team: { icon: UsersIcon, component: Team },
+  docs: { icon: BookOpenIcon, component: Docs },
   logs: { icon: ScrollTextIcon, component: Logs },
   settings: { icon: SettingsIcon, component: Settings },
 } as const;

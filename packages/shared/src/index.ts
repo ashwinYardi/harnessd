@@ -67,6 +67,7 @@ export * from "./api.ts";
 export { CHARACTERS, pickCharacter } from "./characters.ts";
 export * from "./config.ts";
 export * from "./coordinator.ts";
+export * from "./docs.ts";
 export * from "./events.ts";
 export * from "./limits.ts";
 export * from "./linear.ts";

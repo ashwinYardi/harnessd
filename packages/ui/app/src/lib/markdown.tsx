@@ -53,9 +53,19 @@ const LANGUAGES = {
   yaml,
 };
 
+/**
+ * The Docs reader's own links (MET-1045): it gets each link's raw href and its children,
+ * and returns the element. Without it, only http and https links open.
+ */
+export type MarkdownLink = (href: string, children: ReactNode) => ReactNode;
+
 export type MarkdownOptions = {
   /** The chat's live entry: unclosed fences stay plain, and no diagram renders yet. */
   streaming?: boolean;
+  /** Renders every link; see {@link MarkdownLink}. Images still never load. */
+  link?: MarkdownLink | undefined;
+  /** Stamps each heading with `data-heading="<slug>"`, so a `#heading` link can find it. */
+  headingSlug?: ((text: string) => string) | undefined;
 };
 
 /** Only http and https open. Anything else (javascript:, data:, mailto:, relative) gives no
@@ -263,6 +273,29 @@ const COMPONENTS: Components = {
   },
 };
 
+const HEADINGS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
+
+/** The component map with the Docs reader's links and heading slugs, when it asks for them. */
+function componentsFor(options: MarkdownOptions): Components {
+  const { link, headingSlug } = options;
+  if (link === undefined && headingSlug === undefined) return COMPONENTS;
+  const out: Components = { ...COMPONENTS };
+  if (link !== undefined) out.a = ({ href, children }) => link(href ?? "", children);
+  if (headingSlug !== undefined) {
+    // A repeated heading gets -1, -2, as GitHub numbers them.
+    const seen = new Map<string, number>();
+    for (const Tag of HEADINGS) {
+      out[Tag] = ({ node, children }) => {
+        const base = headingSlug(node === undefined ? "" : textOf(node));
+        const n = seen.get(base) ?? 0;
+        seen.set(base, n + 1);
+        return <Tag data-heading={n === 0 ? base : `${base}-${n}`}>{children}</Tag>;
+      };
+    }
+  }
+  return out;
+}
+
 /**
  * Renders markdown as React elements in one container. Pass `{ streaming: true }` for the
  * chat's live entry. Returns null for blank text.
@@ -273,14 +306,16 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): R
   return (
     <div className="md" data-slot="markdown">
       <ReactMarkdown
-        components={COMPONENTS}
+        components={componentsFor(options)}
         rehypePlugins={[
           [rehypeSourceFacts, { source, streaming }],
           [rehypeHighlight, { languages: LANGUAGES, detect: false }],
         ]}
         remarkPlugins={[remarkGfm]}
         skipHtml={false}
-        urlTransform={(url) => safeUrl(url) ?? ""}
+        // With its own link renderer the reader sees each raw href; an image still opens
+        // only through safeUrl in the img component.
+        urlTransform={options.link === undefined ? (url) => safeUrl(url) ?? "" : (url) => url}
       >
         {source}
       </ReactMarkdown>
@@ -296,12 +331,22 @@ export function renderMarkdown(source: string, options: MarkdownOptions = {}): R
 export const Markdown = memo(function Markdown({
   text,
   streaming = false,
+  link,
+  headingSlug,
 }: {
   text: string;
   streaming?: boolean;
+  link?: MarkdownLink | undefined;
+  headingSlug?: ((text: string) => string) | undefined;
 }) {
   return useMemo(
-    () => renderMarkdown(text, streaming ? { streaming: true } : undefined),
-    [text, streaming],
+    () =>
+      renderMarkdown(
+        text,
+        streaming || link !== undefined || headingSlug !== undefined
+          ? { streaming, link, headingSlug }
+          : undefined,
+      ),
+    [text, streaming, link, headingSlug],
   );
 });

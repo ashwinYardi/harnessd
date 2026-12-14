@@ -569,6 +569,41 @@
     margin-block: var(--space-2);
   }
 
+  /* The Docs reader (MET-1045): a doc reads as a page, not a chat turn. The display face
+     carries the headings, a hairline rule opens each h2, and a #heading link lands with
+     room above it. */
+  .md-doc .md {
+    gap: var(--space-3);
+    line-height: 1.65;
+  }
+  .md-doc .md :where(h1, h2, h3, h4) {
+    font-family: var(--font-display);
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    scroll-margin-top: var(--space-6);
+  }
+  .md-doc .md :where(h1),
+  .docs-title {
+    font: 650 1.75rem / 1.15 var(--font-display);
+    letter-spacing: -0.015em;
+    text-wrap: balance;
+  }
+  .md-doc .md :where(h2) {
+    font-size: var(--text-h2);
+    margin-top: var(--space-6);
+    padding-top: var(--space-4);
+    border-top: var(--hairline) solid var(--line);
+  }
+  .md-doc .md :where(h3) {
+    font-size: var(--text-h3);
+    margin-top: var(--space-4);
+  }
+  .md-doc .md > :where(h1, h2, h3):first-child {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+
   /* A table scrolls sideways in its own frame. Rules between rows, no zebra. */
   .md-table {
     max-width: 100%;

@@ -96,13 +96,14 @@ export function normalizeNotePath(path: string): string {
   return `${segments.join("/")}.md`;
 }
 
-function isInside(root: string, path: string): boolean {
+/** True when `path` is strictly below `root` (both resolved). Shared with the Docs routes. */
+export function isInside(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 /** `path` with its deepest existing ancestor resolved through symlinks. */
-async function realAncestor(path: string): Promise<string> {
+export async function realAncestor(path: string): Promise<string> {
   let current = path;
   for (;;) {
     try {

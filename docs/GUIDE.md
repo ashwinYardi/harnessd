@@ -144,6 +144,15 @@ Change the team through the app, the chat or `ctl`, not by hand in `config.toml`
 | Concurrency | The limits above |
 | Pause | `harnessd pause`, or the button in the app |
 
+## Read the Project's docs
+
+The Docs view (G then D) shows the Project's markdown as a tree. Each repo is one root, and the Project vault is the last root.
+
+- A repo root lists the markdown files at the repo top level and under `docs/`.
+- `/` searches titles and text. Enter opens a hit, and Esc goes back to the tree.
+- A `local` chip marks a file that git shows as new or changed and not committed.
+- `r` loads the tree and the open doc again. The view is read-only.
+
 ## Next steps
 
 - Install and first run: [INSTALL.md](INSTALL.md).

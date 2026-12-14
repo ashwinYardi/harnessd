@@ -149,6 +149,11 @@ export function parseRoute(
   if (alias) {
     return { view: alias as Exclude<View, "settings"> };
   }
+  // The Docs view keeps the open doc after its path: /docs/<root>/<path> (MET-1045).
+  const docs = routes.find((r) => r.id === "docs");
+  if (docs && path.startsWith(`${docs.path}/`)) {
+    return { view: "docs" };
+  }
   // The settings view owns sub-pages (MET-28): its row's path may be followed by "/" and a
   // page. A missing or unknown page reads as the first page, as before.
   const settings = routes.find((r) => r.id === "settings");

@@ -4,7 +4,9 @@ import { test } from "node:test";
 import {
   ACTIVITY_VIEWS,
   browserLookup,
+  captureHash,
   DETAIL_VIEWS,
+  DOCS_READER_VIEW,
   detailReady,
   MOBILE_HEIGHT,
   MOBILE_WIDTH,
@@ -24,7 +26,7 @@ test("the screenshot views are the routes table's ids, in order", () => {
   );
   assert.deepEqual(
     [...SCREENSHOT_VIEWS],
-    ["studio", "coordinator", "board", "team", "logs", "settings"],
+    ["studio", "coordinator", "board", "team", "docs", "logs", "settings"],
   );
 });
 
@@ -72,7 +74,7 @@ test("every capture waits out the placeholders, and only Settings waits for a ca
     // Settings fetches its harness cards apart from the loop read: its capture waits for a
     // rendered card — the harness card's own Recheck button — before the shot. The Team view
     // reads its agents snapshot apart from the loop too: its capture waits for a teammate
-    // card (MET-305).
+    // card (MET-305). The Docs view waits for its tree rows (MET-1045).
     assert.equal(
       ready.atLeastOne,
       view === "settings"
@@ -81,7 +83,9 @@ test("every capture waits out the placeholders, and only Settings waits for a ca
           ? 'main:has(button[aria-label="Model of backend"]:enabled):has(button[aria-label="Model of qa"]:enabled) button[aria-label="Model of frontend"]:enabled'
           : view === "coordinator"
             ? 'main:has([data-slot="coordinator-thread-list"]) button[aria-label="Effort of coordinator"]:enabled'
-            : undefined,
+            : view === "docs"
+              ? 'main [data-slot="docs-tree"] [role="treeitem"]'
+              : undefined,
     );
   }
   // A shot never waits forever.
@@ -154,4 +158,15 @@ test("the runner builds before it loads the daemon's dist or the helpers (review
   assert.ok(build !== -1, "the script's build step is missing");
   assert.ok(daemon > build, "the daemon must load only after the build");
   assert.ok(helpers > build, "the screenshot helpers must load only after the build");
+});
+
+test("the wide Docs capture opens the local doc; the phone keeps the tree and adds a reader shot", () => {
+  assert.equal(captureHash("docs", "/docs", false), "/docs/harnessd/docs/research/docs-view.md");
+  assert.equal(captureHash("docs", "/docs", true), "/docs");
+  assert.equal(
+    captureHash(DOCS_READER_VIEW, "/docs", true),
+    "/docs/harnessd/docs/research/docs-view.md",
+  );
+  assert.equal(captureHash("board", "/board", false), "/board");
+  assert.match(viewReady(DOCS_READER_VIEW).atLeastOne ?? "", /docs-reader/);
 });
