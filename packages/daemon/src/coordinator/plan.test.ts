@@ -419,7 +419,7 @@ test("checkPlan requires repo QA for a custom builder role that owns a UI sub-ar
   };
   const errors = checkPlan(
     [part],
-    { key: "MET-1047", doneWhen: [] } as Issue,
+    issue({ key: "MET-1047", doneWhen: [] }),
     undefined,
     [],
     undefined,
