@@ -18,10 +18,13 @@ import {
   mergeNeedYouRows,
   mergesToday,
   needYouRows,
+  newTopFinished,
   newTopMerge,
   oldestWait,
   openQuestions,
   questionFor,
+  readyParents,
+  STUDIO_FINISHED_ROWS,
   STUDIO_STOPS,
   segmentTimes,
   slotWait,
@@ -307,14 +310,15 @@ test("the studio state keeps the last good snapshot on a failure, and only a set
   assert.equal(s.status, "ready");
   assert.equal(s.animate, false);
   assert.equal(s.error, undefined);
-  assert.deepEqual(s.snapshot, snap);
+  assert.deepEqual(s.snapshot, { ...snap, finished: [] });
   assert.deepEqual(studioRead(s, {} as StudioSnapshot, "x").snapshot, {
     lanes: [],
     merges: [],
+    finished: [],
     at: "x",
   });
   s = studioFailed(s, "The daemon is not reachable.");
-  assert.deepEqual(s.snapshot, snap);
+  assert.deepEqual(s.snapshot, { ...snap, finished: [] });
   assert.equal(s.error, "The daemon is not reachable.");
   assert.equal(s.lastGoodAt, "2026-11-30T10:00:01.000Z");
   const live = studioLive(s, snap, "2026-11-30T10:01:00.000Z", true);
@@ -425,4 +429,52 @@ test("slotWait: a building lane, a Project in setup or an unread snapshot shows 
     }),
     "c waits, a is building",
   );
+});
+
+test("a snapshot with no finished field reads as an empty Recently finished list", () => {
+  const old = { lanes: [], merges: [], at: "2026-11-30T10:00:00.000Z" } as StudioSnapshot;
+  assert.deepEqual(studioRead(emptyStudio, old, "x").snapshot?.finished, []);
+  assert.deepEqual(studioLive(emptyStudio, old, "x", true).snapshot?.finished, []);
+});
+
+test("Recently finished keeps at most 5 rows, in the snapshot's order", () => {
+  const finished = Array.from({ length: 8 }, (_, n) => ({
+    key: `MET-${n}`,
+    title: `Item ${n}`,
+    state: n % 2 === 0 ? ("done" as const) : ("canceled" as const),
+    at: `2026-11-30T0${9 - n}:00:00.000Z`,
+  }));
+  const snap: StudioSnapshot = { lanes: [], merges: [], at: "x", finished };
+  const rows = studioRead(emptyStudio, snap, "x").snapshot?.finished ?? [];
+  assert.equal(STUDIO_FINISHED_ROWS, 5);
+  assert.deepEqual(
+    rows.map((row) => row.key),
+    ["MET-0", "MET-1", "MET-2", "MET-3", "MET-4"],
+  );
+});
+
+test("readyParents lists every Ready parent in Linear's manual order, with no cap", () => {
+  const ready = (key: string, over: Partial<BoardIssue> = {}) =>
+    issue({ id: key, key, state: "Ready", ...over });
+  const issues = [
+    ready("MET-5", { sortOrder: 2 }),
+    ready("MET-4", { sortOrder: 1, priority: 3 }),
+    ready("MET-3", { sortOrder: 1, priority: 1 }),
+    ready("MET-9", { priority: 2, updatedAt: "2026-11-30T09:00:00.000Z" }),
+    ready("MET-8", { priority: 2, updatedAt: "2026-11-30T08:00:00.000Z" }),
+    ready("MET-7", { parentKey: "MET-3" }),
+    issue({ id: "MET-6", key: "MET-6", state: "In Progress" }),
+    ...Array.from({ length: 40 }, (_, n) => ready(`MET-${100 + n}`, { sortOrder: 10 + n })),
+  ];
+  const keys = readyParents(issues).map((i) => i.key);
+  assert.deepEqual(keys.slice(0, 5), ["MET-3", "MET-4", "MET-5", "MET-100", "MET-101"]);
+  assert.deepEqual(keys.slice(-2), ["MET-8", "MET-9"]);
+  assert.equal(keys.length, 45);
+});
+
+test("newTopFinished names a new item that tops Recently finished", () => {
+  const item = (key: string) => ({ key, title: key, state: "done" as const, at: "x" });
+  assert.equal(newTopFinished([item("A")], [item("B"), item("A")]), "B");
+  assert.equal(newTopFinished([item("B")], [item("B")]), undefined);
+  assert.equal(newTopFinished(undefined, [item("B")]), undefined);
 });

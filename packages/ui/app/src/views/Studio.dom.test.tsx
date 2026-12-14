@@ -74,8 +74,17 @@ const NEED_BOARD = {
 
 const CLEAN_BOARD = { fetchedAt: ago(0), issues: [issue("MET-44", "Ready")] };
 
+const FINISHED: NonNullable<StudioSnapshot["finished"]> = [
+  { key: "MET-31", title: "Logs pane follows the newest line", state: "done", at: ago(5 * minute) },
+  { key: "MET-30", title: "Old cost chart", state: "canceled", at: ago(40 * minute) },
+  { key: "MET-29", title: "Settings sub-nav", state: "done", at: ago(2 * 60 * minute) },
+  { key: "MET-28", title: "Slack ping on merge", state: "done", at: ago(5 * 60 * minute) },
+  { key: "MET-27", title: "Agent list budget", state: "done", at: ago(26 * 60 * minute) },
+];
+
 const STUDIO: StudioSnapshot = {
   at: ago(0),
+  finished: FINISHED,
   lanes: [
     {
       key: "MET-50",
@@ -290,6 +299,8 @@ const q = <T extends Element = HTMLElement>(sel: string) =>
 const qa = (sel: string) => [...(container?.querySelectorAll<HTMLElement>(sel) ?? [])];
 const needRows = () => qa('[data-slot="studio-need-row"]');
 const lane = (k: string) => q(`[data-lane="${k}"]`);
+const readyRows = () => qa('[data-slot="studio-ready-row"]');
+const finishedRows = () => qa('[data-slot="studio-finished-row"]');
 const hints = (row: HTMLElement | undefined) =>
   [...(row?.querySelectorAll("button") ?? [])].map(
     (b) => b.querySelector('[data-slot="kbd-group"]')?.textContent ?? "",
@@ -483,12 +494,19 @@ test("loading shows a skeleton per panel and no spinner", async () => {
   expect(q('[data-slot="spinner"]')).toBeNull();
 });
 
-test("the empty states: nothing in flight with the Ready count, and no merges yet today", async () => {
+test("the empty states: nothing in flight, nothing finished yet, and no merges yet today", async () => {
   reads["/api/studio"] = { at: ago(0), lanes: [], merges: [] };
   await renderStudio();
   const flight = q('[data-slot="studio-in-flight"]');
   expect(flight?.textContent).toContain("Nothing in flight");
-  expect(flight?.textContent).toContain("2 issues wait in Ready.");
+  // The Ready section lists the queue, so the In flight empty state names no count.
+  expect(flight?.textContent).not.toContain("in Ready");
+  expect(readyRows().map((r) => r.textContent)).toEqual([
+    expect.stringContaining("MET-44"),
+    expect.stringContaining("MET-45"),
+  ]);
+  // An old daemon sends no finished list: it reads as empty.
+  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet.");
   expect(flight?.querySelector('a[href="#/board"]')?.textContent).toContain("GB");
   expect(q('[data-slot="studio-merged"]')?.textContent).toContain("No merges yet today");
 });
@@ -517,18 +535,22 @@ test("a failed read names the failure with a retry, and the board error keeps th
   expect(qa('[data-slot="studio-lane"]')).toHaveLength(4);
 });
 
-test("only a settled live snapshot moves: the connect snapshot plays nothing, the next grows, advances and lands", async () => {
+test("only a settled live snapshot moves: the connect snapshot plays nothing, the next grows, advances and finishes", async () => {
   await renderStudio();
   // The connection's first studio event is its connect snapshot: no motion.
   await push("studio", STUDIO);
   expect(qa("[data-grow]")).toHaveLength(0);
   expect(qa("[data-advance], [data-landing], [data-new]")).toHaveLength(0);
+  expect(finishedRows()).toHaveLength(5);
 
-  const { agent: _gone, ...first } = STUDIO.lanes[0] as StudioSnapshot["lanes"][number];
   const next: StudioSnapshot = {
     ...STUDIO,
+    // MET-50 finished: its lane leaves In flight and it tops Recently finished (MET-1058).
+    finished: [
+      { key: "MET-50", title: "Board shows issues, agents and logs", state: "done", at: ago(0) },
+      ...FINISHED.slice(0, 4),
+    ],
     lanes: [
-      { ...first, stop: "merged" },
       { ...(STUDIO.lanes[1] as StudioSnapshot["lanes"][number]), stop: "review" },
       ...STUDIO.lanes.slice(2),
       {
@@ -563,13 +585,10 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
   expect(lane("MET-40")?.querySelector<HTMLElement>('[data-slot="studio-actor"]')?.style.left).toBe(
     "calc(10% + 2 * 20%)",
   );
-  const merged = lane("MET-50")?.querySelector('[data-stop="merged"]');
-  expect(merged?.getAttribute("data-state")).toBe("merged");
-  expect(merged?.hasAttribute("data-landing")).toBe(true);
-  // The qa teammate leaves from the QA stop where it stood, not from Merged.
-  const leaving = lane("MET-50")?.querySelector<HTMLElement>('[data-slot="studio-leaving"]');
-  expect(leaving?.style.left).toBe("calc(10% + 3 * 20%)");
-  expect(leaving?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+  expect(lane("MET-50")).toBeNull();
+  expect(finishedRows()[0]?.textContent).toContain("MET-50");
+  expect(finishedRows()[0]?.hasAttribute("data-new")).toBe(true);
+  expect(finishedRows()[1]?.hasAttribute("data-new")).toBe(false);
   const top = qa('[data-slot="studio-win"]')[0];
   expect(top?.textContent).toContain("#164");
   expect(top?.hasAttribute("data-new")).toBe(true);
@@ -581,9 +600,7 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
   });
   expect(lane("MET-46")?.hasAttribute("data-grow")).toBe(true);
   expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(true);
-  expect(lane("MET-50")?.querySelector('[data-stop="merged"]')?.hasAttribute("data-landing")).toBe(
-    true,
-  );
+  expect(finishedRows()[0]?.hasAttribute("data-new")).toBe(true);
   expect(qa('[data-slot="studio-win"]')[0]?.hasAttribute("data-new")).toBe(true);
 
   // A lane sent back moves at once: its advance mark drops in the same render.
@@ -596,7 +613,7 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
 
 test("reduced motion shows each end state at once: the page rule stops every animation and transition", async () => {
   // happy-dom draws no frames, so the check is the stylesheet's own rule plus the end state
-  // the markup already holds: a landing lane is merged, a new win already tops the list.
+  // the markup already holds: a finished parent and a new win already top their lists.
   const block = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
   expect(block).toContain("animation-duration: 0.01ms !important");
   expect(block).toContain("transition-duration: 0.01ms !important");
@@ -605,6 +622,138 @@ test("reduced motion shows each end state at once: the page rule stops every ani
   // The leaving mark ends hidden and the lane ends open, so the end states hold at 0.01 ms.
   expect(css).toMatch(/\.studio-leaving\s*{\s*animation:[^;]*forwards/);
   expect(css).toMatch(/studio-lane-grow[^}]*from[^}]*0fr[^}]*}[^}]*to[^}]*1fr/);
+  // The finished row slides in from a visible default: no fill-mode holds it hidden.
+  expect(css).toMatch(/\.studio-finished-row\[data-new\]\s*{\s*animation: studio-win-in [^;]*;/);
+});
+
+// --- Ready and Recently finished (MET-1058) ------------------------------------
+
+test("a Project with 300 closed issues shows at most 5 Recently finished rows and no merged lane", async () => {
+  const closed = Array.from({ length: 300 }, (_, n) =>
+    issue(`MET-${1000 + n}`, n % 4 === 0 ? "Canceled" : "Done", { title: `Closed ${n}` }),
+  );
+  reads["/api/board"] = { ...NEED_BOARD, issues: [...NEED_BOARD.issues, ...closed] };
+  // A snapshot from an older daemon may still hold a merged lane: Studio never shows it.
+  reads["/api/studio"] = {
+    ...STUDIO,
+    lanes: [
+      ...STUDIO.lanes,
+      { ...(STUDIO.lanes[1] as StudioSnapshot["lanes"][number]), key: "MET-1000", stop: "merged" },
+    ],
+    finished: [
+      ...FINISHED,
+      { key: "MET-1001", title: "Closed 1", state: "done", at: ago(60 * 60 * minute) },
+    ],
+  };
+  await renderStudio();
+  const rows = finishedRows();
+  expect(rows.length).toBeLessThanOrEqual(5);
+  expect(
+    rows.map((r) => r.querySelector('[data-slot="studio-finished-key"]')?.textContent),
+  ).toEqual(["MET-31", "MET-30", "MET-29", "MET-28", "MET-27"]);
+  expect(qa('[data-slot="studio-lane"][data-stop="merged"]')).toHaveLength(0);
+  expect(qa('[data-slot="studio-lane"]')).toHaveLength(4);
+  // Each row names its state in a word with its icon; Canceled is never the cue red.
+  const canceled = rows[1]?.querySelector<HTMLElement>('[data-slot="studio-finished-state"]');
+  expect(canceled?.textContent).toBe("Canceled");
+  expect(canceled?.querySelector("svg")).not.toBeNull();
+  expect(canceled?.className).not.toMatch(/error/);
+  expect(rows[0]?.querySelector('[data-slot="studio-finished-state"]')?.textContent).toBe("Done");
+  expect(rows[0]?.textContent).toContain("5m ago");
+  // Show all opens the full history: the Board, with G B as its key hint.
+  const all = q<HTMLAnchorElement>('[data-slot="studio-finished"] a[data-slot="studio-show-all"]');
+  expect(all?.textContent).toContain("Show all");
+  expect(all?.textContent).toContain("GB");
+  expect(all?.getAttribute("href")).toBe("#/board");
+});
+
+test("Show all opens the Board with its Done rail open", async () => {
+  await renderStudio();
+  await act(async () => {
+    q<HTMLAnchorElement>('a[data-slot="studio-show-all"]')?.click();
+    location.hash = "#/board";
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(q(".board-grid")?.getAttribute("data-rails")).toBe("done");
+});
+
+test("Ready lists every Ready parent in Linear's manual order, and a row opens the issue", async () => {
+  const ready = [
+    issue("MET-70", "Ready", { sortOrder: 3 }),
+    issue("MET-71", "Ready", { sortOrder: 1, priority: 3 }),
+    issue("MET-72", "Ready", { sortOrder: 1, priority: 1 }),
+    issue("MET-73", "Ready", { parentKey: "MET-72" }),
+    ...Array.from({ length: 30 }, (_, n) =>
+      issue(`MET-${200 + n}`, "Ready", { sortOrder: 10 + n }),
+    ),
+  ];
+  reads["/api/board"] = { fetchedAt: ago(0), issues: ready };
+  reads["/api/issues/MET-72"] = { issue: ready[2], description: "", doneWhen: [], parts: [] };
+  await renderStudio();
+  const keys = readyRows().map(
+    (r) => r.querySelector('[data-slot="studio-ready-key"]')?.textContent,
+  );
+  expect(keys.slice(0, 3)).toEqual(["MET-72", "MET-71", "MET-70"]);
+  expect(keys).toHaveLength(33);
+  expect(keys).not.toContain("MET-73");
+  // A row opens the issue pane over the Board, as the Need you rows do.
+  await act(async () => {
+    readyRows()[0]?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(
+    document.querySelector('aside[aria-labelledby="detail-pane-title"]')?.textContent,
+  ).toContain("MET-72");
+});
+
+test("Ready with no Ready parent shows one plain line", async () => {
+  reads["/api/board"] = { fetchedAt: ago(0), issues: [issue("MET-16", "Needs input")] };
+  reads["/api/studio"] = { ...STUDIO, finished: [] };
+  await renderStudio();
+  expect(readyRows()).toHaveLength(0);
+  expect(q('[data-slot="studio-ready"]')?.textContent).toContain("Nothing is in Ready.");
+  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet.");
+  // On a phone the one column reads Need you, In flight, Ready, Recently finished, Team,
+  // Merged today: the DOM order is the column order.
+  const order = qa(
+    '[data-slot="studio-need-you"], [data-slot="studio-in-flight"], [data-slot="studio-ready"], [data-slot="studio-finished"], [data-slot="studio-team"], [data-slot="studio-merged"]',
+  ).map((el) => el.dataset.slot);
+  expect(order).toEqual([
+    "studio-need-you",
+    "studio-in-flight",
+    "studio-ready",
+    "studio-finished",
+    "studio-team",
+    "studio-merged",
+  ]);
+});
+
+test("the opening row holds only Need you and In flight; Ready and Recently finished flow below it", async () => {
+  // The rendered-page check (first-viewport-column-overflow) fails when one opening column
+  // runs far past the fold. The long lists sit in their own full-width row at 1280.
+  await renderStudio();
+  const grid = q('[data-slot="studio-grid"]');
+  expect(grid?.className).toContain("min-[1180px]:grid-flow-row-dense");
+  const opening = q('[data-slot="studio-opening"]');
+  expect(
+    [...(opening?.querySelectorAll("section[data-slot]") ?? [])]
+      .map((el) => el.getAttribute("data-slot"))
+      .filter((slot) => slot === "studio-ready" || slot === "studio-finished"),
+  ).toEqual([]);
+  expect(opening?.querySelector('[data-slot="studio-in-flight"]')).not.toBeNull();
+  const queue = q('[data-slot="studio-queue"]');
+  expect(queue?.className).toContain("min-[1180px]:col-span-2");
+  expect(queue?.querySelector('[data-slot="studio-ready"]')).not.toBeNull();
+  expect(queue?.querySelector('[data-slot="studio-finished"]')).not.toBeNull();
+  expect(q('[data-slot="studio-side"]')?.className).toContain("min-[1180px]:col-start-2");
+  // The DOM order stays the phone's column order.
+  expect([...(grid?.children ?? [])].map((el) => el.getAttribute("data-slot"))).toEqual([
+    "studio-opening",
+    "studio-queue",
+    "studio-side",
+  ]);
 });
 
 // --- All projects (MET-411, D-075) --------------------------------------------

@@ -719,10 +719,25 @@ export interface StudioMerge {
   roles: string[];
 }
 
+/** A parent that reached Done or was canceled (MET-1058): one Recently finished row. */
+export interface StudioFinished {
+  key: string;
+  title: string;
+  state: "done" | "canceled";
+  /** When the loop first saw the parent Done or canceled, ISO. */
+  at: string;
+}
+
 export interface StudioSnapshot {
+  /** The parents in flight: every stop but Merged, in admission order (MET-1058). */
   lanes: StudioLane[];
   merges: StudioMerge[];
   at: string;
+  /**
+   * The newest finished parents, newest first, at most STUDIO_FINISHED_MAX (MET-1058). An
+   * old client ignores it, and the UI reads a missing field as empty.
+   */
+  finished?: StudioFinished[];
   /**
    * Set only while the Project waits for a Project slot (D-092, MET-446). `holders` are the
    * building Projects that hold the slots now. An old client ignores it.

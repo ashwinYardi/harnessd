@@ -34,7 +34,7 @@ import {
   type MoveIssueSignal,
   NEW_ISSUE_EVENT,
 } from "../components/board/signals.ts";
-import { CoordinatorThread } from "../components/coordinator-thread.tsx";
+import { CoordinatorThread, takeOpenRail } from "../components/coordinator-thread.tsx";
 import { ServiceLogo } from "../components/service-logo.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Kbd } from "../components/ui/kbd.tsx";
@@ -616,6 +616,14 @@ export function Board({ api, holds, setViewCommands, projects }: ShellContext) {
   const toggleRail = useCallback((which: "backlog" | "done") => {
     quietFlip.current = 1;
     setRails((prev) => ({ ...prev, [which]: !prev[which] }));
+  }, []);
+  // Studio's Show all holds a rail for this mount (MET-1058): it opens once, quietly, and
+  // the signal clears, so the next load starts closed again.
+  useEffect(() => {
+    const held = takeOpenRail();
+    if (held === undefined) return;
+    quietFlip.current = 1;
+    setRails((prev) => ({ ...prev, [held]: true }));
   }, []);
 
   // A card's flight into a closed rail (motion.md): the ghost the drop leaves behind.

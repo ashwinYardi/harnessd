@@ -198,6 +198,12 @@ const STORE: DemoRecord[] = empty
         blockedBy: ["MET-44"],
       }),
       record(46, "Ready", "Vault search ranks recent decisions first", { sortOrder: 12 }),
+      // More of the Ready queue, so Studio's Ready section shows its pick order (MET-1058).
+      record(53, "Ready", "Logs pane holds new lines while scrolled up", { sortOrder: 13 }),
+      record(54, "Ready", "Settings shows the signed-in account per harness", {
+        priority: 3,
+        sortOrder: 14,
+      }),
       record(41, "In Progress", "Board API reads open issues from Linear", {
         priority: 1,
         parent: "demo-40",
@@ -1042,15 +1048,48 @@ const setupApi = setupRoutes({
   },
 });
 /**
- * The Studio read model (MET-326): four parents on four stops with one held lane, and four
+ * The Studio read model (MET-326): four parents on four stops with one held lane, no lane at
+ * the Merged stop, five recently finished parents with one canceled (MET-1058), and four
  * merges today, with authors and roles, so each Team card shows its wins (MET-330). Need you comes from the board above: MET-16 in Needs input and MET-52
  * blocked at the merge gate. The times are fixed at start, so every capture shows the same.
  */
 const studioFixture = (): StudioSnapshot =>
   empty
-    ? { lanes: [], merges: [], at: nowIso() }
+    ? { lanes: [], merges: [], finished: [], at: nowIso() }
     : {
         at: nowIso(),
+        finished: [
+          {
+            key: "MET-36",
+            title: "Team cards show who is working and on what",
+            state: "done",
+            at: ago(11),
+          },
+          {
+            key: "MET-35",
+            title: "harnessd pause stops all agents within 10 seconds",
+            state: "done",
+            at: ago(37),
+          },
+          {
+            key: "MET-31",
+            title: "Cost chart per agent on the Team page",
+            state: "canceled",
+            at: ago(52),
+          },
+          {
+            key: "MET-34",
+            title: "Auto-merge when CI is green and QA approved",
+            state: "done",
+            at: ago(63),
+          },
+          {
+            key: "MET-33",
+            title: "One-line install sets up harnessd on a fresh Mac",
+            state: "done",
+            at: ago(130),
+          },
+        ],
         lanes: [
           {
             key: "MET-50",

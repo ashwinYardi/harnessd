@@ -13,6 +13,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "../App.tsx";
 import { MOVE_ISSUE_EVENT } from "../components/board/signals.ts";
+import { holdOpenRail } from "../components/coordinator-thread.tsx";
 
 const css = readFileSync(`${process.cwd()}/app/src/index.css`, "utf8");
 const minute = 60_000;
@@ -461,6 +462,27 @@ test("[ and ] toggle the rails, and a click on a rail toggles it too; a fresh lo
   expect(board()?.getAttribute("data-rails")).toBe("closed");
   expect(rail("backlog")).not.toBeNull();
   expect(rail("done")).not.toBeNull();
+});
+
+test("Studio's Show all signal opens the Done rail once, and the next load starts closed (MET-1058)", async () => {
+  holdOpenRail("done");
+  await renderBoard();
+  expect(board()?.getAttribute("data-rails")).toBe("done");
+  expect(col("done")?.querySelector("h2")?.textContent).toContain("Done");
+  expect(rail("backlog")).not.toBeNull();
+
+  // The signal is one-shot: the next load reads nothing and both rails start closed.
+  await act(async () => {
+    root?.unmount();
+  });
+  await renderBoard();
+  expect(board()?.getAttribute("data-rails")).toBe("closed");
+});
+
+test("a normal Board load with no signal keeps both rails closed", async () => {
+  await renderBoard();
+  expect(board()?.getAttribute("data-rails")).toBe("closed");
+  expect(rail("done")?.getAttribute("aria-expanded")).toBe("false");
 });
 
 test("the rail keys never fire from a text field, with a modifier, or while a dialog is open", async () => {

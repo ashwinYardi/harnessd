@@ -1,8 +1,9 @@
 // The Studio (MET-326, D-075): the home view. What needs the owner, the In flight running
-// order, the team with its live state, and today's merges, from GET /api/studio, the board,
-// the agents event and the coordinator's state. Two columns at 1280 (Need you and In flight
-// on the main side, Team and Merged today on the side), one column on a phone in the order
-// Need you, In flight, Team, Merged today. The Need you keys (A, O, Shift+A, Shift+O) work
+// order, the Ready queue, the recently finished parents, the team with its live state, and
+// today's merges, from GET /api/studio, the board, the agents event and the coordinator's
+// state. Two columns at 1280 (Need you, In flight, Ready and Recently finished on the main
+// side, Team and Merged today on the side), one column on a phone in the order Need you,
+// In flight, Ready, Recently finished, Team, Merged today (MET-1058). The Need you keys (A, O, Shift+A, Shift+O) work
 // only here and never while a text field has focus; each is in the palette too.
 import type { CoordinatorItem, IssueDetail, StudioSnapshot } from "@harnessd/shared";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -20,6 +21,8 @@ import {
   rowActions,
 } from "../components/studio/NeedYou.tsx";
 import { PanelFault } from "../components/studio/panel.tsx";
+import { ReadyPanel } from "../components/studio/ReadyQueue.tsx";
+import { RecentlyFinishedPanel } from "../components/studio/RecentlyFinished.tsx";
 import { TeamPanel, teamRows } from "../components/studio/TeamPanel.tsx";
 import { Kbd } from "../components/ui/kbd.tsx";
 import { Tabs, TabsList, TabsTrigger } from "../components/ui/tabs.tsx";
@@ -40,9 +43,11 @@ import {
   mergesToday,
   type NeedYouRow,
   needYouRows,
+  newTopFinished,
   newTopMerge,
   oldestWait,
   openQuestions,
+  readyParents,
   type TaggedNeedYouRow,
   type Teammate,
 } from "../lib/studio.ts";
@@ -110,9 +115,13 @@ const NO_MOTION: LaneMotion = {
   from: new Map(),
 };
 
+const STILL: StudioMotion = { lanes: NO_MOTION, newPr: undefined, newFinished: undefined };
+
 interface StudioMotion {
   lanes: LaneMotion;
   newPr: number | undefined;
+  /** The parent that just topped Recently finished (MET-1058). */
+  newFinished: string | undefined;
 }
 
 /**
@@ -123,13 +132,18 @@ interface StudioMotion {
  */
 function useStudioMotion(snapshot: StudioSnapshot | undefined, animate: boolean): StudioMotion {
   const prev = useRef<StudioSnapshot | undefined>(undefined);
-  const last = useRef<StudioMotion>({ lanes: NO_MOTION, newPr: undefined });
+  const last = useRef<StudioMotion>(STILL);
   const motion = useMemo((): StudioMotion => {
-    if (!snapshot || !animate) return { lanes: NO_MOTION, newPr: undefined };
+    if (!snapshot || !animate) return STILL;
     const before = prev.current;
     const fresh = laneMotion(before?.lanes, snapshot.lanes);
     const top = snapshot.merges[0]?.pr;
+    const finished = snapshot.finished ?? [];
+    const topFinished = finished[0]?.key;
     return {
+      newFinished:
+        newTopFinished(before?.finished, finished) ??
+        (last.current.newFinished === topFinished ? last.current.newFinished : undefined),
       lanes: carryMotion(last.current.lanes, before?.lanes, snapshot.lanes, fresh),
       newPr:
         newTopMerge(before?.merges, snapshot.merges) ??
@@ -185,6 +199,7 @@ export function Studio({
   // with no card for the issue, it opens the issue in Linear (call 12).
   // The pane lives over the Board: the open-issue signal goes there and opens it.
   const openIssue = useCallback((row: NeedYouRow) => signalOpenIssue(row.issue.key), []);
+  const ready = useMemo(() => (issues ? readyParents(issues) : undefined), [issues]);
   // An All projects row opens in its own Project: the shell opens the issue's detail once
   // that Project's board has read (MET-411).
   const openRow = useCallback((row: TaggedNeedYouRow) => {
@@ -256,7 +271,10 @@ export function Studio({
     () => (snapshot ? mergesToday(snapshot.merges, new Date(day)) : undefined),
     [snapshot, day],
   );
-  const inFlight = snapshot?.lanes.filter((l) => l.stop !== "merged").length ?? 0;
+  // A finished parent shows only in Recently finished (MET-1058). The daemon sends no lane
+  // at the Merged stop; an older daemon's one stays out of In flight too.
+  const lanes = useMemo(() => snapshot?.lanes.filter((l) => l.stop !== "merged"), [snapshot]);
+  const inFlight = lanes?.length ?? 0;
   const mates = useMemo(
     () =>
       agents
@@ -304,8 +322,6 @@ export function Studio({
     api.retry.agents();
     api.retry.studio();
   };
-
-  const readyCount = issues?.filter((i) => i.state.toLowerCase() === "ready").length;
 
   return (
     <section
@@ -363,7 +379,14 @@ export function Studio({
             />
           </div>
         ) : (
-          <div className="grid items-start gap-6 p-6 max-md:gap-5 max-md:p-4 min-[1180px]:grid-cols-[minmax(0,1fr)_300px]">
+          // The opening row holds Need you and In flight beside Team and Merged today. The
+          // Ready queue and Recently finished flow in a row below it at 1280 (MET-1058), so
+          // no long list stretches the opening column past the fold. Dense flow puts the
+          // side column back in the opening row; on a phone the DOM order is the column.
+          <div
+            className="grid items-start gap-6 p-6 max-md:gap-5 max-md:p-4 min-[1180px]:grid-flow-row-dense min-[1180px]:grid-cols-[minmax(0,1fr)_300px]"
+            data-slot="studio-grid"
+          >
             {api.connection === "reconnecting" && (
               <PanelFault
                 className="min-[1180px]:col-span-2"
@@ -372,7 +395,7 @@ export function Studio({
                 onRetry={retryAll}
               />
             )}
-            <div className="grid min-w-0 gap-6 max-md:gap-5">
+            <div className="grid min-w-0 gap-6 max-md:gap-5" data-slot="studio-opening">
               <div className="grid gap-2">
                 {boardFault && (
                   <NeedYouFault
@@ -404,13 +427,42 @@ export function Studio({
                     />
                   )
                 }
-                lanes={snapshot?.lanes}
+                lanes={lanes}
                 motion={motion.lanes}
                 now={now}
-                readyCount={readyCount}
+                // The Ready section lists the queue, so the empty state names no count.
+                readyCount={undefined}
               />
             </div>
-            <div className="grid min-w-0 content-start gap-4">
+            <div
+              className="grid min-w-0 items-start gap-6 max-md:gap-5 min-[1180px]:col-span-2 min-[1180px]:grid-cols-2"
+              data-slot="studio-queue"
+            >
+              <ReadyPanel
+                issues={ready}
+                loading={api.board.status === "loading"}
+                onOpen={signalOpenIssue}
+              />
+              <RecentlyFinishedPanel
+                fault={
+                  studioFault && (
+                    <PanelFault
+                      className="mb-2"
+                      lastGoodAt={studioFault.at}
+                      text={studioFault.text}
+                      onRetry={api.retry.studio}
+                    />
+                  )
+                }
+                finished={snapshot?.finished}
+                newKey={motion.newFinished}
+                now={now}
+              />
+            </div>
+            <div
+              className="grid min-w-0 content-start gap-4 min-[1180px]:col-start-2"
+              data-slot="studio-side"
+            >
               <TeamPanel
                 fault={
                   agentsFault && (

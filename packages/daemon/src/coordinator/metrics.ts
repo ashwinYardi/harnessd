@@ -80,7 +80,10 @@ interface StoredStudioMerge extends StudioMerge {
 }
 
 export interface StudioMetrics {
-  tickets: Record<string, StudioTicket & Pick<TicketMetrics, "pickedAt" | "doneAt" | "canceledAt">>;
+  tickets: Record<
+    string,
+    StudioTicket & Pick<TicketMetrics, "key" | "pickedAt" | "doneAt" | "canceledAt">
+  >;
   merges?: StoredStudioMerge[];
 }
 
@@ -526,6 +529,7 @@ export function createMetricsRecorder(options: MetricsRecorderOptions): MetricsR
             id,
             {
               ...ticket.studio,
+              ...(ticket.key === undefined ? {} : { key: ticket.key }),
               ...(ticket.pickedAt === undefined ? {} : { pickedAt: ticket.pickedAt }),
               ...(ticket.doneAt === undefined ? {} : { doneAt: ticket.doneAt }),
               ...(ticket.canceledAt === undefined ? {} : { canceledAt: ticket.canceledAt }),

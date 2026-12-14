@@ -124,7 +124,7 @@ test("a harness hold carries its optional reset, and triage carries its own back
   assert.equal(deriveStudio(input).lanes[0]?.stop, "build");
 });
 
-test("Merged requires Done and all parts merged, and leaves with the board card", () => {
+test("a Done parent leaves In flight, and Merged today keeps its merges", () => {
   const input = fixture("Done", "Done");
   assert.deepEqual(deriveStudio(input).lanes, []);
   input.issues[2] = issue("next", "Done");
@@ -157,7 +157,7 @@ test("Merged requires Done and all parts merged, and leaves with the board card"
       mergedAt: "2026-11-27T10:00:00.000Z",
     },
   ];
-  assert.equal(deriveStudio(input).lanes[0]?.stop, "merged");
+  assert.deepEqual(deriveStudio(input).lanes, [], "no lane at the merged stop (MET-1058)");
   assert.deepEqual(
     deriveStudio(input).merges.map(({ pr }) => pr),
     [2, 1],
@@ -165,4 +165,78 @@ test("Merged requires Done and all parts merged, and leaves with the board card"
   input.issues.shift();
   assert.deepEqual(deriveStudio(input).lanes, []);
   assert.equal(deriveStudio(input).merges.length, 2);
+});
+
+test("300 closed parents give no merged lane and only the 5 newest finished items", () => {
+  const input = fixture();
+  delete input.state.splits;
+  input.issues = [];
+  const base = Date.parse(earlier);
+  for (let n = 0; n < 300; n += 1) {
+    const id = `closed-${String(n).padStart(3, "0")}`;
+    const canceled = n % 3 === 0;
+    // Two parents share each minute, so the key breaks the tie.
+    const when = new Date(base - Math.floor(n / 2) * 60_000).toISOString();
+    if (!canceled) input.issues.push({ ...issue(id, "Done"), title: `Title ${id}` });
+    input.state.splits ??= {};
+    input.state.splits[id] = { key: id, parts: [], qa: `${id}-qa`, at: earlier };
+    input.metrics.tickets[id] = {
+      key: id,
+      pickedAt: earlier,
+      stops: { merged: when },
+      ...(canceled ? { canceledAt: when } : { doneAt: when }),
+    };
+  }
+  input.metrics.merges = [
+    {
+      parentId: "closed-000",
+      pr: 1,
+      key: "part",
+      title: "Stored title",
+      author: "builder",
+      roles: [],
+      mergedAt: earlier,
+    },
+  ];
+  const snapshot = deriveStudio(input);
+  assert.equal(
+    snapshot.lanes.some((lane) => lane.stop === "merged"),
+    false,
+  );
+  assert.deepEqual(snapshot.lanes, []);
+  assert.deepEqual(snapshot.finished, [
+    { key: "closed-000", title: "Stored title", state: "canceled", at: earlier },
+    { key: "closed-001", title: "Title closed-001", state: "done", at: earlier },
+    {
+      key: "closed-002",
+      title: "Title closed-002",
+      state: "done",
+      at: new Date(base - 60_000).toISOString(),
+    },
+    {
+      key: "closed-003",
+      title: "closed-003",
+      state: "canceled",
+      at: new Date(base - 60_000).toISOString(),
+    },
+    {
+      key: "closed-004",
+      title: "Title closed-004",
+      state: "done",
+      at: new Date(base - 120_000).toISOString(),
+    },
+  ]);
+});
+
+test("finished skips parts and open parents, and lanes in flight stay in full", () => {
+  const input = fixture();
+  input.issues.push({ ...issue("child", "Done"), parentKey: "parent" });
+  input.metrics.tickets.child = { key: "child", doneAt: at };
+  input.metrics.tickets.parent = { key: "parent", stops: { build: earlier } };
+  const snapshot = deriveStudio(input);
+  assert.deepEqual(snapshot.finished, []);
+  assert.deepEqual(
+    snapshot.lanes.map(({ key, stop }) => [key, stop]),
+    [["parent", "build"]],
+  );
 });
