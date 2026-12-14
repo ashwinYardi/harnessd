@@ -14,6 +14,7 @@ import type { LoopClock } from "./coordinator/loop.ts";
 import { emptyLoopState } from "./coordinator/state.ts";
 import type { GitHub } from "./github/client.ts";
 import type { LinearClient } from "./linear/client.ts";
+import { surveyOr } from "./linear/survey-fake.test-util.ts";
 import type { SelfUpdateRunner } from "./selfupdate/detect.ts";
 import { startDaemon } from "./server/daemon.ts";
 import type { SetupRunner } from "./setup/routes.ts";
@@ -1419,13 +1420,8 @@ test("the Project's Linear survey route answers the workspace through its own ke
   const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as { query: string };
     seen.push(body.query);
-    if (/query SurveyIssues/.test(body.query)) {
-      return Response.json({
-        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
-      });
-    }
     return Response.json({
-      data: {
+      data: surveyOr(body, {
         teams: {
           nodes: [
             {
@@ -1446,7 +1442,7 @@ test("the Project's Linear survey route answers the workspace through its own ke
             },
           ],
         },
-      },
+      }),
     });
   }) as typeof fetch;
   const { app } = await makeApp({
@@ -1528,13 +1524,8 @@ test("the survey route answers 409 linear_key_missing and 502 linear_error (MET-
 test("the adopt route answers 400 with the unknown names and writes nothing (MET-460)", async () => {
   const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as { query: string };
-    if (/query SurveyIssues/.test(body.query)) {
-      return Response.json({
-        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
-      });
-    }
     return Response.json({
-      data: {
+      data: surveyOr(body, {
         teams: {
           nodes: [
             {
@@ -1547,7 +1538,7 @@ test("the adopt route answers 400 with the unknown names and writes nothing (MET
             },
           ],
         },
-      },
+      }),
     });
   }) as typeof fetch;
   let configText = "";
@@ -1677,15 +1668,10 @@ test("adopt refuses a repo [linear] team that differs from the confirmed one, be
   const statusFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body)) as { query: string };
     if (/^\s*mutation/.test(body.query)) mutations += 1;
-    if (/query SurveyIssues/.test(body.query)) {
-      return Response.json({
-        data: { issues: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } },
-      });
-    }
     return Response.json({
-      data: {
+      data: surveyOr(body, {
         teams: { nodes: [teams("OPS", "team-ops"), teams("WEB", "team-web")] },
-      },
+      }),
     });
   }) as typeof fetch;
   let configText = "";

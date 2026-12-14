@@ -5,17 +5,32 @@ import { LinearClient, LinearError } from "./client.ts";
 import { createLinearLimitGate } from "./limit-gate.ts";
 import { headingsOf, surveyWorkspace } from "./survey.ts";
 
+import {
+  answerSurvey,
+  estimateComplexity,
+  type FakeSurveyIssue,
+  type FakeSurveyTeam,
+  LINEAR_COMPLEXITY_LIMIT,
+} from "./survey-fake.test-util.ts";
+
 interface Fixture {
-  teams: unknown;
-  issues: Record<string, unknown>;
+  teams: { nodes: FakeSurveyTeam[] };
+  issues: Record<string, { nodes: FakeSurveyIssue[] }>;
 }
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/survey-workspace.json", import.meta.url), "utf8"),
 ) as Fixture;
 
-/** A fake GraphQL server over the survey fixture; it records each operation. */
-function server() {
+const fixtureIssues = Object.fromEntries(
+  Object.entries(fixture.issues).map(([team, issues]) => [team, issues.nodes]),
+);
+
+/** A fake GraphQL server over a workspace; it records each operation. */
+function server(
+  teams: FakeSurveyTeam[] = fixture.teams.nodes,
+  issues: Record<string, FakeSurveyIssue[]> = fixtureIssues,
+) {
   const sent: Array<{ query: string; variables: Record<string, unknown> }> = [];
   const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
     const payload = JSON.parse(String(init?.body)) as {
@@ -23,14 +38,9 @@ function server() {
       variables: Record<string, unknown>;
     };
     sent.push(payload);
+    const data = answerSurvey(teams, issues, payload);
+    if (data !== undefined) return Response.json({ data });
     const name = /query (\w+)/.exec(payload.query)?.[1];
-    if (name === "SurveyTeams") return Response.json({ data: { teams: fixture.teams } });
-    if (name === "SurveyIssues") {
-      const filter = payload.variables.filter as { team: { id: { eq: string } } };
-      return Response.json({
-        data: { issues: fixture.issues[filter.team.id.eq] },
-      });
-    }
     return Response.json({ errors: [{ message: `unexpected query ${name}` }] });
   }) as typeof fetch;
   return { fetch: fakeFetch, sent };
@@ -109,19 +119,125 @@ test("the survey reads both teams, their states, labels, projects and open work 
   assert.deepEqual(web.openByLabel, { "area:web": 1 });
   assert.deepEqual(web.projects, []);
 
-  // One teams read and one issues read per team. Nothing writes.
+  // One teams read, then one structure read and one issues read per team. Nothing writes.
   assert.deepEqual(
     sent.map((request) => /query (\w+)/.exec(request.query)?.[1]),
-    ["SurveyTeams", "SurveyIssues", "SurveyIssues"],
+    ["SurveyTeams", "SurveyTeam", "SurveyIssues", "SurveyTeam", "SurveyIssues"],
   );
   assert.equal(
     sent.some((request) => /mutation/.test(request.query)),
     false,
   );
-  assert.deepEqual(sent[1]?.variables.filter, {
+  assert.deepEqual(sent[2]?.variables.filter, {
     team: { id: { eq: "team-ops" } },
     state: { type: { neq: "completed" } },
   });
+});
+
+/** A workspace past one page of every list: 2 teams, 120 issues, 10 projects, 120 labels. */
+function largeWorkspace(): { teams: FakeSurveyTeam[]; issues: Record<string, FakeSurveyIssue[]> } {
+  const teams: FakeSurveyTeam[] = [];
+  const issues: Record<string, FakeSurveyIssue[]> = {};
+  for (const key of ["BIG", "TWO"]) {
+    const id = `team-${key}`;
+    const labels = Array.from({ length: 120 }, (_, n) => ({
+      id: `${id}-l${n}`,
+      name: `label-${n}`,
+    }));
+    teams.push({
+      id,
+      key,
+      name: key,
+      states: {
+        nodes: Array.from({ length: 105 }, (_, n) => ({
+          id: `${id}-s${n}`,
+          name: `State ${n}`,
+          type: "started",
+          position: n,
+        })),
+      },
+      labels: { nodes: labels },
+      projects: {
+        nodes: Array.from({ length: 25 }, (_, p) => ({
+          id: `${id}-p${p}`,
+          name: `Project ${p}`,
+          projectMilestones: {
+            nodes: Array.from({ length: p === 0 ? 30 : 2 }, (_, m) => ({
+              id: `${id}-p${p}-m${m}`,
+              name: `M${m}`,
+            })),
+          },
+        })),
+      },
+    });
+    issues[id] = Array.from({ length: 120 }, (_, n) => ({
+      id: `${id}-i${n}`,
+      identifier: `${key}-${n}`,
+      title: `Issue ${n}`,
+      description: "## Goal",
+      state: { name: n % 2 === 0 ? "State 0" : "State 1", type: "started" },
+      labels: { nodes: [{ name: `label-${n % 50}` }] },
+      project: null,
+      projectMilestone: null,
+    }));
+  }
+  return { teams, issues };
+}
+
+test("a large workspace survey keeps every query under Linear's complexity limit (MET-1034)", async () => {
+  const workspace = largeWorkspace();
+  const { linear, sent } = client(server(workspace.teams, workspace.issues));
+  const survey = await surveyWorkspace(linear);
+
+  for (const request of sent) {
+    const name = /query (\w+)/.exec(request.query)?.[1];
+    const complexity = estimateComplexity(request.query, request.variables);
+    assert.ok(
+      complexity < LINEAR_COMPLEXITY_LIMIT,
+      `${name} costs ${complexity}, over ${LINEAR_COMPLEXITY_LIMIT}`,
+    );
+  }
+
+  // Every list is read in full across its pages.
+  assert.equal(survey.teams.length, 2);
+  const big = survey.teams[0];
+  assert.ok(big);
+  assert.equal(big.states.length, 105);
+  assert.equal(big.labels.length, 120);
+  assert.equal(big.projects.length, 25);
+  assert.equal(big.projects[0]?.milestones.length, 30);
+  assert.equal(big.projects[1]?.milestones.length, 2);
+  assert.equal(
+    Object.values(big.openByState).reduce((sum, n) => sum + n, 0),
+    120,
+  );
+  assert.deepEqual(big.openByState, { "State 0": 60, "State 1": 60 });
+  assert.equal(Object.keys(big.openByLabel).length, 50);
+  assert.equal(big.sampleIssues.length, 50);
+
+  // The budget (D-094): pages come only when a list runs past its first page.
+  const names = sent.map((request) => /query (\w+)/.exec(request.query)?.[1]);
+  assert.equal(names.filter((name) => name === "SurveyTeams").length, 1);
+  assert.equal(names.filter((name) => name === "SurveyTeam").length, 2);
+  assert.equal(names.filter((name) => name === "SurveyIssues").length, 6);
+  assert.ok(sent.length <= 20, `the survey sent ${sent.length} requests`);
+});
+
+test("the complexity estimate refuses the old single survey query, as Linear did (MET-1034)", () => {
+  const old = `query SurveyTeams($first: Int!) {
+    teams(first: $first) {
+      nodes {
+        id key name
+        states(first: 100) { nodes { id name type position } }
+        labels(first: 250) { nodes { id name } }
+        projects(first: 50) {
+          nodes { id name projectMilestones(first: 100) { nodes { id name } } }
+        }
+      }
+    }
+  }`;
+  assert.ok(estimateComplexity(old, { first: 100 }) > 600_000);
+  assert.ok(estimateComplexity("query A { teams { nodes { id key name } } }") < 100);
 });
 
 test("headingsOf reads the markdown headings in order and ignores other lines", () => {

@@ -295,7 +295,9 @@ harnessd ctl linear survey
 ```
 
 `openByState` and `openByLabel` count the team's open issues. Each team carries up to 50
-`sampleIssues`, with the markdown `headings` of the body. Exit 0 on a survey; exit 1 when no
+`sampleIssues`, with the markdown `headings` of the body. The survey reads the teams, then
+each team's lists and open issues, in small paged queries that stay under Linear's
+10,000 query complexity limit (MET-1034). Exit 0 on a survey; exit 1 when no
 Project is selected, no Linear key resolves (409 `linear_key_missing`), or the Linear read
 fails (502 `linear_error`). Exit 2 on an unknown subcommand or an extra argument.
 
