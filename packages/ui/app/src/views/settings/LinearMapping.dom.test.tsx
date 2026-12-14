@@ -10,6 +10,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { toast } from "../../components/ui/toast.tsx";
 import type { Status } from "../../hooks/useStatus.ts";
+import type { TaskSourceState } from "../../hooks/useTaskSource.ts";
 import { selectProject } from "../../lib/projects.ts";
 import type { LinearAdoption } from "../../setupApi.ts";
 import { Connections } from "./Connections.tsx";
@@ -265,8 +266,30 @@ test("isProposeShortcut follows the shell's rules", () => {
 test("saving the Project's key reads the mapping again and the card leaves its no-key state", async () => {
   adoption = "none";
   selectProject("web");
-  const status = { status: { status: "loading" } } as unknown as Status;
-  await act(async () => root?.render(<Connections project="web" status={status} />));
+  // Settings reads the Project's checks and task source and hands them to the page (MET-1037).
+  const status = {
+    status: { status: "ready", data: [] },
+    checking: false,
+    loads: 1,
+    recheck: async () => true,
+    retry: async () => true,
+    replace: () => {},
+  } as unknown as Status;
+  const taskSource = {
+    source: "linear",
+    loading: false,
+    error: undefined,
+    settling: false,
+  } as unknown as TaskSourceState;
+  await act(async () =>
+    root?.render(
+      <Connections
+        scope={{ kind: "project", name: "web" }}
+        status={status}
+        taskSource={taskSource}
+      />,
+    ),
+  );
   await flush();
   expect(text()).toContain("No Linear mapping yet");
   const reads = () => calls.filter((c) => c === "GET /api/projects/web/linear/adoption").length;

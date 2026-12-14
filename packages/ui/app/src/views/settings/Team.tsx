@@ -1,10 +1,14 @@
 // Settings → Team (MET-28): one row per agent with its role, harness and model. Save writes
-// the workspace .harnessd/config.toml through the config validator, then runs harnessd sync.
+// the Project's config.toml, or the repo's .harnessd/config.toml in the legacy loop, through
+// the config validator, then runs harnessd sync.
 // An opencode row's model field suggests the ids `opencode models` lists (MET-93).
+// Each saved row's role, harness and model carry their value source (MET-1037). In a
+// Project's scope, a repo value that overrides the Project's says so in one line; the field
+// stays editable.
 import type { TeamAgent } from "@harnessd/shared";
 import { HARNESSES, validateTeam } from "@harnessd/shared";
 import { PlusIcon, Trash2Icon } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApiError, type Load } from "../../api.ts";
 import { AgentAvatar, RoleChip } from "../../components/agent-avatar.tsx";
 import { HarnessName } from "../../components/service-logo.tsx";
@@ -27,6 +31,7 @@ import { selectedProject } from "../../lib/projects.ts";
 import { type OpencodeModels, readOpencodeModels, readTeam, saveTeam } from "../../setupApi.ts";
 import { StudioErrorState } from "../common.tsx";
 import { byRoleOrder, ROLE_OPTIONS } from "./team.ts";
+import { sourcePath, useValueSources, ValueSource } from "./ValueSource.tsx";
 
 interface Row extends TeamAgent {
   key: string;
@@ -110,6 +115,37 @@ function Choice({
   );
 }
 
+const FIELDS = ["role", "harness", "model"] as const;
+
+/** A saved field's source label (MET-1037). A new row has no source yet. */
+function FieldSource({ row, field }: { row: Row; field: (typeof FIELDS)[number] }) {
+  if (row.isNew) return null;
+  return <ValueSource className="justify-self-start" field={`agents.${row.name}.${field}`} />;
+}
+
+/**
+ * In a Project's scope, one line under a row whose repo .harnessd/config.toml overrides the
+ * Project's value (MET-1037). The fields stay editable at the Project layer.
+ */
+function RepoOverride({ row }: { row: Row }) {
+  const sources = useValueSources();
+  if (row.isNew || sources?.project === undefined) return null;
+  const fields = FIELDS.filter((f) => sources.sources[`agents.${row.name}.${f}`] === "repo");
+  if (fields.length === 0) return null;
+  const named =
+    fields.length === 1 ? fields[0] : `${fields.slice(0, -1).join(", ")} and ${fields.at(-1)}`;
+  return (
+    <tr data-slot="repo-override">
+      <td className="px-4 pb-2" colSpan={5}>
+        {/* Pinned to the visible width, so the line reads on a phone while the table scrolls. */}
+        <p className="sticky left-4 max-w-[calc(100vw-5rem)] text-pretty text-muted-foreground text-xs">
+          This repo’s .harnessd/config.toml overrides the Project value for {named}.
+        </p>
+      </td>
+    </tr>
+  );
+}
+
 export function Team() {
   const base = useId();
   const [saved, setSaved] = useState<Load<TeamAgent[]>>({ status: "loading" });
@@ -122,6 +158,10 @@ export function Team() {
   // the selection moves while the page is open.
   const projectRef = useRef<string | undefined>(undefined);
   const usesOpencode = rows.some((r) => r.harness === "opencode");
+  const valueSources = useValueSources();
+  const reloadSources = valueSources?.reload;
+  // A Project's save writes its own config.toml (D-091); the legacy loop writes the repo's.
+  const sourcesProject = valueSources?.project;
 
   const load = useCallback(async () => {
     // The read and the save that follows stay in the Project the rows came from (review R1).
@@ -200,6 +240,8 @@ export function Team() {
       setSaved({ status: "ready", data: res.agents });
       setRows(toRows(res.agents));
       setTried(false);
+      // A save can move a value to another layer: the labels read the map again.
+      reloadSources?.();
       if (res.syncError) {
         toast.add({ type: "warning", title: "Saved; sync failed", description: res.syncError });
       } else {
@@ -283,105 +325,115 @@ export function Team() {
                 const model = modelField(row.harness, models);
                 const modelHelpId = `${base}-${i}-model-help`;
                 return (
-                  <tr className="border-t align-top" key={row.key}>
-                    <td className="px-4 py-2">
-                      <div className="flex min-w-0 items-start gap-3">
-                        {/* A new row previews a name-seeded face until the daemon saves its pick. */}
-                        <span className="inline-flex size-7 shrink-0" data-slot="team-row-avatar">
-                          {row.name.trim() !== "" && (
-                            <AgentAvatar
-                              agentRole={row.role}
-                              character={row.character}
-                              name={row.name}
-                              ringEnter={false}
-                              size={28}
-                              state="idle"
-                            />
-                          )}
-                        </span>
-                        <div className="grid min-w-0 flex-1 gap-1">
-                          {row.isNew ? (
-                            <Field error={err("name")} id={`${base}-${i}-name-error`}>
-                              <Input
-                                aria-describedby={eid("name")}
-                                aria-invalid={err("name") ? true : undefined}
-                                aria-label="Agent name"
-                                id={`${base}-${i}-name`}
-                                onChange={(e) => update(i, { name: e.target.value })}
-                                placeholder="docs-writer"
-                                size="sm"
-                                spellCheck={false}
-                                value={row.name}
+                  <Fragment key={row.key}>
+                    <tr className="border-t align-top">
+                      <td className="px-4 py-2">
+                        <div className="flex min-w-0 items-start gap-3">
+                          {/* A new row previews a name-seeded face until the daemon saves its pick. */}
+                          <span className="inline-flex size-7 shrink-0" data-slot="team-row-avatar">
+                            {row.name.trim() !== "" && (
+                              <AgentAvatar
+                                agentRole={row.role}
+                                character={row.character}
+                                name={row.name}
+                                ringEnter={false}
+                                size={28}
+                                state="idle"
                               />
-                            </Field>
-                          ) : (
-                            <span className="block truncate pt-0.5 font-semibold">{row.name}</span>
-                          )}
-                          <RoleChip agentRole={row.role} className="justify-self-start" />
+                            )}
+                          </span>
+                          <div className="grid min-w-0 flex-1 gap-1">
+                            {row.isNew ? (
+                              <Field error={err("name")} id={`${base}-${i}-name-error`}>
+                                <Input
+                                  aria-describedby={eid("name")}
+                                  aria-invalid={err("name") ? true : undefined}
+                                  aria-label="Agent name"
+                                  id={`${base}-${i}-name`}
+                                  onChange={(e) => update(i, { name: e.target.value })}
+                                  placeholder="docs-writer"
+                                  size="sm"
+                                  spellCheck={false}
+                                  value={row.name}
+                                />
+                              </Field>
+                            ) : (
+                              <span className="block truncate pt-0.5 font-semibold">
+                                {row.name}
+                              </span>
+                            )}
+                            <RoleChip agentRole={row.role} className="justify-self-start" />
+                          </div>
                         </div>
-                      </div>
-                    </td>
-                    <td className="px-2 py-2">
-                      <Field error={err("role")} id={`${base}-${i}-role-error`}>
-                        <Choice
-                          describedBy={eid("role")}
-                          invalid={!!err("role")}
-                          label={`Role of ${row.name || "the new agent"}`}
-                          onChange={(v) => update(i, { role: v as TeamAgent["role"] })}
-                          options={ROLE_OPTIONS}
-                          value={row.role}
-                        />
-                      </Field>
-                    </td>
-                    <td className="px-2 py-2">
-                      <Field error={err("harness")} id={`${base}-${i}-harness-error`}>
-                        <Choice
-                          describedBy={eid("harness")}
-                          invalid={!!err("harness")}
-                          label={`Harness of ${row.name || "the new agent"}`}
-                          onChange={(v) => update(i, { harness: v as TeamAgent["harness"] })}
-                          options={HARNESSES}
-                          renderOption={(h) => <HarnessName harness={h} />}
-                          value={row.harness}
-                        />
-                      </Field>
-                    </td>
-                    <td className="px-2 py-2">
-                      <Field
-                        error={err("model")}
-                        help={model.help}
-                        helpId={modelHelpId}
-                        id={`${base}-${i}-model-error`}
-                      >
-                        <Input
-                          aria-describedby={eid("model") ?? (model.help ? modelHelpId : undefined)}
-                          aria-invalid={err("model") ? true : undefined}
-                          aria-label={`Model of ${row.name || "the new agent"}`}
-                          autoComplete="off"
-                          list={
-                            model.suggestions.length > 0 ? `${base}-opencode-models` : undefined
-                          }
-                          onChange={(e) => update(i, { model: e.target.value })}
-                          placeholder="Harness default"
-                          size="sm"
-                          spellCheck={false}
-                          value={row.model}
-                        />
-                      </Field>
-                    </td>
-                    <td className="py-2 pe-2">
-                      {row.removable && (
-                        <Button
-                          aria-label={`Remove ${row.name || "the new agent"}`}
-                          onClick={() => setRows((r) => r.filter((_, j) => j !== i))}
-                          size="icon-sm"
-                          variant="ghost-muted"
+                      </td>
+                      <td className="px-2 py-2">
+                        <Field error={err("role")} id={`${base}-${i}-role-error`}>
+                          <Choice
+                            describedBy={eid("role")}
+                            invalid={!!err("role")}
+                            label={`Role of ${row.name || "the new agent"}`}
+                            onChange={(v) => update(i, { role: v as TeamAgent["role"] })}
+                            options={ROLE_OPTIONS}
+                            value={row.role}
+                          />
+                          <FieldSource field="role" row={row} />
+                        </Field>
+                      </td>
+                      <td className="px-2 py-2">
+                        <Field error={err("harness")} id={`${base}-${i}-harness-error`}>
+                          <Choice
+                            describedBy={eid("harness")}
+                            invalid={!!err("harness")}
+                            label={`Harness of ${row.name || "the new agent"}`}
+                            onChange={(v) => update(i, { harness: v as TeamAgent["harness"] })}
+                            options={HARNESSES}
+                            renderOption={(h) => <HarnessName harness={h} />}
+                            value={row.harness}
+                          />
+                          <FieldSource field="harness" row={row} />
+                        </Field>
+                      </td>
+                      <td className="px-2 py-2">
+                        <Field
+                          error={err("model")}
+                          help={model.help}
+                          helpId={modelHelpId}
+                          id={`${base}-${i}-model-error`}
                         >
-                          <Trash2Icon />
-                        </Button>
-                      )}
-                    </td>
-                  </tr>
+                          <Input
+                            aria-describedby={
+                              eid("model") ?? (model.help ? modelHelpId : undefined)
+                            }
+                            aria-invalid={err("model") ? true : undefined}
+                            aria-label={`Model of ${row.name || "the new agent"}`}
+                            autoComplete="off"
+                            list={
+                              model.suggestions.length > 0 ? `${base}-opencode-models` : undefined
+                            }
+                            onChange={(e) => update(i, { model: e.target.value })}
+                            placeholder="Harness default"
+                            size="sm"
+                            spellCheck={false}
+                            value={row.model}
+                          />
+                          <FieldSource field="model" row={row} />
+                        </Field>
+                      </td>
+                      <td className="py-2 pe-2">
+                        {row.removable && (
+                          <Button
+                            aria-label={`Remove ${row.name || "the new agent"}`}
+                            onClick={() => setRows((r) => r.filter((_, j) => j !== i))}
+                            size="icon-sm"
+                            variant="ghost-muted"
+                          >
+                            <Trash2Icon />
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                    <RepoOverride row={row} />
+                  </Fragment>
                 );
               })}
             </tbody>
@@ -408,7 +460,9 @@ export function Team() {
             Add agent
           </Button>
           <span className={cn("ms-auto text-muted-foreground text-xs", dirty && "text-foreground")}>
-            {dirty ? "Unsaved changes" : "Saved in .harnessd/config.toml"}
+            {dirty
+              ? "Unsaved changes"
+              : `Saved in ${sourcesProject === undefined ? ".harnessd/config.toml" : sourcePath("project", "", sourcesProject)}`}
           </span>
           <Button
             disabled={!dirty || saving}

@@ -31,7 +31,7 @@ test("parseRoute reads the view from the hash, and Studio is the default view (M
   assert.deepEqual(parseRoute("#/coordinator", ROUTES), { view: "coordinator" });
   assert.deepEqual(parseRoute("#/team", ROUTES), { view: "team" });
   assert.deepEqual(parseRoute("#/logs", ROUTES), { view: "logs" });
-  assert.deepEqual(parseRoute("#/settings", ROUTES), { view: "settings", page: "harnesses" });
+  assert.deepEqual(parseRoute("#/settings", ROUTES), { view: "settings", page: "connections" });
 });
 
 test("parseRoute keeps the open doc's path under the Docs view (MET-1045)", () => {
@@ -76,14 +76,17 @@ test("hrefFor and parseRoute agree", () => {
   }
 });
 
-test("Settings has three pages, Harnesses by default", () => {
-  assert.deepEqual(parseRoute("#/settings", ROUTES), { view: "settings", page: "harnesses" });
+test("Settings has three pages, Connections by default (MET-1037)", () => {
+  assert.deepEqual(parseRoute("#/settings", ROUTES), { view: "settings", page: "connections" });
   assert.deepEqual(parseRoute("#/settings/connections", ROUTES), {
     view: "settings",
     page: "connections",
   });
   assert.deepEqual(parseRoute("#/settings/team", ROUTES), { view: "settings", page: "team" });
-  assert.deepEqual(parseRoute("#/settings/nope", ROUTES), { view: "settings", page: "harnesses" });
+  assert.deepEqual(parseRoute("#/settings/nope", ROUTES), {
+    view: "settings",
+    page: "connections",
+  });
   assert.equal(hrefFor({ view: "settings", page: "team" }, ROUTES), "#/settings/team");
 });
 
@@ -94,12 +97,12 @@ test("the settings row's own path drives links and parsing", () => {
   ] as const satisfies ReadonlyArray<Pick<RouteEntry, "id" | "path">>;
   assert.equal(hrefFor({ view: "settings", page: "team" }, renamed), "#/preferences/team");
   assert.deepEqual(parseRoute("#/preferences/team", renamed), { view: "settings", page: "team" });
-  assert.deepEqual(parseRoute("#/preferences", renamed), { view: "settings", page: "harnesses" });
+  assert.deepEqual(parseRoute("#/preferences", renamed), { view: "settings", page: "connections" });
   assert.deepEqual(parseRoute("#/preferences/nope", renamed), {
     view: "settings",
-    page: "harnesses",
+    page: "connections",
   });
-  assert.equal(hrefFor({ view: "settings" }, renamed), "#/preferences/harnesses");
+  assert.equal(hrefFor({ view: "settings" }, renamed), "#/preferences/connections");
   assert.equal(hrefFor({ view: "board" }, renamed), "#/board");
 });
 
@@ -122,7 +125,7 @@ test("an exact table path wins over the settings sub-pages", () => {
   assert.equal(hrefFor({ view: "team" }, withTeam), "#/settings/agents");
   assert.deepEqual(parseRoute("#/settings/agents", withTeam), { view: "team" });
   assert.deepEqual(parseRoute("#/settings/team", withTeam), { view: "settings", page: "team" });
-  assert.deepEqual(parseRoute("#/settings", withTeam), { view: "settings", page: "harnesses" });
+  assert.deepEqual(parseRoute("#/settings", withTeam), { view: "settings", page: "connections" });
 });
 
 test("firstRoute opens Settings → Harnesses on first launch while a required check blocks", () => {
@@ -176,4 +179,38 @@ test("firstRoute treats a hash with only the Project prefix as no view", () => {
   assert.deepEqual(firstRoute("#/p/web", loop), { view: "settings", page: "harnesses" });
   assert.deepEqual(firstRoute("#/p/web/", loop), { view: "settings", page: "harnesses" });
   assert.equal(firstRoute("#/p/web/board", loop), undefined);
+});
+
+test("the Global settings scope is a flag in the settings hash (MET-1037)", () => {
+  assert.deepEqual(parseRoute("#/settings/connections?scope=global", ROUTES), {
+    view: "settings",
+    page: "connections",
+    scope: "global",
+  });
+  assert.deepEqual(parseRoute("#/p/web/settings/harnesses?scope=global", ROUTES), {
+    view: "settings",
+    page: "harnesses",
+    scope: "global",
+  });
+  assert.deepEqual(parseRoute("#/settings?scope=global", ROUTES), {
+    view: "settings",
+    page: "connections",
+    scope: "global",
+  });
+  // No flag, or another value: the Project (or repo) scope, with no scope key.
+  assert.deepEqual(parseRoute("#/settings/team", ROUTES), { view: "settings", page: "team" });
+  assert.deepEqual(parseRoute("#/settings/team?scope=web", ROUTES), {
+    view: "settings",
+    page: "team",
+  });
+  // The flag belongs to Settings only.
+  assert.deepEqual(parseRoute("#/board?scope=global", ROUTES), { view: "board" });
+});
+
+test("hrefFor writes the Global flag, and parseRoute reads it back (MET-1037)", () => {
+  const global = { view: "settings", page: "connections", scope: "global" } as const;
+  assert.equal(hrefFor(global, ROUTES), "#/settings/connections?scope=global");
+  assert.equal(hrefFor(global, ROUTES, "web"), "#/p/web/settings/connections?scope=global");
+  assert.deepEqual(parseRoute(hrefFor(global, ROUTES, "web"), ROUTES), global);
+  assert.equal(hrefFor({ view: "settings", page: "team" }, ROUTES, "web"), "#/p/web/settings/team");
 });

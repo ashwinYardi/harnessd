@@ -42,9 +42,24 @@ export function StateIcon({ state }: { state: Check["state"] }) {
   );
 }
 
-/** One check: its id, detail and, when it is not ok, the fix. A secret's fix points at its field. */
-export function CheckLine({ check }: { check: Check }) {
-  const inline = secretFix(check);
+/**
+ * One check: its id, detail and, when it is not ok, the fix. A secret's fix points at its
+ * field when the card holds it; on a Project's or the repo's card the secret lives in Global
+ * scope (MET-1037), so the fix names that scope.
+ */
+export function CheckLine({
+  check,
+  inlineSecret = true,
+}: {
+  check: Check;
+  inlineSecret?: boolean;
+}) {
+  const inline = inlineSecret
+    ? secretFix(check)
+    : check.fix.replace(
+        / in Settings, Connections, (Linear|Slack)\./,
+        " in Settings, Global scope, Connections, $1.",
+      );
   return (
     <li className="flex items-start gap-2.5 py-2">
       <StateIcon state={check.state} />

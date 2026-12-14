@@ -1,10 +1,12 @@
 // Settings → Connections (MET-28): GitHub, Linear, Slack, git, the port and the skill pack,
-// each with its doctor checks, the fix for a failure and Check again. Linear and Slack take
-// their secret in a write-only field (MET-33). No secret is ever shown. Under a Project
-// (MET-410), the page shows the Project's own task source and its connection checks, read
-// through its scoped routes (review R1), and its own Linear key card (MET-409); the daemon's
-// shared secret fields stay, and one plain line names what remains shared. The Project's
-// adopted Linear mapping shows read-only under its Linear card (MET-461).
+// each with its doctor checks, the fix for a failure and Check again. No secret is ever
+// shown. The page follows the Settings scope (MET-1037, D-091):
+// - Global: the gh sign-in, the global Linear key, the Slack webhook, the port and the skill
+//   pack. The keys take their secret in a write-only field (MET-33). No task source.
+// - A Project: its task source, read-only (D-093), its own Linear key card (MET-409), its
+//   adopted Linear mapping (MET-461) and its repo checks, read through its scoped routes.
+// - The legacy repo: the task source the repo layer holds, which it saves as today, and
+//   the repo checks.
 import type { LinearLimitView } from "@harnessd/shared";
 import { RotateCwIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -21,20 +23,21 @@ import {
 import { Skeleton } from "../../components/ui/skeleton.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import type { Status } from "../../hooks/useStatus.ts";
-import { useStatus } from "../../hooks/useStatus.ts";
-import { type TaskSourceState, useTaskSource } from "../../hooks/useTaskSource.ts";
+import type { TaskSourceState } from "../../hooks/useTaskSource.ts";
 import { linearLimitText, linearUsageText } from "../../lib/limits.ts";
 import { type SecretId, type SecretSpec, type SecretState, secretFor } from "../../lib/secrets.ts";
 import { connectionService } from "../../lib/services.ts";
-import { connectionCards } from "../../lib/setup.ts";
+import { type ConnectionCard, connectionCards } from "../../lib/setup.ts";
 import { checksFor } from "../../lib/task-source.ts";
-import { readProjectStatus, readSecrets } from "../../setupApi.ts";
-import { StudioEmptyState, StudioErrorState } from "../common.tsx";
+import { readSecrets } from "../../setupApi.ts";
+import { StudioErrorState } from "../common.tsx";
 import { LinearMapping } from "./LinearMapping.tsx";
 import { ProjectKey } from "./ProjectKey.tsx";
 import { CheckLine, StateBadge } from "./parts.tsx";
 import { SecretField } from "./SecretField.tsx";
+import { type SettingsScope, scopeChecks } from "./scope.ts";
 import { TaskSourceCard } from "./TaskSourceCard.tsx";
+import { ValueSource } from "./ValueSource.tsx";
 
 const LABEL = { ok: "OK", warn: "Warning", fail: "Failing", missing: "Not set up" } as const;
 
@@ -93,32 +96,210 @@ function LinearLimit({ linear, now }: { linear: LinearLimitView | undefined; now
   );
 }
 
+/** The cards each scope shows: the daemon's in Global, the repo's in a Project or repo. */
+const GLOBAL_CARDS: ReadonlySet<ConnectionCard["id"]> = new Set([
+  "github",
+  "linear",
+  "slack",
+  "port",
+  "skills",
+]);
+const LOCAL_CARDS: ReadonlySet<ConnectionCard["id"]> = new Set(["github", "linear", "git"]);
+
+/** GitHub splits across scopes: the sign-in is the daemon's, push rights and CI the repo's. */
+const ABOUT: Partial<Record<ConnectionCard["id"], { global: string; local: string }>> = {
+  github: { global: "The gh CLI and its sign-in", local: "Push rights and required checks" },
+  linear: { global: "The global API key", local: "API key, team and workflow states" },
+};
+
+/** The config key a card's value comes from, for its value-source label. */
+const CARD_FIELD: Partial<Record<ConnectionCard["id"], string>> = { port: "daemon.port" };
+
+const LOADING = (
+  <div className="grid gap-3 sm:grid-cols-2" aria-hidden="true">
+    {["a", "b", "c", "d", "e", "f"].map((k) => (
+      <Skeleton className="h-36" key={k} shape="card" />
+    ))}
+  </div>
+);
+
 export function Connections({
-  project,
+  scope,
   status,
   taskSource,
   linear: linearLimit,
   now = new Date(),
 }: {
-  project?: string | undefined;
+  /** The Settings scope (MET-1037): its checks are in `status`. */
+  scope: SettingsScope;
+  /** The scope's checks: the daemon's for Global and the repo, the Project's own for one. */
   status: Status;
+  /** The scope's task source: the repo's or the Project's. Global shows none. */
   taskSource?: TaskSourceState | undefined;
   /** The loop's Linear limit (MET-424), shown on the Linear card while it holds. */
   linear?: LinearLimitView | undefined;
   now?: Date;
 }) {
-  const linear = secretFor("linear");
   const limit = <LinearLimit linear={linearLimit} now={now} />;
-  // The selected Project's page reads its own scoped routes; it is keyed by the Project, so
-  // a switch rebuilds it and no data from the old one shows (MET-410, review R1).
-  if (project !== undefined && linear !== undefined) {
-    return <ProjectConnections key={project} limit={limit} project={project} spec={linear} />;
+  if (scope.kind === "project") {
+    const spec = secretFor("linear");
+    if (spec === undefined) return null;
+    return (
+      <ProjectConnections
+        limit={limit}
+        project={scope.name}
+        scoped={status}
+        spec={spec}
+        taskSource={taskSource}
+      />
+    );
   }
-  return <GlobalConnections limit={limit} status={status} taskSource={taskSource} />;
+  if (scope.kind === "global") return <GlobalConnections limit={limit} status={status} />;
+  return <RepoConnections limit={limit} status={status} taskSource={taskSource} />;
 }
 
-/** The daemon's page: the workspace checks, the global Linear and Slack keys (MET-33). */
-function GlobalConnections({
+/** One connection card: its state, its checks, Check again and, in Global, its secret. */
+function ConnectionCardView({
+  card,
+  status,
+  local,
+  children,
+  secret,
+}: {
+  card: ConnectionCard;
+  status: Status;
+  /** A Project's or the repo's card: a secret fix points at Global scope. */
+  local: boolean;
+  children?: React.ReactNode;
+  secret?: React.ReactNode;
+}) {
+  const logo = connectionService(card.id);
+  const field = CARD_FIELD[card.id];
+  const about = ABOUT[card.id]?.[local ? "local" : "global"] ?? card.about;
+  return (
+    <Card className="shadow-[var(--shadow-1)]">
+      <CardHeader className="pb-1">
+        <div className="min-w-0 flex-1">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            {logo && <ServiceLogo service={logo} />}
+            {card.title}
+            {/* A card with no check in this scope claims no state. */}
+            {card.checks.length > 0 && (
+              <StateBadge state={card.state}>{LABEL[card.state]}</StateBadge>
+            )}
+          </CardTitle>
+          <CardDescription className="flex flex-wrap items-baseline gap-x-2">
+            {about}
+            {field && <ValueSource field={field} />}
+          </CardDescription>
+        </div>
+        {card.state !== "ok" && (
+          <Button
+            aria-label={`Check ${card.title} again`}
+            disabled={status.checking}
+            onClick={() => void status.recheck()}
+            size="sm"
+            variant="ghost-muted"
+          >
+            {status.checking ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
+            Check again
+          </Button>
+        )}
+      </CardHeader>
+      <CardContent>
+        {children}
+        {card.checks.length === 0 ? (
+          <p className="py-2 text-muted-foreground text-xs">
+            {local || card.id !== "linear"
+              ? "No check ran for this connection."
+              : "Each Project checks its own key, team and states in its scope."}
+          </p>
+        ) : (
+          <ul className="divide-y">
+            {card.checks.map((c) => (
+              <CheckLine check={c} inlineSecret={!local} key={c.id} />
+            ))}
+          </ul>
+        )}
+        {secret}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Failing cards first: the order is fixed after each full run of the checks. */
+function useSortedCards(status: Status, cards: ConnectionCard[]): ConnectionCard[] {
+  const byOrder = useCardOrder(status.loads, () =>
+    [...cards].sort((a, b) => Number(a.state === "ok") - Number(b.state === "ok")).map((c) => c.id),
+  );
+  return [...cards].sort((a, b) => byOrder(a.id, b.id));
+}
+
+/**
+ * Global scope: the daemon's own connections, read only through global routes (the status
+ * engine and the secret routes), so it never needs a Project. The global Linear and Slack
+ * keys take their secret here (MET-33).
+ */
+function GlobalConnections({ status, limit }: { limit: React.ReactNode; status: Status }) {
+  const s = status.status;
+  const { secrets, put, retry } = useSecrets();
+  const cards =
+    s.status === "ready"
+      ? connectionCards(scopeChecks({ kind: "global" }, s.data)).filter((c) =>
+          GLOBAL_CARDS.has(c.id),
+        )
+      : [];
+  const sorted = useSortedCards(status, cards);
+  if (s.status === "loading") return LOADING;
+  if (s.status === "error") {
+    return (
+      <StudioErrorState onRetry={status.retry} text={`Could not run the checks. ${s.error}`} />
+    );
+  }
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      {sorted.map((card) => {
+        const spec = secretFor(card.id);
+        return (
+          <ConnectionCardView
+            card={card}
+            key={card.id}
+            local={false}
+            secret={
+              spec && (
+                <SecretField
+                  onSaved={(state, checks) => {
+                    put(state);
+                    status.replace(spec.prefix, checks);
+                  }}
+                  onRetry={retry}
+                  spec={spec}
+                  state={
+                    secrets === undefined || secrets === "error"
+                      ? secrets
+                      : (secrets[spec.id] ?? {
+                          id: spec.id,
+                          set: false,
+                          source: null,
+                          stored: false,
+                        })
+                  }
+                  title={card.title}
+                />
+              )
+            }
+            status={status}
+          >
+            {card.id === "linear" && limit}
+          </ConnectionCardView>
+        );
+      })}
+    </div>
+  );
+}
+
+/** The legacy loop's repo scope: the repo's task source, saved as today, and its checks. */
+function RepoConnections({
   status,
   taskSource,
   limit,
@@ -128,127 +309,72 @@ function GlobalConnections({
   taskSource?: TaskSourceState | undefined;
 }) {
   const s = status.status;
-  const { secrets, put, retry } = useSecrets();
   const cards =
     s.status === "ready"
-      ? connectionCards(checksFor(s.data, taskSource?.source) ?? []).filter(
-          (c) => !(c.id === "linear" && taskSource?.source === "markdown"),
+      ? connectionCards(
+          scopeChecks({ kind: "repo", name: "" }, checksFor(s.data, taskSource?.source) ?? []),
+        ).filter(
+          (c) => LOCAL_CARDS.has(c.id) && !(c.id === "linear" && taskSource?.source === "markdown"),
         )
       : [];
-  const byOrder = useCardOrder(status.loads, () =>
-    [...cards].sort((a, b) => Number(a.state === "ok") - Number(b.state === "ok")).map((c) => c.id),
-  );
-  if (s.status === "loading") {
-    return (
-      <div className="grid gap-3 sm:grid-cols-2" aria-hidden="true">
-        {["a", "b", "c", "d", "e", "f"].map((k) => (
-          <Skeleton className="h-36" key={k} shape="card" />
-        ))}
-      </div>
-    );
-  }
+  const sorted = useSortedCards(status, cards);
+  if (s.status === "loading") return LOADING;
   if (s.status === "error") {
     return (
       <StudioErrorState onRetry={status.retry} text={`Could not run the checks. ${s.error}`} />
     );
   }
-  if (cards.length === 0) {
-    return <StudioEmptyState>No connection check has run yet.</StudioEmptyState>;
-  }
   return (
     <div className="grid gap-3 sm:grid-cols-2">
+      <SharedNote legacy />
       {taskSource && (
         <TaskSourceCard
           checks={s.status === "ready" ? s.data.filter((c) => c.id.startsWith("tasks.")) : []}
           taskSource={taskSource}
         />
       )}
-      {[...cards]
-        .sort((a, b) => byOrder(a.id, b.id))
-        .map((card) => {
-          const spec = secretFor(card.id);
-          const logo = connectionService(card.id);
-          return (
-            <Card className="shadow-[var(--shadow-1)]" key={card.id}>
-              <CardHeader className="pb-1">
-                <div className="min-w-0 flex-1">
-                  <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-                    {logo && <ServiceLogo service={logo} />}
-                    {card.title}
-                    <StateBadge state={card.state}>{LABEL[card.state]}</StateBadge>
-                  </CardTitle>
-                  <CardDescription>{card.about}</CardDescription>
-                </div>
-                {card.state !== "ok" && (
-                  <Button
-                    aria-label={`Check ${card.title} again`}
-                    disabled={status.checking}
-                    onClick={() => void status.recheck()}
-                    size="sm"
-                    variant="ghost-muted"
-                  >
-                    {status.checking ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
-                    Check again
-                  </Button>
-                )}
-              </CardHeader>
-              <CardContent>
-                {card.id === "linear" && limit}
-                {card.checks.length === 0 ? (
-                  <p className="py-2 text-muted-foreground text-xs">
-                    No check ran for this connection.
-                  </p>
-                ) : (
-                  <ul className="divide-y">
-                    {card.checks.map((c) => (
-                      <CheckLine check={c} key={c.id} />
-                    ))}
-                  </ul>
-                )}
-                {spec && (
-                  <SecretField
-                    onSaved={(state, checks) => {
-                      put(state);
-                      status.replace(spec.prefix, checks);
-                    }}
-                    onRetry={retry}
-                    spec={spec}
-                    state={
-                      secrets === undefined || secrets === "error"
-                        ? secrets
-                        : (secrets[spec.id] ?? {
-                            id: spec.id,
-                            set: false,
-                            source: null,
-                            stored: false,
-                          })
-                    }
-                    title={card.title}
-                  />
-                )}
-              </CardContent>
-            </Card>
-          );
-        })}
+      {sorted.map((card) => (
+        <ConnectionCardView card={card} key={card.id} local status={status}>
+          {card.id === "linear" && limit}
+        </ConnectionCardView>
+      ))}
     </div>
   );
 }
 
-/** The selected Project's page (MET-410, review R1): its task source, its key and its checks. */
+/** One plain line: the daemon's own connections live in Global scope. */
+function SharedNote({ legacy = false }: { legacy?: boolean }) {
+  // The legacy loop has no Projects, so its line names only the Global scope.
+  return legacy ? (
+    <p className="text-muted-foreground text-xs sm:col-span-2" data-slot="connections-global">
+      The GitHub sign-in, the Linear key, the Slack webhook, the port and the skill pack are in
+      Global scope. Pick Global in Scope to change them.
+    </p>
+  ) : (
+    <p className="text-muted-foreground text-xs sm:col-span-2" data-slot="connections-project">
+      The GitHub sign-in, the global Linear key, the Slack webhook, the port and the skill pack are
+      shared by all Projects. Pick Global in Scope to change them.
+    </p>
+  );
+}
+
+/**
+ * A Project's scope (MET-410, review R1): its task source, its key, its mapping and its
+ * repo checks, all from its scoped routes. Settings keys it by the Project.
+ */
 function ProjectConnections({
   project,
   spec,
   limit,
+  scoped,
+  taskSource,
 }: {
   project: string;
   spec: SecretSpec;
   limit: React.ReactNode;
+  scoped: Status;
+  taskSource?: TaskSourceState | undefined;
 }) {
-  const scoped = useStatus(useCallback(() => readProjectStatus(project), [project]));
-  // The hook reads this Project's scoped task-source route (review R1); the owner is keyed
-  // by the Project, so a switch rebuilds it and the three states reset.
-  const taskSource = useTaskSource(undefined, true);
-  const { secrets, put, retry } = useSecrets();
   const [mappingReads, setMappingReads] = useState(0);
   const s = scoped.status;
   const linearChecks = s.status === "ready" ? s.data.filter((c) => c.id.startsWith("linear.")) : [];
@@ -257,20 +383,15 @@ function ProjectConnections({
   // Project's own answer never moves a card.
   const cards =
     s.status === "ready"
-      ? connectionCards(checksFor(s.data, taskSource.source) ?? []).filter((c) => c.id !== "linear")
+      ? connectionCards(
+          scopeChecks(
+            { kind: "project", name: project },
+            checksFor(s.data, taskSource?.source) ?? [],
+          ),
+        ).filter((c) => LOCAL_CARDS.has(c.id) && c.id !== "linear")
       : [];
-  const byOrder = useCardOrder(scoped.loads, () =>
-    [...cards].sort((a, b) => Number(a.state === "ok") - Number(b.state === "ok")).map((c) => c.id),
-  );
-  if (s.status === "loading") {
-    return (
-      <div className="grid gap-3 sm:grid-cols-2" aria-hidden="true">
-        {["a", "b", "c", "d", "e", "f"].map((k) => (
-          <Skeleton className="h-36" key={k} shape="card" />
-        ))}
-      </div>
-    );
-  }
+  const sorted = useSortedCards(scoped, cards);
+  if (s.status === "loading") return LOADING;
   if (s.status === "error") {
     return (
       <StudioErrorState onRetry={scoped.retry} text={`Could not run the checks. ${s.error}`} />
@@ -278,16 +399,15 @@ function ProjectConnections({
   }
   return (
     <div className="grid gap-3 sm:grid-cols-2">
-      <p className="text-muted-foreground text-xs sm:col-span-2" data-slot="connections-project">
-        The GitHub sign-in, the Slack webhook, the port and the skill pack are the daemon’s, shared
-        by all Projects.
-      </p>
-      <TaskSourceCard
-        checks={s.status === "ready" ? s.data.filter((c) => c.id.startsWith("tasks.")) : []}
-        readOnly
-        taskSource={taskSource}
-      />
-      <Card className="shadow-[var(--shadow-1)]">
+      <SharedNote />
+      {taskSource && (
+        <TaskSourceCard
+          checks={s.data.filter((c) => c.id.startsWith("tasks."))}
+          readOnly
+          taskSource={taskSource}
+        />
+      )}
+      <Card className="shadow-[var(--shadow-1)] sm:col-span-2">
         <CardHeader className="pb-1">
           <CardTitle className="flex items-center gap-2 text-base">
             <ServiceLogo service="linear" />
@@ -316,79 +436,14 @@ function ProjectConnections({
         </CardContent>
       </Card>
       {/* The adopted mapping (MET-461): read-only, with Propose again. */}
-      {taskSource.source !== "markdown" && (
+      {taskSource?.source !== "markdown" && (
         // Keyed by the key changes: a saved or removed key rebuilds the card, which reads the
         // mapping again (review R2).
         <LinearMapping key={mappingReads} project={project} />
       )}
-      {[...cards]
-        .sort((a, b) => byOrder(a.id, b.id))
-        .map((card) => {
-          // Only the Slack webhook is a daemon-wide secret; the Project's Linear key has its
-          // card above, and GitHub takes no secret here.
-          const specOf = card.id === "slack" ? secretFor(card.id) : undefined;
-          const logo = connectionService(card.id);
-          return (
-            <Card className="shadow-[var(--shadow-1)]" key={card.id}>
-              <CardHeader className="pb-1">
-                <div className="min-w-0 flex-1">
-                  <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-                    {logo && <ServiceLogo service={logo} />}
-                    {card.title}
-                    <StateBadge state={card.state}>{LABEL[card.state]}</StateBadge>
-                  </CardTitle>
-                  <CardDescription>{card.about}</CardDescription>
-                </div>
-                {card.state !== "ok" && (
-                  <Button
-                    aria-label={`Check ${card.title} again`}
-                    disabled={scoped.checking}
-                    onClick={() => void scoped.recheck()}
-                    size="sm"
-                    variant="ghost-muted"
-                  >
-                    {scoped.checking ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
-                    Check again
-                  </Button>
-                )}
-              </CardHeader>
-              <CardContent>
-                {card.checks.length === 0 ? (
-                  <p className="py-2 text-muted-foreground text-xs">
-                    No check ran for this connection.
-                  </p>
-                ) : (
-                  <ul className="divide-y">
-                    {card.checks.map((c) => (
-                      <CheckLine check={c} key={c.id} />
-                    ))}
-                  </ul>
-                )}
-                {specOf && (
-                  <SecretField
-                    onSaved={(state, checks) => {
-                      put(state);
-                      scoped.replace(specOf.prefix, checks);
-                    }}
-                    onRetry={retry}
-                    spec={specOf}
-                    state={
-                      secrets === undefined || secrets === "error"
-                        ? secrets
-                        : (secrets[specOf.id] ?? {
-                            id: specOf.id,
-                            set: false,
-                            source: null,
-                            stored: false,
-                          })
-                    }
-                    title={card.title}
-                  />
-                )}
-              </CardContent>
-            </Card>
-          );
-        })}
+      {sorted.map((card) => (
+        <ConnectionCardView card={card} key={card.id} local status={scoped} />
+      ))}
     </div>
   );
 }

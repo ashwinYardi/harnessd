@@ -2,6 +2,7 @@
 // shared ones (MET-301); this module keeps the narrowing and the route calls.
 import type {
   Check,
+  ConfigSourcesAnswer,
   HarnessAction,
   HarnessCard,
   HarnessId,
@@ -221,6 +222,13 @@ export const readProjectTaskSource = (project: string) =>
   request<{ source: "linear" | "markdown"; configured: "linear" | "markdown" | null }>(
     `/api/projects/${encodeURIComponent(project)}/task-source`,
   );
+/**
+ * Where each merged config value comes from (MET-1037, D-091). The Global scope reads the
+ * global route, which never answers 409; a Project scope reads its own scoped route.
+ */
+export const readGlobalConfigSources = () => request<ConfigSourcesAnswer>("/api/config/sources");
+export const readProjectConfigSources = (project: string) =>
+  request<ConfigSourcesAnswer>(`/api/projects/${encodeURIComponent(project)}/config/sources`);
 /**
  * A Project's own Linear key (MET-409): write-only, and bound to the Project the path names,
  * never the mutable selection, so a switch while a save is in flight cannot move it.

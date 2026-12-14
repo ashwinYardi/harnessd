@@ -14,6 +14,8 @@ let loopFails = false;
 /** Extra fields for the /api/loop answer, such as a Linear limit (MET-424). */
 let loopExtra: Record<string, unknown> = {};
 let gate: Promise<void> | undefined;
+/** The Projects GET /api/projects answers (MET-1037); empty is the legacy loop. */
+let projects: Array<{ name: string; repos: string[]; workingRepo: string; state: string }> = [];
 let calls: string[];
 let container: HTMLDivElement | undefined;
 let root: Root | undefined;
@@ -27,6 +29,32 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
   }
   const path = url.replace(/^https?:\/\/[^/]+/, "");
   calls.push(`${init?.method ?? "GET"} ${path}`);
+  // MET-1037: the Project reads, the value sources and the harness cards.
+  if (path === "/api/projects") return json(projects.length ? { projects } : {});
+  if (path === "/api/config/sources") return json({ sources: GLOBAL_SOURCES });
+  const scoped = /^\/api\/projects\/([^/]+)(\/.*)$/.exec(path);
+  if (scoped) {
+    const rest = scoped[2];
+    if (rest === "/config/sources") return json({ sources: PROJECT_SOURCES });
+    if (rest === "/status")
+      return json({
+        checks: [
+          { id: "linear.key", state: "ok", detail: "Key set", fix: "" },
+          { id: "github.push", state: "ok", detail: "demo/web: WRITE", fix: "" },
+          { id: "config", state: "ok", detail: "ok", fix: "" },
+        ],
+      });
+    if (rest === "/task-source") return json({ source: "linear", configured: "linear" });
+    if (rest === "/linear/adoption")
+      return json({ team_id: "OPS", states: { ready: "Todo" }, adopted: true });
+    if (rest === "/team") return json({ agents: TEAM, revision: "r1" });
+    if (rest === "/loop") return json({ state: "running", blocking: [], repo: "web" });
+    if (rest === "/agents") return json({ agents: [], maxConcurrent: 3 });
+    if (rest === "/board") return json({ fetchedAt: new Date().toISOString(), issues: [] });
+    if (rest === "/coordinator/messages") return json({ threadId: "t", version: 1, items: [] });
+    if (rest === "/coordinator/state") return json({ state: "idle", openCount: 0 });
+    return json({});
+  }
   if (path === "/api/task-source") {
     if (init?.method === "POST") source = JSON.parse(String(init.body)).source;
     return json({ source, configured: source });
@@ -50,10 +78,50 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
   if (path === "/api/board") return json({ fetchedAt: new Date().toISOString(), issues: [] });
   if (path === "/api/logs") return json({ lines: [] });
   if (path === "/api/pause") return json({ paused: false });
-  if (path === "/api/harnesses") return json({ harnesses: [] });
+  if (path === "/api/harnesses") return json({ harnesses: [HARNESS_CARD] });
   if (path === "/api/coordinator/messages") return json({ threadId: "t", version: 1, items: [] });
   if (path === "/api/coordinator/state") return json({ state: "idle", openCount: 0 });
   return json({});
+};
+
+const GLOBAL_SOURCES = {
+  task_source: "default",
+  "daemon.port": "global",
+  "harnesses.codex.bin": "global",
+};
+const PROJECT_SOURCES = {
+  task_source: "project",
+  "linear.team_id": "project",
+  "linear.project": "project",
+  "linear.milestone": "project",
+  "linear.area_labels": "project",
+  "linear.adopted_at": "project",
+  "linear.states.backlog": "project",
+  "linear.states.ready": "project",
+  "linear.states.in_progress": "project",
+  "linear.states.in_review": "project",
+  "linear.states.done": "project",
+  "linear.states.needs_input": "project",
+  "linear.states.canceled": "project",
+  "agents.backend.role": "default",
+  "agents.backend.harness": "project",
+  "agents.backend.model": "repo",
+  "agents.qa.role": "default",
+  "agents.qa.harness": "global",
+  "agents.qa.model": "agent",
+};
+const TEAM = [
+  { name: "backend", role: "backend", harness: "codex", model: "repo-model" },
+  { name: "qa", role: "qa", harness: "claude-code", model: "" },
+];
+const HARNESS_CARD = {
+  id: "codex",
+  name: "Codex",
+  required: true,
+  bin: "/opt/codex",
+  checks: [{ id: "harness.codex.cli", state: "ok", detail: "1.0.0 (/opt/codex)", fix: "" }],
+  commands: { install: "", update: "", signin: "" },
+  job: null,
 };
 
 beforeEach(() => {
@@ -62,6 +130,7 @@ beforeEach(() => {
   loopFails = false;
   loopExtra = {};
   calls = [];
+  projects = [];
   vi.stubGlobal(
     "EventSource",
     class {
@@ -199,4 +268,186 @@ test("with no Linear limit, no page says Linear is limited (MET-424)", async () 
   await settle();
   expect(container.querySelector('[data-slot="linear-limit"]')).toBeNull();
   expect(container.textContent).not.toContain("Linear limited");
+});
+
+// --- MET-1037: the Settings scope picker and the value-source labels -----------------
+
+const PROJECT_ROWS = [
+  // Out of name order on purpose: the picker sorts them.
+  { name: "web", repos: ["/work/web"], workingRepo: "/work/web", state: "running" },
+  { name: "api", repos: ["/work/api"], workingRepo: "/work/api", state: "running" },
+];
+
+async function renderAt(hash: string) {
+  location.hash = hash;
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<App />);
+  });
+  for (let i = 0; i < 4; i++) await settle();
+}
+
+const picker = () =>
+  document.querySelector<HTMLButtonElement>(
+    '[data-slot="settings-scope"] [data-slot="select-trigger"]',
+  );
+
+/** The scope names the open picker lists, in order. */
+async function scopeNames(): Promise<string[]> {
+  await act(async () => {
+    picker()?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const popup = picker()?.getAttribute("aria-controls");
+  const items = popup
+    ? [
+        ...(document
+          .getElementById(popup)
+          ?.querySelectorAll<HTMLElement>('[data-slot="select-item"]') ?? []),
+      ]
+    : [];
+  return items.map((el) => el.querySelector('[data-slot="scope-name"]')?.textContent ?? "");
+}
+
+/** Each sub-nav's links: the desktop column and the mobile row list the same pages. */
+const subNav = () => {
+  const navs = [...(container?.querySelectorAll('nav[aria-label="Settings pages"]') ?? [])].map(
+    (nav) => [...nav.querySelectorAll("a")].map((a) => a.textContent ?? ""),
+  );
+  expect(navs.length).toBe(2);
+  expect(navs[1]).toEqual(navs[0]);
+  return navs[0] ?? [];
+};
+
+test("the picker lists Global, then each Project in name order, and the selected Project is the default", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/connections");
+  expect(picker()?.textContent).toContain("web");
+  expect(await scopeNames()).toEqual(["Global", "api", "web"]);
+});
+
+test("the legacy loop's picker lists Global and the repo, and the repo is the default", async () => {
+  await renderAt("#/settings/connections");
+  expect(picker()?.textContent).toContain("harnessd");
+  expect(await scopeNames()).toEqual(["Global", "harnessd"]);
+});
+
+test("Global scope has no task source and no Linear mapping, and calls only global routes", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/connections?scope=global");
+  expect(picker()?.textContent).toContain("Global");
+  expect(container?.querySelector('[data-slot="task-source"]')).toBeNull();
+  expect(container?.querySelector('[data-slot="linear-mapping"]')).toBeNull();
+  expect(calls).toContain("GET /api/config/sources");
+  // No Project settings read: no scoped status, task source, sources or team.
+  expect(
+    calls.filter((c) => /\/api\/projects\/[^/]+\/(status|task-source|config|team|linear)/.test(c)),
+  ).toEqual([]);
+  expect(subNav()).toEqual(["Harnesses", "Connections"]);
+});
+
+test("Project scope shows the task source, read-only, and the Linear mapping", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/connections");
+  const card = container?.querySelector('[data-slot="task-source"]');
+  expect(card).not.toBeNull();
+  expect(card?.querySelector("fieldset")?.hasAttribute("disabled")).toBe(true);
+  expect(container?.querySelector('[data-slot="linear-mapping"]')).not.toBeNull();
+  expect(calls).toContain("GET /api/projects/web/config/sources");
+  expect(calls).not.toContain("GET /api/config/sources");
+});
+
+test("Harnesses is absent from the Project scope's sub-nav", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/connections");
+  expect(subNav()).toEqual(["Connections", "Team"]);
+  expect(subNav()).not.toContain("Harnesses");
+});
+
+const labels = (scope: Element | null | undefined) =>
+  [...(scope?.querySelectorAll<HTMLElement>('[data-slot="value-source"]') ?? [])].map(
+    (el) => el.querySelector('[data-slot="value-source-label"]')?.textContent ?? "",
+  );
+
+test("each rendered field shows its value source", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/connections");
+  // The task source and every Linear mapping field: from the Project (D-098).
+  expect(labels(container?.querySelector('[data-slot="task-source"]'))).toEqual(["from Project"]);
+  const mapping = labels(container?.querySelector('[data-slot="linear-mapping"]'));
+  expect(mapping.length).toBe(5 + 7);
+  expect(new Set(mapping)).toEqual(new Set(["from Project"]));
+});
+
+test("each Team field shows its source, and a repo override says so", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/team");
+  const rows = [
+    ...(container?.querySelectorAll<HTMLElement>('tbody tr:not([data-slot="repo-override"])') ??
+      []),
+  ];
+  expect(rows.map((r) => labels(r))).toEqual([
+    ["default", "from Project", "from repo"],
+    ["default", "from global", "from agent file"],
+  ]);
+  // One line under the overridden row, none under the other.
+  const notes = [...(container?.querySelectorAll('[data-slot="repo-override"]') ?? [])];
+  expect(notes.map((n) => n.textContent)).toEqual([
+    "This repo’s .harnessd/config.toml overrides the Project value for model.",
+  ]);
+  expect(rows[0]?.nextElementSibling).toBe(notes[0]);
+  // The path shows on hover and focus; screen readers get it as text.
+  const label = rows[0]?.querySelectorAll<HTMLElement>('[data-slot="value-source"]')[1];
+  expect(label?.tabIndex).toBe(0);
+  expect(label?.textContent).toContain("~/.harnessd/projects/web/config.toml");
+});
+
+test("Global scope labels the harness path and the port from the global layer", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/harnesses?scope=global");
+  expect(labels(container)).toEqual(["from global"]);
+  expect(container?.querySelector('[data-slot="value-source"]')?.textContent).toContain(
+    "~/.harnessd/config.toml",
+  );
+});
+
+test("picking Global keeps the Project, survives a reload, and picking a Project goes back", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/connections");
+  await scopeNames();
+  const item = (name: string) =>
+    [...document.querySelectorAll<HTMLElement>('[data-slot="select-item"]')].find(
+      (el) => el.querySelector('[data-slot="scope-name"]')?.textContent === name,
+    );
+  await act(async () => {
+    item("Global")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  for (let i = 0; i < 3; i++) await settle();
+  expect(location.hash).toBe("#/p/web/settings/connections?scope=global");
+  expect(container?.querySelector('[data-slot="task-source"]')).toBeNull();
+  await scopeNames();
+  await act(async () => {
+    item("web")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  for (let i = 0; i < 3; i++) await settle();
+  expect(location.hash).toBe("#/p/web/settings/connections");
+});
+
+test("the palette lists a Settings scope command for Global and each Project", async () => {
+  projects = PROJECT_ROWS;
+  await renderAt("#/p/web/settings/connections");
+  await act(async () => {
+    dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, ctrlKey: true, bubbles: true }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const text = document.body.textContent ?? "";
+  expect(text).toContain("Settings scope: Global");
+  expect(text).toContain("Settings scope: api");
+  expect(text).toContain("Settings scope: web");
 });
