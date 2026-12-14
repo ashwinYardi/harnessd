@@ -2806,6 +2806,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         linear,
         notifier,
         maxFailures: config.limits.qa_max_failures,
+        roles: config.roles,
         log,
         steps: {
           done: record.done,
@@ -3940,6 +3941,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         linear,
         notifier,
         maxFailures: maxRounds,
+        roles: config.roles,
         log,
         steps: {
           done: record.done,
@@ -4201,7 +4203,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     for (const issue of candidates) {
       if (pausedNow) break;
       if (s.inFlight.some((e) => e.issueId === issue.id)) continue;
-      const marker = readPartMarker(issue.description);
+      const marker = readPartMarker(issue.description, config.roles);
       if (options.studioBoard !== undefined && marker !== undefined)
         studioRoles.set(issue.id, marker.role);
       // An outside error holds this issue until its backoff ends (D-068).
@@ -4303,7 +4305,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // marked child (MET-217).
         const record = s.splits?.[issue.parentId];
         const children = (await linear.listChildren(issue.parentId)).filter((child) =>
-          record === undefined ? isWorkPart(child) : record.parts.includes(child.id),
+          record === undefined ? isWorkPart(child, config.roles) : record.parts.includes(child.id),
         );
         const parts: LinkedIssue[] = [];
         const pendingReview: LinkedIssue[] = [];
@@ -4424,7 +4426,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // A parent without a record that still has marked children is grilled afresh, and the old
     // children are left alone. One line names them before the grill (MET-217).
     if (shouldGrill && record === undefined) {
-      const oldParts = before.filter((child) => readPartMarker(child.description) !== undefined);
+      const oldParts = before.filter(
+        (child) => readPartMarker(child.description, config.roles) !== undefined,
+      );
       if (oldParts.length > 0) {
         log(`${issue.key}: old parts not reused: ${oldParts.map((child) => child.key).join(", ")}`);
       }
@@ -4689,7 +4693,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const markers = new Set(partIds(plan.parts));
       reuse = fresh.filter((child) => {
         if (beforeIds.has(child.id)) return false;
-        const marker = readPartMarker(child.description);
+        const marker = readPartMarker(child.description, config.roles);
         return (
           marker !== undefined &&
           kindOf(marker.role, config.roles) !== "qa" &&
@@ -4707,6 +4711,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       protectedPaths: config.merge.protected_paths,
       repos: projectRepos,
       project: await planProject(),
+      roles: config.roles,
     });
     if (state !== undefined) {
       state.splits ??= {};
@@ -4743,6 +4748,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         issue.id,
         formatSplitComment(result, plan.reason, warning?.line, {
           plan: plan.parts,
+          roles: config.roles,
           ...(projectRepos[0] === undefined ? {} : { workingRepo: projectRepos[0].name }),
         }),
       );
@@ -5061,7 +5067,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       await save();
     }
     const issues = (await linear.listReady()).filter(
-      (i) => readPartMarker(i.description) === undefined,
+      (i) => readPartMarker(i.description, config.roles) === undefined,
     );
     if (issues.length === 0) return;
     const context = await loadContext();
@@ -5621,6 +5627,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         linear,
         notifier,
         config: config.merge,
+        roles: config.roles,
         async reviewRequired(pr, entry) {
           // The labels are read at the gate, so one added after the split applies (D-084).
           try {

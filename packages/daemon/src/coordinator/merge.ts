@@ -11,7 +11,7 @@
 // - CI is green and both approvals name the PR head: `gh pr merge --squash --match-head-commit
 //   <approved sha>`, part to Done.
 // Once every part is merged, the QA sub-issue and the parent move to Done.
-import type { Issue, LinkedIssue, MergeConfig } from "@harnessd/shared";
+import type { Issue, LinkedIssue, MergeConfig, RoleMap } from "@harnessd/shared";
 import type {
   GitHub,
   PullRequestCheck,
@@ -207,6 +207,8 @@ export interface MergeDeps {
   qaRequired?: (pr: MergePr, entry: PendingMerge) => boolean | Promise<boolean>;
   /** `limits.qa_max_failures`: gate failures per parent before the human is asked (D-014). */
   maxFailures: number;
+  /** The Project's merged roles, to recognize custom part markers (D-101). */
+  roles?: RoleMap;
   /** The pause flag, re-read before each PR and right before each merge (MET-15). */
   paused: () => boolean | Promise<boolean>;
   /**
@@ -694,7 +696,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         return;
       }
     }
-    const parts = children.filter(isWorkPart);
+    const parts = children.filter((child) => isWorkPart(child, deps.roles));
     const merged = new Set(entry.prs.map((p) => p.partId));
     // A canceled part never gets a PR, so it must not hold the parent and QA open (MET-154).
     const open = parts.filter(

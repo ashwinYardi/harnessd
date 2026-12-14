@@ -1909,7 +1909,7 @@ export async function runQa(input: QaRunInput, deps: QaRunDeps): Promise<QaRunRe
             project.repos.some((entry) => (entry.qa.kind ?? "").trim() !== ""));
         const live = project === undefined ? isLiveQa(commands) : projectLive;
         if (tests.passed && live) {
-          const roleName = readPartMarker(part.description)?.role;
+          const roleName = readPartMarker(part.description, deps.roles)?.role;
           const role =
             roleName === undefined ? undefined : (deps.roles?.[roleName] ?? ROLE_PRESETS[roleName]);
           const area = roleHasUiArea(role) ? "frontend" : "backend";
@@ -2335,6 +2335,8 @@ export interface QaSettleDeps {
   notifier: Notifier;
   /** `limits.qa_max_failures`: failed rounds before the human is asked (D-014). */
   maxFailures: number;
+  /** The Project's merged roles, to recognize custom part markers (D-101). */
+  roles?: RoleMap;
   log?: (line: string) => void;
   /**
    * The steps a retry already finished, by the name the log gives them (MET-213, D-058).
@@ -2607,7 +2609,7 @@ export async function settleQa(
     const fix = r.fixCases ?? r.cases;
     if (fix !== undefined) feedback.cases = fix;
     feedbackEntries.push([feedback, r]);
-    const role = readPartMarker(r.part.description)?.role ?? "part";
+    const role = readPartMarker(r.part.description, deps.roles)?.role ?? "part";
     const where = r.pr
       ? `on [PR #${r.pr.number}](${r.pr.url})${r.reviewUrl ? ` ([review](${r.reviewUrl}))` : ""}`
       : "";
