@@ -3762,7 +3762,7 @@ for (const mode of ["agent", "tests"]) {
   });
 }
 
-test("a head that moves during QA re-queues the round and runs a delta review (MET-226)", async () => {
+test("a head that moves during QA re-queues the round, and QA runs on the new head with no re-review (MET-226, D-102)", async () => {
   const t = setup({ config: ONE_AT_A_TIME });
   const fx = qaFixture(t);
   const { backend, qa } = fx;
@@ -3788,20 +3788,10 @@ test("a head that moves during QA re-queues the round and runs a delta review (M
   assert.deepEqual(t.gh.reviews, [], "no verdict is posted for the head that moved");
   assert.deepEqual(t.memory.state.merges, []);
 
-  assert.deepEqual(
-    (await t.loop.tick()).dispatched,
-    [backend.key],
-    "the delta review runs on the new head",
-  );
-  (await nextRun(t.adapter, 2)).finish(
-    "ok",
-    undefined,
-    JSON.stringify({ decision: "approve", findings: [] }),
-  );
-  await t.loop.idle();
-  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key], "QA runs on the reviewed new head");
-  await nextRun(t.adapter, 3);
+  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key], "QA runs on the new head");
+  await nextRun(t.adapter, 2);
   assert.equal(t.wt.checkouts.at(-1)?.sha, "sha7-pushed");
+  assert.equal(t.adapter.runs().filter((run) => run.role === "reviewer").length, 0);
 });
 
 test("a reloaded stale pending QA result re-queues QA and counts no failure (MET-232)", async () => {
@@ -3917,7 +3907,10 @@ test("a pending QA retry drops a verdict whose PR head moved before it posts (ME
   await t.loop.tick();
 
   assert.deepEqual(t.gh.reviews, [], "the stale verdict is never posted");
-  assert.equal(qa.state, "Ready", "QA is re-queued");
+  assert.ok(
+    t.linear.moves.some((move) => move.key === qa.key && move.state === "Ready"),
+    "QA is re-queued; with one review pass it may start again on the new head (D-102)",
+  );
   assert.deepEqual(store.state.qaFailures, { [fx.parent.id]: 1 }, "the count is unchanged");
   assert.equal(store.state.pendingQa, undefined, "the settled record is dropped");
   assert.deepEqual(store.state.merges, [], "nothing is pinned to the stale head");
@@ -3997,7 +3990,8 @@ test("a stale pending verdict ignores its saved not-judged marker (MET-233)", as
 
   await t.loop.tick();
 
-  assert.equal(qa.state, "Ready", "a stale verdict re-queues instead of escalating");
+  // With one review pass, the re-queued QA starts again on the new head at once (D-102).
+  assert.notEqual(qa.state, "Needs input", "a stale verdict re-queues instead of escalating");
   assert.equal(parent.state, "In Progress", "the parent is not escalated");
   assert.deepEqual(t.pings, [], "no notice is sent");
   assert.equal(t.memory.state.pendingQa, undefined, "the record is dropped");
@@ -4490,14 +4484,7 @@ test("a re-QA send-back keeps only the failing case; the second failed re-QA cle
   reworked.headRefOid = "sha7-fixed";
 
   // Re-QA 2 still fails: the second failure sends the parent to Needs input and clears the cases.
-  const reviewRunCount = t.adapter.pending.length + 1;
-  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key]);
-  (await nextRun(t.adapter, reviewRunCount)).finish(
-    "ok",
-    undefined,
-    JSON.stringify({ decision: "approve", findings: [] }),
-  );
-  await t.loop.idle();
+  // The part already had its one review, so QA runs on the new head with no re-review (D-102).
   assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
   await settle();
   t.adapter.pending.at(-1)?.finish(
@@ -4832,18 +4819,11 @@ test("failed CI sends the part back with the failing checks; a babysit fix count
   reworked.headRefOid = "sha7-fixed";
   t.gh.statuses[7] = { ...failed, headRefOid: "sha7-fixed" };
 
-  // The reviewer approves the new head before QA may judge it (MET-226).
-  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key], "the delta review comes first");
-  await nextRun(t.adapter, 3);
-  t.adapter.pending
-    .find((pending) => pending.task.role === "reviewer")
-    ?.finish("ok", undefined, JSON.stringify({ decision: "approve", findings: [] }));
-  await t.loop.idle();
-
-  // QA approves again (a QA approval does not reset the gate count), CI fails again.
+  // The part had its one review, so QA judges the new head with no re-review (D-102). QA
+  // approves again (a QA approval does not reset the gate count), CI fails again.
   assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
   await settle();
-  (await nextRun(t.adapter, 4)).finish("ok", undefined, verdict(true, true));
+  (await nextRun(t.adapter, 3)).finish("ok", undefined, verdict(true, true));
   await t.loop.idle();
   assert.equal(qa.state, "Ready");
   await t.loop.tick();
@@ -5546,7 +5526,7 @@ test("no merge while paused, even when the pause lands between the CI check and 
   assert.deepEqual((await t.loop.tick()).merged, [backend.key]);
 });
 
-test("a head that moved after QA approved is never merged: the delta review then QA run on the new head", async () => {
+test("a head that moved after QA approved is never merged: QA runs again on the new head, with no re-review (D-102)", async () => {
   const t = setup();
   const { backend, qa } = await approved(t, true);
   t.gh.statuses[7] = { headRefOid: "sha7-pushed-later" };
@@ -5556,57 +5536,27 @@ test("a head that moved after QA approved is never merged: the delta review then
 
   const report = await t.loop.tick();
   assert.deepEqual(t.gh.merges, []);
-  assert.deepEqual(
-    report.dispatched,
-    [backend.key],
-    "the delta review runs before QA on the new head",
-  );
   assert.match(
     t.linear.comments.find((c) => c.key === qa.key && /moved from/.test(c.body))?.body ?? "",
     /moved from `sha7` to `sha7-pu` after QA approved it/,
   );
   assert.deepEqual(t.memory.state.qaFailures, {}, "no QA failure counted");
-  assert.equal(qa.state, "Ready", "QA waits for the review approval");
-
-  await nextRun(t.adapter, 2);
-  t.adapter.pending
-    .find((pending) => pending.task.role === "reviewer")
-    ?.finish("ok", undefined, JSON.stringify({ decision: "approve", findings: [] }));
-  await t.loop.idle();
-  assert.equal(t.memory.state.reviewerHeads?.[backend.id]?.sha, "sha7-pushed-later");
-
-  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key], "QA runs after the delta review");
-  await nextRun(t.adapter, 3);
+  if (report.dispatched.length === 0) {
+    assert.deepEqual((await t.loop.tick()).dispatched, [qa.key], "QA runs on the new head");
+  } else {
+    assert.deepEqual(report.dispatched, [qa.key], "QA runs on the new head");
+  }
+  const run = await nextRun(t.adapter, 2);
+  assert.match(run.task.id, new RegExp(qa.key));
   assert.equal(t.wt.checkouts.at(-1)?.sha, "sha7-pushed-later");
-  (await nextRun(t.adapter, 3)).finish("ok", undefined, verdict(true, true));
+  assert.equal(t.adapter.runs().filter((task) => task.role === "reviewer").length, 0);
+  run.finish("ok", undefined, verdict(true, true));
   await t.loop.idle();
 
   assert.deepEqual((await t.loop.tick()).merged, [backend.key]);
   assert.deepEqual(t.gh.merges, [
     { number: 7, method: "squash", matchHeadCommit: "sha7-pushed-later" },
   ]);
-});
-
-test("the delta review starts after a slow checkout (MET-252 QA)", async () => {
-  const t = setup();
-  const { backend } = await approved(t, true);
-  const checkout = t.wt.worktrees.checkout.bind(t.wt.worktrees);
-  t.wt.worktrees.checkout = async (input) => {
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    return checkout(input);
-  };
-  t.gh.statuses[7] = { headRefOid: "sha7-pushed-later" };
-  const pr = t.gh.prs[backend.key];
-  assert.ok(pr);
-  pr.headRefOid = "sha7-pushed-later";
-
-  const report = await t.loop.tick();
-  assert.deepEqual(report.dispatched, [backend.key]);
-
-  const review = await nextRun(t.adapter, 2);
-  assert.equal(review.task.role, "reviewer", "the delta review run starts after the slow checkout");
-  review.finish("ok", undefined, JSON.stringify({ decision: "approve", findings: [] }));
-  await t.loop.idle();
 });
 
 test("a refused merge waits for a human; the merge method and label come from [merge]", async () => {
@@ -8597,19 +8547,11 @@ test("an approved part with an unchanged head gets no second QA run; a new head 
   assert.equal(qaRuns(), 1, "the approved head is not reviewed again");
   assert.equal(parent.state, "In Progress");
 
-  // A new head is reviewed exactly once.
+  // A new head gets QA exactly once, with no re-review (D-102).
   const pr = t.gh.prs[backend.key];
   assert.ok(pr);
   pr.headRefOid = "sha7-pushed-later";
   t.gh.statuses[7] = { headRefOid: "sha7-pushed-later", checks: [] };
-  const reviewRunCount = t.adapter.pending.length + 1;
-  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key]);
-  (await nextRun(t.adapter, reviewRunCount)).finish(
-    "ok",
-    undefined,
-    JSON.stringify({ decision: "approve", findings: [] }),
-  );
-  await t.loop.idle();
   assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
   await settle();
   t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));

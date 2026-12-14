@@ -39,7 +39,7 @@ The coordinator edits no fix: a failed QA round first goes to a read-only triage
 ## Review decision (D-062)
 A `changes_requested` review is a message to the coordinator. Before the first Linear write, the loop runs one read-only coordinator task (`decideReview` in `packages/daemon/src/coordinator/review-decision.ts`) in the owner's checkout. It has a 10-minute budget and the coordinator turn cap (50). The decision goes to `pendingReviewSettle` in `loop.json`, so a restart replays it with no second run and sends the notice once.
 
-**Prompt.** It holds the part key, title and parent; the part's Goal, Done when, Files, Verify and Out of scope; the Done-when items; every open blocking finding as `R1`…`Rn` with its file, line and kind; `Round <n> of <limits.max_review_rounds>`; the earlier rounds' findings; the D-011 trigger list; and the reply contract. It carries no PR diff: the run opens the files it needs in the checkout. It edits nothing.
+**Prompt.** It holds the part key, title and parent; the part's Goal, Done when, Files, Verify and Out of scope; the Done-when items; every open blocking finding as `R1`…`Rn` with its file, line and kind; the one-pass rule: the builder fixes once and QA checks the fix, with no re-review (D-102); the D-011 trigger list; and the reply contract. It carries no PR diff: the run opens the files it needs in the checkout. It edits nothing.
 
 **Reply contract.** The final message is strict JSON only, with no prose and no code fence. Either:
 
@@ -61,9 +61,9 @@ with exactly one non-empty hint per open `R<n>`, or:
 
 An escalate needs one D-011 trigger, a non-empty question, at least one option and a recommendation. A design finding alone is no trigger: the coordinator fixes it, and escalates only when the fix crosses a D-011 line such as the public API, the data model, a protected path, a secret or an account change, money, an irreversible step, or a taste call with no precedent.
 
-**Fix fallback.** An invalid or unusable reply, an unknown finding id, a failed or limited run, or an escalate whose trigger is missing or unknown is a fix send-back with no hints. The loop logs one `review decision failed` or `escalation without a D-011 trigger, sent back as fix` line. The verdict still counts one review round, as any `changes_requested` verdict does. Nothing waits on a human by accident.
+**Fix fallback.** An invalid or unusable reply, an unknown finding id, a failed or limited run, or an escalate whose trigger is missing or unknown is a fix send-back with no hints. The loop logs one `review decision failed` or `escalation without a D-011 trigger, sent back as fix` line. Nothing waits on a human by accident.
 
-**Cap.** At or over `limits.max_review_rounds` (default 6) the loop starts no decision run. It saves the cap on the pending settlement before the first write, then escalates with one parent comment listing the open findings, moves both issues to Needs input and sends one notice with the reason `review round cap reached`. The round counter (`reviewFailures`) is separate from failed review runs (`reviewRunFailures`), so a failed run never consumes a round and a round never consumes a failed run.
+**No cap.** A part gets one review pass, so the decision runs at most once per part (D-102). `limits.max_review_rounds` is deprecated and ignored. A failed review run counts in `reviewRunFailures` and escalates at `limits.qa_max_failures` (D-014).
 
 ## Triage decision (D-068)
 A `changes_requested` QA verdict with cases is a message to the coordinator too (MET-287). Before the round is saved, the loop runs one read-only coordinator task per part (`decideTriage` in `packages/daemon/src/coordinator/triage.ts`) in the owner's checkout, with a 10-minute budget and the coordinator turn cap (50). It runs on the next coordinator harness (D-048), with its own switch key `<part id>:coordinator`, and its tokens count toward the parent's budget.
@@ -147,8 +147,8 @@ Parts of a split issue run one after another (docs/LOOP.md "Dispatch"). Each par
 A D-011 escalation that carries a question also opens a question card in the Coordinator
 chat, so the owner answers without leaving harnessd. Only the three escalations that ask
 a question get a card: a grill escalation, a review-decision escalate (D-062) and a triage
-d011 (D-068). Stops that ask no question — two QA failures, the token budget, the review
-round cap, the babysit cap, the self-update block — stay notices and get no card. A
+d011 (D-068). Stops that ask no question — two QA failures, the token budget,
+the babysit cap, the self-update block — stay notices and get no card. A
 question raised before this shipped is never backfilled; the Linear path still works for it.
 
 - **Card.** When the escalation's writes are done, the loop appends a `question` item to

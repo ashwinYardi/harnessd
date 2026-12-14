@@ -1,7 +1,9 @@
 // The loop-side review round: dispatch a review of a shipped part before QA, start the run,
 // post its verdict, settle it, and retry what a failed write left behind (MET-224, MET-225,
-// MET-230, MET-243, D-058, D-060, D-062). review.ts runs the review and parses the verdict;
-// review-decision.ts runs the coordinator's decision. See docs/LOOP.md.
+// MET-230, MET-243, D-058, D-060, D-062). A part gets one review pass: after a send-back the
+// builder fixes once and the part goes to QA with no re-review (D-102). review.ts runs the
+// review and parses the verdict; review-decision.ts runs the coordinator's decision. See
+// docs/LOOP.md.
 
 import {
   type AdapterRun,
@@ -19,7 +21,6 @@ import {
 } from "@harnessd/shared";
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
-import { isNetworkError } from "../net-error.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
 import { agentForRole, budgetMs } from "./dispatch.ts";
 import type { HarnessSkipReason } from "./limits.ts";
@@ -212,7 +213,7 @@ export interface ReviewRoundDeps {
    * means every part gets a review.
    */
   scopeOf?: (
-    part: { key: string; description: string; parentKey?: string | undefined },
+    part: { id?: string; key: string; description: string; parentKey?: string | undefined },
     labels: readonly string[],
   ) => { review: "yes" | "no" } | Promise<{ review: "yes" | "no" }>;
 }
@@ -237,57 +238,6 @@ function message(error: unknown): string {
 
 function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
-}
-
-/** The round from which a blocking verdict files follow-ups instead of a send-back (D-095). */
-export const FOLLOW_UP_ROUND = 2;
-
-/** The `why` values a follow-up may carry; security, a missing why or an unknown one fail closed. */
-const FOLLOW_UP_WHYS = new Set(["correctness", "scope", "done_when"]);
-
-/**
- * True when a changes_requested verdict at this round files follow-ups instead of a send-back
- * (D-095). Every open blocking finding needs a non-security `why`; otherwise the verdict keeps
- * the D-062 path. The finding's kind (code or design) does not matter.
- */
-export function canFileFollowUps(round: number, findings: readonly ReviewFinding[]): boolean {
-  const blocking = findings.filter((finding) => finding.severity === "blocking");
-  return (
-    round >= FOLLOW_UP_ROUND &&
-    blocking.length > 0 &&
-    blocking.every((finding) => finding.why !== undefined && FOLLOW_UP_WHYS.has(finding.why))
-  );
-}
-
-/** One follow-up issue body: Why, Done when, Spec links and Size (D-095). */
-function followUpBody(parent: Issue, pr: PullRequest, finding: ReviewFinding): string {
-  return [
-    `**Why**\n${finding.text}\n\nWhy: ${finding.why ?? "unknown"}`,
-    `**Done when**\n- [ ] The finding is fixed at ${finding.file}:${finding.line}.`,
-    `**Spec links**\n- ${parent.key}: ${parent.url}\n- PR: ${pr.url}`,
-    "**Size**: S",
-  ].join("\n\n");
-}
-
-/** The one PR comment that lists the follow-ups and says the part goes on to QA (D-095). */
-function followUpNote(
-  part: LinkedIssue,
-  pr: PullRequest,
-  round: number,
-  findings: readonly ReviewFinding[],
-  keys: readonly string[],
-): string {
-  const lines = findings.map((finding, i) => {
-    const key = keys[i] ?? "(not filed)";
-    return `- ${key}: ${finding.file}:${finding.line} (${finding.why ?? "unknown"}) ${finding.text}`;
-  });
-  return [
-    `**harnessd review** (reviewer): round ${round} left ${findings.length} blocking finding(s) on ${part.key}, PR #${pr.number}.`,
-    "",
-    ...lines,
-    "",
-    `${part.key} goes on to QA with these findings filed as follow-ups.`,
-  ].join("\n");
 }
 
 /** A pending review whose verdict is ready to settle (MET-230). */
@@ -521,7 +471,6 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         part,
         findings,
         round: (s.reviewFailures[part.id] ?? 0) + 1,
-        maxRounds: config.limits.max_review_rounds,
         ...(memory === undefined ? {} : { memory }),
       },
       { adapter: tracked(adapter), agent, cwd: repoOf(part), log },
@@ -542,117 +491,6 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       clearSwitch(part.id);
     }
     return result.decision;
-  }
-
-  /**
-   * Files one Backlog follow-up per open blocking finding, posts the one PR note and moves the
-   * part on to QA with an approved reviewer head (D-095). Every created issue key, the note and
-   * the moves are done steps, so a replay after a restart files no issue twice. A network error
-   * leaves the settle pending and counts no review failure (D-058).
-   */
-  async function settleFollowUp(
-    s: LoopState,
-    part: LinkedIssue,
-    parent: Issue,
-    pr: PullRequest,
-    record: PendingReviewSettle,
-    round: number,
-  ): Promise<"done" | "pending"> {
-    const findings = (record.findings ?? []).filter((finding) => finding.severity === "blocking");
-    const steps = new Set(record.done);
-    const keys: string[] = [];
-    let stopped = false;
-    const mark = async (step: string): Promise<void> => {
-      if (steps.has(step)) return;
-      steps.add(step);
-      record.done.push(step);
-      await save();
-    };
-    // The index keeps two findings at the same file:line apart, so each files its own issue.
-    const prefixOf = (index: number, finding: ReviewFinding): string =>
-      `review follow-up ${index + 1} ${finding.file}:${finding.line}`;
-    for (const [index, finding] of findings.entries()) {
-      const prefix = prefixOf(index, finding);
-      const doneStep = record.done.find(
-        (step) => step === prefix || step.startsWith(`${prefix}: `),
-      );
-      if (doneStep !== undefined) {
-        const key = doneStep === prefix ? "" : doneStep.slice(prefix.length + 2);
-        if (key !== "") keys.push(key);
-        continue;
-      }
-      if (stopped) break;
-      try {
-        const created = await linear.createIssue({
-          title: `${parent.key} review follow-up: ${finding.file}:${finding.line}`,
-          description: followUpBody(parent, pr, finding),
-          state: "Backlog",
-        });
-        await mark(`${prefix}: ${created.key}`);
-        keys.push(created.key);
-      } catch (error) {
-        log(
-          `${part.key}: could not file the review follow-up for ${finding.file}:${finding.line}: ${message(error)}`,
-        );
-        if (isNetworkError(error)) {
-          stopped = true;
-          break;
-        }
-      }
-    }
-    // A failed create leaves the settle pending so a later tick can file the rest; a restart
-    // never files an issue whose done step is saved.
-    if (stopped || keys.length !== findings.length) return "pending";
-
-    const noteStep = `note the review follow-ups on PR #${pr.number}`;
-    if (!steps.has(noteStep)) {
-      try {
-        await githubOf(part).commentPr(pr.number, followUpNote(part, pr, round, findings, keys));
-        await mark(noteStep);
-      } catch (error) {
-        log(
-          `${part.key}: could not note the review follow-ups on PR #${pr.number}: ${message(error)}`,
-        );
-        if (isNetworkError(error)) return "pending";
-        // A failed note never fails the round; the moves still happen (D-095).
-        await mark(noteStep);
-      }
-    }
-
-    const moveStep = `record the review follow-ups on ${part.key}`;
-    if (!steps.has(moveStep)) {
-      const nits = (record.findings ?? []).filter((finding) => finding.severity === "nit");
-      const head: ReviewerHead = {
-        sha: pr.headRefOid,
-        verdict: "approved",
-        findings: nits,
-        followUps: keys,
-        at: clock.now().toISOString(),
-      };
-      s.reviewerHeads ??= {};
-      s.reviewerHeads[part.id] = head;
-      if (s.qaFeedback[part.id]?.source === "review") delete s.qaFeedback[part.id];
-      await mark(moveStep);
-    }
-    log(
-      `${part.key}: review round ${round} left ${findings.length} finding(s), filed as follow-ups, on to QA`,
-    );
-    return "done";
-  }
-
-  /** Drops the pending review records once a follow-up settle finished (D-095). */
-  async function dropFollowUpRecords(s: LoopState, partId: string): Promise<void> {
-    const settles = s.pendingReviewSettle;
-    if (settles !== undefined) {
-      delete settles[partId];
-      if (Object.keys(settles).length === 0) delete s.pendingReviewSettle;
-    }
-    const reviews = s.pendingReview;
-    if (reviews !== undefined) {
-      delete reviews[partId];
-      if (Object.keys(reviews).length === 0) delete s.pendingReview;
-    }
-    await save();
   }
 
   /**
@@ -719,7 +557,6 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     // own saved escalation.
     const legacyEscalation =
       record.decision === undefined &&
-      record.roundCap !== true &&
       record.notJudged === undefined &&
       record.escalation === undefined &&
       legacyEscalationStarted(record.done, part, parent);
@@ -733,95 +570,45 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       record.verdict === "changes_requested" &&
       (record.done.includes(`comment on ${part.key}`) ||
         record.done.includes(`re-queue ${part.key}`));
-    const roundNumber = (s.reviewFailures[part.id] ?? 0) + 1;
-    // From round 2 a blocking verdict whose every finding is a safe follow-up files issues and
-    // moves the part on to QA, before the coordinator decision and the round cap (D-095). A
-    // security finding, a missing why or an unknown one keeps the D-062 path.
     if (
       record.verdict === "changes_requested" &&
       record.decision === undefined &&
-      record.roundCap !== true &&
-      record.followUp !== true &&
-      !legacyEscalation &&
-      !legacySendBack &&
-      canFileFollowUps(roundNumber, record.findings ?? [])
-    ) {
-      record.followUp = true;
-      try {
-        // The decision must be durable before the first Linear write, so a restart files no
-        // issue twice (D-058, D-095).
-        await saveRequired();
-      } catch (error) {
-        delete record.followUp;
-        log(`${part.key}: could not save the review follow-up decision: ${message(error)}`);
-        return;
-      }
-    }
-    if (
-      record.verdict === "changes_requested" &&
-      record.decision === undefined &&
-      record.roundCap !== true &&
-      record.followUp !== true &&
       !legacyEscalation
     ) {
-      const nextRound = (s.reviewFailures[part.id] ?? 0) + 1;
-      // A legacy send-back keeps its promised Ready move. A new round at the cap saves the cap
-      // decision before the first write, so a retry sends the cap reason, not a legacy one
-      // (MET-244, D-062).
-      if (legacySendBack || nextRound < config.limits.max_review_rounds) {
-        let decision: ReviewDecision;
-        if (legacySendBack) {
-          decision = { decision: "fix", hints: [] };
-        } else {
-          if (
-            options.retry === true &&
-            (s.inFlight.length >= config.limits.max_concurrent || deps.runSlot?.() === false)
-          ) {
-            // A retry does not inherit the reviewer's slot. Keep the round pending until one is
-            // free, so the coordinator run never exceeds max_concurrent (MET-243).
-            log(`${part.key}: no run slot for the review decision, the settle waits`);
-            return;
-          }
-          const decided = await decideReviewFor(s, part, parent, record);
-          if (decided === undefined) {
-            // No coordinator harness can run. Wait instead of applying an unsaved fallback that
-            // a later replay could replace with an escalation (MET-243).
-            log(`${part.key}: no coordinator harness for the review decision, the settle waits`);
-            return;
-          }
-          decision = decided;
-        }
-        record.decision = decision;
-        try {
-          // The decision must be durable before the first Linear write, so a restart replays
-          // it instead of running the coordinator again (MET-243).
-          await saveRequired();
-        } catch (error) {
-          delete record.decision;
-          log(`${part.key}: could not save the review decision: ${message(error)}`);
-          return;
-        }
+      // A legacy send-back keeps its promised Ready move. A changes_requested verdict is never
+      // capped: the part gets one review pass, so it has one send-back (D-102).
+      let decision: ReviewDecision;
+      if (legacySendBack) {
+        decision = { decision: "fix", hints: [] };
       } else {
-        record.roundCap = true;
-        try {
-          // The cap must be durable before the first Linear write, so a retry replays the cap
-          // escalation instead of reading the started comment as a legacy escalation (D-062).
-          await saveRequired();
-        } catch (error) {
-          delete record.roundCap;
-          log(`${part.key}: could not save the review round cap: ${message(error)}`);
+        if (
+          options.retry === true &&
+          (s.inFlight.length >= config.limits.max_concurrent || deps.runSlot?.() === false)
+        ) {
+          // A retry does not inherit the reviewer's slot. Keep the round pending until one is
+          // free, so the coordinator run never exceeds max_concurrent (MET-243).
+          log(`${part.key}: no run slot for the review decision, the settle waits`);
           return;
         }
+        const decided = await decideReviewFor(s, part, parent, record);
+        if (decided === undefined) {
+          // No coordinator harness can run. Wait instead of applying an unsaved fallback that
+          // a later replay could replace with an escalation (MET-243).
+          log(`${part.key}: no coordinator harness for the review decision, the settle waits`);
+          return;
+        }
+        decision = decided;
       }
-    }
-    if (record.followUp === true) {
-      const done = await settleFollowUp(s, part, parent, pr, record, roundNumber);
-      if (done === "pending") {
-        await save();
+      record.decision = decision;
+      try {
+        // The decision must be durable before the first Linear write, so a restart replays
+        // it instead of running the coordinator again (MET-243).
+        await saveRequired();
+      } catch (error) {
+        delete record.decision;
+        log(`${part.key}: could not save the review decision: ${message(error)}`);
         return;
       }
-      await dropFollowUpRecords(s, part.id);
-      return;
     }
     const settled = await settleReview(
       s,
@@ -838,7 +625,6 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
               },
             }),
         ...(record.decision === undefined ? {} : { decision: record.decision }),
-        ...(record.roundCap === true ? { roundCap: true } : {}),
         ...(record.notJudged === undefined ? {} : { notJudged: record.notJudged }),
         ...(record.escalation === undefined ? {} : { escalation: record.escalation }),
         ...(legacyEscalation ? { legacyEscalation: true } : {}),
@@ -850,7 +636,6 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         linear,
         notifier,
         maxFailures: config.limits.qa_max_failures,
-        maxReviewRounds: config.limits.max_review_rounds,
         log,
         now: () => clock.now(),
         reviewerOrder: HARNESS_ORDER.reviewer,
@@ -946,8 +731,8 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     }
   }
   /**
-   * Starts one review for a shipped part of an admitted parent in In Review that has no
-   * reviewer verdict at its PR head (MET-224, D-060). It runs before QA and holds a
+   * Starts the one review of a shipped part of an admitted parent in In Review that has no
+   * reviewer verdict yet (MET-224, D-060, D-102). It runs before QA and holds a
    * `max_concurrent` slot. A parent without a split record keeps running as before (D-050).
    */
   async function dispatchReviews(s: LoopState, report: TickReport): Promise<void> {
@@ -995,7 +780,9 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         continue;
       }
       if (pr === undefined) continue;
-      if (s.reviewerHeads?.[id]?.sha === pr.headRefOid) continue;
+      // One review pass per part (D-102): a part the reviewer judged at any head is not
+      // reviewed again. Its fixed head goes to QA.
+      if (s.reviewerHeads?.[id] !== undefined) continue;
       let parent = parents.get(parentId);
       if (parent === undefined) {
         try {
@@ -1050,8 +837,8 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
 
   /**
    * The review a waiting QA round needs when the normal dispatch cannot see the part: a part
-   * the loop never shipped in this state, or one of a parent it never split (MET-226). The
-   * same-head gate holds, so a part with a verdict at this head is not reviewed again.
+   * the loop never shipped in this state, or one of a parent it never split (MET-226). A part
+   * with any verdict is not reviewed again (D-102).
    */
   async function backfillReviews(
     s: LoopState,
@@ -1066,7 +853,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       if (deps.isPaused() || s.inFlight.length >= max) return;
       const pr = prs.get(part.id);
       if (pr === undefined) continue;
-      if (s.reviewerHeads?.[part.id]?.sha === pr.headRefOid) continue;
+      if (s.reviewerHeads?.[part.id] !== undefined) continue;
       if (s.inFlight.some((entry) => entry.issueId === part.id)) continue;
       if (
         s.pendingReview?.[part.id] !== undefined ||
@@ -1174,20 +961,6 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     report.dispatched.push(part.key);
     l.done = (async () => {
       let result: ReviewRunResult;
-      const recorded = s.reviewerHeads?.[part.id];
-      const savedBlocking = (recorded?.findings ?? []).filter(
-        (finding) => finding.severity === "blocking",
-      );
-      const rounds = s.reviewFailures[part.id] ?? 0;
-      // A re-review checks only the saved findings and the delta (MET-234, D-061).
-      const reReview =
-        recorded?.verdict === "changes_requested" &&
-        savedBlocking.length > 0 &&
-        recorded.sha !== pr.headRefOid &&
-        rounds > 0;
-      // An escalated review cleared its round count, so the next review after the head
-      // moves is a full first review, not a delta from the rejected head (D-061).
-      const useSince = recorded !== undefined && (recorded.verdict === "approved" || rounds > 0);
       // The builder's Evidence from the last ship, for the one-pass review (D-066, D-067).
       const evidence = s.shipped?.[part.id]?.evidence;
       // A turn-capped review retries once at double the cap on the same part and head (D-094).
@@ -1206,10 +979,6 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
             pr,
             budgetMs: budget,
             maxTurns,
-            ...(useSince && recorded !== undefined
-              ? { since: { sha: recorded.sha, findings: recorded.findings } }
-              : {}),
-            ...(reReview ? { reReview: true } : {}),
             ...(evidence === undefined ? {} : { evidence }),
           },
           {

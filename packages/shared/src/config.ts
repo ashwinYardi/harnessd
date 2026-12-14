@@ -51,9 +51,8 @@ export interface LimitsConfig {
   max_turns: Partial<Record<BudgetSize, number>>;
   qa_max_failures: number;
   /**
-   * Changes_requested reviews of one part before it escalates with no coordinator run
-   * (D-062). Default 6. It does not replace `qa_max_failures`, which still caps QA, the
-   * gate and failed review runs.
+   * Deprecated and ignored (D-102): a part gets one review pass, so no round cap applies.
+   * The key still parses so existing configs keep loading. Default 6.
    */
   max_review_rounds: number;
 }

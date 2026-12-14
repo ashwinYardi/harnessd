@@ -1,5 +1,5 @@
-// The review and QA scope of a part: the plan's choice, the parent's override labels and the
-// protected-path floor (D-084). See docs/LOOP.md "Split".
+// The review and QA scope of a part: the plan's choice, the parent's override labels, the
+// docs-only skip and the protected-path floor (D-084, D-102). See docs/LOOP.md "Split".
 import { protectedFiles } from "./merge.ts";
 import { type PartQa, type PartReview, type PlanProject, projectQaAllowed } from "./plan.ts";
 
@@ -90,6 +90,21 @@ export function isNoCodePart(files: readonly string[], protectedPaths: readonly 
   return protectedFiles([...files], [...protectedPaths]).length === 0;
 }
 
+/**
+ * True when every file a PR changed is markdown or under `docs/`, and none matches a protected
+ * path (D-102). No known files is not docs-only, so the review runs (fail closed).
+ */
+export function isDocsOnlyChange(
+  files: readonly string[],
+  protectedPaths: readonly string[],
+): boolean {
+  if (files.length === 0) return false;
+  if (!files.every((file) => /\.mdx?$/i.test(file.trim()) || file.trim().startsWith("docs/"))) {
+    return false;
+  }
+  return protectedFiles([...files], [...protectedPaths]).length === 0;
+}
+
 /** The scope the loop runs for one part, and where each choice came from. */
 export interface EffectiveScope {
   review: PartReview;
@@ -113,18 +128,22 @@ export interface ScopeInput {
   protectedPaths: readonly string[];
   /** The Project repos, so a `project` scope can fall back when it is not valid (D-097). */
   project?: PlanProject;
+  /** The files the part's PR changed at its last ship, for the docs-only skip (D-102). */
+  changedFiles?: readonly string[];
 }
 
 /**
  * The effective review and QA scope of a part: the body's choice, then the parent's labels,
  * then the protected-path floor. A label wins over the plan and over the qa_mode rules.
- * `review:no` beats the code floor but never the protected-path floor (D-011, D-084).
+ * `review:no` beats the code floor but never the protected-path floor (D-011, D-084). A
+ * docs-only change skips the review unless the parent has `review:yes` (D-102).
  */
 export function effectiveScope({
   body,
   labels,
   protectedPaths,
   project,
+  changedFiles,
 }: ScopeInput): EffectiveScope {
   const planReview = readPartReview(body);
   const planQa = readPartQa(body);
@@ -156,6 +175,13 @@ export function effectiveScope({
   if (found.review !== undefined) {
     review = found.review;
     out.reviewLabel = `review:${found.review}`;
+  } else if (
+    review === "yes" &&
+    changedFiles !== undefined &&
+    isDocsOnlyChange(changedFiles, protectedPaths)
+  ) {
+    review = "no";
+    notes.push("docs-only change, review skipped");
   }
   if (review === "no" && protectedFiles(readPartFiles(body), [...protectedPaths]).length > 0) {
     review = "yes";

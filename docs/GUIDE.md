@@ -138,7 +138,7 @@ Change the team through the app, the chat or `ctl`, not by hand in `config.toml`
 | Ready | The task source: `task_source = "linear"` or `"markdown"` ([CONFIG.md](CONFIG.md)) |
 | Grill and split | The coordinator's instructions and skills. Part size sets the budget. |
 | Build | Builder harness, model, effort, skills and `max_turns` |
-| Review | `[agents.reviewer]` harness and model. `max_review_rounds` caps send-backs. |
+| Review | `[agents.reviewer]` harness and model. Review runs one pass; `max_review_rounds` is ignored (D-102). |
 | QA | The `[qa]` table: test command and how to start the product ([CONFIG.md](CONFIG.md), "Live QA") |
 | Merge gate | `[merge]` method and `protected_paths`. A set list replaces the defaults (auth, payments, secrets, release config), so copy the ones you keep. |
 | Concurrency | The limits above |

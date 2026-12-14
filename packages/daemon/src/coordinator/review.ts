@@ -1,10 +1,8 @@
 // The review run: a senior-dev code review of a part's PR before QA (MET-165, MET-223).
 // The reviewer reads the diff, the parent issue and the part brief in a read-only PR-head
-// checkout, then returns a strict JSON verdict. A blocking finding sends the PR back; a nit
-// does not. See D-060.
+// checkout, then returns a strict JSON verdict. A blocking finding sends the PR back once; a
+// nit does not. A part gets one review pass: no re-review runs (D-060, D-102).
 
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import {
   ESCALATION_TRIGGER_LABELS,
   type EscalationTrigger,
@@ -32,16 +30,13 @@ import {
 } from "./notice-resolvers.ts";
 import type { Notifier } from "./notifier.ts";
 import { type AgentMemory, memorySection } from "./prompt.ts";
-import { cutDiff, describeCi, MAX_PROMPT_DIFF, parseStrictJson, partItems } from "./qa.ts";
+import { cutDiff, describeCi, MAX_PROMPT_DIFF, parseStrictJson } from "./qa.ts";
 import type { ReviewDecision, ReviewFixHint } from "./review-decision.ts";
 import { briefFiles, outOfScope } from "./scope.ts";
 import { extractSection } from "./split.ts";
 import type { LoopState, QaFeedback } from "./state.ts";
 
-const runGit = promisify(execFile);
-
-/** One finding of a review verdict. */
-/** The only reasons a first or delta review may block on (D-067). */
+/** The only reasons a review may block on (D-067). */
 export const REVIEW_BLOCK_REASONS = ["correctness", "security", "scope", "done_when"] as const;
 export type ReviewBlockReason = (typeof REVIEW_BLOCK_REASONS)[number];
 
@@ -59,32 +54,13 @@ export interface ReviewFinding {
   /** `code` for the implementation, `design` for the shape of the change. */
   kind: "code" | "design";
   text: string;
-  /** The part Done-when item a new blocking finding breaks (a re-review only, D-061). */
-  item?: string;
-  /** The new evidence that a carried saved finding is still not fixed (D-061). */
-  evidence?: string;
   /** Why a blocking finding blocks; one without it still blocks and is logged (D-067). */
   why?: ReviewBlockReason;
-}
-
-/** One saved finding's result in a re-review verdict (D-061). */
-export interface ReReviewSavedResult {
-  /** `R1`…`Rn`, in `reviewFindingList` order. */
-  id: string;
-  fixed: boolean;
-  evidence: string;
 }
 
 export interface ReviewVerdict {
   decision: "approve" | "changes_requested";
   findings: ReviewFinding[];
-  /** The saved finding results of a re-review, for the PR comment (D-061). */
-  saved?: ReReviewSavedResult[];
-}
-
-/** A re-review verdict always carries one result per saved finding. */
-export interface ReReviewVerdict extends ReviewVerdict {
-  saved: ReReviewSavedResult[];
 }
 
 export type ParsedReviewVerdict =
@@ -101,15 +77,6 @@ export const REVIEW_VERDICT_SHAPE = `{
   "decision": "approve" | "changes_requested",
   "findings": [
     { "file": "string", "line": 1, "severity": "blocking" | "nit", "kind": "code" | "design", "why": "correctness" | "security" | "scope" | "done_when", "text": "string" }
-  ]
-}`;
-
-/** The JSON shape a re-review agent must end with (D-061). */
-export const RE_REVIEW_VERDICT_SHAPE = `{
-  "decision": "approve" | "changes_requested",
-  "saved": [{ "id": "R1", "fixed": true | false, "evidence": "string" }],
-  "findings": [
-    { "file": "string", "line": 1, "severity": "blocking" | "nit", "kind": "code" | "design", "text": "string", "item": "a Done-when item" }
   ]
 }`;
 
@@ -291,171 +258,6 @@ export function parseReviewVerdict(
   return { ok: true, verdict: { decision, findings } };
 }
 
-export type ParsedReReviewVerdict =
-  | { ok: true; verdict: ReReviewVerdict }
-  | {
-      ok: false;
-      error: string;
-      /** Set when the reply was not valid JSON, even after the backslash repair (D-052). */
-      kind?: "not_json";
-    };
-
-const RE_REVIEW_SAVED_KEYS = ["id", "fixed", "evidence"];
-const RE_REVIEW_FINDING_KEYS = [...FINDING_KEYS, "item"];
-
-/**
- * Strictly validates a re-review verdict (D-061). It has exactly one `saved` entry per saved
- * finding id, and a new blocking finding survives only when its `file` is in the delta and
- * its `item` is an exact part Done-when item; any other new blocking finding becomes a nit.
- * A saved finding marked not fixed is carried forward as a blocking finding. An approve is
- * a schema error unless every saved finding is fixed and no blocking finding is left.
- */
-export function parseReReviewVerdict(
-  text: string,
-  saved: readonly ReviewFinding[],
-  doneWhen: readonly string[] | LinkedIssue,
-  delta: ReadonlySet<string> | string,
-  log?: (line: string) => void,
-): ParsedReReviewVerdict {
-  const items = Array.isArray(doneWhen) ? doneWhen : partItems(doneWhen as LinkedIssue);
-  const files = typeof delta === "string" ? diffFiles(delta) : delta;
-  const savedBlocking = saved.filter((finding) => finding.severity === "blocking");
-  const savedIds = savedBlocking.map((_, i) => `R${i + 1}`);
-  const parsed = parseStrictJson(text);
-  if ("error" in parsed) {
-    return { ok: false, error: `not JSON: ${parsed.error.message}`, kind: "not_json" };
-  }
-  const value = parsed.value;
-  if (!isRecord(value)) return { ok: false, error: "expected a JSON object" };
-  for (const key of Object.keys(value)) {
-    if (key !== "decision" && key !== "saved" && key !== "findings") {
-      return { ok: false, error: `unknown key "${key}"` };
-    }
-  }
-  if (value.decision !== "approve" && value.decision !== "changes_requested") {
-    return { ok: false, error: 'decision: expected "approve" or "changes_requested"' };
-  }
-  if (!Array.isArray(value.saved)) return { ok: false, error: "saved: expected an array" };
-  if (!Array.isArray(value.findings)) return { ok: false, error: "findings: expected an array" };
-
-  const savedSet = new Set(savedIds);
-  const seen = new Set<string>();
-  const results: ReReviewSavedResult[] = [];
-  for (const [i, raw] of value.saved.entries()) {
-    const path = `saved[${i}]`;
-    if (!isRecord(raw)) return { ok: false, error: `${path}: expected an object` };
-    for (const key of Object.keys(raw)) {
-      if (!RE_REVIEW_SAVED_KEYS.includes(key)) {
-        return { ok: false, error: `${path}: unknown key "${key}"` };
-      }
-    }
-    if (!nonEmpty(raw.id)) {
-      return { ok: false, error: `${path}.id: expected a non-empty string` };
-    }
-    const id = raw.id.trim();
-    if (!savedSet.has(id)) return { ok: false, error: `${path}.id: not a saved finding "${id}"` };
-    if (seen.has(id)) return { ok: false, error: `${path}.id: duplicate "${id}"` };
-    seen.add(id);
-    if (typeof raw.fixed !== "boolean") {
-      return { ok: false, error: `${path}.fixed: expected true or false` };
-    }
-    if (!nonEmpty(raw.evidence)) {
-      return { ok: false, error: `${path}.evidence: expected a non-empty string` };
-    }
-    results.push({ id, fixed: raw.fixed, evidence: raw.evidence.trim() });
-  }
-  for (const id of savedIds) {
-    if (!seen.has(id)) return { ok: false, error: `saved: missing saved finding "${id}"` };
-  }
-
-  const newFindings: ReviewFinding[] = [];
-  for (const [i, raw] of value.findings.entries()) {
-    const path = `findings[${i}]`;
-    if (!isRecord(raw)) return { ok: false, error: `${path}: expected an object` };
-    for (const key of Object.keys(raw)) {
-      if (!RE_REVIEW_FINDING_KEYS.includes(key)) {
-        return { ok: false, error: `${path}: unknown key "${key}"` };
-      }
-    }
-    if (!nonEmpty(raw.file)) {
-      return { ok: false, error: `${path}.file: expected a non-empty string` };
-    }
-    if (typeof raw.line !== "number" || !Number.isInteger(raw.line) || raw.line < 1) {
-      return { ok: false, error: `${path}.line: expected an integer of at least 1` };
-    }
-    if (raw.severity !== "blocking" && raw.severity !== "nit") {
-      return { ok: false, error: `${path}.severity: expected "blocking" or "nit"` };
-    }
-    if (raw.kind !== "code" && raw.kind !== "design") {
-      return { ok: false, error: `${path}.kind: expected "code" or "design"` };
-    }
-    if (!nonEmpty(raw.text)) {
-      return { ok: false, error: `${path}.text: expected a non-empty string` };
-    }
-    let item: string | undefined;
-    if (raw.item !== undefined) {
-      if (!nonEmpty(raw.item)) {
-        return { ok: false, error: `${path}.item: expected a non-empty string` };
-      }
-      item = raw.item.trim();
-    }
-    const file = raw.file;
-    const text = raw.text.trim();
-    if (raw.severity === "nit") {
-      if (item !== undefined) {
-        return { ok: false, error: `${path}.item: only a new blocking finding names an item` };
-      }
-      newFindings.push({ file, line: raw.line, severity: "nit", kind: raw.kind, text });
-      continue;
-    }
-    const inDelta = files.has(file);
-    const matched =
-      item === undefined ? undefined : items.find((known) => oneLine(known) === oneLine(item));
-    if (matched === undefined || !inDelta) {
-      const why =
-        item === undefined
-          ? "names no Done-when item"
-          : matched === undefined
-            ? "names no part Done-when item"
-            : "is not in the delta";
-      log?.(`new blocking finding at ${file}:${raw.line} ${why}, changed to a nit`);
-      newFindings.push({ file, line: raw.line, severity: "nit", kind: raw.kind, text });
-      continue;
-    }
-    const finding: ReviewFinding = {
-      file,
-      line: raw.line,
-      severity: "blocking",
-      kind: raw.kind,
-      text,
-    };
-    if (item !== undefined) finding.item = item;
-    const why = blockReason(raw.why);
-    if (why !== undefined) finding.why = why;
-    newFindings.push(finding);
-  }
-
-  const byId = new Map(results.map((result) => [result.id, result]));
-  const carried: ReviewFinding[] = [];
-  for (const [i, finding] of savedBlocking.entries()) {
-    const result = byId.get(`R${i + 1}`);
-    if (result?.fixed !== false) continue;
-    carried.push({ ...finding, severity: "blocking", evidence: result.evidence });
-  }
-  const findings = [...carried, ...newFindings];
-  const blocking = findings.filter((finding) => finding.severity === "blocking");
-  if (value.decision === "approve" && blocking.length > 0) {
-    return { ok: false, error: "decision: approve had a blocking finding" };
-  }
-  if (value.decision === "changes_requested" && blocking.length === 0) {
-    return {
-      ok: false,
-      error: "decision: changes_requested needs at least one blocking finding",
-    };
-  }
-  return { ok: true, verdict: { decision: value.decision, saved: results, findings } };
-}
-
 export interface ReviewPromptInput {
   agent: ResolvedAgentConfig;
   /** The part under review. */
@@ -463,12 +265,8 @@ export interface ReviewPromptInput {
   /** The parent issue whose body and decisions the part implements. */
   parent: Issue;
   pr: PullRequest;
-  /** The PR's unified diff. Ignored when `delta` is set. */
+  /** The PR's unified diff. */
   diff?: string;
-  /** The diff since the last review, after a send-back. */
-  delta?: string;
-  /** The blocking findings of an earlier review round. */
-  earlierFindings?: readonly ReviewFinding[];
   /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
   memory?: AgentMemory;
   /** The PR head's CI checks, when `gh pr view` answered (D-067). */
@@ -487,15 +285,11 @@ function proofSections(ci: PullRequestCheck[] | undefined, evidence: string | un
 }
 
 /**
- * The one-pass rule of a first or delta review (D-067, D-095): a later round may not raise a
- * new blocking finding on code this review already saw, so this pass reports every finding.
+ * The one-pass rule (D-067, D-102): the part gets this review only. The builder fixes the
+ * blocking findings once and the part goes to QA with no re-review, so report every finding now.
  */
 export const ONE_PASS_REVIEW_RULE =
-  "Report every blocking finding you can see in this pass, because a later round may not raise a new blocking finding on code this review saw.";
-
-/** The re-review rule of D-061 as D-095 amends it: only open saved findings and the delta block. */
-export const RE_REVIEW_NO_NEW_FINDINGS_RULE =
-  "You may block only on a saved finding that is still open, or on a defect the delta causes; you may not raise a new blocking finding on code the first review already saw.";
+  "Report every blocking finding you can see in this pass. This is the only review of this part: the builder fixes your blocking findings once, then the part goes to QA with no re-review.";
 
 /** What a review may block on; everything else is a nit (D-067). */
 const BLOCK_RULES = [
@@ -559,14 +353,13 @@ function stripBinaryBlocks(diff: string): { text: string; names: string[] } {
   return { text: keep.join("\n"), names };
 }
 
-function diffSection(diff: string | undefined, delta: string | undefined): string {
-  const raw = delta ?? diff;
+function diffSection(raw: string | undefined): string {
   if (raw === undefined) {
     return "## Diff\n(the daemon could not read it; review the files this PR changes in this checkout.)";
   }
   const { text, names } = stripBinaryBlocks(raw);
   const cut = cutDiff(text);
-  const title = delta === undefined ? "## Diff" : "## Delta since the last review";
+  const title = "## Diff";
   const listed =
     names.length === 0
       ? ""
@@ -615,7 +408,7 @@ const RUBRIC = [
 
 /**
  * The scope check for the reviewer (MET-289): files the whole PR diff edits outside the part's
- * Files list, also on a re-review. The flag never fails the run; the reviewer judges each edit.
+ * Files list. The flag never fails the run; the reviewer judges each edit.
  */
 function scopeSection(part: LinkedIssue, diff: string | undefined): string[] {
   if (diff === undefined) return [];
@@ -634,28 +427,18 @@ function scopeSection(part: LinkedIssue, diff: string | undefined): string[] {
 
 /** The reviewer's prompt for one PR. */
 export function buildReviewPrompt(input: ReviewPromptInput): string {
-  const { agent, part, parent, pr, diff, delta, earlierFindings, memory, ci, evidence } = input;
+  const { agent, part, parent, pr, diff, memory, ci, evidence } = input;
   const out = agentPromptHeader(agent, part, "");
-  const earlierBlocking = (earlierFindings ?? []).filter(
-    (finding) => finding.severity === "blocking",
-  );
   out.push(
     `## PR under review\nPart ${part.key}: ${part.title} (${part.url})\n` +
       `PR #${pr.number}: ${pr.title}\n${pr.url}\n` +
       `Branch \`${pr.headRefName}\` at \`${pr.headRefOid}\`, into \`${pr.baseRefName}\`.`,
-    diffSection(diff, delta),
+    diffSection(diff),
     `## Parent issue ${parent.key}: ${parent.title}\n${parent.url}\n\n` +
       `${parent.description.trim() || "(none)"}`,
     `## Part brief\n${reviewBrief(part)}`,
     ...proofSections(ci, evidence),
-    ...scopeSection(part, diff ?? delta),
-    ...(earlierBlocking.length > 0
-      ? [
-          `## Earlier blocking findings (${earlierBlocking.length})\n` +
-            `${earlierBlocking.map(findingLine).join("\n")}\n\n` +
-            "Say for each whether the new diff fixes it.",
-        ]
-      : []),
+    ...scopeSection(part, diff),
     [
       "## How to review",
       "- Read the diff, the parent issue and the part brief with its Decisions and Grill calls sections. Open the code around the diff that you need, GLOSSARY.md, the workspace glossary and any decision record the brief or the code names.",
@@ -667,97 +450,12 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
       `- ${REVIEW_SCOPE_RULE}`,
       `- ${ONE_PASS_REVIEW_RULE}`,
       ...BLOCK_RULES,
-      ...(delta === undefined
-        ? []
-        : [
-            "- This is a delta review. Focus on the delta since the last reviewed head.",
-            "- Block on any defect the delta causes, wherever it shows, for example a broken caller in a file the delta does not touch.",
-          ]),
       "- Approve only when there is no blocking finding.",
     ].join("\n"),
     RUBRIC,
     `## Verdict\nYour final message is strict JSON only, no prose and no code fence:\n${REVIEW_VERDICT_SHAPE}\n` +
       "`decision` is `approve` only when there is no blocking finding. `changes_requested` needs at least one blocking finding. " +
       "Every finding names a `file` and a `line` of at least 1, and is marked `blocking` or `nit` and `code` or `design`.",
-  );
-  if (memory) out.push(memorySection(memory));
-  return `${out.join("\n\n")}\n`;
-}
-
-export interface ReReviewPromptInput {
-  agent: ResolvedAgentConfig;
-  /** The part under re-review. */
-  part: LinkedIssue;
-  pr: PullRequest;
-  /** The diff since the last review. */
-  delta: string;
-  /** The whole PR diff, for the scope check (MET-289). The prompt shows only the delta. */
-  diff?: string;
-  /** The blocking findings of the earlier review round, in `reviewFindingList` order. */
-  savedFindings?: readonly ReviewFinding[];
-  /** Alias for `savedFindings`, matching `ReviewPromptInput` (D-061). */
-  earlierFindings?: readonly ReviewFinding[];
-  /** Alias for `savedFindings` (D-061). */
-  findings?: readonly ReviewFinding[];
-  /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
-  memory?: AgentMemory;
-  /** The PR head's CI checks (D-067). */
-  ci?: PullRequestCheck[];
-  /** The builder's Evidence section from the last ship (D-066, D-067). */
-  evidence?: string;
-}
-
-/** The part's Goal, Done when and Verify: the only brief a re-review judges against (D-061). */
-function reReviewBrief(part: LinkedIssue): string {
-  const blocks: string[] = [];
-  for (const name of ["Goal", "Done when", "Verify"]) {
-    const text = extractSection(part.description, name);
-    if (text !== "") blocks.push(`**${name}**\n${text}`);
-  }
-  return blocks.join("\n\n") || part.description.trim() || "(none)";
-}
-
-/**
- * The reviewer's prompt for a re-review after a send-back (D-061). It holds the saved
- * findings, the delta, the part Goal, Done when and Verify, and the delta-only rules. It
- * leaves out the full diff, the parent body and the senior-dev rubric, so the run cannot
- * turn into a full new review.
- */
-export function buildReReviewPrompt(input: ReReviewPromptInput): string {
-  const { agent, part, pr, delta, diff, memory, ci, evidence } = input;
-  const savedFindings = (
-    input.savedFindings ??
-    input.earlierFindings ??
-    input.findings ??
-    []
-  ).filter((finding) => finding.severity === "blocking");
-  const out = agentPromptHeader(agent, part, "");
-  out.push(
-    `## PR under review\nPart ${part.key}: ${part.title} (${part.url})\n` +
-      `PR #${pr.number}: ${pr.title}\n${pr.url}\n` +
-      `Branch \`${pr.headRefName}\` at \`${pr.headRefOid}\`, into \`${pr.baseRefName}\`.`,
-    diffSection(undefined, delta),
-    `## Saved findings (${savedFindings.length})\n` +
-      `${reviewFindingList(savedFindings)
-        .map((line) => `- ${line}`)
-        .join("\n")}`,
-    `## Part brief\n${reReviewBrief(part)}`,
-    ...proofSections(ci, evidence),
-    ...scopeSection(part, diff ?? delta),
-    [
-      "## How to re-review",
-      "- This is a re-review after a send-back. Judge only the saved findings above and the delta since the last review.",
-      "- Say for each saved finding whether it is fixed or not fixed, with the evidence from this checkout.",
-      `- ${REVIEW_SCOPE_RULE}`,
-      `- ${RE_REVIEW_NO_NEW_FINDINGS_RULE}`,
-      "- Raise a new blocking finding only for code in the delta that breaks a named Done-when item. Name that item exactly in `item`.",
-      "- Mark any other new finding as a nit. It must not block.",
-      "- Edit nothing: do not edit files, commit, push, comment or review. This worktree is a detached checkout of the PR head, and harnessd posts the review from your verdict.",
-    ].join("\n"),
-    `## Verdict\nYour final message is strict JSON only, no prose and no code fence:\n${RE_REVIEW_VERDICT_SHAPE}\n` +
-      `\`saved\` has exactly one entry for each saved id (${savedFindings.map((_, i) => `R${i + 1}`).join(", ")}), ` +
-      "each with `fixed` true or false and non-empty `evidence`. `item` is allowed only on a new blocking finding, and must be the exact text of one of the part's Done-when items. " +
-      "`decision` is `approve` only when every saved finding is fixed and there is no blocking finding.",
   );
   if (memory) out.push(memorySection(memory));
   return `${out.join("\n\n")}\n`;
@@ -801,93 +499,40 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-/** Reads the delta `base..head` from the PR-head checkout; undefined when base is not its ancestor. */
-async function gitDelta(worktree: string, base: string, head: string): Promise<string | undefined> {
-  try {
-    await runGit("git", ["-C", worktree, "merge-base", "--is-ancestor", base, head], {
-      timeout: 30_000,
-    });
-  } catch {
-    return undefined;
-  }
-  try {
-    const { stdout } = await runGit("git", ["-C", worktree, "diff", `${base}..${head}`], {
-      maxBuffer: 16 * 1024 * 1024,
-      timeout: 30_000,
-    });
-    return stdout;
-  } catch {
-    return undefined;
-  }
-}
-
-/** The paths `base..head` changes, from Git's NUL-delimited name output (D-061). */
-export async function gitDeltaFiles(
-  worktree: string,
-  base: string,
-  head: string,
-): Promise<Set<string> | undefined> {
-  try {
-    const { stdout } = await runGit(
-      "git",
-      ["-C", worktree, "diff", "--name-only", "-z", `${base}..${head}`],
-      { maxBuffer: 16 * 1024 * 1024, timeout: 30_000 },
-    );
-    return new Set(stdout.split("\0").filter((path) => path !== ""));
-  } catch {
-    return undefined;
-  }
-}
-
 export interface ReviewCommentInput {
   part: LinkedIssue;
   parent: Issue;
   pr: PullRequest;
   verdict: ReviewVerdict;
-  /** The saved findings of a re-review, in the order the verdict's `saved` uses (D-061). */
-  saved?: readonly ReviewFinding[];
 }
 
 /**
- * The PR comment review (MET-224, D-060): every blocking finding and nit, each with its
- * file and line, and on a re-review each saved finding as fixed or not fixed (D-061). It is
- * always a COMMENT: the account opened the PR, so GitHub refuses an APPROVE, and the merge
- * decision belongs to the gate (D-013).
+ * The PR comment review (MET-224, D-060): every blocking finding and nit, each with its file
+ * and line. It is the one place the open findings are listed: no follow-up issue is filed
+ * (D-102). It is always a COMMENT: the account opened the PR, so GitHub refuses an APPROVE,
+ * and the merge decision belongs to the gate (D-013).
  */
 export function formatReviewComment(input: ReviewCommentInput): string {
   const { part, parent, pr, verdict } = input;
-  const savedResults = verdict.saved ?? [];
-  const savedFindings = input.saved ?? [];
-  const savedKeys = new Set(
-    savedFindings.map((finding) => `${finding.file}:${finding.line}:${finding.text}`),
-  );
-  const blocking = verdict.findings.filter(
-    (finding) =>
-      finding.severity === "blocking" &&
-      !savedKeys.has(`${finding.file}:${finding.line}:${finding.text}`),
-  );
+  const blocking = verdict.findings.filter((finding) => finding.severity === "blocking");
   const nits = verdict.findings.filter((finding) => finding.severity === "nit");
   const decision = verdict.decision === "approve" ? "approved" : "changes requested";
   const lines = [
     `**harnessd review** (reviewer): ${decision} at \`${pr.headRefOid}\` for ${part.key}, PR #${pr.number} (${parent.key}).`,
   ];
-  if (savedResults.length > 0) {
-    lines.push("", `Saved findings (${savedResults.length}):`);
-    for (const result of savedResults) {
-      const finding = savedFindings.find((_, i) => `R${i + 1}` === result.id);
-      const where = finding === undefined ? "" : ` (${finding.file}:${finding.line})`;
-      lines.push(
-        `- ${result.id}${where}: ${result.fixed ? "fixed" : "not fixed"}: ${result.evidence}`,
-      );
-    }
-  }
   if (blocking.length === 0) {
-    if (savedResults.length === 0) lines.push("", "No blocking finding.");
+    lines.push("", "No blocking finding.");
   } else {
     lines.push("", `Blocking (${blocking.length}):`, ...blocking.map(findingLine));
   }
   if (nits.length > 0) {
     lines.push("", `Nits (${nits.length}):`, ...nits.map(findingLine));
+  }
+  if (blocking.length > 0) {
+    lines.push(
+      "",
+      "One review pass (D-102): the builder fixes the blocking findings once, then the part goes to QA with no re-review.",
+    );
   }
   return `${lines.join("\n")}\n`;
 }
@@ -900,10 +545,6 @@ export interface ReviewRunInput {
   budgetMs: number;
   /** The reviewer turn cap for the part's size (D-045, D-047). */
   maxTurns?: number;
-  /** The last judged head, so a new head gets a delta review (MET-225, D-060). */
-  since?: { sha: string; findings: readonly ReviewFinding[] };
-  /** True when this run checks only the saved findings and the delta (MET-234, D-061). */
-  reReview?: boolean;
   /** The builder's Evidence section from the last ship (D-066, D-067). */
   evidence?: string;
 }
@@ -918,10 +559,6 @@ export interface ReviewRunDeps {
   prepare?: (worktree: string, runId: string) => Promise<Record<string, string>>;
   /** Told the checkout in use ("" once removed), so a crash can clean it up. */
   onWorktree?: (path: string) => void;
-  /** Reads `base..head` from the checkout, or undefined when base is not an ancestor. */
-  deltaDiff?: (worktree: string, base: string, head: string) => Promise<string | undefined>;
-  /** Reads the paths `base..head` changes, or undefined when Git cannot list them. */
-  deltaFiles?: (worktree: string, base: string, head: string) => Promise<Set<string> | undefined>;
   memory?: AgentMemory;
   /** Aborted by a pause: the reviewer is stopped and the checkout removed (D-041). */
   signal?: AbortSignal;
@@ -986,40 +623,6 @@ export async function runReview(
     if (current?.number !== pr.number || current.headRefOid !== pr.headRefOid) {
       throw new Error(`PR #${pr.number} changed while reading its diff`);
     }
-    let delta: string | undefined;
-    const since = input.since;
-    if (since !== undefined && since.sha !== pr.headRefOid) {
-      const read = deps.deltaDiff ?? gitDelta;
-      try {
-        delta = await read(path, since.sha, pr.headRefOid);
-      } catch (error) {
-        log(`${part.key}: could not read the review delta: ${message(error)}`);
-      }
-    }
-    const saved = (since?.findings ?? []).filter((finding) => finding.severity === "blocking");
-    let reReview = input.reReview === true && delta !== undefined && since !== undefined;
-    if (input.reReview === true && delta === undefined) {
-      log(`${part.key}: no review delta, full review`);
-    }
-    let deltaFiles: ReadonlySet<string> = new Set();
-    if (reReview && since !== undefined && delta !== undefined) {
-      const readFiles = deps.deltaFiles ?? gitDeltaFiles;
-      let files: Set<string> | undefined;
-      try {
-        files = await readFiles(path, since.sha, pr.headRefOid);
-      } catch {
-        files = undefined;
-      }
-      if (files === undefined) {
-        // The change names are authoritative. Without them, a hunk-only fallback could let an
-        // unchanged file's finding stay blocking, so the run reads the full review instead.
-        reReview = false;
-        delta = undefined;
-        log(`${part.key}: no review delta, full review`);
-      } else {
-        deltaFiles = files;
-      }
-    }
     let ci: PullRequestCheck[] | undefined;
     if (deps.github.prStatus !== undefined) {
       try {
@@ -1032,28 +635,15 @@ export async function runReview(
       ...(ci === undefined ? {} : { ci }),
       ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
     };
-    const prompt = reReview
-      ? buildReReviewPrompt({
-          agent,
-          part,
-          pr,
-          delta: delta as string,
-          diff,
-          savedFindings: saved,
-          ...proof,
-          ...(deps.memory === undefined ? {} : { memory: deps.memory }),
-        })
-      : buildReviewPrompt({
-          agent,
-          part,
-          parent,
-          pr,
-          diff,
-          ...(delta === undefined ? {} : { delta }),
-          ...(since === undefined ? {} : { earlierFindings: since.findings }),
-          ...proof,
-          ...(deps.memory === undefined ? {} : { memory: deps.memory }),
-        });
+    const prompt = buildReviewPrompt({
+      agent,
+      part,
+      parent,
+      pr,
+      diff,
+      ...proof,
+      ...(deps.memory === undefined ? {} : { memory: deps.memory }),
+    });
 
     const task = buildReviewTask({
       id,
@@ -1090,11 +680,7 @@ export async function runReview(
         error: reply.error,
       };
     }
-    const parsed = reReview
-      ? parseReReviewVerdict(reply.text, saved, part, deltaFiles, (line) =>
-          log(`${part.key}: ${line}`),
-        )
-      : parseReviewVerdict(reply.text, { log: (line) => log(`${part.key}: ${line}`) });
+    const parsed = parseReviewVerdict(reply.text, { log: (line) => log(`${part.key}: ${line}`) });
     if (!parsed.ok) {
       return {
         pr,
@@ -1105,13 +691,7 @@ export async function runReview(
         error: `the review verdict was unusable: ${parsed.error}`,
       };
     }
-    const body = formatReviewComment({
-      part,
-      parent,
-      pr,
-      verdict: parsed.verdict,
-      ...(reReview ? { saved } : {}),
-    });
+    const body = formatReviewComment({ part, parent, pr, verdict: parsed.verdict });
     return {
       pr,
       verdict: parsed.verdict,
@@ -1188,11 +768,6 @@ export interface ReviewSettleInput {
   /** A not-judged escalation a previous tick already decided (MET-232). */
   escalation?: ReviewEscalation;
   /**
-   * The round cap this settlement already decided before the first write (MET-244, D-062).
-   * A replay applies the cap escalation instead of asking the coordinator again.
-   */
-  roundCap?: boolean;
-  /**
    * A settle from before MET-243 that had already escalated and stopped. The loop sets it so
    * only its remaining writes run; the parent comment is already in the done steps.
    */
@@ -1211,12 +786,10 @@ export interface ReviewSettleDeps {
   now?: () => Date;
   notifier: Notifier;
   /**
-   * `limits.qa_max_failures`: failed review runs before a human is asked (D-014). It no
-   * longer caps changes_requested rounds, which use `maxReviewRounds` (D-062).
+   * `limits.qa_max_failures`: failed review runs before a human is asked (D-014). A
+   * changes_requested verdict is never capped: the part gets one review pass (D-102).
    */
   maxFailures: number;
-  /** `limits.max_review_rounds`: changes_requested rounds before the cap escalation (D-062). */
-  maxReviewRounds: number;
   log?: (line: string) => void;
   /**
    * The steps a retry already finished, by the name the log gives them (D-058).
@@ -1337,10 +910,7 @@ function notJudgedReason(notJudged: ReviewNotJudged, error: string | undefined):
 export function reviewFindingList(findings: readonly ReviewFinding[]): string[] {
   return findings
     .filter((finding) => finding.severity === "blocking")
-    .map((finding, i) => {
-      const line = `R${i + 1} (${finding.file}:${finding.line}) ${finding.text}`;
-      return finding.evidence === undefined ? line : `${line} (not fixed: ${finding.evidence})`;
-    });
+    .map((finding, i) => `R${i + 1} (${finding.file}:${finding.line}) ${finding.text}`);
 }
 
 /** The hint the coordinator's fix decision gives one `R<n>`, if it gives one (MET-243). */
@@ -1354,15 +924,12 @@ function hintFor(decision: ReviewDecision | undefined, id: string): string | und
  * An `escalate` decision moves the part and parent to Needs input with one parent comment and
  * one notice. A `fix` decision sets `qaFeedback` with source `review`, the numbered findings
  * and each finding's hint, and moves the part to Ready, so its next run resumes the builder
- * with the hints (D-046). A missing decision is sent back as a fix with no hints. An approve
+ * with the hints (D-046). The builder fixes once: its next head goes to QA with no re-review
+ * (D-102). A missing decision is sent back as a fix with no hints. An approve
  * sends nothing back and leaves nits only in the PR comment. A failed run with no verdict, or
  * two not-judged reviews on one head, keep the earlier D-014 and D-052 rules. A review capped
  * at its base turns re-queues once at double the cap with no count; a second capped run goes
  * to Needs input with both caps, and no review failure is counted (D-094).
- *
- * A changes_requested round at or over `limits.max_review_rounds` escalates with no
- * coordinator run: one parent comment names the cap and the open findings, both issues move
- * to Needs input, one notice says `review round cap reached`, and both counts clear (D-062).
  *
  * A network error stops the writes and returns `pending` without changing any state; the
  * loop keeps the record for a retry and skips the steps already done (D-058).
@@ -1631,27 +1198,8 @@ export async function settleReview(
     return "approved";
   }
 
-  // A changes_requested verdict counts one review round, apart from failed review runs (D-062).
+  // A changes_requested verdict counts one send-back, apart from failed review runs (D-062).
   const rounds = (state.reviewFailures[part.id] ?? 0) + 1;
-  const round = `round ${rounds} of ${deps.maxReviewRounds}`;
-
-  // The cap applies only to a new settlement, or to a cap the loop already saved. A saved
-  // coordinator decision, including the fix for a started legacy send-back, is honored on
-  // replay even when the round count now sits at or over the cap (MET-244, D-062).
-  if (input.roundCap === true || (input.decision === undefined && rounds >= deps.maxReviewRounds)) {
-    const lines = reviewFindingList(blocking);
-    return escalate(
-      "review round cap reached",
-      `review round cap reached on ${part.key}: the review sent it back ${times(rounds)}`,
-      [
-        `${round} on ${part.key} [PR #${pr.number}](${pr.url}): review round cap reached`,
-        "",
-        `The review sent ${part.key} back ${times(rounds)} and reached \`limits.max_review_rounds\` (${deps.maxReviewRounds}).`,
-        "Open findings:",
-        ...lines.map((line) => `- ${line}`),
-      ].join("\n"),
-    );
-  }
 
   const decision = input.decision;
 
@@ -1660,9 +1208,9 @@ export async function settleReview(
   if (decision?.decision === "escalate") {
     return escalate(
       `review needs input on ${part.key}`,
-      `review ${round} on ${part.key} needs a human (${decision.trigger})`,
+      `review on ${part.key} needs a human (${decision.trigger})`,
       [
-        `${round} on ${part.key} PR #${pr.number}: escalate (\`${decision.trigger}\`)`,
+        `review of ${part.key} PR #${pr.number}: escalate (\`${decision.trigger}\`)`,
         "",
         `Trigger: ${ESCALATION_TRIGGER_LABELS[decision.trigger]}`,
         `Question: ${decision.question}`,
@@ -1694,16 +1242,16 @@ export async function settleReview(
   if (input.reviewUrl !== undefined) feedback.reviewUrl = input.reviewUrl;
   if (hints.length > 0) feedback.hints = hints;
   const body = [
-    `**harnessd review**: changes requested on [PR #${pr.number}](${pr.url}) (${round}, D-014). Back to Ready so the builder fixes these findings.`,
+    `**harnessd review**: changes requested on [PR #${pr.number}](${pr.url}) (one review pass, D-102). Back to Ready so the builder fixes these findings once; QA then checks the fix, with no re-review.`,
     "",
     ...lines.map((line) => `- ${line}`),
   ].join("\n");
   await safely(`comment on ${part.key}`, () => deps.linear.comment(part.id, `${body}\n`));
   await safely(`re-queue ${part.key}`, () => deps.linear.moveTo(part.id, "Ready"));
-  // One parent comment per round, with each finding and its hint, so the owner can follow
+  // One parent comment per send-back, with each finding and its hint, so the owner can follow
   // the loop without a chat session (MET-243).
   const parentBody = [
-    `${round} on ${part.key} PR #${pr.number}: fix`,
+    `review of ${part.key} PR #${pr.number}: fix`,
     "",
     ...lines.map((line, i) => {
       const hint = hintFor(decision, `R${i + 1}`);

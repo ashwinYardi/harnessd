@@ -1,18 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { mergeLayers } from "../config/merge.ts";
 import { agentsView } from "../server/ui.ts";
-import { createGitWorktrees, type TaskWorktrees } from "../worktrees/index.ts";
 import {
   BODY,
   cleanupRoots,
-  FakeLinear,
   fakeAdapter,
-  git,
   memoryStore,
   nextRun,
   ONE_AT_A_TIME,
@@ -20,12 +16,11 @@ import {
   reviewFixture,
   roots,
   setup,
-  TEST_GIT_TIMEOUT_MS,
   verdict,
 } from "./loop-fakes.test-util.ts";
 import type { ReviewFinding } from "./review.ts";
 import { partMarker } from "./split.ts";
-import { createFileLoopStore, emptyLoopState, parseLoopState } from "./state.ts";
+import { createFileLoopStore, parseLoopState } from "./state.ts";
 
 after(cleanupRoots);
 
@@ -332,7 +327,7 @@ test("a part QA already approved still gets the review it never had (MET-233)", 
   assert.equal(qa.state, "Ready");
 });
 
-test("an approved head is skipped and a new head gets a review (MET-224)", async () => {
+test("an approved part gets no second review when its head moves (MET-224, D-102)", async () => {
   const fx = reviewFixture({ withQa: false });
   const state = fx.state;
   state.reviewerHeads = {
@@ -347,23 +342,9 @@ test("an approved head is skipped and a new head gets a review (MET-224)", async
   const pr = t.gh.open(fx.part.key, 7);
 
   assert.deepEqual((await t.loop.tick()).dispatched, []);
-  assert.equal(t.adapter.runs().length, 0);
   pr.headRefOid = "new-head";
-  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
-  assert.equal(t.wt.checkouts.at(-1)?.sha, "new-head");
-  for (let i = 0; i < 100 && t.adapter.pending[0] === undefined; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  t.adapter.pending.at(-1)?.finish(
-    "ok",
-    undefined,
-    JSON.stringify({
-      decision: "approve",
-      findings: [],
-    }),
-  );
-  await t.loop.idle();
-  assert.equal(t.gh.reviews.at(-1)?.commitId, "new-head");
+  assert.deepEqual((await t.loop.tick()).dispatched, [], "one review pass per part");
+  assert.equal(t.adapter.runs().length, 0);
 });
 
 test("a review uses the part size's cap and budget (MET-224, D-014)", async () => {
@@ -1190,7 +1171,7 @@ test("an upgrade keeps a legacy send-back's completed steps and posts no comment
   await t.loop.idle();
 });
 
-test("an upgrade finishes a started legacy send-back as fix even at the round cap (MET-243, MET-244)", async () => {
+test("an upgrade finishes a started legacy send-back as fix, never an escalation (MET-243)", async () => {
   const fx = reviewFixture({ withQa: false });
   fx.state.reviewFailures = { [fx.part.id]: 5 };
   const blocking: ReviewFinding = {
@@ -1260,7 +1241,7 @@ test("an upgrade finishes a started legacy send-back as fix even at the round ca
   assert.equal(
     store.state.reviewFailures?.[fx.part.id],
     6,
-    "the started legacy send-back counts its round at the cap",
+    "the started legacy send-back counts its send-back",
   );
   assert.equal(store.state.qaFeedback[fx.part.id]?.source, "review");
   assert.equal(store.state.pendingReview, undefined);
@@ -1383,507 +1364,6 @@ test("a blocking code finding sends the part back and the next run resumes the b
   await t.loop.idle();
 });
 
-test("a re-review checks only the saved findings and sends back only the open one (MET-234, D-061)", async () => {
-  const root = await mkdtemp(join(tmpdir(), "harnessd-rereview-"));
-  roots.push(root);
-  const repo = join(root, "repo");
-  execFileSync("git", ["init", "-q", "-b", "main", repo], { timeout: TEST_GIT_TIMEOUT_MS });
-  await writeFile(join(repo, "README.md"), "hi\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "init");
-  const branch = "met-234-api";
-  git(repo, "checkout", "-q", "-b", branch);
-  await writeFile(join(repo, "api.ts"), "export const cache = [];\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "round 1");
-  const sha7 = git(repo, "rev-parse", "HEAD");
-  await writeFile(join(repo, "api.ts"), "export const cache = new Map();\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "round 2");
-  const sha8 = git(repo, "rev-parse", "HEAD");
-  const worktrees = createGitWorktrees({ repoDir: repo, root: join(root, "worktrees") });
-
-  const linear = new FakeLinear();
-  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
-  const part = linear.add({
-    title: "API",
-    parentId: parent.id,
-    state: "In Review",
-    description: [
-      partMarker("backend"),
-      "",
-      "**Goal**",
-      "Ship the API.",
-      "",
-      "**Done when**",
-      "- [ ] Works",
-      "",
-      "**Size**: S",
-    ].join("\n"),
-  });
-  const state = emptyLoopState();
-  state.splits = {
-    [parent.id]: {
-      key: parent.key,
-      parts: [part.id],
-      qa: "qa-1",
-      at: "2026-11-23T10:00:00.000Z",
-    },
-  };
-  state.shipped = {
-    [part.id]: {
-      key: part.key,
-      branch,
-      prUrl: "https://github.test/o/r/pull/7",
-      at: "2026-11-23T10:01:00.000Z",
-    },
-  };
-  const blocking: ReviewFinding = {
-    file: "api.ts",
-    line: 1,
-    severity: "blocking",
-    why: "security", // keeps the D-062 path (D-095)
-    kind: "code",
-    text: "The cache grows without a limit.",
-  };
-  state.reviewerHeads = {
-    [part.id]: {
-      sha: sha7,
-      verdict: "changes_requested",
-      findings: [blocking],
-      at: "2026-11-27T10:00:00.000Z",
-    },
-  };
-  state.reviewFailures = { [part.id]: 1 };
-  const config = mergeLayers([
-    {
-      scope: "repo",
-      dir: "/repo/.harnessd",
-      settings: { limits: { max_concurrent: 1, qa_max_failures: 3 } },
-      agents: {},
-      rules: [],
-      skills: [],
-      mcp: {},
-      skillSettings: {},
-    },
-  ]);
-  const store = memoryStore(state);
-  const t = setup({ config, linear, worktrees, store });
-  const opened = t.gh.open(part.key, 7, branch);
-  opened.headRefOid = sha8;
-
-  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
-  let pending = t.adapter.pending[0];
-  for (let i = 0; i < 200 && pending === undefined; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    pending = t.adapter.pending[0];
-  }
-  assert.ok(pending, "the re-review run started");
-  const run = pending.task;
-  assert.match(run.prompt, /## Delta since the last review/, "the re-review prompt");
-  assert.match(run.prompt, /R1 \(api\.ts:1\) The cache grows without a limit\./);
-  assert.match(
-    run.prompt,
-    /Raise a new blocking finding only for code in the delta that breaks a named Done-when item/,
-  );
-  assert.doesNotMatch(run.prompt, /src\/x\.ts/, "the full PR diff is left out");
-  assert.doesNotMatch(run.prompt, /## Senior-dev rubric/, "the rubric is left out");
-
-  pending.finish(
-    "ok",
-    undefined,
-    JSON.stringify({
-      decision: "changes_requested",
-      saved: [{ id: "R1", fixed: false, evidence: "The cache is still unbounded." }],
-      findings: [],
-    }),
-  );
-  await t.loop.idle();
-
-  assert.equal(part.state, "Ready", "the part is sent back");
-  assert.equal(store.state.reviewFailures?.[part.id], 2, "the re-review counts one round");
-  assert.deepEqual(store.state.qaFeedback[part.id]?.failing, [
-    "R1 (api.ts:1) The cache grows without a limit. (not fixed: The cache is still unbounded.)",
-  ]);
-  assert.equal(store.state.reviewerHeads?.[part.id]?.sha, sha8, "the new head is saved");
-  assert.deepEqual(store.state.reviewerHeads?.[part.id]?.findings, [
-    { ...blocking, evidence: "The cache is still unbounded." },
-  ]);
-  assert.match(
-    t.gh.reviews.at(-1)?.body ?? "",
-    /R1 \(api\.ts:1\): not fixed: The cache is still unbounded\./,
-  );
-});
-
-test("a re-review with no readable delta falls back to the full review (MET-234, D-061)", async () => {
-  const fx = reviewFixture({ withQa: false });
-  const blocking: ReviewFinding = {
-    file: "src/api.ts",
-    line: 12,
-    severity: "blocking",
-    why: "correctness",
-    kind: "code",
-    text: "The loop reads the file on every tick.",
-  };
-  fx.state.reviewerHeads = {
-    [fx.part.id]: {
-      sha: "sha7",
-      verdict: "changes_requested",
-      findings: [blocking],
-      at: "2026-11-27T10:00:00.000Z",
-    },
-  };
-  fx.state.reviewFailures = { [fx.part.id]: 1 };
-  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store: memoryStore(fx.state) });
-  const opened = t.gh.open(fx.part.key, 7);
-  opened.headRefOid = "sha8";
-
-  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
-  const pending = await nextRun(t.adapter);
-  assert.match(pending.task.prompt, /## Diff/, "the full review keeps the full diff");
-  assert.match(pending.task.prompt, /## Earlier blocking findings \(1\)/);
-  assert.match(pending.task.prompt, /src\/api\.ts:12/, "the earlier finding is listed");
-  assert.ok(
-    t.logs.includes(`${fx.part.key}: no review delta, full review`),
-    "the fallback is logged once",
-  );
-
-  pending.finish("ok", undefined, JSON.stringify({ decision: "approve", findings: [] }));
-  await t.loop.idle();
-  assert.equal(t.gh.reviews.at(-1)?.commitId, "sha8");
-});
-
-test("an escalated review's moved head gets a full first review, not a delta (MET-234, D-061)", async () => {
-  const root = await mkdtemp(join(tmpdir(), "harnessd-rereview-escalated-"));
-  roots.push(root);
-  const repo = join(root, "repo");
-  execFileSync("git", ["init", "-q", "-b", "main", repo], { timeout: TEST_GIT_TIMEOUT_MS });
-  await writeFile(join(repo, "README.md"), "hi\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "init");
-  const branch = "met-234-escalated";
-  git(repo, "checkout", "-q", "-b", branch);
-  await writeFile(join(repo, "api.ts"), "export const cache = [];\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "round 1");
-  const sha7 = git(repo, "rev-parse", "HEAD");
-  await writeFile(join(repo, "api.ts"), "export const cache = new Map();\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "round 2");
-  const sha8 = git(repo, "rev-parse", "HEAD");
-  const worktrees = createGitWorktrees({ repoDir: repo, root: join(root, "worktrees") });
-
-  const linear = new FakeLinear();
-  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
-  const part = linear.add({
-    title: "API",
-    parentId: parent.id,
-    state: "In Review",
-    description: [
-      partMarker("backend"),
-      "",
-      "**Goal**",
-      "Ship the API.",
-      "",
-      "**Done when**",
-      "- [ ] Works",
-      "",
-      "**Size**: S",
-    ].join("\n"),
-  });
-  const state = emptyLoopState();
-  state.splits = {
-    [parent.id]: {
-      key: parent.key,
-      parts: [part.id],
-      qa: "qa-1",
-      at: "2026-11-23T10:00:00.000Z",
-    },
-  };
-  state.shipped = {
-    [part.id]: {
-      key: part.key,
-      branch,
-      prUrl: "https://github.test/o/r/pull/7",
-      at: "2026-11-23T10:01:00.000Z",
-    },
-  };
-  const blocking: ReviewFinding = {
-    file: "api.ts",
-    line: 1,
-    severity: "blocking",
-    why: "correctness",
-    kind: "code",
-    text: "The cache grows without a limit.",
-  };
-  state.reviewerHeads = {
-    [part.id]: {
-      sha: sha7,
-      verdict: "changes_requested",
-      findings: [blocking],
-      at: "2026-11-27T10:00:00.000Z",
-    },
-  };
-  // The escalation deleted the failure count; a human moved the part back to In Review.
-  const config = mergeLayers([
-    {
-      scope: "repo",
-      dir: "/repo/.harnessd",
-      settings: { limits: { max_concurrent: 1 } },
-      agents: {},
-      rules: [],
-      skills: [],
-      mcp: {},
-      skillSettings: {},
-    },
-  ]);
-  const t = setup({ config, linear, worktrees, store: memoryStore(state) });
-  const opened = t.gh.open(part.key, 7, branch);
-  opened.headRefOid = sha8;
-
-  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
-  let pending = t.adapter.pending[0];
-  for (let i = 0; i < 200 && pending === undefined; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    pending = t.adapter.pending[0];
-  }
-  assert.ok(pending, "the review run started");
-  assert.match(pending.task.prompt, /## Diff/, "the full diff is used");
-  assert.match(pending.task.prompt, /src\/x\.ts/, "the full PR diff, not the old delta");
-  assert.doesNotMatch(pending.task.prompt, /## Delta since the last review/);
-  assert.doesNotMatch(
-    pending.task.prompt,
-    /## Earlier blocking findings/,
-    "the escalated head is not passed as since",
-  );
-
-  pending.finish("ok", undefined, JSON.stringify({ decision: "approve", findings: [] }));
-  await t.loop.idle();
-});
-
-test("the review after a fix round is still a re-review (MET-243, D-061)", async () => {
-  const root = await mkdtemp(join(tmpdir(), "harnessd-rereview-fix-"));
-  roots.push(root);
-  const repo = join(root, "repo");
-  execFileSync("git", ["init", "-q", "-b", "main", repo], { timeout: TEST_GIT_TIMEOUT_MS });
-  await writeFile(join(repo, "README.md"), "hi\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "init");
-  const branch = "met-243-api";
-  git(repo, "checkout", "-q", "-b", branch);
-  await writeFile(join(repo, "api.ts"), "export const cache = [];\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "round 1");
-  const sha7 = git(repo, "rev-parse", "HEAD");
-  await writeFile(join(repo, "api.ts"), "export const cache = new Map();\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "round 2");
-  const sha8 = git(repo, "rev-parse", "HEAD");
-  const worktrees = createGitWorktrees({ repoDir: repo, root: join(root, "worktrees") });
-
-  const linear = new FakeLinear();
-  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
-  const part = linear.add({
-    title: "API",
-    parentId: parent.id,
-    state: "In Review",
-    description: [
-      partMarker("backend"),
-      "",
-      "**Goal**",
-      "Ship the API.",
-      "",
-      "**Done when**",
-      "- [ ] Works",
-      "",
-      "**Size**: S",
-    ].join("\n"),
-  });
-  const state = emptyLoopState();
-  state.splits = {
-    [parent.id]: {
-      key: parent.key,
-      parts: [part.id],
-      qa: "qa-1",
-      at: "2026-11-23T10:00:00.000Z",
-    },
-  };
-  state.shipped = {
-    [part.id]: {
-      key: part.key,
-      branch,
-      prUrl: "https://github.test/o/r/pull/7",
-      at: "2026-11-23T10:01:00.000Z",
-    },
-  };
-  const blocking: ReviewFinding = {
-    file: "api.ts",
-    line: 1,
-    severity: "blocking",
-    why: "correctness",
-    kind: "code",
-    text: "The cache grows without a limit.",
-  };
-  // What a fix send-back leaves: the saved finding at the old head, one counted failure and
-  // the builder's new head (MET-243).
-  state.reviewerHeads = {
-    [part.id]: {
-      sha: sha7,
-      verdict: "changes_requested",
-      findings: [blocking],
-      at: "2026-11-27T10:00:00.000Z",
-    },
-  };
-  state.reviewFailures = { [part.id]: 1 };
-  const config = mergeLayers([
-    {
-      scope: "repo",
-      dir: "/repo/.harnessd",
-      settings: { limits: { max_concurrent: 1 } },
-      agents: {},
-      rules: [],
-      skills: [],
-      mcp: {},
-      skillSettings: {},
-    },
-  ]);
-  const t = setup({ config, linear, worktrees, store: memoryStore(state) });
-  const opened = t.gh.open(part.key, 7, branch);
-  opened.headRefOid = sha8;
-
-  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
-  let pending = t.adapter.pending[0];
-  for (let i = 0; i < 200 && pending === undefined; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    pending = t.adapter.pending[0];
-  }
-  assert.ok(pending, "the review run started");
-  assert.match(pending.task.prompt, /## Delta since the last review/, "still a re-review");
-  assert.match(pending.task.prompt, /## Saved findings \(1\)/);
-  assert.match(pending.task.prompt, /R1 \(api\.ts:1\) The cache grows without a limit\./);
-  assert.doesNotMatch(pending.task.prompt, /## Senior-dev rubric/);
-
-  pending.finish("cancelled");
-  await t.loop.idle();
-});
-
-test("a legacy confirmed send-back still gets a re-review on its next head (MET-244, D-062)", async () => {
-  const root = await mkdtemp(join(tmpdir(), "harnessd-legacy-rereview-"));
-  roots.push(root);
-  const repo = join(root, "repo");
-  execFileSync("git", ["init", "-q", "-b", "main", repo], { timeout: TEST_GIT_TIMEOUT_MS });
-  await writeFile(join(repo, "README.md"), "hi\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "init");
-  const branch = "met-244-api";
-  git(repo, "checkout", "-q", "-b", branch);
-  await writeFile(join(repo, "api.ts"), "export const cache = [];\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "round 1");
-  const savedHead = git(repo, "rev-parse", "HEAD");
-  await writeFile(join(repo, "api.ts"), "export const cache = new Map();\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "round 2");
-  const nextHead = git(repo, "rev-parse", "HEAD");
-  const worktrees = createGitWorktrees({ repoDir: repo, root: join(root, "worktrees") });
-
-  const linear = new FakeLinear();
-  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
-  const part = linear.add({
-    title: "API",
-    parentId: parent.id,
-    state: "In Review",
-    description: [
-      partMarker("backend"),
-      "",
-      "**Goal**",
-      "Ship the API.",
-      "",
-      "**Done when**",
-      "- [ ] Works",
-      "",
-      "**Size**: S",
-    ].join("\n"),
-  });
-  const state = emptyLoopState();
-  state.splits = {
-    [parent.id]: {
-      key: parent.key,
-      parts: [part.id],
-      qa: "qa-1",
-      at: "2026-11-23T10:00:00.000Z",
-    },
-  };
-  state.shipped = {
-    [part.id]: {
-      key: part.key,
-      branch,
-      prUrl: "https://github.test/o/r/pull/7",
-      at: "2026-11-23T10:01:00.000Z",
-    },
-  };
-  const blocking: ReviewFinding = {
-    file: "api.ts",
-    line: 1,
-    severity: "blocking",
-    why: "correctness",
-    kind: "code",
-    text: "The cache grows without a limit.",
-  };
-  state.reviewerHeads = {
-    [part.id]: {
-      sha: savedHead,
-      verdict: "changes_requested",
-      findings: [blocking],
-      at: "2026-11-27T10:00:00.000Z",
-    },
-  };
-  // A pre-split file: mixed reviewFailures, no reviewRunFailures key.
-  state.reviewFailures = { [part.id]: 3 };
-  state.qaFeedback = {
-    [part.id]: { source: "review", failing: ["R1 (api.ts:1) The cache grows without a limit."] },
-  };
-  const raw = JSON.parse(JSON.stringify(state));
-  delete raw.reviewRunFailures;
-  const legacy = parseLoopState(JSON.stringify(raw));
-  assert.equal(legacy.reviewFailures[part.id], 1, "a confirmed legacy send-back keeps one round");
-
-  const config = mergeLayers([
-    {
-      scope: "repo",
-      dir: "/repo/.harnessd",
-      settings: { limits: { max_concurrent: 1 } },
-      agents: {},
-      rules: [],
-      skills: [],
-      mcp: {},
-      skillSettings: {},
-    },
-  ]);
-  const t = setup({ config, linear, worktrees, store: memoryStore(legacy) });
-  const opened = t.gh.open(part.key, 7, branch);
-  opened.headRefOid = nextHead;
-
-  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
-  let pending = t.adapter.pending[0];
-  for (let i = 0; i < 200 && pending === undefined; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    pending = t.adapter.pending[0];
-  }
-  assert.ok(pending, "the re-review run started");
-  assert.match(
-    pending.task.prompt,
-    /## Delta since the last review/,
-    "the next head is a re-review",
-  );
-  assert.match(pending.task.prompt, /export const cache = new Map\(\);/);
-  assert.match(pending.task.prompt, /## Saved findings \(1\)/);
-  assert.match(pending.task.prompt, /R1 \(api\.ts:1\) The cache grows without a limit\./);
-
-  pending.finish("cancelled");
-  await t.loop.idle();
-});
-
 test("a nit never sends a part back (MET-225)", async () => {
   const fx = reviewFixture({ withQa: false });
   const store = memoryStore(fx.state);
@@ -1961,7 +1441,7 @@ test("a blocking design finding is sent back as a fix with the coordinator's hin
     hints: [{ id: "R1", hint: "Move the design into the review module." }],
   });
   const parentComment = t.linear.comments.filter((c) => c.key === fx.parent.key).at(-1)?.body ?? "";
-  assert.match(parentComment, /round 1 of 6 on .* PR #7: fix/);
+  assert.match(parentComment, /review of .* PR #7: fix/);
   assert.match(parentComment, /R1 \(src\/shape\.ts:4\) This belongs in the review module/);
   assert.match(parentComment, /hint: Move the design into the review module\./);
 
@@ -1974,310 +1454,7 @@ test("a blocking design finding is sent back as a fix with the coordinator's hin
   await t.loop.idle();
 });
 
-test("a round-2 non-security finding files follow-ups and the part goes on to QA (D-095)", async () => {
-  const fx = reviewFixture();
-  fx.state.reviewFailures = { [fx.part.id]: 1 };
-  const store = memoryStore(fx.state);
-  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
-  t.gh.open(fx.part.key, 7);
-  await t.loop.tick();
-
-  const findings: ReviewFinding[] = [
-    {
-      file: "src/api.ts",
-      line: 12,
-      severity: "blocking",
-      why: "correctness",
-      kind: "code",
-      text: "The loop reads the file on every tick.",
-    },
-    {
-      file: "src/shape.ts",
-      line: 4,
-      severity: "blocking",
-      why: "scope",
-      kind: "design",
-      text: "This belongs in the review module.",
-    },
-  ];
-  t.adapter.pending[0]?.finish(
-    "ok",
-    undefined,
-    JSON.stringify({ decision: "changes_requested", findings }),
-  );
-  await t.loop.idle();
-
-  assert.equal(fx.part.state, "In Review", "the part stays In Review for QA");
-  assert.equal(fx.parent.state, "In Progress", "the parent does not move");
-  assert.equal(
-    t.adapter.tasks.filter((task) => task.id.includes("-review-decision-r")).length,
-    0,
-    "no coordinator run starts",
-  );
-  assert.equal(fx.linear.created.length, 2, "one Backlog follow-up per finding");
-  assert.deepEqual(
-    fx.linear.created.map((key) => fx.linear.byKey(key).state),
-    ["Backlog", "Backlog"],
-  );
-  const first = fx.linear.byKey(fx.linear.created[0] as string);
-  assert.equal(first.title, `${fx.parent.key} review follow-up: src/api.ts:12`);
-  assert.match(first.description, /\*\*Why\*\*\nThe loop reads the file on every tick\./);
-  assert.match(first.description, /Why: correctness/);
-  assert.match(
-    first.description,
-    /\*\*Done when\*\*\n- \[ \] The finding is fixed at src\/api\.ts:12\./,
-  );
-  assert.match(first.description, new RegExp(`\\*\\*Spec links\\*\\*\\n- ${fx.parent.key}: `));
-  assert.match(first.description, /- PR: https:\/\/github\.test\/o\/r\/pull\/7/);
-  assert.match(first.description, /\*\*Size\*\*: S/);
-  assert.equal(first.parentId, undefined, "not a sub-issue");
-
-  const head = store.state.reviewerHeads?.[fx.part.id];
-  assert.equal(head?.verdict, "approved", "the reviewer head is approved");
-  assert.equal(head?.sha, "sha7");
-  assert.deepEqual(head?.followUps, fx.linear.created);
-  assert.deepEqual(head?.findings, [], "only nits stay on the head");
-  assert.equal(store.state.reviewFailures?.[fx.part.id], 1, "no review failure is counted");
-
-  const note = t.gh.prComments.at(-1);
-  assert.equal(note?.number, 7);
-  assert.match(
-    note?.body ?? "",
-    new RegExp(`${fx.linear.created[0]}: src/api\\.ts:12 \\(correctness\\) The loop reads`),
-  );
-  assert.match(
-    note?.body ?? "",
-    new RegExp(`${fx.linear.created[1]}: src/shape\\.ts:4 \\(scope\\)`),
-  );
-  assert.match(note?.body ?? "", /goes on to QA with these findings filed as follow-ups/);
-  assert.ok(
-    t.logs.includes(
-      `${fx.part.key}: review round 2 left 2 finding(s), filed as follow-ups, on to QA`,
-    ),
-    t.logs.join("\n"),
-  );
-
-  assert.deepEqual(
-    (await t.loop.tick()).dispatched,
-    [fx.qa?.key],
-    "QA starts on the approved head",
-  );
-  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));
-  await t.loop.idle();
-});
-
-test("a round-2 security finding keeps the coordinator path and files nothing (D-095)", async () => {
-  const fx = reviewFixture({ withQa: false });
-  fx.state.reviewFailures = { [fx.part.id]: 1 };
-  const store = memoryStore(fx.state);
-  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
-  t.gh.open(fx.part.key, 7);
-  await t.loop.tick();
-
-  const blocking: ReviewFinding = {
-    file: "src/auth.ts",
-    line: 9,
-    severity: "blocking",
-    why: "security",
-    kind: "code",
-    text: "The token is logged.",
-  };
-  t.adapter.pending[0]?.finish(
-    "ok",
-    undefined,
-    JSON.stringify({ decision: "changes_requested", findings: [blocking] }),
-  );
-  await t.loop.idle();
-
-  assert.equal(fx.part.state, "Ready", "the coordinator's fix sends the part back");
-  assert.equal(store.state.reviewFailures?.[fx.part.id], 2, "the round is counted");
-  assert.equal(fx.linear.created.length, 0, "no follow-up is filed");
-  assert.equal(t.gh.prComments.length, 0, "no follow-up note is posted");
-  assert.equal(
-    t.adapter.tasks.filter((task) => task.id.includes("-review-decision-r")).length,
-    1,
-    "the coordinator decides the security finding",
-  );
-  assert.equal(store.state.reviewerHeads?.[fx.part.id]?.verdict, "changes_requested");
-  assert.equal(store.state.reviewerHeads?.[fx.part.id]?.followUps, undefined);
-});
-
-test("a replayed follow-up settle files no duplicate issue after a restart (D-095)", async () => {
-  // No QA sub-issue, so idle does not wait on the QA run the settle unblocks.
-  const fx = reviewFixture({ withQa: false });
-  fx.state.reviewFailures = { [fx.part.id]: 1 };
-  const store = memoryStore(fx.state);
-  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
-  t.gh.open(fx.part.key, 7);
-  await t.loop.tick();
-
-  const blocking: ReviewFinding = {
-    file: "src/api.ts",
-    line: 12,
-    severity: "blocking",
-    why: "done_when",
-    kind: "code",
-    text: "The Done-when item has no test.",
-  };
-  // The issue is filed, then the PR note fails in transport: the settle stays pending.
-  t.gh.setCommentError(new Error("fetch failed"));
-  t.adapter.pending[0]?.finish(
-    "ok",
-    undefined,
-    JSON.stringify({ decision: "changes_requested", findings: [blocking] }),
-  );
-  await t.loop.idle();
-
-  assert.equal(fx.linear.created.length, 1, "the issue is filed before the note");
-  assert.equal(store.state.pendingReviewSettle?.[fx.part.id]?.followUp, true);
-  assert.equal(store.state.reviewerHeads?.[fx.part.id]?.verdict, "changes_requested");
-
-  // A restart replays the saved follow-up decision: the done step skips the issue.
-  t.gh.setCommentError(undefined);
-  await t.loop.tick();
-  await t.loop.idle();
-
-  assert.equal(fx.linear.created.length, 1, "no duplicate issue is filed");
-  assert.equal(t.gh.prComments.length, 1, "the note posts once");
-  assert.equal(store.state.reviewerHeads?.[fx.part.id]?.verdict, "approved");
-  assert.equal(store.state.pendingReviewSettle?.[fx.part.id], undefined, "the settle finishes");
-});
-
-test("review round 6 at limits.max_review_rounds escalates with no coordinator run (MET-244, D-062)", async () => {
-  const fx = reviewFixture({ withQa: false });
-  fx.state.reviewFailures = { [fx.part.id]: 5 };
-  fx.state.qaFeedback = {
-    [fx.part.id]: { source: "review", failing: ["R1 (src/old.ts:1) Still open."] },
-  };
-  const adapter = fakeAdapter({
-    reviewDecision: JSON.stringify({
-      decision: "fix",
-      findings: [{ id: "R1", hint: "This must not run at the cap." }],
-    }),
-  });
-  const store = memoryStore(fx.state);
-  const t = setup({ config: ONE_AT_A_TIME, adapter, linear: fx.linear, store });
-  t.gh.open(fx.part.key, 7);
-  await t.loop.tick();
-
-  const blocking: ReviewFinding = {
-    file: "src/api.ts",
-    line: 12,
-    severity: "blocking",
-    why: "security", // keeps the D-062 path (D-095)
-    kind: "code",
-    text: "The loop reads the file on every tick.",
-  };
-  t.adapter.pending[0]?.finish(
-    "ok",
-    undefined,
-    JSON.stringify({ decision: "changes_requested", findings: [blocking] }),
-  );
-  await t.loop.idle();
-
-  assert.equal(fx.part.state, "Needs input");
-  assert.equal(fx.parent.state, "Needs input");
-  assert.equal(store.state.reviewFailures[fx.part.id], undefined, "the round count is cleared");
-  assert.equal(
-    store.state.reviewRunFailures?.[fx.part.id],
-    undefined,
-    "the failed-run count is clear",
-  );
-  assert.equal(store.state.qaFeedback[fx.part.id], undefined, "the review feedback is cleared");
-  assert.equal(
-    t.adapter.tasks.filter((task) => task.id.includes("-review-decision-r")).length,
-    0,
-    "no coordinator run starts at the round cap",
-  );
-  const parentComment = t.linear.comments.filter((c) => c.key === fx.parent.key).at(-1)?.body ?? "";
-  assert.match(
-    parentComment,
-    /round 6 of 6 on .* \[PR #7\]\(https:\/\/github\.test\/o\/r\/pull\/7\): review round cap reached/,
-  );
-  assert.match(parentComment, /`limits\.max_review_rounds` \(6\)/);
-  assert.match(parentComment, /R1 \(src\/api\.ts:12\) The loop reads the file on every tick\./);
-  assert.equal(
-    t.pings.filter((ping) => ping.includes("needs input (review round cap reached)")).length,
-    1,
-    "one notice with the cap reason",
-  );
-});
-
-test("a cap escalation whose parent move fails retries with the cap reason (MET-244, D-062)", async () => {
-  const fx = reviewFixture({ withQa: false });
-  fx.state.reviewFailures = { [fx.part.id]: 5 };
-  const store = memoryStore(fx.state);
-  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
-  t.gh.open(fx.part.key, 7);
-  await t.loop.tick();
-
-  const moveTo = fx.linear.moveTo.bind(fx.linear);
-  let down = true;
-  fx.linear.moveTo = async (id, state) => {
-    if (down && id === fx.parent.id && state === "Needs input") {
-      down = false;
-      throw new Error("fetch failed");
-    }
-    return moveTo(id, state);
-  };
-  const blocking: ReviewFinding = {
-    file: "src/api.ts",
-    line: 12,
-    severity: "blocking",
-    why: "security", // keeps the D-062 path (D-095)
-    kind: "code",
-    text: "The loop reads the file on every tick.",
-  };
-  t.adapter.pending[0]?.finish(
-    "ok",
-    undefined,
-    JSON.stringify({ decision: "changes_requested", findings: [blocking] }),
-  );
-  await t.loop.idle();
-
-  const saved = store.state.pendingReviewSettle?.[fx.part.id];
-  assert.equal(saved?.roundCap, true, "the cap decision is saved before the first write");
-  assert.deepEqual(saved?.done, [`comment on ${fx.parent.key}`], "the comment is the done step");
-  assert.equal(fx.parent.state, "In Progress", "the parent move did not land");
-  assert.equal(fx.part.state, "In Review", "the part move waits");
-  assert.equal(t.pings.length, 0, "no notice before the moves finish");
-
-  await t.loop.tick();
-
-  assert.equal(fx.parent.state, "Needs input");
-  assert.equal(fx.part.state, "Needs input");
-  assert.equal(
-    fx.linear.comments.filter((comment) => comment.key === fx.parent.key).length,
-    1,
-    "the parent comment is posted once",
-  );
-  assert.equal(
-    t.pings.filter((ping) => ping.includes("needs input (review round cap reached)")).length,
-    1,
-    "the retry sends the cap reason",
-  );
-  assert.equal(
-    t.pings.filter((ping) => ping.includes("after the upgrade")).length,
-    0,
-    "a saved cap decision is never read as a legacy escalation",
-  );
-  assert.equal((await store.load()).pendingReviewSettle, undefined, "the record goes when done");
-  // The retried move records the cap for both issues (MET-440).
-  const records = (await store.load()).needsInput ?? {};
-  for (const id of [fx.parent.id, fx.part.id]) {
-    assert.match(
-      records[id]?.reason ?? "",
-      new RegExp(`^Review round cap reached on ${fx.part.key}: the review sent it back`),
-    );
-    assert.equal(
-      records[id]?.next,
-      `Move ${fx.part.key} to In Review and ${fx.parent.key} to In Progress to retry.`,
-    );
-    assert.ok(!Number.isNaN(Date.parse(records[id]?.at ?? "")), "an ISO time");
-  }
-});
-
-test("a saved fix replays as a send-back after the cap is lowered (MET-244, D-062)", async () => {
+test("a saved fix replays as a send-back and the deprecated max_review_rounds is ignored (D-102)", async () => {
   const fx = reviewFixture({ withQa: false });
   const blocking: ReviewFinding = {
     file: "src/api.ts",
@@ -2522,7 +1699,7 @@ test("an invalid coordinator reply is sent back as fix (MET-243)", async () => {
   );
 });
 
-test("a second failed review asks the coordinator again instead of Needs input (MET-243, D-014)", async () => {
+test("a blocking review after an old send-back asks the coordinator, not Needs input (MET-243, D-014)", async () => {
   const fx = reviewFixture({ withQa: false });
   const state = fx.state;
   state.reviewFailures = { [fx.part.id]: 1 };
@@ -2535,7 +1712,7 @@ test("a second failed review asks the coordinator again instead of Needs input (
     file: "src/api.ts",
     line: 12,
     severity: "blocking",
-    why: "security", // keeps the D-062 path (D-095)
+    why: "security",
     kind: "code",
     text: "The loop reads the file on every tick.",
   };
@@ -2546,12 +1723,12 @@ test("a second failed review asks the coordinator again instead of Needs input (
   );
   await t.loop.idle();
 
-  assert.equal(fx.part.state, "Ready", "the second failure is sent back, not escalated");
+  assert.equal(fx.part.state, "Ready", "the finding is sent back, not escalated");
   assert.equal(fx.parent.state, "In Progress");
-  assert.equal(store.state.reviewFailures?.[fx.part.id], 2, "the round count goes up");
+  assert.equal(store.state.reviewFailures?.[fx.part.id], 2, "the send-back count goes up");
   assert.match(
     t.linear.comments.filter((c) => c.key === fx.parent.key).at(-1)?.body ?? "",
-    /round 2 of 6 on .* PR #7: fix/,
+    /review of .* PR #7: fix/,
   );
 });
 
@@ -2913,138 +2090,6 @@ test("a new PR head goes back to the base cap after a capped retry (D-094)", asy
   await t.loop.idle();
 });
 
-test("a new head after a review reads only the sha..head delta (MET-225, D-060)", async () => {
-  const root = await mkdtemp(join(tmpdir(), "harnessd-review-delta-"));
-  roots.push(root);
-  const repo = join(root, "repo");
-  execFileSync("git", ["init", "-q", "-b", "main", repo], { timeout: TEST_GIT_TIMEOUT_MS });
-  await writeFile(join(repo, "src.ts"), "export const first = 1;\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "first");
-  const base = git(repo, "rev-parse", "HEAD");
-  await writeFile(join(repo, "src.ts"), "export const first = 1;\nexport const delta = true;\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "delta");
-  const head = git(repo, "rev-parse", "HEAD");
-
-  const fx = reviewFixture({ withQa: false });
-  const earlier: ReviewFinding = {
-    file: "src/cache.ts",
-    line: 42,
-    severity: "blocking",
-    why: "correctness",
-    kind: "code",
-    text: "The cache grows without a limit.",
-  };
-  fx.state.reviewerHeads = {
-    [fx.part.id]: {
-      sha: base,
-      verdict: "approved",
-      findings: [earlier],
-      at: "2026-11-27T10:00:00.000Z",
-    },
-  };
-  // An approved head that moved gets the delta review (D-060), not a re-review.
-  fx.state.reviewFailures = { [fx.part.id]: 1 };
-  const worktrees: TaskWorktrees = {
-    async create() {
-      return { path: join(root, "builder"), branch: "b", resumed: false };
-    },
-    async checkout() {
-      return { path: repo, branch: fx.part.key.toLowerCase(), resumed: false };
-    },
-    async remove() {
-      return { removed: true };
-    },
-    async recover() {},
-  };
-  const t = setup({
-    config: ONE_AT_A_TIME,
-    linear: fx.linear,
-    store: memoryStore(fx.state),
-    worktrees,
-  });
-  const pr = t.gh.open(fx.part.key, 7);
-  pr.headRefOid = head;
-
-  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
-  for (let i = 0; i < 100 && t.adapter.pending[0] === undefined; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  const run = t.adapter.pending[0]?.task;
-  assert.ok(run, "the review starts");
-  assert.match(run.prompt, /## Delta since the last review/);
-  assert.match(run.prompt, /export const delta = true;/);
-  assert.doesNotMatch(run.prompt, /diff --git a\/src\/x\.ts/, "the full PR diff is left out");
-  assert.match(run.prompt, /src\/cache\.ts:42/, "earlier blocking findings are listed");
-  t.adapter.pending[0]?.finish("cancelled");
-  await t.loop.idle();
-});
-
-test("a recorded sha that is not an ancestor falls back to the full PR diff (MET-225)", async () => {
-  const root = await mkdtemp(join(tmpdir(), "harnessd-review-fallback-"));
-  roots.push(root);
-  const repo = join(root, "repo");
-  execFileSync("git", ["init", "-q", "-b", "main", repo], { timeout: TEST_GIT_TIMEOUT_MS });
-  await writeFile(join(repo, "src.ts"), "export const head = true;\n");
-  git(repo, "add", ".");
-  git(repo, "commit", "-q", "-m", "head");
-  const head = git(repo, "rev-parse", "HEAD");
-
-  const fx = reviewFixture({ withQa: false });
-  const earlier: ReviewFinding = {
-    file: "src/cache.ts",
-    line: 42,
-    severity: "blocking",
-    why: "correctness",
-    kind: "code",
-    text: "The cache grows without a limit.",
-  };
-  fx.state.reviewerHeads = {
-    [fx.part.id]: {
-      sha: "not-in-this-repo",
-      verdict: "approved",
-      findings: [earlier],
-      at: "2026-11-27T10:00:00.000Z",
-    },
-  };
-  // An approved head that moved still gets the delta attempt and its full-diff fallback.
-  fx.state.reviewFailures = { [fx.part.id]: 1 };
-  const worktrees: TaskWorktrees = {
-    async create() {
-      return { path: join(root, "builder"), branch: "b", resumed: false };
-    },
-    async checkout() {
-      return { path: repo, branch: fx.part.key.toLowerCase(), resumed: false };
-    },
-    async remove() {
-      return { removed: true };
-    },
-    async recover() {},
-  };
-  const t = setup({
-    config: ONE_AT_A_TIME,
-    linear: fx.linear,
-    store: memoryStore(fx.state),
-    worktrees,
-  });
-  const pr = t.gh.open(fx.part.key, 7);
-  pr.headRefOid = head;
-
-  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key]);
-  for (let i = 0; i < 100 && t.adapter.pending[0] === undefined; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  const run = t.adapter.pending[0]?.task;
-  assert.ok(run, "the review starts");
-  assert.match(run.prompt, /## Diff/);
-  assert.doesNotMatch(run.prompt, /## Delta since the last review/);
-  assert.match(run.prompt, /diff --git a\/src\/x\.ts/);
-  assert.match(run.prompt, /src\/cache\.ts:42/, "earlier blocking findings are still listed");
-  t.adapter.pending[0]?.finish("cancelled");
-  await t.loop.idle();
-});
-
 for (const status of ["error", "timeout"] as const) {
   test(`a reviewer ${status} exposes the failed issue in the agents snapshot`, async () => {
     const fx = reviewFixture();
@@ -3243,5 +2288,139 @@ test("conflicting qa labels keep the plan choice and log once (D-084)", async ()
     t.logs.join("\n"),
   );
   t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+});
+
+// --- one-pass review (D-102) ---------------------------------------------------------------
+
+test("review requests changes, the builder fixes once, then QA runs with no second review (D-102)", async () => {
+  const fx = reviewFixture();
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  const pr = t.gh.open(fx.part.key, 7);
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key], "the one review starts");
+  const blocking: ReviewFinding = {
+    file: "src/api.ts",
+    line: 12,
+    severity: "blocking",
+    why: "correctness",
+    kind: "code",
+    text: "The loop reads the file on every tick.",
+  };
+  t.adapter.pending[0]?.finish(
+    "ok",
+    undefined,
+    JSON.stringify({ decision: "changes_requested", findings: [blocking] }),
+  );
+  await t.loop.idle();
+  assert.equal(fx.part.state, "Ready", "the builder fixes the findings");
+  assert.match(t.gh.reviews.at(-1)?.body ?? "", /no re-review/, "the PR comment says one pass");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key], "the builder runs once");
+  t.adapter.pending.at(-1)?.finish("ok", undefined, "Fixed R1.");
+  await t.loop.idle();
+  assert.equal(fx.part.state, "In Review", "the fix ships");
+  pr.headRefOid = "sha7-fix";
+
+  const next = await t.loop.tick();
+  assert.deepEqual(next.dispatched, [fx.qa?.key], "QA starts on the fixed head");
+  assert.equal(
+    t.adapter.runs().filter((task) => task.role === "reviewer").length,
+    1,
+    "no second review run",
+  );
+  assert.equal(fx.linear.created.length, 0, "no follow-up issue");
+  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+  assert.equal(
+    t.adapter.runs().filter((task) => task.role === "reviewer").length,
+    1,
+    "the merge gate asks for no second review",
+  );
+});
+
+test("a blocking review after an earlier send-back files no follow-up issue (D-102)", async () => {
+  const fx = reviewFixture({ withQa: false });
+  // The state an old round-2 review left: one send-back already counted.
+  fx.state.reviewFailures = { [fx.part.id]: 1 };
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+  await t.loop.tick();
+  t.adapter.pending[0]?.finish(
+    "ok",
+    undefined,
+    JSON.stringify({
+      decision: "changes_requested",
+      findings: [
+        {
+          file: "src/api.ts",
+          line: 12,
+          severity: "blocking",
+          why: "correctness",
+          kind: "code",
+          text: "The loop reads the file on every tick.",
+        },
+      ],
+    }),
+  );
+  await t.loop.idle();
+
+  assert.equal(fx.linear.created.length, 0, "no follow-up issue is created");
+  assert.equal(fx.part.state, "Ready", "the builder fixes the finding once");
+  assert.equal(t.gh.reviews.length, 1, "one PR comment lists the findings");
+  assert.match(t.gh.reviews[0]?.body ?? "", /src\/api\.ts:12 \(blocking, code\)/);
+  assert.ok(!t.logs.some((line) => line.includes("follow-up")), t.logs.join("\n"));
+});
+
+test("a docs-only part goes from build to QA with no review run (D-102)", async () => {
+  const fx = scopedFixture({ qa: "repo", files: ["docs/guide.md"] });
+  const shipped = fx.state.shipped?.[fx.part.id];
+  assert.ok(shipped, "the fixture shipped the part");
+  shipped.files = ["docs/guide.md", "README.md", "docs/img/flow.svg"];
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  const report = await t.loop.tick();
+
+  assert.equal(t.adapter.runs().filter((task) => task.role === "reviewer").length, 0);
+  assert.deepEqual(report.dispatched, [fx.qa?.key], "QA starts with no review");
+  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+});
+
+test("a docs-only part with the review:yes label gets one review (D-102, D-084)", async () => {
+  const fx = scopedFixture({ qa: "repo", files: ["docs/guide.md"], labels: ["review:yes"] });
+  const shipped = fx.state.shipped?.[fx.part.id];
+  assert.ok(shipped, "the fixture shipped the part");
+  shipped.files = ["docs/guide.md"];
+  const store = memoryStore(fx.state);
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store });
+  t.gh.open(fx.part.key, 7);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key], "the review runs");
+  t.adapter.pending[0]?.finish(
+    "ok",
+    undefined,
+    JSON.stringify({ decision: "approve", findings: [] }),
+  );
+  await t.loop.idle();
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.qa?.key], "QA follows the one review");
+  assert.equal(t.adapter.runs().filter((task) => task.role === "reviewer").length, 1);
+  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
+});
+
+test("a part with code files keeps its review even when the plan lists docs (D-102)", async () => {
+  const fx = scopedFixture({ qa: "repo", files: ["docs/guide.md"] });
+  const shipped = fx.state.shipped?.[fx.part.id];
+  assert.ok(shipped, "the fixture shipped the part");
+  shipped.files = ["docs/guide.md", "src/x.ts"];
+  const t = setup({ config: ONE_AT_A_TIME, linear: fx.linear, store: memoryStore(fx.state) });
+  t.gh.open(fx.part.key, 7);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [fx.part.key], "the review runs");
+  t.adapter.pending[0]?.finish("cancelled");
   await t.loop.idle();
 });

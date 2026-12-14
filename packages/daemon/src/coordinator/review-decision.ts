@@ -1,6 +1,6 @@
 // The coordinator's review decision: what a blocking review asks the builder to fix, or the
 // one D-011 question a human must answer (MET-241, MET-242). A read-only coordinator run
-// reads the part, the open blocking findings and the earlier rounds, and replies with the
+// reads the part and the open blocking findings of the one review pass (D-102), and replies with the
 // strict JSON contract below. Any unusable reply, failed run or escalation without a D-011
 // trigger falls back to a fix send-back, so nothing waits on a human by accident.
 
@@ -268,10 +268,6 @@ function findingLine(finding: ReviewFinding, id: string): string {
   return `- ${id} (${finding.file}:${finding.line}, ${finding.kind}): ${finding.text}`;
 }
 
-function earlierFindingLine(finding: ReviewFinding): string {
-  return `- ${finding.file}:${finding.line} (${finding.severity}, ${finding.kind}): ${finding.text}`;
-}
-
 export interface ReviewDecisionPromptInput {
   /** The coordinator's resolved config. */
   agent: ResolvedAgentConfig;
@@ -279,27 +275,22 @@ export interface ReviewDecisionPromptInput {
   part: LinkedIssue;
   /** The open blocking findings, in the order `R1`…`Rn`. */
   findings: readonly ReviewFinding[];
-  /** The review round this decision answers, 1-based. */
+  /** The send-back count this decision answers, 1-based; it names the run (D-102: 1). */
   round: number;
-  /** The round cap from `limits.max_review_rounds` (or the caller's value, D-062). */
-  maxRounds: number;
-  /** The blocking findings of the earlier rounds. */
-  earlierFindings?: readonly ReviewFinding[];
   /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
   memory?: AgentMemory;
 }
 
 /**
  * The coordinator's prompt for one blocking review (MET-242). It carries the part brief and
- * Done-when items, every open blocking finding as `R<n>`, the round and cap, the earlier
- * rounds' findings, the D-011 trigger list and the strict JSON contract. It carries no PR
+ * Done-when items, every open blocking finding as `R<n>`, the one-pass rule (D-102), the D-011
+ * trigger list and the strict JSON contract. It carries no PR
  * diff; the coordinator may read files in the checkout read-only.
  */
 export function buildReviewDecisionPrompt(input: ReviewDecisionPromptInput): string {
-  const { agent, part, findings, round, maxRounds, earlierFindings, memory } = input;
+  const { agent, part, findings, memory } = input;
   const blocking = findings.filter((finding) => finding.severity === "blocking");
   const openLines = blocking.map((finding, i) => findingLine(finding, `R${i + 1}`));
-  const earlier = earlierFindings ?? [];
   const out = agentPromptHeader(agent, part, "");
   out.push(
     `## Part
@@ -315,12 +306,9 @@ ${doneWhenItems(part)}`,
     `## Open blocking findings (${blocking.length})
 
 ${openLines.length === 0 ? "- (none)" : openLines.join("\n")}`,
-    `## Round
+    `## One review pass
 
-Round ${round} of ${maxRounds}.`,
-    `## Earlier rounds' findings
-
-${earlier.length === 0 ? "(none)" : earlier.map(earlierFindingLine).join("\n")}`,
+This is the only review of this part. The builder fixes these findings once; QA then checks the fix, and no re-review runs (D-102).`,
     `## D-011 escalation triggers
 
 Escalate only when the fix needs one of these reasons, and name its trigger:
@@ -365,12 +353,8 @@ export interface ReviewDecisionInput {
   part: LinkedIssue;
   /** The review's findings; only blocking ones are open for the decision. */
   findings: readonly ReviewFinding[];
-  /** The review round this decision answers, 1-based. */
+  /** The send-back count this decision answers, 1-based; it names the run (D-102: 1). */
   round: number;
-  /** The round cap the parent set. */
-  maxRounds: number;
-  /** The blocking findings of the earlier rounds. */
-  earlierFindings?: readonly ReviewFinding[];
   /** The vaults, when the loop synced the harness files into the checkout (MET-55). */
   memory?: AgentMemory;
 }
@@ -430,8 +414,6 @@ export async function decideReview(
       part,
       findings,
       round: input.round,
-      maxRounds: input.maxRounds,
-      ...(input.earlierFindings === undefined ? {} : { earlierFindings: input.earlierFindings }),
       ...(input.memory === undefined ? {} : { memory: input.memory }),
     }),
     budgetMs: deps.budgetMs ?? DEFAULT_REVIEW_DECISION_BUDGET_MS,
