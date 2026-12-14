@@ -3,11 +3,24 @@
 // the streaming sequence mount into a real root. Mermaid is mocked: the factory counts each
 // load, so a test can prove the dynamic import never ran.
 import { readFileSync } from "node:fs";
-import { act, type ReactNode } from "react";
+import { act, type ReactNode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderMarkdown } from "./markdown.tsx";
+import { Markdown, renderMarkdown } from "./markdown.tsx";
+
+// MET-1025: the remark pipeline runs remark-gfm's attacher once per parse, so the spy
+// counts parses. It wraps the real plugin, so every other case renders as before.
+const remarkSpy = vi.hoisted(() => ({ parses: 0 }));
+vi.mock("remark-gfm", async (load) => {
+  const real = (await load()) as { default: (...args: unknown[]) => unknown };
+  return {
+    default: function remarkGfmSpy(this: unknown, ...args: unknown[]) {
+      remarkSpy.parses += 1;
+      return real.default.apply(this, args);
+    },
+  };
+});
 
 const mermaidMock = vi.hoisted(() => ({
   loads: 0,
@@ -464,5 +477,34 @@ describe("streaming", () => {
     const out = dom("| Part | Owner |", true);
     expect(out.querySelector("table")).toBeNull();
     expect(out.querySelector("p")?.textContent).toBe("| Part | Owner |");
+  });
+});
+
+/** A parent that re-renders on demand around one Markdown, for the parse count. */
+const host1025 = { bump: () => {}, setText: (_text: string) => {} };
+function MarkdownHost() {
+  const [tick, setTick] = useState(0);
+  const [text, setText] = useState("Hello **owner**.");
+  host1025.bump = () => setTick((n) => n + 1);
+  host1025.setText = setText;
+  return (
+    <div data-tick={tick}>
+      <Markdown text={text} />
+    </div>
+  );
+}
+
+describe("MET-1025 memoized Markdown", () => {
+  it("parses a message once per text across re-renders, and again only when the text changes", async () => {
+    const start = remarkSpy.parses;
+    await mount(<MarkdownHost />);
+    expect(remarkSpy.parses - start).toBe(1);
+    expect(host.querySelector("strong")?.textContent).toBe("owner");
+    for (let i = 0; i < 5; i += 1) await act(async () => host1025.bump());
+    expect(host.querySelector("[data-tick]")?.getAttribute("data-tick")).toBe("5");
+    expect(remarkSpy.parses - start, "five re-renders, no new parse").toBe(1);
+    await act(async () => host1025.setText("Hello **owner**, again."));
+    expect(remarkSpy.parses - start).toBe(2);
+    expect(host.textContent).toContain("again");
   });
 });

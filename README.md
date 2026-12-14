@@ -45,6 +45,7 @@ harnessd is a local daemon. It drives the coding-agent CLIs you already pay for.
 - **Real QA, then a gate.** QA checks the "Done when" list. Only approved, green PRs merge.
 - **Your subscriptions.** harnessd drives each CLI. No vendor SDK and no model API key.
 - **A control plane.** A local web UI with a board, a team view, logs and a chat with the coordinator.
+- **Named chat threads.** Keep each topic in its own coordinator thread. Each thread has its own history and session.
 
 ## How it works
 ```mermaid

@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { CoordinatorTurnItem, StudioMerge } from "@harnessd/shared";
-import { chatRows, createdIssue, prMentions, type ToolEntry, thinkingText } from "./chatCards.ts";
+import {
+  chatRows,
+  createdIssue,
+  prMentions,
+  shownMerges,
+  type ToolEntry,
+  tailRows,
+  thinkingText,
+} from "./chatCards.ts";
 import type { ChatEntry } from "./coordinator.ts";
 
 const tool = (key: string, command: string, result?: string, turnId = "t1"): ToolEntry => ({
@@ -330,4 +338,57 @@ test("chatRows keeps a notice card in seq order next to a question card (MET-438
     group.items.map((item) => item.key),
     ["q1", "a2", "n3"],
   );
+});
+
+test("tailRows adds the live tail to built rows like a full build, and leaves them alone (MET-1025 review R1)", () => {
+  const owner = (key: string): ChatEntry => ({
+    kind: "message",
+    key,
+    role: "user",
+    text: "Go",
+    at: "2026-12-01T10:00:00.000Z",
+  });
+  const durable: ChatEntry[] = [
+    owner("u1"),
+    tool("a", "harnessd ctl issue show MET-1", "MET-1 sits in Ready.", "t1"),
+    say("r1", "Done."),
+    owner("u2"),
+    tool("b", "harnessd ctl issue show MET-2", "MET-2 sits in Ready.", "t2"),
+  ];
+  const tail: ChatEntry[] = [
+    {
+      kind: "reasoning",
+      key: "reasoning-live-t2-x",
+      turnId: "t2",
+      seq: Number.MAX_SAFE_INTEGER,
+      text: "Thinking",
+      streaming: true,
+    },
+    { kind: "streaming", key: "turn-t2", turnId: "t2", text: "Nearly there, PR #7" },
+    {
+      kind: "pending",
+      key: "send-1",
+      message: { key: "send-1", text: "Next", sentAt: 0, state: "pending" },
+    },
+  ];
+  const merges: StudioMerge[] = [
+    { pr: 7, key: "MET-7", title: "Seven", mergedAt: "", author: "", roles: [] },
+  ];
+  const usage = new Map([["t2", { input: 10, output: 2 }]]);
+  const built = chatRows(durable, merges);
+  const frozen = JSON.stringify(built);
+  const { keep, rows } = tailRows(built, shownMerges(built), tail, merges, [], usage);
+  // Same rows as one full build over the whole thread.
+  assert.deepEqual(
+    [...built.slice(0, keep), ...rows],
+    chatRows([...durable, ...tail], merges, [], usage),
+  );
+  // Only the last durable group is replaced; the rows above it are the same objects.
+  assert.equal(keep, built.length - 1);
+  assert.equal(JSON.stringify(built), frozen, "the built rows are never changed");
+  // No tail and no totals: nothing to add, the built rows stand as they are.
+  assert.deepEqual(tailRows(built, shownMerges(built), [], merges), {
+    keep: built.length,
+    rows: [],
+  });
 });

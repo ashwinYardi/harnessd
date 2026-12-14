@@ -4,7 +4,7 @@
 // the Coordinator empty state, the loop-state block with its two separate stream facts, the
 // single pause control, and the detail pane that opens and closes on Esc and puts focus back
 // on the opener's current node (review R2, R3). No network, no daemon.
-import { act } from "react";
+import { act, Profiler } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App.tsx";
@@ -113,10 +113,67 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
       headers: { "content-type": "application/json" },
     });
   }
+  const thread = threadRead(unscoped(url));
+  if (thread !== undefined && failThreadRead) {
+    failThreadRead = false;
+    return new Response(JSON.stringify({ error: "internal", message: "read failed" }), {
+      status: 500,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  if (thread !== undefined) {
+    return new Response(JSON.stringify(thread), {
+      headers: { "content-type": "application/json" },
+    });
+  }
   return new Response(JSON.stringify(READS[url] ?? READS[unscoped(url)] ?? {}), {
     headers: { "content-type": "application/json" },
   });
 };
+
+/** When true, the next thread read answers 500 once (MET-1025 review R5). */
+let failThreadRead = false;
+
+/**
+ * The coordinator thread read with its MET-1025 query, like the daemon: `after` and
+ * `types` filter the fixture; `window=latest` starts at the last compaction record and
+ * `before` returns the segment above a seq, each with `earlier`.
+ */
+function threadRead(url: string): unknown {
+  if (!url.startsWith("/api/coordinator/messages?")) return undefined;
+  const view = READS["/api/coordinator/messages"] as
+    | { threadId: string; version: number; items: Array<{ seq: number; type: string }> }
+    | undefined;
+  if (view === undefined) return undefined;
+  const query = new URLSearchParams(url.slice(url.indexOf("?") + 1));
+  const after = query.has("after") ? Number(query.get("after")) : undefined;
+  const types = query.get("types")?.split(",");
+  let list = view.items;
+  let earlier: boolean | undefined;
+  const lastCompaction = (end: number) =>
+    Math.max(
+      0,
+      list.slice(0, end).findLastIndex((item) => item.type === "compaction"),
+    );
+  if (query.get("window") === "latest") {
+    const start = lastCompaction(list.length);
+    earlier = start > 0;
+    list = list.slice(start);
+  } else if (query.has("before")) {
+    const before = Number(query.get("before"));
+    const end = list.findIndex((item) => item.seq >= before);
+    const stop = end === -1 ? list.length : end;
+    const start = lastCompaction(stop);
+    earlier = start > 0;
+    list = list.slice(start, stop);
+  }
+  const items = list.filter(
+    (item) =>
+      (after === undefined || item.seq > after) &&
+      (types === undefined || types.includes(item.type)),
+  );
+  return { ...view, items, ...(earlier === undefined ? {} : { earlier }) };
+}
 
 /** The shell never opens one (lib/events.ts streams over fetch), so any stub does. */
 class EventSourceStub {
@@ -140,6 +197,7 @@ beforeEach(() => {
   requested.length = 0;
   streams.length = 0;
   localStorage.clear();
+  failThreadRead = false;
   taskSourceGate = undefined;
   startGate = undefined;
   POSTS = {};
@@ -1249,6 +1307,77 @@ const noticeAt = (seq: number, kind: "needs_input" | "notice" = "needs_input") =
   nextStep: "Move it to Ready to retry",
 });
 
+/** A 2,500-item render is slow on a shared CI runner: past vitest's 5 s default there. */
+const LONG_THREAD_TIMEOUT_MS = 30_000;
+
+test(
+  "the shell keeps no 1 s clock: an idle Coordinator view commits nothing for 5 s (MET-1025)",
+  async () => {
+    const before = READS["/api/coordinator/messages"];
+    const items = Array.from({ length: 2500 }, (_, i) => ({
+      seq: i + 1,
+      v: 1,
+      id: `m-${i + 1}`,
+      at: new Date().toISOString(),
+      turnId: `t-${Math.floor(i / 2)}`,
+      ...(i % 2 === 0
+        ? { type: "user", text: `Question ${i}` }
+        : { type: "assistant", text: `**Answer** ${i}` }),
+    }));
+    READS["/api/coordinator/messages"] = { threadId: "demo", version: 1, items };
+    location.hash = "#/coordinator";
+    const commits: string[] = [];
+    vi.useFakeTimers();
+    try {
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      root = createRoot(container);
+      await act(async () => {
+        root?.render(
+          <Profiler id="app" onRender={(_id, phase) => commits.push(phase)}>
+            <App />
+          </Profiler>,
+        );
+      });
+      for (let i = 0; i < 6; i += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(0);
+          await Promise.resolve();
+        });
+      }
+      expect(
+        document.querySelectorAll('[data-slot="coordinator-thread-list"] [data-owner]').length,
+      ).toBe(1250);
+      const settled = commits.length;
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(commits.slice(settled), "no commit anywhere while idle").toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      READS["/api/coordinator/messages"] = before;
+    }
+  },
+  LONG_THREAD_TIMEOUT_MS,
+);
+
+test("the unread count reads only notice and question items, never the full thread (MET-1025)", async () => {
+  location.hash = "#/board";
+  await renderApp();
+  const thread = requested.filter((url) => url.includes("/coordinator/messages"));
+  expect(thread).toContain("/api/coordinator/messages?after=0&types=notice,question");
+  expect(thread).not.toContain("/api/coordinator/messages");
+  // The snapshot-required refill reads the same filter, never the whole thread.
+  requested.length = 0;
+  await pushFrame("snapshot-required", {});
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const refill = requested.filter((url) => url.includes("/coordinator/messages"));
+  expect(refill.length).toBeGreaterThan(0);
+  expect(refill.every((url) => url.includes("types=notice,question"))).toBe(true);
+});
+
 test("the Coordinator row counts unread notices and questions, and clears when the chat is open", async () => {
   const before = READS["/api/coordinator/messages"];
   READS["/api/coordinator/messages"] = {
@@ -1306,6 +1435,145 @@ test("the Coordinator row counts unread notices and questions, and clears when t
     expect(document.querySelector('[data-notice-card="n-4"]')).not.toBeNull();
   } finally {
     READS["/api/coordinator/messages"] = before;
+  }
+});
+
+const userAt = (seq: number) => ({
+  seq,
+  v: 1,
+  id: `u-${seq}`,
+  at: new Date().toISOString(),
+  type: "user",
+  turnId: `t-${seq}`,
+  text: `Message ${seq}`,
+});
+
+test("a notice behind the history window stays unread until Show earlier shows it (review R4)", async () => {
+  const before = READS["/api/coordinator/messages"];
+  READS["/api/coordinator/messages"] = {
+    threadId: "demo",
+    version: 1,
+    items: [
+      userAt(1),
+      noticeAt(2),
+      userAt(3),
+      {
+        seq: 4,
+        v: 1,
+        id: "c-4",
+        at: new Date().toISOString(),
+        type: "compaction",
+        summary: "Earlier talk.",
+        replaces: ["u-1"],
+      },
+      userAt(5),
+      noticeAt(6),
+    ],
+  };
+  try {
+    location.hash = "#/board";
+    await renderApp();
+    const badge = () => document.querySelector<HTMLElement>('[data-slot="coordinator-unread"]');
+    expect(badge()?.textContent).toBe("2 unread");
+    // The chat opens on the window from seq 4: notice 6 is on screen, notice 2 is not.
+    await go("coordinator");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.querySelector('[data-notice-card="n-6"]')).not.toBeNull();
+    expect(document.querySelector('[data-notice-card="n-2"]')).toBeNull();
+    expect(badge()?.textContent).toBe("1 unread");
+    expect(localStorage.getItem("harnessd.coordinator.lastSeen.")).toBeNull();
+    // Show earlier brings notice 2 in: now the owner saw it, and the badge goes.
+    await act(async () => {
+      document
+        .querySelector<HTMLButtonElement>('[data-slot="coordinator-earlier-button"]')
+        ?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.querySelector('[data-notice-card="n-2"]')).not.toBeNull();
+    expect(badge()).toBeNull();
+    expect(localStorage.getItem("harnessd.coordinator.lastSeen.")).toBe("6");
+  } finally {
+    READS["/api/coordinator/messages"] = before;
+  }
+});
+
+test("an unread refill reads from the last seen seq, so a notice a failed read missed still counts (review R5)", async () => {
+  const before = READS["/api/coordinator/messages"];
+  const view = { threadId: "demo", version: 1, items: [] as unknown[] };
+  READS["/api/coordinator/messages"] = view;
+  try {
+    location.hash = "#/board";
+    await renderApp();
+    const badge = () => document.querySelector<HTMLElement>('[data-slot="coordinator-unread"]');
+    expect(badge()).toBeNull();
+    // Notice 2 lands while the stream is down, and the snapshot refill's read fails.
+    view.items.push(noticeAt(2));
+    failThreadRead = true;
+    requested.length = 0;
+    await pushFrame("snapshot-required", {});
+    expect(requested).toContain("/api/coordinator/messages?after=0&types=notice,question");
+    // Notice 3 then arrives live.
+    view.items.push(noticeAt(3));
+    await pushFrame("coordinator.notice", noticeAt(3));
+    // The next refill (the stream's retry, or a new snapshot) reads from the last seen seq
+    // again, so notice 2 counts too.
+    requested.length = 0;
+    await pushFrame("snapshot-required", {});
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(requested).toContain("/api/coordinator/messages?after=0&types=notice,question");
+    expect(badge()?.textContent).toBe("2 unread");
+  } finally {
+    READS["/api/coordinator/messages"] = before;
+  }
+});
+
+test("a hold that ended before its snapshot arrived never shows (review R10)", async () => {
+  const start = new Date("2026-06-01T10:00:00Z").getTime();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(start);
+  const loop = READS["/api/loop"];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  READS["/api/loop"] = {
+    state: "running",
+    blocking: [],
+    repo: "harnessd",
+    limits: [
+      // Ended five minutes after mount, before the read below lands.
+      { harness: "claude-code", until: new Date(start + 5 * 60_000).toISOString(), backoff: false },
+      { harness: "codex", until: new Date(start + 60 * 60_000).toISOString(), backoff: false },
+    ],
+  };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (unscoped(url) === "/api/loop") await gate;
+    return fetchStub(input, init);
+  });
+  try {
+    await renderApp();
+    vi.setSystemTime(start + 10 * 60_000);
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const header = document.querySelector("header")?.textContent ?? "";
+    expect(header).toContain("Codex limited");
+    expect(header).not.toContain("Claude Code limited");
+  } finally {
+    vi.useRealTimers();
+    READS["/api/loop"] = loop;
   }
 });
 

@@ -51,6 +51,7 @@ import {
 } from "../lib/coordinator.ts";
 import { clockTime, duration, tokens } from "../lib/format.ts";
 import { agentLimit, limitParts, limitText } from "../lib/limits.ts";
+import { useNow } from "../lib/now.ts";
 import { selectedProject } from "../lib/projects.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
 import { mergesToday } from "../lib/studio.ts";
@@ -290,7 +291,7 @@ function RunLog({ agentName, lines, run }: { agentName: string; lines: LogLine[]
 function AgentDetail({ agentName, shell }: { agentName: string; shell: ShellContext }) {
   const snapshot = shell.api.agents.status === "ready" ? shell.api.agents.data : undefined;
   const agent = snapshot?.agents.find((a) => a.name === agentName);
-  const now = shell.now;
+  const now = useNow();
   const logs = shell.api.logs.status === "ready" ? shell.api.logs.data : [];
   if (!agent) {
     return <p className="text-muted-foreground text-xs">The agent is no longer configured.</p>;
@@ -544,7 +545,8 @@ function CardSkeleton() {
   );
 }
 
-export function Team({ api, holds, loop, pause, coordinator, now }: ShellContext) {
+export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
+  const now = useNow();
   const agents = api.agents;
   const retry = api.retry.agents;
   const snapshot = agents.status === "ready" ? agents.data : undefined;

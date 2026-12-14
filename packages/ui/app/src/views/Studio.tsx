@@ -28,6 +28,7 @@ import { needYouCommands } from "../lib/commands.ts";
 import { requestQuestionFocus } from "../lib/coordinator.ts";
 import { sharedEvents } from "../lib/events.ts";
 import { readIssueDetail } from "../lib/issue-writes.ts";
+import { useNow } from "../lib/now.ts";
 import { projectPath, selectedProject } from "../lib/projects.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
@@ -151,12 +152,12 @@ export function Studio({
   coordinator,
   holds,
   loop,
-  now,
   pause,
   projects,
   setViewCommands,
   setNeedsYou,
 }: ShellContext) {
+  const now = useNow();
   // The Studio home's two-way scope (MET-411): the selected Project, or All projects. The
   // toggle shows when the daemon runs two or more Projects; with one there is nothing to
   // gather, and the view shows that one Project.

@@ -1,5 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, test } from "vitest";
+import { linearLimitText } from "../lib/limits.ts";
 import { pauseView } from "../lib/pause.ts";
 import { AppSidebar } from "./AppSidebar.tsx";
 import type { ProjectSwitcherProps } from "./ProjectSwitcher.tsx";
@@ -127,9 +128,12 @@ const render = (over: Partial<Parameters<typeof AppSidebar>[0]> = {}) => {
 };
 
 test("the loop panel shows the Linear limit as plain text, with no lamp of its own (MET-424)", () => {
-  const host = render({ linearLimit: "Linear limited until 13:30" });
+  // The rail formats the gate itself on the page clock (MET-1025).
+  const linear = { limitedUntil: new Date(Date.now() + 30 * 60_000).toISOString() };
+  const text = linearLimitText(linear, new Date()) as string;
+  const host = render({ linear });
   const line = host.querySelector('[data-slot="linear-limit"]');
-  expect(line?.textContent).toBe("Linear limited until 13:30");
+  expect(line?.textContent).toBe(text);
   expect(line?.getAttribute("role")).toBe("status");
   // In the loop panel, after the loop lamp and its word.
   const lampWord = host.querySelector('[title^="Running"] > [aria-hidden="true"]')?.parentElement;
@@ -147,7 +151,7 @@ test("the loop panel shows the Linear limit as plain text, with no lamp of its o
   const cls = line?.getAttribute("class") ?? "";
   expect(cls).toContain("sr-only");
   expect(cls).toContain("md:not-sr-only");
-  expect(lampWord?.getAttribute("title")).toBe("Running. Linear limited until 13:30");
+  expect(lampWord?.getAttribute("title")).toBe(`Running. ${text}`);
 });
 
 test("the loop panel says nothing of Linear while it is not limited (MET-424)", () => {

@@ -223,7 +223,11 @@ export function createEventBus(options: EventBusOptions = {}): EventBus {
         for (const sub of subscribers) deliver(sub, { event });
         return;
       }
-      const key = snapshotKey(event.type, event.project);
+      const channel = snapshotKey(event.type, event.project);
+      const key =
+        event.type === "coordinator.state" && event.data.threadId !== undefined
+          ? `${channel}\u0000thread:${event.data.threadId}`
+          : channel;
       const json = JSON.stringify(event.data);
       if (snapshotJson.get(key) === json) return;
       snapshotJson.set(key, json);

@@ -547,16 +547,60 @@ export type CoordinatorItem =
   | CoordinatorQuestionThreadItem
   | CoordinatorNoticeItem;
 
-/** GET /api/coordinator/messages?after=<seq>. */
+/** A named coordinator thread in a Project. Main is the first entry. */
+export interface CoordinatorThread {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastActivityAt: string;
+  archivedAt: string | null;
+}
+
+export interface CoordinatorThreadsView {
+  threads: CoordinatorThread[];
+}
+
+export interface CoordinatorThreadCreateRequest {
+  name?: string;
+}
+
+export interface CoordinatorThreadRenameRequest {
+  name: string;
+}
+
+/** Every stored item type: the values GET /api/coordinator/messages?types= accepts. */
+export const COORDINATOR_ITEM_TYPES = [
+  "user",
+  "assistant",
+  "tool",
+  "reasoning",
+  "turn",
+  "compaction",
+  "question",
+  "answer",
+  "answer_progress",
+  "notice",
+] as const satisfies readonly CoordinatorItem["type"][];
+
+/**
+ * GET /api/coordinator/messages: `?after=<seq>`, `?window=latest`, `?before=<seq>`,
+ * `?types=<list>` and `?threadId=<id>` with any of them (MET-1025, D-099).
+ */
 export interface CoordinatorMessagesView {
   threadId: string;
   version: number;
   /** Items after `after`, in seq order. */
   items: CoordinatorItem[];
+  /**
+   * MET-1025: true when older items exist before the first returned item. Set only on a
+   * `window=latest` or `before` read.
+   */
+  earlier?: boolean;
 }
 
 /** POST /api/coordinator/messages. */
 export interface CoordinatorMessageRequest {
+  threadId?: string;
   text: string;
   idempotencyKey: string;
 }
@@ -570,12 +614,16 @@ export interface CoordinatorMessageAccepted {
 
 /** POST /api/coordinator/stop. */
 export interface CoordinatorStopRequest {
+  threadId?: string;
   turnId: string;
 }
 
 /** The error codes the coordinator chat routes can answer (docs/API.md). */
 export type CoordinatorChatErrorCode =
   | "busy"
+  | "archived"
+  | "main_thread"
+  | "thread_not_found"
   | "idempotency_conflict"
   | "setup_incomplete"
   | "no_harness"

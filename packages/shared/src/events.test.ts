@@ -37,6 +37,7 @@ test("the durability map marks log, job and stored chat items durable", () => {
     "coordinator.notice": "durable",
     // The coordinator's live state is state: newest wins, never replayed.
     "coordinator.state": "ephemeral",
+    "coordinator.threads": "ephemeral",
     // A Recheck's per-fact progress is state for the running press only (MET-399).
     recheck: "ephemeral",
     // The Project list after a live add is state: newest wins (MET-409).
@@ -176,4 +177,38 @@ test("Studio delivers the latest snapshot without a replay ID", () => {
   };
   assert.equal(isSnapshotEvent(event.type), true);
   assert.equal(isDurable(event.type), false);
+});
+
+test("named thread payloads tag durable and ephemeral events", () => {
+  const turn: ServerEvent = {
+    type: "coordinator.turn",
+    data: {
+      seq: 1,
+      v: 1,
+      id: "turn-item",
+      at: "2026-12-08T00:00:00.000Z",
+      type: "turn",
+      turnId: "turn",
+      state: "started",
+      threadId: "topic",
+    },
+  };
+  const list: ServerEvent = {
+    type: "coordinator.threads",
+    data: {
+      threadId: "topic",
+      threads: [
+        {
+          id: "topic",
+          name: "Release",
+          createdAt: "2026-12-08T00:00:00.000Z",
+          lastActivityAt: "2026-12-08T00:00:00.000Z",
+          archivedAt: null,
+        },
+      ],
+    },
+  };
+  assert.equal(turn.data.threadId, list.data.threadId);
+  assert.equal(isDurable(turn.type), true);
+  assert.equal(isDurable(list.type), false);
 });

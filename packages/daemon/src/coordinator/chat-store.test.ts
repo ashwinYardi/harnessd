@@ -368,3 +368,37 @@ test("with a Project, the thread lives in <project>/coordinator and keeps the re
   const meta = JSON.parse(await readFile(join(projectDir, "coordinator", META_FILE), "utf8"));
   assert.equal(meta.cwd, "/repo");
 });
+
+test("a named thread writes its own transcript and sidecar in either layout", async () => {
+  const home = await temp();
+  const threadId = "f07c51a3-5c58-4ed4-9090-314323a674ca";
+  for (const projectDir of [undefined, join(home, "projects", "demo")]) {
+    const options = { home, repoDir: "/repo", ...(projectDir ? { projectDir } : {}) };
+    const main = openThreadStore(options);
+    const topic = openThreadStore({ ...options, threadId });
+    await main.append({ type: "user", turnId: "main", text: "Main message" });
+    await topic.append({ type: "user", turnId: "topic", text: "Topic message" });
+    assert.equal(topic.dir, join(main.dir, "threads", threadId));
+    assert.equal(topic.meta.threadId, threadId);
+    assert.match(await readFile(join(topic.dir, "thread.jsonl"), "utf8"), /Topic message/);
+    assert.match(await readFile(join(topic.dir, "thread.json"), "utf8"), new RegExp(threadId));
+    assert.match(await readFile(main.threadPath, "utf8"), /Main message/);
+  }
+});
+
+test("concurrent first writes to a thread get distinct sequence numbers", async () => {
+  const home = await temp();
+  const store = openThreadStore({
+    home,
+    repoDir: "/repo",
+    threadId: "f07c51a3-5c58-4ed4-9090-314323a674ca",
+  });
+  const items = await Promise.all([
+    store.append({ type: "user", turnId: "first", text: "First message" }),
+    store.append({ type: "user", turnId: "second", text: "Second message" }),
+  ]);
+  assert.deepEqual(
+    items.map((item) => item.seq),
+    [1, 2],
+  );
+});

@@ -8,6 +8,7 @@ import type {
   CoordinatorAssistantItem,
   CoordinatorCompactionItem,
   CoordinatorReasoningItem,
+  CoordinatorThreadsView,
   CoordinatorToolItem,
   CoordinatorTurnItem,
   CoordinatorUserItem,
@@ -68,7 +69,7 @@ export interface CoordinatorUsage {
 }
 
 /** The payload each event type carries. Both the daemon and the UI type the stream from it. */
-export interface ServerEventPayloads {
+interface ServerEventData {
   pause: PauseState;
   board: BoardSnapshot;
   agents: AgentsSnapshot;
@@ -101,6 +102,7 @@ export interface ServerEventPayloads {
   "coordinator.notice": CoordinatorNoticeItem;
   /** The coordinator's live state, on each change (MET-315). */
   "coordinator.state": CoordinatorStateView;
+  "coordinator.threads": CoordinatorThreadsView;
   /** One fact of a running harness Recheck, as it finishes (MET-399). Never stored. */
   recheck: RecheckEvent;
   /**
@@ -110,7 +112,12 @@ export interface ServerEventPayloads {
   projects: ProjectsView;
 }
 
-export type ServerEventType = keyof ServerEventPayloads;
+export type ServerEventType = keyof ServerEventData;
+
+export type ServerEventPayloads = {
+  [T in ServerEventType]: ServerEventData[T] &
+    (T extends `coordinator.${string}` ? { threadId?: string } : unknown);
+};
 
 /** One event of a given type, with its payload. */
 export type ServerEventOf<T extends ServerEventType> = {
@@ -158,6 +165,7 @@ export const SERVER_EVENT_DURABILITY = {
   "coordinator.answer_progress": "durable",
   "coordinator.notice": "durable",
   "coordinator.state": "ephemeral",
+  "coordinator.threads": "ephemeral",
   recheck: "ephemeral",
   projects: "ephemeral",
 } as const satisfies Record<ServerEventType, Durability>;

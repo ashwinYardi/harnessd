@@ -9,6 +9,7 @@ import { Button } from "../../components/ui/button.tsx";
 import { Spinner } from "../../components/ui/spinner.tsx";
 import type { Loop } from "../../hooks/useLoop.ts";
 import { cn } from "../../lib/cn.ts";
+import { useNow } from "../../lib/now.ts";
 import { selectedProject } from "../../lib/projects.ts";
 import { hrefFor, type SettingsPage, type ShellContext } from "../../lib/route.ts";
 import { type SelfUpdate, selfUpdateLine } from "../../lib/selfUpdate.ts";
@@ -130,8 +131,8 @@ export function Settings({
   taskSource,
   setViewCommands,
   projects,
-  now,
 }: ShellContext) {
+  const now = useNow();
   const project = projects?.selected;
   const page: SettingsPage = route.view === "settings" ? route.page : "harnesses";
   const checks =

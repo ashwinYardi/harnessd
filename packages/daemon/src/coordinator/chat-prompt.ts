@@ -153,6 +153,7 @@ export async function buildChatPrompt(options: ChatPromptOptions): Promise<strin
     HEADLESS_NOTES,
     "## Permission",
     OWNER_PERMISSION,
+    "When the owner shares a lasting preference, save it under preferences/ in the Project vault using the harnessd memory write_note tool with scope project.",
     "## Task source",
     taskSourceNote(source),
     ...(source === "linear" || options.linearConnected === true

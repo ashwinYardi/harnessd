@@ -14,6 +14,11 @@
 // /api/projects/<name>/ (MET-410). With 2, the old Project routes answer 409
 // project_required as the daemon's do, and the second Project, docs-site, is in setup with
 // its own stream, an empty board and one blocker. With 1, the old routes answer too.
+// With --projects 2 or more, docs-site's coordinator chat holds a generated long thread
+// (MET-1025): about 2,500 items, 563 tool calls with large results (about 3.3 MB), 77
+// turns and 6 compactions. POST /api/demo/long-stream plays a scripted reply into it, a
+// stream of coordinator.delta events over about 12 s, so a Performance trace can record
+// it. --long-stream plays it 3 s after the start and then every 30 s.
 // --static serves no live event stream. The page's client retries with backoff, with waits
 // that grow from 1 s to a jittered 30 s at most, and a page scanner such as
 // `impeccable detect <url>` sees a page that loads its data once and shows the stream as
@@ -44,8 +49,10 @@ import {
   mergeLayers,
   type PauseControl,
   type PauseState,
+  parseHistoryQuery,
   type Route,
   secretRoutes,
+  selectHistory,
   setupRoutes,
   startDaemon,
   staticRoutes,
@@ -57,6 +64,7 @@ import type {
   CoordinatorItem,
   CoordinatorMessageAccepted,
   CoordinatorStateView,
+  CoordinatorThread,
   CoordinatorToolItem,
   HarnessLimit,
   HoldEndAnswer,
@@ -1142,6 +1150,47 @@ const chatItems: CoordinatorItem[] = [];
 let chatSeq = 0;
 const nowIso = () => new Date().toISOString();
 
+// --- named threads (MET-1029, MET-340) ------------------------------------------
+// Main plus three topic threads, one archived, so QA can browse the list. Each durable item
+// of a topic thread carries its threadId; Main's carry none, as the daemon writes them.
+const MAIN_THREAD_ID = "demo-thread";
+const demoThreads: CoordinatorThread[] = [
+  {
+    id: MAIN_THREAD_ID,
+    name: "Main",
+    createdAt: new Date(Date.now() - 6 * 86_400_000).toISOString(),
+    lastActivityAt: new Date(Date.now() - 6 * 86_400_000).toISOString(),
+    archivedAt: null,
+  },
+];
+let threadCount = 0;
+/** The thread a new item lands in; undefined is Main. Set while a topic turn runs. */
+let replyThread: string | undefined;
+/** The thread whose turn runs, or null. One turn runs per Project, across all threads. */
+let runningThread: string | null = null;
+
+const threadStamp = (): { threadId?: string } =>
+  replyThread === undefined ? {} : { threadId: replyThread };
+
+const threadView = (): CoordinatorThread[] => demoThreads.map((thread) => ({ ...thread }));
+
+const publishThreads = (): void => {
+  bus.publish({ type: "coordinator.threads", data: { threads: threadView() } });
+};
+
+const addThread = (name: string, createdAt = nowIso()): CoordinatorThread => {
+  threadCount += 1;
+  const thread: CoordinatorThread = {
+    id: `demo-topic-${threadCount}`,
+    name,
+    createdAt,
+    lastActivityAt: createdAt,
+    archivedAt: null,
+  };
+  demoThreads.push(thread);
+  return thread;
+};
+
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
 
 type NewChatItem = DistributiveOmit<CoordinatorItem, "seq" | "v" | "id" | "at"> & { at?: string };
@@ -1179,9 +1228,20 @@ const pushChat = (item: NewChatItem): CoordinatorItem => {
     v: 1 as const,
     id: `demo-item-${chatSeq}`,
     at: item.at ?? nowIso(),
+    // Notices and question cards post to Main (MET-340); the rest go to the turn's thread.
+    ...(["notice", "question", "answer", "answer_progress"].includes(item.type)
+      ? {}
+      : threadStamp()),
     ...item,
   } as CoordinatorItem;
   chatItems.push(stored);
+  const owner = demoThreads.find(
+    (thread) => thread.id === ((stored as { threadId?: string }).threadId ?? MAIN_THREAD_ID),
+  );
+  if (owner !== undefined) {
+    owner.lastActivityAt = stored.at;
+    publishThreads();
+  }
   switch (stored.type) {
     case "user":
     case "assistant":
@@ -1356,7 +1416,13 @@ const activitySteps = (turnId: string, live: boolean): Array<() => void> => {
         for (let at = 0; at < text.length; at += 30) {
           bus.publish({
             type: "coordinator.delta",
-            data: { turnId, text: text.slice(at, at + 30), kind: "reasoning", id },
+            data: {
+              turnId,
+              text: text.slice(at, at + 30),
+              kind: "reasoning",
+              id,
+              ...threadStamp(),
+            },
           });
         }
       }
@@ -1680,9 +1746,60 @@ if (!empty) {
   pushChat({ type: "turn", turnId: markdownTurn, state: "ended" });
 }
 
+/**
+ * The fixture topic threads (MET-1029): two live, one archived, each with one finished
+ * exchange, so the list has an order to show and the archived thread is readable.
+ */
+const seedThread = (
+  name: string,
+  daysAgo: number,
+  exchange: { ask: string; reply: string },
+  archived = false,
+): void => {
+  const thread = addThread(name, new Date(Date.now() - daysAgo * 86_400_000).toISOString());
+  replyThread = thread.id;
+  const turnId = `${thread.id}-seed`;
+  const at = (minutes: number) =>
+    new Date(Date.now() - daysAgo * 86_400_000 + minutes * 60_000).toISOString();
+  pushChat({ type: "user", turnId, text: exchange.ask, at: at(1) });
+  pushChat({ type: "turn", turnId, state: "started", at: at(1) });
+  pushChat({ type: "assistant", turnId, text: exchange.reply, at: at(2) });
+  pushChat({ type: "turn", turnId, state: "ended", at: at(2) });
+  replyThread = undefined;
+  if (archived) thread.archivedAt = at(60);
+};
+
+if (!empty) {
+  seedThread(
+    "Old migration plan",
+    5,
+    {
+      ask: "Is the state-file migration still needed?",
+      reply: "No. **MET-403** moved every Project's state on first start, so nothing is left.",
+    },
+    true,
+  );
+  seedThread("Release notes for v0.2", 2, {
+    ask: "Draft the release notes for the v0.2 milestone.",
+    reply:
+      "Here is a first pass.\n\n- Named coordinator threads\n- Projects in the switcher\n- Notices in the chat",
+  });
+  seedThread("Flaky QA browser", 0.05, {
+    ask: "Why did the QA browser fail twice on MET-455?",
+    reply: "Both runs hit the 30 s launch limit while the demo server built. The third run passed.",
+  });
+}
+
 /** The scripted reply's live turn, for the stop route and the one-at-a-time rule. */
 let liveTurn: { turnId: string; cancelled: boolean } | undefined;
 let chatBusy = false;
+/** A turn ended: no thread runs, and new items go to Main again. */
+const endThreadTurn = (): void => {
+  replyThread = undefined;
+  runningThread = null;
+  chatBusy = false;
+  publishThreads();
+};
 const savedSends = new Map<string, { text: string; answer: CoordinatorMessageAccepted }>();
 
 const ctlMoveArgs = { command: "harnessd ctl issue move MET-46 --state 'In Progress'" };
@@ -1702,14 +1819,14 @@ const markdownReply = async (turnId: string): Promise<void> => {
       await sleep(80);
       bus.publish({
         type: "coordinator.delta",
-        data: { turnId, text: MARKDOWN_DEMO.slice(at, at + 40) },
+        data: { turnId, text: MARKDOWN_DEMO.slice(at, at + 40), ...threadStamp() },
       });
     }
     pushChat({ type: "assistant", turnId, text: MARKDOWN_DEMO });
     pushChat({ type: "turn", turnId, state: "ended" });
   } finally {
     liveTurn = undefined;
-    chatBusy = false;
+    endThreadTurn();
   }
 };
 
@@ -1742,7 +1859,7 @@ const activityReply = async (turnId: string): Promise<void> => {
     pushChat({ type: "turn", turnId, state: "ended" });
   } finally {
     liveTurn = undefined;
-    chatBusy = false;
+    endThreadTurn();
   }
 };
 /** Streams the scripted reply: deltas, one ctl card (running, then done), the reply, end. */
@@ -1759,7 +1876,7 @@ const scriptedReply = async (turnId: string): Promise<void> => {
     ]) {
       if (cancelled()) break;
       await sleep(500);
-      bus.publish({ type: "coordinator.delta", data: { turnId, text: piece } });
+      bus.publish({ type: "coordinator.delta", data: { turnId, text: piece, ...threadStamp() } });
     }
     if (cancelled()) {
       pushChat({ type: "turn", turnId, state: "stopped" });
@@ -1815,21 +1932,120 @@ const scriptedReply = async (turnId: string): Promise<void> => {
     pushChat({ type: "turn", turnId, state: "ended" });
   } finally {
     liveTurn = undefined;
-    chatBusy = false;
+    endThreadTurn();
   }
 };
 
+/** The thread a request names; a missing id is Main, an unknown one a 404. */
+const knownThread = (id: string | undefined): CoordinatorThread => {
+  const thread =
+    id === undefined || id === "" ? demoThreads[0] : demoThreads.find((t) => t.id === id);
+  if (thread === undefined) {
+    throw new HttpError(404, "thread_not_found", "harnessd has no such thread.");
+  }
+  return thread;
+};
+
+const bodyThread = (body: unknown): string | undefined => {
+  const id = (body as { threadId?: unknown } | undefined)?.threadId;
+  return typeof id === "string" ? id : undefined;
+};
+
+const itemThread = (item: CoordinatorItem): string =>
+  (item as { threadId?: string }).threadId ?? MAIN_THREAD_ID;
+
+/** A name the rename and create routes keep: 1 to 80 characters after trimming. */
+const threadName = (raw: unknown): string => {
+  const name = typeof raw === "string" ? raw.trim() : "";
+  if (name === "" || [...name].length > 80) {
+    throw new HttpError(400, "invalid_body", "the request body is invalid", {
+      name: "Must be 1 to 80 characters.",
+    });
+  }
+  return name;
+};
+
+/** A topic thread a write may change: Main answers 409 main_thread. */
+const topicThread = (id: unknown): CoordinatorThread => {
+  const thread = knownThread(typeof id === "string" ? id : "-");
+  if (thread.id === MAIN_THREAD_ID) {
+    throw new HttpError(409, "main_thread", "Main cannot be renamed or archived.");
+  }
+  return thread;
+};
+
+const threadRoutes: Route[] = [
+  {
+    method: "GET",
+    path: "/api/coordinator/threads",
+    handler: () => ({ threads: threadView() }),
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/threads",
+    handler: ({ body }) => {
+      const raw = (body as { name?: unknown } | undefined)?.name;
+      const thread = addThread(
+        raw === undefined ? `Thread ${demoThreads.length}` : threadName(raw),
+      );
+      publishThreads();
+      return new JsonResult(201, thread);
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/threads/:id/rename",
+    handler: ({ body, params }) => {
+      const thread = topicThread(params?.id);
+      thread.name = threadName((body as { name?: unknown } | undefined)?.name);
+      publishThreads();
+      return thread;
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/threads/:id/archive",
+    handler: ({ params }) => {
+      const thread = topicThread(params?.id);
+      if (runningThread === thread.id) {
+        throw new HttpError(409, "busy", "This thread's turn is running.", {
+          threadId: thread.id,
+        });
+      }
+      thread.archivedAt ??= nowIso();
+      publishThreads();
+      return thread;
+    },
+  },
+  {
+    method: "POST",
+    path: "/api/coordinator/threads/:id/unarchive",
+    handler: ({ params }) => {
+      const thread = topicThread(params?.id);
+      thread.archivedAt = null;
+      publishThreads();
+      return thread;
+    },
+  },
+];
+
 const chatRoutes: Route[] = [
+  ...threadRoutes,
   {
     method: "GET",
     path: "/api/coordinator/messages",
+    // The daemon's own read (MET-1025): after, window, before and types, plus the thread
+    // (MET-1029). This thread has no compaction, so the window is the whole thread and
+    // Show earlier never shows.
     handler: ({ query }) => {
-      const raw = query?.get("after");
-      const after = raw === null || raw === "" || raw === undefined ? 0 : Number(raw);
+      const thread = knownThread(query?.get("threadId") ?? undefined);
       return {
-        threadId: "demo-thread",
+        threadId: thread.id,
         version: 1,
-        items: chatItems.filter((item) => item.seq > after),
+        ...selectHistory(
+          chatItems.filter((item) => itemThread(item) === thread.id),
+          parseHistoryQuery(query),
+        ),
       };
     },
   },
@@ -1867,14 +2083,22 @@ const chatRoutes: Route[] = [
         }
         return new JsonResult(202, saved.answer);
       }
+      const thread = knownThread(bodyThread(body));
+      if (thread.archivedAt !== null) {
+        throw new HttpError(409, "archived", "This thread is archived. Unarchive it first.");
+      }
       if (chatBusy) {
+        // One turn per Project (MET-340): the answer names the thread whose turn runs.
         throw new HttpError(
           409,
           "busy",
           "A coordinator chat turn is running. Send again when it ends.",
+          { threadId: runningThread ?? MAIN_THREAD_ID },
         );
       }
       chatBusy = true;
+      replyThread = thread.id === MAIN_THREAD_ID ? undefined : thread.id;
+      runningThread = thread.id;
       const turnId = `demo-turn-${chatSeq + 1}`;
       const user = pushChat({ type: "user", turnId, text });
       const answer: CoordinatorMessageAccepted = { messageId: user.id, turnId, seq: user.seq };
@@ -1892,6 +2116,10 @@ const chatRoutes: Route[] = [
     path: "/api/coordinator/stop",
     handler: ({ body }) => {
       const turnId = String((body as { turnId?: unknown } | undefined)?.turnId ?? "");
+      const thread = knownThread(bodyThread(body));
+      if (thread.id !== runningThread) {
+        throw new HttpError(409, "not_running", "That coordinator chat turn is not running.");
+      }
       if (liveTurn === undefined || liveTurn.turnId !== turnId) {
         throw new HttpError(409, "not_running", "That coordinator chat turn is not running.");
       }
@@ -1902,7 +2130,11 @@ const chatRoutes: Route[] = [
   {
     method: "GET",
     path: "/api/coordinator/state",
-    handler: () => coordinatorState(),
+    handler: ({ query }) => {
+      const thread = knownThread(query?.get("threadId") ?? undefined);
+      if (thread.id === MAIN_THREAD_ID) return coordinatorState();
+      return { state: runningThread === thread.id ? "chatting" : "idle", openCount: 0 };
+    },
   },
   {
     method: "POST",
@@ -1994,6 +2226,258 @@ interface DemoProject {
   routes: Route[];
 }
 
+// --- docs-site's long thread (MET-1025) --------------------------------------
+
+const LONG_TURNS = 77;
+const LONG_TOOL_CALLS = 563;
+const LONG_COMPACTIONS = 6;
+const LONG_ITEMS = 2500;
+/** About 5.9 KB per result, so the 563 results come to about 3.3 MB. */
+const LONG_RESULT_BYTES = 5_860;
+
+/** One tool result of a fixed size: test output lines, the way a real run prints them. */
+function longResult(turn: number, call: number): string {
+  const lines: string[] = [];
+  let size = 0;
+  for (let n = 1; size < LONG_RESULT_BYTES; n += 1) {
+    const line = `  ok ${n} packages/docs/page-${turn}-${call}-${n}.test.ts > renders section ${n} of the guide (${(n * 7) % 97} ms)`;
+    lines.push(line);
+    size += line.length + 1;
+  }
+  return lines.join("\n").slice(0, LONG_RESULT_BYTES);
+}
+
+/**
+ * The generated thread: 77 finished turns of an owner message, reasoning blocks and tool
+ * calls (a running item, then its settle with a large result), a reply and an end record,
+ * with a compaction record before six evenly spaced turns. Times run over the last ten days.
+ */
+function longThread(): CoordinatorItem[] {
+  const items: CoordinatorItem[] = [];
+  const reasoningTotal = LONG_ITEMS - LONG_TURNS * 4 - LONG_COMPACTIONS - LONG_TOOL_CALLS * 2;
+  const start = Date.now() - 10 * 86_400_000;
+  const step = (10 * 86_400_000) / LONG_ITEMS;
+  let segmentStart: string | undefined;
+  const push = (item: NewChatItem): void => {
+    const seq = items.length + 1;
+    items.push({
+      seq,
+      v: 1,
+      id: `docs-item-${seq}`,
+      at: new Date(start + seq * step).toISOString(),
+      ...item,
+    } as CoordinatorItem);
+    segmentStart ??= `docs-item-${seq}`;
+  };
+  const every = Math.floor(LONG_TURNS / (LONG_COMPACTIONS + 1));
+  for (let t = 0; t < LONG_TURNS; t += 1) {
+    const turnId = `docs-turn-${t}`;
+    if (t > 0 && t % every === 0 && t / every <= LONG_COMPACTIONS) {
+      const last = items.at(-1)?.id ?? "docs-item-1";
+      push({
+        type: "compaction",
+        turnId,
+        summary: `**Summary ${t / every}.** The owner and the coordinator planned the docs site: the guide pages, the search index and the deploy preview. Open: the redirect table for the old paths.`,
+        replaces: [segmentStart ?? "docs-item-1", last],
+      });
+      segmentStart = undefined;
+    }
+    const calls =
+      Math.floor(LONG_TOOL_CALLS / LONG_TURNS) + (t < LONG_TOOL_CALLS % LONG_TURNS ? 1 : 0);
+    const thoughts =
+      Math.floor(reasoningTotal / LONG_TURNS) + (t < reasoningTotal % LONG_TURNS ? 1 : 0);
+    push({
+      type: "user",
+      turnId,
+      text: `Turn ${t + 1}: check the docs build for guide section ${t + 1}.`,
+    });
+    push({ type: "turn", turnId, state: "started" });
+    for (let i = 0; i < Math.max(calls, thoughts); i += 1) {
+      if (i < thoughts) {
+        push({
+          type: "reasoning",
+          turnId,
+          headline: `Checking section ${t + 1}.${i + 1}`,
+          text: `**Checking section ${t + 1}.${i + 1}.** The page builds; the next step reads its test output and the links it names.`,
+        });
+      }
+      if (i < calls) {
+        const callId = `docs-call-${t}-${i}`;
+        const command = `pnpm --filter docs test -- page-${t}-${i}`;
+        const tool = {
+          turnId,
+          callId,
+          tool: "Bash",
+          args: { command },
+          kind: "run" as const,
+          label: `Ran ${command}`,
+        };
+        push({ type: "tool", ...tool, status: "running" });
+        push({ type: "tool", ...tool, status: "done", result: longResult(t, i) });
+      }
+    }
+    push({
+      type: "assistant",
+      turnId,
+      text: `Section **${t + 1}** builds and its tests pass.\n\n- ${calls} test runs, all green.\n- No broken link in the page.`,
+    });
+    push({ type: "turn", turnId, state: "ended" });
+  }
+  return items;
+}
+
+/**
+ * Starts the scripted reply POST /api/demo/long-stream plays into docs-site (MET-1025).
+ * False while one is already playing.
+ */
+let playLongStream: (() => boolean) | undefined;
+
+const LONG_REPLY = [
+  "Here is where the **docs site** stands after the last build.",
+  "",
+  "1. The guide pages build, and every page test passes.",
+  "2. The search index covers the new sections; `pnpm docs:index` rebuilt it.",
+  "3. The deploy preview is up, and the redirect table still needs the old paths.",
+  "",
+  "```ts",
+  "export const redirects = [",
+  '  { from: "/guide/start", to: "/guide/getting-started" },',
+  '  { from: "/guide/api", to: "/reference/api" },',
+  "];",
+  "```",
+  "",
+  "| Page | Status |",
+  "| --- | --- |",
+  "| Getting started | Built |",
+  "| Reference | Built |",
+  "| Redirects | Waiting on you |",
+  "",
+  "Next: I can open an issue for the redirect table, or wait until you pick the old paths.",
+].join("\n");
+
+/**
+ * A Project's own thread list and routes (MET-1029 review R10): docs-site has its own Main
+ * and topic threads, served under its Project routes and published on its own stream.
+ */
+function projectThreadRoutes(
+  mainId: string,
+  publish: (threads: CoordinatorThread[]) => void,
+  withTopic = false,
+): Route[] {
+  const created = new Date(Date.now() - 3 * 86_400_000).toISOString();
+  const list: CoordinatorThread[] = [
+    { id: mainId, name: "Main", createdAt: created, lastActivityAt: created, archivedAt: null },
+  ];
+  if (withTopic) {
+    list.push({
+      id: `${mainId}-redirects`,
+      name: "Redirect table",
+      createdAt: created,
+      lastActivityAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+      archivedAt: null,
+    });
+  }
+  let count = list.length - 1;
+  const view = () => list.map((thread) => ({ ...thread }));
+  const changed = () => publish(view());
+  const topic = (id: unknown): CoordinatorThread => {
+    const thread = list.find((t) => t.id === id);
+    if (thread === undefined) {
+      throw new HttpError(404, "thread_not_found", "harnessd has no such thread.");
+    }
+    if (thread.id === mainId) {
+      throw new HttpError(409, "main_thread", "Main cannot be renamed or archived.");
+    }
+    return thread;
+  };
+  return [
+    { method: "GET", path: "/api/coordinator/threads", handler: () => ({ threads: view() }) },
+    {
+      method: "POST",
+      path: "/api/coordinator/threads",
+      handler: ({ body }) => {
+        const raw = (body as { name?: unknown } | undefined)?.name;
+        count += 1;
+        const at = nowIso();
+        const thread: CoordinatorThread = {
+          id: `${mainId}-topic-${count}`,
+          name: raw === undefined ? `Thread ${list.length}` : threadName(raw),
+          createdAt: at,
+          lastActivityAt: at,
+          archivedAt: null,
+        };
+        list.push(thread);
+        changed();
+        return new JsonResult(201, thread);
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/threads/:id/rename",
+      handler: ({ body, params }) => {
+        const thread = topic(params?.id);
+        thread.name = threadName((body as { name?: unknown } | undefined)?.name);
+        changed();
+        return thread;
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/threads/:id/archive",
+      handler: ({ params }) => {
+        const thread = topic(params?.id);
+        thread.archivedAt ??= nowIso();
+        changed();
+        return thread;
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/coordinator/threads/:id/unarchive",
+      handler: ({ params }) => {
+        const thread = topic(params?.id);
+        thread.archivedAt = null;
+        changed();
+        return thread;
+      },
+    },
+  ];
+}
+
+/**
+ * An empty Coordinator for a demo Project (MET-1029 review): Main only, no items, idle. Its
+ * thread list shows Main and the empty state, and no thread route answers 404.
+ */
+function emptyCoordinatorRoutes(
+  name: string,
+  projectBus: {
+    publish: (event: {
+      type: "coordinator.threads";
+      data: { threads: CoordinatorThread[] };
+    }) => void;
+  },
+): Route[] {
+  return [
+    ...projectThreadRoutes(`demo-${name}`, (threads) =>
+      projectBus.publish({ type: "coordinator.threads", data: { threads } }),
+    ),
+    {
+      method: "GET",
+      path: "/api/coordinator/state",
+      handler: (): CoordinatorStateView => ({ state: "idle", openCount: 0 }),
+    },
+    {
+      method: "GET",
+      path: "/api/coordinator/messages",
+      handler: ({ query }) => ({
+        threadId: query?.get("threadId") || `demo-${name}`,
+        version: 1,
+        items: [],
+      }),
+    },
+  ];
+}
+
 /**
  * The second Project, in setup: its own bus and stream, so its loop state stays setup and
  * its board stays empty. The global events (pause, log, job, recheck) reach both streams.
@@ -2035,6 +2519,12 @@ function setupProject(failStudio = false): DemoProject {
   const own: Route[] = [
     ...projectUi.routes,
     { method: "GET", path: "/api/loop", handler: () => loopState },
+    // Its own named threads, with its own Main (review R10).
+    ...projectThreadRoutes(
+      "demo-docs-site",
+      (threads) => projectBus.publish({ type: "coordinator.threads", data: { threads } }),
+      true,
+    ),
     // Its own coordinator thread: empty, so no question of harnessd shows under docs-site.
     {
       method: "GET",
@@ -2044,7 +2534,16 @@ function setupProject(failStudio = false): DemoProject {
     {
       method: "GET",
       path: "/api/coordinator/messages",
-      handler: () => ({ threadId: "demo-docs-site", version: 1, items: [] }),
+      // A topic thread of docs-site starts empty; Main holds the long thread.
+      handler: ({ query }) => {
+        const asked = query?.get("threadId") ?? "";
+        const topic = asked !== "" && asked !== "demo-docs-site";
+        return {
+          threadId: topic ? asked : "demo-docs-site",
+          version: 1,
+          ...selectHistory(topic ? [] : docsItems, parseHistoryQuery(query)),
+        };
+      },
     },
     {
       method: "POST",
@@ -2054,6 +2553,69 @@ function setupProject(failStudio = false): DemoProject {
       },
     },
   ];
+  // The long thread (MET-1025) and its scripted reply: every item lands in the thread and
+  // goes out on this Project's own stream, the way the daemon's chat publishes it.
+  const docsItems = longThread();
+  const pushDocs = (item: NewChatItem): void => {
+    const seq = (docsItems.at(-1)?.seq ?? 0) + 1;
+    const stored = { seq, v: 1, id: `docs-item-${seq}`, at: nowIso(), ...item } as CoordinatorItem;
+    docsItems.push(stored);
+    const type =
+      stored.type === "user" || stored.type === "assistant"
+        ? "coordinator.message"
+        : `coordinator.${stored.type}`;
+    projectBus.publish({ type, data: stored } as Parameters<typeof projectBus.publish>[0]);
+  };
+  let streaming = false;
+  const play = async (): Promise<void> => {
+    const turnId = `docs-live-${Date.now()}`;
+    try {
+      pushDocs({ type: "user", turnId, text: "Where does the docs site stand?" });
+      pushDocs({ type: "turn", turnId, state: "started" });
+      const thought =
+        "**Reading the last build.** The guide, the index and the preview each have a check; the redirect table has none yet.";
+      for (let at = 0; at < thought.length; at += 12) {
+        projectBus.publish({
+          type: "coordinator.delta",
+          data: { turnId, text: thought.slice(at, at + 12), kind: "reasoning", id: "r1" },
+        });
+        await sleep(30);
+      }
+      pushDocs({ type: "reasoning", turnId, text: thought, headline: "Reading the last build" });
+      for (let i = 0; i < 3; i += 1) {
+        const command = `pnpm --filter docs test -- live-${i}`;
+        const tool = {
+          turnId,
+          callId: `live-${i}`,
+          tool: "Bash",
+          args: { command },
+          kind: "run" as const,
+          label: `Ran ${command}`,
+        };
+        pushDocs({ type: "tool", ...tool, status: "running" });
+        await sleep(250);
+        pushDocs({ type: "tool", ...tool, status: "done", result: longResult(1000, i) });
+      }
+      // The reply streams a few characters at a time, about 40 deltas a second.
+      for (let at = 0; at < LONG_REPLY.length; at += 4) {
+        projectBus.publish({
+          type: "coordinator.delta",
+          data: { turnId, text: LONG_REPLY.slice(at, at + 4) },
+        });
+        await sleep(25);
+      }
+      pushDocs({ type: "assistant", turnId, text: LONG_REPLY });
+      pushDocs({ type: "turn", turnId, state: "ended" });
+    } finally {
+      streaming = false;
+    }
+  };
+  playLongStream = () => {
+    if (streaming) return false;
+    streaming = true;
+    void play();
+    return true;
+  };
   const ownKey = new Set(own.map((r) => `${r.method} ${r.path}`));
   return {
     summary: {
@@ -2154,6 +2716,7 @@ function liveProject(name: string): DemoProject {
     },
     routes: [
       ...projectUi.routes,
+      ...emptyCoordinatorRoutes(name, projectBus),
       {
         method: "GET",
         path: "/api/loop",
@@ -2218,6 +2781,7 @@ function waitingProject(name: string): DemoProject {
     summary: { name, repos: [`/work/${name}`], workingRepo: `/work/${name}`, state: "running" },
     routes: [
       ...projectUi.routes,
+      ...emptyCoordinatorRoutes(name, projectBus),
       {
         method: "GET",
         path: "/api/loop",
@@ -2295,8 +2859,15 @@ function runtimeProject(
     {
       method: "GET",
       path: "/api/coordinator/messages",
-      handler: () => ({ threadId: `demo-${name}`, version: 1, items: [] }),
+      handler: ({ query }) => ({
+        threadId: query?.get("threadId") || `demo-${name}`,
+        version: 1,
+        items: [],
+      }),
     },
+    ...projectThreadRoutes(`demo-${name}`, (threads) =>
+      projectBus.publish({ type: "coordinator.threads", data: { threads } }),
+    ),
     {
       method: "POST",
       path: "/api/start",
@@ -2569,9 +3140,33 @@ function projectApi(projects: DemoProject[]): Route[] {
   ];
 }
 
+/** POST /api/demo/long-stream (MET-1025): plays docs-site's scripted reply; 409 while one plays. */
+const demoRoutes: Route[] = [
+  {
+    method: "POST",
+    path: "/api/demo/long-stream",
+    handler: () => {
+      if (playLongStream === undefined)
+        throw new HttpError(404, "not_found", "Start the demo with --projects 2 for docs-site.");
+      // The reply plays in the background; the answer comes at once.
+      if (!playLongStream())
+        throw new HttpError(409, "busy", "The scripted reply is already playing.");
+      return new JsonResult(202, { playing: true });
+    },
+  },
+];
+
+if (flag("long-stream") && playLongStream !== undefined) {
+  const play = playLongStream;
+  setTimeout(() => {
+    play();
+    setInterval(play, 30_000);
+  }, 3_000);
+}
+
 const daemon = await startDaemon({
   port,
   pause,
-  routes: [...projectApi(demoProjects), ...(await staticRoutes(UI_DIR))],
+  routes: [...demoRoutes, ...projectApi(demoProjects), ...(await staticRoutes(UI_DIR))],
 });
 console.log(`harnessd demo: ${daemon.url} (synthetic data${staticMode ? ", static" : ""})`);

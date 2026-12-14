@@ -42,6 +42,8 @@ export interface ThreadMeta {
   nextSeq: number;
   /** Input + cache read + cache write from the last usage event. */
   contextTokens: number;
+  /** A named thread's next cold turn starts with a fresh brief. */
+  needsBrief?: boolean | undefined;
   planGateStages?: Record<string, PlanGateStage>;
   /**
    * The notice keys already posted, with when, so a replayed settle never posts twice (D-095).
@@ -78,6 +80,9 @@ export interface ThreadStoreOptions {
   repoName?: string;
   /** The Project folder when a Project lists the repo: the thread lives in its coordinator/. */
   projectDir?: string;
+  /** The validated index id for a named thread. Omitted for Main. */
+  threadId?: string;
+  onAppend?: (item: CoordinatorItem) => void;
   /** The fixed run cwd. Defaults to `repoDir`. */
   cwd?: string;
   now?: () => Date;
@@ -220,6 +225,7 @@ function parseMeta(text: string | undefined, cwd: string): ThreadMeta {
         ? { noticeKeys: noticeKeys(value.noticeKeys) }
         : {}),
       ...(typeof value.harness === "string" ? { harness: value.harness as HarnessId } : {}),
+      ...(typeof value.needsBrief === "boolean" ? { needsBrief: value.needsBrief } : {}),
       ...(typeof value.sessionId === "string" ? { sessionId: value.sessionId } : {}),
     };
   } catch {
@@ -272,7 +278,8 @@ function parseLine(line: string): ParsedLine {
 /** Opens the thread in {@link coordinatorThreadDir}. Reads it on `load`. */
 export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
   const now = options.now ?? (() => new Date());
-  const dir = coordinatorThreadDir(options);
+  const root = coordinatorThreadDir(options);
+  const dir = options.threadId === undefined ? root : join(root, "threads", options.threadId);
   const threadPath = join(dir, THREAD_FILE);
   const metaPath = join(dir, META_FILE);
   const cwd = options.cwd ?? options.repoDir;
@@ -284,7 +291,8 @@ export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
     contextTokens: 0,
   };
   let items: CoordinatorItem[] = [];
-  let loaded = false;
+  let loading: Promise<void> | undefined;
+  let appends = Promise.resolve();
 
   let metaWrites = Promise.resolve();
   async function saveMeta(): Promise<ThreadMeta> {
@@ -293,6 +301,65 @@ export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
     metaWrites = write.catch(() => {});
     await write;
     return snapshot;
+  }
+
+  async function loadFromDisk(): Promise<void> {
+    await mkdir(dir, { recursive: true });
+    const storedMeta = await readIfPresent(metaPath);
+    meta = parseMeta(storedMeta, cwd);
+    if (options.threadId !== undefined) meta.threadId = options.threadId;
+    // An older meta may lack fields the current format has.
+    meta = {
+      ...meta,
+      version: COORDINATOR_THREAD_VERSION,
+      cwd: meta.cwd || cwd,
+      contextTokens: meta.contextTokens ?? 0,
+    };
+    const raw = await readBufferIfPresent(threadPath);
+    const text = raw?.toString("utf8") ?? "";
+    const lines = text.split("\n");
+    // A write that stopped between the line and its newline leaves a torn tail. Drop it
+    // in memory *and* repair the file, so the next append cannot join its bytes (R2).
+    // The offset comes from the original bytes: re-encoding the decoded text would move
+    // the cut when an earlier malformed line held an invalid UTF-8 byte.
+    if (raw !== undefined && raw.length > 0 && raw[raw.length - 1] !== 0x0a) {
+      const tailStart = raw.lastIndexOf(0x0a) + 1;
+      const tail = raw.subarray(tailStart).toString("utf8");
+      if (parseLine(tail).kind === "malformed") {
+        await truncate(threadPath, tailStart);
+        lines.pop();
+        options.log?.("coordinator chat: dropped a torn last thread line");
+      } else {
+        // A complete line that only lacks its newline: keep it and terminate it now.
+        await appendFile(threadPath, "\n");
+      }
+    }
+    const read: CoordinatorItem[] = [];
+    for (const [index, line] of lines.entries()) {
+      if (line.trim() === "") continue;
+      const parsed = parseLine(line);
+      if (parsed.kind === "unknown") continue;
+      if (parsed.kind === "malformed") {
+        options.log?.(`coordinator chat: skipped malformed thread line ${index + 1}`);
+        continue;
+      }
+      read.push(parsed.item);
+    }
+    items = read;
+    const last = read.at(-1)?.seq ?? 0;
+    meta = { ...meta, nextSeq: Math.max(meta.nextSeq, last + 1) };
+    if (options.threadId !== undefined) {
+      if (raw === undefined) await appendFile(threadPath, "");
+      if (storedMeta === undefined) await saveMeta();
+    }
+  }
+
+  function load(): Promise<void> {
+    loading ??= loadFromDisk().catch((error: unknown) => {
+      loading = undefined;
+      throw error;
+    });
+    return loading;
   }
 
   return {
@@ -306,73 +373,36 @@ export function openThreadStore(options: ThreadStoreOptions): ThreadStore {
       return items;
     },
 
-    async load() {
-      if (loaded) return;
-      await mkdir(dir, { recursive: true });
-      meta = parseMeta(await readIfPresent(metaPath), cwd);
-      // An older meta may lack fields the current format has.
-      meta = {
-        ...meta,
-        version: COORDINATOR_THREAD_VERSION,
-        cwd: meta.cwd || cwd,
-        contextTokens: meta.contextTokens ?? 0,
-      };
-      const raw = await readBufferIfPresent(threadPath);
-      const text = raw?.toString("utf8") ?? "";
-      const lines = text.split("\n");
-      // A write that stopped between the line and its newline leaves a torn tail. Drop it
-      // in memory *and* repair the file, so the next append cannot join its bytes (R2).
-      // The offset comes from the original bytes: re-encoding the decoded text would move
-      // the cut when an earlier malformed line held an invalid UTF-8 byte.
-      if (raw !== undefined && raw.length > 0 && raw[raw.length - 1] !== 0x0a) {
-        const tailStart = raw.lastIndexOf(0x0a) + 1;
-        const tail = raw.subarray(tailStart).toString("utf8");
-        if (parseLine(tail).kind === "malformed") {
-          await truncate(threadPath, tailStart);
-          lines.pop();
-          options.log?.("coordinator chat: dropped a torn last thread line");
-        } else {
-          // A complete line that only lacks its newline: keep it and terminate it now.
-          await appendFile(threadPath, "\n");
-        }
-      }
-      const read: CoordinatorItem[] = [];
-      for (const [index, line] of lines.entries()) {
-        if (line.trim() === "") continue;
-        const parsed = parseLine(line);
-        if (parsed.kind === "unknown") continue;
-        if (parsed.kind === "malformed") {
-          options.log?.(`coordinator chat: skipped malformed thread line ${index + 1}`);
-          continue;
-        }
-        read.push(parsed.item);
-      }
-      items = read;
-      const last = read.at(-1)?.seq ?? 0;
-      meta = { ...meta, nextSeq: Math.max(meta.nextSeq, last + 1) };
-      loaded = true;
-    },
+    load,
 
-    async append(input) {
-      if (!loaded) await this.load();
-      await endWithNewline(threadPath);
-      const base = {
-        ...input,
-        seq: meta.nextSeq,
-        v: 1 as const,
-        id: input.id ?? randomUUID(),
-        at: input.at ?? now().toISOString(),
-      };
-      const item = base as CoordinatorItem;
-      await appendJsonLine(threadPath, item);
-      items = [...items, item];
-      meta = { ...meta, nextSeq: item.seq + 1 };
-      await saveMeta();
-      return item;
+    append(input) {
+      const write = appends.then(async () => {
+        await load();
+        await endWithNewline(threadPath);
+        const base = {
+          ...input,
+          seq: meta.nextSeq,
+          v: 1 as const,
+          id: input.id ?? randomUUID(),
+          at: input.at ?? now().toISOString(),
+        };
+        const item = base as CoordinatorItem;
+        await appendJsonLine(threadPath, item);
+        items = [...items, item];
+        meta = { ...meta, nextSeq: item.seq + 1 };
+        await saveMeta();
+        options.onAppend?.(item);
+        return item;
+      });
+      appends = write.then(
+        () => undefined,
+        () => undefined,
+      );
+      return write;
     },
 
     async updateMeta(patch) {
-      if (!loaded) await this.load();
+      await load();
       meta = { ...meta, ...patch };
       return saveMeta();
     },

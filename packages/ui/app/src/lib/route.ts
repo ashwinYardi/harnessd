@@ -49,8 +49,6 @@ export interface ShellContext {
   taskSource?: TaskSourceState | undefined;
   /** The hash route. */
   route: Route;
-  /** One clock for every elapsed time on the page. */
-  now: Date;
   /** Runs observed ending during this app session, keyed by agent name. */
   recentRuns: ReadonlyMap<string, readonly RunView[]>;
   /** The kill switch's view (usePause). */
