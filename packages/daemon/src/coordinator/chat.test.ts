@@ -37,11 +37,21 @@ import {
   type ChatSessionEvent,
   type ChatSessionOptions,
   createClaudeChatSession,
+  createCodexChatSession,
+  createOpenCodeChatSession,
 } from "./chat-session.ts";
 import { coordinatorThreadDir, openThreadStore } from "./chat-store.ts";
 
 const FAKE_CLAUDE = join(import.meta.dirname, "../../test/fixtures/fake-claude.mjs");
 const LIVE_FIXTURE = join(import.meta.dirname, "../adapters/fixtures/fake-claude-stream.mjs");
+const CODEX_LIVE_FIXTURE = join(
+  import.meta.dirname,
+  "../adapters/fixtures/fake-codex-app-server.mjs",
+);
+const OPENCODE_LIVE_FIXTURE = join(
+  import.meta.dirname,
+  "../adapters/fixtures/fake-opencode-serve.mjs",
+);
 const CLAUDE_FIXTURES = join(import.meta.dirname, "../../test/fixtures/claude");
 
 const roots: string[] = [];
@@ -208,6 +218,10 @@ class FakeSession implements ChatSession {
 
   live(): boolean {
     return this.#live;
+  }
+
+  steersWhileBusy(): boolean {
+    return true;
   }
 
   sessionId(): string | undefined {
@@ -1708,7 +1722,96 @@ test("a process that exits with a result pending ends the turn and runs the queu
   await h.chat.reap();
 });
 
-test("a switch to a per-turn harness reaps the live process and a switch back starts cold (R3)", async () => {
+test("a message during a Codex live turn answers delivery steered (MET-1054)", async () => {
+  const { home, repo } = await tempRoot();
+  await mkdir(repo, { recursive: true });
+  const recordPath = join(home, "codex-record.json");
+  const sessions: ChatSession[] = [];
+  const h = makeChat({
+    home,
+    repo,
+    harness: "codex",
+    adapters: { codex: fakeAdapter("codex").adapter },
+    session: (options) => {
+      const session = createCodexChatSession({
+        ...options,
+        bin: process.execPath,
+        args: [CODEX_LIVE_FIXTURE],
+        env: {
+          ...options.env,
+          CODEX_HOME: join(home, "empty-codex"),
+          FAKE_CODEX_MODE: "slow",
+          FAKE_CODEX_RECORD: recordPath,
+          FAKE_CODEX_TURN_MS: "500",
+        },
+      });
+      sessions.push(session);
+      return session;
+    },
+  });
+  const first = await h.chat.post({ text: "First.", idempotencyKey: "key-codex-steer-1" });
+  await waitFor(
+    () => (sessions[0]?.busy() === true ? true : undefined),
+    2_000,
+    "the Codex live turn",
+  );
+  const second = await h.chat.post({ text: "Second.", idempotencyKey: "key-codex-steer-2" });
+  assert.equal(second.delivery, "steered");
+  assert.equal(second.turnId, first.turnId, "the steer joins the running turn");
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "assistant" && /Steered: Second/.test(item.text),
+      ),
+    3_000,
+    "the steered Codex reply",
+  );
+  await h.chat.reap();
+});
+
+test("a message during an OpenCode live turn answers delivery queued (MET-1054)", async () => {
+  const { home, repo } = await tempRoot();
+  await mkdir(repo, { recursive: true });
+  const recordPath = join(home, "opencode-record.json");
+  const sessions: ChatSession[] = [];
+  const h = makeChat({
+    home,
+    repo,
+    harness: "opencode",
+    adapters: { opencode: fakeAdapter("opencode").adapter },
+    session: (options) => {
+      const session = createOpenCodeChatSession({
+        ...options,
+        bin: process.execPath,
+        args: [OPENCODE_LIVE_FIXTURE],
+        env: {
+          ...options.env,
+          FAKE_OPENCODE_MODE: "slow",
+          FAKE_OPENCODE_RECORD: recordPath,
+          FAKE_OPENCODE_SLOW_MS: "600",
+        },
+      });
+      sessions.push(session);
+      return session;
+    },
+  });
+  const first = await h.chat.post({ text: "First.", idempotencyKey: "key-open-queue-1" });
+  await waitFor(() => (sessions[0]?.busy() === true ? true : undefined), 2_000, "the turn");
+  const second = await h.chat.post({ text: "Second.", idempotencyKey: "key-open-queue-2" });
+  assert.equal(second.delivery, "queued");
+  assert.equal(second.turnId, first.turnId, "the queued message joins the running turn");
+  await waitForAsync(
+    async () =>
+      (await h.chat.history()).items.some(
+        (item) => item.type === "assistant" && /Queued: Second/.test(item.text),
+      ),
+    3_000,
+    "the queued OpenCode reply",
+  );
+  await h.chat.reap();
+});
+
+test("a switch to a harness with no live session reaps the live process and a switch back starts cold (R3)", async () => {
   const { home, repo } = await tempRoot();
   let harness: HarnessId = "claude-code";
   const claude = fakeAdapter("claude-code");
@@ -1719,7 +1822,8 @@ test("a switch to a per-turn harness reaps the live process and a switch back st
     repo,
     harnessNow: () => harness,
     adapters: { "claude-code": claude.adapter, codex: codex.adapter },
-    session: live.factory,
+    // A harness whose factory declines keeps today's per-turn transport (D-101).
+    session: (options) => (options.harness === "codex" ? undefined : live.factory(options)),
   });
   await h.chat.post({ text: "One.", idempotencyKey: "key-switch-live-1" });
   const first = await waitFor(() => live.sessions[0], 2_000, "the live session");

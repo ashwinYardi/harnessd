@@ -233,34 +233,34 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts`, `chat-threads.
 - **Harness.** The chat runs on Claude Code, Codex and OpenCode. Each task has its
   harness's full toolset (edits, any shell command and git, web, subagents, skills, MCP)
   and an approval mode, like a builder run (D-076, D-077). Claude Code uses the daemon's
-  permission mode. Codex runs with `--sandbox danger-full-access` and
-  `approval_policy="never"`; a later turn uses `codex exec resume`. OpenCode runs with
-  `--auto` and the repo's allow table, with `git push` denied; a later turn adds
-  `--session`. The D-031 isolation flags stay. Codex and OpenCode no longer answer 409
+  permission mode. Codex runs on one `codex app-server` per thread with
+  `sandbox_mode="danger-full-access"` and `approval_policy="never"`; a later process resumes
+  with `thread/resume`. OpenCode runs on one `opencode serve` per thread with the repo's
+  allow table, with `git push` denied; a later process opens the stored session id. The D-031,
+  D-032 and D-036 isolation stays: a private `CODEX_HOME` for Codex, a fresh
+  `OPENCODE_CONFIG_DIR` for OpenCode. Codex and OpenCode no longer answer 409
   `harness_unsupported`; only a harness with no chat mode does. No usable harness is 409
-  `no_harness`, with the reasons. Claude Code runs a live stream-json session per thread
-  (D-101); Codex and OpenCode still start one process per turn. Loop coordinator runs stay
-  read-only (D-059).
+  `no_harness`, with the reasons. Loop coordinator runs stay read-only (D-059).
 - **Parallel turns, steer and queue.** Each thread admits its own turn, so two threads run
   turns at the same time and neither refuses the other (D-101). A message sent while a
-  thread's turn runs is accepted: a live Claude Code session takes it on stdin (`steered`);
-  otherwise the daemon holds it in the thread and sends it when the turn ends (`queued`).
-  The answer carries `delivery`. The base prompt warns each thread that other threads may
-  edit the same checkout, so it avoids git writes while another thread runs a turn. The
-  only `busy` left is archiving a running thread. In setup the message route is 409
-  `setup_incomplete`. A pause does not block the chat, because the chat must be able to
-  resume the loop.
-- **Live sessions (D-101).** Claude Code runs one long-lived stream-json process per thread,
-  started on the thread's first turn and kept between turns. A turn ends on the harness's
-  `result` event, never on process exit, and a foreground subagent keeps its turn open. A
-  background task outlives the turn and reports into the thread as a turn with
-  `origin: "background"`. The process is reaped after 30 minutes idle with no background
-  task, on archive, on a harness switch, on daemon exit, and on a stop of a turn with no
-  open background task; the session id is kept, so the next message resumes with `--resume`.
-  `POST /api/coordinator/stop` interrupts the selected thread's turn and keeps the process
-  and session; if the harness does not take the interrupt, the tree is killed and the
-  session id kept (D-048). Codex and OpenCode keep one process per turn in this part, so
-  their message during a turn is queued.
+  thread's turn runs is accepted: Claude Code takes it on stdin and Codex uses `turn/steer`
+  (`steered`); OpenCode queues it through the prompt route (`queued`). When the process cannot
+  take it, the daemon holds it in the thread and sends it when the turn ends (`queued`). The
+  answer carries `delivery`. The base prompt warns each thread that other threads may edit the
+  same checkout, so it avoids git writes while another thread runs a turn. The only `busy`
+  left is archiving a running thread. In setup the message route is 409 `setup_incomplete`. A
+  pause does not block the chat, because the chat must be able to resume the loop.
+- **Live sessions (D-101).** Each thread runs one long-lived harness process, started on the
+  thread's first turn and kept between turns. A turn ends on the harness's own event (the
+  Claude Code `result`, the Codex `turn/completed`, the OpenCode `session.idle`), never on
+  process exit, and a foreground subagent keeps its turn open. A background task outlives the
+  turn and reports into the thread as a turn with `origin: "background"` where the harness has
+  one. The process is reaped after 30 minutes idle with no background task, on archive, on a
+  harness switch, on daemon exit, and on a stop of a turn with no open background task; the
+  session id is kept, so the next message resumes with `--resume`, `thread/resume` or the
+  stored OpenCode session. `POST /api/coordinator/stop` interrupts the selected thread's turn
+  and keeps the process and session; if the harness does not take the interrupt, the tree is
+  killed and the session id kept (D-048).
 - **Stall.** A live session does not stop a quiet turn while a subagent or background call
   is open (D-101). It emits `coordinator.progress` with the call's elapsed and quiet time;
   the watchdog still stops a quiet turn with no open subagent. Loop runs keep D-048.

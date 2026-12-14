@@ -45,7 +45,11 @@ import {
   createCoordinatorChat,
 } from "./coordinator/chat.ts";
 import { createChatNoticeSink } from "./coordinator/chat-notices.ts";
-import { createClaudeChatSession } from "./coordinator/chat-session.ts";
+import {
+  createClaudeChatSession,
+  createCodexChatSession,
+  createOpenCodeChatSession,
+} from "./coordinator/chat-session.ts";
 import { openThreadStore } from "./coordinator/chat-store.ts";
 import {
   type CoordinatorStatePublisher,
@@ -1345,6 +1349,8 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     });
 
     const ownerClaudeBin = runningConfig().harnesses["claude-code"]?.bin;
+    const ownerCodexBin = runningConfig().harnesses.codex?.bin;
+    const ownerOpenCodeBin = runningConfig().harnesses.opencode?.bin;
     // All threads in this Project share the owner's checkout and turn admission queue.
     unit.chat = createCoordinatorChat({
       repoDir: spec.repoDir,
@@ -1364,13 +1370,25 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       taskSource: () => resolveTaskSource(runningConfig()),
       config: runningConfig,
       adapters: () => runningAdapters() ?? unit.setupAdapters,
-      // D-101: the live Claude Code session keeps the chat's approval mode and binary.
+      // D-101: the live sessions keep the chat's approval mode and each harness's binary.
       permissionMode: deps.permissionMode,
       ...(ownerClaudeBin === undefined ? {} : { claudeBin: ownerClaudeBin }),
-      // D-101: the live session needs the real Claude Code adapter. A test that injects its
-      // own adapter keeps the per-turn transport, so its fake run is the one that answers.
+      ...(ownerCodexBin === undefined ? {} : { codexBin: ownerCodexBin }),
+      ...(ownerOpenCodeBin === undefined ? {} : { opencodeBin: ownerOpenCodeBin }),
+      // D-101: each harness gets its own live transport. A test that injects its own adapter
+      // keeps the per-turn transport, so its fake run is the one that answers.
       session: (sessionOptions) => {
-        const adapter = (runningAdapters() ?? unit.setupAdapters)?.["claude-code"];
+        const adapters = runningAdapters() ?? unit.setupAdapters;
+        const harness = sessionOptions.harness;
+        const adapter = harness === undefined ? undefined : adapters?.[harness];
+        if (harness === "codex") {
+          if (adapter?.capabilities?.models.kind !== "codex-app-server") return undefined;
+          return createCodexChatSession(sessionOptions);
+        }
+        if (harness === "opencode") {
+          if (adapter?.capabilities?.models.kind !== "cli") return undefined;
+          return createOpenCodeChatSession(sessionOptions);
+        }
         if (adapter?.capabilities?.models.kind !== "claude-help") return undefined;
         return createClaudeChatSession(sessionOptions);
       },

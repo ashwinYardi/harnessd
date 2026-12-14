@@ -82,9 +82,15 @@ The adapter reads the model list from one `codex app-server` call (model kind
 `codex-app-server`). The call sends one `model/list` request on stdin, and the process stops
 after the answer (D-032, D-002). When a model names its own effort levels, those levels win.
 
-A live thread session (parallel turns, `turn/steer`, background terminals, live subagent
-rows) is covered by the next part of MET-1043 (D-101). Today the chat keeps one
-`codex exec --json` process per turn, so a message during a turn is queued until it ends.
+A live thread runs one `codex app-server` per thread (D-101): `thread/start`, or `thread/resume`
+when the sidecar holds a session id, then `turn/start`. A message during a turn is `turn/steer`;
+stop is `turn/interrupt`. A turn ends on `turn/completed`, never on process exit.
+
+The app-server keeps the D-077 full-access and no-approval settings as `-c` overrides
+(`sandbox_mode="danger-full-access"`, `approval_policy="never"`, `tool_output_token_limit=5000`).
+Codex 0.177.4 rejects `--ignore-user-config` and `--ignore-rules` on `app-server`, so the session
+uses a private `CODEX_HOME` with only the auth file linked in and marks the project untrusted;
+the owner's config and rules never load.
 
 | Capability | Loop runs | Chat | Status | Proof | Follow-up |
 |---|---|---|---|---|---|
@@ -92,7 +98,13 @@ rows) is covered by the next part of MET-1043 (D-101). Today the chat keeps one
 | Edit files (apply patch) | yes | yes | works | Same test as Shell. `daemon/src/adapters/codex.test.ts`: "tool calls, file edits and usage totals map to tool and usage events" | |
 | Web search | yes | yes | works | The `tools.jsonl` fixture holds a `web_search` item. `daemon/src/adapters/codex.test.ts`: "tool calls, file edits and usage totals map to tool and usage events" | |
 | Web fetch | yes | yes | works | Codex has no separate fetch tool. It fetches through the shell, with full network access (D-077). Proof: same test as Shell. | |
-| Subagents | yes | yes | works | Command: `codex features list` on 0.171.0 shows `multi_agent` on by default. The run loads no owner config, so the default applies. | |
+| Subagents | yes | yes | works | Command: `codex features list` on 0.177.4 shows `multi_agent` on by default. The run loads no owner config, so the default applies. | |
+| Parallel threads | n/a | yes | works | `daemon/src/coordinator/chat.test.ts`: "two threads run turns at once and neither refuses the other (D-101)". Each thread keeps its own app-server (D-101). | |
+| Steering a running turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a Codex live session steers a message and ends the turn on turn/completed (MET-1054)"; `daemon/src/coordinator/chat.test.ts`: "a message during a Codex live turn answers delivery steered (MET-1054)". `turn/steer` carries the message. | |
+| Interrupt a turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a Codex interrupt ends the turn with turn/interrupt and keeps the process (MET-1054)". The app-server stays alive. | |
+| Harness compaction | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "a Codex compaction event is a compaction record and the session stays live (MET-1054)". `thread/compacted` and the `contextCompaction` item become one compaction item. | |
+| Live subagent rows | n/a | yes | works | The app-server's `collabAgentToolCall` item is a `kind: subagent` row: `daemon/src/coordinator/chat-session.test.ts`: "a Codex live session steers a message and ends the turn on turn/completed (MET-1054)". | |
+| Background subagents report after the turn | n/a | no | gap | Codex 0.177.4 (`codex --version`) has `multi_agent` on, but its app-server schema has no background subagent item or post-turn notification: `codex app-server generate-json-schema --experimental` lists `CollabAgentToolCallThreadItem` only inside a turn, and `turn/completed` ends it. The only post-turn route is the experimental `thread/backgroundTerminals/*` terminal, not a subagent. | MET-1043 |
 | Skills | yes | yes | works | `daemon/src/sync/generate.test.ts`: "a skill goes to Claude Code and Codex with its frontmatter and every file". `daemon/src/adapters/codex.test.ts`: "codexArgs passes the synced skills.config entries that turn skills off (MET-286)" | |
 | MCP servers | yes | yes | works | `daemon/src/adapters/codex.test.ts`: "codexArgs passes the synced .codex/config.toml MCP servers as -c overrides" | |
 | Images: read an image file in the repo | yes | yes | works | Command: `codex features list` on 0.171.0 shows `view_image` on. | |
@@ -106,7 +118,7 @@ rows) is covered by the next part of MET-1043 (D-101). Today the chat keeps one
 | `/status`, `/login` | | | n/a headless | harnessd equivalent: the harness card in Settings, and `harnessd ctl status`. | |
 | Model selection | yes | yes | works | `daemon/src/setup/routes.test.ts`: "GET /api/harnesses/codex/models answers model/list's ids and each model's effort (MET-343)". `daemon/src/adapters/codex.test.ts`: "codexModelList starts the app server once, sends model/list on stdin and lets it exit (MET-343)". `ui/app/src/views/Team.dom.test.tsx`: "Claude Code and Codex menus list the live models and an effort menu lists the levels" | |
 | Effort selection | yes | yes | works | `daemon/src/adapters/codex.test.ts`: "codexArgs passes the effort as -c model_reasoning_effort, with the other -c options before -- (MET-343)". `ui/app/src/views/Team.dom.test.tsx`: "a model's own effort levels win over the harness list" | |
-| Session resume | yes | yes | works | `daemon/src/adapters/codex.test.ts`: "a later chat turn resumes with sandbox_mode full access through -c (D-077, D-046)" and "a resumed run uses exec resume and keeps every isolation flag" | |
+| Session resume | yes | yes | works | `daemon/src/adapters/codex.test.ts`: "a later chat turn resumes with sandbox_mode full access through -c (D-077, D-046)" and "a resumed run uses exec resume and keeps every isolation flag". `daemon/src/coordinator/chat-session.test.ts`: "a Codex process that exits between turns resumes with thread/resume (MET-1054)". | |
 
 ## OpenCode
 
@@ -114,9 +126,15 @@ OpenCode lists models with `opencode models` (model kind `cli`). OpenCode has no
 effort list. The `#variant` suffix of the model picks the effort (D-036), so the menus show no
 effort menu for OpenCode.
 
-A live thread session (parallel turns, `prompt_async`, `abort`, live subagent rows) is covered
-by the next part of MET-1043 (D-101). Today the chat keeps one `opencode run --format json`
-process per turn, so a message during a turn is queued until it ends.
+A live thread runs one `opencode serve --port 0` per thread (D-101) with a fresh
+`OPENCODE_CONFIG_DIR`, the D-036 isolation env and the D-038 allow table. It creates one
+session, sends turns through `POST /api/session/:id/prompt`, stops with
+`POST /api/session/:id/interrupt`, and follows the `/api/event` stream. A turn ends on
+`session.idle`, never on process exit.
+
+OpenCode 2.5.1 rejects `serve --standalone` (`ERROR Unrecognized flag: --standalone in command
+opencode serve`); a `serve` process is already the private server, so the live session runs
+`serve --port 0` on loopback.
 
 | Capability | Loop runs | Chat | Status | Proof | Follow-up |
 |---|---|---|---|---|---|
@@ -125,6 +143,12 @@ process per turn, so a message during a turn is queued until it ends.
 | Web search (websearch) | yes | yes | works | `daemon/src/sync/generate.test.ts`: "OpenCode sync generates fixed builder permissions and a Web Search provider". The chat gets no inline deny: same test as Shell. | |
 | Web fetch (webfetch) | yes | yes | works | The chat gets no inline deny, so webfetch is on. Same test as Shell. Only a read-only loop run denies it: "a readOnly task denies edit, bash and the other write tools inline (MET-219)" | |
 | Subagents (task) | yes | yes | works | The chat gets no inline deny, so task is on. Same proof as Web fetch. | |
+| Parallel threads | n/a | yes | works | `daemon/src/coordinator/chat.test.ts`: "two threads run turns at once and neither refuses the other (D-101)". Each thread keeps its own serve process (D-101). | |
+| Queue a message during a turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "an OpenCode live session ends a turn on session.idle and queues a message during it (MET-1054)"; `daemon/src/coordinator/chat.test.ts`: "a message during an OpenCode live turn answers delivery queued (MET-1054)". The prompt route gets `delivery: "queue"`. | |
+| Interrupt a turn | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "an OpenCode interrupt uses the interrupt route and keeps the server (MET-1054)". The server stays alive. | |
+| Harness compaction | n/a | yes | works | `daemon/src/coordinator/chat-session.test.ts`: "an OpenCode compaction event is a compaction record and the server stays live (MET-1054)". `session.compaction.ended` becomes one compaction item. | |
+| Live tool and subagent rows | n/a | yes | works | `session.tool.*` events map to tool rows: `daemon/src/coordinator/chat-session.test.ts`: "an OpenCode live session ends a turn on session.idle and queues a message during it (MET-1054)". | |
+| Background tasks report after the turn | n/a | no | gap | OpenCode 2.5.1 (`opencode --version`) exposes `POST /api/session/:id/background` ("Move active foreground backgroundable tools for this session into background observation") and the experimental job routes, but the chat only sends prompts and reads `session.execution.*` / `session.idle`: it never moves a task to the background or lists jobs, so a task call ends with the turn. | MET-1043 |
 | Skills | yes | yes | works | `daemon/src/coordinator/worktree-sync.test.ts`: "an OpenCode run in a repo with no harness files gets AGENTS.md, the skills and the memory server" | |
 | MCP servers | yes | yes | works | `daemon/src/adapters/opencode.test.ts`: "the run's OpenCode file goes in inline, and readOnly denies still win (MET-286)" | |
 | Images: read an image file in the repo | yes | yes | works | The read tool reads image files. Same test as Shell. | |
@@ -135,7 +159,7 @@ process per turn, so a message during a turn is queued until it ends.
 | `/connect` | | | n/a headless | harnessd equivalent: provider sign-in on the OpenCode card in Settings. | |
 | Model selection | yes | yes | works | `daemon/src/setup/routes.test.ts`: "GET /api/harnesses/opencode/models shares the setup models read and its cache (MET-305)". `ui/app/src/views/Team.dom.test.tsx`: "the model menu lists the harness's own models, with Harness default first" | |
 | Effort selection | yes | yes | works | The `#variant` suffix picks it (D-036). `daemon/src/adapters/opencode.test.ts`: "openCodeArgs keeps a #variant on the model, so the thinking level reaches OpenCode". `ui/app/src/views/Team.dom.test.tsx`: "Claude Code and Codex menus list the live models and an effort menu lists the levels" (OpenCode shows no effort menu) | |
-| Session resume | yes | yes | works | `daemon/src/adapters/opencode.test.ts`: "a resumed run adds --session and keeps --standalone and --auto". The `--session` part of "a chat turn runs with the full toolset and a fresh config dir (D-077)" | |
+| Session resume | yes | yes | works | `daemon/src/adapters/opencode.test.ts`: "a resumed run adds --session and keeps --standalone and --auto". The `--session` part of "a chat turn runs with the full toolset and a fresh config dir (D-077)". `daemon/src/coordinator/chat-session.test.ts`: "an OpenCode server that exits between turns resumes with the stored session (MET-1054)". | |
 
 ## Gaps for every harness
 

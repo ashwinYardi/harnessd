@@ -75,6 +75,51 @@ export function openCodeArgs(task: Task, options: OpenCodeOptions = {}): string[
 /** MET-279: how the Team view lists OpenCode's models: the CLI's own `models` command. */
 export const OPENCODE_MODELS = ["models", "--standalone"] as const;
 
+/**
+ * MET-1054: the argv for one thread's live `opencode serve` (D-101). OpenCode 2.5.1 rejects
+ * `serve --standalone` ("Unrecognized flag"); a serve process is already private, so the
+ * private server is the subcommand itself on a loopback port.
+ */
+export function openCodeSessionArgs(): string[] {
+  return ["serve", "--port", "0", "--hostname", "127.0.0.1"];
+}
+
+/**
+ * MET-1054: the env of one live serve process. D-036 keeps a fresh config folder and the
+ * autoupdate/PWD isolation; D-038 keeps the synced allow table inline, because the inline
+ * document is applied after a project `opencode.json`.
+ */
+export function openCodeSessionEnv(input: {
+  worktree: string;
+  configDir: string;
+  password: string;
+  env?: NodeJS.ProcessEnv;
+}): NodeJS.ProcessEnv {
+  return {
+    ...input.env,
+    ...configContent(input.worktree, false),
+    OPENCODE_CONFIG_DIR: input.configDir,
+    OPENCODE_DISABLE_CLAUDE_CODE: "1",
+    OPENCODE_DISABLE_AUTOUPDATE: "1",
+    OPENCODE_PASSWORD: input.password,
+    PWD: input.worktree,
+  };
+}
+
+/** MET-1054: a config model (`<provider>/<model>[#variant]`) as the serve API's Model.Ref. */
+export function openCodeSessionModel(
+  model: string | undefined,
+): { id: string; providerID: string; variant?: string } | undefined {
+  if (model === undefined || model === "") return undefined;
+  const [withoutVariant, variant] = model.split("#", 2);
+  const slash = withoutVariant?.indexOf("/") ?? -1;
+  if (withoutVariant === undefined || slash <= 0) return undefined;
+  const providerID = withoutVariant.slice(0, slash);
+  const id = withoutVariant.slice(slash + 1);
+  if (providerID === "" || id === "") return undefined;
+  return { providerID, id, ...(variant === undefined || variant === "" ? {} : { variant }) };
+}
+
 /** MET-279: what OpenCode can do, as the Team view reads it. `run --format json` has no deltas. */
 export const OPENCODE_CAPABILITIES: HarnessCapabilities = {
   resume: true,

@@ -1,6 +1,6 @@
 # D-101 Coordinator threads run in parallel on live harness sessions
 
-Status: accepted (MET-1053, part of MET-1043). Amends
+Status: accepted (MET-1053 and MET-1054, part of MET-1043). Amends
 [D-074](D-074-coordinator-chat.md) (one turn at a time, 409 `busy`, one CLI
 process per turn, the 150k summary compaction), [D-099](D-099-coordinator-threads.md)
 (one turn per Project across threads), [D-032](D-032-codex-adapter.md) and
@@ -17,7 +17,7 @@ the research). Two threads run turns at the same time. A message sent while a
 thread runs a turn is steered or queued, never refused. A background subagent
 outlives its turn and reports into the thread.
 
-Claude Code is the live harness in this part:
+Claude Code, Codex and OpenCode are the live harnesses:
 
 ```
 claude -p --input-format stream-json --output-format stream-json --verbose
@@ -33,12 +33,21 @@ chat is not read-only. The process starts with `--resume <id>` when the thread's
 sidecar holds a session id; the thread's cwd never changes, because Claude Code
 keys sessions by cwd (D-046).
 
-Codex and OpenCode keep today's per-turn transport on the chat (`codex exec
---json`, `opencode run --format json`) in this part. Their live transports
-(`codex app-server` with `thread/start` or `thread/resume`, `turn/start`,
-`turn/steer`, `turn/interrupt`; `opencode serve` with the prompt and interrupt
-routes) are the next part. Both are CLI subcommands, so D-002 holds: no SDK and
-no ACP.
+Codex runs one `codex app-server` per thread. `thread/start`, or
+`thread/resume` when the sidecar holds a session id, opens the thread; `turn/start` begins a
+turn, `turn/steer` adds owner input to it and `turn/interrupt` stops it. The D-032 and D-077
+full-access and no-approval settings stay as `-c` overrides. On 0.177.4 the app-server rejects
+`--ignore-user-config` and `--ignore-rules`, so a private `CODEX_HOME` with the auth file linked
+in and an untrusted project entry keep the owner's config and rules out.
+
+OpenCode runs one `opencode serve --port 0` per thread with a fresh `OPENCODE_CONFIG_DIR`, the
+D-036 isolation env and the D-038 allow table. `POST /api/session/:id/prompt` starts or queues a
+turn and `POST /api/session/:id/interrupt` stops one. On 2.5.1 `serve` rejects `--standalone`
+(`Unrecognized flag`), so the `serve` subcommand itself is the private server. Both are CLI
+subcommands, so D-002 holds: no SDK and no ACP.
+
+The per-harness rows, including Codex background subagents and OpenCode background tasks as
+gaps, are in [PARITY](../PARITY.md).
 
 **Turn end.** A turn ends on the harness's own turn-complete event: the Claude
 Code `result`, the Codex `turn/completed`, the OpenCode `session.idle` event.
@@ -71,9 +80,13 @@ stash) while another thread runs a turn.
 **A message during a turn.** It is accepted, never refused.
 - For Claude Code, the daemon writes it as a user message on the live process's
   stdin and reports `delivery: "steered"`.
-- When there is no live process to take it (Codex and OpenCode today, or a lost
-  Claude Code session), the daemon keeps it in the thread and sends it when the
-  turn ends, reporting `delivery: "queued"`.
+- For Codex, `turn/steer` appends it to the running turn and the daemon reports
+  `delivery: "steered"`.
+- For OpenCode, the prompt route with `delivery: "queue"` queues it as the turn's
+  next step and the daemon reports `delivery: "queued"`.
+- When there is no live process to take it (a lost session or a harness with no
+  live factory), the daemon keeps it in the thread and sends it when the turn
+  ends, reporting `delivery: "queued"`.
 - `POST /api/coordinator/messages` keeps its 202 and adds `delivery`. The user
   item gains the optional `delivery` field; an old thread item without one still
   loads and reads as a turn-starting message.
@@ -93,8 +106,9 @@ and quiet time, so the subagent row can show elapsed time and a "no output for
 <n> min" line. The watchdog still stops a quiet turn with no open subagent. Loop
 runs keep D-048 unchanged.
 
-**Compaction.** A live session uses Claude Code auto-compaction. The harness's
-compaction event is recorded as one `compaction` item for the thread. The D-074
+**Compaction.** A live session uses the harness's own compaction: Claude Code
+auto-compaction, the Codex `thread/compacted` event and OpenCode's
+`session.compaction.ended`. Each is recorded as one `compaction` item for the thread. The D-074
 summary turn stays only for the per-turn transport and a cold restart after a
 harness switch, because dropping a live session would kill its background tasks.
 
@@ -133,10 +147,10 @@ keys.
 
 ## Consequences
 
-- Codes, OpenCode and any non-Claude chat keep per-turn processes and queue a
-  message during a turn until the next part builds their live sessions.
-- A live session can outlive the turn that started it; the idle reap, archive,
-  daemon exit and a harness switch are the only quiet stops.
+- Every chat harness keeps a live process. A harness without a live factory keeps per-turn
+  processes and queues a message during a turn. A live session can outlive the turn that
+  started it; the idle reap, archive, daemon exit and a harness switch are the only quiet
+  stops.
 - Logs name the idle reap and the 2-hour background stop, so a stopped task is
   visible.
 - The UI marks a steered or queued message and shows live subagent progress in

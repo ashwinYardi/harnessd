@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -7,19 +7,25 @@ import {
   type ChatSession,
   type ChatSessionEvent,
   createClaudeChatSession,
+  createCodexChatSession,
+  createOpenCodeChatSession,
 } from "./chat-session.ts";
 
 const FIXTURE = join(import.meta.dirname, "../adapters/fixtures/fake-claude-stream.mjs");
+const CODEX_FIXTURE = join(import.meta.dirname, "../adapters/fixtures/fake-codex-app-server.mjs");
+const OPENCODE_FIXTURE = join(import.meta.dirname, "../adapters/fixtures/fake-opencode-serve.mjs");
 const roots: string[] = [];
+const liveSessions: ChatSession[] = [];
 
 after(async () => {
+  for (const session of liveSessions) await session.stop().catch(() => undefined);
   for (const root of roots) await rm(root, { recursive: true, force: true });
 });
 
 interface Opened {
   session: ChatSession;
   events: ChatSessionEvent[];
-  record: () => Promise<{ messages: string[]; signals: string[]; pid: number }>;
+  record: () => Promise<LiveRecord & { messages?: string[]; signals?: string[] }>;
   stop: () => Promise<void>;
 }
 
@@ -49,6 +55,7 @@ async function open(
     ...options,
   });
   session.start();
+  liveSessions.push(session);
   return {
     session,
     events,
@@ -225,5 +232,263 @@ test("the harness compaction line is a compaction event, and the session stays l
   await waitFor(() => results(opened.events)[0], 2_000, "the turn to end");
   assert.equal(opened.session.live(), true);
   assert.equal(opened.session.busy(), false);
+  await opened.stop();
+});
+
+interface LiveRecord {
+  pid: number;
+  argv?: string[];
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  calls?: Array<{ method: string; params?: unknown }>;
+  prompts?: Array<string | { text: string; duringTurn?: boolean; delivery?: string }>;
+  steers?: string[];
+  sessionRequests?: Array<{ id?: string }>;
+  interrupts?: number;
+  auth?: boolean[];
+}
+
+async function openCodex(
+  mode: string,
+  options: { resumeSessionId?: string; interruptGraceMs?: number } = {},
+): Promise<Opened> {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-codex-live-"));
+  roots.push(dir);
+  const recordPath = join(dir, "record.json");
+  const source = join(dir, "codex-source");
+  await mkdir(source, { recursive: true });
+  const events: ChatSessionEvent[] = [];
+  const session = createCodexChatSession({
+    harness: "codex",
+    worktree: dir,
+    bin: process.execPath,
+    args: [CODEX_FIXTURE],
+    stateDir: join(dir, "codex-home"),
+    env: {
+      CODEX_HOME: source,
+      FAKE_CODEX_MODE: mode,
+      FAKE_CODEX_RECORD: recordPath,
+      FAKE_CODEX_DELAY_MS: "20",
+      FAKE_CODEX_TURN_MS: "400",
+    },
+    ...(options.resumeSessionId === undefined ? {} : { resumeSessionId: options.resumeSessionId }),
+    onEvent: (event) => events.push(event),
+    log: () => undefined,
+    killGraceMs: 100,
+    interruptGraceMs: options.interruptGraceMs ?? 500,
+  });
+  session.start();
+  liveSessions.push(session);
+  return {
+    session,
+    events,
+    async record() {
+      try {
+        return JSON.parse(await readFile(recordPath, "utf8")) as LiveRecord;
+      } catch {
+        return { pid: 0, argv: [], cwd: "", env: {} };
+      }
+    },
+    stop: async () => {
+      await session.stop();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function openOpenCode(
+  mode: string,
+  options: { resumeSessionId?: string; interruptGraceMs?: number } = {},
+): Promise<Opened> {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-opencode-live-"));
+  roots.push(dir);
+  const recordPath = join(dir, "record.json");
+  const events: ChatSessionEvent[] = [];
+  const session = createOpenCodeChatSession({
+    harness: "opencode",
+    worktree: dir,
+    bin: process.execPath,
+    args: [OPENCODE_FIXTURE],
+    env: {
+      FAKE_OPENCODE_MODE: mode,
+      FAKE_OPENCODE_RECORD: recordPath,
+      FAKE_OPENCODE_SLOW_MS: "400",
+    },
+    ...(options.resumeSessionId === undefined ? {} : { resumeSessionId: options.resumeSessionId }),
+    onEvent: (event) => events.push(event),
+    log: () => undefined,
+    killGraceMs: 100,
+    interruptGraceMs: options.interruptGraceMs ?? 1_000,
+  });
+  session.start();
+  liveSessions.push(session);
+  return {
+    session,
+    events,
+    async record() {
+      try {
+        return JSON.parse(await readFile(recordPath, "utf8")) as LiveRecord;
+      } catch {
+        return { pid: 0, argv: [], cwd: "", env: {} };
+      }
+    },
+    stop: async () => {
+      await session.stop();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("a Codex live session steers a message and ends the turn on turn/completed (MET-1054)", async () => {
+  const opened = await openCodex("slow");
+  assert.equal(opened.session.steersWhileBusy(), true);
+  assert.equal(await opened.session.send("first"), true);
+  await waitFor(() => (opened.session.busy() ? true : undefined), 2_000, "the Codex turn");
+  await waitFor(
+    () => opened.events.find((event) => event.event?.type === "text_delta"),
+    2_000,
+    "the Codex delta",
+  );
+  assert.equal(await opened.session.send("second"), true);
+  const result = await waitFor(() => results(opened.events)[0], 3_000, "the Codex result");
+  assert.equal(result.status, "ok");
+  assert.match(result.finalText ?? "", /Steered: second/);
+  assert.equal(opened.session.live(), true, "turn/completed keeps the process");
+  assert.ok(
+    opened.events.some(
+      (event) =>
+        event.event?.type === "tool" &&
+        event.event.kind === "subagent" &&
+        event.event.name === "spawn_agent",
+    ),
+    "the collab agent item is a subagent row",
+  );
+  const record = await opened.record();
+  assert.deepEqual(record.steers, ["second"]);
+  assert.ok(record.calls?.some((call) => call.method === "turn/steer"));
+  await opened.stop();
+});
+
+test("a Codex interrupt ends the turn with turn/interrupt and keeps the process (MET-1054)", async () => {
+  const opened = await openCodex("interrupt");
+  await opened.session.send("long turn");
+  await waitFor(() => (opened.session.busy() ? true : undefined), 2_000, "the Codex turn");
+  assert.equal(await opened.session.interrupt(), true);
+  const result = await waitFor(() => results(opened.events)[0], 2_000, "the interrupted turn");
+  assert.equal(result.status, "cancelled");
+  assert.equal(opened.session.live(), true);
+  const record = await opened.record();
+  assert.equal(record.calls?.filter((call) => call.method === "turn/interrupt").length, 1);
+  await opened.stop();
+});
+
+test("a Codex process that exits between turns resumes with thread/resume (MET-1054)", async () => {
+  const first = await openCodex("exit-between-turns");
+  await first.session.send("first");
+  await waitFor(() => results(first.events)[0], 2_000, "the first turn");
+  await waitFor(
+    () => (first.session.live() ? undefined : true),
+    2_000,
+    "the Codex process to exit",
+  );
+  assert.equal(first.session.sessionId(), "thread-fake-1");
+  const resumed = await openCodex("echo", { resumeSessionId: "thread-fake-1" });
+  await resumed.session.send("second");
+  const second = await waitFor(() => results(resumed.events)[0], 2_000, "the resumed turn");
+  assert.equal(second.finalText, "Reply: second");
+  const record = await resumed.record();
+  assert.ok(record.calls?.some((call) => call.method === "thread/resume"));
+  await resumed.stop();
+});
+
+test("a Codex compaction event is a compaction record and the session stays live (MET-1054)", async () => {
+  const opened = await openCodex("compaction");
+  await opened.session.send("hello");
+  const compaction = await waitFor(
+    () => opened.events.find((event) => event.compaction !== undefined)?.compaction,
+    2_000,
+    "a Codex compaction",
+  );
+  assert.match(compaction.summary, /Codex compacted/);
+  await waitFor(() => results(opened.events)[0], 2_000, "the turn to end");
+  assert.equal(opened.session.live(), true);
+  await opened.stop();
+});
+
+test("an OpenCode live session ends a turn on session.idle and queues a message during it (MET-1054)", async () => {
+  const opened = await openOpenCode("slow");
+  assert.equal(opened.session.steersWhileBusy(), false);
+  assert.equal(await opened.session.send("first"), true);
+  await waitFor(() => (opened.session.busy() ? true : undefined), 2_000, "the OpenCode turn");
+  assert.equal(await opened.session.send("second"), true);
+  const result = await waitFor(() => results(opened.events)[0], 3_000, "the OpenCode result");
+  assert.equal(result.status, "ok");
+  assert.match(result.finalText ?? "", /Queued: second/);
+  assert.equal(opened.session.live(), true, "session.idle keeps the server");
+  assert.ok(
+    opened.events.some((event) => event.event?.type === "tool" && event.event.kind === "subagent"),
+    "the task call is a live subagent row",
+  );
+  const record = await opened.record();
+  assert.deepEqual(
+    record.prompts?.map((prompt) => (typeof prompt === "string" ? prompt : prompt.text)),
+    ["first", "second"],
+  );
+  assert.equal(
+    typeof record.prompts?.[1] === "string" ? undefined : record.prompts?.[1]?.delivery,
+    "queue",
+    "the message during the turn asks the prompt route to queue",
+  );
+  assert.equal(
+    typeof record.prompts?.[0] === "string" ? undefined : record.prompts?.[0]?.delivery,
+    undefined,
+    "the turn's first prompt uses the route's default start",
+  );
+  await opened.stop();
+});
+
+test("an OpenCode interrupt uses the interrupt route and keeps the server (MET-1054)", async () => {
+  const opened = await openOpenCode("interrupt");
+  await opened.session.send("long turn");
+  await waitFor(() => (opened.session.busy() ? true : undefined), 2_000, "the OpenCode turn");
+  assert.equal(await opened.session.interrupt(), true);
+  const result = await waitFor(() => results(opened.events)[0], 2_000, "the interrupted turn");
+  assert.equal(result.status, "cancelled");
+  assert.equal(opened.session.live(), true);
+  const record = await opened.record();
+  assert.equal(record.interrupts, 1);
+  await opened.stop();
+});
+
+test("an OpenCode server that exits between turns resumes with the stored session (MET-1054)", async () => {
+  const first = await openOpenCode("exit-between-turns");
+  await first.session.send("first");
+  await waitFor(() => results(first.events)[0], 2_000, "the first turn");
+  await waitFor(
+    () => (first.session.live() ? undefined : true),
+    2_000,
+    "the OpenCode server to exit",
+  );
+  assert.equal(first.session.sessionId(), "ses_fake_1");
+  const resumed = await openOpenCode("echo", { resumeSessionId: "ses_fake_1" });
+  await resumed.session.send("second");
+  const second = await waitFor(() => results(resumed.events)[0], 2_000, "the resumed turn");
+  assert.equal(second.finalText, "Reply: second");
+  const record = await resumed.record();
+  assert.deepEqual(record.sessionRequests?.[0], { id: "ses_fake_1" });
+  await resumed.stop();
+});
+
+test("an OpenCode compaction event is a compaction record and the server stays live (MET-1054)", async () => {
+  const opened = await openOpenCode("compaction");
+  await opened.session.send("hello");
+  const compaction = await waitFor(
+    () => opened.events.find((event) => event.compaction !== undefined)?.compaction,
+    2_000,
+    "an OpenCode compaction",
+  );
+  assert.match(compaction.summary, /OpenCode compacted/);
+  await waitFor(() => results(opened.events)[0], 2_000, "the turn to end");
+  assert.equal(opened.session.live(), true);
   await opened.stop();
 });

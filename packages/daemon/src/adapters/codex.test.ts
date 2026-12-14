@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +23,8 @@ import {
   codexArgs,
   codexModelList,
   codexRateLimits,
+  codexSessionArgs,
+  codexSessionEnv,
   createCodexAdapter,
   parseCodexModelList,
   parseCodexRateLimits,
@@ -1187,4 +1190,37 @@ test("a shell read is kind read, and a search is kind search (D-083)", async () 
   // `/bin/zsh -lc ls` unwraps to `ls`: a listing of the working directory.
   assert.equal(calls[0]?.kind, "search");
   assert.equal(calls[0]?.label, "Listed .");
+});
+
+test("a live app-server keeps the isolation and full-access settings (MET-1054)", () => {
+  const args = codexSessionArgs({ cwd: "/repo", effort: "high" });
+  assert.equal(args[0], "app-server");
+  assert.ok(!args.includes("exec"));
+  assert.ok(args.includes('approval_policy="never"'));
+  assert.ok(args.includes('sandbox_mode="danger-full-access"'));
+  assert.ok(args.includes("tool_output_token_limit=5000"));
+  assert.ok(args.includes('projects={"/repo"={trust_level="untrusted"}}'));
+  // Codex canonicalizes the cwd, so a symlinked worktree must pass its real path.
+  const real = mkdtempSync(join(scratch, "real-"));
+  const link = join(scratch, "link");
+  symlinkSync(real, link);
+  assert.ok(
+    codexSessionArgs({ cwd: link }).includes(
+      `projects={${JSON.stringify(real)}={trust_level="untrusted"}}`,
+    ),
+  );
+  assert.ok(args.includes("model_reasoning_effort=high"));
+  // 0.177.4 rejects these two flags on app-server; the private home is the isolation.
+  assert.ok(!args.includes("--ignore-user-config"));
+  assert.ok(!args.includes("--ignore-rules"));
+});
+
+test("a live app-server gets a private CODEX_HOME with the owner's auth linked in (MET-1054)", () => {
+  const source = join(scratch, "codex-source");
+  const home = join(scratch, "codex-home");
+  mkdirSync(source, { recursive: true });
+  writeFileSync(join(source, "auth.json"), '{"token":"fake"}');
+  const env = codexSessionEnv({ home, sourceHome: source });
+  assert.equal(env.CODEX_HOME, home);
+  assert.equal(readFileSync(join(home, "auth.json"), "utf8"), '{"token":"fake"}');
 });
