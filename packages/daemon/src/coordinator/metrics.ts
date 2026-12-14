@@ -7,7 +7,7 @@
 import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  type AgentRole,
+  kindOf,
   type LinearMetricsView,
   type LinearTickMetric,
   METRICS_TARGETS,
@@ -15,6 +15,8 @@ import {
   type MetricsTotals,
   type MetricsView,
   type MetricTotal,
+  type RoleMap,
+  type RoleName,
   type StudioMerge,
   type StudioStop,
   type TicketMetrics,
@@ -39,7 +41,7 @@ export type MetricsEvent =
       partId: string;
       author: string;
       title: string;
-      role: AgentRole;
+      role: RoleName;
     }
   | { type: "studio-merge"; merge: StoredStudioMerge }
 
@@ -139,10 +141,15 @@ export const METRICS_MAX_TICKETS = 500;
 export const METRICS_MAX_HELD = 1_000;
 export const METRICS_SNAPSHOT_TIMEOUT_MS = 2_000;
 
-/** The metrics role of a config role: backend and frontend agents are builders. */
-export function metricsRoleOf(role: AgentRole | undefined): MetricsRole | undefined {
-  if (role === "backend" || role === "frontend") return "builder";
-  return role;
+/** The metrics role of a config role: every builder kind role counts as builder (D-101). */
+export function metricsRoleOf(
+  role: RoleName | undefined,
+  roles?: RoleMap,
+): MetricsRole | undefined {
+  const kind = kindOf(role, roles);
+  if (kind === "builder") return "builder";
+  if (kind === "qa" || kind === "reviewer" || kind === "coordinator") return kind;
+  return undefined;
 }
 
 /** The stop class of a `switchWhy` reason (D-048). Stalls have their own count. */

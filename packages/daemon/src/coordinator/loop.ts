@@ -23,6 +23,7 @@ import {
   type HoldEndAnswer,
   harnessName,
   type Issue,
+  kindOf,
   type LimitRead,
   type LinkedIssue,
   limitAvailableLine,
@@ -62,6 +63,7 @@ import type { TaskWorktrees, WorktreeKeepReason } from "../worktrees/index.ts";
 import { coordinatorRunOf } from "./coordinator-state.ts";
 import { createFileDecisionSink, type DecisionSink, workspaceVaultDir } from "./decisions.ts";
 import {
+  agentForKind,
   agentForRole,
   briefDoneWhen,
   budgetMs,
@@ -548,6 +550,8 @@ export interface CoordinatorLoop {
    * (MET-305). The next dispatch resolves it; a run in flight keeps its harness and model.
    */
   refreshAgents(agents: MergedConfig["agents"]): void;
+  /** Replaces `config.roles` from a fresh merged config after a role save (D-101). */
+  refreshRoles(roles: MergedConfig["roles"]): void;
   /**
    * Replaces `config.limits` from a fresh merged config (MET-395, D-089), so the next
    * pre-start budget check uses the new token budget. A run in flight is not stopped.
@@ -1381,7 +1385,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     turns?: number,
     usageUnknown?: boolean,
   ): void {
-    const role = metricsRoleOf(config.agents[agent]?.role);
+    const role = metricsRoleOf(config.agents[agent]?.role, config.roles);
     if (role !== undefined) {
       // runParents is in memory only: without it, the saved links resolve the run's key.
       metrics?.record({
@@ -2214,7 +2218,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     let changed = false;
     for (const entry of [...s.inFlight]) {
       if (live.has(entry.issueId)) continue;
-      if (entry.pausedAt !== undefined && entry.role !== "reviewer") {
+      if (entry.pausedAt !== undefined && kindOf(entry.role, config.roles) !== "reviewer") {
         if (s.pendingRequeue?.[entry.issueId] !== undefined) {
           // A pause stamped a finishing run whose Ready intent was already saved. Keep the
           // worktree, but leave the Ready move to the guarded retry, so a human move made
@@ -2230,10 +2234,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (entry.worktree !== "") {
         // A QA or review checkout is never kept: a crash re-queue removes it without the guard.
         await removeWithGuard(s, entry, entry.worktree, {
-          force: entry.role === "qa" || entry.role === "reviewer",
+          force: ["qa", "reviewer"].includes(kindOf(entry.role, config.roles) ?? ""),
         });
       }
-      if (entry.role === "reviewer") {
+      if (kindOf(entry.role, config.roles) === "reviewer") {
         // The part stays In Review: the next tick starts the review again (MET-224).
         s.inFlight = s.inFlight.filter((e) => e !== entry);
         changed = true;
@@ -2802,6 +2806,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         linear,
         notifier,
         maxFailures: config.limits.qa_max_failures,
+        roles: config.roles,
         log,
         steps: {
           done: record.done,
@@ -3094,7 +3099,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // never kept, as in the crash re-queue.
       if (entry.worktree !== "") {
         await removeWithGuard(s, entry, entry.worktree, {
-          force: entry.role === "qa" || entry.role === "reviewer",
+          force: ["qa", "reviewer"].includes(kindOf(entry.role, config.roles) ?? ""),
         });
       }
       s.inFlight = s.inFlight.filter((e) => e !== entry);
@@ -3194,7 +3199,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       /** Set when the PR body misses Done-when evidence and the builder gets one fix (D-066). */
       let evidenceBack: QaFeedback | undefined;
       let noChangesReason: string | undefined;
-      if (result.status === "ok" && entry.role !== "qa" && entry.worktree !== "") {
+      if (
+        result.status === "ok" &&
+        kindOf(entry.role, config.roles) !== "qa" &&
+        entry.worktree !== ""
+      ) {
         const env = runEnvs.get(entry.issueId);
         const title = runTitles.get(entry.issueId) ?? entry.issueKey;
         const repo = runRepos.get(entry.issueId) ?? repoDir;
@@ -3444,7 +3453,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     report: TickReport,
   ): Promise<void> {
     if (pausedNow) return;
-    const agentName = agentForRole(config, role);
+    const agentName = qa === undefined ? agentForRole(config, role) : agentForKind(config, "qa");
     if (agentName === undefined) {
       log(`${issue.key}: no agent has role ${role}`);
       return;
@@ -3475,7 +3484,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (parentIssue !== undefined && (await overTokenBudget(s, parentIssue))) return;
     // A `model:` label on the part or its parent sets a builder run's harness, model and
     // effort (MET-387). Read at every dispatch, so a label added later applies from the next run.
-    if (qa === undefined && (role === "backend" || role === "frontend")) {
+    if (qa === undefined && kindOf(role, config.roles) === "builder") {
       const read = modelOverrideFor(issue.labels, parentIssue?.labels ?? []);
       logInvalidModelLabels(issue.key, issue.id, read.invalid);
       if (read.override !== undefined) main = withModelOverride(main, read.override);
@@ -3612,7 +3621,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         prompt,
         budgetMs: budget,
       };
-      const turnCap = maxTurnsFor(role, issue.size, config.limits);
+      const partKind = kindOf(role, config.roles);
+      if (partKind !== undefined) task.roleKind = partKind;
+      const turnCap = maxTurnsFor(role, issue.size, config.limits, config.roles);
       if (turnCap !== undefined) task.maxTurns = turnCap;
       if (agent.model) task.model = agent.model;
       if (agent.effort) task.effort = agent.effort;
@@ -3810,6 +3821,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               commands: config.qa,
               commandsFor: async (repo) => (await configFor(repo)).qa,
               repoFor: (part) => repoOf(part.description),
+              roles: config.roles,
               ...(project === undefined ? {} : { project }),
               signal: abort.signal,
               ...(options.runCommand ? { runCommand: options.runCommand } : {}),
@@ -3929,6 +3941,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         linear,
         notifier,
         maxFailures: maxRounds,
+        roles: config.roles,
         log,
         steps: {
           done: record.done,
@@ -4190,7 +4203,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     for (const issue of candidates) {
       if (pausedNow) break;
       if (s.inFlight.some((e) => e.issueId === issue.id)) continue;
-      const marker = readPartMarker(issue.description);
+      const marker = readPartMarker(issue.description, config.roles);
       if (options.studioBoard !== undefined && marker !== undefined)
         studioRoles.set(issue.id, marker.role);
       // An outside error holds this issue until its backoff ends (D-068).
@@ -4248,7 +4261,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         continue;
       }
       const ready = issue.state.toLowerCase() === "ready";
-      if (marker.role !== "qa") {
+      if (kindOf(marker.role, config.roles) !== "qa") {
         if (issue.blockedBy.length > 0) continue;
         const gate = readOwnerGate(issue.description);
         if (gate.status === "waiting") {
@@ -4284,7 +4297,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       if (!ready) continue;
       let qa: QaContext | undefined;
-      if (marker.role === "qa") {
+      if (kindOf(marker.role, config.roles) === "qa") {
         if (issue.parentId === undefined) continue;
         // Per-part QA: review each part that is In Review at a head QA has not approved.
         // A part whose PR head did not change since its approval is not reviewed again (D-040).
@@ -4292,7 +4305,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // marked child (MET-217).
         const record = s.splits?.[issue.parentId];
         const children = (await linear.listChildren(issue.parentId)).filter((child) =>
-          record === undefined ? isWorkPart(child) : record.parts.includes(child.id),
+          record === undefined ? isWorkPart(child, config.roles) : record.parts.includes(child.id),
         );
         const parts: LinkedIssue[] = [];
         const pendingReview: LinkedIssue[] = [];
@@ -4379,7 +4392,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     shouldGrill: boolean,
     knownChildren?: LinkedIssue[],
   ): Promise<void> {
-    const name = agentForRole(config, "coordinator");
+    const name = agentForKind(config, "coordinator");
     if (name === undefined) {
       log("no agent has role coordinator");
       return;
@@ -4413,7 +4426,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // A parent without a record that still has marked children is grilled afresh, and the old
     // children are left alone. One line names them before the grill (MET-217).
     if (shouldGrill && record === undefined) {
-      const oldParts = before.filter((child) => readPartMarker(child.description) !== undefined);
+      const oldParts = before.filter(
+        (child) => readPartMarker(child.description, config.roles) !== undefined,
+      );
       if (oldParts.length > 0) {
         log(`${issue.key}: old parts not reused: ${oldParts.map((child) => child.key).join(", ")}`);
       }
@@ -4561,7 +4576,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // The plan re-resolves the coordinator at its start (QA case C1): the grill in
       // flight kept the harness and model it started with, and a team save or a switch
       // during the grill must reach the next coordinator run.
-      const planName = agentForRole(config, "coordinator");
+      const planName = agentForKind(config, "coordinator");
       if (planName === undefined) {
         log("no agent has role coordinator");
         return;
@@ -4588,6 +4603,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         protectedPaths: config.merge.protected_paths,
         repos: projectRepos,
         project: await planProject(),
+        roles: config.roles,
       });
       if (state !== undefined) {
         recordUsage(
@@ -4677,8 +4693,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       const markers = new Set(partIds(plan.parts));
       reuse = fresh.filter((child) => {
         if (beforeIds.has(child.id)) return false;
-        const marker = readPartMarker(child.description);
-        return marker !== undefined && marker.role !== "qa" && markers.has(marker.id);
+        const marker = readPartMarker(child.description, config.roles);
+        return (
+          marker !== undefined &&
+          kindOf(marker.role, config.roles) !== "qa" &&
+          markers.has(marker.id)
+        );
       });
     }
     // A part the post-grill read found and this split reuses must be in the shared read before
@@ -4691,6 +4711,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       protectedPaths: config.merge.protected_paths,
       repos: projectRepos,
       project: await planProject(),
+      roles: config.roles,
     });
     if (state !== undefined) {
       state.splits ??= {};
@@ -4727,6 +4748,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         issue.id,
         formatSplitComment(result, plan.reason, warning?.line, {
           plan: plan.parts,
+          roles: config.roles,
           ...(projectRepos[0] === undefined ? {} : { workingRepo: projectRepos[0].name }),
         }),
       );
@@ -5045,7 +5067,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       await save();
     }
     const issues = (await linear.listReady()).filter(
-      (i) => readPartMarker(i.description) === undefined,
+      (i) => readPartMarker(i.description, config.roles) === undefined,
     );
     if (issues.length === 0) return;
     const context = await loadContext();
@@ -5158,7 +5180,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // A grill, plan, review-decision or triage run is the coordinator's `working`
         // state (MET-315). Its task id names both.
         const work = coordinatorRunOf(task.id);
-        const agent = agentForRole(config, "coordinator");
+        const agent = agentForKind(config, "coordinator");
         const issueKey = issueKeyOf(task.id);
         const recordFailure = agent === undefined ? undefined : trackFailure(agent, issueKey);
         if (work !== undefined) {
@@ -5605,6 +5627,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         linear,
         notifier,
         config: config.merge,
+        roles: config.roles,
         async reviewRequired(pr, entry) {
           // The labels are read at the gate, so one added after the split applies (D-084).
           try {
@@ -5827,7 +5850,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const now = clock.now();
     const s = state;
     if (s === undefined) return { lanes: [], merges: [], at: now.toISOString() };
-    const coordinator = agentForRole(config, "coordinator");
+    const coordinator = agentForKind(config, "coordinator");
     const limits = activeLimits(holdMap(), now);
     // Loop writes succeed before the cached board sees them. A later board read supersedes them.
     const fetchedAt = Date.parse(board.fetchedAt ?? "");
@@ -5848,6 +5871,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     const snapshot = deriveStudio({
       state: s,
+      roles: config.roles,
       issues,
       metrics: studioMetrics ?? { tickets: {} },
       heads,
@@ -5856,15 +5880,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       ...(coordinator === undefined ? {} : { coordinator }),
       limits,
       heldHarness(id, stop) {
-        const role =
+        const part = partRole(id);
+        const name =
           stop === "plan"
-            ? "coordinator"
+            ? agentForKind(config, "coordinator")
             : stop === "qa"
-              ? "qa"
+              ? agentForKind(config, "qa")
               : stop === "review"
-                ? "reviewer"
-                : partRole(id);
-        const name = role === undefined ? undefined : agentForRole(config, role);
+                ? agentForKind(config, "reviewer")
+                : part === undefined
+                  ? undefined
+                  : agentForRole(config, part);
         if (name === undefined) return undefined;
         const main = resolveAgentConfig(config, name);
         if (chooseForRun(s, id, main).agent !== undefined) return undefined;
@@ -5913,6 +5939,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     },
     refreshAgents(agents) {
       config = { ...config, agents };
+    },
+    refreshRoles(roles) {
+      config = { ...config, roles };
     },
     refreshLimits(limits) {
       config = { ...config, limits };

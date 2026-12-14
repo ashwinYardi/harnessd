@@ -184,24 +184,31 @@ test("a process that exits with a result pending settles the open call and ends 
 test("a quiet subagent is progress, not a stall: the turn goes on and the process is kept", async () => {
   const opened = await open(
     "quiet-subagent",
-    { FAKE_CLAUDE_STREAM_QUIET_MS: "500" },
+    { FAKE_CLAUDE_STREAM_QUIET_MS: "1200" },
     {
-      stallMs: 80,
+      stallMs: 300,
     },
   );
+  // Wait for the fixture process to be up before starting the turn, so a slow CI startup
+  // never races the short test stall window.
+  const readyBy = Date.now() + 5_000;
+  while ((await opened.record()).pid === 0) {
+    if (Date.now() >= readyBy) throw new Error("timed out waiting for the fixture process");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
   await opened.session.send("wait for one agent");
   const progress = await waitFor(
     () => opened.events.find((event) => event.progress !== undefined)?.progress,
-    2_000,
+    5_000,
     "subagent progress",
   );
   assert.equal(progress.callId, "task_1_quiet");
   assert.equal(progress.tool, "Task");
   assert.ok(progress.elapsedMs >= 0);
-  assert.ok(progress.idleMs >= 80);
+  assert.ok(progress.idleMs >= 300);
   assert.equal(results(opened.events).length, 0, "the watchdog did not end the turn");
   assert.equal(opened.session.live(), true);
-  const result = await waitFor(() => results(opened.events)[0], 2_000, "the turn to end");
+  const result = await waitFor(() => results(opened.events)[0], 5_000, "the turn to end");
   assert.equal(result.status, "ok");
   const record = await opened.record();
   assert.deepEqual(record.signals, []);

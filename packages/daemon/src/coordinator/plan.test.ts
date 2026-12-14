@@ -3,13 +3,14 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type {
-  HarnessAdapter,
-  Issue,
-  ResolvedAgentConfig,
-  RunResult,
-  Task,
-  TokenUsage,
+import {
+  type HarnessAdapter,
+  type Issue,
+  type ResolvedAgentConfig,
+  type RunResult,
+  resolveRoles,
+  type Task,
+  type TokenUsage,
 } from "@harnessd/shared";
 import {
   buildPlanPrompt,
@@ -396,6 +397,41 @@ test("checkPlan rejects qa verify on a frontend part or a part with no Verify co
     const errors = text(checkPlan(repo.parts, issue()));
     assert.doesNotMatch(errors, /\.qa:/);
   }
+});
+
+test("checkPlan requires repo QA for a custom builder role that owns a UI sub-area (MET-1064 case C1)", () => {
+  const roles = resolveRoles({
+    roles: { widgets: { kind: "builder", areas: ["packages/ui/app/src/views/**"] } },
+  });
+  const part: PlanPart = {
+    role: "widgets",
+    qa: "verify",
+    review: "yes",
+    title: "Update Team",
+    size: "S",
+    goal: "Update Team.",
+    files: ["packages/ui/app/src/views/Team.tsx"],
+    steps: ["Update Team."],
+    verify: [{ run: "pnpm test", expect: "pass" }],
+    doneWhen: [],
+    outOfScope: "API",
+    scopeReason: "UI",
+  };
+  const errors = checkPlan(
+    [part],
+    issue({ key: "MET-1047", doneWhen: [] }),
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    roles,
+  );
+  assert.ok(
+    errors.some((error) => error.rule === "qa_mode"),
+    text(errors),
+  );
+  assert.match(text(errors), /a widgets part needs repo QA/);
 });
 
 test("checkPlan rejects qa none on a frontend part and allows it on backend and docs parts (D-084)", () => {
@@ -1045,6 +1081,25 @@ test("the plan prompt makes one part the default and asks for a stated split rea
   );
   assert.match(prompt, /no UI work and no item that needs a running app, a browser or a viewport/);
   assert.match(prompt, /A frontend part is always "repo"/);
+});
+
+test("the plan prompt offers a custom builder role in the reply shape and every role rule (MET-1064)", () => {
+  const roles = resolveRoles({
+    roles: { docs: { kind: "builder", areas: ["docs/**"], instructions: "Write in STE." } },
+  });
+  const prompt = buildPlanPrompt({
+    issue: issue(),
+    context: { spec: "", decisions: [] },
+    roles,
+  });
+  assert.match(prompt, /"role": "backend" \| "frontend" \| "docs",/);
+  assert.match(prompt, /A part has role .*"docs" \(areas: docs\/\*\*\)/);
+  assert.match(prompt, /## Builder roles[\s\S]*- docs: docs\/\*\*/);
+  assert.match(prompt, /The docs part \(areas: docs\/\*\*\) also comes before the frontend part/);
+  assert.match(prompt, /A docs-only ticket stays one part\./);
+  assert.match(prompt, /gets no backend or docs part/);
+  assert.match(prompt, /a backend or docs part whose Verify commands and review are enough/);
+  assert.doesNotMatch(prompt, /never in a separate docs part/);
 });
 
 test("the plan prompt asks for decision IDs and forbids the read-everything line (D-044)", () => {

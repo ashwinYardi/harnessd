@@ -2,13 +2,14 @@
 // event is pinned by D-024: only the declarations moved here, no payload changed. docs/API.md
 // "UI routes" and "Settings routes" name the routes each view feeds.
 import type { TodoItem, ToolCallStatus, ToolKind } from "./adapter.ts";
-import type { AgentRole, LinearStateKey } from "./config.ts";
+import type { LinearStateKey } from "./config.ts";
 import type {
   CoordinatorNoticeItem,
   CoordinatorQuestionThreadItem,
   CoordinatorStateView,
 } from "./coordinator.ts";
 import type { HarnessId } from "./index.ts";
+import type { AgentRole, RoleKind, RoleName } from "./roles.ts";
 import type { ProjectSecretState } from "./secrets.ts";
 
 /** Where a self-update stands (MET-63, docs/LOOP.md "Self-update"). */
@@ -305,7 +306,7 @@ export type TokenBudgetAnswer = TeamLimits;
 /** One installed, enabled skill and the roles whose runs keep it (MET-396, D-044). */
 export interface TeamSkill {
   name: string;
-  roles: AgentRole[];
+  roles: RoleName[];
 }
 
 /** One team agent, as GET /api/team returns it (MET-28). */
@@ -313,6 +314,8 @@ export interface TeamAgent {
   character?: string;
   name: string;
   role: AgentRole;
+  /** The role's kind (D-101); additive on GET /api/team. */
+  kind?: RoleKind;
   harness: HarnessId;
   model: string;
   /**

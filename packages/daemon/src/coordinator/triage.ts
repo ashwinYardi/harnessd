@@ -35,7 +35,7 @@ import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
 import { isNetworkError } from "../net-error.ts";
 import type { Worktree } from "../worktrees/index.ts";
-import { agentForRole, agentPromptHeader, COORDINATOR_MAX_TURNS } from "./dispatch.ts";
+import { agentForKind, agentPromptHeader, COORDINATOR_MAX_TURNS } from "./dispatch.ts";
 import { coordinatorTask, runForReply } from "./grill.ts";
 import { switchWhy } from "./limits.ts";
 import { ciVerdict } from "./merge.ts";
@@ -1165,7 +1165,7 @@ export function createLoopTriage(deps: LoopTriageDeps): LoopTriage {
     parent: Issue,
     input: Parameters<typeof decideTriage>[0],
   ): Promise<TriageDecisionResult | undefined> {
-    const name = agentForRole(config, "coordinator");
+    const name = agentForKind(config, "coordinator");
     if (name === undefined) return undefined;
     const main = resolveAgentConfig(config, name);
     // The coordinator's run has its own switch key; the builder part's harness is not its.

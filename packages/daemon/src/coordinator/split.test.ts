@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Issue, LinkedIssue } from "@harnessd/shared";
+import { type Issue, type LinkedIssue, resolveRoles } from "@harnessd/shared";
 import type { CreateSubIssueInput } from "../linear/client.ts";
 import type { PlanPart } from "./plan.ts";
 import {
@@ -123,6 +123,20 @@ test("markers round-trip and number repeated roles", () => {
     "backend-2",
     "backend-3",
   ]);
+});
+
+test("readPartMarker accepts a custom role only when the configured roles include it (D-101)", () => {
+  const roles = resolveRoles({ roles: { design: { kind: "builder" } } });
+  assert.equal(readPartMarker("harnessd part: design"), undefined);
+  assert.deepEqual(readPartMarker("harnessd part: design", roles), {
+    id: "design",
+    role: "design",
+  });
+  assert.deepEqual(readPartMarker("harnessd part: design-2", roles), {
+    id: "design-2",
+    role: "design",
+  });
+  assert.equal(readPartMarker("harnessd part: ghost", roles), undefined);
 });
 
 test("the Repo line is the first brief line before Goal; no line means the working repo (MET-454, D-097)", async () => {

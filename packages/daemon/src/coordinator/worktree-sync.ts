@@ -12,7 +12,14 @@ import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import type { ResolvedAgentConfig } from "@harnessd/shared";
+import {
+  kindOf,
+  type ResolvedAgentConfig,
+  type RoleKind,
+  type RoleMap,
+  roleAllowedSkills,
+  withheldSkillsFor,
+} from "@harnessd/shared";
 import { findProjectForRepo } from "../config/project.ts";
 import { globalStateDir } from "../control/files.ts";
 import { RUN_DIR, SKILL_ROOTS, SYNC_OUTPUT_PATHS } from "../sync/generate.ts";
@@ -36,7 +43,12 @@ export interface WorktreeSyncInput {
   /** Names the excludes file, e.g. the task id. */
   runId: string;
   /** The agent assigned to this run. */
-  agent?: Pick<ResolvedAgentConfig, "opencode_permission" | "role" | "skill_names">;
+  agent?: Pick<
+    ResolvedAgentConfig,
+    "opencode_permission" | "role" | "skill_names" | "kind" | "role_skills"
+  >;
+  /** The Project's merged roles, when the role's allowed skills are not on the agent. */
+  roles?: RoleMap;
   /** The daemon's environment. Default process.env. */
   env?: NodeJS.ProcessEnv;
 }
@@ -99,56 +111,26 @@ export function excludesFileFor(globalDir: string, runId: string, projectDir?: s
   );
 }
 
-/** Skill names a non-UI worktree run leaves out of the pack. The UI agent gets the full pack. */
-export const SKILLS_WITHHELD_FROM_NON_UI_RUNS = ["impeccable"] as const;
-
-/**
- * Skills only the coordinator uses (D-043). Builder, QA and reviewer runs never grill,
- * research or prototype, so their turn does not carry those bodies. Domain modeling is
- * no longer coordinator-only (MET-222).
- */
-export const SKILLS_WITHHELD_FROM_NON_COORDINATOR_RUNS = [
+/** The pack skills older syncs withheld; cleared from a worktree on the next sync. */
+const LEGACY_WITHHELD_SKILLS = [
+  "impeccable",
   "grilling",
   "research",
   "prototype",
+  "grill-with-docs",
+  "code-review",
 ] as const;
 
-/** Builder, QA and reviewer runs do not grill; the coordinator does (D-044). */
-export const SKILLS_WITHHELD_FROM_NON_COORDINATOR_READING = ["grill-with-docs"] as const;
-
-/** The reviewer reviews; every other role drops code-review (D-044, MET-222). */
-export const SKILLS_WITHHELD_FROM_NON_REVIEWER_RUNS = ["code-review"] as const;
-
-/** Every skill a worktree run can leave out. Builder and QA runs leave out all of them. */
-const RESTORABLE_SKILLS = [
-  ...SKILLS_WITHHELD_FROM_NON_UI_RUNS,
-  ...SKILLS_WITHHELD_FROM_NON_COORDINATOR_RUNS,
-  ...SKILLS_WITHHELD_FROM_NON_COORDINATOR_READING,
-  ...SKILLS_WITHHELD_FROM_NON_REVIEWER_RUNS,
-];
-
-/** The skills a run with this role omits (D-040, D-043, D-044). No config key: `enabled = false` still wins. */
-export function withheldSkills(role: ResolvedAgentConfig["role"] | undefined): string[] {
-  // D-040: only the frontend role does UI work. D-043: only the coordinator grills.
-  // MET-222: only the reviewer carries code-review, and domain-modeling is not withheld.
-  if (role === "frontend") {
-    return [
-      ...SKILLS_WITHHELD_FROM_NON_COORDINATOR_RUNS,
-      ...SKILLS_WITHHELD_FROM_NON_COORDINATOR_READING,
-      ...SKILLS_WITHHELD_FROM_NON_REVIEWER_RUNS,
-    ];
-  }
-  if (role === "coordinator") {
-    return [...SKILLS_WITHHELD_FROM_NON_UI_RUNS, ...SKILLS_WITHHELD_FROM_NON_REVIEWER_RUNS];
-  }
-  if (role === "reviewer") {
-    return [
-      ...SKILLS_WITHHELD_FROM_NON_UI_RUNS,
-      ...SKILLS_WITHHELD_FROM_NON_COORDINATOR_RUNS,
-      ...SKILLS_WITHHELD_FROM_NON_COORDINATOR_READING,
-    ];
-  }
-  return [...RESTORABLE_SKILLS];
+/**
+ * The skills a run with this role omits (D-040, D-043, D-044, D-101): every pack skill
+ * outside the role's allowed set. No config key: `enabled = false` still wins.
+ */
+export function withheldSkills(
+  role: ResolvedAgentConfig["role"] | undefined,
+  roles?: RoleMap,
+  allowed?: readonly string[],
+): string[] {
+  return withheldSkillsFor(allowed ?? roleAllowedSkills(role, roles));
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -217,9 +199,13 @@ async function withholdUntracked(
   return folder;
 }
 
-/** Builder roles get the OpenCode compaction and tool-output cap (D-045). */
-export function isBuilderRole(role: ResolvedAgentConfig["role"] | undefined): boolean {
-  return role === "backend" || role === "frontend";
+/** Builder kinds get the OpenCode compaction and tool-output cap (D-045, D-101). */
+export function isBuilderRole(
+  role: ResolvedAgentConfig["role"] | undefined,
+  roles?: RoleMap,
+  kind?: RoleKind,
+): boolean {
+  return (kind ?? kindOf(role, roles)) === "builder";
 }
 
 /**
@@ -230,7 +216,7 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
   const env = input.env ?? process.env;
   // Read before the run's env exists, so this is the owner's own setting.
   const owner = await ownerExcludes(input.worktree, env);
-  const byRole = withheldSkills(input.agent?.role);
+  const byRole = withheldSkills(input.agent?.role, input.roles, input.agent?.role_skills);
   const workspaceDir = join(input.repoDir, ".harnessd");
   // A missing layer is the error the owner can act on; report it before any git call.
   await assertWorkspaceLayer(workspaceDir);
@@ -249,7 +235,9 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
     skipPaths: tracked,
     runFiles: true,
     memoryMcpOnly: true,
-    ...(isBuilderRole(input.agent?.role) ? { builderLimits: true } : {}),
+    ...(isBuilderRole(input.agent?.role, input.roles, input.agent?.kind)
+      ? { builderLimits: true }
+      : {}),
     ...(input.agent?.opencode_permission === undefined
       ? {}
       : { opencodePermission: input.agent.opencode_permission }),
@@ -258,7 +246,7 @@ export async function syncWorktree(input: WorktreeSyncInput): Promise<WorktreeSy
   // skill folders it withheld from any role.
   const plan = await syncRepo({ ...options, dryRun: true });
   const withheld = [...new Set([...byRole, ...(plan.omitted ?? [])])];
-  const withheldFolders = [...new Set([...RESTORABLE_SKILLS, ...withheld])].flatMap((name) =>
+  const withheldFolders = [...new Set([...LEGACY_WITHHELD_SKILLS, ...withheld])].flatMap((name) =>
     SKILL_ROOTS.map((root) => `${root}/${name}`),
   );
   await unhideTracked(input.worktree, [...(plan.held ?? []), ...withheldFolders], env);

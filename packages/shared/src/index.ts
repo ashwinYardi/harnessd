@@ -73,6 +73,7 @@ export * from "./limits.ts";
 export * from "./linear.ts";
 export * from "./protocol.ts";
 export * from "./record.ts";
+export * from "./roles.ts";
 export * from "./secrets.ts";
 export * from "./team.ts";
 export * from "./ui.ts";

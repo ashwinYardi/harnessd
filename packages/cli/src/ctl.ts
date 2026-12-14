@@ -39,6 +39,10 @@ Commands:
   team set <name> [--role <role>] [--harness <id>] [--model <id>]
          [--effort <level>] [--skills a,b] [--instructions-file <path>]
   team remove <name>
+  role list                     Every role with its kind, skills, instructions and areas
+  role set <name> --kind <k> [--skill <s>]... [--area <glob>]...
+         [--instructions <text>]
+  role remove <name>
   pause [--reason <text>]
   resume
   status                        The loop and the pause flag
@@ -54,7 +58,7 @@ class UsageError extends Error {}
 
 interface Parsed {
   positionals: string[];
-  flags: Map<string, string | true>;
+  flags: Map<string, string | true | string[]>;
 }
 
 /** The flags that take a value; `--top` is the only boolean flag. */
@@ -81,12 +85,20 @@ const VALUE_FLAGS = new Set([
   "--text",
   "--options",
   "--recommendation",
+  "--kind",
+  "--skill",
+  "--area",
+  "--instructions",
 ]);
 const BOOLEAN_FLAGS = new Set(["--top"]);
 
-function parseArgs(args: readonly string[], allowed: ReadonlySet<string>): Parsed {
+function parseArgs(
+  args: readonly string[],
+  allowed: ReadonlySet<string>,
+  repeatable: ReadonlySet<string> = new Set(),
+): Parsed {
   const positionals: string[] = [];
-  const flags = new Map<string, string | true>();
+  const flags = new Map<string, string | true | string[]>();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] ?? "";
     if (!arg.startsWith("--")) {
@@ -105,8 +117,14 @@ function parseArgs(args: readonly string[], allowed: ReadonlySet<string>): Parse
     if (value === undefined) throw new UsageError(`${arg} needs a value.`);
     // An empty value is allowed: `--effort ""` removes the key (MET-343).
     if (value.startsWith("--")) throw new UsageError(`${arg} needs a value.`);
-    if (flags.has(arg)) throw new UsageError(`${arg} was given twice.`);
-    flags.set(arg, value);
+    if (flags.has(arg)) {
+      if (!repeatable.has(arg)) throw new UsageError(`${arg} was given twice.`);
+      const previous = flags.get(arg);
+      const list = Array.isArray(previous) ? previous : [String(previous)];
+      flags.set(arg, [...list, value]);
+    } else {
+      flags.set(arg, repeatable.has(arg) ? [value] : value);
+    }
     i += 1;
   }
   return { positionals, flags };
@@ -151,6 +169,12 @@ function takeProject(
 function flag(parsed: Parsed, name: string): string | undefined {
   const value = parsed.flags.get(name);
   return typeof value === "string" ? value : undefined;
+}
+
+function multiFlag(parsed: Parsed, name: string): string[] | undefined {
+  const value = parsed.flags.get(name);
+  if (Array.isArray(value)) return value;
+  return typeof value === "string" ? [value] : undefined;
 }
 
 function idempotencyKey(parsed: Parsed): string {
@@ -391,6 +415,8 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
       }
       case "team":
         return await team(rest, io, print, needsDaemon, scoped);
+      case "role":
+        return await role(rest, io, print, needsDaemon, scoped);
       case "pause": {
         const parsed = parseArgs(rest, new Set(["--reason", "--idempotency-key"]));
         one(parsed, "no positional arguments", 0);
@@ -506,6 +532,7 @@ export const CANCELED_STATE = "Canceled";
 interface TeamMember {
   name: string;
   role: string;
+  kind?: string;
   harness: string;
   model: string;
 }
@@ -559,8 +586,8 @@ async function team(
       print({ error: "not_found", message: `The team has no agent named ${name}.` });
       return 1;
     }
-    const coordinators = current.agents.filter((a) => a.role === "coordinator");
-    if (found.role === "coordinator" && coordinators.length === 1) {
+    const coordinators = current.agents.filter((a) => a.kind === "coordinator");
+    if (found.kind === "coordinator" && coordinators.length === 1) {
       print({
         error: "refused",
         message: `${name} is the one coordinator. The team needs exactly one coordinator.`,
@@ -597,6 +624,96 @@ async function team(
   if (found === undefined) agents.push(row);
   return needsDaemon(
     await client.post(scoped("/api/team"), { agents, revision: current.revision }),
+  );
+}
+
+/** One role as GET /api/roles answers it. */
+interface RoleMember {
+  name: string;
+  kind: string;
+  skills?: string[];
+  instructions?: string;
+  areas?: string[];
+}
+
+const roleOf = (r: RoleMember) => ({
+  name: r.name,
+  kind: r.kind,
+  ...(r.skills === undefined ? {} : { skills: [...r.skills] }),
+  ...(r.instructions === undefined || r.instructions === ""
+    ? {}
+    : { instructions: r.instructions }),
+  ...(r.areas === undefined ? {} : { areas: [...r.areas] }),
+});
+
+/**
+ * `ctl role list`, `ctl role set` and `ctl role remove` (D-101). Each reads the roles,
+ * changes one role and posts the whole list with the revision it read.
+ */
+async function role(
+  args: readonly string[],
+  io: CtlIO,
+  print: (body: unknown) => void,
+  needsDaemon: (body: unknown) => number,
+  scoped: (path: string) => string,
+): Promise<number> {
+  const [sub, ...rest] = args;
+  const client = createClient(io);
+  if (sub === undefined || sub === "list") {
+    parseArgs(rest, new Set());
+    return needsDaemon(await client.get(scoped("/api/roles")));
+  }
+  if (sub !== "set" && sub !== "remove") {
+    throw new UsageError(`Unknown role command "${sub}". Use role list, role set or role remove.`);
+  }
+  const parsed = parseArgs(
+    rest,
+    sub === "remove" ? new Set() : new Set(["--kind", "--skill", "--area", "--instructions"]),
+    new Set(["--skill", "--area"]),
+  );
+  one(parsed, "<name>");
+  const name = parsed.positionals[0] ?? "";
+  const current = (await client.get(scoped("/api/roles"))) as
+    | { roles: RoleMember[]; revision: string }
+    | undefined;
+  if (current === undefined) return needsDaemon(undefined);
+  const found = current.roles.find((r) => r.name === name);
+  if (sub === "remove") {
+    if (found === undefined) {
+      print({ error: "not_found", message: `The roles have no role named ${name}.` });
+      return 1;
+    }
+    const roles = current.roles.filter((r) => r.name !== name).map(roleOf);
+    return needsDaemon(
+      await client.post(scoped("/api/roles"), { roles, revision: current.revision }),
+    );
+  }
+  const kind = flag(parsed, "--kind") ?? found?.kind;
+  if (kind === undefined) throw new UsageError(`--kind is required for a new role (${name}).`);
+  const skills = multiFlag(parsed, "--skill");
+  const areas = multiFlag(parsed, "--area");
+  const instructions = flag(parsed, "--instructions");
+  let row: Record<string, unknown>;
+  if (found === undefined) {
+    row = { name, kind };
+    if (skills !== undefined) row.skills = skills;
+    if (areas !== undefined) row.areas = areas;
+    if (instructions !== undefined) row.instructions = instructions;
+  } else {
+    row = {
+      name,
+      kind,
+      skills: skills ?? found.skills ?? [],
+      instructions: instructions ?? found.instructions ?? "",
+      areas: areas ?? found.areas ?? [],
+    };
+  }
+  const roles: Array<Record<string, unknown>> = current.roles.map((r) =>
+    r.name === name ? row : roleOf(r),
+  );
+  if (found === undefined) roles.push(row);
+  return needsDaemon(
+    await client.post(scoped("/api/roles"), { roles, revision: current.revision }),
   );
 }
 

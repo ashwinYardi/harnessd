@@ -8,6 +8,7 @@ import {
   emptyTokenUsage,
   type HarnessAdapter,
   type HarnessCapabilities,
+  kindOf,
   type LimitRead,
   type LimitWindow,
   type Task,
@@ -159,10 +160,12 @@ export function claudeArgs(task: Task, options: ClaudeCodeOptions = {}, cwd?: st
   if (task.effort) args.push("--effort", task.effort);
   // MET-219: a coordinator run gets read-only tools only. The D-031 flags above stay.
   // D-076: a chat is not read-only; it gets the full toolset, like Claude Code used directly.
-  const readOnly = task.readOnly === true && task.chat !== true;
+  // D-101: an advisor run is read-only too; the kind, not a role name, decides the toolset.
+  const kind = task.roleKind ?? kindOf(task.role);
+  const readOnly = (task.readOnly === true || kind === "advisor") && task.chat !== true;
   if (readOnly) {
     // MET-223: only the reviewer gets the Agent tool, so code-review can start sub-agents.
-    const tools = task.role === "reviewer" ? REVIEWER_READ_ONLY_TOOLS : READ_ONLY_TOOLS;
+    const tools = kind === "reviewer" ? REVIEWER_READ_ONLY_TOOLS : READ_ONLY_TOOLS;
     args.push("--tools", tools, "--disallowedTools", READ_ONLY_DISALLOWED_TOOLS);
   }
   // Read-only runs need no approval flags; `auto` would also approve writes the tool limits deny.

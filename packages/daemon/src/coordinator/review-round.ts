@@ -7,7 +7,6 @@
 
 import {
   type AdapterRun,
-  type AgentRole,
   type EscalationTrigger,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -16,13 +15,15 @@ import {
   type LinkedIssue,
   type MergedConfig,
   type ResolvedAgentConfig,
+  type RoleKind,
+  type RoleName,
   type RunResult,
   type TokenUsage,
 } from "@harnessd/shared";
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
-import { agentForRole, budgetMs } from "./dispatch.ts";
+import { agentForKind, budgetMs } from "./dispatch.ts";
 import type { HarnessSkipReason } from "./limits.ts";
 import { HARNESS_ORDER, switchWhy } from "./limits.ts";
 import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
@@ -195,10 +196,10 @@ export interface ReviewRoundDeps {
     movedIssueIds: string[];
   }) => Promise<void>;
   maxTurnsFor(
-    role: AgentRole,
+    role: RoleKind | RoleName,
     size: Issue["size"] | undefined,
     limits: MergedConfig["limits"],
-  ): number;
+  ): number | undefined;
   removeWithGuard(
     s: LoopState,
     entry: ReviewKeptRun,
@@ -450,7 +451,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
   ): Promise<ReviewDecision | undefined> {
     const findings = (record.findings ?? []).filter((finding) => finding.severity === "blocking");
     if (findings.length === 0) return { decision: "fix", hints: [] };
-    const name = agentForRole(config, "coordinator");
+    const name = agentForKind(config, "coordinator");
     if (name === undefined) {
       log("no agent has role coordinator");
       return undefined;
@@ -739,7 +740,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     const max = config.limits.max_concurrent;
     const shipped = s.shipped;
     if (deps.isPaused() || s.inFlight.length >= max || shipped === undefined) return;
-    const agentName = agentForRole(config, "reviewer");
+    const agentName = agentForKind(config, "reviewer");
     if (agentName === undefined) {
       log("no agent has role reviewer");
       return;
@@ -874,7 +875,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         }
       }
       if (main === undefined) {
-        const name = agentForRole(config, "reviewer");
+        const name = agentForKind(config, "reviewer");
         if (name === undefined) {
           log("no agent has role reviewer");
           return;
@@ -967,7 +968,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       // Resolver 1's re-queue (D-095) also runs at the doubled cap, across a restart.
       const bound = s.triage?.autoResolved?.[part.id];
       if (bound !== undefined && bound.head !== pr.headRefOid) clearAutoResolved(s, part.id);
-      const reviewerCap = maxTurnsFor("reviewer", part.size, config.limits);
+      const reviewerCap = maxTurnsFor("reviewer", part.size, config.limits) ?? 0;
       const doubled =
         doubledReviewCap(part.id, pr.headRefOid) || autoResolvedTurnCap(s, part.id, pr.headRefOid);
       const maxTurns = doubled ? reviewerCap * 2 : reviewerCap;

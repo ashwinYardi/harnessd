@@ -1,13 +1,15 @@
-import type {
-  AgentRole,
-  BoardIssue,
-  HarnessId,
-  HarnessLimit,
-  StudioFinished,
-  StudioLane,
-  StudioMerge,
-  StudioSnapshot,
-  StudioStop,
+import {
+  type BoardIssue,
+  type HarnessId,
+  type HarnessLimit,
+  kindOf,
+  type RoleMap,
+  type RoleName,
+  type StudioFinished,
+  type StudioLane,
+  type StudioMerge,
+  type StudioSnapshot,
+  type StudioStop,
 } from "@harnessd/shared";
 import type { StudioMetrics } from "./metrics.ts";
 import { isCanceledState } from "./split.ts";
@@ -17,7 +19,7 @@ import { waiting } from "./triage.ts";
 export interface StudioRun {
   issueId?: string;
   issueKey: string;
-  role: AgentRole;
+  role: RoleName;
   agent: string;
   startedAt: string;
 }
@@ -34,6 +36,8 @@ export interface StudioSignals {
   limits?: readonly HarnessLimit[];
   /** Which harness would dispatch if usage holds were lifted. */
   heldHarness?: (id: string, stop: StudioStop) => HarnessId | undefined;
+  /** The merged roles, so a run asks its kind (D-101). */
+  roles?: RoleMap;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -71,7 +75,7 @@ function finishedParents(
 }
 
 export function deriveStudio(input: StudioSignals): StudioSnapshot {
-  const { state, issues, metrics, runs, heads, now } = input;
+  const { state, issues, metrics, runs, heads, now, roles } = input;
   const board = new Map(issues.map((issue) => [issue.id, issue]));
   const recent = (metrics.merges ?? []).filter(
     (merge) => Date.parse(merge.mergedAt) >= now.getTime() - STUDIO_MERGE_KEEP_MS,
@@ -83,7 +87,9 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
     const status = parent.state.toLowerCase();
     const ticket = metrics.tickets[parent.id];
     const split = state.splits?.[parent.id];
-    const planRun = runs.find((run) => run.role === "coordinator" && run.issueKey === parent.key);
+    const planRun = runs.find(
+      (run) => kindOf(run.role, roles) === "coordinator" && run.issueKey === parent.key,
+    );
     const admittedAt = split?.at ?? ticket?.pickedAt ?? planRun?.startedAt;
     if (admittedAt === undefined) continue;
 
@@ -123,7 +129,8 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
       const inReview = part?.state.toLowerCase() === "in review";
       const shipped =
         partId !== undefined && (state.shipped?.[partId] !== undefined || head !== undefined);
-      if (partRun && partRun.role !== "reviewer") {
+      const partKind = partRun === undefined ? undefined : kindOf(partRun.role, roles);
+      if (partRun && partKind !== "reviewer") {
         stop = "build";
         agent = partRun.agent;
       } else if (
@@ -133,7 +140,7 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
         // The QA stop also covers the approved head waiting at the merge gate.
         stop = "qa";
         agent = qaRun?.agent;
-      } else if (partRun?.role === "reviewer" || (inReview && shipped)) {
+      } else if (partKind === "reviewer" || (inReview && shipped)) {
         stop = "review";
         agent = partRun?.agent;
       } else if (partId === undefined) {

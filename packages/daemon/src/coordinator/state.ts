@@ -4,12 +4,12 @@
 import { readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  type AgentRole,
   type HarnessId,
   isEscalationTrigger,
   isHarnessId,
   isRecord,
   type NeedsInputReason,
+  type RoleName,
   type SelfUpdateState,
   type SelfUpdateView,
   type TokenSum,
@@ -26,7 +26,7 @@ export interface InFlightRun {
   issueKey: string;
   /** The Linear url, for notices. Older state files lack it. */
   issueUrl?: string;
-  role: AgentRole;
+  role: RoleName;
   /** Agent name from the config. */
   agent: string;
   /** Worktree path; empty until the worktree exists. */
@@ -50,7 +50,7 @@ export type InterruptedReason = "paused" | "self-update" | WorktreeKeepReason;
 export interface InterruptedRun {
   issueId: string;
   issueKey: string;
-  role: AgentRole;
+  role: RoleName;
   agent: string;
   worktree: string;
   branch: string;
@@ -641,7 +641,7 @@ function interruptedRun(value: unknown): InterruptedRun | undefined {
   return {
     issueId: r.issueId,
     issueKey: r.issueKey,
-    role: r.role as AgentRole,
+    role: r.role,
     agent: r.agent,
     worktree: r.worktree,
     branch: r.branch,

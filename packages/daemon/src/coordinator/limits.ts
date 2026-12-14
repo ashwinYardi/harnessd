@@ -1,11 +1,12 @@
 // The hold on a harness that hit a usage limit (MET-70, docs/LOOP.md "Usage limits").
 // Pure: the loop owns the state, the clock and the log.
-import type {
-  AgentRole,
-  HarnessId,
-  HarnessLimit,
-  ResolvedAgentConfig,
-  RunResult,
+import {
+  type HarnessId,
+  type HarnessLimit,
+  kindOf,
+  type ResolvedAgentConfig,
+  type RoleKind,
+  type RunResult,
 } from "@harnessd/shared";
 import type { LimitVerdict } from "../adapters/limit-read.ts";
 import { resolveFallbacks } from "../config/merge.ts";
@@ -116,16 +117,16 @@ export function keptAfterEnd(hold: HarnessHold, now: Date): HarnessHold | undefi
 }
 
 /**
- * The fixed harness order of each role (D-048). The agent's configured harness comes first,
- * then its fallbacks, then this order, unless the agent sets a `fallbacks` list (D-085), which
- * replaces it.
+ * The fixed harness order of each kind (D-048, D-101). The agent's configured harness comes
+ * first, then its fallbacks, then this order, unless the agent sets a `fallbacks` list (D-085),
+ * which replaces it. An advisor uses the coordinator order.
  */
-export const HARNESS_ORDER: Record<AgentRole, readonly HarnessId[]> = {
+export const HARNESS_ORDER: Record<RoleKind, readonly HarnessId[]> = {
   coordinator: ["claude-code", "codex"],
-  backend: ["opencode", "codex", "claude-code"],
-  frontend: ["opencode", "codex", "claude-code"],
+  builder: ["opencode", "codex", "claude-code"],
   qa: ["codex", "claude-code"],
   reviewer: ["codex", "claude-code"],
+  advisor: ["claude-code", "codex"],
 };
 
 /** Why a harness cannot take this run (D-048). */
@@ -172,7 +173,8 @@ export function harnessSteps(agent: ResolvedAgentConfig): HarnessStep[] {
     out.push(entry);
   }
   if (source !== "list") {
-    for (const harness of HARNESS_ORDER[agent.role]) {
+    const kind = agent.kind ?? kindOf(agent.role) ?? "builder";
+    for (const harness of HARNESS_ORDER[kind]) {
       if (seen.has(harness)) continue;
       seen.add(harness);
       out.push({ harness, source: "role" });

@@ -6,7 +6,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
-  AGENT_ROLES,
   type AgentRole,
   CHARACTERS,
   type Check,
@@ -22,10 +21,14 @@ import {
   type HarnessModels,
   harnessName,
   hasControlChar,
+  isRoleKind,
   isTaskSourceId,
   type JobView,
+  kindOf,
   type LimitRead,
   type LimitWindow,
+  listRoleNames,
+  type MergedConfig,
   type ModelCheckAnswer,
   OPENCODE_PROVIDER,
   parseConfigFile,
@@ -34,7 +37,12 @@ import {
   type RecheckAnswer,
   type RecheckFact,
   type RecheckFactId,
+  ROLE_NAME,
+  type Role,
+  type RoleKind,
+  type RoleName,
   type RunResult,
+  resolveRoles,
   resolveTaskSource,
   SETUP_HARNESSES,
   type ServerEvent,
@@ -68,8 +76,8 @@ import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
 import { createOpenCodeAdapter, OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { applyRootKey, applyTableKey, applyTokenBudget, withFileLock } from "../config/edit.ts";
 import { parseFrontmatter } from "../config/frontmatter.ts";
-import { loadConfig, loadLayer } from "../config/load.ts";
-import { resolveFallbacks } from "../config/merge.ts";
+import { loadConfig, loadConfigLayers, loadLayer } from "../config/load.ts";
+import { mergeLayers, resolveFallbacks } from "../config/merge.ts";
 import { findProjectForRepo, type Project } from "../config/project.ts";
 import {
   applyAgentBody,
@@ -79,7 +87,6 @@ import {
   type TeamEntry,
 } from "../config/team.ts";
 import type { HoldProbe } from "../coordinator/loop.ts";
-import { withheldSkills } from "../coordinator/worktree-sync.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, type Route } from "../server/router.ts";
 import { type Exec, execFile, isExecutableFile } from "../status/detect.ts";
@@ -100,6 +107,7 @@ import {
 } from "../status/status.ts";
 import { type SyncResult, syncRepo } from "../sync/sync.ts";
 import { parseLoginPrompt } from "./login-prompt.ts";
+import { applyRoles, type RoleEntry, RolesEditError } from "./roles-writer.ts";
 
 export type { HarnessAction, JobView };
 
@@ -969,6 +977,8 @@ export function setupRoutes(options: SetupOptions): {
     limits: TeamLimits;
     /** The installed, enabled skills and the roles that keep each (MET-396). */
     skillRoles: TeamSkill[];
+    /** The merged roles (D-101). */
+    roles: Record<string, Role>;
   }> {
     try {
       return await readTeam();
@@ -1011,7 +1021,8 @@ export function setupRoutes(options: SetupOptions): {
     };
     const agents: TeamAgent[] = Object.values(merged.agents).map((a) => ({
       name: a.name,
-      role: a.role,
+      role: a.role as AgentRole,
+      kind: kindOf(a.role, merged.roles) as RoleKind,
       harness: a.harness,
       model: a.model ?? "",
       ...(a.character === undefined ? {} : { character: a.character }),
@@ -1063,6 +1074,7 @@ export function setupRoutes(options: SetupOptions): {
       projectTables: new Set(Object.keys(projectLayer?.agents ?? {})),
       limits,
       agents,
+      roles: merged.roles,
       revision: teamRevision(agents),
       tables: new Set(Object.keys(tables)),
       globalTables: new Set(Object.keys(globalAgents)),
@@ -1070,7 +1082,9 @@ export function setupRoutes(options: SetupOptions): {
       skills: merged.skills.map((sk) => sk.name),
       skillRoles: merged.skills.map((sk) => ({
         name: sk.name,
-        roles: AGENT_ROLES.filter((r) => !withheldSkills(r).includes(sk.name)),
+        roles: listRoleNames(merged.roles).filter((name) =>
+          merged.roles[name]?.skills.includes(sk.name),
+        ),
       })),
     };
   }
@@ -1245,7 +1259,7 @@ export function setupRoutes(options: SetupOptions): {
           : current.tables;
     const targetLayer = layerTarget(layer, current.project);
     const layerFile = targetLayer.label;
-    const fields = validateTeam(rows, { skills: current.skills });
+    const fields = validateTeam(rows, { skills: current.skills, roles: current.roles });
     if (Object.keys(fields).length > 0) {
       throw new HttpError(400, "invalid_body", Object.values(fields)[0] ?? "invalid team", fields);
     }
@@ -1326,7 +1340,7 @@ export function setupRoutes(options: SetupOptions): {
         // key alone, so the layer keeps its own role, harness and model and never takes the
         // merged ones another layer set (review R1).
         change.set[row.name] = {
-          role: row.role as AgentRole,
+          role: row.role,
           harness: row.harness as HarnessId,
           instructions: row.instructions,
           instructionsOnly: true,
@@ -1334,7 +1348,7 @@ export function setupRoutes(options: SetupOptions): {
         continue;
       }
       const entry: TeamEntry = {
-        role: row.role as AgentRole,
+        role: row.role,
         harness: row.harness as HarnessId,
         // The model is written whenever the row changes, empty included: `model = ""`
         // clears any model the roster or a lower layer set (review R2). rowsOf has
@@ -1515,6 +1529,276 @@ export function setupRoutes(options: SetupOptions): {
     if (layer !== "repo") await withFileLock(target, write);
     else await write();
     return (await teamState()).limits;
+  }
+
+  /** One role as GET /api/roles answers it (D-101). */
+  interface RoleView {
+    name: RoleName;
+    kind: RoleKind;
+    skills: string[];
+    instructions: string;
+    areas: string[];
+    preset: boolean;
+    source: Role["source"];
+  }
+
+  interface RolesState {
+    roles: RoleView[];
+    revision: string;
+    merged: MergedConfig;
+    layers: ConfigLayer[];
+    project: Project | undefined;
+    tables: Record<SaveLayer, Set<string>>;
+  }
+
+  interface RoleInput {
+    name: RoleName;
+    kind: RoleKind;
+    skills?: string[];
+    instructions?: string;
+    areas?: string[];
+  }
+
+  const roleView = (role: Role): RoleView => ({
+    name: role.name,
+    kind: role.kind,
+    skills: [...role.skills],
+    instructions: role.instructions,
+    areas: [...role.areas],
+    preset: role.preset,
+    source: role.source,
+  });
+
+  const rolesRevision = (roles: readonly RoleView[]): string =>
+    createHash("sha256").update(JSON.stringify(roles)).digest("hex").slice(0, 16);
+
+  async function readRolesState(): Promise<RolesState> {
+    const project = await projectFor();
+    const layers = await loadConfigLayers({
+      globalDir: options.globalDir,
+      ...(project === undefined ? {} : { projectDir: project.dir }),
+      workspaceDir: join(options.repoDir, ".harnessd"),
+    });
+    const merged = mergeLayers(layers);
+    const roles = listRoleNames(merged.roles).map((name) => roleView(merged.roles[name] as Role));
+    const tables: Record<SaveLayer, Set<string>> = {
+      global: new Set(),
+      project: new Set(),
+      repo: new Set(),
+    };
+    for (const layer of layers) {
+      const table = tables[layer.scope];
+      if (table !== undefined) for (const name of Object.keys(layer.roles ?? {})) table.add(name);
+    }
+    return { roles, revision: rolesRevision(roles), merged, layers, project, tables };
+  }
+
+  async function roles(): Promise<{ roles: RoleView[]; revision: string }> {
+    try {
+      const state = await readRolesState();
+      return { roles: state.roles, revision: state.revision };
+    } catch (e) {
+      if (e instanceof ConfigError) throw new HttpError(400, "invalid_config", e.message);
+      throw e;
+    }
+  }
+
+  function roleRowsOf(body: unknown): RoleInput[] {
+    const raw =
+      typeof body === "object" && body !== null ? (body as Record<string, unknown>) : null;
+    const list = raw?.roles;
+    const ok =
+      raw !== null &&
+      !Array.isArray(body) &&
+      Object.keys(raw).every((k) => k === "roles" || k === "revision" || k === "layer") &&
+      Array.isArray(list) &&
+      list.length <= 100 &&
+      typeof raw.revision === "string" &&
+      list.every((item) => {
+        if (typeof item !== "object" || item === null || Array.isArray(item)) return false;
+        const a = item as Record<string, unknown>;
+        if (
+          !Object.keys(a).every((k) =>
+            ["name", "kind", "skills", "instructions", "areas"].includes(k),
+          )
+        ) {
+          return false;
+        }
+        return (
+          typeof a.name === "string" &&
+          ROLE_NAME.test(a.name) &&
+          typeof a.kind === "string" &&
+          isRoleKind(a.kind) &&
+          (a.skills === undefined ||
+            (Array.isArray(a.skills) && a.skills.every((s) => typeof s === "string"))) &&
+          (a.instructions === undefined || typeof a.instructions === "string") &&
+          (a.areas === undefined ||
+            (Array.isArray(a.areas) && a.areas.every((s) => typeof s === "string")))
+        );
+      });
+    if (!ok) {
+      throw new HttpError(
+        400,
+        "invalid_body",
+        'send { "roles": [{ "name", "kind", "skills"?, "instructions"?, "areas"? }], "revision", "layer"?: "project" | "repo" | "global" }',
+      );
+    }
+    const out: RoleInput[] = [];
+    const seen = new Set<string>();
+    for (const item of list as Array<Record<string, unknown>>) {
+      const name = item.name as string;
+      if (seen.has(name)) {
+        throw new HttpError(400, "invalid_body", `role "${name}" is listed twice.`);
+      }
+      seen.add(name);
+      const entry: RoleInput = { name, kind: item.kind as RoleKind };
+      if (item.skills !== undefined) {
+        entry.skills = (item.skills as string[]).map((s) => s.trim());
+      }
+      if (item.instructions !== undefined) {
+        entry.instructions = item.instructions as string;
+      }
+      if (item.areas !== undefined) entry.areas = (item.areas as string[]).map((s) => s.trim());
+      out.push(entry);
+    }
+    return out;
+  }
+
+  function validateMergedRolesTeam(merged: MergedConfig): void {
+    const rows: TeamRow[] = Object.values(merged.agents).map((a) => ({
+      name: a.name,
+      role: a.role,
+      harness: a.harness,
+      model: a.model ?? "",
+      effort: a.effort ?? "",
+      ...(a.skills === undefined ? {} : { skills: [...a.skills] }),
+      instructions: a.instructions.map((b) => b.text).join("\n\n"),
+    }));
+    const fields = validateTeam(rows, {
+      roles: merged.roles,
+      skills: merged.skills.map((s) => s.name),
+    });
+    if (Object.keys(fields).length > 0) {
+      throw new HttpError(400, "invalid_body", Object.values(fields)[0] ?? "invalid team", fields);
+    }
+  }
+
+  async function saveRoles(body: unknown) {
+    const rows = roleRowsOf(body);
+    let state: RolesState;
+    try {
+      state = await readRolesState();
+    } catch (e) {
+      if (e instanceof ConfigError) throw new HttpError(400, "invalid_config", e.message);
+      throw e;
+    }
+    const layer = layerOf(body, state.project);
+    const targetLayer = layerTarget(layer, state.project);
+    const sent = (body as { revision: string }).revision;
+    if (sent !== state.revision) {
+      throw new HttpError(
+        409,
+        "stale_roles",
+        "The roles changed since they were read. Reload the roles and save again.",
+      );
+    }
+    const posted = new Map(rows.map((row) => [row.name, row]));
+    const targetTables = state.tables[layer];
+    const change: { set: Record<string, RoleEntry>; remove: string[] } = { set: {}, remove: [] };
+    for (const role of state.roles) {
+      if (posted.has(role.name)) continue;
+      if (!targetTables.has(role.name)) {
+        if (role.preset) continue;
+        const why =
+          layer === "global"
+            ? "is set outside the global config.toml"
+            : layer === "project"
+              ? "is set outside the Project config.toml"
+              : "is set outside this repo's config.toml";
+        throw new HttpError(400, "invalid_body", `${role.name} ${why}; it cannot be removed here.`);
+      }
+      if (!role.preset) {
+        const users = Object.values(state.merged.agents)
+          .filter((agent) => agent.role === role.name)
+          .map((agent) => agent.name)
+          .sort();
+        if (users.length > 0) {
+          throw new HttpError(
+            409,
+            "role_in_use",
+            `Cannot remove role "${role.name}": ${users.join(", ")} ${users.length === 1 ? "uses" : "use"} it.`,
+          );
+        }
+      }
+      change.remove.push(role.name);
+    }
+    const defaults = resolveRoles({});
+    const defaultSkills = defaults.backend?.skills ?? [];
+    const sameArray = (a: readonly string[], b: readonly string[]): boolean =>
+      a.length === b.length && a.every((v, i) => v === b[i]);
+    for (const row of rows) {
+      const current = state.merged.roles[row.name];
+      const entry: RoleEntry = { kind: row.kind };
+      if (row.skills !== undefined) entry.skills = [...row.skills];
+      if (row.instructions !== undefined && row.instructions.trim() !== "") {
+        entry.instructions = row.instructions;
+      }
+      if (row.areas !== undefined) entry.areas = [...row.areas];
+      const presetBase = defaults[row.name];
+      const desired = {
+        kind: row.kind,
+        skills: entry.skills ?? (current?.preset ? (presetBase?.skills ?? []) : defaultSkills),
+        instructions: entry.instructions ?? "",
+        areas:
+          entry.areas ?? (current?.preset ? (presetBase?.areas ?? []) : (current?.areas ?? [])),
+      };
+      if (
+        current !== undefined &&
+        current.kind === desired.kind &&
+        sameArray(current.skills, desired.skills) &&
+        current.instructions === desired.instructions &&
+        sameArray(current.areas, desired.areas)
+      ) {
+        continue;
+      }
+      change.set[row.name] = entry;
+    }
+    if (Object.keys(change.set).length === 0 && change.remove.length === 0) {
+      return { roles: state.roles, revision: state.revision };
+    }
+    const target = targetLayer.file;
+    const write = async (): Promise<void> => {
+      await projectFor();
+      let text: string;
+      try {
+        text = applyRoles(await readText(target), change);
+      } catch (e) {
+        if (e instanceof RolesEditError) throw new HttpError(400, "invalid_body", e.message);
+        throw e;
+      }
+      validateConfigText(text, targetLayer.label, targetLayer.scope);
+      const parsedRoles =
+        parseConfigFile(parse(text), targetLayer.label, targetLayer.scope).roles ?? {};
+      const fresh = await loadConfigLayers({
+        globalDir: options.globalDir,
+        ...(state.project === undefined ? {} : { projectDir: state.project.dir }),
+        workspaceDir: join(options.repoDir, ".harnessd"),
+      });
+      const projected = fresh.map((entry) =>
+        entry.scope === targetLayer.scope ? { ...entry, roles: parsedRoles } : entry,
+      );
+      let merged: MergedConfig;
+      try {
+        merged = mergeLayers(projected);
+      } catch (e) {
+        if (e instanceof ConfigError) throw new HttpError(400, "invalid_body", e.message);
+        throw e;
+      }
+      validateMergedRolesTeam(merged);
+      await writeAtomic(target, text);
+    };
+    await withFileLock(target, write);
+    return roles();
   }
 
   /**
@@ -1865,6 +2149,8 @@ export function setupRoutes(options: SetupOptions): {
     { method: "GET", path: "/api/harnesses", handler: harnesses },
     { method: "GET", path: "/api/team", handler: team },
     { method: "POST", path: "/api/team", handler: ({ body }) => queue(() => saveTeam(body)) },
+    { method: "GET", path: "/api/roles", handler: roles },
+    { method: "POST", path: "/api/roles", handler: ({ body }) => queue(() => saveRoles(body)) },
     {
       method: "POST",
       path: "/api/limits/token-budget",

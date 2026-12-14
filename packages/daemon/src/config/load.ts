@@ -227,6 +227,7 @@ export async function loadLayer(
     skills: [],
     mcp: {},
     skillSettings: {},
+    roles: {},
   };
 
   // config.toml
@@ -234,7 +235,7 @@ export async function loadLayer(
   const configText = await readOptional(configPath);
   if (configText !== undefined) {
     const label = show(configPath);
-    const { agents, mcp, skills, secrets, repos, ...settings } = parseConfigText(
+    const { agents, roles, mcp, skills, secrets, repos, ...settings } = parseConfigText(
       configText,
       label,
       scope,
@@ -250,6 +251,7 @@ export async function loadLayer(
     layer.settings = settings;
     layer.mcp = mcp ?? {};
     layer.skillSettings = skills ?? {};
+    layer.roles = roles ?? {};
     if (repos !== undefined) layer.repos = repos;
     for (const [name, def] of Object.entries(agents ?? {})) {
       const { instructions, ...rest } = def;

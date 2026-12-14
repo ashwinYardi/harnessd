@@ -4,22 +4,27 @@ import {
   type Call,
   type Issue,
   isAreaLabel,
+  isPresetRoleName,
+  kindOf,
   type LinkedIssue,
   type QaConfig,
+  type RoleMap,
+  type RoleName,
 } from "@harnessd/shared";
 import type { ProjectRepo } from "../project/loops.ts";
 import type { TaskSource } from "../tasks/source.ts";
 import { formatOwnerGate } from "./owner-gate.ts";
-import type { PartQa, PartReview, PartRole, PlanPart, PlanProject } from "./plan.ts";
+import type { PartQa, PartReview, PlanPart, PlanProject } from "./plan.ts";
 import { type EffectiveScope, effectiveScope } from "./scope-labels.ts";
 
-/** Roles of a sub-issue: a planned part, or the QA part harnessd adds. */
-export type SubIssueRole = PartRole | "qa";
+/** The role of a sub-issue: a planned part, or the QA part harnessd adds. */
+export type SubIssueRole = RoleName;
 
 /** Every sub-issue harnessd creates starts with this, so the loop can find its own. */
 export const PART_MARKER_PREFIX = "harnessd part: ";
 
-const MARKER = /^harnessd part: ((backend|frontend|qa)(?:-(\d+))?)[ \t]*$/m;
+/** `<role>` or `<role>-<n>` for any role name (D-101). */
+const MARKER = /^harnessd part: ([a-z][a-z0-9-]{0,31}?)(?:-(\d+))?[ \t]*$/m;
 
 /** The repo a part body names: `**Repo**: <name> (<origin slug>)` (MET-454, D-097). */
 const REPO_LINE = /^\s*\*\*Repo\*\*:\s*([^\s(]+)/m;
@@ -33,7 +38,7 @@ export function readPartRepo(description: string): string | undefined {
 }
 
 export interface PartMarker {
-  /** "backend", "backend-2", "frontend" or "qa". */
+  /** The part id: `<role>` or `<role>-<n>`, or `qa`. */
   id: string;
   role: SubIssueRole;
 }
@@ -46,15 +51,18 @@ export function partMarker(id: string): string {
   return `${PART_MARKER_PREFIX}${id}`;
 }
 
-export function readPartMarker(description: string): PartMarker | undefined {
+export function readPartMarker(description: string, roles?: RoleMap): PartMarker | undefined {
   const match = MARKER.exec(description);
-  if (!match?.[1] || !match[2]) return undefined;
-  return { id: match[1], role: match[2] as SubIssueRole };
+  if (!match?.[1]) return undefined;
+  const role = match[1];
+  if (roles === undefined ? !isPresetRoleName(role) : roles[role] === undefined) return undefined;
+  const n = match[2];
+  return { id: n === undefined ? role : `${role}-${n}`, role };
 }
 
 /** Marker ids for a plan: the first part of a role is `<role>`, later ones `<role>-2`, ... */
 export function partIds(parts: readonly PlanPart[]): string[] {
-  const seen = new Map<PartRole, number>();
+  const seen = new Map<RoleName, number>();
   return parts.map((part) => {
     const n = (seen.get(part.role) ?? 0) + 1;
     seen.set(part.role, n);
@@ -158,7 +166,7 @@ export function partDoneWhen(parent: Issue, part: PlanPart): string[] {
   return out.length === 0 ? [`Matches ${parent.key} as written`] : out;
 }
 
-/** Body of a backend or frontend sub-issue: the part's fixed brief (MET-160). */
+/** Body of a builder sub-issue: the part's fixed brief (MET-160). */
 export function formatPartDescription(
   parent: Issue,
   part: PlanPart,
@@ -257,6 +265,8 @@ export interface SplitOptions {
   repos?: readonly ProjectRepo[];
   /** The Project repos with their `[qa]` kind, for a `project` scope fallback (D-097). */
   project?: PlanProject;
+  /** The Project's merged roles, to recognize custom part markers (D-101). */
+  roles?: RoleMap;
 }
 
 /** The Linear calls a split makes. A TaskSource satisfies it. */
@@ -280,10 +290,10 @@ export interface SplitResult {
   related: number;
 }
 
-/** True when the child is a backend or frontend part (not QA). */
-export function isWorkPart(child: { description: string }): boolean {
-  const marker = readPartMarker(child.description);
-  return marker !== undefined && marker.role !== "qa";
+/** True when the child is a work part (a builder role), not QA. */
+export function isWorkPart(child: { description: string }, roles?: RoleMap): boolean {
+  const marker = readPartMarker(child.description, roles);
+  return marker !== undefined && kindOf(marker.role, roles) !== "qa";
 }
 
 /** True for Linear's Canceled state, whichever spelling the workflow uses. */
@@ -315,7 +325,7 @@ export async function splitIssue(
   const existing = (children ?? (await linear.listChildren(parent.id))).filter(isLiveChild);
   const byMarker = new Map<string, LinkedIssue>();
   for (const child of existing) {
-    const marker = readPartMarker(child.description);
+    const marker = readPartMarker(child.description, options.roles);
     if (marker && !byMarker.has(marker.id)) byMarker.set(marker.id, child);
   }
   const labels = parent.labels.filter(isAreaLabel);
@@ -344,7 +354,7 @@ export async function splitIssue(
   // caller gave, which is the record's plan order.
   if (plan.length === 0) {
     for (const child of existing) {
-      if (isWorkPart(child) && !parts.includes(child)) parts.push(child);
+      if (isWorkPart(child, options.roles) && !parts.includes(child)) parts.push(child);
     }
   }
   if (parts.length === 0) throw new Error(`${parent.key}: nothing to split, the plan is empty`);
@@ -418,6 +428,8 @@ export interface SplitNoteScope {
   plan?: readonly PlanPart[];
   /** The name of the working repo, used for a part with no Repo line (MET-454). */
   workingRepo?: string;
+  /** The Project's merged roles, to recognize custom part markers (D-101). */
+  roles?: RoleMap;
 }
 
 /** One part's `review: <yes|no>, QA: <scope> — <reason>` text, with a label override shown. */
@@ -450,7 +462,7 @@ export function formatSplitComment(
   const total = result.parts.length + (result.qa === undefined ? 0 : 1);
   const lines = [`**Coordinator split**: ${total} sub-issues.`, ""];
   for (const [i, part] of result.parts.entries()) {
-    const role = readPartMarker(part.description)?.role ?? "part";
+    const role = readPartMarker(part.description, note.roles)?.role ?? "part";
     const goal = oneLine(extractSection(part.description, "Goal") || part.title);
     const files = sectionList(extractSection(part.description, "Files"));
     const repo = readPartRepo(part.description) ?? note.workingRepo;

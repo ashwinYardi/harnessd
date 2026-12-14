@@ -1730,6 +1730,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
         unit.setupConfig = merged;
         warnUnknownCharacters(merged);
         unit.active?.loop.refreshAgents(merged.agents);
+        unit.active?.loop.refreshRoles(merged.roles);
         unit.active?.loop.refreshLimits(merged.limits);
         setGlobalLimits(merged.limits);
         if (unit.active !== undefined) unit.active.config = merged;
@@ -1786,6 +1787,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
    */
   const isTeamRoute = (route: Route): boolean =>
     route.path === "/api/team" ||
+    route.path === "/api/roles" ||
     route.path === "/api/limits/token-budget" ||
     route.path === MODEL_CHECK_PATH;
   /** The team writes refresh the loops' agents; the model check writes nothing. */

@@ -1,13 +1,15 @@
 // The UI's read routes and live event stream (MET-18, D-024). See docs/API.md.
 import {
-  AGENT_ROLES,
+  type AgentRole,
   type AgentsSnapshot,
   type AgentView,
   type BoardIssue,
   type BoardSnapshot,
   type ChainStep,
   type HarnessId,
+  kindOf,
   type MergedConfig,
+  type RoleKind,
   type RunView,
   type ServerEvent,
   type StudioSnapshot,
@@ -130,18 +132,26 @@ export function chainView(
   return next === -1 ? { chain } : { chain, next };
 }
 
-/** Every configured agent, in role order (coordinator, builders, QA, reviewer), with its runs. */
+/** The display order of role kinds: coordinator, builders, QA, reviewer, advisor (D-010, D-101). */
+const KIND_ORDER: readonly RoleKind[] = ["coordinator", "builder", "qa", "reviewer", "advisor"];
+
+/** Every configured agent, in kind order (coordinator, builders, QA, reviewer), with its runs. */
 export function agentsView(
   config: MergedConfig,
   loop: LoopSnapshot,
   context: ChainContext = {},
 ): AgentsSnapshot {
-  const order = (role: string) => (AGENT_ROLES as readonly string[]).indexOf(role);
+  const order = (role: string) => {
+    const kind = kindOf(role, config.roles);
+    if (kind === undefined) return KIND_ORDER.length;
+    const at = KIND_ORDER.indexOf(kind);
+    return at === -1 ? KIND_ORDER.length : at;
+  };
   const agents = Object.entries(config.agents)
     .map(
       ([name, agent]): AgentView => ({
         name,
-        role: agent.role,
+        role: agent.role as AgentRole,
         harness: agent.harness,
         ...(agent.character === undefined ? {} : { character: agent.character }),
         ...chainView(config, name, loop, context),

@@ -349,6 +349,11 @@ test("createApp holds every method and path of the routes runLoop served", async
         "GET /api/projects/:project/linear/adoption",
         "POST /api/projects/:project/linear/propose",
         "POST /api/projects/:project/linear/adopt",
+        // MET-1064: roles read and write, unscoped and scoped to a Project (D-101).
+        "GET /api/roles",
+        "POST /api/roles",
+        "GET /api/projects/:project/roles",
+        "POST /api/projects/:project/roles",
         // MET-1038: the daemon-wide OS folder dialog for Add Project.
         "GET /api/system/folder-dialog",
         "POST /api/system/folder-dialog",

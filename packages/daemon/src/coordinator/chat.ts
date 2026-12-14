@@ -50,6 +50,7 @@ import {
   type ThreadStore,
 } from "./chat-store.ts";
 import { buildThreadBrief, newThread, openThreadIndex, threadName } from "./chat-threads.ts";
+import { agentForKind } from "./dispatch.ts";
 import { configOnHarness } from "./limits.ts";
 
 /** After a turn at or over this context size, the thread compacts (D-074). No config key. */
@@ -724,6 +725,18 @@ function createThreadChat(
     }
   }
 
+  /** The coordinator agent resolved through its role kind (D-101). */
+  function coordinatorAgent(): ResolvedAgentConfig {
+    const config = options.config();
+    const name = agentForKind(config, "coordinator");
+    if (name === undefined) {
+      throw new Error(
+        `unknown coordinator agent, expected one whose role kind is coordinator among ${Object.keys(config.agents).join(", ")}`,
+      );
+    }
+    return resolveAgentConfig(config, name);
+  }
+
   /** The coordinator's harness and model, or a 409 that names every reason. */
   function chooseHarness(): {
     harness: HarnessId;
@@ -732,7 +745,7 @@ function createThreadChat(
   } {
     let agent: ResolvedAgentConfig;
     try {
-      agent = resolveAgentConfig(options.config(), "coordinator");
+      agent = coordinatorAgent();
     } catch (error) {
       throw new HttpError(
         409,
@@ -1447,7 +1460,7 @@ function createThreadChat(
     adapter: HarnessAdapter;
     agent: ResolvedAgentConfig;
   } {
-    const agent = resolveAgentConfig(options.config(), "coordinator");
+    const agent = coordinatorAgent();
     const stored = t.meta.harness;
     if (stored !== undefined) {
       const adapter = options.adapters()?.[stored];
