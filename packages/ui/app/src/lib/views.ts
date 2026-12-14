@@ -8,6 +8,7 @@ export const VIEWS = [
   { id: "coordinator", label: "Coordinator", path: "/coordinator", go: "c" },
   { id: "board", label: "Board", path: "/board", go: "b" },
   { id: "team", label: "Team", path: "/team", go: "t" },
+  { id: "docs", label: "Docs", path: "/docs", go: "d" },
   { id: "logs", label: "Logs", path: "/logs", go: "l" },
   { id: "settings", label: "Settings", path: "/settings", go: "," },
 ] as const satisfies ReadonlyArray<{ id: string; label: string; path: string; go: string }>;

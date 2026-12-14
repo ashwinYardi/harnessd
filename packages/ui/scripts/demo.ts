@@ -26,7 +26,7 @@
 
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HoldProbe } from "@harnessd/daemon";
 import {
@@ -39,6 +39,9 @@ import {
   createLogBuffer,
   createSecretStore,
   createUiApi,
+  docsReader,
+  docsRoots,
+  docsRoutes,
   HttpError,
   isProjectName,
   issueRoutes,
@@ -719,6 +722,118 @@ const globalDir = join(scratch, "global");
 await mkdir(join(repoDir, ".harnessd"), { recursive: true });
 await mkdir(globalDir, { recursive: true });
 const secrets = createSecretStore({ globalDir, env: {} });
+
+// --- MET-1045: the Docs view's fixture docs -----------------------------------------------
+// A repo named harnessd and a Project vault on disk, read by the daemon's own Docs routes,
+// so the path checks are the real ones. git is faked: one doc reads as local.
+const docsBase = join(scratch, "docs");
+const DOCS_FIXTURE: Record<string, string> = {
+  "harnessd/README.md": [
+    "# harnessd",
+    "",
+    "A local daemon that runs a team of coding agents on autopilot.",
+    "",
+    "- Read the [spec](docs/SPEC.md) for the loop.",
+    "- Jump to [the run states](docs/SPEC.md#run-states).",
+    "- The [Docs view research](docs/research/docs-view.md) is still a draft.",
+    "- An [old link](docs/removed.md) points at a doc that is gone.",
+    "",
+    "See the [project site](https://example.com) for more.",
+    "",
+  ].join("\n"),
+  "harnessd/GLOSSARY.md": [
+    "# Glossary",
+    "",
+    "**Project**: a named group of repos with one board and one vault.",
+    "",
+    "**Root**: one repo or the vault, as the Docs view lists it.",
+    "",
+  ].join("\n"),
+  "harnessd/docs/SPEC.md": [
+    "---",
+    "status: accepted",
+    "owner: coordinator",
+    "tags:",
+    "  - loop",
+    "  - runs",
+    "---",
+    "# Spec",
+    "",
+    "The loop picks a Ready issue, plans it and hands each part to a teammate.",
+    "",
+    "## The loop",
+    "",
+    "```mermaid",
+    "flowchart LR",
+    '  R["Ready"] --> P["Plan"] --> B["Build"] --> Q["QA"] --> M["Merge"]',
+    "  Q -- fails --> B",
+    "```",
+    "",
+    "## Run states",
+    "",
+    "| State | Meaning |",
+    "|---|---|",
+    "| working | A run is live |",
+    "| waiting | It needs the owner |",
+    "| idle | Nothing to do |",
+    "",
+    "Back to the [readme](../README.md).",
+    "",
+  ].join("\n"),
+  "harnessd/docs/research/docs-view.md": [
+    "# Docs view research",
+    "",
+    "A tree on the left and a reader on the right. Search by title or text.",
+    "",
+    "Open questions are in the [spec](../SPEC.md#the-loop).",
+    "",
+  ].join("\n"),
+  "harnessd/docs/decisions/D-097-repo-names.md": [
+    "---",
+    "title: D-097 Repo names",
+    "---",
+    "Each repo is named by its folder base name, with -2 and -3 on a clash.",
+    "",
+  ].join("\n"),
+  "project/vault/coordinator-notes.md": [
+    "# Coordinator notes",
+    "",
+    "Ask [[release-checklist|the release checklist]] before a merge, and see [[missing-note]].",
+    "",
+  ].join("\n"),
+  "project/vault/release-checklist.md": [
+    "# Release checklist",
+    "",
+    "1. CI is green.",
+    "2. QA passed on both themes.",
+    "",
+  ].join("\n"),
+};
+for (const [rel, text] of Object.entries(DOCS_FIXTURE)) {
+  await mkdir(dirname(join(docsBase, rel)), { recursive: true });
+  await writeFile(join(docsBase, rel), text);
+}
+/** The three Docs routes over the fixture, for the demo's first Project and the old form. */
+const demoDocsRoutes: Route[] = docsRoutes(
+  docsReader({
+    roots: () =>
+      docsRoots({ repos: [join(docsBase, "harnessd")], projectDir: join(docsBase, "project") }),
+    git: async (_repo, paths) =>
+      new Set(paths.filter((path) => path === "docs/research/docs-view.md")),
+  }),
+);
+/** Another demo Project's docs: a repo and a vault with nothing in them (the empty state). */
+const emptyDocsRoutes = (name: string): Route[] =>
+  docsRoutes(
+    docsReader({
+      roots: () =>
+        docsRoots({
+          repos: [join(docsBase, "empty", name)],
+          projectDir: join(docsBase, "empty", `${name}-project`),
+        }),
+      git: async () => new Set<string>(),
+    }),
+  );
 // Without --setup the demo starts with a saved key, as on a set-up machine.
 if (!setup) await secrets.save("linear.api_key", "lin_api_demo0000000000000000");
 connectionChecks = await connections();
@@ -2240,6 +2355,7 @@ const loopApi: Route[] = [
   ...loopRoutes,
   ...issueWrites,
   ...chatRoutes,
+  ...demoDocsRoutes,
   // MET-1038: the demo cannot open a native dialog, so Choose folder fills a fixed path.
   { method: "GET", path: "/api/system/folder-dialog", handler: () => ({ supported: true }) },
   {
@@ -2921,7 +3037,7 @@ function runtimeProject(
       },
     },
   ];
-  return { summary, routes: own };
+  return { summary, routes: [...own, ...emptyDocsRoutes(name)] };
 }
 
 const demoProjects: DemoProject[] =

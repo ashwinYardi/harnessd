@@ -56,6 +56,18 @@ export const SETTLE_TIMEOUT_MS = 15_000;
 export const MOBILE_WIDTH = 390;
 export const MOBILE_HEIGHT = 844;
 
+/** The demo's local doc (MET-1045): the wide Docs shot opens it, so the 'local' chip shows. */
+const DOCS_LOCAL_DOC = "/docs/harnessd/docs/research/docs-view.md";
+
+/** The phone-only Docs capture of the reader pane with its back control (MET-1045). */
+export const DOCS_READER_VIEW = "docs-reader";
+
+/** The hash path a capture opens: the view's own path, or the local doc for the Docs reader. */
+export function captureHash(view: string, path: string, mobile: boolean): string {
+  if (view === DOCS_READER_VIEW || (view === "docs" && !mobile)) return DOCS_LOCAL_DOC;
+  return path;
+}
+
 /**
  * What a capture waits for before its shot (review R1): the main pane must show no busy
  * marker and no Skeleton placeholder, and a view that renders cards must have one. Settings
@@ -79,7 +91,11 @@ export function viewReady(view: string): {
           ? 'main:has(button[aria-label="Model of backend"]:enabled):has(button[aria-label="Model of qa"]:enabled) button[aria-label="Model of frontend"]:enabled'
           : view === "coordinator"
             ? 'main:has([data-slot="coordinator-thread-list"]) button[aria-label="Effort of coordinator"]:enabled'
-            : undefined,
+            : view === "docs"
+              ? 'main [data-slot="docs-tree"] [role="treeitem"]'
+              : view === DOCS_READER_VIEW
+                ? 'main [data-slot="docs-reader"] .md-doc'
+                : undefined,
   };
 }
 

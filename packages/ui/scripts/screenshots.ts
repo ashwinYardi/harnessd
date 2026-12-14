@@ -264,20 +264,24 @@ async function main(): Promise<void> {
        *  PNG written to both folders. The phone pass (D-075) reuses it at 390x844. */
       const shoot = async (
         page: import("playwright-core").Page,
-        view: (typeof VIEWS)[number],
+        view: { id: string; path: string; label: string },
         theme: (typeof helpers.SCREENSHOT_THEMES)[number],
         mobile: boolean,
       ): Promise<void> => {
         step = `capture ${helpers.screenshotName(view.id, theme, mobile)}`;
         await page.emulateMedia({ colorScheme: theme });
-        await page.goto(`${demo.url}/#${view.path}`, { waitUntil: "load" });
+        await page.goto(`${demo.url}/#${helpers.captureHash(view.id, view.path, mobile)}`, {
+          waitUntil: "load",
+        });
         const main = page.getByRole("main", { name: view.label, exact: true });
         await main.waitFor();
         await page.locator("[data-app-fresh]").waitFor({ state: "attached" });
         // The view settles before the shot (review R1): no busy marker, no Skeleton
         // placeholder, and for Settings at least one rendered harness card. Each
         // wait is bounded; a timeout throws and the capture exits non-zero.
-        const ready = helpers.viewReady(view.id);
+        const ready = helpers.viewReady(
+          view.id === "docs" && !mobile ? helpers.DOCS_READER_VIEW : view.id,
+        );
         for (const selector of ready.none) {
           await waitNone(page.locator(selector), helpers.SETTLE_TIMEOUT_MS);
         }
@@ -378,6 +382,12 @@ async function main(): Promise<void> {
             for (const view of VIEWS) {
               const page = await mobile.newPage();
               await shoot(page, view, theme, true);
+            }
+            // The Docs reader pane with its back control: one pane at a time on a phone.
+            const docs = VIEWS.find((v) => v.id === "docs");
+            if (docs !== undefined) {
+              const page = await mobile.newPage();
+              await shoot(page, { ...docs, id: helpers.DOCS_READER_VIEW }, theme, true);
             }
             for (const extra of helpers.ACTIVITY_VIEWS) {
               step = `capture ${helpers.screenshotName(extra, theme, true)}`;
