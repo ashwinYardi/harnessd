@@ -10,6 +10,7 @@
 //   exit-between-turns     one turn, then the process exits so the next start must resume.
 //   compaction             a thread/compacted notification inside the turn.
 // FAKE_CODEX_RECORD: a file to write {pid, argv, env, calls, prompts, steers} into.
+// FAKE_CODEX_REJECT_STEER: answer turn/steer with an error, as a just-ended turn does.
 // FAKE_CODEX_DELAY_MS: delay before the scripted events (default 20).
 // FAKE_CODEX_TURN_MS: how long slow/interrupt holds the turn (default 500).
 import { writeFileSync } from "node:fs";
@@ -207,6 +208,10 @@ function handle(message) {
     return;
   }
   if (message.method === "turn/steer") {
+    if (process.env.FAKE_CODEX_REJECT_STEER === "1") {
+      send({ id: message.id, error: { code: -32000, message: "no active turn" } });
+      return;
+    }
     const text = textOf(message.params?.input);
     record.steers.push(text);
     save();

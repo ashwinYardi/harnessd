@@ -10,6 +10,7 @@ import { writeFileSync } from "node:fs";
 //   interrupt            the interrupt route ends the turn and keeps the server.
 //   exit-between-turns   the server exits after the first idle; the next start resumes.
 //   compaction           a session.compaction.ended event arrives before idle.
+//   immediate            execution, text and session.idle fire right after the prompt.
 // FAKE_OPENCODE_RECORD: a JSON file with argv, env, prompts, sessionRequests, interrupts.
 // FAKE_OPENCODE_SLOW_MS: how long a slow turn waits (default 600).
 import { createServer } from "node:http";
@@ -94,6 +95,23 @@ function reply(text, extra = "") {
     content: [{ type: "text", text: "done" }],
     executed: true,
   });
+  emit("session.tool.input.started", {
+    assistantMessageID: `msg-${turnSeq}`,
+    id: `fail-${turnSeq}`,
+    name: "bash",
+  });
+  emit("session.tool.called", {
+    assistantMessageID: `msg-${turnSeq}`,
+    id: `fail-${turnSeq}`,
+    input: { command: "exit 1" },
+    executed: true,
+  });
+  emit("session.tool.failed", {
+    assistantMessageID: `msg-${turnSeq}`,
+    id: `fail-${turnSeq}`,
+    error: { message: "exited 1" },
+    executed: true,
+  });
   emit("session.usage.updated", {
     tokens: { input: 9, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
     cost: 0.001,
@@ -129,6 +147,10 @@ function startTurn(text) {
   active = { id: `turn-${turnSeq}`, text };
   if (mode === "slow" || mode === "interrupt") {
     active.timer = setTimeout(finishTurn, slowMs);
+    return;
+  }
+  if (mode === "immediate") {
+    finishTurn();
     return;
   }
   setTimeout(finishTurn, 20);
@@ -213,7 +235,8 @@ const server = createServer(async (request, response) => {
     active = undefined;
     emit("session.execution.interrupted", { reason: "user" });
     emit("session.idle");
-    json(response, 200, { data: { interrupted: true } });
+    // The events reach the daemon before the HTTP answer, as on a busy server.
+    setTimeout(() => json(response, 200, { data: { interrupted: true } }), 30);
     return;
   }
   json(response, 404, { _tag: "NotFoundError", message: "not found" });

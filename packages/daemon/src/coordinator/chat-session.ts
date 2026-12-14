@@ -127,7 +127,7 @@ export interface ChatSession {
   /** Starts the process. Idempotent; a lost session starts again. */
   start(): void;
   /** Writes one owner message; false when there is no live process to take it. */
-  send(text: string): boolean | Promise<boolean>;
+  send(text: string): Promise<boolean>;
   /** True when a message during a turn reaches the running turn, false when the harness queues it. */
   steersWhileBusy(): boolean;
   /** Requests an interrupt and keeps the process when the harness takes it. */
@@ -349,7 +349,7 @@ class ClaudeChatSession implements ChatSession {
     child.on("exit", (code) => this.#exit(code));
   }
 
-  send(text: string): boolean {
+  async send(text: string): Promise<boolean> {
     const child = this.#child;
     if (child === undefined || child.stdin === null || !child.stdin.writable) return false;
     // Claude Code stream-json input: one user message per line (D-101).
@@ -927,13 +927,22 @@ class CodexChatSession implements ChatSession {
     this.#write({ method: "initialized" });
   }
 
-  send(text: string): boolean {
-    if (this.#child === undefined) return false;
+  send(text: string): Promise<boolean> {
+    if (this.#child === undefined) return Promise.resolve(false);
     if (this.#phase === "idle") this.#beginOwner();
-    this.#deliveries = this.#deliveries
-      .then(() => this.#deliver(text))
-      .catch((error: unknown) => this.#failDelivery(error));
-    return true;
+    // The delivery outcome decides whether the chat records the message as steered or
+    // queues it for the next turn (D-101). Sends run one after another so a steer sees the
+    // turn the previous send started.
+    const delivery = this.#deliveries.then(() => this.#deliver(text));
+    const settled = delivery.then(
+      (ok) => ok,
+      (error: unknown) => {
+        this.#failDelivery(error);
+        return false;
+      },
+    );
+    this.#deliveries = settled.then(() => undefined);
+    return settled;
   }
 
   async interrupt(): Promise<boolean> {
@@ -968,9 +977,9 @@ class CodexChatSession implements ChatSession {
     this.#emit({ exit: { code: null, error: "stopped" } });
   }
 
-  async #deliver(text: string): Promise<void> {
+  async #deliver(text: string): Promise<boolean> {
     const ready = this.#ready;
-    if (ready === undefined) return;
+    if (ready === undefined) return false;
     await ready;
     const threadId = await this.#threadReady();
     if (this.#turnId !== undefined) {
@@ -979,8 +988,13 @@ class CodexChatSession implements ChatSession {
         expectedTurnId: this.#turnId,
         input: [{ type: "text", text }],
       });
-      if (answer === undefined) this.#options.log("coordinator chat: Codex could not steer");
-      return;
+      if (answer === undefined) {
+        // The turn may have just ended or rejected the steer. Tell the caller so it queues
+        // the message for the next turn instead of losing it.
+        this.#options.log("coordinator chat: Codex could not steer");
+        return false;
+      }
+      return true;
     }
     const answer = await this.#request("turn/start", {
       threadId,
@@ -990,10 +1004,11 @@ class CodexChatSession implements ChatSession {
     });
     if (answer === undefined) {
       this.#finish(fallbackResult("error", this.#tokens, "Codex did not start the turn"));
-      return;
+      return false;
     }
     const turn = isRecord(answer.turn) ? answer.turn : {};
     if (typeof turn.id === "string") this.#turnId = turn.id;
+    return true;
   }
 
   #threadReady(): Promise<string> {
@@ -1734,6 +1749,8 @@ class OpenCodeChatSession implements ChatSession {
       this.#resolveReady = resolve;
       this.#rejectReady = reject;
     });
+    // A rejected start must not surface as an unhandled rejection.
+    void this.#ready.catch(() => undefined);
     void this.#readLines(child);
     child.on("error", (error) => {
       this.#options.log(`coordinator chat: the OpenCode server failed: ${error.message}`);
@@ -1771,13 +1788,18 @@ class OpenCodeChatSession implements ChatSession {
 
   async interrupt(): Promise<boolean> {
     if (this.#phase === "idle") return true;
-    const ok = await this.#post(`/api/session/${this.#sessionId}/interrupt`, {});
-    if (!ok) return false;
+    // Install the completion signal before the POST: the interrupt's execution.interrupted
+    // and session.idle events can arrive before the HTTP answer (D-101).
     const done = new Promise<boolean>((resolve) => {
       this.#turnDone = () => resolve(true);
       const timer = setTimeout(() => resolve(false), this.#options.interruptGraceMs ?? 2_000);
       timer.unref();
     });
+    const ok = await this.#post(`/api/session/${this.#sessionId}/interrupt`, {});
+    if (!ok) {
+      this.#turnDone = undefined;
+      return false;
+    }
     const ended = await done;
     this.#turnDone = undefined;
     return ended;
@@ -1837,9 +1859,13 @@ class OpenCodeChatSession implements ChatSession {
   async #connect(): Promise<void> {
     try {
       await this.#openSession();
+      // Ready waits for the SSE subscription: a prompt sent before it exists can lose
+      // execution, text and session.idle events (D-101).
+      await new Promise<void>((resolve, reject) => {
+        void this.#streamEvents({ resolve, reject });
+      });
       this.#resolveReady?.();
       this.#resolveReady = undefined;
-      void this.#streamEvents();
     } catch (error) {
       this.#rejectReady?.(error instanceof Error ? error : new Error(String(error)));
     }
@@ -1903,10 +1929,27 @@ class OpenCodeChatSession implements ChatSession {
   }
 
   /** One SSE stream for the whole server lifetime; `session.idle` ends the turn. */
-  async #streamEvents(): Promise<void> {
+  async #streamEvents(open?: {
+    resolve: () => void;
+    reject: (error: Error) => void;
+  }): Promise<void> {
+    let signaled = open === undefined;
+    const resolveOpen = (): void => {
+      if (signaled) return;
+      signaled = true;
+      open?.resolve();
+    };
+    const rejectOpen = (error: Error): void => {
+      if (signaled) return;
+      signaled = true;
+      open?.reject(error);
+    };
     while (this.#child !== undefined) {
       const base = this.#baseUrl;
-      if (base === undefined) return;
+      if (base === undefined) {
+        rejectOpen(new Error("the OpenCode server did not name its URL"));
+        return;
+      }
       const controller = new AbortController();
       this.#stream = controller;
       try {
@@ -1914,13 +1957,31 @@ class OpenCodeChatSession implements ChatSession {
           headers: this.#headers(false),
           signal: controller.signal,
         });
-        if (!response.ok || response.body === null) return;
+        if (!response.ok || response.body === null) {
+          const error = new Error(
+            `the OpenCode event stream answered ${response.ok ? "with no body" : response.status}`,
+          );
+          if (!signaled) {
+            rejectOpen(error);
+            return;
+          }
+          this.#options.log(`coordinator chat: ${error.message}`);
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          continue;
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
         for (;;) {
           const { done, value } = await reader.read();
-          if (done) return;
+          if (done) {
+            if (!signaled) {
+              rejectOpen(new Error("the OpenCode event stream closed before any event"));
+            }
+            return;
+          }
+          // The first chunk proves the subscription is open before a prompt can race it.
+          resolveOpen();
           buffer += decoder.decode(value, { stream: true });
           let split = buffer.indexOf("\n\n");
           while (split !== -1) {
@@ -1931,6 +1992,11 @@ class OpenCodeChatSession implements ChatSession {
         }
       } catch (error) {
         if (controller.signal.aborted || this.#child === undefined) return;
+        const wrapped = error instanceof Error ? error : new Error(String(error));
+        if (!signaled) {
+          rejectOpen(wrapped);
+          return;
+        }
         this.#options.log(`coordinator chat: the OpenCode event stream dropped: ${String(error)}`);
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
@@ -2063,8 +2129,11 @@ class OpenCodeChatSession implements ChatSession {
       }
       case "session.tool.success": {
         const id = typeof data.id === "string" ? data.id : `opencode-tool-${Date.now()}`;
-        const name = this.#toolNames.get(id) ?? "tool";
+        const call = this.#open.get(id);
         this.#open.delete(id);
+        const name = call?.tool ?? this.#toolNames.get(id) ?? "tool";
+        const input = call?.input ?? {};
+        const meta = call?.meta ?? classifyTool(name, input, "");
         const result = openCodeContent(data.content);
         this.#emit({
           event: {
@@ -2072,7 +2141,8 @@ class OpenCodeChatSession implements ChatSession {
             id,
             name,
             summary: "",
-            input: {},
+            input,
+            ...meta,
             status: "done",
             ...(result === "" ? {} : { result: cutToolResult(result) }),
           },
@@ -2081,8 +2151,11 @@ class OpenCodeChatSession implements ChatSession {
       }
       case "session.tool.failed": {
         const id = typeof data.id === "string" ? data.id : `opencode-tool-${Date.now()}`;
-        const name = this.#toolNames.get(id) ?? "tool";
+        const call = this.#open.get(id);
         this.#open.delete(id);
+        const name = call?.tool ?? this.#toolNames.get(id) ?? "tool";
+        const input = call?.input ?? {};
+        const meta = call?.meta ?? classifyTool(name, input, "");
         const error = isRecord(data.error) ? data.error : {};
         this.#emit({
           event: {
@@ -2090,7 +2163,8 @@ class OpenCodeChatSession implements ChatSession {
             id,
             name,
             summary: typeof error.message === "string" ? error.message : "tool failed",
-            input: {},
+            input,
+            ...meta,
             status: "error",
             ...(typeof error.message === "string" ? { result: error.message } : {}),
           },

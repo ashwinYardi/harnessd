@@ -232,7 +232,7 @@ class FakeSession implements ChatSession {
     this.#live = true;
   }
 
-  send(text: string): boolean {
+  async send(text: string): Promise<boolean> {
     if (!this.#live) return false;
     this.sent.push(text);
     this.#busy = true;
@@ -1765,6 +1765,70 @@ test("a message during a Codex live turn answers delivery steered (MET-1054)", a
       ),
     3_000,
     "the steered Codex reply",
+  );
+  await h.chat.reap();
+});
+
+test("a Codex message the app-server refuses to steer is queued and runs as the next turn (MET-1054 R1)", async () => {
+  const { home, repo } = await tempRoot();
+  await mkdir(repo, { recursive: true });
+  const recordPath = join(home, "codex-reject-record.json");
+  const sessions: ChatSession[] = [];
+  const h = makeChat({
+    home,
+    repo,
+    harness: "codex",
+    adapters: { codex: fakeAdapter("codex").adapter },
+    session: (options) => {
+      const session = createCodexChatSession({
+        ...options,
+        bin: process.execPath,
+        args: [CODEX_LIVE_FIXTURE],
+        env: {
+          ...options.env,
+          CODEX_HOME: join(home, "empty-codex"),
+          FAKE_CODEX_MODE: "slow",
+          FAKE_CODEX_RECORD: recordPath,
+          FAKE_CODEX_REJECT_STEER: "1",
+          FAKE_CODEX_TURN_MS: "300",
+        },
+      });
+      sessions.push(session);
+      return session;
+    },
+  });
+  const first = await h.chat.post({ text: "First.", idempotencyKey: "key-codex-reject-1" });
+  await waitFor(
+    () => (sessions[0]?.busy() === true ? true : undefined),
+    2_000,
+    "the Codex live turn",
+  );
+  const second = await h.chat.post({ text: "Second.", idempotencyKey: "key-codex-reject-2" });
+  assert.equal(second.delivery, "queued");
+  assert.notEqual(second.turnId, first.turnId, "the queued message starts the next turn");
+  const record = await (async () => {
+    try {
+      return JSON.parse(await readFile(recordPath, "utf8")) as { steers?: string[] };
+    } catch {
+      return {};
+    }
+  })();
+  assert.deepEqual(record.steers ?? [], []);
+  await waitForAsync(
+    async () => {
+      const items = (await h.chat.history()).items;
+      const user = items.find((item) => item.type === "user" && item.text === "Second.");
+      const replies = items.flatMap((item) => (item.type === "assistant" ? [item.text] : []));
+      return (
+        user?.type === "user" &&
+        user.delivery === "queued" &&
+        user.turnId === second.turnId &&
+        replies.some((text) => text.includes("Reply:") && text.includes("First.")) &&
+        replies.some((text) => text === "Reply: Second.")
+      );
+    },
+    4_000,
+    "the queued Codex message to run as the next turn",
   );
   await h.chat.reap();
 });

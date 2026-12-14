@@ -84,9 +84,9 @@ stash) while another thread runs a turn.
   `delivery: "steered"`.
 - For OpenCode, the prompt route with `delivery: "queue"` queues it as the turn's
   next step and the daemon reports `delivery: "queued"`.
-- When there is no live process to take it (a lost session or a harness with no
-  live factory), the daemon keeps it in the thread and sends it when the turn
-  ends, reporting `delivery: "queued"`.
+- When the live process does not take it (a lost session, a rejected steer or a
+  harness with no live factory), the daemon keeps it in the thread and sends it
+  when the turn ends, reporting `delivery: "queued"`.
 - `POST /api/coordinator/messages` keeps its 202 and adds `delivery`. The user
   item gains the optional `delivery` field; an old thread item without one still
   loads and reads as a turn-starting message.

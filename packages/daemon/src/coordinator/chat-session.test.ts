@@ -93,14 +93,14 @@ const results = (events: ChatSessionEvent[]) =>
 test("a live session starts once, keeps the process, and continues the same session", async () => {
   const opened = await open("echo");
   assert.equal(opened.session.live(), true);
-  assert.equal(opened.session.send("first"), true);
+  assert.equal(await opened.session.send("first"), true);
   const first = await waitFor(() => results(opened.events)[0]);
   assert.equal(first.status, "ok");
   assert.equal(first.finalText, "Reply: first");
   await waitFor(() => (opened.session.busy() ? undefined : true), 1_000, "the turn to settle");
   // The process is still alive between turns, not respawned.
   assert.equal(opened.session.live(), true);
-  assert.equal(opened.session.send("second"), true);
+  assert.equal(await opened.session.send("second"), true);
   const second = await waitFor(() => results(opened.events)[1]);
   assert.equal(second.finalText, "Reply: second");
   const record = await opened.record();
@@ -112,7 +112,7 @@ test("a live session starts once, keeps the process, and continues the same sess
 
 test("a turn does not end while a subagent call is open, and nothing signals the process", async () => {
   const opened = await open("two-subagents");
-  opened.session.send("run two agents");
+  await opened.session.send("run two agents");
   // The first agent hands back first; its tool_result and the turn result arrive while the
   // second Task call is still open (D-101).
   await waitFor(
@@ -140,7 +140,7 @@ test("a turn does not end while a subagent call is open, and nothing signals the
 
 test("a background task reports into the thread after the turn ends, in its own turn", async () => {
   const opened = await open("background");
-  opened.session.send("start a background agent");
+  await opened.session.send("start a background agent");
   const turn = await waitFor(() => results(opened.events)[0]);
   assert.equal(turn.finalText, "Started; I will report when it finishes.");
   // The launch result settled the call, but the task keeps running; the notification ends it.
@@ -166,7 +166,7 @@ test("a background task reports into the thread after the turn ends, in its own 
 
 test("a process that exits with a result pending settles the open call and ends the turn (R2)", async () => {
   const opened = await open("result-then-exit");
-  opened.session.send("run one agent");
+  await opened.session.send("run one agent");
   const result = await waitFor(() => results(opened.events)[0], 3_000, "the pending turn");
   assert.equal(result.status, "ok");
   assert.equal(result.finalText, "One agent is running.");
@@ -189,7 +189,7 @@ test("a quiet subagent is progress, not a stall: the turn goes on and the proces
       stallMs: 80,
     },
   );
-  opened.session.send("wait for one agent");
+  await opened.session.send("wait for one agent");
   const progress = await waitFor(
     () => opened.events.find((event) => event.progress !== undefined)?.progress,
     2_000,
@@ -210,7 +210,7 @@ test("a quiet subagent is progress, not a stall: the turn goes on and the proces
 
 test("a quiet turn with no open subagent still stalls and its process tree goes", async () => {
   const opened = await open("stall", { FAKE_CLAUDE_STREAM_SIGNAL: "ignore" }, { stallMs: 80 });
-  opened.session.send("do something quiet");
+  await opened.session.send("do something quiet");
   const result = await waitFor(() => results(opened.events)[0], 3_000, "the stalled turn");
   assert.equal(result.status, "error");
   assert.equal(result.reason, "stalled");
@@ -222,7 +222,7 @@ test("a quiet turn with no open subagent still stalls and its process tree goes"
 
 test("the harness compaction line is a compaction event, and the session stays live", async () => {
   const opened = await open("compact");
-  opened.session.send("hello");
+  await opened.session.send("hello");
   const compaction = await waitFor(
     () => opened.events.find((event) => event.compaction !== undefined)?.compaction,
     2_000,
@@ -250,7 +250,11 @@ interface LiveRecord {
 
 async function openCodex(
   mode: string,
-  options: { resumeSessionId?: string; interruptGraceMs?: number } = {},
+  options: {
+    resumeSessionId?: string;
+    interruptGraceMs?: number;
+    env?: Record<string, string>;
+  } = {},
 ): Promise<Opened> {
   const dir = await mkdtemp(join(tmpdir(), "harnessd-codex-live-"));
   roots.push(dir);
@@ -270,6 +274,7 @@ async function openCodex(
       FAKE_CODEX_RECORD: recordPath,
       FAKE_CODEX_DELAY_MS: "20",
       FAKE_CODEX_TURN_MS: "400",
+      ...options.env,
     },
     ...(options.resumeSessionId === undefined ? {} : { resumeSessionId: options.resumeSessionId }),
     onEvent: (event) => events.push(event),
@@ -298,7 +303,12 @@ async function openCodex(
 
 async function openOpenCode(
   mode: string,
-  options: { resumeSessionId?: string; interruptGraceMs?: number } = {},
+  options: {
+    resumeSessionId?: string;
+    interruptGraceMs?: number;
+    stallMs?: number;
+    env?: Record<string, string>;
+  } = {},
 ): Promise<Opened> {
   const dir = await mkdtemp(join(tmpdir(), "harnessd-opencode-live-"));
   roots.push(dir);
@@ -313,8 +323,10 @@ async function openOpenCode(
       FAKE_OPENCODE_MODE: mode,
       FAKE_OPENCODE_RECORD: recordPath,
       FAKE_OPENCODE_SLOW_MS: "400",
+      ...options.env,
     },
     ...(options.resumeSessionId === undefined ? {} : { resumeSessionId: options.resumeSessionId }),
+    ...(options.stallMs === undefined ? {} : { stallMs: options.stallMs }),
     onEvent: (event) => events.push(event),
     log: () => undefined,
     killGraceMs: 100,
@@ -365,6 +377,20 @@ test("a Codex live session steers a message and ends the turn on turn/completed 
   );
   const record = await opened.record();
   assert.deepEqual(record.steers, ["second"]);
+  assert.ok(record.calls?.some((call) => call.method === "turn/steer"));
+  await opened.stop();
+});
+
+test("a Codex steer the app-server rejects answers false and keeps the turn (MET-1054 R1)", async () => {
+  const opened = await openCodex("slow", { env: { FAKE_CODEX_REJECT_STEER: "1" } });
+  assert.equal(await opened.session.send("first"), true);
+  await waitFor(() => (opened.session.busy() ? true : undefined), 2_000, "the Codex turn");
+  assert.equal(await opened.session.send("second"), false, "a rejected steer is not taken");
+  const result = await waitFor(() => results(opened.events)[0], 3_000, "the Codex result");
+  assert.equal(result.status, "ok");
+  assert.equal(result.finalText, "Reply: first");
+  const record = await opened.record();
+  assert.deepEqual(record.steers, []);
   assert.ok(record.calls?.some((call) => call.method === "turn/steer"));
   await opened.stop();
 });
@@ -444,19 +470,53 @@ test("an OpenCode live session ends a turn on session.idle and queues a message 
     undefined,
     "the turn's first prompt uses the route's default start",
   );
+  const tools = opened.events.flatMap((event) =>
+    event.event?.type === "tool" ? [event.event] : [],
+  );
+  const running = tools.find((event) => event.id === "task-1" && event.status === "running");
+  const done = tools.find((event) => event.id === "task-1" && event.status === "done");
+  assert.ok(running !== undefined, "the task call started");
+  assert.ok(done !== undefined, "the task call completed");
+  assert.deepEqual(done.input, running.input);
+  assert.deepEqual(done.input, { description: "Look around" });
+  assert.equal(done.kind, running.kind);
+  assert.equal(done.label, running.label);
+  const failRunning = tools.find((event) => event.id === "fail-1" && event.status === "running");
+  assert.ok(failRunning !== undefined, "the failing call started");
+  const failed = tools.find((event) => event.id === "fail-1" && event.status === "error");
+  assert.ok(failed !== undefined, "the failed call is recorded");
+  assert.deepEqual(failed.input, failRunning.input);
+  assert.deepEqual(failed.input, { command: "exit 1" });
+  assert.equal(failed.kind, failRunning.kind);
+  assert.equal(failed.kind, "run");
+  assert.equal(failed.label, failRunning.label);
+  assert.equal(failed.label, "Ran exit 1");
+  assert.equal(failed.result, "exited 1");
   await opened.stop();
 });
 
-test("an OpenCode interrupt uses the interrupt route and keeps the server (MET-1054)", async () => {
+test("an OpenCode interrupt whose idle arrives before the HTTP answer keeps the server (MET-1054 R2)", async () => {
   const opened = await openOpenCode("interrupt");
   await opened.session.send("long turn");
   await waitFor(() => (opened.session.busy() ? true : undefined), 2_000, "the OpenCode turn");
+  // The fixture emits execution.interrupted and session.idle before it answers the POST.
   assert.equal(await opened.session.interrupt(), true);
   const result = await waitFor(() => results(opened.events)[0], 2_000, "the interrupted turn");
   assert.equal(result.status, "cancelled");
-  assert.equal(opened.session.live(), true);
+  assert.equal(opened.session.live(), true, "the serve process stays alive");
   const record = await opened.record();
   assert.equal(record.interrupts, 1);
+  await opened.stop();
+});
+
+test("an OpenCode prompt sent as soon as ready resolves still sees immediate events (MET-1054 R3)", async () => {
+  const opened = await openOpenCode("immediate", { stallMs: 300 });
+  assert.equal(await opened.session.send("fast"), true);
+  const result = await waitFor(() => results(opened.events)[0], 1_000, "the immediate turn");
+  assert.equal(result.status, "ok");
+  assert.equal(result.finalText, "Reply: fast");
+  assert.equal(opened.session.busy(), false);
+  assert.equal(opened.session.live(), true);
   await opened.stop();
 });
 
