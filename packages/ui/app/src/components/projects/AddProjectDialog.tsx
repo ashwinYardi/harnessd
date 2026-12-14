@@ -52,10 +52,6 @@ const STEP_WORDS = ["Name", "Repos", "Task source"] as const;
 /** The daemon's OS folder dialog route (MET-1038, docs/API.md). */
 const FOLDER_DIALOG = "/api/system/folder-dialog";
 
-/** One id past every id a repo row holds, so the list keys never ride the index. */
-const nextRepoId = (repos: readonly { id: number }[]): number =>
-  repos.reduce((max, repo) => Math.max(max, repo.id), -1) + 1;
-
 /** The error a repo field shows while typing: empty, or not absolute. */
 function repoRuleError(value: string): string | undefined {
   const path = value.trim();
@@ -107,6 +103,11 @@ export function AddProjectDialog({
   reposNow.current = repos;
   /** Counts opens, so a dialog that ends after a close never fills the next flow. */
   const flow = useRef(0);
+  /**
+   * The next repo row id. It only grows while the wizard is open, so a removed row's id is
+   * never reused and a late folder dialog cannot fill a newer row (MET-1038 review R1).
+   */
+  const rowSeq = useRef(1);
   const repoRefs = useRef(new Map<number, HTMLInputElement>());
   const nameId = useId();
   const firstField = useRef<HTMLInputElement>(null);
@@ -129,6 +130,7 @@ export function AddProjectDialog({
     setChoosingId(undefined);
     setChooseErrors({});
     flow.current += 1;
+    rowSeq.current = 1;
   }, [open]);
 
   // The folder dialog is an optional aid: read once per open, and while the read loads or
@@ -165,9 +167,14 @@ export function AddProjectDialog({
 
   // The path's rule error follows the typing, as the name's does (D-091 as you type).
   const setRepoAt = (index: number, value: string) => {
-    const rowId = repos[index]?.id;
-    if (rowId !== undefined && chooseErrors[rowId] !== undefined) {
-      setChooseErrors(({ [rowId]: _gone, ...rest }) => rest);
+    // The current rows, not this render's: a folder dialog may end renders later.
+    const rowId = reposNow.current[index]?.id;
+    if (rowId !== undefined) {
+      setChooseErrors((now) => {
+        if (now[rowId] === undefined) return now;
+        const { [rowId]: _gone, ...rest } = now;
+        return rest;
+      });
     }
     setRepos((now) => now.map((repo, i) => (i === index ? { ...repo, value } : repo)));
     setFields((now) => {
@@ -308,7 +315,8 @@ export function AddProjectDialog({
 
   const onSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (added !== undefined) return;
+    // A path still on its way from the folder dialog holds the step (review R1).
+    if (added !== undefined || choosingId !== undefined) return;
     if (step < 3) next();
     else void submit();
   };
@@ -386,17 +394,29 @@ export function AddProjectDialog({
               <div className="grid gap-2">
                 {repos.map((repo, index) => {
                   const id = `repo-${repo.id}-${nameId}`;
-                  const error = repoErrors[index] ?? chooseErrors[repo.id];
+                  // The path rule and a folder dialog failure each keep their own line, so a
+                  // rule error never hides the dialog's message (review R2).
+                  const error = repoErrors[index];
+                  const chooseError = chooseErrors[repo.id];
+                  const described =
+                    [error && `${id}-error`, chooseError && `${id}-choose-error`]
+                      .filter(Boolean)
+                      .join(" ") || undefined;
                   const choosing = choosingId === repo.id;
                   return (
-                    <div className="grid gap-1" key={repo.id}>
+                    <div
+                      aria-busy={choosing || undefined}
+                      className="grid gap-1"
+                      data-slot="add-repo-row"
+                      key={repo.id}
+                    >
                       <label className="font-medium text-sm" htmlFor={id}>
                         {index === 0 ? "Repo path" : "Another repo path"}
                       </label>
                       <div className="flex items-center gap-2">
                         <Input
-                          aria-describedby={error ? `${id}-error` : undefined}
-                          aria-invalid={error ? true : undefined}
+                          aria-describedby={described}
+                          aria-invalid={error || chooseError ? true : undefined}
                           data-index={index}
                           data-slot="add-repo"
                           font="mono"
@@ -462,19 +482,29 @@ export function AddProjectDialog({
                           {error}
                         </p>
                       )}
+                      {chooseError && (
+                        <p
+                          className="text-destructive-foreground text-xs"
+                          data-field={`repo-${index}-dialog`}
+                          data-slot="add-error"
+                          id={`${id}-choose-error`}
+                          role="alert"
+                        >
+                          {chooseError}
+                        </p>
+                      )}
                     </div>
                   );
                 })}
                 <div>
                   <Button
                     data-slot="add-repo-more"
-                    onClick={() =>
-                      setRepos((now) => {
-                        const id = nextRepoId(now);
-                        setFocusRepoId(id);
-                        return [...now, { id, value: "" }];
-                      })
-                    }
+                    onClick={() => {
+                      const id = rowSeq.current;
+                      rowSeq.current += 1;
+                      setFocusRepoId(id);
+                      setRepos((now) => [...now, { id, value: "" }]);
+                    }}
                     size="sm"
                     type="button"
                     variant="outline"
@@ -698,7 +728,9 @@ export function AddProjectDialog({
               data-slot="add-next"
               // Step 2 stays clickable, so a click shows each path's inline rule error.
               disabled={
-                (step === 1 && !step1Valid) || (step === 3 && (!step3Valid || phase !== "idle"))
+                choosingId !== undefined ||
+                (step === 1 && !step1Valid) ||
+                (step === 3 && (!step3Valid || phase !== "idle"))
               }
               size="sm"
               type="submit"

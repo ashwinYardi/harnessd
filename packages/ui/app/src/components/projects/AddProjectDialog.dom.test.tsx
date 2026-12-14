@@ -559,3 +559,85 @@ test("a folder dialog that ends after the dialog closed never fills the next flo
   expect(field<HTMLInputElement>("add-repo")?.value).toBe("");
   expect(chooseButtons()[0]?.disabled).toBe(false);
 });
+
+/** Renders the dialog with the folder dialog's POST held until `release` answers it. */
+async function withHeldDialog(): Promise<(answer: Response) => Promise<void>> {
+  let release: (answer: Response) => void = () => {};
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  reads[FOLDER_DIALOG] = { status: 200, body: { supported: true } };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
+    init?.method === "POST" && input === FOLDER_DIALOG ? held : fetchStub(input, init),
+  );
+  await act(async () => {
+    root.render(<Harness />);
+    await tick();
+  });
+  await type(field("add-name"), "web");
+  await click(field("add-next"));
+  return async (answer) => {
+    await act(async () => {
+      release(answer);
+      await tick();
+    });
+  };
+}
+
+const repoInputs = () => [
+  ...document.querySelectorAll<HTMLInputElement>('input[data-slot="add-repo"]'),
+];
+
+test("review R1: a removed row's late folder never fills the row added after it", async () => {
+  const release = await withHeldDialog();
+  await type(field("add-repo"), "/work/web");
+  await click(field("add-repo-more"));
+  // Open the dialog on the last extra row, remove that row, then add a new one.
+  await click(chooseButtons()[1]);
+  expect(
+    document.querySelectorAll('[data-slot="add-repo-row"]')[1]?.getAttribute("aria-busy"),
+  ).toBe("true");
+  await click(document.querySelector<HTMLButtonElement>('button[aria-label="Remove repo 2"]'));
+  await click(field("add-repo-more"));
+  expect(repoInputs()).toHaveLength(2);
+  await release(json({ path: "/work/stale" }));
+  expect(repoInputs().map((input) => input.value)).toEqual(["/work/web", ""]);
+});
+
+test("review R1: Continue and Enter hold the step while the folder dialog is open", async () => {
+  const release = await withHeldDialog();
+  await type(field("add-repo"), "/work/web");
+  await click(chooseButtons()[0]);
+  const next = field<HTMLButtonElement>("add-next");
+  expect(next?.disabled).toBe(true);
+  // Enter in the form submits it; the open dialog still holds the step.
+  await act(async () => {
+    field<HTMLFormElement>("add-repo")?.closest("form")?.requestSubmit();
+    await tick();
+  });
+  expect(step()).toBe("2");
+  await release(json({ path: "/work/docs" }));
+  expect(field<HTMLButtonElement>("add-next")?.disabled).toBe(false);
+  expect(field<HTMLInputElement>("add-repo")?.value).toBe("/work/docs");
+  await click(field("add-next"));
+  expect(step()).toBe("3");
+});
+
+test("review R2: a folder dialog failure shows even under a path rule error", async () => {
+  answers[FOLDER_DIALOG] = {
+    status: 502,
+    body: { error: "folder_dialog_failed", message: "no user interaction allowed" },
+  };
+  await toRepos(true);
+  // Continue with an empty field shows the rule error.
+  await click(field("add-next"));
+  expect(errors().map((e) => e.getAttribute("data-field"))).toEqual(["repo-0"]);
+  await click(chooseButtons()[0]);
+  expect(errors().map((e) => e.getAttribute("data-field"))).toEqual(["repo-0", "repo-0-dialog"]);
+  expect(errors()[1]?.textContent).toContain("no user interaction allowed");
+  const input = field<HTMLInputElement>("add-repo");
+  expect(input?.getAttribute("aria-describedby")?.split(" ")).toHaveLength(2);
+  // An edit clears the dialog's failure.
+  await type(input, "/work/web");
+  expect(errors()).toHaveLength(0);
+});
