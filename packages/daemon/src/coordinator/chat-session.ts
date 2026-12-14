@@ -108,11 +108,32 @@ export interface ChatSession {
 
 interface OpenCall {
   tool: string;
+  /** The call's raw input, so a dead process can settle it as interrupted. */
+  input: unknown;
+  /** The D-083 kind fields, kept for the interrupted settle. */
+  meta: EventToolMeta;
   /** A foreground subagent keeps its turn open (D-101). */
   subagent: boolean;
   /** A background call may outlive the turn and blocks the idle reap. */
   background: boolean;
   startedAt: number;
+  /** The task id a background launch reported; its notification ends the call. */
+  taskId?: string;
+}
+
+/** The kind fields one tool event carries (D-083), kept across the launch result. */
+type EventToolMeta = Pick<
+  Extract<AdapterEvent, { type: "tool" }>,
+  "kind" | "label" | "todos" | "parentId"
+>;
+
+function eventMeta(event: Extract<AdapterEvent, { type: "tool" }>): EventToolMeta {
+  return {
+    ...(event.kind === undefined ? {} : { kind: event.kind }),
+    ...(event.label === undefined ? {} : { label: event.label }),
+    ...(event.todos === undefined ? {} : { todos: event.todos }),
+    ...(event.parentId === undefined ? {} : { parentId: event.parentId }),
+  };
 }
 
 type Phase = "idle" | "owner" | "background";
@@ -148,6 +169,26 @@ export function runsInBackground(input: unknown): boolean {
   return (
     value.run_in_background === true || value.runInBackground === true || value.background === true
   );
+}
+
+/** The task id a background launch or notification names, when it names one. */
+export function taskIdFromText(text: string): string | undefined {
+  const xml = /<task[_-]?id>\s*([^<\s]+)\s*<\/task[_-]?id>/i.exec(text)?.[1];
+  if (xml !== undefined && xml !== "") return xml;
+  const json = /"task[_-]?id"\s*:\s*"([^"]+)"/i.exec(text)?.[1];
+  if (json !== undefined && json !== "") return json;
+  const keyed = /\btask[_-]?id\s*[:=]\s*["']?([A-Za-z0-9_.:-]+)/i.exec(text)?.[1];
+  return keyed === undefined || keyed === "" ? undefined : keyed;
+}
+
+/**
+ * The task notification Claude Code sends when a background task finishes or fails after
+ * its turn ended. The launch tool_result is only a confirmation; this is the report (D-101).
+ */
+export function taskNotification(raw: string): { taskId?: string } | undefined {
+  if (!/task[_-]notification/i.test(raw)) return undefined;
+  const taskId = taskIdFromText(raw);
+  return taskId === undefined ? {} : { taskId };
 }
 
 /** Turns one stream-json line into adapter events and tracks the turn lifecycle (D-101). */
@@ -397,6 +438,18 @@ class ClaudeChatSession implements ChatSession {
       this.#sessionId = this.#parser.sessionId ?? this.#sessionId;
       return;
     }
+    if (record.type !== "result") {
+      const note = taskNotification(raw);
+      if (note !== undefined) {
+        // A completed background task reports here; its launch result already settled.
+        this.#completeBackground(note.taskId);
+        if (this.#phase === "idle") this.#beginBackground();
+        this.#parser.line(raw);
+        this.#sessionId = this.#parser.sessionId ?? this.#sessionId;
+        this.#armBackgroundSettle();
+        return;
+      }
+    }
     if (record.type === "result") {
       if (this.#ignoreNextResult) {
         this.#ignoreNextResult = false;
@@ -447,27 +500,70 @@ class ClaudeChatSession implements ChatSession {
     if (event.type === "tool" && event.id !== undefined) {
       if (event.status === "running") {
         const background = runsInBackground(event.input);
-        this.#open.set(event.id, {
+        const call: OpenCall = {
           tool: event.name,
+          input: event.input,
+          meta: eventMeta(event),
           subagent: event.kind === "subagent" && !background,
           background,
           startedAt: Date.now(),
-        });
-        if (background) {
-          this.#background.set(event.id, {
-            tool: event.name,
-            subagent: false,
-            background: true,
-            startedAt: Date.now(),
-          });
-        }
+        };
+        this.#open.set(event.id, call);
+        // The same object is in both maps, so the launch result can name the task id.
+        if (background) this.#background.set(event.id, call);
       } else {
+        const call = this.#open.get(event.id);
         this.#open.delete(event.id);
-        this.#background.delete(event.id);
+        if (call?.background === true) {
+          // Claude Code settles a background call at launch with a confirmation. The task
+          // keeps running; only its task notification ends it (D-101).
+          const taskId = taskIdFromText(event.result ?? "");
+          if (taskId !== undefined) call.taskId = taskId;
+        } else {
+          this.#background.delete(event.id);
+        }
       }
     }
     this.#emit({ event });
     if (event.type === "tool" && event.status !== "running") this.#maybeComplete();
+  }
+
+  /** Removes the background task a task notification reported; the oldest matches a bare one. */
+  #completeBackground(taskId?: string): void {
+    if (this.#background.size === 0) return;
+    if (taskId !== undefined) {
+      for (const [id, call] of this.#background) {
+        if (call.taskId === taskId) {
+          this.#background.delete(id);
+          return;
+        }
+      }
+    }
+    let oldest: [string, OpenCall] | undefined;
+    for (const entry of this.#background) {
+      if (taskId !== undefined && entry[1].taskId !== undefined) continue;
+      if (oldest === undefined || entry[1].startedAt < oldest[1].startedAt) oldest = entry;
+    }
+    if (oldest !== undefined) this.#background.delete(oldest[0]);
+  }
+
+  /** Settles every open call when the process dies; no further event can arrive. */
+  #interruptOpenCalls(): void {
+    for (const [id, call] of this.#open) {
+      this.#emit({
+        event: {
+          type: "tool",
+          id,
+          name: call.tool,
+          summary: "",
+          input: call.input,
+          status: "interrupted",
+          ...call.meta,
+        },
+      });
+    }
+    this.#open.clear();
+    this.#background.clear();
   }
 
   /** Ends the turn on the harness result, once no foreground subagent call is open. */
@@ -494,13 +590,18 @@ class ClaudeChatSession implements ChatSession {
     if (pid !== undefined) stopTrackingProcess(pid);
     this.#child = undefined;
     this.#clearTimers();
-    if (this.#phase !== "idle" && this.#pendingResult === undefined) {
+    if (this.#phase !== "idle") {
+      // A dead process sends no tool_result: settle every open call, then finish with the
+      // result it already reported. Otherwise a pending result would hang the turn (R2).
+      const pending = this.#pendingResult;
+      this.#interruptOpenCalls();
       this.#finish(
-        this.#stopping
-          ? fallbackResult("cancelled", this.#tokens(), "cancelled", { exitCode: code })
-          : fallbackResult("error", this.#tokens(), "the harness process exited", {
-              exitCode: code,
-            }),
+        pending ??
+          (this.#stopping
+            ? fallbackResult("cancelled", this.#tokens(), "cancelled", { exitCode: code })
+            : fallbackResult("error", this.#tokens(), "the harness process exited", {
+                exitCode: code,
+              })),
       );
     }
     this.#phase = "idle";

@@ -1102,10 +1102,22 @@ function createThreadChat(
     return { prompt, switched, cold, ...(resume === undefined ? {} : { resume }) };
   }
 
+  /** Stops the thread's live process and forgets it; the next live turn starts it again. */
+  async function reapLiveSession(): Promise<void> {
+    if (session === undefined) return;
+    const previous = session;
+    session = undefined;
+    sessionKey = undefined;
+    await previous.stop();
+  }
+
   /** One turn on today's per-turn CLI process (Codex and OpenCode, D-101). */
   async function runTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
     try {
       const { prompt, resume } = await prepareTurn(t, live, text);
+      // D-101: a switch to the per-turn transport reaps the thread's live Claude Code
+      // process, so a later switch back starts a new cold session, not the old conversation.
+      await reapLiveSession();
       const task: Task = {
         id: `coordinator-chat-${live.turnId}`,
         title: "Coordinator chat",
@@ -1173,21 +1185,12 @@ function createThreadChat(
   /** The thread's live session, started or restarted for this turn (D-101). */
   async function ensureSession(t: ThreadStore, live: LiveTurn): Promise<ChatSession | undefined> {
     if (typeof options.session !== "function" || live.harness !== "claude-code") {
-      if (session !== undefined) {
-        const previous = session;
-        session = undefined;
-        sessionKey = undefined;
-        await previous.stop();
-      }
+      await reapLiveSession();
       return undefined;
     }
     const { model, effort } = configOnHarness(live.agent, live.harness);
     const key = `${live.harness}|${model ?? ""}|${effort ?? ""}`;
-    if (session !== undefined && sessionKey !== key) {
-      const previous = session;
-      session = undefined;
-      await previous.stop();
-    }
+    if (session !== undefined && sessionKey !== key) await reapLiveSession();
     if (session === undefined) {
       const factory: ChatSessionFactory = options.session as ChatSessionFactory;
       const created = factory({
