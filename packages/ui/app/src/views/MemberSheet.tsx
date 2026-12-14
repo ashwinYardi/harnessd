@@ -42,6 +42,7 @@ import { Switch } from "../components/ui/switch.tsx";
 import { cn } from "../lib/cn.ts";
 import { tokens } from "../lib/format.ts";
 import { selectedProject } from "../lib/projects.ts";
+import { isCoordinator } from "../lib/roles.ts";
 import type { ShellContext } from "../lib/route.ts";
 import {
   readHarnesses,
@@ -650,6 +651,7 @@ export function MemberSheet({
       {agentView && (
         <AgentAvatar
           agentRole={agentView.role}
+          kind={agentView.kind}
           character={agentView.character}
           name={agentView.name}
           size={56}
@@ -660,7 +662,7 @@ export function MemberSheet({
         <span className="team-name block truncate" data-slot="sheet-name">
           {agentName}
         </span>
-        {agentView && <RoleChip agentRole={agentView.role} />}
+        {agentView && <RoleChip agentRole={agentView.role} kind={agentView.kind} />}
         {agentView && (
           <span className="flex items-center gap-1 text-muted-foreground text-xs">
             <HarnessName harness={agentView.harness} />
@@ -911,7 +913,7 @@ export function MemberSheet({
               ...(clearEffort ? { effort: "" } : {}),
             });
           }}
-          readOnlyOnly={member.role === "coordinator"}
+          readOnlyOnly={isCoordinator(member)}
           teamReady={!busy}
           value={value}
         />

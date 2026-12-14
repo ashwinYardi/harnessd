@@ -1,29 +1,23 @@
 // Pure helpers for the Team view (MET-227), kept out of Team.tsx so node:test can run
 // them without a DOM.
 import {
-  AGENT_ROLES,
   type ChainStep,
   type HarnessCard,
   type HarnessId,
   harnessName,
   SETUP_HARNESSES,
 } from "@harnessd/shared";
+import { byKindOrder, type RoleRow, roleOptions } from "../../lib/roles.ts";
 
-/** The role select's options, in role order: coordinator, builders, QA, reviewer (D-010). */
-export const ROLE_OPTIONS = AGENT_ROLES;
-
-function roleRank(role: string): number {
-  const i = (ROLE_OPTIONS as readonly string[]).indexOf(role);
-  return i === -1 ? ROLE_OPTIONS.length : i;
-}
+/** The role select's options: the Project's roles from GET /api/roles, in role order (D-101). */
+export const ROLE_OPTIONS = (roles?: readonly RoleRow[], current?: string): string[] =>
+  roleOptions(roles, current);
 
 /**
- * Rows in role order, so the reviewer lists after QA whatever order the config layers
- * merged in (MET-227). Stable: rows with the same role keep the order they arrived in.
+ * Rows in kind order, so the reviewer lists after QA whatever order the config layers
+ * merged in (MET-227, D-101). Stable: rows with the same role keep the order they arrived in.
  */
-export function byRoleOrder<T extends { role: string }>(rows: readonly T[]): T[] {
-  return [...rows].sort((a, b) => roleRank(a.role) - roleRank(b.role));
-}
+export const byRoleOrder = byKindOrder;
 
 /** One fallback step as GET /api/team and POST /api/team carry it; model "" is the default. */
 export interface FallbackStep {

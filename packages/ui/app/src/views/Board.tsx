@@ -11,7 +11,7 @@
 // FLIPs from its old place to its new one and the cards under it slide, and a move into a
 // closed rail flies to the rail and then leaves the list. Reduced motion shows every end
 // state at once.
-import type { AgentRole, BoardIssue } from "@harnessd/shared";
+import type { AgentRole, BoardIssue, RoleKind } from "@harnessd/shared";
 import { BotIcon, PlusIcon } from "lucide-react";
 import {
   type DragEvent,
@@ -62,6 +62,7 @@ import { sinceText } from "../lib/format.ts";
 import { IdempotencyKeys, type MoveInput, moveIssue, writeFailure } from "../lib/issue-writes.ts";
 import { useNow } from "../lib/now.ts";
 import type { PinOptions } from "../lib/pin.ts";
+import { agentKind } from "../lib/roles.ts";
 import type { ShellContext } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
 import { mergesToday } from "../lib/studio.ts";
@@ -506,7 +507,7 @@ function BoardRail({
 }: {
   column: Lane;
   /** The Done rail's stack: today's merge authors, newest first (personas.md, "Shipped"). */
-  stack: ReadonlyArray<{ name: string; role: AgentRole; character?: string }>;
+  stack: ReadonlyArray<{ name: string; role: AgentRole; kind?: RoleKind; character?: string }>;
   onToggle: () => void;
   onDropRail: (event: DragEvent<HTMLElement>, columnId: ColumnId) => void;
 }) {
@@ -552,6 +553,7 @@ function BoardRail({
             <span className={index > 0 ? "-mt-1.5" : undefined} key={mate.name}>
               <AgentAvatar
                 agentRole={mate.role}
+                kind={mate.kind}
                 character={mate.character}
                 name={mate.name}
                 ringEnter={false}
@@ -971,7 +973,7 @@ export function Board({ api, holds, setViewCommands, projects }: ShellContext) {
   const progressColumn = laneOf("in-progress");
   const reviewColumn = laneOf("in-review");
   const doneColumn = laneOf("done");
-  const reviewer = agents?.find((a) => a.role === "reviewer") ?? { name: "reviewer" };
+  const reviewer = agents?.find((a) => agentKind(a) === "reviewer") ?? { name: "reviewer" };
   const columnProps = {
     draggingKey,
     feet,

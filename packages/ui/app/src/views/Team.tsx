@@ -31,8 +31,8 @@ import {
   AgentAvatar,
   type AgentAvatarState,
   AgentStateLamp,
-  ROLE_LABEL,
   RoleChip,
+  roleLabel,
 } from "../components/agent-avatar.tsx";
 import { IssueDetailPane } from "../components/board/IssueDetailPane.tsx";
 import { listsModels, type ModelList, modelListFrom } from "../components/model-menus.tsx";
@@ -53,6 +53,7 @@ import { clockTime, duration, tokens } from "../lib/format.ts";
 import { agentLimit, limitParts, limitText } from "../lib/limits.ts";
 import { useNow } from "../lib/now.ts";
 import { selectedProject } from "../lib/projects.ts";
+import { isCoordinator } from "../lib/roles.ts";
 import { hrefFor, type ShellContext } from "../lib/route.ts";
 import { mergesToday } from "../lib/studio.ts";
 import { ROUTES } from "../routes.tsx";
@@ -150,7 +151,7 @@ function StateLine({
   // generic run count. Until the first state lands it keeps the generic line. 'waiting
   // on you' is a link to the open question card.
   if (
-    agent.role === "coordinator" &&
+    isCoordinator(agent) &&
     coordinator !== undefined &&
     (coordinator.state !== "idle" || agent.failed === undefined)
   ) {
@@ -408,8 +409,8 @@ function TokenMeter({ used, limit }: { used: number; limit: number }) {
 /** The run slot's one line with no run: what happens next, never a repeat of the head. */
 function noRunText(agent: AgentView, hold: HarnessLimit | undefined): string {
   // The coordinator takes no issue from Ready; its live state line says what it does.
-  if (agent.role === "coordinator") return "No run in flight.";
-  const next = `the loop gives ${agent.name} the next ${ROLE_LABEL[agent.role]} issue in Ready.`;
+  if (isCoordinator(agent)) return "No run in flight.";
+  const next = `the loop gives ${agent.name} the next ${roleLabel(agent.role)} issue in Ready.`;
   if (hold) return `No run ${limitParts(hold).until}. Then ${next}`;
   return `No run. ${next.charAt(0).toUpperCase()}${next.slice(1)}`;
 }
@@ -821,7 +822,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
 
   // Each card's state, once per render: the character, the lamp and the toolbar count agree.
   const stateOf = (agent: AgentView): AgentAvatarState =>
-    agent.role === "coordinator" && coordinator !== undefined
+    isCoordinator(agent) && coordinator !== undefined
       ? coordinator.state === "idle" && agent.failed !== undefined
         ? agentCardState(agent, holds, { paused, setup }, issues)
         : coordinatorAvatarState(coordinator)
@@ -995,12 +996,12 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                       className="col-start-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 self-start"
                       data-slot="team-meta"
                     >
-                      <RoleChip agentRole={agent.role} />
+                      <RoleChip agentRole={agent.role} kind={agent.kind} />
                       <FallbackMark agent={agent} />
                       <StateLine
                         agent={agent}
                         className="min-w-0"
-                        coordinator={agent.role === "coordinator" ? coordinator : undefined}
+                        coordinator={isCoordinator(agent) ? coordinator : undefined}
                         holds={holds}
                         issues={issues}
                         paused={paused}
@@ -1031,7 +1032,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                           clearEffort,
                         )
                       }
-                      readOnlyOnly={agent.role === "coordinator"}
+                      readOnlyOnly={isCoordinator(agent)}
                       teamReady={!savePending && rowOf(agent.name) !== undefined}
                       value={value}
                     />

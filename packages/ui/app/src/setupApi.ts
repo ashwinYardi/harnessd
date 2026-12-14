@@ -15,6 +15,7 @@ import type {
   ModelCheckAnswer,
   ProjectSecretAnswer,
   RecheckAnswer,
+  Role,
   SetupHarnessId,
   TeamAgent,
   TeamLimits,
@@ -122,6 +123,12 @@ export const readTeam = (project?: string | undefined) =>
     /** The installed, enabled skills and the roles that keep each (MET-396). */
     skills?: TeamSkill[];
   }>(scopedPath("/api/team", project));
+/**
+ * GET /api/roles (D-101): the merged roles in role order, presets first. `project` reads the
+ * Project's own roles at /api/projects/<name>/roles; undefined is the legacy loop's route.
+ */
+export const readRoles = (project?: string | undefined) =>
+  request<{ roles: Role[]; revision: string }>(scopedPath("/api/roles", project));
 /** POST /api/limits/token-budget (D-089): a 409 `stale_limits` means the revision is old. */
 export const saveTokenBudget = (body: TokenBudgetBody, project?: string | undefined) =>
   post<TokenBudgetAnswer>(scopedPath("/api/limits/token-budget", project), body);

@@ -6,6 +6,15 @@
 export const ROLE_KINDS = ["builder", "reviewer", "qa", "advisor", "coordinator"] as const;
 export type RoleKind = (typeof ROLE_KINDS)[number];
 
+/** The kinds in role order: coordinator, builders, QA, reviewer, then advisors (D-010). */
+export const ROLE_KIND_ORDER: readonly RoleKind[] = [
+  "coordinator",
+  "builder",
+  "qa",
+  "reviewer",
+  "advisor",
+];
+
 export function isRoleKind(value: string): value is RoleKind {
   return (ROLE_KINDS as readonly string[]).includes(value);
 }
@@ -20,8 +29,8 @@ export const ROLE_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 export const PRESET_ROLE_NAMES = ["coordinator", "backend", "frontend", "qa", "reviewer"] as const;
 export type PresetRoleName = (typeof PRESET_ROLE_NAMES)[number];
 
-/** Temporary compatibility alias for the UI, which the frontend part moves to RoleName. */
-export type AgentRole = PresetRoleName;
+/** An agent's role: any role name the merged roles hold (D-101). */
+export type AgentRole = RoleName;
 
 /** The preset names as an object, so other modules never write a preset role string. */
 export const ROLE_PRESET_NAMES: Readonly<Record<PresetRoleName, PresetRoleName>> = {
@@ -31,9 +40,6 @@ export const ROLE_PRESET_NAMES: Readonly<Record<PresetRoleName, PresetRoleName>>
   qa: "qa",
   reviewer: "reviewer",
 };
-
-/** Temporary compatibility export for the UI, which the frontend part removes. */
-export const AGENT_ROLES = PRESET_ROLE_NAMES;
 
 /**
  * The default skill pack (D-016), in the order the old withheld lists used, then the rest.
@@ -328,10 +334,28 @@ export function roleHasUiArea(role: Pick<Role, "areas"> | undefined): boolean {
 
 /** True when the name is one of the five preset role names. */
 export function isPresetRoleName(value: string): value is PresetRoleName {
-  return value in PRESET_ROLES;
+  return Object.hasOwn(PRESET_ROLES, value);
 }
 
 /** Every pack skill a role leaves out through the harness flags (D-064). */
 export function withheldSkillsFor(allowed: readonly string[]): string[] {
   return PACK_SKILL_NAMES.filter((name) => !allowed.includes(name));
+}
+
+/** The preset whose look stands for each kind; an advisor reads, so it wears the reviewer's. */
+const KIND_LOOK: Readonly<Record<RoleKind, PresetRoleName>> = {
+  coordinator: "coordinator",
+  builder: "backend",
+  qa: "qa",
+  reviewer: "reviewer",
+  advisor: "reviewer",
+};
+
+/**
+ * The preset whose gel and mark a role wears (D-079, D-101): a preset wears its own, any
+ * other role the preset of its kind. A role with no known kind wears the backend look.
+ */
+export function rolePresetLook(role: string | undefined, kind?: RoleKind): PresetRoleName {
+  if (role !== undefined && isPresetRoleName(role)) return role;
+  return kind === undefined ? "backend" : KIND_LOOK[kind];
 }

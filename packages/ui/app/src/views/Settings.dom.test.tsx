@@ -17,6 +17,9 @@ let gate: Promise<void> | undefined;
 /** The Projects GET /api/projects answers (MET-1037); empty is the legacy loop. */
 let projects: Array<{ name: string; repos: string[]; workingRepo: string; state: string }> = [];
 let calls: string[];
+/** GET /api/roles rows (D-101); undefined answers as an older daemon: no roles key. */
+let roleRows: Array<{ name: string; kind: string }> | undefined;
+let teamRows: Array<{ name: string; role: string; harness: string; model: string }>;
 let container: HTMLDivElement | undefined;
 let root: Root | undefined;
 
@@ -47,9 +50,15 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
     if (rest === "/task-source") return json({ source: "linear", configured: "linear" });
     if (rest === "/linear/adoption")
       return json({ team_id: "OPS", states: { ready: "Todo" }, adopted: true });
+    if (rest === "/roles")
+      return json(roleRows === undefined ? {} : { roles: roleRows, revision: "x" });
+    if (rest === "/team" && init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { agents: typeof teamRows };
+      return json({ agents: body.agents, synced: [] });
+    }
     if (rest === "/team")
       return json({
-        agents: TEAM,
+        agents: teamRows,
         revision: "r1",
         limits: {
           token_budget: { S: 1000000, M: 4000000 },
@@ -143,6 +152,8 @@ beforeEach(() => {
   loopExtra = {};
   calls = [];
   projects = [];
+  roleRows = undefined;
+  teamRows = TEAM;
   vi.stubGlobal(
     "EventSource",
     class {
@@ -485,4 +496,83 @@ test("Project Team shows the token budget and opens each member's sheet (QA C1)"
   // The sheet holds the token budget editor and the D-086 save toggle, unchanged.
   expect(pane.textContent).toContain("Save token budget");
   expect(pane.textContent).toContain("All repos");
+});
+
+// --- MET-1065: the role picker lists the Project's roles (D-101) ---------------------
+
+const PROJECT_ROLES = [
+  { name: "coordinator", kind: "coordinator" },
+  { name: "backend", kind: "builder" },
+  { name: "frontend", kind: "builder" },
+  { name: "qa", kind: "qa" },
+  { name: "reviewer", kind: "reviewer" },
+  { name: "docs", kind: "builder" },
+];
+
+/** The options the open select of one labelled trigger lists, in order. */
+async function optionsOf(label: string): Promise<string[]> {
+  const trigger = document.querySelector<HTMLButtonElement>(`[aria-label="${label}"]`);
+  await act(async () => {
+    trigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  const popup = trigger?.getAttribute("aria-controls");
+  const items = popup
+    ? [
+        ...(document
+          .getElementById(popup)
+          ?.querySelectorAll<HTMLElement>('[data-slot="select-item"]') ?? []),
+      ]
+    : [];
+  return items.map((el) => el.textContent ?? "");
+}
+
+test("the role picker lists the Project's roles, and an agent on a new role saves (MET-1065)", async () => {
+  projects = PROJECT_ROWS;
+  roleRows = PROJECT_ROLES;
+  teamRows = [
+    { name: "coordinator", role: "coordinator", harness: "claude-code", model: "" },
+    { name: "qa", role: "qa", harness: "claude-code", model: "" },
+    { name: "writer", role: "docs", harness: "claude-code", model: "" },
+  ];
+  await renderAt("#/p/web/settings/team");
+  expect(calls).toContain("GET /api/projects/web/roles");
+  // Kind order: the docs builder lists before QA.
+  const names = [...(container?.querySelectorAll<HTMLElement>("tbody tr") ?? [])]
+    .map((r) => r.querySelector("td")?.textContent ?? "")
+    .filter((t) => t !== "");
+  expect(names.findIndex((t) => t.includes("writer"))).toBeLessThan(
+    names.findIndex((t) => t.includes("qa")),
+  );
+  // The writer's chip names its own role.
+  expect(container?.textContent).toContain("Docs");
+  expect(await optionsOf("Role of writer")).toEqual([
+    "coordinator",
+    "backend",
+    "frontend",
+    "qa",
+    "reviewer",
+    "docs",
+  ]);
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  });
+  // A model edit makes the table dirty; its save passes the team check and posts.
+  const model = container?.querySelector<HTMLInputElement>('[aria-label="Model of writer"]');
+  await act(async () => {
+    if (model) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(model, "m1");
+      model.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  const save = [...(container?.querySelectorAll("button") ?? [])].find((b) =>
+    b.textContent?.includes("Save and sync"),
+  );
+  await act(async () => {
+    save?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  for (let i = 0; i < 3; i++) await settle();
+  expect(container?.textContent).not.toContain("Pick a role");
+  expect(calls).toContain("POST /api/projects/web/team");
 });

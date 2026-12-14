@@ -9,20 +9,8 @@ const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const PRESETS = ["coordinator", "backend", "frontend", "qa", "reviewer", "advisor"];
 const PRESET_SET = new Set(PRESETS);
 
-/** Files the frontend part still moves to kind checks or dynamic roles (MET-1064). */
-const TEMPORARY_UI_ALLOWLIST = new Set([
-  "packages/ui/app/src/views/Board.tsx",
-  "packages/ui/app/src/views/Team.tsx",
-  "packages/ui/app/src/views/MemberSheet.tsx",
-  "packages/ui/app/src/views/settings/team.ts",
-  "packages/ui/app/src/components/studio/TeamPanel.tsx",
-  "packages/ui/app/src/components/coordinator-thread.tsx",
-  "packages/ui/app/src/lib/log.ts",
-  "packages/ui/app/src/lib/chatCards.ts",
-]);
-
 /** The preset module is the one source file that names a fixed role. */
-const ALLOWED = new Set(["packages/shared/src/roles.ts", ...TEMPORARY_UI_ALLOWLIST]);
+const ALLOWED = new Set(["packages/shared/src/roles.ts"]);
 
 /** Replaces comments with spaces, keeping string literals and line numbers (D-101 scan). */
 function stripComments(text: string): string {
@@ -175,7 +163,7 @@ async function sourceFiles(dir: string): Promise<string[]> {
   return out;
 }
 
-test("no source outside the presets and the temporary UI allowlist compares fixed role names (MET-1064)", async () => {
+test("no source outside the presets module compares fixed role names (MET-1064, MET-1065)", async () => {
   const roots = [
     "packages/cli/src",
     "packages/daemon/src",
@@ -197,11 +185,4 @@ test("no source outside the presets and the temporary UI allowlist compares fixe
     [],
     `Fixed role names found outside the presets:\n${findings.join("\n")}`,
   );
-});
-
-test("the temporary UI allowlist still names real files", async () => {
-  for (const rel of TEMPORARY_UI_ALLOWLIST) {
-    const text = await readFile(join(ROOT, rel), "utf8");
-    assert.ok(text.length > 0, rel);
-  }
 });

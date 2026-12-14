@@ -2,26 +2,32 @@
 // row has the avatar at 40 px, the name, the role, a state lamp with a word, plus the issue,
 // elapsed time and tokens while working, or 'until HH:MM' while limited. The coordinator's
 // state comes from its own live state (MET-315). Only stream events set a state.
-import type { AgentView, BoardIssue, CoordinatorStateView, HarnessLimit } from "@harnessd/shared";
+import type {
+  AgentView,
+  BoardIssue,
+  CoordinatorStateView,
+  HarnessLimit,
+  RoleKind,
+} from "@harnessd/shared";
 import type { ReactNode } from "react";
 import { type AgentCardState, agentCardState, agentStateWord } from "../../lib/agentState.ts";
 import { coordinatorStateText } from "../../lib/coordinator.ts";
 import { tokens } from "../../lib/format.ts";
 import { agentLimit } from "../../lib/limits.ts";
+import { byKindOrder, isCoordinator } from "../../lib/roles.ts";
 import { coordinatorCardState, localClock, span, teamWorking } from "../../lib/studio.ts";
-import { AgentAvatar, AgentStateLamp } from "../agent-avatar.tsx";
+import { AgentAvatar, AgentStateLamp, roleLabel } from "../agent-avatar.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { Panel, PanelHead } from "./panel.tsx";
 
-const ROLE_LABEL = {
-  coordinator: "Coordinator",
-  backend: "Backend",
-  frontend: "Frontend",
-  reviewer: "Reviewer",
-  qa: "QA",
-} as const;
-
-const ROLE_ORDER = ["coordinator", "backend", "frontend", "reviewer", "qa"] as const;
+/** The prototype's kind order: coordinator, builders, reviewer, QA, then advisors (D-075). */
+const STUDIO_KIND_ORDER: readonly RoleKind[] = [
+  "coordinator",
+  "builder",
+  "reviewer",
+  "qa",
+  "advisor",
+];
 
 interface Mate {
   agent: AgentView;
@@ -39,16 +45,12 @@ export function teamRows(
   coordinator: CoordinatorStateView | undefined,
   now: Date,
 ): Mate[] {
-  // The prototype's order: coordinator, backend, frontend, reviewer, qa; a second teammate
-  // of a role follows its role, in roster order.
-  const rank = (a: AgentView) => ROLE_ORDER.indexOf(a.role);
-  const ordered = agents
-    .map((agent, i) => ({ agent, i }))
-    .sort((a, b) => rank(a.agent) - rank(b.agent) || a.i - b.i)
-    .map(({ agent }) => agent);
+  // The prototype's order: coordinator, builders (backend, frontend, then other builder
+  // roles), reviewer, qa; a second teammate of a role follows its role, in roster order.
+  const ordered = byKindOrder(agents, undefined, STUDIO_KIND_ORDER);
   return ordered.map((agent): Mate => {
     if (
-      agent.role === "coordinator" &&
+      isCoordinator(agent) &&
       coordinator !== undefined &&
       (coordinator.state !== "idle" || agent.failed === undefined)
     ) {
@@ -116,6 +118,7 @@ export function TeamPanel({
             >
               <AgentAvatar
                 agentRole={mate.agent.role}
+                kind={mate.agent.kind}
                 character={mate.agent.character}
                 name={mate.agent.name}
                 ringEnter={false}
@@ -126,7 +129,7 @@ export function TeamPanel({
                 <p className="flex items-baseline gap-2">
                   <b className="truncate font-[650]">{mate.agent.name}</b>
                   <span className="text-meta text-muted-foreground">
-                    {ROLE_LABEL[mate.agent.role]}
+                    {roleLabel(mate.agent.role)}
                   </span>
                 </p>
                 <p className="flex min-w-0 items-center gap-1.5 text-meta">

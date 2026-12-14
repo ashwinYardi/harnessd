@@ -14,7 +14,7 @@ import {
 } from "./team.ts";
 
 test("the role select offers reviewer after qa, in role order", () => {
-  assert.deepEqual([...ROLE_OPTIONS], ["coordinator", "backend", "frontend", "qa", "reviewer"]);
+  assert.deepEqual(ROLE_OPTIONS(), ["coordinator", "backend", "frontend", "qa", "reviewer"]);
 });
 
 test("the table lists rows in role order, reviewer after qa", () => {
@@ -30,6 +30,27 @@ test("the table lists rows in role order, reviewer after qa", () => {
     rows.map((r) => r.name),
     // Same-role rows keep the order they arrived in (docs-writer, then api).
     ["coordinator", "docs-writer", "api", "frontend", "qa", "reviewer"],
+  );
+});
+
+test("the role select lists a Project role that is not a preset (D-101)", () => {
+  const roles = [
+    { name: "coordinator", kind: "coordinator" as const },
+    { name: "backend", kind: "builder" as const },
+    { name: "docs", kind: "builder" as const },
+  ];
+  assert.deepEqual(ROLE_OPTIONS(roles), ["coordinator", "backend", "docs"]);
+});
+
+test("a docs builder lists with the builders, before QA (D-101)", () => {
+  const rows = byRoleOrder([
+    { name: "qa", role: "qa" },
+    { name: "writer", role: "docs", kind: "builder" as const },
+    { name: "coordinator", role: "coordinator" },
+  ]);
+  assert.deepEqual(
+    rows.map((r) => r.name),
+    ["coordinator", "writer", "qa"],
   );
 });
 

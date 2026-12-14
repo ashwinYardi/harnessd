@@ -34,6 +34,7 @@ test("isProjectRoute knows the Project routes and leaves the global ones", () =>
     "/api/loop",
     "/api/start",
     "/api/team",
+    "/api/roles",
     "/api/limits/token-budget",
   ]) {
     assert.equal(isProjectRoute(path), true, path);
@@ -69,6 +70,7 @@ test("scopedPath names the Project for one Project and for many", () => {
     scopedPath("/api/coordinator/messages?after=3", "web"),
     "/api/projects/web/coordinator/messages?after=3",
   );
+  assert.equal(scopedPath("/api/roles", "web"), "/api/projects/web/roles");
   assert.equal(
     scopedPath("/api/limits/token-budget", "web"),
     "/api/projects/web/limits/token-budget",
