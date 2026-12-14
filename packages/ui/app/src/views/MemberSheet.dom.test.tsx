@@ -746,3 +746,45 @@ test("the sheet's check runs in the selected Project, the one the save writes to
   ]);
   expect(posts.filter((p) => p.path === "/api/projects/web/team")).toHaveLength(1);
 });
+
+test("the sheet's role picker lists the Project's roles, and a docs pick saves (MET-1065 QA C1)", async () => {
+  reads["/api/roles"] = {
+    roles: [
+      { name: "coordinator", kind: "coordinator" },
+      { name: "backend", kind: "builder" },
+      { name: "frontend", kind: "builder" },
+      { name: "qa", kind: "qa" },
+      { name: "reviewer", kind: "reviewer" },
+      { name: "docs", kind: "builder" },
+    ],
+    revision: "x",
+  };
+  await renderTeam();
+  await openSheet();
+  const trigger = sheet()?.querySelector<HTMLButtonElement>('button[aria-label="Role of backend"]');
+  expect(trigger?.querySelector("[data-agent-role]")?.textContent).toBe("Backend");
+  await act(async () => {
+    trigger?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  });
+  await tick();
+  const items = [...document.querySelectorAll<HTMLElement>('[data-slot="select-item"]')];
+  expect(items.map((el) => el.textContent)).toEqual([
+    "Coordinator",
+    "Backend",
+    "Frontend",
+    "QA",
+    "Reviewer",
+    "Docs",
+  ]);
+  const docs = items.find((el) => el.textContent === "Docs");
+  await act(async () => {
+    docs?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    docs?.click();
+  });
+  await tick();
+  // The pick passes the team check against the Project's roles and goes out with the revision.
+  const body = teamPosts()[0]?.body as { revision: string; agents: Array<Record<string, unknown>> };
+  expect(body.revision).toBe("r1");
+  expect(body.agents.find((a) => a.name === "backend")?.role).toBe("docs");
+  expect(body.agents.find((a) => a.name === "coordinator")?.role).toBe("coordinator");
+});
