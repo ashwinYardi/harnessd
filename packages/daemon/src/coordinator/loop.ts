@@ -63,6 +63,7 @@ import type { TaskWorktrees, WorktreeKeepReason } from "../worktrees/index.ts";
 import { coordinatorRunOf } from "./coordinator-state.ts";
 import { createFileDecisionSink, type DecisionSink, workspaceVaultDir } from "./decisions.ts";
 import {
+  agentForKind,
   agentForRole,
   briefDoneWhen,
   budgetMs,
@@ -3451,7 +3452,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     report: TickReport,
   ): Promise<void> {
     if (pausedNow) return;
-    const agentName = agentForRole(config, role);
+    const agentName = qa === undefined ? agentForRole(config, role) : agentForKind(config, "qa");
     if (agentName === undefined) {
       log(`${issue.key}: no agent has role ${role}`);
       return;
@@ -4389,7 +4390,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     shouldGrill: boolean,
     knownChildren?: LinkedIssue[],
   ): Promise<void> {
-    const name = agentForRole(config, "coordinator");
+    const name = agentForKind(config, "coordinator");
     if (name === undefined) {
       log("no agent has role coordinator");
       return;
@@ -4571,7 +4572,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // The plan re-resolves the coordinator at its start (QA case C1): the grill in
       // flight kept the harness and model it started with, and a team save or a switch
       // during the grill must reach the next coordinator run.
-      const planName = agentForRole(config, "coordinator");
+      const planName = agentForKind(config, "coordinator");
       if (planName === undefined) {
         log("no agent has role coordinator");
         return;
@@ -5173,7 +5174,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         // A grill, plan, review-decision or triage run is the coordinator's `working`
         // state (MET-315). Its task id names both.
         const work = coordinatorRunOf(task.id);
-        const agent = agentForRole(config, "coordinator");
+        const agent = agentForKind(config, "coordinator");
         const issueKey = issueKeyOf(task.id);
         const recordFailure = agent === undefined ? undefined : trackFailure(agent, issueKey);
         if (work !== undefined) {
@@ -5842,7 +5843,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const now = clock.now();
     const s = state;
     if (s === undefined) return { lanes: [], merges: [], at: now.toISOString() };
-    const coordinator = agentForRole(config, "coordinator");
+    const coordinator = agentForKind(config, "coordinator");
     const limits = activeLimits(holdMap(), now);
     // Loop writes succeed before the cached board sees them. A later board read supersedes them.
     const fetchedAt = Date.parse(board.fetchedAt ?? "");
@@ -5872,15 +5873,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       ...(coordinator === undefined ? {} : { coordinator }),
       limits,
       heldHarness(id, stop) {
-        const role =
+        const part = partRole(id);
+        const name =
           stop === "plan"
-            ? "coordinator"
+            ? agentForKind(config, "coordinator")
             : stop === "qa"
-              ? "qa"
+              ? agentForKind(config, "qa")
               : stop === "review"
-                ? "reviewer"
-                : partRole(id);
-        const name = role === undefined ? undefined : agentForRole(config, role);
+                ? agentForKind(config, "reviewer")
+                : part === undefined
+                  ? undefined
+                  : agentForRole(config, part);
         if (name === undefined) return undefined;
         const main = resolveAgentConfig(config, name);
         if (chooseForRun(s, id, main).agent !== undefined) return undefined;

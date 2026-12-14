@@ -71,9 +71,12 @@ function stripComments(text: string): string {
 
 const ROLE_ENDING = /(?:^|[^A-Za-z0-9_$])(?:role|roleName|Role|RoleName)\s*$/;
 const ROLE_STARTING = /^\s*(?:[A-Za-z_$][\w$]*\??\.)*(?:role|roleName|Role|RoleName)\b/;
+const NAME_ENDING = /(?:^|[^A-Za-z0-9_$])(?:name|agentName|agent)\s*$/;
+const NAME_STARTING = /^\s*(?:[A-Za-z_$][\w$]*\??\.)*(?:name|agentName|agent)\b/;
 const COMPARE = /(===|!==|==|!=)/g;
 const LEGACY = /\b(AGENT_ROLES|PART_ROLES|isAgentRole|isPartRole)\b/g;
 const SWITCH_ROLE = /\bswitch\s*\(([^)]*\brole\w*\b[^)]*)\)/;
+const FIXED_STAGE_ARG = /\b(agentForRole|resolveAgentConfig)\s*\(\s*[^,]+,\s*["']([^"']+)["']/g;
 
 function violationsOf(path: string, text: string): string[] {
   const code = stripComments(text);
@@ -85,6 +88,12 @@ function violationsOf(path: string, text: string): string[] {
     out.push(`${path}:${lineOf(index)}: ${why}: ${(original[lineOf(index) - 1] ?? "").trim()}`);
 
   for (const m of code.matchAll(LEGACY)) report(m.index ?? 0, `uses ${m[1]}`);
+
+  for (const m of code.matchAll(FIXED_STAGE_ARG)) {
+    if (PRESET_SET.has(m[2] ?? "")) {
+      report(m.index ?? 0, `passes the fixed role "${m[2]}" to ${m[1]}`);
+    }
+  }
 
   let switchRoleUntil = -1;
   for (let i = 0; i < lines.length; i++) {
@@ -112,6 +121,12 @@ function violationsOf(path: string, text: string): string[] {
     if (left && PRESET_SET.has(left[1] ?? "") && ROLE_STARTING.test(after)) {
       report(opStart, `compares "${left[1]}" to a role`);
     }
+    if (right && PRESET_SET.has(right[1] ?? "") && NAME_ENDING.test(before)) {
+      report(opStart, `compares an agent name to "${right[1]}"`);
+    }
+    if (left && PRESET_SET.has(left[1] ?? "") && NAME_STARTING.test(after)) {
+      report(opStart, `compares "${left[1]}" to an agent name`);
+    }
   }
   return out;
 }
@@ -127,6 +142,13 @@ test("the role-name scan catches comparisons and fixed role tables", () => {
     violationsOf("x.ts", `switch (part.role) {\n  case "reviewer":\n    break;\n}`).length,
     1,
   );
+  assert.equal(violationsOf("x.ts", `agentForRole(config, "coordinator");`).length, 1);
+  assert.equal(violationsOf("x.ts", `agentForKind(config, "coordinator");`).length, 0);
+  assert.equal(violationsOf("x.ts", `resolveAgentConfig(config, "qa");`).length, 1);
+  assert.equal(violationsOf("x.ts", `if (agent.name === "coordinator") go();`).length, 1);
+  assert.equal(violationsOf("x.ts", `if ("reviewer" !== found.name) go();`).length, 1);
+  assert.equal(violationsOf("x.ts", `if (agent === "coordinator") go();`).length, 1);
+  assert.equal(violationsOf("x.ts", `if (agent.kind === "coordinator") go();`).length, 0);
 });
 
 async function sourceFiles(dir: string): Promise<string[]> {

@@ -23,7 +23,7 @@ import {
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
-import { agentForRole, budgetMs } from "./dispatch.ts";
+import { agentForKind, budgetMs } from "./dispatch.ts";
 import type { HarnessSkipReason } from "./limits.ts";
 import { HARNESS_ORDER, switchWhy } from "./limits.ts";
 import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
@@ -451,7 +451,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
   ): Promise<ReviewDecision | undefined> {
     const findings = (record.findings ?? []).filter((finding) => finding.severity === "blocking");
     if (findings.length === 0) return { decision: "fix", hints: [] };
-    const name = agentForRole(config, "coordinator");
+    const name = agentForKind(config, "coordinator");
     if (name === undefined) {
       log("no agent has role coordinator");
       return undefined;
@@ -740,7 +740,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     const max = config.limits.max_concurrent;
     const shipped = s.shipped;
     if (deps.isPaused() || s.inFlight.length >= max || shipped === undefined) return;
-    const agentName = agentForRole(config, "reviewer");
+    const agentName = agentForKind(config, "reviewer");
     if (agentName === undefined) {
       log("no agent has role reviewer");
       return;
@@ -875,7 +875,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         }
       }
       if (main === undefined) {
-        const name = agentForRole(config, "reviewer");
+        const name = agentForKind(config, "reviewer");
         if (name === undefined) {
           log("no agent has role reviewer");
           return;

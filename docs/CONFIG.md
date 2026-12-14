@@ -285,7 +285,9 @@ as global agents do (D-091). The effective role set is the valid list for `[agen
 
 The loop, adapters and prompts ask the role's **kind**, not its name: turn caps,
 reviewer/QA behavior, the advisor read-only mode, the plan's accepted builder roles, QA's
-UI area, and skill withholding all follow the role record. `harnessd ctl role` and
+UI area, and skill withholding all follow the role record. Each stage picks the first agent
+by name whose role has that kind (an agent named after the kind wins), so a Project's
+coordinator, reviewer or QA agent can use any role name of the right kind. `harnessd ctl role` and
 `GET/POST /api/roles` read and edit `[roles.<name>]` tables (docs/CTL.md, docs/API.md).
 
 ## Task source (D-087)

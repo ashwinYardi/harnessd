@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { LinkedIssue, ResolvedAgentConfig } from "@harnessd/shared";
+import type { ConfigLayer, LinkedIssue, ResolvedAgentConfig } from "@harnessd/shared";
 import { mergeLayers } from "../config/merge.ts";
 import {
+  agentForKind,
   agentForRole,
   briefDoneWhen,
   budgetMs,
@@ -118,6 +119,48 @@ test("agentForRole prefers the agent named after the role", () => {
   };
   assert.equal(agentForRole(config, "qa"), "ada");
   assert.equal(agentForRole(config, "backend"), undefined);
+});
+
+test("agentForKind finds a coordinator-kind, reviewer-kind or qa-kind agent on a custom role (MET-1064)", () => {
+  const layer: ConfigLayer = {
+    scope: "repo",
+    dir: "/repo/.harnessd",
+    settings: {},
+    agents: {},
+    rules: [],
+    skills: [],
+    mcp: {},
+    skillSettings: {},
+    roles: {
+      lead: { kind: "coordinator" },
+      checker: { kind: "reviewer" },
+      tester: { kind: "qa" },
+      docs: { kind: "builder" },
+    },
+  };
+  const config = mergeLayers([layer]);
+  const agentRow = (name: string, role: string) => ({
+    name,
+    role,
+    harness: "claude-code" as const,
+    instructions: [],
+  });
+  config.agents = {
+    lead: agentRow("lead", "lead"),
+    reviewer2: agentRow("reviewer2", "checker"),
+    tester2: agentRow("tester2", "tester"),
+    docs: agentRow("docs", "docs"),
+  };
+  assert.equal(agentForKind(config, "coordinator"), "lead");
+  assert.equal(agentForKind(config, "reviewer"), "reviewer2");
+  assert.equal(agentForKind(config, "qa"), "tester2");
+  assert.equal(agentForKind(config, "builder"), "docs");
+  // An agent named after the kind wins, keeping the preset behaviour.
+  config.agents.qa = agentRow("qa", "tester");
+  assert.equal(agentForKind(config, "qa"), "qa");
+  const empty = mergeLayers([]);
+  empty.agents = {};
+  assert.equal(agentForKind(empty, "coordinator"), undefined);
 });
 
 test("the part prompt layers the instructions and the brief; the daemon ships the work", () => {

@@ -1,8 +1,10 @@
 // The split plan: which backend and frontend parts an issue needs (SPEC "The team", D-014).
 // See docs/LOOP.md.
 import {
+  BACKEND_ROLE_AREAS,
   type Call,
   ESCALATION_TRIGGERS,
+  FRONTEND_ROLE_AREAS,
   type HarnessAdapter,
   type Issue,
   isRecord,
@@ -49,6 +51,37 @@ function expectedRoleText(names: readonly string[]): string {
   if (names.length === 0) return "a builder role";
   if (names.length === 1) return names[0] as string;
   return `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+}
+
+function joinOr(items: readonly string[]): string {
+  if (items.length <= 1) return items[0] ?? "";
+  return `${items.slice(0, -1).join(", ")} or ${items[items.length - 1]}`;
+}
+
+function joinAnd(items: readonly string[]): string {
+  if (items.length <= 1) return items[0] ?? "";
+  return `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+}
+
+function sameAreas(areas: readonly string[], expected: readonly string[]): boolean {
+  return areas.length === expected.length && areas.every((area, i) => area === expected[i]);
+}
+
+/** A role's description for the plan prompt: preset prose, or its configured file areas. */
+function roleDescription(role: Role): string {
+  if (sameAreas(role.areas, BACKEND_ROLE_AREAS)) {
+    return "daemon, CLI, adapters, integrations, shared types, docs";
+  }
+  if (sameAreas(role.areas, FRONTEND_ROLE_AREAS)) return "the UI in packages/ui/";
+  return role.areas.length > 0 ? `areas: ${role.areas.join(", ")}` : "no file areas";
+}
+
+function roleChoice(role: Role): string {
+  return `"${role.name}" (${roleDescription(role)})`;
+}
+
+function roleTitle(role: Role): string {
+  return `${role.name.charAt(0).toUpperCase()}${role.name.slice(1)}`;
 }
 
 /**
@@ -338,10 +371,13 @@ function shapeError(error: string): { ok: false; error: string; rule: "shape" } 
   return { ok: false, error, rule: "shape" };
 }
 
-/** The JSON shape the coordinator must reply with. */
-export const PLAN_REPLY_SHAPE = `{
+/** The JSON shape the coordinator must reply with, for the configured builder roles. */
+export function planReplyShape(builders: readonly Role[]): string {
+  const roles =
+    builders.length === 0 ? '"builder"' : builders.map((role) => `"${role.name}"`).join(" | ");
+  return `{
   "parts": [{
-    "role": "backend" | "frontend",
+    "role": ${roles},
     "title": "string",
     "size": "S" | "M",
     "goal": "one sentence",
@@ -360,6 +396,7 @@ export const PLAN_REPLY_SHAPE = `{
   }],
   "reason": "why the issue stayed one part, or why it split"
 }`;
+}
 
 /** A decision id: D- and three digits, as in a `docs/decisions/` file name. */
 export const DECISION_ID = /^D-\d{3}$/;
@@ -900,18 +937,57 @@ export function buildPlanPrompt({
     context.decisions.length === 0
       ? "(none)"
       : context.decisions.map((d) => `### ${d.name}\n${d.text}`).join("\n\n");
+  const builders = builderRoles(roles);
+  const uiRoles = builders.filter((role) => roleHasUiArea(role));
+  const nonUiRoles = builders.filter((role) => !roleHasUiArea(role));
+  const uiRole = uiRoles[0];
+  const firstNonUi = nonUiRoles[0];
+  const customRoles = builders.some(
+    (role) =>
+      !sameAreas(role.areas, BACKEND_ROLE_AREAS) && !sameAreas(role.areas, FRONTEND_ROLE_AREAS),
+  );
+  const roleRule = [
+    builders.length > 0
+      ? `- A part has role ${joinOr(builders.map(roleChoice))}.`
+      : "- A part has a role named in the Builder roles section.",
+    uiRole === undefined
+      ? ""
+      : ` A part that lists any file under "packages/ui/" takes the ${uiRole.name} role; a ${uiRole.name} part may also change daemon, shared and CLI files. A ${uiRole.name} part that changes a file under "packages/daemon/" adds a Verify command that runs the daemon tests (pnpm --filter @harnessd/daemon test), because its QA browses only the demo app.`,
+  ].join("");
+  const splitParts = [
+    firstNonUi !== undefined && uiRole !== undefined
+      ? `- When you split by area, the ${firstNonUi.name} part (${sameAreas(firstNonUi.areas, BACKEND_ROLE_AREAS) ? "shared types, API, daemon" : roleDescription(firstNonUi)}) comes first and blocks the ${uiRole.name} part, which builds against the merged contract.`
+      : "",
+    ...nonUiRoles
+      .filter((role) => role !== firstNonUi)
+      .map(
+        (role) =>
+          ` The ${role.name} part (${roleDescription(role)}) also comes before the ${uiRole?.name ?? "UI"} part.`,
+      ),
+    ...uiRoles
+      .filter((role) => role !== uiRole)
+      .map(
+        (role) =>
+          ` The ${role.name} part (${roleDescription(role)}) builds after the ${firstNonUi?.name ?? "first"} part.`,
+      ),
+  ].join("");
+  const docsRule = customRoles
+    ? "- Docs changes go in the part whose code they describe, or in a part for a builder role whose areas cover the documentation files."
+    : "- Docs changes go in the part whose code they describe, never in a separate docs part.";
+  const noWorkRule = `- Only plan parts with real work. An issue with no UI work gets no ${joinOr(uiRoles.map((role) => role.name)) || "UI"} part; one with only UI work gets no ${joinOr(nonUiRoles.map((role) => role.name)) || "non-UI"} part.`;
+  const qaRule = `- Set "qa" per part to the smallest scope that proves the part. "none": no QA (a part with no code, or a ${joinOr(nonUiRoles.map((role) => role.name)) || "non-UI"} part whose Verify commands and review are enough). "verify": the daemon runs the Verify commands and no QA agent runs; use it only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. "repo": a QA agent checks the part, with the repo's live app when it has one. "project": QA starts the part repo's app and every other Project repo app that has [qa] kind; use it only when this Project lists at least two repos with [qa] kind and one repo's app cannot prove the items, and then its scopeReason says why one repo's app is not enough. A ${joinOr(uiRoles.map((role) => role.name)) || "UI"} part is always "repo" or "project".`;
   const parts = [
-    "You are the harnessd coordinator. Plan the parts of this Linear issue for the Backend and Frontend agents.",
+    `You are the harnessd coordinator. Plan the parts of this Linear issue for the ${joinAnd(builders.map(roleTitle)) || "Builder"} agents.`,
     [
       "Rules:",
-      '- A part has role "backend" (daemon, CLI, adapters, integrations, shared types, docs) or "frontend" (the UI in packages/ui/). A part that lists any file under "packages/ui/" takes the frontend role; a frontend part may also change daemon, shared and CLI files. A frontend part that changes a file under "packages/daemon/" adds a Verify command that runs the daemon tests (pnpm --filter @harnessd/daemon test), because its QA browses only the demo app.',
+      roleRule,
       "- Split rule: plan ONE part by default. The ticket already is the breakdown the owner and the coordinator made while planning. Split only for a reason you state: the work will not fit one part of size M, or it has independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost (cold builder start, PR, CI, review, QA, merge, restart), and parts run one after another. Every part is at most size M (D-071).",
-      "- When you split by area, the backend part (shared types, API, daemon) comes first and blocks the frontend part, which builds against the merged contract.",
+      splitParts || "- When you split by area, order the parts by their roles' file areas.",
       "- A part lists the repo paths it changes.",
       '- Each part names one Project repo in its optional "repo" field, using one of the names in "Project repos" below. A missing field means the working repo. One part is one repo and one PR: a ticket that needs two repos splits into one part per repo, and the split chains them with blocks in plan order (the producer repo first).',
-      "- Docs changes go in the part whose code they describe, never in a separate docs part.",
+      docsRule,
       "A docs-only ticket stays one part.",
-      "- Only plan parts with real work. An issue with no UI work gets no frontend part; one with only UI work gets no backend part.",
+      noWorkRule,
       "- Each part is size S (about 30 minutes) or M (about 2 hours). L is not allowed: split larger work into more parts (D-014).",
       '- "reason" must say why the issue stayed one part or why it split, also for a one-part plan. For a split, name why: the work does not fit size M, or it has independent chunks. A plan with no reason is invalid.',
       "- harnessd adds the QA sub-issue itself; you only choose the QA scope of each part.",
@@ -921,7 +997,7 @@ export function buildPlanPrompt({
       'Set the optional "ownerGate" only when the part brief depends on an owner choice the grill could not settle. The loop will ask its non-empty "question" after the part’s blockers merge. Use one listed "trigger". Omit "options" and "recommendation" when absent. If supplied, options must list at least one non-empty choice and recommendation must be non-empty.',
       'Never write "if no pick, change nothing" or a similar instruction into a part brief.',
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
-      '- Set "qa" per part to the smallest scope that proves the part. "none": no QA (a part with no code, or a backend part whose Verify commands and review are enough). "verify": the daemon runs the Verify commands and no QA agent runs; use it only when every Done-when item names a Verify command that proves it by exit code, and the part has no UI work and no item that needs a running app, a browser or a viewport. "repo": a QA agent checks the part, with the repo\'s live app when it has one. "project": QA starts the part repo\'s app and every other Project repo app that has [qa] kind; use it only when this Project lists at least two repos with [qa] kind and one repo\'s app cannot prove the items, and then its scopeReason says why one repo\'s app is not enough. A frontend part is always "repo" or "project".',
+      qaRule,
       '- Set "review" to "no" only for a part with no code: every file it lists ends in .md or .mdx, and none is a protected path. Review is "yes" for code and for a protected path.',
       '- Set "scopeReason" to one line that explains both the review and the QA choice of the part.',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',
@@ -931,12 +1007,12 @@ export function buildPlanPrompt({
     [
       "## Builder roles",
       "Each part's role must be one of these builder roles; a part's files must match its role's areas.",
-      ...builderRoles(roles).map(
+      ...builders.map(
         (entry) =>
           `- ${entry.name}: ${entry.areas.length > 0 ? entry.areas.join(", ") : "(no areas)"}`,
       ),
     ].join("\n"),
-    `Reply with strict JSON only, no prose and no code fence, in exactly this shape:\n${PLAN_REPLY_SHAPE}`,
+    `Reply with strict JSON only, no prose and no code fence, in exactly this shape:\n${planReplyShape(builders)}`,
   ];
   if (errors !== undefined && errors.length > 0) {
     parts.push(

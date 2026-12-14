@@ -26,12 +26,23 @@ export function budgetMs(size: Size | undefined, limits: LimitsConfig): number |
   return limits.budget_minutes[s] * 60_000;
 }
 
-/** The agent that plays a role: the one named after it, else the first by name. */
+/** The agent on a part marker's role: the one named after it, else the first by name. */
 export function agentForRole(config: MergedConfig, role: RoleName): string | undefined {
   if (config.agents[role]?.role === role) return role;
   return Object.keys(config.agents)
     .sort()
     .find((name) => config.agents[name]?.role === role);
+}
+
+/**
+ * The agent that runs a stage kind (D-101): an agent named after the kind first, else the
+ * first by name whose role resolves through the merged roles table to that kind.
+ */
+export function agentForKind(config: MergedConfig, kind: RoleKind): string | undefined {
+  const names = Object.keys(config.agents).sort();
+  const matches = (name: string) => kindOf(config.agents[name]?.role, config.roles) === kind;
+  if (matches(kind)) return kind;
+  return names.find(matches);
 }
 
 /** Turn caps in code for the roles that do not use the config key (D-045, D-047). */
