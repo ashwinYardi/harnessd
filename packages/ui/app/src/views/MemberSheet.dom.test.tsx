@@ -89,6 +89,8 @@ const HARNESS_CARDS = {
 let reads: Record<string, unknown> = {};
 const posts: Array<{ path: string; body: Record<string, unknown> }> = [];
 let postAnswer: { status: number; body: unknown } | undefined;
+/** The next model check's answer (MET-1040). Default: ok. */
+let checkAnswer: unknown;
 
 const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -101,6 +103,11 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
   if (init?.method === "POST") {
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
     posts.push({ path, body });
+    if (path.endsWith("/models/check")) {
+      return new Response(JSON.stringify(checkAnswer ?? { result: "ok" }), {
+        headers: { "content-type": "application/json" },
+      });
+    }
     const answer = postAnswer ?? { status: 200, body: { agents: [], synced: [] } };
     return new Response(JSON.stringify(answer.body), {
       status: answer.status,
@@ -128,6 +135,7 @@ beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   posts.length = 0;
   postAnswer = undefined;
+  checkAnswer = undefined;
   reads = {
     "/api/agents": AGENTS,
     "/api/coordinator/state": { state: "idle", openCount: 0 },
@@ -618,4 +626,95 @@ test("an explicit no-skill member turns a skill on with a list, and all on again
   await tick();
   const first = teamPosts()[0]?.body as { agents: Array<Record<string, unknown>> };
   expect(first.agents.find((a) => a.name === "backend")?.skills).toEqual(["tdd"]);
+});
+
+// --- MET-1040: a typed model id is checked before the sheet saves it ------------------
+
+const checkPosts = () => posts.filter((p) => p.path.endsWith("/models/check"));
+const modelTrigger = () =>
+  sheet()?.querySelector<HTMLButtonElement>('button[aria-label="Model of backend"]') ?? null;
+
+async function pickItem(text: string): Promise<void> {
+  const item = [...document.querySelectorAll<HTMLElement>('[data-slot="select-item"]')].find(
+    (el) => el.textContent === text,
+  );
+  expect(item).not.toBeUndefined();
+  await act(async () => {
+    item?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    item?.click();
+  });
+  await tick();
+  await tick();
+}
+
+/** Opens the sheet's model menu, picks Other model…, types an id and presses Enter. */
+async function typeSheetModel(id: string): Promise<HTMLInputElement> {
+  await renderTeam();
+  await openSheet();
+  await act(async () => {
+    modelTrigger()?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  });
+  await tick();
+  await pickItem("Other model…");
+  const field = sheet()?.querySelector<HTMLInputElement>(
+    'input[aria-label="Model of backend: type a model id"]',
+  );
+  expect(field).not.toBeNull();
+  await typeInto(field as HTMLInputElement, id);
+  await press("Enter", {}, field);
+  await tick();
+  return field as HTMLInputElement;
+}
+
+const sheetModel = () =>
+  (teamPosts().at(-1)?.body as { agents: Array<Record<string, unknown>> } | undefined)?.agents.find(
+    (a) => a.name === "backend",
+  )?.model;
+
+test("the sheet checks a typed model id, then saves it (MET-1040)", async () => {
+  await typeSheetModel("claude-opus-5-5");
+  expect(checkPosts()).toEqual([
+    { path: "/api/harnesses/claude-code/models/check", body: { model: "claude-opus-5-5" } },
+  ]);
+  expect(teamPosts().length).toBe(1);
+  expect(sheetModel()).toBe("claude-opus-5-5");
+});
+
+test("the sheet blocks an unknown model id and shows the message under the field (MET-1040)", async () => {
+  checkAnswer = { result: "unknown_model", message: "There's an issue with the selected model." };
+  const field = await typeSheetModel("claude-nope-9");
+  expect(checkPosts().length).toBe(1);
+  expect(teamPosts().length).toBe(0);
+  expect(field.isConnected).toBe(true);
+  expect(document.activeElement).toBe(field);
+  const alert = sheet()?.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("There's an issue with the selected model.");
+  expect(field.getAttribute("aria-describedby")).toBe(alert?.id);
+  // Escape puts the menu back and still saves nothing.
+  await press("Escape", {}, field);
+  expect(modelTrigger()).not.toBeNull();
+  expect(teamPosts().length).toBe(0);
+});
+
+test("the sheet saves an id the check could not judge and names why (MET-1040)", async () => {
+  checkAnswer = { result: "not_checked", reason: "limited" };
+  await typeSheetModel("claude-opus-5-5");
+  expect(teamPosts().length).toBe(1);
+  expect(sheetModel()).toBe("claude-opus-5-5");
+  expect(sheet()?.querySelector('[data-slot="model-menu"] [role="status"]')?.textContent).toBe(
+    "Saved, not checked: the harness hit a usage limit.",
+  );
+});
+
+test("a model picked from the sheet's list saves with no check (MET-1040)", async () => {
+  await renderTeam();
+  await openSheet();
+  await act(async () => {
+    modelTrigger()?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  });
+  await tick();
+  await pickItem("sonnet");
+  expect(teamPosts().length).toBe(1);
+  expect(sheetModel()).toBe("sonnet");
+  expect(checkPosts()).toEqual([]);
 });

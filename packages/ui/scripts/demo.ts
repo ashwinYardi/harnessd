@@ -828,11 +828,38 @@ const setupApi = setupRoutes({
     HARNESSD_CLAUDE_BIN: "/opt/bin/claude",
     HARNESSD_CODEX_BIN: "/opt/bin/codex",
   },
-  // Codex's one-shot model/list answer (MET-343): one model names its own effort levels.
+  // Codex's model/list answer (MET-343): one model names its own effort levels. The last
+  // one stands for a hidden model, listed after the visible ones (MET-1040).
   codexModels: async () => ({
-    models: ["gpt-5.2", "gpt-5", "gpt-5-codex"],
+    models: ["gpt-5.2", "gpt-5", "gpt-5-codex", "codex-auto-review"],
     modelEffort: { "gpt-5-codex": ["low", "medium", "high"] },
   }),
+  // MET-1040: the typed-id check, synthetic: nothing is installed. An id with "nope" is
+  // unknown, one with "limit" meets a usage limit, one with "signin" is not signed in, and
+  // any other id passes. The run takes a moment, so the checking line is visible.
+  modelCheckRun: async (_harness, _bin, task) => {
+    await sleep(1200);
+    const model = task.model ?? "";
+    const base = {
+      exitCode: 1,
+      durationMs: 1200,
+      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    if (model.includes("nope")) {
+      return {
+        ...base,
+        status: "error" as const,
+        error: `There's an issue with the selected model (${model}). It may not exist or you may not have access to it.`,
+      };
+    }
+    if (model.includes("limit")) {
+      return { ...base, status: "limited" as const, reason: "usage_limit" as const };
+    }
+    if (model.includes("signin")) {
+      return { ...base, status: "error" as const, reason: "auth" as const, error: "Not logged in" };
+    }
+    return { ...base, exitCode: 0, status: "ok" as const };
+  },
   bus,
   checks: async (o) => {
     // A real CLI check takes seconds; the synthetic read takes one, so the card's loading

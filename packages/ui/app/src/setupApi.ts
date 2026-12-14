@@ -11,6 +11,7 @@ import type {
   Job,
   JobView,
   LoopView,
+  ModelCheckAnswer,
   ProjectSecretAnswer,
   RecheckAnswer,
   SetupHarnessId,
@@ -163,6 +164,13 @@ export const readHarnessModels = (id: string) =>
   request<HarnessModels>(`/api/harnesses/${id}/models`).then(
     (res): HarnessModels => ({ ...res, models: res.models ?? [], effort: res.effort ?? [] }),
   );
+/**
+ * MET-1040: one short test run with a typed model id before a menu saves it. The daemon
+ * answers ok, unknown_model with the harness's message, or not_checked with a reason. A
+ * model id the team save would refuse answers 400 invalid_body.
+ */
+export const checkModel = (id: string, model: string) =>
+  post<ModelCheckAnswer>(`/api/harnesses/${id}/models/check`, { model });
 /**
  * One harness's live limit read and the hold in force (MET-353). The daemon reads the CLI
  * with no model turn and shares a read in flight, so a Recheck starts one process.

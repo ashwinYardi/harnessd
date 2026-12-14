@@ -337,6 +337,7 @@ export function TeamChain({
                 <div className="col-start-2 col-end-4 min-w-0">
                   <ModelMenu
                     disabled={disabled}
+                    harness={step.harness}
                     label={`Model of ${name}, fallback of ${agent.name}`}
                     list={models[step.harness]}
                     menuProps={{ "data-agent-menu": agent.name }}

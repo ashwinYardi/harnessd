@@ -348,6 +348,8 @@ test("createApp holds every method and path of the routes runLoop served", async
         // MET-1038: the daemon-wide OS folder dialog for Add Project.
         "GET /api/system/folder-dialog",
         "POST /api/system/folder-dialog",
+        // MET-1040: the one-turn check of a typed model id.
+        "POST /api/harnesses/:id/models/check",
         ...scoped,
       ].sort(),
     );

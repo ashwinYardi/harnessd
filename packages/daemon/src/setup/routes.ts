@@ -26,6 +26,7 @@ import {
   type JobView,
   type LimitRead,
   type LimitWindow,
+  type ModelCheckAnswer,
   OPENCODE_PROVIDER,
   parseConfigFile,
   pickCharacter,
@@ -33,25 +34,38 @@ import {
   type RecheckAnswer,
   type RecheckFact,
   type RecheckFactId,
+  type RunResult,
   resolveTaskSource,
   SETUP_HARNESSES,
   type ServerEvent,
   type SetupHarnessId,
   TASK_SOURCES,
+  type Task,
   type TaskSourceId,
   type TeamAgent,
   type TeamLayer,
   type TeamLimits,
   type TeamRow,
   type TeamSkill,
+  validateModelId,
   validateTeam,
   validateTokenBudget,
 } from "@harnessd/shared";
 import { parse } from "smol-toml";
-import { CLAUDE_CODE_CAPABILITIES, parseClaudeHelp } from "../adapters/claude-code.ts";
-import { CODEX_CAPABILITIES, type CodexModelList, codexModelList } from "../adapters/codex.ts";
+import {
+  CLAUDE_CODE_CAPABILITIES,
+  claudeCodeModels,
+  createClaudeCodeAdapter,
+  parseClaudeHelp,
+} from "../adapters/claude-code.ts";
+import {
+  CODEX_CAPABILITIES,
+  type CodexModelList,
+  codexModelList,
+  createCodexAdapter,
+} from "../adapters/codex.ts";
 import { classifyLimit, type LimitReader } from "../adapters/limit-read.ts";
-import { OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
+import { createOpenCodeAdapter, OPENCODE_CAPABILITIES } from "../adapters/opencode.ts";
 import { applyRootKey, applyTableKey, applyTokenBudget, withFileLock } from "../config/edit.ts";
 import { parseFrontmatter } from "../config/frontmatter.ts";
 import { loadConfig, loadLayer } from "../config/load.ts";
@@ -194,11 +208,23 @@ export interface SetupOptions {
   exec?: Exec;
   /** Default Date.now; the models cache reads it. */
   now?: () => number;
-  /** The one-shot Codex `model/list` query (MET-343). Default: the adapter's own. */
+  /** The Codex `model/list` read (MET-343, MET-1040). Default: the adapter's own. */
   codexModels?: (
     bin: string,
-    options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
+    options: {
+      env: NodeJS.ProcessEnv;
+      cwd: string;
+      timeoutMs: number;
+      log?: (line: string) => void;
+    },
   ) => Promise<CodexModelList | { reason: string }>;
+  /** The daemon log. A Codex model list that kept only some pages says why here. */
+  log?: (line: string) => void;
+  /**
+   * Runs the model check's one test turn (MET-1040). Default: the harness's own adapter, so
+   * the argv is the adapter's fixed one with the D-031 and D-059 flags. No shell.
+   */
+  modelCheckRun?: ModelCheckRun;
   /** The daemon's one limit reader (MET-353). Unset: no harness has a limit read. */
   limits?: LimitReader;
   /** The hold in force on a harness now, from the running loop (D-034). */
@@ -212,6 +238,50 @@ export interface SetupOptions {
   checksBefore?: () => readonly Check[] | undefined;
   /** A Recheck's fresh harness checks, so the loop's harness order uses them (D-048). */
   onChecks?: (checks: readonly Check[]) => void;
+}
+
+/** Runs one model-check turn with this binary, task and cwd; resolves the run's result. */
+export type ModelCheckRun = (
+  harness: SetupHarnessId,
+  bin: string,
+  task: Task,
+  cwd: string,
+) => Promise<RunResult>;
+
+/** MET-1040: the model check's time limit and its one-word prompt. */
+export const MODEL_CHECK_TIMEOUT_MS = 60_000;
+export const MODEL_CHECK_PROMPT = "Reply with the one word: ok";
+/** The longest harness message a model check answers. */
+export const MODEL_CHECK_MESSAGE_MAX = 300;
+
+/** The model check's default runner: the harness's own adapter, never a shell. */
+export const adapterModelCheckRun: ModelCheckRun = (harness, bin, task, cwd) => {
+  const adapter =
+    harness === "claude-code"
+      ? createClaudeCodeAdapter({ bin })
+      : harness === "codex"
+        ? createCodexAdapter({ bin })
+        : createOpenCodeAdapter({ bin });
+  return adapter.start(task, cwd).result;
+};
+
+/**
+ * What one model-check run says about the id (MET-1040). A limit, a sign-in error and a
+ * timeout say nothing about it. A run that ended at its one-turn cap took a turn, so the id
+ * works. Any other failure answers the harness's message, masked and cut.
+ */
+export function modelCheckAnswer(run: RunResult, mask: (text: string) => string): ModelCheckAnswer {
+  if (run.status === "ok" || run.reason === "turn_cap") return { result: "ok" };
+  if (run.status === "limited" || run.reason === "usage_limit") {
+    return { result: "not_checked", reason: "limited" };
+  }
+  if (run.reason === "auth") return { result: "not_checked", reason: "auth" };
+  if (run.status === "timeout") return { result: "not_checked", reason: "timeout" };
+  const message = mask(oneLine(run.error ?? "The test run failed.")).slice(
+    0,
+    MODEL_CHECK_MESSAGE_MAX,
+  );
+  return { result: "unknown_model", message };
 }
 
 const MAX_LINES = 200;
@@ -426,6 +496,7 @@ export function setupRoutes(options: SetupOptions): {
   /** Claude Code and Codex lists, kept as long as OpenCode's (MET-343). */
   const liveCache = new Map<SetupHarnessId, { at: number; seq: number; answer: HarnessModels }>();
   const codexModels = options.codexModels ?? codexModelList;
+  const modelCheckRun = options.modelCheckRun ?? adapterModelCheckRun;
   const queue = options.writeQueue ?? createWriteQueue();
   /**
    * The Project that holds the repo's project layer. Bound routes keep their Project: when
@@ -666,6 +737,7 @@ export function setupRoutes(options: SetupOptions): {
         env: options.env,
         cwd: options.repoDir,
         timeoutMs: OPENCODE_READ_TIMEOUT_MS,
+        ...(options.log === undefined ? {} : { log: options.log }),
       });
       if ("reason" in list) return { models: [], effort, reason: list.reason };
       if (list.models.length === 0) {
@@ -683,10 +755,8 @@ export function setupRoutes(options: SetupOptions): {
       const help = parseClaudeHelp(read.stdout);
       // The live levels win when the help names them.
       const live = help.effort.length > 0 ? help.effort : effort;
-      if (help.models.length === 0) {
-        return { models: [], effort: live, reason: `${id} --help named no models.` };
-      }
-      return { models: help.models, effort: live };
+      // MET-1040: the aliases, then the known full ids (the documented fallback).
+      return { models: claudeCodeModels(help.models), effort: live };
     }
     const models = parseModels(read.stdout);
     if (models.length === 0) {
@@ -697,6 +767,60 @@ export function setupRoutes(options: SetupOptions): {
       };
     }
     return { models, effort };
+  }
+
+  /**
+   * POST /api/harnesses/<id>/models/check (MET-1040): one short test run with a typed model
+   * id. The id passes the team save's own validator first, so text that starts with `-`
+   * never reaches argv; then it goes after `--model`/`-m` as one argv item of the adapter's
+   * fixed argv. The run is read-only (D-059), one turn, 60 s, with a one-word prompt. It runs
+   * only on this route: never from doctor, start or GET /api/status (D-023).
+   */
+  async function checkModel(raw: string | undefined, body: unknown): Promise<ModelCheckAnswer> {
+    if (raw === undefined || !(SETUP_HARNESSES as readonly string[]).includes(raw)) {
+      throw new HttpError(404, "not_found", "harnessd has no setup harness by that id.");
+    }
+    const id = raw as SetupHarnessId;
+    const shape = 'send { "model": "<model id>" }';
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      throw new HttpError(400, "invalid_body", shape);
+    }
+    const keys = Object.keys(body);
+    const model = (body as { model?: unknown }).model;
+    if (keys.length !== 1 || keys[0] !== "model" || typeof model !== "string") {
+      throw new HttpError(400, "invalid_body", shape);
+    }
+    if (model.trim() === "") throw new HttpError(400, "invalid_body", "Enter a model id.");
+    const invalid = validateModelId(id, model);
+    if (invalid !== undefined) throw new HttpError(400, "invalid_body", invalid);
+    const found = await locateHarness(id, {
+      config: await mergedConfig(),
+      env: options.env,
+      isExecutable: isExec,
+    });
+    if ("absent" in found) return { result: "not_checked", reason: "not_installed" };
+    const task: Task = {
+      id: `model-check-${randomUUID()}`,
+      title: "Model check",
+      prompt: MODEL_CHECK_PROMPT,
+      budgetMs: MODEL_CHECK_TIMEOUT_MS,
+      maxTurns: 1,
+      model,
+      readOnly: true,
+    };
+    let run: RunResult;
+    try {
+      run = await modelCheckRun(id, found.path, task, options.repoDir);
+    } catch (e) {
+      run = {
+        status: "error",
+        exitCode: null,
+        durationMs: 0,
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        error: (e as Error).message,
+      };
+    }
+    return modelCheckAnswer(run, (text) => maskEnvSecrets(text, options.env));
   }
 
   /**
@@ -1730,6 +1854,11 @@ export function setupRoutes(options: SetupOptions): {
       method: "GET",
       path: "/api/harnesses/:id/models",
       handler: ({ params }) => harnessModels(params?.id),
+    },
+    {
+      method: "POST",
+      path: "/api/harnesses/:id/models/check",
+      handler: ({ params, body }) => checkModel(params?.id, body),
     },
     {
       method: "GET",

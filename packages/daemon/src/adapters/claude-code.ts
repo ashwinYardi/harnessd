@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
   type AdapterEvent,
   CLAUDE_CODE_EFFORTS,
+  CLAUDE_CODE_KNOWN_MODELS,
   cutToolResult,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -118,6 +119,14 @@ export function parseClaudeHelp(help: string): { models: string[]; effort: strin
   const models = [...model.matchAll(/'([A-Za-z0-9][A-Za-z0-9._[\]-]*)'/g)].map((m) => m[1] ?? "");
   const effort = /\(([a-z]+(?:, [a-z]+)+)\)/.exec(optionText(help, "--effort"))?.[1]?.split(", ");
   return { models: [...new Set(models)], effort: effort ?? [] };
+}
+
+/**
+ * MET-1040: the Claude Code model menu. The aliases `--help` names come first, then the
+ * known full ids (CLAUDE_CODE_KNOWN_MODELS, the documented fallback), with no duplicates.
+ */
+export function claudeCodeModels(aliases: readonly string[]): string[] {
+  return [...new Set([...aliases, ...CLAUDE_CODE_KNOWN_MODELS])];
 }
 
 /**

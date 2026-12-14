@@ -16,6 +16,7 @@ import {
   type AdapterEvent,
   type AdapterRun,
   CLAUDE_CODE_EFFORTS,
+  CLAUDE_CODE_KNOWN_MODELS,
   type Task,
 } from "@harnessd/shared";
 import {
@@ -24,6 +25,7 @@ import {
   type ClaudeCodeOptions,
   classifyLimit,
   claudeArgs,
+  claudeCodeModels,
   claudeUsage,
   createClaudeCodeAdapter,
   NO_MCP_SERVERS,
@@ -1048,6 +1050,20 @@ test("parseClaudeHelp reads the model aliases and effort levels the CLI names (M
     effort: ["low", "medium", "high", "xhigh", "max"],
   });
   assert.deepEqual(parseClaudeHelp("Usage: claude\n"), { models: [], effort: [] });
+});
+
+test("claudeCodeModels lists the --help aliases, then the known full ids, with no duplicates (MET-1040)", () => {
+  assert.deepEqual(claudeCodeModels(["fable", "opus", "claude-opus-5-5", "sonnet"]), [
+    "fable",
+    "opus",
+    "claude-opus-5-5",
+    "sonnet",
+    "claude-fable-5-2",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+  ]);
+  // A help with no aliases still lists the full ids.
+  assert.deepEqual(claudeCodeModels([]), [...CLAUDE_CODE_KNOWN_MODELS]);
 });
 
 // MET-353: a scrubbed real `claude -p /usage --output-format json` answer from 2.1.329.

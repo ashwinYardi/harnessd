@@ -866,7 +866,7 @@ const MODEL_LIST = readFileSync(join(FIXTURES, "model-list.jsonl"), "utf8");
 
 test("parseCodexModelList reads the model ids and each model's effort levels (MET-343)", () => {
   assert.deepEqual(parseCodexModelList(MODEL_LIST), {
-    models: ["gpt-6.2-sol", "gpt-6-luna"],
+    models: ["gpt-6.2-sol", "gpt-6-luna", "codex-internal"],
     modelEffort: {
       "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
       "gpt-6-luna": ["low", "medium", "high"],
@@ -883,6 +883,7 @@ writeFileSync(
   `#!/usr/bin/env node
 const fs = require("node:fs");
 const seen = [];
+const params = [];
 let rest = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -892,19 +893,27 @@ process.stdin.on("data", (chunk) => {
     if (line.trim() === "") continue;
     const msg = JSON.parse(line);
     seen.push(msg.method);
+    if (msg.method === "model/list") params.push(msg.params);
     if (msg.method === "initialize") process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
     if (msg.method === "account/rateLimits/read") {
       const result = JSON.parse(fs.readFileSync(process.env.FAKE_LIMITS, "utf8"));
       process.stdout.write(JSON.stringify({ id: msg.id, result }) + "\\n");
     }
-    if (msg.method === "model/list") {
+    if (msg.method === "model/list" && process.env.FAKE_PAGES) {
+      // FAKE_PAGES: a JSON list of model/list results; the cursor "p<n>" asks for page n.
+      const pages = JSON.parse(fs.readFileSync(process.env.FAKE_PAGES, "utf8"));
+      const at = msg.params.cursor ? Number(msg.params.cursor.slice(1)) : 0;
+      const page = pages[at];
+      if (page === "error") process.stdout.write(JSON.stringify({ id: msg.id, error: { message: "boom" } }) + "\\n");
+      else process.stdout.write(JSON.stringify({ id: msg.id, result: page }) + "\\n");
+    } else if (msg.method === "model/list") {
       const answer = fs.readFileSync(process.env.FAKE_LIST, "utf8").split("\\n")[2];
       process.stdout.write(answer + "\\n");
     }
   }
 });
 process.stdin.on("end", () => {
-  fs.writeFileSync(process.env.FAKE_RECORD, JSON.stringify({ argv: process.argv.slice(2), seen }));
+  fs.writeFileSync(process.env.FAKE_RECORD, JSON.stringify({ argv: process.argv.slice(2), seen, params }));
   process.exit(0);
 });
 `,
@@ -919,7 +928,7 @@ test("codexModelList starts the app server once, sends model/list on stdin and l
     timeoutMs: 10_000,
   });
   assert.deepEqual(read, {
-    models: ["gpt-6.2-sol", "gpt-6-luna"],
+    models: ["gpt-6.2-sol", "gpt-6-luna", "codex-internal"],
     modelEffort: {
       "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
       "gpt-6-luna": ["low", "medium", "high"],
@@ -929,6 +938,76 @@ test("codexModelList starts the app server once, sends model/list on stdin and l
   assert.deepEqual(seen, {
     argv: [...CODEX_MODEL_LIST_ARGV],
     seen: ["initialize", "initialized", "model/list"],
+    params: [{ includeHidden: true }],
+  });
+});
+
+const effortOf = (...levels: string[]) => levels.map((reasoningEffort) => ({ reasoningEffort }));
+
+test("codexModelList reads every model/list page on one app server, hidden models last (MET-1040)", async () => {
+  const record = join(scratch, "app-server-pages-record.json");
+  const pages = join(scratch, "pages.json");
+  writeFileSync(
+    pages,
+    JSON.stringify([
+      {
+        data: [
+          { id: "gpt-a", hidden: false, supportedReasoningEfforts: effortOf("low", "high") },
+          { id: "gpt-secret", hidden: true, supportedReasoningEfforts: effortOf("max") },
+        ],
+        nextCursor: "p1",
+      },
+      {
+        data: [{ id: "gpt-b", hidden: false, supportedReasoningEfforts: effortOf("medium") }],
+        nextCursor: null,
+      },
+    ]),
+  );
+  const read = await codexModelList(APP_SERVER, {
+    env: { ...process.env, FAKE_PAGES: pages, FAKE_RECORD: record },
+    cwd: repo,
+    timeoutMs: 10_000,
+  });
+  assert.deepEqual(read, {
+    models: ["gpt-a", "gpt-b", "gpt-secret"],
+    modelEffort: { "gpt-a": ["low", "high"], "gpt-b": ["medium"], "gpt-secret": ["max"] },
+  });
+  const seen = JSON.parse(readFileSync(record, "utf8"));
+  assert.deepEqual(seen.seen, ["initialize", "initialized", "model/list", "model/list"]);
+  assert.deepEqual(seen.params, [{ includeHidden: true }, { includeHidden: true, cursor: "p1" }]);
+});
+
+test("codexModelList keeps the pages it read when a later page fails, and fails on page 1 (MET-1040)", async () => {
+  const pages = join(scratch, "pages-broken.json");
+  writeFileSync(
+    pages,
+    JSON.stringify([{ data: [{ id: "gpt-a", hidden: false }], nextCursor: "p1" }, "error"]),
+  );
+  const env = { ...process.env, FAKE_PAGES: pages, FAKE_RECORD: join(scratch, "r1.json") };
+  const read = await codexModelList(APP_SERVER, { env, cwd: repo, timeoutMs: 10_000 });
+  assert.deepEqual(read, { models: ["gpt-a"], modelEffort: {} });
+  writeFileSync(pages, JSON.stringify(["error"]));
+  const failed = await codexModelList(APP_SERVER, { env, cwd: repo, timeoutMs: 10_000 });
+  assert.deepEqual(failed, { reason: "codex app-server answered model/list with an error" });
+});
+
+test("parseCodexModelList lists visible models first, then hidden ones (MET-1040)", () => {
+  const page = {
+    id: 3,
+    result: {
+      data: [
+        { id: "h1", hidden: true },
+        { id: "v1", hidden: false },
+        { id: "h2", hidden: true },
+        { id: "v2" },
+      ],
+      nextCursor: "next",
+    },
+  };
+  assert.deepEqual(parseCodexModelList(`${JSON.stringify(page)}\n`, 3), {
+    models: ["v1", "v2", "h1", "h2"],
+    modelEffort: {},
+    nextCursor: "next",
   });
 });
 
@@ -983,6 +1062,7 @@ test("codexRateLimits starts the app server once and sends account/rateLimits/re
   assert.deepEqual(JSON.parse(readFileSync(record, "utf8")), {
     argv: [...CODEX_MODEL_LIST_ARGV],
     seen: ["initialize", "initialized", CODEX_RATE_LIMITS_METHOD],
+    params: [],
   });
 });
 

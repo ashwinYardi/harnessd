@@ -488,6 +488,40 @@ names against the installed pack.
 
 **Old configs.** All three keys are optional. A config without them loads as before.
 
+### Where each model list comes from (MET-1040)
+
+The model menus in the Team view, the member sheet and the chat composer list what each
+harness CLI offers (D-002, D-077):
+
+| Harness | Source |
+|---|---|
+| `codex` | `codex app-server`, `model/list` with `includeHidden: true`, every page by `nextCursor` (at most 20). Visible models first, then hidden ones. |
+| `claude-code` | The aliases that `claude --help` names, then the full ids in `CLAUDE_CODE_KNOWN_MODELS` (`packages/shared/src/index.ts`). |
+| `opencode` | `opencode models`. |
+
+The Claude Code full ids are a documented fallback, checked 2026-12-14 on Claude Code
+2.1.346. The CLI has no command that lists models. It ships no settings schema with a model
+list. The docs' list needs an HTTP fetch, and D-002 allows CLIs only. A newer model still
+works as a typed id until the list is updated.
+
+**Custom model id.** "Other model…" in a menu takes a typed id. Before the save, the daemon
+checks it with one short test run on that harness (`POST /api/harnesses/<id>/models/check`,
+docs/API.md). The run is read-only, takes one turn and 60 s at most, and costs a few tokens.
+The check has three outcomes:
+
+- `ok`: the menu saves the id.
+- `unknown_model`: the menu does not save. The harness's message shows under the field,
+  and the field stays open.
+- `not_checked`: a usage limit, a sign-in error, a timeout or a missing CLI stopped the run.
+  The menu saves the id and shows "Saved, not checked: <reason>."
+
+A pick from the list runs no check. An id that starts with `-` is refused, here and in a team
+save. The check never runs from doctor, start or `GET /api/status` (D-023).
+
+**Freshness.** The daemon keeps each list for 5 minutes (`MODELS_CACHE_MS`). A Recheck on
+a harness card reads it again with the cache skipped (`fresh`). A new CLI version or sign-in
+shows up then, with no restart.
+
 Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the repo file and nothing else; comments and other tables stay (D-026). A Project's copied roster lives in its own `config.toml`, so a later global agent edit does not reach it (D-091). They write `role`, `harness`, `model`, `effort`, `skills` and `instructions`, and assign `character` to new teammates. Instructions go in as a TOML multi-line string. They can remove the repo table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name. The UI renders the saved `character` preset, with the agent name as the seed when the ID is missing or unknown. The `avatar` field is reserved for an image path or URL. Any other agent name must set `role`. MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
 
 At startup the daemon fills missing `character` values with mixed random picks from `peep-01` through `peep-12`. It saves the picks to the repo config when the repo already has a `.harnessd/` folder, or to the global config otherwise. Startup adds picks to regular agent tables, dotted keys, and inline agent definitions while preserving existing values and comments. Renaming a teammate gives it a different preset even when all twelve are in use. Unknown IDs are accepted and logged once per daemon process.

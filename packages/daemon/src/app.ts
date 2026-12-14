@@ -1711,6 +1711,7 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
     checks: (o: Partial<StatusOptions>) => deps.checks({ ...options, ...o, servingPort: true }),
     ...(deps.setupRunner ? { runner: deps.setupRunner } : {}),
     limits,
+    log,
   };
   // The global setup routes: harnesses, setup, jobs and Recheck. Setup jobs publish on the
   // one bus; every stream's first connect gets the current job cards (MET-407).

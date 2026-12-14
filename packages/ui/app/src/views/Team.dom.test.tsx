@@ -223,6 +223,9 @@ const posts: Array<{ path: string; body: unknown }> = [];
 let readsAfterPost = 0;
 let savedRows: TeamAgent[] | undefined;
 let nextPost: PostAnswer | undefined;
+/** The model checks the menus ran (MET-1040), and the next check's answer. Default: ok. */
+const checks: Array<{ path: string; body: unknown }> = [];
+let nextCheck: PostAnswer | undefined;
 // One POST is answered 409 stale_team: a Settings save lands between the picker's read
 // and its post, so the roster gains a teammate and the revision moves (review R1).
 let conflictOnce = false;
@@ -250,6 +253,14 @@ const fetchStub = async (input: RequestInfo | URL, init?: RequestInit): Promise<
     );
   }
   const path = url.replace(/^https?:\/\/[^/]+/, "");
+  if (init?.method === "POST" && path.endsWith("/models/check")) {
+    checks.push({ path, body: JSON.parse(String(init.body)) });
+    const answer = nextCheck ?? { status: 200, body: { result: "ok" } };
+    return new Response(JSON.stringify(answer.body), {
+      status: answer.status,
+      headers: { "content-type": "application/json" },
+    });
+  }
   if (init?.method === "POST" && path.endsWith("/api/team")) {
     const body = JSON.parse(String(init.body)) as { agents: TeamAgent[] };
     posts.push({ path, body });
@@ -307,6 +318,8 @@ let root: Root | undefined;
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   posts.length = 0;
+  checks.length = 0;
+  nextCheck = undefined;
   readsAfterPost = 0;
   savedRows = undefined;
   nextPost = undefined;
@@ -736,6 +749,96 @@ test("a failed models read shows the reason, keeps the current model and takes a
       effort: [],
     };
   }
+});
+
+/** Opens a card's typed model field, types an id and presses Enter. */
+async function typeModel(scope: HTMLElement, name: string, id: string): Promise<HTMLInputElement> {
+  await openMenu(trigger(scope, `Model of ${name}`));
+  await pick("Other model…");
+  const field = scope.querySelector<HTMLInputElement>(
+    `input[aria-label="Model of ${name}: type a model id"]`,
+  );
+  expect(field).not.toBeNull();
+  await typeInto(field as HTMLInputElement, id);
+  await act(async () => {
+    field?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  return field as HTMLInputElement;
+}
+
+const savedModel = (name: string): string | undefined =>
+  (
+    posts.at(-1)?.body as { agents: Array<{ name: string; model: string }> } | undefined
+  )?.agents.find((a) => a.name === name)?.model;
+
+test("a typed model id runs the check on its harness, then the card saves it (MET-1040)", async () => {
+  await renderTeam();
+  const frontendCard = card("frontend") as HTMLElement;
+  await typeModel(frontendCard, "frontend", "claude-opus-5-5");
+  expect(checks).toEqual([
+    { path: "/api/harnesses/claude-code/models/check", body: { model: "claude-opus-5-5" } },
+  ]);
+  expect(posts.length).toBe(1);
+  expect(savedModel("frontend")).toBe("claude-opus-5-5");
+  // An ok check adds no line to the card.
+  expect(frontendCard.textContent).not.toContain("not checked");
+  expect(frontendCard.querySelector('[role="alert"]')).toBeNull();
+});
+
+test("an unknown model id blocks the save and keeps the field open with the harness's message (MET-1040)", async () => {
+  nextCheck = {
+    status: 200,
+    body: { result: "unknown_model", message: "The model claude-nope-9 does not exist." },
+  };
+  await renderTeam();
+  const frontendCard = card("frontend") as HTMLElement;
+  const field = await typeModel(frontendCard, "frontend", "claude-nope-9");
+  expect(checks.length).toBe(1);
+  expect(posts.length).toBe(0);
+  // The field stays open, keeps the id and names the message under it.
+  expect(field.isConnected).toBe(true);
+  expect(field.value).toBe("claude-nope-9");
+  expect(field.getAttribute("aria-invalid")).toBe("true");
+  const alert = frontendCard.querySelector('[role="alert"]');
+  expect(alert?.textContent).toContain("The model claude-nope-9 does not exist.");
+  expect(field.getAttribute("aria-describedby")).toBe(alert?.id);
+  expect(document.activeElement).toBe(field);
+  // A blur with the same id does not save it either.
+  await act(async () => {
+    field.blur();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await settle();
+  expect(posts.length).toBe(0);
+  expect(checks.length).toBe(1);
+});
+
+test("a check that could not judge the id saves it and says so in one line (MET-1040)", async () => {
+  nextCheck = { status: 200, body: { result: "not_checked", reason: "auth" } };
+  await renderTeam();
+  const frontendCard = card("frontend") as HTMLElement;
+  await typeModel(frontendCard, "frontend", "claude-opus-5-5");
+  expect(checks.length).toBe(1);
+  expect(posts.length).toBe(1);
+  expect(savedModel("frontend")).toBe("claude-opus-5-5");
+  const line = frontendCard.querySelector('[data-slot="model-menu"] [role="status"]');
+  expect(line?.textContent).toBe("Saved, not checked: the harness is not signed in.");
+  expect(trigger(frontendCard, "Model of frontend")?.getAttribute("aria-describedby")).toContain(
+    line?.id ?? "-",
+  );
+});
+
+test("a model picked from the live list saves with no check (MET-1040)", async () => {
+  await renderTeam();
+  const frontendCard = card("frontend") as HTMLElement;
+  await openMenu(trigger(frontendCard, "Model of frontend"));
+  await pick("opus");
+  await settle();
+  expect(posts.length).toBe(1);
+  expect(savedModel("frontend")).toBe("opus");
+  expect(checks).toEqual([]);
 });
 
 test("Escape in the typed model field puts the menu back and saves nothing", async () => {

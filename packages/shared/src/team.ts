@@ -51,6 +51,24 @@ export function hasControlChar(text: string): boolean {
   return false;
 }
 
+const MODEL_DASH = "A model id cannot start with -.";
+
+/**
+ * One model id for one harness, as a team save and the model check (MET-1040) take it.
+ * Undefined when valid. An id that starts with `-` is refused, so it never reads as a flag
+ * when it goes into argv after `--model`. The empty id is the caller's own rule.
+ */
+export function validateModelId(harness: string, model: string): string | undefined {
+  if (model.length > MAX_MODEL || hasControlChar(model)) {
+    return `Use one line of at most ${MAX_MODEL} characters.`;
+  }
+  if (model.startsWith("-")) return MODEL_DASH;
+  if (harness === "opencode" && !OPENCODE_MODEL.test(model)) {
+    return "Use <provider>/<model>, with an optional #variant, such as opencode-go/glm-5.3-flash#high.";
+  }
+  return undefined;
+}
+
 /**
  * Errors keyed by `<row>.<field>`, plus `team` for the whole list. Empty when valid.
  * Messages say what to do, in one short sentence.
@@ -75,12 +93,8 @@ export function validateTeam(
       errors[`${i}.harness`] = `Pick a harness: ${HARNESSES.join(", ")}.`;
     }
     const model = row.model ?? "";
-    if (model.length > MAX_MODEL || hasControlChar(model)) {
-      errors[`${i}.model`] = `Use one line of at most ${MAX_MODEL} characters.`;
-    } else if (row.harness === "opencode" && model !== "" && !OPENCODE_MODEL.test(model)) {
-      errors[`${i}.model`] =
-        "Use <provider>/<model>, with an optional #variant, such as opencode-go/glm-5.3-flash#high.";
-    }
+    const modelError = model === "" ? undefined : validateModelId(row.harness, model);
+    if (modelError !== undefined) errors[`${i}.model`] = modelError;
     const effort = row.effort ?? "";
     if (effort !== "" && (HARNESSES as readonly string[]).includes(row.harness)) {
       const levels = effortsOf(row.harness as HarnessId);
@@ -101,6 +115,8 @@ export function validateTeam(
           errors[`${i}.fallbacks`] = `${step.harness} is already in the fallback list.`;
         } else if (stepModel.length > MAX_MODEL || hasControlChar(stepModel)) {
           errors[`${i}.fallbacks`] = `Use one line of at most ${MAX_MODEL} characters.`;
+        } else if (stepModel.startsWith("-")) {
+          errors[`${i}.fallbacks`] = MODEL_DASH;
         } else if (
           step.harness === "opencode" &&
           stepModel !== "" &&

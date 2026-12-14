@@ -98,17 +98,47 @@ export const CODEX_CAPABILITIES: HarnessCapabilities = {
 /** MET-343: the one-shot model query. A CLI call, not the run transport (D-032, D-002). */
 export const CODEX_MODEL_LIST_ARGV = ["app-server"] as const;
 
-/** The visible model ids and each model's effort levels from a `model/list` answer. */
+/** The model ids and each model's effort levels from `model/list` answers. */
 export interface CodexModelList {
   models: string[];
   modelEffort: Record<string, string[]>;
 }
 
-/**
- * Reads the `model/list` answer (id 1) out of app-server output. Undefined when the output
- * holds no answer or an error. A hidden model is left out.
- */
-export function parseCodexModelList(stdout: string): CodexModelList | undefined {
+/** MET-1040: the most `model/list` pages one read follows. */
+export const CODEX_MODEL_PAGES_MAX = 20;
+
+/** One `model/list` page: its visible and hidden ids apart, and the cursor of the next page. */
+interface CodexModelPage {
+  visible: string[];
+  hidden: string[];
+  modelEffort: Record<string, string[]>;
+  nextCursor?: string;
+}
+
+/** Reads one `model/list` answer message. Undefined when it is an error or holds no list. */
+function readModelPage(msg: Record<string, unknown>): CodexModelPage | undefined {
+  const result = msg.result;
+  if (!isRecord(result) || !Array.isArray(result.data)) return undefined;
+  const page: CodexModelPage = { visible: [], hidden: [], modelEffort: {} };
+  for (const model of result.data) {
+    if (!isRecord(model) || typeof model.id !== "string") continue;
+    // MET-1040: a hidden model is listed too, after the visible ones.
+    (model.hidden === true ? page.hidden : page.visible).push(model.id);
+    const levels = Array.isArray(model.supportedReasoningEfforts)
+      ? model.supportedReasoningEfforts.flatMap((e) =>
+          isRecord(e) && typeof e.reasoningEffort === "string" ? [e.reasoningEffort] : [],
+        )
+      : [];
+    if (levels.length > 0) page.modelEffort[model.id] = levels;
+  }
+  if (typeof result.nextCursor === "string" && result.nextCursor !== "") {
+    page.nextCursor = result.nextCursor;
+  }
+  return page;
+}
+
+/** The answer line with this id out of app-server output, parsed. */
+function answerOf(stdout: string, id: number): Record<string, unknown> | undefined {
   for (const line of stdout.split(/\r?\n/)) {
     let msg: unknown;
     try {
@@ -116,30 +146,45 @@ export function parseCodexModelList(stdout: string): CodexModelList | undefined 
     } catch {
       continue;
     }
-    if (!isRecord(msg) || msg.id !== 1) continue;
-    const result = msg.result;
-    if (!isRecord(result) || !Array.isArray(result.data)) return undefined;
-    const out: CodexModelList = { models: [], modelEffort: {} };
-    for (const model of result.data) {
-      if (!isRecord(model) || typeof model.id !== "string" || model.hidden === true) continue;
-      out.models.push(model.id);
-      const levels = Array.isArray(model.supportedReasoningEfforts)
-        ? model.supportedReasoningEfforts.flatMap((e) =>
-            isRecord(e) && typeof e.reasoningEffort === "string" ? [e.reasoningEffort] : [],
-          )
-        : [];
-      if (levels.length > 0) out.modelEffort[model.id] = levels;
-    }
-    return out;
+    if (isRecord(msg) && msg.id === id) return msg;
   }
   return undefined;
 }
 
-/** How a one-shot app-server request reads its answer and words its failures. */
+/**
+ * Reads one `model/list` answer (id 1 by default) out of app-server output: visible models
+ * first in answer order, then hidden ones, and the next page's cursor when there is one.
+ * Undefined when the output holds no answer or an error.
+ */
+export function parseCodexModelList(
+  stdout: string,
+  id = 1,
+): (CodexModelList & { nextCursor?: string }) | undefined {
+  const msg = answerOf(stdout, id);
+  const page = msg === undefined ? undefined : readModelPage(msg);
+  if (page === undefined) return undefined;
+  return {
+    models: [...page.visible, ...page.hidden],
+    modelEffort: page.modelEffort,
+    ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
+  };
+}
+
+/** What one answer does: ask the next request with these params, or end with this value. */
+type AppServerStep<T> = { next: Record<string, unknown> } | { done: T | { reason: string } };
+
+/** How an app-server conversation asks, reads each answer and words its failures. */
 interface AppServerAsk<T> {
   method: string;
-  /** The answer, or undefined when the output holds none or an error. */
-  parse: (stdout: string) => T | undefined;
+  /** The first request's params. */
+  params: Record<string, unknown>;
+  /** Reads the answer message to request `id`: ask again, or end. */
+  answer: (msg: Record<string, unknown>, id: number) => AppServerStep<T>;
+  /**
+   * The value when the conversation stops early with this reason: a timeout, an exit or a
+   * start failure. Default: the reason.
+   */
+  stopped?: (reason: string) => T | { reason: string };
   /** "listed models": the reason reads "exited 3 before it <done>". */
   done: string;
   /** The reason when the server closed with no answer. */
@@ -147,30 +192,30 @@ interface AppServerAsk<T> {
 }
 
 /**
- * MET-343: starts `codex app-server` once, sends the handshake and one request on stdin and
- * reads the answer (id 1). Stdin stays open until the answer comes, because the server exits
- * on its end; then stdin closes and the process exits. Its error output is never shown: it
+ * MET-343: starts `codex app-server` once and sends the handshake and a request on stdin.
+ * MET-1040: each answer may ask a next request (ids 1, 2, 3 and on) on the same process, so
+ * stdin stays open between them. When the last answer comes, stdin closes and the process
+ * exits. The whole conversation shares one timeout. Its error output is never shown: it
  * could hold a secret. MET-353 reuses it for the rate limits.
  */
-function appServerOnce<T>(
+function appServer<T>(
   bin: string,
   options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
   ask: AppServerAsk<T>,
 ): Promise<T | { reason: string }> {
-  const request = [
-    { id: 0, method: "initialize", params: { clientInfo: { name: "harnessd", version: "0" } } },
-    { method: "initialized" },
-    { id: 1, method: ask.method, params: {} },
-  ];
+  const stopped = ask.stopped ?? ((reason: string) => ({ reason }));
   return new Promise((done) => {
     const child = spawn(bin, [...CODEX_MODEL_LIST_ARGV], {
       cwd: options.cwd,
       env: options.env,
       stdio: ["pipe", "pipe", "ignore"],
     });
-    let stdout = "";
+    let id = 1;
+    let rest = "";
     let answer: T | { reason: string } | undefined;
     let kill: NodeJS.Timeout | undefined;
+    const send = (msgs: unknown[]) =>
+      child.stdin.write(`${msgs.map((m) => JSON.stringify(m)).join("\n")}\n`);
     // The answer is kept; the promise settles when the process has exited.
     const settle = (value: T | { reason: string }) => {
       if (answer !== undefined) return;
@@ -180,49 +225,104 @@ function appServerOnce<T>(
       child.stdin.end();
       kill = setTimeout(() => child.kill("SIGKILL"), 2_000);
     };
+    // An early stop words its reason only when no answer has ended the conversation yet.
+    const stop = (reason: string) => {
+      if (answer === undefined) settle(stopped(reason));
+    };
     const timer = setTimeout(() => {
-      settle({ reason: `codex app-server timed out after ${options.timeoutMs / 1000} s` });
+      stop(`codex app-server timed out after ${options.timeoutMs / 1000} s`);
       child.kill("SIGKILL");
     }, options.timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
-      // Wait for the whole answer line.
-      const whole = stdout.split("\n").slice(0, -1);
-      if (!whole.some((l) => /"id"\s*:\s*1\b/.test(l))) return;
-      settle(
-        ask.parse(stdout) ?? {
-          reason: `codex app-server answered ${ask.method} with an error`,
-        },
-      );
+      // Only whole lines are read; the last part waits for its line end.
+      const lines = (rest + chunk).split("\n");
+      rest = lines.pop() ?? "";
+      for (const line of lines) {
+        if (answer !== undefined) return;
+        const msg = answerOf(line, id);
+        if (msg === undefined) continue;
+        const step = ask.answer(msg, id);
+        if ("done" in step) {
+          settle(step.done);
+          return;
+        }
+        id += 1;
+        send([{ id, method: ask.method, params: step.next }]);
+      }
     });
     let started = true;
     child.on("error", (e) => {
       started = false;
-      settle({ reason: `codex app-server could not start: ${e.message}` });
+      stop(`codex app-server could not start: ${e.message}`);
       clearTimeout(kill);
       done(answer ?? { reason: e.message });
     });
     child.on("close", (code) => {
       if (!started) return;
       clearTimeout(kill);
-      settle({ reason: `codex app-server exited ${code ?? 1} before it ${ask.done}` });
+      stop(`codex app-server exited ${code ?? 1} before it ${ask.done}`);
       done(answer ?? { reason: ask.none });
     });
     // A server that exits at once must not break the write.
     child.stdin.on("error", () => undefined);
-    child.stdin.write(`${request.map((m) => JSON.stringify(m)).join("\n")}\n`);
+    send([
+      { id: 0, method: "initialize", params: { clientInfo: { name: "harnessd", version: "0" } } },
+      { method: "initialized" },
+      { id: 1, method: ask.method, params: ask.params },
+    ]);
   });
 }
 
-/** MET-343: the one-shot `model/list` query. */
+/**
+ * MET-343, MET-1040: the `model/list` read. One app server serves every page: the first
+ * request asks for hidden models too, and each next one carries the answer's `nextCursor`,
+ * up to CODEX_MODEL_PAGES_MAX pages. Visible models of every page come first, then hidden
+ * ones. A failure on page 1 answers its reason; a later one keeps the pages already read
+ * and calls `log` with the reason.
+ */
 export function codexModelList(
   bin: string,
-  options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
+  options: {
+    env: NodeJS.ProcessEnv;
+    cwd: string;
+    timeoutMs: number;
+    log?: (line: string) => void;
+  },
 ): Promise<CodexModelList | { reason: string }> {
-  return appServerOnce(bin, options, {
+  const visible: string[] = [];
+  const hidden: string[] = [];
+  const modelEffort: Record<string, string[]> = {};
+  let pages = 0;
+  const list = (): CodexModelList => ({
+    models: [...new Set([...visible, ...hidden])],
+    modelEffort,
+  });
+  const partial = (reason: string): CodexModelList | { reason: string } => {
+    if (pages === 0) return { reason };
+    options.log?.(`codex model/list: kept ${pages} page(s): ${reason}`);
+    return list();
+  };
+  const params = { includeHidden: true };
+  return appServer<CodexModelList>(bin, options, {
     method: "model/list",
-    parse: parseCodexModelList,
+    params,
+    answer: (msg) => {
+      const page = readModelPage(msg);
+      if (page === undefined) {
+        return { done: partial("codex app-server answered model/list with an error") };
+      }
+      pages += 1;
+      visible.push(...page.visible);
+      hidden.push(...page.hidden);
+      Object.assign(modelEffort, page.modelEffort);
+      if (page.nextCursor === undefined) return { done: list() };
+      if (pages >= CODEX_MODEL_PAGES_MAX) {
+        return { done: partial(`stopped at ${CODEX_MODEL_PAGES_MAX} pages`) };
+      }
+      return { next: { ...params, cursor: page.nextCursor } };
+    },
+    stopped: partial,
     done: "listed models",
     none: "codex app-server listed no models",
   });
@@ -275,9 +375,14 @@ export function codexRateLimits(
   bin: string,
   options: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
 ): Promise<LimitRead> {
-  return appServerOnce(bin, options, {
+  return appServer<LimitRead>(bin, options, {
     method: CODEX_RATE_LIMITS_METHOD,
-    parse: parseCodexRateLimits,
+    params: {},
+    answer: (msg) => ({
+      done: parseCodexRateLimits(`${JSON.stringify(msg)}\n`) ?? {
+        reason: `codex app-server answered ${CODEX_RATE_LIMITS_METHOD} with an error`,
+      },
+    }),
     done: "read the rate limits",
     none: "codex app-server read no rate limits",
   });

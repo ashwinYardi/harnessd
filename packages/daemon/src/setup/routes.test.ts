@@ -6,9 +6,12 @@ import { after, test } from "node:test";
 import {
   CHARACTERS,
   CLAUDE_CODE_EFFORTS,
+  CLAUDE_CODE_KNOWN_MODELS,
   CODEX_EFFORTS,
   type JobView,
+  type RunResult,
   type ServerEvent,
+  type Task,
   type TeamAgent,
 } from "@harnessd/shared";
 import { CLAUDE_CODE_CAPABILITIES } from "../adapters/claude-code.ts";
@@ -26,7 +29,16 @@ import {
 } from "../server/events.ts";
 import type { ExecResult } from "../status/detect.ts";
 import type { Check } from "../status/status.ts";
-import { MODELS_CACHE_MS, type SetupOptions, setupRoutes, spawnRunner } from "./routes.ts";
+import {
+  MODEL_CHECK_MESSAGE_MAX,
+  MODEL_CHECK_PROMPT,
+  MODEL_CHECK_TIMEOUT_MS,
+  MODELS_CACHE_MS,
+  type ModelCheckRun,
+  type SetupOptions,
+  setupRoutes,
+  spawnRunner,
+} from "./routes.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -1272,7 +1284,7 @@ const CLAUDE_HELP = [
   "  -n, --name <name>            A name",
 ].join("\n");
 
-test("GET /api/harnesses/claude-code/models lists the aliases and effort levels its help names (MET-343)", async () => {
+test("GET /api/harnesses/claude-code/models lists the help aliases, then the known full ids, and the effort levels (MET-343, MET-1040)", async () => {
   const calls: string[] = [];
   const s = await serve({
     env: { HARNESSD_CLAUDE_BIN: "/opt/bin/claude" },
@@ -1283,7 +1295,7 @@ test("GET /api/harnesses/claude-code/models lists the aliases and effort levels 
   });
   try {
     assert.deepEqual(await s.get("/api/harnesses/claude-code/models"), {
-      models: ["fable", "opus", "sonnet"],
+      models: ["fable", "opus", "sonnet", ...CLAUDE_CODE_KNOWN_MODELS],
       effort: ["low", "medium", "high", "xhigh", "max"],
     });
     assert.deepEqual(calls, ["/opt/bin/claude --help"]);
@@ -2179,6 +2191,162 @@ test("skills: no skill, then null restores the role default, through POST /api/t
       200,
     );
     assert.doesNotMatch(await file(), /skills/);
+  } finally {
+    await s.close();
+  }
+});
+
+// --- MET-1040: POST /api/harnesses/<id>/models/check ---------------------------------
+
+const RUN_BASE: RunResult = {
+  status: "ok",
+  exitCode: 0,
+  durationMs: 1,
+  tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+};
+
+/** A fake check runner: records each call and answers the given run. */
+function fakeCheck(answer: Partial<RunResult>) {
+  const calls: Array<{ harness: string; bin: string; task: Task; cwd: string }> = [];
+  const run: ModelCheckRun = async (harness, bin, task, cwd) => {
+    calls.push({ harness, bin, task, cwd });
+    return { ...RUN_BASE, ...answer };
+  };
+  return { calls, run };
+}
+
+const checkPost = async (s: Awaited<ReturnType<typeof serve>>, id: string, body: unknown) => {
+  const res = await s.post(`/api/harnesses/${id}/models/check`, body);
+  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+};
+
+test("POST models/check runs one read-only, one-turn, 60 s test run with the typed model (MET-1040)", async () => {
+  const fake = fakeCheck({ status: "ok" });
+  const s = await serve({
+    env: { HARNESSD_CLAUDE_BIN: "/opt/bin/claude" },
+    modelCheckRun: fake.run,
+  });
+  try {
+    assert.deepEqual(await checkPost(s, "claude-code", { model: "claude-opus-5-5" }), {
+      status: 200,
+      body: { result: "ok" },
+    });
+    assert.equal(fake.calls.length, 1);
+    const call = fake.calls[0];
+    assert.equal(call?.harness, "claude-code");
+    assert.equal(call?.bin, "/opt/bin/claude");
+    assert.equal(call?.cwd, s.repoDir);
+    assert.equal(call?.task.model, "claude-opus-5-5");
+    assert.equal(call?.task.readOnly, true);
+    assert.equal(call?.task.maxTurns, 1);
+    assert.equal(call?.task.budgetMs, MODEL_CHECK_TIMEOUT_MS);
+    assert.equal(call?.task.budgetMs, 60_000);
+    assert.equal(call?.task.prompt, MODEL_CHECK_PROMPT);
+    assert.equal(call?.task.chat, undefined);
+    // A setup job never ran.
+    assert.deepEqual(s.runs, []);
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST models/check answers unknown_model with the masked message cut to 300 characters (MET-1040)", async () => {
+  const long = `model not found: sk-live-secret ${"x".repeat(1000)}`;
+  const fake = fakeCheck({ status: "error", exitCode: 1, error: long });
+  const s = await serve({
+    env: { HARNESSD_CLAUDE_BIN: "/opt/bin/claude", ANTHROPIC_API_KEY: "sk-live-secret" },
+    modelCheckRun: fake.run,
+  });
+  try {
+    const { status, body } = await checkPost(s, "claude-code", { model: "claude-nope-1" });
+    assert.equal(status, 200);
+    assert.equal(body.result, "unknown_model");
+    const message = String(body.message);
+    assert.equal(message.length, MODEL_CHECK_MESSAGE_MAX);
+    assert.equal(message.length, 300);
+    assert.ok(message.startsWith("model not found: "));
+    assert.ok(!message.includes("sk-live-secret"));
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST models/check answers not_checked for a limit, a sign-in error, a timeout and a missing harness (MET-1040)", async () => {
+  const cases: Array<[Partial<RunResult>, string]> = [
+    [{ status: "limited", reason: "usage_limit", error: "limit" }, "limited"],
+    [{ status: "error", reason: "auth", error: "Not logged in" }, "auth"],
+    [{ status: "timeout", error: "budget of 60000ms exceeded" }, "timeout"],
+  ];
+  for (const [run, reason] of cases) {
+    const fake = fakeCheck(run);
+    const s = await serve({
+      env: { HARNESSD_CLAUDE_BIN: "/opt/bin/claude" },
+      modelCheckRun: fake.run,
+    });
+    try {
+      assert.deepEqual(await checkPost(s, "claude-code", { model: "opus" }), {
+        status: 200,
+        body: { result: "not_checked", reason },
+      });
+    } finally {
+      await s.close();
+    }
+  }
+  const fake = fakeCheck({ status: "ok" });
+  const absent = await serve({ isExecutable: async () => false, modelCheckRun: fake.run });
+  try {
+    assert.deepEqual(await checkPost(absent, "codex", { model: "gpt-6.2-sol" }), {
+      status: 200,
+      body: { result: "not_checked", reason: "not_installed" },
+    });
+    assert.equal(fake.calls.length, 0);
+  } finally {
+    await absent.close();
+  }
+});
+
+test("POST models/check takes a run that stopped at its one-turn cap as ok (MET-1040)", async () => {
+  const fake = fakeCheck({ status: "error", reason: "turn_cap", error: "turn cap (1 turns)" });
+  const s = await serve({
+    env: { HARNESSD_CODEX_BIN: "/opt/bin/codex" },
+    isExecutable: async (p) => p === "/opt/bin/codex",
+    modelCheckRun: fake.run,
+  });
+  try {
+    assert.deepEqual(await checkPost(s, "codex", { model: "gpt-6.2-sol" }), {
+      status: 200,
+      body: { result: "ok" },
+    });
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST models/check rejects a model that starts with - or a bad body, and starts no process (MET-1040)", async () => {
+  const fake = fakeCheck({ status: "ok" });
+  const s = await serve({
+    env: { HARNESSD_CLAUDE_BIN: "/opt/bin/claude" },
+    modelCheckRun: fake.run,
+  });
+  try {
+    for (const body of [
+      { model: "--dangerously-skip-permissions" },
+      { model: "-m" },
+      { model: "" },
+      { model: "a\nb" },
+      { model: "opus", extra: 1 },
+      { model: 3 },
+      [],
+    ]) {
+      const res = await checkPost(s, "claude-code", body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal(res.body.error, "invalid_body");
+    }
+    // OpenCode takes the team save's own <provider>/<model> rule.
+    assert.equal((await checkPost(s, "opencode", { model: "no-provider" })).status, 400);
+    assert.equal((await checkPost(s, "nope", { model: "opus" })).status, 404);
+    assert.equal(fake.calls.length, 0);
+    assert.deepEqual(s.runs, []);
   } finally {
     await s.close();
   }
