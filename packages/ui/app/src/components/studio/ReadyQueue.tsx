@@ -1,15 +1,23 @@
 // Ready (MET-1058): the queue in full, under In flight. Every Ready parent from the board,
 // in the loop's pick order (D-050), with no cap. A row opens the issue pane over the Board,
-// as a Need you row does. With no Ready parent the panel shows one plain line.
+// as a Need you row does. With no Ready parent the panel shows the empty state note and the
+// way to the Board (MET-1067).
 import type { BoardIssue } from "@harnessd/shared";
+import type { ReactNode } from "react";
+import { selectedProject } from "../../lib/projects.ts";
+import { projectHref } from "../../lib/route.ts";
+import { StateNote } from "../../views/common.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
-import { Panel, PanelHead } from "./panel.tsx";
+import { KeyHint, Panel, PanelHead } from "./panel.tsx";
 
 export function ReadyPanel({
   issues,
   loading,
   onOpen,
+  notRead,
 }: {
+  /** The board was never read (MET-1067): this shows in place of a list it cannot know. */
+  notRead?: ReactNode;
   /** The Ready parents in pick order, or undefined until the board reads. */
   issues: readonly BoardIssue[] | undefined;
   loading: boolean;
@@ -27,11 +35,27 @@ export function ReadyPanel({
         }
         title="Ready"
       />
-      {issues === undefined ? (
+      {notRead !== undefined ? (
+        notRead
+      ) : issues === undefined ? (
         loading && <ReadySkeleton />
       ) : issues.length === 0 ? (
         <Panel className="px-5 py-4">
-          <p className="text-muted-foreground">Nothing is in Ready.</p>
+          <StateNote
+            action={
+              <a
+                className="inline-flex h-7 items-center gap-2 rounded-md px-2 -mx-2 font-medium text-meta text-muted-foreground outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                data-slot="studio-ready-open-board"
+                href={projectHref("#/board", selectedProject())}
+              >
+                Open board
+                <KeyHint keys={["G", "B"]} />
+              </a>
+            }
+            word="Ready is empty"
+          >
+            The loop picks its next issue from Ready. Move one there on the Board.
+          </StateNote>
         </Panel>
       ) : (
         <Panel className="overflow-hidden">

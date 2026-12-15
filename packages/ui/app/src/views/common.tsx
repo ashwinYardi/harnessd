@@ -100,3 +100,45 @@ export function StudioEmptyState({
     </p>
   );
 }
+
+/**
+ * A designed quiet state (MET-1067): the idle ring as its shape, a state word, one true
+ * line, and the next action or key when one exists. It replaces a lone muted sentence in an
+ * empty container. The ring is the Team's idle mark (personas.md), never a colour alone.
+ */
+export function StateNote({
+  word,
+  children,
+  action,
+  className,
+  compact = false,
+}: {
+  word: string;
+  children?: React.ReactNode;
+  action?: React.ReactNode;
+  className?: string;
+  /** A Board column's size: smaller type, no frame of its own. */
+  compact?: boolean;
+}) {
+  return (
+    <div
+      className={cn(
+        "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-2.5 gap-y-1",
+        compact ? "px-2 py-3 text-xs" : "text-sm",
+        className,
+      )}
+      data-slot="state-note"
+    >
+      <span
+        aria-hidden="true"
+        className="inline-block size-2.5 translate-y-px rounded-full border-2 border-placeholder"
+        data-slot="state-ring"
+      />
+      <p className="font-semibold text-foreground">{word}</p>
+      {children !== undefined && (
+        <p className="col-start-2 text-muted-foreground [text-wrap:pretty]">{children}</p>
+      )}
+      {action !== undefined && <div className="col-start-2 mt-1 flex">{action}</div>}
+    </div>
+  );
+}

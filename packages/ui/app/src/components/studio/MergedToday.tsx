@@ -7,6 +7,7 @@ import { GitMergeIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { sinceText } from "../../lib/format.ts";
 import { teammateOf } from "../../lib/studio.ts";
+import { StateNote } from "../../views/common.tsx";
 import { AgentAvatar } from "../agent-avatar.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { Panel, PanelHead } from "./panel.tsx";
@@ -49,16 +50,21 @@ export function MergedTodayPanel({
       />
       {fault && <div className="px-4 pb-2">{fault}</div>}
       {merges === undefined ? (
-        <div aria-hidden="true" className="grid gap-3 px-4 pt-1 pb-4">
-          {[0, 1].map((i) => (
-            <div className="flex items-center gap-3" key={i}>
-              <Skeleton className="size-10" shape="pill" />
-              <Skeleton className="h-4 flex-1" />
-            </div>
-          ))}
-        </div>
+        // A fault with no good read stands alone: a skeleton under it would claim a load.
+        !fault && (
+          <div aria-hidden="true" className="grid gap-3 px-4 pt-1 pb-4">
+            {[0, 1].map((i) => (
+              <div className="flex items-center gap-3" key={i}>
+                <Skeleton className="size-10" shape="pill" />
+                <Skeleton className="h-4 flex-1" />
+              </div>
+            ))}
+          </div>
+        )
       ) : merges.length === 0 ? (
-        <p className="px-4 pt-1 pb-4 text-muted-foreground text-sm">No merges yet today</p>
+        <StateNote className="px-4 pt-1 pb-4" word="No merges yet today">
+          Each merged PR lands here with the teammates who built it.
+        </StateNote>
       ) : (
         <ul className="grid px-2 pt-1 pb-2">
           {merges.slice(0, 3).map((merge, i) => {

@@ -95,17 +95,20 @@ export function TeamPanel({
       />
       {fault && <div className="px-4 pb-2">{fault}</div>}
       {mates === undefined ? (
-        <div aria-hidden="true" className="grid gap-3 px-4 pt-1 pb-4">
-          {[0, 1, 2, 3].map((i) => (
-            <div className="flex items-center gap-3" key={i}>
-              <Skeleton className="size-10" shape="pill" />
-              <div className="grid flex-1 gap-1.5">
-                <Skeleton className="h-4 w-1/2" />
-                <Skeleton className="h-3 w-3/4" />
+        // A fault with no good read stands alone: a skeleton under it would claim a load.
+        !fault && (
+          <div aria-hidden="true" className="grid gap-3 px-4 pt-1 pb-4">
+            {[0, 1, 2, 3].map((i) => (
+              <div className="flex items-center gap-3" key={i}>
+                <Skeleton className="size-10" shape="pill" />
+                <div className="grid flex-1 gap-1.5">
+                  <Skeleton className="h-4 w-1/2" />
+                  <Skeleton className="h-3 w-3/4" />
+                </div>
               </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )
       ) : (
         <ul className="px-2 pt-1 pb-2">
           {mates.map((mate) => (

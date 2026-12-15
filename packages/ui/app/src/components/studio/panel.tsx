@@ -58,16 +58,24 @@ export function PanelFault({
   lastGoodAt,
   onRetry,
   className,
+  alone = false,
 }: {
   text: string;
   lastGoodAt: string | undefined;
   onRetry: () => void;
   className?: string;
+  /** No good read to keep in view (MET-1067): the line takes the panel's frame, so the
+   *  failure reads as the panel's state, not a stray sentence. */
+  alone?: boolean;
 }) {
   const end = /[.!?]$/.test(text) ? "" : ".";
   return (
     <div
-      className={cn("flex flex-wrap items-center gap-x-3 gap-y-1 text-meta", className)}
+      className={cn(
+        "flex flex-wrap items-center gap-x-3 gap-y-1 text-meta",
+        alone && "rounded-xl border bg-card px-4 py-3 shadow-[var(--shadow-1)]",
+        className,
+      )}
       data-slot="studio-fault"
       role="status"
     >

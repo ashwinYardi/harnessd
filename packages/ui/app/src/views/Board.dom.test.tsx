@@ -540,6 +540,8 @@ test("each card shows the avatar row, the held or elapsed time, the prio mark an
   expect(held?.querySelector('[data-slot="card-time"]')?.textContent).toMatch(
     /^Held until \d\d:\d\d$/,
   );
+  // The held time is in the sans face, as the prototype sets it (MET-1067).
+  expect(held?.querySelector('[data-slot="card-time"]')?.className).not.toContain("font-mono");
 
   // A card with an agent but no live run shows the row with no time text.
   const idle = q('li[data-issue-key="MET-42"]');
@@ -589,7 +591,7 @@ test("each card shows the avatar row, the held or elapsed time, the prio mark an
   expect(title?.textContent).toBe("Issue MET-41");
 });
 
-test("the empty states: Needs you shows the won reviewer, and every other column says one line", async () => {
+test("the empty states: Needs you shows the won reviewer, and every other column its state note", async () => {
   reads["/api/board"] = { fetchedAt: ago(0), issues: [issue("MET-44", "Ready")] };
   await renderBoard();
 
@@ -605,9 +607,16 @@ test("the empty states: Needs you shows the won reviewer, and every other column
       ?.querySelector('[data-slot="board-won"] [data-slot="agent-avatar"]')
       ?.getAttribute("data-state"),
   ).toBe("won");
-  // Every other empty column shows the prototype's one line.
-  expect(col("in-progress")?.textContent).toContain("No issues here.");
-  expect(col("in-review")?.textContent).toContain("No issues here.");
+  // Every other empty column shows the state note (MET-1067): the ring, the word and
+  // what lands there, never a lone muted line.
+  expect(col("in-progress")?.textContent).toContain("No issues here");
+  expect(col("in-review")?.textContent).toContain("No issues here");
+  const note = col("in-review")?.querySelector(
+    '[data-slot="board-col-empty"] [data-slot="state-note"]',
+  );
+  expect(note?.querySelector('[data-slot="state-ring"]')).not.toBeNull();
+  expect(note?.textContent).toContain("An open PR waits here for review and QA.");
+  expect(col("in-progress")?.textContent).toContain("A picked issue runs here.");
   // An empty rail says 0.
   expect(rail("backlog")?.getAttribute("aria-label")).toBe("Backlog, 0 issues. Expand ([)");
   expect(rail("done")?.querySelector('[data-slot="rail-count"]')?.textContent).toBe("0");
@@ -627,6 +636,8 @@ test("loading shows a skeleton and no spinner; a failed first read shows the err
   expect(q('section[aria-label="Board"]')?.getAttribute("aria-busy")).toBe("true");
   expect(qa('[data-slot="skeleton"]').length).toBeGreaterThan(4);
   expect(q('[data-slot="spinner"]')).toBeNull();
+  // One true line says what loads (MET-1067).
+  expect(q('[data-slot="board-reading"]')?.textContent).toBe("Reading the board from Linear");
 });
 
 test("a failed first board read names the failure with a retry", async () => {

@@ -80,12 +80,12 @@ export function AppHeader({
             amber lamp with its words, never colour alone (personas.md). */}
         <p
           className={cn(
-            "flex min-w-0 items-center gap-2 empty:-ml-2 lg:gap-4",
+            "flex min-w-0 items-center gap-2 empty:-ml-2 max-md:overflow-hidden lg:gap-4",
             needsYou > 0 && "max-md:sr-only",
           )}
           role="status"
         >
-          {limits.map((h) => {
+          {limits.map((h, i) => {
             const service = harnessService(h.harness);
             const text = limitText(h);
             const parts = limitParts(h);
@@ -96,6 +96,9 @@ export function AppHeader({
               <span
                 className={cn(
                   "inline-flex min-w-0 shrink-0 items-center gap-2 whitespace-nowrap lg:shrink",
+                  // Below 768 px one hold fits beside the buttons (MET-1067): the rest
+                  // stay for a screen reader, and the count below names them.
+                  i > 0 ? "max-md:sr-only" : "max-md:shrink",
                   paused && "text-warning-foreground",
                 )}
                 key={h.harness}
@@ -115,6 +118,16 @@ export function AppHeader({
               </span>
             );
           })}
+          {limits.length > 1 && (
+            <span
+              aria-hidden="true"
+              className="shrink-0 text-muted-foreground tabular-nums md:hidden"
+              data-slot="hold-more"
+              title={limits.map(limitText).join(", ")}
+            >
+              +{limits.length - 1}
+            </span>
+          )}
         </p>
         {/* Outside the live region: it changes every second. A hold needs the room more. */}
         {!paused && !pauseUnknown && (

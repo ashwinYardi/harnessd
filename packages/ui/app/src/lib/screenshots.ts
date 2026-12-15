@@ -86,7 +86,7 @@ export function viewReady(view: string): {
     none: ['main [aria-busy="true"]', 'main [data-slot="skeleton"]'],
     atLeastOne:
       view === "settings"
-        ? 'main [data-slot="card"]:has(button:has-text("Recheck"))'
+        ? 'main [data-slot="card"]:has([data-slot="badge"])'
         : view === "team"
           ? 'main:has(button[aria-label="Model of backend"]:enabled):has(button[aria-label="Model of qa"]:enabled) button[aria-label="Model of frontend"]:enabled'
           : view === "coordinator"
@@ -140,4 +140,100 @@ export function detailReady(view: string): string {
     return 'main [data-agent-card] [data-slot="coordinator-waiting-link"]';
   }
   return 'aside [data-slot="issue-detail"] [data-slot="done-when"]';
+}
+
+/**
+ * The second demo pass (MET-1067): the demo runs with `--states --projects 4`, so the
+ * Studio has a Project to gather (All projects, the 'a' toggle) and each view state has its
+ * own Project. These run at 1280x800 and 390x844 in both themes, into the main folders.
+ */
+export const PROJECTS_CAPTURES: readonly string[] = ["studio-all", "board-detail"];
+
+/** The view states each finish-pass view designs (MET-1067), one demo Project each. */
+export const VIEW_STATES = [
+  "loading",
+  "empty",
+  "error",
+  "needs-you",
+  "blocked",
+  "limited",
+] as const;
+export type ViewState = (typeof VIEW_STATES)[number];
+
+/** The folder of the state shots: beside the view shots, out of the README set. */
+export const STATE_FOLDER = "docs/screenshots/app/states";
+
+export interface StateCapture {
+  /** `<view>-<state>`, the PNG's stem. */
+  name: string;
+  /** The hash path: the state Project's view, so the shot opens from one URL. */
+  hash: string;
+  /** The board card to click open, for a detail-pane shot. */
+  open?: string;
+  /** What the page must show before the shot: the state's own shape. */
+  ready: string;
+}
+
+const STUDIO_READY: Record<ViewState, string> = {
+  loading: 'main [data-slot="studio"] [data-slot="skeleton"]',
+  empty: 'main [data-slot="studio-ready"] [data-slot="state-note"]',
+  error: 'main [data-slot="studio-fault"]',
+  "needs-you": 'main [data-slot="studio-need-you"]',
+  blocked: 'main [data-slot="studio-need-you"]',
+  limited: 'main [data-slot="studio-flight"]',
+};
+
+const BOARD_READY: Record<ViewState, string> = {
+  loading: 'main [data-slot="skeleton"]',
+  empty: 'main [data-slot="board-col-empty"]',
+  error: 'main [role="alert"]',
+  "needs-you": 'main [data-opener="STA-1"]',
+  blocked: 'main [data-opener="STA-1"]',
+  limited: 'main [data-opener="STA-1"] [data-slot="card-time"]',
+};
+
+const DETAIL_READY: Record<Exclude<ViewState, "empty">, string> = {
+  loading: 'aside [data-slot="issue-detail"] [data-slot="skeleton"]',
+  error: 'aside [data-slot="issue-detail"] [role="alert"]',
+  "needs-you": 'aside [data-slot="needs-input-why"]',
+  blocked: 'aside [data-slot="blocked-why"]',
+  limited: 'aside [data-slot="issue-teammate"][data-state="limited"]',
+};
+
+/**
+ * Every state shot (MET-1067). The pane has no empty state: an issue always has a body, and
+ * an empty description says so in its own section. A loading or failed board has no card
+ * to open, so the pane's loading and error shots open STA-1 on the demo's state-pane-loading
+ * and state-pane-error Projects, whose board reads and whose issue read hangs or fails.
+ */
+export const STATE_CAPTURES: readonly StateCapture[] = [
+  ...VIEW_STATES.map((state) => ({
+    name: `studio-${state}`,
+    hash: `/p/state-${state}/studio`,
+    ready: STUDIO_READY[state],
+  })),
+  ...VIEW_STATES.map((state) => ({
+    name: `board-${state}`,
+    hash: `/p/state-${state}/board`,
+    ready: BOARD_READY[state],
+  })),
+  ...VIEW_STATES.filter((s) => s !== "empty").map((state) => ({
+    name: `board-detail-${state}`,
+    hash:
+      state === "loading" || state === "error"
+        ? `/p/state-pane-${state}/board`
+        : `/p/state-${state}/board`,
+    open: "STA-1",
+    ready: DETAIL_READY[state as Exclude<ViewState, "empty">],
+  })),
+];
+
+/** Repo-relative path of one state shot. */
+export function stateScreenshotPath(name: string, theme: ScreenshotTheme, mobile = false): string {
+  return `${STATE_FOLDER}/${screenshotName(name, theme, mobile)}`;
+}
+
+/** What a state shot waits for: on a phone the pane is a sheet (a dialog), not the aside. */
+export function stateReady(capture: StateCapture, mobile: boolean): string {
+  return mobile ? capture.ready.replace(/^aside /, '[role="dialog"] ') : capture.ready;
 }

@@ -1578,6 +1578,49 @@ test("a hold that ended before its snapshot arrived never shows (review R10)", a
   }
 });
 
+test("three holds: a phone shows the first and a count, and the live region keeps all (MET-1067)", async () => {
+  const loop = READS["/api/loop"];
+  const until = new Date(Date.now() + 40 * 60_000).toISOString();
+  READS["/api/loop"] = {
+    state: "running",
+    blocking: [],
+    repo: "harnessd",
+    limits: [
+      { harness: "claude-code", until, backoff: false },
+      { harness: "codex", until, backoff: false },
+      { harness: "opencode", until, backoff: false },
+    ],
+  };
+  try {
+    await renderApp();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const strip = [...document.querySelectorAll('header p[role="status"]')].find(
+      (p) => p.querySelector("span[title]") !== null,
+    );
+    const holds = [...(strip?.querySelectorAll<HTMLElement>("span[title]") ?? [])].filter(
+      (el) => el.dataset.slot !== "hold-more",
+    );
+    expect(holds).toHaveLength(3);
+    // Below 768 px only the first hold takes room beside the buttons.
+    expect(holds[0]?.className).not.toContain("max-md:sr-only");
+    // It truncates before it reaches the count or the buttons.
+    expect(holds[0]?.className).toContain("max-md:shrink");
+    expect(holds[1]?.className).toContain("max-md:sr-only");
+    expect(holds[2]?.className).toContain("max-md:sr-only");
+    const more = strip?.querySelector<HTMLElement>('[data-slot="hold-more"]');
+    expect(more?.textContent).toBe("+2");
+    expect(more?.className).toContain("md:hidden");
+    expect(more?.getAttribute("aria-hidden")).toBe("true");
+    // A screen reader still hears every hold.
+    expect(strip?.textContent).toContain("Claude Code");
+    expect(strip?.textContent).toContain("OpenCode");
+  } finally {
+    READS["/api/loop"] = loop;
+  }
+});
+
 test("the Coordinator row shows no badge when every notice was seen", async () => {
   const before = READS["/api/coordinator/messages"];
   READS["/api/coordinator/messages"] = { threadId: "demo", version: 1, items: [noticeAt(5)] };

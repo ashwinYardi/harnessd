@@ -74,8 +74,9 @@ interface Demo {
 }
 
 /** Starts the demo server in its own process group, so every exit path can stop its tree. */
-function startDemo(root: string, port: number): Demo {
-  const child = spawn(process.execPath, ["packages/ui/scripts/demo.ts", "--port", String(port)], {
+function startDemo(root: string, port: number, extra: readonly string[] = []): Demo {
+  const demoArgs = ["packages/ui/scripts/demo.ts", "--port", String(port), ...extra];
+  const child = spawn(process.execPath, demoArgs, {
     cwd: root,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -140,6 +141,169 @@ async function waitUntilAnswers(url: string, demo: Demo): Promise<void> {
       throw new Error(`the demo server did not answer at ${url} within ${DEMO_TIMEOUT_MS / 1000}s`);
     }
     await new Promise((resolve) => setTimeout(resolve, DEMO_POLL_MS));
+  }
+}
+
+type Helpers = typeof import("../app/src/lib/screenshots.ts");
+
+/**
+ * The later passes (MET-1067), each on its own demo. "projects" runs `--projects 4` and
+ * shoots the All projects home (the 'a' key) at both sizes, and the open detail pane on a
+ * phone, in both themes. "states" runs `--states` and shoots one PNG per view state from
+ * its state Project's URL at 1280x800 and 390x844. They stay apart: All projects gathers every
+ * Project, and the state-loading one never answers, so it would never settle.
+ */
+async function captureStates(
+  root: string,
+  executable: string,
+  helpers: Helpers,
+  setStep: (step: string) => void,
+  phase: "projects" | "states",
+): Promise<void> {
+  const demo = startDemo(
+    root,
+    await freePort(),
+    phase === "projects" ? ["--projects", "4"] : ["--states"],
+  );
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  const interrupt = (signal: NodeJS.Signals) => {
+    demo.kill("SIGKILL");
+    fail("state captures", `interrupted by ${signal}`);
+    process.exit(1);
+  };
+  for (const signal of signals) process.once(signal, interrupt);
+  try {
+    await waitUntilAnswers(demo.url, demo);
+    await mkdir(join(root, helpers.STATE_FOLDER), { recursive: true });
+    const { chromium } = await import("playwright-core");
+    const browser = await chromium.launch({ executablePath: executable, headless: true });
+    const settle = async (page: import("playwright-core").Page) => {
+      await page.locator("[data-app-fresh]").waitFor({ state: "attached" });
+      for (const selector of helpers.viewReady("studio").none) {
+        await waitNone(page.locator(selector), helpers.SETTLE_TIMEOUT_MS);
+      }
+    };
+    // Reduced motion ends each animation in 0.01 ms, but only on the next frame: a shot in
+    // the same frame shows the pane at its first keyframe. Two frames, then no running one.
+    const stillFrame = async (page: import("playwright-core").Page) => {
+      // A string, as with document.fonts.ready: this file builds without the DOM types.
+      await page.evaluate(
+        "new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))",
+      );
+      // A function, not a string: the app's CSP refuses eval in the page.
+      await page.waitForFunction(
+        () =>
+          (
+            globalThis as unknown as {
+              document: { getAnimations(): Array<{ playState: string }> };
+            }
+          ).document
+            .getAnimations()
+            .every((a) => a.playState !== "running"),
+        undefined,
+        { timeout: helpers.SETTLE_TIMEOUT_MS },
+      );
+    };
+    const write = async (png: Buffer, paths: readonly string[]) => {
+      for (const path of paths) await writeFile(join(root, path), png);
+    };
+    try {
+      for (const theme of helpers.SCREENSHOT_THEMES) {
+        for (const mobile of phase === "projects" ? [false, true] : []) {
+          const context = await browser.newContext({
+            deviceScaleFactor: 2,
+            reducedMotion: "reduce",
+            viewport: mobile
+              ? { width: helpers.MOBILE_WIDTH, height: helpers.MOBILE_HEIGHT }
+              : { width: WIDTH, height: HEIGHT },
+            colorScheme: theme,
+          });
+          try {
+            await context.addInitScript(() => localStorage.clear());
+            setStep(`capture ${helpers.screenshotName("studio-all", theme, mobile)}`);
+            const all = await context.newPage();
+            await all.goto(`${demo.url}/#/p/harnessd/studio`, { waitUntil: "load" });
+            await settle(all);
+            await all.keyboard.press("a");
+            await all
+              .locator('main [data-slot="all-projects"][aria-busy="false"]')
+              .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+            await waitNone(all.locator('main [data-slot="skeleton"]'), helpers.SETTLE_TIMEOUT_MS);
+            await all.evaluate("document.fonts.ready");
+            await stillFrame(all);
+            await write(
+              await all.screenshot(),
+              helpers.screenshotPaths("studio-all", theme, mobile),
+            );
+            await all.close();
+            if (mobile) {
+              setStep(`capture ${helpers.screenshotName("board-detail", theme, true)}`);
+              const pane = await context.newPage();
+              await pane.goto(`${demo.url}/#/p/harnessd/board`, { waitUntil: "load" });
+              await settle(pane);
+              await pane.locator('main [data-opener="MET-50"]').click();
+              await pane
+                // Below 1024 px the pane is a sheet (a dialog), not the aside.
+                .locator('[role="dialog"] [data-slot="issue-detail"] [data-slot="done-when"]')
+                .first()
+                .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              await pane.evaluate("document.fonts.ready");
+              await stillFrame(pane);
+              await write(
+                await pane.screenshot(),
+                helpers.screenshotPaths("board-detail", theme, true),
+              );
+              await pane.close();
+            }
+          } finally {
+            await context.close();
+          }
+        }
+        // The state shots: both sizes at device scale 1, so the set stays small in the repo.
+        if (phase !== "states") continue;
+        for (const mobile of [false, true]) {
+          const context = await browser.newContext({
+            reducedMotion: "reduce",
+            viewport: mobile
+              ? { width: helpers.MOBILE_WIDTH, height: helpers.MOBILE_HEIGHT }
+              : { width: WIDTH, height: HEIGHT },
+            colorScheme: theme,
+          });
+          try {
+            await context.addInitScript(() => localStorage.clear());
+            for (const capture of helpers.STATE_CAPTURES) {
+              const path = helpers.stateScreenshotPath(capture.name, theme, mobile);
+              setStep(`capture ${path}`);
+              const page = await context.newPage();
+              await page.goto(`${demo.url}/#${capture.hash}`, { waitUntil: "load" });
+              if (capture.open !== undefined) {
+                // A click before the shell is fresh can land before the Project resolves,
+                // and the swap closes the pane again (review R1 of this pass).
+                await page.locator("[data-app-fresh]").waitFor({ state: "attached" });
+                await page
+                  .locator(`main [data-opener="${capture.open}"]`)
+                  .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              }
+              await page
+                .locator(helpers.stateReady(capture, mobile))
+                .first()
+                .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              await page.evaluate("document.fonts.ready");
+              await stillFrame(page);
+              await write(await page.screenshot(), [path]);
+              await page.close();
+            }
+          } finally {
+            await context.close();
+          }
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await demo.stop();
+    for (const signal of signals) process.removeListener(signal, interrupt);
   }
 }
 
@@ -407,13 +571,32 @@ async function main(): Promise<void> {
       for (const signal of signals) process.removeListener(signal, interrupt);
     }
 
+    step = "state demo server";
+    for (const phase of ["projects", "states"] as const) {
+      await captureStates(
+        root,
+        browserPath.executable,
+        helpers,
+        (next) => {
+          step = next;
+        },
+        phase,
+      );
+    }
+
     const count =
       (helpers.SCREENSHOT_VIEWS.length * 2 +
         helpers.DETAIL_VIEWS.length +
-        helpers.ACTIVITY_VIEWS.length) *
+        helpers.ACTIVITY_VIEWS.length +
+        helpers.PROJECTS_CAPTURES.length * 2 -
+        // board-detail's wide shot comes from the first pass.
+        1) *
       helpers.SCREENSHOT_THEMES.length;
     console.log(`pnpm screenshots: wrote ${count} PNGs to each folder`);
     for (const folder of helpers.SCREENSHOT_FOLDERS) console.log(`  ${folder}/`);
+    console.log(
+      `  and ${helpers.STATE_CAPTURES.length * helpers.SCREENSHOT_THEMES.length * 2} state PNGs to ${helpers.STATE_FOLDER}/`,
+    );
   } catch (error) {
     fail(step, error instanceof Error ? error.message : String(error));
   }

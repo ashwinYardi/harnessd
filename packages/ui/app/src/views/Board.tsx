@@ -68,7 +68,7 @@ import { isTypingTarget } from "../lib/shortcut.ts";
 import { mergesToday } from "../lib/studio.ts";
 import { type HarnessdState, type LinearAdoption, readLinearAdoption } from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
-import { ErrorState, ViewToolbar } from "./common.tsx";
+import { ErrorState, StateNote, ViewToolbar } from "./common.tsx";
 import { linearStateFor } from "./settings/LinearMapping.tsx";
 
 /** A column with its cards as the rows that pin. */
@@ -313,6 +313,16 @@ function useCardFlip(
   }, [quiet]);
 }
 
+/** What lands in an empty column (MET-1067): one true line under the state word. */
+const EMPTY_COLUMN_LINE: Record<ColumnId, string> = {
+  "needs-you": "New blocks and questions land here first.",
+  backlog: "New issues wait here until one moves to Ready.",
+  ready: "The loop picks its next issue from here.",
+  "in-progress": "A picked issue runs here.",
+  "in-review": "An open PR waits here for review and QA.",
+  done: "Merged and canceled issues land here.",
+};
+
 function DropMarker() {
   return <li aria-hidden="true" className="mx-1 h-0.5 shrink-0 rounded-full bg-primary" />;
 }
@@ -486,8 +496,10 @@ function BoardColumn({
             {loud ? (
               <WonEmpty reviewer={wonReviewer} />
             ) : (
-              <li className="grid justify-items-start gap-2 px-2 py-3 text-muted-foreground text-xs">
-                No issues here.
+              <li data-slot="board-col-empty">
+                <StateNote compact word="No issues here">
+                  {EMPTY_COLUMN_LINE[column.id]}
+                </StateNote>
               </li>
             )}
           </>
@@ -519,7 +531,7 @@ function BoardRail({
       aria-keyshortcuts={key}
       aria-label={`${column.title}, ${column.rows.length} issues. Expand (${key})`}
       className={cn(
-        "grid w-full cursor-pointer justify-items-center gap-3 rounded-lg border border-transparent bg-transparent px-0 py-2 text-center text-foreground outline-none transition-colors [transition-duration:var(--dur-hover)]",
+        "grid w-full cursor-pointer justify-items-center gap-3 rounded-lg border border-transparent bg-transparent px-0 py-2 text-center text-foreground outline-none transition-colors duration-(--dur-hover) ease-(--ease-out)",
         "hover:border-border hover:bg-secondary focus-visible:ring-2 focus-visible:ring-ring",
         over && "border-border bg-secondary",
       )}
@@ -1007,6 +1019,10 @@ export function Board({ api, holds, setViewCommands, projects }: ShellContext) {
           <PlusIcon aria-hidden="true" />
           New issue
         </Button>
+        {board.status === "loading" && !snapshot && (
+          // The loading state's true line (MET-1067), beside the skeleton columns.
+          <span data-slot="board-reading">Reading the board from Linear</span>
+        )}
         {snapshot && (
           <span className="max-md:hidden">
             {snapshot.fetchedAt

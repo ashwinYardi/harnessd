@@ -257,10 +257,21 @@ export function NeedYouFault({
   text,
   lastGoodAt,
   onRetry,
+  alone = false,
 }: {
   text: string;
   lastGoodAt: string | undefined;
   onRetry: () => void;
+  /** No good read of the board (MET-1067): the fault stands in the panel's place. */
+  alone?: boolean;
 }) {
-  return <PanelFault className="px-1" lastGoodAt={lastGoodAt} text={text} onRetry={onRetry} />;
+  return (
+    <PanelFault
+      alone={alone}
+      className={alone ? "" : "px-1"}
+      lastGoodAt={lastGoodAt}
+      text={text}
+      onRetry={onRetry}
+    />
+  );
 }

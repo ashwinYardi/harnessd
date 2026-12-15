@@ -2,7 +2,7 @@
 // Esc or the close button closes it. The view outlet keeps its width — the pane overlays
 // it. At 1024 px and up it is a floating panel: not modal, no backdrop, anchored below the
 // header. Below that it is an overlay sheet: a Base UI dialog, like the palette and the
-// dialogs, so it fades in over its backdrop at the 150 ms token and keeps the focus it
+// dialogs, so it fades in over its backdrop at the 180 ms base token and keeps the focus it
 // takes until it leaves (then the focus goes back where it came from).
 import { Dialog as DetailDialogPrimitive } from "@base-ui/react/dialog";
 import { XIcon } from "lucide-react";

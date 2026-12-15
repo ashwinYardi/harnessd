@@ -58,7 +58,7 @@ export function CardMenu({
             type="button"
             aria-label={`Actions for ${issue.key}`}
             className={cn(
-              "absolute top-1.5 right-1.5 z-10 inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground outline-none opacity-0 transition-opacity duration-100 hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 group-focus-within:opacity-100",
+              "absolute top-1.5 right-1.5 z-10 inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground outline-none opacity-0 transition-opacity duration-(--dur-hover) ease-(--ease-out) hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover:opacity-100 group-focus-within:opacity-100",
               className,
             )}
           />

@@ -25,7 +25,7 @@ import {
   NeedYouSkeleton,
   rowActions,
 } from "../components/studio/NeedYou.tsx";
-import { PanelFault } from "../components/studio/panel.tsx";
+import { Panel, PanelFault } from "../components/studio/panel.tsx";
 import { ReadyPanel } from "../components/studio/ReadyQueue.tsx";
 import { RecentlyFinishedPanel } from "../components/studio/RecentlyFinished.tsx";
 import { TeamPanel, teamRows } from "../components/studio/TeamPanel.tsx";
@@ -59,6 +59,20 @@ import {
 } from "../lib/studio.ts";
 import { isLocalTask } from "../lib/task-source.ts";
 import { VIEWS } from "../lib/views.ts";
+import { StateNote } from "./common.tsx";
+
+/**
+ * A panel that reads the same failed source as In flight (MET-1067): with no good read, the
+ * fault and its Retry show once, under In flight, and this panel says only that it is not
+ * read, so one failure never reads as three.
+ */
+function NotReadNote() {
+  return (
+    <StateNote word="Not read yet">
+      The running order read failed. Retry it under In flight.
+    </StateNote>
+  );
+}
 
 /** The coordinator thread's open question cards: one read, then the stream keeps them. */
 function useOpenQuestions() {
@@ -337,6 +351,11 @@ export function Studio({
     api.agents.status === "error"
       ? { text: `The team read failed: ${api.agents.error}`, at: undefined }
       : undefined;
+  // No good read of Linear yet (MET-1067): an empty list then is unknown, not a clean day,
+  // so the fault takes the Need you panel's place instead of "Nothing needs you".
+  const boardNeverRead =
+    api.board.status === "error" || (board?.fetchedAt === null && board.error !== undefined);
+  const studioNeverRead = studioFault !== undefined && snapshot === undefined;
   const retryAll = () => {
     api.retry.board();
     api.retry.agents();
@@ -419,12 +438,13 @@ export function Studio({
               <div className="grid gap-2">
                 {boardFault && (
                   <NeedYouFault
+                    alone={boardNeverRead}
                     lastGoodAt={boardFault.at}
                     text={boardFault.text}
                     onRetry={api.retry.board}
                   />
                 )}
-                {rows === undefined ? (
+                {boardNeverRead ? null : rows === undefined ? (
                   api.board.status === "loading" ? (
                     <NeedYouSkeleton />
                   ) : null
@@ -440,6 +460,7 @@ export function Studio({
                 fault={
                   studioFault && (
                     <PanelFault
+                      alone={studioNeverRead}
                       className="mb-2"
                       lastGoodAt={studioFault.at}
                       text={studioFault.text}
@@ -459,19 +480,34 @@ export function Studio({
               data-slot="studio-queue"
             >
               <ReadyPanel
+                notRead={
+                  boardNeverRead ? (
+                    <Panel className="px-5 py-4">
+                      <StateNote word="Not read yet">
+                        The board read failed. Retry it at the top.
+                      </StateNote>
+                    </Panel>
+                  ) : undefined
+                }
                 issues={ready}
                 loading={api.board.status === "loading"}
                 onOpen={signalOpenIssue}
               />
               <RecentlyFinishedPanel
                 fault={
-                  studioFault && (
-                    <PanelFault
-                      className="mb-2"
-                      lastGoodAt={studioFault.at}
-                      text={studioFault.text}
-                      onRetry={api.retry.studio}
-                    />
+                  studioNeverRead ? (
+                    <Panel className="px-5 py-4">
+                      <NotReadNote />
+                    </Panel>
+                  ) : (
+                    studioFault && (
+                      <PanelFault
+                        className="mb-2"
+                        lastGoodAt={studioFault.at}
+                        text={studioFault.text}
+                        onRetry={api.retry.studio}
+                      />
+                    )
                   )
                 }
                 finished={snapshot?.finished}
@@ -498,12 +534,16 @@ export function Studio({
               <MergedTodayPanel
                 agents={roster}
                 fault={
-                  studioFault && (
-                    <PanelFault
-                      lastGoodAt={studioFault.at}
-                      text={studioFault.text}
-                      onRetry={api.retry.studio}
-                    />
+                  studioNeverRead ? (
+                    <NotReadNote />
+                  ) : (
+                    studioFault && (
+                      <PanelFault
+                        lastGoodAt={studioFault.at}
+                        text={studioFault.text}
+                        onRetry={api.retry.studio}
+                      />
+                    )
                   )
                 }
                 merges={today}

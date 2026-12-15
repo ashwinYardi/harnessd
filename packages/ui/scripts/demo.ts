@@ -21,6 +21,11 @@
 // it. --long-stream plays it 3 s after the start and then every 30 s.
 // The chat follows D-101 (MET-1055): a message sent while its thread's turn runs is steered
 // into it, and a message for another thread is queued and starts when the turn ends.
+// --states adds one Project per view state (MET-1067): state-loading, state-empty,
+// state-error, state-needs-you, state-blocked and state-limited. Each state shot opens from
+// one URL, such as #/p/state-empty/board; the open pane of an issue is STA-1 on the Board.
+// state-pane-loading and state-pane-error read their board, but their issue read hangs or
+// fails, so the detail pane's own loading and error states can be opened.
 // --static serves no live event stream. The page's client retries with backoff, with waits
 // that grow from 1 s to a jittered 30 s at most, and a page scanner such as
 // `impeccable detect <url>` sees a page that loads its data once and shows the stream as
@@ -73,9 +78,11 @@ import type {
   CoordinatorToolItem,
   HarnessLimit,
   HoldEndAnswer,
+  IssueDetail,
   LoopView,
   ProjectSummary,
   SetupHarnessId,
+  StudioLane,
   StudioSnapshot,
 } from "@harnessd/shared";
 import { SETUP_HARNESSES } from "@harnessd/shared";
@@ -2447,9 +2454,12 @@ const loopApi: Route[] = [
 ];
 
 // --- MET-410: Projects -------------------------------------------------------------------
-const projectCount = args.includes("--projects")
-  ? Number(args[args.indexOf("--projects") + 1]) || 0
-  : 0;
+/** --states (MET-1067): the state Projects; they need the Project routes, so one Project at least. */
+const viewStates = flag("states");
+const projectCount = Math.max(
+  args.includes("--projects") ? Number(args[args.indexOf("--projects") + 1]) || 0 : 0,
+  viewStates ? 1 : 0,
+);
 
 /** One demo Project: its row of GET /api/projects and its routes in their unscoped form. */
 interface DemoProject {
@@ -3030,6 +3040,175 @@ function waitingProject(name: string): DemoProject {
 }
 
 /**
+ * The state Projects (MET-1067): with --states, one Project per view state, so each state
+ * shot opens from one URL, such as #/p/state-empty/board or #/p/state-error/studio. Each
+ * holds only made-up data. Loading never answers its reads; error fails each read; empty
+ * reads nothing; needs-you, blocked and limited each hold one issue in that state, which
+ * its Studio lane, its Board card and its detail pane (GET /api/issues/STA-1) show.
+ */
+const VIEW_STATES = ["loading", "empty", "error", "needs-you", "blocked", "limited"] as const;
+type ViewState = (typeof VIEW_STATES)[number];
+
+function stateProject(state: ViewState, pane = false): DemoProject {
+  const name = pane ? `state-pane-${state}` : `state-${state}`;
+  const projectBus = createEventBus({ instanceId: `demo-${name}` });
+  const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
+  const fails = (what: string) => {
+    throw new HttpError(503, "source_down", `the ${what} source answered 503`);
+  };
+  const held = state === "limited";
+  const stateLimits: HarnessLimit[] = held
+    ? [
+        { harness: "claude-code", until: inMinutes(40), backoff: false },
+        { harness: "codex", until: inMinutes(40), backoff: false },
+        { harness: "opencode", until: inMinutes(40), backoff: false },
+      ]
+    : [];
+  const stateLoop: LoopSnapshot = {
+    lastPollAt: state === "loading" ? null : ago(0.3),
+    runs: [],
+    blocked: [],
+    limits: stateLimits,
+    usage: {},
+  };
+  const stateAgents = agentsView(config, stateLoop, chainContext());
+  const issue: BoardIssue | undefined =
+    state === "needs-you"
+      ? {
+          id: `demo-${name}-STA-1`,
+          key: "STA-1",
+          title: "The release notes name each merged part",
+          state: "Needs input",
+          priority: 2,
+          labels: [],
+          url: "https://linear.app/demo/issue/STA-1",
+          blockedBy: [],
+          updatedAt: ago(26),
+          // The builder that stopped for input: the coordinator holds no open question here,
+          // so its row stays Idle and the lamp and the word agree.
+          agent: "backend",
+          needsInput: {
+            reason: "the brief names two changelog formats",
+            next: "Pick one format in a comment, then move the issue to Ready.",
+            at: ago(26),
+          },
+        }
+      : state === "blocked"
+        ? {
+            id: `demo-${name}-STA-1`,
+            key: "STA-1",
+            title: "The merge gate reads code owners from the repo",
+            state: "In Review",
+            priority: 2,
+            labels: [],
+            url: "https://linear.app/demo/issue/STA-1",
+            blockedBy: [],
+            updatedAt: ago(18),
+            agent: "reviewer",
+            blocked: "the diff touches a protected path",
+          }
+        : state === "limited"
+          ? {
+              id: `demo-${name}-STA-1`,
+              key: "STA-1",
+              title: "The QA run checks both themes at both sizes",
+              state: "In Progress",
+              priority: 3,
+              labels: [],
+              url: "https://linear.app/demo/issue/STA-1",
+              blockedBy: [],
+              updatedAt: ago(12),
+              // Every harness is held here, so the qa teammate's foot reads Held until.
+              agent: "qa",
+            }
+          : pane
+            ? {
+                id: `demo-${name}-STA-1`,
+                key: "STA-1",
+                title: "The issue pane reads one issue",
+                state: "In Progress",
+                priority: 3,
+                labels: [],
+                url: "https://linear.app/demo/issue/STA-1",
+                blockedBy: [],
+                updatedAt: ago(8),
+              }
+            : undefined;
+  const issues = issue === undefined ? [] : [issue];
+  const lane: StudioLane | undefined =
+    issue === undefined || pane
+      ? undefined
+      : {
+          key: issue.key,
+          title: issue.title,
+          stop: state === "blocked" ? "review" : state === "limited" ? "qa" : "build",
+          agent: state === "blocked" ? "reviewer" : state === "limited" ? "qa" : "backend",
+          needsInput: state === "needs-you",
+          blocked: state === "blocked",
+          ...(held ? { hold: { kind: "harness" as const, until: inMinutes(40) } } : {}),
+          stops:
+            state === "needs-you"
+              ? { plan: ago(40), build: ago(30) }
+              : { plan: ago(70), build: ago(62), review: ago(18), ...(held ? { qa: ago(9) } : {}) },
+          admittedAt: ago(70),
+        };
+  const projectUi = createUiApi({
+    bus: projectBus,
+    board: createBoardSource({
+      read: async () => {
+        if (pane) return issues;
+        if (state === "loading") return never<BoardIssue[]>();
+        if (state === "error") throw new Error("Linear answered 503: the service is down.");
+        return issues;
+      },
+      loop: () => stateLoop,
+    }),
+    agents: () => stateAgents,
+    logs,
+    publishLogs: false,
+    studio: async (): Promise<StudioSnapshot> => {
+      if (pane) return { lanes: [], merges: [], finished: [], at: nowIso() };
+      if (state === "loading") return never<StudioSnapshot>();
+      if (state === "error") return fails("running order");
+      return { lanes: lane ? [lane] : [], merges: [], finished: [], at: nowIso() };
+    },
+  });
+  const detail = (key: string): Promise<IssueDetail> | IssueDetail => {
+    if (state === "loading") return never<IssueDetail>();
+    if (state === "error" || issue === undefined || key !== issue.key) {
+      throw new HttpError(503, "linear_down", "Linear answered 503: the service is down.");
+    }
+    return {
+      issue,
+      description: "The made-up issue of the state Project. It shows the pane in this state.",
+      doneWhen: [
+        { text: "The pane shows the state word, the reason and the next step.", checked: false },
+      ],
+      parts: [],
+    };
+  };
+  // The holds ride on the loop read, so the header, the Team and the card foot all say Limited.
+  const loopState: LoopView = { state: "running", blocking: [], repo: name, limits: stateLimits };
+  projectBus.publish({ type: "pause", data: paused });
+  projectBus.publish({ type: "loop", data: loopState });
+  projectBus.publish({ type: "agents", data: stateAgents });
+  return {
+    summary: { name, repos: [`/work/${name}`], workingRepo: `/work/${name}`, state: "running" },
+    routes: [
+      ...projectUi.routes,
+      ...emptyCoordinatorRoutes(name, projectBus),
+      { method: "GET", path: "/api/loop", handler: () => loopState },
+      {
+        method: "GET",
+        path: "/api/issues/:key",
+        handler: ({ params }) => detail(decodeURIComponent(params?.key ?? "")),
+      },
+      ...emptyDocsRoutes(name),
+    ],
+  };
+}
+
+/**
  * A Project the add flow can create at runtime (MET-411): its loop builds in setup, its
  * key route saves or refuses, and its Start runs the checks. Nothing starts on its own.
  */
@@ -3134,6 +3313,13 @@ const demoProjects: DemoProject[] =
         ...(projectCount >= 2 ? [setupProject(projectCount >= 4)] : []),
         ...(projectCount >= 3 ? [liveProject("web")] : []),
         ...(projectCount >= 4 ? [waitingProject("landing")] : []),
+        ...(viewStates
+          ? [
+              ...VIEW_STATES.map((state) => stateProject(state)),
+              stateProject("loading", true),
+              stateProject("error", true),
+            ]
+          : []),
       ];
 
 /** The `projects` event after an add or a Start: the switcher and the All projects view follow. */

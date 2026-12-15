@@ -20,6 +20,7 @@ import {
   span,
   teammateOf,
 } from "../../lib/studio.ts";
+import { StateNote } from "../../views/common.tsx";
 import type { AgentAvatarState } from "../agent-avatar.tsx";
 import { AgentAvatar } from "../agent-avatar.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
@@ -115,7 +116,10 @@ export function InFlightPanel({
         id="studio-flight-h"
         meta={
           lanes === undefined
-            ? undefined
+            ? // The loading state's true line (MET-1067); a fault names itself instead.
+              fault === undefined
+              ? "Reading the running order"
+              : undefined
             : `${lanes.length} ${lanes.length === 1 ? "issue" : "issues"} · ${working} ${
                 working === 1 ? "teammate" : "teammates"
               } working`
@@ -180,18 +184,14 @@ export function FlightBody({
         // A fault with no good read stands alone: a skeleton under it would claim a load.
         fault === undefined && <FlightSkeleton />
       ) : lanes.length === 0 ? (
-        <Panel
-          aria-label="Nothing in flight"
-          className="flex flex-wrap items-baseline gap-x-3 gap-y-1 px-5 py-4"
-        >
-          <p className="font-semibold">Nothing in flight</p>
-          {readyCount !== undefined && (
-            <p className="text-meta text-muted-foreground tabular-nums">
-              {readyCount === 0
+        <Panel aria-label="Nothing in flight" className="px-5 py-4">
+          <StateNote word="Nothing in flight">
+            {readyCount === undefined
+              ? "The loop admits the next Ready issue on its next poll."
+              : readyCount === 0
                 ? "Nothing is in Ready."
                 : `${readyCount} ${readyCount === 1 ? "issue waits" : "issues wait"} in Ready.`}
-            </p>
-          )}
+          </StateNote>
         </Panel>
       ) : (
         <Panel className="studio-flight overflow-hidden" data-slot="studio-flight">

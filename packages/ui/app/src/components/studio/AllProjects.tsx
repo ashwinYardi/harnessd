@@ -419,6 +419,7 @@ export function AllProjects({
           />
         ) : faulted.length > 0 ? (
           <NeedYouFault
+            alone
             lastGoodAt={undefined}
             text={
               faulted.length === 1 && firstFaulted !== undefined
@@ -471,6 +472,7 @@ export function AllProjects({
               fault={
                 one.studio.status === "error" ? (
                   <PanelFault
+                    alone={lanes === undefined}
                     className="mb-2"
                     lastGoodAt={undefined}
                     text={`The running order read failed: ${one.studio.error}`}
@@ -478,6 +480,7 @@ export function AllProjects({
                   />
                 ) : one.board.status === "error" ? (
                   <PanelFault
+                    alone={lanes === undefined}
                     className="mb-2"
                     lastGoodAt={undefined}
                     text={`The board read failed: ${one.board.error}`}

@@ -131,7 +131,7 @@ export function NewIssueDialog({
             "Description",
             <textarea
               aria-invalid={fields.description !== undefined}
-              className="min-h-24 w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-150 placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 dark:bg-input/32"
+              className="min-h-24 w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-(--dur-hover) ease-(--ease-out) placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 dark:bg-input/32"
               id="new-issue-description"
               onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))}
               placeholder="Markdown works."

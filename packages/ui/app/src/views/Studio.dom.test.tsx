@@ -529,6 +529,8 @@ test("loading shows a skeleton per panel and no spinner", async () => {
   expect(view?.getAttribute("aria-busy")).toBe("true");
   expect(qa('[data-slot="skeleton"]').length).toBeGreaterThan(4);
   expect(q('[data-slot="spinner"]')).toBeNull();
+  // One true line says what loads (MET-1067).
+  expect(q('[data-slot="studio-in-flight"]')?.textContent).toContain("Reading the running order");
 });
 
 test("the empty states: nothing in flight, nothing finished yet, and no merges yet today", async () => {
@@ -543,7 +545,7 @@ test("the empty states: nothing in flight, nothing finished yet, and no merges y
     expect.stringContaining("MET-45"),
   ]);
   // An old daemon sends no finished list: it reads as empty.
-  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet.");
+  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet");
   expect(flight?.querySelector('a[href="#/board"]')?.textContent).toContain("GB");
   expect(q('[data-slot="studio-merged"]')?.textContent).toContain("No merges yet today");
 });
@@ -570,6 +572,66 @@ test("a failed read names the failure with a retry, and the board error keeps th
   });
   await settle();
   expect(qa('[data-slot="studio-lane"]')).toHaveLength(4);
+});
+
+// --- the finish pass states (MET-1067) ------------------------------------------------
+
+test("a board never read is not a clean day: the fault takes the Need you panel's frame", async () => {
+  reads["/api/board"] = { fetchedAt: null, issues: [], error: "Linear answered 503" };
+  await renderStudio();
+  expect(q('[data-slot="studio-clean-day"]')).toBeNull();
+  // Ready cannot know its queue either: it says it is not read, never "Ready is empty".
+  expect(q('[data-slot="studio-ready"]')?.textContent).toContain("Not read yet");
+  expect(q('[data-slot="studio-ready"]')?.textContent).not.toContain("Ready is empty");
+  const fault = qa('[data-slot="studio-fault"]').find((f) =>
+    f.textContent?.includes("The Linear read failed"),
+  );
+  expect(fault?.textContent).toContain("No good read yet.");
+  // A shape and a word, in the panel's frame: never a stray line.
+  expect(fault?.className).toContain("rounded-xl");
+  expect(fault?.querySelector(".bg-error")).not.toBeNull();
+  expect(fault?.querySelector("button")?.textContent).toContain("Retry");
+});
+
+test("a running order never read shows its fault once, and no skeleton under it", async () => {
+  failing = new Set(["/api/studio"]);
+  await renderStudio();
+  const merged = q('[data-slot="studio-merged"]');
+  expect(merged?.querySelector('[data-slot="skeleton"]')).toBeNull();
+  // One failure reads once: the fault and its Retry stand under In flight only.
+  const faults = qa('[data-slot="studio-fault"]').filter((f) =>
+    f.textContent?.includes("The running order read failed"),
+  );
+  expect(faults).toHaveLength(1);
+  expect(faults[0]?.className).toContain("rounded-xl");
+  expect(faults[0]?.closest('[data-slot="studio-opening"]')).not.toBeNull();
+  // The panels that read the same source say they are not read, with no second Retry.
+  for (const slot of ["studio-merged", "studio-finished"]) {
+    const note = q(`[data-slot="${slot}"] [data-slot="state-note"]`);
+    expect(note?.textContent, slot).toContain("Not read yet");
+    expect(q(`[data-slot="${slot}"]`)?.querySelector("button"), slot).toBeNull();
+  }
+});
+
+test("each empty Studio panel shows the state note: a ring, a word, one line, and a way on", async () => {
+  reads["/api/board"] = { fetchedAt: ago(0), issues: [] };
+  reads["/api/studio"] = { at: ago(0), lanes: [], merges: [], finished: [] };
+  await renderStudio();
+  for (const slot of ["studio-in-flight", "studio-ready", "studio-finished", "studio-merged"]) {
+    const note = q(`[data-slot="${slot}"] [data-slot="state-note"]`);
+    expect(note, slot).not.toBeNull();
+    expect(note?.querySelector('[data-slot="state-ring"]'), slot).not.toBeNull();
+    // A word and a true line: two parts, never one lone muted sentence.
+    expect(note?.querySelectorAll("p").length, slot).toBe(2);
+  }
+  // Ready names the way to fill it: the Board, with its G B keys.
+  const link = q('[data-slot="studio-ready-open-board"]');
+  expect(link?.getAttribute("href")).toBe("#/board");
+  expect(link?.textContent).toContain("GB");
+  // Cue red stays for needs you and blocked: no empty note wears it.
+  expect(
+    qa('[data-slot="state-note"] .bg-error, [data-slot="state-note"] .text-error-foreground'),
+  ).toHaveLength(0);
 });
 
 test("only a settled live snapshot moves: the connect snapshot plays nothing, the next grows, advances and finishes", async () => {
@@ -745,13 +807,13 @@ test("Ready lists every Ready parent in Linear's manual order, and a row opens t
   ).toContain("MET-72");
 });
 
-test("Ready with no Ready parent shows one plain line", async () => {
+test("Ready with no Ready parent shows the empty state note", async () => {
   reads["/api/board"] = { fetchedAt: ago(0), issues: [issue("MET-16", "Needs input")] };
   reads["/api/studio"] = { ...STUDIO, finished: [] };
   await renderStudio();
   expect(readyRows()).toHaveLength(0);
-  expect(q('[data-slot="studio-ready"]')?.textContent).toContain("Nothing is in Ready.");
-  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet.");
+  expect(q('[data-slot="studio-ready"]')?.textContent).toContain("Ready is empty");
+  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet");
   // On a phone the one column reads Need you, In flight, Ready, Recently finished, Team,
   // Merged today: the DOM order is the column order.
   const order = qa(

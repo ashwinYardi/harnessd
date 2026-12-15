@@ -110,8 +110,10 @@ export function BoardCard({
             {foot.time !== undefined && (
               <span
                 className={cn(
-                  "ml-auto whitespace-nowrap font-mono text-placeholder tabular-nums",
-                  foot.state === "limited" && "font-[550] text-warning-foreground",
+                  "ml-auto whitespace-nowrap text-placeholder tabular-nums",
+                  // The prototype sets the held time in the sans face (MET-1067), so the
+                  // shorter line leaves the teammate's name whole; elapsed time stays mono.
+                  foot.state === "limited" ? "font-[550] text-warning-foreground" : "font-mono",
                 )}
                 data-slot="card-time"
               >
