@@ -150,6 +150,7 @@ import {
   type SetupRunner,
   setupRoutes,
 } from "./setup/routes.ts";
+import { workflowRoutes } from "./setup/workflow-routes.ts";
 import { statusRoutes } from "./status/route.ts";
 import {
   type Check,
@@ -1887,6 +1888,15 @@ export async function createApp(deps: AppDeps): Promise<DaemonApp> {
       },
     },
     ...teamRoutes(unit),
+    // MET-1077: the workflow store's four routes, unscoped and under the Project prefix.
+    ...workflowRoutes({
+      repoDir: unit.spec.repoDir,
+      globalDir: deps.globalDir,
+      ...(unit.spec.projectDir === undefined
+        ? {}
+        : { project: { name: unit.spec.name, dir: unit.spec.projectDir } }),
+      ...(deps.clock === undefined ? {} : { now: () => deps.clock?.now() ?? new Date() }),
+    }),
     // MET-1045: the Project's repo docs and vault, read-only (D-093).
     ...docsRoutes(
       docsReader({

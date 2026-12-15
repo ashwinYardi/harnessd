@@ -88,6 +88,7 @@ import {
   type TeamEntry,
 } from "../config/team.ts";
 import type { HoldProbe } from "../coordinator/loop.ts";
+import { createWorkflowStore, workflowRolesInUse } from "../coordinator/workflow-store.ts";
 import type { EventBus } from "../server/events.ts";
 import { HttpError, type Route } from "../server/router.ts";
 import { type Exec, execFile, isExecutableFile } from "../status/detect.ts";
@@ -1711,6 +1712,16 @@ export function setupRoutes(options: SetupOptions): {
     const posted = new Map(rows.map((row) => [row.name, row]));
     const targetTables = state.tables[layer];
     const change: { set: Record<string, RoleEntry>; remove: string[] } = { set: {}, remove: [] };
+    // Roles the current workflow version names. A later part fills this hook with the pinned
+    // versions that running parents hold (MET-1049 part 2).
+    const workflowRoles = new Set(
+      await workflowRolesInUse(
+        createWorkflowStore({
+          repoDir: options.repoDir,
+          ...(state.project === undefined ? {} : { projectDir: state.project.dir }),
+        }),
+      ),
+    );
     for (const role of state.roles) {
       if (posted.has(role.name)) continue;
       if (!targetTables.has(role.name)) {
@@ -1733,6 +1744,13 @@ export function setupRoutes(options: SetupOptions): {
             409,
             "role_in_use",
             `Cannot remove role "${role.name}": ${users.join(", ")} ${users.length === 1 ? "uses" : "use"} it.`,
+          );
+        }
+        if (workflowRoles.has(role.name)) {
+          throw new HttpError(
+            409,
+            "role_in_use",
+            `Cannot remove role "${role.name}": the workflow uses it.`,
           );
         }
       }

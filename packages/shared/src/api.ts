@@ -11,6 +11,7 @@ import type {
 import type { HarnessId } from "./index.ts";
 import type { AgentRole, RoleKind, RoleName } from "./roles.ts";
 import type { ProjectSecretState } from "./secrets.ts";
+import type { WorkflowStage, WorkflowStageId } from "./workflow.ts";
 
 /** Where a self-update stands (MET-63, docs/LOOP.md "Self-update"). */
 export type SelfUpdateState = "pending" | "applying" | "done" | "blocked" | "failed";
@@ -803,4 +804,40 @@ export interface ProjectSecretBody {
 export interface ProjectSecretAnswer {
   secret: ProjectSecretState;
   checks: Check[];
+}
+
+/** One stored workflow version (D-103, MET-1077). */
+export interface WorkflowVersionView {
+  version: number;
+  at: string;
+  by: string;
+  basedOn: number;
+  ownerConfirmed?: boolean;
+  stages: WorkflowStage[];
+  /** The stage ids this version changed from the one before it. */
+  changedStages?: WorkflowStageId[];
+  /** Alias of changedStages. */
+  changed?: WorkflowStageId[];
+}
+
+/** GET /api/workflow: the current version and its stages. */
+export interface WorkflowView {
+  version: number;
+  at: string;
+  by: string;
+  basedOn: number;
+  ownerConfirmed?: boolean;
+  stages: WorkflowStage[];
+}
+
+/** POST /api/workflow and POST /api/workflow/undo: the new version and its changed stages. */
+export interface WorkflowChangeView extends WorkflowView {
+  changedStages: WorkflowStageId[];
+  changed: WorkflowStageId[];
+}
+
+/** GET /api/workflow/history: every version with its changed stage ids. */
+export interface WorkflowHistoryView {
+  current: number;
+  versions: WorkflowVersionView[];
 }
