@@ -62,7 +62,8 @@ test("the rail names harnessd, the switcher holds the repo, and the current boar
   expect(bar?.getAttribute("class")).toContain("w-0.5");
   expect(bar?.getAttribute("class")).toContain("bg-(--lamp)");
   const compactCount = active?.querySelector(".max-md\\:absolute");
-  expect(compactCount?.textContent).toBe("2 need you");
+  expect(compactCount?.textContent).toBe("2 issues need you");
+  expect(compactCount?.querySelector("[title]")?.getAttribute("title")).toBe("2 issues need you");
   expect(compactCount?.closest("[aria-hidden=true]")).toBeNull();
   expect(
     Array.from(active?.querySelectorAll('[data-slot="kbd"]') ?? [], (key) => key.textContent),

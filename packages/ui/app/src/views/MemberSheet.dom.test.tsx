@@ -788,3 +788,29 @@ test("the sheet's role picker lists the Project's roles, and a docs pick saves (
   expect(body.agents.find((a) => a.name === "backend")?.role).toBe("docs");
   expect(body.agents.find((a) => a.name === "coordinator")?.role).toBe("coordinator");
 });
+
+// --- MET-1068: reduced motion -------------------------------------------------------------
+
+test("reduced motion shows the open sheet at once: its motion is tokens, and the page rule stops it", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(`${process.cwd()}/app/src/index.css`, "utf8");
+  const block = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
+  expect(block).toContain("animation-duration: 0.01ms !important");
+  expect(block).toContain("transition-duration: 0.01ms !important");
+  expect(block).toContain("transition-delay: 0s !important");
+  await renderTeam();
+  await openSheet("backend");
+  const open = sheet();
+  expect(open).not.toBeNull();
+  const classes = [
+    open?.getAttribute("class") ?? "",
+    ...[...(open?.querySelectorAll<HTMLElement>("[class]") ?? [])].map(
+      (el) => el.getAttribute("class") ?? "",
+    ),
+  ];
+  expect(classes.length).toBeGreaterThan(20);
+  // Each duration is a motion token (100, 140, 180, 260 or 340 ms), never a raw value.
+  for (const cls of classes) expect(cls).not.toMatch(/(^| )duration-[1-9]/);
+  // The pane holds its end state in the markup: no starting style is left once it is open.
+  expect(pane()?.hasAttribute("data-starting-style")).toBe(false);
+});

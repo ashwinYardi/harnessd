@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { CoordinatorThread } from "@harnessd/shared";
+import type { CoordinatorItem, CoordinatorThread } from "@harnessd/shared";
 import { writeJsonAtomic } from "../control/files.ts";
 import { listNotes, readNote, stripFrontmatter } from "../memory/vault.ts";
 import { HttpError } from "../server/router.ts";
@@ -23,8 +23,96 @@ export function threadName(value: unknown): string {
   return name;
 }
 
-export function newThread(name: string, at: string): CoordinatorThread {
-  return { id: randomUUID(), name, createdAt: at, lastActivityAt: at, archivedAt: null };
+export function newThread(
+  name: string,
+  at: string,
+  nameSource: "default" | "owner" = "owner",
+): CoordinatorThread {
+  return {
+    id: randomUUID(),
+    name,
+    createdAt: at,
+    lastActivityAt: at,
+    archivedAt: null,
+    nameSource,
+  };
+}
+
+/** The longest auto title and summary (MET-1068): one row line each. */
+const TITLE_MAX = 52;
+const SUMMARY_MAX = 120;
+
+/** Plain text of a message's first prose line: no code fences, marks or link targets. */
+function firstProse(text: string): string | undefined {
+  const lines = text.replace(/```[\s\S]*?(```|$)/g, "\n").split("\n");
+  for (const raw of lines) {
+    const line = raw
+      .replace(/^\s*(#{1,6}\s+|[-*+]\s+|>\s*|\d+[.)]\s+)/, "")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (line !== "") return line;
+  }
+  return undefined;
+}
+
+/** The first sentence of a line: up to a full stop, question or exclamation mark and a space. */
+function firstSentence(line: string): string {
+  const match = /^(.+?[.!?])(\s|$)/.exec(line);
+  return match?.[1] ?? line;
+}
+
+/** Cuts at the last word that fits, and marks the cut with an ellipsis. */
+function cutAtWord(text: string, max: number): string {
+  if ([...text].length <= max) return text;
+  const head = [...text].slice(0, max - 1).join("");
+  const space = head.lastIndexOf(" ");
+  return `${(space > max / 2 ? head.slice(0, space) : head).replace(/[\s,;:.-]+$/, "")}…`;
+}
+
+/** A thread title from the owner's first message (MET-1068), or undefined for no prose. */
+export function threadTitle(text: string): string | undefined {
+  const line = firstProse(text);
+  if (line === undefined) return undefined;
+  const sentence = firstSentence(line).replace(/[.!?]+$/, "");
+  return sentence === "" ? undefined : cutAtWord(sentence, TITLE_MAX);
+}
+
+/** A thread row's summary from a reply (MET-1068): its first sentence, one line. */
+export function threadSummary(text: string): string | undefined {
+  const line = firstProse(text);
+  return line === undefined ? undefined : cutAtWord(firstSentence(line), SUMMARY_MAX);
+}
+
+/** True while the name is still the one the daemon gave: "Thread N" with no owner choice. */
+function defaultNamed(row: CoordinatorThread): boolean {
+  if (row.nameSource !== undefined) return row.nameSource === "default";
+  return /^Thread \d+$/.test(row.name);
+}
+
+/**
+ * The row after one stored item (MET-1068): every item moves the activity time, a reply sets
+ * the summary, and the first finished turn of a default-named topic takes a title from the
+ * owner's first message. Main and an owner name never change.
+ */
+export function threadAfterItem(
+  row: CoordinatorThread,
+  item: CoordinatorItem,
+  firstOwnerText: () => string | undefined,
+  main: boolean,
+): CoordinatorThread {
+  let next: CoordinatorThread = { ...row, lastActivityAt: item.at };
+  if (item.type === "assistant") {
+    const summary = threadSummary(item.text);
+    if (summary !== undefined) next = { ...next, summary };
+  }
+  if (!main && item.type === "turn" && item.state !== "started" && defaultNamed(row)) {
+    const owner = firstOwnerText();
+    const title = owner === undefined ? undefined : threadTitle(owner);
+    if (title !== undefined) next = { ...next, name: title, nameSource: "auto" };
+  }
+  return next;
 }
 
 function isDate(value: unknown): value is string {

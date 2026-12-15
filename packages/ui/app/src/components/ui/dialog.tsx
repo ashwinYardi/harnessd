@@ -1,6 +1,6 @@
 // From shadcn/ui, base-nova registry (MIT; see packages/ui/THIRD_PARTY_NOTICES.md).
 // harnessd changes: no backdrop blur (DESIGN.md), a 16 px radius, a soft drop shadow, and
-// 150 ms enter and exit through Base UI's starting and ending styles, not an animation
+// 180 ms (--dur-base) enter and exit through Base UI's starting and ending styles, not an animation
 // plugin. The overlay and content classes are exported for the command palette.
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { XIcon } from "lucide-react";

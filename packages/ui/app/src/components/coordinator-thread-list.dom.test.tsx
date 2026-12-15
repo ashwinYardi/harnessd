@@ -35,6 +35,7 @@ const FLAKY: CoordinatorThread = {
   createdAt: ago(200),
   lastActivityAt: ago(5),
   archivedAt: null,
+  summary: "The port was taken, so QA moved to a free one.",
 };
 const OLD: CoordinatorThread = {
   id: "t-old",
@@ -230,7 +231,7 @@ const flush = async (): Promise<void> => {
   });
 };
 
-async function renderView(): Promise<void> {
+async function renderView(extra: Partial<ShellContext> = {}): Promise<void> {
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -238,6 +239,7 @@ async function renderView(): Promise<void> {
     setViewCommands: (next: readonly ViewCommand[]) => {
       commands = next;
     },
+    ...extra,
   } as unknown as ShellContext;
   await act(async () => {
     root?.render(<Coordinator {...shell} />);
@@ -495,7 +497,7 @@ test("the list has loading, empty and error states, and Main still chats", async
   });
   await flush();
   expect(rail().querySelector('[data-slot="thread-list-skeleton"]')).toBeNull();
-  expect(rail().textContent).toContain("No topic threads yet");
+  expect(rail().textContent).toContain("No topic threads");
 
   act(() => root?.unmount());
   container?.remove();
@@ -511,7 +513,7 @@ test("the list has loading, empty and error states, and Main still chats", async
   expect(rowNames()).toEqual(["Main", "Flaky QA browser", "Release notes"]);
 });
 
-test("at phone width the list folds into a menu in the chat header", async () => {
+const narrow = () =>
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: false,
     media: query,
@@ -522,27 +524,78 @@ test("at phone width the list folds into a menu in the chat header", async () =>
     removeListener: () => undefined,
     dispatchEvent: () => false,
   }));
+
+test("at phone width the list opens as a sheet from a one-line chat header", async () => {
+  narrow();
   await renderView();
   expect(document.querySelector('[data-slot="thread-list"]')).toBeNull();
   const trigger = document.querySelector<HTMLButtonElement>(
     '[data-slot="coordinator-head"] [data-slot="thread-menu"]',
   );
   expect(trigger?.textContent).toContain("Main");
+  expect(trigger?.getAttribute("aria-haspopup")).toBe("dialog");
   await click(trigger);
-  const items = [...document.querySelectorAll('[data-slot="dropdown-menu-item"]')].map(
-    (el) => el.textContent,
-  );
-  expect(items.some((t) => t?.includes("Flaky QA browser"))).toBe(true);
-  expect(items.some((t) => t?.includes("Old migration"))).toBe(false);
-  expect(document.querySelector('[data-slot="dropdown-menu-sub-trigger"]')?.textContent).toContain(
-    "Archived",
-  );
-  const release = [
-    ...document.querySelectorAll<HTMLElement>('[data-slot="dropdown-menu-item"]'),
-  ].find((el) => el.textContent?.includes("Release notes"));
-  await click(release);
+  const sheet = document.querySelector<HTMLElement>('[data-slot="thread-sheet"]');
+  expect(sheet).not.toBeNull();
+  // The sheet holds the same rows as the wide list, with their summary and state.
+  expect(rowNames()).toEqual(["Main", "Flaky QA browser", "Release notes"]);
+  expect(rowFor("t-flaky").textContent).toContain("The port was taken");
+  expect(sheet?.querySelector("[data-archived-toggle]")?.textContent).toContain("Archived");
+  // Rename and Archive sit at its foot, and both are off on Main.
+  const actions = [
+    ...(sheet?.querySelectorAll<HTMLButtonElement>('[data-slot="thread-sheet-actions"] button') ??
+      []),
+  ];
+  expect(actions.map((b) => b.disabled)).toEqual([true, true]);
+  await click(rowFor("t-release"));
   expect(location.hash).toBe("#/coordinator?thread=t-release");
   expect(threadText()).toContain("Release notes reply.");
+  expect(document.querySelector('[data-slot="thread-sheet"]')).toBeNull();
+});
+
+test("each row shows its summary line, its state word and its last activity time", async () => {
+  await renderView({
+    coordinator: { state: "waiting", openCount: 1 },
+  } as Partial<ShellContext>);
+  const flaky = rowFor("t-flaky");
+  expect(flaky.querySelector("[data-thread-summary]")?.textContent).toBe(
+    "Idle·The port was taken, so QA moved to a free one.",
+  );
+  expect(flaky.querySelector("[data-thread-time]")?.textContent).toBe("5m ago");
+  // A thread with no summary yet says so, not a blank line.
+  expect(rowFor("t-release").querySelector("[data-thread-summary]")?.textContent).toContain(
+    "No summary yet",
+  );
+  // Main holds an open question: a cue lamp and the word, never colour alone.
+  const main = rowFor("main-id").querySelector("[data-thread-state]");
+  expect(main?.getAttribute("data-thread-state")).toBe("waiting");
+  expect(main?.textContent).toBe("Waiting on you");
+});
+
+test("Shift L and the fold button fold the list to a slim rail, and the choice persists", async () => {
+  await renderView();
+  await click(document.querySelector("[data-thread-fold]"));
+  expect(document.querySelector('[data-slot="thread-list"]')).toBeNull();
+  expect(document.querySelector('[data-slot="thread-rail"]')).not.toBeNull();
+  expect(localStorage.getItem("harnessd.coordinator.threadsFolded")).toBe("1");
+  // Folded, Switch uses the header trigger and its sheet.
+  expect(
+    document.querySelector('[data-slot="coordinator-head"] [data-slot="thread-menu"]'),
+  ).not.toBeNull();
+  expect(commands.some((c) => c.id === "thread-fold")).toBe(true);
+  await key("L", { shiftKey: true });
+  expect(document.querySelector('[data-slot="thread-rail"]')).toBeNull();
+  expect(rowNames()).toEqual(["Main", "Flaky QA browser", "Release notes"]);
+  expect(localStorage.getItem("harnessd.coordinator.threadsFolded")).toBe("0");
+  await key("L", { shiftKey: true });
+  // A remount (a reload or a view switch) keeps the fold.
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  await renderView();
+  expect(document.querySelector('[data-slot="thread-rail"]')).not.toBeNull();
+  await click(document.querySelector("[data-thread-unfold]"));
+  expect(document.querySelector('[data-slot="thread-list"]')).not.toBeNull();
 });
 
 // --- review fixes (PR 238) ------------------------------------------------------------

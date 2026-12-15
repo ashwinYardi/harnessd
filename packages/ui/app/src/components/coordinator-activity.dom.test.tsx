@@ -29,7 +29,8 @@ const call = (toolKind: ToolKind, tool: string, label: string, extra: Partial<To
     key: `t1:c${n}`,
     callId: `c${n}`,
     tool,
-    args: { command: label },
+    // A run call's command is its label's target, as the adapter's "Ran <command>" says.
+    args: { command: label.replace(/^Ran /, "") },
     status: "done",
     turnId: "t1",
     live: false,
@@ -103,7 +104,7 @@ test("the fold is closed by default and the reply stays out of it", async () => 
   const head = q('[data-slot="coordinator-thinking"] button');
   expect(head?.getAttribute("aria-expanded")).toBe("false");
   expect(head?.textContent).toContain("Thought for 12s");
-  expect(head?.textContent).toContain("1 call");
+  expect(head?.textContent).toContain("1 action");
 });
 
 test("a running turn's status line: spinner, headline, time, tokens and the stop hint", async () => {
@@ -113,7 +114,7 @@ test("a running turn's status line: spinner, headline, time, tokens and the stop
   const line = q('[data-slot="coordinator-thinking"] button');
   expect(line?.querySelector('[data-slot="spinner"]')).not.toBeNull();
   // The running tool came last, so its label leads.
-  expect(q('[data-slot="activity-headline"]')?.textContent).toBe("Ran pnpm test");
+  expect(q('[data-slot="activity-headline"]')?.textContent).toBe("Ran the tests");
   expect(q('[data-slot="activity-elapsed"]')?.textContent).toMatch(/^1\ds$/);
   expect(q('[data-slot="activity-tokens"]')?.textContent).toBe("12.4k tok");
   expect(q('[data-slot="activity-stop-hint"]')?.textContent).toBe("Esc to stop");
@@ -145,7 +146,9 @@ test("a tool row is one line with a mark, a label and a duration, and its output
   await click(q('[data-slot="coordinator-thinking"] button'));
   const row = q('[data-slot="activity-tool"]');
   const line = row?.querySelector("button");
-  expect(line?.textContent).toContain("Ran pnpm test");
+  expect(line?.textContent).toContain("Ran the tests");
+  // The raw command is one hover or one click away, never the row's text.
+  expect(line?.querySelector("[title]")?.getAttribute("title")).toBe("pnpm test");
   expect(line?.textContent).toContain("2s");
   expect(line?.querySelector("svg")).not.toBeNull();
   expect(line?.getAttribute("aria-expanded")).toBe("false");
@@ -263,7 +266,7 @@ test("a subagent is a row with its own status, its latest child as the action, a
   expect(own?.querySelector("button")?.textContent).toContain("Running");
   expect(own?.querySelector("button")?.textContent).toMatch(/\d+s/);
   expect(sub?.querySelector('[data-slot="activity-subagent-action"]')?.textContent).toBe(
-    "Ran rg TODO",
+    "Searched the code",
   );
   const kids = sub?.querySelector('[data-slot="activity-subagent-children"]');
   expect(kids?.querySelectorAll('[data-slot="activity-tool"]').length).toBe(2);

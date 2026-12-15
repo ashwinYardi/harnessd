@@ -14,6 +14,7 @@ import {
   SCREENSHOT_THEMES,
   SCREENSHOT_VIEWS,
   SETTLE_TIMEOUT_MS,
+  SHEET_CAPTURES,
   STATE_CAPTURES,
   screenshotName,
   screenshotPaths,
@@ -189,7 +190,7 @@ test("each view state has one capture per view, opened from one URL (MET-1067)",
     assert.ok(names.includes(`board-detail-${state}`), `board-detail-${state}`);
   }
   for (const capture of STATE_CAPTURES) {
-    assert.match(capture.hash, /^\/p\/state-[a-z-]+\/(studio|board)$/);
+    assert.match(capture.hash, /^\/p\/state-[a-z-]+\/(studio|board|team|coordinator)$/);
     assert.ok(capture.ready.length > 0);
   }
   // A detail capture opens the state Project's one issue.
@@ -201,6 +202,23 @@ test("each view state has one capture per view, opened from one URL (MET-1067)",
   // The loading shot waits for its placeholder, never for it to go.
   const loading = STATE_CAPTURES.find((c) => c.name === "studio-loading");
   assert.match(loading?.ready ?? "", /skeleton/);
+});
+
+test("Team and the Coordinator chat have a capture for every view state (MET-1068)", () => {
+  const names = STATE_CAPTURES.map((c) => c.name);
+  for (const state of VIEW_STATES) {
+    assert.ok(names.includes(`team-${state}`), `team-${state}`);
+    assert.ok(names.includes(`coordinator-${state}`), `coordinator-${state}`);
+  }
+  const error = STATE_CAPTURES.find((c) => c.name === "team-error");
+  assert.equal(error?.hash, "/p/state-error/team");
+  assert.match(error?.ready ?? "", /read-fault/);
+  const waiting = STATE_CAPTURES.find((c) => c.name === "coordinator-needs-you");
+  assert.match(waiting?.ready ?? "", /data-question-card/);
+});
+
+test("the open member sheet and the phone thread sheet are captured (MET-1068)", () => {
+  assert.deepEqual(SHEET_CAPTURES, ["team-sheet", "coordinator-sheet"]);
 });
 
 test("state captures go to their own folder, not to the README set (MET-1067)", () => {

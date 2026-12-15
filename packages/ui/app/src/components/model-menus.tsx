@@ -414,17 +414,25 @@ export function ModelMenu({
           undefined
         }
         aria-label={label}
-        className={inColumn}
+        // The id is never cut (MET-1068): a long one wraps inside the control.
+        className={cn(inColumn, "h-auto! min-h-7 py-1")}
         ref={trigger}
         size="sm"
         title={value || "Harness default"}
       >
-        <SelectValue>
+        {/* The value may wrap: the model id is never cut (MET-1068). */}
+        <SelectValue className="overflow-visible! whitespace-normal!">
           {(v: string) =>
             loading ? (
               <span className="truncate text-muted-foreground text-xs">Loading models…</span>
             ) : (
-              <span className={cn("truncate text-xs", v !== HARNESS_DEFAULT && "font-mono")}>
+              <span
+                className={cn(
+                  "min-w-0 text-left text-xs",
+                  v !== HARNESS_DEFAULT && "font-mono [overflow-wrap:anywhere]",
+                )}
+                data-slot="model-value"
+              >
                 {v === HARNESS_DEFAULT ? "Harness default" : v}
               </span>
             )

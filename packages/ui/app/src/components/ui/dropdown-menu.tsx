@@ -25,7 +25,7 @@ function DropdownMenuContent({
       <MenuPrimitive.Positioner className="isolate z-50" sideOffset={sideOffset} align={align}>
         <MenuPrimitive.Popup
           className={cn(
-            "relative max-h-(--available-height) min-w-40 origin-(--transform-origin) overflow-y-auto overflow-x-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-[0_16px_40px_-18px_rgb(0_0_0/35%)] outline-none not-dark:bg-clip-padding transition-[scale,opacity] duration-100 ease-out data-ending-style:scale-98 data-ending-style:opacity-0 data-starting-style:scale-98 data-starting-style:opacity-0 dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]",
+            "relative max-h-(--available-height) min-w-40 origin-(--transform-origin) overflow-y-auto overflow-x-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-[0_16px_40px_-18px_rgb(0_0_0/35%)] outline-none not-dark:bg-clip-padding transition-[scale,opacity] duration-(--dur-press) ease-out data-ending-style:scale-98 data-ending-style:opacity-0 data-starting-style:scale-98 data-starting-style:opacity-0 dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]",
             className,
           )}
           data-slot="dropdown-menu-content"
@@ -125,7 +125,7 @@ function DropdownMenuSubContent({
       <MenuPrimitive.Positioner className="isolate z-50" sideOffset={sideOffset}>
         <MenuPrimitive.Popup
           className={cn(
-            "relative max-h-(--available-height) min-w-40 origin-(--transform-origin) overflow-y-auto overflow-x-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-[0_16px_40px_-18px_rgb(0_0_0/35%)] outline-none not-dark:bg-clip-padding transition-[scale,opacity] duration-100 ease-out data-ending-style:scale-98 data-ending-style:opacity-0 data-starting-style:scale-98 data-starting-style:opacity-0 dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]",
+            "relative max-h-(--available-height) min-w-40 origin-(--transform-origin) overflow-y-auto overflow-x-hidden rounded-lg border bg-popover p-1 text-popover-foreground shadow-[0_16px_40px_-18px_rgb(0_0_0/35%)] outline-none not-dark:bg-clip-padding transition-[scale,opacity] duration-(--dur-press) ease-out data-ending-style:scale-98 data-ending-style:opacity-0 data-starting-style:scale-98 data-starting-style:opacity-0 dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]",
             className,
           )}
           data-slot="dropdown-menu-sub-content"

@@ -58,8 +58,107 @@ function summaryLine(call: ToolEntry): string {
 
 const firstLine = (text: string): string => text.trim().split("\n", 1)[0] ?? "";
 
-/** The row's text: the adapter's label (a verb and a target), else the old summary. */
+/** A string field of the call's args, trimmed, or undefined. */
+function argText(call: ToolEntry, key: string): string | undefined {
+  const args = call.args;
+  if (args === null || typeof args !== "object" || Array.isArray(args)) return undefined;
+  const value = (args as Record<string, unknown>)[key];
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+
+/** The raw command of a run call (MET-1068): one click away, never the row's default text. */
+export function rawCommand(call: ToolEntry): string | undefined {
+  if (call.toolKind !== "run") return undefined;
+  // A harness that sends no args still names the command in its label, "Ran <command>".
+  const labelled = call.label?.startsWith("Ran ") ? call.label.slice(4).trim() : undefined;
+  return argText(call, "command") ?? argText(call, "cmd") ?? (labelled || undefined);
+}
+
+/** Words for a script name: the tests, the types, the linter, a build. */
+const SCRIPT_WORDS: ReadonlyArray<[RegExp, string]> = [
+  [/^(test|vitest|jest)\b/, "Ran the tests"],
+  [/^(typecheck|tsc)\b/, "Checked the types"],
+  [/^(lint|biome|eslint)\b/, "Ran the linter"],
+  [/^(build|turbo)\b/, "Built the code"],
+  [/^(format|prettier)\b/, "Formatted the code"],
+  [/^(screenshots)\b/, "Took the screenshots"],
+  [/^(design:detect|impeccable)\b/, "Ran the design check"],
+];
+
+const GIT_WORDS: Record<string, string> = {
+  status: "Checked git status",
+  diff: "Read the diff",
+  log: "Read the git log",
+  show: "Read a commit",
+  add: "Staged files",
+  commit: "Made a commit",
+  push: "Pushed the branch",
+  fetch: "Fetched from the remote",
+  pull: "Pulled the branch",
+  checkout: "Switched the branch",
+  switch: "Switched the branch",
+  rebase: "Rebased the branch",
+  merge: "Merged a branch",
+  worktree: "Changed a worktree",
+};
+
+const CTL_WORDS: Record<string, string> = {
+  move: "Moved",
+  comment: "Commented on",
+  show: "Read",
+  block: "Blocked",
+  unblock: "Unblocked",
+};
+
+/**
+ * A shell command in plain words (MET-1068): what it does, from its program and its first
+ * argument. Each part of an `&&` chain past a `cd` counts; the last one names the step.
+ */
+export function describeCommand(command: string): string {
+  const parts = command
+    .split(/\s*(?:&&|\|\||;|\n)\s*/)
+    .map((part) => part.trim())
+    .filter((part) => part !== "" && !/^(cd|export|set|source)\b/.test(part));
+  const words = (parts.at(-1) ?? command.trim()).split(/\s+/).filter((w) => !/^\w+=/.test(w));
+  const [program = "", ...rest] = words;
+  const args = rest.filter((word) => !word.startsWith("-"));
+  const name = program.split("/").at(-1) ?? program;
+  if (name === "git") return GIT_WORDS[args[0] ?? ""] ?? `Ran git ${args[0] ?? ""}`.trim();
+  if (name === "harnessd" && args[0] === "ctl") {
+    const verb = CTL_WORDS[args[1] ?? ""];
+    const key = args.find((word) => /^[A-Z][A-Z0-9]*-\d+$/.test(word));
+    if (verb !== undefined && key !== undefined) return `${verb} ${key}`;
+    return `Ran harnessd ctl ${args[1] ?? ""}`.trim();
+  }
+  if (["pnpm", "npm", "yarn", "bun", "npx"].includes(name)) {
+    // `pnpm --filter x test`: the script is the first word that is not a flag's value.
+    const script = rest.find(
+      (word, i) => !word.startsWith("-") && !(rest[i - 1] ?? "").match(/^--?(filter|F|C|dir)$/),
+    );
+    const run = script === "run" || script === "exec" ? rest[rest.indexOf(script) + 1] : script;
+    for (const [pattern, text] of SCRIPT_WORDS) if (pattern.test(run ?? "")) return text;
+    if (run === "install" || run === "i") return "Installed the packages";
+    return run === undefined ? `Ran ${name}` : `Ran ${name} ${run}`;
+  }
+  for (const [pattern, text] of SCRIPT_WORDS) if (pattern.test(name)) return text;
+  if (["rg", "grep", "find", "fd", "ag"].includes(name)) return "Searched the code";
+  if (["ls", "tree"].includes(name)) return "Listed files";
+  if (["cat", "head", "tail", "sed", "nl", "wc", "less"].includes(name)) return "Read a file";
+  return `Ran ${name}`;
+}
+
+/**
+ * The row's text: what the call did in plain words (MET-1068). A run call takes the
+ * harness's own description, else its command in plain words; any other call takes the
+ * adapter's label (a verb and a target), else the old summary.
+ */
 export function toolLabel(call: ToolEntry): string {
+  if (call.toolKind === "run") {
+    const description = argText(call, "description");
+    if (description !== undefined) return firstLine(description);
+    const command = rawCommand(call);
+    if (command !== undefined) return describeCommand(command);
+  }
   return call.label !== undefined && call.label.trim() !== "" ? call.label : summaryLine(call);
 }
 
@@ -299,8 +398,23 @@ export function statusHeadline(entries: readonly ActivityEntry[]): string {
   return "Thinking";
 }
 
-/** The finished summary's count: `1 call`, `4 calls`; nothing when no call ran. */
+/** The finished summary (MET-1068): `4 actions, 2 files`; nothing when no call ran. */
 export function callCountText(entries: readonly ActivityEntry[]): string | undefined {
-  const n = entries.filter((entry) => entry.kind === "tool").length;
-  return n === 0 ? undefined : `${n} ${n === 1 ? "call" : "calls"}`;
+  const calls = entries.filter((entry): entry is ToolEntry => entry.kind === "tool");
+  const n = calls.length;
+  if (n === 0) return undefined;
+  const files = new Set<string>();
+  for (const call of calls) {
+    if (call.toolKind !== "read" && call.toolKind !== "edit") continue;
+    const path =
+      argText(call, "file_path") ??
+      argText(call, "path") ??
+      argText(call, "filePath") ??
+      argText(call, "notebook_path");
+    if (path !== undefined) files.add(path);
+  }
+  const actions = `${n} ${n === 1 ? "action" : "actions"}`;
+  return files.size === 0
+    ? actions
+    : `${actions}, ${files.size} ${files.size === 1 ? "file" : "files"}`;
 }

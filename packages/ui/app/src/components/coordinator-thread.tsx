@@ -103,6 +103,7 @@ import { isCoordinator } from "../lib/roles.ts";
 import { isExpandAllShortcut, isStopShortcut } from "../lib/shortcut.ts";
 import { coordinatorCardState, localClock, mergesToday } from "../lib/studio.ts";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
+import { ReadFault, StateNote } from "../views/common.tsx";
 import { AgentAvatar, type AgentAvatarState, AgentStateLamp, RoleChip } from "./agent-avatar.tsx";
 import {
   ExpandAllContext,
@@ -977,7 +978,71 @@ function headState(running: boolean, view: CoordinatorStateView | undefined) {
   return { state, text: coordinatorStateText(view) };
 }
 
-/** The .coord-head of the prototype: the coordinator as a teammate, its state, and Stop. */
+/** Where the density choice lives (MET-1068): summary folds each turn, full opens them. */
+export const DENSITY_KEY = "harnessd.coordinator.density";
+
+/** The stored density: full opens every fold, as Ctrl+O does; anything else is summary. */
+function readDensityFull(): boolean {
+  try {
+    return localStorage.getItem(DENSITY_KEY) === "full";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The density switch (MET-1068): Summary folds a finished turn's activity into its one
+ * summary row, Full opens every fold. It is the same state as Ctrl+O, and it persists.
+ */
+function DensitySwitch({ full, onChange }: { full: boolean; onChange: (full: boolean) => void }) {
+  return (
+    <fieldset
+      className="m-0 flex shrink-0 border-0 p-0 max-md:hidden"
+      data-slot="coordinator-density"
+    >
+      <legend className="sr-only">Activity density (Ctrl O)</legend>
+      <div className="inline-flex rounded-md bg-muted p-0.5 text-xs">
+        {(
+          [
+            ["summary", "Summary"],
+            ["full", "Full"],
+          ] as const
+        ).map(([id, label]) => {
+          const on = (id === "full") === full;
+          return (
+            <label
+              className={cn(
+                "flex h-7 cursor-pointer items-center rounded-sm px-2.5 transition-colors duration-(--dur-hover) ease-(--ease-out) has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring motion-reduce:transition-none pointer-coarse:min-h-11",
+                on
+                  ? "bg-background font-medium text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              key={id}
+              title={id === "full" ? "Open every step (Ctrl O)" : "Fold each turn (Ctrl O)"}
+            >
+              <input
+                checked={on}
+                className="sr-only"
+                data-density={id}
+                name="coordinator-density"
+                onChange={() => onChange(id === "full")}
+                type="radio"
+                value={id}
+              />
+              {label}
+            </label>
+          );
+        })}
+      </div>
+    </fieldset>
+  );
+}
+
+/**
+ * The .coord-head of the prototype: the coordinator as a teammate, its state, and Stop.
+ * Under 768 px it is one line (MET-1068): a 28 px avatar, the thread trigger, the state
+ * word and Stop; the name and the role chip step out, since the avatar carries them.
+ */
 function ThreadHeader({
   agent,
   running,
@@ -986,8 +1051,9 @@ function ThreadHeader({
   variant,
   onStop,
   threadMenu,
+  density,
 }: {
-  /** The folded thread list (MET-1029), when the view is too narrow for the list. */
+  /** The thread list's trigger (MET-1029), when the list is a sheet or folded. */
   threadMenu?: ReactNode;
   running: boolean;
   row: TeamAgent | undefined;
@@ -995,29 +1061,47 @@ function ThreadHeader({
   view: CoordinatorStateView | undefined;
   variant: ThreadVariant;
   onStop: () => void;
+  density?: { full: boolean; onChange: (full: boolean) => void } | undefined;
 }) {
   const { state, text } = headState(running, view);
   const also = coordinatorAlsoText(view);
   const wide = variant === "view";
+  const avatar = (size: 56 | 28, className?: string) => (
+    <AgentAvatar
+      agentRole="coordinator"
+      character={agent?.character ?? row?.character}
+      {...(className === undefined ? {} : { className })}
+      name={agent?.name ?? row?.name ?? "coordinator"}
+      ringEnter={false}
+      size={size}
+      state={state}
+      stateMotion
+    />
+  );
   return (
     <header
       className={cn(
         "flex shrink-0 items-center border-b",
-        wide ? "gap-4 pb-4" : "gap-3 px-3 py-3",
-        threadMenu !== undefined && "flex-wrap gap-y-3",
+        wide ? "gap-4 pb-4 max-md:gap-2 max-md:pb-3" : "gap-3 px-3 py-3",
+        threadMenu !== undefined && wide && "md:flex-wrap md:gap-y-3",
       )}
       data-slot="coordinator-head"
     >
-      <AgentAvatar
-        agentRole="coordinator"
-        character={agent?.character ?? row?.character}
-        name={agent?.name ?? row?.name ?? "coordinator"}
-        ringEnter={false}
-        size={wide ? 56 : 28}
-        state={state}
-        stateMotion
-      />
-      <div className={cn("flex min-w-0 flex-col gap-1", threadMenu !== undefined && "flex-1")}>
+      {wide ? (
+        <>
+          {avatar(56, "max-md:hidden")}
+          {avatar(28, "md:hidden")}
+        </>
+      ) : (
+        avatar(28)
+      )}
+      <div
+        className={cn(
+          "flex min-w-0 flex-col gap-1",
+          threadMenu !== undefined && "flex-1",
+          wide && "max-md:hidden",
+        )}
+      >
         <span
           className={cn("truncate", wide ? "team-name" : "font-semibold text-sm")}
           data-coordinator-name=""
@@ -1038,19 +1122,40 @@ function ThreadHeader({
         </span>
       </div>
       {threadMenu !== undefined && (
-        <div className="order-last flex w-full min-w-0">{threadMenu}</div>
+        <div
+          className={cn(
+            "flex min-w-0",
+            wide ? "max-md:flex-1 md:order-last md:w-full" : "order-last w-full",
+          )}
+        >
+          {threadMenu}
+        </div>
+      )}
+      {wide && (
+        // The phone's one line keeps the state word: a lamp shape and a word, never colour alone.
+        <span
+          className="min-w-0 max-w-[40%] shrink truncate md:hidden"
+          data-slot="coordinator-head-state"
+        >
+          <AgentStateLamp className="max-w-full truncate" state={state} text={text} />
+        </span>
+      )}
+      {density !== undefined && (
+        <div className={cn(threadMenu === undefined && "ml-auto", "max-md:hidden")}>
+          <DensitySwitch full={density.full} onChange={density.onChange} />
+        </div>
       )}
       {running && (
         <Button
           aria-keyshortcuts="Meta+. Control+."
           aria-label="Stop the coordinator's turn"
-          className={cn(threadMenu === undefined && "ml-auto")}
+          className={cn(threadMenu === undefined && density === undefined && "ml-auto")}
           onClick={onStop}
           size="sm"
           variant="outline"
         >
           <SquareIcon aria-hidden="true" />
-          Stop
+          <span className="max-md:sr-only">Stop</span>
           <KeyHint keys={["⌘."]} />
         </Button>
       )}
@@ -1498,8 +1603,11 @@ const ThreadRow = memo(function ThreadRow({
 }: RowHandlers & {
   row: ChatRow;
   enters: Enters;
-  /** The gutter avatar's state: the live state on the last group, idle on the rest. */
-  avatar: AgentAvatarState;
+  /**
+   * The gutter avatar's state: the live state on the last turn, idle on the rest. False when
+   * the group continues the turn above it (MET-1068): one avatar per turn.
+   */
+  avatar: AgentAvatarState | false;
   agent: AgentView | undefined;
 }) {
   if (row.kind === "divider") {
@@ -1533,15 +1641,17 @@ const ThreadRow = memo(function ThreadRow({
       data-slot="coordinator-group"
     >
       <span className="sticky top-6 self-start" data-slot="coordinator-gutter">
-        <AgentAvatar
-          agentRole="coordinator"
-          mark={false}
-          character={agent?.character}
-          name={agent?.name ?? "coordinator"}
-          ringEnter={false}
-          size={28}
-          state={avatar}
-        />
+        {avatar !== false && (
+          <AgentAvatar
+            agentRole="coordinator"
+            mark={false}
+            character={agent?.character}
+            name={agent?.name ?? "coordinator"}
+            ringEnter={false}
+            size={28}
+            state={avatar}
+          />
+        )}
       </span>
       <div className="grid min-w-0 gap-3">
         {row.items.map((item) => (
@@ -1558,6 +1668,30 @@ const ThreadRow = memo(function ThreadRow({
     </div>
   );
 });
+
+/**
+ * The row index whose avatar stands for each group's turn (MET-1068): a group after an owner
+ * message the running turn took in (steered) continues that turn, so it points at the group
+ * above it. Any other group starts its own turn and points at itself.
+ */
+export function turnHeads(rows: readonly ChatRow[]): number[] {
+  const heads: number[] = [];
+  let head = -1;
+  let steered = false;
+  rows.forEach((row, index) => {
+    if (row.kind === "group") {
+      head = steered && head >= 0 ? head : index;
+      steered = false;
+    } else if (row.kind === "owner") {
+      steered = row.entry.kind === "message" && row.entry.delivery === "steered";
+    } else {
+      head = -1;
+      steered = false;
+    }
+    heads[index] = row.kind === "group" ? head : index;
+  });
+  return heads;
+}
 
 /**
  * The thread's first item is loaded (MET-1025 review R9): a quiet line where the Show
@@ -1665,7 +1799,10 @@ const ThreadList = memo(function ThreadList({
   onRetry,
   onAnswer,
   onRetryAnswer,
+  archivedEmpty = false,
 }: RowHandlers & {
+  /** The thread is archived: its empty state says so, since nothing can be sent. */
+  archivedEmpty?: boolean;
   state: ThreadState;
   live: ReadonlySet<string>;
   merges: readonly StudioMerge[];
@@ -1749,13 +1886,21 @@ const ThreadList = memo(function ThreadList({
           size={56}
           state="idle"
         />
-        <p className="max-w-xs text-muted-foreground text-sm">
-          No messages yet. Ask the coordinator to grill an issue, move a card or check the loop.
-        </p>
+        <StateNote
+          className="max-w-xs text-left"
+          word={archivedEmpty ? "No messages" : "Ready for a message"}
+        >
+          {archivedEmpty
+            ? "This thread was archived before anyone wrote in it."
+            : "Ask the coordinator to grill an issue, move a card or check the loop. Enter sends."}
+        </StateNote>
       </div>
     );
   }
+  const heads = turnHeads(rows);
   const lastGroup = rows.findLastIndex((row) => row.kind === "group");
+  // The live state rides on the avatar of the last group's turn, which may sit higher up.
+  const liveHead = heads[lastGroup] ?? lastGroup;
   return (
     <div
       className={cn(
@@ -1775,7 +1920,7 @@ const ThreadList = memo(function ThreadList({
         {rows.map((row, index) => (
           <ThreadRow
             agent={agent}
-            avatar={index === lastGroup ? liveState : "idle"}
+            avatar={heads[index] !== index ? false : index === liveHead ? liveState : "idle"}
             enters={enters}
             key={row.key}
             onAnswer={onAnswer}
@@ -1888,11 +2033,19 @@ export const CoordinatorThread = memo(function CoordinatorThread({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [running, stop]);
   // Ctrl+O folds or opens every step of the thread, composer included (MET-380).
-  const [expand, setExpand] = useState({ all: false, version: 0 });
-  const toggleAll = useCallback(
-    () => setExpand((value) => ({ all: !value.all, version: value.version + 1 })),
-    [],
-  );
+  // The density switch is the same state, kept in localStorage (MET-1068).
+  const [expand, setExpand] = useState(() => ({ all: readDensityFull(), version: 0 }));
+  const setFull = useCallback((full: boolean) => {
+    try {
+      localStorage.setItem(DENSITY_KEY, full ? "full" : "summary");
+    } catch {
+      // A full or blocked storage keeps the choice for this visit only.
+    }
+    setExpand((value) => ({ all: full, version: value.version + 1 }));
+  }, []);
+  const expandAll = useRef(expand.all);
+  expandAll.current = expand.all;
+  const toggleAll = useCallback(() => setFull(!expandAll.current), [setFull]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!isExpandAllShortcut(event)) return;
@@ -1926,24 +2079,20 @@ export const CoordinatorThread = memo(function CoordinatorThread({
             threadMenu={threadMenu}
             variant={variant}
             view={coordinator}
+            density={wide ? { full: expand.all, onChange: setFull } : undefined}
           />
           {chat.status.kind === "loading" && <ThreadSkeleton />}
           {chat.status.kind === "error" && (
             <div
-              className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 text-center"
-              role="alert"
+              className="flex min-h-0 flex-1 flex-col justify-center"
+              data-slot="coordinator-fault"
             >
-              <p className="flex max-w-sm items-start gap-2 text-left text-sm">
-                <span
-                  aria-hidden="true"
-                  className="mt-[calc((1lh-0.625rem)/2)] inline-block size-2.5 shrink-0 rounded-full bg-error"
-                />
-                <span>Could not load the coordinator chat. {chat.status.error}</span>
-              </p>
-              <Button onClick={() => void chat.reload()} size="sm" variant="outline">
-                <RotateCwIcon aria-hidden="true" />
-                Retry
-              </Button>
+              <ReadFault
+                className="mx-auto w-full max-w-md"
+                onRetry={() => void chat.reload()}
+                text={`Could not load the coordinator chat: ${chat.status.error}`}
+                word="Not read"
+              />
             </div>
           )}
           {chat.status.kind === "ready" && (
@@ -1958,6 +2107,7 @@ export const CoordinatorThread = memo(function CoordinatorThread({
               // An archived thread sends nothing: its failed sends keep a Retry that is off.
               onRetry={archived === undefined ? chat.retry : undefined}
               onRetryAnswer={chat.retryAnswer}
+              archivedEmpty={archived !== undefined}
               onShowEarlier={chat.loadEarlier}
               state={chat.state}
               variant={variant}

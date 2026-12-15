@@ -62,6 +62,7 @@ import {
   type TeamLayer,
 } from "../setupApi.ts";
 import { CardPicks, type Draft, modelsReasonId } from "./CardPicks.tsx";
+import { ReadFault, StateNote } from "./common.tsx";
 import type { FallbackStep } from "./settings/team.ts";
 import { type ChainOverride, chainKey, TeamChain } from "./TeamChain.tsx";
 
@@ -88,6 +89,7 @@ export function LayerPick({
   name = "team-layer",
   slot = "team-layer",
   inline = false,
+  showFile = true,
 }: {
   layer: TeamLayer;
   onLayer: (layer: TeamLayer) => void;
@@ -96,6 +98,11 @@ export function LayerPick({
   slot?: string;
   /** The file path sits beside the pick, not under it (the sheet's slim bar). */
   inline?: boolean;
+  /**
+   * False on the Team toolbar (MET-1068): no raw path under the toggle. Each choice names
+   * its file in its tooltip instead, and the member sheet keeps the path on screen.
+   */
+  showFile?: boolean;
 }) {
   const file = LAYERS.find((l) => l.id === layer)?.file;
   return (
@@ -118,6 +125,7 @@ export function LayerPick({
                 : "text-muted-foreground hover:text-foreground",
             )}
             key={l.id}
+            title={`Save changes to ${l.file}`}
           >
             <input
               checked={layer === l.id}
@@ -131,12 +139,14 @@ export function LayerPick({
           </label>
         ))}
       </div>
-      <span
-        className="truncate font-mono text-meta text-muted-foreground"
-        data-slot={`${slot}-file`}
-      >
-        {file}
-      </span>
+      {showFile && (
+        <span
+          className="truncate font-mono text-meta text-muted-foreground"
+          data-slot={`${slot}-file`}
+        >
+          {file}
+        </span>
+      )}
     </fieldset>
   );
 }
@@ -723,16 +733,13 @@ export function MemberSheet({
     return (
       <div className="flex flex-col gap-4">
         {header}
-        <div
-          className="flex items-start gap-3 rounded-xl border border-destructive/30 bg-error-surface p-3"
-          role="alert"
-        >
-          <p className="flex-1 text-xs">Could not read the team. {read.error}</p>
-          <Button onClick={reload} size="sm" variant="outline">
-            <RotateCwIcon aria-hidden="true" />
-            Retry
-          </Button>
-        </div>
+        {/* A failed read is not needs you: the neutral read fault, never cue red (MET-1068). */}
+        <ReadFault
+          compact
+          onRetry={reload}
+          text={`Could not read the team. ${read.error}`}
+          word="Not read"
+        />
         {activity}
       </div>
     );
@@ -741,12 +748,11 @@ export function MemberSheet({
     return (
       <div className="flex flex-col gap-4">
         {header}
-        <p
-          className="rounded-lg border border-dashed p-4 text-center text-muted-foreground text-xs"
-          data-slot="sheet-empty"
-        >
-          {agentName} is not in the team list. The daemon sent no row for this member.
-        </p>
+        <div className="rounded-lg border bg-card p-4" data-slot="sheet-empty">
+          <StateNote word="Not in the team">
+            {agentName} is not in the team list. The daemon sent no row for this member.
+          </StateNote>
+        </div>
         {activity}
       </div>
     );
@@ -1020,9 +1026,9 @@ export function MemberSheet({
 
       <Section hint="shared by the whole team" title="Token budget">
         {limits === undefined ? (
-          <p className="rounded-lg border border-dashed p-3 text-muted-foreground text-xs">
+          <StateNote compact word="Not sent">
             This daemon does not send the token budget.
-          </p>
+          </StateNote>
         ) : (
           <form
             className="flex flex-col gap-2"

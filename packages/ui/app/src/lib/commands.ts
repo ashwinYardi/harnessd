@@ -234,6 +234,8 @@ export const THREAD_KEYS = {
   switch: "S",
   rename: "R",
   archive: "A",
+  /** Folds the thread list to its slim rail, and opens it again (MET-1068). */
+  fold: "L",
 } as const;
 
 /** What the thread commands act on: the selected thread and the others to switch to. */
@@ -256,6 +258,8 @@ export interface ThreadCommandActions {
   rename: () => void;
   toggleArchive: () => void;
   switchTo: (id: string | undefined) => void;
+  /** Folds or opens the thread list (MET-1068); absent where the list is a sheet. */
+  toggleFold?: () => void;
 }
 
 /**
@@ -286,6 +290,18 @@ export function threadCommands(
       shortcut: `Shift ${THREAD_KEYS.switch}`,
       run: run.focusList,
     },
+    ...(run.toggleFold === undefined
+      ? []
+      : [
+          {
+            id: "thread-fold",
+            title: "Fold or open the thread list",
+            group: "Coordinator",
+            keywords: ["thread", "list", "fold", "collapse", "rail", "sidebar"],
+            shortcut: `Shift ${THREAD_KEYS.fold}`,
+            run: run.toggleFold,
+          } satisfies ViewCommand,
+        ]),
     {
       id: "thread-rename",
       title: `Rename thread${state.isMain ? "" : ` ${state.selectedName}`}`,

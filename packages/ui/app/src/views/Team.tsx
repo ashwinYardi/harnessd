@@ -66,7 +66,7 @@ import {
 } from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
 import { CardPicks, type Draft, modelsReasonId } from "./CardPicks.tsx";
-import { EmptyState, ErrorState, ViewToolbar } from "./common.tsx";
+import { ErrorState, ReadFault, StateNote, ViewToolbar } from "./common.tsx";
 import { LayerPick, MemberSheet } from "./MemberSheet.tsx";
 
 /** The card grid: one column on a phone, two on a tablet, three from 1280 px (the comp).
@@ -121,7 +121,7 @@ function FallbackMark({ agent }: { agent: AgentView }) {
       data-slot="team-fallback-mark"
       role="img"
     >
-      <span aria-hidden="true">on</span>
+      <span aria-hidden="true">Fallback:</span>
       <HarnessName harness={harness} />
     </span>
   );
@@ -179,7 +179,7 @@ function StateLine({
           />
           {waiting ? (
             <a
-              className="min-w-0 break-words rounded-sm font-semibold text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              className="min-w-0 break-words rounded-sm font-semibold text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
               data-slot="coordinator-waiting-link"
               href={hrefFor({ view: "coordinator" }, ROUTES, selectedProject())}
               title={`${text} — open it in the Coordinator chat`}
@@ -225,11 +225,11 @@ function RunSetup({ run, agentHarness }: { run: RunView; agentHarness: HarnessId
       <HarnessName className="shrink-0 font-sans" harness={run.harness ?? agentHarness} />
       <span aria-hidden="true">·</span>
       <span className="truncate" data-slot="team-run-model" title={run.model}>
-        {run.model || "default"}
+        {run.model || "default model"}
       </span>
       <span aria-hidden="true">·</span>
       <span className="shrink-0" data-slot="team-run-effort">
-        {run.effort || "default"}
+        {run.effort ? `${run.effort} effort` : "default effort"}
       </span>
     </>
   );
@@ -443,7 +443,11 @@ function RunSlot({
 }) {
   const run = newestRun(agent.runs);
   return (
-    <div className="grid content-start gap-2 border-t px-5 py-4 sm:min-h-36" data-slot="team-run">
+    <div
+      className="grid content-start gap-2 border-t px-5 py-4"
+      data-run={run ? "" : undefined}
+      data-slot="team-run"
+    >
       {run ? (
         <>
           <p className="flex items-baseline justify-between gap-2 font-mono text-data text-muted-foreground">
@@ -526,13 +530,13 @@ function CardSkeleton() {
   return (
     <Card className="gap-0 rounded-xl p-0 shadow-(--shadow-1)">
       <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-4 px-5 pt-5 pb-4">
-        <Skeleton className="size-18" shape="pill" />
+        <Skeleton className="size-14" shape="pill" />
         <div className="grid gap-2">
           <Skeleton className="h-6 w-28" />
           <Skeleton className="h-4 w-40" />
         </div>
       </div>
-      <div className="grid content-start gap-2 border-t px-5 py-4 sm:min-h-36">
+      <div className="grid content-start gap-2 border-t px-5 py-4">
         <Skeleton className="h-3 w-16" />
         <Skeleton className="h-4 w-4/5" />
         <Skeleton className="h-3 w-1/2" />
@@ -871,12 +875,13 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
       className="flex min-h-0 flex-1 flex-col"
     >
       <ViewToolbar className="flex-wrap">
-        {snapshot && (
+        {snapshot && snapshot.agents.length > 0 && (
           <span className="tabular-nums" data-slot="team-working">
             {working} of {snapshot.agents.length} working
           </span>
         )}
         <LayerPick
+          showFile={false}
           disabled={team.status !== "ready"}
           layer={layer}
           onLayer={(next) => {
@@ -922,24 +927,28 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
         </div>
       )}
       {agents.status === "error" && !snapshot && (
-        <ErrorState onRetry={retry} text={`Could not load the team. ${agents.error}`} />
+        <ErrorState onRetry={retry} text={`Could not load the team: ${agents.error}`} />
       )}
       {snapshot && snapshot.agents.length === 0 && (
-        <EmptyState>
-          No agents are configured. Add one under [agents] in .harnessd/config.toml.
-        </EmptyState>
+        <div
+          className="m-4 grid justify-items-start gap-4 rounded-xl border bg-card p-6 shadow-(--shadow-1)"
+          data-slot="team-empty"
+        >
+          <AgentAvatar agentRole="coordinator" name="coordinator" size={56} state="idle" />
+          <StateNote word="No teammates yet">
+            The loop has no one to give Ready issues to. Add a teammate under [agents] in the repo's
+            harnessd config.
+          </StateNote>
+        </div>
       )}
       {team.status === "error" && (
-        <div className="mx-4 mb-2 flex items-center gap-3 rounded-lg border p-2 text-muted-foreground text-xs">
-          The team list could not be read, so the menus stay off. {team.error}
-          <button
-            className="rounded-sm underline outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={() => void loadTeam()}
-            type="button"
-          >
-            Retry
-          </button>
-        </div>
+        <ReadFault
+          className="mx-4 mt-0 mb-2"
+          compact
+          onRetry={() => void loadTeam()}
+          text={`The team list could not be read, so the menus stay off. ${team.error}`}
+          word="Menus off"
+        />
       )}
       {snapshot && snapshot.agents.length > 0 && (
         <ScrollArea className="min-h-0 flex-1">
@@ -977,7 +986,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
                       className="row-span-2"
                       character={agent.character}
                       name={agent.name}
-                      size={72}
+                      size={56}
                       state={stateOf(agent)}
                       stateMotion
                     />

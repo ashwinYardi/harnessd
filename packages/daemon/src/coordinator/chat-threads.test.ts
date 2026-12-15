@@ -3,7 +3,13 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildThreadBrief, openThreadIndex } from "./chat-threads.ts";
+import {
+  buildThreadBrief,
+  openThreadIndex,
+  threadAfterItem,
+  threadSummary,
+  threadTitle,
+} from "./chat-threads.ts";
 
 test("an absent index is empty and a malformed row is logged and skipped", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "harnessd-thread-index-"));
@@ -70,4 +76,79 @@ test("the brief carries open questions, parent reasons, newest decisions and Pro
     assert.ok(brief.includes(text));
   }
   assert.doesNotMatch(brief, /D-090|Decision body|Unrelated note/);
+});
+
+const row = {
+  id: "f07c51a3-5c58-4ed4-9090-314323a674ca",
+  name: "Thread 1",
+  createdAt: "2026-12-01T00:00:00.000Z",
+  lastActivityAt: "2026-12-01T00:00:00.000Z",
+  archivedAt: null,
+  nameSource: "default" as const,
+};
+const item = (type: string, extra: Record<string, unknown>) =>
+  ({
+    seq: 1,
+    v: 1,
+    id: "i",
+    at: "2026-12-01T01:00:00.000Z",
+    turnId: "t",
+    type,
+    ...extra,
+  }) as import("@harnessd/shared").CoordinatorItem;
+
+test("a title is the first sentence of the owner's message, cut at a word, plain text", () => {
+  assert.equal(
+    threadTitle("Fix the **flaky** QA browser. It fails twice a day."),
+    "Fix the flaky QA browser",
+  );
+  assert.equal(threadTitle("  \n\n"), undefined);
+  assert.equal(
+    threadTitle("Write the release notes for v0.9 with every merged part and its owner named"),
+    "Write the release notes for v0.9 with every merged…",
+  );
+  assert.equal(threadTitle("# Plan\n`pnpm test` fails on main"), "Plan");
+});
+
+test("a summary is the first sentence of the reply, at most 120 characters", () => {
+  assert.equal(
+    threadSummary("MET-48 is first in Ready. Backend picks it up next."),
+    "MET-48 is first in Ready.",
+  );
+  assert.equal(threadSummary("```ts\ncode\n```"), undefined);
+  assert.ok((threadSummary("word ".repeat(60)) ?? "").length <= 120);
+});
+
+test("the first ended turn names a default thread; an owner name and Main stay", () => {
+  const first = () => "Review the release notes. Then tag.";
+  const ended = item("turn", { state: "ended" });
+  assert.equal(threadAfterItem(row, ended, first, false).name, "Review the release notes");
+  assert.equal(threadAfterItem(row, ended, first, false).nameSource, "auto");
+  const owner = { ...row, name: "Release", nameSource: "owner" as const };
+  assert.equal(threadAfterItem(owner, ended, first, false).name, "Release");
+  assert.equal(threadAfterItem({ ...row, name: "Main" }, ended, first, true).name, "Main");
+  // An older row with no source still reads its "Thread N" name as the default.
+  const { nameSource: _, ...legacy } = row;
+  assert.equal(threadAfterItem(legacy, ended, first, false).name, "Review the release notes");
+  assert.equal(
+    threadAfterItem({ ...legacy, name: "Release" }, ended, first, false).name,
+    "Release",
+  );
+  // A started turn names nothing yet.
+  assert.equal(
+    threadAfterItem(row, item("turn", { state: "started" }), first, false).name,
+    "Thread 1",
+  );
+});
+
+test("each reply sets the summary and every item moves the activity time", () => {
+  const next = threadAfterItem(
+    row,
+    item("assistant", { text: "Merged. QA passed." }),
+    () => undefined,
+    false,
+  );
+  assert.equal(next.summary, "Merged.");
+  assert.equal(next.lastActivityAt, "2026-12-01T01:00:00.000Z");
+  assert.equal(threadAfterItem(next, item("tool", {}), () => undefined, false).summary, "Merged.");
 });

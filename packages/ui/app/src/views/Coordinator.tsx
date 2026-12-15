@@ -10,9 +10,11 @@ import { CoordinatorThread } from "../components/coordinator-thread.tsx";
 import {
   CoordinatorThreadList,
   CoordinatorThreadMenu,
+  CoordinatorThreadRail,
   selectedSummary,
   useCoordinatorThreads,
   useSelectedThread,
+  useThreadFold,
   useThreadRail,
 } from "../components/coordinator-thread-list.tsx";
 import { clearDraft, readDraft, writeDraft } from "../lib/chat-drafts.ts";
@@ -36,11 +38,17 @@ const onCoordinator = () => {
  * on each of its renders, and none of those renders should reach a long thread.
  */
 export const Coordinator = memo(
-  function Coordinator({ setViewCommands }: ShellContext) {
+  function Coordinator({ setViewCommands, coordinator }: ShellContext) {
     const threads = useCoordinatorThreads();
+    // Main holds an open question (MET-1068): its row and the folded rail say so.
+    const mainWaiting = coordinator?.state === "waiting";
+    const [folded, toggleFold] = useThreadFold();
     const { groups, mainId, status } = threads;
     const { selected, select } = useSelectedThread(mainId);
-    const wide = useThreadRail();
+    const wideScreen = useThreadRail();
+    // Folded, the list is a slim rail: the rows are gone, so a rename or Switch uses the
+    // header trigger and the sheet, as on a narrow screen.
+    const wide = wideScreen && !folded;
     const current = selectedSummary(groups, selected, threads.threads);
     const [renaming, setRenaming] = useState(false);
     const [menuOpen, setMenuOpen] = useState(false);
@@ -189,11 +197,24 @@ export const Coordinator = memo(
           if (isMain || threads.writing) return;
           event.preventDefault();
           toggleArchive();
+        } else if (key === THREAD_KEYS.fold) {
+          if (!wideScreen) return;
+          event.preventDefault();
+          toggleFold();
         }
       };
       addEventListener("keydown", onKey);
       return () => removeEventListener("keydown", onKey);
-    }, [newThread, focusList, startRename, toggleArchive, isMain, threads.writing]);
+    }, [
+      newThread,
+      focusList,
+      startRename,
+      toggleArchive,
+      isMain,
+      threads.writing,
+      wideScreen,
+      toggleFold,
+    ]);
 
     // The palette: the chat's own commands (expand all) and the thread commands together.
     const [chatCommands, setChatCommands] = useState<readonly ViewCommand[]>([]);
@@ -218,6 +239,7 @@ export const Coordinator = memo(
             rename: startRename,
             toggleArchive,
             switchTo,
+            ...(wideScreen ? { toggleFold } : {}),
           },
         ),
       ]);
@@ -236,6 +258,8 @@ export const Coordinator = memo(
       startRename,
       toggleArchive,
       switchTo,
+      wideScreen,
+      toggleFold,
     ]);
 
     // The 409 busy line names the thread whose turn runs: the answer's id first, then the
@@ -272,6 +296,7 @@ export const Coordinator = memo(
         onSelect={switchTo}
         onStartRename={startRename}
         onToggleArchive={toggleArchive}
+        mainWaiting={mainWaiting}
         open={menuOpen}
         renaming={renaming}
         selected={selected}
@@ -281,8 +306,18 @@ export const Coordinator = memo(
 
     return (
       <section aria-label="Coordinator" className="flex min-h-0 min-w-0 flex-1">
+        {wideScreen && folded && (
+          <CoordinatorThreadRail
+            mainWaiting={mainWaiting}
+            onCreate={() => void newThread()}
+            onUnfold={toggleFold}
+            state={threads}
+          />
+        )}
         {wide && (
           <CoordinatorThreadList
+            mainWaiting={mainWaiting}
+            onFold={toggleFold}
             listRef={list}
             onCreate={() => void newThread()}
             onRename={saveRename}
@@ -328,5 +363,7 @@ export const Coordinator = memo(
       </section>
     );
   },
-  (before, after) => before.setViewCommands === after.setViewCommands,
+  (before, after) =>
+    before.setViewCommands === after.setViewCommands &&
+    (before.coordinator?.state === "waiting") === (after.coordinator?.state === "waiting"),
 );

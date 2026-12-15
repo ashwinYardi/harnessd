@@ -69,6 +69,7 @@ import {
   statusRoutes,
 } from "@harnessd/daemon";
 import type {
+  AgentsSnapshot,
   BoardIssue,
   BoardSnapshot,
   CoordinatorItem,
@@ -1388,6 +1389,41 @@ const addThread = (name: string, createdAt = nowIso()): CoordinatorThread => {
   return thread;
 };
 
+/**
+ * The daemon's thread row rules (MET-1068, chat-threads.ts), mirrored for the demo: a
+ * reply's first sentence is the row's summary, and the first finished turn of a
+ * default-named topic takes a title from the owner's first message.
+ */
+const demoProse = (text: string): string | undefined =>
+  text
+    .replace(/```[\s\S]*?(```|$)/g, "\n")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s*(#{1,6}\s+|[-*+]\s+|>\s*|\d+[.)]\s+)/, "")
+        .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+        .replace(/[*_`~|]/g, "")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .find((line) => line !== "");
+const demoSentence = (line: string): string => /^(.+?[.!?])(\s|$)/.exec(line)?.[1] ?? line;
+const demoCut = (text: string, max: number): string => {
+  if (text.length <= max) return text;
+  const head = text.slice(0, max - 1);
+  const space = head.lastIndexOf(" ");
+  return `${(space > max / 2 ? head.slice(0, space) : head).replace(/[\s,;:.-]+$/, "")}…`;
+};
+const demoSummary = (text: string): string | undefined => {
+  const line = demoProse(text);
+  return line === undefined ? undefined : demoCut(demoSentence(line), 120);
+};
+const demoTitle = (text: string): string | undefined => {
+  const line = demoProse(text);
+  const sentence = line === undefined ? "" : demoSentence(line).replace(/[.!?]+$/, "");
+  return sentence === "" ? undefined : demoCut(sentence, 52);
+};
+
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
 
 type NewChatItem = DistributiveOmit<CoordinatorItem, "seq" | "v" | "id" | "at"> & { at?: string };
@@ -1437,6 +1473,25 @@ const pushChat = (item: NewChatItem): CoordinatorItem => {
   );
   if (owner !== undefined) {
     owner.lastActivityAt = stored.at;
+    if (stored.type === "assistant") {
+      const summary = demoSummary(stored.text);
+      if (summary !== undefined) owner.summary = summary;
+    }
+    if (
+      stored.type === "turn" &&
+      stored.state !== "started" &&
+      owner.nameSource === "default" &&
+      owner.id !== MAIN_THREAD_ID
+    ) {
+      const first = chatItems.find(
+        (entry) => entry.type === "user" && (entry as { threadId?: string }).threadId === owner.id,
+      );
+      const title = first?.type === "user" ? demoTitle(first.text) : undefined;
+      if (title !== undefined) {
+        owner.name = title;
+        owner.nameSource = "auto";
+      }
+    }
     publishThreads();
   }
   switch (stored.type) {
@@ -1566,7 +1621,12 @@ const activitySteps = (turnId: string, live: boolean): Array<() => void> => {
       turnId,
       callId: id,
       tool: toolName,
-      args: { command: label },
+      // Args as an adapter sends them (MET-1068): a run call holds its command,
+      // a read or an edit holds its file path, so the fold counts the files.
+      args:
+        kind === "read" || kind === "edit"
+          ? { file_path: label.replace(/^(Read|Edited) /, "") }
+          : { command: label.replace(/^Ran /, "") },
       kind,
       label,
       ...extra,
@@ -1597,7 +1657,8 @@ const activitySteps = (turnId: string, live: boolean): Array<() => void> => {
         turnId,
         callId: `${turnId}-${callId}`,
         tool: toolName,
-        args: { command: label },
+        // A run call's args hold the real command, as an adapter sends it (MET-1068).
+        args: { command: label.replace(/^Ran /, "") },
         status: live ? "running" : "done",
         kind,
         label,
@@ -1954,6 +2015,7 @@ const seedThread = (
   archived = false,
 ): void => {
   const thread = addThread(name, new Date(Date.now() - daysAgo * 86_400_000).toISOString());
+  thread.nameSource = "auto";
   replyThread = thread.id;
   const turnId = `${thread.id}-seed`;
   const at = (minutes: number) =>
@@ -2205,6 +2267,7 @@ const threadRoutes: Route[] = [
       const thread = addThread(
         raw === undefined ? `Thread ${demoThreads.length}` : threadName(raw),
       );
+      thread.nameSource = raw === undefined ? "default" : "owner";
       publishThreads();
       return new JsonResult(201, thread);
     },
@@ -2215,6 +2278,7 @@ const threadRoutes: Route[] = [
     handler: ({ body, params }) => {
       const thread = topicThread(params?.id);
       thread.name = threadName((body as { name?: unknown } | undefined)?.name);
+      thread.nameSource = "owner";
       publishThreads();
       return thread;
     },
@@ -3049,6 +3113,123 @@ function waitingProject(name: string): DemoProject {
 const VIEW_STATES = ["loading", "empty", "error", "needs-you", "blocked", "limited"] as const;
 type ViewState = (typeof VIEW_STATES)[number];
 
+/**
+ * The Coordinator chat's state per state Project (MET-1068). Loading never answers; error
+ * fails each read; empty holds Main with no items. Needs you holds one open question card,
+ * blocked a loop stop on the blocked issue, and limited a notice that every harness is held.
+ * Each is a real chat item, so the shot shows the chat's own card for that state.
+ */
+function stateCoordinatorRoutes(
+  name: string,
+  state: ViewState,
+  projectBus: {
+    publish: (event: {
+      type: "coordinator.threads";
+      data: { threads: CoordinatorThread[] };
+    }) => void;
+  },
+): Route[] {
+  const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
+  const down = () => {
+    throw new HttpError(503, "chat_down", "the coordinator thread is not readable");
+  };
+  const mainId = `demo-${name}`;
+  const base = (seq: number, minutes: number) => ({
+    seq,
+    v: 1 as const,
+    id: `${mainId}-item-${seq}`,
+    at: ago(minutes),
+    turnId: `${mainId}-loop`,
+  });
+  const resumes = inMinutes(40);
+  const clock = new Date(resumes).toTimeString().slice(0, 5);
+  const items: CoordinatorItem[] =
+    state === "needs-you"
+      ? [
+          {
+            ...base(1, 26),
+            type: "question",
+            issueKey: "STA-1",
+            issueId: `${mainId}-STA-1`,
+            trigger: "taste_no_precedent",
+            question: "The brief names two changelog formats. Which one do the release notes use?",
+            options: ["Keep a Changelog", "One line per merged part"],
+            recommendation: "One line per merged part",
+            source: "grill",
+            movedIssueIds: [`${mainId}-STA-1`],
+          } as CoordinatorItem,
+        ]
+      : state === "blocked"
+        ? [
+            {
+              ...base(1, 18),
+              type: "notice",
+              issueKey: "STA-1",
+              issueId: `${mainId}-STA-1`,
+              kind: "needs_human",
+              reason: "STA-1 is blocked: the diff touches a protected path",
+              prLinks: ["https://github.com/demo/harnessd/pull/7"],
+              nextStep: "Review PR #7, then merge or close it.",
+              source: "loop",
+            } as CoordinatorItem,
+          ]
+        : state === "limited"
+          ? [
+              {
+                ...base(1, 9),
+                type: "notice",
+                issueKey: "STA-1",
+                issueId: `${mainId}-STA-1`,
+                kind: "notice",
+                reason: `Every harness is limited until ${clock}, so no run starts before then`,
+                prLinks: [],
+                nextStep: `Nothing to do: the loop resumes STA-1 at ${clock}`,
+                source: "loop",
+              } as CoordinatorItem,
+            ]
+          : [];
+  const waiting = state === "needs-you";
+  return [
+    {
+      method: "GET",
+      path: "/api/coordinator/threads",
+      handler: () => {
+        if (state === "loading") return never();
+        if (state === "error") return down();
+        const created = ago(3 * 24 * 60);
+        const threads: CoordinatorThread[] = [
+          {
+            id: mainId,
+            name: "Main",
+            createdAt: created,
+            lastActivityAt: items.at(-1)?.at ?? created,
+            archivedAt: null,
+          },
+        ];
+        projectBus.publish({ type: "coordinator.threads", data: { threads } });
+        return { threads };
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/coordinator/state",
+      handler: (): CoordinatorStateView =>
+        waiting
+          ? { state: "waiting", openCount: 1, firstQuestionId: `${mainId}-item-1` }
+          : { state: "idle", openCount: 0 },
+    },
+    {
+      method: "GET",
+      path: "/api/coordinator/messages",
+      handler: ({ query }) => {
+        if (state === "loading") return never();
+        if (state === "error") return down();
+        return { threadId: query?.get("threadId") || mainId, version: 1, items };
+      },
+    },
+  ];
+}
+
 function stateProject(state: ViewState, pane = false): DemoProject {
   const name = pane ? `state-pane-${state}` : `state-${state}`;
   const projectBus = createEventBus({ instanceId: `demo-${name}` });
@@ -3071,7 +3252,19 @@ function stateProject(state: ViewState, pane = false): DemoProject {
     limits: stateLimits,
     usage: {},
   };
-  const stateAgents = agentsView(config, stateLoop, chainContext());
+  const fullAgents = agentsView(config, stateLoop, chainContext());
+  // MET-1068: the Team's own read follows the state: it hangs, fails or holds no one.
+  const stateAgents: AgentsSnapshot =
+    state === "empty" && !pane ? { ...fullAgents, agents: [] } : fullAgents;
+  const agentsRead = (): AgentsSnapshot => {
+    if (pane) return stateAgents;
+    // A promise the route awaits: the Team's read never answers.
+    if (state === "loading") return never<AgentsSnapshot>() as unknown as AgentsSnapshot;
+    if (state === "error") {
+      throw new HttpError(503, "agents_down", "the agent snapshot is not readable");
+    }
+    return stateAgents;
+  };
   const issue: BoardIssue | undefined =
     state === "needs-you"
       ? {
@@ -3163,7 +3356,7 @@ function stateProject(state: ViewState, pane = false): DemoProject {
       },
       loop: () => stateLoop,
     }),
-    agents: () => stateAgents,
+    agents: agentsRead,
     logs,
     publishLogs: false,
     studio: async (): Promise<StudioSnapshot> => {
@@ -3191,12 +3384,18 @@ function stateProject(state: ViewState, pane = false): DemoProject {
   const loopState: LoopView = { state: "running", blocking: [], repo: name, limits: stateLimits };
   projectBus.publish({ type: "pause", data: paused });
   projectBus.publish({ type: "loop", data: loopState });
-  projectBus.publish({ type: "agents", data: stateAgents });
+  // A loading or failed Team gets no snapshot from the stream either.
+  if (pane || (state !== "loading" && state !== "error")) {
+    projectBus.publish({ type: "agents", data: stateAgents });
+  }
   return {
     summary: { name, repos: [`/work/${name}`], workingRepo: `/work/${name}`, state: "running" },
     routes: [
+      ...(pane ? [] : stateCoordinatorRoutes(name, state, projectBus)),
       ...projectUi.routes,
       ...emptyCoordinatorRoutes(name, projectBus),
+      // The team rows and roles the Team's menus read: the same scratch config as harnessd.
+      ...loopApi.filter((r) => r.method === "GET" && ["/api/team", "/api/roles"].includes(r.path)),
       { method: "GET", path: "/api/loop", handler: () => loopState },
       {
         method: "GET",
