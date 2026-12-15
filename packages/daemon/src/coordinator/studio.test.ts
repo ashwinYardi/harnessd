@@ -240,3 +240,37 @@ test("finished skips parts and open parents, and lanes in flight stay in full", 
     [["parent", "build"]],
   );
 });
+
+test("a parent that is a sub-issue of an epic shows in flight, and its parts do not (MET-1080)", () => {
+  const input = fixture();
+  // The epic groups parents; the loop never admitted it, so it has no split and no ticket.
+  input.issues.push(issue("epic", "Backlog"));
+  input.issues = input.issues.map((row) =>
+    row.id === "parent"
+      ? { ...row, parentKey: "epic" }
+      : row.id === "part" || row.id === "next"
+        ? { ...row, parentKey: "parent" }
+        : row,
+  );
+  input.issues.push({ ...issue("check", "Ready"), parentKey: "parent" });
+  assert.deepEqual(
+    deriveStudio(input).lanes.map(({ key }) => key),
+    ["parent"],
+  );
+});
+
+test("Recently finished keeps a Done sub-issue of an epic and skips a Done part (MET-1080)", () => {
+  const input = fixture();
+  delete input.state.splits;
+  input.issues = [
+    issue("epic", "Backlog"),
+    { ...issue("done-parent", "Done"), parentKey: "epic" },
+    { ...issue("done-part", "Done"), parentKey: "done-parent" },
+  ];
+  input.metrics.tickets["done-parent"] = { key: "done-parent", doneAt: at };
+  input.metrics.tickets["done-part"] = { key: "done-part", doneAt: earlier };
+  assert.deepEqual(
+    (deriveStudio(input).finished ?? []).map(({ key }) => key),
+    ["done-parent"],
+  );
+});
