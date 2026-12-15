@@ -25,7 +25,7 @@ import {
   NeedYouSkeleton,
   rowActions,
 } from "../components/studio/NeedYou.tsx";
-import { PanelFault } from "../components/studio/panel.tsx";
+import { Panel, PanelFault } from "../components/studio/panel.tsx";
 import { ReadyPanel } from "../components/studio/ReadyQueue.tsx";
 import { RecentlyFinishedPanel } from "../components/studio/RecentlyFinished.tsx";
 import { TeamPanel, teamRows } from "../components/studio/TeamPanel.tsx";
@@ -59,6 +59,20 @@ import {
 } from "../lib/studio.ts";
 import { isLocalTask } from "../lib/task-source.ts";
 import { VIEWS } from "../lib/views.ts";
+import { StateNote } from "./common.tsx";
+
+/**
+ * A panel that reads the same failed source as In flight (MET-1067): with no good read, the
+ * fault and its Retry show once, under In flight, and this panel says only that it is not
+ * read, so one failure never reads as three.
+ */
+function NotReadNote() {
+  return (
+    <StateNote word="Not read yet">
+      The running order read failed. Retry it under In flight.
+    </StateNote>
+  );
+}
 
 /** The coordinator thread's open question cards: one read, then the stream keeps them. */
 function useOpenQuestions() {
@@ -205,7 +219,13 @@ export function Studio({
   // with no card for the issue, it opens the issue in Linear (call 12).
   // The pane lives over the Board: the open-issue signal goes there and opens it.
   const openIssue = useCallback((row: NeedYouRow) => signalOpenIssue(row.issue.key), []);
-  const ready = useMemo(() => (issues ? readyParents(issues) : undefined), [issues]);
+  const readyAll = useMemo(() => (issues ? readyParents(issues) : undefined), [issues]);
+  const readyParts = useMemo(
+    () =>
+      issues?.filter((i) => i.parentKey !== undefined && i.state.toLowerCase() === "ready")
+        .length ?? 0,
+    [issues],
+  );
   // An All projects row opens in its own Project: the shell opens the issue's detail once
   // that Project's board has read (MET-411).
   const openRow = useCallback((row: TaggedNeedYouRow) => {
@@ -280,6 +300,14 @@ export function Studio({
   // A finished parent shows only in Recently finished (MET-1058). The daemon sends no lane
   // at the Merged stop; an older daemon's one stays out of In flight too.
   const lanes = useMemo(() => snapshot?.lanes.filter((l) => l.stop !== "merged"), [snapshot]);
+  // A Ready parent the loop already runs shows under In flight, not as a next pick. The
+  // meta counts it, so Studio and the Board's Ready column still agree (QA C1).
+  const [ready, readyInFlight] = useMemo(() => {
+    if (readyAll === undefined) return [undefined, 0] as const;
+    const running = new Set(lanes?.map((l) => l.key));
+    const queue = readyAll.filter((i) => !running.has(i.key));
+    return [queue, readyAll.length - queue.length] as const;
+  }, [readyAll, lanes]);
   const inFlight = lanes?.length ?? 0;
   const mates = useMemo(
     () =>
@@ -337,6 +365,11 @@ export function Studio({
     api.agents.status === "error"
       ? { text: `The team read failed: ${api.agents.error}`, at: undefined }
       : undefined;
+  // No good read of Linear yet (MET-1067): an empty list then is unknown, not a clean day,
+  // so the fault takes the Need you panel's place instead of "Nothing needs you".
+  const boardNeverRead =
+    api.board.status === "error" || (board?.fetchedAt === null && board.error !== undefined);
+  const studioNeverRead = studioFault !== undefined && snapshot === undefined;
   const retryAll = () => {
     api.retry.board();
     api.retry.agents();
@@ -399,10 +432,10 @@ export function Studio({
             />
           </div>
         ) : (
-          // The opening row holds Need you and In flight beside Team and Merged today. The
-          // Ready queue and Recently finished flow in a row below it at 1280 (MET-1058), so
-          // no long list stretches the opening column past the fold. Dense flow puts the
-          // side column back in the opening row; on a phone the DOM order is the column.
+          // The main column holds Need you, In flight and Merged today. The side column holds
+          // Team, then Ready and Recently finished (QA C4, D-105), so the queue is in the first
+          // view at 1280, and the two columns stay near one height (the rendered-page check
+          // first-viewport-column-overflow). On a phone the DOM order is the column.
           <div
             className="grid items-start gap-6 p-6 max-md:gap-5 max-md:p-4 min-[1180px]:grid-flow-row-dense min-[1180px]:grid-cols-[minmax(0,1fr)_300px]"
             data-slot="studio-grid"
@@ -419,12 +452,13 @@ export function Studio({
               <div className="grid gap-2">
                 {boardFault && (
                   <NeedYouFault
+                    alone={boardNeverRead}
                     lastGoodAt={boardFault.at}
                     text={boardFault.text}
                     onRetry={api.retry.board}
                   />
                 )}
-                {rows === undefined ? (
+                {boardNeverRead ? null : rows === undefined ? (
                   api.board.status === "loading" ? (
                     <NeedYouSkeleton />
                   ) : null
@@ -440,6 +474,7 @@ export function Studio({
                 fault={
                   studioFault && (
                     <PanelFault
+                      alone={studioNeverRead}
                       className="mb-2"
                       lastGoodAt={studioFault.at}
                       text={studioFault.text}
@@ -453,29 +488,23 @@ export function Studio({
                 // The Ready section lists the queue, so the empty state names no count.
                 readyCount={undefined}
               />
-            </div>
-            <div
-              className="grid min-w-0 items-start gap-6 max-md:gap-5 min-[1180px]:col-span-2 min-[1180px]:grid-cols-2"
-              data-slot="studio-queue"
-            >
-              <ReadyPanel
-                issues={ready}
-                loading={api.board.status === "loading"}
-                onOpen={signalOpenIssue}
-              />
-              <RecentlyFinishedPanel
+              <MergedTodayPanel
+                agents={roster}
                 fault={
-                  studioFault && (
-                    <PanelFault
-                      className="mb-2"
-                      lastGoodAt={studioFault.at}
-                      text={studioFault.text}
-                      onRetry={api.retry.studio}
-                    />
+                  studioNeverRead ? (
+                    <NotReadNote />
+                  ) : (
+                    studioFault && (
+                      <PanelFault
+                        lastGoodAt={studioFault.at}
+                        text={studioFault.text}
+                        onRetry={api.retry.studio}
+                      />
+                    )
                   )
                 }
-                finished={snapshot?.finished}
-                newKey={motion.newFinished}
+                merges={today}
+                newPr={motion.newPr}
                 now={now}
               />
             </div>
@@ -495,21 +524,48 @@ export function Studio({
                 }
                 mates={mates}
               />
-              <MergedTodayPanel
-                agents={roster}
-                fault={
-                  studioFault && (
-                    <PanelFault
-                      lastGoodAt={studioFault.at}
-                      text={studioFault.text}
-                      onRetry={api.retry.studio}
-                    />
-                  )
-                }
-                merges={today}
-                newPr={motion.newPr}
-                now={now}
-              />
+              <div
+                className="grid min-w-0 content-start gap-4 max-md:gap-5"
+                data-slot="studio-queue"
+              >
+                <ReadyPanel
+                  notRead={
+                    boardNeverRead ? (
+                      <Panel className="px-5 py-4">
+                        <StateNote word="Not read yet">
+                          The board read failed. Retry it at the top.
+                        </StateNote>
+                      </Panel>
+                    ) : undefined
+                  }
+                  issues={ready}
+                  parts={readyParts}
+                  inFlight={readyInFlight}
+                  loading={api.board.status === "loading"}
+                  onOpen={signalOpenIssue}
+                />
+                <RecentlyFinishedPanel
+                  fault={
+                    studioNeverRead ? (
+                      <Panel className="px-5 py-4">
+                        <NotReadNote />
+                      </Panel>
+                    ) : (
+                      studioFault && (
+                        <PanelFault
+                          className="mb-2"
+                          lastGoodAt={studioFault.at}
+                          text={studioFault.text}
+                          onRetry={api.retry.studio}
+                        />
+                      )
+                    )
+                  }
+                  finished={snapshot?.finished}
+                  newKey={motion.newFinished}
+                  now={now}
+                />
+              </div>
             </div>
           </div>
         )}

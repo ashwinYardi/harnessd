@@ -531,6 +531,8 @@ test("each card shows the avatar row, the held or elapsed time, the prio mark an
   expect(working?.querySelector('[data-slot="prio"]')?.textContent).toContain("Urgent");
   expect(working?.querySelector('[data-slot="prio"] [data-slot="prio-bars"]')).not.toBeNull();
   expect(working?.querySelector('[data-slot="size-tag"]')?.textContent).toBe("S");
+  // The top row keeps the card menu's slot free, so the menu never covers the size tag.
+  expect(working?.querySelector('[data-slot="card-top"]')?.className).toContain("pr-6");
 
   // MET-50 is held on Codex: the limited face and the resume time.
   const held = q('li[data-issue-key="MET-50"]');
@@ -540,6 +542,8 @@ test("each card shows the avatar row, the held or elapsed time, the prio mark an
   expect(held?.querySelector('[data-slot="card-time"]')?.textContent).toMatch(
     /^Held until \d\d:\d\d$/,
   );
+  // The held time is in the sans face, as the prototype sets it (MET-1067).
+  expect(held?.querySelector('[data-slot="card-time"]')?.className).not.toContain("font-mono");
 
   // A card with an agent but no live run shows the row with no time text.
   const idle = q('li[data-issue-key="MET-42"]');
@@ -589,7 +593,7 @@ test("each card shows the avatar row, the held or elapsed time, the prio mark an
   expect(title?.textContent).toBe("Issue MET-41");
 });
 
-test("the empty states: Needs you shows the won reviewer, and every other column says one line", async () => {
+test("the empty states: Needs you shows the won reviewer, and every other column its state note", async () => {
   reads["/api/board"] = { fetchedAt: ago(0), issues: [issue("MET-44", "Ready")] };
   await renderBoard();
 
@@ -605,12 +609,28 @@ test("the empty states: Needs you shows the won reviewer, and every other column
       ?.querySelector('[data-slot="board-won"] [data-slot="agent-avatar"]')
       ?.getAttribute("data-state"),
   ).toBe("won");
-  // Every other empty column shows the prototype's one line.
-  expect(col("in-progress")?.textContent).toContain("No issues here.");
-  expect(col("in-review")?.textContent).toContain("No issues here.");
+  // Every other empty column shows the state note (MET-1067): the ring, the word and
+  // what lands there, never a lone muted line.
+  expect(col("in-progress")?.textContent).toContain("No issues here");
+  expect(col("in-review")?.textContent).toContain("No issues here");
+  const note = col("in-review")?.querySelector(
+    '[data-slot="board-col-empty"] [data-slot="state-note"]',
+  );
+  expect(note?.querySelector('[data-slot="state-ring"]')).not.toBeNull();
+  expect(note?.textContent).toContain("An open PR waits here for review and QA.");
+  expect(col("in-progress")?.textContent).toContain("A picked issue runs here.");
   // An empty rail says 0.
   expect(rail("backlog")?.getAttribute("aria-label")).toBe("Backlog, 0 issues. Expand ([)");
   expect(rail("done")?.querySelector('[data-slot="rail-count"]')?.textContent).toBe("0");
+});
+
+test("a card's menu shows on touch and has a 44 px hit area there (MET-1067 audit)", async () => {
+  await renderBoard();
+  const trigger = q('button[aria-label="Actions for MET-41"]');
+  // Touch has no hover: the trigger shows at once on a coarse pointer.
+  expect(trigger?.className).toContain("pointer-coarse:opacity-100");
+  expect(trigger?.className).toContain("pointer-coarse:after:min-h-11");
+  expect(trigger?.className).toContain("pointer-coarse:after:min-w-11");
 });
 
 test("the Done rail stacks the faces of today's merge authors", async () => {
@@ -627,12 +647,18 @@ test("loading shows a skeleton and no spinner; a failed first read shows the err
   expect(q('section[aria-label="Board"]')?.getAttribute("aria-busy")).toBe("true");
   expect(qa('[data-slot="skeleton"]').length).toBeGreaterThan(4);
   expect(q('[data-slot="spinner"]')).toBeNull();
+  // One true line says what loads (MET-1067).
+  expect(q('[data-slot="board-reading"]')?.textContent).toBe("Reading the board from Linear");
 });
 
 test("a failed first board read names the failure with a retry", async () => {
   failing = new Set(["/api/board"]);
   await renderBoard();
   expect(q('[role="alert"]')?.textContent).toContain("Could not read the board from Linear");
+  // The state word and a shape, never cue red: a failed read is not needs you (MET-1067).
+  expect(q('[role="alert"]')?.textContent).toContain("Board not read");
+  expect(q('[role="alert"] [data-slot="read-fault-icon"]')).not.toBeNull();
+  expect(q('[role="alert"]')?.className).not.toMatch(/error|destructive|cue/);
   expect(q('[role="alert"] button')?.textContent).toContain("Retry");
 });
 
@@ -657,6 +683,129 @@ test("a card click opens the detail pane, and Esc closes it and returns focus", 
   });
   expect(q('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
   expect(document.activeElement).toBe(opener);
+});
+
+test("Esc slides the desktop pane out for 260 ms and fades for 180 ms on ease-out (QA C2/C3)", async () => {
+  await renderBoard();
+  await act(async () => {
+    q<HTMLButtonElement>('button[data-opener="MET-41"]')?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await act(async () => {
+    dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  // The pane is closed to the owner at once (inert, hidden), but it plays its exit.
+  const leaving = q<HTMLElement>("aside[data-leaving]");
+  expect(leaving).not.toBeNull();
+  expect(leaving?.hasAttribute("inert")).toBe(true);
+  expect(leaving?.getAttribute("aria-hidden")).toBe("true");
+  // motion.md: the exit keeps the entrance's 260 ms slide (--dur-view) and 180 ms fade
+  // (--dur-base), both on --ease-out, so the browser reports 260 ms and 180 ms (QA C2).
+  expect(css).toMatch(/--dur-view:\s*260ms/);
+  expect(css).toMatch(/--dur-base:\s*180ms/);
+  expect(leaving?.className).toContain("pane-slide-out_var(--dur-view)_var(--ease-out)_both");
+  expect(leaving?.className).toContain("pane-fade-out_var(--dur-base)_var(--ease-out)_both");
+  expect(leaving?.className).not.toContain("reverse");
+  expect(q('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+  // The slide's end removes it.
+  await act(async () => {
+    const end = new Event("animationend", { bubbles: true });
+    Object.defineProperty(end, "animationName", { value: "pane-slide-out" });
+    leaving?.dispatchEvent(end);
+  });
+  expect(q("aside[data-leaving]")).toBeNull();
+});
+
+test("under reduced motion Esc removes the desktop pane at once, with no exit", async () => {
+  const restore = stubReducedMotion(true);
+  try {
+    await renderBoard();
+    await act(async () => {
+      q<HTMLButtonElement>('button[data-opener="MET-41"]')?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await act(async () => {
+      dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(q("aside[data-leaving]")).toBeNull();
+    expect(q('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+  } finally {
+    restore();
+  }
+});
+
+/** Stubs the phone query (below md) only; every other query keeps the real answer. */
+function stubPhone(): () => void {
+  const real = window.matchMedia.bind(window);
+  const spy = vi.spyOn(window, "matchMedia").mockImplementation((query: string) =>
+    query.includes("max-width: 767.98px")
+      ? ({
+          matches: true,
+          media: query,
+          onchange: null,
+          addListener: () => undefined,
+          removeListener: () => undefined,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+          dispatchEvent: () => false,
+        } as unknown as MediaQueryList)
+      : real(query),
+  );
+  return () => spy.mockRestore();
+}
+
+test("on a phone the Board shows one column under a picker, with no sideways track (QA C2)", async () => {
+  const restore = stubPhone();
+  try {
+    await renderBoard();
+    const picker = q('[data-slot="board-phone-picker"]');
+    expect(picker?.getAttribute("role")).toBe("tablist");
+    const tabs = qa('[data-slot="board-phone-picker"] [role="tab"]') as HTMLElement[];
+    expect(tabs.map((t) => t.dataset.column)).toEqual([
+      "needs-you",
+      "backlog",
+      "ready",
+      "in-progress",
+      "in-review",
+      "done",
+    ]);
+    // Each tab says its count; Needs you opens first while it holds a card.
+    expect(tabs[2]?.textContent).toContain("Ready");
+    expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
+    const grid = q('[data-slot="board"]');
+    expect(grid?.hasAttribute("data-phone")).toBe(true);
+    expect(qa('[data-slot="board"] > [data-col]')).toHaveLength(1);
+    expect(qa('[data-slot="board"] [data-col="needs-you"]')).toHaveLength(1);
+    // A tab swaps the one column; a closed rail opens as a full column on a phone.
+    await act(async () => {
+      tabs[2]?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(qa('[data-slot="board"] > [data-col]').map((c) => c.getAttribute("data-col"))).toEqual([
+      "ready",
+    ]);
+    expect(q('li[data-issue-key="MET-45"]')).not.toBeNull();
+    await act(async () => {
+      (qa('[data-slot="board-phone-picker"] [role="tab"]') as HTMLElement[])[1]?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(qa('[data-slot="board"] > [data-col]').map((c) => c.getAttribute("data-col"))).toEqual([
+      "backlog",
+    ]);
+  } finally {
+    restore();
+  }
+});
+
+test("the phone grid is one full-width track with no bleed past the screen", () => {
+  const css = readFileSync(`${process.cwd()}/app/src/index.css`, "utf8");
+  const rule = css.slice(css.indexOf(".board-grid[data-phone],"));
+  const body = rule.slice(0, rule.indexOf("}"));
+  expect(body).toContain("grid-template-columns: minmax(0, 1fr)");
+  expect(body).toContain("overflow-x: visible");
+  expect(body).toContain("margin: 0");
 });
 
 // --- the Needs input record (MET-440) ------------------------------------------------

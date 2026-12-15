@@ -10,11 +10,16 @@ import {
   detailReady,
   MOBILE_HEIGHT,
   MOBILE_WIDTH,
+  PROJECTS_CAPTURES,
   SCREENSHOT_THEMES,
   SCREENSHOT_VIEWS,
   SETTLE_TIMEOUT_MS,
+  STATE_CAPTURES,
   screenshotName,
   screenshotPaths,
+  stateReady,
+  stateScreenshotPath,
+  VIEW_STATES,
   viewReady,
 } from "./screenshots.ts";
 import { VIEWS } from "./views.ts";
@@ -72,13 +77,14 @@ test("every capture waits out the placeholders, and only Settings waits for a ca
     // renders the data-slot marker, so the views need no new aria-busy of their own.
     assert.deepEqual(ready.none, ['main [aria-busy="true"]', 'main [data-slot="skeleton"]']);
     // Settings fetches its harness cards apart from the loop read: its capture waits for a
-    // rendered card — the harness card's own Recheck button — before the shot. The Team view
+    // rendered card — a connection card with its state badge (MET-1067: Connections, the
+    // default page since MET-1062, has no Recheck button) — before the shot. The Team view
     // reads its agents snapshot apart from the loop too: its capture waits for a teammate
     // card (MET-305). The Docs view waits for its tree rows (MET-1045).
     assert.equal(
       ready.atLeastOne,
       view === "settings"
-        ? 'main [data-slot="card"]:has(button:has-text("Recheck"))'
+        ? 'main [data-slot="card"]:has([data-slot="badge"])'
         : view === "team"
           ? 'main:has(button[aria-label="Model of backend"]:enabled):has(button[aria-label="Model of qa"]:enabled) button[aria-label="Model of frontend"]:enabled'
           : view === "coordinator"
@@ -169,4 +175,55 @@ test("the wide Docs capture opens the local doc; the phone keeps the tree and ad
   );
   assert.equal(captureHash("board", "/board", false), "/board");
   assert.match(viewReady(DOCS_READER_VIEW).atLeastOne ?? "", /docs-reader/);
+});
+
+test("each view state has one capture per view, opened from one URL (MET-1067)", () => {
+  const names = STATE_CAPTURES.map((c) => c.name);
+  for (const state of VIEW_STATES) {
+    assert.ok(names.includes(`studio-${state}`), `studio-${state}`);
+    assert.ok(names.includes(`board-${state}`), `board-${state}`);
+  }
+  // The pane has no empty state: an issue always has a body (n/a in the state matrix).
+  assert.ok(!names.includes("board-detail-empty"));
+  for (const state of VIEW_STATES.filter((s) => s !== "empty")) {
+    assert.ok(names.includes(`board-detail-${state}`), `board-detail-${state}`);
+  }
+  for (const capture of STATE_CAPTURES) {
+    assert.match(capture.hash, /^\/p\/state-[a-z-]+\/(studio|board)$/);
+    assert.ok(capture.ready.length > 0);
+  }
+  // A detail capture opens the state Project's one issue.
+  assert.ok(
+    STATE_CAPTURES.filter((c) => c.name.startsWith("board-detail")).every(
+      (c) => c.open === "STA-1",
+    ),
+  );
+  // The loading shot waits for its placeholder, never for it to go.
+  const loading = STATE_CAPTURES.find((c) => c.name === "studio-loading");
+  assert.match(loading?.ready ?? "", /skeleton/);
+});
+
+test("state captures go to their own folder, not to the README set (MET-1067)", () => {
+  assert.equal(
+    stateScreenshotPath("board-blocked", "dark"),
+    "docs/screenshots/app/states/board-blocked-dark.png",
+  );
+  assert.equal(
+    stateScreenshotPath("studio-empty", "light", true),
+    "docs/screenshots/app/states/studio-empty-light-mobile.png",
+  );
+});
+
+test("All projects and the phone detail pane are captured too (MET-1067)", () => {
+  assert.deepEqual(PROJECTS_CAPTURES, ["studio-all", "board-detail"]);
+});
+
+test("a phone state shot waits for the pane in its sheet, not in the aside (MET-1067)", () => {
+  const blocked = STATE_CAPTURES.find((c) => c.name === "board-detail-blocked");
+  assert.ok(blocked !== undefined);
+  assert.equal(stateReady(blocked, false), 'aside [data-slot="blocked-why"]');
+  assert.equal(stateReady(blocked, true), '[role="dialog"] [data-slot="blocked-why"]');
+  const board = STATE_CAPTURES.find((c) => c.name === "board-empty");
+  assert.ok(board !== undefined);
+  assert.equal(stateReady(board, true), board.ready);
 });

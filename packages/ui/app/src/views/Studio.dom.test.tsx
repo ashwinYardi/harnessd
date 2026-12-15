@@ -31,6 +31,7 @@ const AGENTS = {
           startedAt: ago(14 * minute),
           budgetMs: 30 * minute,
           tokens: 412_000,
+          lastAction: "Edit packages/ui/app/src/views/Studio.tsx",
           stopping: false,
         },
       ],
@@ -434,7 +435,7 @@ test("the clean day shows two happy faces and one true sentence from real counts
   );
 });
 
-test("each lane stands on its stop: a teammate when a run holds it, the pending mark when none does", async () => {
+test("each lane is one dense row with a status mark, title, stage in words, time and its small avatar", async () => {
   await renderStudio();
   expect(qa('[data-slot="studio-lane"]').map((l) => l.getAttribute("data-lane"))).toEqual([
     "MET-50",
@@ -442,24 +443,74 @@ test("each lane stands on its stop: a teammate when a run holds it, the pending 
     "MET-38",
     "MET-36",
   ]);
+  // The old 5-column stage table is gone: there are no stop header columns or tracks.
+  expect(q('[data-slot="studio-in-flight"] .studio-station')).toBeNull();
+  expect(qa('[data-slot="studio-lane"] [data-slot="studio-track"]')).toHaveLength(0);
   const building = lane("MET-40");
   expect(building?.getAttribute("data-stop")).toBe("build");
-  expect(building?.querySelector('[data-slot="studio-actor"]')).not.toBeNull();
-  expect(building?.querySelector('[data-stop="plan"]')?.getAttribute("data-state")).toBe("done");
-  expect(building?.querySelector('[data-stop="plan"]')?.textContent).toContain("3m");
-  expect(building?.textContent).toContain("14m · 412k tok");
+  expect(building?.getAttribute("data-status")).toBe("working");
+  expect(
+    building?.querySelector('[data-slot="studio-status-mark"]')?.getAttribute("data-state"),
+  ).toBe("working");
+  expect(building?.querySelector('[data-slot="studio-status-mark"] svg')).not.toBeNull();
+  expect(building?.querySelector('[data-slot="studio-lane-title"]')?.textContent).toBe(
+    "Board API reads open issues from Linear",
+  );
+  expect(building?.querySelector('[data-slot="studio-lane-stage"]')?.textContent).toBe("Build");
+  expect(building?.querySelector('[data-slot="studio-lane-time"]')?.textContent).toBe("14m");
+  expect(building?.querySelector('[data-slot="studio-lane-tokens"]')?.textContent).toBe("412k tok");
+  const avatar = building?.querySelector('[data-slot="agent-avatar"]');
+  expect(avatar?.getAttribute("data-state")).toBe("working");
+  expect(avatar?.className).toContain("size-7");
+  // A lane with no agent shows the pending mark in the avatar slot and still names its stage.
   const waiting = lane("MET-38");
-  expect(waiting?.querySelector('[data-slot="studio-actor"]')).toBeNull();
+  expect(waiting?.getAttribute("data-status")).toBe("waiting");
+  expect(waiting?.querySelector('[data-slot="agent-avatar"]')).toBeNull();
   expect(waiting?.querySelector('[data-slot="studio-pending"]')).not.toBeNull();
-  // A stop with no recorded entry shows no time.
-  expect(waiting?.querySelector('[data-stop="plan"]')?.textContent).toBe("");
+  expect(waiting?.querySelector('[data-slot="studio-lane-stage"]')?.textContent).toBe("QA");
+  expect(waiting?.querySelector('[data-slot="studio-lane-word"]')?.textContent).toBe(
+    "Waiting to merge",
+  );
+});
+
+test("In flight rows are focusable: Space peeks at the last action without leaving the page (QA C1)", async () => {
+  await renderStudio();
+  const row = lane("MET-40")?.querySelector<HTMLButtonElement>('[data-slot="studio-lane-row"]');
+  expect(row?.tagName).toBe("BUTTON");
+  expect(row?.getAttribute("type")).toBe("button");
+  expect(row?.getAttribute("aria-expanded")).toBe("false");
+  expect(lane("MET-40")?.querySelector('[data-slot="studio-lane-peek"]')).toBeNull();
+  row?.focus();
+  expect(document.activeElement).toBe(row);
+  const pressSpace = async () => {
+    await act(async () => {
+      row?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  };
+  await pressSpace();
+  expect(row?.getAttribute("aria-expanded")).toBe("true");
+  const peek = lane("MET-40")?.querySelector('[data-slot="studio-lane-peek"]');
+  expect(peek?.textContent).toContain("Last action");
+  expect(peek?.textContent).toContain("Edit packages/ui/app/src/views/Studio.tsx");
+  // The peek stays on Studio; it opens no pane and changes no route.
+  expect(location.hash).toBe("");
+  expect(document.querySelector('aside[aria-labelledby="detail-pane-title"]')).toBeNull();
+  await pressSpace();
+  expect(row?.getAttribute("aria-expanded")).toBe("false");
+  expect(lane("MET-40")?.querySelector('[data-slot="studio-lane-peek"]')).toBeNull();
 });
 
 test("a held lane shows when it resumes, with the hold lamp and a word", async () => {
   await renderStudio();
   const word = lane("MET-50")?.querySelector('[data-slot="studio-lane-word"]');
   expect(word?.textContent).toBe("Held until 09:50");
-  expect(word?.querySelector('[aria-hidden="true"]')?.className).toContain("border-warning");
+  const mark = lane("MET-50")?.querySelector('[data-slot="studio-status-mark"]');
+  expect(mark?.getAttribute("data-state")).toBe("limited");
+  expect(mark?.className).toContain("border-warning");
+  expect(mark?.querySelector("svg")).not.toBeNull();
   expect(
     lane("MET-50")?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("data-state"),
   ).toBe("limited");
@@ -529,6 +580,8 @@ test("loading shows a skeleton per panel and no spinner", async () => {
   expect(view?.getAttribute("aria-busy")).toBe("true");
   expect(qa('[data-slot="skeleton"]').length).toBeGreaterThan(4);
   expect(q('[data-slot="spinner"]')).toBeNull();
+  // One true line says what loads (MET-1067).
+  expect(q('[data-slot="studio-in-flight"]')?.textContent).toContain("Reading the running order");
 });
 
 test("the empty states: nothing in flight, nothing finished yet, and no merges yet today", async () => {
@@ -543,7 +596,7 @@ test("the empty states: nothing in flight, nothing finished yet, and no merges y
     expect.stringContaining("MET-45"),
   ]);
   // An old daemon sends no finished list: it reads as empty.
-  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet.");
+  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet");
   expect(flight?.querySelector('a[href="#/board"]')?.textContent).toContain("GB");
   expect(q('[data-slot="studio-merged"]')?.textContent).toContain("No merges yet today");
 });
@@ -570,6 +623,69 @@ test("a failed read names the failure with a retry, and the board error keeps th
   });
   await settle();
   expect(qa('[data-slot="studio-lane"]')).toHaveLength(4);
+});
+
+// --- the finish pass states (MET-1067) ------------------------------------------------
+
+test("a board never read is not a clean day: the fault takes the Need you panel's frame", async () => {
+  reads["/api/board"] = { fetchedAt: null, issues: [], error: "Linear answered 503" };
+  await renderStudio();
+  expect(q('[data-slot="studio-clean-day"]')).toBeNull();
+  // Ready cannot know its queue either: it says it is not read, never "Ready is empty".
+  expect(q('[data-slot="studio-ready"]')?.textContent).toContain("Not read yet");
+  expect(q('[data-slot="studio-ready"]')?.textContent).not.toContain("Ready is empty");
+  const fault = qa('[data-slot="studio-fault"]').find((f) =>
+    f.textContent?.includes("The Linear read failed"),
+  );
+  expect(fault?.textContent).toContain("No good read yet.");
+  // A shape and a word, in the panel's frame: never a stray line.
+  expect(fault?.className).toContain("rounded-xl");
+  // A failed read is not needs you or blocked: a cloud-off shape, never cue red.
+  expect(fault?.querySelector('[data-slot="read-fault-icon"]')).not.toBeNull();
+  expect(fault?.querySelector(".bg-error, .text-error-foreground")).toBeNull();
+  expect(fault?.className).not.toMatch(/error|destructive|cue/);
+  expect(fault?.querySelector("button")?.textContent).toContain("Retry");
+});
+
+test("a running order never read shows its fault once, and no skeleton under it", async () => {
+  failing = new Set(["/api/studio"]);
+  await renderStudio();
+  const merged = q('[data-slot="studio-merged"]');
+  expect(merged?.querySelector('[data-slot="skeleton"]')).toBeNull();
+  // One failure reads once: the fault and its Retry stand under In flight only.
+  const faults = qa('[data-slot="studio-fault"]').filter((f) =>
+    f.textContent?.includes("The running order read failed"),
+  );
+  expect(faults).toHaveLength(1);
+  expect(faults[0]?.className).toContain("rounded-xl");
+  expect(faults[0]?.closest('[data-slot="studio-opening"]')).not.toBeNull();
+  // The panels that read the same source say they are not read, with no second Retry.
+  for (const slot of ["studio-merged", "studio-finished"]) {
+    const note = q(`[data-slot="${slot}"] [data-slot="state-note"]`);
+    expect(note?.textContent, slot).toContain("Not read yet");
+    expect(q(`[data-slot="${slot}"]`)?.querySelector("button"), slot).toBeNull();
+  }
+});
+
+test("each empty Studio panel shows the state note: a ring, a word, one line, and a way on", async () => {
+  reads["/api/board"] = { fetchedAt: ago(0), issues: [] };
+  reads["/api/studio"] = { at: ago(0), lanes: [], merges: [], finished: [] };
+  await renderStudio();
+  for (const slot of ["studio-in-flight", "studio-ready", "studio-finished", "studio-merged"]) {
+    const note = q(`[data-slot="${slot}"] [data-slot="state-note"]`);
+    expect(note, slot).not.toBeNull();
+    expect(note?.querySelector('[data-slot="state-ring"]'), slot).not.toBeNull();
+    // A word and a true line: two parts, never one lone muted sentence.
+    expect(note?.querySelectorAll("p").length, slot).toBe(2);
+  }
+  // Ready names the way to fill it: the Board, with its G B keys.
+  const link = q('[data-slot="studio-ready-open-board"]');
+  expect(link?.getAttribute("href")).toBe("#/board");
+  expect(link?.textContent).toContain("GB");
+  // Cue red stays for needs you and blocked: no empty note wears it.
+  expect(
+    qa('[data-slot="state-note"] .bg-error, [data-slot="state-note"] .text-error-foreground'),
+  ).toHaveLength(0);
 });
 
 test("only a settled live snapshot moves: the connect snapshot plays nothing, the next grows, advances and finishes", async () => {
@@ -618,10 +734,10 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
   expect(lane("MET-40")?.hasAttribute("data-grow")).toBe(false);
   expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(true);
   expect(lane("MET-38")?.hasAttribute("data-advance")).toBe(false);
-  // The actor stands on the new stop; the CSS transition carries it there.
-  expect(lane("MET-40")?.querySelector<HTMLElement>('[data-slot="studio-actor"]')?.style.left).toBe(
-    "calc(10% + 2 * 20%)",
-  );
+  // The lane's progress rule advances to the new stop; the CSS transition carries it.
+  expect(
+    lane("MET-40")?.querySelector<HTMLElement>('[data-slot="studio-lane-fill"]')?.style.width,
+  ).toBe("50%");
   expect(lane("MET-50")).toBeNull();
   expect(finishedRows()[0]?.textContent).toContain("MET-50");
   expect(finishedRows()[0]?.hasAttribute("data-new")).toBe(true);
@@ -646,6 +762,20 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
     lanes: next.lanes.map((l) => (l.key === "MET-40" ? { ...l, stop: "build" } : l)),
   });
   expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(false);
+});
+
+test("a loading skeleton is a still fill: the one ambient loop is the working ring (MET-1067)", async () => {
+  hang = new Set(["/api/board", "/api/studio", "/api/agents"]);
+  await renderStudio();
+  const skeletons = qa('[data-slot="skeleton"]');
+  expect(skeletons.length).toBeGreaterThan(4);
+  for (const el of skeletons) expect(el.className).not.toMatch(/animate-/);
+  // motion.md: "One ambient loop only: the working ring." No other animation repeats forever.
+  const code = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const loops = code.split(/[;{}]/).filter((decl) => /\binfinite\b/.test(decl));
+  expect(loops).toHaveLength(1);
+  expect(loops[0]).toContain("ring-run");
+  expect(css).not.toContain("@keyframes skeleton");
 });
 
 test("reduced motion shows each end state at once: the page rule stops every animation and transition", async () => {
@@ -745,52 +875,86 @@ test("Ready lists every Ready parent in Linear's manual order, and a row opens t
   ).toContain("MET-72");
 });
 
-test("Ready with no Ready parent shows one plain line", async () => {
+test("Ready with no Ready parent shows the empty state note", async () => {
   reads["/api/board"] = { fetchedAt: ago(0), issues: [issue("MET-16", "Needs input")] };
   reads["/api/studio"] = { ...STUDIO, finished: [] };
   await renderStudio();
   expect(readyRows()).toHaveLength(0);
-  expect(q('[data-slot="studio-ready"]')?.textContent).toContain("Nothing is in Ready.");
-  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet.");
-  // On a phone the one column reads Need you, In flight, Ready, Recently finished, Team,
-  // Merged today: the DOM order is the column order.
+  expect(q('[data-slot="studio-ready"]')?.textContent).toContain("Ready is empty");
+  expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet");
+  // On a phone the one column reads Need you, In flight, Merged today, Team, Ready,
+  // Recently finished: the DOM order is the column order (D-105).
   const order = qa(
     '[data-slot="studio-need-you"], [data-slot="studio-in-flight"], [data-slot="studio-ready"], [data-slot="studio-finished"], [data-slot="studio-team"], [data-slot="studio-merged"]',
   ).map((el) => el.dataset.slot);
   expect(order).toEqual([
     "studio-need-you",
     "studio-in-flight",
+    "studio-merged",
+    "studio-team",
     "studio-ready",
     "studio-finished",
-    "studio-team",
-    "studio-merged",
   ]);
 });
 
-test("the opening row holds only Need you and In flight; Ready and Recently finished flow below it", async () => {
-  // The rendered-page check (first-viewport-column-overflow) fails when one opening column
-  // runs far past the fold. The long lists sit in their own full-width row at 1280.
+test("the main column holds Need you, In flight and Merged today; Ready and Recently finished sit in the side column under Team (QA C4)", async () => {
+  // At 1280x800 the queue was a row under In flight, below the fold. The side column puts
+  // it in the first view. Merged today moves to the main column, so the two columns stay
+  // near one height and the rendered-page check first-viewport-column-overflow passes (D-105).
   await renderStudio();
   const grid = q('[data-slot="studio-grid"]');
-  expect(grid?.className).toContain("min-[1180px]:grid-flow-row-dense");
+  expect(grid?.className).toContain("min-[1180px]:grid-cols-[minmax(0,1fr)_300px]");
   const opening = q('[data-slot="studio-opening"]');
-  expect(
-    [...(opening?.querySelectorAll("section[data-slot]") ?? [])]
-      .map((el) => el.getAttribute("data-slot"))
-      .filter((slot) => slot === "studio-ready" || slot === "studio-finished"),
-  ).toEqual([]);
+  expect(opening?.querySelector('[data-slot="studio-ready"]')).toBeNull();
+  expect(opening?.querySelector('[data-slot="studio-finished"]')).toBeNull();
   expect(opening?.querySelector('[data-slot="studio-in-flight"]')).not.toBeNull();
-  const queue = q('[data-slot="studio-queue"]');
-  expect(queue?.className).toContain("min-[1180px]:col-span-2");
-  expect(queue?.querySelector('[data-slot="studio-ready"]')).not.toBeNull();
-  expect(queue?.querySelector('[data-slot="studio-finished"]')).not.toBeNull();
-  expect(q('[data-slot="studio-side"]')?.className).toContain("min-[1180px]:col-start-2");
-  // The DOM order stays the phone's column order.
+  expect(opening?.querySelector('[data-slot="studio-merged"]')).not.toBeNull();
+  const side = q('[data-slot="studio-side"]');
+  expect(side?.className).toContain("min-[1180px]:col-start-2");
+  const order = [...(side?.querySelectorAll("section[data-slot]") ?? [])].map((el) =>
+    el.getAttribute("data-slot"),
+  );
+  expect(order).toEqual(["studio-team", "studio-ready", "studio-finished"]);
   expect([...(grid?.children ?? [])].map((el) => el.getAttribute("data-slot"))).toEqual([
     "studio-opening",
-    "studio-queue",
     "studio-side",
   ]);
+});
+
+test("a Ready parent already in flight leaves the queue, and the meta counts it (finish review)", async () => {
+  reads["/api/board"] = {
+    fetchedAt: ago(0),
+    issues: [issue("MET-50", "Ready"), issue("MET-71", "Ready")],
+  };
+  await renderStudio();
+  // STUDIO runs MET-50 in a lane, so the next pick is MET-71.
+  expect(
+    readyRows().map((r) => r.querySelector('[data-slot="studio-ready-key"]')?.textContent),
+  ).toEqual(["MET-71"]);
+  expect(q('[data-slot="studio-ready"]')?.textContent).toContain(
+    "1 issue · next pick first · 1 already in flight",
+  );
+  // The meta wraps in the 300 px side column, never runs past it.
+  const meta = [...(q('[data-slot="studio-ready"]')?.querySelectorAll("span") ?? [])].find((el) =>
+    el.textContent?.startsWith("1 issue"),
+  );
+  expect(meta?.className).not.toContain("whitespace-nowrap");
+});
+
+test("Ready counts parents and names the Ready parts the Board also lists (QA C1)", async () => {
+  reads["/api/board"] = {
+    fetchedAt: ago(0),
+    issues: [
+      issue("MET-70", "Ready"),
+      issue("MET-71", "Ready"),
+      issue("MET-73", "Ready", { parentKey: "MET-70" }),
+    ],
+  };
+  await renderStudio();
+  expect(readyRows()).toHaveLength(2);
+  expect(q('[data-slot="studio-ready"]')?.textContent).toContain(
+    "2 issues · next pick first · 1 part runs with its parent",
+  );
 });
 
 // --- All projects (MET-411, D-075) --------------------------------------------

@@ -189,7 +189,8 @@ body: Schibsted Grotesk then sets colons and commas at figure width.
 
 - **App shell:** a 232 px sidebar on the left (Coordinator, Board, Team, Logs, Settings, then loop controls and Commands at the foot). Below 768 px it becomes a 64 px icon rail that shows the loop word under its lamp.
 - **Header:** 72 px (60 px below 768 px), across the content. The view title, the last poll and the Needs you button. While paused it takes the hold tint.
-- **Board:** six columns that share the width, live columns at least 210 px at 1280, then scroll sideways. Needs you is first. Each column scrolls inside itself.
+- **Studio:** at 1180 px and up, Need you, In flight and Merged today in the main column; Team, Ready and Recently finished in the 300 px side column (D-105). Below that, one column in the same order.
+- **Board:** six columns that share the width, live columns at least 210 px at 1280, then scroll sideways. Needs you is first. Each column scrolls inside itself. Below 768 px one column shows at a time, under a picker of six tabs with their counts in two rows of three (D-104).
 - **Team:** one table in a card, with agent runs in the optional right pane.
 - **Logs:** one card, mono lines, time and source in fixed columns.
 - Spacing is the 4 px scale: `--space-1` to `--space-10` (4, 8, 12, 16, 20, 24, 32, 40 px), with `--space-px`, `--space-0h`, `--space-1h` and `--space-2h` (1, 2, 6, 10 px) for optical fixes only. Views have 24 px gutters (16 px below 768 px).
@@ -272,7 +273,7 @@ Each item is met where it says. Check it again on every UI change.
 
 ## Do's and Don'ts
 
-- Do keep cue red for Needs you, Blocked and the failures behind them (a failed call, a blocking check). Nothing else is red. Do keep hold amber for budget, stopping, warn and paused.
+- Do keep cue red for Needs you, Blocked and the failures behind them (a failed write, a blocking check). Nothing else is red. A failed read is neither: it shows the cloud-off shape, a state word ("Board not read"), its words and Retry, in the neutral ink (MET-1067). Do keep hold amber for budget, stopping, warn and paused.
 - Do use lucide icons at 16 px, next to a text label or with a tooltip. Inside 12 px meta lines (issue reasons, the external-link hint) they shrink to 12 px.
 - Do build every new control from `components/ui`. Add a variant with CVA before a one-off class list.
 - Don't add gradient text, glass, backdrop blur, coloured glow, emoji or eyebrow labels. Illustration must be original and have a job: identity, an empty state or a moment of delight (D-072).

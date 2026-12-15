@@ -10,6 +10,7 @@ import { sinceText } from "../../lib/format.ts";
 import { selectedProject } from "../../lib/projects.ts";
 import { projectHref } from "../../lib/route.ts";
 import { STUDIO_FINISHED_ROWS } from "../../lib/studio.ts";
+import { StateNote } from "../../views/common.tsx";
 import { holdOpenRail } from "../coordinator-thread.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { KeyHint, Panel, PanelHead } from "./panel.tsx";
@@ -58,7 +59,9 @@ export function RecentlyFinishedPanel({
         fault === undefined && <FinishedSkeleton />
       ) : finished.length === 0 ? (
         <Panel className="px-5 py-4">
-          <p className="text-muted-foreground">Nothing finished yet.</p>
+          <StateNote word="Nothing finished yet">
+            A parent lands here when it reaches Done or is canceled.
+          </StateNote>
         </Panel>
       ) : (
         <Panel className="overflow-hidden">

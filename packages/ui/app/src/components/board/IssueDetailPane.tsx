@@ -3,9 +3,10 @@
 // description as markdown, the Done-when checklist, the parts, the shipped PR, the issue's
 // log lines, and the Move to and Comment actions. Open in Linear stays a link.
 import type { BoardIssue, IssueDetail, LogLine, NeedsInputReason } from "@harnessd/shared";
-import { CircleAlertIcon, CornerDownRightIcon, ExternalLinkIcon, RotateCwIcon } from "lucide-react";
+import { CircleAlertIcon, CornerDownRightIcon, ExternalLinkIcon } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
-import { NO_REASON } from "../../lib/board.ts";
+import { agentStateWord } from "../../lib/agentState.ts";
+import { type CardFoot, cardFoot, NO_REASON } from "../../lib/board.ts";
 import { cn } from "../../lib/cn.ts";
 import { sinceText } from "../../lib/format.ts";
 import {
@@ -17,8 +18,11 @@ import {
   writeFailure,
 } from "../../lib/issue-writes.ts";
 import { renderMarkdown, TaskCheck } from "../../lib/markdown.tsx";
+import { useNow } from "../../lib/now.ts";
 import type { ShellContext } from "../../lib/route.ts";
 import { isLocalTask } from "../../lib/task-source.ts";
+import { ReadFault } from "../../views/common.tsx";
+import { AgentAvatar, AgentStateLamp } from "../agent-avatar.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import {
@@ -52,9 +56,13 @@ function StateBadge({ issue }: { issue: BoardIssue }) {
   );
 }
 
-function DetailSkeleton() {
+function DetailSkeleton({ issueKey }: { issueKey: string }) {
   return (
     <div className="flex flex-col gap-3" data-slot="issue-detail-skeleton">
+      {/* The loading state's true line (MET-1067), above the placeholder. */}
+      <p className="text-muted-foreground text-xs" data-slot="issue-detail-reading" role="status">
+        Reading {issueKey} from Linear
+      </p>
       <Skeleton className="h-4 w-40" />
       <Skeleton className="h-3 w-full" />
       <Skeleton className="h-3 w-4/5" />
@@ -65,26 +73,14 @@ function DetailSkeleton() {
 }
 
 function DetailError({ error, onRetry }: { error: WriteFailure; onRetry: () => void }) {
+  // A failed read is never cue red (MET-1067): the neutral read fault, as the Board's.
   return (
-    <div
-      className="flex items-start gap-3 rounded-lg border border-destructive/30 bg-error-surface p-3"
-      role="alert"
-    >
-      <CircleAlertIcon
-        aria-hidden="true"
-        className="mt-0.5 size-4 shrink-0 text-destructive-foreground"
-      />
-      <p className="flex-1 text-xs">
-        Could not read {error.code === "not_found" ? "the issue" : "the issue from Linear"}.{" "}
-        <span className="text-muted-foreground">
-          {error.code}: {error.message}
-        </span>
-      </p>
-      <Button size="sm" variant="outline" onClick={onRetry}>
-        <RotateCwIcon aria-hidden="true" />
-        Retry
-      </Button>
-    </div>
+    <ReadFault
+      compact
+      onRetry={onRetry}
+      text={`Could not read ${error.code === "not_found" ? "the issue" : "the issue from Linear"}. ${error.message}`}
+      word="Issue not read"
+    />
   );
 }
 
@@ -122,6 +118,68 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
  * Why the loop moved the issue to Needs input, and the owner's next step (MET-440): the full
  * reason, the next step and when, with the ISO time on hover and keyboard focus.
  */
+/**
+ * The blocked issue's why (MET-1067): the cue lamp's words, as the card says them, and the
+ * next step. Blocked means a PR waits at the merge gate for the owner.
+ */
+function BlockedWhy({ reason }: { reason: string }) {
+  return (
+    <section
+      aria-label="Why it is blocked"
+      className="flex flex-col gap-2 rounded-lg border border-(--cue-line) bg-(--cue-raised) p-3 text-sm"
+      data-slot="blocked-why"
+    >
+      <p className="flex items-start gap-2 font-semibold text-error-foreground">
+        <CircleAlertIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+        <span className="min-w-0 break-words">Blocked: {reason}</span>
+      </p>
+      <p className="flex items-start gap-2 text-foreground">
+        <CornerDownRightIcon
+          aria-hidden="true"
+          className="mt-0.5 size-4 shrink-0 text-error-foreground"
+        />
+        <span className="min-w-0 break-words">
+          <span className="font-semibold">Next: </span>
+          The PR waits at the merge gate until you act on it.
+        </span>
+      </p>
+    </section>
+  );
+}
+
+/**
+ * The teammate on the issue (MET-1067), as the card foot shows it: the face in its state
+ * treatment, the state word and the held or elapsed time. A hold reads "Limited · Held until
+ * 09:50", so a limited issue says why it waits.
+ */
+function IssueTeammate({ foot }: { foot: CardFoot }) {
+  const word = agentStateWord(foot.state);
+  return (
+    <div
+      className="flex min-w-0 items-center gap-2.5"
+      data-slot="issue-teammate"
+      data-state={foot.state}
+    >
+      <AgentAvatar
+        agentRole={foot.role}
+        kind={foot.kind}
+        character={foot.character}
+        name={foot.name}
+        ringEnter={false}
+        size={32}
+        state={foot.state}
+      />
+      <span className="grid min-w-0 gap-0.5">
+        <span className="truncate font-semibold text-sm">{foot.name}</span>
+        <AgentStateLamp
+          state={foot.state}
+          text={foot.time === undefined ? word : `${word} · ${foot.time}`}
+        />
+      </span>
+    </div>
+  );
+}
+
 function NeedsInputWhy({ why }: { why: NeedsInputReason | undefined }) {
   return (
     <section
@@ -206,6 +264,12 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
     shell.api.board.status === "ready"
       ? shell.api.board.data.issues.find((issue) => issue.key === issueKey)
       : undefined;
+  const now = useNow();
+  const agents = shell.api.agents.status === "ready" ? shell.api.agents.data.agents : undefined;
+  const foot =
+    boardIssue !== undefined && agents !== undefined
+      ? cardFoot(boardIssue, agents, shell.holds, now)
+      : undefined;
   const lastUpdated = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (boardIssue?.updatedAt === lastUpdated.current) return;
@@ -278,7 +342,7 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
   const local = detail.status === "ready" && isLocalTask(detail.data.issue.url);
   return (
     <div className="flex flex-col gap-4" data-issue-key={issueKey} data-slot="issue-detail">
-      {detail.status === "loading" && <DetailSkeleton />}
+      {detail.status === "loading" && <DetailSkeleton issueKey={issueKey} />}
       {detail.status === "error" && (
         <DetailError error={detail.error} onRetry={() => setTick((t) => t + 1)} />
       )}
@@ -295,8 +359,13 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
               )}
             </div>
           </div>
-          {detail.data.issue.state.toLowerCase() === "needs input" && (
+          {foot !== undefined && <IssueTeammate foot={foot} />}
+          {detail.data.issue.state.toLowerCase() === "needs input" ? (
             <NeedsInputWhy why={detail.data.issue.needsInput} />
+          ) : (
+            detail.data.issue.blocked !== undefined && (
+              <BlockedWhy reason={detail.data.issue.blocked} />
+            )
           )}
           <Section title="Description">
             {detail.data.description.trim() === "" ? (
@@ -449,7 +518,7 @@ export function IssueDetailPane({ issueKey, shell }: { issueKey: string; shell: 
               <textarea
                 aria-label={`Comment on ${issueKey}`}
                 className={cn(
-                  "min-h-16 w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-150 placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 dark:bg-input/32",
+                  "min-h-16 w-full resize-y rounded-lg border border-input bg-background px-2.5 py-2 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-(--dur-hover) ease-(--ease-out) placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 dark:bg-input/32",
                 )}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {

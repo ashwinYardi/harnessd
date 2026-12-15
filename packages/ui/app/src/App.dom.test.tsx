@@ -1116,6 +1116,22 @@ test("a Project switch reads the new Project's task source again (review R1)", a
   }
 });
 
+test("the Board not read badge is neutral, never hold amber or cue red (MET-1067)", async () => {
+  const board = READS["/api/board"];
+  READS["/api/board"] = { fetchedAt: null, issues: [], error: "Linear answered 503" };
+  try {
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    const badge = [...document.querySelectorAll<HTMLElement>('header [data-slot="badge"]')].find(
+      (b) => b.textContent === "Board not read",
+    );
+    expect(badge).toBeDefined();
+    expect(badge?.className).not.toMatch(/warning|error|destructive/);
+  } finally {
+    READS["/api/board"] = board;
+  }
+});
+
 test("phone layout keeps Project identity and one Pause control visible before the drawer opens", async () => {
   READS["/api/projects"] = PROJECTS;
   const match = window.matchMedia.bind(window);
@@ -1574,6 +1590,49 @@ test("a hold that ended before its snapshot arrived never shows (review R10)", a
     expect(header).not.toContain("Claude Code limited");
   } finally {
     vi.useRealTimers();
+    READS["/api/loop"] = loop;
+  }
+});
+
+test("three holds: a phone shows the first and a count, and the live region keeps all (MET-1067)", async () => {
+  const loop = READS["/api/loop"];
+  const until = new Date(Date.now() + 40 * 60_000).toISOString();
+  READS["/api/loop"] = {
+    state: "running",
+    blocking: [],
+    repo: "harnessd",
+    limits: [
+      { harness: "claude-code", until, backoff: false },
+      { harness: "codex", until, backoff: false },
+      { harness: "opencode", until, backoff: false },
+    ],
+  };
+  try {
+    await renderApp();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const strip = [...document.querySelectorAll('header p[role="status"]')].find(
+      (p) => p.querySelector("span[title]") !== null,
+    );
+    const holds = [...(strip?.querySelectorAll<HTMLElement>("span[title]") ?? [])].filter(
+      (el) => el.dataset.slot !== "hold-more",
+    );
+    expect(holds).toHaveLength(3);
+    // Below 768 px only the first hold takes room beside the buttons.
+    expect(holds[0]?.className).not.toContain("max-md:sr-only");
+    // It truncates before it reaches the count or the buttons.
+    expect(holds[0]?.className).toContain("max-md:shrink");
+    expect(holds[1]?.className).toContain("max-md:sr-only");
+    expect(holds[2]?.className).toContain("max-md:sr-only");
+    const more = strip?.querySelector<HTMLElement>('[data-slot="hold-more"]');
+    expect(more?.textContent).toBe("+2");
+    expect(more?.className).toContain("md:hidden");
+    expect(more?.getAttribute("aria-hidden")).toBe("true");
+    // A screen reader still hears every hold.
+    expect(strip?.textContent).toContain("Claude Code");
+    expect(strip?.textContent).toContain("OpenCode");
+  } finally {
     READS["/api/loop"] = loop;
   }
 });
