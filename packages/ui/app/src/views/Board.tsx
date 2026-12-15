@@ -11,6 +11,7 @@
 // FLIPs from its old place to its new one and the cards under it slide, and a move into a
 // closed rail flies to the rail and then leaves the list. Reduced motion shows every end
 // state at once.
+import { Tabs as TabsPrimitive } from "@base-ui/react/tabs";
 import type { AgentRole, BoardIssue, RoleKind } from "@harnessd/shared";
 import { BotIcon, PlusIcon } from "lucide-react";
 import {
@@ -137,6 +138,62 @@ function dropRects(list: HTMLElement): DropRect[] {
 /** The card a drop would land before: the one at that index, or null at the end. */
 function beforeKeyOf(rows: readonly BoardIssue[], index: number): string | null {
   return rows[index]?.key ?? null;
+}
+
+/** True on a phone (below md): the Board shows one column at a time under a picker. */
+function usePhone(): boolean {
+  const query = "(max-width: 767.98px)";
+  const [phone, setPhone] = useState(() => matchMedia(query).matches);
+  useEffect(() => {
+    const media = matchMedia(query);
+    const apply = () => setPhone(media.matches);
+    apply();
+    media.addEventListener("change", apply);
+    return () => media.removeEventListener("change", apply);
+  }, []);
+  return phone;
+}
+
+/**
+ * The phone's column picker (QA C2, D-104): every column as a tab with its count, in two
+ * rows of three so all six show at 390 px with no sideways scroll. Needs you carries the
+ * cue lamp while it holds a card. Arrow keys move between tabs (Base UI tabs).
+ */
+function PhoneColumnPicker({
+  lanes,
+  value,
+  onChange,
+}: {
+  lanes: readonly Lane[];
+  value: ColumnId;
+  onChange: (id: ColumnId) => void;
+}) {
+  return (
+    <TabsPrimitive.Root onValueChange={(next) => onChange(next as ColumnId)} value={value}>
+      <TabsPrimitive.List
+        aria-label="Board column"
+        className="mx-4 mb-3 grid grid-cols-3 gap-1 rounded-lg bg-accent p-1"
+        data-slot="board-phone-picker"
+      >
+        {lanes.map((lane) => (
+          <TabsPrimitive.Tab
+            className="flex h-11 min-w-0 cursor-pointer items-center justify-between gap-1 rounded-md px-2 font-medium text-meta text-muted-foreground outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-active:bg-background data-active:text-foreground data-active:shadow-sm/5 dark:data-active:bg-input"
+            data-column={lane.id}
+            key={lane.id}
+            value={lane.id}
+          >
+            <span className="flex min-w-0 items-center gap-1">
+              {lane.id === "needs-you" && lane.rows.length > 0 && (
+                <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-error" />
+              )}
+              <span className="truncate">{lane.title}</span>
+            </span>
+            <span className="shrink-0 tabular-nums">{lane.rows.length}</span>
+          </TabsPrimitive.Tab>
+        ))}
+      </TabsPrimitive.List>
+    </TabsPrimitive.Root>
+  );
 }
 
 /** True when the viewer asked for stillness (motion.md: reduced motion stops every move). */
@@ -607,6 +664,8 @@ function BoardSkeleton() {
 
 export function Board({ api, holds, setViewCommands, projects }: ShellContext) {
   const now = useNow();
+  const phone = usePhone();
+  const [phonePick, setPhonePick] = useState<ColumnId>();
   const board = api.board;
   const linearStates = useLinearStates(projects?.selected);
   // Every heading grows by one line when any column shows a Linear name, so they stay level.
@@ -986,6 +1045,11 @@ export function Board({ api, holds, setViewCommands, projects }: ShellContext) {
   const reviewColumn = laneOf("in-review");
   const doneColumn = laneOf("done");
   const reviewer = agents?.find((a) => agentKind(a) === "reviewer") ?? { name: "reviewer" };
+  // On a phone one column shows at a time: the owner's pick, else Needs you while it holds
+  // a card, else Ready (QA C2, D-104).
+  const phoneColumn: ColumnId =
+    phonePick ?? ((needsColumn?.rows.length ?? 0) > 0 ? "needs-you" : "ready");
+  const phoneLane = phone ? laneOf(phoneColumn) : undefined;
   const columnProps = {
     draggingKey,
     feet,
@@ -1048,40 +1112,53 @@ export function Board({ api, holds, setViewCommands, projects }: ShellContext) {
           text={`Could not read the board from Linear. ${board.status === "error" ? board.error : (snapshot?.error ?? "")}`}
         />
       )}
+      {snapshot && !neverRead && columns !== undefined && phone && (
+        <PhoneColumnPicker lanes={columns} onChange={setPhonePick} value={phoneColumn} />
+      )}
       {snapshot && !neverRead && columns !== undefined && (
         <div
           className="board-grid relative h-full"
+          data-phone={phone ? "" : undefined}
           data-rails={railVariant(rails.backlog, rails.done)}
           data-slot="board"
           ref={gridRef}
         >
-          {needsColumn !== undefined && <BoardColumn column={needsColumn} {...columnProps} />}
-          {rails.backlog && backlogColumn !== undefined ? (
-            <BoardColumn column={backlogColumn} {...columnProps} />
+          {phoneLane !== undefined ? (
+            // The picked column, open even when it is a rail on the desktop.
+            <BoardColumn column={phoneLane} {...columnProps} />
           ) : (
-            backlogColumn !== undefined && (
-              <BoardRail
-                column={backlogColumn}
-                stack={[]}
-                onDropRail={onDropRail}
-                onToggle={() => toggleRail("backlog")}
-              />
-            )
-          )}
-          {readyColumn !== undefined && <BoardColumn column={readyColumn} {...columnProps} />}
-          {progressColumn !== undefined && <BoardColumn column={progressColumn} {...columnProps} />}
-          {reviewColumn !== undefined && <BoardColumn column={reviewColumn} {...columnProps} />}
-          {rails.done && doneColumn !== undefined ? (
-            <BoardColumn column={doneColumn} {...columnProps} />
-          ) : (
-            doneColumn !== undefined && (
-              <BoardRail
-                column={doneColumn}
-                stack={wonStack}
-                onDropRail={onDropRail}
-                onToggle={() => toggleRail("done")}
-              />
-            )
+            <>
+              {needsColumn !== undefined && <BoardColumn column={needsColumn} {...columnProps} />}
+              {rails.backlog && backlogColumn !== undefined ? (
+                <BoardColumn column={backlogColumn} {...columnProps} />
+              ) : (
+                backlogColumn !== undefined && (
+                  <BoardRail
+                    column={backlogColumn}
+                    stack={[]}
+                    onDropRail={onDropRail}
+                    onToggle={() => toggleRail("backlog")}
+                  />
+                )
+              )}
+              {readyColumn !== undefined && <BoardColumn column={readyColumn} {...columnProps} />}
+              {progressColumn !== undefined && (
+                <BoardColumn column={progressColumn} {...columnProps} />
+              )}
+              {reviewColumn !== undefined && <BoardColumn column={reviewColumn} {...columnProps} />}
+              {rails.done && doneColumn !== undefined ? (
+                <BoardColumn column={doneColumn} {...columnProps} />
+              ) : (
+                doneColumn !== undefined && (
+                  <BoardRail
+                    column={doneColumn}
+                    stack={wonStack}
+                    onDropRail={onDropRail}
+                    onToggle={() => toggleRail("done")}
+                  />
+                )
+              )}
+            </>
           )}
           {ghost !== null && (
             <div

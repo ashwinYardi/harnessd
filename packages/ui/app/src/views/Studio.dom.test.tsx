@@ -831,45 +831,77 @@ test("Ready with no Ready parent shows the empty state note", async () => {
   expect(readyRows()).toHaveLength(0);
   expect(q('[data-slot="studio-ready"]')?.textContent).toContain("Ready is empty");
   expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet");
-  // On a phone the one column reads Need you, In flight, Ready, Recently finished, Team,
-  // Merged today: the DOM order is the column order.
+  // On a phone the one column reads Need you, In flight, Team, Ready, Recently finished,
+  // Merged today: the DOM order is the column order (D-105).
   const order = qa(
     '[data-slot="studio-need-you"], [data-slot="studio-in-flight"], [data-slot="studio-ready"], [data-slot="studio-finished"], [data-slot="studio-team"], [data-slot="studio-merged"]',
   ).map((el) => el.dataset.slot);
   expect(order).toEqual([
     "studio-need-you",
     "studio-in-flight",
+    "studio-team",
     "studio-ready",
     "studio-finished",
-    "studio-team",
     "studio-merged",
   ]);
 });
 
-test("the opening row holds only Need you and In flight; Ready and Recently finished flow below it", async () => {
-  // The rendered-page check (first-viewport-column-overflow) fails when one opening column
-  // runs far past the fold. The long lists sit in their own full-width row at 1280.
+test("the main column holds Need you and In flight; Ready and Recently finished sit in the side column under Team (QA C4)", async () => {
+  // At 1280x800 the queue was a row under In flight, below the fold. The side column puts
+  // it in the first view, next to the opening column (D-105).
   await renderStudio();
   const grid = q('[data-slot="studio-grid"]');
-  expect(grid?.className).toContain("min-[1180px]:grid-flow-row-dense");
+  expect(grid?.className).toContain("min-[1180px]:grid-cols-[minmax(0,1fr)_300px]");
   const opening = q('[data-slot="studio-opening"]');
-  expect(
-    [...(opening?.querySelectorAll("section[data-slot]") ?? [])]
-      .map((el) => el.getAttribute("data-slot"))
-      .filter((slot) => slot === "studio-ready" || slot === "studio-finished"),
-  ).toEqual([]);
+  expect(opening?.querySelector('[data-slot="studio-ready"]')).toBeNull();
+  expect(opening?.querySelector('[data-slot="studio-finished"]')).toBeNull();
   expect(opening?.querySelector('[data-slot="studio-in-flight"]')).not.toBeNull();
-  const queue = q('[data-slot="studio-queue"]');
-  expect(queue?.className).toContain("min-[1180px]:col-span-2");
-  expect(queue?.querySelector('[data-slot="studio-ready"]')).not.toBeNull();
-  expect(queue?.querySelector('[data-slot="studio-finished"]')).not.toBeNull();
-  expect(q('[data-slot="studio-side"]')?.className).toContain("min-[1180px]:col-start-2");
-  // The DOM order stays the phone's column order.
+  const side = q('[data-slot="studio-side"]');
+  expect(side?.className).toContain("min-[1180px]:col-start-2");
+  const order = [...(side?.querySelectorAll("section[data-slot]") ?? [])].map((el) =>
+    el.getAttribute("data-slot"),
+  );
+  expect(order).toEqual(["studio-team", "studio-ready", "studio-finished", "studio-merged"]);
   expect([...(grid?.children ?? [])].map((el) => el.getAttribute("data-slot"))).toEqual([
     "studio-opening",
-    "studio-queue",
     "studio-side",
   ]);
+});
+
+test("a Ready parent already in flight leaves the queue, and the meta counts it (finish review)", async () => {
+  reads["/api/board"] = {
+    fetchedAt: ago(0),
+    issues: [issue("MET-50", "Ready"), issue("MET-71", "Ready")],
+  };
+  await renderStudio();
+  // STUDIO runs MET-50 in a lane, so the next pick is MET-71.
+  expect(
+    readyRows().map((r) => r.querySelector('[data-slot="studio-ready-key"]')?.textContent),
+  ).toEqual(["MET-71"]);
+  expect(q('[data-slot="studio-ready"]')?.textContent).toContain(
+    "1 issue · next pick first · 1 already in flight",
+  );
+  // The meta wraps in the 300 px side column, never runs past it.
+  const meta = [...(q('[data-slot="studio-ready"]')?.querySelectorAll("span") ?? [])].find((el) =>
+    el.textContent?.startsWith("1 issue"),
+  );
+  expect(meta?.className).not.toContain("whitespace-nowrap");
+});
+
+test("Ready counts parents and names the Ready parts the Board also lists (QA C1)", async () => {
+  reads["/api/board"] = {
+    fetchedAt: ago(0),
+    issues: [
+      issue("MET-70", "Ready"),
+      issue("MET-71", "Ready"),
+      issue("MET-73", "Ready", { parentKey: "MET-70" }),
+    ],
+  };
+  await renderStudio();
+  expect(readyRows()).toHaveLength(2);
+  expect(q('[data-slot="studio-ready"]')?.textContent).toContain(
+    "2 issues · next pick first · 1 part runs with its parent",
+  );
 });
 
 // --- All projects (MET-411, D-075) --------------------------------------------

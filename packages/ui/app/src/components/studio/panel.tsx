@@ -40,7 +40,8 @@ export function PanelHead({
         {title}
       </h2>
       {meta !== undefined && (
-        <span className="whitespace-nowrap text-meta text-muted-foreground tabular-nums">
+        // The meta may wrap: a long one (Ready's left-out counts) stays in a 300 px column.
+        <span className="min-w-0 text-meta text-muted-foreground tabular-nums [text-wrap:pretty]">
           {meta}
         </span>
       )}

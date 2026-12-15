@@ -183,6 +183,20 @@
       opacity: 0;
     }
   }
+
+  /* The floating pane's exit (MET-1067): the entrance's move run forward to the closed
+     place, so the exit keeps the ease-out curve (a reversed entrance would ease in). */
+  @keyframes pane-slide-out {
+    to {
+      translate: 16px 0;
+    }
+  }
+
+  @keyframes pane-fade-out {
+    to {
+      opacity: 0;
+    }
+  }
 }
 
 /* ---------- Studio tokens, the same in both themes (tokens.md) ---------- */
@@ -926,6 +940,16 @@
     }
     .board-grid > :not([data-flight]) {
       scroll-snap-align: start;
+    }
+    /* The phone's one column (QA C2, D-104): the picker above names the column, so the
+       grid is one full-width track with no sideways scroll and no bleed past the screen. */
+    .board-grid[data-phone],
+    .board-grid[data-phone][data-rails] {
+      grid-template-columns: minmax(0, 1fr);
+      overflow-x: visible;
+      scroll-snap-type: none;
+      margin: 0;
+      padding: 0 var(--space-4) var(--space-4);
     }
   }
   /* A travelling card floats over its column (motion.md, "Card travel"): the moved

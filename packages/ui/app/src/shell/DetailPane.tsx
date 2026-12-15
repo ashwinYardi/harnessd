@@ -84,6 +84,10 @@ function useMatches(query: string): boolean {
 }
 
 // motion.md, Detail pane: slides 16 px, a 260 ms slide and a 180 ms fade; the exit is faster.
+// The floating panel leaves the same way: it slides 16 px back and fades at the 180 ms base
+// token on ease-out (MET-1067), so Esc and the close button never cut the pane away.
+const PANEL_EXIT =
+  "animate-[pane-slide-out_var(--dur-base)_var(--ease-out)_both,pane-fade-out_var(--dur-base)_var(--ease-out)_both]";
 const SHEET_MOTION =
   "transition-[translate,opacity] [transition-duration:var(--dur-view),var(--dur-base)] ease-(--ease-out) data-ending-style:translate-x-4 data-ending-style:opacity-0 data-ending-style:[transition-duration:var(--dur-base)] data-starting-style:translate-x-4 data-starting-style:opacity-0";
 
@@ -121,8 +125,19 @@ export function DetailPane({
     if (detail?.confirmClose?.() === false) return;
     if (!isSheet) restoreFocus();
     onClose();
-    if (!isSheet) onClosed();
   };
+  // The panel's exit: closed but still holding a detail. It finishes on the slide's end, or
+  // at once under reduced motion. A timer past the exit covers a frame that never paints.
+  const leaving = !open && detail !== undefined && !isSheet;
+  useEffect(() => {
+    if (!leaving) return;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      onClosed();
+      return;
+    }
+    const timer = setTimeout(onClosed, 260);
+    return () => clearTimeout(timer);
+  }, [leaving, onClosed]);
 
   // The floating panel is not a dialog, so Esc closes it here — but never when an open
   // dialog, menu or list is above it, or when another layer already handled the key.
@@ -135,11 +150,10 @@ export function DetailPane({
       if (detail?.confirmClose?.() === false) return;
       restoreFocus();
       onClose();
-      onClosed();
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [open, isSheet, restoreFocus, onClose, onClosed, detail]);
+  }, [open, isSheet, restoreFocus, onClose, detail]);
 
   const pane = detail && (
     <>
@@ -199,19 +213,24 @@ export function DetailPane({
       </DetailDialogPrimitive.Root>
     );
   }
-  if (!open) return null;
+  if (!open && !leaving) return null;
   return (
     <aside
-      aria-labelledby={titleId}
+      aria-hidden={leaving || undefined}
+      aria-labelledby={leaving ? undefined : titleId}
       className={cn(
         "fixed inset-y-0 right-0 z-40 flex w-80 max-w-[calc(100%-2rem)] flex-col border-l bg-background text-sm shadow-xl/10 lg:top-18 lg:z-10 lg:shadow-lg/10",
         // The entrance plays once per open, not again when a breakpoint swap remounts the pane.
-        entered ? "" : "animate-pane-in",
+        leaving ? PANEL_EXIT : entered ? "" : "animate-pane-in",
         detail?.wide && "lg:w-[30rem]",
       )}
+      data-leaving={leaving || undefined}
+      inert={leaving || undefined}
       onAnimationEnd={(e) => {
-        // The slide ends last; a child's animation never ends the entrance.
-        if (e.target === e.currentTarget && e.animationName === "pane-slide") setEntered(true);
+        // The slide ends last; a child's animation never ends the entrance or the exit.
+        if (e.target !== e.currentTarget) return;
+        if (leaving && e.animationName === "pane-slide-out") onClosed();
+        else if (!leaving && e.animationName === "pane-slide") setEntered(true);
       }}
       ref={panel}
       tabIndex={-1}

@@ -170,6 +170,8 @@ export interface StateCapture {
   hash: string;
   /** The board card to click open, for a detail-pane shot. */
   open?: string;
+  /** The board card the shot shows: on a phone its column's tab is picked first (D-104). */
+  show?: string;
   /** What the page must show before the shot: the state's own shape. */
   ready: string;
 }
@@ -191,6 +193,9 @@ const BOARD_READY: Record<ViewState, string> = {
   blocked: 'main [data-opener="STA-1"]',
   limited: 'main [data-opener="STA-1"] [data-slot="card-time"]',
 };
+
+/** The board states whose shape is a card, STA-1: a phone picks its column first. */
+const CARD_STATES: ReadonlySet<ViewState> = new Set(["needs-you", "blocked", "limited"]);
 
 const DETAIL_READY: Record<Exclude<ViewState, "empty">, string> = {
   loading: 'aside [data-slot="issue-detail"] [data-slot="skeleton"]',
@@ -216,6 +221,7 @@ export const STATE_CAPTURES: readonly StateCapture[] = [
     name: `board-${state}`,
     hash: `/p/state-${state}/board`,
     ready: BOARD_READY[state],
+    ...(CARD_STATES.has(state) ? { show: "STA-1" } : {}),
   })),
   ...VIEW_STATES.filter((s) => s !== "empty").map((state) => ({
     name: `board-detail-${state}`,

@@ -219,7 +219,13 @@ export function Studio({
   // with no card for the issue, it opens the issue in Linear (call 12).
   // The pane lives over the Board: the open-issue signal goes there and opens it.
   const openIssue = useCallback((row: NeedYouRow) => signalOpenIssue(row.issue.key), []);
-  const ready = useMemo(() => (issues ? readyParents(issues) : undefined), [issues]);
+  const readyAll = useMemo(() => (issues ? readyParents(issues) : undefined), [issues]);
+  const readyParts = useMemo(
+    () =>
+      issues?.filter((i) => i.parentKey !== undefined && i.state.toLowerCase() === "ready")
+        .length ?? 0,
+    [issues],
+  );
   // An All projects row opens in its own Project: the shell opens the issue's detail once
   // that Project's board has read (MET-411).
   const openRow = useCallback((row: TaggedNeedYouRow) => {
@@ -294,6 +300,14 @@ export function Studio({
   // A finished parent shows only in Recently finished (MET-1058). The daemon sends no lane
   // at the Merged stop; an older daemon's one stays out of In flight too.
   const lanes = useMemo(() => snapshot?.lanes.filter((l) => l.stop !== "merged"), [snapshot]);
+  // A Ready parent the loop already runs shows under In flight, not as a next pick. The
+  // meta counts it, so Studio and the Board's Ready column still agree (QA C1).
+  const [ready, readyInFlight] = useMemo(() => {
+    if (readyAll === undefined) return [undefined, 0] as const;
+    const running = new Set(lanes?.map((l) => l.key));
+    const queue = readyAll.filter((i) => !running.has(i.key));
+    return [queue, readyAll.length - queue.length] as const;
+  }, [readyAll, lanes]);
   const inFlight = lanes?.length ?? 0;
   const mates = useMemo(
     () =>
@@ -418,10 +432,10 @@ export function Studio({
             />
           </div>
         ) : (
-          // The opening row holds Need you and In flight beside Team and Merged today. The
-          // Ready queue and Recently finished flow in a row below it at 1280 (MET-1058), so
-          // no long list stretches the opening column past the fold. Dense flow puts the
-          // side column back in the opening row; on a phone the DOM order is the column.
+          // The main column holds Need you and In flight. The side column holds Team, then
+          // Ready and Recently finished, then Merged today (QA C4, D-105), so the queue is in
+          // the first view at 1280 instead of in a row under In flight. On a phone the DOM
+          // order is the column.
           <div
             className="grid items-start gap-6 p-6 max-md:gap-5 max-md:p-4 min-[1180px]:grid-flow-row-dense min-[1180px]:grid-cols-[minmax(0,1fr)_300px]"
             data-slot="studio-grid"
@@ -476,46 +490,6 @@ export function Studio({
               />
             </div>
             <div
-              className="grid min-w-0 items-start gap-6 max-md:gap-5 min-[1180px]:col-span-2 min-[1180px]:grid-cols-2"
-              data-slot="studio-queue"
-            >
-              <ReadyPanel
-                notRead={
-                  boardNeverRead ? (
-                    <Panel className="px-5 py-4">
-                      <StateNote word="Not read yet">
-                        The board read failed. Retry it at the top.
-                      </StateNote>
-                    </Panel>
-                  ) : undefined
-                }
-                issues={ready}
-                loading={api.board.status === "loading"}
-                onOpen={signalOpenIssue}
-              />
-              <RecentlyFinishedPanel
-                fault={
-                  studioNeverRead ? (
-                    <Panel className="px-5 py-4">
-                      <NotReadNote />
-                    </Panel>
-                  ) : (
-                    studioFault && (
-                      <PanelFault
-                        className="mb-2"
-                        lastGoodAt={studioFault.at}
-                        text={studioFault.text}
-                        onRetry={api.retry.studio}
-                      />
-                    )
-                  )
-                }
-                finished={snapshot?.finished}
-                newKey={motion.newFinished}
-                now={now}
-              />
-            </div>
-            <div
               className="grid min-w-0 content-start gap-4 min-[1180px]:col-start-2"
               data-slot="studio-side"
             >
@@ -531,6 +505,48 @@ export function Studio({
                 }
                 mates={mates}
               />
+              <div
+                className="grid min-w-0 content-start gap-4 max-md:gap-5"
+                data-slot="studio-queue"
+              >
+                <ReadyPanel
+                  notRead={
+                    boardNeverRead ? (
+                      <Panel className="px-5 py-4">
+                        <StateNote word="Not read yet">
+                          The board read failed. Retry it at the top.
+                        </StateNote>
+                      </Panel>
+                    ) : undefined
+                  }
+                  issues={ready}
+                  parts={readyParts}
+                  inFlight={readyInFlight}
+                  loading={api.board.status === "loading"}
+                  onOpen={signalOpenIssue}
+                />
+                <RecentlyFinishedPanel
+                  fault={
+                    studioNeverRead ? (
+                      <Panel className="px-5 py-4">
+                        <NotReadNote />
+                      </Panel>
+                    ) : (
+                      studioFault && (
+                        <PanelFault
+                          className="mb-2"
+                          lastGoodAt={studioFault.at}
+                          text={studioFault.text}
+                          onRetry={api.retry.studio}
+                        />
+                      )
+                    )
+                  }
+                  finished={snapshot?.finished}
+                  newKey={motion.newFinished}
+                  now={now}
+                />
+              </div>
               <MergedTodayPanel
                 agents={roster}
                 fault={

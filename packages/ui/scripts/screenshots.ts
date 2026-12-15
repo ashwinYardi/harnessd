@@ -241,7 +241,7 @@ async function captureStates(
               const pane = await context.newPage();
               await pane.goto(`${demo.url}/#/p/harnessd/board`, { waitUntil: "load" });
               await settle(pane);
-              await pane.locator('main [data-opener="MET-50"]').click();
+              await openCard(pane, "MET-50", helpers.SETTLE_TIMEOUT_MS);
               await pane
                 // Below 1024 px the pane is a sheet (a dialog), not the aside.
                 .locator('[role="dialog"] [data-slot="issue-detail"] [data-slot="done-when"]')
@@ -276,13 +276,15 @@ async function captureStates(
               setStep(`capture ${path}`);
               const page = await context.newPage();
               await page.goto(`${demo.url}/#${capture.hash}`, { waitUntil: "load" });
+              if (capture.show !== undefined) {
+                await page.locator("[data-app-fresh]").waitFor({ state: "attached" });
+                await showCard(page, capture.show, helpers.SETTLE_TIMEOUT_MS);
+              }
               if (capture.open !== undefined) {
                 // A click before the shell is fresh can land before the Project resolves,
                 // and the swap closes the pane again (review R1 of this pass).
                 await page.locator("[data-app-fresh]").waitFor({ state: "attached" });
-                await page
-                  .locator(`main [data-opener="${capture.open}"]`)
-                  .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
+                await openCard(page, capture.open, helpers.SETTLE_TIMEOUT_MS);
               }
               await page
                 .locator(helpers.stateReady(capture, mobile))
@@ -508,9 +510,7 @@ async function main(): Promise<void> {
                   .locator("main button[data-coordinator-opener]")
                   .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
               } else if (extra === "board-detail") {
-                const card = page.locator('main [data-opener="MET-50"]');
-                await card.waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
-                await card.click();
+                await openCard(page, "MET-50", helpers.SETTLE_TIMEOUT_MS);
               }
               await page
                 .locator(helpers.detailReady(extra))
@@ -603,3 +603,33 @@ async function main(): Promise<void> {
 }
 
 await main();
+
+/**
+ * Clicks a board card open. On a phone the Board shows one column under a picker
+ * (D-104), so it first brings the card's column on screen.
+ */
+async function openCard(
+  page: import("playwright-core").Page,
+  key: string,
+  timeout: number,
+): Promise<void> {
+  await showCard(page, key, timeout);
+  await page.locator(`main [data-opener="${key}"]`).click({ timeout });
+}
+
+/** Brings a board card on screen: on a phone, picks the tab whose column holds it (D-104). */
+async function showCard(
+  page: import("playwright-core").Page,
+  key: string,
+  timeout: number,
+): Promise<void> {
+  const card = page.locator(`main [data-opener="${key}"]`);
+  const tabs = page.locator('[data-slot="board-phone-picker"] [role="tab"]');
+  await page
+    .locator(`main [data-opener="${key}"], [data-slot="board-phone-picker"]`)
+    .first()
+    .waitFor({ timeout });
+  const count = await tabs.count();
+  for (let i = 0; i < count && (await card.count()) === 0; i++) await tabs.nth(i).click();
+  await card.waitFor({ timeout });
+}
