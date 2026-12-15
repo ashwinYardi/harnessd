@@ -285,6 +285,57 @@ export function matchesRoleArea(file: string, areas: readonly string[]): boolean
   return matched;
 }
 
+/** The builder roles in role order: presets first, then other roles by name (D-101). */
+function builderRolesInOrder(roles?: RoleMap): Role[] {
+  const map: RoleMap = roles ?? PRESET_ROLES;
+  return listRoleNames(map)
+    .map((name) => map[name])
+    .filter((role): role is Role => role !== undefined && role.kind === "builder");
+}
+
+/** Length of a glob's literal prefix before its first wildcard (D-101). */
+function literalPrefixLength(glob: string): number {
+  const at = glob.search(/[*?]/);
+  return at === -1 ? glob.length : at;
+}
+
+/** The most specific positive area glob of a role that matches the path, or -1 (D-101). */
+function matchingSpecificity(path: string, role: Role): number {
+  let best = -1;
+  for (const pattern of role.areas) {
+    if (pattern === "" || pattern.startsWith("!")) continue;
+    if (!globToRegExp(pattern).test(path)) continue;
+    best = Math.max(best, literalPrefixLength(pattern));
+  }
+  return best;
+}
+
+/**
+ * The builder role that owns one repo-relative file (D-101): among the builder roles whose
+ * areas match the file, the role whose matching positive glob is most specific, where
+ * specificity is the length of the glob's literal prefix before its first wildcard. A tie goes
+ * to role order, then name.
+ */
+export function owningRoleForFile(file: string, roles?: RoleMap): string | undefined {
+  const path = repoPath(file);
+  const builders = builderRolesInOrder(roles);
+  let best: { name: string; specificity: number; order: number } | undefined;
+  for (const [order, role] of builders.entries()) {
+    if (!matchesRoleArea(path, role.areas)) continue;
+    const specificity = matchingSpecificity(path, role);
+    if (specificity < 0) continue;
+    if (
+      best === undefined ||
+      specificity > best.specificity ||
+      (specificity === best.specificity &&
+        (order < best.order || (order === best.order && role.name < best.name)))
+    ) {
+      best = { name: role.name, specificity, order };
+    }
+  }
+  return best?.name;
+}
+
 const UI_AREA_PREFIX = "packages/ui/";
 
 /** Representative UI paths, plus a witness built from each positive area glob. */
@@ -330,6 +381,40 @@ export function roleHasUiArea(role: Pick<Role, "areas"> | undefined): boolean {
     candidates.push(globWitness(area));
   }
   return candidates.some((path) => isUiAreaPath(path) && matchesRoleArea(path, role.areas));
+}
+
+/**
+ * The builder role that owns a part (D-101): the role that owns most of the part's files,
+ * with ties in role order. A part with any UI-area file must take a role whose areas match
+ * every UI-area file (D-071). Undefined when no builder role owns the files.
+ */
+export function owningRoleForPart(files: readonly string[], roles?: RoleMap): string | undefined {
+  const paths = files.map(repoPath);
+  const builders = builderRolesInOrder(roles);
+  if (paths.length === 0 || builders.length === 0) return undefined;
+  const owners = new Map<string, number>();
+  for (const path of paths) {
+    const owner = owningRoleForFile(path, roles);
+    if (owner !== undefined) owners.set(owner, (owners.get(owner) ?? 0) + 1);
+  }
+  if (owners.size === 0) return undefined;
+  const uiFiles = paths.filter(isUiAreaPath);
+  const candidates =
+    uiFiles.length === 0
+      ? builders
+      : builders.filter((role) => uiFiles.every((file) => matchesRoleArea(file, role.areas)));
+  if (candidates.length === 0) return undefined;
+  let best: string | undefined;
+  let bestCount = -1;
+  // Candidates keep role order, so a tie keeps the earlier role.
+  for (const role of candidates) {
+    const count = owners.get(role.name) ?? 0;
+    if (count > bestCount) {
+      best = role.name;
+      bestCount = count;
+    }
+  }
+  return best;
 }
 
 /** True when the name is one of the five preset role names. */

@@ -633,7 +633,9 @@ test("checkPlan sets no per-part Done-when or file cap (D-071)", () => {
   for (const rule of ["max_done_when", "max_files", "wrong_area"]) {
     assert.ok(!(PLAN_RULES as readonly string[]).includes(rule), rule);
   }
-  assert.ok((PLAN_RULES as readonly string[]).includes("ui_part_role"));
+  assert.ok((PLAN_RULES as readonly string[]).includes("area_role"));
+  assert.ok((PLAN_RULES as readonly string[]).includes("no_agent"));
+  assert.ok(!(PLAN_RULES as readonly string[]).includes("ui_part_role"));
   assert.ok((PLAN_RULES as readonly string[]).includes("daemon_verify"));
 });
 
@@ -718,7 +720,7 @@ test("a part may list backend and UI files; its role names where most work is (D
   );
 });
 
-test("a part with UI files must take the frontend role (ui_part_role, D-071)", () => {
+test("a part with UI files takes the role that owns them (area_role, D-071, D-101)", () => {
   const mixed = ["packages/daemon/src/a.ts", "packages/ui/app/src/x.tsx", "docs/LOOP.md"];
   const backend = parsePlanReply(reply([brief({ role: "backend", files: mixed })]));
   assert.equal(backend.ok, true);
@@ -726,24 +728,177 @@ test("a part with UI files must take the frontend role (ui_part_role, D-071)", (
     const errors = checkPlan(backend.parts, issue());
     assert.deepEqual(
       errors.map((e) => e.rule),
-      ["ui_part_role"],
+      ["area_role"],
       text(errors),
     );
     assert.match(
       errors[0]?.text ?? "",
-      /parts\[0\]\.role: a part that lists the UI file "packages\/ui\/app\/src\/x\.tsx" takes the frontend role/,
+      /parts\[0\]\.role: the part's files belong to the frontend role; take the frontend role/,
     );
   }
-  assert.equal(
-    PLAN_RULE_FIXES.ui_part_role,
-    "a part with UI files takes the frontend role; it may also change daemon files",
-  );
+  assert.match(PLAN_RULE_FIXES.area_role, /role that owns most of its files/);
   const frontend = parsePlanReply(reply([brief({ role: "frontend", files: mixed })]));
   assert.equal(frontend.ok, true);
   if (frontend.ok) {
     assert.equal(frontend.parts.length, 1);
     assert.deepEqual(checkPlan(frontend.parts, issue()), []);
   }
+});
+
+test("a configured docs role owns a docs-only part, and code plus docs stays on the code role (D-101)", () => {
+  const roles = resolveRoles({ roles: { docs: { kind: "builder", areas: ["docs/**"] } } });
+  const check = (fields: Record<string, unknown>, parent: Issue = issue()) => {
+    const parsed = parsePlanReply(reply([brief(fields)]), { roles });
+    assert.equal(parsed.ok, true);
+    return parsed.ok
+      ? checkPlan(parsed.parts, parent, undefined, [], undefined, undefined, undefined, roles)
+      : [];
+  };
+  // Every file lies in docs/: the part goes to docs.
+  assert.deepEqual(
+    check({ role: "docs", files: ["docs/LOOP.md", "docs/CONFIG.md"], scopeReason: "Docs." }),
+    [],
+  );
+  // Code plus its docs file stays on the code role.
+  assert.deepEqual(
+    check({ role: "backend", files: ["packages/daemon/src/a.ts", "docs/LOOP.md"] }),
+    [],
+  );
+  // A part whose role is not its owning role is rejected, and the fix names the role.
+  const wrong = check({ role: "docs", files: ["packages/daemon/src/a.ts"] });
+  assert.deepEqual(
+    wrong.map((e) => e.rule),
+    ["area_role"],
+    text(wrong),
+  );
+  assert.match(wrong[0]?.text ?? "", /belong to the backend role; take the backend role/);
+  const codeOnDocs = check({ role: "backend", files: ["docs/LOOP.md"] });
+  assert.deepEqual(
+    codeOnDocs.map((e) => e.rule),
+    ["area_role"],
+    text(codeOnDocs),
+  );
+  assert.match(codeOnDocs[0]?.text ?? "", /belong to the docs role; take the docs role/);
+});
+
+test("no_agent rejects a part whose role has no agent, or a senior part with no senior agent (D-101)", () => {
+  const part = (fields: Record<string, unknown>) => {
+    const parsed = parsePlanReply(reply([brief(fields)]));
+    assert.equal(parsed.ok, true);
+    return parsed.ok ? parsed.parts : [];
+  };
+  const check = (
+    parts: PlanPart[],
+    agents: Record<string, { role: string; level?: "junior" | "senior" }>,
+  ) => checkPlan(parts, issue(), undefined, [], undefined, undefined, undefined, undefined, agents);
+  const onlyJunior = {
+    b: { role: "backend", level: "junior" as const },
+    f: { role: "frontend", level: "senior" as const },
+  };
+  // A junior part on a role with a junior agent passes; a senior part with no senior agent does not.
+  assert.deepEqual(check(part({ role: "backend", level: "junior" }), onlyJunior), []);
+  const senior = check(part({ role: "backend", level: "senior" }), onlyJunior);
+  assert.deepEqual(
+    senior.map((e) => e.rule),
+    ["no_agent"],
+    text(senior),
+  );
+  assert.match(senior[0]?.text ?? "", /backend/);
+  assert.match(senior[0]?.text ?? "", /senior/);
+  // A part whose role has no agent at all is rejected, naming the role and the level.
+  const none = check(part({ role: "backend", level: "junior" }), {
+    f: { role: "frontend", level: "senior" },
+  });
+  assert.deepEqual(
+    none.map((e) => e.rule),
+    ["no_agent"],
+    text(none),
+  );
+  assert.match(none[0]?.text ?? "", /backend/);
+  assert.match(none[0]?.text ?? "", /junior/);
+  const missingFrontend = check(
+    part({ role: "frontend", qa: "repo", files: ["packages/ui/app/src/x.tsx"] }),
+    { b: { role: "backend", level: "senior" } },
+  );
+  assert.ok(
+    missingFrontend.some((e) => e.rule === "no_agent"),
+    text(missingFrontend),
+  );
+  assert.match(text(missingFrontend), /no agent has role frontend at level senior/);
+});
+
+test("planIssue retries a no_agent rejection once, then returns bad (D-101, D-049)", async () => {
+  const { adapter, tasks } = adapterReplying(
+    reply([brief({ role: "frontend", qa: "repo", files: ["packages/ui/app/src/x.tsx"] })]),
+  );
+  const plan = await planIssue(issue(), {
+    ...planDeps,
+    adapter,
+    agents: { backend: { role: "backend", level: "senior" } },
+  });
+  assert.equal(plan.source, "bad");
+  assert.equal(tasks.length, 2, "one retry");
+  assert.deepEqual(
+    plan.checks?.map((check) => check.rule),
+    ["no_agent"],
+  );
+});
+
+test("a valid role label wins over area_role and no_agent at plan check (D-101)", () => {
+  const roles = resolveRoles({ roles: { docs: { kind: "builder", areas: ["docs/**"] } } });
+  const parsed = parsePlanReply(
+    reply([brief({ role: "backend", files: ["docs/LOOP.md"], scopeReason: "Docs." })]),
+    { roles },
+  );
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  const agents = {
+    b: { role: "backend", level: "senior" as const },
+    d: { role: "docs", level: "senior" as const },
+  };
+  const parent = issue({ labels: ["coordinator", "role:docs"] });
+  assert.deepEqual(
+    checkPlan(parsed.parts, parent, undefined, [], undefined, undefined, undefined, roles, agents),
+    [],
+  );
+  // The label wins over area_role even when it names another role than the files' owner.
+  const labelledCode = parsePlanReply(
+    reply([brief({ role: "backend", files: ["packages/daemon/src/a.ts"] })]),
+    { roles },
+  );
+  assert.equal(labelledCode.ok, true);
+  if (labelledCode.ok) {
+    assert.deepEqual(
+      checkPlan(
+        labelledCode.parts,
+        issue({ labels: ["coordinator", "role:docs"] }),
+        undefined,
+        [],
+        undefined,
+        undefined,
+        undefined,
+        roles,
+        agents,
+      ),
+      [],
+    );
+  }
+  // Invalid label leaves the plan role in charge.
+  const invalid = checkPlan(
+    parsed.parts,
+    issue({ labels: ["coordinator", "role:ghost"] }),
+    undefined,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    roles,
+    agents,
+  );
+  assert.deepEqual(
+    invalid.map((e) => e.rule),
+    ["area_role"],
+  );
 });
 
 test("every path under packages/ui/ is a UI file, also with a leading slash (D-071)", () => {
@@ -762,7 +917,7 @@ test("every path under packages/ui/ is a UI file, also with a leading slash (D-0
   if (backend.ok) {
     assert.deepEqual(
       checkPlan(backend.parts, issue()).map((e) => e.rule),
-      ["ui_part_role"],
+      ["area_role"],
     );
   }
 });
@@ -960,7 +1115,7 @@ test("checkPlan gives every error a plan rule id (MET-253)", () => {
       issue(),
       "docs_only_part",
     ],
-    ["UI part role", parts([brief({ files: [front] })]), issue(), "ui_part_role"],
+    ["area role", parts([brief({ files: [front] })]), issue(), "area_role"],
     ["Done-when range", parts([brief({ doneWhen: [2] })]), issue(), "done_when_range"],
     ["uncovered item", parts([brief({ doneWhen: [1] })]), two, "uncovered_item"],
     [
@@ -1104,6 +1259,8 @@ test("the plan prompt makes one part the default and asks for a stated split rea
     /A frontend part that changes a file under "packages\/daemon\/" adds a Verify command that runs the daemon tests/,
   );
   assert.match(prompt, /A part that lists any file under "packages\/ui\/" takes the frontend role/);
+  assert.match(prompt, /owning builder role: among the builder roles whose areas match it/);
+  assert.match(prompt, /A part whose role is not its owning role is rejected \(area_role\)/);
   assert.match(prompt, /Every part is at most size M/);
   assert.match(prompt, /When you split by area, the backend part .* comes first/);
   assert.match(prompt, /Docs changes go in the part whose code they describe/);

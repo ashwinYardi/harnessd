@@ -121,6 +121,7 @@ export const NEXT_STEP = {
   qa: (qaKey: string, parentKey: string) =>
     `Fix or answer, then move ${qaKey} to Ready and ${parentKey} to In Progress.`,
   plan: "Edit the ticket's Done when or brief, then move it to Ready.",
+  roleLabel: (key: string) => `Fix the role label on ${key} and move it to Ready`,
   answer: "Answer the question in the chat, then move it to Ready.",
   tokenBudget: "Move it to Ready to continue with a fresh count.",
   readComment: "Read the comment, then move it to Ready.",

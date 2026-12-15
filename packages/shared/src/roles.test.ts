@@ -6,6 +6,8 @@ import {
   kindOf,
   listRoleNames,
   matchesRoleArea,
+  owningRoleForFile,
+  owningRoleForPart,
   PACK_SKILL_NAMES,
   PRESET_ROLE_NAMES,
   resolveRoles,
@@ -164,4 +166,89 @@ test("a role that is not a preset wears its kind's preset look (D-079, D-101)", 
   assert.equal(rolePresetLook("docs"), "backend");
   // An Object key is not a preset name.
   assert.equal(rolePresetLook("constructor", "qa"), "qa");
+});
+
+test("owningRoleForFile picks the most specific matching builder role, ties in role order", () => {
+  const roles = resolveRoles({
+    roles: {
+      docs: { kind: "builder", areas: ["docs/**", "README.md"] },
+      widgets: { kind: "builder", areas: ["packages/ui/app/src/views/**"] },
+    },
+  });
+  // The docs role's docs/** is more specific than the backend preset's **.
+  assert.equal(owningRoleForFile("docs/LOOP.md", roles), "docs");
+  assert.equal(owningRoleForFile("./README.md", roles), "docs");
+  assert.equal(owningRoleForFile("packages/daemon/src/a.ts", roles), "backend");
+  assert.equal(owningRoleForFile("packages/ui/README.md", roles), "backend");
+  // A tie in specificity goes to role order: backend before the custom docs role.
+  const tied = resolveRoles({ roles: { docs: { kind: "builder", areas: ["**/*.ts"] } } });
+  assert.equal(owningRoleForFile("packages/daemon/src/a.ts", tied), "backend");
+  // A longer literal prefix wins over a broad custom role.
+  assert.equal(owningRoleForFile("packages/ui/app/src/views/Team.tsx", roles), "widgets");
+  // Only builder roles own files; qa and reviewer are ignored.
+  assert.equal(owningRoleForFile("packages/daemon/src/a.ts"), "backend");
+});
+
+test("owningRoleForPart picks the role owning most files and keeps UI files on a matching role", () => {
+  const roles = resolveRoles({
+    roles: {
+      docs: { kind: "builder", areas: ["docs/**"] },
+      widgets: { kind: "builder", areas: ["packages/ui/app/src/views/**"] },
+    },
+  });
+  // A docs-only part goes to docs.
+  assert.equal(owningRoleForPart(["docs/LOOP.md", "docs/CONFIG.md"], roles), "docs");
+  // Code plus a docs file stays on the code role: tie goes to role order (backend before docs).
+  assert.equal(owningRoleForPart(["packages/daemon/src/a.ts", "docs/LOOP.md"], roles), "backend");
+  // Any UI-area file keeps the part on a role whose areas match that file.
+  assert.equal(
+    owningRoleForPart(
+      ["packages/daemon/src/a.ts", "packages/shared/src/a.ts", "packages/ui/app/src/x.tsx"],
+      roles,
+    ),
+    "frontend",
+  );
+  assert.equal(owningRoleForPart(["packages/ui/app/src/views/Team.tsx"], roles), "widgets");
+  assert.equal(
+    owningRoleForPart(
+      ["packages/ui/app/src/views/Team.tsx", "packages/ui/app/src/other.tsx"],
+      roles,
+    ),
+    "frontend",
+  );
+  // A markdown file under packages/ui/ is docs, not UI-area.
+  assert.equal(owningRoleForPart(["packages/ui/README.md"], roles), "backend");
+  assert.equal(owningRoleForPart([], roles), undefined);
+});
+
+test("the five presets keep today's roles for UI and non-UI files (D-071, D-101)", () => {
+  const roles = resolveRoles();
+  for (const file of [
+    "packages/daemon/src/api.ts",
+    "packages/shared/src/types.ts",
+    "packages/cli/src/agents.ts",
+    "docs/LOOP.md",
+    "README.md",
+    "packages/ui/README.md",
+    "packages/ui/docs/guide.md",
+  ]) {
+    assert.equal(owningRoleForFile(file, roles), "backend", file);
+  }
+  for (const file of [
+    "packages/ui/vite.config.ts",
+    "packages/ui/src/serve.ts",
+    "packages/ui/app/src/x.tsx",
+    "packages/ui/app/src/views/Team.tsx",
+  ]) {
+    assert.equal(owningRoleForFile(file, roles), "frontend", file);
+  }
+  assert.equal(owningRoleForPart(["packages/daemon/src/api.ts", "docs/LOOP.md"], roles), "backend");
+  assert.equal(
+    owningRoleForPart(
+      ["packages/daemon/src/api.ts", "packages/shared/src/types.ts", "packages/ui/app/src/x.tsx"],
+      roles,
+    ),
+    "frontend",
+  );
+  assert.equal(owningRoleForPart(["packages/ui/README.md", "docs/LOOP.md"], roles), "backend");
 });

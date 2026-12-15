@@ -1,5 +1,12 @@
 // The review and QA scope of a part: the plan's choice, the parent's override labels, the
 // docs-only skip and the protected-path floor (D-084, D-102). See docs/LOOP.md "Split".
+import {
+  kindOf,
+  listRoleNames,
+  type RoleKind,
+  type RoleMap,
+  type RoleName,
+} from "@harnessd/shared";
 import { protectedFiles } from "./merge.ts";
 import { type PartQa, type PartReview, type PlanProject, projectQaAllowed } from "./plan.ts";
 
@@ -40,6 +47,78 @@ export function readScopeLabels(labels: readonly string[]): ScopeLabels {
   if (qa.size === 1 && onlyQa !== undefined) out.qa = onlyQa;
   else if (qa.size > 1) out.conflicts.push("qa");
   return out;
+}
+
+/** Why a parent's `role:<name>` label cannot be applied (D-101). */
+export type RoleLabelError =
+  | { kind: "unknown"; label: string; role: string }
+  | { kind: "not_builder"; label: string; role: string; roleKind: RoleKind }
+  | { kind: "conflict"; labels: string[]; roles: string[] };
+
+/** The read of a parent's `role:<name>` labels. */
+export interface RoleLabelRead {
+  /** The valid builder role the label names. */
+  role?: RoleName;
+  /** The label text that named it. */
+  label?: string;
+  /** Every builder role in role order, for an error comment. */
+  builders: RoleName[];
+  /** Why the label is invalid, when it is. */
+  error?: RoleLabelError;
+}
+
+/**
+ * Reads the parent's `role:<name>` labels, ignoring case and surrounding whitespace (D-084,
+ * D-101). Unknown roles, roles that are not kind builder and two labels naming different roles
+ * are errors; the same label twice is fine.
+ */
+export function readRoleLabel(labels: readonly string[], roles?: RoleMap): RoleLabelRead {
+  const builders = listRoleNames(roles).filter((name) => kindOf(name, roles) === "builder");
+  const found = labels
+    .map((label) => label.trim())
+    .filter((label) => /^role:/i.test(label))
+    .map((label) => ({
+      label,
+      role: label.slice("role:".length).trim().toLowerCase(),
+    }));
+  if (found.length === 0) return { builders };
+  const names = [...new Set(found.map((entry) => entry.role))];
+  if (names.length > 1) {
+    return {
+      builders,
+      error: {
+        kind: "conflict",
+        labels: found.map((entry) => entry.label),
+        roles: names,
+      },
+    };
+  }
+  const first = found[0];
+  if (first === undefined) return { builders };
+  const role = names[0] ?? first.role;
+  if (!builders.includes(role)) {
+    const roleKind = kindOf(role, roles);
+    return {
+      builders,
+      error:
+        roleKind === undefined
+          ? { kind: "unknown", label: first.label, role }
+          : { kind: "not_builder", label: first.label, role, roleKind },
+    };
+  }
+  return { role, label: first.label, builders };
+}
+
+/** One sentence saying why a role label is an error, naming the label (D-101). */
+export function roleLabelErrorText(error: RoleLabelError): string {
+  if (error.kind === "unknown") {
+    return `The role label "${error.label}" names an unknown role "${error.role}".`;
+  }
+  if (error.kind === "not_builder") {
+    return `The role label "${error.label}" names role "${error.role}", which is kind ${error.roleKind}, not builder.`;
+  }
+  const labels = error.labels.map((label) => `"${label}"`).join(" and ");
+  return `The role labels ${labels} name different roles (${error.roles.join(", ")}); a role cannot be half-applied.`;
 }
 
 const QA_LINE = /^\s*\*\*QA\*\*\s*:\s*(none|verify|repo|project|tests|agent)\s*$/im;

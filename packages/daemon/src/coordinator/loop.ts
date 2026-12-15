@@ -143,7 +143,13 @@ import { clearReviewNotJudged, reviewTurnCapRetryParts } from "./review.ts";
 import { createReviewRound, type InFlightParent, type LiveRun } from "./review-round.ts";
 import type { ProjectSlots, RunLease } from "./scheduler.ts";
 import { briefFiles } from "./scope.ts";
-import { type EffectiveScope, effectiveScope, readScopeLabels } from "./scope-labels.ts";
+import {
+  type EffectiveScope,
+  effectiveScope,
+  readRoleLabel,
+  readScopeLabels,
+  roleLabelErrorText,
+} from "./scope-labels.ts";
 import { defaultBranch, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import {
   formatSplitComment,
@@ -669,6 +675,23 @@ function planRejectionComment(
   }
   lines.push("", "Split it by hand, or move it back to Ready to plan again.");
   return `${lines.join("\n")}\n`;
+}
+
+/** The Needs-input comment for an invalid `role:<name>` label before any plan run (D-101). */
+function roleLabelComment(
+  issue: Issue,
+  error: NonNullable<ReturnType<typeof readRoleLabel>["error"]>,
+  builders: readonly string[],
+): string {
+  const next = NEXT_STEP.roleLabel(issue.key);
+  return [
+    `**Coordinator split**: needs input. ${roleLabelErrorText(error)}`,
+    "",
+    `Builder roles: ${builders.join(", ") || "(none)"}.`,
+    "",
+    next,
+    "",
+  ].join("\n");
 }
 
 /** Why a send-back cannot resume the part's session; undefined when it can (MET-156). */
@@ -4400,6 +4423,23 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     const main = resolveAgentConfig(config, name);
     const s = state;
     if (s === undefined) return;
+    // A `role:<name>` label is read before the plan run: an invalid one is an error before
+    // any plan is spent, with one comment and one notice (D-101).
+    const roleLabel = readRoleLabel(issue.labels, config.roles);
+    if (roleLabel.error !== undefined) {
+      await escalate(
+        issue,
+        "role label",
+        roleLabelErrorText(roleLabel.error),
+        roleLabelComment(issue, roleLabel.error, roleLabel.builders),
+        {
+          reason: `Role label error: ${roleLabelErrorText(roleLabel.error)}`,
+          next: NEXT_STEP.roleLabel(issue.key),
+        },
+      );
+      report.escalated.push(issue.key);
+      return;
+    }
     const record = s.splits?.[issue.id];
     // The next coordinator harness in the fixed order (D-048).
     const choice = chooseForRun(s, issue.id, main);
@@ -4604,6 +4644,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         repos: projectRepos,
         project: await planProject(),
         roles: config.roles,
+        agents: config.agents,
       });
       if (state !== undefined) {
         recordUsage(
@@ -4690,7 +4731,14 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         ...(record.qa === undefined ? [] : [byId.get(record.qa)]),
       ].filter((child): child is LinkedIssue => child !== undefined);
     } else {
-      const markers = new Set(partIds(plan.parts));
+      const roleOverride = roleLabel.role;
+      const planParts =
+        roleOverride === undefined
+          ? plan.parts
+          : plan.parts.map((part) =>
+              part.role === roleOverride ? part : { ...part, role: roleOverride },
+            );
+      const markers = new Set(partIds(planParts));
       reuse = fresh.filter((child) => {
         if (beforeIds.has(child.id)) return false;
         const marker = readPartMarker(child.description, config.roles);
