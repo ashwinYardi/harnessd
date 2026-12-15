@@ -100,7 +100,7 @@ export const CODEX_CAPABILITIES: HarnessCapabilities = {
 export const CODEX_MODEL_LIST_ARGV = ["app-server"] as const;
 
 /**
- * MET-1054: the argv for one thread's live `codex app-server` (D-101). The app-server has no
+ * MET-1054: the argv for one thread's live `codex app-server` (D-107). The app-server has no
  * `--ignore-user-config` or `--ignore-rules` flag on 0.177.4, so its isolation comes from a
  * private CODEX_HOME with no config.toml: the project is untrusted, so its `.codex` config,
  * hooks and exec policies never load, and only the auth file is linked in. The D-077 full

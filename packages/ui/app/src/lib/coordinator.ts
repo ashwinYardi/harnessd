@@ -210,7 +210,7 @@ export function mergeItems(
         // A failed send matches too: its message may be durable though the answer was
         // lost, and the retry's cached 202 confirms it (markAccepted).
         const matched = pending.find((p) => {
-          // A steered message shares its turn id with the turn's other messages (D-101),
+          // A steered message shares its turn id with the turn's other messages (D-107),
           // so a send the 202 named is matched by its message id alone.
           if (p.messageId !== undefined) return p.messageId === item.id;
           if (p.turnId !== undefined) return p.turnId === item.turnId;
@@ -455,7 +455,7 @@ export type ChatEntry =
       role: "user" | "assistant";
       text: string;
       at: string;
-      /** D-101, MET-1055: an owner message sent during a turn, still queued or steered. */
+      /** D-107, MET-1055: an owner message sent during a turn, still queued or steered. */
       delivery?: CoordinatorMessageDelivery;
     }
   | {
@@ -526,7 +526,7 @@ export function threadView(state: ThreadState): ChatEntry[] {
 }
 
 /**
- * The mark each owner message shows (D-101, MET-1055), by item id. A message that started
+ * The mark each owner message shows (D-107, MET-1055), by item id. A message that started
  * its own turn shows none, though the daemon stamps it `steered`: only a message whose turn
  * already had an item before it was steered into a running turn. A queued message shows its
  * mark until its turn has a later turn record: the queued turn started, or (OpenCode, which

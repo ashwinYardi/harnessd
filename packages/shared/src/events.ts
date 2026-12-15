@@ -69,7 +69,7 @@ export interface CoordinatorUsage {
 }
 
 /**
- * Live progress of a quiet subagent call (D-101). A live session emits it instead of ending
+ * Live progress of a quiet subagent call (D-107). A live session emits it instead of ending
  * the turn while a subagent is still open, so the row can show its elapsed time. Ephemeral.
  */
 export interface CoordinatorProgress {
@@ -108,7 +108,7 @@ interface ServerEventData {
   "coordinator.delta": CoordinatorDelta;
   /** The running turn's input and output token totals (D-083). Never stored. */
   "coordinator.usage": CoordinatorUsage;
-  /** A quiet subagent call's elapsed time (D-101). Never stored. */
+  /** A quiet subagent call's elapsed time (D-107). Never stored. */
   "coordinator.progress": CoordinatorProgress;
   /** A D-011 escalation the loop turned into a question card (MET-315). */
   "coordinator.question": CoordinatorQuestionItem;

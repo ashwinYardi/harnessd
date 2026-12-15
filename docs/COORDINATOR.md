@@ -8,7 +8,7 @@ Agents and the coordinator talk through typed messages: see docs/PROTOCOL.md (D-
 
 Open the Coordinator view to switch between Main and named topic threads. Main stays pinned and receives owner questions and daemon notices. Topic threads appear by last activity. On a phone, open the thread menu in the chat header.
 
-Use **Shift+N** to start a thread, **Shift+S** to switch, **Shift+R** to rename in place, and **Shift+A** to archive or unarchive. **Shift+L** folds the thread list to a slim rail and opens it again; the app keeps the choice. Each row shows the thread's state (Running, Waiting on you or Idle) and its last activity time. On a phone, the list opens as a sheet from the chat header. The **Summary** / **Full** switch in the chat header folds or opens each turn's activity, like **Ctrl+O**. A tool row says what a command does; open the row to see the raw command. The command palette also offers these actions. Reloading keeps the selected thread. Archived threads stay readable in the Archived group. Unarchive a thread to send again. Each thread runs its own turn, so two threads run at once (D-101).
+Use **Shift+N** to start a thread, **Shift+S** to switch, **Shift+R** to rename in place, and **Shift+A** to archive or unarchive. **Shift+L** folds the thread list to a slim rail and opens it again; the app keeps the choice. Each row shows the thread's state (Running, Waiting on you or Idle) and its last activity time. On a phone, the list opens as a sheet from the chat header. The **Summary** / **Full** switch in the chat header folds or opens each turn's activity, like **Ctrl+O**. A tool row says what a command does; open the row to see the raw command. The command palette also offers these actions. Reloading keeps the selected thread. Archived threads stay readable in the Archived group. Unarchive a thread to send again. Each thread runs its own turn, so two threads run at once (D-107).
 
 ## Contract
 `grillIssue(issue, deps)` returns `{ calls, escalation, outcome }`, where `outcome` is `proceed`, `needs_input` or `error`.
@@ -123,7 +123,7 @@ Term notes and drafts are never overwritten. A sink without `term` or `draft` sk
 
 On `proceed`, the issue's state is left alone; the loop goes on to split and assign the issue (docs/LOOP.md).
 
-## Split (D-049, D-071, D-101)
+## Split (D-049, D-071, D-107)
 After the grill, the coordinator plans the parts. `MAX_PLAN_PARTS` is 6, a hard upper bound.
 
 **Split rule.** A ticket is one part by default: the ticket already is the planned breakdown. The coordinator splits only for a reason it states, for example work that will not fit one part of size M, or independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost, and parts run one after another. A part is at most size M (D-014).
@@ -242,7 +242,7 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts`, `chat-threads.
   `harness_unsupported`; only a harness with no chat mode does. No usable harness is 409
   `no_harness`, with the reasons. Loop coordinator runs stay read-only (D-059).
 - **Parallel turns, steer and queue.** Each thread admits its own turn, so two threads run
-  turns at the same time and neither refuses the other (D-101). A message sent while a
+  turns at the same time and neither refuses the other (D-107). A message sent while a
   thread's turn runs is accepted: Claude Code takes it on stdin and Codex uses `turn/steer`
   (`steered`); OpenCode queues it through the prompt route (`queued`). When the process cannot
   take it, the daemon holds it in the thread and sends it when the turn ends (`queued`). The
@@ -256,7 +256,7 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts`, `chat-threads.
   same checkout, so it avoids git writes while another thread runs a turn. The only `busy`
   left is archiving a running thread. In setup the message route is 409 `setup_incomplete`. A
   pause does not block the chat, because the chat must be able to resume the loop.
-- **Live sessions (D-101).** Each thread runs one long-lived harness process, started on the
+- **Live sessions (D-107).** Each thread runs one long-lived harness process, started on the
   thread's first turn and kept between turns. A turn ends on the harness's own event (the
   Claude Code `result`, the Codex `turn/completed`, the OpenCode `session.idle`), never on
   process exit, and a foreground subagent keeps its turn open. A background task outlives the
@@ -268,7 +268,7 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts`, `chat-threads.
   and keeps the process and session; if the harness does not take the interrupt, the tree is
   killed and the session id kept (D-048).
 - **Stall.** A live session does not stop a quiet turn while a subagent or background call
-  is open (D-101). It emits `coordinator.progress` with the call's elapsed and quiet time;
+  is open (D-107). It emits `coordinator.progress` with the call's elapsed and quiet time;
   the watchdog still stops a quiet turn with no open subagent. Loop runs keep D-048.
 - **History.** Append-only JSONL in the Project's `coordinator/` folder
   (`<HARNESSD_HOME>/coordinator/<repo id>/` without a Project): Main in `thread.jsonl`
@@ -277,7 +277,7 @@ Code: `packages/daemon/src/coordinator/chat.ts`, `chat-store.ts`, `chat-threads.
   skipped with one log line. A turn the previous daemon left open settles its running calls
   as `interrupted` and writes a failed turn record before the first new message.
 - **Compaction.** A live session uses the harness's own compaction, and its compaction
-  event is written as one `compaction` record without dropping the session (D-101). The
+  event is written as one `compaction` record without dropping the session (D-107). The
   per-turn transport keeps the D-074 rule: after a turn whose last usage event is at or
   over `CONTEXT_BUDGET = 150000` (input plus cache read plus cache write), the chat runs one
   summary turn on the same thread's session, drops the session id, writes a `compaction`

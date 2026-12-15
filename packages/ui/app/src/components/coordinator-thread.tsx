@@ -509,7 +509,7 @@ export function useCoordinatorThread(
       events.subscribe("coordinator.usage", (usage) => {
         if (alive && mine(usage)) setState((s) => applyUsage(s, usage));
       }),
-      // A quiet subagent's progress (D-101): ephemeral, the latest one per call wins.
+      // A quiet subagent's progress (D-107): ephemeral, the latest one per call wins.
       events.subscribe("coordinator.progress", (progress) => {
         if (!alive || !mine(progress)) return;
         const heard = Date.now() - progress.idleMs;
@@ -1195,7 +1195,7 @@ function OwnerBubble({
 }
 
 /**
- * How a message sent during a turn reached it (D-101, MET-1055): an icon and words, never
+ * How a message sent during a turn reached it (D-107, MET-1055): an icon and words, never
  * colour alone. Queued stays until the turn it waits for starts; steered stays as a record.
  */
 function DeliveryMark({ delivery }: { delivery: "queued" | "steered" }) {

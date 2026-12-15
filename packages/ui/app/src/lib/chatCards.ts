@@ -318,7 +318,7 @@ interface TurnTiming {
   startedAt?: number;
   endedAt?: number;
   state?: "ended" | "stopped" | "failed";
-  /** D-101: the harness started this turn by itself, after an earlier one ended. */
+  /** D-107: the harness started this turn by itself, after an earlier one ended. */
   origin?: "background";
 }
 

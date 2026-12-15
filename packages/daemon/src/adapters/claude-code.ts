@@ -178,7 +178,7 @@ export function claudeArgs(task: Task, options: ClaudeCodeOptions = {}, cwd?: st
 }
 
 /**
- * Builds the argv for a live Claude Code stream-json session (D-101): the prompt arrives as
+ * Builds the argv for a live Claude Code stream-json session (D-107): the prompt arrives as
  * user messages on stdin, and the process stays between turns. A resumed session adds
  * `--resume <id>`. The D-031 isolation flags and the D-076/D-077 full toolset stay: no
  * `--tools` or `--disallowedTools`, no owner settings.

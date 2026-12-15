@@ -63,10 +63,10 @@ import { configOnHarness } from "./limits.ts";
 /** After a turn at or over this context size, the thread compacts (D-074). No config key. */
 export const CONTEXT_BUDGET = 150_000;
 
-/** An idle live session is stopped after this long, and the next message resumes it (D-101). */
+/** An idle live session is stopped after this long, and the next message resumes it (D-107). */
 export const CHAT_SESSION_IDLE_MS = 30 * 60_000;
 
-/** The D-033 safe point waits this long for open background tasks before stopping them (D-101). */
+/** The D-033 safe point waits this long for open background tasks before stopping them (D-107). */
 export const CHAT_UPDATE_WAIT_MS = 2 * 60 * 60_000;
 
 /**
@@ -165,7 +165,7 @@ export interface CoordinatorChatOptions {
   /** Adds `--dangerously-skip-permissions` to the live session (D-076). */
   skipPermissions?: boolean;
   /**
-   * The live session factory (D-101). The daemon passes the Claude Code live session; tests
+   * The live session factory (D-107). The daemon passes the Claude Code live session; tests
    * inject a fake. Unset or `false` keeps today's per-turn transport for every harness.
    */
   session?: ChatSessionFactory | false;
@@ -194,7 +194,7 @@ interface ThreadChat {
   }>;
   /**
    * Starts one survey and proposal turn (MET-460, D-074). A running turn is steered or
-   * queued like any other message (D-101).
+   * queued like any other message (D-107).
    */
   proposeLinear(): Promise<CoordinatorMessageAccepted>;
   /**
@@ -217,7 +217,7 @@ interface ThreadChat {
    * the MET-1025 window, before and types reads.
    */
   history(query?: number | HistoryQuery): Promise<CoordinatorMessagesView>;
-  /** Kills the requested thread's turn, or interrupts it and keeps the live session (D-101). */
+  /** Kills the requested thread's turn, or interrupts it and keeps the live session (D-107). */
   stop(input: CoordinatorStopRequest): Promise<{ turnId: string; stopped: true }>;
   /** The ctl shim the chat uses, when the running CLI was resolved. */
   ctlCommand(): CtlCommand | undefined;
@@ -253,7 +253,7 @@ interface OpenCall {
   args: unknown;
   /** D-083: the call's kind fields, kept so an interrupted settle carries them too. */
   meta: ToolMeta;
-  /** D-101: the harness runs this call in the background, so it may outlive the turn. */
+  /** D-107: the harness runs this call in the background, so it may outlive the turn. */
   background?: boolean;
 }
 
@@ -272,12 +272,12 @@ function toolMeta(event: ToolMeta): ToolMeta {
 interface LiveTurn {
   turnId: string;
   messageId: string;
-  /** D-101: an owner message or a harness-started background turn. */
+  /** D-107: an owner message or a harness-started background turn. */
   origin: "owner" | "background";
   harness: HarnessId;
   /** The harness's adapter; a live session uses it only as a cold-start fallback. */
   adapter: HarnessAdapter;
-  /** D-101: this turn runs on the thread's live session when one is available. */
+  /** D-107: this turn runs on the thread's live session when one is available. */
   live: boolean;
   /** The resolved coordinator agent, for the live session's model and effort. */
   agent: ResolvedAgentConfig;
@@ -300,7 +300,7 @@ interface LiveTurn {
   finish: () => void;
 }
 
-/** One owner message waiting for the running turn to end (D-101). */
+/** One owner message waiting for the running turn to end (D-107). */
 interface QueuedMessage {
   text: string;
   messageId: string;
@@ -697,15 +697,15 @@ function createThreadChat(
   const { command: ctlCommand, error: shimError } = ctl;
   const { workspace: vaultDir } = vaultDirs(options.globalDir, options.repoDir, options.projectDir);
   let current: LiveTurn | undefined;
-  /** The harness-started turn that is recording a background task's report (D-101). */
+  /** The harness-started turn that is recording a background task's report (D-107). */
   let background: LiveTurn | undefined;
-  /** The thread's live harness process, when its harness keeps one (D-101). */
+  /** The thread's live harness process, when its harness keeps one (D-107). */
   let session: ChatSession | undefined;
   /** The harness, model and effort the live process was started with. */
   let sessionKey: string | undefined;
-  /** Owner messages held until the running turn ends (D-101). */
+  /** Owner messages held until the running turn ends (D-107). */
   const queued: QueuedMessage[] = [];
-  /** Background calls that outlived their turn, for the 2-hour safe-point stop (D-101). */
+  /** Background calls that outlived their turn, for the 2-hour safe-point stop (D-107). */
   const backgroundCalls = new Map<
     string,
     { call: OpenCall; turnId: string; session: ChatSession | undefined }
@@ -880,7 +880,7 @@ function createThreadChat(
   /** Every call still running in this turn settles as interrupted before the end record. */
   async function settleOpenCalls(t: ThreadStore, live: LiveTurn, all = false): Promise<void> {
     for (const [callId, call] of live.openCalls) {
-      // D-101: a live session keeps a background task open past the turn; its own result
+      // D-107: a live session keeps a background task open past the turn; its own result
       // arrives in a harness-started turn later. The background stop settles it instead.
       if (!all && live.live && call.background === true) {
         backgroundCalls.set(callId, { call, turnId: live.turnId, session });
@@ -1138,11 +1138,11 @@ function createThreadChat(
     await previous.stop();
   }
 
-  /** One turn on today's per-turn CLI process (Codex and OpenCode, D-101). */
+  /** One turn on today's per-turn CLI process (Codex and OpenCode, D-107). */
   async function runTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
     try {
       const { prompt, resume } = await prepareTurn(t, live, text);
-      // D-101: a switch to the per-turn transport reaps the thread's live Claude Code
+      // D-107: a switch to the per-turn transport reaps the thread's live Claude Code
       // process, so a later switch back starts a new cold session, not the old conversation.
       await reapLiveSession();
       const task: Task = {
@@ -1181,7 +1181,7 @@ function createThreadChat(
   }
 
   /**
-   * One turn on the thread's live session (D-101). The turn ends on the harness result,
+   * One turn on the thread's live session (D-107). The turn ends on the harness result,
    * handled by onSessionEvent, never on this function's return.
    */
   async function runLiveTurn(t: ThreadStore, live: LiveTurn, text: string): Promise<void> {
@@ -1209,7 +1209,7 @@ function createThreadChat(
     armIdle();
   }
 
-  /** The thread's live session, started or restarted for this turn (D-101). */
+  /** The thread's live session, started or restarted for this turn (D-107). */
   async function ensureSession(t: ThreadStore, live: LiveTurn): Promise<ChatSession | undefined> {
     if (typeof options.session !== "function") {
       await reapLiveSession();
@@ -1218,7 +1218,7 @@ function createThreadChat(
     const { model, effort } = configOnHarness(live.agent, live.harness);
     const key = `${live.harness}|${model ?? ""}|${effort ?? ""}`;
     if (session !== undefined && sessionKey !== key) await reapLiveSession();
-    // A process that exited on its own is a lost session (D-101). Do not restart the same
+    // A process that exited on its own is a lost session (D-107). Do not restart the same
     // object: its argv and env are from the old turn. A new session resumes from the meta.
     if (session !== undefined && !session.live()) {
       session = undefined;
@@ -1302,7 +1302,7 @@ function createThreadChat(
         ...(sessionId === undefined ? {} : { sessionId }),
         contextTokens: live.contextTokens ?? t.meta.contextTokens,
       });
-      // D-101: a live session uses the harness's own compaction. The D-074 summary turn
+      // D-107: a live session uses the harness's own compaction. The D-074 summary turn
       // stays for the per-turn transport (Codex and OpenCode).
       if (
         !live.live &&
@@ -1350,7 +1350,7 @@ function createThreadChat(
     armIdle();
   }
 
-  /** Starts the turn one queued message was waiting for (D-101). */
+  /** Starts the turn one queued message was waiting for (D-107). */
   async function startQueuedTurn(
     t: ThreadStore,
     next: QueuedMessage,
@@ -1386,7 +1386,7 @@ function createThreadChat(
   }
 
   /**
-   * Routes one live session event to the owner turn or the harness-started turn (D-101).
+   * Routes one live session event to the owner turn or the harness-started turn (D-107).
    * One queue keeps a fast event stream from interleaving store appends.
    */
   function onSessionEvent(t: ThreadStore, event: ChatSessionEvent, owner?: ChatSession): void {
@@ -1423,7 +1423,7 @@ function createThreadChat(
           return;
         }
         if (event.exit !== undefined) {
-          // A process that exits between turns is a lost session (D-101); its background
+          // A process that exits between turns is a lost session (D-107); its background
           // tasks are over, so they settle interrupted, and the next turn starts with
           // --resume.
           for (const [callId, entry] of backgroundCalls) {
@@ -1451,7 +1451,7 @@ function createThreadChat(
       });
   }
 
-  /** A harness-started turn: a task result or a notification that begins a new turn (D-101). */
+  /** A harness-started turn: a task result or a notification that begins a new turn (D-107). */
   async function startBackgroundTurn(t: ThreadStore): Promise<void> {
     if (background !== undefined || current !== undefined) return;
     const chosen = chooseHarnessOrLast(t);
@@ -1476,7 +1476,7 @@ function createThreadChat(
     return chooseHarness();
   }
 
-  /** Records a harness compaction line as the thread's compaction item (D-101). */
+  /** Records a harness compaction line as the thread's compaction item (D-107). */
   async function recordCompaction(t: ThreadStore, summary: string): Promise<void> {
     const before = t.items.filter((item) => item.type === "compaction").at(-1)?.seq ?? 0;
     const replaced = t.items.filter((item) => item.seq > before);
@@ -1497,7 +1497,7 @@ function createThreadChat(
     });
   }
 
-  /** Stops the live process after the idle window, keeping the session id (D-101). */
+  /** Stops the live process after the idle window, keeping the session id (D-107). */
   function armIdle(): void {
     clearTimeout(idleTimer);
     idleTimer = undefined;
@@ -1526,7 +1526,7 @@ function createThreadChat(
   }
 
   /**
-   * The self-update safe point (D-033, D-101): open background tasks past the 2-hour bound are
+   * The self-update safe point (D-033, D-107): open background tasks past the 2-hour bound are
    * stopped and recorded as interrupted, so the update is not held forever.
    */
   async function expireLongBackground(): Promise<void> {
@@ -1590,7 +1590,7 @@ function createThreadChat(
    * messages, so a compaction never stalls the chat.
    */
   async function summaryTurn(t: ThreadStore, live: LiveTurn): Promise<string | undefined> {
-    // A live session compacts itself; the summary turn is the per-turn transport's (D-101).
+    // A live session compacts itself; the summary turn is the per-turn transport's (D-107).
     if (live.live) return undefined;
     const sessionId = t.meta.sessionId;
     if (sessionId === undefined) return undefined;
@@ -1662,7 +1662,7 @@ function createThreadChat(
       }
       return previous.answer;
     }
-    // A second POST in one tick is not busy any more (D-101): it waits for the first user
+    // A second POST in one tick is not busy any more (D-107): it waits for the first user
     // item to be durable, then steers or queues like any message during a turn (R1).
     const reserved = admission;
     if (reserved !== undefined && reserved.key !== input.idempotencyKey) {
@@ -1701,7 +1701,7 @@ function createThreadChat(
     admission = reservation;
     try {
       const t = await loaded();
-      // D-101: a message during a turn is accepted, never refused. Codex steers with
+      // D-107: a message during a turn is accepted, never refused. Codex steers with
       // turn/steer, Claude Code takes it on stdin; OpenCode queues it through prompt.
       let delivery: CoordinatorMessageDelivery = "steered";
       if (running !== undefined) {
@@ -1888,7 +1888,7 @@ function createThreadChat(
     }
     if (live.live && session?.live()) {
       live.stopRequested = true;
-      // D-101: interrupt the requested turn and keep the process and session alive. A
+      // D-107: interrupt the requested turn and keep the process and session alive. A
       // turn with an open background task is never killed with the tree.
       const hasBackground = session.backgroundOpen();
       const interrupted = await session.interrupt().catch(() => false);
@@ -1956,7 +1956,7 @@ function createThreadChat(
     await turnRecord(t, openTurn.turnId, "failed", "daemon restarted", openTurn.origin);
   }
 
-  /** Stops the live process on archive and keeps the session id for a later resume (D-101). */
+  /** Stops the live process on archive and keeps the session id for a later resume (D-107). */
   async function reap(): Promise<void> {
     clearTimeout(idleTimer);
     idleTimer = undefined;
@@ -2184,7 +2184,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
   return {
     ctlCommand: main.ctlCommand,
     mainRunning: main.running,
-    // D-101: D-033's safe point waits for any thread's turn and any open background task.
+    // D-107: D-033's safe point waits for any thread's turn and any open background task.
     running: () => allChats().some((chat) => chat.running()),
     turnId: () =>
       allChats()
@@ -2223,7 +2223,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
     recordActivity,
     linearConnected() {
       return serialize(() => {
-        // D-095: the notice lands in Main even while Main runs a turn (D-101).
+        // D-095: the notice lands in Main even while Main runs a turn (D-107).
         return main.linearConnected(main.running());
       });
     },
@@ -2262,7 +2262,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       return serialize(async () => {
         const row = mutableThread(id);
         const { chat, store } = resolveNamed(id);
-        // D-099: archive of the running thread is refused. D-101: every other thread may
+        // D-099: archive of the running thread is refused. D-107: every other thread may
         // keep running; archive only reaps this thread's live process.
         if (chat.running()) busy(id);
         if (archived === (row.archivedAt !== null)) return row;
@@ -2289,7 +2289,7 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         const row = find(input.threadId);
         if (row.archivedAt !== null)
           throw new HttpError(409, "archived", "This thread is archived.");
-        // D-101: each thread admits its own turn. A post to another thread never 409s busy.
+        // D-107: each thread admits its own turn. A post to another thread never 409s busy.
         return chatFor(row.id).post(input);
       });
     },

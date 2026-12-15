@@ -29,7 +29,7 @@ test("the durability map marks log, job and stored chat items durable", () => {
     // D-083: a finished reasoning block replays; the running token totals are state.
     "coordinator.reasoning": "durable",
     "coordinator.usage": "ephemeral",
-    // D-101: a quiet subagent's live progress is state, never stored.
+    // D-107: a quiet subagent's live progress is state, never stored.
     "coordinator.progress": "ephemeral",
     // The question and answer items are stored in the thread and replay (MET-315).
     "coordinator.question": "durable",
@@ -124,7 +124,7 @@ test("coordinator.usage is accepted, ephemeral and no snapshot channel (D-083)",
   assert.equal(isSnapshotEvent(usage.type), false);
 });
 
-test("coordinator.progress carries a quiet subagent's live progress (D-101)", () => {
+test("coordinator.progress carries a quiet subagent's live progress (D-107)", () => {
   const progress: ServerEvent = {
     type: "coordinator.progress",
     data: {

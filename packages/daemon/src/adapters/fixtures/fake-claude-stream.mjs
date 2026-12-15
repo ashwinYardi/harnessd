@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Stand-in for a live `claude -p --input-format stream-json --output-format stream-json` run
-// in the coordinator chat tests (D-101). It reads one user message per stdin line and writes
+// in the coordinator chat tests (D-107). It reads one user message per stdin line and writes
 // stream-json lines, the way the harness does, and it stays alive for the next message.
 //
 // FAKE_CLAUDE_STREAM_MODE:

@@ -193,7 +193,7 @@ export function CoordinatorComposer({
   const input = useRef<HTMLTextAreaElement>(null);
   const sendNow = () => {
     const trimmed = text.trim();
-    // A send during a turn is taken too: the daemon steers or queues it (D-101). The
+    // A send during a turn is taken too: the daemon steers or queues it (D-107). The
     // stored draft stays until the route's 202 clears it, so a failed send keeps it.
     if (trimmed === "" || disabled) return;
     setTextState("");

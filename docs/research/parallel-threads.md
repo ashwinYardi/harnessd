@@ -10,7 +10,7 @@ This note adds the question the earlier notes left open: how threads run at the
 same time, how a message during a turn steers or queues, and how a background
 subagent outlives its turn.
 
-The design question is D-101: each coordinator thread should keep its own live
+The design question is D-107: each coordinator thread should keep its own live
 harness process, not start one CLI process per turn, so parallel turns, steer
 and background reports are the harness's own behavior rather than a daemon
 imitation.
@@ -124,7 +124,7 @@ imitation.
 - **Parallel workspaces.** Conductor runs Claude Code, Codex, Cursor, OpenCode
   and other agents in parallel, each in its own workspace and git worktree.
   Parallelism is at the workspace level, so two agents never edit the same
-  checkout. That is a different answer from D-101, which keeps one checkout and
+  checkout. That is a different answer from D-107, which keeps one checkout and
   accepts concurrent edits across coordinator threads.
   [Conductor](https://www.conductor.build/)
   [Parallel agents](https://www.conductor.build/docs/concepts/parallel-agents)
@@ -167,6 +167,6 @@ thread**, started on the thread's first turn and kept between turns.
   a lost session, restarted with the stored session id.
 - Chat turns stay outside `max_runs` and `max_concurrent`.
 - This part builds Claude Code only. Codex app-server and OpenCode serve keep
-  today's per-turn transport until the next part (D-101, docs/PARITY.md).
+  today's per-turn transport until the next part (D-107, docs/PARITY.md).
 
-See [D-101](../decisions/D-101-parallel-coordinator-threads.md).
+See [D-107](../decisions/D-107-parallel-coordinator-threads.md).

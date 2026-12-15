@@ -200,7 +200,7 @@ function fakeAdapter(id: HarnessId = "claude-code") {
   return { adapter, runs };
 }
 
-/** A live session a test drives (D-101): the owner and background turns are pushed by hand. */
+/** A live session a test drives (D-107): the owner and background turns are pushed by hand. */
 class FakeSession implements ChatSession {
   readonly options: ChatSessionOptions;
   readonly sent: string[] = [];
@@ -424,7 +424,7 @@ function makeChat(options: {
   project?: { dir: string; name: string };
   /** The coordinator harness at each post, for a switch between turns. */
   harnessNow?: () => HarnessId;
-  /** A live session factory; a test that drives live turns passes one (D-101). */
+  /** A live session factory; a test that drives live turns passes one (D-107). */
   session?: ChatSessionFactory | false;
   sessionIdleMs?: number;
   sessionStallMs?: number;
@@ -594,7 +594,7 @@ test("the history survives a reload from the harnessd home", async () => {
   assert.equal((history.items[1] as { text: string }).text, "Remembered.");
 });
 
-test("a message during a turn is accepted and queued, then sent when the turn ends (D-101)", async () => {
+test("a message during a turn is accepted and queued, then sent when the turn ends (D-107)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo });
   await h.chat.post({ text: "First.", idempotencyKey: "key-busy-1" });
@@ -629,7 +629,7 @@ test("two POSTs in one tick with the same key share one turn and one run", async
   await idle(h.chat);
 });
 
-test("two POSTs in one tick with different keys start one turn and queue the other (D-101)", async () => {
+test("two POSTs in one tick with different keys start one turn and queue the other (D-107)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo });
   const first = h.chat.post({ text: "First.", idempotencyKey: "key-race-a" });
@@ -714,7 +714,7 @@ test("the adoption turn runs while the Project is in setup; a normal message sti
   await idle(h.chat);
 });
 
-test("proposeLinear starts the survey turn and steers or queues a second one (MET-460, D-101)", async () => {
+test("proposeLinear starts the survey turn and steers or queues a second one (MET-460, D-107)", async () => {
   const { home, repo } = await tempRoot();
   const h = makeChat({ home, repo });
   const started = await h.chat.proposeLinear();
@@ -1150,7 +1150,7 @@ test("a harness switch starts cold from the last summary", async () => {
     ready: () => true,
     cliBin: join(home, "cli", "bin.js"),
     nodePath: process.execPath,
-    // This test checks the per-turn cold-summary path, not the live session (D-101).
+    // This test checks the per-turn cold-summary path, not the live session (D-107).
     session: false,
     env: { HARNESSD_HOME: home },
     store,
@@ -1451,8 +1451,8 @@ test("a new thread is named from its first owner message after the first turn", 
   assert.equal(await named(), "Release prep");
 });
 
-// D-101: two threads run turns at once on their own live sessions.
-test("two threads run turns at once and neither refuses the other (D-101)", async () => {
+// D-107: two threads run turns at once on their own live sessions.
+test("two threads run turns at once and neither refuses the other (D-107)", async () => {
   const { home, repo } = await tempRoot();
   const live = fakeSessions();
   const h = makeChat({ home, repo, session: live.factory });
@@ -1487,7 +1487,7 @@ test("two threads run turns at once and neither refuses the other (D-101)", asyn
   const { topicSession, mainSession } = pair;
   assert.equal(topicSession.busy(), true);
   assert.equal(mainSession.busy(), true);
-  // The turn ends on the harness result, and the process stays (D-101).
+  // The turn ends on the harness result, and the process stays (D-107).
   topicSession.finish("Topic reply.");
   mainSession.finish("Main reply.");
   await waitForAsync(() => hasAssistant(h, topic.id, "Topic reply."), 2_000, "the topic reply");
@@ -1508,7 +1508,7 @@ test("two threads run turns at once and neither refuses the other (D-101)", asyn
   assert.equal(mainSession.live(), true);
 });
 
-test("a message during a live turn is steered to the running process (D-101)", async () => {
+test("a message during a live turn is steered to the running process (D-107)", async () => {
   const { home, repo } = await tempRoot();
   const live = fakeSessions();
   const h = makeChat({ home, repo, session: live.factory });
@@ -1527,7 +1527,7 @@ test("a message during a live turn is steered to the running process (D-101)", a
   await idle(h.chat);
 });
 
-test("a background task reports into the thread after the turn, as a background turn (D-101)", async () => {
+test("a background task reports into the thread after the turn, as a background turn (D-107)", async () => {
   const { home, repo } = await tempRoot();
   const live = fakeSessions();
   const h = makeChat({ home, repo, session: live.factory });
@@ -1594,7 +1594,7 @@ async function hasAssistant(h: Harness, threadId: string, text: string): Promise
   return items.some((item) => item.type === "assistant" && item.text === text);
 }
 
-test("the idle reap stops the live process and the next message resumes it (D-101)", async () => {
+test("the idle reap stops the live process and the next message resumes it (D-107)", async () => {
   const { home, repo } = await tempRoot();
   const live = fakeSessions();
   const h = makeChat({ home, repo, session: live.factory, sessionIdleMs: 30 });
@@ -1611,7 +1611,7 @@ test("the idle reap stops the live process and the next message resumes it (D-10
   await idle(h.chat);
 });
 
-test("an open background task blocks the idle reap until its notification (D-101, R1)", async () => {
+test("an open background task blocks the idle reap until its notification (D-107, R1)", async () => {
   const { home, repo } = await tempRoot();
   const live = fakeSessions();
   const h = makeChat({ home, repo, session: live.factory, sessionIdleMs: 30 });
@@ -1652,7 +1652,7 @@ test("an open background task blocks the idle reap until its notification (D-101
   await new Promise((resolve) => setTimeout(resolve, 50));
 });
 
-test("a quiet subagent's progress reaches the stream and does not end the turn (D-101)", async () => {
+test("a quiet subagent's progress reaches the stream and does not end the turn (D-107)", async () => {
   const { home, repo } = await tempRoot();
   const live = fakeSessions();
   const h = makeChat({ home, repo, session: live.factory });
@@ -1679,7 +1679,7 @@ test("a quiet subagent's progress reaches the stream and does not end the turn (
   await idle(h.chat);
 });
 
-test("stop interrupts a live turn and keeps the process and session (D-101)", async () => {
+test("stop interrupts a live turn and keeps the process and session (D-107)", async () => {
   const { home, repo } = await tempRoot();
   const live = fakeSessions();
   const h = makeChat({ home, repo, session: live.factory });
@@ -1910,7 +1910,7 @@ test("a switch to a harness with no live session reaps the live process and a sw
     repo,
     harnessNow: () => harness,
     adapters: { "claude-code": claude.adapter, codex: codex.adapter },
-    // A harness whose factory declines keeps today's per-turn transport (D-101).
+    // A harness whose factory declines keeps today's per-turn transport (D-107).
     session: (options) => (options.harness === "codex" ? undefined : live.factory(options)),
   });
   await h.chat.post({ text: "One.", idempotencyKey: "key-switch-live-1" });

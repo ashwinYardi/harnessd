@@ -161,7 +161,7 @@ test("a reasoning item and a labelled tool item are thread items (D-083)", () =>
   assert.equal(old.type === "tool" && old.kind, undefined);
 });
 
-test("an old user item with no delivery field still parses (D-101)", () => {
+test("an old user item with no delivery field still parses (D-107)", () => {
   // A line a previous daemon wrote: no delivery on the user item and no origin on the turn.
   const oldUser = JSON.parse(
     '{"seq":1,"v":1,"id":"u1","at":"2026-01-01T00:00:00.000Z","turnId":"t1","type":"user","text":"old"}',
