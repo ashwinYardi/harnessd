@@ -166,6 +166,19 @@ test("a tool row is one line with a mark, a label and a duration, and its output
   expect(row?.querySelector('[data-slot="activity-preview"]')).toBeNull();
 });
 
+test("a tool row press is a button press: scale 0.97 over --dur-press, not the hover time (QA C2)", async () => {
+  await show(fold([call("run", "Bash", "Ran pnpm test", { result: "ok" })]), false);
+  await click(q('[data-slot="coordinator-thinking"] button'));
+  const line = q('[data-slot="activity-tool"]')?.querySelector("button");
+  const cls = line?.className ?? "";
+  expect(cls).toContain("active:scale-[0.97]");
+  expect(cls).not.toContain("active:scale-[0.99]");
+  expect(cls).toContain("scale_var(--dur-press)_var(--ease-out)");
+  expect(cls).not.toMatch(/(^|\s)duration-\(--dur-hover\)/);
+  expect(cls).toContain("motion-reduce:transition-none");
+  expect(cls).toContain("motion-reduce:active:scale-100");
+});
+
 test("an error shows its mark and its word, not colour alone", async () => {
   await show(
     fold([call("run", "Bash", "Ran pnpm lint", { status: "error", result: "boom" })]),

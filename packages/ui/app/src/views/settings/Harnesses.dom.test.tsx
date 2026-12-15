@@ -281,6 +281,27 @@ test("before the first limit read answers, each card shows a skeleton", async ()
   expect(section("codex").querySelector("[data-slot=limit-loading]")).toBeNull();
 });
 
+test("while the harness list loads, a visible line says what is loading next to the skeleton (QA C1)", async () => {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((done) => {
+    release = done;
+  });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    if (new URL(String(input), "http://x").pathname === "/api/harnesses") await gate;
+    return fetchStub(input);
+  });
+  await render();
+  const loading = container?.querySelector<HTMLElement>("[data-slot=harnesses-loading]");
+  expect(loading).not.toBeNull();
+  expect(loading?.getAttribute("aria-hidden")).toBeNull();
+  expect(loading?.getAttribute("aria-busy")).toBe("true");
+  const status = loading?.querySelector('[role="status"]');
+  expect(status?.textContent).toBe("Checking the harnesses");
+  release();
+  await settle();
+  expect(container?.querySelector("[data-slot=harnesses-loading]")).toBeNull();
+});
+
 /** The Limits section of one harness card. */
 const section = (id: string): HTMLElement => {
   const el = container?.querySelector<HTMLElement>(`section[aria-labelledby="limits-${id}"]`);

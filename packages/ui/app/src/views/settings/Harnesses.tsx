@@ -1360,9 +1360,15 @@ export function Harnesses({
 
   if (cards.status === "loading") {
     return (
-      <div className="grid gap-3" aria-hidden="true">
-        <Skeleton className="h-64" shape="card" />
-        <Skeleton className="h-64" shape="card" />
+      <div aria-busy="true" className="grid gap-3" data-slot="harnesses-loading">
+        <p className="flex items-center gap-2 text-muted-foreground text-xs" role="status">
+          <Spinner />
+          Checking the harnesses
+        </p>
+        <div aria-hidden="true" className="grid gap-3">
+          <Skeleton className="h-24" shape="card" />
+          <Skeleton className="h-24" shape="card" />
+        </div>
       </div>
     );
   }
