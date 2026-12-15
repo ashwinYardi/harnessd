@@ -8,21 +8,10 @@ import { fileURLToPath } from "node:url";
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const PRESETS = ["coordinator", "backend", "frontend", "qa", "reviewer", "advisor"];
 const PRESET_SET = new Set(PRESETS);
-
-/** Files the frontend part still moves to kind checks or dynamic roles (MET-1064). */
-const TEMPORARY_UI_ALLOWLIST = new Set([
-  "packages/ui/app/src/views/Board.tsx",
-  "packages/ui/app/src/views/Team.tsx",
-  "packages/ui/app/src/views/MemberSheet.tsx",
-  "packages/ui/app/src/views/settings/team.ts",
-  "packages/ui/app/src/components/studio/TeamPanel.tsx",
-  "packages/ui/app/src/components/coordinator-thread.tsx",
-  "packages/ui/app/src/lib/log.ts",
-  "packages/ui/app/src/lib/chatCards.ts",
-]);
+const KIND_SET = new Set(["builder", "reviewer", "qa", "advisor", "coordinator"]);
 
 /** The preset module is the one source file that names a fixed role. */
-const ALLOWED = new Set(["packages/shared/src/roles.ts", ...TEMPORARY_UI_ALLOWLIST]);
+const ALLOWED = new Set(["packages/shared/src/roles.ts"]);
 
 /** Replaces comments with spaces, keeping string literals and line numbers (D-101 scan). */
 function stripComments(text: string): string {
@@ -75,6 +64,7 @@ const NAME_ENDING = /(?:^|[^A-Za-z0-9_$])(?:name|agentName|agent)\s*$/;
 const NAME_STARTING = /^\s*(?:[A-Za-z_$][\w$]*\??\.)*(?:name|agentName|agent)\b/;
 const COMPARE = /(===|!==|==|!=)/g;
 const LEGACY = /\b(AGENT_ROLES|PART_ROLES|isAgentRole|isPartRole)\b/g;
+const PRESET_LIST = /\[\s*(?:["'][^"']*["']\s*,\s*)+["'][^"']*["']\s*,?\s*\]/g;
 const SWITCH_ROLE = /\bswitch\s*\(([^)]*\brole\w*\b[^)]*)\)/;
 const FIXED_STAGE_ARG = /\b(agentForRole|resolveAgentConfig)\s*\(\s*[^,]+,\s*["']([^"']+)["']/g;
 
@@ -88,6 +78,15 @@ function violationsOf(path: string, text: string): string[] {
     out.push(`${path}:${lineOf(index)}: ${why}: ${(original[lineOf(index) - 1] ?? "").trim()}`);
 
   for (const m of code.matchAll(LEGACY)) report(m.index ?? 0, `uses ${m[1]}`);
+
+  // A fixed list of preset names, such as a role filter or a role order. A kind list
+  // shares the names coordinator, qa and reviewer, so only a role-only name marks it.
+  for (const m of code.matchAll(PRESET_LIST)) {
+    const names = [...(m[0] ?? "").matchAll(/["']([^"']+)["']/g)].map((n) => n[1] ?? "");
+    if (names.some((n) => PRESET_SET.has(n) && !KIND_SET.has(n))) {
+      report(m.index ?? 0, "lists fixed role names");
+    }
+  }
 
   for (const m of code.matchAll(FIXED_STAGE_ARG)) {
     if (PRESET_SET.has(m[2] ?? "")) {
@@ -149,6 +148,10 @@ test("the role-name scan catches comparisons and fixed role tables", () => {
   assert.equal(violationsOf("x.ts", `if ("reviewer" !== found.name) go();`).length, 1);
   assert.equal(violationsOf("x.ts", `if (agent === "coordinator") go();`).length, 1);
   assert.equal(violationsOf("x.ts", `if (agent.kind === "coordinator") go();`).length, 0);
+  assert.equal(violationsOf("x.ts", `const ROLES = ["coordinator", "backend", "qa"];`).length, 1);
+  assert.equal(violationsOf("x.ts", `const KINDS = ["coordinator", "builder", "qa"];`).length, 0);
+  assert.equal(violationsOf("x.ts", `const pair = ["backend", "frontend"];`).length, 1);
+  assert.equal(violationsOf("x.ts", `const xs = ["a", "qa", "b"];`).length, 0);
 });
 
 async function sourceFiles(dir: string): Promise<string[]> {
@@ -175,7 +178,7 @@ async function sourceFiles(dir: string): Promise<string[]> {
   return out;
 }
 
-test("no source outside the presets and the temporary UI allowlist compares fixed role names (MET-1064)", async () => {
+test("no source outside the presets module compares fixed role names (MET-1064, MET-1065)", async () => {
   const roots = [
     "packages/cli/src",
     "packages/daemon/src",
@@ -197,11 +200,4 @@ test("no source outside the presets and the temporary UI allowlist compares fixe
     [],
     `Fixed role names found outside the presets:\n${findings.join("\n")}`,
   );
-});
-
-test("the temporary UI allowlist still names real files", async () => {
-  for (const rel of TEMPORARY_UI_ALLOWLIST) {
-    const text = await readFile(join(ROOT, rel), "utf8");
-    assert.ok(text.length > 0, rel);
-  }
 });

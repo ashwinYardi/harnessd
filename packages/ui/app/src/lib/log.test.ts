@@ -72,6 +72,11 @@ test("logCharacter: loop is the coordinator, a teammate is itself, an unknown so
   assert.deepEqual(logCharacter("loop", []), { name: "coordinator", role: "coordinator" });
 });
 
+test("logCharacter carries a Project role's kind, so its avatar wears the kind's gel (D-101)", () => {
+  const roster = [{ name: "tester", role: "smoke", kind: "qa" as const }];
+  assert.deepEqual(logCharacter("tester", roster), { name: "tester", role: "smoke", kind: "qa" });
+});
+
 const textLine = (text: string) => ({ text });
 
 test("logProject reads the '<name>: ' prefix, longest name first", () => {

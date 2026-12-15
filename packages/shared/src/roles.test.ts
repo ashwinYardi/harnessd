@@ -11,6 +11,7 @@ import {
   resolveRoles,
   roleAllowedSkills,
   roleHasUiArea,
+  rolePresetLook,
   withheldSkillsFor,
 } from "./index.ts";
 
@@ -151,4 +152,16 @@ test("withheldSkillsFor lists the pack skills a role leaves out in pack order", 
   ]);
   assert.deepEqual(withheldSkillsFor([]), [...PACK_SKILL_NAMES]);
   assert.deepEqual(withheldSkillsFor([...PACK_SKILL_NAMES]), []);
+});
+
+test("a role that is not a preset wears its kind's preset look (D-079, D-101)", () => {
+  assert.equal(rolePresetLook("frontend", "builder"), "frontend");
+  assert.equal(rolePresetLook("docs", "builder"), "backend");
+  assert.equal(rolePresetLook("lead", "coordinator"), "coordinator");
+  assert.equal(rolePresetLook("auditor", "reviewer"), "reviewer");
+  assert.equal(rolePresetLook("tester", "qa"), "qa");
+  assert.equal(rolePresetLook("adviser", "advisor"), "reviewer");
+  assert.equal(rolePresetLook("docs"), "backend");
+  // An Object key is not a preset name.
+  assert.equal(rolePresetLook("constructor", "qa"), "qa");
 });

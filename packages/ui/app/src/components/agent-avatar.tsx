@@ -16,7 +16,13 @@
 
 import { createAvatar } from "@dicebear/core";
 import * as openPeeps from "@dicebear/open-peeps";
-import { type AgentRole, CHARACTERS } from "@harnessd/shared";
+import {
+  type AgentRole,
+  CHARACTERS,
+  type PresetRoleName,
+  type RoleKind,
+  rolePresetLook,
+} from "@harnessd/shared";
 import {
   AppWindowIcon,
   CompassIcon,
@@ -95,7 +101,7 @@ const AV_SIZE: Record<AgentAvatarSize, string> = {
 };
 
 /** The role's theatre gel (tokens.md, "Role gels"), the same in both themes. */
-const GEL: Record<AgentRole, string> = {
+const GEL: Record<PresetRoleName, string> = {
   coordinator: "bg-(--gel-coordinator)",
   backend: "bg-(--gel-backend)",
   frontend: "bg-(--gel-frontend)",
@@ -104,7 +110,7 @@ const GEL: Record<AgentRole, string> = {
 };
 
 /** The role's mark, one lucide icon per role (personas.md, "Role colours and marks"). */
-const MARK: Record<AgentRole, typeof CompassIcon> = {
+const MARK: Record<PresetRoleName, typeof CompassIcon> = {
   coordinator: CompassIcon,
   backend: ServerIcon,
   frontend: AppWindowIcon,
@@ -126,6 +132,8 @@ export interface AgentAvatarProps {
   character?: string | undefined;
   /** The agent's role: its gel is the disc and its mark sits on the character. */
   agentRole: AgentRole;
+  /** The role's kind (D-101): a role that is not a preset wears its kind's preset gel. */
+  kind?: RoleKind | undefined;
   /** One of the seven fixed sizes. */
   size: AgentAvatarSize;
   /** The live state (lib/agentState.ts): it picks the face and the shape. */
@@ -327,6 +335,7 @@ export function AgentAvatar({
   name,
   character,
   agentRole,
+  kind,
   size,
   state,
   ringEnter = true,
@@ -336,7 +345,8 @@ export function AgentAvatar({
 }: AgentAvatarProps) {
   const uri = useMemo(() => avatarDataUri(name, state, character), [name, state, character]);
   const track = RING_TRACK[state];
-  const Mark = MARK[agentRole];
+  const look = rolePresetLook(agentRole, kind);
+  const Mark = MARK[look];
   // The lamp scales down with the character; below 40 px the mark gives way to it.
   const small = size < 40;
   // Without stateMotion the ring enters once, at mount, when ringEnter asks for it.
@@ -365,7 +375,7 @@ export function AgentAvatar({
       data-state={state}
       data-slot="agent-avatar"
     >
-      <span className={cn("absolute inset-0 overflow-hidden rounded-full", GEL[agentRole])}>
+      <span className={cn("absolute inset-0 overflow-hidden rounded-full", GEL[look])}>
         <img
           alt=""
           className={cn(
@@ -399,7 +409,7 @@ export function AgentAvatar({
         <span
           className={cn(
             "absolute right-[-3px] bottom-[-3px] grid place-items-center rounded-full text-(--gel-ink) shadow-[0_0_0_2px_var(--surface)]",
-            GEL[agentRole],
+            GEL[look],
             size >= 56 ? "size-5.5" : size >= 40 ? "size-4" : "size-3.5",
           )}
           data-slot="agent-mark"
@@ -499,7 +509,7 @@ export function AgentStateLamp({
 }
 
 /** The role's name as the chip says it (personas.md, "Role colours and marks"). */
-export const ROLE_LABEL: Record<AgentRole, string> = {
+const PRESET_LABEL: Record<PresetRoleName, string> = {
   coordinator: "Coordinator",
   backend: "Backend",
   frontend: "Frontend",
@@ -507,22 +517,38 @@ export const ROLE_LABEL: Record<AgentRole, string> = {
   qa: "QA",
 };
 
+/** A role's name as the chip says it: a preset's own label, any other role its name. */
+export function roleLabel(role: AgentRole): string {
+  const look = rolePresetLook(role);
+  if (look === role) return PRESET_LABEL[look];
+  return role.charAt(0).toUpperCase() + role.slice(1);
+}
+
 /** The role chip: the role's gel fill, gel ink and lucide mark. A role, never a state. */
-export function RoleChip({ agentRole, className }: { agentRole: AgentRole; className?: string }) {
-  const Mark = MARK[agentRole];
+export function RoleChip({
+  agentRole,
+  kind,
+  className,
+}: {
+  agentRole: AgentRole;
+  kind?: RoleKind | undefined;
+  className?: string;
+}) {
+  const look = rolePresetLook(agentRole, kind);
+  const Mark = MARK[look];
   return (
     <span
       className={cn(
         // text-xs is the 12 px meta size; a custom size utility would merge away the ink colour.
         "inline-flex shrink-0 items-center gap-1 rounded-full py-0.5 pr-2 pl-1.5 font-semibold text-(--gel-ink) text-xs leading-none",
-        GEL[agentRole],
+        GEL[look],
         className,
       )}
       data-agent-role=""
       data-slot="role-chip"
     >
       <Mark aria-hidden="true" className="size-3 stroke-[2.25]" />
-      {ROLE_LABEL[agentRole]}
+      {roleLabel(agentRole)}
     </span>
   );
 }

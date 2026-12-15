@@ -9,13 +9,14 @@
 //
 // The sheet reads and saves for itself: the pane keeps the render function it was opened with,
 // so it cannot rely on the Team view's state. `onChanged` tells the Team view to read again.
-import type {
-  HarnessCard,
-  HarnessId,
-  TeamAgent,
-  TeamLayer as TeamLayerRow,
-  TeamLimits,
-  TeamSkill,
+import {
+  type HarnessCard,
+  type HarnessId,
+  type TeamAgent,
+  type TeamLayer as TeamLayerRow,
+  type TeamLimits,
+  type TeamSkill,
+  validateTeam,
 } from "@harnessd/shared";
 import { RotateCwIcon } from "lucide-react";
 import {
@@ -36,16 +37,25 @@ import { HarnessName } from "../components/service-logo.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Input } from "../components/ui/input.tsx";
 import { Kbd } from "../components/ui/kbd.tsx";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "../components/ui/select.tsx";
 import { Skeleton } from "../components/ui/skeleton.tsx";
 import { Spinner } from "../components/ui/spinner.tsx";
 import { Switch } from "../components/ui/switch.tsx";
 import { cn } from "../lib/cn.ts";
 import { tokens } from "../lib/format.ts";
 import { selectedProject } from "../lib/projects.ts";
+import { agentKind, isCoordinator, type RoleRow, roleMap, roleOptions } from "../lib/roles.ts";
 import type { ShellContext } from "../lib/route.ts";
 import {
   readHarnesses,
   readHarnessModels,
+  readRoles,
   readTeam,
   saveTeam,
   saveTokenBudget,
@@ -133,6 +143,8 @@ export function LayerPick({
 
 /** One member's change in a team save; the other rows go out as the sheet read them. */
 interface MemberChange {
+  /** A role from the Project's roles (D-101). */
+  role?: string;
   harness?: HarnessId;
   model?: string;
   effort?: string;
@@ -152,6 +164,8 @@ interface Loaded {
   revision: string | undefined;
   limits: TeamLimits | undefined;
   skills: TeamSkill[] | undefined;
+  /** The Project's roles from GET /api/roles; undefined from an older daemon: the presets. */
+  roles: RoleRow[] | undefined;
   /** The Project the roster came from (review R1): every save below stays bound to it. */
   project: string | undefined;
 }
@@ -384,7 +398,13 @@ export function MemberSheet({
   const load = useCallback(
     async (at = selectedProject()): Promise<Loaded | undefined> => {
       try {
-        const res = await readTeam(at);
+        const [res, roles] = await Promise.all([
+          readTeam(at),
+          readRoles(at).then(
+            (r) => (Array.isArray(r.roles) ? r.roles : undefined),
+            () => undefined,
+          ),
+        ]);
         const agents = res.agents ?? [];
         const loaded: Loaded = {
           agents,
@@ -392,6 +412,7 @@ export function MemberSheet({
           revision: res.revision,
           limits: res.limits,
           skills: res.skills,
+          roles,
           project: at,
         };
         setRead({ status: "ready", ...loaded });
@@ -463,6 +484,7 @@ export function MemberSheet({
   const busyRef = useRef(false);
   // A pick shows at once and is dropped when the route answers.
   const [pick, setPick] = useState<Draft>();
+  const [rolePick, setRolePick] = useState<string>();
 
   // The instruction edits, one per save layer, so a layer switch never loses a draft.
   const [drafts, setDrafts] = useState<Partial<Record<TeamLayer, string>>>({});
@@ -531,7 +553,7 @@ export function MemberSheet({
           row.name === agentName
             ? {
                 name: row.name,
-                role: row.role,
+                role: change.role ?? row.role,
                 harness: change.harness ?? row.harness,
                 model: change.model ?? row.model,
                 ...(change.effort !== undefined ? { effort: change.effort } : {}),
@@ -542,9 +564,23 @@ export function MemberSheet({
               }
             : { name: row.name, role: row.role, harness: row.harness, model: row.model },
         );
+      const rows = rowsFor(read, change);
+      // A role change meets the team check first, against the Project's roles (D-101).
+      if (change.role !== undefined) {
+        const map = roleMap(read.roles);
+        const errors = validateTeam(rows, map === undefined ? {} : { roles: map });
+        const at = rows.findIndex((row) => row.name === agentName);
+        const problem = errors[`${at}.role`] ?? errors.team;
+        if (problem !== undefined) {
+          setNotice({ kind: "error", text: problem });
+          busyRef.current = false;
+          setBusy(false);
+          return false;
+        }
+      }
       try {
         // The save stays in the Project the sheet read (review R1), not the selection now.
-        const res = await saveTeam(rowsFor(read, change), read.revision, sentLayer, read.project);
+        const res = await saveTeam(rows, read.revision, sentLayer, read.project);
         done?.();
         await load(read.project);
         setNotice({
@@ -568,6 +604,7 @@ export function MemberSheet({
         busyRef.current = false;
         setBusy(false);
         setPick(undefined);
+        setRolePick(undefined);
       }
     },
     [agentName, sentLayer, load, onChanged, read],
@@ -650,6 +687,7 @@ export function MemberSheet({
       {agentView && (
         <AgentAvatar
           agentRole={agentView.role}
+          kind={agentView.kind}
           character={agentView.character}
           name={agentView.name}
           size={56}
@@ -660,7 +698,7 @@ export function MemberSheet({
         <span className="team-name block truncate" data-slot="sheet-name">
           {agentName}
         </span>
-        {agentView && <RoleChip agentRole={agentView.role} />}
+        {agentView && <RoleChip agentRole={agentView.role} kind={agentView.kind} />}
         {agentView && (
           <span className="flex items-center gap-1 text-muted-foreground text-xs">
             <HarnessName harness={agentView.harness} />
@@ -890,6 +928,34 @@ export function MemberSheet({
         )}
       </Section>
 
+      <Section hint="from the Project's roles" title="Role">
+        <Select
+          disabled={busy}
+          onValueChange={(next) => {
+            const role = String(next);
+            if (role === member.role) return;
+            setRolePick(role);
+            void saveMember("role", { role }, undefined, () => setRolePick(undefined));
+          }}
+          value={rolePick ?? member.role}
+        >
+          <SelectTrigger aria-label={`Role of ${member.name}`} className="w-fit min-w-40" size="sm">
+            <SelectValue>
+              {(role: string) => (
+                <RoleChip agentRole={role} kind={agentKind({ role }, read.roles)} />
+              )}
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            {roleOptions(read.roles, member.role).map((role) => (
+              <SelectItem key={role} value={role}>
+                <RoleChip agentRole={role} kind={agentKind({ role }, read.roles)} />
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </Section>
+
       <Section title="Harness, model and effort">
         <CardPicks
           agent={member}
@@ -911,7 +977,7 @@ export function MemberSheet({
               ...(clearEffort ? { effort: "" } : {}),
             });
           }}
-          readOnlyOnly={member.role === "coordinator"}
+          readOnlyOnly={isCoordinator(member)}
           teamReady={!busy}
           value={value}
         />

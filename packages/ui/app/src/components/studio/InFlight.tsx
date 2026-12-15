@@ -345,6 +345,7 @@ function Lane({
               {mate ? (
                 <AgentAvatar
                   agentRole={mate.role}
+                  kind={mate.kind}
                   character={mate.character}
                   name={mate.name}
                   ringEnter={false}
@@ -377,6 +378,7 @@ function Leaving({ from, agents }: { from: StudioLane; agents: readonly AgentVie
       {mate ? (
         <AgentAvatar
           agentRole={mate.role}
+          kind={mate.kind}
           character={mate.character}
           name={mate.name}
           ringEnter={false}

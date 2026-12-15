@@ -485,6 +485,43 @@ test("Team lists each teammate with its live state, and Merged today puts the au
   expect(q("#studio-wins-h")?.nextElementSibling?.textContent).toBe("2");
 });
 
+test("Merged today's crew keeps a Project role such as docs, in its kind's gel (MET-1065)", async () => {
+  reads["/api/agents"] = {
+    ...AGENTS,
+    agents: [
+      ...AGENTS.agents,
+      { name: "writer", role: "docs", kind: "builder", harness: "claude-code", runs: [] },
+      { name: "smoke", role: "smoke", kind: "qa", harness: "codex", runs: [] },
+    ],
+  };
+  reads["/api/studio"] = {
+    ...STUDIO,
+    merges: [
+      {
+        pr: 170,
+        key: "MET-70",
+        title: "Docs for roles",
+        mergedAt: ago(60_000),
+        author: "smoke",
+        roles: ["docs", "smoke", "docs"],
+      },
+    ],
+  };
+  await renderStudio();
+  const win = qa('[data-slot="studio-win"]')[0];
+  const crew = [
+    ...(win?.querySelectorAll<HTMLElement>('.ml-auto [data-slot="agent-avatar"]') ?? []),
+  ];
+  // One avatar per role, the docs role kept.
+  expect(crew).toHaveLength(2);
+  expect(crew[0]?.innerHTML).toContain("--gel-backend");
+  // The qa-kind author wears the qa gel, on its face and in the crew.
+  expect(crew[1]?.innerHTML).toContain("--gel-qa");
+  expect(win?.querySelector(':scope > [data-slot="agent-avatar"]')?.innerHTML).toContain(
+    "--gel-qa",
+  );
+});
+
 test("loading shows a skeleton per panel and no spinner", async () => {
   hang = new Set(["/api/board", "/api/studio", "/api/agents"]);
   await renderStudio();

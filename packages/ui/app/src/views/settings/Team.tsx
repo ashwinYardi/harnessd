@@ -37,7 +37,14 @@ import { toast } from "../../components/ui/toast.tsx";
 import { cn } from "../../lib/cn.ts";
 import { modelField } from "../../lib/opencode.ts";
 import { selectedProject } from "../../lib/projects.ts";
-import { type OpencodeModels, readOpencodeModels, readTeam, saveTeam } from "../../setupApi.ts";
+import { agentKind, type RoleRow, roleMap } from "../../lib/roles.ts";
+import {
+  type OpencodeModels,
+  readOpencodeModels,
+  readRoles,
+  readTeam,
+  saveTeam,
+} from "../../setupApi.ts";
 import { useDetailPane } from "../../shell/DetailPane.tsx";
 import { StudioErrorState } from "../common.tsx";
 import { MemberSheet } from "../MemberSheet.tsx";
@@ -49,8 +56,8 @@ interface Row extends TeamAgent {
   isNew: boolean;
 }
 
-const toRows = (agents: TeamAgent[]): Row[] =>
-  byRoleOrder(agents).map((a) => ({ ...a, key: a.name, isNew: false }));
+const toRows = (agents: TeamAgent[], roles?: readonly RoleRow[]): Row[] =>
+  byRoleOrder(agents, roles).map((a) => ({ ...a, key: a.name, isNew: false }));
 const strip = (rows: Row[]) =>
   rows.map(({ name, role, harness, model }) => ({ name, role, harness, model }));
 
@@ -224,6 +231,8 @@ export function Team() {
   const base = useId();
   const [saved, setSaved] = useState<Load<TeamAgent[]>>({ status: "loading" });
   const [limits, setLimits] = useState<TeamLimits>();
+  // The Project's roles (D-101). Undefined until read, or from an older daemon: the presets.
+  const [roles, setRoles] = useState<RoleRow[]>();
   const [rows, setRows] = useState<Row[]>([]);
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const [tried, setTried] = useState(false);
@@ -242,11 +251,18 @@ export function Team() {
     // The read and the save that follows stay in the Project the rows came from (review R1).
     const at = selectedProject();
     try {
-      const { agents, limits: read } = await readTeam(at);
+      const [{ agents, limits: read }, roleList] = await Promise.all([
+        readTeam(at),
+        readRoles(at).then(
+          (r) => r.roles,
+          () => undefined,
+        ),
+      ]);
       projectRef.current = at;
       setLimits(read);
+      setRoles(roleList);
       setSaved({ status: "ready", data: agents });
-      setRows(toRows(agents));
+      setRows(toRows(agents, roleList));
     } catch (e) {
       setSaved({ status: "error", error: e instanceof Error ? e.message : String(e) });
     }
@@ -298,13 +314,18 @@ export function Team() {
     );
   }, [usesOpencode]);
 
+  // A role the Project adds passes the check like a preset (D-101).
+  const teamContext = useMemo(() => {
+    const map = roleMap(roles);
+    return map === undefined ? {} : { roles: map };
+  }, [roles]);
   const errors = useMemo(
-    () => ({ ...(tried ? validateTeam(strip(rows)) : {}), ...serverErrors }),
-    [rows, tried, serverErrors],
+    () => ({ ...(tried ? validateTeam(strip(rows), teamContext) : {}), ...serverErrors }),
+    [rows, tried, serverErrors, teamContext],
   );
   const dirty =
     saved.status === "ready" &&
-    JSON.stringify(strip(rows)) !== JSON.stringify(strip(toRows(saved.data)));
+    JSON.stringify(strip(rows)) !== JSON.stringify(strip(toRows(saved.data, roles)));
 
   function update(i: number, patch: Partial<Row>) {
     setServerErrors({});
@@ -329,7 +350,7 @@ export function Team() {
 
   async function save() {
     setTried(true);
-    const local = validateTeam(strip(rows));
+    const local = validateTeam(strip(rows), teamContext);
     if (Object.keys(local).length > 0) {
       toast.add({
         type: "error",
@@ -438,6 +459,7 @@ export function Team() {
                             {row.name.trim() !== "" && (
                               <AgentAvatar
                                 agentRole={row.role}
+                                kind={agentKind({ role: row.role }, roles)}
                                 character={row.character}
                                 name={row.name}
                                 ringEnter={false}
@@ -466,7 +488,11 @@ export function Team() {
                                 {row.name}
                               </span>
                             )}
-                            <RoleChip agentRole={row.role} className="justify-self-start" />
+                            <RoleChip
+                              agentRole={row.role}
+                              className="justify-self-start"
+                              kind={agentKind({ role: row.role }, roles)}
+                            />
                           </div>
                         </div>
                       </td>
@@ -476,8 +502,8 @@ export function Team() {
                             describedBy={eid("role")}
                             invalid={!!err("role")}
                             label={`Role of ${row.name || "the new agent"}`}
-                            onChange={(v) => update(i, { role: v as TeamAgent["role"] })}
-                            options={ROLE_OPTIONS}
+                            onChange={(v) => update(i, { role: v })}
+                            options={ROLE_OPTIONS(roles, row.role)}
                             value={row.role}
                           />
                           <FieldSource field="role" row={row} />
@@ -584,7 +610,7 @@ export function Team() {
           <Button
             disabled={!dirty || saving}
             onClick={() => {
-              setRows(toRows(saved.data));
+              setRows(toRows(saved.data, roles));
               setTried(false);
               setServerErrors({});
             }}

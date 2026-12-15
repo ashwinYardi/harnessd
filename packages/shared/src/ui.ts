@@ -5,7 +5,7 @@
 import type { HarnessLimit } from "./api.ts";
 import type { HarnessId } from "./index.ts";
 import type { DoneWhenItem, Priority, Size } from "./linear.ts";
-import type { AgentRole } from "./roles.ts";
+import type { AgentRole, RoleKind } from "./roles.ts";
 
 /** Tokens one parent used: input, cached (read plus write) and output (D-040). */
 export interface TokenSum {
@@ -127,6 +127,8 @@ export interface AgentView {
   failed?: { issueKey: string; at: string };
   name: string;
   role: AgentRole;
+  /** The role's kind (D-101). An older daemon sends none; the view falls back to the presets. */
+  kind?: RoleKind;
   harness: HarnessId;
   runs: RunView[];
 }

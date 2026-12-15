@@ -1,5 +1,6 @@
 // The live log: lines arrive by stream and by refetch, so they are merged by sequence.
-import type { AgentRole, LogLine } from "@harnessd/shared";
+import type { AgentRole, LogLine, RoleKind } from "@harnessd/shared";
+import { isCoordinator } from "./roles.ts";
 
 /** Lines kept in the pane. */
 export const LOG_CAP = 1000;
@@ -55,6 +56,8 @@ export function tailView(
 export interface LogCharacter {
   name: string;
   role: AgentRole;
+  /** The role's kind (D-101): a role that is not a preset wears its kind's gel. */
+  kind?: RoleKind;
 }
 
 /**
@@ -64,14 +67,20 @@ export interface LogCharacter {
  */
 export function logCharacter(
   source: string,
-  agents: ReadonlyArray<{ name: string; role: AgentRole }>,
+  agents: ReadonlyArray<{ name: string; role: AgentRole; kind?: RoleKind | undefined }>,
 ): LogCharacter | undefined {
   if (source === "loop") {
-    const coordinator = agents.find((a) => a.role === "coordinator");
+    // The coordinator by kind (D-101); it always wears the coordinator look.
+    const coordinator = agents.find((a) => isCoordinator(a));
     return { name: coordinator?.name ?? "coordinator", role: "coordinator" };
   }
   const agent = agents.find((a) => a.name === source);
-  return agent === undefined ? undefined : { name: agent.name, role: agent.role };
+  if (agent === undefined) return undefined;
+  return {
+    name: agent.name,
+    role: agent.role,
+    ...(agent.kind === undefined ? {} : { kind: agent.kind }),
+  };
 }
 
 /** The Project a log line names with its "<name>: " prefix, or undefined for a global line. */

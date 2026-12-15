@@ -9,6 +9,7 @@ import {
   type HarnessId,
   kindOf,
   type MergedConfig,
+  ROLE_KIND_ORDER,
   type RoleKind,
   type RunView,
   type ServerEvent,
@@ -133,7 +134,8 @@ export function chainView(
 }
 
 /** The display order of role kinds: coordinator, builders, QA, reviewer, advisor (D-010, D-101). */
-const KIND_ORDER: readonly RoleKind[] = ["coordinator", "builder", "qa", "reviewer", "advisor"];
+const KIND_ORDER = ROLE_KIND_ORDER;
+const withKind = (kind: RoleKind | undefined) => (kind === undefined ? {} : { kind });
 
 /** Every configured agent, in kind order (coordinator, builders, QA, reviewer), with its runs. */
 export function agentsView(
@@ -152,6 +154,7 @@ export function agentsView(
       ([name, agent]): AgentView => ({
         name,
         role: agent.role as AgentRole,
+        ...withKind(kindOf(agent.role, config.roles)),
         harness: agent.harness,
         ...(agent.character === undefined ? {} : { character: agent.character }),
         ...chainView(config, name, loop, context),

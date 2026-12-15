@@ -25,6 +25,7 @@ const PROJECT_ROUTES = [
   "start",
   "metrics",
   "team",
+  "roles",
   "limits/token-budget",
   "docs",
 ] as const;

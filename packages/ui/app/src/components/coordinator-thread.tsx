@@ -99,6 +99,7 @@ import { sharedEvents } from "../lib/events.ts";
 import { newIdempotencyKey, type WriteFailure, writeFailure } from "../lib/issue-writes.ts";
 import { Markdown } from "../lib/markdown.tsx";
 import { projectPath, selectedProject } from "../lib/projects.ts";
+import { isCoordinator } from "../lib/roles.ts";
 import { isExpandAllShortcut, isStopShortcut } from "../lib/shortcut.ts";
 import { coordinatorCardState, localClock, mergesToday } from "../lib/studio.ts";
 import { readHarnesses, readHarnessModels, readTeam, saveTeam } from "../setupApi.ts";
@@ -713,8 +714,7 @@ function useCoordinatorAgent(name: string | undefined): AgentView | undefined {
     };
   }, []);
   return (
-    agents.find((agent) => agent.name === name) ??
-    agents.find((agent) => agent.role === "coordinator")
+    agents.find((agent) => agent.name === name) ?? agents.find((agent) => isCoordinator(agent))
   );
 }
 
@@ -849,7 +849,7 @@ export function useCoordinatorPickers() {
     };
   }, []);
 
-  const row = rows?.find((agent) => agent.name === "coordinator");
+  const row = rows?.find((agent) => isCoordinator(agent));
   const value: Draft = draft ?? {
     harness: row?.harness ?? "claude-code",
     model: row?.model ?? "",
@@ -896,14 +896,16 @@ export function useCoordinatorPickers() {
           } catch (e) {
             throw new Error(`Could not read the team before saving. ${message(e)}`);
           }
-          if (!fresh.some((agent) => agent.name === "coordinator")) {
+          // The coordinator by kind (D-101), so a renamed coordinator role still saves.
+          const coordinator = fresh.find((agent) => isCoordinator(agent));
+          if (coordinator === undefined) {
             throw new Error(
               "The coordinator is no longer in the team. Reload the Team view first.",
             );
           }
           setRows(fresh);
           const sent = fresh.map((agent) =>
-            agent.name === "coordinator"
+            agent === coordinator
               ? {
                   name: agent.name,
                   role: agent.role,

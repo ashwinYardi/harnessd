@@ -99,6 +99,7 @@ export function BoardCard({
           >
             <AgentAvatar
               agentRole={foot.role}
+              kind={foot.kind}
               character={foot.character}
               name={foot.name}
               ringEnter={false}

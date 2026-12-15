@@ -2,22 +2,25 @@
 // `studio` event, the Need you rows from the board, the clean-day sentence, the running
 // order's stop times and holds, and the diff that starts each motion. Every helper is
 // pure: real loop and board data set a stop and a motion, never a timer.
-import type {
-  AgentRole,
-  AgentView,
-  BoardIssue,
-  CoordinatorItem,
-  CoordinatorQuestionItem,
-  CoordinatorStateView,
-  ProjectSummary,
-  StudioFinished,
-  StudioLane,
-  StudioMerge,
-  StudioSnapshot,
-  StudioStop,
+import {
+  type AgentRole,
+  type AgentView,
+  type BoardIssue,
+  type CoordinatorItem,
+  type CoordinatorQuestionItem,
+  type CoordinatorStateView,
+  type ProjectSummary,
+  type RoleKind,
+  rolePresetLook,
+  type StudioFinished,
+  type StudioLane,
+  type StudioMerge,
+  type StudioSnapshot,
+  type StudioStop,
 } from "@harnessd/shared";
 import type { AgentCardState } from "./agentState.ts";
 import { compareBoardOrder } from "./board.ts";
+import { agentKind } from "./roles.ts";
 
 /** The running order's five stops, in track order. */
 export const STUDIO_STOPS: ReadonlyArray<{ id: StudioStop; label: string }> = [
@@ -141,6 +144,8 @@ export interface Teammate {
   character?: string;
   name: string;
   role: AgentRole;
+  /** The role's kind (D-101): a role that is not a preset wears its kind's gel. */
+  kind?: RoleKind;
 }
 
 export interface NeedYouRow {
@@ -158,12 +163,14 @@ const isNeedsInput = (issue: BoardIssue): boolean => issue.state.toLowerCase() =
 /** A block the merge gate set: the reviewer holds it (D-013). */
 const GATE_BLOCK = /protected|gate|code ?owners|review|human/i;
 
-/** The first teammate with this role, or one named for the role. */
-function byRole(agents: readonly AgentView[], role: AgentRole): Teammate {
-  const found = agents.find((a) => a.role === role);
+/** The first teammate of this kind, or one named for the kind's preset (D-101). */
+function byKind(agents: readonly AgentView[], kind: RoleKind): Teammate {
+  const found = agents.find((a) => agentKind(a) === kind);
+  const role = found?.role ?? rolePresetLook(undefined, kind);
   return {
     name: found?.name ?? role,
     role,
+    ...(found?.kind === undefined ? {} : { kind: found.kind }),
     ...(found?.character === undefined ? {} : { character: found.character }),
   };
 }
@@ -178,6 +185,7 @@ export function teammateOf(
   return {
     name,
     role: found?.role ?? fallback,
+    ...(found?.kind === undefined ? {} : { kind: found.kind }),
     ...(found?.character === undefined ? {} : { character: found.character }),
   };
 }
@@ -204,14 +212,14 @@ export function needYouRows(
           issue,
           kind: "needs_input",
           reason: why ? `Needs input: ${why}` : "Needs input",
-          teammate: byRole(agents, "coordinator"),
+          teammate: byKind(agents, "coordinator"),
           questionId: question?.id,
         };
       }
       const why = issue.blocked ?? "";
       const teammate =
         GATE_BLOCK.test(why) || issue.agent === undefined
-          ? byRole(agents, "reviewer")
+          ? byKind(agents, "reviewer")
           : teammateOf(agents, issue.agent);
       return {
         issue,
