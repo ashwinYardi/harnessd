@@ -50,6 +50,7 @@ import {
   docsRoots,
   docsRoutes,
   HttpError,
+  isDefaultThreadName,
   isProjectName,
   issueRoutes,
   JsonResult,
@@ -67,6 +68,7 @@ import {
   startDaemon,
   staticRoutes,
   statusRoutes,
+  threadTitleFrom,
 } from "@harnessd/daemon";
 import type {
   AgentsSnapshot,
@@ -2003,6 +2005,7 @@ let runningTurnId: string | undefined;
 const queuedSends: { threadId: string; turnId: string; text: string }[] = [];
 /** A turn ended: no thread runs, and new items go to Main again. A queued send starts next. */
 const endThreadTurn = (): void => {
+  nameFromFirstAsk(runningThread);
   replyThread = undefined;
   runningThread = null;
   runningTurnId = undefined;
@@ -2012,8 +2015,19 @@ const endThreadTurn = (): void => {
   if (next !== undefined) setTimeout(() => startDemoTurn(next.threadId, next.turnId, next.text), 0);
 };
 
+/** Each thread's first owner message, for the title its first turn sets (MET-1068). */
+const firstAsks = new Map<string, string>();
+/** As the daemon does: a thread with its placeholder name takes a title after a turn. */
+const nameFromFirstAsk = (threadId: string | null): void => {
+  const thread = demoThreads.find((t) => t.id === threadId);
+  const ask = threadId === null ? undefined : firstAsks.get(threadId);
+  if (thread === undefined || ask === undefined || !isDefaultThreadName(thread.name)) return;
+  thread.name = threadTitleFrom(ask) ?? thread.name;
+};
+
 /** Starts one owner turn in a thread: the scripted reply the text picks. */
 function startDemoTurn(threadId: string, turnId: string, text: string): void {
+  if (!firstAsks.has(threadId)) firstAsks.set(threadId, text);
   chatBusy = true;
   replyThread = threadId === MAIN_THREAD_ID ? undefined : threadId;
   runningThread = threadId;
