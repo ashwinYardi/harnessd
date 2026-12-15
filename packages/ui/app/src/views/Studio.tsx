@@ -432,10 +432,10 @@ export function Studio({
             />
           </div>
         ) : (
-          // The main column holds Need you and In flight. The side column holds Team, then
-          // Ready and Recently finished, then Merged today (QA C4, D-105), so the queue is in
-          // the first view at 1280 instead of in a row under In flight. On a phone the DOM
-          // order is the column.
+          // The main column holds Need you, In flight and Merged today. The side column holds
+          // Team, then Ready and Recently finished (QA C4, D-105), so the queue is in the first
+          // view at 1280, and the two columns stay near one height (the rendered-page check
+          // first-viewport-column-overflow). On a phone the DOM order is the column.
           <div
             className="grid items-start gap-6 p-6 max-md:gap-5 max-md:p-4 min-[1180px]:grid-flow-row-dense min-[1180px]:grid-cols-[minmax(0,1fr)_300px]"
             data-slot="studio-grid"
@@ -487,6 +487,25 @@ export function Studio({
                 now={now}
                 // The Ready section lists the queue, so the empty state names no count.
                 readyCount={undefined}
+              />
+              <MergedTodayPanel
+                agents={roster}
+                fault={
+                  studioNeverRead ? (
+                    <NotReadNote />
+                  ) : (
+                    studioFault && (
+                      <PanelFault
+                        lastGoodAt={studioFault.at}
+                        text={studioFault.text}
+                        onRetry={api.retry.studio}
+                      />
+                    )
+                  )
+                }
+                merges={today}
+                newPr={motion.newPr}
+                now={now}
               />
             </div>
             <div
@@ -547,25 +566,6 @@ export function Studio({
                   now={now}
                 />
               </div>
-              <MergedTodayPanel
-                agents={roster}
-                fault={
-                  studioNeverRead ? (
-                    <NotReadNote />
-                  ) : (
-                    studioFault && (
-                      <PanelFault
-                        lastGoodAt={studioFault.at}
-                        text={studioFault.text}
-                        onRetry={api.retry.studio}
-                      />
-                    )
-                  )
-                }
-                merges={today}
-                newPr={motion.newPr}
-                now={now}
-              />
             </div>
           </div>
         )}

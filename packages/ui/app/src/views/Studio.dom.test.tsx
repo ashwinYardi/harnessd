@@ -831,24 +831,25 @@ test("Ready with no Ready parent shows the empty state note", async () => {
   expect(readyRows()).toHaveLength(0);
   expect(q('[data-slot="studio-ready"]')?.textContent).toContain("Ready is empty");
   expect(q('[data-slot="studio-finished"]')?.textContent).toContain("Nothing finished yet");
-  // On a phone the one column reads Need you, In flight, Team, Ready, Recently finished,
-  // Merged today: the DOM order is the column order (D-105).
+  // On a phone the one column reads Need you, In flight, Merged today, Team, Ready,
+  // Recently finished: the DOM order is the column order (D-105).
   const order = qa(
     '[data-slot="studio-need-you"], [data-slot="studio-in-flight"], [data-slot="studio-ready"], [data-slot="studio-finished"], [data-slot="studio-team"], [data-slot="studio-merged"]',
   ).map((el) => el.dataset.slot);
   expect(order).toEqual([
     "studio-need-you",
     "studio-in-flight",
+    "studio-merged",
     "studio-team",
     "studio-ready",
     "studio-finished",
-    "studio-merged",
   ]);
 });
 
-test("the main column holds Need you and In flight; Ready and Recently finished sit in the side column under Team (QA C4)", async () => {
+test("the main column holds Need you, In flight and Merged today; Ready and Recently finished sit in the side column under Team (QA C4)", async () => {
   // At 1280x800 the queue was a row under In flight, below the fold. The side column puts
-  // it in the first view, next to the opening column (D-105).
+  // it in the first view. Merged today moves to the main column, so the two columns stay
+  // near one height and the rendered-page check first-viewport-column-overflow passes (D-105).
   await renderStudio();
   const grid = q('[data-slot="studio-grid"]');
   expect(grid?.className).toContain("min-[1180px]:grid-cols-[minmax(0,1fr)_300px]");
@@ -856,12 +857,13 @@ test("the main column holds Need you and In flight; Ready and Recently finished 
   expect(opening?.querySelector('[data-slot="studio-ready"]')).toBeNull();
   expect(opening?.querySelector('[data-slot="studio-finished"]')).toBeNull();
   expect(opening?.querySelector('[data-slot="studio-in-flight"]')).not.toBeNull();
+  expect(opening?.querySelector('[data-slot="studio-merged"]')).not.toBeNull();
   const side = q('[data-slot="studio-side"]');
   expect(side?.className).toContain("min-[1180px]:col-start-2");
   const order = [...(side?.querySelectorAll("section[data-slot]") ?? [])].map((el) =>
     el.getAttribute("data-slot"),
   );
-  expect(order).toEqual(["studio-team", "studio-ready", "studio-finished", "studio-merged"]);
+  expect(order).toEqual(["studio-team", "studio-ready", "studio-finished"]);
   expect([...(grid?.children ?? [])].map((el) => el.getAttribute("data-slot"))).toEqual([
     "studio-opening",
     "studio-side",

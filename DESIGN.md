@@ -189,7 +189,7 @@ body: Schibsted Grotesk then sets colons and commas at figure width.
 
 - **App shell:** a 232 px sidebar on the left (Coordinator, Board, Team, Logs, Settings, then loop controls and Commands at the foot). Below 768 px it becomes a 64 px icon rail that shows the loop word under its lamp.
 - **Header:** 72 px (60 px below 768 px), across the content. The view title, the last poll and the Needs you button. While paused it takes the hold tint.
-- **Studio:** at 1180 px and up, Need you and In flight in the main column; Team, Ready, Recently finished and Merged today in the 300 px side column (D-105). Below that, one column in the same order.
+- **Studio:** at 1180 px and up, Need you, In flight and Merged today in the main column; Team, Ready and Recently finished in the 300 px side column (D-105). Below that, one column in the same order.
 - **Board:** six columns that share the width, live columns at least 210 px at 1280, then scroll sideways. Needs you is first. Each column scrolls inside itself. Below 768 px one column shows at a time, under a picker of six tabs with their counts in two rows of three (D-104).
 - **Team:** one table in a card, with agent runs in the optional right pane.
 - **Logs:** one card, mono lines, time and source in fixed columns.
