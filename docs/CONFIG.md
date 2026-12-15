@@ -297,9 +297,10 @@ as global agents do (D-091). The effective role set is the valid list for `[agen
 
 The loop, adapters and prompts ask the role's **kind**, not its name: turn caps,
 reviewer/QA behavior, the advisor read-only mode, the plan's accepted builder roles, QA's
-UI area, and skill withholding all follow the role record. Each stage picks the first agent
-by name whose role has that kind (an agent named after the kind wins), so a Project's
-coordinator, reviewer or QA agent can use any role name of the right kind. `harnessd ctl role` and
+UI area, and skill withholding all follow the role record. Coordinator grill and plan use
+one coordinator agent, preferring the agent named `coordinator`. Review and QA each
+select a free agent of the matching kind, with role-named agents first and then by name.
+A Project can use any role name of the right kind. `harnessd ctl role` and
 `GET/POST /api/roles` read and edit `[roles.<name>]` tables (docs/CTL.md, docs/API.md).
 
 ## Agent levels (D-101)
@@ -325,6 +326,12 @@ and no protected path, `senior` otherwise. The split writes `**Level**: junior|s
 the part body; a body with no Level line reads as senior. A junior part that lists a file
 matching its repo's `merge.protected_paths` becomes senior at split, with the log line
 `<key>: protected path <file>, level senior`. See docs/LOOP.md "Split".
+
+Dispatch assigns each part to a free agent on its role. Junior parts prefer free junior
+agents and can fall back to a free senior agent. Senior parts require a senior agent.
+When no free agent can take the part, it stays in Ready. A counted failure on a junior
+part makes its next run a senior retry (D-014). A send-back keeps the part's level and
+prefers its previous agent so it can resume the session (docs/LOOP.md "Dispatch").
 
 ## Task source (D-087)
 `task_source` is a top-level key. It takes `"linear"` or `"markdown"`. Any other value is a config error.

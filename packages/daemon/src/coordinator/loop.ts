@@ -11,6 +11,7 @@ import { basename, join } from "node:path";
 import {
   type AdapterEvent,
   type AdapterRun,
+  type AgentLevel,
   type BoardIssue,
   type BoardSnapshot,
   type Call,
@@ -63,13 +64,19 @@ import type { TaskWorktrees, WorktreeKeepReason } from "../worktrees/index.ts";
 import { coordinatorRunOf } from "./coordinator-state.ts";
 import { createFileDecisionSink, type DecisionSink, workspaceVaultDir } from "./decisions.ts";
 import {
+  agentCanRunPart,
   agentForKind,
   agentForRole,
+  agentsForKind,
+  agentsForRole,
   briefDoneWhen,
   budgetMs,
   buildPartPrompt,
   buildResumePrompt,
+  busyAgents,
   maxTurns as maxTurnsFor,
+  pickFreeAgentForKind,
+  pickFreeAgentForPart,
 } from "./dispatch.ts";
 import { grillIssue } from "./grill.ts";
 import type { HoldStore, Holds } from "./holds.ts";
@@ -159,6 +166,7 @@ import {
   noLiveQaWarning,
   PART_MARKER_PREFIX,
   partIds,
+  readPartLevel,
   readPartMarker,
   readPartRepo,
   type SubIssueRole,
@@ -694,14 +702,20 @@ function roleLabelComment(
   ].join("\n");
 }
 
-/** Why a send-back cannot resume the part's session; undefined when it can (MET-156). */
+/** Why a send-back cannot resume the part's session; undefined when it can (MET-156, MET-1075). */
 function resumeColdReason(
   stored: PartSession | undefined,
   harness: HarnessId,
   worktree: { path: string; branch: string },
   adapter: HarnessAdapter,
+  agent: string,
+  busy: ReadonlySet<string>,
 ): string | undefined {
   if (stored === undefined) return "no session";
+  if (stored.agent !== undefined && stored.agent !== agent) {
+    if (busy.has(stored.agent)) return `agent ${stored.agent} busy`;
+    return `session on agent ${stored.agent}`;
+  }
   if (stored.harness !== harness) {
     return `session on ${harnessName(stored.harness)}, run on ${harnessName(harness)}`;
   }
@@ -1351,6 +1365,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const runTitles = new Map<string, string>();
   /** The part's Files list per run, for the scope check at ship time (MET-289). */
   const runFiles = new Map<string, string[]>();
+  /** The part body's level per run, for the junior-to-senior retry (MET-1075). */
+  const runPartLevels = new Map<string, AgentLevel>();
   /** Each part run's Done-when items, for the ship step's evidence check (D-066). */
   const runDoneWhen = new Map<string, string[]>();
   /** Each part run's last shipped Evidence section, so the same one is not posted again. */
@@ -3207,6 +3223,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           worktree: entry.worktree,
           branch: entry.branch,
           at: clock.now().toISOString(),
+          agent: entry.agent,
           ...(repo === undefined ? {} : { repo }),
         };
       }
@@ -3342,9 +3359,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         }
       }
       partFailure.get(entry)?.(outcome.status);
+      const partLevel = runPartLevels.get(entry.issueId);
       runEnvs.delete(entry.issueId);
       runTitles.delete(entry.issueId);
       runFiles.delete(entry.issueId);
+      runPartLevels.delete(entry.issueId);
       runDoneWhen.delete(entry.issueId);
       runLastEvidence.delete(entry.issueId);
       runParents.delete(entry.issueId);
@@ -3453,6 +3472,9 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           );
           await requeueEntry();
           log(`${entry.issueKey}: failed (${why}), retrying once`);
+          if (partLevel === "junior") {
+            log(`${entry.issueKey}: junior part failed, retry at senior`);
+          }
         }
       }
     } finally {
@@ -3468,18 +3490,85 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
   }
 
+  /** The D-050-style wait text when no free agent can take a part (MET-1075). */
+  function noFreePartAgentText(
+    role: SubIssueRole,
+    level: AgentLevel,
+    busy: ReadonlySet<string>,
+  ): string {
+    const candidates = agentsForRole(config, role);
+    const canTake = candidates.filter((name) => agentCanRunPart(config, name, role, level));
+    if (canTake.length === 0) return `no ${level} ${role} agent`;
+    const busyNames = canTake.filter((name) => busy.has(name));
+    const levels = new Set(canTake.map((name) => config.agents[name]?.level ?? "senior"));
+    const label = level === "junior" && levels.has("senior") ? "junior or senior" : level;
+    return `no free ${label} ${role} agent (${busyNames.join(", ")} busy)`;
+  }
+
   async function dispatch(
     s: LoopState,
     issue: LinkedIssue,
     role: SubIssueRole,
     qa: QaContext | undefined,
     report: TickReport,
+    waiting: Set<string>,
   ): Promise<void> {
     if (pausedNow) return;
-    const agentName = qa === undefined ? agentForRole(config, role) : agentForKind(config, "qa");
-    if (agentName === undefined) {
-      log(`${issue.key}: no agent has role ${role}`);
-      return;
+    const busy = busyAgents(s.inFlight);
+    let agentName: string;
+    let partLevel: AgentLevel | undefined;
+    let juniorOnSenior = false;
+    let retryAtSenior = false;
+    let review: QaFeedback | undefined;
+    let stored: PartSession | undefined;
+    if (qa !== undefined) {
+      const names = agentsForKind(config, "qa");
+      if (names.length === 0) {
+        log(`${issue.key}: no agent has role ${role}`);
+        return;
+      }
+      const picked = pickFreeAgentForKind(config, "qa", busy);
+      if (picked === undefined) {
+        const text = `no free qa agent (${names.join(", ")} busy)`;
+        noteAgentWait(issue.id, issue.key, text, waiting);
+        return;
+      }
+      agentName = picked;
+    } else {
+      partLevel = readPartLevel(issue.description);
+      review = s.qaFeedback[issue.id];
+      stored = review === undefined ? undefined : s.sessions?.[issue.id];
+      // Before sessions recorded agents, dispatch always used the role's first agent.
+      if (stored !== undefined && stored.agent === undefined) {
+        const previousAgent = agentForRole(config, role);
+        if (previousAgent !== undefined) stored = { ...stored, agent: previousAgent };
+      }
+      // A send-back alone counts no attempt. A failure during rework can count one.
+      retryAtSenior = partLevel === "junior" && (s.attempts[issue.id] ?? 0) > 0;
+      const desiredLevel: AgentLevel = retryAtSenior ? "senior" : partLevel;
+      let picked: string | undefined;
+      if (
+        !retryAtSenior &&
+        stored?.agent !== undefined &&
+        agentCanRunPart(config, stored.agent, role, desiredLevel) &&
+        !busy.has(stored.agent)
+      ) {
+        picked = stored.agent;
+      } else {
+        const free = pickFreeAgentForPart(config, role, desiredLevel, busy);
+        if (free === undefined) {
+          noteAgentWait(
+            issue.id,
+            issue.key,
+            noFreePartAgentText(role, desiredLevel, busy),
+            waiting,
+          );
+          return;
+        }
+        picked = free.agent;
+        juniorOnSenior = free.juniorOnSenior;
+      }
+      agentName = picked;
     }
     let main = resolveAgentConfig(config, agentName);
     const budget = budgetMs(issue.size, config.limits);
@@ -3527,6 +3616,11 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (!started) return;
     const switched = switchLine(issue.key, main, agent, choice.record, choice.why);
     if (switched !== undefined) log(switched);
+    if (juniorOnSenior) {
+      log(
+        `${issue.key}: no free junior ${role} agent, running junior part on senior agent ${agentName}`,
+      );
+    }
     const switchReason =
       agent.harness === main.harness ? undefined : (choice.record?.reason ?? choice.why);
 
@@ -3550,6 +3644,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (s.shipped !== undefined) delete s.shipped[issue.id];
     runTitles.set(issue.id, issue.title);
     runFiles.set(issue.id, briefFiles(issue.description));
+    if (partLevel !== undefined) runPartLevels.set(issue.id, partLevel);
     runDoneWhen.set(issue.id, briefDoneWhen(issue.description));
     runParents.set(issue.id, qa?.parent.id ?? issue.parentId ?? issue.id);
     metrics?.record({
@@ -3610,12 +3705,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       }
       await save();
       // A part whose qaFeedback is set was sent back by QA or the merge gate (MET-156).
-      const review = s.qaFeedback[issue.id];
-      const stored = review === undefined ? undefined : s.sessions?.[issue.id];
       const coldReason =
         review === undefined
           ? undefined
-          : resumeColdReason(stored, agent.harness, worktree, adapter);
+          : retryAtSenior
+            ? "senior retry"
+            : resumeColdReason(stored, agent.harness, worktree, adapter, agent.name, busy);
       const resumeSessionId = coldReason === undefined ? stored?.sessionId : undefined;
       let prompt =
         resumeSessionId !== undefined && review !== undefined
@@ -4398,7 +4493,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       if (!admitRun(s, qa === undefined ? "part" : "qa", parentRecord !== undefined)) continue;
       if (qa !== undefined && !admitQa(qa)) continue;
       try {
-        await dispatch(s, issue, marker.role, qa, report);
+        await dispatch(s, issue, marker.role, qa, report, waiting);
       } finally {
         // A round that did not start gives its slot back at once.
         if (qa?.slot !== undefined && !qa.slot.taken) qa.slot.lease.release();
@@ -5082,6 +5177,15 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     if (waited.get(id) === next) return;
     waited.set(id, next);
     log(`${key} waits, ${waitText(holders)}`);
+  }
+
+  /** Logs `<key> waits, no free agent ...` once per change, D-050 style (MET-1075). */
+  function noteAgentWait(id: string, key: string, text: string, seen: Set<string>): void {
+    seen.add(id);
+    const next = `agent:${text}`;
+    if (waited.get(id) === next) return;
+    waited.set(id, next);
+    log(`${key} waits, ${text}`);
   }
 
   /** Forgets the waits that ended since the last tick. */

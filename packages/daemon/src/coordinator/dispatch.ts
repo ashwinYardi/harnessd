@@ -1,6 +1,7 @@
 // What an agent gets when the loop dispatches a sub-issue: budget, agent and prompt.
 // See docs/LOOP.md.
 import {
+  type AgentLevel,
   kindOf,
   type LimitsConfig,
   type LinkedIssue,
@@ -26,12 +27,26 @@ export function budgetMs(size: Size | undefined, limits: LimitsConfig): number |
   return limits.budget_minutes[s] * 60_000;
 }
 
+/** The agents on a role, in name order, with the agent named after the role first. */
+export function agentsForRole(config: MergedConfig, role: RoleName): string[] {
+  const names = Object.keys(config.agents)
+    .filter((name) => config.agents[name]?.role === role)
+    .sort();
+  return names.includes(role) ? [role, ...names.filter((name) => name !== role)] : names;
+}
+
+/** The agents that run a stage kind, with role-named agents first, then by name. */
+export function agentsForKind(config: MergedConfig, kind: RoleKind): string[] {
+  const names = Object.keys(config.agents)
+    .filter((name) => kindOf(config.agents[name]?.role, config.roles) === kind)
+    .sort();
+  const namedForRole = (name: string): boolean => config.agents[name]?.role === name;
+  return [...names.filter(namedForRole), ...names.filter((name) => !namedForRole(name))];
+}
+
 /** The agent on a part marker's role: the one named after it, else the first by name. */
 export function agentForRole(config: MergedConfig, role: RoleName): string | undefined {
-  if (config.agents[role]?.role === role) return role;
-  return Object.keys(config.agents)
-    .sort()
-    .find((name) => config.agents[name]?.role === role);
+  return agentsForRole(config, role)[0];
 }
 
 /**
@@ -39,10 +54,72 @@ export function agentForRole(config: MergedConfig, role: RoleName): string | und
  * first by name whose role resolves through the merged roles table to that kind.
  */
 export function agentForKind(config: MergedConfig, kind: RoleKind): string | undefined {
-  const names = Object.keys(config.agents).sort();
   const matches = (name: string) => kindOf(config.agents[name]?.role, config.roles) === kind;
   if (matches(kind)) return kind;
-  return names.find(matches);
+  return Object.keys(config.agents).sort().find(matches);
+}
+
+/** The agents with a run in flight now (D-101, MET-1075). */
+export function busyAgents(inFlight: readonly { agent: string }[]): Set<string> {
+  return new Set(inFlight.map((entry) => entry.agent));
+}
+
+/** The first free agent of one kind's role in the same name order; kinds have no level. */
+export function pickFreeAgentForKind(
+  config: MergedConfig,
+  kind: RoleKind,
+  busy: ReadonlySet<string>,
+): string | undefined {
+  return agentsForKind(config, kind).find((name) => !busy.has(name));
+}
+
+/** True when an agent on the role may run a part at this level. A senior part never takes a junior agent. */
+export function agentCanRunPart(
+  config: MergedConfig,
+  name: string,
+  role: RoleName,
+  level: AgentLevel,
+): boolean {
+  const agent = config.agents[name];
+  if (agent === undefined || agent.role !== role) return false;
+  const agentLevel = agent.level ?? "senior";
+  if (level === "senior") return agentLevel === "senior";
+  return true;
+}
+
+/** One free agent pick for a part, with whether a junior part fell back to a senior agent. */
+export interface PartAgentPick {
+  agent: string;
+  juniorOnSenior: boolean;
+}
+
+/**
+ * The first free agent on a part's role whose level matches (D-101, MET-1075). Agents are
+ * tried in name order, the agent named after the role first. A junior part takes a free
+ * junior agent before a free senior agent, and may fall back to senior with one log line.
+ * A senior part takes only a free senior agent.
+ */
+export function pickFreeAgentForPart(
+  config: MergedConfig,
+  role: RoleName,
+  level: AgentLevel,
+  busy: ReadonlySet<string>,
+): PartAgentPick | undefined {
+  const candidates = agentsForRole(config, role);
+  const freeAt = (wanted: AgentLevel): string | undefined =>
+    candidates.find((name) => {
+      const agent = config.agents[name];
+      if (agent === undefined || busy.has(name)) return false;
+      return (agent.level ?? "senior") === wanted;
+    });
+  if (level === "junior") {
+    const junior = freeAt("junior");
+    if (junior !== undefined) return { agent: junior, juniorOnSenior: false };
+    const senior = freeAt("senior");
+    return senior === undefined ? undefined : { agent: senior, juniorOnSenior: true };
+  }
+  const senior = freeAt("senior");
+  return senior === undefined ? undefined : { agent: senior, juniorOnSenior: false };
 }
 
 /** Turn caps in code for the roles that do not use the config key (D-045, D-047). */
