@@ -10,7 +10,7 @@ import {
   type Issue,
   isRecord,
   listRoleNames,
-  matchesRoleArea,
+  owningRoleForPart,
   type ResolvedAgentConfig,
   type Role,
   type RoleMap,
@@ -27,7 +27,7 @@ import { coordinatorTask, extractJson, type RunReply, runForReply } from "./gril
 import { type OwnerGate, parseOwnerGate } from "./owner-gate.ts";
 import type { GrillContext } from "./prompt.ts";
 import { loadRepoTools, type RepoTools, unknownRunners } from "./repo-tools.ts";
-import { isNoCodePart } from "./scope-labels.ts";
+import { isNoCodePart, readRoleLabel } from "./scope-labels.ts";
 
 /** The preset roles used when a caller passes no merged roles. */
 const DEFAULT_ROLES: RoleMap = resolveRoles();
@@ -101,6 +101,13 @@ export type PartReview = (typeof PART_REVIEW)[number];
 export const PART_LEVELS = ["junior", "senior"] as const;
 export type PartLevel = (typeof PART_LEVELS)[number];
 
+/** One agent as the `no_agent` plan rule reads it (D-101). */
+export interface PlanAgent {
+  role: RoleName;
+  /** Missing means senior, like a merged config agent (D-101). */
+  level?: AgentLevel;
+}
+
 /** One Project repo as the plan's QA rule reads it (D-091, D-097). */
 export interface PlanProjectRepo {
   /** The repo folder's base name, the name the plan uses. */
@@ -140,7 +147,8 @@ export const MAX_PLAN_PARTS = 6;
 export const PLAN_RULES = [
   "shape",
   "empty_field",
-  "ui_part_role",
+  "area_role",
+  "no_agent",
   "daemon_verify",
   "part_order",
   "docs_only_part",
@@ -166,7 +174,8 @@ export interface PlanCheckError {
 export const PLAN_RULE_DECISIONS: Record<PlanRule, string> = {
   shape: "D-049",
   empty_field: "D-049",
-  ui_part_role: "D-071",
+  area_role: "D-101",
+  no_agent: "D-101",
   daemon_verify: "D-071",
   part_order: "D-049",
   docs_only_part: "D-049",
@@ -184,7 +193,8 @@ export const PLAN_RULE_FIXES: Record<PlanRule, string> = {
   shape: "reply with strict JSON in the plan shape",
   empty_field:
     "fill every brief field: goal, files, steps, verify and outOfScope, and give the part a parent Done-when number when the parent has items",
-  ui_part_role: "a part with UI files takes the frontend role; it may also change daemon files",
+  area_role: "set each part's role to the role that owns most of its files",
+  no_agent: "add an agent for the part's role and level, or plan the part on a role that has one",
   daemon_verify:
     "a UI part that changes the daemon adds a Verify command that runs the daemon tests",
   part_order: "plan the backend part before the frontend part",
@@ -731,8 +741,10 @@ export function checkPlan(
   repoTools?: ReadonlyMap<string, RepoTools>,
   project?: PlanProject,
   roles?: RoleMap,
+  agents?: Readonly<Record<string, PlanAgent>>,
 ): PlanCheckError[] {
   const errors: PlanCheckError[] = [];
+  const roleLabel = readRoleLabel(parent.labels, roles);
   const fail = (rule: PlanRule, text: string): void => {
     errors.push({
       rule,
@@ -770,20 +782,42 @@ export function checkPlan(
         fail("empty_field", `${path}.files[${j}]: expected a repo-relative path`);
       }
     }
-    const role = roleOf(part.role, roles);
+    // A valid `role:<name>` label on the parent wins over the plan role and area_role (D-101).
+    const roleName = roleLabel.role ?? part.role;
+    const role = roleOf(roleName, roles);
     const uiRole = roleHasUiArea(role);
-    // A part that lists a UI-area file takes a builder role whose areas match that file
-    // (D-071, D-101). A correctness rule, not a split trigger.
-    const uiFile = part.files.find((_, j) => areas[j] === "frontend");
-    if (uiFile !== undefined && !matchesRoleArea(uiFile, role?.areas ?? [])) {
-      const matching = builderRoles(roles)
-        .filter((entry) => matchesRoleArea(uiFile, entry.areas))
-        .map((entry) => entry.name);
-      const takes = matching.length > 0 ? expectedRoleText(matching) : "builder";
-      fail(
-        "ui_part_role",
-        `${path}.role: a part that lists the UI file "${uiFile}" takes the ${takes} role; it may also change daemon files (D-071)`,
-      );
+    // A part takes the builder role that owns most of its files; a UI-area file keeps the
+    // part on a role whose areas match it (D-101, D-071).
+    // A valid role label wins over area_role: the label picks every part's role at split.
+    if (roleLabel.role === undefined && part.files.some((file) => file.trim() !== "")) {
+      const owner = owningRoleForPart(part.files, rolesOf(roles));
+      if (owner === undefined) {
+        fail(
+          "area_role",
+          `${path}.role: no builder role owns the part's files; use a role whose areas cover them (D-101)`,
+        );
+      } else if (roleName !== owner) {
+        fail(
+          "area_role",
+          `${path}.role: the part's files belong to the ${owner} role; take the ${owner} role (D-101)`,
+        );
+      }
+    }
+    // A part needs an agent on its role, and a senior part needs a senior agent there (D-101).
+    if (agents !== undefined) {
+      const level: AgentLevel = part.level ?? "senior";
+      const onRole = Object.values(agents).filter((entry) => entry.role === roleName);
+      if (onRole.length === 0) {
+        fail("no_agent", `${path}.role: no agent has role ${roleName} at level ${level} (D-101)`);
+      } else if (
+        level === "senior" &&
+        !onRole.some((entry) => (entry.level ?? "senior") === "senior")
+      ) {
+        fail(
+          "no_agent",
+          `${path}.level: role ${roleName} has no senior agent at level senior (D-101)`,
+        );
+      }
     }
     // QA of a UI part browses the demo app, so tests prove its daemon side (D-071).
     const daemonFile = part.files.find((file) => repoPath(file).startsWith(DAEMON_AREA_PREFIX));
@@ -852,11 +886,11 @@ export function checkPlan(
     }
     // QA from tests needs a runnable proof and no UI or live-app check (D-053).
     if (part.qa === "none" && uiRole) {
-      fail("qa_mode", `${path}.qa: a ${part.role} part needs QA of the running product (repo)`);
+      fail("qa_mode", `${path}.qa: a ${roleName} part needs QA of the running product (repo)`);
     }
     if (part.qa === "verify") {
       if (uiRole) {
-        fail("qa_mode", `${path}.qa: a ${part.role} part needs repo QA`);
+        fail("qa_mode", `${path}.qa: a ${roleName} part needs repo QA`);
       }
       if (!part.verify.some((check) => check.run.trim() !== "")) {
         fail("qa_mode", `${path}.qa: a part with no Verify command needs repo QA`);
@@ -907,14 +941,15 @@ export function checkPlan(
   let uiAt = -1;
   let uiRoleName = "";
   for (const [i, part] of parts.entries()) {
-    const hasUi = roleHasUiArea(roleOf(part.role, roles));
+    const partRole = roleLabel.role ?? part.role;
+    const hasUi = roleHasUiArea(roleOf(partRole, roles));
     if (hasUi && uiAt === -1) {
       uiAt = i;
-      uiRoleName = part.role;
+      uiRoleName = partRole;
     } else if (!hasUi && uiAt !== -1) {
       fail(
         "part_order",
-        `parts[${i}]: a ${part.role} part comes after the ${uiRoleName} part at parts[${uiAt}]; plan the ${part.role} part first (MET-161)`,
+        `parts[${i}]: a ${partRole} part comes after the ${uiRoleName} part at parts[${uiAt}]; plan the ${partRole} part first (MET-161)`,
       );
     }
   }
@@ -975,6 +1010,7 @@ export function buildPlanPrompt({
     builders.length > 0
       ? `- A part has role ${joinOr(builders.map(roleChoice))}.`
       : "- A part has a role named in the Builder roles section.",
+    " Each file has an owning builder role: among the builder roles whose areas match it, the role whose matching positive area glob has the longest literal prefix before its first wildcard; ties go to role order, then name. A part takes the role that owns most of its files, with ties in role order; a part with any UI-area file takes a role whose areas match that file. A part whose role is not its owning role is rejected (area_role).",
     uiRole === undefined
       ? ""
       : ` A part that lists any file under "packages/ui/" takes the ${uiRole.name} role; a ${uiRole.name} part may also change daemon, shared and CLI files. A ${uiRole.name} part that changes a file under "packages/daemon/" adds a Verify command that runs the daemon tests (pnpm --filter @harnessd/daemon test), because its QA browses only the demo app.`,
@@ -1032,7 +1068,7 @@ export function buildPlanPrompt({
     ].join("\n"),
     [
       "## Builder roles",
-      "Each part's role must be one of these builder roles; a part's files must match its role's areas.",
+      "Each part's role must be one of these builder roles. Each file's owning role is the builder role whose most specific matching positive area glob matches it (longer literal prefix before the first wildcard is more specific; ties go to role order, then name). A part takes the role that owns most of its files, with ties in role order; a part with any UI-area file takes a role whose areas match that file.",
       ...builders.map(
         (entry) =>
           `- ${entry.name}: ${entry.areas.length > 0 ? entry.areas.join(", ") : "(no areas)"}`,
@@ -1096,6 +1132,8 @@ export interface PlanDeps {
   project?: PlanProject;
   /** The Project's merged roles; unset means the five presets. */
   roles?: RoleMap;
+  /** The Project's merged agents, for the no_agent rule (D-101). Unset skips the rule. */
+  agents?: Readonly<Record<string, PlanAgent>>;
 }
 
 export const DEFAULT_PLAN_BUDGET_MS = 10 * 60_000;
@@ -1232,6 +1270,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       repoTools,
       deps.project,
       deps.roles,
+      deps.agents,
     );
     if (problems.length === 0) {
       return {

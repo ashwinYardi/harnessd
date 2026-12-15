@@ -64,6 +64,9 @@ export function nextStepFor(notice: Notice): string {
   if (isEscalationTrigger(reason) || reason === "owner answer required") {
     return "Answer the question card";
   }
+  if (reason.includes("role label")) {
+    return `Fix the role label on ${notice.issue.key} and move it to Ready`;
+  }
   if (reason.includes("protected path")) {
     const number = notice.prs[0]?.number;
     return number === undefined

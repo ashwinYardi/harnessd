@@ -14,6 +14,7 @@ import {
   type LinkedIssue,
   type MergedConfig,
   type Priority,
+  ROLE_PRESET_NAMES,
   type RunResult,
   type Task,
   type WorkflowStateName,
@@ -666,13 +667,15 @@ export function memoryStore(
 
 /** One part in the fixed brief shape the plan check accepts (MET-160). */
 export function briefPart(role: string, size: string, title: string, doneWhen: number[]) {
+  const files =
+    role === ROLE_PRESET_NAMES.frontend ? [`packages/ui/app/src/${role}.tsx`] : [`src/${role}.ts`];
   return {
     role,
     size,
     title,
     goal: `${title}.`,
     doneWhen,
-    files: [`src/${role}.ts`],
+    files,
     steps: [`Do ${title}.`],
     verify: [{ run: "pnpm test", expect: "passes" }],
     outOfScope: "The other parts.",

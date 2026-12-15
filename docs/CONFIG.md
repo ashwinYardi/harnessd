@@ -278,6 +278,17 @@ gets the `backend` preset set. `areas` are repo-relative globs, with a leading `
 a file under `packages/ui/` that is not markdown is the UI area. `instructions` are inserted
 between the repo `AGENTS.md` and the agent's own instructions.
 
+A role's `areas` also pick each part's builder role (D-101). For one file, the owning builder
+role is the role whose matching positive area glob is most specific: specificity is the length
+of the glob's literal prefix before its first wildcard, and a tie goes to role order, then
+name. A part takes the role that owns most of its files, with ties in role order; a part with
+any UI-area file takes a role whose areas match that file (D-071). The plan rule `area_role`
+rejects any other role and its fix names the owning role. The plan rule `no_agent` rejects a
+part whose role has no agent, or a senior part whose role has no senior agent, naming the role
+and the level. A `role:<name>` label on the parent overrides the plan at split (case and
+surrounding whitespace ignored); it must name a role of kind `builder`, or the parent moves to
+Needs input before any plan run.
+
 The presets are the base under every config layer. Each layer's `[roles.<name>]` table
 merges by name field by field, and the repo layer wins. Once a Project defines any
 `[agents.*]` table, the global `[roles.*]` tables stop joining that Project's role merge,

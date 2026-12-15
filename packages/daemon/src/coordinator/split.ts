@@ -17,7 +17,7 @@ import type { TaskSource } from "../tasks/source.ts";
 import { protectedFiles } from "./merge.ts";
 import { formatOwnerGate } from "./owner-gate.ts";
 import type { PartQa, PartReview, PlanPart, PlanProject } from "./plan.ts";
-import { type EffectiveScope, effectiveScope } from "./scope-labels.ts";
+import { type EffectiveScope, effectiveScope, readRoleLabel } from "./scope-labels.ts";
 
 /** The role of a sub-issue: a planned part, or the QA part harnessd adds. */
 export type SubIssueRole = RoleName;
@@ -363,9 +363,17 @@ export async function splitIssue(
     return file === undefined ? { level: "junior" } : { level: "senior", protectedFile: file };
   };
 
-  const ids = partIds(plan);
+  // A valid `role:<name>` label on the parent wins over the plan role for every part of that
+  // parent at split (D-101). It never changes a part's level or the protected-path floor.
+  const roleLabel = readRoleLabel(parent.labels, options.roles);
+  const roleOverride = roleLabel.role;
+  const effectivePlan =
+    roleOverride === undefined
+      ? plan
+      : plan.map((part) => (part.role === roleOverride ? part : { ...part, role: roleOverride }));
+  const ids = partIds(effectivePlan);
   const parts: LinkedIssue[] = [];
-  for (const [i, part] of plan.entries()) {
+  for (const [i, part] of effectivePlan.entries()) {
     const id = ids[i] ?? part.role;
     const reused = byMarker.get(id);
     if (reused !== undefined) {
@@ -387,6 +395,11 @@ export async function splitIssue(
     });
     if (atSplit.protectedFile !== undefined) {
       options.log?.(`${child.key}: protected path ${atSplit.protectedFile}, level senior`);
+    }
+    const planRole = plan[i]?.role;
+    if (roleOverride !== undefined && planRole !== undefined && planRole !== roleOverride) {
+      const label = roleLabel.label ?? `role:${roleOverride}`;
+      options.log?.(`${child.key}: role label ${label} overrides plan role ${planRole}`);
     }
     byMarker.set(id, child);
     parts.push(child);

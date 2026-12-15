@@ -184,6 +184,96 @@ test("qaSize is S for an S parent and M otherwise", () => {
   assert.equal(qaSize({ ...parent, size: undefined }), "M");
 });
 
+test("a role:<name> label overrides the plan role at split, with one log line (D-101)", async () => {
+  const roles = resolveRoles({ roles: { docs: { kind: "builder", areas: ["docs/**"] } } });
+  const labelled: Issue = {
+    ...parent,
+    labels: [...parent.labels, "  ROLE:Docs "],
+  };
+  const logs: string[] = [];
+  const { linear, creates } = fakeLinear();
+  const result = await splitIssue(
+    labelled,
+    [{ ...(plan[0] as PlanPart), files: ["docs/LOOP.md"] }],
+    linear,
+    undefined,
+    [],
+    { roles, log: (line) => logs.push(line) },
+  );
+  const body = creates[0]?.description ?? "";
+  assert.match(body, /^harnessd part: docs\n/);
+  assert.match(body, /Role: docs\./);
+  assert.deepEqual(
+    result.parts.map((part) => part.key),
+    ["MET-51"],
+  );
+  assert.equal(logs.length, 1, logs.join("\n"));
+  assert.match(logs[0] ?? "", /MET-51: role label .*ROLE:Docs.* overrides plan role backend/);
+  assert.deepEqual(creates[0]?.labels, ["ui", "coordinator"], "the role label is not copied");
+});
+
+test("a role label applies to every part and leaves level and the protected-path floor alone (D-101)", async () => {
+  const roles = resolveRoles({ roles: { docs: { kind: "builder", areas: ["docs/**"] } } });
+  const labelled: Issue = { ...parent, labels: [...parent.labels, "role:docs"] };
+  const parts: PlanPart[] = [
+    { ...(plan[0] as PlanPart), files: ["packages/daemon/src/api.ts"], level: "junior" },
+    {
+      ...(plan[1] as PlanPart),
+      files: ["packages/ui/src/board.tsx", "auth/login.ts"],
+      level: "junior",
+    },
+  ];
+  const logs: string[] = [];
+  const { linear, creates } = fakeLinear();
+  await splitIssue(labelled, parts, linear, undefined, [], {
+    roles,
+    protectedPaths: ["**/auth/**"],
+    log: (line) => logs.push(line),
+  });
+  assert.deepEqual(
+    creates
+      .slice(0, 2)
+      .map((create) => /^harnessd part: ([a-z0-9-]+)/.exec(create.description ?? "")?.[1]),
+    ["docs", "docs-2"],
+  );
+  assert.match(creates[1]?.description ?? "", /\*\*Level\*\*: senior/);
+  assert.ok(
+    logs.some((line) => /protected path auth\/login\.ts, level senior/.test(line)),
+    logs.join("\n"),
+  );
+  assert.ok(
+    logs.some((line) => /role label role:docs overrides plan role backend/.test(line)),
+    logs.join("\n"),
+  );
+  assert.ok(
+    logs.some((line) => /role label role:docs overrides plan role frontend/.test(line)),
+    logs.join("\n"),
+  );
+});
+
+test("a role label added after the split does not change existing parts (D-101)", async () => {
+  const roles = resolveRoles({ roles: { docs: { kind: "builder", areas: ["docs/**"] } } });
+  const first = await splitIssue(
+    parent,
+    [plan[0] as PlanPart],
+    fakeLinear().linear,
+    undefined,
+    [],
+    {
+      roles,
+    },
+  );
+  const existing = first.parts[0];
+  assert.ok(existing);
+  assert.match(existing.description, /^harnessd part: backend\n/);
+  const later: Issue = { ...parent, labels: [...parent.labels, "role:docs"] };
+  const again = await splitIssue(later, [], fakeLinear([existing]).linear, undefined, [], {
+    roles,
+  });
+  assert.equal(again.parts[0]?.description, existing.description);
+  assert.match(again.parts[0]?.description ?? "", /^harnessd part: backend\n/);
+});
+
 test("splitIssue creates the parts and a QA sub-issue that every part blocks", async () => {
   const { linear, creates, relations } = fakeLinear();
   const result = await splitIssue(parent, plan, linear);

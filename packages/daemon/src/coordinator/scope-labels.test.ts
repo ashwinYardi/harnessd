@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { resolveRoles } from "@harnessd/shared";
 import {
   effectiveScope,
   isDocsOnlyChange,
@@ -7,7 +8,9 @@ import {
   readPartFiles,
   readPartQa,
   readPartReview,
+  readRoleLabel,
   readScopeLabels,
+  roleLabelErrorText,
 } from "./scope-labels.ts";
 
 const PROTECTED = ["docs/decisions/**", ".github/workflows/**"];
@@ -265,4 +268,42 @@ test("a docs-only change skips the review unless review:yes is set (D-102)", () 
   assert.equal(code.review, "yes");
   const unknown = effectiveScope({ body: plan, labels: [], protectedPaths: PROTECTED });
   assert.equal(unknown.review, "yes", "no changed files known keeps the review");
+});
+
+test("role labels ignore case and surrounding whitespace, and read a configured builder role", () => {
+  const roles = resolveRoles({ roles: { docs: { kind: "builder", areas: ["docs/**"] } } });
+  assert.deepEqual(readRoleLabel(["role:docs"], roles), {
+    role: "docs",
+    label: "role:docs",
+    builders: ["backend", "frontend", "docs"],
+  });
+  assert.equal(readRoleLabel(["  ROLE:Docs  "], roles).role, "docs");
+  assert.equal(readRoleLabel(["role:docs", "ROLE:DOCS"], roles).role, "docs");
+  assert.equal(readRoleLabel(["ui", "p1"], roles).role, undefined);
+  assert.deepEqual(readRoleLabel(["role:backend"]).builders, ["backend", "frontend"]);
+});
+
+test("unknown role, non-builder role and two different role labels are errors (D-101)", () => {
+  const roles = resolveRoles({ roles: { docs: { kind: "builder", areas: ["docs/**"] } } });
+  const unknown = readRoleLabel(["role:ghost"], roles);
+  assert.equal(unknown.role, undefined);
+  assert.equal(unknown.error?.kind, "unknown");
+  assert.ok(unknown.error !== undefined);
+  assert.match(roleLabelErrorText(unknown.error), /"role:ghost".*unknown role "ghost"/);
+
+  const qa = readRoleLabel(["role:qa"], roles);
+  assert.equal(qa.role, undefined);
+  assert.equal(qa.error?.kind, "not_builder");
+  assert.ok(qa.error !== undefined);
+  assert.match(roleLabelErrorText(qa.error), /"role:qa".*kind qa, not builder/);
+
+  const conflict = readRoleLabel(["role:docs", "ROLE:backend"], roles);
+  assert.equal(conflict.role, undefined);
+  assert.equal(conflict.error?.kind, "conflict");
+  if (conflict.error?.kind === "conflict") {
+    assert.deepEqual(conflict.error.roles, ["docs", "backend"]);
+    assert.equal(conflict.error.labels.length, 2);
+  }
+  assert.ok(conflict.error !== undefined);
+  assert.match(roleLabelErrorText(conflict.error), /"role:docs".*"ROLE:backend".*different roles/);
 });

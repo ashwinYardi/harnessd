@@ -93,7 +93,7 @@ import {
 import { resetReviewNotJudged } from "./review.ts";
 import { createScheduler } from "./scheduler.ts";
 import { type ShipInput, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
-import { partMarker } from "./split.ts";
+import { partMarker, readPartMarker } from "./split.ts";
 import {
   createFileLoopStore,
   emptyLoopState,
@@ -756,6 +756,153 @@ test("a backend-only issue gets no frontend part", async () => {
   assert.deepEqual(t.linear.children(parent).map(roleOf), ["backend", "qa"]);
   assert.equal(t.linear.relations.length, 1);
   assert.match(t.linear.byKey("MET-102").description, /\*\*Size\*\*: S/, "QA of an S issue is S");
+});
+
+test("a docs builder role owns a docs-only part, while code plus docs stays on backend (D-101)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
+      agents: {
+        docs: {
+          role: "docs",
+          harness: "claude-code",
+          level: "senior",
+          label: "docs",
+          keyPrefix: "agents.docs",
+        },
+      },
+      roles: { docs: { kind: "builder", areas: ["docs/**"] } },
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": planWithFiles(["docs", "S", "Write the guide", ["docs/LOOP.md"]]),
+      "MET-101": planWithFiles([
+        "backend",
+        "S",
+        "Change the API and its docs",
+        ["packages/daemon/src/a.ts", "docs/CONFIG.md"],
+      ]),
+    },
+  });
+  const t = setup({ config, adapter });
+  const docs = t.linear.add({ title: "Docs", labels: ["coordinator"], description: BODY("S") });
+  const code = t.linear.add({
+    title: "Code and docs",
+    labels: ["coordinator"],
+    description: BODY("S"),
+  });
+
+  const report = await t.loop.tick();
+
+  assert.deepEqual(report.split.sort(), [docs.key, code.key].sort());
+  const roleIn = (issue: FakeIssue) =>
+    t.linear.children(issue).map((child) => readPartMarker(child.description, config.roles)?.role);
+  assert.deepEqual(roleIn(docs), ["docs", "qa"]);
+  assert.deepEqual(roleIn(code), ["backend", "qa"]);
+});
+
+test("an unknown, non-builder or conflicting role label errors before any plan run (D-101)", async () => {
+  const adapter = fakeAdapter({ plans: { "MET-100": plan(["backend", "S", "API"]) } });
+  const cases: Array<{ labels: string[]; label: RegExp; text: RegExp }> = [
+    {
+      labels: ["role:ghost"],
+      label: /role:ghost/,
+      text: /unknown role "ghost"/,
+    },
+    {
+      labels: ["role:qa"],
+      label: /role:qa/,
+      text: /kind qa, not builder/,
+    },
+    {
+      labels: ["role:backend", "ROLE:FRONTEND"],
+      label: /role:backend.*ROLE:FRONTEND|ROLE:FRONTEND.*role:backend/,
+      text: /different roles/,
+    },
+  ];
+  for (const entry of cases) {
+    const t = setup({ adapter });
+    const parent = t.linear.add({
+      title: "P",
+      labels: ["coordinator", ...entry.labels],
+      description: BODY("S"),
+    });
+    const report = await t.loop.tick();
+    assert.deepEqual(report.escalated, [parent.key], entry.labels.join(","));
+    assert.equal(parent.state, "Needs input");
+    assert.equal(t.adapter.tasks.length, 0, "no grill and no plan run");
+    const comment = t.linear.comments.filter((c) => c.key === parent.key);
+    assert.equal(comment.length, 1, "one comment");
+    assert.match(comment[0]?.body ?? "", entry.label);
+    assert.match(comment[0]?.body ?? "", entry.text);
+    assert.match(comment[0]?.body ?? "", /Builder roles: backend, frontend/);
+    assert.match(
+      comment[0]?.body ?? "",
+      new RegExp(`Fix the role label on ${parent.key} and move it to Ready`),
+    );
+    assert.equal(t.pings.length, 1, "one notice");
+    assert.match(t.pings[0] ?? "", /needs input \(role label\)/);
+    assert.equal(t.memory.state.needsInput?.[parent.id]?.next, NEXT_STEP.roleLabel(parent.key));
+    assert.equal(t.memory.state.attempts[parent.id], undefined, "no attempt counted");
+    assert.equal(t.memory.state.usage?.[parent.id], undefined, "no plan spent");
+  }
+});
+
+test("a valid role:<name> label overrides the plan role at split with one log line (D-101)", async () => {
+  const config = mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits: { max_concurrent: 3 } },
+      agents: {
+        docs: {
+          role: "docs",
+          harness: "claude-code",
+          level: "senior",
+          label: "docs",
+          keyPrefix: "agents.docs",
+        },
+      },
+      roles: { docs: { kind: "builder", areas: ["docs/**"] } },
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": planWithFiles(["backend", "S", "API", ["packages/daemon/src/a.ts"]]),
+    },
+  });
+  const t = setup({ config, adapter });
+  const parent = t.linear.add({
+    title: "P",
+    labels: ["coordinator", "  ROLE:Docs "],
+    description: BODY("S"),
+  });
+
+  const report = await t.loop.tick();
+
+  assert.deepEqual(report.split, [parent.key]);
+  const rolesInParent = t.linear
+    .children(parent)
+    .map((child) => readPartMarker(child.description, config.roles)?.role);
+  assert.deepEqual(rolesInParent, ["docs", "qa"]);
+  const part = t.linear
+    .children(parent)
+    .find((child) => readPartMarker(child.description, config.roles)?.role === "docs");
+  assert.match(part?.description ?? "", /Role: docs\./);
+  const roleLogs = t.logs.filter((line) => line.includes("role label"));
+  assert.equal(roleLogs.length, 1, roleLogs.join("\n"));
+  assert.match(roleLogs[0] ?? "", /role label .*ROLE:Docs.* overrides plan role backend/);
 });
 
 test("an unusable plan runs once more, then moves the issue to Needs input", async () => {
