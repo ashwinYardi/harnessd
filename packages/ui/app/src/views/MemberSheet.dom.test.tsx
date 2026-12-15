@@ -506,9 +506,12 @@ test("the token budget shows S and M, the label and the cached weight, and saves
   expect(sheet()?.textContent).toContain("shared by the whole team");
   expect(sheet()?.textContent).toContain("A cached token counts 0.1 of a fresh token.");
   expect(sheet()?.textContent).not.toContain("turn cap");
-  const s = sheet()?.querySelector<HTMLInputElement>('input[aria-label="Token budget for size S"]');
-  const m = sheet()?.querySelector<HTMLInputElement>('input[aria-label="Token budget for size M"]');
+  const s = sheet()?.querySelector<HTMLInputElement>('input[id$="-budget-S"]');
+  const m = sheet()?.querySelector<HTMLInputElement>('input[id$="-budget-M"]');
   expect(s?.value).toBe("3000000");
+  // The visible label names the field; no hidden name replaces it (WCAG 2.5.3, MET-1068 audit).
+  expect(s?.getAttribute("aria-label")).toBeNull();
+  expect(s?.labels?.[0]?.textContent).toBe("Size S, weighted tokens");
   expect(m?.value).toBe("6000000");
   const save = button("Save token budget");
   expect(save?.disabled).toBe(true);
@@ -531,7 +534,7 @@ test("a 409 stale_limits shows a reload message", async () => {
   await renderTeam();
   await openSheet();
   postAnswer = { status: 409, body: { error: "stale_limits", message: "stale" } };
-  const s = sheet()?.querySelector<HTMLInputElement>('input[aria-label="Token budget for size S"]');
+  const s = sheet()?.querySelector<HTMLInputElement>('input[id$="-budget-S"]');
   await typeInto(s as HTMLInputElement, "1000000");
   await act(async () => {
     button("Save token budget")?.click();

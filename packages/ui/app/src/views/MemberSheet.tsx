@@ -109,12 +109,22 @@ export function LayerPick({
     <fieldset
       className={cn(
         "m-0 flex min-w-0 border-0 p-0",
-        inline ? "flex-row items-center gap-2" : "shrink-0 flex-col gap-0.5",
+        inline || !showFile ? "flex-row items-center gap-2" : "shrink-0 flex-col gap-0.5",
       )}
       data-slot={slot}
       disabled={disabled}
     >
       <legend className="sr-only">Save changes to</legend>
+      {/* The Team toolbar (MET-1068): a visible label, so the pick never reads as a filter. */}
+      {!showFile && (
+        <span
+          aria-hidden="true"
+          className="shrink-0 text-muted-foreground text-xs"
+          data-slot={`${slot}-label`}
+        >
+          Save to
+        </span>
+      )}
       <div className="inline-flex rounded-md bg-muted p-0.5 text-xs">
         {LAYERS.map((l) => (
           <label
@@ -188,7 +198,7 @@ type Read =
 /** The status line under a save: what happened, as the route reported it. */
 type Notice =
   | { kind: "saving"; what: string }
-  | { kind: "saved"; what: string; syncError?: string }
+  | { kind: "saved"; what: string; file?: string | undefined; syncError?: string }
   | { kind: "error"; text: string }
   | { kind: "stale"; of: "team" | "limits" };
 
@@ -593,9 +603,11 @@ export function MemberSheet({
         const res = await saveTeam(rows, read.revision, sentLayer, read.project);
         done?.();
         await load(read.project);
+        // The file is named at save time (MET-1068): a later layer pick never renames it.
         setNotice({
           kind: "saved",
           what,
+          file: LAYERS.find((l) => l.id === layer)?.file,
           ...(res.syncError ? { syncError: res.syncError } : {}),
         });
         onChanged();
@@ -617,7 +629,7 @@ export function MemberSheet({
         setRolePick(undefined);
       }
     },
-    [agentName, sentLayer, load, onChanged, read],
+    [agentName, layer, sentLayer, load, onChanged, read],
   );
 
   const saveInstructions = useCallback(() => {
@@ -661,7 +673,11 @@ export function MemberSheet({
         at,
       );
       setBudgetDraft({});
-      setNotice({ kind: "saved", what: "token budget" });
+      setNotice({
+        kind: "saved",
+        what: "token budget",
+        file: LAYERS.find((l) => l.id === layer)?.file,
+      });
       await load(at);
       onChanged();
     } catch (e) {
@@ -676,7 +692,7 @@ export function MemberSheet({
       busyRef.current = false;
       setBusy(false);
     }
-  }, [budgetChanged, budgetInvalid, limits, load, onChanged, read, sentLayer]);
+  }, [budgetChanged, budgetInvalid, layer, limits, load, onChanged, read, sentLayer]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
@@ -827,7 +843,7 @@ export function MemberSheet({
             >
               {notice.syncError
                 ? `Saved ${notice.what}. Sync warning: ${notice.syncError}`
-                : `Saved ${notice.what} to ${LAYERS.find((l) => l.id === layer)?.file}`}
+                : `Saved ${notice.what} to ${notice.file}`}
             </span>
           )}
         </span>
@@ -1049,7 +1065,6 @@ export function MemberSheet({
                     <Input
                       aria-describedby={`${textId}-budget-${size}-hint`}
                       aria-invalid={bad}
-                      aria-label={`Token budget for size ${size}`}
                       id={`${textId}-budget-${size}`}
                       disabled={busy}
                       font="mono"

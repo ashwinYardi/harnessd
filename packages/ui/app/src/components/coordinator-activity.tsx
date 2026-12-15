@@ -554,12 +554,10 @@ export function ThinkingFold({
             <span className="shrink-0 tabular-nums">{thinkingText(item, now)}</span>
             {origin}
             {count !== undefined && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="shrink-0" data-slot="activity-count">
-                  {count}
-                </span>
-              </>
+              <span className="shrink-0 whitespace-nowrap">
+                <span aria-hidden="true">· </span>
+                <span data-slot="activity-count">{count}</span>
+              </span>
             )}
             {error && (
               <span className="flex shrink-0 items-center gap-1 text-destructive-foreground">

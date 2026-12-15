@@ -1134,6 +1134,7 @@ function ThreadHeader({
       {wide && (
         // The phone's one line keeps the state word: a lamp shape and a word, never colour alone.
         <span
+          aria-live="polite"
           className="min-w-0 max-w-[40%] shrink truncate md:hidden"
           data-slot="coordinator-head-state"
         >
@@ -1800,7 +1801,10 @@ const ThreadList = memo(function ThreadList({
   onAnswer,
   onRetryAnswer,
   archivedEmpty = false,
+  character,
 }: RowHandlers & {
+  /** The header's character (MET-1068), so the empty state shows the same face. */
+  character?: AgentView["character"] | undefined;
   /** The thread is archived: its empty state says so, since nothing can be sent. */
   archivedEmpty?: boolean;
   state: ThreadState;
@@ -1880,7 +1884,7 @@ const ThreadList = memo(function ThreadList({
       >
         <AgentAvatar
           agentRole="coordinator"
-          character={agent?.character}
+          character={character ?? agent?.character}
           name={agent?.name ?? "coordinator"}
           ringEnter={false}
           size={56}
@@ -2098,6 +2102,7 @@ export const CoordinatorThread = memo(function CoordinatorThread({
           {chat.status.kind === "ready" && (
             <ThreadList
               agent={agent}
+              character={agent?.character ?? pickers.row?.character}
               history={chat.history}
               live={chat.live}
               liveState={headState(chat.running, coordinator).state}

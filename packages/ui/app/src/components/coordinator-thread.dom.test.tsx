@@ -2582,6 +2582,8 @@ test("under 768 px the chat header is one line: the 28 px avatar, the trigger, t
   );
   const state = head?.querySelector('[data-slot="coordinator-head-state"]');
   expect(state?.className).toContain("md:hidden");
+  // Phones hear a state change too (MET-1068 audit).
+  expect(state?.getAttribute("aria-live")).toBe("polite");
   expect(state?.textContent?.trim()).not.toBe("");
   expect(head?.querySelector('[data-slot="coordinator-density"]')?.className).toContain(
     "max-md:hidden",

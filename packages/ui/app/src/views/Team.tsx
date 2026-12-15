@@ -78,7 +78,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** One card's save, as the route's answer or error reported it. */
 type CardSave =
   | { kind: "saving" }
-  | { kind: "saved"; syncError?: string }
+  | { kind: "saved"; file: string; syncError?: string }
   | { kind: "error"; text: string };
 
 /** An agent's opener button, found in the live DOM by its stable agent id (review R3):
@@ -179,7 +179,7 @@ function StateLine({
           />
           {waiting ? (
             <a
-              className="min-w-0 break-words rounded-sm font-semibold text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              className="relative z-10 min-w-0 break-words rounded-sm font-semibold text-error-foreground underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring"
               data-slot="coordinator-waiting-link"
               href={hrefFor({ view: "coordinator" }, ROUTES, selectedProject())}
               title={`${text} — open it in the Coordinator chat`}
@@ -778,6 +778,11 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
               ...s,
               [agent.name]: {
                 kind: "saved",
+                // Named at save time (MET-1068): a later layer pick never renames it.
+                file:
+                  layerRef.current === "global"
+                    ? "~/.harnessd/config.toml"
+                    : ".harnessd/config.toml",
                 ...(res.syncError ? { syncError: res.syncError } : {}),
               },
             }));
@@ -863,6 +868,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
       return {
         name,
         kind: "saved" as const,
+        file: save.file,
         ...(save.syncError ? { syncError: save.syncError } : {}),
       };
     return undefined;
@@ -912,8 +918,7 @@ export function Team({ api, holds, loop, pause, coordinator }: ShellContext) {
             )}
             {saveStatus.kind === "saved" && saveStatus.syncError === undefined && (
               <span className="text-success-foreground">
-                Saved {saveStatus.name} to{" "}
-                {layer === "global" ? "~/.harnessd/config.toml" : ".harnessd/config.toml"}
+                Saved {saveStatus.name} to {saveStatus.file}
               </span>
             )}
           </span>

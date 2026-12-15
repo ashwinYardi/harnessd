@@ -1508,6 +1508,9 @@ test("the coordinator's waiting state is a link with the also line; the click op
   );
   expect(link?.textContent).toContain("Waiting on you (2)");
   expect(link?.getAttribute("href")).toBe("#/coordinator");
+  // The card's opener spans the card with an overlay; the link sits above it (MET-1068 audit).
+  expect(link?.className).toMatch(/(^| )relative( |$)/);
+  expect(link?.className).toContain("z-10");
   // The runner-up shows as the second line under the card's state.
   expect(card("coordinator")?.textContent).toContain("Chatting");
   // Cue red shows only here: the coordinator's explicit Waiting on you dot. Every generic
@@ -2083,6 +2086,8 @@ test("the layer control starts on This repo, names its file in a tooltip, and a 
   expect(document.querySelector('[data-slot="team-layer"]')?.textContent).toContain("This repo");
   // MET-1068: no raw path under the toggle; each choice names its file in its tooltip.
   expect(document.querySelector('[data-slot="team-layer-file"]')).toBeNull();
+  // A visible label says what the pick does, so it never reads as a filter (MET-1068 critique).
+  expect(document.querySelector('[data-slot="team-layer-label"]')?.textContent).toBe("Save to");
   expect(repo?.closest("label")?.getAttribute("title")).toBe(
     "Save changes to .harnessd/config.toml",
   );
@@ -2127,6 +2132,13 @@ test("picking All repos names the global path and sends layer global with the ne
   expect(document.querySelector('[data-slot="team-shadowed"]')?.textContent).toBe(
     "This repo's config.toml still sets model for frontend, so it wins here.",
   );
+  // The saved line names the file of the save, even after a later layer pick (MET-1068 audit).
+  await settle();
+  expect(document.body.textContent).toContain("Saved frontend to ~/.harnessd/config.toml");
+  await act(async () => {
+    layerRadios()[0]?.click();
+  });
+  expect(document.body.textContent).toContain("Saved frontend to ~/.harnessd/config.toml");
 });
 
 test("a model change clears a saved effort the new model does not take", async () => {
