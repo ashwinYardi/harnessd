@@ -90,7 +90,7 @@ test("a hold's end shows as local HH:MM, with the short date on another day", ()
 test("each skip has its words; a usable step has none", () => {
   assert.equal(
     stepReason(step("opencode", { skip: "limited", until: at(1, 12, 58) }), NOW),
-    "Limit reached until 12:58",
+    "Limited until 12:58",
   );
   assert.equal(stepReason(step("codex", { skip: "not_signed_in" }), NOW), "Not signed in");
   assert.equal(stepReason(step("codex", { skip: "not_installed" }), NOW), "Not installed");
@@ -101,7 +101,7 @@ test("each skip has its words; a usable step has none", () => {
 test("the why line has three forms", () => {
   const limited = step("opencode", { source: "main", skip: "limited", until: at(1, 12, 58) });
   assert.deepEqual(whyLine([limited, step("codex")], 1, NOW), {
-    text: "Codex: OpenCode limit reached until 12:58",
+    text: "Codex: OpenCode limited until 12:58",
     limited: false,
   });
   assert.deepEqual(whyLine([step("codex", { source: "main" }), step("opencode")], 0, NOW), {
@@ -109,7 +109,7 @@ test("the why line has three forms", () => {
     limited: false,
   });
   assert.deepEqual(whyLine([limited, step("codex", { skip: "not_signed_in" })], undefined, NOW), {
-    text: "No harness can run: OpenCode limit reached until 12:58; Codex not signed in",
+    text: "No harness can run: OpenCode limited until 12:58; Codex not signed in",
     limited: true,
   });
 });

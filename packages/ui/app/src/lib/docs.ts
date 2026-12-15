@@ -289,7 +289,7 @@ export function treeRows(tree: DocsTree, expanded: ReadonlySet<string>): TreeRow
         });
         if (subOpen) walk(sub, level + 1, subKey);
       }
-      for (const file of folder.files) {
+      for (const file of listedOnce(folder.files)) {
         rows.push({
           key: fileKey(root.id, file.path),
           kind: "file",
@@ -305,6 +305,21 @@ export function treeRows(tree: DocsTree, expanded: ReadonlySet<string>): TreeRow
     walk(root, 2, key);
   }
   return rows;
+}
+
+/**
+ * The files of one folder with a linked copy listed once (MET-1069): CLAUDE.md is a link to
+ * AGENTS.md, so both carry the same title. The tree has no link facts, so two files of one
+ * folder with the same title show as one row: the first in name order. The other still
+ * opens from a link or a search hit.
+ */
+export function listedOnce<T extends { title: string }>(files: readonly T[]): T[] {
+  const seen = new Set<string>();
+  return files.filter((file) => {
+    if (seen.has(file.title)) return false;
+    seen.add(file.title);
+    return true;
+  });
 }
 
 /** Every listed path of one root, for link resolution. */

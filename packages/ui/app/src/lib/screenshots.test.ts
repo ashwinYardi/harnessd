@@ -8,12 +8,14 @@ import {
   DETAIL_VIEWS,
   DOCS_READER_VIEW,
   detailReady,
+  FAULT_PASSES,
   MOBILE_HEIGHT,
   MOBILE_WIDTH,
   PROJECTS_CAPTURES,
   SCREENSHOT_THEMES,
   SCREENSHOT_VIEWS,
   SETTLE_TIMEOUT_MS,
+  SETUP_PASS,
   SHEET_CAPTURES,
   STATE_CAPTURES,
   screenshotName,
@@ -190,7 +192,7 @@ test("each view state has one capture per view, opened from one URL (MET-1067)",
     assert.ok(names.includes(`board-detail-${state}`), `board-detail-${state}`);
   }
   for (const capture of STATE_CAPTURES) {
-    assert.match(capture.hash, /^\/p\/state-[a-z-]+\/(studio|board|team|coordinator)$/);
+    assert.match(capture.hash, /^\/p\/state-[a-z-]+\/(studio|board|team|coordinator|logs|docs)$/);
     assert.ok(capture.ready.length > 0);
   }
   // A detail capture opens the state Project's one issue.
@@ -244,4 +246,39 @@ test("a phone state shot waits for the pane in its sheet, not in the aside (MET-
   const board = STATE_CAPTURES.find((c) => c.name === "board-empty");
   assert.ok(board !== undefined);
   assert.equal(stateReady(board, true), board.ready);
+});
+
+test("Logs, Docs, Settings and the setup flow have their state and setup shots (MET-1069)", () => {
+  const names = STATE_CAPTURES.map((c) => c.name);
+  for (const state of ["empty", "needs-you", "blocked", "limited"]) {
+    assert.ok(names.includes(`logs-${state}`), `logs-${state}`);
+  }
+  for (const state of ["loading", "empty", "error"]) {
+    assert.ok(names.includes(`docs-${state}`), `docs-${state}`);
+  }
+  // Docs has no run state: a doc is a file (n/a in the state matrix).
+  assert.ok(!names.some((n) => /^docs-(needs-you|blocked|limited)$/.test(n)));
+  // The global reads come from the fault passes, one URL each on a demo with --fault.
+  const faults = FAULT_PASSES.flatMap((pass) => pass.captures.map((c) => c.name));
+  assert.deepEqual(faults.sort(), [
+    "logs-error",
+    "logs-loading",
+    "settings-error",
+    "settings-loading",
+  ]);
+  for (const pass of FAULT_PASSES) assert.equal(pass.args[0], "--fault");
+  // The setup flow runs on a demo in setup (D-026), into the main app folder.
+  assert.ok(SETUP_PASS.args.includes("--setup"));
+  assert.equal(SETUP_PASS.folder, "app");
+  assert.deepEqual(
+    SETUP_PASS.captures.map((c) => c.name),
+    [
+      "setup-settings",
+      "setup-signin",
+      "setup-limited",
+      "setup-connections",
+      "setup-add-project",
+      "setup-linear-proposal",
+    ],
+  );
 });

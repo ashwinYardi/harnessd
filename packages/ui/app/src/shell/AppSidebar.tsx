@@ -390,7 +390,7 @@ export function AppSidebar({
           {linearLimit && (
             <p
               className={cn(
-                "truncate px-0.5 text-sidebar-muted-foreground text-xs tabular-nums",
+                "truncate px-0.5 text-sidebar-muted-foreground text-xs",
                 drawer ? "block" : "sr-only md:not-sr-only md:block",
               )}
               data-slot="linear-limit"

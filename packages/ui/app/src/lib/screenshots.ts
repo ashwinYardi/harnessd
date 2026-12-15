@@ -247,7 +247,7 @@ const DETAIL_READY: Record<Exclude<ViewState, "empty">, string> = {
  * to open, so the pane's loading and error shots open STA-1 on the demo's state-pane-loading
  * and state-pane-error Projects, whose board reads and whose issue read hangs or fails.
  */
-export const STATE_CAPTURES: readonly StateCapture[] = [
+export const STATE_CAPTURES: StateCapture[] = [
   ...VIEW_STATES.map((state) => ({
     name: `studio-${state}`,
     hash: `/p/state-${state}/studio`,
@@ -279,6 +279,144 @@ export const STATE_CAPTURES: readonly StateCapture[] = [
     ready: DETAIL_READY[state as Exclude<ViewState, "empty">],
   })),
 ];
+
+/**
+ * The Logs and Docs states (MET-1069) in the state pass. The log is global, so a state
+ * Project's Logs shows only its own lines: none on state-empty, and the loop's stop or hold
+ * line on the others. Logs' loading and error come from the fault pass. Docs has no needs
+ * you, blocked or limited state: a doc is a file, not a run (n/a in the state matrix).
+ */
+const LOGS_READY: Partial<Record<ViewState, string>> = {
+  empty: 'main [data-slot="log-empty"] [data-slot="state-note"]',
+  "needs-you": 'main [role="log"] li[data-level="warn"]',
+  blocked: 'main [role="log"] li[data-level="warn"]',
+  limited: 'main [role="log"] li[data-source="loop"]',
+};
+
+const DOCS_READY: Partial<Record<ViewState, string>> = {
+  loading: 'main [data-slot="docs-tree-skeleton"]',
+  empty: 'main [data-slot="docs-tree"] [data-slot="state-note"]',
+  error: 'main [data-slot="docs-tree"] [data-slot="read-fault"]',
+};
+
+STATE_CAPTURES.push(
+  ...VIEW_STATES.flatMap((state) => {
+    const ready = LOGS_READY[state];
+    return ready === undefined
+      ? []
+      : [{ name: `logs-${state}`, hash: `/p/state-${state}/logs`, ready }];
+  }),
+  ...VIEW_STATES.flatMap((state) => {
+    const ready = DOCS_READY[state];
+    return ready === undefined
+      ? []
+      : [{ name: `docs-${state}`, hash: `/p/state-${state}/docs`, ready }];
+  }),
+);
+
+/** A shot on its own demo pass (MET-1069): what to do on the page before it settles. */
+export interface PassCapture {
+  /** The PNG's stem. */
+  name: string;
+  /** The hash path it opens. */
+  hash: string;
+  /** What the page must show before the shot. */
+  ready: string;
+  /** A button to click first, such as a harness's Sign in. */
+  click?: string;
+  /** Opens the Add Project dialog and picks a folder through the daemon's dialog route. */
+  addProject?: boolean;
+  /** An element to scroll into view before the shot. */
+  scroll?: string;
+}
+
+/** One extra demo pass (MET-1069): its demo flags, its shots and where they go. */
+export interface DemoPass {
+  /** The demo flags, such as ["--fault", "error"]. */
+  args: readonly string[];
+  captures: readonly PassCapture[];
+  /** The state folder at device scale 1, or the main app folder at device scale 2. */
+  folder: "states" | "app";
+}
+
+/**
+ * The fault passes (MET-1069): Logs and Settings read global routes (the log, the checks,
+ * the harness cards), so their loading and error states come from a demo started with
+ * --fault. Each shot opens from one URL on that demo.
+ */
+export const FAULT_PASSES: readonly DemoPass[] = (["loading", "error"] as const).map((fault) => ({
+  args: ["--fault", fault],
+  folder: "states",
+  captures: [
+    {
+      name: `logs-${fault}`,
+      hash: "/logs",
+      ready:
+        fault === "loading" ? 'main [data-slot="log-skeleton"]' : 'main [data-slot="read-fault"]',
+    },
+    {
+      name: `settings-${fault}`,
+      hash: "/settings/harnesses?scope=global",
+      ready:
+        fault === "loading" ? 'main [data-slot="skeleton"]' : 'main [data-slot="studio-error"]',
+    },
+  ],
+}));
+
+/**
+ * The setup flow (MET-1069, D-026): the first run while the daemon is in setup. The Settings
+ * landing with its blocker banner (Settings' blocked state), Codex's sign-in steps after
+ * Sign in (needs you), Claude Code's hold (limited), the Connections key fields, the Add
+ * Project dialog after its folder dialog, and the Linear adoption proposal.
+ */
+export const SETUP_PASS: DemoPass = {
+  // The last self-update shows in words in the setup banner ("Updated 13:08"), with the
+  // commits on hover (owner point 9).
+  args: ["--setup", "--projects", "2", "--self-update", "done"],
+  folder: "app",
+  captures: [
+    {
+      name: "setup-settings",
+      hash: "/p/harnessd/settings/harnesses?scope=global",
+      // The banner once the checks answered, beside the loaded harness cards.
+      ready:
+        'main:has([data-harness="claude-code"]) [data-slot="setup-banner"] [data-slot="self-update"]',
+    },
+    {
+      name: "setup-signin",
+      hash: "/p/harnessd/settings/harnesses?scope=global",
+      click: 'main [data-harness="codex"] button:has-text("Sign in")',
+      ready: 'main [data-harness="codex"] [data-slot="signin-steps"]',
+      scroll: 'main [data-harness="codex"] [data-slot="signin-steps"]',
+    },
+    {
+      name: "setup-limited",
+      hash: "/p/harnessd/settings/harnesses?scope=global",
+      ready: 'main [data-harness="claude-code"] [data-slot="hold"]',
+      scroll: 'main [data-harness="claude-code"] [data-slot="hold"]',
+    },
+    {
+      name: "setup-connections",
+      hash: "/p/harnessd/settings/connections?scope=global",
+      ready: 'main input[placeholder^="lin_api"]',
+      scroll: 'main input[placeholder^="lin_api"]',
+    },
+    {
+      name: "setup-add-project",
+      hash: "/p/harnessd/studio",
+      addProject: true,
+      ready: '[data-slot="add-dialog"] [data-slot="add-repo"]',
+    },
+    {
+      name: "setup-linear-proposal",
+      // docs-site's mapping waits for the owner's confirmation: the proposal, not an
+      // adopted mapping.
+      hash: "/p/docs-site/settings/connections",
+      ready: 'main [data-slot="linear-mapping"]',
+      scroll: 'main [data-slot="linear-mapping"]',
+    },
+  ],
+};
 
 /** Repo-relative path of one state shot. */
 export function stateScreenshotPath(name: string, theme: ScreenshotTheme, mobile = false): string {

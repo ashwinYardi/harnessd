@@ -129,7 +129,7 @@ export function LayerPick({
         {LAYERS.map((l) => (
           <label
             className={cn(
-              "flex h-7 cursor-pointer items-center rounded-sm px-2.5 transition-colors duration-(--dur-hover) ease-(--ease-out) has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring pointer-coarse:min-h-11",
+              "flex h-7 cursor-pointer items-center rounded-sm px-2.5 transition-[color,background-color,box-shadow] duration-(--dur-hover) ease-(--ease-out) has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-ring motion-reduce:transition-none pointer-coarse:min-h-11",
               layer === l.id
                 ? "bg-background font-medium text-foreground shadow-sm"
                 : "text-muted-foreground hover:text-foreground",

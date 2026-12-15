@@ -58,6 +58,7 @@ import { Markdown } from "../lib/markdown.tsx";
 import { projectPath } from "../lib/projects.ts";
 import { hashProject, projectHref, type ShellContext } from "../lib/route.ts";
 import { isTypingTarget } from "../lib/shortcut.ts";
+import { ReadFault, StateNote } from "./common.tsx";
 
 type Load<T> =
   | { kind: "loading" }
@@ -74,7 +75,12 @@ export const PANE_KEY = ".";
 
 const LINK = "text-foreground underline underline-offset-4 hover:text-primary";
 
-const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+/** A failure as one sentence (MET-1069): a capital first letter and one end mark. */
+const messageOf = (error: unknown) => {
+  const text = (error instanceof Error ? error.message : String(error)).trim();
+  const capital = text.charAt(0).toUpperCase() + text.slice(1);
+  return /[.!?]$/.test(capital) ? capital : `${capital}.`;
+};
 
 /** The address of a doc in the Docs view, under the Project the address names now. */
 function docsHref(root?: string, path?: string, heading?: string): string {
@@ -168,22 +174,12 @@ function NoteLine({
   );
 }
 
+/**
+ * A failed docs read (MET-1069): the neutral read fault with its state word and Retry. A
+ * failed read is not needs you or blocked, so it is never cue red (DESIGN.md).
+ */
 function ReadError({ message, onRetry }: { message: string; onRetry: () => void }) {
-  return (
-    <div className="grid gap-2 px-1" role="alert">
-      <p className="flex items-start gap-2 text-xs">
-        <span
-          aria-hidden="true"
-          className="mt-[calc((1lh-0.5rem)/2)] inline-block size-2 shrink-0 rounded-full bg-error"
-        />
-        <span className="min-w-0 break-words">{message}</span>
-      </p>
-      <Button className="justify-self-start" onClick={onRetry} size="xs" variant="outline">
-        <RotateCwIcon aria-hidden="true" />
-        Retry
-      </Button>
-    </div>
-  );
+  return <ReadFault compact onRetry={onRetry} text={message} word="Not read" />;
 }
 
 const TreeSkeleton = () => (
@@ -249,7 +245,8 @@ function TreeItem({
       role="treeitem"
       style={{ "--level": row.level } as React.CSSProperties}
       tabIndex={active ? 0 : -1}
-      title={row.kind === "file" ? row.path : undefined}
+      // The full title and its path on hover (MET-1069); focus wraps the label below.
+      title={row.kind === "file" ? `${row.label}\n${row.path}` : row.label}
     >
       {branch ? (
         <ChevronRightIcon
@@ -265,7 +262,8 @@ function TreeItem({
       <RowIcon row={row} />
       <span
         className={cn(
-          "min-w-0 flex-1 truncate",
+          // A cut title shows in full while its row has keyboard focus (MET-1069).
+          "min-w-0 flex-1 truncate group-focus-visible/row:whitespace-normal group-focus-visible/row:[overflow-wrap:anywhere]",
           row.kind === "root" ? "studio-station text-foreground" : "text-foreground/90",
           selected && "font-semibold text-foreground",
         )}
@@ -868,9 +866,19 @@ export function Docs({ projects }: ShellContext) {
             >
               {rows.map((row) =>
                 row.kind === "empty" ? (
-                  <p className="py-1.5 pr-2 pl-9 text-muted-foreground text-xs" key={row.key}>
-                    {row.label}
-                  </p>
+                  // A tree holds tree items only: the empty note is one the keys skip.
+                  <div
+                    aria-disabled="true"
+                    aria-level={row.level}
+                    data-slot="docs-row-empty"
+                    key={row.key}
+                    role="treeitem"
+                    tabIndex={-1}
+                  >
+                    <StateNote className="pl-7" compact word="Empty">
+                      {row.label}
+                    </StateNote>
+                  </div>
                 ) : (
                   <TreeItem
                     active={row.key === focusKey}
@@ -914,14 +922,34 @@ export function Docs({ projects }: ShellContext) {
         // biome-ignore lint/a11y/noNoninteractiveTabindex: the reader scrolls, so it takes focus for the keyboard (the . key)
         tabIndex={0}
       >
-        {file === undefined ? (
-          <div className="m-auto grid max-w-sm justify-items-center gap-3 px-6 text-center">
+        {file === undefined && tree.kind === "error" ? (
+          // The fault is in the tree with its Retry; the reader says what it means here.
+          <div className="m-auto grid max-w-sm gap-3 px-6" data-slot="docs-reader-blocked">
+            <StateNote word="No doc open">
+              The tree did not load, so no doc can open. Press Retry in the tree, or <Kbd>R</Kbd>.
+            </StateNote>
+          </div>
+        ) : file === undefined ? (
+          <div className="m-auto grid max-w-sm gap-3 px-6" data-slot="docs-reader-empty">
             <BookOpenIcon aria-hidden="true" className="size-6 text-muted-foreground" />
-            <p className="text-muted-foreground text-sm">
-              {tree.kind === "ready" && firstDoc(tree.data) === undefined
-                ? "This Project has no markdown docs yet."
-                : "Open a doc from the tree, or press / to search."}
-            </p>
+            {tree.kind === "ready" && firstDoc(tree.data) === undefined ? (
+              <StateNote
+                action={
+                  <Button onClick={reload} size="sm" variant="outline">
+                    <RotateCwIcon aria-hidden="true" />
+                    Read again
+                    <Kbd className="ms-1">R</Kbd>
+                  </Button>
+                }
+                word="No docs yet"
+              >
+                Add a markdown file to the repo or the vault, and it shows here.
+              </StateNote>
+            ) : (
+              <StateNote word="No doc open">
+                Open a doc from the tree, or press <Kbd>/</Kbd> to search.
+              </StateNote>
+            )}
           </div>
         ) : file.kind === "loading" ? (
           <div className="mx-auto grid w-full max-w-[72ch] gap-3 px-6 py-6">
@@ -953,7 +981,7 @@ export function Docs({ projects }: ShellContext) {
                 <h1 className="docs-title">{file.data.title}</h1>
               )}
               <div className="md-doc">
-                <Markdown headingSlug={slugify} link={link} text={body} />
+                <Markdown headingSlug={slugify} htmlText link={link} text={body} />
               </div>
             </div>
           </>

@@ -4,7 +4,9 @@ import type { LogLine } from "@harnessd/shared";
 import {
   appendLines,
   FOLLOW,
+  foldLines,
   isAtBottom,
+  lineTone,
   logCharacter,
   logProject,
   projectLines,
@@ -103,4 +105,47 @@ test("projectLines shows the selected Project and the global lines, or every Pro
   // One Project or none: the log has no prefixes, and every line shows.
   assert.deepEqual(projectLines(lines, ["api"], "api", false), lines);
   assert.deepEqual(projectLines(lines, [], undefined, false), lines);
+});
+
+test("foldLines folds a repeated line into one row with a count, at the newest copy (MET-1069)", () => {
+  const at = (minute: number) => `2026-11-20T10:0${minute}:00.000Z`;
+  const make = (seq: number, source: string, text: string, minute: number): LogLine => ({
+    seq,
+    at: at(minute),
+    source,
+    level: "info",
+    text,
+  });
+  const folded = foldLines([
+    make(1, "backend", "Bash pnpm test", 0),
+    make(2, "frontend", "Edit styles.css", 1),
+    make(3, "backend", "Bash pnpm test", 2),
+    make(4, "qa", "Grep removeWorktree", 3),
+    make(5, "backend", "Bash pnpm test", 4),
+  ]);
+  assert.deepEqual(
+    folded.map((l) => [l.seq, l.count, l.firstAt]),
+    [
+      [2, 1, at(1)],
+      [4, 1, at(3)],
+      [5, 3, at(0)],
+    ],
+  );
+  // The same text from another source, or at another level, is its own row.
+  const apart = foldLines([
+    make(1, "backend", "Edit a.ts", 0),
+    make(2, "frontend", "Edit a.ts", 1),
+    { ...make(3, "backend", "Edit a.ts", 2), level: "warn" },
+  ]);
+  assert.equal(apart.length, 3);
+  assert.ok(apart.every((l) => l.count === 1));
+});
+
+test("lineTone: needs input, needs a human and blocked are cue; other warn lines keep warn (MET-1069)", () => {
+  const at = (text: string, level: LogLine["level"] = "warn") => lineTone({ text, level });
+  assert.equal(at("MET-16: grill escalated, Needs input"), "cue");
+  assert.equal(at("MET-52: needs a human (touches protected paths): PR #52"), "cue");
+  assert.equal(at("STA-1 is blocked on MET-9", "info"), "cue");
+  assert.equal(at("MET-41: run failed (exit 1)"), "warn");
+  assert.equal(at("MET-41: backend started", "info"), "info");
 });

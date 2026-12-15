@@ -218,7 +218,7 @@ export function LinearMapping({ project }: { project: string }) {
                 <Badge variant="warning">Not confirmed</Badge>
               ))}
           </CardTitle>
-          <p className="text-muted-foreground text-sm">
+          <p className="text-pretty text-muted-foreground text-sm">
             The coordinator owns this mapping. Read-only here.
           </p>
         </div>

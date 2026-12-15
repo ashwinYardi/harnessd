@@ -40,9 +40,7 @@ export function untilClock(iso: string, now: Date): string {
 export function stepReason(step: ChainStep, now: Date): string | undefined {
   switch (step.skip) {
     case "limited":
-      return step.until === undefined
-        ? "Limit reached"
-        : `Limit reached until ${untilClock(step.until, now)}`;
+      return step.until === undefined ? "Limited" : `Limited until ${untilClock(step.until, now)}`;
     case "not_signed_in":
       return "Not signed in";
     case "not_installed":
@@ -54,7 +52,7 @@ export function stepReason(step: ChainStep, now: Date): string | undefined {
   }
 }
 
-/** The same reason inside a sentence: "limit reached until 12:58", "not signed in". */
+/** The same reason inside a sentence: "limited until 12:58", "not signed in". */
 function clause(step: ChainStep, now: Date): string {
   const reason = stepReason(step, now) ?? "";
   return reason.charAt(0).toLowerCase() + reason.slice(1);

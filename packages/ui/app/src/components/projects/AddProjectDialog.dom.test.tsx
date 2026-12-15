@@ -8,6 +8,7 @@ import type { ProjectSummary } from "@harnessd/shared";
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { expectReducedMotion } from "../../lib/motion-check.ts";
 import { AddProjectDialog } from "./AddProjectDialog.tsx";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -640,4 +641,15 @@ test("review R2: a folder dialog failure shows even under a path rule error", as
   // An edit clears the dialog's failure.
   await type(input, "/work/web");
   expect(errors()).toHaveLength(0);
+});
+
+// --- MET-1069: reduced motion ---
+
+test("reduced motion shows the dialog's end state at once: every motion is a token the rule stops", async () => {
+  await render();
+  // The popup and its backdrop: their open and close use the motion tokens only.
+  const popup = dialog()?.closest('[data-slot="dialog-popup"]') ?? dialog();
+  expectReducedMotion(popup, 5);
+  const backdrop = document.querySelector('[data-slot="dialog-backdrop"]');
+  if (backdrop !== null) expectReducedMotion(backdrop.parentElement, 1);
 });

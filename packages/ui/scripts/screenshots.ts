@@ -357,6 +357,140 @@ async function captureStates(
   }
 }
 
+/**
+ * One extra demo pass (MET-1069): the fault passes and the setup flow. It starts the demo
+ * with the pass's flags and shoots each capture at 1280x800 and 390x844 in both themes. A
+ * state pass writes at device scale 1 into the state folder; the setup flow writes at scale 2
+ * into docs/screenshots/app/.
+ */
+async function capturePass(
+  root: string,
+  executable: string,
+  helpers: Helpers,
+  setStep: (step: string) => void,
+  pass: import("../app/src/lib/screenshots.ts").DemoPass,
+): Promise<void> {
+  const demo = startDemo(root, await freePort(), pass.args);
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  const interrupt = (signal: NodeJS.Signals) => {
+    demo.kill("SIGKILL");
+    fail("pass captures", `interrupted by ${signal}`);
+    process.exit(1);
+  };
+  for (const signal of signals) process.once(signal, interrupt);
+  try {
+    await waitUntilAnswers(demo.url, demo);
+    const folder = pass.folder === "states" ? helpers.STATE_FOLDER : "docs/screenshots/app";
+    await mkdir(join(root, folder), { recursive: true });
+    const { chromium } = await import("playwright-core");
+    const browser = await chromium.launch({ executablePath: executable, headless: true });
+    try {
+      for (const theme of helpers.SCREENSHOT_THEMES) {
+        for (const mobile of [false, true]) {
+          const context = await browser.newContext({
+            ...(pass.folder === "app" ? { deviceScaleFactor: 2 } : {}),
+            reducedMotion: "reduce",
+            viewport: mobile
+              ? { width: helpers.MOBILE_WIDTH, height: helpers.MOBILE_HEIGHT }
+              : { width: WIDTH, height: HEIGHT },
+            colorScheme: theme,
+          });
+          try {
+            await context.addInitScript(() => localStorage.clear());
+            for (const capture of pass.captures) {
+              const path = `${folder}/${helpers.screenshotName(capture.name, theme, mobile)}`;
+              setStep(`capture ${path}`);
+              const page = await context.newPage();
+              await page.goto(`${demo.url}/#${capture.hash}`, { waitUntil: "load" });
+              await page.locator("[data-app-fresh]").waitFor({ state: "attached" });
+              if (capture.addProject) {
+                // The palette's own command opens the dialog, as the owner would.
+                await page.keyboard.press(process.platform === "darwin" ? "Meta+K" : "Control+K");
+                await page.keyboard.type("Add Project");
+                await page.keyboard.press("Enter");
+                // Step 1 is the name; Choose folder is on step 2, the repos.
+                await page
+                  .locator('[data-slot="add-name"]')
+                  .fill("web", { timeout: helpers.SETTLE_TIMEOUT_MS });
+                await page.locator('[data-slot="add-next"]').click();
+                await page
+                  .locator('[data-slot="add-repo-choose"]')
+                  .first()
+                  .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
+                // The daemon's folder dialog answers with a made-up folder after 300 ms.
+                await page.waitForFunction(
+                  () =>
+                    (
+                      globalThis as unknown as {
+                        document: { querySelector(s: string): { value?: string } | null };
+                      }
+                    ).document.querySelector('[data-slot="add-repo"]')?.value === "/work/web",
+                  undefined,
+                  { timeout: helpers.SETTLE_TIMEOUT_MS },
+                );
+              }
+              if (capture.click !== undefined) {
+                await page
+                  .locator(capture.click)
+                  .first()
+                  .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              }
+              await page
+                .locator(capture.ready)
+                .first()
+                .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              // The setup flow shows loaded content: no card placeholder and no banner
+              // still running the checks.
+              if (pass.folder === "app") {
+                await waitNone(
+                  page.locator('main [data-slot="skeleton"]'),
+                  helpers.SETTLE_TIMEOUT_MS,
+                );
+                await waitNone(
+                  page.locator('main [data-slot="setup-banner"]:has-text("Running the checks")'),
+                  helpers.SETTLE_TIMEOUT_MS,
+                );
+              }
+              if (capture.scroll !== undefined) {
+                // A sign-in job streams its lines, so the element can render again under
+                // the scroll: retry until one scroll lands, then let the page settle.
+                for (let tries = 0; ; tries++) {
+                  try {
+                    await page
+                      .locator(capture.scroll)
+                      .first()
+                      .evaluate((el) => el.scrollIntoView({ block: "center" }), undefined, {
+                        timeout: 2_000,
+                      });
+                    break;
+                  } catch (error) {
+                    if (tries >= 5) throw error;
+                    await sleep(300);
+                  }
+                }
+                await sleep(300);
+              }
+              await page.evaluate("document.fonts.ready");
+              await page.evaluate(
+                "new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))",
+              );
+              await writeFile(join(root, path), await page.screenshot());
+              await page.close();
+            }
+          } finally {
+            await context.close();
+          }
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await demo.stop();
+    for (const signal of signals) process.removeListener(signal, interrupt);
+  }
+}
+
 async function main(): Promise<void> {
   const root = fileURLToPath(new URL("../../..", import.meta.url));
   let step = "build";
@@ -632,6 +766,20 @@ async function main(): Promise<void> {
       );
     }
 
+    // MET-1069: the fault passes for Logs' and Settings' loading and error, then the setup flow.
+    step = "fault and setup demo servers";
+    for (const pass of [...helpers.FAULT_PASSES, helpers.SETUP_PASS]) {
+      await capturePass(
+        root,
+        browserPath.executable,
+        helpers,
+        (next) => {
+          step = next;
+        },
+        pass,
+      );
+    }
+
     const count =
       (helpers.SCREENSHOT_VIEWS.length * 2 +
         helpers.DETAIL_VIEWS.length +
@@ -644,8 +792,12 @@ async function main(): Promise<void> {
       helpers.SCREENSHOT_THEMES.length;
     console.log(`pnpm screenshots: wrote ${count} PNGs to each folder`);
     for (const folder of helpers.SCREENSHOT_FOLDERS) console.log(`  ${folder}/`);
+    const faultShots = helpers.FAULT_PASSES.reduce((n, pass) => n + pass.captures.length, 0);
     console.log(
-      `  and ${helpers.STATE_CAPTURES.length * helpers.SCREENSHOT_THEMES.length * 2} state PNGs to ${helpers.STATE_FOLDER}/`,
+      `  and ${(helpers.STATE_CAPTURES.length + faultShots) * helpers.SCREENSHOT_THEMES.length * 2} state PNGs to ${helpers.STATE_FOLDER}/`,
+    );
+    console.log(
+      `  and ${helpers.SETUP_PASS.captures.length * helpers.SCREENSHOT_THEMES.length * 2} setup flow PNGs to docs/screenshots/app/`,
     );
   } catch (error) {
     fail(step, error instanceof Error ? error.message : String(error));

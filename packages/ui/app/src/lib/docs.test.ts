@@ -250,3 +250,25 @@ test("ancestorKeys opens the root and every folder above a file", () => {
   ]);
   assert.deepEqual(ancestorKeys("vault", "n.md"), ["root:vault"]);
 });
+
+test("a linked file is listed once: CLAUDE.md beside AGENTS.md shows one row (MET-1069)", () => {
+  const linked: DocsTree = {
+    roots: [
+      root({
+        id: "app",
+        name: "app",
+        kind: "repo",
+        files: [
+          { path: "AGENTS.md", title: "Agent instructions for this repo", local: false },
+          { path: "CLAUDE.md", title: "Agent instructions for this repo", local: false },
+          { path: "README.md", title: "app", local: false },
+        ],
+      }),
+    ],
+  };
+  const rows = treeRows(linked, new Set(["root:app"]));
+  assert.deepEqual(
+    rows.filter((r) => r.kind === "file").map((r) => r.path),
+    ["AGENTS.md", "README.md"],
+  );
+});

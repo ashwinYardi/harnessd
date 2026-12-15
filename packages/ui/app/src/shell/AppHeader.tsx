@@ -86,6 +86,7 @@ export function AppHeader({
           role="status"
         >
           {limits.map((h, i) => {
+            const many = limits.length > 2;
             const service = harnessService(h.harness);
             const text = limitText(h);
             const parts = limitParts(h);
@@ -99,6 +100,10 @@ export function AppHeader({
                   // Below 768 px one hold fits beside the buttons (MET-1067): the rest
                   // stay for a screen reader, and the count below names them.
                   i > 0 ? "max-md:sr-only" : "max-md:shrink",
+                  // Three or more holds show the first with its name and a "+N" count up to
+                  // 2xl, so no chip loses its name and the freshness label is never cut
+                  // (MET-1069).
+                  many && i > 0 && "max-2xl:sr-only",
                   paused && "text-warning-foreground",
                 )}
                 key={h.harness}
@@ -112,7 +117,7 @@ export function AppHeader({
                 {service && <ServiceLogo className="size-3.5" service={service} />}
                 <span className="truncate">
                   <span className={narrow}>{parts.name}</span>
-                  <span className="tabular-nums">{parts.until}</span>
+                  <span>{parts.until}</span>
                   {parts.backoff && <span className={narrow}>{parts.backoff}</span>}
                 </span>
               </span>
@@ -121,7 +126,10 @@ export function AppHeader({
           {limits.length > 1 && (
             <span
               aria-hidden="true"
-              className="shrink-0 text-muted-foreground tabular-nums md:hidden"
+              className={cn(
+                "shrink-0 text-muted-foreground tabular-nums",
+                limits.length > 2 ? "2xl:hidden" : "md:hidden",
+              )}
               data-slot="hold-more"
               title={limits.map(limitText).join(", ")}
             >
@@ -130,8 +138,15 @@ export function AppHeader({
           )}
         </p>
         {/* Outside the live region: it changes every second. A hold needs the room more. */}
-        {!paused && !pauseUnknown && (
-          <span className={cn("hidden truncate", limits.length > 0 ? "xl:inline" : "md:inline")}>
+        {/* One freshness label (MET-1069): a failed board read says so in its badge, so
+            the poll time does not show beside it. */}
+        {!paused && !pauseUnknown && !boardDown && (
+          <span
+            className={cn(
+              "hidden shrink-0 whitespace-nowrap",
+              limits.length > 0 ? "xl:inline" : "md:inline",
+            )}
+          >
             {lastPollAt ? <LastPoll at={lastPollAt} /> : "No poll yet"}
           </span>
         )}
@@ -149,7 +164,8 @@ export function AppHeader({
           140 ms colours (motion.md, Press and Hover). */}
       {needsYou > 0 && (
         <button
-          aria-label={`${needsYou} ${needsYou === 1 ? "issue needs" : "issues need"} you`}
+          // The name starts with the visible words, "2 need you" (WCAG 2.5.3, MET-1069).
+          aria-label={`${needsYou} ${needsYou === 1 ? "needs" : "need"} you: ${needsYou === 1 ? "issue" : "issues"} on the board`}
           className="inline-flex h-8 shrink-0 items-center gap-2 rounded-full border border-(--cue-line) bg-error-surface ps-2 pe-3 font-medium text-error-foreground text-sm outline-none [transition:background-color_var(--dur-hover)_var(--ease-out),scale_var(--dur-press)_var(--ease-out)] hover:bg-(--cue-raised) focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background motion-safe:active:scale-[0.97]"
           data-needs-pill
           onClick={onShowNeedsYou}

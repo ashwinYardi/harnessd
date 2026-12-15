@@ -63,7 +63,7 @@ import {
   setupJob,
   signinOpencodeProvider,
 } from "../../setupApi.ts";
-import { StudioEmptyState, StudioErrorState } from "../common.tsx";
+import { StateNote, StudioErrorState } from "../common.tsx";
 import { StateBadge } from "./parts.tsx";
 import { useValueSources, ValueSource } from "./ValueSource.tsx";
 
@@ -224,7 +224,7 @@ function SigninSteps({
 }) {
   if (!link && !code && !manual) return null;
   return (
-    <div className="grid gap-2 pt-1">
+    <div className="grid gap-2 pt-1" data-slot="signin-steps">
       {link && (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <a
@@ -462,7 +462,7 @@ function OpencodeProviderList({
         ))}
       {list.kind === "ready" && (
         <>
-          <ul className="divide-y rounded-lg border">
+          <ul className="divide-y border-y" data-slot="provider-list">
             {list.providers.map((p) => {
               const job = jobs[jobKey({ harness: "opencode", provider: p.id })];
               const row = providerRow(p, job);
@@ -589,6 +589,7 @@ function LimitSection({
   busy,
   onEndHold,
   ending,
+  found = true,
 }: {
   id: SetupHarnessId;
   name: string;
@@ -599,6 +600,8 @@ function LimitSection({
   onEndHold?: (() => void) | undefined;
   /** True while the hold/end call runs. */
   ending?: boolean | undefined;
+  /** False when the checks did not find the CLI: its failed limit read is not shown. */
+  found?: boolean | undefined;
 }) {
   const heading = `limits-${id}`;
   const data = load?.status === "ready" ? load.data : undefined;
@@ -623,9 +626,11 @@ function LimitSection({
         <div className="grid gap-1.5" data-slot="hold">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <span className="flex" title={data.hold.until}>
+              {/* Limited, as the Studio, the Team and the header say a hold: the amber ring,
+                  not the cue lamp, which is only for needs you and blocked (MET-1069). */}
               <AgentStateLamp
-                state="blocked"
-                text={`Limit reached until ${resetClock(data.hold.until, new Date())}`}
+                state="limited"
+                text={`Limited until ${resetClock(data.hold.until, new Date())}`}
               />
             </span>
             {onEndHold && (
@@ -654,7 +659,9 @@ function LimitSection({
       {data && !data.source && (
         <p className="text-muted-foreground text-xs">Limits are detected from runs.</p>
       )}
-      {read && "reason" in read && (
+      {/* A CLI the checks did not find cannot answer a limit read: its card already says
+          so, so the failed read adds no second, louder line (MET-1069). */}
+      {found && read && "reason" in read && (
         <p className="text-pretty text-warning-foreground text-xs" role="alert">
           Could not read the limit. {sentence(read.reason)} Press Recheck to try again.
         </p>
@@ -787,7 +794,7 @@ function HarnessCardView({
         : undefined;
   const logo = harnessService(card.id);
   return (
-    <Card className="shadow-[var(--shadow-1)]">
+    <Card className="shadow-[var(--shadow-1)]" data-harness={card.id}>
       <CardHeader className="flex-wrap items-center">
         <div className="min-w-0 flex-1">
           <CardTitle className="flex flex-wrap items-center gap-2 text-base">
@@ -795,7 +802,7 @@ function HarnessCardView({
             {card.name}
             <StateBadge state={tone}>{status}</StateBadge>
           </CardTitle>
-          <p className="mt-0.5 text-muted-foreground text-xs">
+          <p className="mt-0.5 text-pretty text-muted-foreground text-xs">
             {card.required
               ? "Required: an agent on the team uses it."
               : "Optional: no agent uses it yet."}
@@ -882,6 +889,7 @@ function HarnessCardView({
         <LimitSection
           busy={limitsBusy}
           ending={endingHold}
+          found={s.found}
           id={card.id}
           load={limits}
           name={card.name}
@@ -1367,7 +1375,25 @@ export function Harnesses({
     );
   }
   if (cards.data.length === 0) {
-    return <StudioEmptyState>The daemon reported no harness CLIs.</StudioEmptyState>;
+    return (
+      <div
+        className="rounded-xl border bg-card px-4 py-3 shadow-[var(--shadow-1)]"
+        data-slot="harnesses-empty"
+      >
+        <StateNote
+          action={
+            <Button onClick={() => void load()} size="sm" variant="outline">
+              <RotateCwIcon aria-hidden="true" />
+              Recheck
+            </Button>
+          }
+          word="No harnesses"
+        >
+          The daemon reported no harness CLIs. Install Claude Code, Codex or OpenCode, then press
+          Recheck.
+        </StateNote>
+      </div>
+    );
   }
   return (
     <div className="grid gap-3">

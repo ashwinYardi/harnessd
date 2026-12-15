@@ -1,5 +1,5 @@
 // Settings → Connections (MET-28): GitHub, Linear, Slack, git, the port and the skill pack,
-// each with its doctor checks, the fix for a failure and Check again. No secret is ever
+// each with its doctor checks, the fix for a failure and Recheck. No secret is ever
 // shown. The page follows the Settings scope (MET-1037, D-091):
 // - Global: the gh sign-in, the global Linear key, the Slack webhook, the port and the skill
 //   pack. The keys take their secret in a write-only field (MET-33). No task source.
@@ -90,8 +90,8 @@ function LinearLimit({ linear, now }: { linear: LinearLimitView | undefined; now
       data-slot="linear-limit"
       role="status"
     >
-      <AgentStateLamp className="tabular-nums" state="limited" text={limited} />
-      {usage && <span className="text-muted-foreground text-xs tabular-nums">{usage}</span>}
+      <AgentStateLamp state="limited" text={limited} />
+      {usage && <span className="text-muted-foreground text-xs">{usage}</span>}
     </div>
   );
 }
@@ -158,7 +158,7 @@ export function Connections({
   return <RepoConnections limit={limit} status={status} taskSource={taskSource} />;
 }
 
-/** One connection card: its state, its checks, Check again and, in Global, its secret. */
+/** One connection card: its state, its checks, Recheck and, in Global, its secret. */
 function ConnectionCardView({
   card,
   status,
@@ -202,7 +202,7 @@ function ConnectionCardView({
             variant="ghost-muted"
           >
             {status.checking ? <Spinner /> : <RotateCwIcon aria-hidden="true" />}
-            Check again
+            Recheck
           </Button>
         )}
       </CardHeader>
@@ -257,7 +257,7 @@ function GlobalConnections({ status, limit }: { limit: React.ReactNode; status: 
     );
   }
   return (
-    <div className="grid gap-3 sm:grid-cols-2">
+    <div className="grid items-start gap-3 sm:grid-cols-2">
       {sorted.map((card) => {
         const spec = secretFor(card.id);
         return (
@@ -325,7 +325,7 @@ function RepoConnections({
     );
   }
   return (
-    <div className="grid gap-3 sm:grid-cols-2">
+    <div className="grid items-start gap-3 sm:grid-cols-2">
       <SharedNote legacy />
       {taskSource && (
         <TaskSourceCard
@@ -398,7 +398,7 @@ function ProjectConnections({
     );
   }
   return (
-    <div className="grid gap-3 sm:grid-cols-2">
+    <div className="grid items-start gap-3 sm:grid-cols-2">
       <SharedNote />
       {taskSource && (
         <TaskSourceCard
