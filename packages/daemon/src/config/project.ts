@@ -240,6 +240,7 @@ export function agentTable(name: string, agent: Agent): string[] {
   if (agent.skills !== undefined) lines.push(`skills = ${tomlStringArray(agent.skills)}`);
   if (agent.character !== undefined) lines.push(`character = ${tomlString(agent.character)}`);
   if (agent.avatar !== undefined) lines.push(`avatar = ${tomlString(agent.avatar)}`);
+  lines.push(`level = ${tomlString(agent.level)}`);
   const own = agent.instructions
     .map((block) => block.text.trim())
     .filter((text) => text !== "")

@@ -2,7 +2,7 @@
 // event is pinned by D-024: only the declarations moved here, no payload changed. docs/API.md
 // "UI routes" and "Settings routes" name the routes each view feeds.
 import type { TodoItem, ToolCallStatus, ToolKind } from "./adapter.ts";
-import type { LinearStateKey } from "./config.ts";
+import type { AgentLevel, LinearStateKey } from "./config.ts";
 import type {
   CoordinatorNoticeItem,
   CoordinatorQuestionThreadItem,
@@ -318,6 +318,11 @@ export interface TeamAgent {
   kind?: RoleKind;
   harness: HarnessId;
   model: string;
+  /**
+   * The agent's level (D-101); GET /api/team always sends senior when config sets none.
+   * Optional so an older view can build a row without it.
+   */
+  level?: AgentLevel;
   /**
    * The agent's effort level, or "" for the harness default (MET-343). GET /api/team always
    * sends it; it is optional so a view can build a row without it.

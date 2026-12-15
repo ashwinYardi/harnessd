@@ -220,6 +220,48 @@ test("parsePlanReply rejects an unknown key, including the old prompt key", () =
   }
 });
 
+test("parsePlanReply takes an optional level, junior or senior, and any other is a shape error (MET-1073)", () => {
+  const junior = parsePlanReply(reply([brief({ level: "junior" })]));
+  assert.equal(junior.ok, true);
+  if (junior.ok) assert.equal(junior.parts[0]?.level, "junior");
+  const senior = parsePlanReply(reply([brief({ level: "senior" })]));
+  assert.equal(senior.ok, true);
+  if (senior.ok) assert.equal(senior.parts[0]?.level, "senior");
+  const missing = parsePlanReply(reply([brief()]));
+  assert.equal(missing.ok, true);
+  if (missing.ok) assert.equal(missing.parts[0]?.level, undefined, "a missing level stays unset");
+  for (const level of ["mid", "lead", 3, null]) {
+    const bad = parsePlanReply(reply([brief({ level })]));
+    assert.equal(bad.ok, false, JSON.stringify(level));
+    if (!bad.ok) {
+      assert.equal(bad.rule, "shape");
+      assert.match(bad.error, /level/);
+    }
+  }
+});
+
+test("the plan prompt asks for a level, with junior only for a small part and no protected path (MET-1073)", () => {
+  const prompt = buildPlanPrompt({ issue: issue(), context: { spec: "", decisions: [] } });
+  assert.match(prompt, /"level": "junior" \| "senior"/);
+  assert.match(
+    prompt,
+    /use junior only for an S part with a narrow change and no protected path; use senior otherwise/,
+  );
+});
+
+test("checkPlan never rejects a junior part for a protected path; the split floors it (MET-1073)", () => {
+  const parsed = parsePlanReply(
+    reply([brief({ level: "junior", files: [".github/workflows/ci.yml"] })]),
+  );
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.deepEqual(
+      checkPlan(parsed.parts, issue(), undefined, ["**/auth/**", ".github/workflows/**"]),
+      [],
+    );
+  }
+});
+
 test("parsePlanReply rejects a part that misses a brief field", () => {
   for (const key of ["goal", "doneWhen", "files", "steps", "verify", "outOfScope"]) {
     const part = brief();

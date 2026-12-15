@@ -182,17 +182,18 @@ Exit 2 when the key is missing.
 
 ## `team`
 
-Arguments: none. Calls `GET /api/team`. Each agent shows its role, harness, model, effort,
-skills and instructions. An empty model or effort is the harness default.
+Arguments: none. Calls `GET /api/team`. Each agent shows its role, harness, model, level,
+effort, skills and instructions. An empty model or effort is the harness default; a
+missing level in config shows as `senior`.
 
 ```sh
 harnessd ctl team
-{"agents":[{"name":"coordinator","role":"coordinator","kind":"coordinator","harness":"claude-code","model":"","effort":"","instructions":"","removable":false},…],"revision":"3f1c…"}
+{"agents":[{"name":"coordinator","role":"coordinator","kind":"coordinator","harness":"claude-code","model":"","level":"senior","effort":"","instructions":"","removable":false},…],"revision":"3f1c…"}
 ```
 
 Exit 0 on the team; exit 1 if the daemon is not running or the config is not valid.
 
-## `team set <name> [--role <role>] [--harness <id>] [--model <id>] [--effort <level>] [--skills a,b] [--instructions-file <path>]`
+## `team set <name> [--role <role>] [--harness <id>] [--model <id>] [--level junior|senior] [--effort <level>] [--skills a,b] [--instructions-file <path>]`
 
 Adds an agent, or changes one. Change the team only with this command, not by editing
 `config.toml` by hand.
@@ -201,6 +202,9 @@ Adds an agent, or changes one. Change the team only with this command, not by ed
 - `--harness` defaults to the agent's harness, or `claude-code` for a new agent.
 - `--model` and `--effort` take the values that `GET /api/harnesses/<id>/models` lists. An
   empty value (`--effort ""`) is the harness default.
+- `--level` sets the agent's level: `junior` or `senior` (D-101). Any other value is a
+  usage error (exit 2). Leaving it out keeps the agent's level; a new agent with no
+  `--level` stays `senior`.
 - `--skills` is a comma list of installed skill names. It narrows the role skill set for
   this agent and never widens it. An empty value removes the list.
 - `--instructions-file` reads the agent's own instructions from a file. An empty file
@@ -219,7 +223,8 @@ harnessd ctl team set writer --role frontend --effort high --skills tdd,codebase
 Exit 0 on the saved team. Exit 1 when the team is not valid (400 with `fields`, such as an
 effort that the harness does not take or a skill that is not installed), the team changed
 since ctl read it (409 `stale_team`), the instructions file cannot be read, or the daemon is
-not running. Exit 2 when the name is missing, or a new agent has no `--role`.
+not running. Exit 2 when the name is missing, a new agent has no `--role`, or `--level` is
+not `junior` or `senior`.
 
 ## `team remove <name>`
 

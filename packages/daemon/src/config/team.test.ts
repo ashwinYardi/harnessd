@@ -191,6 +191,20 @@ test("applyTeam removes instructions, effort and skills given as empty values (M
   assert.deepEqual(parsed.agents?.backend, { role: "backend", harness: "codex", model: "gpt-5" });
 });
 
+test("applyTeam writes a level only when named and keeps it otherwise (MET-1073)", () => {
+  const out = applyTeam(FILE, {
+    set: { backend: { role: "backend", harness: "codex", model: "gpt-5", level: "junior" } },
+    remove: [],
+  });
+  assert.match(out, /^level = "junior"$/m);
+  assert.equal(parseConfigFile(parse(out), "config.toml").agents?.backend?.level, "junior");
+  const kept = applyTeam(out, {
+    set: { backend: { role: "backend", harness: "codex", model: "gpt-5" } },
+    remove: [],
+  });
+  assert.equal(kept, out);
+});
+
 test("applyTeam writes a new agent with instructions, effort and skills (MET-343)", () => {
   const out = applyTeam("", {
     set: {

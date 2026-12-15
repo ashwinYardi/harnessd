@@ -1024,6 +1024,69 @@ test("POST /api/team checks effort against the harness and skills against the in
   }
 });
 
+test("GET /api/team sends a level per agent, senior when config sets none (MET-1073)", async () => {
+  const s = await serve();
+  try {
+    const body = (await s.get("/api/team")) as { agents: TeamAgent[] };
+    assert.ok(body.agents.length > 0);
+    for (const agent of body.agents) assert.equal(agent.level, "senior", agent.name);
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST /api/team writes an optional level into the chosen layer and GET returns it (MET-1073)", async () => {
+  const s = await serve();
+  try {
+    const docs = { name: "docs", role: "frontend", harness: "claude-code", level: "junior" };
+    const res = await s.post("/api/team", { agents: [...TEAM, docs] });
+    assert.equal(res.status, 200);
+    const repoFile = join(s.repoDir, ".harnessd", "config.toml");
+    assert.match(
+      await readFile(repoFile, "utf8"),
+      /\[agents\.docs\]\nrole = "frontend"\nharness = "claude-code"\n(?:model = ""\n)?level = "junior"\n/,
+    );
+    const listed = (await s.get("/api/team")) as { agents: TeamAgent[] };
+    assert.equal(listed.agents.find((a) => a.name === "docs")?.level, "junior");
+    assert.equal(listed.agents.find((a) => a.name === "backend")?.level, "senior");
+    // A save that leaves level out keeps the saved level.
+    const kept = await s.post("/api/team", {
+      agents: [...TEAM, { name: "docs", role: "frontend", harness: "claude-code" }],
+    });
+    assert.equal(kept.status, 200);
+    assert.match(await readFile(repoFile, "utf8"), /level = "junior"/);
+    // A global save writes the level into the global file.
+    const globalRes = await s.post("/api/team", {
+      agents: [...WITH_DOCS.map((a) => (a.name === "docs" ? { ...docs, level: "senior" } : a))],
+      layer: "global",
+    });
+    assert.equal(globalRes.status, 200);
+    assert.match(
+      await readFile(join(s.globalDir, "config.toml"), "utf8"),
+      /\[agents\.docs\]\nrole = "frontend"\nharness = "claude-code"\n(?:model = ""\n)?level = "senior"\n/,
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST /api/team rejects a bad level with 400 invalid_body and writes nothing (MET-1073)", async () => {
+  const s = await serve();
+  try {
+    const res = await s.post("/api/team", {
+      agents: [...TEAM, { name: "docs", role: "frontend", harness: "claude-code", level: "mid" }],
+    });
+    assert.equal(res.status, 400);
+    const body = (await res.json()) as { error: string; fields?: Record<string, string> };
+    assert.equal(body.error, "invalid_body");
+    assert.equal(body.fields?.["5.level"], "Pick a level: junior, senior.");
+    assert.equal(await readFile(join(s.repoDir, ".harnessd", "config.toml"), "utf8"), WORKSPACE);
+    assert.deepEqual(s.syncs, []);
+  } finally {
+    await s.close();
+  }
+});
+
 test("a harness change that keeps the effort drops it, as a level belongs to one harness (MET-343)", async () => {
   const s = await serve({}, `${WORKSPACE}effort = "max"\n`);
   try {

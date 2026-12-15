@@ -227,6 +227,7 @@ areas = ["docs/**", "README.md"]     # optional: repo-relative globs; a leading 
 role = "backend"            # a role name from [roles.*] or a preset
 harness = "claude-code"     # claude-code | codex | antigravity | opencode | cursor | grok
 model = "opus"              # optional, passed to the harness
+level = "senior"            # optional: junior | senior; default senior (D-101)
 effort = "high"             # optional: a level from the harness's effort list (MET-343)
 skills = ["tdd", "codebase-design"]  # optional: narrows the role skill set
 character = "peep-07"          # optional: saved Open Peeps preset ID
@@ -289,6 +290,30 @@ UI area, and skill withholding all follow the role record. Each stage picks the 
 by name whose role has that kind (an agent named after the kind wins), so a Project's
 coordinator, reviewer or QA agent can use any role name of the right kind. `harnessd ctl role` and
 `GET/POST /api/roles` read and edit `[roles.<name>]` tables (docs/CTL.md, docs/API.md).
+
+## Agent levels (D-101)
+
+Each agent has a level: `junior` or `senior`. Set it in `[agents.<name>]` (or the same key in
+the `agents/<name>.md` frontmatter):
+
+```toml
+[agents.backend]
+role = "backend"
+harness = "claude-code"
+level = "junior"
+```
+
+`level` is optional and merges per layer like `model`: a later layer overrides an earlier
+one. A missing level means `senior`, so the default roster and every agent configured
+before levels stays senior. Any other value is a config error. `GET /api/team` returns the
+level of every agent, with `senior` when config sets none; `harnessd ctl team set <name>
+--level junior|senior` writes it.
+
+The plan also assigns each part a level: `junior` only for an S part with a narrow change
+and no protected path, `senior` otherwise. The split writes `**Level**: junior|senior` in
+the part body; a body with no Level line reads as senior. A junior part that lists a file
+matching its repo's `merge.protected_paths` becomes senior at split, with the log line
+`<key>: protected path <file>, level senior`. See docs/LOOP.md "Split".
 
 ## Task source (D-087)
 `task_source` is a top-level key. It takes `"linear"` or `"markdown"`. Any other value is a config error.
@@ -565,7 +590,7 @@ save. The check never runs from doctor, start or `GET /api/status` (D-023).
 a harness card reads it again with the cache skipped (`fresh`). A new CLI version or sign-in
 shows up then, with no restart.
 
-Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the repo file and nothing else; comments and other tables stay (D-026). A Project's copied roster lives in its own `config.toml`, so a later global agent edit does not reach it (D-091). They write `role`, `harness`, `model`, `effort`, `skills` and `instructions`, and assign `character` to new teammates. Instructions go in as a TOML multi-line string. They can remove the repo table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name. The UI renders the saved `character` preset, with the agent name as the seed when the ID is missing or unknown. The `avatar` field is reserved for an image path or URL. Any other agent name must set `role` to a name in the merged roles (the presets plus `[roles.*]`). MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
+Default agents: coordinator, backend, frontend, qa and reviewer. The first four are on `claude-code` (D-010). The reviewer is on `codex` with `model = "gpt-6.2-sol"` (MET-222), so Claude quota stays with the coordinator. Settings → Team and `harnessd ctl team` edit the `[agents.<name>]` tables of the repo file and nothing else; comments and other tables stay (D-026). A Project's copied roster lives in its own `config.toml`, so a later global agent edit does not reach it (D-091). They write `role`, `harness`, `model`, `level`, `effort`, `skills` and `instructions`, and assign `character` to new teammates. Instructions go in as a TOML multi-line string. They can remove the repo table of a default agent, but the default comes back after the merge (D-010). The agent's name is its table key or file name. The UI renders the saved `character` preset, with the agent name as the seed when the ID is missing or unknown. The `avatar` field is reserved for an image path or URL. Any other agent name must set `role` to a name in the merged roles (the presets plus `[roles.*]`). MCP server names use letters, digits, `_` and `-`. Unknown keys are errors.
 
 At startup the daemon fills missing `character` values with mixed random picks from `peep-01` through `peep-12`. It saves the picks to the repo config when the repo already has a `.harnessd/` folder, or to the global config otherwise. Startup adds picks to regular agent tables, dotted keys, and inline agent definitions while preserving existing values and comments. Renaming a teammate gives it a different preset even when all twelve are in use. Unknown IDs are accepted and logged once per daemon process.
 
@@ -580,7 +605,7 @@ fallback_model = "opus"            # optional
 A reviewer worktree keeps `code-review`, `codebase-design`, `tdd`, `diagnosing-bugs` and `domain-modeling` from the pack. It withholds `impeccable`, `grilling`, `research`, `prototype` and `grill-with-docs`. QA no longer keeps `code-review`; its worktree withholds it too (MET-222). These are the `reviewer` and `qa` presets' `skills`; a `[roles.<name>] skills` override changes the allowed set, and `enabled = false` still turns a skill off for everyone (D-101).
 
 ## agents/<name>.md
-Optional frontmatter with `role` (a merged role name), `harness`, `model`, `fallback_harness`, `fallback_model`, `avatar`, `character`, `effort` and `skills`; the body is the agent's instructions.
+Optional frontmatter with `role` (a merged role name), `harness`, `model`, `level`, `fallback_harness`, `fallback_model`, `avatar`, `character`, `effort` and `skills`; the body is the agent's instructions.
 ```markdown
 ---
 harness: codex

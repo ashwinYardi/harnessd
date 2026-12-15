@@ -2,6 +2,7 @@ import {
   AGENT_FIELDS,
   type Agent,
   type AgentLayerEntry,
+  type AgentLevel,
   ConfigError,
   type ConfigLayer,
   type ConfigValueSource,
@@ -48,8 +49,9 @@ function byName<T extends { name: string }>(lists: T[][]): T[] {
   return [...map.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
-interface AgentDraft extends Omit<Agent, "role"> {
+interface AgentDraft extends Omit<Agent, "role" | "level"> {
   role?: RoleName;
+  level?: AgentLevel;
   label?: string;
   keyPrefix?: string;
   /** Where the effort was set, for the error when the merged harness does not take it. */
@@ -266,6 +268,10 @@ export function mergeLayersWithSources(layers: readonly ConfigLayer[]): MergedCo
         else draft.model = entry.model;
         setSource("model");
       }
+      if (entry.level !== undefined) {
+        draft.level = entry.level;
+        setSource("level");
+      }
       // D-085: the highest layer that sets either form wins as a whole; lists never concatenate.
       if (entry.fallbacks !== undefined) {
         draft.fallbacks = entry.fallbacks.map((step) => ({ ...step }));
@@ -351,7 +357,7 @@ export function mergeLayersWithSources(layers: readonly ConfigLayer[]): MergedCo
         `Pick a role: ${listRoleNames(roles).join(", ")}.`,
       );
     }
-    agents[rest.name] = { ...rest, role };
+    agents[rest.name] = { ...rest, role, level: rest.level ?? "senior" };
   }
 
   const mcpByName = new Map<string, McpServerConfig>();
@@ -467,6 +473,7 @@ export function resolveAgentConfig(merged: MergedConfig, agentName: string): Res
     role: agent.role,
     ...(role === undefined ? {} : { kind: role.kind, role_skills: [...role.skills] }),
     harness: agent.harness,
+    level: agent.level ?? "senior",
     // D-101: global AGENTS.md, Project AGENTS.md, repo AGENTS.md, role instructions, agent.
     instructions: [
       ...merged.instructions.map((b) => b.text.trim()),

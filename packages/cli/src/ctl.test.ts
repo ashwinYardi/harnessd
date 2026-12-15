@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { after, test } from "node:test";
 import { writeDaemonInfo } from "@harnessd/daemon";
-import { runCtl } from "./ctl.ts";
+import { CTL_USAGE, runCtl } from "./ctl.ts";
 
 const roots: string[] = [];
 after(async () => {
@@ -523,6 +523,30 @@ test("ctl team set changes one member over POST /api/team and keeps the others a
     effort: "",
     skills: [],
   });
+});
+
+test("ctl team set sends --level junior or senior and rejects any other value with exit 2 (MET-1073)", async () => {
+  const result = await run(["team", "set", "docs", "--level", "junior"], {
+    fetch: fakeTeamDaemon(),
+  });
+  assert.equal(result.code, 0, result.printed);
+  const post = result.calls[1];
+  assert.equal(post?.method, "POST");
+  const body = post?.body as { agents: Array<Record<string, unknown>> };
+  assert.equal(body.agents[5]?.level, "junior");
+  const senior = await run(["team", "set", "docs", "--level", "senior"], {
+    fetch: fakeTeamDaemon(),
+  });
+  assert.equal(senior.code, 0, senior.printed);
+  const seniorBody = senior.calls[1]?.body as { agents: Array<Record<string, unknown>> };
+  assert.equal(seniorBody.agents[5]?.level, "senior");
+  const bad = await run(["team", "set", "docs", "--level", "mid"], {
+    fetch: fakeTeamDaemon(),
+  });
+  assert.equal(bad.code, 2);
+  assert.equal((bad.body as { error: string }).error, "usage");
+  assert.deepEqual(bad.calls, [], "a bad level is refused before any daemon call");
+  assert.match(CTL_USAGE, /--level junior\|senior/);
 });
 
 test("ctl team set needs --role for a new member and refuses bad flags", async () => {

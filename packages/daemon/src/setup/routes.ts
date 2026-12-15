@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
+  type AgentLevel,
   type AgentRole,
   CHARACTERS,
   type Check,
@@ -1025,6 +1026,7 @@ export function setupRoutes(options: SetupOptions): {
       kind: kindOf(a.role, merged.roles) as RoleKind,
       harness: a.harness,
       model: a.model ?? "",
+      level: a.level ?? "senior",
       ...(a.character === undefined ? {} : { character: a.character }),
       effort: a.effort ?? "",
       ...(a.skills === undefined ? {} : { skills: [...a.skills] }),
@@ -1095,6 +1097,7 @@ export function setupRoutes(options: SetupOptions): {
     role: (v) => typeof v === "string",
     harness: (v) => typeof v === "string",
     model: (v) => v === undefined || typeof v === "string",
+    level: (v) => v === undefined || typeof v === "string",
     effort: (v) => v === undefined || typeof v === "string",
     skills: (v) =>
       v === undefined ||
@@ -1140,13 +1143,14 @@ export function setupRoutes(options: SetupOptions): {
       throw new HttpError(
         400,
         "invalid_body",
-        'send { "agents": [{ "name", "role", "harness", "model"?, "effort"?, "skills"?, "instructions"?, "fallbacks"? }], "revision"?, "layer"?: "project" | "repo" | "global" }',
+        'send { "agents": [{ "name", "role", "harness", "model"?, "level"?, "effort"?, "skills"?, "instructions"?, "fallbacks"? }], "revision"?, "layer"?: "project" | "repo" | "global" }',
       );
     }
     return (agents as TeamRow[]).map((a) => ({
       ...a,
       name: a.name.trim(),
       model: (a.model ?? "").trim(),
+      ...(a.level === undefined ? {} : { level: a.level.trim() }),
       ...(a.effort === undefined ? {} : { effort: a.effort.trim() }),
       ...(a.skills === undefined ? {} : { skills: a.skills?.map((x) => x.trim()) ?? null }),
       ...(a.fallbacks
@@ -1179,6 +1183,7 @@ export function setupRoutes(options: SetupOptions): {
       now.role === row.role &&
       now.harness === row.harness &&
       now.model === (row.model ?? "") &&
+      (row.level === undefined || row.level === now.level) &&
       (row.effort === undefined || row.effort === now.effort) &&
       // An empty list and null both ask to remove the override; only noSkills is a saved [].
       (row.noSkills === true
@@ -1367,6 +1372,7 @@ export function setupRoutes(options: SetupOptions): {
         entry.character = pickCharacter(used, Math.random, avoid);
         used.push(entry.character);
       }
+      if (row.level !== undefined) entry.level = row.level as AgentLevel;
       if (row.effort !== undefined) entry.effort = row.effort;
       // An effort belongs to one harness's list: a harness change that keeps it drops it.
       else if (now !== undefined && now.harness !== row.harness) entry.effort = "";
@@ -1433,7 +1439,7 @@ export function setupRoutes(options: SetupOptions): {
         const repo = current.workspaceAgents[name] as Record<string, unknown> | undefined;
         if (repo === undefined) continue;
         const written: string[] = ["role", "harness", "model"];
-        for (const k of ["effort", "skills", "character"] as const) {
+        for (const k of ["level", "effort", "skills", "character"] as const) {
           if (entry[k] !== undefined) written.push(k);
         }
         if (entry.fallbacks !== undefined) written.push("fallbacks");
