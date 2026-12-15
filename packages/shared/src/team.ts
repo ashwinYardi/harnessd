@@ -1,5 +1,7 @@
 // The Team page's rules (MET-28). The UI shows these errors inline; the daemon runs the
 // same check before it writes anything.
+
+import { isAgentLevel } from "./config.ts";
 import { effortsOf, HARNESSES, type HarnessId } from "./index.ts";
 import { kindOf, listRoleNames, type RoleMap } from "./roles.ts";
 
@@ -9,6 +11,8 @@ export interface TeamRow {
   role: string;
   harness: string;
   model?: string;
+  /** Missing keeps the agent's level; junior or senior only when set (D-101). */
+  level?: string;
   /** Missing keeps the agent's effort; "" removes it (MET-343). */
   effort?: string;
   /**
@@ -98,6 +102,9 @@ export function validateTeam(
     const model = row.model ?? "";
     const modelError = model === "" ? undefined : validateModelId(row.harness, model);
     if (modelError !== undefined) errors[`${i}.model`] = modelError;
+    if (row.level !== undefined && !isAgentLevel(row.level)) {
+      errors[`${i}.level`] = "Pick a level: junior, senior.";
+    }
     const effort = row.effort ?? "";
     if (effort !== "" && (HARNESSES as readonly string[]).includes(row.harness)) {
       const levels = effortsOf(row.harness as HarnessId);

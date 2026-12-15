@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Issue, type LinkedIssue, resolveRoles } from "@harnessd/shared";
 import type { CreateSubIssueInput } from "../linear/client.ts";
-import type { PlanPart } from "./plan.ts";
+import { checkPlan, type PlanPart } from "./plan.ts";
 import {
   extractSection,
   formatPartDescription,
@@ -12,6 +12,7 @@ import {
   partIds,
   partMarker,
   qaSize,
+  readPartLevel,
   readPartMarker,
   readPartRepo,
   type SplitLinear,
@@ -353,7 +354,7 @@ test("the part body carries its QA line right after the Verify section", () => {
   const backend = plan[0] as PlanPart;
   const expected =
     "**Verify**\n- `pnpm test` → the API tests pass\n\n" +
-    "**QA**: verify\n**Review**: yes\n\n**Out of scope**\nThe board UI.";
+    "**QA**: verify\n**Review**: yes\n**Level**: senior\n\n**Out of scope**\nThe board UI.";
 
   const tests = formatPartDescription(parent, { ...backend, qa: "verify" }, "backend");
   assert.ok(tests.includes(expected), tests);
@@ -521,12 +522,73 @@ test("the part body carries Review and QA lines after Verify and before Out of s
   const body = formatPartDescription(parent, { ...backend, qa: "none", review: "no" }, "backend");
   assert.ok(
     body.includes(
-      "**Verify**\n- `pnpm test` → the API tests pass\n\n**QA**: none\n**Review**: no\n\n**Out of scope**",
+      "**Verify**\n- `pnpm test` → the API tests pass\n\n**QA**: none\n**Review**: no\n**Level**: senior\n\n**Out of scope**",
     ),
     body,
   );
   const defaults = formatPartDescription(parent, backend, "backend");
-  assert.ok(defaults.includes("**QA**: repo\n**Review**: yes"), defaults);
+  assert.ok(defaults.includes("**QA**: repo\n**Review**: yes\n**Level**: senior"), defaults);
+});
+
+test("the part body writes its level and the reader defaults a missing line to senior (MET-1073)", () => {
+  const backend = plan[0] as PlanPart;
+  const junior = formatPartDescription(parent, { ...backend, level: "junior" }, "backend");
+  assert.ok(junior.includes("**Level**: junior\n"), junior);
+  const senior = formatPartDescription(parent, { ...backend, level: "senior" }, "backend");
+  assert.ok(senior.includes("**Level**: senior\n"), senior);
+  assert.equal(readPartLevel("**Level**: junior"), "junior");
+  assert.equal(readPartLevel("**Level**: senior"), "senior");
+  assert.equal(readPartLevel("**Level**: junior\n**Level**: senior"), "junior");
+  assert.equal(readPartLevel("no level line"), "senior");
+  assert.equal(readPartLevel(junior), "junior");
+});
+
+test("split floors a junior part to senior on a protected path, logs one line, and never checks the plan (MET-1073)", async () => {
+  const { linear, creates } = fakeLinear();
+  const logs: string[] = [];
+  const parts = scoped([
+    {
+      level: "junior",
+      files: ["packages/daemon/src/a.ts", ".github/workflows/ci.yml"],
+    },
+    { level: "junior", files: ["packages/daemon/src/b.ts"] },
+  ]);
+  const result = await splitIssue(parent, parts, linear, undefined, [], {
+    protectedPaths: [".github/workflows/**"],
+    log: (line) => logs.push(line),
+  });
+  const firstKey = result.parts[0]?.key ?? "";
+  assert.ok(creates[0]?.description.includes("**Level**: senior\n"), creates[0]?.description);
+  assert.ok(creates[1]?.description.includes("**Level**: junior\n"), creates[1]?.description);
+  assert.equal(readPartLevel(creates[0]?.description ?? ""), "senior");
+  assert.equal(readPartLevel(creates[1]?.description ?? ""), "junior");
+  assert.deepEqual(logs, [`${firstKey}: protected path .github/workflows/ci.yml, level senior`]);
+  assert.deepEqual(
+    checkPlan(parts, parent, undefined, [".github/workflows/**"]).filter((e) =>
+      /level/i.test(e.text),
+    ),
+    [],
+  );
+});
+
+test("the protected-path floor uses the part repo's own protected paths (MET-1073)", async () => {
+  const { linear, creates } = fakeLinear();
+  const logs: string[] = [];
+  const parts = scoped([
+    {
+      level: "junior",
+      repo: "api",
+      files: ["protected/a.ts"],
+      verify: [{ run: "pnpm test", expect: "passes" }],
+    },
+  ]);
+  const result = await splitIssue(parent, parts, linear, undefined, [], {
+    protectedPaths: ["docs/decisions/**"],
+    protectedPathsFor: (repo) => (repo === "api" ? ["protected/**"] : []),
+    log: (line) => logs.push(line),
+  });
+  assert.ok(creates[0]?.description.includes("**Level**: senior\n"), creates[0]?.description);
+  assert.deepEqual(logs, [`${result.parts[0]?.key}: protected path protected/a.ts, level senior`]);
 });
 
 test("the split note shows each part's review and QA with its reason", async () => {

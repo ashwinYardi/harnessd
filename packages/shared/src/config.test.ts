@@ -622,6 +622,23 @@ test("an agent takes an optional effort and skills list (MET-343)", () => {
   });
 });
 
+test("an agent takes an optional level, junior or senior only (MET-1073)", () => {
+  const input = {
+    agents: {
+      backend: { harness: "claude-code", level: "junior" },
+      reviewer: { harness: "codex", level: "senior" },
+    },
+  };
+  assert.deepEqual(parseConfigFile(input, FILE), input);
+  assert.deepEqual(parseAgentSettings({ level: "junior" }, "agents/qa.md", "", false), {
+    level: "junior",
+  });
+  rejects(
+    { agents: { backend: { level: "mid" } } },
+    `${FILE}: agents.backend.level: expected one of junior, senior, got "mid"`,
+  );
+});
+
 test("an effort outside the harness's effort list is a config error (MET-343)", () => {
   rejects(
     { agents: { backend: { harness: "claude-code", effort: "ultra" } } },

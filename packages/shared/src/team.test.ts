@@ -144,6 +144,14 @@ test("validateTeam takes multi-line instructions, but no other control character
   });
 });
 
+test("validateTeam accepts junior or senior level and refuses any other (MET-1073)", () => {
+  assert.deepEqual(validateTeam([coordinator, { ...ok, level: "junior" }]), {});
+  assert.deepEqual(validateTeam([coordinator, { ...ok, level: "senior" }]), {});
+  assert.deepEqual(validateTeam([coordinator, { ...ok, level: "mid" }]), {
+    "1.level": "Pick a level: junior, senior.",
+  });
+});
+
 test("validateTokenBudget takes positive whole numbers and needs S or M (D-089)", () => {
   assert.deepEqual(validateTokenBudget({ S: 1, M: 6_000_000 }), {});
   assert.deepEqual(validateTokenBudget({ M: 5 }), {});

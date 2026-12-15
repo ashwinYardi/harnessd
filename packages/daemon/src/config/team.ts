@@ -2,7 +2,7 @@
 // blank line and other table stays as the owner wrote it (MET-28). The caller validates the
 // result with parseConfigFile before it is written.
 import { isDeepStrictEqual } from "node:util";
-import type { HarnessId, RoleName } from "@harnessd/shared";
+import type { AgentLevel, HarnessId, RoleName } from "@harnessd/shared";
 import { parse, TomlError, type TomlTable } from "smol-toml";
 
 /** One agent as the Team page sets it. An empty model writes `model = ""`, the harness
@@ -12,6 +12,7 @@ export interface TeamEntry {
   role: RoleName;
   harness: HarnessId;
   model?: string;
+  level?: AgentLevel;
   character?: string;
   effort?: string;
   skills?: string[];
@@ -51,7 +52,7 @@ const COMMENT_OR_BLANK = /^\s*(#.*)?$/;
 /** Keys a change always sets: a missing one is removed. */
 const EDITED_KEYS = ["role", "harness", "model"] as const;
 /** Keys a change sets only when it names them: a missing one is kept, an empty one removed. */
-const KEPT_KEYS = ["character", "effort", "skills", "instructions"] as const;
+const KEPT_KEYS = ["character", "effort", "skills", "instructions", "level"] as const;
 const TRIPLE_DOUBLE = '"""';
 const TRIPLE_SINGLE = "'''";
 

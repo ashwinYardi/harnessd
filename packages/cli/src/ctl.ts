@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { defaultGlobalDir, findProjectForRepo, isProjectName } from "@harnessd/daemon";
+import { isAgentLevel } from "@harnessd/shared";
 import { createDaemonClient, DaemonError, PROJECT_ENV, projectPath } from "./daemon-client.ts";
 
 export interface CtlIO {
@@ -37,7 +38,8 @@ Commands:
                                 Move the issue to Canceled
   team                          The team: every agent and its keys
   team set <name> [--role <role>] [--harness <id>] [--model <id>]
-         [--effort <level>] [--skills a,b] [--instructions-file <path>]
+         [--level junior|senior] [--effort <level>] [--skills a,b]
+         [--instructions-file <path>]
   team remove <name>
   role list                     Every role with its kind, skills, instructions and areas
   role set <name> --kind <k> [--skill <s>]... [--area <glob>]...
@@ -78,6 +80,7 @@ const VALUE_FLAGS = new Set([
   "--role",
   "--harness",
   "--model",
+  "--level",
   "--effort",
   "--skills",
   "--instructions-file",
@@ -568,10 +571,22 @@ async function team(
     rest,
     sub === "remove"
       ? new Set()
-      : new Set(["--role", "--harness", "--model", "--effort", "--skills", "--instructions-file"]),
+      : new Set([
+          "--role",
+          "--harness",
+          "--model",
+          "--level",
+          "--effort",
+          "--skills",
+          "--instructions-file",
+        ]),
   );
   one(parsed, "<name>");
   const name = parsed.positionals[0] ?? "";
+  const level = flag(parsed, "--level");
+  if (level !== undefined && !isAgentLevel(level)) {
+    throw new UsageError("--level must be junior or senior.");
+  }
   // Read the file before the daemon, so a bad path changes nothing.
   const file = flag(parsed, "--instructions-file");
   const instructions = file === undefined ? undefined : await readText(io, file);
@@ -608,6 +623,7 @@ async function team(
     harness: flag(parsed, "--harness") ?? found?.harness ?? "claude-code",
     model: flag(parsed, "--model") ?? found?.model ?? "",
   };
+  if (level !== undefined) row.level = level;
   const effort = flag(parsed, "--effort");
   if (effort !== undefined) row.effort = effort;
   const skills = flag(parsed, "--skills");

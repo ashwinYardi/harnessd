@@ -114,8 +114,8 @@ test("agentForRole prefers the agent named after the role", () => {
   const config = mergeLayers([]);
   assert.equal(agentForRole(config, "qa"), "qa");
   config.agents = {
-    zed: { name: "zed", role: "qa", harness: "claude-code", instructions: [] },
-    ada: { name: "ada", role: "qa", harness: "codex", instructions: [] },
+    zed: { name: "zed", role: "qa", harness: "claude-code", level: "senior", instructions: [] },
+    ada: { name: "ada", role: "qa", harness: "codex", level: "senior", instructions: [] },
   };
   assert.equal(agentForRole(config, "qa"), "ada");
   assert.equal(agentForRole(config, "backend"), undefined);
@@ -143,6 +143,7 @@ test("agentForKind finds a coordinator-kind, reviewer-kind or qa-kind agent on a
     name,
     role,
     harness: "claude-code" as const,
+    level: "senior" as const,
     instructions: [],
   });
   config.agents = {

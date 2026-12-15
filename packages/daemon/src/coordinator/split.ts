@@ -1,5 +1,6 @@
 // Turns a split plan into Linear sub-issues, idempotently. See docs/LOOP.md.
 import {
+  type AgentLevel,
   type BudgetSize,
   type Call,
   type Issue,
@@ -13,6 +14,7 @@ import {
 } from "@harnessd/shared";
 import type { ProjectRepo } from "../project/loops.ts";
 import type { TaskSource } from "../tasks/source.ts";
+import { protectedFiles } from "./merge.ts";
 import { formatOwnerGate } from "./owner-gate.ts";
 import type { PartQa, PartReview, PlanPart, PlanProject } from "./plan.ts";
 import { type EffectiveScope, effectiveScope } from "./scope-labels.ts";
@@ -28,6 +30,13 @@ const MARKER = /^harnessd part: ([a-z][a-z0-9-]{0,31}?)(?:-(\d+))?[ \t]*$/m;
 
 /** The repo a part body names: `**Repo**: <name> (<origin slug>)` (MET-454, D-097). */
 const REPO_LINE = /^\s*\*\*Repo\*\*:\s*([^\s(]+)/m;
+/** The level a part body names: `**Level**: junior|senior` (MET-1073). */
+const LEVEL_LINE = /^\s*\*\*Level\*\*\s*:\s*(junior|senior)\s*$/im;
+
+/** The level a part body names. A body with no Level line reads as senior (MET-1073). */
+export function readPartLevel(description: string): AgentLevel {
+  return LEVEL_LINE.exec(description)?.[1]?.toLowerCase() === "junior" ? "junior" : "senior";
+}
 
 /**
  * The repo name a part body names. A body with no Repo line runs in the working repo, so an
@@ -180,6 +189,7 @@ export function formatPartDescription(
   // A part from before these fields, or a hand-made plan, gets repo QA and a review (D-084).
   const qa: PartQa = part.qa ?? "repo";
   const review: PartReview = part.review ?? "yes";
+  const level: AgentLevel = part.level ?? "senior";
   // The repo the part runs in: its plan field, else the working repo (MET-454, D-097).
   const repoName = part.repo ?? repos[0]?.name;
   const repo = repoName === undefined ? undefined : repos.find((entry) => entry.name === repoName);
@@ -207,6 +217,7 @@ export function formatPartDescription(
     "",
     `**QA**: ${qa}`,
     `**Review**: ${review}`,
+    `**Level**: ${level}`,
     "",
     ...(part.ownerGate === undefined ? [] : [formatOwnerGate(part.ownerGate), ""]),
     "**Out of scope**",
@@ -259,8 +270,15 @@ export function formatQaDescription(parent: Issue, parts: readonly LinkedIssue[]
 
 /** Options of {@link splitIssue}. */
 export interface SplitOptions {
-  /** `merge.protected_paths`, for the review floor (D-011, D-084). */
+  /** `merge.protected_paths`, for the review floor (D-011, D-084) and a part with no repo. */
   protectedPaths?: readonly string[];
+  /**
+   * The `merge.protected_paths` of one named Project repo, for the level floor (MET-1073).
+   * Unset uses {@link protectedPaths}.
+   */
+  protectedPathsFor?: (repo: string) => readonly string[] | Promise<readonly string[]>;
+  /** Receives one line per part raised to senior by a protected path (MET-1073). */
+  log?: (line: string) => void;
   /** The Project repos a part names in its Repo line (MET-454, D-097). */
   repos?: readonly ProjectRepo[];
   /** The Project repos with their `[qa]` kind, for a `project` scope fallback (D-097). */
@@ -331,6 +349,20 @@ export async function splitIssue(
   const labels = parent.labels.filter(isAreaLabel);
   const created: string[] = [];
 
+  /** The part's planned level, raised to senior when a junior part lists a protected path. */
+  const levelAtSplit = async (
+    part: PlanPart,
+  ): Promise<{ level: AgentLevel; protectedFile?: string }> => {
+    const planned: AgentLevel = part.level ?? "senior";
+    if (planned !== "junior") return { level: planned };
+    let protectedPaths = options.protectedPaths ?? [];
+    if (part.repo !== undefined && options.protectedPathsFor !== undefined) {
+      protectedPaths = await options.protectedPathsFor(part.repo);
+    }
+    const file = protectedFiles([...part.files], [...protectedPaths])[0];
+    return file === undefined ? { level: "junior" } : { level: "senior", protectedFile: file };
+  };
+
   const ids = partIds(plan);
   const parts: LinkedIssue[] = [];
   for (const [i, part] of plan.entries()) {
@@ -340,12 +372,22 @@ export async function splitIssue(
       parts.push(reused);
       continue;
     }
+    const atSplit = await levelAtSplit(part);
     const child = await linear.createSubIssue(parent.id, {
       title: part.title,
-      description: formatPartDescription(parent, part, id, calls, options.repos ?? []),
+      description: formatPartDescription(
+        parent,
+        { ...part, level: atSplit.level },
+        id,
+        calls,
+        options.repos ?? [],
+      ),
       state: "Ready",
       labels,
     });
+    if (atSplit.protectedFile !== undefined) {
+      options.log?.(`${child.key}: protected path ${atSplit.protectedFile}, level senior`);
+    }
     byMarker.set(id, child);
     parts.push(child);
     created.push(child.key);

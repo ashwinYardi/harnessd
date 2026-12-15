@@ -270,11 +270,21 @@ export interface FallbackStep {
   model?: string;
 }
 
+/** An agent's level (D-101). Missing means senior. */
+export const AGENT_LEVELS = ["junior", "senior"] as const;
+export type AgentLevel = (typeof AGENT_LEVELS)[number];
+
+export function isAgentLevel(value: string): value is AgentLevel {
+  return (AGENT_LEVELS as readonly string[]).includes(value);
+}
+
 /** One `[agents.<name>]` table in config.toml. */
 export interface AgentSettings {
   role?: RoleName;
   harness?: HarnessId;
   model?: string;
+  /** The agent's level: junior or senior (D-101). Missing means senior. */
+  level?: AgentLevel;
   /** The harness the agent runs on while a usage limit holds `harness` (MET-81). */
   fallback_harness?: HarnessId;
   /** The model passed to the fallback harness. */
@@ -437,6 +447,7 @@ export interface AgentLayerEntry {
   role?: RoleName;
   harness?: HarnessId;
   model?: string;
+  level?: AgentLevel;
   fallback_harness?: HarnessId;
   fallback_model?: string;
   fallbacks?: FallbackStep[];
@@ -482,6 +493,8 @@ export interface Agent {
   role: RoleName;
   harness: HarnessId;
   model?: string;
+  /** The agent's level: junior or senior (D-101). Default senior. */
+  level: AgentLevel;
   /** The harness the agent runs on while a usage limit holds `harness`. */
   fallback_harness?: HarnessId;
   fallback_model?: string;
@@ -524,6 +537,8 @@ export interface ResolvedAgentConfig {
   role_skills?: string[];
   harness: HarnessId;
   model?: string;
+  /** The agent's level: junior or senior (D-101). Default senior. */
+  level?: AgentLevel;
   fallback_harness?: HarnessId;
   fallback_model?: string;
   fallbacks?: FallbackStep[];
@@ -787,6 +802,7 @@ export const AGENT_FIELDS = [
   "role",
   "harness",
   "model",
+  "level",
   "fallback_harness",
   "fallback_model",
   "fallbacks",
@@ -867,6 +883,9 @@ export function parseAgentSettings(
   }
   // An empty model is allowed: it is the harness default (review R2).
   if (t.model !== undefined) out.model = c.text(t.model, keyPath(path, "model"));
+  if (t.level !== undefined) {
+    out.level = c.oneOf(t.level, keyPath(path, "level"), AGENT_LEVELS, isAgentLevel);
+  }
   if (t.fallback_harness !== undefined) {
     out.fallback_harness = c.oneOf(
       t.fallback_harness,

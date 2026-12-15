@@ -205,6 +205,7 @@ The coordinator's harness then returns a plan as strict JSON:
     "role": "backend",
     "title": "…",
     "size": "S",
+    "level": "junior" | "senior",
     "goal": "one sentence",
     "doneWhen": [1, 2],
     "files": ["repo/relative/path.ts"],
@@ -223,6 +224,8 @@ The coordinator's harness then returns a plan as strict JSON:
 ```
 
 `role` is `backend` or `frontend`, and `size` is `S` or `M`. Only the parts the plan lists are created.
+
+**Levels and part assignment (D-101, MET-1073).** Each part may carry an optional `level`: `junior` or `senior`. A missing level means `senior`; any other value is a `shape` error and takes the D-049 one-retry rule. The plan prompt says to use `junior` only for an S part with a narrow change and no protected path, and `senior` otherwise. The split writes `**Level**: junior` or `**Level**: senior` next to the `**Repo**`, `**QA**` and `**Review**` lines in the part body. A reader returns `senior` for a body with no Level line, so older parts stay senior. At split, a junior part that lists a file matching its repo's `merge.protected_paths` becomes senior with one log line, `<key>: protected path <file>, level senior`. The plan is never sent back for this. Agents carry the same `junior` or `senior` level in config, and `GET /api/team` returns it; a missing agent level is `senior` (docs/CONFIG.md "Agent levels").
 
 **Split rule (D-071).** A ticket is one part by default: the ticket already is the breakdown the owner and the coordinator made while planning. The coordinator splits only for a reason it states in `reason`, for example work that will not fit one part of size M, or independent chunks. Each extra part adds about 10 to 15 minutes of fixed cost (cold builder start, PR, CI, review, QA, merge, restart), and parts run one after another. A part is at most size M (D-014). `MAX_PLAN_PARTS` (6) is the hard upper bound.
 

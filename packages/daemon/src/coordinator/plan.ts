@@ -1,6 +1,7 @@
 // The split plan: which backend and frontend parts an issue needs (SPEC "The team", D-014).
 // See docs/LOOP.md.
 import {
+  type AgentLevel,
   BACKEND_ROLE_AREAS,
   type Call,
   ESCALATION_TRIGGERS,
@@ -95,6 +96,10 @@ export type PartQa = (typeof PART_QA)[number];
 /** Whether a reviewer judges the part's PR (D-060, D-084). */
 export const PART_REVIEW = ["yes", "no"] as const;
 export type PartReview = (typeof PART_REVIEW)[number];
+
+/** The level a part plans as (D-101, MET-1073). Missing means senior. */
+export const PART_LEVELS = ["junior", "senior"] as const;
+export type PartLevel = (typeof PART_LEVELS)[number];
 
 /** One Project repo as the plan's QA rule reads it (D-091, D-097). */
 export interface PlanProjectRepo {
@@ -308,6 +313,8 @@ export interface PlanPart {
   title: string;
   /** S or M. L is parsed so the loop can refuse it (D-014). */
   size: Size;
+  /** The builder level; absent means senior (D-101, MET-1073). */
+  level?: AgentLevel;
   /** One sentence on what the part achieves. */
   goal: string;
   /** 1-based numbers into the parent's parsed Done-when list. */
@@ -380,6 +387,7 @@ export function planReplyShape(builders: readonly Role[]): string {
     "role": ${roles},
     "title": "string",
     "size": "S" | "M",
+    "level": "junior" | "senior",
     "goal": "one sentence",
     "doneWhen": [1, 2],
     "files": ["repo/relative/path.ts"],
@@ -415,6 +423,7 @@ const PART_KEYS = [
   "role",
   "title",
   "size",
+  "level",
   "goal",
   "doneWhen",
   "files",
@@ -509,6 +518,8 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
     if ("error" in qa) return shapeError(qa.error);
     const review = parsePartReview(raw.review, `${path}.review`);
     if ("error" in review) return shapeError(review.error);
+    const level = parsePartLevel(raw.level, `${path}.level`);
+    if ("error" in level) return shapeError(level.error);
     if (raw.scopeReason !== undefined && typeof raw.scopeReason !== "string") {
       return shapeError(`${path}.scopeReason: expected a string`);
     }
@@ -531,6 +542,7 @@ export function parsePlanReply(text: string, options: ParsePlanOptions = {}): Pa
       scopeReason: typeof raw.scopeReason === "string" ? oneLineText(raw.scopeReason) : "",
     };
     if (typeof raw.repo === "string") part.repo = raw.repo.trim();
+    if (level.value !== undefined) part.level = level.value;
     if (decisions.value.length > 0) part.decisions = decisions.value;
     if (calls.value.length > 0) part.calls = calls.value;
     if (raw.ownerGate !== undefined) {
@@ -613,6 +625,19 @@ function parsePartReview(raw: unknown, path: string): { value: PartReview } | { 
     return { error: `${path}: expected yes or no, got ${JSON.stringify(raw)}` };
   }
   return { value: review as PartReview };
+}
+
+/** A part's level. A missing value stays unset and reads as senior (MET-1073). */
+function parsePartLevel(
+  raw: unknown,
+  path: string,
+): { value: PartLevel | undefined } | { error: string } {
+  if (raw === undefined) return { value: undefined };
+  const level = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (!(PART_LEVELS as readonly string[]).includes(level)) {
+    return { error: `${path}: expected junior or senior, got ${JSON.stringify(raw)}` };
+  }
+  return { value: level as PartLevel };
 }
 
 /**
@@ -999,6 +1024,7 @@ export function buildPlanPrompt({
       "Take each Verify command from the repo's own package.json scripts and existing test files. Use the test runner they name; never name a tool the repo does not have.",
       qaRule,
       '- Set "review" to "no" only for a part with no code: every file it lists ends in .md or .mdx, and none is a protected path. Review is "yes" for code and for a protected path.',
+      '- Set "level": use junior only for an S part with a narrow change and no protected path; use senior otherwise.',
       '- Set "scopeReason" to one line that explains both the review and the QA choice of the part.',
       'Never write "Read docs/SPEC.md and docs/decisions/" or tell the agent to read every record.',
       'Copy every required text into the brief. Never tell the builder to read a comment or another issue ("see the comment above", "as described in MET-12"); the builder cannot read them (MET-289).',

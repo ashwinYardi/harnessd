@@ -97,6 +97,7 @@ test("no layers gives the defaults", () => {
     role: "reviewer",
     harness: "codex",
     model: "gpt-6.2-sol",
+    level: "senior",
     instructions: [],
   });
   assert.deepEqual(merged.instructions, []);
@@ -264,6 +265,7 @@ test("a layer overrides the reviewer's harness, model and fallbacks (MET-222)", 
     model: "opus",
     fallback_harness: "codex",
     fallback_model: "gpt-5",
+    level: "senior",
     instructions: [],
   });
 });
@@ -349,6 +351,7 @@ test("custom agents need a role", () => {
     name: "docs",
     role: "backend",
     harness: "claude-code",
+    level: "senior",
     instructions: [],
   });
 });
@@ -514,6 +517,25 @@ test("effort and skills merge per layer like model (MET-343)", () => {
     layer("repo", { agents: { qa: { effort: "", label: "w", keyPrefix: "" } } }),
   ]);
   assert.equal("effort" in (cleared.agents.qa ?? {}), false);
+});
+
+test("level merges per layer like model, and a missing level stays senior (MET-1073)", () => {
+  const defaults = mergeLayers([]);
+  assert.equal(defaults.agents.backend?.level, "senior");
+  assert.equal(resolveAgentConfig(defaults, "backend").level, "senior");
+  const merged = mergeLayers([
+    layer("global", { agents: { backend: { level: "junior", label: "g", keyPrefix: "" } } }),
+    layer("repo", { agents: { qa: { level: "junior", label: "w", keyPrefix: "" } } }),
+  ]);
+  assert.equal(merged.agents.backend?.level, "junior");
+  assert.equal(merged.agents.qa?.level, "junior");
+  assert.equal(merged.agents.frontend?.level, "senior");
+  assert.equal(resolveAgentConfig(merged, "backend").level, "junior");
+  const overridden = mergeLayers([
+    layer("global", { agents: { backend: { level: "junior", label: "g", keyPrefix: "" } } }),
+    layer("repo", { agents: { backend: { level: "senior", label: "w", keyPrefix: "" } } }),
+  ]);
+  assert.equal(overridden.agents.backend?.level, "senior");
 });
 
 test("a harness change with no effort drops the inherited effort (MET-343)", () => {

@@ -216,7 +216,14 @@ test("a quiet subagent is progress, not a stall: the turn goes on and the proces
 });
 
 test("a quiet turn with no open subagent still stalls and its process tree goes", async () => {
-  const opened = await open("stall", { FAKE_CLAUDE_STREAM_SIGNAL: "ignore" }, { stallMs: 80 });
+  const opened = await open("stall", { FAKE_CLAUDE_STREAM_SIGNAL: "ignore" }, { stallMs: 300 });
+  // Wait for the fixture process to be up before starting the turn, so a slow CI startup
+  // never makes the short test stall window fire before the fixture emits its init line.
+  const readyBy = Date.now() + 5_000;
+  while ((await opened.record()).pid === 0) {
+    if (Date.now() >= readyBy) throw new Error("timed out waiting for the fixture process");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
   await opened.session.send("do something quiet");
   const result = await waitFor(() => results(opened.events)[0], 3_000, "the stalled turn");
   assert.equal(result.status, "error");

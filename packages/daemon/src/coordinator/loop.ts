@@ -4709,6 +4709,19 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     }
     const result = await splitIssue(issue, plan.parts, linear, reuse, grillCalls, {
       protectedPaths: config.merge.protected_paths,
+      protectedPathsFor: async (name) => {
+        const repo = repoByName.get(name);
+        if (repo === undefined) return config.merge.protected_paths;
+        try {
+          return (await configFor(repo.path)).merge.protected_paths;
+        } catch (error) {
+          log(
+            `${repo.name}: could not read its [merge] config for the level floor: ${message(error)}`,
+          );
+          return config.merge.protected_paths;
+        }
+      },
+      log,
       repos: projectRepos,
       project: await planProject(),
       roles: config.roles,
