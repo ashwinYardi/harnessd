@@ -49,7 +49,14 @@ import {
   openThreadStore,
   type ThreadStore,
 } from "./chat-store.ts";
-import { buildThreadBrief, newThread, openThreadIndex, threadName } from "./chat-threads.ts";
+import {
+  buildThreadBrief,
+  isDefaultThreadName,
+  newThread,
+  openThreadIndex,
+  threadName,
+  threadTitleFrom,
+} from "./chat-threads.ts";
 import { agentForKind } from "./dispatch.ts";
 import { configOnHarness } from "./limits.ts";
 
@@ -2098,11 +2105,13 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
         ...options,
         store,
         threadId: id,
-        onTurnChange: (running) =>
+        onTurnChange: (running) => {
           options.bus.publish({
             type: "coordinator.state",
             data: { threadId: id, state: running ? "chatting" : "idle", openCount: 0 },
-          }),
+          });
+          if (!running) nameFromFirstMessage(id, store);
+        },
       },
       ctl,
     );
@@ -2138,6 +2147,22 @@ export function createCoordinatorChat(options: CoordinatorChatOptions): Coordina
       await update({ ...row, lastActivityAt: at });
     }).catch((error: unknown) =>
       options.log(`coordinator chat: could not record activity: ${String(error)}`),
+    );
+  }
+
+  /**
+   * MET-1068 owner point 5: after a turn ends, a thread that still has its placeholder name
+   * takes a short title from its first owner message. A name the owner set is kept.
+   */
+  function nameFromFirstMessage(id: string, store: ThreadStore): void {
+    void serialize(async () => {
+      const row = rows.find((entry) => entry.id === id);
+      if (row === undefined || !isDefaultThreadName(row.name)) return;
+      const first = store.items.find((item) => item.type === "user");
+      const title = first === undefined ? undefined : threadTitleFrom(first.text);
+      if (title !== undefined) await update({ ...row, name: title });
+    }).catch((error: unknown) =>
+      options.log(`coordinator chat: could not name thread: ${String(error)}`),
     );
   }
 

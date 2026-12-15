@@ -14,7 +14,7 @@ function Input({ className, size = "default", font = "default", ...props }: Inpu
   return (
     <InputPrimitive
       className={cn(
-        "h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2.5 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-150 placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-64 aria-invalid:border-destructive/64 aria-invalid:focus-visible:ring-destructive/16 dark:bg-input/32",
+        "h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2.5 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-(--dur-hover) placeholder:text-placeholder focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-64 aria-invalid:border-destructive/64 aria-invalid:focus-visible:ring-destructive/16 dark:bg-input/32",
         size === "sm" && "h-7 px-2",
         font === "mono" && "font-mono tabular-nums",
         className,

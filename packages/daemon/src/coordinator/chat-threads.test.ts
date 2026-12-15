@@ -3,7 +3,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildThreadBrief, openThreadIndex } from "./chat-threads.ts";
+import {
+  buildThreadBrief,
+  isDefaultThreadName,
+  openThreadIndex,
+  threadTitleFrom,
+} from "./chat-threads.ts";
 
 test("an absent index is empty and a malformed row is logged and skipped", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "harnessd-thread-index-"));
@@ -70,4 +75,18 @@ test("the brief carries open questions, parent reasons, newest decisions and Pro
     assert.ok(brief.includes(text));
   }
   assert.doesNotMatch(brief, /D-090|Decision body|Unrelated note/);
+});
+
+// MET-1068 owner point 5: a new thread is named from its first owner message.
+test("a thread title comes from the first owner message", () => {
+  assert.equal(threadTitleFrom("Draft a release checklist"), "Draft a release checklist");
+  assert.equal(threadTitleFrom("  \n## why did QA fail twice?\nmore"), "Why did QA fail twice");
+  const long = threadTitleFrom(
+    "Compare the retry budget across every harness and tell me which one burns the most tokens",
+  );
+  assert.equal(long, "Compare the retry budget across every harness…");
+  assert.ok(long !== undefined && [...long].length <= 49);
+  assert.equal(threadTitleFrom(" \n ... "), undefined);
+  assert.ok(isDefaultThreadName("Thread 4"));
+  assert.ok(!isDefaultThreadName("Release"));
 });

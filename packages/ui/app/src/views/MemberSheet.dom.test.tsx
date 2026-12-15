@@ -506,9 +506,12 @@ test("the token budget shows S and M, the label and the cached weight, and saves
   expect(sheet()?.textContent).toContain("shared by the whole team");
   expect(sheet()?.textContent).toContain("A cached token counts 0.1 of a fresh token.");
   expect(sheet()?.textContent).not.toContain("turn cap");
-  const s = sheet()?.querySelector<HTMLInputElement>('input[aria-label="Token budget for size S"]');
-  const m = sheet()?.querySelector<HTMLInputElement>('input[aria-label="Token budget for size M"]');
+  const s = sheet()?.querySelector<HTMLInputElement>('input[id$="-budget-S"]');
+  const m = sheet()?.querySelector<HTMLInputElement>('input[id$="-budget-M"]');
   expect(s?.value).toBe("3000000");
+  // The visible label names the field; no hidden name replaces it (WCAG 2.5.3, MET-1068 audit).
+  expect(s?.getAttribute("aria-label")).toBeNull();
+  expect(s?.labels?.[0]?.textContent).toBe("Size S, weighted tokens");
   expect(m?.value).toBe("6000000");
   const save = button("Save token budget");
   expect(save?.disabled).toBe(true);
@@ -531,7 +534,7 @@ test("a 409 stale_limits shows a reload message", async () => {
   await renderTeam();
   await openSheet();
   postAnswer = { status: 409, body: { error: "stale_limits", message: "stale" } };
-  const s = sheet()?.querySelector<HTMLInputElement>('input[aria-label="Token budget for size S"]');
+  const s = sheet()?.querySelector<HTMLInputElement>('input[id$="-budget-S"]');
   await typeInto(s as HTMLInputElement, "1000000");
   await act(async () => {
     button("Save token budget")?.click();
@@ -787,4 +790,30 @@ test("the sheet's role picker lists the Project's roles, and a docs pick saves (
   expect(body.revision).toBe("r1");
   expect(body.agents.find((a) => a.name === "backend")?.role).toBe("docs");
   expect(body.agents.find((a) => a.name === "coordinator")?.role).toBe("coordinator");
+});
+
+// --- MET-1068: reduced motion -------------------------------------------------------------
+
+test("reduced motion shows the open sheet at once: its motion is tokens, and the page rule stops it", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(`${process.cwd()}/app/src/index.css`, "utf8");
+  const block = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
+  expect(block).toContain("animation-duration: 0.01ms !important");
+  expect(block).toContain("transition-duration: 0.01ms !important");
+  expect(block).toContain("transition-delay: 0s !important");
+  await renderTeam();
+  await openSheet("backend");
+  const open = sheet();
+  expect(open).not.toBeNull();
+  const classes = [
+    open?.getAttribute("class") ?? "",
+    ...[...(open?.querySelectorAll<HTMLElement>("[class]") ?? [])].map(
+      (el) => el.getAttribute("class") ?? "",
+    ),
+  ];
+  expect(classes.length).toBeGreaterThan(20);
+  // Each duration is a motion token (100, 140, 180, 260 or 340 ms), never a raw value.
+  for (const cls of classes) expect(cls).not.toMatch(/(^| )duration-[1-9]/);
+  // The pane holds its end state in the markup: no starting style is left once it is open.
+  expect(pane()?.hasAttribute("data-starting-style")).toBe(false);
 });

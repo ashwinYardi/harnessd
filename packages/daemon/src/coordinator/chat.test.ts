@@ -1427,6 +1427,30 @@ test("a topic owns its session and restarts from a fresh brief after archive", a
   assert.ok(h.events.some((event) => event.type === "coordinator.threads"));
 });
 
+// MET-1068 owner point 5: a new thread takes a short title from its first owner message.
+test("a new thread is named from its first owner message after the first turn", async () => {
+  const { home, repo } = await tempRoot();
+  const h = makeChat({ home, repo });
+  const topic = await h.chat.createThread();
+  assert.equal(topic.name, "Thread 1");
+  await h.chat.post({
+    threadId: topic.id,
+    text: "Draft a release checklist.",
+    idempotencyKey: "key-title-1",
+  });
+  (await waitFor(() => h.fake.runs[0])).finish({ text: "Here it is.", sessionId: "s-title" });
+  await idle(h.chat);
+  const named = async () =>
+    (await h.chat.threads()).threads.find((row) => row.id === topic.id)?.name;
+  assert.equal(await named(), "Draft a release checklist");
+  // A second turn keeps the title; an owner rename wins and is never replaced.
+  await h.chat.renameThread(topic.id, "Release prep");
+  await h.chat.post({ threadId: topic.id, text: "Add QA.", idempotencyKey: "key-title-2" });
+  (await waitFor(() => h.fake.runs[1])).finish({ text: "Added.", sessionId: "s-title" });
+  await idle(h.chat);
+  assert.equal(await named(), "Release prep");
+});
+
 // D-101: two threads run turns at once on their own live sessions.
 test("two threads run turns at once and neither refuses the other (D-101)", async () => {
   const { home, repo } = await tempRoot();

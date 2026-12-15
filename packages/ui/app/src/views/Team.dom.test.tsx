@@ -1508,6 +1508,9 @@ test("the coordinator's waiting state is a link with the also line; the click op
   );
   expect(link?.textContent).toContain("Waiting on you (2)");
   expect(link?.getAttribute("href")).toBe("#/coordinator");
+  // The card's opener spans the card with an overlay; the link sits above it (MET-1068 audit).
+  expect(link?.className).toMatch(/(^| )relative( |$)/);
+  expect(link?.className).toContain("z-10");
   // The runner-up shows as the second line under the card's state.
   expect(card("coordinator")?.textContent).toContain("Chatting");
   // Cue red shows only here: the coordinator's explicit Waiting on you dot. Every generic
@@ -2035,7 +2038,7 @@ test("a run on a fallback shows one short mark naming the harness in use", async
   try {
     await renderTeam();
     const mark = card("backend")?.querySelector('[data-slot="team-fallback-mark"]');
-    expect(mark?.textContent).toBe("onCodex");
+    expect(mark?.textContent).toBe("Fallback:Codex");
     expect(mark?.getAttribute("aria-label")).toBe("Running on fallback Codex");
     expect(card("qa")?.querySelector('[data-slot="team-fallback-mark"]')).toBeNull();
   } finally {
@@ -2050,8 +2053,8 @@ test("the current run shows its harness, model and effort in the mono line, and 
   // The fixture's run sends neither key, as an older daemon would.
   const bare = slot("backend", "team-run-setup");
   expect(bare?.textContent).toContain("OpenCode");
-  expect(bare?.querySelector('[data-slot="team-run-model"]')?.textContent).toBe("default");
-  expect(bare?.querySelector('[data-slot="team-run-effort"]')?.textContent).toBe("default");
+  expect(bare?.querySelector('[data-slot="team-run-model"]')?.textContent).toBe("default model");
+  expect(bare?.querySelector('[data-slot="team-run-effort"]')?.textContent).toBe("default effort");
 
   const backend = AGENTS.agents[1] as (typeof AGENTS.agents)[number];
   await push("agents", {
@@ -2068,21 +2071,25 @@ test("the current run shows its harness, model and effort in the mono line, and 
   const setup = slot("backend", "team-run-setup");
   expect(setup?.textContent).toContain("Codex");
   expect(setup?.querySelector('[data-slot="team-run-model"]')?.textContent).toBe("gpt-6.2-sol");
-  expect(setup?.querySelector('[data-slot="team-run-effort"]')?.textContent).toBe("high");
+  expect(setup?.querySelector('[data-slot="team-run-effort"]')?.textContent).toBe("high effort");
 });
 
 const layerRadios = (): HTMLInputElement[] => [
   ...document.querySelectorAll<HTMLInputElement>('input[name="team-layer"]'),
 ];
 
-test("the layer control starts on This repo with its file path, and a save sends no layer", async () => {
+test("the layer control starts on This repo, names its file in a tooltip, and a save sends no layer", async () => {
   await renderTeam();
   const [repo, all] = layerRadios();
   expect(repo?.checked).toBe(true);
   expect(all?.checked).toBe(false);
   expect(document.querySelector('[data-slot="team-layer"]')?.textContent).toContain("This repo");
-  expect(document.querySelector('[data-slot="team-layer-file"]')?.textContent).toBe(
-    ".harnessd/config.toml",
+  // MET-1068: no raw path under the toggle; each choice names its file in its tooltip.
+  expect(document.querySelector('[data-slot="team-layer-file"]')).toBeNull();
+  // A visible label says what the pick does, so it never reads as a filter (MET-1068 critique).
+  expect(document.querySelector('[data-slot="team-layer-label"]')?.textContent).toBe("Save to");
+  expect(repo?.closest("label")?.getAttribute("title")).toBe(
+    "Save changes to .harnessd/config.toml",
   );
   await openMenu(trigger(card("frontend") as HTMLElement, "Model of frontend"));
   await pick("opus");
@@ -2104,7 +2111,7 @@ test("picking This repo after All repos sends layer repo with the next save (MET
   expect(((posts[0]?.body ?? {}) as { layer?: string }).layer).toBe("repo");
 });
 
-test("picking All repos shows the global path and sends layer global with the next save", async () => {
+test("picking All repos names the global path and sends layer global with the next save", async () => {
   await renderTeam();
   const all = layerRadios()[1] as HTMLInputElement;
   await act(async () => {
@@ -2112,8 +2119,8 @@ test("picking All repos shows the global path and sends layer global with the ne
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   expect(layerRadios()[1]?.checked).toBe(true);
-  expect(document.querySelector('[data-slot="team-layer-file"]')?.textContent).toBe(
-    "~/.harnessd/config.toml",
+  expect(layerRadios()[1]?.closest("label")?.getAttribute("title")).toBe(
+    "Save changes to ~/.harnessd/config.toml",
   );
   nextPost = {
     status: 200,
@@ -2125,6 +2132,13 @@ test("picking All repos shows the global path and sends layer global with the ne
   expect(document.querySelector('[data-slot="team-shadowed"]')?.textContent).toBe(
     "This repo's config.toml still sets model for frontend, so it wins here.",
   );
+  // The saved line names the file of the save, even after a later layer pick (MET-1068 audit).
+  await settle();
+  expect(document.body.textContent).toContain("Saved frontend to ~/.harnessd/config.toml");
+  await act(async () => {
+    layerRadios()[0]?.click();
+  });
+  expect(document.body.textContent).toContain("Saved frontend to ~/.harnessd/config.toml");
 });
 
 test("a model change clears a saved effort the new model does not take", async () => {
@@ -2163,4 +2177,53 @@ test("a model change keeps a saved effort the new model takes", async () => {
   } finally {
     READS["/api/team"] = team;
   }
+});
+
+// --- MET-1068: identity as a small mark, compact idle cards, designed states, reduced motion ---
+
+test("identity is a 56 px mark and a card with no run is compact: no reserved run height", async () => {
+  await renderTeam();
+  const idle = card("coordinator");
+  const busy = card("backend");
+  expect(idle?.querySelector('[data-slot="agent-avatar"]')?.getAttribute("class")).toContain(
+    "size-14",
+  );
+  const slot = idle?.querySelector<HTMLElement>('[data-slot="team-run"]');
+  expect(slot?.hasAttribute("data-run")).toBe(false);
+  // No min-height holds an empty slot open: the space goes to live work.
+  expect(slot?.className).not.toMatch(/min-h-/);
+  expect(busy?.querySelector('[data-slot="team-run"]')?.hasAttribute("data-run")).toBe(true);
+});
+
+test("no teammates is a designed state: a character, the state word and one true line", async () => {
+  const agents = READS["/api/agents"];
+  READS["/api/agents"] = { ...AGENTS, agents: [] };
+  try {
+    await renderTeam();
+    const empty = document.querySelector('[data-slot="team-empty"]');
+    expect(empty?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+    expect(empty?.querySelector('[data-slot="state-note"]')?.textContent).toContain(
+      "No teammates yet",
+    );
+  } finally {
+    READS["/api/agents"] = agents;
+  }
+});
+
+test("reduced motion shows each end state at once: every Team motion is a token and stops", async () => {
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(`${process.cwd()}/app/src/index.css`, "utf8");
+  const block = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
+  expect(block).toContain("animation-duration: 0.01ms !important");
+  expect(block).toContain("transition-duration: 0.01ms !important");
+  expect(block).toContain("transition-delay: 0s !important");
+  await renderTeam();
+  const view = document.querySelector('section[aria-label="Team"]');
+  const classes = [...(view?.querySelectorAll<HTMLElement>("[class]") ?? [])].map(
+    (el) => el.getAttribute("class") ?? "",
+  );
+  expect(classes.length).toBeGreaterThan(20);
+  for (const cls of classes) expect(cls).not.toMatch(/(^| )duration-[1-9]/);
+  // The working ring's arc stops under reduced motion and its ring still shows (motion.md).
+  expect(css).toMatch(/prefers-reduced-motion[\s\S]*animation-iteration-count: 1 !important/);
 });

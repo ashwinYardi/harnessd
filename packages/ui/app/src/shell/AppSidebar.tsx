@@ -122,39 +122,62 @@ export function AppSidebar({
   // The coordinator's waiting fact drives both the badge and the rail dot below it.
   const coordinatorWaiting =
     coordinator?.state === "waiting" && coordinator.firstQuestionId !== undefined;
+  // Each count says what it counts (MET-1068): the same words in its tooltip and, for the
+  // screen reader, after the number, so a bare "1" or "25" never stands alone.
+  const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  const badgeText: Partial<Record<View, string>> = {
+    board: needsYou > 0 ? counted(needsYou, "issue needs you", "issues need you") : "",
+    team:
+      running !== undefined && running > 0
+        ? counted(running, "teammate working", "teammates working")
+        : "",
+    coordinator:
+      coordinatorUnread > 0
+        ? counted(coordinatorUnread, "unread coordinator message", "unread coordinator messages")
+        : "",
+    settings: failingChecks > 0 ? counted(failingChecks, "check to fix", "checks to fix") : "",
+  };
+  /** The words after the number: the badge shows the number, the reader hears both. */
+  const tail = (id: View, n: number) => (badgeText[id] ?? "").slice(String(n).length);
   const badge: Partial<Record<View, React.ReactNode>> = {
     board: needsYou > 0 && (
       <Badge
         variant="destructive"
         className="max-md:h-4 max-md:min-w-4 max-md:rounded-full max-md:text-2xs"
+        data-slot="board-count"
+        title={badgeText.board}
       >
         {needsYou}
-        <span className="sr-only"> need you</span>
+        <span className="sr-only">{tail("board", needsYou)}</span>
       </Badge>
     ),
     team: running !== undefined && running > 0 && (
-      <span className="text-sidebar-muted-foreground text-xs">
+      <span
+        className="text-sidebar-muted-foreground text-xs"
+        data-slot="team-count"
+        title={badgeText.team}
+      >
         {running}
-        <span className="sr-only"> running</span>
+        <span className="sr-only">{tail("team", running)}</span>
       </span>
     ),
     // Unread notices and questions (MET-438): a neutral count, since a resolved notice is
-    // unread too; the waiting lamp below carries the Needs-you red. A word for the screen
-    // reader, never the number alone.
+    // unread too; the waiting lamp below carries the Needs-you red.
     coordinator: coordinatorUnread > 0 && (
       <Badge
         className="rounded-full max-md:h-4 max-md:min-w-4 max-md:text-2xs max-md:ring-2 max-md:ring-sidebar"
         data-slot="coordinator-unread"
+        title={badgeText.coordinator}
         variant="secondary"
       >
         {coordinatorUnread}
-        <span className="sr-only"> unread</span>
+        <span className="sr-only">{tail("coordinator", coordinatorUnread)}</span>
       </Badge>
     ),
     settings: failingChecks > 0 && (
-      <Badge variant="error">
+      <Badge title={badgeText.settings} variant="error">
         {failingChecks}
-        <span className="sr-only"> to fix</span>
+        <span className="sr-only">{tail("settings", failingChecks)}</span>
       </Badge>
     ),
   };

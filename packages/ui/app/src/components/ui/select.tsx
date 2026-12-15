@@ -30,7 +30,7 @@ function SelectTrigger({
   return (
     <SelectPrimitive.Trigger
       className={cn(
-        "flex w-full min-w-36 cursor-pointer select-none items-center justify-between gap-1.5 whitespace-nowrap rounded-lg border border-input bg-background pr-2 pl-2.5 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-150 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 data-disabled:cursor-not-allowed data-disabled:opacity-64 aria-invalid:border-destructive/64 data-[size=default]:h-8 data-[size=sm]:h-7 dark:bg-input/32 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
+        "flex w-full min-w-36 cursor-pointer select-none items-center justify-between gap-1.5 whitespace-nowrap rounded-lg border border-input bg-background pr-2 pl-2.5 text-sm text-foreground shadow-xs/5 outline-none transition-[border-color,box-shadow] duration-(--dur-hover) focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/24 data-disabled:cursor-not-allowed data-disabled:opacity-64 aria-invalid:border-destructive/64 data-[size=default]:h-8 data-[size=sm]:h-7 dark:bg-input/32 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
         className,
       )}
       data-size={size}
@@ -60,7 +60,7 @@ function SelectContent({
       >
         <SelectPrimitive.Popup
           className={cn(
-            "relative max-h-(--available-height) w-(--anchor-width) min-w-36 origin-(--transform-origin) overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-[0_16px_40px_-18px_rgb(0_0_0/35%)] outline-none not-dark:bg-clip-padding transition-[scale,opacity] duration-100 ease-out data-ending-style:scale-98 data-ending-style:opacity-0 data-starting-style:scale-98 data-starting-style:opacity-0 dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]",
+            "relative max-h-(--available-height) w-(--anchor-width) min-w-36 origin-(--transform-origin) overflow-y-auto rounded-lg border bg-popover p-1 text-popover-foreground shadow-[0_16px_40px_-18px_rgb(0_0_0/35%)] outline-none not-dark:bg-clip-padding transition-[scale,opacity] duration-(--dur-press) ease-out data-ending-style:scale-98 data-ending-style:opacity-0 data-starting-style:scale-98 data-starting-style:opacity-0 dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]",
             className,
           )}
           data-slot="select-content"

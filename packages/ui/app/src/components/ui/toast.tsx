@@ -41,7 +41,7 @@ function ToastList() {
     <ToastPrimitive.Root
       className={cn(
         "relative w-full select-none rounded-lg border bg-popover text-popover-foreground shadow-lg/5 outline-none not-dark:bg-clip-padding focus-visible:ring-2 focus-visible:ring-ring",
-        "transition-[opacity,translate] duration-150 ease-out data-limited:hidden data-ending-style:opacity-0 data-starting-style:translate-y-2 data-starting-style:opacity-0",
+        "transition-[opacity,translate] duration-(--dur-hover) ease-out data-limited:hidden data-ending-style:opacity-0 data-starting-style:translate-y-2 data-starting-style:opacity-0",
       )}
       data-slot="toast"
       key={t.id}

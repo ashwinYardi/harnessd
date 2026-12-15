@@ -33,6 +33,7 @@ import {
   previewLines,
   quietText,
   type ReasoningEntry,
+  rawCommand,
   type Step,
   secondsBetween,
   statusHeadline,
@@ -148,7 +149,7 @@ function ToolRow({
         type="button"
       >
         <StatusMark live={call.live} status={call.status} />
-        <span className="min-w-0 flex-1 truncate" title={toolLabel(call)}>
+        <span className="min-w-0 flex-1 truncate" title={rawCommand(call) ?? toolLabel(call)}>
           {toolLabel(call)}
         </span>
         {word !== undefined && (
@@ -553,8 +554,9 @@ export function ThinkingFold({
             <span className="shrink-0 tabular-nums">{thinkingText(item, now)}</span>
             {origin}
             {count !== undefined && (
-              <span className="shrink-0" data-slot="activity-count">
-                {count}
+              <span className="shrink-0 whitespace-nowrap">
+                <span aria-hidden="true">· </span>
+                <span data-slot="activity-count">{count}</span>
               </span>
             )}
             {error && (

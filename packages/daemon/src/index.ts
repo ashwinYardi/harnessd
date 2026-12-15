@@ -33,6 +33,7 @@ export * from "./control/pause.ts";
 export * from "./coordinator/chat.ts";
 export * from "./coordinator/chat-prompt.ts";
 export * from "./coordinator/chat-store.ts";
+export { isDefaultThreadName, threadTitleFrom } from "./coordinator/chat-threads.ts";
 export * from "./coordinator/decisions.ts";
 export * from "./coordinator/dispatch.ts";
 export * from "./coordinator/grill.ts";

@@ -693,7 +693,7 @@ test("in All projects the header pill counts every Project, and the Board badge 
     await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
     expect(document.querySelector("[data-needs-pill]")?.textContent).toContain("2");
     const boardLink = document.querySelector('nav a[href="#/p/docs/board"]');
-    expect(boardLink?.textContent).toContain("1 need you");
+    expect(boardLink?.textContent).toContain("1 issue needs you");
   } finally {
     READS["/api/board"] = board;
     READS["/api/studio"] = studio;
@@ -1430,13 +1430,15 @@ test("the Coordinator row counts unread notices and questions, and clears when t
     await renderApp();
     const badge = () => document.querySelector<HTMLElement>('[data-slot="coordinator-unread"]');
     // A question and a notice; the owner's own message is not counted.
-    expect(badge()?.textContent).toBe("2 unread");
+    expect(badge()?.textContent).toBe("2 unread coordinator messages");
     // The number carries a word for the screen reader, never the number alone.
-    expect(badge()?.querySelector(".sr-only")?.textContent).toBe(" unread");
+    expect(badge()?.querySelector(".sr-only")?.textContent).toBe(" unread coordinator messages");
+    // The tooltip says what the count counts (MET-1068).
+    expect(badge()?.getAttribute("title")).toBe("2 unread coordinator messages");
 
     // A new notice raises the count.
     await pushFrame("coordinator.notice", noticeAt(4));
-    expect(badge()?.textContent).toBe("3 unread");
+    expect(badge()?.textContent).toBe("3 unread coordinator messages");
     // The daemon's thread now holds it too, so the chat's own read finds it.
     const view = READS["/api/coordinator/messages"] as { items: unknown[] };
     view.items.push(noticeAt(4));
@@ -1491,7 +1493,7 @@ test("a notice behind the history window stays unread until Show earlier shows i
     location.hash = "#/board";
     await renderApp();
     const badge = () => document.querySelector<HTMLElement>('[data-slot="coordinator-unread"]');
-    expect(badge()?.textContent).toBe("2 unread");
+    expect(badge()?.textContent).toBe("2 unread coordinator messages");
     // The chat opens on the window from seq 4: notice 6 is on screen, notice 2 is not.
     await go("coordinator");
     await act(async () => {
@@ -1499,7 +1501,7 @@ test("a notice behind the history window stays unread until Show earlier shows i
     });
     expect(document.querySelector('[data-notice-card="n-6"]')).not.toBeNull();
     expect(document.querySelector('[data-notice-card="n-2"]')).toBeNull();
-    expect(badge()?.textContent).toBe("1 unread");
+    expect(badge()?.textContent).toBe("1 unread coordinator message");
     expect(localStorage.getItem("harnessd.coordinator.lastSeen.")).toBeNull();
     // Show earlier brings notice 2 in: now the owner saw it, and the badge goes.
     await act(async () => {
@@ -1545,7 +1547,7 @@ test("an unread refill reads from the last seen seq, so a notice a failed read m
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(requested).toContain("/api/coordinator/messages?after=0&types=notice,question");
-    expect(badge()?.textContent).toBe("2 unread");
+    expect(badge()?.textContent).toBe("2 unread coordinator messages");
   } finally {
     READS["/api/coordinator/messages"] = before;
   }

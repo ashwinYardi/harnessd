@@ -42,7 +42,7 @@ export function linkified(
       out.push(
         <button
           className={cn(
-            "rounded-sm font-mono underline decoration-border underline-offset-2 outline-none transition-colors duration-100 hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
+            "rounded-sm font-mono underline decoration-border underline-offset-2 outline-none transition-colors duration-(--dur-hover) ease-(--ease-out) hover:decoration-foreground focus-visible:ring-2 focus-visible:ring-ring",
             HIT_COARSE,
           )}
           key={key}

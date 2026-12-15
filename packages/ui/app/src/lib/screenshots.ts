@@ -131,7 +131,8 @@ export function detailReady(view: string): string {
   }
   if (view === "coordinator-activity-live") {
     // The status line shows the last running call's label, so every earlier step is in.
-    return 'main [data-slot="coordinator-thinking"][data-running] [data-slot="activity-headline"]:has-text("pnpm --filter @harnessd/ui test")';
+    // MET-1068: the row says what the command does ("Ran the tests"), not the raw command.
+    return 'main [data-slot="coordinator-thinking"][data-running] [data-slot="activity-headline"]:has-text("Ran the tests")';
   }
   if (view === "coordinator-activity-done") {
     return 'main [data-slot="coordinator-thinking"]:not([data-running]) [data-slot="activity-plan"]';
@@ -194,6 +195,41 @@ const BOARD_READY: Record<ViewState, string> = {
   limited: 'main [data-opener="STA-1"] [data-slot="card-time"]',
 };
 
+/**
+ * The Team states (MET-1068): the read's skeleton, the no-teammates note and the read
+ * fault, then the card of the teammate each state Project puts in that state. Needs you is
+ * backend (it stopped for input on STA-1), blocked is reviewer, limited is qa (every
+ * harness is held).
+ */
+const TEAM_READY: Record<ViewState, string> = {
+  loading: 'main [data-slot="skeleton"]',
+  empty: 'main [data-slot="team-empty"]',
+  error: 'main [data-slot="read-fault"]',
+  "needs-you": 'main [data-agent-name="backend"] [data-slot="agent-state"][data-state="needs_you"]',
+  blocked: 'main [data-agent-name="reviewer"] [data-slot="agent-state"][data-state="blocked"]',
+  limited: 'main [data-agent-name="qa"] [data-slot="agent-state"][data-state="limited"]',
+};
+
+/**
+ * The Coordinator chat states (MET-1068): the thread skeleton, the empty chat and the read
+ * fault, then the chat's own card for each state: the open question (needs you), the loop's
+ * stop on the blocked issue, and the notice that every harness is held (limited).
+ */
+const COORDINATOR_READY: Record<ViewState, string> = {
+  loading: 'main [data-slot="coordinator-skeleton"]',
+  empty: 'main [data-slot="coordinator-empty"]',
+  error: 'main [data-slot="coordinator-fault"]',
+  "needs-you": "main [data-question-card]",
+  blocked: "main [data-notice-card]",
+  limited: "main [data-notice-card]",
+};
+
+/**
+ * The sheet captures (MET-1068), in the projects pass: the member sheet open on backend at
+ * both sizes, and the Coordinator's thread sheet open on a phone.
+ */
+export const SHEET_CAPTURES: readonly string[] = ["team-sheet", "coordinator-sheet"];
+
 /** The board states whose shape is a card, STA-1: a phone picks its column first. */
 const CARD_STATES: ReadonlySet<ViewState> = new Set(["needs-you", "blocked", "limited"]);
 
@@ -222,6 +258,16 @@ export const STATE_CAPTURES: readonly StateCapture[] = [
     hash: `/p/state-${state}/board`,
     ready: BOARD_READY[state],
     ...(CARD_STATES.has(state) ? { show: "STA-1" } : {}),
+  })),
+  ...VIEW_STATES.map((state) => ({
+    name: `team-${state}`,
+    hash: `/p/state-${state}/team`,
+    ready: TEAM_READY[state],
+  })),
+  ...VIEW_STATES.map((state) => ({
+    name: `coordinator-${state}`,
+    hash: `/p/state-${state}/coordinator`,
+    ready: COORDINATOR_READY[state],
   })),
   ...VIEW_STATES.filter((s) => s !== "empty").map((state) => ({
     name: `board-detail-${state}`,

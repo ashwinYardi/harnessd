@@ -255,6 +255,54 @@ async function captureStates(
               );
               await pane.close();
             }
+            // The member sheet (MET-1068): open on backend, at both sizes.
+            setStep(`capture ${helpers.screenshotName("team-sheet", theme, mobile)}`);
+            const team = await context.newPage();
+            await team.goto(`${demo.url}/#/p/harnessd/team`, { waitUntil: "load" });
+            await settle(team);
+            const teamReady = helpers.viewReady("team").atLeastOne;
+            if (teamReady !== undefined) {
+              await waitAtLeast(team.locator(teamReady), 1, helpers.SETTLE_TIMEOUT_MS);
+            }
+            await team
+              .locator('main button[data-agent-opener="backend"]')
+              .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
+            await team
+              .locator('[data-slot="member-sheet"]')
+              .first()
+              .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+            await waitNone(
+              team.locator('[data-slot="member-sheet"] [data-slot="skeleton"]'),
+              helpers.SETTLE_TIMEOUT_MS,
+            );
+            await team.evaluate("document.fonts.ready");
+            await stillFrame(team);
+            await write(
+              await team.screenshot(),
+              helpers.screenshotPaths("team-sheet", theme, mobile),
+            );
+            await team.close();
+            if (mobile) {
+              // The thread list as a sheet from the one-line chat header (MET-1068).
+              setStep(`capture ${helpers.screenshotName("coordinator-sheet", theme, true)}`);
+              const chat = await context.newPage();
+              await chat.goto(`${demo.url}/#/p/harnessd/coordinator`, { waitUntil: "load" });
+              await settle(chat);
+              await chat
+                .locator('main [data-slot="thread-menu"]')
+                .click({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              await chat
+                .locator('[data-slot="thread-sheet"] [data-thread-item]')
+                .first()
+                .waitFor({ timeout: helpers.SETTLE_TIMEOUT_MS });
+              await chat.evaluate("document.fonts.ready");
+              await stillFrame(chat);
+              await write(
+                await chat.screenshot(),
+                helpers.screenshotPaths("coordinator-sheet", theme, true),
+              );
+              await chat.close();
+            }
           } finally {
             await context.close();
           }
@@ -590,7 +638,9 @@ async function main(): Promise<void> {
         helpers.ACTIVITY_VIEWS.length +
         helpers.PROJECTS_CAPTURES.length * 2 -
         // board-detail's wide shot comes from the first pass.
-        1) *
+        1 +
+        // team-sheet at both sizes, coordinator-sheet on a phone (MET-1068).
+        3) *
       helpers.SCREENSHOT_THEMES.length;
     console.log(`pnpm screenshots: wrote ${count} PNGs to each folder`);
     for (const folder of helpers.SCREENSHOT_FOLDERS) console.log(`  ${folder}/`);

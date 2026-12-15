@@ -9,6 +9,7 @@ import {
   currentTodo,
   formatElapsed,
   previewLines,
+  rawCommand,
   secondsBetween,
   statusHeadline,
   tokenText,
@@ -190,7 +191,11 @@ test("children nest under their subagent call, with its latest child label as th
   const parent = call("subagent", "Task", { live: true, status: "running" });
   const k1 = call("read", "Read", { parentId: parent.callId, label: "Read a.ts" });
   const k2 = call("read", "Read", { parentId: parent.callId, label: "Read b.ts" });
-  const k3 = call("run", "Bash", { parentId: parent.callId, label: "Ran pnpm test" });
+  const k3 = call("run", "Bash", {
+    parentId: parent.callId,
+    args: { command: "pnpm test" },
+    label: "Ran pnpm test",
+  });
   const after = call("edit", "Edit");
   const steps = buildSteps([parent, k1, k2, k3, after]);
   assert.deepEqual(
@@ -198,7 +203,7 @@ test("children nest under their subagent call, with its latest child label as th
     ["subagent", "tool"],
   );
   const sub = steps[0];
-  assert.equal(sub?.type === "subagent" && sub.action, "Ran pnpm test");
+  assert.equal(sub?.type === "subagent" && sub.action, "Ran the tests");
   // The children fold by the same rules, inside the subagent.
   assert.deepEqual(sub?.type === "subagent" && sub.children.map((s) => s.type), [
     "explored",
@@ -230,8 +235,13 @@ test("the headline is the latest reasoning headline or running label, else Think
   assert.equal(statusHeadline([think()]), "Thinking");
   assert.equal(statusHeadline([think("Planning the fix")]), "Planning the fix");
   const plan = think("Planning the fix");
-  const running = call("run", "Bash", { live: true, status: "running", label: "Ran pnpm test" });
-  assert.equal(statusHeadline([plan, running]), "Ran pnpm test");
+  const running = call("run", "Bash", {
+    live: true,
+    status: "running",
+    args: { command: "pnpm test" },
+    label: "Ran pnpm test",
+  });
+  assert.equal(statusHeadline([plan, running]), "Ran the tests");
   const later = think("Reading results");
   assert.equal(statusHeadline([running, later]), "Reading results");
   // A finished call is not current: the older headline holds.
@@ -267,8 +277,45 @@ test("a result previews its first 3 lines and counts the rest", () => {
   assert.deepEqual(previewLines("a\nb"), { lines: ["a", "b"], more: 0 });
 });
 
-test("the finished summary counts calls", () => {
+test("the finished summary counts actions and the files they touched (MET-1068)", () => {
   assert.equal(callCountText([think("x")]), undefined);
-  assert.equal(callCountText([call("run", "Bash")]), "1 call");
-  assert.equal(callCountText([call("run", "Bash"), call("run", "Bash"), think()]), "2 calls");
+  assert.equal(callCountText([call("run", "Bash")]), "1 action");
+  assert.equal(callCountText([call("run", "Bash"), call("run", "Bash"), think()]), "2 actions");
+  const file = (kind: "read" | "edit", path: string) =>
+    call(kind, kind === "read" ? "Read" : "Edit", { args: { file_path: path } });
+  assert.equal(
+    callCountText([
+      file("read", "a.ts"),
+      file("edit", "a.ts"),
+      file("edit", "b.ts"),
+      call("run", "Bash"),
+    ]),
+    "4 actions, 2 files",
+  );
+  assert.equal(callCountText([file("read", "a.ts")]), "1 action, 1 file");
+});
+
+test("a run row says what the command does in plain words, never the raw command", () => {
+  const run = (command: string, extra: Record<string, unknown> = {}) =>
+    call("run", "Bash", { args: { command, ...extra }, label: `Ran ${command}` });
+  // The harness's own description wins.
+  assert.equal(
+    toolLabel(run("pnpm --filter @harnessd/ui test", { description: "Run the UI tests" })),
+    "Run the UI tests",
+  );
+  assert.equal(toolLabel(run("pnpm --filter @harnessd/ui test")), "Ran the tests");
+  assert.equal(toolLabel(run("pnpm typecheck")), "Checked the types");
+  assert.equal(toolLabel(run("pnpm lint")), "Ran the linter");
+  assert.equal(toolLabel(run("git status --short")), "Checked git status");
+  assert.equal(toolLabel(run("git diff main")), "Read the diff");
+  assert.equal(toolLabel(run("harnessd ctl move MET-48 --state ready")), "Moved MET-48");
+  assert.equal(toolLabel(run("harnessd ctl create --title x")), "Ran harnessd ctl create");
+  assert.equal(toolLabel(run("cd packages/ui && make build")), "Ran make");
+  // The raw command stays one click away, in the row's title and its open body.
+  assert.equal(rawCommand(run("git diff main")), "git diff main");
+  assert.equal(rawCommand(call("read", "Read", { args: { file_path: "a.ts" } })), undefined);
+  // A harness that sends no args: the label's command, still in plain words.
+  const bare = call("run", "Bash", { args: {}, label: "Ran pnpm --filter @harnessd/ui test" });
+  assert.equal(toolLabel(bare), "Ran the tests");
+  assert.equal(rawCommand(bare), "pnpm --filter @harnessd/ui test");
 });

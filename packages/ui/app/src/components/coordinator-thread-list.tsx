@@ -8,17 +8,16 @@ import type { CoordinatorThread } from "@harnessd/shared";
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
-  CheckIcon,
   ChevronDownIcon,
   MessagesSquareIcon,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
   PencilIcon,
   PinIcon,
   PlusIcon,
-  RotateCwIcon,
 } from "lucide-react";
 import {
   type KeyboardEvent,
-  type ReactNode,
   useCallback,
   useEffect,
   useId,
@@ -51,21 +50,11 @@ import {
 import { sharedEvents } from "../lib/events.ts";
 import { sinceText } from "../lib/format.ts";
 import { writeFailure } from "../lib/issue-writes.ts";
+import { ReadFault, StateNote } from "../views/common.tsx";
 import { Expand } from "./coordinator-tool-card.tsx";
 import { KeyHint } from "./studio/panel.tsx";
 import { Button } from "./ui/button.tsx";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuShortcut,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
-  DropdownMenuTrigger,
-} from "./ui/dropdown-menu.tsx";
+import { Dialog, DialogContent, DialogTitle } from "./ui/dialog.tsx";
 import { Input } from "./ui/input.tsx";
 import { Skeleton } from "./ui/skeleton.tsx";
 
@@ -403,19 +392,48 @@ export function ThreadRenameField({
 const rowTime = (thread: CoordinatorThread, now: Date) =>
   sinceText(thread.lastActivityAt ?? thread.createdAt, now);
 
-/** One still lamp for the thread whose turn runs: a shape and a word, never colour alone. */
-const RunningMark = () => (
-  <span className="flex shrink-0 items-center gap-1 text-success-foreground text-xs">
-    <span aria-hidden="true" className="inline-block size-1.5 rounded-full bg-success" />
-    Running
-  </span>
-);
+/** A thread's state (MET-1068): its turn runs, it waits on the owner, or it is idle. */
+export type ThreadRowState = "running" | "waiting" | "idle";
+
+const ROW_STATE_WORD: Record<ThreadRowState, string> = {
+  running: "Running",
+  waiting: "Waiting on you",
+  idle: "Idle",
+};
+
+/**
+ * The row's state: a still lamp shape and a word, never colour alone. Running is a filled
+ * go lamp, waiting a filled cue lamp (needs you), idle a hollow ring.
+ */
+function RowState({ state }: { state: ThreadRowState }) {
+  return (
+    <span
+      className={cn(
+        "flex shrink-0 items-center gap-1",
+        state === "running" && "text-success-foreground",
+        state === "waiting" && "text-error-foreground",
+      )}
+      data-thread-state={state}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          "inline-block size-1.5 rounded-full",
+          state === "running" && "bg-success",
+          state === "waiting" && "bg-error",
+          state === "idle" && "border border-placeholder",
+        )}
+      />
+      {ROW_STATE_WORD[state]}
+    </span>
+  );
+}
 
 function ThreadRow({
   thread,
   main,
   selected,
-  running,
+  state,
   renaming,
   now,
   onSelect,
@@ -432,7 +450,7 @@ function ThreadRow({
   /** True for Main: pinned on top, never renamed or archived. */
   main: boolean;
   selected: boolean;
-  running: boolean;
+  state: ThreadRowState;
   renaming: boolean;
   now: Date;
   onSelect: () => void;
@@ -450,7 +468,7 @@ function ThreadRow({
     return (
       // The row's own height, so the rows under it never move while the name is edited.
       <li
-        className="flex min-h-9.5 flex-col justify-center px-1"
+        className="flex min-h-14 flex-col justify-center px-1"
         data-thread-row={thread.id}
         {...pinProps}
       >
@@ -468,7 +486,7 @@ function ThreadRow({
       <button
         aria-current={selected ? "page" : undefined}
         className={cn(
-          "group/row grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 rounded-lg border border-transparent px-2.5 py-2 text-left outline-none [transition:background-color_var(--dur-hover)_var(--ease-out),border-color_var(--dur-hover)_var(--ease-out),box-shadow_var(--dur-hover)_var(--ease-out),scale_var(--dur-press)_var(--ease-out)] hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.985] motion-reduce:active:scale-100 pointer-coarse:min-h-11",
+          "group/row grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2 gap-y-0.5 rounded-lg border border-transparent px-2.5 py-2 text-left outline-none [transition:background-color_var(--dur-hover)_var(--ease-out),border-color_var(--dur-hover)_var(--ease-out),box-shadow_var(--dur-hover)_var(--ease-out),scale_var(--dur-press)_var(--ease-out)] hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.985] motion-reduce:active:scale-100 pointer-coarse:min-h-11",
           selected && "border-border bg-muted shadow-[var(--shadow-1)] hover:bg-muted",
         )}
         data-thread-item=""
@@ -492,8 +510,17 @@ function ThreadRow({
             {thread.name}
           </span>
         </span>
-        <span className="whitespace-nowrap text-muted-foreground text-xs tabular-nums">
-          {running ? <RunningMark /> : rowTime(thread, now)}
+        <span
+          className="whitespace-nowrap font-mono text-data text-muted-foreground tabular-nums"
+          data-thread-time=""
+        >
+          {rowTime(thread, now)}
+        </span>
+        <span
+          className="col-span-2 flex min-w-0 items-baseline text-muted-foreground text-xs"
+          data-thread-line=""
+        >
+          <RowState state={state} />
         </span>
       </button>
     </li>
@@ -503,9 +530,12 @@ function ThreadRow({
 const ListSkeleton = () => (
   <ul aria-hidden="true" className="grid gap-1 px-1" data-slot="thread-list-skeleton">
     {[64, 48, 56].map((width) => (
-      <li className="flex items-center justify-between px-2.5 py-2.5" key={width}>
-        <Skeleton className="h-3.5" style={{ width: `${width}%` }} />
-        <Skeleton className="h-3 w-8" />
+      <li className="grid gap-2 px-2.5 py-2.5" key={width}>
+        <span className="flex items-center justify-between gap-2">
+          <Skeleton className="h-3.5" style={{ width: `${width}%` }} />
+          <Skeleton className="h-3 w-8" />
+        </span>
+        <Skeleton className="h-3 w-14" />
       </li>
     ))}
   </ul>
@@ -525,6 +555,9 @@ export function CoordinatorThreadList({
   onRenameDone,
   onRenameKeyDone,
   listRef,
+  mainWaiting = false,
+  variant = "rail",
+  onFold,
 }: {
   onRenameKeyDone?: (() => void) | undefined;
   state: ThreadsState;
@@ -535,6 +568,12 @@ export function CoordinatorThreadList({
   onRename: (id: string, name: string) => void;
   onRenameDone: () => void;
   listRef?: React.Ref<HTMLElement>;
+  /** Main holds an open question for the owner (MET-1068): its row says Waiting on you. */
+  mainWaiting?: boolean;
+  /** The column beside the chat, or the body of the phone sheet. */
+  variant?: "rail" | "sheet";
+  /** Folds the column to its slim rail (the rail variant only). */
+  onFold?: (() => void) | undefined;
 }) {
   const { groups, status, running } = state;
   const selectedArchived = groups.archived.some((t) => t.id === selected);
@@ -562,6 +601,8 @@ export function CoordinatorThreadList({
     isMain(thread) ? selected === undefined : thread.id === selected;
   const isRunning = (thread: CoordinatorThread) =>
     running !== undefined && (isMain(thread) ? running.id === undefined : running.id === thread.id);
+  const stateOf = (thread: CoordinatorThread): ThreadRowState =>
+    isRunning(thread) ? "running" : isMain(thread) && mainWaiting ? "waiting" : "idle";
 
   /** Up and Down move the focus between the rows the list shows; Home and End jump. */
   const onArrow = (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -593,7 +634,7 @@ export function CoordinatorThreadList({
       onRenameDone={onRenameDone}
       onSelect={() => onSelect(isMain(thread) ? undefined : thread.id)}
       renaming={renaming && isSelected(thread) && !isMain(thread)}
-      running={isRunning(thread)}
+      state={stateOf(thread)}
       selected={isSelected(thread)}
       pinProps={isMain(thread) ? undefined : rowProps(thread.id)}
       thread={thread}
@@ -604,12 +645,29 @@ export function CoordinatorThreadList({
     <nav
       aria-busy={status.kind === "loading" ? true : undefined}
       aria-label="Coordinator threads"
-      className="flex min-h-0 w-60 shrink-0 flex-col gap-3 border-r py-4 pr-3 pl-4"
+      className={cn(
+        "flex min-h-0 flex-col gap-3",
+        variant === "rail" ? "w-72 shrink-0 border-r py-4 pr-3 pl-4" : "flex-1 px-3 pt-4 pb-3",
+      )}
       data-slot="thread-list"
       ref={listRef}
     >
-      <div className="flex items-center justify-between gap-2 pl-1">
-        <h2 className="studio-station text-muted-foreground">Threads</h2>
+      {/* In the sheet, the dialog's close button sits top right: the header leaves it room. */}
+      <div className={cn("flex items-center gap-1 pl-1", variant === "sheet" && "pr-8")}>
+        <h2 className="studio-station mr-auto text-muted-foreground">Threads</h2>
+        {onFold !== undefined && (
+          <Button
+            aria-keyshortcuts={`Shift+${THREAD_KEYS.fold}`}
+            aria-label="Fold the thread list"
+            data-thread-fold=""
+            onClick={onFold}
+            size="icon-sm"
+            title={`Fold the thread list (Shift ${THREAD_KEYS.fold})`}
+            variant="ghost"
+          >
+            <PanelLeftCloseIcon aria-hidden="true" />
+          </Button>
+        )}
         <Button
           aria-keyshortcuts={`Shift+${THREAD_KEYS.new}`}
           aria-label="New thread"
@@ -629,32 +687,22 @@ export function CoordinatorThreadList({
         <p className="flex items-start gap-2 px-1 text-xs" role="alert">
           <span
             aria-hidden="true"
-            className="mt-[calc((1lh-0.5rem)/2)] inline-block size-2 shrink-0 rounded-full bg-error"
+            className="mt-[calc((1lh-0.625rem)/2)] inline-block size-2.5 shrink-0 rounded-full border-2 border-hold"
           />
-          <span>{state.error}</span>
+          <span>
+            <span className="font-semibold">Not saved.</span> {state.error}
+          </span>
         </p>
       )}
       <div className="-mr-2 grid min-h-0 content-start gap-3 overflow-y-auto pr-2">
         {status.kind === "loading" && <ListSkeleton />}
         {status.kind === "error" && (
-          <div className="grid gap-2 px-1" role="alert">
-            <p className="flex items-start gap-2 text-xs">
-              <span
-                aria-hidden="true"
-                className="mt-[calc((1lh-0.5rem)/2)] inline-block size-2 shrink-0 rounded-full bg-error"
-              />
-              <span>Could not load the threads. {status.error}</span>
-            </p>
-            <Button
-              className="justify-self-start"
-              onClick={() => void state.reload()}
-              size="xs"
-              variant="outline"
-            >
-              <RotateCwIcon aria-hidden="true" />
-              Retry
-            </Button>
-          </div>
+          <ReadFault
+            compact
+            onRetry={() => void state.reload()}
+            text={`Could not load the threads: ${status.error}`}
+            word="Not read"
+          />
         )}
         {status.kind === "ready" && (
           <>
@@ -663,9 +711,20 @@ export function CoordinatorThreadList({
               {active.map(row)}
             </ul>
             {groups.active.length === 0 && (
-              <p className="px-2.5 text-muted-foreground text-xs leading-relaxed">
-                No topic threads yet. A new thread keeps one subject out of Main.
-              </p>
+              <StateNote
+                action={
+                  <Button disabled={state.writing} onClick={onCreate} size="xs" variant="outline">
+                    <PlusIcon aria-hidden="true" />
+                    New thread
+                    <KeyHint keys={[`⇧${THREAD_KEYS.new}`]} />
+                  </Button>
+                }
+                className="px-2.5 py-1"
+                compact
+                word="No topic threads"
+              >
+                A new thread keeps one subject out of Main.
+              </StateNote>
             )}
             {groups.archived.length > 0 && (
               <div className="grid gap-0.5">
@@ -702,6 +761,98 @@ export function CoordinatorThreadList({
   );
 }
 
+/** Where the fold choice lives (MET-1068): one choice for every Project and thread. */
+export const THREAD_FOLD_KEY = "harnessd.coordinator.threadsFolded";
+
+/** The thread list's fold, kept in localStorage so a reload and a view switch keep it. */
+export function useThreadFold(): [boolean, () => void] {
+  const [folded, setFolded] = useState(() => {
+    try {
+      return localStorage.getItem(THREAD_FOLD_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggle = useCallback(() => {
+    setFolded((was) => {
+      const next = !was;
+      try {
+        localStorage.setItem(THREAD_FOLD_KEY, next ? "1" : "0");
+      } catch {
+        // A full or blocked storage keeps the choice for this visit only.
+      }
+      return next;
+    });
+  }, []);
+  return [folded, toggle];
+}
+
+/**
+ * The folded list (MET-1068): a slim rail with Open and New, and one lamp when a thread
+ * runs or waits on the owner, so the fold never hides a state.
+ */
+export function CoordinatorThreadRail({
+  state,
+  mainWaiting = false,
+  onUnfold,
+  onCreate,
+}: {
+  state: ThreadsState;
+  mainWaiting?: boolean;
+  onUnfold: () => void;
+  onCreate: () => void;
+}) {
+  const lamp: ThreadRowState =
+    state.running !== undefined ? "running" : mainWaiting ? "waiting" : "idle";
+  return (
+    <nav
+      aria-label="Coordinator threads"
+      className="flex w-12 shrink-0 flex-col items-center gap-1 border-r py-4"
+      data-slot="thread-rail"
+    >
+      <Button
+        aria-expanded={false}
+        aria-keyshortcuts={`Shift+${THREAD_KEYS.fold}`}
+        aria-label="Open the thread list"
+        data-thread-unfold=""
+        onClick={onUnfold}
+        size="icon-sm"
+        title={`Open the thread list (Shift ${THREAD_KEYS.fold})`}
+        variant="ghost"
+      >
+        <PanelLeftOpenIcon aria-hidden="true" />
+      </Button>
+      <Button
+        aria-keyshortcuts={`Shift+${THREAD_KEYS.new}`}
+        aria-label="New thread"
+        data-thread-new=""
+        disabled={state.writing}
+        onClick={onCreate}
+        size="icon-sm"
+        title={`New thread (Shift ${THREAD_KEYS.new})`}
+        variant="ghost"
+      >
+        <PlusIcon aria-hidden="true" />
+      </Button>
+      {lamp !== "idle" && (
+        <span
+          className="mt-2 grid place-items-center"
+          data-thread-rail-state={lamp}
+          title={lamp === "running" ? "A thread is running" : "Main is waiting on you"}
+        >
+          <span
+            aria-hidden="true"
+            className={cn("size-2 rounded-full", lamp === "running" ? "bg-success" : "bg-error")}
+          />
+          <span className="sr-only">
+            {lamp === "running" ? "A thread is running" : "Main is waiting on you"}
+          </span>
+        </span>
+      )}
+    </nav>
+  );
+}
+
 /** A clock for the row times: one tick a minute is enough for "12m ago". */
 function useNow(): Date {
   const [now, setNow] = useState(() => new Date());
@@ -712,12 +863,13 @@ function useNow(): Date {
   return now;
 }
 
-// --- the folded menu (under 1024 px) --------------------------------------------------
+// --- the phone sheet (under 1024 px) -------------------------------------------------
 
 /**
- * The thread list folded into the chat header: the trigger names the open thread, and the
- * menu lists Main, the topic threads and the archived ones, then New, Rename and Archive.
- * A rename edits the name in place of the trigger.
+ * The thread list as a sheet (MET-1068): the chat header keeps one line with a trigger that
+ * names the open thread, and the trigger opens the same list (rows with their state and
+ * last activity) from the left edge. Rename and Archive sit at the sheet's foot; a rename edits the
+ * name in place of the trigger.
  */
 export function CoordinatorThreadMenu({
   state,
@@ -733,6 +885,7 @@ export function CoordinatorThreadMenu({
   onRenameDone,
   onRenameKeyDone,
   onToggleArchive,
+  mainWaiting = false,
 }: {
   onRenameKeyDone?: (() => void) | undefined;
   state: ThreadsState;
@@ -747,6 +900,7 @@ export function CoordinatorThreadMenu({
   onRename: (id: string, name: string) => void;
   onRenameDone: () => void;
   onToggleArchive: () => void;
+  mainWaiting?: boolean;
 }) {
   const name = current?.name ?? MAIN_THREAD_NAME;
   const isMain = selected === undefined;
@@ -761,93 +915,75 @@ export function CoordinatorThreadMenu({
       />
     );
   }
-  const { main, active, archived } = state.groups;
-  const item = (thread: CoordinatorThread): ReactNode => {
-    const id = thread.id === main?.id ? undefined : thread.id;
-    return (
-      <DropdownMenuItem
-        aria-current={id === selected ? "page" : undefined}
-        key={thread.id}
-        onClick={() => onSelect(id)}
-      >
-        {id === selected ? <CheckIcon aria-hidden="true" /> : <span className="size-3.5" />}
-        <span className="min-w-0 flex-1 truncate">{thread.name}</span>
-      </DropdownMenuItem>
-    );
+  const close = (then: () => void) => () => {
+    onOpenChange(false);
+    then();
   };
   return (
-    <DropdownMenu onOpenChange={onOpenChange} open={open}>
-      <DropdownMenuTrigger
-        render={
-          <Button
-            aria-keyshortcuts={`Shift+${THREAD_KEYS.switch}`}
-            aria-label={`Thread: ${name}. Switch thread`}
-            className="min-w-0 max-w-full justify-start"
-            data-slot="thread-menu"
-            size="sm"
-            variant="outline"
-          />
-        }
+    <>
+      <Button
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-keyshortcuts={`Shift+${THREAD_KEYS.switch}`}
+        aria-label={`Thread: ${name}. Switch thread`}
+        className="min-w-0 max-w-full justify-start"
+        data-slot="thread-menu"
+        onClick={() => onOpenChange(true)}
+        size="sm"
+        variant="outline"
       >
         <MessagesSquareIcon aria-hidden="true" />
         <span className="min-w-0 flex-1 truncate text-left">{name}</span>
         <ChevronDownIcon aria-hidden="true" />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-64 motion-reduce:transition-none">
-        <DropdownMenuLabel>Threads</DropdownMenuLabel>
-        {state.status.kind === "loading" && (
-          <DropdownMenuItem disabled>Loading the threads</DropdownMenuItem>
-        )}
-        {state.status.kind === "error" && (
-          <DropdownMenuItem closeOnClick={false} onClick={() => void state.reload()}>
-            <RotateCwIcon aria-hidden="true" />
-            Could not load the threads. Retry
-          </DropdownMenuItem>
-        )}
-        {state.status.kind === "ready" && (
-          <>
-            {main !== undefined && item(main)}
-            {active.map(item)}
-            {active.length === 0 && (
-              <DropdownMenuItem disabled>No topic threads yet</DropdownMenuItem>
-            )}
-            {archived.length > 0 && (
-              <DropdownMenuSub>
-                <DropdownMenuSubTrigger>
-                  <ArchiveIcon aria-hidden="true" />
-                  <span className="flex-1">Archived</span>
-                  <span className="text-muted-foreground text-xs tabular-nums">
-                    {archived.length}
-                  </span>
-                </DropdownMenuSubTrigger>
-                <DropdownMenuSubContent className="w-52 motion-reduce:transition-none">
-                  {archived.map(item)}
-                </DropdownMenuSubContent>
-              </DropdownMenuSub>
-            )}
-          </>
-        )}
-        <DropdownMenuSeparator />
-        <DropdownMenuItem disabled={state.writing} onClick={onCreate}>
-          <PlusIcon aria-hidden="true" />
-          New thread
-          <DropdownMenuShortcut>⇧{THREAD_KEYS.new}</DropdownMenuShortcut>
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={isMain || state.writing} onClick={onStartRename}>
-          <PencilIcon aria-hidden="true" />
-          Rename thread
-          <DropdownMenuShortcut>⇧{THREAD_KEYS.rename}</DropdownMenuShortcut>
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={isMain || state.writing} onClick={onToggleArchive}>
-          {!isArchived(current) ? (
-            <ArchiveIcon aria-hidden="true" />
-          ) : (
-            <ArchiveRestoreIcon aria-hidden="true" />
-          )}
-          {!isArchived(current) ? "Archive thread" : "Unarchive thread"}
-          <DropdownMenuShortcut>⇧{THREAD_KEYS.archive}</DropdownMenuShortcut>
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+      </Button>
+      <Dialog onOpenChange={onOpenChange} open={open}>
+        <DialogContent
+          className="top-0 left-0 h-full max-h-none w-[min(20rem,calc(100%-3rem))] max-w-none translate-0 gap-0 rounded-none rounded-r-2xl border-y-0 border-l-0 bg-background p-0 transition-[translate,opacity] duration-(--dur-view) [transition-duration:var(--dur-view),var(--dur-base)] data-ending-style:-translate-x-4 data-ending-style:scale-100 data-ending-style:opacity-0 data-ending-style:[transition-duration:var(--dur-base)] data-starting-style:-translate-x-4 data-starting-style:scale-100 data-starting-style:opacity-0 sm:max-w-none"
+          data-slot="thread-sheet"
+        >
+          <DialogTitle className="sr-only">Threads</DialogTitle>
+          <CoordinatorThreadList
+            mainWaiting={mainWaiting}
+            onCreate={close(onCreate)}
+            onRename={onRename}
+            onRenameDone={onRenameDone}
+            onSelect={(id) => {
+              onOpenChange(false);
+              onSelect(id);
+            }}
+            renaming={false}
+            selected={selected}
+            state={state}
+            variant="sheet"
+          />
+          <div className="flex gap-2 border-t px-4 py-3" data-slot="thread-sheet-actions">
+            <Button
+              disabled={isMain || state.writing}
+              onClick={close(onStartRename)}
+              size="sm"
+              variant="outline"
+            >
+              <PencilIcon aria-hidden="true" />
+              Rename
+              <KeyHint keys={[`⇧${THREAD_KEYS.rename}`]} />
+            </Button>
+            <Button
+              disabled={isMain || state.writing}
+              onClick={close(onToggleArchive)}
+              size="sm"
+              variant="outline"
+            >
+              {!isArchived(current) ? (
+                <ArchiveIcon aria-hidden="true" />
+              ) : (
+                <ArchiveRestoreIcon aria-hidden="true" />
+              )}
+              {!isArchived(current) ? "Archive" : "Unarchive"}
+              <KeyHint keys={[`⇧${THREAD_KEYS.archive}`]} />
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

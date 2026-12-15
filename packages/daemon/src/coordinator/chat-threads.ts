@@ -23,6 +23,40 @@ export function threadName(value: unknown): string {
   return name;
 }
 
+const DEFAULT_NAME = /^Thread \d+$/;
+const MAX_TITLE_LENGTH = 48;
+
+/** True for the placeholder name a thread gets when the owner gives none ("Thread 3"). */
+export function isDefaultThreadName(name: string): boolean {
+  return DEFAULT_NAME.test(name);
+}
+
+/**
+ * MET-1068 owner point 5: a short title from the first owner message. It takes the first
+ * line with text, drops markdown marks and end punctuation, and cuts at a word near 48
+ * characters. It returns undefined when the message has no words.
+ */
+export function threadTitleFrom(text: string): string | undefined {
+  const line = text
+    .split("\n")
+    .map((part) =>
+      part
+        .replace(/^[\s#>*\-+`]+/, "")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .find((part) => part !== "");
+  if (line === undefined) return undefined;
+  let title = line.replace(/[\s.,;:!?`*]+$/, "");
+  if (nameLength(title) > MAX_TITLE_LENGTH) {
+    const cut = [...title].slice(0, MAX_TITLE_LENGTH).join("");
+    const space = cut.lastIndexOf(" ");
+    title = `${(space > MAX_TITLE_LENGTH / 2 ? cut.slice(0, space) : cut).replace(/[\s.,;:!?]+$/, "")}…`;
+  }
+  if (title === "" || title === "…") return undefined;
+  return title.charAt(0).toUpperCase() + title.slice(1);
+}
+
 export function newThread(name: string, at: string): CoordinatorThread {
   return { id: randomUUID(), name, createdAt: at, lastActivityAt: at, archivedAt: null };
 }

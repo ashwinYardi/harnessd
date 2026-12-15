@@ -1777,7 +1777,7 @@ test("the status line shows the latest headline, the time, the turn tokens and t
   pushFrame("coordinator.usage", { turnId: "t1", input: 12_000, output: 400 });
   await flush();
   expect(document.querySelector('[data-slot="activity-headline"]')?.textContent).toBe(
-    "Ran pnpm test",
+    "Ran the tests",
   );
   expect(document.querySelector('[data-slot="activity-tokens"]')?.textContent).toBe("12.4k tok");
   expect(document.querySelector('[data-slot="activity-elapsed"]')?.textContent).toMatch(
@@ -1788,7 +1788,7 @@ test("the status line shows the latest headline, the time, the turn tokens and t
   pushFrame("coordinator.turn", item({ seq: 5, type: "turn", state: "ended", at: at(0) }));
   await flush();
   expect(head()?.textContent).toContain("Thought for");
-  expect(head()?.textContent).toContain("1 call");
+  expect(head()?.textContent).toContain("1 action");
   expect(head()?.textContent).not.toContain("Esc to stop");
 });
 
@@ -2514,4 +2514,102 @@ test("an archived thread stays readable, its composer is off, and Unarchive acts
     banner?.querySelector("button")?.click();
   });
   expect(unarchived).toBe(1);
+});
+
+// --- MET-1068: one avatar per turn, the density switch, the phone header, reduced motion ---
+
+test("the coordinator avatar shows once per turn: a steered message keeps the turn's one avatar", async () => {
+  READS["/api/coordinator/messages"] = {
+    threadId: "demo",
+    version: 1,
+    items: [
+      item({ seq: 1, type: "user", text: "Check MET-46." }),
+      item({ seq: 2, type: "turn", state: "started" }),
+      item({ seq: 3, type: "assistant", text: "Reading MET-46." }),
+      item({ seq: 4, type: "user", text: "Also MET-9.", delivery: "steered" }),
+      item({ seq: 5, type: "assistant", text: "MET-9 is in Review." }),
+      item({ seq: 6, type: "turn", state: "ended" }),
+      item({ seq: 7, type: "user", text: "Thanks.", turnId: "t2" }),
+      item({ seq: 8, type: "turn", state: "started", turnId: "t2" }),
+      item({ seq: 9, type: "assistant", text: "Done.", turnId: "t2" }),
+      item({ seq: 10, type: "turn", state: "ended", turnId: "t2" }),
+    ],
+  };
+  await render(<CoordinatorThread variant="view" />);
+  await flush();
+  const gutters = [...document.querySelectorAll('[data-slot="coordinator-gutter"]')];
+  expect(gutters).toHaveLength(3);
+  // Turn 1 owns two groups and one avatar; turn 2 has its own.
+  expect(
+    gutters.map((g) => g.querySelector('[data-slot="agent-avatar"], img, svg') !== null),
+  ).toEqual([true, false, true]);
+});
+
+test("the density switch picks Summary or Full, matches Ctrl O, and persists", async () => {
+  localStorage.removeItem("harnessd.coordinator.density");
+  await render(<CoordinatorThread variant="view" />);
+  await flush();
+  const radio = (id: string) =>
+    document.querySelector<HTMLInputElement>(
+      `[data-slot="coordinator-density"] [data-density="${id}"]`,
+    );
+  expect(radio("summary")?.checked).toBe(true);
+  await act(async () => {
+    radio("full")?.click();
+  });
+  await flush();
+  expect(localStorage.getItem("harnessd.coordinator.density")).toBe("full");
+  expect(radio("full")?.checked).toBe(true);
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "o", ctrlKey: true, bubbles: true }));
+  });
+  await flush();
+  expect(radio("summary")?.checked).toBe(true);
+  expect(localStorage.getItem("harnessd.coordinator.density")).toBe("summary");
+  localStorage.removeItem("harnessd.coordinator.density");
+});
+
+test("under 768 px the chat header is one line: the 28 px avatar, the trigger, the state word, Stop", async () => {
+  await render(
+    <CoordinatorThread threadMenu={<button type="button">Main</button>} variant="view" />,
+  );
+  await flush();
+  const head = document.querySelector<HTMLElement>('[data-slot="coordinator-head"]');
+  // No wrap below md: one row. The name block steps out; the state word stays beside a lamp.
+  expect(head?.className).not.toMatch(/(^| )flex-wrap( |$)/);
+  expect(head?.querySelector("[data-coordinator-name]")?.parentElement?.className).toContain(
+    "max-md:hidden",
+  );
+  const state = head?.querySelector('[data-slot="coordinator-head-state"]');
+  expect(state?.className).toContain("md:hidden");
+  // Phones hear a state change too (MET-1068 audit).
+  expect(state?.getAttribute("aria-live")).toBe("polite");
+  expect(state?.textContent?.trim()).not.toBe("");
+  expect(head?.querySelector('[data-slot="coordinator-density"]')?.className).toContain(
+    "max-md:hidden",
+  );
+});
+
+test("reduced motion shows each end state at once: every chat motion is a token and stops", async () => {
+  // happy-dom draws no frames, so the check is the page rule plus the markup's own classes:
+  // each entrance has motion-reduce:animate-none, and each duration is a motion token.
+  const { readFileSync } = await import("node:fs");
+  const css = readFileSync(`${process.cwd()}/app/src/index.css`, "utf8");
+  const block = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
+  expect(block).toContain("animation-duration: 0.01ms !important");
+  expect(block).toContain("transition-duration: 0.01ms !important");
+  await render(<CoordinatorThread variant="view" />);
+  await flush();
+  const thread = document.querySelector('[data-slot="coordinator-thread"]');
+  const classes = [...(thread?.querySelectorAll<HTMLElement>("[class]") ?? [])].map(
+    (el) => el.getAttribute("class") ?? "",
+  );
+  for (const cls of classes) {
+    if (/(^| )animate-chat-entry( |$)/.test(cls))
+      expect(cls).toContain("motion-reduce:animate-none");
+    // A raw duration (duration-150) is off the scale: only the motion tokens.
+    expect(cls).not.toMatch(/(^| )duration-[1-9]/);
+  }
+  // The thread rendered its rows, so the audit read real markup, not an empty shell.
+  expect(thread?.querySelector('[data-slot="coordinator-group"]')).not.toBeNull();
 });

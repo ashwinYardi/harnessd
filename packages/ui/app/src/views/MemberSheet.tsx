@@ -62,6 +62,7 @@ import {
   type TeamLayer,
 } from "../setupApi.ts";
 import { CardPicks, type Draft, modelsReasonId } from "./CardPicks.tsx";
+import { ReadFault, StateNote } from "./common.tsx";
 import type { FallbackStep } from "./settings/team.ts";
 import { type ChainOverride, chainKey, TeamChain } from "./TeamChain.tsx";
 
@@ -88,6 +89,7 @@ export function LayerPick({
   name = "team-layer",
   slot = "team-layer",
   inline = false,
+  showFile = true,
 }: {
   layer: TeamLayer;
   onLayer: (layer: TeamLayer) => void;
@@ -96,18 +98,33 @@ export function LayerPick({
   slot?: string;
   /** The file path sits beside the pick, not under it (the sheet's slim bar). */
   inline?: boolean;
+  /**
+   * False on the Team toolbar (MET-1068): no raw path under the toggle. Each choice names
+   * its file in its tooltip instead, and the member sheet keeps the path on screen.
+   */
+  showFile?: boolean;
 }) {
   const file = LAYERS.find((l) => l.id === layer)?.file;
   return (
     <fieldset
       className={cn(
         "m-0 flex min-w-0 border-0 p-0",
-        inline ? "flex-row items-center gap-2" : "shrink-0 flex-col gap-0.5",
+        inline || !showFile ? "flex-row items-center gap-2" : "shrink-0 flex-col gap-0.5",
       )}
       data-slot={slot}
       disabled={disabled}
     >
       <legend className="sr-only">Save changes to</legend>
+      {/* The Team toolbar (MET-1068): a visible label, so the pick never reads as a filter. */}
+      {!showFile && (
+        <span
+          aria-hidden="true"
+          className="shrink-0 text-muted-foreground text-xs"
+          data-slot={`${slot}-label`}
+        >
+          Save to
+        </span>
+      )}
       <div className="inline-flex rounded-md bg-muted p-0.5 text-xs">
         {LAYERS.map((l) => (
           <label
@@ -118,6 +135,7 @@ export function LayerPick({
                 : "text-muted-foreground hover:text-foreground",
             )}
             key={l.id}
+            title={`Save changes to ${l.file}`}
           >
             <input
               checked={layer === l.id}
@@ -131,12 +149,14 @@ export function LayerPick({
           </label>
         ))}
       </div>
-      <span
-        className="truncate font-mono text-meta text-muted-foreground"
-        data-slot={`${slot}-file`}
-      >
-        {file}
-      </span>
+      {showFile && (
+        <span
+          className="truncate font-mono text-meta text-muted-foreground"
+          data-slot={`${slot}-file`}
+        >
+          {file}
+        </span>
+      )}
     </fieldset>
   );
 }
@@ -178,7 +198,7 @@ type Read =
 /** The status line under a save: what happened, as the route reported it. */
 type Notice =
   | { kind: "saving"; what: string }
-  | { kind: "saved"; what: string; syncError?: string }
+  | { kind: "saved"; what: string; file?: string | undefined; syncError?: string }
   | { kind: "error"; text: string }
   | { kind: "stale"; of: "team" | "limits" };
 
@@ -583,9 +603,11 @@ export function MemberSheet({
         const res = await saveTeam(rows, read.revision, sentLayer, read.project);
         done?.();
         await load(read.project);
+        // The file is named at save time (MET-1068): a later layer pick never renames it.
         setNotice({
           kind: "saved",
           what,
+          file: LAYERS.find((l) => l.id === layer)?.file,
           ...(res.syncError ? { syncError: res.syncError } : {}),
         });
         onChanged();
@@ -607,7 +629,7 @@ export function MemberSheet({
         setRolePick(undefined);
       }
     },
-    [agentName, sentLayer, load, onChanged, read],
+    [agentName, layer, sentLayer, load, onChanged, read],
   );
 
   const saveInstructions = useCallback(() => {
@@ -651,7 +673,11 @@ export function MemberSheet({
         at,
       );
       setBudgetDraft({});
-      setNotice({ kind: "saved", what: "token budget" });
+      setNotice({
+        kind: "saved",
+        what: "token budget",
+        file: LAYERS.find((l) => l.id === layer)?.file,
+      });
       await load(at);
       onChanged();
     } catch (e) {
@@ -666,7 +692,7 @@ export function MemberSheet({
       busyRef.current = false;
       setBusy(false);
     }
-  }, [budgetChanged, budgetInvalid, limits, load, onChanged, read, sentLayer]);
+  }, [budgetChanged, budgetInvalid, layer, limits, load, onChanged, read, sentLayer]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
@@ -723,16 +749,13 @@ export function MemberSheet({
     return (
       <div className="flex flex-col gap-4">
         {header}
-        <div
-          className="flex items-start gap-3 rounded-xl border border-destructive/30 bg-error-surface p-3"
-          role="alert"
-        >
-          <p className="flex-1 text-xs">Could not read the team. {read.error}</p>
-          <Button onClick={reload} size="sm" variant="outline">
-            <RotateCwIcon aria-hidden="true" />
-            Retry
-          </Button>
-        </div>
+        {/* A failed read is not needs you: the neutral read fault, never cue red (MET-1068). */}
+        <ReadFault
+          compact
+          onRetry={reload}
+          text={`Could not read the team. ${read.error}`}
+          word="Not read"
+        />
         {activity}
       </div>
     );
@@ -741,12 +764,11 @@ export function MemberSheet({
     return (
       <div className="flex flex-col gap-4">
         {header}
-        <p
-          className="rounded-lg border border-dashed p-4 text-center text-muted-foreground text-xs"
-          data-slot="sheet-empty"
-        >
-          {agentName} is not in the team list. The daemon sent no row for this member.
-        </p>
+        <div className="rounded-lg border bg-card p-4" data-slot="sheet-empty">
+          <StateNote word="Not in the team">
+            {agentName} is not in the team list. The daemon sent no row for this member.
+          </StateNote>
+        </div>
         {activity}
       </div>
     );
@@ -821,7 +843,7 @@ export function MemberSheet({
             >
               {notice.syncError
                 ? `Saved ${notice.what}. Sync warning: ${notice.syncError}`
-                : `Saved ${notice.what} to ${LAYERS.find((l) => l.id === layer)?.file}`}
+                : `Saved ${notice.what} to ${notice.file}`}
             </span>
           )}
         </span>
@@ -1020,9 +1042,9 @@ export function MemberSheet({
 
       <Section hint="shared by the whole team" title="Token budget">
         {limits === undefined ? (
-          <p className="rounded-lg border border-dashed p-3 text-muted-foreground text-xs">
+          <StateNote compact word="Not sent">
             This daemon does not send the token budget.
-          </p>
+          </StateNote>
         ) : (
           <form
             className="flex flex-col gap-2"
@@ -1043,7 +1065,6 @@ export function MemberSheet({
                     <Input
                       aria-describedby={`${textId}-budget-${size}-hint`}
                       aria-invalid={bad}
-                      aria-label={`Token budget for size ${size}`}
                       id={`${textId}-budget-${size}`}
                       disabled={busy}
                       font="mono"
