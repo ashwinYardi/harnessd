@@ -16,6 +16,8 @@ import {
   type BoardSnapshot,
   type Call,
   type CoordinatorQuestionItem,
+  DEFAULT_WORKFLOW,
+  DEFAULT_WORKFLOW_VERSION,
   type EscalationTrigger,
   emptyTokenUsage,
   type HarnessAdapter,
@@ -41,6 +43,7 @@ import {
   type Task,
   type TokenSum,
   type TokenUsage,
+  type WorkflowStage,
   type WorkflowStateName,
   weightedTokens,
 } from "@harnessd/shared";
@@ -156,6 +159,7 @@ import {
   readRoleLabel,
   readScopeLabels,
   roleLabelErrorText,
+  type ScopeWorkflow,
 } from "./scope-labels.ts";
 import { defaultBranch, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
 import {
@@ -192,6 +196,8 @@ import {
 import { deriveStudio, type StudioRun } from "./studio.ts";
 import { createTickRead, type TickIssue, type TickRead } from "./tick-read.ts";
 import { classifyRunFailure, createLoopTriage, waiting as stillWaiting } from "./triage.ts";
+import { type ResolvedWorkflow, resolveWorkflow } from "./workflow-run.ts";
+import { createWorkflowStore, type WorkflowStore } from "./workflow-store.ts";
 import { excludesFileFor, syncWorktree } from "./worktree-sync.ts";
 
 /** The Linear calls the loop makes. A TaskSource satisfies it. */
@@ -306,6 +312,8 @@ export interface CoordinatorLoopOptions {
   /** QA reviews and the merge gate merges PRs through it (the `gh` CLI, D-002). */
   github: GitHub;
   store: LoopStore;
+  /** The workflow store; default the Project/workflow.json beside loop.json (MET-1078). */
+  workflow?: WorkflowStore;
   clock?: LoopClock;
   /** The repo: grill and plan runs read it, and its docs are the spec context. */
   repoDir: string;
@@ -1019,6 +1027,12 @@ function shippedEvidence(s: LoopState): Record<string, string> {
 
 export function createCoordinatorLoop(options: CoordinatorLoopOptions): CoordinatorLoop {
   const { worktrees, store, repoDir } = options;
+  const workflowStore =
+    options.workflow ??
+    createWorkflowStore({
+      repoDir,
+      ...(options.projectDir === undefined ? {} : { projectDir: options.projectDir }),
+    });
   /**
    * Run slots this Project reserved in the daemon-wide scheduler for a start it is about to
    * make (D-092). A start takes one; a tick ends by giving back the ones it did not use.
@@ -1484,6 +1498,46 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   let state: LoopState | undefined;
+
+  /** The pinned workflow of one parent: its pin, else version 1 (MET-1078). */
+  async function workflowFor(parentId: string | undefined): Promise<ResolvedWorkflow> {
+    const version =
+      parentId !== undefined
+        ? (state?.workflowPins?.[parentId]?.version ?? DEFAULT_WORKFLOW_VERSION)
+        : DEFAULT_WORKFLOW_VERSION;
+    const qaMaxFailures = config.limits.qa_max_failures;
+    if (version === DEFAULT_WORKFLOW_VERSION) {
+      return resolveWorkflow(DEFAULT_WORKFLOW, { version, qaMaxFailures });
+    }
+    let stages: readonly WorkflowStage[] | undefined;
+    try {
+      stages = (await workflowStore.getVersion(version))?.stages;
+    } catch (error) {
+      log(`${parentId ?? "parent"}: could not read workflow version ${version}: ${message(error)}`);
+    }
+    return resolveWorkflow(stages ?? DEFAULT_WORKFLOW, { version, qaMaxFailures });
+  }
+
+  /** The scope policy of a resolved workflow, for effectiveScope (MET-1078). */
+  function scopeWorkflowOf(wf: ResolvedWorkflow): ScopeWorkflow {
+    return {
+      hasReview: wf.hasReview,
+      reviewWhen: wf.reviewWhen,
+      hasQa: wf.hasQa,
+      qaWhen: wf.qaWhen,
+    };
+  }
+
+  /** The parent that holds a part, from the in-memory link or the split records. */
+  function parentIdForPart(partId: string | undefined): string | undefined {
+    if (partId === undefined) return undefined;
+    const fromRun = runParents.get(partId);
+    if (fromRun !== undefined) return fromRun;
+    for (const [parentId, record] of Object.entries(state?.splits ?? {})) {
+      if (record.parts.includes(partId)) return parentId;
+    }
+    return undefined;
+  }
   /** The global hold store's record once loaded (D-092). Unset: loop.json `limits` holds them. */
   let globalHolds: Holds | undefined;
   let ready: Promise<LoopState> | undefined;
@@ -2111,6 +2165,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   const reviewRound = createReviewRound({
     config,
     scopeOf,
+    workflowFor: (parentId) => workflowFor(parentId),
     linear,
     github,
     githubFor: (repo) => githubFor(repo),
@@ -2509,6 +2564,35 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
   }
 
   /**
+   * Drops a parent's workflow pin once it leaves the loop: Done, Canceled or Backlog
+   * (D-101, MET-1078). A read error keeps the pin for the next tick.
+   */
+  async function repairWorkflowPins(s: LoopState): Promise<void> {
+    if (s.workflowPins === undefined) return;
+    let changed = false;
+    for (const id of Object.keys(s.workflowPins)) {
+      let current: string | undefined;
+      const cached = tickRead?.has(id) === true ? tickRead.get(id) : undefined;
+      if (cached !== undefined) {
+        current = cached.state.toLowerCase();
+      } else {
+        try {
+          current = (await linear.getIssue(id)).state.toLowerCase();
+        } catch (error) {
+          log(`${id}: could not read it for the workflow pin check: ${message(error)}`);
+          continue;
+        }
+      }
+      if (current === "done" || isCanceledState(current) || current === "backlog") {
+        delete s.workflowPins[id];
+        changed = true;
+      }
+    }
+    if (Object.keys(s.workflowPins).length === 0) delete s.workflowPins;
+    if (changed) await save();
+  }
+
+  /**
    * Drops a split record once Linear shows the parent Done or Canceled (MET-154). The record
    * only guards splitReady against a stale read, so it must not outlive the parent. A read
    * error keeps it, and a later tick sweeps it again. Returns the terminal states it confirmed,
@@ -2841,10 +2925,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         return reviewFromPending(review, part);
       });
       const result: QaRunResult = { outcome: outcomeFor(reviews), reviews };
+      const workflow = await workflowFor(record.parentId);
       const settled = await settleQa(s, { qa, parent }, result, {
         linear,
         notifier,
-        maxFailures: config.limits.qa_max_failures,
+        maxFailures: workflow.qaMaxRounds,
+        ...(workflow.qaOnFail === "needs_input" ? { onFail: "needs_input" as const } : {}),
         roles: config.roles,
         log,
         steps: {
@@ -3167,6 +3253,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // it re-queues a run or applies a self-update, so neither can restart the daemon under
     // the ship step (MET-113, MET-109). The entry is dropped once, at the end.
     const id = entry.issueId;
+    const parentOfRun = runParents.get(id) ?? parentIdForPart(id);
     // Bind settlement to the source that dispatched the run (MET-460 R4): a run read from
     // Markdown must move its local issue on Markdown even after the Project adopts Linear.
     const source = runSources.get(id) ?? linear;
@@ -3452,26 +3539,40 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           return;
         }
         const failures = (s.attempts[id] ?? 0) + 1;
-        if (failures >= MAX_RUN_ATTEMPTS) {
+        const workflow =
+          kindOf(entry.role, config.roles) === "builder"
+            ? await workflowFor(parentOfRun)
+            : undefined;
+        const maxAttempts = workflow?.buildMaxRounds ?? MAX_RUN_ATTEMPTS;
+        const failedTimes = maxAttempts === 2 ? "twice" : `${maxAttempts} times`;
+        if (failures >= maxAttempts) {
           delete s.attempts[id];
           await escalate(
             { id, key: entry.issueKey, ...(entry.issueUrl ? { url: entry.issueUrl } : {}) },
             "run failed",
-            `the ${entry.agent} run failed twice (${why})`,
-            `**harnessd**: the ${entry.agent} run failed twice (${why}), so this needs a human (D-014).`,
+            `the ${entry.agent} run failed ${failedTimes} (${why})`,
+            `**harnessd**: the ${entry.agent} run failed ${failedTimes} (${why}), so this needs a human (D-014).`,
             { next: NEXT_STEP.readComment },
           );
-          log(`${entry.issueKey}: failed twice (${why}), Needs input`);
+          log(`${entry.issueKey}: failed ${failedTimes} (${why}), Needs input`);
         } else {
           s.attempts[id] = failures;
+          const retryLine =
+            maxAttempts === 2
+              ? "Back to Ready for one retry (D-014)."
+              : `Back to Ready for retry ${failures + 1} of ${maxAttempts} (D-014).`;
           await safely(`comment on ${entry.issueKey}`, () =>
             source.comment(
               id,
-              `**harnessd**: the ${entry.agent} run failed (${why}). Back to Ready for one retry (D-014).`,
+              `**harnessd**: the ${entry.agent} run failed (${why}). ${retryLine}`,
             ),
           );
           await requeueEntry();
-          log(`${entry.issueKey}: failed (${why}), retrying once`);
+          log(
+            maxAttempts === 2
+              ? `${entry.issueKey}: failed (${why}), retrying once`
+              : `${entry.issueKey}: failed (${why}), retrying (attempt ${failures + 1} of ${maxAttempts})`,
+          );
           if (partLevel === "junior") {
             log(`${entry.issueKey}: junior part failed, retry at senior`);
           }
@@ -3521,13 +3622,20 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     let retryAtSenior = false;
     let review: QaFeedback | undefined;
     let stored: PartSession | undefined;
+    let qaWorkflow: ResolvedWorkflow | undefined;
     if (qa !== undefined) {
-      const names = agentsForKind(config, "qa");
+      qaWorkflow = await workflowFor(qa.parent.id);
+      const qaRole = qaWorkflow.roles.qa;
+      const names =
+        qaRole !== undefined ? agentsForRole(config, qaRole) : agentsForKind(config, "qa");
       if (names.length === 0) {
-        log(`${issue.key}: no agent has role ${role}`);
+        log(`${issue.key}: no agent has role ${qaRole ?? role}`);
         return;
       }
-      const picked = pickFreeAgentForKind(config, "qa", busy);
+      const picked =
+        qaRole !== undefined
+          ? names.find((name) => !busy.has(name))
+          : pickFreeAgentForKind(config, "qa", busy);
       if (picked === undefined) {
         const text = `no free qa agent (${names.join(", ")} busy)`;
         noteAgentWait(issue.id, issue.key, text, waiting);
@@ -3678,7 +3786,17 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         await save();
       }
       report.dispatched.push(issue.key);
-      startQa(s, entry, issue, qa, agent, adapter, budget, switchReason);
+      startQa(
+        s,
+        entry,
+        issue,
+        qa,
+        agent,
+        adapter,
+        budget,
+        switchReason,
+        qaWorkflow ?? (await workflowFor(qa.parent.id)),
+      );
       log(
         `${issue.key}: ${agentName} started QA of ${qa.parts.map((p) => p.key).join(", ")} on ${runClause(agent)}`,
       );
@@ -3838,9 +3956,10 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     agent: ResolvedAgentConfig,
     adapter: HarnessAdapter,
     budget: number,
-    switchReason?: string,
+    switchReason: string | undefined,
+    workflow: ResolvedWorkflow,
   ): void {
-    const maxRounds = config.limits.qa_max_failures;
+    const maxRounds = workflow.qaMaxRounds;
     const abort = new AbortController();
     // D-092: the round's own lease counts its QA agent, so the agent starts on the raw adapter
     // and never takes a tick reservation or goes over max_runs.
@@ -4003,9 +4122,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
           if (why !== undefined) recordSwitch(s, issue.id, agent.harness, why);
         }
       }
-      // Each changes_requested verdict goes to the coordinator first (MET-287, D-068).
+      // Each changes_requested verdict goes to the coordinator first (MET-287, D-068), unless
+      // the pinned qa stage sends every failure straight to Needs input (MET-1078).
       const triaged =
-        result.limited === true ? [] : await triage.triageQa(s, issue, qa, result, agent.harness);
+        result.limited === true || workflow.qaOnFail === "needs_input"
+          ? []
+          : await triage.triageQa(s, issue, qa, result, agent.harness);
       const askOwner = () => triage.askOwner(issue, qa.parent, triaged);
       s.inFlight = s.inFlight.filter((e) => e !== entry);
       if (result.limited === true) {
@@ -4059,6 +4181,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         linear,
         notifier,
         maxFailures: maxRounds,
+        ...(workflow.qaOnFail === "needs_input" ? { onFail: "needs_input" as const } : {}),
         roles: config.roles,
         log,
         steps: {
@@ -4105,15 +4228,24 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
    * the protected-path floor (D-084, D-102).
    */
   async function scopeOf(
-    part: { id?: string; key: string; description: string; parentKey?: string | undefined },
+    part: {
+      id?: string;
+      key: string;
+      description: string;
+      parentKey?: string | undefined;
+      parentId?: string | undefined;
+    },
     labels: readonly string[],
   ): Promise<EffectiveScope> {
     const changedFiles = part.id === undefined ? undefined : state?.shipped?.[part.id]?.files;
+    const parentId = part.parentId ?? parentIdForPart(part.id);
+    const workflow = await workflowFor(parentId);
     const scope = effectiveScope({
       body: part.description,
       labels,
       protectedPaths: config.merge.protected_paths,
       project: await planProject(),
+      workflow: scopeWorkflowOf(workflow),
       ...(changedFiles === undefined ? {} : { changedFiles }),
     });
     for (const note of scope.notes) {
@@ -4510,12 +4642,6 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     shouldGrill: boolean,
     knownChildren?: LinkedIssue[],
   ): Promise<void> {
-    const name = agentForKind(config, "coordinator");
-    if (name === undefined) {
-      log("no agent has role coordinator");
-      return;
-    }
-    const main = resolveAgentConfig(config, name);
     const s = state;
     if (s === undefined) return;
     // A `role:<name>` label is read before the plan run: an invalid one is an error before
@@ -4535,6 +4661,30 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       report.escalated.push(issue.key);
       return;
     }
+    // The pick-up from Ready pins the current workflow version at the grill start (MET-1078).
+    // An existing pin stays (a retry, Needs input, a send-back); an old parent with no pin
+    // reads as version 1 and is never repinned.
+    if (shouldGrill && s.workflowPins?.[issue.id] === undefined) {
+      try {
+        const current = await workflowStore.current();
+        s.workflowPins ??= {};
+        s.workflowPins[issue.id] = { version: current.version, at: clock.now().toISOString() };
+        await save();
+      } catch (error) {
+        log(`${issue.key}: could not pin the workflow version: ${message(error)}`);
+      }
+    }
+    const workflow = await workflowFor(issue.id);
+    const grillRole = workflow.roles.grill;
+    const name =
+      grillRole === undefined
+        ? agentForKind(config, "coordinator")
+        : agentForRole(config, grillRole);
+    if (name === undefined) {
+      log(`no agent has role ${grillRole ?? "coordinator"}`);
+      return;
+    }
+    const main = resolveAgentConfig(config, name);
     const record = s.splits?.[issue.id];
     // The next coordinator harness in the fixed order (D-048).
     const choice = chooseForRun(s, issue.id, main);
@@ -4711,9 +4861,13 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       // The plan re-resolves the coordinator at its start (QA case C1): the grill in
       // flight kept the harness and model it started with, and a team save or a switch
       // during the grill must reach the next coordinator run.
-      const planName = agentForKind(config, "coordinator");
+      const planRole = workflow.roles.plan;
+      const planName =
+        planRole === undefined
+          ? agentForKind(config, "coordinator")
+          : agentForRole(config, planRole);
       if (planName === undefined) {
-        log("no agent has role coordinator");
+        log(`no agent has role ${planRole ?? "coordinator"}`);
         return;
       }
       const planChoice = chooseForRun(s, issue.id, resolveAgentConfig(config, planName));
@@ -4740,6 +4894,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         project: await planProject(),
         roles: config.roles,
         agents: config.agents,
+        ...(workflow.roles.build === undefined ? {} : { roleOverride: workflow.roles.build }),
       });
       if (state !== undefined) {
         recordUsage(
@@ -4826,7 +4981,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         ...(record.qa === undefined ? [] : [byId.get(record.qa)]),
       ].filter((child): child is LinkedIssue => child !== undefined);
     } else {
-      const roleOverride = roleLabel.role;
+      const roleOverride = workflow.roles.build ?? roleLabel.role;
       const planParts =
         roleOverride === undefined
           ? plan.parts
@@ -4868,6 +5023,8 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
       repos: projectRepos,
       project: await planProject(),
       roles: config.roles,
+      ...(workflow.roles.build === undefined ? {} : { roleOverride: workflow.roles.build }),
+      workflow: scopeWorkflowOf(workflow),
     });
     if (state !== undefined) {
       state.splits ??= {};
@@ -5750,6 +5907,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
     // Before repairSplits, so the same tick drops the record and records the done metric (D-040).
     await closeMergedParents(s);
     const terminalParents = await repairSplits(s);
+    await repairWorkflowPins(s);
     // The idle watchdog runs after the split cleanup, so it reads only parents still in flight
     // and a run or state change this tick resets the marker before it can post (D-095).
     await checkIdleParents(s);
@@ -5793,6 +5951,7 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
         notifier,
         config: config.merge,
         roles: config.roles,
+        workflowFor: (parentId) => workflowFor(parentId),
         async reviewRequired(pr, entry) {
           // The labels are read at the gate, so one added after the split applies (D-084).
           try {
@@ -5801,8 +5960,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               linear.getIssue(entry.parentId),
             ]);
             return (
-              (await scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels)).review ===
-              "yes"
+              (
+                await scopeOf(
+                  { ...part, parentKey: entry.parentKey, parentId: entry.parentId },
+                  parent.labels,
+                )
+              ).review === "yes"
             );
           } catch (error) {
             log(
@@ -5819,7 +5982,12 @@ export function createCoordinatorLoop(options: CoordinatorLoopOptions): Coordina
               linear.getIssue(entry.parentId),
             ]);
             return (
-              (await scopeOf({ ...part, parentKey: entry.parentKey }, parent.labels)).qa !== "none"
+              (
+                await scopeOf(
+                  { ...part, parentKey: entry.parentKey, parentId: entry.parentId },
+                  parent.labels,
+                )
+              ).qa !== "none"
             );
           } catch (error) {
             log(`${pr.partKey}: could not read the QA scope, keeping the entry: ${message(error)}`);

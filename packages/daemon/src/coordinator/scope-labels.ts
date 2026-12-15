@@ -6,6 +6,7 @@ import {
   type RoleKind,
   type RoleMap,
   type RoleName,
+  type StageWhen,
 } from "@harnessd/shared";
 import { protectedFiles } from "./merge.ts";
 import { type PartQa, type PartReview, type PlanProject, projectQaAllowed } from "./plan.ts";
@@ -198,6 +199,14 @@ export interface EffectiveScope {
   notes: string[];
 }
 
+/** The stage policy of a parent's pinned workflow, as the scope rules read it (MET-1078). */
+export interface ScopeWorkflow {
+  hasReview: boolean;
+  reviewWhen: StageWhen;
+  hasQa: boolean;
+  qaWhen: StageWhen;
+}
+
 export interface ScopeInput {
   /** The part's body. */
   body: string;
@@ -209,6 +218,8 @@ export interface ScopeInput {
   project?: PlanProject;
   /** The files the part's PR changed at its last ship, for the docs-only skip (D-102). */
   changedFiles?: readonly string[];
+  /** The parent's pinned workflow stages, when the loop runs from one (MET-1078). */
+  workflow?: ScopeWorkflow;
 }
 
 /**
@@ -223,6 +234,7 @@ export function effectiveScope({
   protectedPaths,
   project,
   changedFiles,
+  workflow,
 }: ScopeInput): EffectiveScope {
   const planReview = readPartReview(body);
   const planQa = readPartQa(body);
@@ -234,33 +246,56 @@ export function effectiveScope({
   let review = planReview;
   let qa = planQa;
   const out: EffectiveScope = { review, qa, planReview, planQa, notes };
-  let qaLabel: string | undefined;
-  if (found.qa !== undefined) {
-    qa = found.qa;
-    qaLabel = `qa:${found.qa}`;
-    if (isFrontendBody(body) && (qa === "none" || qa === "verify")) {
-      notes.push(`label qa:${qa} overrides the frontend QA rule`);
+  const qaAlways = workflow?.hasQa === true && workflow.qaWhen === "always";
+  const reviewAlways = workflow?.hasReview === true && workflow.reviewWhen === "always";
+  if (workflow !== undefined && !workflow.hasQa) {
+    // No qa stage: every part is QA none (MET-1078).
+    qa = "none";
+  } else {
+    let qaLabel: string | undefined;
+    if (qaAlways && qa === "none") qa = "repo";
+    if (found.qa !== undefined && !(qaAlways && found.qa === "none")) {
+      qa = found.qa;
+      qaLabel = `qa:${found.qa}`;
+      if (isFrontendBody(body) && (qa === "none" || qa === "verify")) {
+        notes.push(`label qa:${qa} overrides the frontend QA rule`);
+      }
     }
+    // A `project` scope needs two Project repos with a live app. Where it is not valid, or the
+    // Project is not known, run the part's own repo app instead, with one line (D-097).
+    if (qa === "project" && !projectQaAllowed(project)) {
+      qa = "repo";
+      notes.push(
+        `${qaLabel ?? "plan"}: project QA needs two Project repos with [qa] kind, using repo`,
+      );
+    }
+    if (qaLabel !== undefined) out.qaLabel = qaLabel;
   }
-  // A `project` scope needs two Project repos with a live app. Where it is not valid, or the
-  // Project is not known, run the part's own repo app instead, with one line (D-097).
-  if (qa === "project" && !projectQaAllowed(project)) {
-    qa = "repo";
-    notes.push(
-      `${qaLabel ?? "plan"}: project QA needs two Project repos with [qa] kind, using repo`,
-    );
-  }
-  if (qaLabel !== undefined) out.qaLabel = qaLabel;
-  if (found.review !== undefined) {
-    review = found.review;
-    out.reviewLabel = `review:${found.review}`;
-  } else if (
-    review === "yes" &&
-    changedFiles !== undefined &&
-    isDocsOnlyChange(changedFiles, protectedPaths)
-  ) {
+  if (workflow !== undefined && !workflow.hasReview) {
+    // No review stage: every part is review no, except the protected-path floor and a
+    // parent `review:yes` label, each with one log line (MET-1078).
     review = "no";
-    notes.push("docs-only change, review skipped");
+    if (found.review === "yes") {
+      review = "yes";
+      out.reviewLabel = "review:yes";
+      notes.push("review:yes label, review forced");
+    }
+  } else if (reviewAlways) {
+    // `when: always` ignores the D-084 plan choice and scope labels that turn review off.
+    review = "yes";
+    if (found.review === "yes") out.reviewLabel = "review:yes";
+  } else {
+    if (found.review !== undefined) {
+      review = found.review;
+      out.reviewLabel = `review:${found.review}`;
+    } else if (
+      review === "yes" &&
+      changedFiles !== undefined &&
+      isDocsOnlyChange(changedFiles, protectedPaths)
+    ) {
+      review = "no";
+      notes.push("docs-only change, review skipped");
+    }
   }
   if (review === "no" && protectedFiles(readPartFiles(body), [...protectedPaths]).length > 0) {
     review = "yes";

@@ -742,6 +742,7 @@ export function checkPlan(
   project?: PlanProject,
   roles?: RoleMap,
   agents?: Readonly<Record<string, PlanAgent>>,
+  roleOverride?: RoleName,
 ): PlanCheckError[] {
   const errors: PlanCheckError[] = [];
   const roleLabel = readRoleLabel(parent.labels, roles);
@@ -782,14 +783,19 @@ export function checkPlan(
         fail("empty_field", `${path}.files[${j}]: expected a repo-relative path`);
       }
     }
-    // A valid `role:<name>` label on the parent wins over the plan role and area_role (D-101).
-    const roleName = roleLabel.role ?? part.role;
+    // A valid `role:<name>` label on the parent, or the pinned build stage role, wins over
+    // the plan role and area_role (D-101, MET-1078).
+    const roleName = roleOverride ?? roleLabel.role ?? part.role;
     const role = roleOf(roleName, roles);
     const uiRole = roleHasUiArea(role);
     // A part takes the builder role that owns most of its files; a UI-area file keeps the
     // part on a role whose areas match it (D-101, D-071).
-    // A valid role label wins over area_role: the label picks every part's role at split.
-    if (roleLabel.role === undefined && part.files.some((file) => file.trim() !== "")) {
+    // A valid role label or stage role wins over area_role: it picks every part's role.
+    if (
+      roleOverride === undefined &&
+      roleLabel.role === undefined &&
+      part.files.some((file) => file.trim() !== "")
+    ) {
       const owner = owningRoleForPart(part.files, rolesOf(roles));
       if (owner === undefined) {
         fail(
@@ -1134,6 +1140,8 @@ export interface PlanDeps {
   roles?: RoleMap;
   /** The Project's merged agents, for the no_agent rule (D-101). Unset skips the rule. */
   agents?: Readonly<Record<string, PlanAgent>>;
+  /** A build stage role that overrides the plan role (MET-1078). */
+  roleOverride?: RoleName;
 }
 
 export const DEFAULT_PLAN_BUDGET_MS = 10 * 60_000;
@@ -1271,6 +1279,7 @@ export async function planIssue(issue: Issue, deps: PlanDeps): Promise<SplitPlan
       deps.project,
       deps.roles,
       deps.agents,
+      deps.roleOverride,
     );
     if (problems.length === 0) {
       return {

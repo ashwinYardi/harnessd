@@ -8,6 +8,7 @@ import { after, test } from "node:test";
 import {
   type AdapterEvent,
   type AgentLayerEntry,
+  DEFAULT_WORKFLOW,
   emptyTokenUsage,
   type HarnessAdapter,
   type HarnessId,
@@ -18,6 +19,7 @@ import {
   limitRoomLine,
   type RunResult,
   type Task,
+  type WorkflowStage,
   type WorkflowStateName,
   weightedTokens,
 } from "@harnessd/shared";
@@ -103,6 +105,7 @@ import {
   parseLoopState,
 } from "./state.ts";
 import type { TickIssue } from "./tick-read.ts";
+import type { WorkflowStore, WorkflowVersion } from "./workflow-store.ts";
 
 after(cleanupRoots);
 
@@ -11159,4 +11162,455 @@ test("the QA parent reason keeps the QA key when the text is cut (MET-440 R3)", 
     state.needsInput?.p?.next,
     "Fix or answer, then move MET-9 to Ready and MET-8 to In Progress.",
   );
+});
+
+// --- workflow versions (MET-1078) -----------------------------------------
+
+function testWorkflow(
+  initial: { version: number; stages: readonly WorkflowStage[] },
+  ...more: Array<{ version: number; stages: readonly WorkflowStage[] }>
+) {
+  const versions = new Map<number, WorkflowVersion>();
+  if (initial.version !== 1) {
+    versions.set(1, {
+      version: 1,
+      at: "1970-01-01T00:00:00.000Z",
+      by: "harnessd",
+      basedOn: 0,
+      stages: DEFAULT_WORKFLOW.map((stage) => ({ ...stage })),
+    });
+  }
+  for (const entry of [initial, ...more]) {
+    versions.set(entry.version, {
+      version: entry.version,
+      at: "2026-12-15T10:00:00.000Z",
+      by: "harnessd",
+      basedOn: entry.version - 1,
+      stages: entry.stages.map((stage) => ({ ...stage })),
+    });
+  }
+  let current = initial.version;
+  const clone = (version: WorkflowVersion): WorkflowVersion => ({
+    ...version,
+    stages: version.stages.map((stage) => ({ ...stage })),
+  });
+  const of = (version: number): WorkflowVersion => {
+    const found = versions.get(version);
+    assert.ok(found, `no workflow version ${version}`);
+    return found;
+  };
+  const store: WorkflowStore = {
+    file: "/repo/.harnessd/state/workflow.json",
+    async current() {
+      return clone(of(current));
+    },
+    async getCurrent() {
+      return clone(of(current));
+    },
+    async getVersion(version) {
+      const found = versions.get(version);
+      return found === undefined ? undefined : clone(found);
+    },
+    async history() {
+      return [...versions.values()].map((version) => ({
+        ...clone(version),
+        changedStages: [],
+        changed: [],
+      }));
+    },
+    async set(stages, revision, ownerConfirmed, by) {
+      assert.equal(revision, current);
+      const next = Math.max(...versions.keys()) + 1;
+      const record: WorkflowVersion = {
+        version: next,
+        at: "2026-12-15T10:01:00.000Z",
+        by,
+        basedOn: current,
+        ...(ownerConfirmed === true ? { ownerConfirmed: true } : {}),
+        stages: (stages as WorkflowStage[]).map((stage) => ({ ...stage })),
+      };
+      versions.set(next, record);
+      current = next;
+      return { ...clone(record), changedStages: [], changed: [] };
+    },
+    async undo() {
+      throw new Error("undo is not used in this test");
+    },
+  };
+  const publish = (stages: readonly WorkflowStage[]): number => {
+    const next = Math.max(...versions.keys()) + 1;
+    versions.set(next, {
+      version: next,
+      at: "2026-12-15T10:01:00.000Z",
+      by: "coordinator",
+      basedOn: current,
+      stages: stages.map((stage) => ({ ...stage })),
+    });
+    current = next;
+    return next;
+  };
+  return { store, publish };
+}
+
+async function waitForPending(
+  adapter: ReturnType<typeof fakeAdapter>,
+  match: (id: string) => boolean,
+) {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const found = adapter.pending.findLast((run) => match(run.task.id));
+    if (found !== undefined) return found;
+    if (Date.now() >= deadline) throw new Error("the expected run did not start");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test("a no-review workflow takes a parent from build to QA to the merge gate", async () => {
+  const noReview = DEFAULT_WORKFLOW.filter((stage) => stage.id !== "review");
+  const wf = testWorkflow({ version: 2, stages: noReview });
+  const adapter = fakeAdapter({ plans: { "MET-100": plan(["backend", "S", "API"]) } });
+  const t = setup({ adapter, extra: { workflow: wf.store } });
+  const parent = t.linear.add({ title: "P", description: BODY("S") });
+
+  await t.loop.tick();
+  const part = t.linear.children(parent).find((child) => roleOf(child) === "backend");
+  const qa = t.linear.children(parent).find((child) => roleOf(child) === "qa");
+  assert.ok(part && qa, "the split made a part and its QA sub-issue");
+  assert.equal(t.memory.state.workflowPins?.[parent.id]?.version, 2);
+  if (t.adapter.pending.length === 0) {
+    assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  }
+  t.gh.open(part.key, 7);
+  (await nextRun(t.adapter)).finish("ok");
+  await t.loop.idle();
+  assert.equal(part.state, "In Review");
+
+  const qaTick = await t.loop.tick();
+  assert.deepEqual(qaTick.dispatched, [qa.key], "build goes straight to QA");
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.includes("-review-")).length,
+    0,
+    "no review run starts",
+  );
+  const qaRun = await waitForPending(t.adapter, (id) => id.includes("-qa-"));
+  qaRun.finish("ok", undefined, verdict(true, true, true));
+  await t.loop.idle();
+
+  const mergeTick = await t.loop.tick();
+  assert.deepEqual(mergeTick.merged, [part.key], "QA approval goes to the merge gate");
+  assert.deepEqual(
+    t.gh.merges.map((merge) => merge.number),
+    [7],
+  );
+  assert.equal(parent.state, "Done");
+});
+
+test("a parent in progress finishes on its pinned version after an edit; the next Ready parent pins the new version", async () => {
+  const noReview = DEFAULT_WORKFLOW.filter((stage) => stage.id !== "review");
+  const wf = testWorkflow({ version: 2, stages: noReview });
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": plan(["backend", "S", "API A"]),
+      "MET-101": plan(["backend", "S", "API B"]),
+    },
+  });
+  const t = setup({ adapter, extra: { workflow: wf.store } });
+  const first = t.linear.add({ title: "First", description: BODY("S") });
+  const second = t.linear.add({ title: "Second", description: BODY("S") });
+
+  await t.loop.tick();
+  const firstPart = t.linear.children(first).find((child) => roleOf(child) === "backend");
+  const firstQa = t.linear.children(first).find((child) => roleOf(child) === "qa");
+  assert.ok(firstPart && firstQa);
+  assert.equal(t.memory.state.workflowPins?.[first.id]?.version, 2);
+  if (t.adapter.pending.length === 0) await t.loop.tick();
+
+  // The coordinator edits the workflow to version 3 (review restored) while First is in progress.
+  const edited = wf.publish(DEFAULT_WORKFLOW);
+  assert.equal(edited, 3);
+  t.gh.open(firstPart.key, 7);
+  (await nextRun(t.adapter)).finish("ok");
+  await t.loop.idle();
+
+  await t.loop.tick();
+  assert.equal(
+    t.adapter.tasks.filter((task) => task.id.includes("-review-")).length,
+    0,
+    "First still runs version 2, with no review",
+  );
+  const firstQaRun = await waitForPending(t.adapter, (id) => id.includes("-qa-"));
+  firstQaRun.finish("ok", undefined, verdict(true, true, true));
+  await t.loop.idle();
+  await t.loop.tick();
+  assert.equal(first.state, "Done");
+  assert.equal(t.memory.state.workflowPins?.[first.id]?.version, 2, "kept through merge");
+
+  // The next Ready parent picks the new version and uses its review stage.
+  await t.loop.tick();
+  const secondPart = t.linear.children(second).find((child) => roleOf(child) === "backend");
+  assert.ok(secondPart);
+  assert.equal(t.memory.state.workflowPins?.[second.id]?.version, 3);
+  assert.equal(t.memory.state.workflowPins?.[first.id], undefined, "the Done parent's pin clears");
+  if (t.adapter.pending.at(-1)?.task.id !== `${secondPart.key}-1`) await t.loop.tick();
+  t.gh.open(secondPart.key, 8);
+  (await waitForPending(t.adapter, (id) => id === `${secondPart.key}-1`)).finish("ok");
+  await t.loop.idle();
+  const reviewTick = await t.loop.tick();
+  await waitForPending(t.adapter, (id) => id === `${secondPart.key}-review-pr8`);
+  assert.ok(
+    t.adapter.tasks.some((task) => task.id === `${secondPart.key}-review-pr8`),
+    `Second runs version 3, with a review: ${t.adapter.tasks.map((task) => task.id).join(", ")}`,
+  );
+  assert.deepEqual(reviewTick.dispatched, [secondPart.key]);
+  await t.loop.pause();
+});
+
+test("the pin is set at the grill start, kept through Needs input and a restart", async () => {
+  const wf = testWorkflow({ version: 2, stages: DEFAULT_WORKFLOW });
+  const adapter = fakeAdapter({ plans: { "MET-100": plan(["backend", "S", "API"]) } });
+  const t = setup({ adapter, extra: { workflow: wf.store } });
+  const parent = t.linear.add({ title: "P", description: BODY("S") });
+
+  await t.loop.tick();
+  const pin = t.memory.state.workflowPins?.[parent.id];
+  assert.equal(pin?.version, 2);
+  assert.equal(typeof pin?.at, "string");
+
+  parent.state = "Needs input";
+  await t.loop.tick();
+  assert.equal(t.memory.state.workflowPins?.[parent.id]?.version, 2, "kept in Needs input");
+
+  const restartStore = memoryStore(t.memory.state);
+  const restarted = setup({
+    linear: t.linear,
+    store: restartStore,
+    extra: { workflow: wf.store },
+  });
+  await restarted.loop.tick();
+  assert.equal(restartStore.state.workflowPins?.[parent.id]?.version, 2, "kept across a restart");
+  await restarted.loop.pause();
+});
+
+test("the pin clears at Done, Canceled and Backlog, and an unpinned parent stays unpinned", async () => {
+  const linear = new FakeLinear();
+  const done = linear.add({ title: "Done", state: "Done" });
+  const canceled = linear.add({ title: "Canceled", state: "Canceled" });
+  const backlog = linear.add({ title: "Backlog", state: "Backlog" });
+  const active = linear.add({ title: "Active", state: "In Progress" });
+  const state = emptyLoopState();
+  const at = "2026-12-15T10:00:00.000Z";
+  state.workflowPins = {
+    [done.id]: { version: 1, at },
+    [canceled.id]: { version: 2, at },
+    [backlog.id]: { version: 3, at },
+    [active.id]: { version: 2, at },
+  };
+  const pinStore = memoryStore(state);
+  const t = setup({ linear, store: pinStore });
+  await t.loop.tick();
+  assert.deepEqual(pinStore.state.workflowPins, { [active.id]: { version: 2, at } });
+  await t.loop.pause();
+
+  // A parent with no pin reads as version 1 (with its review stage) and is not repinned.
+  const wf = testWorkflow({
+    version: 2,
+    stages: DEFAULT_WORKFLOW.filter((s) => s.id !== "review"),
+  });
+  const linear2 = new FakeLinear();
+  const oldParent = linear2.add({ title: "Old", state: "In Progress", description: BODY("S") });
+  const part = linear2.add({
+    title: "API",
+    parentId: oldParent.id,
+    state: "In Review",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const oldState = emptyLoopState();
+  oldState.splits = {
+    [oldParent.id]: { key: oldParent.key, parts: [part.id], at },
+  };
+  oldState.shipped = {
+    [part.id]: { key: part.key, branch: part.key.toLowerCase(), prUrl: "u", at },
+  };
+  const gh = fakeGitHub();
+  gh.open(part.key, 7);
+  const oldStore = memoryStore(oldState);
+  const oldLoop = setup({
+    linear: linear2,
+    store: oldStore,
+    extra: { workflow: wf.store, github: gh.github },
+  });
+  await oldLoop.loop.tick();
+  await waitForPending(oldLoop.adapter, (id) => id === `${part.key}-review-pr7`);
+  assert.equal(oldStore.state.workflowPins, undefined, "no pin is written for an old parent");
+  assert.ok(
+    oldLoop.adapter.tasks.some((task) => task.id === `${part.key}-review-pr7`),
+    "the unpinned parent runs version 1, whose review stage is on",
+  );
+  await oldLoop.loop.pause();
+});
+
+test("a pinned build stage maxRounds sets the build attempts before Needs input", async () => {
+  const stages = DEFAULT_WORKFLOW.map((stage) =>
+    stage.id === "build" ? { ...stage, maxRounds: 3 } : stage,
+  );
+  const wf = testWorkflow({ version: 2, stages });
+  const adapter = fakeAdapter({ plans: { "MET-100": plan(["backend", "S", "API"]) } });
+  const t = setup({ adapter, extra: { workflow: wf.store } });
+  const parent = t.linear.add({ title: "P", description: BODY("S") });
+  await t.loop.tick();
+  const part = t.linear.children(parent).find((child) => roleOf(child) === "backend");
+  assert.ok(part);
+  if (t.adapter.pending.length === 0) await t.loop.tick();
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    (await waitForPending(t.adapter, (id) => id === `${part.key}-${attempt}`)).finish(
+      "error",
+      "boom",
+    );
+    await t.loop.idle();
+    assert.equal(part.state, "Ready");
+    assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  }
+  (await waitForPending(t.adapter, (id) => id === `${part.key}-3`)).finish("error", "boom");
+  await t.loop.idle();
+  assert.equal(part.state, "Needs input");
+  assert.ok(t.linear.comments.some((comment) => /failed 3 times/.test(comment.body)));
+  await t.loop.pause();
+});
+
+test("a pinned qa stage maxRounds lets the first QA failure escalate over the config key", async () => {
+  const stages = DEFAULT_WORKFLOW.map((stage) =>
+    stage.id === "qa" ? { ...stage, maxRounds: 1 } : stage,
+  );
+  const wf = testWorkflow({ version: 2, stages });
+  const t = setup({ extra: { workflow: wf.store } });
+  const { parent, backend, qa } = qaFixture(t);
+  t.memory.state.workflowPins = { [parent.id]: { version: 2, at: "2026-12-15T10:00:00.000Z" } };
+  t.gh.open(backend.key, 7);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [qa.key]);
+  await settle();
+  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(false, true));
+  await t.loop.idle();
+  assert.equal(qa.state, "Needs input");
+  assert.equal(parent.state, "Needs input");
+  assert.ok(t.linear.comments.some((comment) => /QA failed once/.test(comment.body)));
+  await t.loop.pause();
+});
+
+test("review onFail needs_input sends a changes_requested verdict straight to Needs input", async () => {
+  const stages = DEFAULT_WORKFLOW.map((stage) =>
+    stage.id === "review" ? { ...stage, onFail: "needs_input" as const } : stage,
+  );
+  const wf = testWorkflow({ version: 2, stages });
+  const fx = reviewFixture();
+  fx.state.workflowPins = { [fx.parent.id]: { version: 2, at: "2026-12-15T10:00:00.000Z" } };
+  const store = memoryStore(fx.state);
+  const t = setup({
+    config: ONE_AT_A_TIME,
+    linear: fx.linear,
+    store,
+    extra: { workflow: wf.store },
+  });
+  t.gh.open(fx.part.key, 7);
+
+  await t.loop.tick();
+  (await nextRun(t.adapter)).finish(
+    "ok",
+    undefined,
+    JSON.stringify({
+      decision: "changes_requested",
+      findings: [
+        {
+          file: "src/x.ts",
+          line: 1,
+          severity: "blocking",
+          kind: "code",
+          why: "correctness",
+          text: "wrong",
+        },
+      ],
+    }),
+  );
+  await t.loop.idle();
+  assert.equal(fx.parent.state, "Needs input");
+  assert.equal(fx.part.state, "Needs input");
+  assert.equal(
+    t.adapter.tasks.some((task) => task.id.includes("-review-decision-r")),
+    false,
+    "the coordinator decision is skipped",
+  );
+  assert.equal(fx.part.state, "Needs input", "the part is not sent back to the builder");
+  await t.loop.pause();
+});
+
+test("qa onFail needs_input sends a QA request_changes straight to Needs input with no triage", async () => {
+  const stages = DEFAULT_WORKFLOW.map((stage) =>
+    stage.id === "qa" ? { ...stage, onFail: "needs_input" as const } : stage,
+  );
+  const wf = testWorkflow({ version: 2, stages });
+  const t = setup({ config: ONE_AT_A_TIME, extra: { workflow: wf.store } });
+  const { parent, backend, qa } = qaFixture(t);
+  t.memory.state.workflowPins = { [parent.id]: { version: 2, at: "2026-12-15T10:00:00.000Z" } };
+  t.gh.open(backend.key, 7);
+
+  await t.loop.tick();
+  await settle();
+  t.adapter.pending.at(-1)?.finish("ok", undefined, verdict(false, true));
+  await t.loop.idle();
+  assert.equal(qa.state, "Needs input");
+  assert.equal(parent.state, "Needs input");
+  assert.equal(
+    t.adapter.tasks.some((task) => task.id.startsWith("triage-")),
+    false,
+    "the D-068 triage is skipped",
+  );
+  assert.equal(backend.state, "In Review", "nothing is sent back to the builder");
+  await t.loop.pause();
+});
+
+test("a merge gate with pass human waits for the owner instead of merging", async () => {
+  const stages = DEFAULT_WORKFLOW.filter((stage) => stage.id !== "review" && stage.id !== "qa").map(
+    (stage) => (stage.id === "merge_gate" ? { ...stage, pass: "human" } : stage),
+  );
+  const wf = testWorkflow({ version: 2, stages });
+  const fx = reviewFixture({ withQa: false });
+  fx.state.workflowPins = { [fx.parent.id]: { version: 2, at: "2026-12-15T10:00:00.000Z" } };
+  fx.state.splits = {
+    [fx.parent.id]: { key: fx.parent.key, parts: [fx.part.id], at: "2026-12-15T10:00:00.000Z" },
+  };
+  fx.state.merges = [
+    {
+      qaId: "",
+      qaKey: "",
+      parentId: fx.parent.id,
+      parentKey: fx.parent.key,
+      parentUrl: `https://linear.test/${fx.parent.key}`,
+      approvedAt: "2026-12-15T10:00:00.000Z",
+      prs: [
+        {
+          partId: fx.part.id,
+          partKey: fx.part.key,
+          number: 7,
+          url: "https://github.test/o/r/pull/7",
+          sha: "sha7",
+        },
+      ],
+    },
+  ];
+  const t = setup({
+    config: ONE_AT_A_TIME,
+    linear: fx.linear,
+    store: memoryStore(fx.state),
+    extra: { workflow: wf.store },
+  });
+  t.gh.open(fx.part.key, 7);
+  await t.loop.tick();
+  assert.deepEqual(t.gh.merges, [], "the gate merges nothing");
+  assert.equal(fx.parent.state, "Needs input", "the parent waits for the owner");
+  assert.ok(
+    t.gh.labels.some((label) => label.number === 7),
+    "the PR carries the needs-human label",
+  );
+  await t.loop.pause();
 });

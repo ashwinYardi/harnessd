@@ -307,3 +307,77 @@ test("unknown role, non-builder role and two different role labels are errors (D
   assert.ok(conflict.error !== undefined);
   assert.match(roleLabelErrorText(conflict.error), /"role:docs".*"ROLE:backend".*different roles/);
 });
+
+test("no review stage makes every part review no, keeping the protected floor and review:yes", () => {
+  const noReview = {
+    hasReview: false,
+    reviewWhen: "scope" as const,
+    hasQa: true,
+    qaWhen: "scope" as const,
+  };
+  const plain = effectiveScope({
+    body: body({ review: "yes", files: ["packages/daemon/src/a.ts"] }),
+    labels: [],
+    protectedPaths: PROTECTED,
+    workflow: noReview,
+  });
+  assert.equal(plain.review, "no");
+  assert.deepEqual(plain.notes, []);
+  const protectedPart = effectiveScope({
+    body: body({ review: "yes", files: ["docs/decisions/D-084-x.md"] }),
+    labels: [],
+    protectedPaths: PROTECTED,
+    workflow: noReview,
+  });
+  assert.equal(protectedPart.review, "yes");
+  assert.deepEqual(protectedPart.notes, ["touches a protected path, review kept"]);
+  const labelled = effectiveScope({
+    body: body({ review: "no", files: ["packages/daemon/src/a.ts"] }),
+    labels: ["review:yes"],
+    protectedPaths: PROTECTED,
+    workflow: noReview,
+  });
+  assert.equal(labelled.review, "yes");
+  assert.deepEqual(labelled.notes, ["review:yes label, review forced"]);
+});
+
+test("no qa stage makes every part QA none", () => {
+  const noQa = {
+    hasReview: true,
+    reviewWhen: "scope" as const,
+    hasQa: false,
+    qaWhen: "scope" as const,
+  };
+  const scope = effectiveScope({
+    body: body({ qa: "repo" }),
+    labels: ["qa:repo"],
+    protectedPaths: PROTECTED,
+    workflow: noQa,
+  });
+  assert.equal(scope.qa, "none");
+});
+
+test("when always ignores the D-084 plan choice and labels that turn the stage off", () => {
+  const always = {
+    hasReview: true,
+    reviewWhen: "always" as const,
+    hasQa: true,
+    qaWhen: "always" as const,
+  };
+  const off = effectiveScope({
+    body: body({ review: "no", qa: "none" }),
+    labels: ["review:no", "qa:none"],
+    protectedPaths: PROTECTED,
+    workflow: always,
+  });
+  assert.equal(off.review, "yes");
+  assert.equal(off.qa, "repo");
+  const kept = effectiveScope({
+    body: body({ review: "no", qa: "none" }),
+    labels: ["review:no"],
+    protectedPaths: PROTECTED,
+    workflow: { ...always, qaWhen: "scope" },
+  });
+  assert.equal(kept.review, "yes");
+  assert.equal(kept.qa, "none", "a scope qa stage still follows the plan");
+});

@@ -2,7 +2,7 @@
 // `<repo>/.harnessd/state/workflow.json` in the legacy layout. Version 1 is built into code;
 // the file is written only when an edit is saved, and versions are never deleted.
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   changedStages,
   DEFAULT_WORKFLOW,
@@ -18,7 +18,7 @@ import {
 } from "@harnessd/shared";
 import { withFileLock } from "../config/edit.ts";
 import { writeJsonAtomic } from "../control/files.ts";
-import { loopStateDir } from "./state.ts";
+import { loopStateDir, parseWorkflowPins } from "./state.ts";
 
 /** The stored record of one workflow version. */
 export interface WorkflowVersion {
@@ -405,11 +405,33 @@ export function stageRoleNames(stages: readonly WorkflowStage[]): RoleName[] {
   });
 }
 
+/** Workflow versions pinned by parents in the loop.json beside the workflow store (MET-1078). */
+async function pinnedWorkflowVersions(store: WorkflowStore): Promise<number[]> {
+  const loopFile = join(dirname(store.file), "loop.json");
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readFile(loopFile, "utf8"));
+  } catch {
+    return [];
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [];
+  const pins = parseWorkflowPins((raw as Record<string, unknown>).workflowPins);
+  return [...new Set(Object.values(pins).map((pin) => pin.version))];
+}
+
 /**
- * Roles that a stored version names, for role removal. This part reads the current version
- * only; a later part fills the hook with the versions that pinned parents hold (MET-1049).
+ * Roles that the current workflow version or any pinned version names, for role removal
+ * (D-103, MET-1078).
  */
 export async function workflowRolesInUse(store: WorkflowStore): Promise<RoleName[]> {
+  const roles = new Set<RoleName>();
   const current = await store.current();
-  return [...new Set(stageRoleNames(current.stages))];
+  for (const role of stageRoleNames(current.stages)) roles.add(role);
+  for (const version of await pinnedWorkflowVersions(store)) {
+    if (version === current.version) continue;
+    const record = await store.getVersion(version);
+    if (record === undefined) continue;
+    for (const role of stageRoleNames(record.stages)) roles.add(role);
+  }
+  return [...roles];
 }

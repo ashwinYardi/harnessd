@@ -1382,6 +1382,41 @@ test("needsInput round-trips, an old file loads without it, and a malformed entr
   assert.equal(parseLoopState('{"inFlight":[],"needsInput":[]}').needsInput, undefined);
 });
 
+test("workflowPins is optional, round-trips, and drops malformed entries (MET-1078)", () => {
+  assert.equal(
+    parseLoopState('{"inFlight":[]}').workflowPins,
+    undefined,
+    "old files load without workflowPins",
+  );
+  const good = { version: 2, at: "2026-12-15T10:00:00.000Z" };
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      workflowPins: {
+        good,
+        zero: { version: 0, at: good.at },
+        fraction: { version: 1.5, at: good.at },
+        stringVersion: { version: "2", at: good.at },
+        missingAt: { version: 2 },
+        emptyAt: { version: 2, at: "" },
+        nothing: null,
+      },
+    }),
+  );
+  assert.deepEqual(parsed.workflowPins, { good });
+  assert.equal(
+    parseLoopState(JSON.stringify({ inFlight: [], workflowPins: { bad: { version: -1 } } }))
+      .workflowPins !== undefined,
+    true,
+    "a present key with only malformed entries still parses",
+  );
+  assert.deepEqual(
+    parseLoopState(JSON.stringify({ inFlight: [], workflowPins: { bad: { version: -1 } } }))
+      .workflowPins,
+    {},
+  );
+});
+
 test("reviewPassed: an approval, or a send-back with a newer head, passes the one review (D-102)", () => {
   const at = "2026-12-14T10:00:00.000Z";
   assert.equal(reviewPassed(undefined, "sha7"), false, "no review yet");
