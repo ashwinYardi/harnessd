@@ -531,6 +531,8 @@ test("each card shows the avatar row, the held or elapsed time, the prio mark an
   expect(working?.querySelector('[data-slot="prio"]')?.textContent).toContain("Urgent");
   expect(working?.querySelector('[data-slot="prio"] [data-slot="prio-bars"]')).not.toBeNull();
   expect(working?.querySelector('[data-slot="size-tag"]')?.textContent).toBe("S");
+  // The top row keeps the card menu's slot free, so the menu never covers the size tag.
+  expect(working?.querySelector('[data-slot="card-top"]')?.className).toContain("pr-6");
 
   // MET-50 is held on Codex: the limited face and the resume time.
   const held = q('li[data-issue-key="MET-50"]');
@@ -622,6 +624,15 @@ test("the empty states: Needs you shows the won reviewer, and every other column
   expect(rail("done")?.querySelector('[data-slot="rail-count"]')?.textContent).toBe("0");
 });
 
+test("a card's menu shows on touch and has a 44 px hit area there (MET-1067 audit)", async () => {
+  await renderBoard();
+  const trigger = q('button[aria-label="Actions for MET-41"]');
+  // Touch has no hover: the trigger shows at once on a coarse pointer.
+  expect(trigger?.className).toContain("pointer-coarse:opacity-100");
+  expect(trigger?.className).toContain("pointer-coarse:after:min-h-11");
+  expect(trigger?.className).toContain("pointer-coarse:after:min-w-11");
+});
+
 test("the Done rail stacks the faces of today's merge authors", async () => {
   await renderBoard();
   const stack = qa('button[data-rail="done"] [data-slot="agent-avatar"]');
@@ -644,6 +655,10 @@ test("a failed first board read names the failure with a retry", async () => {
   failing = new Set(["/api/board"]);
   await renderBoard();
   expect(q('[role="alert"]')?.textContent).toContain("Could not read the board from Linear");
+  // The state word and a shape, never cue red: a failed read is not needs you (MET-1067).
+  expect(q('[role="alert"]')?.textContent).toContain("Board not read");
+  expect(q('[role="alert"] [data-slot="read-fault-icon"]')).not.toBeNull();
+  expect(q('[role="alert"]')?.className).not.toMatch(/error|destructive|cue/);
   expect(q('[role="alert"] button')?.textContent).toContain("Retry");
 });
 

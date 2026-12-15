@@ -3,7 +3,7 @@
 // description as markdown, the Done-when checklist, the parts, the shipped PR, the issue's
 // log lines, and the Move to and Comment actions. Open in Linear stays a link.
 import type { BoardIssue, IssueDetail, LogLine, NeedsInputReason } from "@harnessd/shared";
-import { CircleAlertIcon, CornerDownRightIcon, ExternalLinkIcon, RotateCwIcon } from "lucide-react";
+import { CircleAlertIcon, CornerDownRightIcon, ExternalLinkIcon } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { agentStateWord } from "../../lib/agentState.ts";
 import { type CardFoot, cardFoot, NO_REASON } from "../../lib/board.ts";
@@ -21,6 +21,7 @@ import { renderMarkdown, TaskCheck } from "../../lib/markdown.tsx";
 import { useNow } from "../../lib/now.ts";
 import type { ShellContext } from "../../lib/route.ts";
 import { isLocalTask } from "../../lib/task-source.ts";
+import { ReadFault } from "../../views/common.tsx";
 import { AgentAvatar, AgentStateLamp } from "../agent-avatar.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
@@ -72,26 +73,14 @@ function DetailSkeleton({ issueKey }: { issueKey: string }) {
 }
 
 function DetailError({ error, onRetry }: { error: WriteFailure; onRetry: () => void }) {
+  // A failed read is never cue red (MET-1067): the neutral read fault, as the Board's.
   return (
-    <div
-      className="flex items-start gap-3 rounded-lg border border-destructive/30 bg-error-surface p-3"
-      role="alert"
-    >
-      <CircleAlertIcon
-        aria-hidden="true"
-        className="mt-0.5 size-4 shrink-0 text-destructive-foreground"
-      />
-      <p className="flex-1 text-xs">
-        Could not read {error.code === "not_found" ? "the issue" : "the issue from Linear"}.{" "}
-        <span className="text-muted-foreground">
-          {error.code}: {error.message}
-        </span>
-      </p>
-      <Button size="sm" variant="outline" onClick={onRetry}>
-        <RotateCwIcon aria-hidden="true" />
-        Retry
-      </Button>
-    </div>
+    <ReadFault
+      compact
+      onRetry={onRetry}
+      text={`Could not read ${error.code === "not_found" ? "the issue" : "the issue from Linear"}. ${error.message}`}
+      word="Issue not read"
+    />
   );
 }
 

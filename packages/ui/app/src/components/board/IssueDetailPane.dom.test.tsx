@@ -183,12 +183,19 @@ test("loading shows the pane's skeleton and no spinner while the issue read is o
   );
 });
 
-test("a failed issue read names the failure with a lamp shape and Retry", async () => {
+test("a failed issue read names the failure with a shape, a state word and Retry, never cue red", async () => {
   failing = new Set(["/api/issues/MET-44"]);
   const pane = await openPane("MET-44");
   const alert = pane?.querySelector('[role="alert"]');
   expect(alert?.textContent).toContain("Could not read the issue from Linear");
+  // The words, never the raw error code (finish review).
+  expect(alert?.textContent).toContain("Linear answered 503");
+  expect(alert?.textContent).not.toMatch(/\b[a-z]+_[a-z_]+:/);
   expect(alert?.querySelector("svg")).not.toBeNull();
+  // A failed read is never cue red (MET-1067): the state word and the cloud-off shape.
+  expect(alert?.textContent).toContain("Issue not read");
+  expect(alert?.querySelector('[data-slot="read-fault-icon"]')).not.toBeNull();
+  expect(alert?.className).not.toMatch(/error|destructive|cue/);
   expect(alert?.querySelector("button")?.textContent).toContain("Retry");
 });
 

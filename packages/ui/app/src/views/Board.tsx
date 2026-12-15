@@ -68,7 +68,7 @@ import { isTypingTarget } from "../lib/shortcut.ts";
 import { mergesToday } from "../lib/studio.ts";
 import { type HarnessdState, type LinearAdoption, readLinearAdoption } from "../setupApi.ts";
 import { useDetailPane } from "../shell/DetailPane.tsx";
-import { ErrorState, StateNote, ViewToolbar } from "./common.tsx";
+import { ReadFault, StateNote, ViewToolbar } from "./common.tsx";
 import { linearStateFor } from "./settings/LinearMapping.tsx";
 
 /** A column with its cards as the rows that pin. */
@@ -1042,8 +1042,9 @@ export function Board({ api, holds, setViewCommands, projects }: ShellContext) {
       </ViewToolbar>
       {board.status === "loading" && !snapshot && <BoardSkeleton />}
       {((board.status === "error" && !snapshot) || neverRead) && (
-        <ErrorState
+        <ReadFault
           onRetry={api.retry.board}
+          word="Board not read"
           text={`Could not read the board from Linear. ${board.status === "error" ? board.error : (snapshot?.error ?? "")}`}
         />
       )}

@@ -138,7 +138,8 @@ export function AppHeader({
       </div>
       {mobileAction}
       {boardDown && (
-        <Badge variant="warning" size="lg">
+        // A failed read is neutral, never hold amber or cue red (MET-1067, DESIGN.md).
+        <Badge size="lg" variant="outline">
           Board not read
         </Badge>
       )}

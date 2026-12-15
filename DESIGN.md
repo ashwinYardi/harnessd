@@ -272,7 +272,7 @@ Each item is met where it says. Check it again on every UI change.
 
 ## Do's and Don'ts
 
-- Do keep cue red for Needs you, Blocked and the failures behind them (a failed call, a blocking check). Nothing else is red. Do keep hold amber for budget, stopping, warn and paused.
+- Do keep cue red for Needs you, Blocked and the failures behind them (a failed write, a blocking check). Nothing else is red. A failed read is neither: it shows the cloud-off shape, a state word ("Board not read"), its words and Retry, in the neutral ink (MET-1067). Do keep hold amber for budget, stopping, warn and paused.
 - Do use lucide icons at 16 px, next to a text label or with a tooltip. Inside 12 px meta lines (issue reasons, the external-link hint) they shrink to 12 px.
 - Do build every new control from `components/ui`. Add a variant with CVA before a one-off class list.
 - Don't add gradient text, glass, backdrop blur, coloured glow, emoji or eyebrow labels. Illustration must be original and have a job: identity, an empty state or a moment of delight (D-072).

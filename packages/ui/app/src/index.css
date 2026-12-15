@@ -79,8 +79,6 @@
   --text-3xs: 0.625rem;
   --text-3xs--line-height: calc(0.875 / 0.625);
 
-  --animate-skeleton: skeleton 2.4s infinite;
-
   /* A new chat entry (motion.md, "New message"): a durable item or a pending owner message
      that arrives live fades in and rises 6 px over 260 ms with --ease-out, the View change
      values. History, a refill and a streaming delta never play it (MET-332). The page's
@@ -141,22 +139,8 @@
   --color-sidebar-row-active: var(--sidebar-row-active);
   --color-sidebar-border: var(--sidebar-border);
 
-  /* One opacity pulse per skeleton, stepped so the compositor draws few frames. */
-  @keyframes skeleton {
-    0%,
-    42% {
-      opacity: 1;
-      animation-timing-function: steps(4);
-    }
-    50%,
-    92% {
-      opacity: 0.55;
-      animation-timing-function: steps(4);
-    }
-    100% {
-      opacity: 1;
-    }
-  }
+  /* No skeleton keyframes (MET-1067): motion.md allows one ambient loop, the working ring,
+     so a placeholder is a still fill. */
 
   @keyframes chat-entry {
     from {

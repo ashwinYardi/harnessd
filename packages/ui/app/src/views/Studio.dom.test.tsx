@@ -589,7 +589,10 @@ test("a board never read is not a clean day: the fault takes the Need you panel'
   expect(fault?.textContent).toContain("No good read yet.");
   // A shape and a word, in the panel's frame: never a stray line.
   expect(fault?.className).toContain("rounded-xl");
-  expect(fault?.querySelector(".bg-error")).not.toBeNull();
+  // A failed read is not needs you or blocked: a cloud-off shape, never cue red.
+  expect(fault?.querySelector('[data-slot="read-fault-icon"]')).not.toBeNull();
+  expect(fault?.querySelector(".bg-error, .text-error-foreground")).toBeNull();
+  expect(fault?.className).not.toMatch(/error|destructive|cue/);
   expect(fault?.querySelector("button")?.textContent).toContain("Retry");
 });
 
@@ -708,6 +711,20 @@ test("only a settled live snapshot moves: the connect snapshot plays nothing, th
     lanes: next.lanes.map((l) => (l.key === "MET-40" ? { ...l, stop: "build" } : l)),
   });
   expect(lane("MET-40")?.hasAttribute("data-advance")).toBe(false);
+});
+
+test("a loading skeleton is a still fill: the one ambient loop is the working ring (MET-1067)", async () => {
+  hang = new Set(["/api/board", "/api/studio", "/api/agents"]);
+  await renderStudio();
+  const skeletons = qa('[data-slot="skeleton"]');
+  expect(skeletons.length).toBeGreaterThan(4);
+  for (const el of skeletons) expect(el.className).not.toMatch(/animate-/);
+  // motion.md: "One ambient loop only: the working ring." No other animation repeats forever.
+  const code = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const loops = code.split(/[;{}]/).filter((decl) => /\binfinite\b/.test(decl));
+  expect(loops).toHaveLength(1);
+  expect(loops[0]).toContain("ring-run");
+  expect(css).not.toContain("@keyframes skeleton");
 });
 
 test("reduced motion shows each end state at once: the page rule stops every animation and transition", async () => {

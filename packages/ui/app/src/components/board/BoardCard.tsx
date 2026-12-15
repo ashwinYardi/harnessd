@@ -62,7 +62,9 @@ export function BoardCard({
         onDragEnd={onDragEnd}
         onDragStart={onDragStart}
       >
-        <span className="flex items-center gap-2 text-xs">
+        {/* The top row keeps the card menu's 24 px slot free on the right (pr-6, as the
+            title), so the menu never covers the size tag. */}
+        <span className="flex items-center gap-2 pr-6 text-xs" data-slot="card-top">
           <span className="shrink-0 font-mono text-placeholder">{issue.key}</span>
           {prio !== undefined && (
             <span

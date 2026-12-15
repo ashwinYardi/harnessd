@@ -1116,6 +1116,22 @@ test("a Project switch reads the new Project's task source again (review R1)", a
   }
 });
 
+test("the Board not read badge is neutral, never hold amber or cue red (MET-1067)", async () => {
+  const board = READS["/api/board"];
+  READS["/api/board"] = { fetchedAt: null, issues: [], error: "Linear answered 503" };
+  try {
+    await renderApp();
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+    const badge = [...document.querySelectorAll<HTMLElement>('header [data-slot="badge"]')].find(
+      (b) => b.textContent === "Board not read",
+    );
+    expect(badge).toBeDefined();
+    expect(badge?.className).not.toMatch(/warning|error|destructive/);
+  } finally {
+    READS["/api/board"] = board;
+  }
+});
+
 test("phone layout keeps Project identity and one Pause control visible before the drawer opens", async () => {
   READS["/api/projects"] = PROJECTS;
   const match = window.matchMedia.bind(window);
