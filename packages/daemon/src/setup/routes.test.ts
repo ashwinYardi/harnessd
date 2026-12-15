@@ -9,6 +9,7 @@ import {
   CLAUDE_CODE_EFFORTS,
   CLAUDE_CODE_KNOWN_MODELS,
   CODEX_EFFORTS,
+  DEFAULT_WORKFLOW,
   type JobView,
   type RunResult,
   type ServerEvent,
@@ -3310,6 +3311,101 @@ test("GET/POST /api/roles adds and removes a role, keeps comments, rejects a sta
     // A role used by the merged team cannot be removed even if the body omits it.
     const teamNow = (await s.get("/api/team")) as { agents: TeamAgent[] };
     assert.equal(teamNow.agents.find((a) => a.name === "docs")?.role, "frontend");
+  } finally {
+    await s.close();
+  }
+});
+
+test("POST /api/roles refuses removing a role the current workflow version names (MET-1077)", async () => {
+  const s = await serve();
+  try {
+    const projectDir = join(s.globalDir, "projects", "harnessd");
+    await mkdir(projectDir, { recursive: true });
+    await writeFile(
+      join(projectDir, "config.toml"),
+      `repos = [${JSON.stringify(s.repoDir)}]
+
+[roles.docs]
+kind = "builder"
+`,
+    );
+    const workflowFile = join(projectDir, "state", "workflow.json");
+    await mkdir(dirname(workflowFile), { recursive: true });
+    const docsStages = DEFAULT_WORKFLOW.map((stage) =>
+      stage.id === "build" ? { ...stage, role: "docs" } : { ...stage },
+    );
+    await writeFile(
+      workflowFile,
+      JSON.stringify({
+        current: 2,
+        versions: [
+          {
+            version: 1,
+            at: "1970-01-01T00:00:00.000Z",
+            by: "harnessd",
+            basedOn: 0,
+            stages: DEFAULT_WORKFLOW,
+          },
+          {
+            version: 2,
+            at: "2026-12-15T10:00:00.000Z",
+            by: "coordinator",
+            basedOn: 1,
+            stages: docsStages,
+          },
+        ],
+      }),
+    );
+    const initial = (await s.get("/api/roles")) as RolesBody;
+    assert.equal(
+      initial.roles.some((role) => role.name === "docs"),
+      true,
+    );
+    const refused = await s.post("/api/roles", {
+      roles: writableRoles(initial.roles.filter((role) => role.name !== "docs")),
+      revision: initial.revision,
+    });
+    assert.equal(refused.status, 409);
+    const body = (await refused.json()) as { error: string; message: string };
+    assert.equal(body.error, "role_in_use");
+    assert.match(body.message, /docs/);
+    assert.match(body.message, /workflow/);
+
+    // Once the current version no longer names the role, removal succeeds.
+    await writeFile(
+      workflowFile,
+      JSON.stringify({
+        current: 3,
+        versions: [
+          {
+            version: 1,
+            at: "1970-01-01T00:00:00.000Z",
+            by: "harnessd",
+            basedOn: 0,
+            stages: DEFAULT_WORKFLOW,
+          },
+          {
+            version: 2,
+            at: "2026-12-15T10:00:00.000Z",
+            by: "coordinator",
+            basedOn: 1,
+            stages: docsStages,
+          },
+          {
+            version: 3,
+            at: "2026-12-15T10:01:00.000Z",
+            by: "coordinator",
+            basedOn: 2,
+            stages: DEFAULT_WORKFLOW,
+          },
+        ],
+      }),
+    );
+    const removed = await s.post("/api/roles", {
+      roles: writableRoles(initial.roles.filter((role) => role.name !== "docs")),
+      revision: initial.revision,
+    });
+    assert.equal(removed.status, 200, await removed.clone().text());
   } finally {
     await s.close();
   }

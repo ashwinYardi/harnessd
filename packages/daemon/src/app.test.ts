@@ -354,6 +354,15 @@ test("createApp holds every method and path of the routes runLoop served", async
         "POST /api/roles",
         "GET /api/projects/:project/roles",
         "POST /api/projects/:project/roles",
+        // MET-1077: the workflow routes, unscoped and scoped to a Project (D-103).
+        "GET /api/workflow",
+        "POST /api/workflow",
+        "GET /api/workflow/history",
+        "POST /api/workflow/undo",
+        "GET /api/projects/:project/workflow",
+        "POST /api/projects/:project/workflow",
+        "GET /api/projects/:project/workflow/history",
+        "POST /api/projects/:project/workflow/undo",
         // MET-1038: the daemon-wide OS folder dialog for Add Project.
         "GET /api/system/folder-dialog",
         "POST /api/system/folder-dialog",

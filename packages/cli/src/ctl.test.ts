@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { after, test } from "node:test";
 import { writeDaemonInfo } from "@harnessd/daemon";
+import { DEFAULT_WORKFLOW } from "@harnessd/shared";
 import { CTL_USAGE, runCtl } from "./ctl.ts";
 
 const roots: string[] = [];
@@ -1113,4 +1114,148 @@ test("ctl prints project_required from the old routes with two or more Projects"
   assert.equal(result.code, 1);
   assert.equal(result.body.error, "project_required");
   assert.equal(result.body.status, 409);
+});
+
+test("ctl workflow show and history GET the workflow routes (MET-1077)", async () => {
+  const current = { version: 1, at: "", by: "harnessd", basedOn: 0, stages: DEFAULT_WORKFLOW };
+  const show = await run(["workflow", "show"], { fetch: async () => json(current) });
+  assert.equal(show.code, 0);
+  assert.deepEqual(show.body, current);
+  assert.deepEqual(show.calls, [{ url: `${URL_BASE}/api/workflow`, method: "GET" }]);
+
+  const history = { current: 1, versions: [{ ...current, changedStages: [] }] };
+  const listed = await run(["workflow", "history"], { fetch: async () => json(history) });
+  assert.equal(listed.code, 0);
+  assert.deepEqual(listed.body, history);
+  assert.deepEqual(listed.calls, [{ url: `${URL_BASE}/api/workflow/history`, method: "GET" }]);
+
+  const scoped = await run(["--project", "alpha", "workflow", "show"], {
+    fetch: async () => json(current),
+  });
+  assert.equal(scoped.code, 0);
+  assert.equal(scoped.calls[0]?.url, `${URL_BASE}/api/projects/alpha/workflow`);
+});
+
+test("ctl workflow set reads a file or stdin, sends the revision and optional ownerConfirmed (MET-1077)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-ctl-workflow-"));
+  roots.push(dir);
+  const stages = DEFAULT_WORKFLOW.map((stage) =>
+    stage.id === "build" ? { ...stage, role: "backend" } : { ...stage },
+  );
+  await writeFile(join(dir, "stages.json"), JSON.stringify(stages));
+  const saved = {
+    version: 2,
+    at: "2026-12-15T10:00:00.000Z",
+    by: "coordinator",
+    basedOn: 1,
+    stages,
+    changedStages: ["build"],
+  };
+  const fetchWorkflow = async (url: string, init?: RequestInit) => {
+    if (url.endsWith("/api/workflow") && (init?.method ?? "GET") === "GET") {
+      return json({ version: 1, stages: DEFAULT_WORKFLOW });
+    }
+    if (url.endsWith("/api/workflow") && init?.method === "POST") return json(saved);
+    return json({ error: "not_found", message: "no" }, 404);
+  };
+  const result = await run(["workflow", "set", "stages.json"], { cwd: dir, fetch: fetchWorkflow });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, saved);
+  assert.deepEqual(result.calls, [
+    { url: `${URL_BASE}/api/workflow`, method: "GET" },
+    { url: `${URL_BASE}/api/workflow`, method: "POST", body: { stages, revision: 1 } },
+  ]);
+
+  const confirmed = await run(["workflow", "set", "-", "--owner-confirmed"], {
+    stdin: Readable.from([JSON.stringify(stages)]),
+    fetch: async (url, init) => {
+      if (url.endsWith("/api/workflow") && (init?.method ?? "GET") === "GET") {
+        return json({ version: 2, stages: DEFAULT_WORKFLOW });
+      }
+      return json(saved);
+    },
+  });
+  assert.equal(confirmed.code, 0);
+  assert.deepEqual(confirmed.calls[1]?.body, {
+    stages,
+    revision: 2,
+    ownerConfirmed: true,
+  });
+});
+
+test("ctl workflow undo sends the current revision and prints the new version (MET-1077)", async () => {
+  const undone = {
+    version: 3,
+    at: "2026-12-15T10:01:00.000Z",
+    by: "coordinator",
+    basedOn: 0,
+    stages: DEFAULT_WORKFLOW,
+    changedStages: ["build"],
+  };
+  const result = await run(["workflow", "undo"], {
+    fetch: async (url) => {
+      if (url.endsWith("/api/workflow/undo")) return json(undone);
+      return json({ version: 2, stages: DEFAULT_WORKFLOW });
+    },
+  });
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.body, undone);
+  assert.deepEqual(result.calls, [
+    { url: `${URL_BASE}/api/workflow`, method: "GET" },
+    { url: `${URL_BASE}/api/workflow/undo`, method: "POST", body: { revision: 2 } },
+  ]);
+
+  const confirmed = await run(["workflow", "undo", "--owner-confirmed"], {
+    fetch: async (url) => {
+      if (url.endsWith("/api/workflow/undo")) return json(undone);
+      return json({ version: 2, stages: DEFAULT_WORKFLOW });
+    },
+  });
+  assert.deepEqual(confirmed.calls[1]?.body, { revision: 2, ownerConfirmed: true });
+});
+
+test("ctl workflow prints a route error and exits 1 (MET-1077)", async () => {
+  const result = await run(["workflow", "set", "-"], {
+    stdin: Readable.from([JSON.stringify(DEFAULT_WORKFLOW)]),
+    fetch: async (url, init) => {
+      if ((init?.method ?? "GET") === "GET") {
+        return json({ version: 1, stages: DEFAULT_WORKFLOW });
+      }
+      assert.equal(url.endsWith("/api/workflow"), true);
+      return json(
+        {
+          error: "invalid_workflow",
+          message: "Role is invalid.",
+          field: "stages[2].role",
+          fields: { "stages[2].role": "Role is invalid." },
+        },
+        400,
+      );
+    },
+  });
+  assert.equal(result.code, 1);
+  assert.equal(result.body.error, "invalid_workflow");
+  assert.equal(result.body.status, 400);
+  assert.deepEqual(result.body.fields, { "stages[2].role": "Role is invalid." });
+});
+
+test("ctl workflow usage errors print usage and exit 2 (MET-1077)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "harnessd-ctl-workflow-"));
+  roots.push(dir);
+  await writeFile(join(dir, "bad.json"), "{not json");
+  for (const argv of [
+    ["workflow", "set"],
+    ["workflow", "show", "extra"],
+    ["workflow", "show", "--owner-confirmed"],
+    ["workflow", "bogus"],
+  ]) {
+    const result = await run(argv);
+    assert.equal(result.code, 2, argv.join(" "));
+    assert.equal((result.body as { error: string }).error, "usage");
+    assert.deepEqual(result.calls, []);
+  }
+  const bad = await run(["workflow", "set", "bad.json"], { cwd: dir });
+  assert.equal(bad.code, 2);
+  assert.equal((bad.body as { error: string }).error, "usage");
+  assert.deepEqual(bad.calls, []);
 });

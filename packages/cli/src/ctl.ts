@@ -45,6 +45,12 @@ Commands:
   role set <name> --kind <k> [--skill <s>]... [--area <glob>]...
          [--instructions <text>]
   role remove <name>
+  workflow show                 The current workflow version and stages
+  workflow set <file|-> [--owner-confirmed]
+                                Save a JSON stages list as the next version
+  workflow history              Every saved workflow version
+  workflow undo [--owner-confirmed]
+                                Append the previous version's stages as a new version
   pause [--reason <text>]
   resume
   status                        The loop and the pause flag
@@ -93,7 +99,7 @@ const VALUE_FLAGS = new Set([
   "--area",
   "--instructions",
 ]);
-const BOOLEAN_FLAGS = new Set(["--top"]);
+const BOOLEAN_FLAGS = new Set(["--top", "--owner-confirmed"]);
 
 function parseArgs(
   args: readonly string[],
@@ -420,6 +426,8 @@ export async function runCtl(args: readonly string[], io: CtlIO): Promise<number
         return await team(rest, io, print, needsDaemon, scoped);
       case "role":
         return await role(rest, io, print, needsDaemon, scoped);
+      case "workflow":
+        return await workflow(rest, io, needsDaemon, scoped);
       case "pause": {
         const parsed = parseArgs(rest, new Set(["--reason", "--idempotency-key"]));
         one(parsed, "no positional arguments", 0);
@@ -730,6 +738,82 @@ async function role(
   if (found === undefined) roles.push(row);
   return needsDaemon(
     await client.post(scoped("/api/roles"), { roles, revision: current.revision }),
+  );
+}
+
+/** Reads a JSON stages list from a file or `-` for stdin (MET-1077). */
+async function readWorkflowStages(io: CtlIO, path: string): Promise<unknown> {
+  const text = path === "-" ? await readStdin(io) : await readText(io, path);
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new UsageError(`The workflow stages are not valid JSON: ${(error as Error).message}`);
+  }
+}
+
+/**
+ * `ctl workflow show`, `set <file|->`, `history` and `undo` (D-103, MET-1077). Each command
+ * prints one compact JSON object; set and undo read the current version first to send the
+ * revision they edited.
+ */
+async function workflow(
+  args: readonly string[],
+  io: CtlIO,
+  needsDaemon: (body: unknown) => number,
+  scoped: (path: string) => string,
+): Promise<number> {
+  const [rawSub, ...rest] = args;
+  const sub = rawSub ?? "show";
+  const client = createClient(io);
+  if (sub === "show") {
+    one(parseArgs(rest, new Set()), "no arguments", 0);
+    return needsDaemon(await client.get(scoped("/api/workflow")));
+  }
+  if (sub === "history") {
+    one(parseArgs(rest, new Set()), "no arguments", 0);
+    return needsDaemon(await client.get(scoped("/api/workflow/history")));
+  }
+  if (sub === "set") {
+    const parsed = parseArgs(rest, new Set(["--owner-confirmed"]));
+    one(parsed, "<file|->");
+    const path = parsed.positionals[0] ?? "";
+    const stages = await readWorkflowStages(io, path);
+    const current = (await client.get(scoped("/api/workflow"))) as
+      | { version?: number; revision?: number }
+      | undefined;
+    if (current === undefined) return needsDaemon(undefined);
+    const revision = current.version ?? current.revision;
+    if (typeof revision !== "number") {
+      throw new Error("GET /api/workflow answered no current version.");
+    }
+    return needsDaemon(
+      await client.post(scoped("/api/workflow"), {
+        stages,
+        revision,
+        ...(parsed.flags.has("--owner-confirmed") ? { ownerConfirmed: true } : {}),
+      }),
+    );
+  }
+  if (sub === "undo") {
+    const parsed = parseArgs(rest, new Set(["--owner-confirmed"]));
+    one(parsed, "no arguments", 0);
+    const current = (await client.get(scoped("/api/workflow"))) as
+      | { version?: number; revision?: number }
+      | undefined;
+    if (current === undefined) return needsDaemon(undefined);
+    const revision = current.version ?? current.revision;
+    if (typeof revision !== "number") {
+      throw new Error("GET /api/workflow answered no current version.");
+    }
+    return needsDaemon(
+      await client.post(scoped("/api/workflow/undo"), {
+        revision,
+        ...(parsed.flags.has("--owner-confirmed") ? { ownerConfirmed: true } : {}),
+      }),
+    );
+  }
+  throw new UsageError(
+    `Unknown workflow command "${sub}". Use workflow show, set, history or undo.`,
   );
 }
 

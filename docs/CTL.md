@@ -58,10 +58,10 @@ One daemon runs many Projects. ctl picks the Project in this order:
    and exits 1.
 
 With a Project, ctl adds the `/api/projects/<name>` prefix to the Project routes: `board`,
-`show`, `move`, `create`, `edit`, `comment`, `cancel`, `team`, `role`, `linear survey` and
-the loop half of `status`. `pause`, `resume` and `hold end` stay global: the pause is one daemon-wide
-switch (D-014), and a hold belongs to the harness account (D-034). `status` reads the
-Project's loop and the global pause flag.
+`show`, `move`, `create`, `edit`, `comment`, `cancel`, `team`, `role`, `workflow`,
+`linear survey` and the loop half of `status`. `pause`, `resume` and `hold end` stay
+global: the pause is one daemon-wide switch (D-014), and a hold belongs to the harness
+account (D-034). `status` reads the Project's loop and the global pause flag.
 
 A name must match `^[a-z0-9][a-z0-9._-]{0,63}$` (D-091). A name that fails it, from the flag
 or the variable, is a usage error: exit 2 and `{ "error": "usage", "message" }`. ctl sends
@@ -307,6 +307,89 @@ harnessd ctl role remove docs
 Exit 0 on the saved roles. Exit 1 when the role is unknown (`not_found`), in use
 (`role_in_use`), the route refuses it, or the daemon is not running. Exit 2 when the name
 is missing.
+
+## `workflow show`
+
+Arguments: none. Calls `GET /api/workflow` and prints the current workflow version and its
+stages, one compact JSON object (D-101, D-103, MET-1077). A fresh Project has version 1,
+the built-in default workflow, and no file until the first edit.
+
+```sh
+harnessd ctl workflow show
+{"version":1,"at":"1970-01-01T00:00:00.000Z","by":"harnessd","basedOn":0,"stages":[{"id":"grill","kind":"coordinator","when":"always","pass":"no_escalation","onFail":"needs_input"},…]}
+```
+
+Exit 0 on the current version; exit 1 if the daemon is not running or the route fails.
+
+## `workflow set <file|-> [--owner-confirmed]`
+
+Arguments: a file with a JSON stages list, or `-` to read it from stdin. ctl reads
+`GET /api/workflow` for the current `revision`, then posts `{ stages, revision,
+ownerConfirmed? }` to `POST /api/workflow` and prints the new version and the changed stage
+ids (`changedStages` and `changed`).
+
+A stage is `{ "id", "kind", "role"?, "when", "pass", "maxRounds"?, "onFail" }`. The fixed
+ids and order are `grill`, `plan`, `build`, `review`, `qa`, `babysit`, `merge_gate`;
+`review` and `qa` are optional, the others are required. `when` is `always` or `scope`
+(only review and qa take `scope`); `maxRounds` is optional; `pass` and `onFail` take the
+fixed values for each stage. Section "Workflow versions" below lists the weakening rule.
+
+```sh
+harnessd ctl workflow set stages.json
+{"version":2,"at":"2026-12-15T10:00:00.000Z","by":"coordinator","basedOn":1,"stages":[…],"changedStages":["build"],"changed":["build"]}
+```
+
+Exit 0 on the new version. Exit 1 when a stage is invalid (400 `invalid_workflow` with its
+`field` and `message`), the revision is stale (409 `stale_workflow`), the edit weakens the
+gate without `--owner-confirmed` (409 `weakens_gate`, naming the stages), or the daemon is
+not running. Exit 2 when the file argument is missing, a flag is unknown, or the file is
+not valid JSON.
+
+## `workflow history`
+
+Arguments: none. Calls `GET /api/workflow/history` and lists every version with its time
+(`at`), author (`by`), `basedOn`, `stages` and the stage ids it changed (`changedStages`).
+A repeated undo walks back through `basedOn`.
+
+```sh
+harnessd ctl workflow history
+{"current":2,"versions":[{"version":1,…,"changedStages":[]},{"version":2,…, "basedOn":1,"changedStages":["build"]}]}
+```
+
+Exit 0 on the history; exit 1 if the daemon is not running or the route fails.
+
+## `workflow undo [--owner-confirmed]`
+
+Arguments: none, plus optional `--owner-confirmed`. ctl reads the current version from
+`GET /api/workflow` and posts `{ revision, ownerConfirmed? }` to `POST /api/workflow/undo`.
+The route appends version N+1 with the stages of the current version's `basedOn` and sets
+the new `basedOn` to that version's `basedOn`, so running parents keep their pins. ctl
+prints the new version and the changed stage ids.
+
+```sh
+harnessd ctl workflow undo
+{"version":3,"at":"2026-12-15T10:02:00.000Z","by":"coordinator","basedOn":0,"stages":[…],"changedStages":["build"],"changed":["build"]}
+```
+
+Exit 0 on the new version. Exit 1 when there is nothing to undo (409 `nothing_to_undo`),
+the revision is stale (409 `stale_workflow`), the undo weakens the gate without
+`--owner-confirmed` (409 `weakens_gate`), or the daemon is not running. Exit 2 when a flag
+or argument is invalid.
+
+## Workflow versions
+
+Every edit and undo appends an immutable version to
+`<project>/state/workflow.json` (`.harnessd/state/workflow.json` with no Project). Version 1
+is the built-in default; the first edit writes version 1 and the new version 2 together.
+Versions are never deleted, because a parent pins the version it started on.
+
+A **weakening edit** removes a review or qa stage, changes a review or qa `when` from
+`always` to `scope`, or changes the merge gate `pass` from `human` to `auto`. The daemon
+refuses it with 409 `weakens_gate` unless the call sets `ownerConfirmed: true` (ctl
+`--owner-confirmed`), and the saved version records `ownerConfirmed`. The coordinator asks
+the owner before a weakening edit and passes `--owner-confirmed` only after the owner
+agrees. A role that the current workflow version names cannot be removed: `role remove`
+answers 409 `role_in_use`.
 
 ## `pause [--reason <text>] [--idempotency-key <key>]`
 

@@ -186,6 +186,7 @@ export async function buildChatPrompt(options: ChatPromptOptions): Promise<strin
           `This chat belongs to the Project \`${options.project}\`. The shim sets HARNESSD_PROJECT=${options.project}, so every \`harnessd ctl\` command acts on this Project's board, team and loop. Add \`--project <name>\` only to act on another Project.`,
         ]),
     "When the owner overrides the review or QA scope of a ticket in chat, apply it as a label on the parent issue with `ctl edit <parent-key> --add-label <label>`: `review:yes` or `review:no`, and `qa:none`, `qa:verify` or `qa:repo`. Remove a label that disagrees with `--remove-label`. The label is the only record of the override; write it nowhere else (D-084).",
+    "Before a workflow edit (`harnessd ctl workflow set <file|->` or `harnessd ctl workflow undo`) that removes review or QA, changes their `when` from always to scope, or changes the merge gate from human to auto, ask the owner first. Pass `--owner-confirmed` only after the owner agrees (D-101, D-103).",
     ctl ??
       "Run `harnessd ctl help`. Every command prints one JSON object; use `ctl show`, `ctl board` and `ctl team` to read, and `ctl create`, `ctl edit`, `ctl move`, `ctl cancel`, `ctl comment`, `ctl team set`, `ctl team remove`, `ctl pause` and `ctl resume` to act. Change the team only with `ctl team`, never by editing config.toml by hand. `ctl edit <key> --add-label <name>` and `--remove-label <name>` add and remove a label; both are safe to repeat.",
   );

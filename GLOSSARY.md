@@ -133,8 +133,8 @@ Terms as harnessd uses them. Use them as written here in issues, tests and docs.
 
 **Agent level**: `junior` or `senior` on an agent. It sets which agent on a role gets a part (D-101). _Avoid_: seniority, lane, tier.
 
-**Workflow**: a Project's ordered list of stages that each parent goes through. Today's loop is the default workflow (D-101). _Avoid_: pipeline, process.
+**Workflow**: a Project's ordered list of stages that each parent goes through. Today's loop is the default workflow, version 1, built into code (D-101, D-103). _Avoid_: pipeline, process.
 
-**Stage**: one step of a workflow: a kind, a role, when it runs, what passes it, a maximum number of rounds and where a failure goes (D-101). _Avoid_: step, phase.
+**Stage**: one step of a workflow: a fixed id and kind, an optional role, when it runs, what passes it, an optional maximum number of rounds and where a failure goes (D-101, D-103). The ids and order are fixed in code. _Avoid_: step, phase.
 
-**Workflow version**: one saved state of a Project's workflow. A parent keeps the version it started on until it leaves the loop (D-101). _Avoid_: revision, when you mean the team revision.
+**Workflow version**: one immutable saved state of a Project's workflow, appended on each edit or undo and kept in `state/workflow.json` (D-101, D-103). A parent keeps the version it started on until it leaves the loop. _Avoid_: revision, when you mean the team revision.
