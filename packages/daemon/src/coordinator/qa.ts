@@ -29,6 +29,7 @@ import {
   ROLE_PRESETS,
   type RoleMap,
   roleHasUiArea,
+  type StageOnFail,
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
@@ -2335,6 +2336,8 @@ export interface QaSettleDeps {
   notifier: Notifier;
   /** `limits.qa_max_failures`: failed rounds before the human is asked (D-014). */
   maxFailures: number;
+  /** Where a QA failure goes (D-103, MET-1078). Default: the D-068 triage and send-back. */
+  onFail?: StageOnFail;
   /** The Project's merged roles, to recognize custom part markers (D-101). */
   roles?: RoleMap;
   log?: (line: string) => void;
@@ -2556,20 +2559,28 @@ export async function settleQa(
     return "requeued";
   }
 
-  if (failures >= deps.maxFailures) {
+  if (deps.onFail === "needs_input" || failures >= deps.maxFailures) {
+    const failing = result.reviews.filter((r) => r.decision !== "approve");
+    const keys = failing.map((r) => r.part.key);
+    const firstPr = failing.find((r) => r.pr !== undefined)?.pr;
+    const failedText =
+      deps.onFail === "needs_input"
+        ? `QA failed on ${keys.join(", ") || "the parts"} and the workflow sends every failure to Needs input (D-103)`
+        : `QA failed ${times(failures)} for ${parent.key}, so this needs a human (D-014)`;
     const body = [
-      `**harnessd QA**: QA failed ${times(failures)} for ${parent.key}, so this needs a human (D-014). ` +
+      `**harnessd QA**: ${failedText}. ` +
         `${qa.key} and ${parent.key} are in Needs input, and nothing is sent back again.`,
       "",
       "Last round:",
       ...lines,
     ].join("\n");
     await safely(`comment on ${parent.key}`, () => deps.linear.comment(parent.id, `${body}\n`));
-    const failing = result.reviews.filter((r) => r.decision !== "approve");
-    const keys = failing.map((r) => r.part.key);
-    const firstPr = failing.find((r) => r.pr !== undefined)?.pr;
+    const reason =
+      deps.onFail === "needs_input"
+        ? `QA failed on ${keys.join(", ") || "the parts"}`
+        : `QA failed ${times(failures)}`;
     const why = {
-      reason: `QA failed ${times(failures)}: ${qa.key} could not approve ${keys.join(", ") || "the parts"}`,
+      reason: `${reason}: ${qa.key} could not approve ${keys.join(", ") || "the parts"}`,
       next: NEXT_STEP.qa(qa.key, parent.key),
     };
     await safely(`move ${parent.key} to Needs input`, () => toNeedsInput(parent, why));
@@ -2582,7 +2593,7 @@ export async function settleQa(
           issue: { key: parent.key, url: parent.url },
           prs: failing.flatMap((r) => (r.pr ? [{ number: r.pr.number, url: r.pr.url }] : [])),
           ...(firstPr === undefined ? {} : { headSha: firstPr.headRefOid }),
-          reason: `QA failed ${times(failures)}`,
+          reason,
           detail: `${qa.key} could not approve ${keys.join(", ") || "the parts"}`,
         }),
       false,

@@ -186,6 +186,79 @@ The board writer, ctl, the issue routes and the coordinator chat use the same so
 4. Add its checks to the status engine, gated on the selected source.
 5. Add tests on a fake source: the loop starts with no Linear key and no team, no `linear.*` check appears, and the issue routes map `not_found` to 404 and another error to 502.
 
+## Workflow
+The workflow is Project data in its own versioned store, `<project>/state/workflow.json` (or
+`<repo>/.harnessd/state/workflow.json` in the legacy layout), read and written through
+`GET/POST /api/workflow`, `GET /api/workflow/history` and `POST /api/workflow/undo` (D-101,
+D-103). Version 1 is the built-in default and no file exists until the first edit; versions
+are never deleted. The ctl commands are `workflow show`, `workflow set`, `workflow history`
+and `workflow undo` (docs/CTL.md "Workflow versions").
+
+A **stage** is `{ id, kind, role?, when, pass, maxRounds?, onFail }`. The stage ids and kinds
+are fixed in code because each kind needs loop logic: `grill`, `plan`, `build`, `review`,
+`qa`, `babysit`, `merge_gate`. `grill`, `plan`, `babysit` and `merge_gate` have kind
+`coordinator`, `build` is `builder`, `review` is `reviewer` and `qa` is `qa`. `grill`,
+`plan`, `build`, `babysit` and `merge_gate` are **required**; `review` and `qa` are optional.
+The order is fixed: an unknown id, duplicate, wrong kind, missing required stage or another
+order is refused. `role` is optional and must name an effective role of the stage's kind; an
+absent role keeps the preset (`coordinator` for grill, plan, babysit and merge gate,
+`reviewer` for review, `qa` for qa; a build stage with no role keeps the plan's role, then
+the owning role, then a `role:` label). `when` is `always` or `scope`: only review and qa may
+use `scope`, and they default to it (D-084); every other stage takes only `always`. `pass` is
+fixed per id (`grill` `no_escalation`, `plan` `plan_check`, `build` `shipped`, `review`
+`approve`, `qa` `all_items`, `babysit` `merge_ready`); `merge_gate` allows `auto` (default)
+or `human`, which always waits for the owner.
+
+`maxRounds` is optional and keeps today's value when absent. `build` sets the failed run
+attempts before Needs input (default `MAX_RUN_ATTEMPTS` 2, range 1 to 5); `qa` sets the QA
+failures before Needs input (default `limits.qa_max_failures`, range 1 to 5); `babysit` sets
+the babysit fix cap per part (default `BABYSIT_MAX_FIXES` 3, range 1 to 5). `grill`, `plan`,
+`review` and `merge_gate` accept only 1, 2, 1 and 1. A stage value wins over the config key
+for parents pinned to that version. `onFail` on `review` and `qa` is `coordinator` (the
+default: the D-062 review decision and the D-068 triage) or `needs_input` (every failure goes
+straight to the owner and skips the coordinator decision and triage); every other stage takes
+only `needs_input`. No value skips triage and goes straight to the builder.
+
+**Default workflow, version 1.** In fixed order: `grill` (`always`, `no_escalation`),
+`plan` (`always`, `plan_check`), `build` (`always`, `shipped`), `review` (`scope`,
+`approve`, `onFail: coordinator`), `qa` (`scope`, `all_items`, `onFail: coordinator`),
+`babysit` (`always`, `merge_ready`) and `merge_gate` (`always`, `pass: auto`). Version 1
+resolves to today's loop exactly.
+
+**Pins (MET-1078).** The loop pins a parent to the store's current version when it takes the
+parent from Ready, at the grill start, in `loop.json`'s optional
+`workflowPins: { "<parentId>": { "version": n, "at": "…" } }` key. It keeps the pin through
+every stage, a send-back, Needs input, a retry, a harness switch and a restart. The tick's
+state repair clears it when the parent is Done, Canceled or Backlog. A parent with no pin
+reads as version 1 and is not repinned, so an old in-flight parent finishes on today's loop.
+Two parents may run on different versions; an edit never alters a parent in progress, and
+the next parent from Ready pins the new version. A malformed pin entry is dropped when the
+file loads.
+
+**Resolved behaviour.** A workflow with no `review` stage treats every part as review `no`,
+so build goes straight to QA, then babysit and the merge gate, and QA dispatch and the merge
+gate need no reviewer approval (D-084, D-102). Two exceptions keep a review, each with one
+log line: a part that lists a protected path keeps the protected-path review floor, and a
+parent `review:yes` label forces one review on the preset reviewer role. A workflow with no
+`qa` stage treats every part as QA `none`. `when: always` on review or qa ignores the D-084
+plan choice and scope labels that would turn the stage off, except the protected-path floor.
+`onFail: needs_input` sends every review or QA failure straight to Needs input, skipping the
+D-062 coordinator decision and the D-068 triage; `merge_gate` `pass: human` always waits for
+the owner. No version can turn off green CI, the protected-path wait for a human, the
+protected-path review floor or the D-084 scope labels; a version only adds strictness on top
+of them (D-013, D-084). Stage `role`, when set, picks the grill, plan, reviewer and QA agent;
+a build stage role overrides the plan role.
+
+**Undo and the weakening rule.** Each edit or undo appends an immutable version, so running
+parents keep their pins. Undo appends version N+1 with the stages of the current version's
+`basedOn` and walks the edit chain on repeated use; undo at version 1 answers 409
+`nothing_to_undo`. An edit or undo **weakens** the workflow when it removes a `review` or
+`qa` stage, changes their `when` from `always` to `scope`, or changes `merge_gate` `pass`
+from `human` to `auto`. The daemon refuses a weakening edit or undo with 409 `weakens_gate`
+naming the stages unless the body sets `ownerConfirmed: true` (`--owner-confirmed` in ctl),
+and the saved version records `ownerConfirmed`. A role that the current version or any pinned
+version names cannot be removed: role removal answers 409 `role_in_use`.
+
 ## Split
 Every Ready issue without a part marker that the queue admits is first grilled (docs/COORDINATOR.md). The Ready column is the queue: `limits.max_parents` (default 1, D-050) caps the parents in flight, from a parent's grill until it is Done or Canceled (D-050, D-057), and the loop takes the top Ready parent in Linear's manual order (`sortOrder`, then priority, then oldest). A split parent in Needs input keeps its slot, and none of its parts or QA start until the owner moves it on. A parent without a split record, such as a grill escalation or a second bad plan, holds no slot. The other parents stay untouched in Ready. Each waiting parent logs one line per wait, `<key> waits, <in-flight key> is in flight`; with more than one in-flight parent the keys join with `, ` and the line says `are in flight`. A holder in Needs input reads `<parent> needs input` instead: two or more such holders join with `, ` and the line says `need input`, and with mixed holders the two clauses join with `, `. The loop logs again only when that set changes, each holder's Needs-input flag included, or the parent stops waiting and then waits again. Admission is by split record time, oldest first: the first `max_parents` in-flight parents are admitted, and no new grill starts while the count is at or over the limit. With `max_parents` 2 or more, a later parent must also pass the file overlap gate (Dispatch, D-096). `max_parents` sits next to `limits.max_concurrent` and does not replace it: `max_concurrent` still caps agent runs at once (Dispatch).
 - If the grill escalates, the issue goes to Needs input.
@@ -848,7 +921,7 @@ Every `needs_input`, `needs_human` and `notice` event posts exactly one item to 
 
 `needsInput` is optional and keyed by issue id: `{ reason, next, at }` (MET-440). Every move to Needs input goes through one recorder, which writes the entry only after the move succeeds; a failed move writes none, and a new move replaces the entry. `reason` is the text the loop logs and sends as the notice reason, on one line, with env secrets masked and cut to 300 characters. `next` is a fixed next step set in code next to each path, with no model call. When a path moves a parent and a part or QA sub-issue, each gets an entry. The parent's reason names the child, and a moved QA sub-issue's key comes first (`QA MET-12 needs input: …`), so the cut never drops it. A child of a split parent waits while the parent is in Needs input, so the review and QA next steps name both issues and both states, for example `Move MET-12 to In Review and MET-10 to In Progress to retry.` An entry clears when this tick's board shows the issue in any other state: the tick read for Linear, or the board read the tick already makes for a source with no tick read, such as the markdown source. Neither adds a request, and a board read older than the entry never clears it. The board and `GET /api/issues/<key>` show the entry only while the issue is in Needs input. The Linear comment and the Slack notice keep their own text. A malformed entry is dropped, and older files load without the key.
 
-Linear stays the source of truth. The file only records in-flight runs, paused runs, failure counts, the QA feedback a sent-back part gets in its prompt, the last session of each part run, the QA approvals waiting to merge, the needs-human notices already sent, the usage-limit holds and the parents the loop split. `sessions` is optional: a part run's last session, keyed by part id, with the harness, the worktree and branch it ran in, and the time. `qaFeedback.testTail` is optional: the last 3,000 characters of the tests when they failed. `qaFeedback.cases` is optional too: each failing case with its repro, for the numbered send-back list, and a malformed case drops the array, not the entry (D-054). `reviewedHeads`, `usage` and `usageBaseline` are additive and optional: a file from before D-040 still loads. A reviewed head's `cases` is optional too: the failing cases QA recorded at that head, kept for the re-QA after a send-back, and a malformed case drops the array, not the entry (D-054). `shipped` is optional too: a file from before MET-128 loads with no shipped parts. `shipped[part].repo` and `sessions[part].repo` are optional absolute repo paths (D-097): a missing key means the working repo, and a malformed value drops only that key. `splits` is optional: a file from before MET-154 loads with no split records. `harnessSwitch` is optional: keyed by issue id, `{ from, reason, at }`; a file from before D-048 loads, and a malformed entry is dropped. `qaLiveWarned` is optional: the time the first split note warned that the repo runs no live app (MET-180). A file from before it loads with no key, and the warning comes again only after the key is removed. An approval that cannot be read back whole is dropped rather than merged on a guess. If the file is unreadable, it is moved aside to `loop.json.corrupt-<ts>` and the loop starts empty.
+Linear stays the source of truth. The file only records in-flight runs, paused runs, failure counts, the QA feedback a sent-back part gets in its prompt, the last session of each part run, the QA approvals waiting to merge, the needs-human notices already sent, the usage-limit holds and the parents the loop split. `sessions` is optional: a part run's last session, keyed by part id, with the harness, the worktree and branch it ran in, and the time. `qaFeedback.testTail` is optional: the last 3,000 characters of the tests when they failed. `qaFeedback.cases` is optional too: each failing case with its repro, for the numbered send-back list, and a malformed case drops the array, not the entry (D-054). `reviewedHeads`, `usage` and `usageBaseline` are additive and optional: a file from before D-040 still loads. A reviewed head's `cases` is optional too: the failing cases QA recorded at that head, kept for the re-QA after a send-back, and a malformed case drops the array, not the entry (D-054). `shipped` is optional too: a file from before MET-128 loads with no shipped parts. `shipped[part].repo` and `sessions[part].repo` are optional absolute repo paths (D-097): a missing key means the working repo, and a malformed value drops only that key. `splits` is optional: a file from before MET-154 loads with no split records. `workflowPins` is optional (MET-1078): keyed by parent issue id, each entry is `{ "version": n, "at": "…" }`; an old file loads without it, a malformed entry is dropped, and the tick's state repair clears the pin at Done, Canceled or Backlog. `harnessSwitch` is optional: keyed by issue id, `{ from, reason, at }`; a file from before D-048 loads, and a malformed entry is dropped. `qaLiveWarned` is optional: the time the first split note warned that the repo runs no live app (MET-180). A file from before it loads with no key, and the warning comes again only after the key is removed. An approval that cannot be read back whole is dropped rather than merged on a guess. If the file is unreadable, it is moved aside to `loop.json.corrupt-<ts>` and the loop starts empty.
 
 ## Metrics (MET-288)
 The loop keeps one metrics row per parent issue in `<project>/state/metrics.json` (`<repo>/.harnessd/state/` with no Project), beside `loop.json` and `summary.json`. It is written atomically after each event, so the rows survive a restart. Code: `packages/daemon/src/coordinator/metrics.ts`.

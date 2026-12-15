@@ -1712,8 +1712,7 @@ export function setupRoutes(options: SetupOptions): {
     const posted = new Map(rows.map((row) => [row.name, row]));
     const targetTables = state.tables[layer];
     const change: { set: Record<string, RoleEntry>; remove: string[] } = { set: {}, remove: [] };
-    // Roles the current workflow version names. A later part fills this hook with the pinned
-    // versions that running parents hold (MET-1049 part 2).
+    // Roles the current workflow version or any pinned version names (D-103, MET-1078).
     const workflowRoles = new Set(
       await workflowRolesInUse(
         createWorkflowStore({

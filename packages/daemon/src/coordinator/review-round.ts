@@ -15,6 +15,7 @@ import {
   type LinkedIssue,
   type MergedConfig,
   type ResolvedAgentConfig,
+  ROLE_PRESET_NAMES,
   type RoleKind,
   type RoleName,
   type RunResult,
@@ -23,13 +24,7 @@ import {
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
-import {
-  agentForKind,
-  agentsForKind,
-  budgetMs,
-  busyAgents,
-  pickFreeAgentForKind,
-} from "./dispatch.ts";
+import { agentForKind, agentsForKind, agentsForRole, budgetMs, busyAgents } from "./dispatch.ts";
 import type { HarnessSkipReason } from "./limits.ts";
 import { HARNESS_ORDER, switchWhy } from "./limits.ts";
 import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
@@ -50,6 +45,7 @@ import type {
   PendingReviewSettle,
   ReviewerHead,
 } from "./state.ts";
+import type { ResolvedWorkflow } from "./workflow-run.ts";
 import { syncWorktree } from "./worktree-sync.ts";
 
 /** A parent in flight, with the split record time that orders the queue (D-050). */
@@ -223,6 +219,8 @@ export interface ReviewRoundDeps {
     part: { id?: string; key: string; description: string; parentKey?: string | undefined },
     labels: readonly string[],
   ) => { review: "yes" | "no" } | Promise<{ review: "yes" | "no" }>;
+  /** The parent's pinned workflow: reviewer role and review onFail (MET-1078). */
+  workflowFor?: (parentId: string) => ResolvedWorkflow | Promise<ResolvedWorkflow>;
 }
 
 /** The loop-side review round. */
@@ -256,6 +254,7 @@ interface PreparedReview {
 
 export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
   const {
+    workflowFor,
     config,
     linear,
     github,
@@ -577,10 +576,13 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       record.verdict === "changes_requested" &&
       (record.done.includes(`comment on ${part.key}`) ||
         record.done.includes(`re-queue ${part.key}`));
+    const workflow = await workflowOf(parent.id);
+    const onFail = workflow?.reviewOnFail ?? "coordinator";
     if (
       record.verdict === "changes_requested" &&
       record.decision === undefined &&
-      !legacyEscalation
+      !legacyEscalation &&
+      onFail !== "needs_input"
     ) {
       // A legacy send-back keeps its promised Ready move. A changes_requested verdict is never
       // capped: the part gets one review pass, so it has one send-back (D-102).
@@ -638,6 +640,7 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         ...(record.error === undefined ? {} : { error: record.error }),
         ...(record.reviewUrl === undefined ? {} : { reviewUrl: record.reviewUrl }),
         ...(input.harness === undefined ? {} : { harness: input.harness }),
+        ...(onFail === "needs_input" ? { onFail: "needs_input" as const } : {}),
       },
       {
         linear,
@@ -687,6 +690,18 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
       if (Object.keys(posted).length === 0) delete s.pendingReview;
     }
     await save();
+  }
+
+  /** The reviewer agents for one parent's pinned workflow: stage role, preset or kind. */
+  function reviewerAgents(workflow: ResolvedWorkflow | undefined): string[] {
+    if (workflow === undefined) return agentsForKind(config, "reviewer");
+    if (!workflow.hasReview) return agentsForRole(config, ROLE_PRESET_NAMES.reviewer);
+    if (workflow.roles.review !== undefined) return agentsForRole(config, workflow.roles.review);
+    return agentsForKind(config, "reviewer");
+  }
+
+  async function workflowOf(parentId: string): Promise<ResolvedWorkflow | undefined> {
+    return workflowFor === undefined ? undefined : await workflowFor(parentId);
   }
 
   /** Retries review settlements a network error left unfinished (MET-230, D-058). */
@@ -804,7 +819,15 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         parentKey: parent.key,
         blockers: [],
       };
-      const agentName = pickFreeAgentForKind(config, "reviewer", busyAgents(s.inFlight));
+      if ((await deps.scopeOf?.(linked, parent.labels))?.review === "no") continue;
+      const workflow = await workflowOf(parentId);
+      const candidates = reviewerAgents(workflow);
+      if (candidates.length === 0) {
+        log("no agent has role reviewer");
+        return;
+      }
+      const busy = busyAgents(s.inFlight);
+      const agentName = candidates.find((name) => !busy.has(name));
       if (agentName === undefined) return;
       await reviewPart(s, report, linked, parent, pr, resolveAgentConfig(config, agentName));
     }
@@ -879,11 +902,15 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
           continue;
         }
       }
-      if (agentsForKind(config, "reviewer").length === 0) {
+      if ((await deps.scopeOf?.(part, parent.labels))?.review === "no") continue;
+      const workflow = await workflowOf(parentId);
+      const candidates = reviewerAgents(workflow);
+      if (candidates.length === 0) {
         log("no agent has role reviewer");
         return;
       }
-      const agentName = pickFreeAgentForKind(config, "reviewer", busyAgents(s.inFlight));
+      const busy = busyAgents(s.inFlight);
+      const agentName = candidates.find((name) => !busy.has(name));
       if (agentName === undefined) return;
       await reviewPart(s, report, part, parent, pr, resolveAgentConfig(config, agentName));
     }

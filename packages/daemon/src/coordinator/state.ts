@@ -314,6 +314,16 @@ export interface SplitRecord {
 }
 
 /**
+ * The workflow version a parent is pinned to (D-101, MET-1078). Written when the loop takes
+ * the parent from Ready at the grill start; kept until the parent is Done, Canceled or
+ * Backlog. A parent with no pin reads as version 1.
+ */
+export interface WorkflowPin {
+  version: number;
+  at: string;
+}
+
+/**
  * A later parent held because its work overlaps an earlier parent in flight (D-096). Written
  * at a ship step when the PR's changed files hit the earlier parent's files. Optional for old
  * files.
@@ -533,6 +543,8 @@ export interface LoopState {
   usageBaseline?: Record<string, UsageBaseline>;
   /** Parents the loop split, per parent issue id (MET-154). Optional for old files. */
   splits?: Record<string, SplitRecord>;
+  /** The workflow version each in-flight parent is pinned to (MET-1078). Optional for old files. */
+  workflowPins?: Record<string, WorkflowPin>;
   /** Later parents held by a build-time file overlap, per later parent id (D-096). */
   overlapHolds?: Record<string, OverlapHold>;
   /** The last session of each part run, per part id (MET-156). Optional for old files. */
@@ -1106,6 +1118,22 @@ function splitRecords(value: unknown): Record<string, SplitRecord> {
   return out;
 }
 
+/** Reads saved workflow pins, keeping only well-formed entries (MET-1078). */
+export function parseWorkflowPins(value: unknown): Record<string, WorkflowPin> {
+  const out: Record<string, WorkflowPin> = {};
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return out;
+  for (const [id, raw] of Object.entries(value as Record<string, unknown>)) {
+    const pin = raw as Partial<WorkflowPin> | null;
+    if (typeof pin !== "object" || pin === null) continue;
+    if (typeof pin.version !== "number" || !Number.isInteger(pin.version) || pin.version < 1) {
+      continue;
+    }
+    if (typeof pin.at !== "string" || pin.at === "") continue;
+    out[id] = { version: pin.version, at: pin.at };
+  }
+  return out;
+}
+
 function overlapHoldRecords(value: unknown): Record<string, OverlapHold> {
   const out: Record<string, OverlapHold> = {};
   if (typeof value !== "object" || value === null) return out;
@@ -1486,6 +1514,8 @@ export function parseLoopState(text: string): LoopState {
     qaNotJudged[id] = { head: n.head, count: n.count, reasons };
   }
   const needsInput = needsInputRecords(raw.needsInput);
+  const workflowPins =
+    raw.workflowPins === undefined ? undefined : parseWorkflowPins(raw.workflowPins);
   return {
     version: 1,
     lastPollAt: typeof raw.lastPollAt === "string" ? raw.lastPollAt : null,
@@ -1516,6 +1546,7 @@ export function parseLoopState(text: string): LoopState {
       ? {}
       : { usageBaseline: usageBaselines(raw.usageBaseline) }),
     ...(raw.splits === undefined ? {} : { splits: splitRecords(raw.splits) }),
+    ...(workflowPins === undefined ? {} : { workflowPins }),
     ...(raw.overlapHolds === undefined
       ? {}
       : { overlapHolds: overlapHoldRecords(raw.overlapHolds) }),

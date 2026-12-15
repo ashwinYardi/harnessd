@@ -3453,3 +3453,80 @@ test("POST /api/roles writes only a preset override's changed fields and removal
     await s.close();
   }
 });
+
+test("POST /api/roles refuses removing a role any pinned workflow version names (MET-1078)", async () => {
+  const s = await serve();
+  try {
+    const projectDir = join(s.globalDir, "projects", "harnessd");
+    await mkdir(join(projectDir, "state"), { recursive: true });
+    await writeFile(
+      join(projectDir, "config.toml"),
+      `repos = [${JSON.stringify(s.repoDir)}]
+
+[roles.docs]
+kind = "builder"
+`,
+    );
+    const docsStages = DEFAULT_WORKFLOW.map((stage) =>
+      stage.id === "build" ? { ...stage, role: "docs" } : { ...stage },
+    );
+    await writeFile(
+      join(projectDir, "state", "workflow.json"),
+      JSON.stringify({
+        current: 3,
+        versions: [
+          {
+            version: 1,
+            at: "1970-01-01T00:00:00.000Z",
+            by: "harnessd",
+            basedOn: 0,
+            stages: DEFAULT_WORKFLOW,
+          },
+          {
+            version: 2,
+            at: "2026-12-15T10:00:00.000Z",
+            by: "coordinator",
+            basedOn: 1,
+            stages: docsStages,
+          },
+          {
+            version: 3,
+            at: "2026-12-15T10:01:00.000Z",
+            by: "coordinator",
+            basedOn: 2,
+            stages: DEFAULT_WORKFLOW,
+          },
+        ],
+      }),
+    );
+    const loopFile = join(projectDir, "state", "loop.json");
+    await writeFile(
+      loopFile,
+      JSON.stringify({
+        version: 1,
+        inFlight: [],
+        workflowPins: { "parent-1": { version: 2, at: "2026-12-15T10:02:00.000Z" } },
+      }),
+    );
+    const initial = (await s.get("/api/roles")) as RolesBody;
+    const refused = await s.post("/api/roles", {
+      roles: writableRoles(initial.roles.filter((role) => role.name !== "docs")),
+      revision: initial.revision,
+    });
+    assert.equal(refused.status, 409);
+    const body = (await refused.json()) as { error: string; message: string };
+    assert.equal(body.error, "role_in_use");
+    assert.match(body.message, /docs/);
+    assert.match(body.message, /workflow/);
+
+    // Once no parent pins that version, removal succeeds.
+    await writeFile(loopFile, JSON.stringify({ version: 1, inFlight: [], workflowPins: {} }));
+    const removed = await s.post("/api/roles", {
+      roles: writableRoles(initial.roles.filter((role) => role.name !== "docs")),
+      revision: initial.revision,
+    });
+    assert.equal(removed.status, 200, await removed.clone().text());
+  } finally {
+    await s.close();
+  }
+});

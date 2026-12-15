@@ -25,6 +25,7 @@ import type { Notice, NoticeIssue, NoticePr, Notifier } from "./notifier.ts";
 import type { PrReview } from "./qa.ts";
 import { isCanceledState, isWorkPart } from "./split.ts";
 import { type LoopState, type MergePr, type PendingMerge, reviewPassed } from "./state.ts";
+import type { ResolvedWorkflow } from "./workflow-run.ts";
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -207,6 +208,8 @@ export interface MergeDeps {
   qaRequired?: (pr: MergePr, entry: PendingMerge) => boolean | Promise<boolean>;
   /** `limits.qa_max_failures`: gate failures per parent before the human is asked (D-014). */
   maxFailures: number;
+  /** The pinned workflow of one parent, for the babysit cap and merge gate pass (MET-1078). */
+  workflowFor?: (parentId: string) => ResolvedWorkflow | Promise<ResolvedWorkflow>;
   /** The Project's merged roles, to recognize custom part markers (D-101). */
   roles?: RoleMap;
   /** The pause flag, re-read before each PR and right before each merge (MET-15). */
@@ -548,7 +551,11 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
    * no D-014 gate failure and never moves the parent to Needs input; the cap per head bounds it
    * (D-069).
    */
-  async function sendBack(entry: PendingMerge, failures: GateFailure[]): Promise<void> {
+  async function sendBack(
+    entry: PendingMerge,
+    failures: GateFailure[],
+    maxFixes: number,
+  ): Promise<void> {
     const lines = failures.flatMap(({ pr, failing }) => [
       `- ${pr.partKey} [PR #${pr.number}](${pr.url}):`,
       ...failing.map((f) => `  - ${f}`),
@@ -562,7 +569,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
     await deps.save();
     for (const { pr, failing, fix } of failures) {
       const body = [
-        `**harnessd merge**: [PR #${pr.number}](${pr.url}) cannot merge (babysit fix ${fix} of ${BABYSIT_MAX_FIXES}, D-069). ` +
+        `**harnessd merge**: [PR #${pr.number}](${pr.url}) cannot merge (babysit fix ${fix} of ${maxFixes}, D-069). ` +
           "Back to Ready so its agent fixes the PR; QA then checks it again.",
         "",
         ...failing.map((f) => `- ${f}`),
@@ -734,7 +741,9 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
   }
 
   /** One recorded approval. Returns false when a pause stopped it. */
-  async function advance(entry: PendingMerge): Promise<boolean> {
+  async function advance(entry: PendingMerge, workflow?: ResolvedWorkflow): Promise<boolean> {
+    const maxBabysit = workflow?.babysitMaxRounds ?? BABYSIT_MAX_FIXES;
+    const gatePass = workflow?.mergeGatePass ?? "auto";
     if (await releaseClosedHold(entry)) {
       drop(entry);
       await deps.save();
@@ -897,10 +906,10 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         };
       }
       if (step.kind === "fix") {
-        // At most BABYSIT_MAX_FIXES per part, across heads; then the parent goes to Needs input.
+        // At most the pinned stage's maxRounds (default BABYSIT_MAX_FIXES) per part.
         state.triage ??= {};
         const count = state.triage.babysitFixes?.[pr.partId] ?? 0;
-        if (count >= BABYSIT_MAX_FIXES) {
+        if (count >= maxBabysit) {
           capped.push({ pr, count, failing: step.failing });
           continue;
         }
@@ -933,6 +942,10 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
         log(`${pr.partKey}: PR #${pr.number} waits (reviewer approval pending)`);
         continue;
       }
+      if (gatePass === "human") {
+        await needsHuman(entry, pr, "the merge gate waits for a human", [], gh, mergeConfig);
+        continue;
+      }
       if (await paused()) return false;
       try {
         await gh.mergePr(pr.number, {
@@ -957,7 +970,7 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
       return true;
     }
     if (failures.length > 0) {
-      await sendBack(entry, failures);
+      await sendBack(entry, failures, maxBabysit);
       return true;
     }
     if (entry.prs.every((p) => p.mergedAt !== undefined)) await finish(entry);
@@ -971,7 +984,8 @@ export async function advanceMerges(state: GateState, deps: MergeDeps): Promise<
   for (const entry of [...state.merges]) {
     // A build-time overlap holds the later parent: its PRs wait (D-096).
     if (deps.skipParents?.has(entry.parentId) === true) continue;
-    if (!(await advance(entry))) break;
+    const workflow = await deps.workflowFor?.(entry.parentId);
+    if (!(await advance(entry, workflow))) break;
   }
   return report;
 }

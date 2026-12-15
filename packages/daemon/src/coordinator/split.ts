@@ -17,7 +17,12 @@ import type { TaskSource } from "../tasks/source.ts";
 import { protectedFiles } from "./merge.ts";
 import { formatOwnerGate } from "./owner-gate.ts";
 import type { PartQa, PartReview, PlanPart, PlanProject } from "./plan.ts";
-import { type EffectiveScope, effectiveScope, readRoleLabel } from "./scope-labels.ts";
+import {
+  type EffectiveScope,
+  effectiveScope,
+  readRoleLabel,
+  type ScopeWorkflow,
+} from "./scope-labels.ts";
 
 /** The role of a sub-issue: a planned part, or the QA part harnessd adds. */
 export type SubIssueRole = RoleName;
@@ -285,6 +290,10 @@ export interface SplitOptions {
   project?: PlanProject;
   /** The Project's merged roles, to recognize custom part markers (D-101). */
   roles?: RoleMap;
+  /** A build stage role that overrides the plan role (MET-1078). */
+  roleOverride?: RoleName;
+  /** The parent's pinned workflow scope policy (MET-1078). */
+  workflow?: ScopeWorkflow;
 }
 
 /** The Linear calls a split makes. A TaskSource satisfies it. */
@@ -366,7 +375,7 @@ export async function splitIssue(
   // A valid `role:<name>` label on the parent wins over the plan role for every part of that
   // parent at split (D-101). It never changes a part's level or the protected-path floor.
   const roleLabel = readRoleLabel(parent.labels, options.roles);
-  const roleOverride = roleLabel.role;
+  const roleOverride = options.roleOverride ?? roleLabel.role;
   const effectivePlan =
     roleOverride === undefined
       ? plan
@@ -397,8 +406,8 @@ export async function splitIssue(
       options.log?.(`${child.key}: protected path ${atSplit.protectedFile}, level senior`);
     }
     const planRole = plan[i]?.role;
-    if (roleOverride !== undefined && planRole !== undefined && planRole !== roleOverride) {
-      const label = roleLabel.label ?? `role:${roleOverride}`;
+    if (roleLabel.role !== undefined && planRole !== undefined && planRole !== roleLabel.role) {
+      const label = roleLabel.label ?? `role:${roleLabel.role}`;
       options.log?.(`${child.key}: role label ${label} overrides plan role ${planRole}`);
     }
     byMarker.set(id, child);
@@ -421,6 +430,7 @@ export async function splitIssue(
       labels: parent.labels,
       protectedPaths,
       ...(options.project === undefined ? {} : { project: options.project }),
+      ...(options.workflow === undefined ? {} : { workflow: options.workflow }),
     }),
   );
   const qaParts = parts.filter((_, i) => scopes[i]?.qa !== "none");

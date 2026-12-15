@@ -13,6 +13,7 @@ import {
   isRecord,
   type LinkedIssue,
   type ResolvedAgentConfig,
+  type StageOnFail,
   type Task,
   type TokenUsage,
 } from "@harnessd/shared";
@@ -779,6 +780,8 @@ export interface ReviewSettleInput {
   reviewUrl?: string;
   /** The reviewer harness this run used, so resolver 1 can pick the next one (D-048, D-095). */
   harness?: HarnessId;
+  /** Where a changes_requested verdict goes (D-103, MET-1078). Default: coordinator decision. */
+  onFail?: StageOnFail;
 }
 
 export interface ReviewSettleDeps {
@@ -1203,6 +1206,21 @@ export async function settleReview(
   const rounds = (state.reviewFailures[part.id] ?? 0) + 1;
 
   const decision = input.decision;
+  const lines = reviewFindingList(blocking);
+
+  // `onFail: needs_input`: every failure goes straight to the owner, skipping the D-062
+  // coordinator decision (MET-1078).
+  if (input.onFail === "needs_input" && decision === undefined) {
+    return escalate(
+      `review changes requested on ${part.key}`,
+      `review on ${part.key} requested changes`,
+      [
+        `changes requested on [PR #${pr.number}](${pr.url}) (one review pass, D-102). ${part.key} and ${parent.key} are in Needs input.`,
+        "",
+        ...lines.map((line) => `- ${line}`),
+      ].join("\n"),
+    );
+  }
 
   // The coordinator asks the human only under a D-011 trigger (MET-243, D-059). The parent
   // comment carries the trigger, the question, the options and the recommendation.
@@ -1228,7 +1246,6 @@ export async function settleReview(
     );
   }
 
-  const lines = reviewFindingList(blocking);
   const hints: ReviewFixHint[] = [];
   for (const [i] of blocking.entries()) {
     const id = `R${i + 1}`;
