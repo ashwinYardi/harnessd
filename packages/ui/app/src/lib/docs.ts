@@ -308,18 +308,22 @@ export function treeRows(tree: DocsTree, expanded: ReadonlySet<string>): TreeRow
 }
 
 /**
- * The files of one folder with a linked copy listed once (MET-1069): CLAUDE.md is a link to
- * AGENTS.md, so both carry the same title. The tree has no link facts, so two files of one
- * folder with the same title show as one row: the first in name order. The other still
- * opens from a link or a search hit.
+ * The files of one folder with the linked copy listed once (MET-1069): CLAUDE.md is a link to
+ * AGENTS.md (D-004). The rule drops only that known pair: CLAUDE.md beside an AGENTS.md with
+ * the same title. A title is a label, not an identity, so every other file stays listed, even
+ * when its title matches another file. This rule stays until the daemon marks linked docs.
+ * The dropped CLAUDE.md still opens from a link or a search hit.
  */
-export function listedOnce<T extends { title: string }>(files: readonly T[]): T[] {
-  const seen = new Set<string>();
-  return files.filter((file) => {
-    if (seen.has(file.title)) return false;
-    seen.add(file.title);
-    return true;
-  });
+export function listedOnce<T extends { path: string; title: string }>(files: readonly T[]): T[] {
+  const agents = files.find((file) => baseName(file.path) === "AGENTS.md");
+  if (!agents) return [...files];
+  return files.filter(
+    (file) => !(baseName(file.path) === "CLAUDE.md" && file.title === agents.title),
+  );
+}
+
+function baseName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
 }
 
 /** Every listed path of one root, for link resolution. */

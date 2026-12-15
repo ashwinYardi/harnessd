@@ -447,6 +447,31 @@ describe("Docs view", () => {
     expect(label?.className).toContain("group-focus-visible/row:whitespace-normal");
   });
 
+  it("distinct files with the same title both stay in the tree and the keyboard walk", async () => {
+    const notes: DocsTree = {
+      roots: [
+        {
+          ...(TREE.roots[0] as DocsTree["roots"][number]),
+          folders: [],
+          files: [
+            { path: "notes-a.md", title: "Meeting notes", local: false },
+            { path: "notes-b.md", title: "Meeting notes", local: false },
+          ],
+        },
+      ],
+    };
+    treeAnswer = () => json(notes);
+    const el = await render();
+    expect(labels(el).filter((l) => l === "Meeting notes")).toHaveLength(2);
+    const tree = el.querySelector<HTMLElement>("[role=tree]");
+    if (tree === null) throw new Error("no tree");
+    act(() => items(el)[0]?.focus());
+    key(tree, "ArrowDown");
+    expect(document.activeElement?.getAttribute("title")).toBe("Meeting notes\nnotes-a.md");
+    key(tree, "ArrowDown");
+    expect(document.activeElement?.getAttribute("title")).toBe("Meeting notes\nnotes-b.md");
+  });
+
   it("an empty Project is a designed state: the ring, the state word, one line and Read again", async () => {
     treeAnswer = () =>
       json({ roots: [{ ...(TREE.roots[1] as DocsTree["roots"][number]) }] } satisfies DocsTree);

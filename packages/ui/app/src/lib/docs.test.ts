@@ -7,6 +7,7 @@ import {
   ancestorKeys,
   docsHashPath,
   type LinkContext,
+  listedOnce,
   parseDocsHash,
   resolveDocLink,
   slugify,
@@ -270,5 +271,43 @@ test("a linked file is listed once: CLAUDE.md beside AGENTS.md shows one row (ME
   assert.deepEqual(
     rows.filter((r) => r.kind === "file").map((r) => r.path),
     ["AGENTS.md", "README.md"],
+  );
+});
+
+test("distinct files with the same title both stay listed: a title is not an identity", () => {
+  const notes: DocsTree = {
+    roots: [
+      root({
+        id: "vault",
+        name: "vault",
+        kind: "vault",
+        files: [
+          { path: "notes-a.md", title: "Meeting notes", local: false },
+          { path: "notes-b.md", title: "Meeting notes", local: false },
+        ],
+      }),
+    ],
+  };
+  const rows = treeRows(notes, new Set(["root:vault"]));
+  assert.deepEqual(
+    rows.filter((r) => r.kind === "file").map((r) => r.path),
+    ["notes-a.md", "notes-b.md"],
+  );
+});
+
+test("the linked pair collapses to AGENTS.md in a subfolder too; a CLAUDE.md with its own title stays", () => {
+  assert.deepEqual(
+    listedOnce([
+      { path: "pkg/AGENTS.md", title: "Rules" },
+      { path: "pkg/CLAUDE.md", title: "Rules" },
+    ]).map((f) => f.path),
+    ["pkg/AGENTS.md"],
+  );
+  assert.deepEqual(
+    listedOnce([
+      { path: "AGENTS.md", title: "Rules" },
+      { path: "CLAUDE.md", title: "Claude notes" },
+    ]).map((f) => f.path),
+    ["AGENTS.md", "CLAUDE.md"],
   );
 });
