@@ -46,18 +46,42 @@ export const STUDIO_MERGE_KEEP_MS = 2 * DAY_MS;
 export const STUDIO_FINISHED_MAX = 5;
 
 /**
+ * True for an issue the loop runs as a part or QA of a parent (MET-1080). A split record that
+ * lists it decides, and so does a Linear parent that the loop itself admitted: one with a
+ * split record or a metrics ticket. A Linear parent the loop never admitted, such as an epic
+ * that groups parents, does not make its sub-issues parts.
+ */
+function isPart(
+  issue: Pick<BoardIssue, "id" | "parentKey">,
+  board: ReadonlyMap<string, BoardIssue>,
+  state: StudioSignals["state"],
+  metrics: StudioMetrics,
+): boolean {
+  const splits = Object.values(state.splits ?? {});
+  if (splits.some((split) => split.parts.includes(issue.id) || split.qa === issue.id)) return true;
+  if (issue.parentKey === undefined) return false;
+  const parentId = [...board.values()].find((row) => row.key === issue.parentKey)?.id;
+  const ticketKeys = Object.entries(metrics.tickets);
+  return (
+    splits.some((split) => split.key === issue.parentKey) ||
+    ticketKeys.some(([id, ticket]) => id === parentId || ticket.key === issue.parentKey)
+  );
+}
+
+/**
  * The newest Done or canceled parents, newest first with the key as the tie-break. A part
  * never counts: its merge shows in Merged today. The title comes from the board row, then
  * from a stored merge of the parent, else it is the key.
  */
 function finishedParents(
   board: ReadonlyMap<string, BoardIssue>,
+  state: StudioSignals["state"],
   metrics: StudioMetrics,
 ): StudioFinished[] {
   const items: StudioFinished[] = [];
   for (const [id, ticket] of Object.entries(metrics.tickets)) {
     const row = board.get(id);
-    if (row?.parentKey !== undefined) continue;
+    if (row !== undefined && isPart(row, board, state, metrics)) continue;
     const { doneAt, canceledAt } = ticket;
     const canceled =
       canceledAt !== undefined &&
@@ -83,7 +107,7 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
   const lanes: StudioLane[] = [];
 
   for (const parent of issues) {
-    if (parent.parentKey !== undefined || isCanceledState(parent.state)) continue;
+    if (isPart(parent, board, state, metrics) || isCanceledState(parent.state)) continue;
     const status = parent.state.toLowerCase();
     const ticket = metrics.tickets[parent.id];
     const split = state.splits?.[parent.id];
@@ -200,6 +224,6 @@ export function deriveStudio(input: StudioSignals): StudioSnapshot {
         }),
       ),
     at: now.toISOString(),
-    finished: finishedParents(board, metrics),
+    finished: finishedParents(board, state, metrics),
   };
 }
