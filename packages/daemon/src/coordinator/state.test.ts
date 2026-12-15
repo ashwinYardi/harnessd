@@ -294,6 +294,28 @@ test("sessions are optional, and a malformed one is dropped", () => {
   assert.equal(parsed.qaFeedback.a?.testTail, "not ok");
 });
 
+test("a session agent is optional, and a malformed value drops only that key (MET-1075)", () => {
+  const good = state.sessions?.["id-1"];
+  assert.ok(good);
+  const parsed = parseLoopState(
+    JSON.stringify({
+      inFlight: [],
+      sessions: {
+        a: { ...good, agent: "backend-2" },
+        b: { ...good, agent: 7 },
+        c: { ...good, agent: "" },
+        old: good,
+      },
+    }),
+  );
+  assert.equal(parsed.sessions?.a?.agent, "backend-2");
+  assert.equal(parsed.sessions?.b?.agent, undefined);
+  assert.equal(parsed.sessions?.b?.sessionId, "sess-1", "the rest of the entry stays");
+  assert.equal(parsed.sessions?.c?.agent, undefined);
+  assert.equal(parsed.sessions?.old?.agent, undefined, "an old file loads unchanged");
+  assert.deepEqual(parsed.sessions?.old, good);
+});
+
 test("pendingQa is optional, and a malformed entry is dropped (MET-213)", () => {
   assert.equal(parseLoopState('{"inFlight":[]}').pendingQa, undefined, "old files still load");
   const good = state.pendingQa?.["qa-1"];

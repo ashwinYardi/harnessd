@@ -133,6 +133,8 @@ export interface PartSession {
   at: string;
   /** The absolute repo the part ran in (MET-454, D-097); missing means the working repo. */
   repo?: string;
+  /** The agent that ran the session; a D-046 resume needs the same agent (MET-1075). */
+  agent?: string;
 }
 
 /** One PR QA approved, waiting for the merge gate (MET-14). */
@@ -1275,6 +1277,8 @@ function partSessions(value: unknown): Record<string, PartSession> {
       at: s.at,
       // An old file has no repo: it ran in the working repo. A malformed value drops only it.
       ...(typeof s.repo === "string" && s.repo !== "" ? { repo: s.repo } : {}),
+      // An old file has no agent: a malformed value drops only it (MET-1075).
+      ...(typeof s.agent === "string" && s.agent !== "" ? { agent: s.agent } : {}),
     };
   }
   return out;

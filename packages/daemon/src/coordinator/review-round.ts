@@ -23,7 +23,13 @@ import {
 import { resolveAgentConfig } from "../config/merge.ts";
 import type { GitHub, PullRequest } from "../github/client.ts";
 import type { TaskWorktrees } from "../worktrees/index.ts";
-import { agentForKind, budgetMs } from "./dispatch.ts";
+import {
+  agentForKind,
+  agentsForKind,
+  budgetMs,
+  busyAgents,
+  pickFreeAgentForKind,
+} from "./dispatch.ts";
 import type { HarnessSkipReason } from "./limits.ts";
 import { HARNESS_ORDER, switchWhy } from "./limits.ts";
 import type { LoopClock, LoopLinear, TickReport } from "./loop.ts";
@@ -740,12 +746,10 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
     const max = config.limits.max_concurrent;
     const shipped = s.shipped;
     if (deps.isPaused() || s.inFlight.length >= max || shipped === undefined) return;
-    const agentName = agentForKind(config, "reviewer");
-    if (agentName === undefined) {
+    if (agentsForKind(config, "reviewer").length === 0) {
       log("no agent has role reviewer");
       return;
     }
-    const main = resolveAgentConfig(config, agentName);
     const { ids: admitted, parents: holders } = admittedParents(await inFlightParents(s));
     const needsInput = new Set(holders.filter((p) => p.needsInput).map((p) => p.id));
     const parents = new Map<string, Issue>();
@@ -800,7 +804,9 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
         parentKey: parent.key,
         blockers: [],
       };
-      await reviewPart(s, report, linked, parent, pr, main);
+      const agentName = pickFreeAgentForKind(config, "reviewer", busyAgents(s.inFlight));
+      if (agentName === undefined) return;
+      await reviewPart(s, report, linked, parent, pr, resolveAgentConfig(config, agentName));
     }
   }
 
@@ -849,7 +855,6 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
   ): Promise<void> {
     const max = config.limits.max_concurrent;
     const parents = new Map<string, Issue>();
-    let main: ResolvedAgentConfig | undefined;
     for (const part of pending) {
       if (deps.isPaused() || s.inFlight.length >= max) return;
       const pr = prs.get(part.id);
@@ -874,15 +879,13 @@ export function createReviewRound(deps: ReviewRoundDeps): ReviewRound {
           continue;
         }
       }
-      if (main === undefined) {
-        const name = agentForKind(config, "reviewer");
-        if (name === undefined) {
-          log("no agent has role reviewer");
-          return;
-        }
-        main = resolveAgentConfig(config, name);
+      if (agentsForKind(config, "reviewer").length === 0) {
+        log("no agent has role reviewer");
+        return;
       }
-      await reviewPart(s, report, part, parent, pr, main);
+      const agentName = pickFreeAgentForKind(config, "reviewer", busyAgents(s.inFlight));
+      if (agentName === undefined) return;
+      await reviewPart(s, report, part, parent, pr, resolveAgentConfig(config, agentName));
     }
   }
 

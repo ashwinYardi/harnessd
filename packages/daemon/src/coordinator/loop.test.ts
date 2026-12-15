@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import {
   type AdapterEvent,
+  type AgentLayerEntry,
   emptyTokenUsage,
   type HarnessAdapter,
   type HarnessId,
@@ -93,7 +94,7 @@ import {
 import { resetReviewNotJudged } from "./review.ts";
 import { createScheduler } from "./scheduler.ts";
 import { type ShipInput, type ShipResult, type ShipRun, shipPart } from "./ship.ts";
-import { partMarker, readPartMarker } from "./split.ts";
+import { partMarker, readPartLevel, readPartMarker } from "./split.ts";
 import {
   createFileLoopStore,
   emptyLoopState,
@@ -1387,7 +1388,7 @@ test("a parent read error lets the part run, reads once per tick and logs once (
     description: `${partMarker("backend-2")}\n**Size**: S`,
   });
   linear.failId = parent.id;
-  const t = setup({ linear });
+  const t = setup({ linear, config: backendRoster() });
 
   const report = await t.loop.tick();
   assert.deepEqual(report.dispatched, [a.key, b.key], "a read error fails open for dispatch");
@@ -1871,18 +1872,7 @@ test("a split parent in Needs input releases its slot once it is Done or Cancele
 });
 
 test("a waiting parent logs one wait line, and again only when the in-flight set changes", async () => {
-  const config = mergeLayers([
-    {
-      scope: "repo",
-      dir: "/repo/.harnessd",
-      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
-      agents: {},
-      rules: [],
-      skills: [],
-      mcp: {},
-      skillSettings: {},
-    },
-  ]);
+  const config = backendRoster(mergeLayers([]), 3, { max_concurrent: 3, max_parents: 2 });
   const adapter = fakeAdapter({
     plans: {
       "MET-100": planWithFiles(["backend", "S", "API", ["src/a.ts"]]),
@@ -2027,18 +2017,7 @@ test("only the oldest split records are admitted; a part of the others logs the 
 });
 
 test("two parents with disjoint files both dispatch their parts (D-096)", async () => {
-  const config = mergeLayers([
-    {
-      scope: "repo",
-      dir: "/repo/.harnessd",
-      settings: { limits: { max_concurrent: 3, max_parents: 2 } },
-      agents: {},
-      rules: [],
-      skills: [],
-      mcp: {},
-      skillSettings: {},
-    },
-  ]);
+  const config = backendRoster(mergeLayers([]), 2, { max_concurrent: 3, max_parents: 2 });
   const adapter = fakeAdapter({
     plans: {
       "MET-100": planWithFiles(["backend", "S", "A API", ["src/a.ts"]]),
@@ -2378,18 +2357,7 @@ test("a part of a parent in Needs input does not dispatch", async () => {
 });
 
 test("at most 3 agents run at once; a finished run frees a slot", async () => {
-  const config = mergeLayers([
-    {
-      scope: "repo",
-      dir: "/repo/.harnessd",
-      settings: { limits: { max_concurrent: 3 } },
-      agents: {},
-      rules: [],
-      skills: [],
-      mcp: {},
-      skillSettings: {},
-    },
-  ]);
+  const config = backendRoster(mergeLayers([]), 3, { max_concurrent: 3 });
   const t = setup({ config });
   const parent = t.linear.add({ title: "Big one", state: "In Progress" });
   for (let i = 1; i <= 5; i++) {
@@ -2863,7 +2831,10 @@ test("onChange fires when a hold starts and ends (MET-82)", async () => {
 test("a new limit after an expired hold that was not released yet ends the old hold first", async () => {
   const time = manualClock();
   const holds: HoldEvent[] = [];
-  const t = setup({ extra: { clock: time.clock, onHold: (e) => holds.push(e) } });
+  const t = setup({
+    config: backendRoster(),
+    extra: { clock: time.clock, onHold: (e) => holds.push(e) },
+  });
   const parent = t.linear.add({ title: "P", state: "In Progress" });
   part(t, parent.id, "backend", "A");
   part(t, parent.id, "backend", "B");
@@ -3272,13 +3243,13 @@ const BACKEND_WITH_FALLBACK = mergeLayers([
   },
 ]);
 
-function fallbackSetup() {
+function fallbackSetup(config = BACKEND_WITH_FALLBACK) {
   const time = manualClock();
   const codex = fakeAdapter({ id: "codex" });
   const claude = fakeAdapter();
   const t = setup({
     adapter: claude,
-    config: BACKEND_WITH_FALLBACK,
+    config,
     extra: { clock: time.clock, adapters: { "claude-code": claude.adapter, codex: codex.adapter } },
   });
   const parent = t.linear.add({ title: "P", state: "In Progress" });
@@ -4790,6 +4761,439 @@ test("a failed resume counts no attempt, drops the session and runs cold next", 
   assert.match(cold?.prompt ?? "", /## QA requested changes/);
   assert.ok(t.logs.includes(`${backend.key}: cold run (no session)`));
   await t.loop.pause();
+});
+
+// --- dispatch picks a free agent by role and level (MET-1075) --------------
+
+/** Give concurrency fixtures independent agents with the same backend settings. */
+function backendRoster(
+  config = mergeLayers([]),
+  count = 2,
+  limits: Partial<typeof config.limits> = { max_concurrent: 2 },
+) {
+  const backend = config.agents.backend;
+  assert.ok(backend);
+  const agents = { ...config.agents };
+  for (let i = 2; i <= count; i++) {
+    const name = `backend-${i}`;
+    agents[name] = { ...backend, name };
+  }
+  return { ...config, agents, limits: { ...config.limits, ...limits } };
+}
+
+function levelConfig(
+  agents: Record<string, { role: string; level?: "junior" | "senior" }>,
+  limits: { max_concurrent: number; max_parents?: number; max_runs?: number } = {
+    max_concurrent: 2,
+  },
+) {
+  const layerAgents: Record<string, AgentLayerEntry> = {};
+  for (const [name, entry] of Object.entries(agents)) {
+    layerAgents[name] = {
+      role: entry.role,
+      harness: "claude-code",
+      level: entry.level ?? "senior",
+      label: name,
+      keyPrefix: `agents.${name}`,
+    };
+  }
+  return mergeLayers([
+    {
+      scope: "repo",
+      dir: "/repo/.harnessd",
+      settings: { limits },
+      agents: layerAgents,
+      rules: [],
+      skills: [],
+      mcp: {},
+      skillSettings: {},
+    },
+  ]);
+}
+
+function levelPart(
+  t: ReturnType<typeof setup>,
+  parentId: string,
+  title: string,
+  level?: "junior" | "senior",
+) {
+  const lines = [partMarker("backend")];
+  if (level !== undefined) lines.push(`**Level**: ${level}`);
+  lines.push("**Size**: S");
+  return t.linear.add({ title, parentId, description: lines.join("\n") });
+}
+
+test("two backend agents run two backend parts of two parents at once (MET-1075)", async () => {
+  const config = levelConfig(
+    {
+      backend: { role: "backend", level: "senior" },
+      "backend-2": { role: "backend", level: "junior" },
+    },
+    { max_concurrent: 2, max_parents: 2, max_runs: 2 },
+  );
+  const adapter = fakeAdapter({
+    plans: {
+      "MET-100": JSON.stringify({
+        parts: [
+          { ...briefPart("backend", "S", "A API", [1, 2]), files: ["src/a.ts"], level: "junior" },
+        ],
+        reason: "One narrow change.",
+      }),
+      "MET-101": planWithFiles(["backend", "S", "B API", ["src/b.ts"]]),
+    },
+  });
+  const t = setup({ config, adapter });
+  const first = t.linear.add({ title: "First", labels: ["ui"], description: BODY("S") });
+  const second = t.linear.add({ title: "Second", labels: ["ui"], description: BODY("S") });
+
+  const report = await t.loop.tick();
+  const firstPart = t.linear.children(first).find((child) => roleOf(child) === "backend");
+  const secondPart = t.linear.children(second).find((child) => roleOf(child) === "backend");
+  assert.ok(firstPart && secondPart);
+
+  assert.deepEqual(
+    [...report.dispatched].sort(),
+    [firstPart.key, secondPart.key].sort(),
+    "both backend parts start",
+  );
+  assert.equal(t.loop.running().length, 2, "both are in flight at once");
+  for (const [part, level, agent] of [
+    [firstPart, "junior", "backend-2"],
+    [secondPart, "senior", "backend"],
+  ] as const) {
+    assert.equal(readPartLevel(part.description), level);
+    assert.equal(t.memory.state.inFlight.find((entry) => entry.issueId === part.id)?.agent, agent);
+  }
+  assert.deepEqual(t.memory.state.splits?.[first.id]?.files, ["src/a.ts"]);
+  assert.deepEqual(t.memory.state.splits?.[second.id]?.files, ["src/b.ts"]);
+  await t.loop.pause();
+});
+
+test("a junior part picks a free junior agent on its role over the role-named senior (MET-1075)", async () => {
+  const config = levelConfig({
+    backend: { role: "backend", level: "senior" },
+    "backend-junior": { role: "backend", level: "junior" },
+  });
+  const adapter = fakeAdapter();
+  const t = setup({ config, adapter });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const part = levelPart(t, parent.id, "Small fix", "junior");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  assert.equal(t.memory.state.inFlight[0]?.agent, "backend-junior");
+  assert.match(t.adapter.runs().at(-1)?.prompt ?? "", /You are backend-junior,/);
+  assert.equal(
+    t.logs.some((line) => /running junior part on senior agent/.test(line)),
+    false,
+  );
+  await t.loop.pause();
+});
+
+test("a junior part falls back to a free senior agent with one log line (MET-1075)", async () => {
+  const config = levelConfig({ backend: { role: "backend", level: "senior" } });
+  const adapter = fakeAdapter();
+  const t = setup({ config, adapter });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const part = levelPart(t, parent.id, "Small fix", "junior");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  assert.equal(t.memory.state.inFlight[0]?.agent, "backend");
+  const line = `${part.key}: no free junior backend agent, running junior part on senior agent backend`;
+  assert.equal(t.logs.filter((entry) => entry === line).length, 1);
+  await t.loop.pause();
+});
+
+test("a senior part never runs on a junior agent and waits with one line (MET-1075)", async () => {
+  const config = levelConfig({ backend: { role: "backend", level: "junior" } });
+  const adapter = fakeAdapter();
+  const t = setup({ config, adapter });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const listed = levelPart(t, parent.id, "Explicit senior", "senior");
+  const unlisted = levelPart(t, parent.id, "Missing level line");
+  const movesBefore = t.linear.moves.length;
+
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(listed.state, "Ready");
+  assert.equal(unlisted.state, "Ready");
+  assert.equal(t.adapter.runs().length, 0);
+  assert.equal(t.linear.moves.length, movesBefore, "no move");
+  assert.equal(t.linear.comments.length, 0, "no comment");
+  assert.deepEqual(t.memory.state.attempts, {}, "no attempt");
+  for (const part of [listed, unlisted]) {
+    const line = `${part.key} waits, no senior backend agent`;
+    assert.equal(t.logs.filter((entry) => entry === line).length, 1, line);
+  }
+});
+
+test("a part waits in Ready when every agent on its role is busy, once per change (MET-1075)", async () => {
+  const config = levelConfig(
+    { backend: { role: "backend", level: "senior" } },
+    { max_concurrent: 2 },
+  );
+  const adapter = fakeAdapter();
+  const t = setup({ config, adapter });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const first = levelPart(t, parent.id, "First");
+  const second = levelPart(t, parent.id, "Second");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [first.key]);
+  assert.equal(second.state, "Ready");
+  const line = `${second.key} waits, no free senior backend agent (backend busy)`;
+  assert.equal(t.logs.filter((entry) => entry === line).length, 1);
+  assert.equal(t.loop.running().length, 1);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, []);
+  assert.equal(t.logs.filter((entry) => entry === line).length, 1, "the same wait logs once");
+  assert.equal(second.state, "Ready");
+  assert.equal(
+    t.linear.moves.some((move) => move.key === second.key),
+    false,
+    "a waiting part does not move",
+  );
+  assert.equal(
+    t.linear.comments.some((comment) => comment.key === second.key),
+    false,
+    "a waiting part gets no comment",
+  );
+  assert.deepEqual(t.memory.state.attempts, {});
+
+  t.adapter.pending[0]?.finish("ok");
+  await t.loop.idle();
+  assert.deepEqual((await t.loop.tick()).dispatched, [second.key]);
+  assert.equal(t.memory.state.inFlight[0]?.agent, "backend");
+  await t.loop.pause();
+});
+
+test("a send-back resumes the same agent even when another is named after the role (MET-1075)", async () => {
+  const { linear, backend, state } = sendBackFixture();
+  state.sessions = { [backend.id]: { ...storedSession(backend), agent: "backend-2" } };
+  const config = levelConfig({
+    backend: { role: "backend", level: "senior" },
+    "backend-2": { role: "backend", level: "senior" },
+  });
+  const adapter = fakeAdapter({ canResume: true });
+  const store = memoryStore(state);
+  const t = setup({ linear, adapter, store, config });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key]);
+  assert.equal(store.state.inFlight[0]?.agent, "backend-2");
+  assert.equal(t.adapter.runs().at(-1)?.resumeSessionId, "sess-a");
+  assert.ok(t.logs.includes(`${backend.key}: resuming Claude Code session`));
+  await t.loop.pause();
+});
+
+test("a send-back starts cold on another free agent when its own agent is busy (MET-1075)", async () => {
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress" });
+  const busy = linear.add({
+    title: "Other",
+    parentId: parent.id,
+    state: "Ready",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const sentBack = linear.add({
+    title: "API",
+    parentId: parent.id,
+    state: "Ready",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const state = emptyLoopState();
+  state.sessions = { [sentBack.id]: { ...storedSession(sentBack), agent: "backend" } };
+  state.qaFeedback[sentBack.id] = {
+    prUrl: "https://github.test/o/r/pull/7",
+    failing: ["Has tests: none"],
+    testTail: "not ok 3 - avatars",
+  };
+  const config = levelConfig({
+    backend: { role: "backend", level: "senior" },
+    "backend-2": { role: "backend", level: "senior" },
+  });
+  const adapter = fakeAdapter({ canResume: true });
+  const store = memoryStore(state);
+  const t = setup({ linear, adapter, store, config });
+
+  const report = await t.loop.tick();
+  assert.deepEqual(report.dispatched, [busy.key, sentBack.key]);
+  const inflight = store.state.inFlight;
+  assert.equal(inflight.find((entry) => entry.issueKey === busy.key)?.agent, "backend");
+  assert.equal(inflight.find((entry) => entry.issueKey === sentBack.key)?.agent, "backend-2");
+  const fix = t.adapter.runs().at(-1);
+  assert.equal(fix?.resumeSessionId, undefined);
+  assert.match(fix?.prompt ?? "", /## QA requested changes/);
+  assert.ok(t.logs.includes(`${sentBack.key}: cold run (agent backend busy)`));
+  await t.loop.pause();
+});
+
+test("a junior part whose run fails counts an attempt and retries on a senior agent (MET-1075)", async () => {
+  const config = levelConfig({
+    backend: { role: "backend", level: "junior" },
+    "backend-senior": { role: "backend", level: "senior" },
+  });
+  const adapter = fakeAdapter();
+  const t = setup({ config, adapter });
+  const parent = t.linear.add({ title: "P", state: "In Progress" });
+  const part = levelPart(t, parent.id, "Small fix", "junior");
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  assert.equal(t.memory.state.inFlight[0]?.agent, "backend");
+  t.adapter.pending[0]?.finish("error", "boom");
+  await t.loop.idle();
+
+  assert.equal(part.state, "Ready");
+  assert.equal(t.memory.state.attempts[part.id], 1);
+  const retryLine = `${part.key}: junior part failed, retry at senior`;
+  assert.equal(t.logs.filter((entry) => entry === retryLine).length, 1);
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [part.key]);
+  assert.equal(t.memory.state.inFlight[0]?.agent, "backend-senior");
+  assert.equal(t.adapter.runs().at(-1)?.id, `${part.key}-2`);
+  assert.match(t.adapter.runs().at(-1)?.prompt ?? "", /You are backend-senior,/);
+  assert.equal(t.logs.filter((entry) => entry === retryLine).length, 1);
+  await t.loop.pause();
+});
+
+test("a junior send-back stays junior until its run fails and counts an attempt (MET-1075)", async () => {
+  const config = levelConfig({
+    backend: { role: "backend", level: "junior" },
+    "backend-senior": { role: "backend", level: "senior" },
+  });
+  const adapter = fakeAdapter();
+  const { linear, backend, state } = sendBackFixture();
+  backend.description = `${partMarker("backend")}\n**Level**: junior\n**Size**: S`;
+  const store = memoryStore(state);
+  const t = setup({ linear, adapter, store, config });
+
+  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key]);
+  assert.equal(store.state.inFlight[0]?.agent, "backend");
+  assert.equal(
+    t.logs.some((line) => /retry at senior/.test(line)),
+    false,
+  );
+  t.adapter.pending.at(-1)?.finish("error", "boom");
+  await t.loop.idle();
+
+  assert.equal(store.state.attempts[backend.id], 1);
+  assert.deepEqual((await t.loop.tick()).dispatched, [backend.key]);
+  assert.equal(store.state.inFlight[0]?.agent, "backend-senior");
+  assert.match(t.adapter.runs().at(-1)?.prompt ?? "", /## QA requested changes/);
+  await t.loop.pause();
+});
+
+test("two reviews run at once on two free reviewer agents (MET-1075)", async () => {
+  const config = levelConfig(
+    {
+      reviewer: { role: "reviewer", level: "senior" },
+      "reviewer-2": { role: "reviewer", level: "senior" },
+    },
+    { max_concurrent: 2, max_parents: 2, max_runs: 2 },
+  );
+  const linear = new FakeLinear();
+  const parent = linear.add({ title: "P", state: "In Progress", description: BODY("M") });
+  const other = linear.add({ title: "Q", state: "In Progress", description: BODY("M") });
+  const first = linear.add({
+    title: "A",
+    parentId: parent.id,
+    state: "In Review",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const second = linear.add({
+    title: "B",
+    parentId: other.id,
+    state: "In Review",
+    description: `${partMarker("backend")}\n**Size**: S`,
+  });
+  const state = emptyLoopState();
+  state.splits = {
+    [parent.id]: {
+      key: parent.key,
+      parts: [first.id],
+      files: ["src/a.ts"],
+      at: "2026-11-23T10:00:00.000Z",
+    },
+    [other.id]: {
+      key: other.key,
+      parts: [second.id],
+      files: ["src/b.ts"],
+      at: "2026-11-23T10:00:01.000Z",
+    },
+  };
+  state.shipped = {
+    [first.id]: {
+      key: first.key,
+      branch: first.key.toLowerCase(),
+      prUrl: "https://github.test/o/r/pull/7",
+      at: "2026-11-23T10:01:00.000Z",
+    },
+    [second.id]: {
+      key: second.key,
+      branch: second.key.toLowerCase(),
+      prUrl: "https://github.test/o/r/pull/8",
+      at: "2026-11-23T10:01:00.000Z",
+    },
+  };
+  const adapter = fakeAdapter();
+  const store = memoryStore(state);
+  const t = setup({ config, linear, adapter, store });
+  t.gh.open(first.key, 7);
+  t.gh.open(second.key, 8);
+
+  const report = await t.loop.tick();
+  assert.deepEqual(
+    [...report.dispatched].sort(),
+    [first.key, second.key].sort(),
+    "both reviews start",
+  );
+  assert.equal(t.loop.running().length, 2);
+  assert.deepEqual(store.state.inFlight.map((entry) => entry.agent).sort(), [
+    "reviewer",
+    "reviewer-2",
+  ]);
+  assert.equal(t.adapter.runs().filter((task) => task.role === "reviewer").length, 2);
+
+  for (const run of t.adapter.pending) {
+    run.finish("ok", undefined, JSON.stringify({ decision: "approve", findings: [] }));
+  }
+  await t.loop.idle();
+});
+
+test("two QA rounds run at once on two free QA agents (MET-1075)", async () => {
+  const config = levelConfig(
+    { qa: { role: "qa" }, "qa-2": { role: "qa", level: "junior" } },
+    { max_concurrent: 2, max_parents: 2, max_runs: 2 },
+  );
+  const t = setup({ config });
+  const first = qaFixture(t);
+  const second = qaFixture(t);
+  t.memory.state.splits = {
+    [first.parent.id]: {
+      key: first.parent.key,
+      parts: [first.backend.id, first.qa.id],
+      files: ["src/a.ts"],
+      at: "2026-11-23T10:00:00.000Z",
+    },
+    [second.parent.id]: {
+      key: second.parent.key,
+      parts: [second.backend.id, second.qa.id],
+      files: ["src/b.ts"],
+      at: "2026-11-23T10:00:01.000Z",
+    },
+  };
+  const secondApproval = t.memory.state.reviewerHeads?.[second.backend.id];
+  assert.ok(secondApproval);
+  secondApproval.sha = "sha8";
+  t.gh.open(first.backend.key, 7);
+  t.gh.open(second.backend.key, 8);
+
+  const report = await t.loop.tick();
+  assert.deepEqual(report.dispatched, [first.qa.key, second.qa.key]);
+  assert.deepEqual(
+    t.memory.state.inFlight.map((entry) => entry.agent),
+    ["qa", "qa-2"],
+  );
+  await settle();
+  for (const run of t.adapter.pending) run.finish("ok", undefined, verdict(true, true));
+  await t.loop.idle();
 });
 
 // --- merge gate (MET-14) ----------------------------------------------------
@@ -7932,7 +8336,7 @@ test("a tick does not delete a replacement intent created while it awaited a sav
     return moveTo(id, state);
   };
 
-  const t = setup({ linear, store });
+  const t = setup({ linear, store, config: backendRoster() });
   assert.deepEqual((await t.loop.tick()).dispatched.sort(), [first.key, second.key].sort());
   // Keep both parts out of dispatch after their Ready moves.
   for (const part of [first, second]) {
@@ -9305,7 +9709,7 @@ const labelled = (t: ReturnType<typeof setup>, parentId: string, title: string, 
   });
 
 test("the start line names the harness, model and effort the task passes, or default", async () => {
-  const { t, claude, codex, parent } = fallbackSetup();
+  const { t, claude, codex, parent } = fallbackSetup(backendRoster(BACKEND_WITH_FALLBACK));
   const a = labelled(t, parent.id, "A", ["model:codex/gpt-6.2-sol/high"]);
   const b = labelled(t, parent.id, "B", []);
   await t.loop.tick();
@@ -9318,7 +9722,7 @@ test("the start line names the harness, model and effort the task passes, or def
   // The main agent sets a model but no effort: effort reads default.
   assert.equal(claude.runs()[0]?.effort, undefined);
   assert.ok(
-    t.logs.includes(`${b.key}: backend started on Claude Code, opus, default (S, 30 min)`),
+    t.logs.includes(`${b.key}: backend-2 started on Claude Code, opus, default (S, 30 min)`),
     t.logs.join("\n"),
   );
   codex.pending[0]?.finish("ok");
@@ -9355,7 +9759,7 @@ test("a run in flight carries its model and effort in the snapshot", async () =>
 });
 
 test("a part label wins over the parent's label, and the parent's applies to a part with none", async () => {
-  const { t, claude, codex } = fallbackSetup();
+  const { t, claude, codex } = fallbackSetup(backendRoster(BACKEND_WITH_FALLBACK));
   const parent = t.linear.add({
     title: "P2",
     state: "In Progress",
@@ -9373,7 +9777,7 @@ test("a part label wins over the parent's label, and the parent's applies to a p
 });
 
 test("an invalid or conflicting model label is logged once and the agent's config applies", async () => {
-  const { t, claude, parent } = fallbackSetup();
+  const { t, claude, parent } = fallbackSetup(backendRoster(BACKEND_WITH_FALLBACK));
   const a = labelled(t, parent.id, "A", ["model:gemini/x"]);
   const b = labelled(t, parent.id, "B", ["model:codex/a", "model:claude-code/b"]);
   await t.loop.tick();
@@ -9876,7 +10280,7 @@ test("a probe failure never forwards provider text that can echo a secret (MET-3
 });
 
 test("a probe that returns after the owner ended its hold and a new limit hit keeps the new hold (MET-399, R1)", async () => {
-  const s = openCodeHoldSetup();
+  const s = openCodeHoldSetup({ config: backendRoster(BACKEND_ON_OPENCODE_WITH_FALLBACK) });
   const a = await limitedOnOpenCode(s, s.time.at(60 * MINUTE));
   const probing = s.t.loop.probeHold("opencode");
   await settle();
